@@ -242,7 +242,7 @@ func hostNetworkSystemPort(podSpec *corev1.PodSpec) (int32, bool) {
 }
 
 // ServingPodSystemPort returns the port of a serving LPX Pod. pod must be non-nil.
-// Agent Pods serve only at index zero; every serving conductor Pod is retained.
+// Agent Pods serve only at index zero; every serving Cyborg Pod is retained.
 func ServingPodSystemPort(pod *corev1.Pod) (int32, bool) {
 	if pod.Labels[dynamo.LPXServingLabel] != consts.KubeLabelValueTrue {
 		return 0, false
@@ -254,7 +254,7 @@ func ServingPodSystemPort(pod *corev1.Pod) (int32, bool) {
 		if pod.Labels[grovecommon.LabelPodCliquePodIndex] != "0" {
 			return 0, false
 		}
-	case lpxv1alpha1.PodRoleConductor:
+	case lpxv1alpha1.PodRoleConductor, lpxv1alpha1.PodRoleCyborgWorker:
 	default:
 		return 0, false
 	}

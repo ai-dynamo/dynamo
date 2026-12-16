@@ -60,8 +60,8 @@ func TestDynamoModelCandidatesFollowLPXServingPods(t *testing.T) {
 	}{
 		{name: "agent-zero", role: lpxv1alpha1.PodRoleAgent, index: "0", port: 18090},
 		{name: "agent-standby", role: lpxv1alpha1.PodRoleAgent, index: "1", port: 18090},
-		{name: "cyborg-zero", role: lpxv1alpha1.PodRoleConductor, index: "0", port: 19091, named: true},
-		{name: "cyborg-one", role: lpxv1alpha1.PodRoleConductor, index: "1", port: 19092, named: true},
+		{name: "cyborg-zero", role: lpxv1alpha1.PodRoleCyborgWorker, index: "0", port: 19091, named: true},
+		{name: "cyborg-one", role: lpxv1alpha1.PodRoleCyborgWorker, index: "1", port: 19092, named: true},
 		{name: "other-backend", index: "1", port: 9090},
 	} {
 		ready := true
