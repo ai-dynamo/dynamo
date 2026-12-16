@@ -745,6 +745,8 @@ pub struct DynamoError {
 }
 
 impl Serialize for DynamoError {
+    /// Keep the legacy error type for older readers and emit the pre-KV-receiver
+    /// flag only for an explicitly marked invalid request.
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
@@ -799,6 +801,8 @@ impl Serialize for DynamoError {
 }
 
 impl<'de> Deserialize<'de> for DynamoError {
+    /// Decode legacy and current errors. A missing or malformed rejection flag
+    /// does not mark the request as rejected before KV receiver setup.
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
@@ -1049,8 +1053,9 @@ impl std::error::Error for DynamoError {
     }
 }
 
-/// Convert from a reference to any `std::error::Error`.
 impl<'a> From<&'a (dyn std::error::Error + 'static)> for DynamoError {
+    /// Clone a top-level `DynamoError`. Preserve wrapped errors as causes without
+    /// promoting a cause's pre-KV-receiver rejection flag to the outer error.
     fn from(err: &'a (dyn std::error::Error + 'static)) -> Self {
         if let Some(dynamo_err) = err.downcast_ref::<DynamoError>() {
             return dynamo_err.clone();

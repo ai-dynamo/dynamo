@@ -293,14 +293,16 @@ fn cancel_prefill_on_decode_error(
     }
 }
 
-/// Recognize a marked validation failure or an admission refusal without waiting for Prefill.
-/// Cancel only when the caller permits it; an encoder export may still need consumption.
-/// Ambiguous transport errors preserve independent-prefill transfer cleanup.
+/// Recognize a marked validation failure or an admission refusal from decode.
+///
+/// Use the validation marker only on the top-level error, since a nested
+/// marker may describe an earlier attempt. Admission refusals can still be
+/// detected in the cause chain. Cancel only when the caller supplies a
+/// prefill context, since an encoder export may still need consumption.
 fn cancel_prefill_on_decode_rejection(
     error: &(dyn std::error::Error + 'static),
     prefill_context: Option<&dyn AsyncEngineContext>,
 ) -> bool {
-    // A marked cause below a transport failure does not prove the final attempt was rejected.
     let rejection = error
         .downcast_ref::<DynamoError>()
         .filter(|error| error.rejected_before_kv_receiver())

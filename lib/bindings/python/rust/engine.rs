@@ -618,6 +618,8 @@ where
     Ok(response)
 }
 
+/// Classify a Python engine exception while preserving structured router
+/// errors and explicit pre-KV-receiver rejections.
 pub(crate) fn map_python_exception(error: PyErr) -> DynamoError {
     Python::attach(|py| {
         error.display(py);
