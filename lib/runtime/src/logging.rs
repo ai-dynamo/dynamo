@@ -2130,8 +2130,19 @@ pub mod tests {
     use serde_json::Value;
     use std::fs::File;
     use std::io::{BufRead, BufReader};
+    use std::process::Command;
     use stdio_override::*;
     use tempfile::NamedTempFile;
+
+    // Logging is process-global, so each case needs a fresh test process.
+    fn logging_test_subprocess(test_name: &str) -> Command {
+        let executable = std::env::current_exe().expect("Failed to locate the test binary");
+        let mut command = Command::new(executable);
+        command
+            .arg(format!("logging::tests::{test_name}"))
+            .args(["--exact", "--nocapture"]);
+        command
+    }
 
     /// With no `DistributedTraceIdLayer` (plain registry), the handler must still see the
     /// id the request span minted rather than minting a second one.
@@ -2968,18 +2979,7 @@ pub mod tests {
 
     #[test]
     fn test_otlp_export_works_without_json_logging() {
-        use std::process::Command;
-
-        let output = Command::new("cargo")
-            .args([
-                "test",
-                "-p",
-                "dynamo-runtime",
-                "logging::tests::test_otlp_export_without_json_logging_subprocess",
-                "--",
-                "--exact",
-                "--nocapture",
-            ])
+        let output = logging_test_subprocess("test_otlp_export_without_json_logging_subprocess")
             .env("OTEL_EXPORT_ENABLED", "1")
             .env_remove("DYN_LOGGING_CONSOLE_FORMAT")
             .env_remove("DYN_LOGGING_JSONL")
@@ -3026,8 +3026,6 @@ pub mod tests {
     /// signals by `test_otlp_export_works_without_json_logging`.
     #[test]
     fn otlp_signal_exporters_select_traces_and_logs_independently() {
-        use std::process::Command;
-
         // (OTEL_EXPORT_ENABLED, OTEL_TRACES_EXPORTER, OTEL_LOGS_EXPORTER,
         //  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, expected stderr lines)
         let cases: [(_, _, _, Option<&str>, &[&str]); 4] = [
@@ -3070,17 +3068,8 @@ pub mod tests {
         ];
 
         for (legacy, traces, logs, traces_endpoint, expected) in cases {
-            let mut command = Command::new("cargo");
+            let mut command = logging_test_subprocess("otlp_signal_exporters_subprocess");
             command
-                .args([
-                    "test",
-                    "-p",
-                    "dynamo-runtime",
-                    "logging::tests::otlp_signal_exporters_subprocess",
-                    "--",
-                    "--exact",
-                    "--nocapture",
-                ])
                 .env("DYN_TEST_OTLP_SIGNAL_CHILD", "1")
                 // JSONL keeps trace context on when every exporter is off, so the
                 // status line is still logged.
@@ -3135,7 +3124,6 @@ pub mod tests {
 
     #[test]
     fn otlp_sync_init_connects_without_ambient_runtime() {
-        use std::process::Command;
         use std::time::Duration;
 
         // Both settings — JSONL=1 + OTEL=1 is the combo that used to panic.
@@ -3154,16 +3142,7 @@ pub mod tests {
             });
 
             // (c) Re-run as a fresh subprocess, running ONLY the child test.
-            let output = Command::new("cargo")
-                .args([
-                    "test",
-                    "-p",
-                    "dynamo-runtime",
-                    "logging::tests::otlp_sync_init_connects_subprocess",
-                    "--",
-                    "--exact",
-                    "--nocapture",
-                ])
+            let output = logging_test_subprocess("otlp_sync_init_connects_subprocess")
                 .env("OTEL_EXPORT_ENABLED", "1")
                 .env("DYN_LOGGING_JSONL", jsonl)
                 .env("OTEL_EXPORTER_OTLP_ENDPOINT", format!("http://{addr}"))
@@ -3290,18 +3269,7 @@ pub mod tests {
 
     #[test]
     fn test_readable_console_with_otel_export() {
-        use std::process::Command;
-
-        let output = Command::new("cargo")
-            .args([
-                "test",
-                "-p",
-                "dynamo-runtime",
-                "logging::tests::test_readable_console_with_otel_export_subprocess",
-                "--",
-                "--exact",
-                "--nocapture",
-            ])
+        let output = logging_test_subprocess("test_readable_console_with_otel_export_subprocess")
             .env("DYN_TEST_LOGGING_READABLE_OTEL", "1")
             .env("DYN_LOGGING_CONSOLE_FORMAT", "readable")
             .env("DYN_LOGGING_JSONL", "1")
@@ -3363,29 +3331,18 @@ pub mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "tokio-console")]
     #[test]
     fn test_tokio_console_respects_console_format() {
-        use std::process::Command;
-
-        let output = Command::new("cargo")
-            .args([
-                "test",
-                "-p",
-                "dynamo-runtime",
-                "--features",
-                "tokio-console",
-                "logging::tests::test_tokio_console_respects_console_format_subprocess",
-                "--",
-                "--exact",
-                "--nocapture",
-            ])
-            .env("DYN_TEST_LOGGING_TOKIO_CONSOLE_JSONL", "1")
-            .env("DYN_LOGGING_CONSOLE_FORMAT", "jsonl")
-            .env_remove("DYN_LOGGING_JSONL")
-            .env_remove("OTEL_EXPORT_ENABLED")
-            .env("DYN_LOG", "info")
-            .output()
-            .expect("Failed to execute subprocess test");
+        let output =
+            logging_test_subprocess("test_tokio_console_respects_console_format_subprocess")
+                .env("DYN_TEST_LOGGING_TOKIO_CONSOLE_JSONL", "1")
+                .env("DYN_LOGGING_CONSOLE_FORMAT", "jsonl")
+                .env_remove("DYN_LOGGING_JSONL")
+                .env_remove("OTEL_EXPORT_ENABLED")
+                .env("DYN_LOG", "info")
+                .output()
+                .expect("Failed to execute subprocess test");
 
         if !output.status.success() {
             eprintln!(
@@ -3405,6 +3362,7 @@ pub mod tests {
         );
     }
 
+    #[cfg(feature = "tokio-console")]
     #[tokio::test]
     async fn test_tokio_console_respects_console_format_subprocess() -> Result<()> {
         if std::env::var("DYN_TEST_LOGGING_TOKIO_CONSOLE_JSONL").is_err() {
@@ -3431,25 +3389,16 @@ pub mod tests {
 
     #[test]
     fn test_readable_console_preserves_legacy_trace_context() {
-        use std::process::Command;
-
-        let output = Command::new("cargo")
-            .args([
-                "test",
-                "-p",
-                "dynamo-runtime",
-                "logging::tests::test_readable_console_preserves_legacy_trace_context_subprocess",
-                "--",
-                "--exact",
-                "--nocapture",
-            ])
-            .env("DYN_TEST_LOGGING_READABLE_LEGACY_TRACE", "1")
-            .env("DYN_LOGGING_CONSOLE_FORMAT", "readable")
-            .env("DYN_LOGGING_JSONL", "1")
-            .env_remove("OTEL_EXPORT_ENABLED")
-            .env("DYN_LOG", "info")
-            .output()
-            .expect("Failed to execute subprocess test");
+        let output = logging_test_subprocess(
+            "test_readable_console_preserves_legacy_trace_context_subprocess",
+        )
+        .env("DYN_TEST_LOGGING_READABLE_LEGACY_TRACE", "1")
+        .env("DYN_LOGGING_CONSOLE_FORMAT", "readable")
+        .env("DYN_LOGGING_JSONL", "1")
+        .env_remove("OTEL_EXPORT_ENABLED")
+        .env("DYN_LOG", "info")
+        .output()
+        .expect("Failed to execute subprocess test");
 
         if !output.status.success() {
             eprintln!(
@@ -3524,19 +3473,7 @@ pub mod tests {
     /// interference from other tests that may have initialized logging first.
     #[test]
     fn test_span_events() {
-        use std::process::Command;
-
-        // Run cargo test for the subprocess test with specific env vars
-        let output = Command::new("cargo")
-            .args([
-                "test",
-                "-p",
-                "dynamo-runtime",
-                "logging::tests::test_span_events_subprocess",
-                "--",
-                "--exact",
-                "--nocapture",
-            ])
+        let output = logging_test_subprocess("test_span_events_subprocess")
             .env("DYN_LOGGING_CONSOLE_FORMAT", "jsonl")
             .env("DYN_LOGGING_JSONL", "1")
             .env("DYN_LOGGING_SPAN_EVENTS", "1")

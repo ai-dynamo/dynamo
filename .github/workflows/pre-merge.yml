@@ -617,6 +617,10 @@ jobs:
 
         cargo test --locked -p dynamo-llm --no-default-features \
           --features kv-router-stress --bench kv_router_bench --no-run
+    - name: Run Tokio console logging test
+      run: |
+        cargo test --locked -p dynamo-runtime --features tokio-console --lib -- \
+          --exact logging::tests::test_tokio_console_respects_console_format
     - name: Run NVTX feature tests
       # Only this step and "Lint the NVTX feature" turn on the nvtx feature here.
       # The lint step and the image builds compile it but run no tests. So this
