@@ -2,6 +2,10 @@
 #  SPDX-License-Identifier: Apache-2.0
 """Segment token-id cache of the SGLang preprocess workers (DYN_SGLANG_SEGMENT_CACHE)."""
 
+import asyncio
+import functools
+import logging
+import types
 import zlib
 from concurrent.futures import Future
 from concurrent.futures.process import BrokenProcessPool
@@ -11,6 +15,7 @@ import pytest
 import dynamo.frontend.sglang_processor as sglang_processor_module
 from dynamo.frontend.sglang_processor import (
     SegmentCacheConfig,
+    SglangProcessor,
     StickyPreprocessPool,
     _init_sticky_worker,
     _install_segment_memo,
@@ -26,7 +31,9 @@ pytestmark = [
     pytest.mark.core,
 ]
 
-SPECIALS = {"<|user|>": 900001, "<|assistant|>": 900002, "<|end|>": 900003}
+SPECIALS = types.MappingProxyType(
+    {"<|user|>": 900001, "<|assistant|>": 900002, "<|end|>": 900003}
+)
 
 
 class SegmentTokenizer:
@@ -151,16 +158,19 @@ def test_budget_bounds_memory():
     assert not cache.put(("x" * 10_000, False), (1,))  # larger than the budget
 
 
-def test_verify_mismatch_returns_uncached_and_turns_cache_off():
+def test_verify_mismatch_returns_uncached_and_turns_cache_off(caplog):
     reference = SegmentTokenizer()
     tokenizer = SegmentTokenizer()
     memo = _install_segment_memo(tokenizer, 0, _config(verify=1))
+    memo.request_id = "req-7"
     text = "some segment"
     tokenizer._encode_text_piece(text, False)
     memo.cache.items[(text, False)] = ((1, 2, 3), memo.cache.items[(text, False)][1])
-    assert tokenizer._encode_text_piece(text, False) == reference._encode_text_piece(
-        text, False
-    )
+    with caplog.at_level(logging.ERROR, logger=sglang_processor_module.__name__):
+        assert tokenizer._encode_text_piece(
+            text, False
+        ) == reference._encode_text_piece(text, False)
+    assert "mismatch in request req-7" in caplog.text
     assert memo.counts["mismatches"] == 1 and memo.off and len(memo.cache) == 0
     assert tokenizer._encode_text_piece(text, False) == reference._encode_text_piece(
         text, False
@@ -177,6 +187,66 @@ def test_tokenizer_without_segment_encoder_is_unchanged():
     assert not hasattr(tokenizer, "_encode_text_piece")
 
 
+class KeywordFlagTokenizer(SegmentTokenizer):
+    """A segment encoder whose flag has another name and is keyword-only."""
+
+    def _encode_text_piece(self, text, *, allow_special):
+        return super()._encode_text_piece(text, allow_special)
+
+    def _encode_chat_segments(self, segments):
+        ids = []
+        for text, allow_special in segments:
+            ids.extend(self._encode_text_piece(text, allow_special=allow_special))
+        return ids
+
+
+def test_tokenizer_with_another_piece_signature_is_unchanged():
+    # The memo could not take its calls (allow_special=...), so it must not be
+    # installed; the prompt then encodes as without the cache.
+    messages = _history(2)
+    expected = KeywordFlagTokenizer().apply_chat_template(messages)
+    tokenizer = KeywordFlagTokenizer()
+    assert _install_segment_memo(tokenizer, 0, _config()) is None
+    assert "_encode_text_piece" not in vars(tokenizer)
+    assert tokenizer.apply_chat_template(messages) == expected
+
+
+class SpecialOffByDefaultTokenizer(SegmentTokenizer):
+    def _encode_text_piece(self, text, allow_special_tokens=False):
+        return super()._encode_text_piece(text, allow_special_tokens)
+
+
+def test_omitted_flag_uses_the_tokenizer_default():
+    # With the tokenizer's default (False), "<|end|>" is plain text: one word,
+    # so one id.
+    plain = [zlib.crc32(b"<|end|>") % 100_000]
+    tokenizer = SpecialOffByDefaultTokenizer()
+    assert _install_segment_memo(tokenizer, 0, _config()) is not None
+    assert tokenizer._encode_text_piece("<|end|>") == plain  # a miss
+    assert tokenizer._encode_text_piece("<|end|>") == plain  # a hit
+    assert tokenizer._encode_text_piece("<|end|>", True) == [SPECIALS["<|end|>"]]
+
+
+class AllowedSetTokenizer(SegmentTokenizer):
+    """The flag may also be the set of special tokens allowed in the text."""
+
+    def _encode_text_piece(self, text, allow_special_tokens=True):
+        if isinstance(allow_special_tokens, frozenset):
+            allow_special_tokens = text in allow_special_tokens
+        return super()._encode_text_piece(text, allow_special_tokens)
+
+
+def test_only_bool_flags_are_cached():
+    tokenizer = AllowedSetTokenizer()
+    _install_segment_memo(tokenizer, 0, _config())
+    end, user = frozenset({"<|end|>"}), frozenset({"<|user|>"})
+    assert tokenizer._encode_text_piece("<|end|>", end) == [SPECIALS["<|end|>"]]
+    # Both sets are truthy; a key of bool(flag) would return the ids above.
+    assert tokenizer._encode_text_piece("<|end|>", user) == [
+        zlib.crc32(b"<|end|>") % 100_000
+    ]
+
+
 def test_config_from_env():
     assert SegmentCacheConfig.from_env({}) == SegmentCacheConfig()
     assert not SegmentCacheConfig.from_env({}).enabled
@@ -191,6 +261,7 @@ def test_config_from_env():
     )
     assert config == SegmentCacheConfig(True, 64, 8, 2, 10)
     assert config.caches_worker(1) and not config.caches_worker(2)
+    assert not SegmentCacheConfig.from_env({"DYN_SGLANG_SEGMENT_CACHE": "0"}).enabled
     for name, value in (
         ("DYN_SGLANG_SEGMENT_CACHE_MB", "0"),
         ("DYN_SGLANG_SEGMENT_CACHE_VERIFY", "x"),
@@ -198,23 +269,28 @@ def test_config_from_env():
     ):
         with pytest.raises(ValueError, match=name):
             SegmentCacheConfig.from_env({"DYN_SGLANG_SEGMENT_CACHE": "1", name: value})
+    for value in ("yes", "2", "true", "on"):
+        with pytest.raises(ValueError, match="DYN_SGLANG_SEGMENT_CACHE="):
+            SegmentCacheConfig.from_env({"DYN_SGLANG_SEGMENT_CACHE": value})
 
 
 class InlineExecutor:
-    """A one-worker executor that runs its initializer and tasks in this process."""
+    """A one-worker executor that runs its initializer and tasks in this process.
 
-    created = []
-    broken_next = 0
+    ``state`` is the test's own: ``created`` lists the executors made and
+    ``broken_next`` makes that many submits fail as a dead worker's would."""
 
-    def __init__(self, max_workers, initializer, initargs):
-        assert max_workers == 1
+    def __init__(self, state, max_workers, initializer, initargs):
+        if max_workers != 1:
+            raise ValueError(f"max_workers={max_workers}: expected 1")
+        self.state = state
         self.initializer, self.initargs = initializer, initargs
         self.tasks = []
-        InlineExecutor.created.append(self)
+        state.created.append(self)
 
     def submit(self, fn, *args, **kwargs):
-        if InlineExecutor.broken_next:
-            InlineExecutor.broken_next -= 1
+        if self.state.broken_next:
+            self.state.broken_next -= 1
             raise BrokenProcessPool("worker died")
         self.tasks.append(args)
         future = Future()
@@ -226,9 +302,14 @@ class InlineExecutor:
 
 
 @pytest.fixture
-def inline_pool():
-    InlineExecutor.created, InlineExecutor.broken_next = [], 0
-    pool = StickyPreprocessPool(4, ("model",), _config(), executor=InlineExecutor)
+def executor_state():
+    return types.SimpleNamespace(created=[], broken_next=0)
+
+
+@pytest.fixture
+def inline_pool(executor_state):
+    executor = functools.partial(InlineExecutor, executor_state)
+    pool = StickyPreprocessPool(4, ("model",), _config(), executor=executor)
     yield pool
     pool.shutdown()
 
@@ -261,14 +342,59 @@ def test_pool_spreads_unkeyed_requests(inline_pool):
     assert inline_pool.inflight == [0, 0, 0, 0]
 
 
-def test_pool_replaces_a_dead_worker(inline_pool):
-    InlineExecutor.broken_next = 1
+def test_pool_replaces_a_dead_worker(inline_pool, executor_state, caplog):
+    executor_state.broken_next = 1
     index = inline_pool.pick("s")
-    assert inline_pool.submit_for_session("s", len, "abc").result() == 3
+    with caplog.at_level(logging.WARNING, logger=sglang_processor_module.__name__):
+        future = inline_pool.submit_for_session("s", len, "abc", log_request_id="req-9")
+    assert future.result() == 3
+    assert f"worker {index} died; starting a new one for request req-9" in caplog.text
     assert inline_pool.counts["restarts"] == 1
-    assert len(InlineExecutor.created) == 5
-    assert inline_pool.executors[index] is InlineExecutor.created[-1]
+    assert len(executor_state.created) == 5
+    assert inline_pool.executors[index] is executor_state.created[-1]
     assert inline_pool.inflight == [0, 0, 0, 0]
+
+
+def test_request_id_reaches_the_worker_memo(monkeypatch, inline_pool):
+    # The pool path passes the request id to the worker, which sets it on the
+    # memo before encoding, so a mismatch error names the request.
+    class Stop(Exception):
+        pass
+
+    memo = types.SimpleNamespace(request_id=None)
+    seen = []
+
+    def preprocess_chat_request(request, **kwargs):
+        seen.append(memo.request_id)
+        raise Stop
+
+    monkeypatch.setattr(sglang_processor_module, "_w_segment_memo", memo)
+    monkeypatch.setattr(
+        sglang_processor_module, "preprocess_chat_request", preprocess_chat_request
+    )
+
+    class Context:
+        metadata = {}
+        session_affinity_id = "s1"
+
+        def id(self):
+            return "req-x"
+
+    async def run():
+        processor = types.SimpleNamespace(
+            _worker_semaphore=asyncio.Semaphore(1),
+            preprocess_pool=inline_pool,
+            eos_token_ids=None,
+        )
+        stream = SglangProcessor._generator_inner_pool(
+            processor, {"model": "m"}, Context()
+        )
+        with pytest.raises(Exception):  # the processor wraps the worker's error
+            async for _ in stream:
+                pass
+
+    asyncio.run(run())
+    assert seen == ["req-x"]
 
 
 def test_sticky_worker_init_installs_the_memo(monkeypatch):
@@ -289,12 +415,19 @@ def test_sticky_worker_init_installs_the_memo(monkeypatch):
 
 def test_request_session_id():
     class Context:
-        def __init__(self, metadata):
+        def __init__(self, metadata, session_affinity_id=None):
             self.metadata = metadata
+            self.session_affinity_id = session_affinity_id
 
-    assert _request_session_id({}, Context({"session-id": " s1 "})) == "s1"
-    body = {"nvext": {"agent_context": {"session_id": "s2"}}}
-    assert _request_session_id(body, None) == "s2"
-    assert _request_session_id(body, Context({})) == "s2"
-    assert _request_session_id({}, Context({"session-id": ""})) is None
-    assert _request_session_id({"nvext": "x"}, None) is None
+    # The session the frontend resolved from the session headers comes first.
+    assert _request_session_id(Context({"session-id": "m1"}, "s1")) == "s1"
+    assert _request_session_id(Context({}, " s1 ")) == "s1"
+    # Without it, request metadata session-id; blank values do not count.
+    assert _request_session_id(Context({"session-id": " m1 "})) == "m1"
+    assert _request_session_id(Context({"session-id": "m1"}, "  ")) == "m1"
+    assert _request_session_id(Context({"session-id": ""})) is None
+    assert _request_session_id(Context({})) is None
+    assert _request_session_id(None) is None
+    # Metadata without a dict-like get() routes as unkeyed instead of failing.
+    assert _request_session_id(Context(object(), "s1")) == "s1"
+    assert _request_session_id(Context(object())) is None

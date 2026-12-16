@@ -7,6 +7,7 @@
 
 import asyncio
 import collections
+import inspect
 import json
 import logging
 import os
@@ -418,15 +419,15 @@ _w_segment_memo: "_SegmentMemo | None" = None
 # a session to the same worker, so the next turn finds the session's segments.
 # A hit returns a copy of the ids the uncached call returned for that text, so
 # the prompt ids are the uncached ones by construction. Tokenizers without a
-# segment encoder are left as they are.
+# segment encoder of that signature are left as they are.
 # ---------------------------------------------------------------------------
 SEGMENT_CACHE_ENV = "DYN_SGLANG_SEGMENT_CACHE"
 SEGMENT_CACHE_MB_ENV = "DYN_SGLANG_SEGMENT_CACHE_MB"
 SEGMENT_CACHE_VERIFY_ENV = "DYN_SGLANG_SEGMENT_CACHE_VERIFY"
 SEGMENT_CACHE_WORKERS_ENV = "DYN_SGLANG_SEGMENT_CACHE_WORKERS"
 SEGMENT_CACHE_LOG_EVERY_ENV = "DYN_SGLANG_SEGMENT_CACHE_LOG_EVERY"
-# Request metadata key of the session id: the ``x-dynamo-meta-session-id``
-# header with the default metadata prefix.
+# Request metadata key of a session id given as the ``x-dynamo-meta-session-id``
+# header (default metadata prefix); used when the frontend resolved no session.
 SESSION_ID_METADATA_KEY = "session-id"
 # Memory estimate per cached id (a tuple slot plus a Python int above 256) and
 # per entry (the OrderedDict node, the key tuple and the value tuple header).
@@ -469,9 +470,12 @@ class SegmentCacheConfig:
     def from_env(cls, environ: Mapping[str, str] | None = None) -> "SegmentCacheConfig":
         """Read the DYN_SGLANG_SEGMENT_CACHE* knobs; a bad value raises at start."""
         env = os.environ if environ is None else environ
+        enabled = env.get(SEGMENT_CACHE_ENV, "").strip()
+        if enabled not in ("", "0", "1"):
+            raise ValueError(f"{SEGMENT_CACHE_ENV}={enabled!r}: expected 0 or 1")
         workers = _env_int(env, SEGMENT_CACHE_WORKERS_ENV, -1, 0)
         return cls(
-            enabled=env.get(SEGMENT_CACHE_ENV, "").strip() == "1",
+            enabled=enabled == "1",
             budget_mb=_env_int(env, SEGMENT_CACHE_MB_ENV, 2048, 1),
             verify=_env_int(env, SEGMENT_CACHE_VERIFY_ENV, 0, 0),
             cached_workers=None if workers < 0 else workers,
@@ -530,19 +534,59 @@ class _SegmentIdCache:
         return len(self.items)
 
 
-def _has_segment_encoder(tokenizer: Any) -> bool:
-    return callable(getattr(tokenizer, "_encode_text_piece", None)) and callable(
+_FLAG_UNSET = object()
+
+
+def _segment_encoder_flag(tokenizer: Any) -> inspect.Parameter | None:
+    """The ``allow_special_tokens`` parameter of the tokenizer's
+    ``_encode_text_piece(text, allow_special_tokens)``. ``None`` when the
+    tokenizer has no ``_encode_chat_segments`` or its ``_encode_text_piece``
+    takes other parameters: the memo replaces the method, so it must accept
+    every call the tokenizer makes to it."""
+    piece = getattr(tokenizer, "_encode_text_piece", None)
+    if not callable(piece) or not callable(
         getattr(tokenizer, "_encode_chat_segments", None)
-    )
+    ):
+        return None
+    try:
+        params = list(inspect.signature(piece).parameters.values())
+    except (TypeError, ValueError):  # no signature to read
+        return None
+    if len(params) != 2:
+        return None
+    text, flag = params
+    if not (
+        text.kind is inspect.Parameter.POSITIONAL_ONLY
+        or (
+            text.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD and text.name == "text"
+        )
+    ):
+        return None
+    if (
+        flag.name != "allow_special_tokens"
+        or flag.kind is not inspect.Parameter.POSITIONAL_OR_KEYWORD
+    ):
+        return None
+    return flag
 
 
 class _SegmentMemo:
     """One worker's memoized ``_encode_text_piece``, installed on its tokenizer."""
 
-    def __init__(self, tokenizer: Any, index: int, config: SegmentCacheConfig):
+    def __init__(
+        self,
+        tokenizer: Any,
+        index: int,
+        config: SegmentCacheConfig,
+        flag_default: Any = True,
+    ):
         self.index = index
         self.log_every = max(1, config.log_every)
         self.piece = tokenizer._encode_text_piece  # the tokenizer's own, bound
+        # The tokenizer's own default for an omitted flag (``Parameter.empty``:
+        # none, the call goes to the tokenizer as made).
+        self.flag_default = flag_default
+        self.request_id: str | None = None  # the request being preprocessed
         self.cache = _SegmentIdCache(config.budget_mb << 20)
         self.verify_left = config.verify
         self.off = False
@@ -560,10 +604,15 @@ class _SegmentMemo:
         )
         tokenizer._encode_text_piece = self.encode_piece
 
-    def encode_piece(self, text: Any, allow_special_tokens: bool = True) -> Any:
-        if self.off or type(text) is not str:
+    def encode_piece(self, text: Any, allow_special_tokens: Any = _FLAG_UNSET) -> Any:
+        if allow_special_tokens is _FLAG_UNSET:
+            if self.flag_default is inspect.Parameter.empty:
+                return self.piece(text)
+            allow_special_tokens = self.flag_default
+        # Only (str, bool) calls are cached: the key must hold the whole call.
+        if self.off or type(text) is not str or type(allow_special_tokens) is not bool:
             return self.piece(text, allow_special_tokens)
-        key = (text, bool(allow_special_tokens))
+        key = (text, allow_special_tokens)
         hit = self.cache.get(key)
         if hit is not None:
             self.counts["hits"] += 1
@@ -585,9 +634,10 @@ class _SegmentMemo:
             return ids
         self.counts["mismatches"] += 1
         logger.error(
-            "SGLang segment cache worker=%d mismatch: %d chars, allow_special=%s, "
-            "uncached %d ids, cached %d; cache off in this worker",
+            "SGLang segment cache worker=%d mismatch in request %s: %d chars, "
+            "allow_special=%s, uncached %d ids, cached %d; cache off in this worker",
             self.index,
+            self.request_id,
             len(key[0]),
             key[1],
             len(ref),
@@ -618,16 +668,18 @@ def _install_segment_memo(
     tokenizer: Any, index: int, config: SegmentCacheConfig
 ) -> _SegmentMemo | None:
     """Memoize the tokenizer's segment encoder; ``None`` (tokenizer unchanged)
-    when it has none."""
-    if not _has_segment_encoder(tokenizer):
+    when it has none of the expected signature."""
+    flag = _segment_encoder_flag(tokenizer)
+    if flag is None:
         logger.warning(
             "SGLang segment cache worker=%d not engaged: tokenizer %s has no "
-            "segment encoder (_encode_text_piece and _encode_chat_segments)",
+            "segment encoder (_encode_chat_segments and "
+            "_encode_text_piece(text, allow_special_tokens))",
             index,
             type(tokenizer).__name__,
         )
         return None
-    memo = _SegmentMemo(tokenizer, index, config)
+    memo = _SegmentMemo(tokenizer, index, config, flag.default)
     logger.info(
         "SGLang segment cache worker=%d pid=%d engaged: budget_mb=%d verify=%d",
         index,
@@ -639,7 +691,6 @@ def _install_segment_memo(
 
 
 def _init_sticky_worker(index: int, config: SegmentCacheConfig, *initargs: Any) -> None:
-    """Initializer of a sticky pool worker: ``_init_worker``, then the cache."""
     global _w_segment_memo
     if not logging.getLogger().handlers:  # a spawned worker has no logging set up
         logging.basicConfig(
@@ -707,8 +758,16 @@ class StickyPreprocessPool:
         return self.submit_for_session(None, fn, *args, **kwargs)
 
     def submit_for_session(
-        self, session_id: str | None, fn: Any, /, *args: Any, **kwargs: Any
+        self,
+        session_id: str | None,
+        fn: Any,
+        /,
+        *args: Any,
+        log_request_id: str | None = None,
+        **kwargs: Any,
     ) -> Future:
+        """Submit ``fn(*args, **kwargs)`` to the session's worker;
+        ``log_request_id`` only labels a worker-restart warning."""
         index = self.pick(session_id)
         with self._lock:
             self.inflight[index] += 1
@@ -717,7 +776,10 @@ class StickyPreprocessPool:
                 future = self.executors[index].submit(fn, *args, **kwargs)
             except BrokenProcessPool:
                 logger.warning(
-                    "SGLang preprocess worker %d died; starting a new one", index
+                    "SGLang preprocess worker %d died; starting a new one for "
+                    "request %s",
+                    index,
+                    log_request_id,
                 )
                 self.counts["restarts"] += 1
                 self.executors[index].shutdown(wait=False, cancel_futures=True)
@@ -746,23 +808,23 @@ class StickyPreprocessPool:
             executor.shutdown(wait=wait, cancel_futures=cancel_futures)
 
 
-def _request_session_id(request: dict[str, Any], context: Any | None) -> str | None:
-    """The request's session id: request metadata ``session-id``, else the
-    body's ``nvext.agent_context.session_id``."""
-    value = None
-    metadata = getattr(context, "metadata", None) if context is not None else None
-    if metadata is not None:
-        try:
-            value = metadata.get(SESSION_ID_METADATA_KEY)
-        except Exception:  # noqa: BLE001  (a context without metadata)
-            value = None
-    if not value:
-        nvext = request.get("nvext")
-        agent_context = nvext.get("agent_context") if isinstance(nvext, dict) else None
-        if isinstance(agent_context, dict):
-            value = agent_context.get("session_id")
-    value = value.strip() if isinstance(value, str) else None
-    return value or None
+def _request_session_id(context: Any | None) -> str | None:
+    """The request's session id: the session the HTTP frontend resolved from
+    the request's session headers (``x-dynamo-session-id``, a coding agent's
+    session header or ``x-session-affinity``), else request metadata
+    ``session-id``."""
+    if context is None:
+        return None
+    metadata = getattr(context, "metadata", None)
+    try:
+        metadata_id = metadata.get(SESSION_ID_METADATA_KEY) if metadata else None
+    except (AttributeError, TypeError):  # metadata without a dict-like get()
+        metadata_id = None  # the session id is best effort: route as unkeyed
+    for value in (getattr(context, "session_affinity_id", None), metadata_id):
+        value = value.strip() if isinstance(value, str) else None
+        if value:
+            return value
+    return None
 
 
 def _load_chat_template(chat_template: str | None) -> str | None:
@@ -854,8 +916,11 @@ def _preprocess_worker(
     request: dict[str, Any],
     model_name: str,
     eos_token_ids: list[int] | None,
+    request_id: str | None = None,
 ) -> SglangPreprocessWorkerResult:
     """Preprocess a request in a worker process and return a picklable result."""
+    if _w_segment_memo is not None:
+        _w_segment_memo.request_id = request_id
     pre = preprocess_chat_request(
         request,
         tokenizer=_w_tokenizer,
@@ -1276,10 +1341,11 @@ class SglangProcessor:
                     request,
                     request["model"],
                     self.eos_token_ids,
+                    request_id,
                 )
                 if isinstance(self.preprocess_pool, StickyPreprocessPool):
                     future = self.preprocess_pool.submit_for_session(
-                        _request_session_id(request, context), *work
+                        _request_session_id(context), *work, log_request_id=request_id
                     )
                 else:
                     future = self.preprocess_pool.submit(*work)
