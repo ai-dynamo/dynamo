@@ -10,6 +10,8 @@ import pytest
 
 pytest.importorskip("vllm.config")
 
+from vllm.config import KVTransferConfig  # noqa: E402
+
 from dynamo.common import kv_state_agent  # noqa: E402
 from dynamo.common.kv_state_agent import worker_raw_topic  # noqa: E402
 from dynamo.vllm import state_agent  # noqa: E402
@@ -185,9 +187,11 @@ def test_cli_validates_state_agent_after_vllm_engine_config():
 
 
 def test_drop_state_agent_section_copies_only_when_the_key_is_set():
-    from vllm.config import KVTransferConfig
-
-    section = {"raw_advertise_host": "worker-a.example", "cache_owner_ids": {}}
+    section = {
+        "raw_advertise_host": "worker-a.example",
+        "cache_owner_ids": {"0": _owner("a")},
+    }
+    expected = state_agent.StateAgentSettings("worker-a.example", {0: _owner("a")})
     nixl = {"kv_connector": "NixlConnector", "kv_role": "kv_producer"}
     for connector, extra, kept in (
         (
@@ -204,14 +208,15 @@ def test_drop_state_agent_section_copies_only_when_the_key_is_set():
         transfer = KVTransferConfig(
             kv_connector=connector, kv_role="kv_both", kv_connector_extra_config=extra
         )
+        config = SimpleNamespace(
+            engine_args=SimpleNamespace(kv_transfer_config=transfer)
+        )
         vllm_config = SimpleNamespace(kv_transfer_config=transfer)
         state_agent.drop_state_agent_section(vllm_config)
         assert vllm_config.kv_transfer_config.kv_connector_extra_config == kept
         assert vllm_config.kv_transfer_config.engine_id == transfer.engine_id
-        # Dynamo keeps reading its section from the original config.
-        assert transfer.kv_connector_extra_config["dynamo_state_agent"] is section
+        assert state_agent.state_agent_settings(config) == expected
 
-    # Without the key, vLLM keeps the same object.
     transfer = KVTransferConfig(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",

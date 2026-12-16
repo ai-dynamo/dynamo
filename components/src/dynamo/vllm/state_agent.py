@@ -78,8 +78,10 @@ def drop_state_agent_section(vllm_config: "VllmConfig") -> None:
     not declare. Dynamo reads the section from its engine args, which keep it.
     """
     transfer = vllm_config.kv_transfer_config
-    extra = getattr(transfer, "kv_connector_extra_config", None)
-    if not isinstance(extra, dict) or STATE_AGENT_CONFIG_KEY not in extra:
+    if transfer is None:
+        return
+    extra = transfer.kv_connector_extra_config
+    if STATE_AGENT_CONFIG_KEY not in extra:
         return
     vllm_config.kv_transfer_config = replace(
         transfer,
