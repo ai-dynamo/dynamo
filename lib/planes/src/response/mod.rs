@@ -1,15 +1,15 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Response registration, cancellation and transport selection.
+//! Response protocols and transport selection.
 
 pub mod quic;
 pub mod tcp;
 pub mod velo;
-use crate::RegisteredStream;
+const LOG_TARGET: &str = "dynamo_runtime::pipeline::network";
+
 use anyhow::Result;
-use async_trait::async_trait;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 static RESPONSE_PLANE_MODE: OnceLock<ResponsePlaneMode> = OnceLock::new();
 
@@ -33,7 +33,7 @@ impl ResponsePlaneMode {
         let mode = Self::from_config_value(value.as_deref())?.tcp_if_tls_set(&tls_settings);
         Ok(*RESPONSE_PLANE_MODE.get_or_init(|| {
             if Self::default_change_applies(value.as_deref(), &tls_settings) {
-                tracing::warn!(
+                tracing::warn!(target: LOG_TARGET,
                     "The default response plane changes from tcp to velo in Dynamo v2.0.0. \
                      {DYN_RESPONSE_PLANE} is unset, so this process uses tcp. To keep tcp, \
                      set {DYN_RESPONSE_PLANE}=tcp (or --response-plane tcp) on frontends and \
@@ -76,7 +76,7 @@ impl ResponsePlaneMode {
         // A process can build many runtimes, so warn once.
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
-            tracing::warn!(
+            tracing::warn!(target: LOG_TARGET,
                 "{} is set and the Velo response plane has no TLS; using the tcp response plane",
                 tls_settings.join(", ")
             );
@@ -100,31 +100,4 @@ impl ResponsePlaneMode {
             Self::Velo => "velo",
         }
     }
-}
-
-/// A response plane that registers each response stream by id and leaves any
-/// request stream to the TCP callback server. QUIC and Velo work this way.
-#[async_trait]
-pub trait RegisteredResponsePlane<C, S>: Send + Sync {
-    /// QUIC ignores `defer_cancellation_until_prologue`.
-    fn register_stream(
-        self: Arc<Self>,
-        context: C,
-        defer_cancellation_until_prologue: bool,
-    ) -> Result<RegisteredStream<S>>;
-
-    /// Link a registration to its worker. Returns `false` and cancels the
-    /// registration when discovery has just removed that worker.
-    async fn associate_instance(
-        &self,
-        registration_id: uuid::Uuid,
-        instance: &crate::EndpointInstanceId,
-    ) -> bool;
-
-    async fn cancel_response(&self, registration_id: uuid::Uuid);
-
-    /// Cancel every registration linked to `instance` and tombstone it.
-    async fn cancel_instance_streams(&self, instance: &crate::EndpointInstanceId) -> usize;
-
-    async fn clear_instance_tombstone(&self, instance: &crate::EndpointInstanceId);
 }

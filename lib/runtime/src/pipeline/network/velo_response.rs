@@ -7,9 +7,10 @@ use anyhow::{Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
 use futures::Stream;
+use parking_lot::Mutex;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     pin::Pin,
     sync::{
@@ -24,12 +25,14 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use velo::{
     InstanceId, PeerInfo, Velo, WorkerAddress,
-    streaming::{AnchorConfig, ByteItemBuilder, StreamAnchor, StreamFrame, StreamSender},
+    streaming::{
+        AnchorConfig, ByteItemBuilder, StreamAnchor, StreamController, StreamFrame, StreamSender,
+    },
 };
 
 use super::{
     ConnectionInfo, RegisteredResponsePlane, RegisteredStream, ResponseStreamPrologue,
-    StreamPrologueError, StreamReceiver,
+    StreamPrologueError, StreamReceiver, tombstones::InstanceTombstones,
 };
 use crate::{
     discovery::EndpointInstanceId,
@@ -67,7 +70,59 @@ pub(crate) fn register_metrics(registry: &crate::MetricsRegistry) {
 const PEER_IDLE_TTL: Duration = Duration::from_secs(600);
 const PEER_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
-use dynamo_planes::response::velo::ResponseRegistrations;
+struct Registration {
+    controller: StreamController,
+    done: CancellationToken,
+    instance: Option<EndpointInstanceId>,
+}
+
+impl Registration {
+    fn cancel(&self) {
+        self.done.cancel();
+        self.controller.cancel();
+    }
+}
+
+#[derive(Default)]
+struct Registrations {
+    requests: HashMap<Uuid, Registration>,
+    /// Requests still waiting for their prologue. As on TCP, a request leaves
+    /// this index when its prologue arrives, so worker removal lets it drain.
+    instance_requests: HashMap<EndpointInstanceId, HashSet<Uuid>>,
+    tombstones: InstanceTombstones,
+}
+
+impl Registrations {
+    /// Unlinks an established request from its instance. Returns false when a
+    /// cancellation already removed it.
+    fn accept(&mut self, id: Uuid) -> bool {
+        let Some(registration) = self.requests.get_mut(&id) else {
+            return false;
+        };
+        if let Some(instance) = registration.instance.take()
+            && let Some(ids) = self.instance_requests.get_mut(&instance)
+        {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.instance_requests.remove(&instance);
+            }
+        }
+        true
+    }
+
+    fn take(&mut self, id: Uuid) -> Option<Registration> {
+        let registration = self.requests.remove(&id)?;
+        if let Some(instance) = &registration.instance
+            && let Some(ids) = self.instance_requests.get_mut(instance)
+        {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.instance_requests.remove(instance);
+            }
+        }
+        Some(registration)
+    }
+}
 
 /// A service on an owned runtime keeps that runtime alive, so all owned
 /// runtimes share one. A service on an External runtime stops with it, so only
@@ -128,7 +183,7 @@ impl RuntimeService {
         };
         tokio::time::sleep(window).await;
         let _ = tokio::time::timeout(headroom, async {
-            while !service.registrations.is_empty() {
+            while !service.registrations.lock().requests.is_empty() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
@@ -252,11 +307,12 @@ pub struct VeloResponseService {
     heartbeat: Duration,
     /// This service's `ResponseAddress::peer_address`, encoded once.
     peer_address: String,
-    registrations: ResponseRegistrations,
+    registrations: Mutex<Registrations>,
     /// Frontends this worker serves, by instance ID. Idle ones are evicted.
     prepared_peers: dashmap::DashMap<velo::InstanceId, Arc<PreparedPeer>>,
     started: tokio::time::Instant,
     stop_sweep: CancellationToken,
+    closing: AtomicBool,
     closed: OnceCell<()>,
 }
 
@@ -288,10 +344,11 @@ impl VeloResponseService {
             velo,
             transport,
             heartbeat,
-            registrations: ResponseRegistrations::default(),
+            registrations: Mutex::new(Registrations::default()),
             prepared_peers: dashmap::DashMap::new(),
             started: tokio::time::Instant::now(),
             stop_sweep: CancellationToken::new(),
+            closing: AtomicBool::new(false),
             closed: OnceCell::new(),
         });
         let weak = Arc::downgrade(&service);
@@ -343,8 +400,16 @@ impl VeloResponseService {
     async fn shutdown(&self) {
         self.closed
             .get_or_init(|| async {
-                self.registrations.close();
+                self.closing.store(true, Ordering::Release);
                 self.stop_sweep.cancel();
+                let requests = {
+                    let mut state = self.registrations.lock();
+                    state.instance_requests.clear();
+                    std::mem::take(&mut state.requests)
+                };
+                for registration in requests.into_values() {
+                    registration.cancel();
+                }
                 // Bound the drain to five seconds, then await transport close.
                 self.velo
                     .shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(5)))
@@ -359,7 +424,7 @@ impl VeloResponseService {
         defer_cancellation_until_prologue: bool,
     ) -> Result<RegisteredStream<StreamReceiver>> {
         ensure!(
-            !self.registrations.is_closing(),
+            !self.closing.load(Ordering::Acquire),
             "Velo response service is shut down"
         );
         // Item 0 is the JSON prologue; later items are response data. The
@@ -386,8 +451,20 @@ impl VeloResponseService {
         };
         let id = Uuid::new_v4();
         let done = CancellationToken::new();
-        self.registrations
-            .insert(id, controller.clone(), done.clone())?;
+        let mut registrations = self.registrations.lock();
+        ensure!(
+            !self.closing.load(Ordering::Acquire),
+            "Velo response service is shut down"
+        );
+        registrations.requests.insert(
+            id,
+            Registration {
+                controller: controller.clone(),
+                done: done.clone(),
+                instance: None,
+            },
+        );
+        drop(registrations);
         tracing::debug!(context_id = %context.id(), registration_id = %id, "Registered Velo response stream");
         let lease = ResponseLease {
             service: self.clone(),
@@ -451,7 +528,7 @@ impl VeloResponseService {
                     return;
                 }
             }
-            if !lease.service.registrations.accept(lease.id) {
+            if !lease.service.registrations.lock().accept(lease.id) {
                 return;
             }
             let receiver = VeloResponseReceiver {
@@ -490,11 +567,17 @@ impl VeloResponseService {
     }
 
     fn remove(&self, id: Uuid) {
-        self.registrations.cancel_response(id);
+        let registration = self.registrations.lock().take(id);
+        if let Some(registration) = registration {
+            registration.cancel();
+        }
     }
 
     fn complete(&self, id: Uuid) {
-        self.registrations.complete(id);
+        let registration = self.registrations.lock().take(id);
+        if let Some(registration) = registration {
+            registration.done.cancel();
+        }
     }
 
     /// `address` is the peer's base64 `WorkerAddress`, decoded only if the peer
@@ -540,7 +623,7 @@ impl VeloResponseService {
         cancellation: Option<prometheus::IntCounter>,
     ) -> Result<VeloResponseSender> {
         ensure!(
-            !self.registrations.is_closing(),
+            !self.closing.load(Ordering::Acquire),
             "Velo response service is shut down"
         );
         ensure!(
@@ -634,7 +717,7 @@ impl VeloResponseService {
 }
 
 #[async_trait::async_trait]
-impl RegisteredResponsePlane<Arc<dyn AsyncEngineContext>, StreamReceiver> for VeloResponseService {
+impl RegisteredResponsePlane for VeloResponseService {
     fn register_stream(
         self: Arc<Self>,
         context: Arc<dyn AsyncEngineContext>,
@@ -644,19 +727,48 @@ impl RegisteredResponsePlane<Arc<dyn AsyncEngineContext>, StreamReceiver> for Ve
     }
 
     async fn associate_instance(&self, id: Uuid, instance: &EndpointInstanceId) -> bool {
-        self.registrations.associate_instance(id, instance)
+        let mut state = self.registrations.lock();
+        if state.tombstones.contains(instance) {
+            let registration = state.take(id);
+            drop(state);
+            if let Some(registration) = registration {
+                registration.cancel();
+            }
+            return false;
+        }
+        if let Some(request) = state.requests.get_mut(&id) {
+            debug_assert!(request.instance.is_none(), "registration associated twice");
+            request.instance = Some(instance.clone());
+            state
+                .instance_requests
+                .entry(instance.clone())
+                .or_default()
+                .insert(id);
+        }
+        true
     }
 
     async fn cancel_response(&self, id: Uuid) {
-        self.registrations.cancel_response(id);
+        self.remove(id);
     }
 
     async fn cancel_instance_streams(&self, instance: &EndpointInstanceId) -> usize {
-        self.registrations.cancel_instance_streams(instance)
+        let registrations = {
+            let mut state = self.registrations.lock();
+            state.tombstones.insert(instance);
+            let ids = state.instance_requests.remove(instance).unwrap_or_default();
+            ids.into_iter()
+                .filter_map(|id| state.requests.remove(&id))
+                .collect::<Vec<_>>()
+        };
+        for registration in &registrations {
+            registration.cancel();
+        }
+        registrations.len()
     }
 
     async fn clear_instance_tombstone(&self, instance: &EndpointInstanceId) {
-        self.registrations.clear_instance_tombstone(instance);
+        self.registrations.lock().tombstones.remove(instance);
     }
 }
 
@@ -882,7 +994,7 @@ mod tests {
                 .await
                 .unwrap();
                 assert!(tokio::net::TcpStream::connect(address).await.is_err());
-                assert!(service.registrations.is_empty());
+                assert!(service.registrations.lock().requests.is_empty());
                 assert!(
                     service
                         .register_response(EngineContext::new(()).context(), false)
@@ -1280,7 +1392,7 @@ mod tests {
                 .register_response(EngineContext::new(()).context(), false)
                 .unwrap();
             let id = registered.registration_id().unwrap();
-            let done = consumer.registrations.completion(id).unwrap();
+            let done = consumer.registrations.lock().requests[&id].done.clone();
             let cancelled_before = cancellation_operations();
             let mut sender = producer
                 .sender(

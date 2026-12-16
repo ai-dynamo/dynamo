@@ -694,9 +694,7 @@ impl QuicResponseServer {
 }
 
 #[async_trait::async_trait]
-impl super::RegisteredResponsePlane<Arc<dyn AsyncEngineContext>, StreamReceiver>
-    for QuicResponseServer
-{
+impl super::RegisteredResponsePlane for QuicResponseServer {
     fn register_stream(
         self: Arc<Self>,
         context: Arc<dyn AsyncEngineContext>,
@@ -912,10 +910,10 @@ async fn run_server_lane(
     let (control_tx, mut control_rx) = mpsc::channel::<Frame>(RESPONSE_BUFFER_CAPACITY);
     let writer = async move {
         while let Some(frame) = control_rx.recv().await {
-            let mut chunks = [frame.header(), frame.payload];
+            let mut chunks = [frame.header()?, frame.payload];
             send.write_all_chunks(&mut chunks).await?;
         }
-        Ok::<(), quinn::WriteError>(())
+        Ok::<(), anyhow::Error>(())
     };
 
     let reader = async {
@@ -953,7 +951,7 @@ async fn run_server_lane(
         result = &mut reader => result,
         result = &mut writer => match result {
             Ok(()) => bail!("QUIC reverse-control writer exited unexpectedly"),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
         },
     }
 }
@@ -1841,7 +1839,7 @@ async fn run_client_writer(
     contexts: Arc<Mutex<HashMap<Uuid, Arc<ClientResponseContext>>>>,
 ) -> Result<()> {
     let bundle = Frame::new(FrameKind::Bundle, bundle_id, Bytes::new());
-    let mut bundle_chunks = [bundle.header()];
+    let mut bundle_chunks = [bundle.header()?];
     send.write_all_chunks(&mut bundle_chunks).await?;
 
     let mut batch = Vec::with_capacity(max_batch_frames);
@@ -1849,7 +1847,7 @@ async fn run_client_writer(
     while receive_batch(&mut receiver, &mut batch, interval, max_batch_frames).await {
         chunks.clear();
         for frame in &batch {
-            chunks.push(frame.header());
+            chunks.push(frame.header()?);
             if !frame.payload.is_empty() {
                 chunks.push(frame.payload.clone());
             }

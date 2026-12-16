@@ -3,6 +3,8 @@
 
 //! Local IP address resolution for advertising endpoints.
 
+const LOG_TARGET: &str = "dynamo_runtime::utils::ip_resolver";
+
 use local_ip_address::{Error, list_afinet_netifas, local_ip, local_ipv6};
 use std::ffi::OsString;
 use std::{
@@ -459,14 +461,14 @@ fn cached_local_ip_for_advertise<R: IpResolver>(cache: &OnceLock<IpAddr>, resolv
         }
         Ok(resolved) => {
             let loopback = resolved.advertise_ip();
-            tracing::warn!(
+            tracing::warn!(target: LOG_TARGET,
                 %loopback,
                 "No usable non-loopback IP address found; advertising loopback"
             );
             format_host(loopback)
         }
         Err(error) => {
-            tracing::warn!(
+            tracing::warn!(target: LOG_TARGET,
                 %error,
                 loopback = %DEFAULT_LOOPBACK,
                 "Failed to resolve a usable local IP address; advertising loopback"

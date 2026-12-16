@@ -1,13 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Wire protocols, event delivery and stream registration shared by distributed endpoints.
+//! Wire protocols, event delivery and stream framing shared by distributed endpoints.
 
 pub mod codec;
 pub mod event_plane;
 pub mod request;
 pub mod response;
-pub mod tombstones;
 pub mod transport_metrics;
 
 use anyhow::Result;
@@ -18,8 +17,6 @@ use dynamo_error::{DynamoError, ErrorType};
 use dynamo_transports::test_utils;
 pub use response::tcp::StreamSender;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-#[cfg(test)]
-use std::sync::Arc;
 use std::sync::OnceLock;
 
 /// Shared default maximum TCP message size across request-plane components.
@@ -65,7 +62,7 @@ impl RequestPlanePayloadCodec {
             None | Some("") | Some("msgpack") => Self::Msgpack,
             Some("json") => Self::Json,
             Some(other) => {
-                tracing::warn!(
+                tracing::warn!(target: "dynamo_runtime::pipeline::network",
                     env_var = dynamo_env_names::request_plane::DYN_REQUEST_PLANE_CODEC,
                     value = other,
                     "invalid request plane payload codec, defaulting to msgpack"
@@ -294,98 +291,6 @@ impl From<&str> for StreamPrologueError {
     }
 }
 
-/// Resolves once the worker's response stream is established, or with a
-/// [`StreamPrologueError`] carrying both the failure's display text and, when
-/// the worker sent one, its [`dynamo_error::ErrorType`], so the requesting side
-/// can classify a pre-stream failure without parsing the message.
-pub type StreamProvider<T> = tokio::sync::oneshot::Receiver<Result<T, StreamPrologueError>>;
-
-/// Owning `Drop` here (rather than on `RegisteredStream`) lets `into_parts()`
-/// move the public fields out by plain destructure.
-struct Cleanup(Option<Box<dyn FnOnce() + Send + 'static>>);
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        if let Some(f) = self.0.take() {
-            f();
-        }
-    }
-}
-
-/// Awaitable handle for a stream sender or receiver. Dropping the handle without
-/// a successful `wait()` or a call to `into_parts()` runs the optional cleanup
-/// closure, removing the registration from the stream server's maps.
-pub struct RegisteredStream<T> {
-    pub connection_info: ConnectionInfo,
-    pub stream_provider: StreamProvider<T>,
-    registration_id: Option<uuid::Uuid>,
-    cleanup: Cleanup,
-}
-
-impl<T> std::fmt::Debug for RegisteredStream<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RegisteredStream")
-            .field("connection_info", &self.connection_info)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<T> RegisteredStream<T> {
-    pub fn new(connection_info: ConnectionInfo, stream_provider: StreamProvider<T>) -> Self {
-        Self {
-            connection_info,
-            stream_provider,
-            registration_id: None,
-            cleanup: Cleanup(None),
-        }
-    }
-
-    pub fn with_registration_id(mut self, registration_id: uuid::Uuid) -> Self {
-        self.registration_id = Some(registration_id);
-        self
-    }
-
-    pub fn registration_id(&self) -> Option<uuid::Uuid> {
-        self.registration_id
-    }
-
-    pub fn with_cleanup<F>(mut self, cleanup: F) -> Self
-    where
-        F: FnOnce() + Send + 'static,
-    {
-        self.cleanup.0 = Some(Box::new(cleanup));
-        self
-    }
-
-    /// Consume the registration, disarming the RAII cleanup. Caller takes
-    /// responsibility for cleanup if the stream provider is never awaited.
-    pub fn into_parts(self) -> (ConnectionInfo, StreamProvider<T>) {
-        let Self {
-            connection_info,
-            stream_provider,
-            registration_id: _,
-            mut cleanup,
-        } = self;
-        cleanup.0.take();
-        (connection_info, stream_provider)
-    }
-
-    /// Await the stream provider, keeping registration cleanup armed until success.
-    ///
-    /// An error or a dropped future removes the registration from the transport.
-    /// Once the stream is established, cleanup is disarmed and the transport owns
-    /// the stream's remaining lifecycle.
-    pub async fn wait(
-        mut self,
-    ) -> Result<Result<T, StreamPrologueError>, tokio::sync::oneshot::error::RecvError> {
-        let result = (&mut self.stream_provider).await;
-        if matches!(result, Ok(Ok(_))) {
-            self.cleanup.0.take();
-        }
-        result
-    }
-}
-
 /// Connection Info is encoded as JSON and then again serialized has part of the Transport
 /// Layer. The double serialization is not performance critical as it is only done once per
 /// connection. The primary reason storing the ConnecitonInfo has a JSON string is for type
@@ -440,111 +345,5 @@ impl EndpointInstanceId {
             instance_id: u64::from_str_radix(parts[3], 16)
                 .map_err(|e| anyhow::anyhow!("Invalid instance_id hex: {}", e))?,
         })
-    }
-}
-
-#[cfg(test)]
-mod registered_stream_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    fn dummy_conn_info() -> ConnectionInfo {
-        ConnectionInfo {
-            transport: "test".to_string(),
-            info: "{}".to_string(),
-        }
-    }
-
-    /// Drop without `into_parts()` must run the cleanup closure.
-    #[test]
-    fn drop_runs_cleanup() {
-        let flag = Arc::new(AtomicBool::new(false));
-        let flag_clone = flag.clone();
-
-        let (_tx, rx) = tokio::sync::oneshot::channel::<Result<(), StreamPrologueError>>();
-        let stream = RegisteredStream::new(dummy_conn_info(), rx).with_cleanup(move || {
-            flag_clone.store(true, Ordering::SeqCst);
-        });
-
-        drop(stream);
-        assert!(
-            flag.load(Ordering::SeqCst),
-            "cleanup must fire when RegisteredStream is dropped"
-        );
-    }
-
-    /// `into_parts()` must disarm the cleanup. After the call, dropping the
-    /// returned halves must NOT trigger the closure -- the caller has taken
-    /// ownership of cleanup responsibility.
-    #[test]
-    fn into_parts_disarms_cleanup() {
-        let flag = Arc::new(AtomicBool::new(false));
-        let flag_clone = flag.clone();
-
-        let (_tx, rx) = tokio::sync::oneshot::channel::<Result<(), StreamPrologueError>>();
-        let stream = RegisteredStream::new(dummy_conn_info(), rx).with_cleanup(move || {
-            flag_clone.store(true, Ordering::SeqCst);
-        });
-
-        let (conn, provider) = stream.into_parts();
-        drop(conn);
-        drop(provider);
-
-        assert!(
-            !flag.load(Ordering::SeqCst),
-            "into_parts() must disarm the cleanup closure"
-        );
-    }
-
-    #[tokio::test]
-    async fn successful_wait_disarms_cleanup() {
-        let flag = Arc::new(AtomicBool::new(false));
-        let flag_clone = flag.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let stream = RegisteredStream::new(dummy_conn_info(), rx).with_cleanup(move || {
-            flag_clone.store(true, Ordering::SeqCst);
-        });
-
-        tx.send(Ok(42)).unwrap();
-        assert_eq!(stream.wait().await.unwrap().unwrap(), 42);
-        assert!(
-            !flag.load(Ordering::SeqCst),
-            "successful wait must disarm cleanup"
-        );
-    }
-
-    #[tokio::test]
-    async fn failed_prologue_wait_runs_cleanup() {
-        let flag = Arc::new(AtomicBool::new(false));
-        let flag_clone = flag.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), StreamPrologueError>>();
-        let stream = RegisteredStream::new(dummy_conn_info(), rx).with_cleanup(move || {
-            flag_clone.store(true, Ordering::SeqCst);
-        });
-        let error = StreamPrologueError::from_message("worker rejected request");
-
-        tx.send(Err(error.clone())).unwrap();
-        assert_eq!(stream.wait().await.unwrap().unwrap_err(), error);
-        assert!(
-            flag.load(Ordering::SeqCst),
-            "failed prologue must run cleanup"
-        );
-    }
-
-    #[tokio::test]
-    async fn closed_provider_wait_runs_cleanup() {
-        let flag = Arc::new(AtomicBool::new(false));
-        let flag_clone = flag.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), StreamPrologueError>>();
-        let stream = RegisteredStream::new(dummy_conn_info(), rx).with_cleanup(move || {
-            flag_clone.store(true, Ordering::SeqCst);
-        });
-
-        drop(tx);
-        assert!(stream.wait().await.is_err());
-        assert!(
-            flag.load(Ordering::SeqCst),
-            "closed provider must run cleanup"
-        );
     }
 }

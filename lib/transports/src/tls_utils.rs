@@ -6,6 +6,8 @@
 //! Provides helpers for loading PEM certificates and building rustls
 //! `ServerConfig` / `ClientConfig` objects for transport-layer security.
 
+const LOG_TARGET: &str = "dynamo_runtime::tls_utils";
+
 use std::{
     fmt,
     path::{Path, PathBuf},
@@ -109,7 +111,7 @@ pub fn server_tls_acceptor_config(
             let config = server_tls_config(cert, key, client_ca)
                 .with_context(|| format!("building {plane} TLS config from cert/key/client CA"))?;
             if client_ca.is_some() {
-                tracing::info!(
+                tracing::info!(target: LOG_TARGET,
                     plane,
                     "TLS enabled with mutual authentication (client certificates required)"
                 );
@@ -119,7 +121,7 @@ pub fn server_tls_acceptor_config(
                 let has_client_identity = std::env::var(env::DYN_TCP_TLS_CLIENT_CERT_PATH).is_ok()
                     && std::env::var(env::DYN_TCP_TLS_CLIENT_KEY_PATH).is_ok();
                 if !has_client_identity {
-                    tracing::warn!(
+                    tracing::warn!(target: LOG_TARGET,
                         plane,
                         client_ca_var = env::DYN_TCP_TLS_CLIENT_CA_CERT_PATH,
                         client_cert_var = env::DYN_TCP_TLS_CLIENT_CERT_PATH,
@@ -128,7 +130,7 @@ pub fn server_tls_acceptor_config(
                     );
                 }
             } else {
-                tracing::info!(plane, "TLS enabled");
+                tracing::info!(target: LOG_TARGET, plane, "TLS enabled");
             }
             // Applies to both TLS and mTLS: if the client side has no way to
             // verify this server, peers dialing it fail the handshake with an
@@ -136,7 +138,7 @@ pub fn server_tls_acceptor_config(
             let client_trust_set = std::env::var(env::DYN_TCP_TLS_CA_CERT_PATH).is_ok()
                 || crate::config::env_is_truthy(env::DYN_TCP_TLS_INSECURE);
             if !client_trust_set {
-                tracing::warn!(
+                tracing::warn!(target: LOG_TARGET,
                     plane,
                     ca_var = env::DYN_TCP_TLS_CA_CERT_PATH,
                     insecure_var = env::DYN_TCP_TLS_INSECURE,
@@ -160,7 +162,7 @@ pub fn server_tls_acceptor_config(
             let client_trust_set = std::env::var(env::DYN_TCP_TLS_CA_CERT_PATH).is_ok()
                 || crate::config::env_is_truthy(env::DYN_TCP_TLS_INSECURE);
             if client_trust_set {
-                tracing::warn!(
+                tracing::warn!(target: LOG_TARGET,
                     plane,
                     cert_var = env::DYN_TCP_TLS_CERT_PATH,
                     key_var = env::DYN_TCP_TLS_KEY_PATH,
@@ -194,7 +196,7 @@ pub fn client_tls_config(
     let provider = Arc::new(rustls::crypto::ring::default_provider());
 
     if insecure {
-        tracing::info!("TLS: certificate verification disabled (insecure mode)");
+        tracing::info!(target: LOG_TARGET, "TLS: certificate verification disabled (insecure mode)");
         let builder = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .context("configuring TLS protocol versions")?
@@ -338,7 +340,7 @@ impl ReloadingState {
             let cert_count = reloaded.certified_key.cert.len();
             self.current.store(reloaded.certified_key);
             *fingerprint = reloaded.fingerprint;
-            tracing::info!(
+            tracing::info!(target: LOG_TARGET,
                 cert_path = %self.cert_path.display(),
                 cert_count,
                 "Reloaded rotated TLS certificate and key from disk"
@@ -367,7 +369,7 @@ impl ReloadingState {
                     match state.refresh() {
                         Ok(()) => {
                             if consecutive_failures > 0 {
-                                tracing::info!(
+                                tracing::info!(target: LOG_TARGET,
                                     cert_path = %state.cert_path.display(),
                                     failed_attempts = consecutive_failures,
                                     "Recovered: reloaded TLS certificate after earlier failures"
@@ -388,13 +390,13 @@ impl ReloadingState {
                             // it persists so a permanently broken file isn't logged
                             // on every retry.
                             if consecutive_failures == 1 {
-                                tracing::warn!(
+                                tracing::warn!(target: LOG_TARGET,
                                     cert_path = %state.cert_path.display(),
                                     error = %format!("{error:#}"),
                                     "Failed to reload rotated TLS certificate; keeping the last valid identity"
                                 );
                             } else {
-                                tracing::debug!(
+                                tracing::debug!(target: LOG_TARGET,
                                     cert_path = %state.cert_path.display(),
                                     error = %format!("{error:#}"),
                                     attempt = consecutive_failures,
@@ -406,7 +408,7 @@ impl ReloadingState {
                 }
             });
         if let Err(error) = spawned {
-            tracing::warn!(
+            tracing::warn!(target: LOG_TARGET,
                 error = %error,
                 "Failed to spawn TLS certificate reloader thread; certificate hot-reload is disabled for this identity"
             );

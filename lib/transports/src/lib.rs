@@ -8,7 +8,7 @@ pub mod nats;
 pub mod quic;
 pub mod slug;
 pub mod tcp;
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 pub mod test_utils;
 pub mod tls_utils;
 pub mod two_part;

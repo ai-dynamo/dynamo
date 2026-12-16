@@ -3,6 +3,8 @@
 
 //! Event transport contracts and wire implementations.
 
+const LOG_TARGET: &str = "dynamo_runtime::discovery";
+
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 mod codec;
@@ -61,7 +63,7 @@ impl EventTransportKind {
     /// Logs a warning if an invalid value is encountered.
     pub fn from_env_or_default() -> Self {
         Self::from_env().unwrap_or_else(|e| {
-            tracing::warn!("{e}, defaulting to ZMQ");
+            tracing::warn!(target: LOG_TARGET, "{e}, defaulting to ZMQ");
             Self::Zmq
         })
     }
@@ -110,7 +112,7 @@ impl EventCodecKind {
     pub fn from_env_or_transport_default(transport: EventTransportKind) -> Self {
         Self::from_env()
             .unwrap_or_else(|e| {
-                tracing::warn!(
+                tracing::warn!(target: LOG_TARGET,
                     "{}, defaulting to {:?} for {:?}",
                     e,
                     transport.default_codec(),

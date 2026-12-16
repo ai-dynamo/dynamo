@@ -141,6 +141,7 @@ pub async fn open(
     address: SocketAddr,
     metrics: Arc<velo::VeloMetrics>,
 ) -> Result<Velo> {
+    reject_tls_settings()?;
     let mut builder = Velo::builder()
         .metrics(metrics)
         .mux_only()

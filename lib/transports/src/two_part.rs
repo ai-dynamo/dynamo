@@ -42,7 +42,7 @@ impl TwoPartCodec {
     }
 
     /// Builds an unlimited frame by appending its serialized body directly after the header.
-    pub(crate) fn encode_unbounded_with_body<E>(
+    pub fn encode_unbounded_with_body<E>(
         header: &[u8],
         append_body: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
     ) -> Result<Bytes, E> {

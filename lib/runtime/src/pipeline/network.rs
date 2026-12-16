@@ -13,6 +13,7 @@ pub mod ingress;
 pub mod manager;
 pub mod quic_response;
 pub mod tcp;
+mod tombstones;
 pub mod velo_response;
 
 use crate::error::DynamoError;
@@ -40,18 +41,110 @@ use crate::protocols::maybe_error::MaybeError;
 use crate::telemetry::LifecycleOperationRole;
 use ingress::push_handler::WorkHandlerMetrics;
 
-pub use dynamo_planes::response::{RegisteredResponsePlane, ResponsePlaneMode};
+pub use dynamo_planes::response::ResponsePlaneMode;
 pub(crate) use dynamo_planes::{
-    ACK_UNAVAILABLE_PREFIX, RequestControlMessage, RequestType, ResponseType, tombstones,
+    ACK_UNAVAILABLE_PREFIX, RequestControlMessage, RequestType, ResponseType,
 };
 pub use dynamo_planes::{
     ConnectionInfo, ControlMessage, DEFAULT_SEND_BUFFER_COUNT, RESPONSE_ENCODE_CAPACITY_HINT,
-    RegisteredStream, RequestPlanePayloadCodec, ResponseStreamPrologue, StreamPrologueError,
-    StreamProvider, StreamSender, StreamType, WorkQueueConsumer, codec,
+    RequestPlanePayloadCodec, ResponseStreamPrologue, StreamPrologueError, StreamSender,
+    StreamType, WorkQueueConsumer, codec,
 };
 
 pub trait Codable: PipelineIO + Serialize + for<'de> Deserialize<'de> {}
 impl<T: PipelineIO + Serialize + for<'de> Deserialize<'de>> Codable for T {}
+
+/// Resolves once the worker's response stream is established, or with a
+/// [`StreamPrologueError`] carrying both the failure's display text and, when
+/// the worker sent one, its [`crate::error::ErrorType`], so the requesting side
+/// can classify a pre-stream failure without parsing the message.
+pub type StreamProvider<T> = tokio::sync::oneshot::Receiver<Result<T, StreamPrologueError>>;
+
+/// Owning `Drop` here (rather than on `RegisteredStream`) lets `into_parts()`
+/// move the public fields out by plain destructure.
+struct Cleanup(Option<Box<dyn FnOnce() + Send + 'static>>);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+/// Awaitable handle for a stream sender or receiver. Dropping the handle without
+/// a successful `wait()` or a call to `into_parts()` runs the optional cleanup
+/// closure, removing the registration from the stream server's maps.
+pub struct RegisteredStream<T> {
+    pub connection_info: ConnectionInfo,
+    pub stream_provider: StreamProvider<T>,
+    registration_id: Option<uuid::Uuid>,
+    cleanup: Cleanup,
+}
+
+impl<T> std::fmt::Debug for RegisteredStream<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisteredStream")
+            .field("connection_info", &self.connection_info)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> RegisteredStream<T> {
+    pub(crate) fn new(connection_info: ConnectionInfo, stream_provider: StreamProvider<T>) -> Self {
+        Self {
+            connection_info,
+            stream_provider,
+            registration_id: None,
+            cleanup: Cleanup(None),
+        }
+    }
+
+    pub(crate) fn with_registration_id(mut self, registration_id: uuid::Uuid) -> Self {
+        self.registration_id = Some(registration_id);
+        self
+    }
+
+    pub(crate) fn registration_id(&self) -> Option<uuid::Uuid> {
+        self.registration_id
+    }
+
+    pub(crate) fn with_cleanup<F>(mut self, cleanup: F) -> Self
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.cleanup.0 = Some(Box::new(cleanup));
+        self
+    }
+
+    /// Consume the registration, disarming the RAII cleanup. Caller takes
+    /// responsibility for cleanup if the stream provider is never awaited.
+    pub fn into_parts(self) -> (ConnectionInfo, StreamProvider<T>) {
+        let Self {
+            connection_info,
+            stream_provider,
+            registration_id: _,
+            mut cleanup,
+        } = self;
+        cleanup.0.take();
+        (connection_info, stream_provider)
+    }
+
+    /// Await the stream provider, keeping registration cleanup armed until success.
+    ///
+    /// An error or a dropped future removes the registration from the transport.
+    /// Once the stream is established, cleanup is disarmed and the transport owns
+    /// the stream's remaining lifecycle.
+    pub async fn wait(
+        mut self,
+    ) -> Result<Result<T, StreamPrologueError>, tokio::sync::oneshot::error::RecvError> {
+        let result = (&mut self.stream_provider).await;
+        if matches!(result, Ok(Ok(_))) {
+            self.cleanup.0.take();
+        }
+        result
+    }
+}
 
 /// After registering a stream, the [`PendingConnections`] object is returned to the caller. This
 /// object can be used to await the connection to be established.
@@ -76,6 +169,142 @@ impl PendingConnections {
 #[async_trait::async_trait]
 pub trait ResponseService {
     async fn register(&self, options: StreamOptions) -> PendingConnections;
+}
+
+/// A response plane that registers each response stream by id and leaves any
+/// request stream to the TCP callback server. QUIC and Velo work this way.
+#[async_trait]
+pub(crate) trait RegisteredResponsePlane: Send + Sync {
+    /// QUIC ignores `defer_cancellation_until_prologue`.
+    fn register_stream(
+        self: Arc<Self>,
+        context: Arc<dyn AsyncEngineContext>,
+        defer_cancellation_until_prologue: bool,
+    ) -> Result<RegisteredStream<StreamReceiver>>;
+
+    /// Link a registration to its worker. Returns `false` and cancels the
+    /// registration when discovery has just removed that worker.
+    async fn associate_instance(
+        &self,
+        registration_id: uuid::Uuid,
+        instance: &crate::discovery::EndpointInstanceId,
+    ) -> bool;
+
+    async fn cancel_response(&self, registration_id: uuid::Uuid);
+
+    /// Cancel every registration linked to `instance` and tombstone it.
+    async fn cancel_instance_streams(
+        &self,
+        instance: &crate::discovery::EndpointInstanceId,
+    ) -> usize;
+
+    async fn clear_instance_tombstone(&self, instance: &crate::discovery::EndpointInstanceId);
+}
+
+#[cfg(test)]
+mod registered_stream_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn dummy_conn_info() -> ConnectionInfo {
+        ConnectionInfo {
+            transport: "test".to_string(),
+            info: "{}".to_string(),
+        }
+    }
+
+    /// Drop without `into_parts()` must run the cleanup closure.
+    #[test]
+    fn drop_runs_cleanup() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_clone = flag.clone();
+
+        let (_tx, rx) = tokio::sync::oneshot::channel::<Result<(), StreamPrologueError>>();
+        let stream = RegisteredStream::new(dummy_conn_info(), rx).with_cleanup(move || {
+            flag_clone.store(true, Ordering::SeqCst);
+        });
+
+        drop(stream);
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "cleanup must fire when RegisteredStream is dropped"
+        );
+    }
+
+    /// `into_parts()` must disarm the cleanup. After the call, dropping the
+    /// returned halves must NOT trigger the closure -- the caller has taken
+    /// ownership of cleanup responsibility.
+    #[test]
+    fn into_parts_disarms_cleanup() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_clone = flag.clone();
+
+        let (_tx, rx) = tokio::sync::oneshot::channel::<Result<(), StreamPrologueError>>();
+        let stream = RegisteredStream::new(dummy_conn_info(), rx).with_cleanup(move || {
+            flag_clone.store(true, Ordering::SeqCst);
+        });
+
+        let (conn, provider) = stream.into_parts();
+        drop(conn);
+        drop(provider);
+
+        assert!(
+            !flag.load(Ordering::SeqCst),
+            "into_parts() must disarm the cleanup closure"
+        );
+    }
+
+    #[tokio::test]
+    async fn successful_wait_disarms_cleanup() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_clone = flag.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let stream = RegisteredStream::new(dummy_conn_info(), rx).with_cleanup(move || {
+            flag_clone.store(true, Ordering::SeqCst);
+        });
+
+        tx.send(Ok(42)).unwrap();
+        assert_eq!(stream.wait().await.unwrap().unwrap(), 42);
+        assert!(
+            !flag.load(Ordering::SeqCst),
+            "successful wait must disarm cleanup"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_prologue_wait_runs_cleanup() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_clone = flag.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), StreamPrologueError>>();
+        let stream = RegisteredStream::new(dummy_conn_info(), rx).with_cleanup(move || {
+            flag_clone.store(true, Ordering::SeqCst);
+        });
+        let error = StreamPrologueError::from_message("worker rejected request");
+
+        tx.send(Err(error.clone())).unwrap();
+        assert_eq!(stream.wait().await.unwrap().unwrap_err(), error);
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "failed prologue must run cleanup"
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_provider_wait_runs_cleanup() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_clone = flag.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), StreamPrologueError>>();
+        let stream = RegisteredStream::new(dummy_conn_info(), rx).with_cleanup(move || {
+            flag_clone.store(true, Ordering::SeqCst);
+        });
+
+        drop(tx);
+        assert!(stream.wait().await.is_err());
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "closed provider must run cleanup"
+        );
+    }
 }
 
 pub struct StreamReceiver {

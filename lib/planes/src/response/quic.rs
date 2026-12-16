@@ -115,12 +115,13 @@ impl Frame {
         }
     }
 
-    pub fn header(&self) -> Bytes {
+    pub fn header(&self) -> Result<Bytes> {
+        check_payload_len(self.payload.len())?;
         let mut header = BytesMut::with_capacity(FRAME_HEADER_LEN);
         header.put_u8(self.kind as u8);
         header.extend_from_slice(self.registration_id.as_bytes());
         header.put_u32(self.payload.len() as u32);
-        header.freeze()
+        Ok(header.freeze())
     }
 }
 
@@ -157,7 +158,7 @@ pub fn encode_error_payload(error: StreamPrologueError) -> Bytes {
     match serde_json::to_vec(&wire) {
         Ok(bytes) => Bytes::from(bytes),
         Err(err) => {
-            tracing::error!(
+            tracing::error!(target: "dynamo_runtime::pipeline::network::quic_response",
                 error = %err,
                 "QUIC error prologue did not serialize; sending untyped text"
             );
@@ -192,9 +193,7 @@ where
     let kind = FrameKind::try_from(header[0])?;
     let registration_id = Uuid::from_slice(&header[1..17])?;
     let payload_len = u32::from_be_bytes(header[17..21].try_into().unwrap()) as usize;
-    if payload_len > MAX_FRAME_PAYLOAD {
-        bail!("QUIC response frame payload {payload_len} exceeds {MAX_FRAME_PAYLOAD}");
-    }
+    check_payload_len(payload_len)?;
     let mut payload = BytesMut::zeroed(payload_len);
     recv.read_exact(&mut payload).await?;
     Ok(Frame {
@@ -202,4 +201,20 @@ where
         registration_id,
         payload: payload.freeze(),
     })
+}
+
+fn check_payload_len(payload_len: usize) -> Result<()> {
+    if payload_len > MAX_FRAME_PAYLOAD {
+        bail!("QUIC response frame payload {payload_len} exceeds {MAX_FRAME_PAYLOAD}");
+    }
+    Ok(())
+}
+
+#[test]
+fn frame_header_enforces_receive_limit() {
+    let data = Bytes::from(vec![0; MAX_FRAME_PAYLOAD + 1]);
+    let mut frame = Frame::new(FrameKind::Data, Uuid::nil(), data);
+    assert!(frame.header().is_err());
+    frame.payload.truncate(MAX_FRAME_PAYLOAD);
+    assert!(frame.header().is_ok());
 }

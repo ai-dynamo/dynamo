@@ -3,12 +3,9 @@
 
 //! Request delivery to addressed endpoint instances.
 
-mod drain;
 pub mod nats_client;
 pub mod tcp_client;
 pub mod unified_client;
-
-pub use drain::drain_inflight;
 
 use crate::RequestPlanePayloadCodec;
 use dynamo_router_protocol::endpoint::EndpointId;

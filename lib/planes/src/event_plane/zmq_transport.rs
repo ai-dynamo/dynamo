@@ -14,6 +14,8 @@
 //! - Frame 2: sequence (8 bytes, u64 big-endian) - for fast deduplication
 //! - Frame 3: Binary frame (5-byte header + EventEnvelope payload)
 
+const LOG_TARGET: &str = "dynamo_runtime::transports::event_plane::zmq_transport";
+
 use anyhow::{Context as _, Result, anyhow};
 use async_stream::stream;
 use async_trait::async_trait;
@@ -61,7 +63,7 @@ fn configured_zmq_context(value: Option<&OsStr>) -> Result<Context> {
     context
         .set_io_threads(io_threads)
         .context("failed to apply DYN_ZMQ_IO_THREADS to the event-plane ZMQ context")?;
-    tracing::info!(io_threads, "Configured shared event-plane ZMQ context");
+    tracing::info!(target: LOG_TARGET, io_threads, "Configured shared event-plane ZMQ context");
     Ok(context)
 }
 
@@ -197,7 +199,7 @@ impl ZmqPubTransport {
             .context("Failed to read bound ZMQ publisher endpoint")?
             .map_err(|_| anyhow!("Bound ZMQ publisher endpoint is not valid UTF-8"))?;
 
-        tracing::info!(
+        tracing::info!(target: LOG_TARGET,
             endpoint = %actual_endpoint,
             topic = %topic,
             sndhwm = ZMQ_SNDHWM,
@@ -222,7 +224,7 @@ impl ZmqPubTransport {
         let ctx = shared_zmq_context()?;
         let socket = connect_tmq_socket(configure_publish_builder(publish(&ctx)), xsub_endpoint)?;
 
-        tracing::info!(
+        tracing::info!(target: LOG_TARGET,
             endpoint = %xsub_endpoint,
             topic = %topic,
             sndhwm = ZMQ_SNDHWM,
@@ -247,10 +249,10 @@ impl ZmqPubTransport {
 
         for endpoint in endpoints {
             connect_zmq_socket(&socket, endpoint)?;
-            tracing::debug!(endpoint = %endpoint, "ZMQ PUB connected to broker XSUB");
+            tracing::debug!(target: LOG_TARGET, endpoint = %endpoint, "ZMQ PUB connected to broker XSUB");
         }
 
-        tracing::info!(
+        tracing::info!(target: LOG_TARGET,
             num_endpoints = xsub_endpoints.len(),
             topic = %topic,
             sndhwm = ZMQ_SNDHWM,
@@ -322,7 +324,7 @@ impl DynamicZmqSubSocket {
     /// Connect a new SUB socket with an explicit receive high-water mark.
     pub fn connect_with_rcvhwm(endpoint: &str, topic: &str, rcvhwm: i32) -> Result<Self> {
         let socket = ZmqSubTransport::connect_socket_with_rcvhwm(endpoint, topic, rcvhwm)?;
-        tracing::info!(endpoint, topic, rcvhwm, "Dynamic ZMQ SUB socket connected");
+        tracing::info!(target: LOG_TARGET, endpoint, topic, rcvhwm, "Dynamic ZMQ SUB socket connected");
         Ok(Self {
             socket,
             expected_topic: topic.as_bytes().to_vec(),
@@ -369,7 +371,7 @@ impl DynamicZmqSubSocket {
             match decode_multipart(frames, &self.expected_topic) {
                 Ok(message) => return Some(Ok(message)),
                 Err(error) => {
-                    tracing::warn!(%error, "Dropping malformed dynamic ZMQ message");
+                    tracing::warn!(target: LOG_TARGET, %error, "Dropping malformed dynamic ZMQ message");
                 }
             }
         }
@@ -496,7 +498,7 @@ impl ZmqSubTransport {
     pub async fn connect(endpoint: &str, topic: &str) -> Result<Self> {
         let socket = Self::connect_socket(endpoint, topic)?;
 
-        tracing::info!(
+        tracing::info!(target: LOG_TARGET,
             endpoint = %endpoint,
             topic = %topic,
             rcvhwm = ZMQ_RCVHWM,
@@ -528,7 +530,7 @@ impl ZmqSubTransport {
         rcvhwm: i32,
     ) -> Result<ZmqWireStream> {
         let socket = Self::connect_socket_with_rcvhwm(endpoint, topic, rcvhwm)?;
-        tracing::info!(
+        tracing::info!(target: LOG_TARGET,
             endpoint,
             topic,
             rcvhwm,
@@ -556,13 +558,13 @@ impl ZmqSubTransport {
             connect_zmq_socket(&socket, endpoint)?;
         }
 
-        tracing::info!(
+        tracing::info!(target: LOG_TARGET,
             endpoint_count,
             topic,
             rcvhwm = ZMQ_RCVHWM,
             "ZMQ single-consumer stream connected to multiple endpoints"
         );
-        tracing::debug!(?endpoints, topic, "ZMQ single-consumer stream endpoints");
+        tracing::debug!(target: LOG_TARGET, ?endpoints, topic, "ZMQ single-consumer stream endpoints");
         Self::single_consumer_stream(socket, topic)
     }
 
@@ -582,7 +584,7 @@ impl ZmqSubTransport {
                 match decode_multipart(frames, &expected_topic) {
                     Ok(message) => yield Ok(message),
                     Err(error) => {
-                        tracing::warn!(%error, "Dropping malformed ZMQ message");
+                        tracing::warn!(target: LOG_TARGET, %error, "Dropping malformed ZMQ message");
                     }
                 }
             }
@@ -615,10 +617,10 @@ impl ZmqSubTransport {
 
         for endpoint in endpoints_iter {
             connect_zmq_socket(&socket, endpoint)?;
-            tracing::debug!(endpoint = %endpoint, "ZMQ SUB connected to endpoint");
+            tracing::debug!(target: LOG_TARGET, endpoint = %endpoint, "ZMQ SUB connected to endpoint");
         }
 
-        tracing::info!(
+        tracing::info!(target: LOG_TARGET,
             num_endpoints = endpoints.len(),
             topic = %topic,
             rcvhwm = ZMQ_RCVHWM,
@@ -641,21 +643,21 @@ impl ZmqSubTransport {
         tokio::spawn(async move {
             loop {
                 let Some(result) = socket.next().await else {
-                    tracing::info!("ZMQ socket stream ended");
+                    tracing::info!(target: LOG_TARGET, "ZMQ socket stream ended");
                     break;
                 };
 
                 let frames = match result {
                     Ok(frames) => frames,
                     Err(error) => {
-                        tracing::error!(error = %error, "ZMQ receive error in socket pump");
+                        tracing::error!(target: LOG_TARGET, error = %error, "ZMQ receive error in socket pump");
                         break;
                     }
                 };
 
                 match decode_multipart(frames, &[]) {
                     Ok(message) => {
-                        tracing::trace!(
+                        tracing::trace!(target: LOG_TARGET,
                             publisher_id = message.publisher_id,
                             sequence = message.sequence,
                             "Socket pump received ZMQ message"
@@ -663,12 +665,12 @@ impl ZmqSubTransport {
                         let _ = broadcast_tx.send(message.payload);
                     }
                     Err(error) => {
-                        tracing::warn!(error = %error, "Failed to decode ZMQ frame in socket pump");
+                        tracing::warn!(target: LOG_TARGET, error = %error, "Failed to decode ZMQ frame in socket pump");
                     }
                 }
             }
 
-            tracing::info!("ZMQ socket pump task terminated");
+            tracing::info!(target: LOG_TARGET, "ZMQ socket pump task terminated");
         })
     }
 }
@@ -728,10 +730,10 @@ impl EventTransportRx for ZmqSubTransport {
                 match receiver.recv().await {
                     Ok(payload) => yield Ok(payload),
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::warn!(skipped = skipped, "Subscriber lagged behind, skipped messages");
+                        tracing::warn!(target: LOG_TARGET, skipped = skipped, "Subscriber lagged behind, skipped messages");
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        tracing::info!("Broadcast channel closed");
+                        tracing::info!(target: LOG_TARGET, "Broadcast channel closed");
                         break;
                     }
                 }

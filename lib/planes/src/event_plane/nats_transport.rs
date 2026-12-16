@@ -42,7 +42,7 @@ impl EventTransportTx for NatsTransport {
             .unwrap_or_else(|| subject.into());
         let Some(client) = &self.client else {
             // Approximate routing can run with event publishing disabled.
-            tracing::trace!("Skipping NATS publish (NATS not configured): {subject}");
+            tracing::trace!(target: "dynamo_runtime::transports::event_plane::nats_transport", "Skipping NATS publish (NATS not configured): {subject}");
             return Ok(());
         };
         Ok(client.client().publish(subject, envelope_bytes).await?)

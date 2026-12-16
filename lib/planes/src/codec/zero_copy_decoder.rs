@@ -9,6 +9,8 @@
 //! 3. Splitting off exact message sizes (zero-copy via Bytes::split_to)
 //! 4. Returning Arc-counted Bytes that can be cloned cheaply
 
+const LOG_TARGET: &str = "dynamo_runtime::pipeline::network::codec::zero_copy_decoder";
+
 use super::{
     check_tcp_request_max_message_size, parse_tcp_request_frame_header, tcp_request_endpoint_len,
     tcp_request_header_size, tcp_request_headers_len,
@@ -33,7 +35,7 @@ fn get_shrink_message_size() -> usize {
         let env_result = std::env::var(DYN_TCP_SHRINK_MESSAGE_SIZE);
         let env_shrink_size = env_result.as_ref().ok().and_then(|s| {
             s.parse::<usize>().ok().or_else(|| {
-                tracing::warn!(
+                tracing::warn!(target: LOG_TARGET,
                     env_var = DYN_TCP_SHRINK_MESSAGE_SIZE,
                     value = %s,
                     "Invalid value for DYN_TCP_SHRINK_MESSAGE_SIZE, using default"
@@ -48,7 +50,7 @@ fn get_shrink_message_size() -> usize {
         if let Some(configured) = env_shrink_size
             && configured != resolved
         {
-            tracing::warn!(
+            tracing::warn!(target: LOG_TARGET,
                 configured_size = configured,
                 resolved_size = resolved,
                 max_size = max_size,

@@ -75,7 +75,7 @@ impl RequestPlaneClient for NatsRequestClient {
             NATS_ERRORS_TOTAL
                 .with_label_values(&["max_payload_exceeded"])
                 .inc();
-            tracing::error!(
+            tracing::error!(target: "dynamo_runtime::pipeline::network::egress::nats_client",
                 address = %address,
                 payload_bytes = payload_len,
                 max_payload_bytes = max_payload,
