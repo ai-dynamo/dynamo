@@ -1199,8 +1199,8 @@ impl<
 
     /// Select a worker from current scheduler state without entering admission.
     ///
-    /// This is for advisory policy probes that must not wait in the router
-    /// queue and must not book active scheduler state.
+    /// Both probes and selections used to route without tracking can bypass the
+    /// queue and leave scheduler capacity unchanged.
     pub async fn select_without_admission(
         &self,
         request: SchedulingRequest,
@@ -2324,10 +2324,10 @@ mod tests {
         }
     }
 
-    /// An advisory selection may route nothing, so a stateful policy must be able to tell it
-    /// from an admission and leave its state alone.
+    /// Probes are previews. Selections used for routing can update policy state with or
+    /// without admission.
     #[tokio::test]
-    async fn only_selection_without_admission_reaches_the_policy_as_a_preview() {
+    async fn only_explicit_previews_reach_the_policy_as_previews() {
         let previews = Arc::new(std::sync::Mutex::new(Vec::new()));
         let policy = dynamo_worker_selection::WorkerSelectionPolicy::new(
             "test",
@@ -2335,12 +2335,16 @@ mod tests {
             Box::new(RecordPreview(Arc::clone(&previews))),
         );
         let (queue, _slots) = make_queue_with_custom_selector(2, 16, 64, None, policy);
-        let (probe, _probe_rx) = make_request("probe", 64);
+        let (mut probe, _probe_rx) = make_request("probe", 64);
+        probe.mode = ScheduleMode::Preview { request_id: None };
         queue.select_without_admission(probe).await.unwrap();
+        let (mut unbooked, _unbooked_rx) = make_request("unbooked", 64);
+        unbooked.mode = ScheduleMode::QueryOnly { request_id: None };
+        queue.select_without_admission(unbooked).await.unwrap();
         let (admitted, admitted_rx) = make_request("admitted", 64);
         queue.enqueue(admitted).await;
         admitted_rx.await.unwrap().unwrap();
-        assert_eq!(*previews.lock().unwrap(), [true, false]);
+        assert_eq!(*previews.lock().unwrap(), [true, false, false]);
     }
 
     /// Picks the worker with the fewest active requests, read as the picker's own input;

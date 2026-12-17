@@ -1639,7 +1639,7 @@ impl KvRouter {
             FindBestMatchAdmission::WithAdmission => SelectionAdmission::Query {
                 request_id: context_id.map(str::to_string),
             },
-            FindBestMatchAdmission::WithoutAdmission => SelectionAdmission::Advisory {
+            FindBestMatchAdmission::WithoutAdmission => SelectionAdmission::Preview {
                 request_id: context_id.map(str::to_string),
             },
         };
