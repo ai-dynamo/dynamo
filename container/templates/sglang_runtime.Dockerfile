@@ -407,8 +407,22 @@ RUN rm -rf \
     [ -z "$(find /usr/local /opt -xdev -type d -name efa_metrics 2>/dev/null)" ]
 
 {% if device in ("cuda", "xpu") %}
+# libvpx, for two users. The Rust frontend (cargo feature media-ffmpeg) links no
+# video library: the dynamo-multimodal crate loads libvpx.so.9 (or .8, .7) at
+# run time to decode VP8 and VP9, and without it every video request fails with
+# HTTP 500. The VP9 encoder of the in-tree ffmpeg copied below links the same
+# library. This step is separate from the ffmpeg copy, and it fails the build
+# when the library is missing, so that a change to the ffmpeg copy cannot drop
+# libvpx. The check decides, not the copy: a base image that already has the
+# library is as good.
+RUN --mount=type=bind,from=wheel_builder,source=/usr/local/,target=/tmp/usr/local/ \
+    { cp -nL /tmp/usr/local/lib/libvpx.so* /usr/local/lib/ || true; } && \
+    ldconfig && \
+    ldconfig -p | grep -E 'libvpx\.so\.(9|8|7) ' > /dev/null \
+      || { echo "ERROR: the dynamic loader finds no libvpx.so.9, .8 or .7; frontend video decoding needs one" >&2; exit 1; }
+
 # Copy the in-tree VP9 ffmpeg from wheel_builder: versioned shared libs
-# (libav*.so*, libsw*.so*) + libvpx + the in-tree CLI binary that imageio targets
+# (libav*.so*, libsw*.so*) + the in-tree CLI binary that imageio targets
 # via IMAGEIO_FFMPEG_EXE. On CUDA the upstream ffmpeg was purged above; the XPU
 # base ships none. Either way this is the only ffmpeg CLI in the image; the
 # video-generation handler (DiffGenerator) encodes libvpx-vp9 with it. The
@@ -417,7 +431,6 @@ RUN rm -rf \
 # are not copied. Same pattern as vllm_runtime.Dockerfile.
 RUN --mount=type=bind,from=wheel_builder,source=/usr/local/,target=/tmp/usr/local/ \
     cp -nL /tmp/usr/local/lib/libav*.so* /tmp/usr/local/lib/libsw*.so* /usr/local/lib/ && \
-    cp -nL /tmp/usr/local/lib/lib*vpx*.so* /usr/local/lib/ 2>/dev/null || true && \
     cp -nL /tmp/usr/local/bin/ffmpeg /usr/local/bin/ffmpeg && \
     cp -r /tmp/usr/local/src/ffmpeg /usr/local/src/ && \
     ldconfig

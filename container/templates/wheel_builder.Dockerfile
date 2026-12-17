@@ -298,9 +298,13 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     # headers are not needed. This keeps H.264 (incl. the h264_nvenc HW encoder)
     # out of the in-tree ffmpeg entirely.
     cd /tmp && \
-    # libvpx: BSD-licensed VP9 encoder needed for the WebM output path. Built from
-    # source so we don't need to track distro package names (libvpx-dev on Debian
-    # vs libvpx-devel via EPEL on RHEL/manylinux).
+    # libvpx: BSD-licensed VP8/VP9 codec, with two users. FFmpeg's VP9 encoder
+    # links it for the WebM output path. The Rust frontend loads libvpx.so.9 at
+    # run time to decode video (cargo feature media-ffmpeg; the decoder is
+    # dynamo-multimodal's and links no FFmpeg). The runtime templates copy
+    # libvpx.so* for both. Built from source so we don't need to track distro
+    # package names (libvpx-dev on Debian vs libvpx-devel via EPEL on
+    # RHEL/manylinux).
     # Fall back to the GitHub mirror if googlesource is unavailable (transient 503s).
     git clone --depth 1 --branch ${LIBVPX_REF} https://chromium.googlesource.com/webm/libvpx.git || git clone --depth 1 --branch ${LIBVPX_REF} https://github.com/webmproject/libvpx.git && \
     cd libvpx && \
