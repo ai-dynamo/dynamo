@@ -220,14 +220,18 @@ def test_copy_out_ignores_instances_of_unhashable_classes() -> None:
 
 
 def test_discovery_skips_subclass_dispatch_for_metadata() -> None:
+    calls = []
+
     class Wrapped(torch.Tensor):
         @classmethod
         def __torch_function__(cls, func, types, args=(), kwargs=None):
-            raise RuntimeError("unsupported metadata operation")
+            calls.append(func)
+            return NotImplemented
 
     unrelated = torch.zeros(1).as_subclass(Wrapped)
     assert copy_non_parameter_tensors_to_default_allocator((), ()) == (0, 0)
     assert type(unrelated) is Wrapped
+    assert not calls
 
 
 def test_copy_out_skips_uninitialized_parameters() -> None:

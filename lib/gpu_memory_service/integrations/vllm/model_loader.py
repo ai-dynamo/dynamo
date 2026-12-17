@@ -459,11 +459,15 @@ def _register_and_release_pool(
 ) -> tuple[GMSCommittedMemoryStats, int, list[_RegisteredStorage]]:
     """Register once, move live non-Parameters out and release the weight pool."""
     owners: dict[int, _RegisteredStorage] = {}
+    parameters: dict[int, torch.Tensor] = {}
     in_tree: set[int] = set()
 
     def retain(tensor: torch.Tensor, kind: str) -> None:
         # A second module walk may see a different tensor from a property.
-        if kind != "parameter":
+        if kind == "parameter":
+            # Count tied weights once and exclude parameters outside GMS.
+            parameters[tensor._cdata] = tensor
+        else:
             in_tree.add(int(tensor._cdata))
         storage = tensor.untyped_storage()
         if storage._cdata not in owners:
@@ -495,12 +499,8 @@ def _register_and_release_pool(
     torch_device().synchronize(gms_client.device)
     # Block accounting alone cannot detect a frozen view sharing a registered
     # storage. Only the retained storage wrapper and distinct Parameters should
-    # still own it after copy-out. parameters() deduplicates tied weights.
-    parameter_counts = Counter(
-        p.untyped_storage()._cdata
-        for p in model.parameters()
-        if not torch.nn.parameter.is_lazy(p)
-    )
+    # still own it after copy-out.
+    parameter_counts = Counter(p.untyped_storage()._cdata for p in parameters.values())
     for key, owner in owners.items():
         owner.check_backing()
         if torch._C._storage_Use_Count(key) > 1 + parameter_counts[key]:
@@ -517,6 +517,31 @@ def _register_and_release_pool(
         registered_storage_ptrs={owner.ptr for owner in owners.values()},
     )
     _raise_if_unreferenced_allocations(gms_client, referenced)
+
+    # A DLPack import borrows the exporter's bytes through non-resizable
+    # storage. Even a matching block start cannot prove ownership when
+    # gc.freeze() hides the exporter from the overlap scan.
+    if any(not owner.storage.resizable() for owner in owners.values()):
+        raise RuntimeError(
+            "[GMS] Cannot publish non-resizable storage in the weight pool. "
+            "Check for borrowed buffers or weights imported through DLPack"
+        )
+
+    # DLPack can retain the exporting TensorImpl without taking another
+    # reference to its storage. A frozen import then escapes both the heap
+    # scan and the storage check above. Account for ordinary views, which
+    # also hold their base TensorImpl alive, even after set_().
+    tensors = [t for _, group in copied for t in group]
+    tensors.extend(parameters.values())
+    view_counts = Counter(base._cdata for t in tensors if (base := t._base) is not None)
+    for tensor in tensors:
+        if tensor._use_count() > 1 + view_counts[tensor._cdata]:
+            raise RuntimeError(
+                "[GMS] An unexpected reference to a weight-pool tensor may "
+                "keep a live alias after copy-out. "
+                "Check for DLPack exports hidden by gc.freeze()"
+            )
+
     stats = GMSCommittedMemoryStats(
         committed_bytes=gms_client.total_bytes,
         pruned_bytes=before_bytes - gms_client.total_bytes,

@@ -227,6 +227,30 @@ def test_parameter_held_outside_the_module_tree_fails_the_write(write_with):
     assert model_loader._pending_gms_client is None
 
 
+@pytest.mark.parametrize("sparse", [False, True])
+def test_writer_ignores_unregistered_cpu_parameters(write_with, monkeypatch, sparse):
+    """Only the simulated pool weights should participate in ownership checks."""
+    extra = torch.nn.Parameter(torch.eye(2), requires_grad=False)
+    if sparse:
+        extra = torch.nn.Parameter(extra.to_sparse(), requires_grad=False)
+    else:
+        exported = torch.from_dlpack(extra)
+    monkeypatch.setattr(module, "_is_accelerator_tensor", lambda t: t is not extra)
+
+    def build(storage):
+        model = torch.nn.Module()
+        model.weight = torch.nn.Parameter(_view(storage, torch.float32, 0, (4,)))
+        model.tied = model.weight
+        model.extra = extra
+        return model
+
+    manager, model, _ = write_with(build)
+    assert set(manager.metadata) == {"weight", "tied"}
+    assert model.extra is extra
+    if not sparse:
+        assert exported.data_ptr() == extra.data_ptr()
+
+
 def test_module_buffers_frozen_by_gc_still_leave_gms(write_with):
     """gc.freeze() hides objects from the heap scan (Dynamo's benchmark GC
     policy freezes periodically); tensors that modules hold are still found."""
@@ -238,6 +262,8 @@ def test_module_buffers_frozen_by_gc_still_leave_gms(write_with):
         )
         model.register_buffer("_k_scale", _view(storage, torch.float32, 0x2000, (1,)))
         model.scales = [_view(storage, torch.float32, 0x2100, (4,))]
+        model.tail = model.scales[0][1:]
+        model.last = model.scales[0][-1:]
         gc.freeze()
         return model
 
@@ -249,6 +275,9 @@ def test_module_buffers_frozen_by_gc_still_leave_gms(write_with):
     assert manager.in_gms(model.weight)
     assert not manager.in_gms(model._k_scale)
     assert not manager.in_gms(model.scales[0])
+    model.scales[0].fill_(7)
+    assert model.tail.tolist() == [7, 7, 7]
+    assert model.last.item() == 7
 
 
 def test_writer_refuses_to_split_aliases_across_storages(write_with):

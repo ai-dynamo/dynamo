@@ -192,16 +192,20 @@ def _discover_live_tensors(
     return list(objects.values())
 
 
-def _storage_address(tensor: torch.Tensor) -> int | None:
+def _storage_bounds(tensor: torch.Tensor) -> tuple[int, int] | None:
     if torch.nn.parameter.is_lazy(tensor):
         return None
     try:
-        storage = tensor.untyped_storage()
+        # An unrelated subclass can decline untyped_storage() just as it
+        # can decline layout or _cdata during discovery.
+        with torch._C.DisableTorchFunctionSubclass():
+            storage = tensor.untyped_storage()
         if storage.device.type == "meta":
             # Meta tensors, and FakeTensors left alive by torch.compile, have
             # no device storage. Torch warns on a FakeTensor's data_ptr().
             return None
-        return int(storage.data_ptr())
+        start = int(storage.data_ptr())
+        return start, start + int(storage.nbytes())
     except (RuntimeError, NotImplementedError):
         # FakeTensors on Torch versions that raise, and wrapper subclasses
         # without real storage (FunctionalTensor, functorch TensorWrapper).
@@ -213,10 +217,10 @@ def _containing_mapping(
     mappings: tuple[LocalMapping, ...],
     mapping_bases: tuple[int, ...],
 ) -> LocalMapping | None:
-    storage_start = _storage_address(tensor)
-    if storage_start is None:
+    bounds = _storage_bounds(tensor)
+    if bounds is None:
         return None
-    storage_end = storage_start + int(tensor.untyped_storage().nbytes())
+    storage_start, storage_end = bounds
     index = bisect_right(mapping_bases, storage_start) - 1
     if index < 0:
         return None
@@ -314,7 +318,9 @@ def unused_live_blocks(
     """
     gc.collect()
     tensor_storages = {
-        _storage_address(tensor) for tensor, _ in _discover_live_tensors(models)
+        bounds[0]
+        for tensor, _ in _discover_live_tensors(models)
+        if (bounds := _storage_bounds(tensor)) is not None
     }
     return [
         (int(block["address"]), int(block["size"]))

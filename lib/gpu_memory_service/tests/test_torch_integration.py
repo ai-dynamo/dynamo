@@ -639,9 +639,52 @@ def test_vllm_native_blocks_in_weight_pool(running_gms, monkeypatch, peer_table)
         writer.close()
 
 
-@pytest.mark.parametrize("shared_storage", [False, True])
-def test_vllm_writer_rejects_frozen_external_counter(running_gms, shared_storage):
-    """A frozen counter can share a segment or even the same storage as a buffer."""
+@pytest.mark.parametrize("native_block", [False, True])
+def test_vllm_writer_interior_dlpack_weight(running_gms, native_block):
+    """The registered storage starts four bytes into its allocator block."""
+    if _DEVICE != "cuda" or _allocator_ext is None:
+        pytest.skip("Requires the CUDA allocator extension")
+    writer = gms_allocator.get_or_create_gms_client_memory_manager(
+        running_gms, 0, RequestedLockType.RW, tag="weights"
+    )
+    ptr = None
+    try:
+        with gms_allocator.gms_use_mem_pool("weights", torch.device("cuda", 0)):
+            model = torch.nn.Module()
+            model.weight = torch.nn.Parameter(
+                torch.from_dlpack(
+                    torch.ones(65, device="cuda", dtype=torch.float32)[1:]
+                )
+            )
+            if native_block:
+                ptr = torch.cuda.caching_allocator_alloc(32)
+        assert len(writer.mappings) == 1
+        base, mapping = next(iter(writer.mappings.items()))
+        assert model.weight.untyped_storage().data_ptr() == base + 4
+        if ptr is not None:
+            assert base < ptr < base + mapping.aligned_size
+        with pytest.raises(RuntimeError, match="does not start at a live pool block"):
+            model_loader._register_and_release_pool(writer, model)
+    finally:
+        if ptr is not None:
+            torch.cuda.caching_allocator_delete(ptr)
+        model = None
+        writer.close()
+
+
+@pytest.mark.parametrize(
+    "kind,reason",
+    [
+        ("block", "unregistered live block"),
+        ("view", "live alias"),
+        ("dlpack", "DLPack exports"),
+        ("dlpack_weight", "DLPack exports"),
+        ("import_buffer", "non-resizable storage"),
+        ("import_weight", "non-resizable storage"),
+    ],
+)
+def test_vllm_writer_rejects_frozen_external_counter(running_gms, kind, reason):
+    """A frozen DLPack alias has a separate StorageImpl for the same bytes."""
     if _allocator_ext is None:
         pytest.skip("GMS allocator extension is not built")
     writer = gms_allocator.get_or_create_gms_client_memory_manager(
@@ -651,14 +694,26 @@ def test_vllm_writer_rejects_frozen_external_counter(running_gms, shared_storage
         with gms_allocator.gms_use_mem_pool("weights", torch.device(_DEVICE, 0)):
             model = torch.nn.Linear(8, 4, bias=False, device=_DEVICE)
             model.register_buffer("counts", torch.zeros(4, device=_DEVICE))
-            counter = (
-                model.counts[1:] if shared_storage else torch.zeros(3, device=_DEVICE)
-            )
+            if kind == "block":
+                counter = torch.zeros(3, device=_DEVICE)
+            elif kind == "view":
+                counter = model.counts[1:]
+            elif kind == "dlpack":
+                counter = torch.from_dlpack(model.counts)
+            elif kind == "dlpack_weight":
+                counter = torch.from_dlpack(model.weight.requires_grad_(False))
+            elif kind == "import_buffer":
+                counter = model.counts
+                model.counts = torch.from_dlpack(counter)
+            else:
+                counter = torch.zeros_like(model.weight)
+                model.weight = torch.nn.Parameter(
+                    torch.from_dlpack(counter), requires_grad=False
+                )
         assert len(writer.mappings) == 1
         assert _in_gms(writer, counter)
         gc.freeze()
         try:
-            reason = "live alias" if shared_storage else "unregistered live block"
             with pytest.raises(RuntimeError, match=reason):
                 model_loader._register_and_release_pool(writer, model)
         finally:
