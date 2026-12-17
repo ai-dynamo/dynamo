@@ -673,7 +673,7 @@ The roles are `aggregated`, `prefill`, `decode` and `encode`. A role's value is 
 - An omitted role uses the built-in selector. Roles never inherit from each other, and there is no file-wide default role.
 - `encode` applies only to an encode worker set that builds the standard KV chooser. The multimodal encoder hop, where `EncoderRouter` picks workers round-robin, ignores it.
 - With a policy file, pass no `--router-mode`, or `--router-mode kv`. Any other mode is an error.
-- The policies come from the catalog linked into the Python bindings by default. A build without default features, and the standalone EPP, link no catalog and reject a configured policy at startup.
+- The policies come from the catalog linked into the Python bindings by default. A build without default features, and the standalone EPP, link no catalog: there a role can select `default`, `dynamo-linear-cost-fn` or a routing-mode policy, and any other configured policy is rejected at startup.
 - A configured policy that is not linked into the build fails startup with a list of the policies that are. The router never falls back silently.
 - A policy validates its own `parameters` at startup. An unknown key or an out-of-range value stops the process and names the key.
 - The older `worker_selection.instances` form, named instances that roles reference, still loads with a deprecation warning and is scheduled for removal in v1.8. Move each instance's `type` and `parameters` under its role.

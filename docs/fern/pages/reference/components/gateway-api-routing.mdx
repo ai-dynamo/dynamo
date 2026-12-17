@@ -92,27 +92,57 @@ Gateway topology.
   predicted local state instead of precise worker cache events.
 </ParamField>
 
+<ParamField path="DYN_ROUTER_CACHE_THRESHOLD" type="number" default="0.5">
+  Cache gate of the default [two-tier policy](../../developer-guide/knowledge-base/modular-components/router/two-tier-policy.mdx).
+  Unless both load gates are exceeded, the request goes to the least-loaded of the workers with the
+  largest KV overlap, provided that overlap is strictly greater than this fraction of the request's
+  blocks. The value is from `0.0` through `1.0`.
+</ParamField>
+
+<ParamField path="DYN_ROUTER_BALANCE_ABS_THRESHOLD" type="integer" default="32">
+  Absolute load gate of the default policy. The request goes to the least-loaded worker, whatever the
+  KV overlap, only when the active-request spread between the busiest and the least busy worker is
+  greater than this value and `DYN_ROUTER_BALANCE_REL_THRESHOLD` is exceeded too. The value is a
+  non-negative integer.
+</ParamField>
+
+<ParamField path="DYN_ROUTER_BALANCE_REL_THRESHOLD" type="number" default="1.1">
+  Relative load gate of the default policy. The largest active-request count must be greater than
+  this multiple of the smallest. The value is at least `1.0`.
+</ParamField>
+
+<ParamField path="DYN_ROUTER_WORKER_SELECTION_POLICY" type="string">
+  Worker-selection policy of the EPP router. When unset, the EPP uses the default two-tier policy. Set
+  it to `dynamo-linear-cost-fn` to keep the additive cost function; the four weights below apply only
+  under that policy. Besides the default, the stock EPP links only `dynamo-linear-cost-fn` and the
+  routing-mode policies, and any other policy name fails startup.
+</ParamField>
+
 <ParamField path="DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT" type="number" default="1.0">
-  Credit applied to device-local prompt-prefix overlap. Higher values prefer workers that already hold
-  more of the prompt prefix. Set to `0` to remove device-local cache overlap from endpoint scoring.
+  Credit applied to device-local prompt-prefix overlap under `dynamo-linear-cost-fn`. Higher values
+  prefer workers that already hold more of the prompt prefix. Set to `0` to remove device-local cache
+  overlap from endpoint scoring; at `0` the default policy also takes no cache inputs and routes on
+  active requests only.
 </ParamField>
 
 <ParamField path="DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT_DECAY" type="number" default="0.0">
-  Reduces overlap credit as active prefill load rises above the least-loaded eligible worker. `0`
-  disables decay.
+  Under `dynamo-linear-cost-fn`, reduces overlap credit as active prefill load rises above the
+  least-loaded eligible worker. `0` disables decay.
 </ParamField>
 
 <ParamField path="DYN_ROUTER_PREFILL_LOAD_SCALE" type="number" default="1.0">
-  Scales prompt-side prefill load after cache-hit credits are applied.
+  Under `dynamo-linear-cost-fn`, scales prompt-side prefill load after cache-hit credits are applied.
 </ParamField>
 
 <ParamField path="DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT" type="number" default="0.0">
-  Adds block-equivalent routing cost for each active request on a candidate worker. Tune this value
-  only when decode step latency depends materially on active batch size.
+  Under `dynamo-linear-cost-fn`, adds block-equivalent routing cost for each active request on a
+  candidate worker. Tune this value only when decode step latency depends materially on active batch
+  size.
 </ParamField>
 
 <ParamField path="DYN_ROUTER_TEMPERATURE" type="number" default="0.0">
-  Controls worker exploration through normalized softmax sampling. `0` selects deterministically.
+  Under `dynamo-linear-cost-fn`, controls worker exploration through normalized softmax sampling. `0`
+  selects deterministically.
 </ParamField>
 
 <ParamField path="DYN_ROUTER_REPLICA_SYNC" type="boolean" default="false">

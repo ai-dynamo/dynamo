@@ -145,37 +145,47 @@ impl PolicyParameters {
     }
 }
 
+/// The provider that builds `preset` for a role that selects `policy_type`.
+fn provider(policy_type: &'static str, preset: Preset) -> WorkerSelectionPolicyProvider {
+    Arc::new(move |parameters| {
+        let parameters: Parameters = parameters.deserialize()?;
+        parameters.validate()?;
+        if policy_type == LEGACY_LINEAR_POLICY_TYPE {
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "`{LEGACY_LINEAR_POLICY_TYPE}` is deprecated; use `{LINEAR_POLICY_TYPE}` instead"
+                );
+            });
+        }
+        Ok(Arc::new(move |context| {
+            policy_for_role(
+                context.selection_config().clone(),
+                context.worker_type(),
+                parameters.resolve(context.selection_config()),
+                preset,
+            )
+        }))
+    })
+}
+
+/// Add the linear policy, under its current and its deprecated name, if `registry` lacks it.
+/// Every host links it through [`crate::with_defaults`], so a host without the policy catalog
+/// can still select the cost function that was the default before two-tier.
+pub(crate) fn register_missing(registry: &mut RouterPluginRegistry) {
+    for policy_type in [LINEAR_POLICY_TYPE, LEGACY_LINEAR_POLICY_TYPE] {
+        match registry.register_worker_selection(policy_type, provider(policy_type, Preset::Linear))
+        {
+            Ok(()) | Err(WorkerSelectionPolicyRegistryError::Duplicate { .. }) => {}
+            Err(error) => unreachable!("{policy_type} is a valid policy type name: {error}"),
+        }
+    }
+}
+
+/// Register `kvcr`, and the linear policy when the host's defaults have not already added it.
 pub(crate) fn register(
     registry: &mut RouterPluginRegistry,
 ) -> Result<(), WorkerSelectionPolicyRegistryError> {
-    for (policy_type, preset) in [
-        (LINEAR_POLICY_TYPE, Preset::Linear),
-        (LEGACY_LINEAR_POLICY_TYPE, Preset::Linear),
-        (KVCR_POLICY_TYPE, Preset::Kvcr),
-    ] {
-        registry.register_worker_selection(
-            policy_type,
-            Arc::new(move |parameters| {
-                let parameters: Parameters = parameters.deserialize()?;
-                parameters.validate()?;
-                if policy_type == LEGACY_LINEAR_POLICY_TYPE {
-                    static WARNED: Once = Once::new();
-                    WARNED.call_once(|| {
-                        tracing::warn!(
-                            "`{LEGACY_LINEAR_POLICY_TYPE}` is deprecated; use `{LINEAR_POLICY_TYPE}` instead"
-                        );
-                    });
-                }
-                Ok(Arc::new(move |context| {
-                    policy_for_role(
-                        context.selection_config().clone(),
-                        context.worker_type(),
-                        parameters.resolve(context.selection_config()),
-                        preset,
-                    )
-                }))
-            }),
-        )?;
-    }
-    Ok(())
+    register_missing(registry);
+    registry.register_worker_selection(KVCR_POLICY_TYPE, provider(KVCR_POLICY_TYPE, Preset::Kvcr))
 }
