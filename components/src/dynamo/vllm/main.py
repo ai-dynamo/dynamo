@@ -122,6 +122,7 @@ from .publisher import DYNAMO_COMPONENT_REGISTRY, StatLoggerFactory
 from .snapshot import apply_restore_served_model_name, prepare_snapshot_engine
 from .state_agent import (
     StateAgentLifecycle,
+    drop_state_agent_section,
     start_attachment_owner,
     state_agent_settings,
 )
@@ -923,6 +924,7 @@ def setup_vllm_engine(
     # Taken from build_async_engine_client_from_engine_args()
     usage_context = UsageContext.OPENAI_API_SERVER
     vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+    drop_state_agent_section(vllm_config)
     configure_muse_structural_tag_reasoning(config, vllm_config)
     pin_guidance_for_tekken_checkpoints(vllm_config)
     configure_engine_reasoning_parser_for_structured_outputs(config, vllm_config)
