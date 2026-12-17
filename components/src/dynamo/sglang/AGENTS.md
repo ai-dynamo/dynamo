@@ -46,13 +46,11 @@ field or request flag.
 has no `generate_request`, so the leader (node rank 0) does not serve. Instead it publishes
 the launch data with SGLang's shared-memory contract (`write_data_for_multi_tokenizer`) and
 spawns N children, `python -m dynamo.sglang <same argv>` with `DYN_SGLANG_GATEWAY_PARENT_PID`
-and `DYN_SGLANG_GATEWAY_CHILD_INDEX` set. A child builds a `TokenizerWorker` registered with
-the router (`build_gateway_engine`), wraps it in `GatewayEngine` (what the handlers use of an
-`sgl.Engine`: `tokenizer_manager`, `server_args`, `port_args`, `async_generate`, scheduler
-info) and runs the ordinary `init_decode`/`init_prefill` path as its own endpoint instance
-(`attached_engine=`, distinct from `snapshot_engine=`), so the router sees N instances per
-engine. If SGLang exposes `Engine.attach_tokenizer_worker`, children use it instead of the
-facade.
+and `DYN_SGLANG_GATEWAY_CHILD_INDEX` set. A child joins the engine through
+`Engine.attach_tokenizer_worker` (`build_gateway_engine`), which registers a
+`TokenizerWorker` with the router, and runs the ordinary `init_decode`/`init_prefill` path
+as its own endpoint instance (`attached_engine=`, distinct from `snapshot_engine=`), so the
+router sees N instances per engine.
 
 Configuration (`effective_gateway_workers`, `validate_gateway_mode`, applied in `main.py`
 before snapshot preparation and runtime creation): `--gateway-workers N` sets the raw
@@ -66,8 +64,6 @@ non-serving leader's identity) and in snapshot mode.
 Ports and metrics: the leader gives `DYN_SYSTEM_PORT` to child 0 and runs without a system
 status server; the other children bind a random system port (`DYN_SYSTEM_PORT=0`, logged by the
 runtime), because any fixed offset can collide with another worker group's configured port.
-Engine-target `--engine-routes` need `Engine.attach_tokenizer_worker`; the facade only exposes
-the tokenizer manager.
 The schedulers push KV metrics to one PULL socket: child 0 (`owns_engine_metrics()`) binds it
 and re-publishes every `KvMetrics` on an ipc PUB (`metrics_fanout_endpoint()`) that the other
 children subscribe to, so every gateway identity reports the engine's real KV usage. Every
