@@ -157,11 +157,6 @@ dynamo-kv-hashing = { workspace = true }
 dynamo-renderer = { workspace = true }
 dynamo-router-policies = { workspace = true }
 dynamo-slot-tracker = { workspace = true }
-tokenizers = { version = "0.23.2", default-features = false, features = [
-  "onig",
-  "esaxx_fast",
-  "rustls-tls",
-] }
 tracing-subscriber = { workspace = true }
 insta = { version = "1.41", features = [
   "glob",

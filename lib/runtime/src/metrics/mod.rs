@@ -20,7 +20,7 @@ pub mod otlp_export;
 pub mod quic_response;
 pub mod request_plane;
 pub mod tokio_perf;
-pub mod transport_metrics;
+pub use dynamo_planes::transport_metrics;
 pub mod work_handler_perf;
 pub mod work_handler_pool;
 
