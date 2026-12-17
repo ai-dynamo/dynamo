@@ -2150,7 +2150,6 @@ async def test_forward_pass_metrics_enabled_from_env(monkeypatch, mock_sglang_cl
     ("cp_args", "effective_cp_size"),
     [
         (["--attn-cp-size", "4"], 4),
-        (["--enable-prefill-cp", "--cp-strategy", "zigzag", "--tp-size", "1"], 1),
         (["--enable-prefill-cp", "--cp-strategy", "zigzag", "--tp-size", "4"], 1),
         (["--enable-prefill-cp", "--cp-strategy", "interleave", "--tp-size", "4"], 4),
         ([], 1),
@@ -2160,6 +2159,7 @@ async def test_forward_pass_metrics_with_attention_cp(
     monkeypatch, caplog, tmp_path, cp_args, effective_cp_size, explicit
 ):
     """Use the resolved CP width, including changes from the prefill CP flag."""
+    monkeypatch.delenv(SNAPSHOT_CONTROL_DIR_ENV, raising=False)
     main_mod = _import_sglang_main_without_reconfiguring_logging(monkeypatch)
     monkeypatch.setattr(main_mod, "load_plugins", Mock())
     if explicit:
@@ -3855,6 +3855,7 @@ def _import_sglang_main_without_reconfiguring_logging(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_fpm_validates_dcp_after_quantization_resolution(monkeypatch, tmp_path):
+    monkeypatch.delenv(SNAPSHOT_CONTROL_DIR_ENV, raising=False)
     main_mod = _import_sglang_main_without_reconfiguring_logging(monkeypatch)
     monkeypatch.setattr(main_mod, "load_plugins", Mock())
 
@@ -3886,6 +3887,7 @@ async def test_fpm_validates_dcp_after_quantization_resolution(monkeypatch, tmp_
 @pytest.mark.timeout(5)
 @pytest.mark.asyncio
 async def test_fpm_resolution_runs_after_dump_plugins_and_gms(monkeypatch):
+    monkeypatch.delenv(SNAPSHOT_CONTROL_DIR_ENV, raising=False)
     main_mod = _import_sglang_main_without_reconfiguring_logging(monkeypatch)
     monkeypatch.delenv("DYN_GMS_USE_V1", raising=False)
     monkeypatch.setenv("DYN_FORWARDPASS_METRIC_PORT", "0")

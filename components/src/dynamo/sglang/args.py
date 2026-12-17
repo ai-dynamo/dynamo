@@ -139,7 +139,7 @@ class Config:
         else:
             return DisaggregationMode.AGGREGATED
 
-    def validate_engine_server_args(self, server_args: Any) -> None:
+    def validate_dcp_attention_backend(self, server_args: Any) -> None:
         """Check the resolved attention backend before serving or warmup."""
         _validate_dcp_attention_backend(
             server_args, backend_from_cli=self.attention_backend_from_cli
@@ -147,7 +147,7 @@ class Config:
 
     def use_resolved_server_args(self, server_args: Any) -> Any:
         """Switch post-runtime Dynamo code to SGLang's resolved configuration."""
-        self.validate_engine_server_args(server_args)
+        self.validate_dcp_attention_backend(server_args)
         self.server_args = resolved_server_args(server_args)
         return self.server_args
 
