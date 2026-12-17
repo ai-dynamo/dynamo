@@ -34,6 +34,7 @@ from dynamo.sglang.request_handlers.multimodal.encode_worker_handler import (
     Modality,
     MultimodalEncodeWorkerHandler,
 )
+from dynamo.sglang.tests.conftest import FakeMMEncoder
 
 pytestmark = [
     pytest.mark.unit,
@@ -43,26 +44,6 @@ pytestmark = [
     pytest.mark.profiled_vram_gib(0),
     pytest.mark.pre_merge,
 ]
-
-
-class _MMEncoderFake:
-    """SGLang MMEncoder stand-in whose encode step returns ``encode(...)``."""
-
-    def __init__(self, encode):
-        self.encode = encode
-
-    async def _prepare_encode_context(self, requests, modality, *, use_global_cache):
-        grid_thw, embeddings, aux_data = await self.encode(
-            requests[0]["mm_items"], modality
-        )
-        return SimpleNamespace(
-            preprocess_result=SimpleNamespace(grid_thw=grid_thw),
-            aux_data=aux_data,
-            embeddings=embeddings,
-        )
-
-    async def _compute_embedding(self, context, *, keep_on_gpu):
-        return context.embeddings
 
 
 def _make_config(
@@ -192,7 +173,7 @@ async def test_encode_worker_caches_frontend_decoded_image(caplog):
     handler._image_loader = SimpleNamespace(
         load_image_batch=AsyncMock(return_value=[decoded_image])
     )
-    handler.encoder = _MMEncoderFake(
+    handler.encoder = FakeMMEncoder(
         AsyncMock(
             return_value=(
                 torch.tensor([1, 2, 2]),
@@ -414,7 +395,7 @@ async def test_encode_worker_releases_decoded_image_before_streaming():
             return responses()
 
     handler._image_loader = image_loader
-    handler.encoder = _MMEncoderFake(_encode)
+    handler.encoder = FakeMMEncoder(_encode)
     handler.embedding_sender = _EmbeddingSender()
     handler.pd_worker_client = _PdWorkerClient()
 
