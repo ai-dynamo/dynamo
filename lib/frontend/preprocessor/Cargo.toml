@@ -116,7 +116,7 @@ ndarray = { version = "0.16" }
 # Default features stay off: nothing here needs parallel pixel processing.
 # `fetch` is the protected media fetcher (URL policy, DNS filter, HTTP client).
 # image-extra-formats builds the `image` decoders of TIFF, ICO, PNM and QOI,
-# which the frontend has always decoded.
+# the formats past JPEG, PNG, WebP, GIF and BMP that the crate decodes.
 # The crate builds libjpeg-turbo (turbojpeg-sys, through cmake) and libwebp
 # (libwebp-sys) from source, so every build of this crate needs cmake and a C
 # compiler.

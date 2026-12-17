@@ -78,9 +78,9 @@ register_model(
 ## Image decoding options
 
 ### Decoders
-- Images decode with `decode_channels` of the [`dynamo-multimodal`](https://github.com/ai-dynamo/frontend-crates/tree/main/multimodal) crate. Workers receive 8-bit pixels in the channels that the file stores (gray, gray with alpha, RGB or RGBA).
+- Images decode with `decode_channels` of the [`dynamo-multimodal`](https://github.com/ai-dynamo/frontend-crates/tree/main/multimodal) crate, to the image that Pillow's `Image.open` loads. That is where the image loader of an engine starts, so the worker applies the rest of its loader (the conversion to RGB, the paste of transparency on a background color) to the same image. Workers receive 8-bit pixels as gray, gray with alpha, RGB or RGBA, by the mode that Pillow opens the file in: a palette is RGB; a transparent color (a PNG `tRNS` chunk, the transparent index of a GIF) becomes an alpha channel; a 16-bit gray PNG with alpha is RGBA; a GIF or BMP whose palette is the gray ramp is gray.
 - JPEG decodes with libjpeg-turbo and WebP with libwebp. Both are compiled into the frontend, so the host needs no `libturbojpeg` package. There is no second JPEG decoder: a JPEG that libjpeg-turbo refuses or warns about (a truncated file, for example), or one with more than 500 scans, is rejected with HTTP 400.
-- GIF decodes to the first frame, as RGBA, on the canvas that Pillow uses. PNG, BMP and the other formats that the `image` crate reads (TIFF, ICO, PNM, QOI, DDS, HDR, OpenEXR, farbfeld) decode with that crate.
+- GIF decodes to the first frame on the canvas that Pillow uses. PNG, BMP, TIFF, ICO, PNM and QOI decode with the `image` crate. A TIFF is turned by its Orientation tag, with or without `apply_exif_orientation`, as Pillow turns it. Every other format is rejected with HTTP 400, including DDS, Radiance HDR, OpenEXR and farbfeld.
 - `DYN_MM_ENABLE_LIBJPEG` no longer selects a JPEG decoder. The frontend accepts the variable, ignores its value, and logs one warning when it is set. Remove it from the frontend's environment.
 
 ### Limits (not overridable at runtime via `media_io_kwargs`)
