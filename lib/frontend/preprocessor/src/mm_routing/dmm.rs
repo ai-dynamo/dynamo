@@ -331,8 +331,22 @@ fn check_markers(markers: &[(&str, i32)], tokenizer: &dyn Tokenizer) -> Result<(
 }
 
 /// Writes `layout` over `ids` with `dynamo-multimodal`'s `apply_layout`. The
-/// layout itself gives each item's feature count, and the prompt has no
-/// length limit here.
+/// layout itself gives each item's feature count, and no token limit is set.
+///
+/// Three inputs that the writer before `apply_layout` wrote out now give an
+/// error, and the request then gets text-prefix routing only:
+/// - A media item that expands to zero tokens. `apply_layout` refuses it; the
+///   old writer wrote nothing in its place.
+/// - A negative id in a video expansion. `layout_tokens` refuses it; the old
+///   writer wrapped it to a large `u32`.
+/// - An expanded prompt of more than `u32::MAX` tokens. `apply_layout` keeps
+///   positions in `u32`; the old writer counted in `usize`.
+///
+/// No routed family gives any of the three today. Each planner gives a valid
+/// image at least one token or wraps it in markers, the ids come from
+/// validated spec fields and from the tokenizer, and a prompt of that length
+/// is more than 16 GiB of token ids. Check the first two again when a family
+/// is added or a `dynamo-multimodal` bump changes a layout.
 fn apply_token_layout(ids: &[i32], layout: &TokenLayout) -> Result<ExpandedPrompt> {
     let feature_counts: Vec<usize> = layout
         .segments
