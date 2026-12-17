@@ -33,6 +33,8 @@ from _tool_guidance_parity import (
     parity_tool,
     tool_choice_value,
 )
+from huggingface_hub import constants as hf_constants
+from huggingface_hub import snapshot_download
 from jinja2.exceptions import TemplateError, UndefinedError
 from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
 from sglang.srt.constrained.xgrammar_backend import (
@@ -42,6 +44,7 @@ from sglang.srt.constrained.xgrammar_backend import (
 from sglang.srt.function_call.core_types import ToolCallItem
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
+from transformers import AutoTokenizer
 
 import dynamo.frontend.sglang_prepost as sglang_prepost_module
 import dynamo.frontend.sglang_processor as sglang_processor_module
@@ -78,6 +81,7 @@ from dynamo.frontend.sglang_processor import (
     _map_finish_reason,
     _model_eos_token_ids,
     _normalize_eos_token_ids,
+    _normalize_inline_audio,
     _preprocess_worker,
     _runtime_config_parser_name,
     _tokenizer_eos_token_ids,
@@ -324,6 +328,78 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         handler = object.__new__(DiffusionWorkerHandler)
         with pytest.raises(InvalidArgument, match="diffusion language model"):
             await anext(handler.generate(result, None))
+
+    @pytest.mark.multimodal
+    @pytest.mark.parametrize(
+        ("fmt", "mime"), [("wav", "audio/wav"), ("mp3", "audio/mpeg")]
+    )
+    def test_inline_audio_becomes_an_audio_url_in_source_order(self, fmt, mime):
+        url = "https://example.com/first.wav"
+        inline = {
+            "type": "input_audio",
+            "input_audio": {"data": "AQ==", "format": fmt},
+        }
+        request = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "audio_url", "audio_url": {"url": url}},
+                        inline,
+                    ],
+                }
+            ]
+        }
+        normalized = _normalize_inline_audio(request)
+        assert normalized["messages"][0]["content"][1] == {
+            "type": "audio_url",
+            "audio_url": {"url": f"data:{mime};base64,AQ=="},
+        }
+        assert request["messages"][0]["content"][1] is inline
+        projected = _build_dynamo_preproc(normalized, [1, 2], "audio", None)
+        assert projected["multi_modal_data"]["audio_url"] == [
+            {"Url": url},
+            {"Url": f"data:{mime};base64,AQ=="},
+        ]
+
+    @pytest.mark.multimodal
+    def test_inline_audio_enforces_data_url_size_before_projection(self, monkeypatch):
+        monkeypatch.setattr(sglang_processor_module, "max_data_url_bytes", lambda: 24)
+        part = {
+            "type": "input_audio",
+            "input_audio": {"format": "wav", "data": "AAAAAA=="},
+        }
+        with pytest.raises(InvalidArgument, match="DYN_MM_MAX_DATA_URL_MB"):
+            _normalize_inline_audio({"messages": [{"role": "user", "content": [part]}]})
+
+    @pytest.mark.multimodal
+    def test_inline_audio_of_a_chat_request_reaches_the_worker(self, tokenizer):
+        engine = FakeRoutedEngine(items=[{"token_ids": [], "finish_reason": "stop"}])
+        processor = SglangProcessor(tokenizer, engine, None, None, None)
+        request = {
+            "model": MODEL,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Transcribe this."},
+                        {
+                            "type": "input_audio",
+                            "input_audio": {"data": "AQ==", "format": "wav"},
+                        },
+                    ],
+                }
+            ],
+            "max_tokens": 4,
+        }
+
+        async def collect():
+            return [item async for item in processor.generator(request)]
+
+        asyncio.run(collect())
+        assert engine.requests[0]["multi_modal_data"]["audio_url"] == [
+            {"Url": "data:audio/wav;base64,AQ=="}
+        ]
 
     @pytest.mark.multimodal
     def test_rejects_multimodal_cache_uuid(self):
@@ -5455,6 +5531,220 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         )
 
         assert request["response_format"] == original_response_format
+
+    @pytest.mark.timeout(180)
+    @pytest.mark.parametrize("truncation_side", ["left", "right"])
+    def test_kimi_k3_sparse_result_real_tokenizer(self, truncation_side, monkeypatch):
+        # A model marker would make the shared predownload fixture fetch weights.
+        monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+        monkeypatch.setattr(hf_constants, "HF_HUB_OFFLINE", False)
+        local_dir = snapshot_download(
+            "moonshotai/Kimi-K3",
+            allow_patterns=[
+                "*.json",
+                "*.py",
+                "*.tiktoken",
+                "*.model",
+                "*.jinja",
+                "*.txt",
+            ],
+        )
+        tokenizer = AutoTokenizer.from_pretrained(
+            local_dir, trust_remote_code=True, local_files_only=True
+        )
+        tokenizer.truncation_side = truncation_side
+        history = [
+            {"role": "user", "content": "Read both files"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": f"read_{call_id}", "arguments": "{}"},
+                    }
+                    for call_id in ("a", "b")
+                ],
+            },
+            {"role": "tool", "tool_call_id": "b", "content": "result b"},
+        ]
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": history,
+            "positional_tool_history": history,
+            "positional_tool_result_indices": [[0, 2]],
+            "chat_template_kwargs": {"thinking": False},
+        }
+        result = preprocess_chat_request(
+            request,
+            tokenizer=tokenizer,
+            tool_call_parser_name=None,
+            reasoning_parser_name="kimi_k3",
+        )
+        prompt = tokenizer.decode(result.prompt_token_ids, skip_special_tokens=False)
+        expected = (
+            '<|open|>message role="tool" tool="read_b" index="2"' "<|sep|>result b"
+        )
+        assert expected in prompt, prompt
+        assert 'tool="read_b" index="1"' not in prompt, prompt
+
+        limit = len(result.prompt_token_ids) - 1
+        request["chat_template_kwargs"].update(truncation=True, max_length=limit)
+        truncated = preprocess_chat_request(
+            request,
+            tokenizer=tokenizer,
+            tool_call_parser_name=None,
+            reasoning_parser_name="kimi_k3",
+        )
+        assert truncated.prompt_token_ids == (
+            result.prompt_token_ids[-limit:]
+            if truncation_side == "left"
+            else result.prompt_token_ids[:limit]
+        )
+        truncated_prompt = tokenizer.decode(
+            truncated.prompt_token_ids, skip_special_tokens=False
+        )
+        assert expected in truncated_prompt, truncated_prompt
+
+    @pytest.mark.parametrize(
+        ("profile", "results", "result_indices", "expected_index"),
+        [
+            ("sparse", ["b"], [[0, 2]], ["2"]),
+            # Rust sorts reversed results into call order, so nothing is corrected.
+            ("reversed", ["a", "b"], None, ["1", "2"]),
+            ("missing_index", ["b"], [[0, 2]], None),
+            ("truncated_prefix", ["b"], [[1, 2]], []),
+            ("truncated_suffix", ["b"], [[1, 2]], ["2"]),
+        ],
+    )
+    def test_kimi_k3_tool_result_keeps_call_index(
+        self, profile, results, result_indices, expected_index
+    ):
+        open_id, sep_id = 1_000_001, 1_000_002
+
+        class SegmentTokenizer:
+            """Encodes like K3: one id per character, tag delimiters special."""
+
+            chat_template = None
+            truncation_side = "left" if profile == "truncated_suffix" else "right"
+
+            def convert_tokens_to_ids(self, tokens):
+                return [{"<|open|>": open_id, "<|sep|>": sep_id}[t] for t in tokens]
+
+            def encode(self, text):
+                return [ord(ch) for ch in text]
+
+            def decode(self, ids):
+                special = {open_id: "<|open|>", sep_id: "<|sep|>"}
+                return "".join(special.get(i, chr(i)) for i in ids)
+
+            def tag(self, header):
+                return [open_id, *self.encode(header), sep_id]
+
+            def apply_chat_template(self, messages, **kwargs):
+                ids, tool_index = [], 0
+                for message in messages:
+                    if message["role"] == "tool":
+                        tool_index += 1
+                        index_attr = (
+                            ""
+                            if profile == "missing_index"
+                            else f' index="{tool_index}"'
+                        )
+                        header = (
+                            f'message role="tool" tool="read_{message["tool_call_id"]}"'
+                            f"{index_attr}"
+                        )
+                        ids += self.tag(header) + self.encode(message["content"])
+                    else:
+                        if message["role"] == "assistant":
+                            tool_index = 0
+                        ids += self.tag(f'message role="{message["role"]}"')
+                if kwargs.get("truncation") and len(ids) > kwargs["max_length"]:
+                    limit = kwargs["max_length"]
+                    return (
+                        ids[-limit:] if self.truncation_side == "left" else ids[:limit]
+                    )
+                return ids
+
+        calls = [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": f"read_{call_id}", "arguments": "{}"},
+            }
+            for call_id in ("a", "b")
+        ]
+        tool_messages = [
+            {"role": "tool", "tool_call_id": call_id, "content": f"result {call_id}"}
+            for call_id in results
+        ]
+        history = [
+            {"role": "user", "content": "Read both files"},
+            {"role": "assistant", "content": None, "tool_calls": calls},
+        ]
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": history
+            + (tool_messages[::-1] if profile == "reversed" else tool_messages),
+            "positional_tool_history": history + tool_messages,
+            "chat_template_kwargs": {"thinking": False},
+        }
+        if result_indices is not None:
+            request["positional_tool_result_indices"] = result_indices
+
+        tokenizer = SegmentTokenizer()
+        if profile.startswith("truncated_"):
+            first_turn = [
+                {"role": "user", "content": "Read one file"},
+                {"role": "assistant", "content": None, "tool_calls": calls[:1]},
+                {"role": "tool", "tool_call_id": "a", "content": "first result"},
+            ]
+            request["messages"] = first_turn + request["messages"]
+            request["positional_tool_history"] = (
+                first_turn + request["positional_tool_history"]
+            )
+            prefix = tokenizer.apply_chat_template(first_turn)
+            suffix = tokenizer.tag(
+                'message role="tool" tool="read_b" index="2"'
+            ) + tokenizer.encode("result b")
+            request["chat_template_kwargs"].update(
+                truncation=True,
+                max_length=len(prefix if profile == "truncated_prefix" else suffix),
+            )
+        if expected_index is None:
+            with pytest.raises(PreprocessError, match="missing its index"):
+                preprocess_chat_request(
+                    request,
+                    tokenizer=tokenizer,
+                    tool_call_parser_name=None,
+                    reasoning_parser_name="kimi_k3",
+                )
+            return
+        result = preprocess_chat_request(
+            request,
+            tokenizer=tokenizer,
+            tool_call_parser_name=None,
+            reasoning_parser_name="kimi_k3",
+        )
+
+        prompt = tokenizer.decode(result.prompt_token_ids)
+        if profile == "truncated_prefix":
+            assert result.prompt_token_ids == prefix
+            return
+        if profile == "truncated_suffix":
+            assert result.prompt_token_ids == suffix
+        tool_results = [
+            tag
+            for tag in prompt.split("<|open|>")
+            if tag.startswith('message role="tool"')
+        ]
+        assert tool_results == [
+            f'message role="tool" tool="read_{call_id}" index="{index}"<|sep|>'
+            f"result {call_id}"
+            for call_id, index in zip(results, expected_index)
+        ]
 
 
 @pytest.mark.multimodal
