@@ -760,6 +760,14 @@ impl std::fmt::Debug for PreprocessedRequest {
     }
 }
 
+impl PreprocessedRequestBuilder {
+    /// Removes the media set on the builder. `build()` clones every field, so a caller that
+    /// owns the builder takes the media out first and moves it into the built request.
+    pub fn take_multi_modal_data(&mut self) -> Option<MultimodalDataMap> {
+        self.multi_modal_data.take().flatten()
+    }
+}
+
 impl PreprocessedRequest {
     pub fn phase(&self) -> RequestPhase {
         self.tracker

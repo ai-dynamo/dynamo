@@ -1465,6 +1465,32 @@ mod tests {
         );
     }
 
+    // A worker's size rejection fails identically on every worker, so neither its
+    // ACK form nor its pre-stream form, after the prologue's wire round trip, may
+    // resend the unchanged request.
+    #[test]
+    fn worker_size_rejection_is_not_migratable() {
+        use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
+        use dynamo_runtime::pipeline::network::egress::tcp_client::max_message_size_error;
+        use dynamo_runtime::pipeline::network::{ResponseStreamPrologue, StreamPrologueError};
+
+        let rejection = max_message_size_error(std::io::Error::other("7315 bytes"));
+        assert!(!is_migratable(&rejection));
+
+        let prologue = ResponseStreamPrologue {
+            error: Some(rejection.to_string()),
+            typed_error: Some(rejection),
+        };
+        let delivered: ResponseStreamPrologue =
+            serde_json::from_slice(&serde_json::to_vec(&prologue).unwrap()).unwrap();
+        let err = pre_stream_failure_error(StreamPrologueError::new(
+            "Generate Error",
+            delivered.typed_error.unwrap(),
+        ));
+        assert_eq!(err.class(), ErrorType::PayloadTooLarge, "{err}");
+        assert!(!is_migratable(&err), "{err}");
+    }
+
     #[test]
     fn worker_unavailable_is_migratable_but_pool_unavailable_is_not() {
         assert!(is_migratable(&migratable_error(
