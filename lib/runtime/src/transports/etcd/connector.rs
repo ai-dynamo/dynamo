@@ -116,16 +116,6 @@ impl Connector {
             }
         }
     }
-
-    /// Get the ETCD URLs
-    pub fn etcd_urls(&self) -> &[String] {
-        &self.etcd_urls
-    }
-
-    /// Get the connection options
-    pub fn connect_options(&self) -> &Option<ConnectOptions> {
-        &self.connect_options
-    }
 }
 
 #[derive(Debug)]

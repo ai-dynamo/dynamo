@@ -71,7 +71,7 @@ Additional limits apply:
   data URLs, so account for base64 expansion when configuring both sides.
 - [`DYN_TCP_MAX_MESSAGE_SIZE`](../components/runtime-configuration.mdx#communication-planes)
   caps each TCP frame. The default 28 MiB request budget leaves room below the
-  default 32 MiB frame cap. If increasing the request budget, allow space for
+  default 64 MiB frame cap. If increasing the request budget, allow space for
   the transport envelope and configure the frame limit on both sides.
 
 These are per-request limits. They do not bound total process memory under

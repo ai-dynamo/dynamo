@@ -4,15 +4,22 @@
 """Small, model-free fixtures shared by recipe and processor contract tests."""
 
 import pytest
+import tokenizers
 
 from dynamo.frontend import sglang_deepseek
+
+# Marker-only collection stubs SGLang without installing recipe dependencies.
+try:
+    import deepseek_recipe as recipe
+except ModuleNotFoundError as exc:
+    if exc.name != "deepseek_recipe":
+        raise
+    recipe = None
 
 
 @pytest.fixture
 def recipe_tokenizer():
-    import deepseek_recipe as recipe
-    import tokenizers
-
+    assert recipe is not None, "The SGLang recipe tests require deepseek-recipe"
     assert (
         sglang_deepseek.recipe_renderer is not None
     ), "The supported SGLang installation must provide the recipe renderer"
@@ -33,6 +40,9 @@ def recipe_tokenizer():
 
     class ServedTokenizer:
         backend_tokenizer = backend
+
+        def decode(self, ids, *, skip_special_tokens=False):
+            return backend.decode(ids, skip_special_tokens=skip_special_tokens)
 
     return ServedTokenizer()
 

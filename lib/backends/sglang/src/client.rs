@@ -3,6 +3,8 @@
 
 //! Thin sidecar client for SGLang's native `sglang.api.v1.SglangService`.
 
+#[cfg(test)]
+use dynamo_backend_common::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 use tonic_v14 as tonic;
 
 use std::collections::HashSet;
@@ -17,12 +19,10 @@ pub(crate) use dynamo_backend_common::error::{
     backend_error, cannot_connect, connection_timeout, engine_shutdown, invalid_argument,
     stream_incomplete,
 };
+pub(crate) use dynamo_backend_common::transport::startup_deadline;
+use dynamo_backend_common::transport::v14::{GrpcChannelPool, generate_stream};
+use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
-#[cfg(test)]
-use dynamo_sidecar_common::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
-pub(crate) use dynamo_sidecar_common::startup_deadline;
-use dynamo_sidecar_common::v14::GrpcChannelPool;
-use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
 use tokio::time::error::Elapsed;
 use tokio::time::{Instant, timeout_at};
 use tonic::transport::Channel;
@@ -30,6 +30,7 @@ use tonic::transport::Channel;
 use crate::discovery::{self, Discovery, EngineInfo};
 use crate::proto as pb;
 use crate::proto::sglang_service_client::SglangServiceClient;
+use crate::protocol::TokenIdsPrompt;
 
 pub type Client = SglangServiceClient<Channel>;
 
@@ -386,10 +387,27 @@ pub(crate) fn client_from_channel(channel: Channel, max_message_size: usize) -> 
         .max_encoding_message_size(max_message_size)
 }
 
+/// Open a `/generate` stream on `channel`: `SglangServiceClient::generate`, with the prompt's
+/// token ids written in one pass.
+pub(crate) async fn generate(
+    channel: Channel,
+    request: pb::GenerateRequest,
+    max_message_size: usize,
+) -> Result<tonic::Response<tonic::Streaming<pb::GenerateStreamItem>>, tonic::Status> {
+    generate_stream::<TokenIdsPrompt, _>(
+        channel,
+        tonic::Request::new(request),
+        "/sglang.api.v1.SglangService/Generate",
+        max_message_size,
+    )
+    .await
+}
+
 /// Fixed-size pool of independent HTTP/2 connections. Generation calls are
 /// round-robined so high concurrency does not funnel through one codec task.
 pub struct Pool {
-    clients: Vec<Client>,
+    channels: Vec<Channel>,
+    pub(crate) max_message_size: usize,
     next: AtomicUsize,
 }
 
@@ -400,27 +418,26 @@ impl Pool {
         deadline: Instant,
     ) -> Result<Self, DynamoError> {
         let pool = connect_pool(uri, *cfg, deadline).await?;
-        let clients = (0..pool.len())
-            .map(|_| client_from_channel(pool.next_channel(), pool.max_message_size()))
-            .collect();
+        let channels = (0..pool.len()).map(|_| pool.next_channel()).collect();
         Ok(Self {
-            clients,
+            channels,
+            max_message_size: pool.max_message_size(),
             next: AtomicUsize::new(0),
         })
     }
 
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
-        self.clients.len()
+        self.channels.len()
     }
 
-    pub fn stream_client(&self) -> Client {
-        let index = self.next.fetch_add(1, Ordering::Relaxed) % self.clients.len();
-        self.clients[index].clone()
+    pub fn stream_channel(&self) -> Channel {
+        let index = self.next.fetch_add(1, Ordering::Relaxed) % self.channels.len();
+        self.channels[index].clone()
     }
 
     pub fn control_client(&self) -> Client {
-        self.clients[0].clone()
+        client_from_channel(self.channels[0].clone(), self.max_message_size)
     }
 
     #[cfg(test)]
@@ -429,7 +446,8 @@ impl Pool {
             .expect("a validated endpoint")
             .connect_lazy();
         Self {
-            clients: vec![client_from_channel(channel, DEFAULT_MAX_GRPC_MESSAGE_SIZE)],
+            channels: vec![channel],
+            max_message_size: DEFAULT_MAX_GRPC_MESSAGE_SIZE,
             next: AtomicUsize::new(0),
         }
     }
@@ -484,8 +502,8 @@ pub async fn health_check(client: &mut Client, deadline: Instant) -> Result<bool
 }
 
 const SERVING_POLL_INTERVAL: Duration = Duration::from_secs(1);
-const SERVING_POLL_TIMEOUT: Duration = Duration::from_secs(5);
-const SERVING_POLL_FAILURES: u32 = 3;
+pub(crate) const SERVING_POLL_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const SERVING_POLL_FAILURES: u32 = 3;
 
 /// api.v1 has no engine-state stream, so this polls GetModelInfo and returns
 /// why once a poll cannot reach SGLang (UNAVAILABLE), or once
@@ -618,7 +636,7 @@ pub(crate) fn invalid_request(message: &'static str) -> DynamoError {
         .build()
 }
 
-// The three helpers below differ from their `dynamo_sidecar_common`
+// The three helpers below differ from their `dynamo_backend_common::transport`
 // counterparts, which the other backends use; they stay SGLang-specific until
 // the behavior is aligned on purpose:
 // - `cancelled` is `Backend(Cancelled)`; the shared one is the top-level
@@ -652,11 +670,11 @@ pub fn status_to_dynamo(rpc: &str, status: tonic::Status) -> DynamoError {
 }
 
 /// For a generate stream: a broken stream maps as in
-/// [`dynamo_sidecar_common::v14::stream_status_to_dynamo`]; a status SGLang
+/// [`dynamo_backend_common::transport::v14::stream_status_to_dynamo`]; a status SGLang
 /// sent keeps this module's mapping.
 pub fn stream_status_to_dynamo(rpc: &str, status: tonic::Status) -> DynamoError {
-    if dynamo_sidecar_common::v14::is_broken_stream(&status) {
-        return dynamo_sidecar_common::v14::stream_status_to_dynamo(rpc, status);
+    if dynamo_backend_common::transport::v14::is_broken_stream(&status) {
+        return dynamo_backend_common::transport::v14::stream_status_to_dynamo(rpc, status);
     }
     status_to_dynamo(rpc, status)
 }
@@ -667,8 +685,8 @@ mod tests {
 
     use std::time::Duration;
 
+    use dynamo_backend_common::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
     use dynamo_backend_common::{BackendError, ErrorType};
-    use dynamo_sidecar_common::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
     use tokio::net::TcpListener;
     use tokio::time::Instant;
     use tonic::transport::Endpoint;

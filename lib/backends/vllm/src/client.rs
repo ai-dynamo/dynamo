@@ -8,8 +8,9 @@ use std::future::Future;
 use std::time::Duration;
 
 use dynamo_backend_common::DynamoError;
-use dynamo_sidecar_common::v14::GrpcChannelPool;
-use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
+use dynamo_backend_common::transport::v14::{GrpcChannelPool, generate_stream};
+use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
@@ -19,13 +20,18 @@ use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
 pub(crate) use dynamo_backend_common::error::{
     engine_shutdown, invalid_argument, stream_incomplete,
 };
-pub(crate) use dynamo_sidecar_common::startup_deadline;
-pub(crate) use dynamo_sidecar_common::v14::{status_to_dynamo, stream_status_to_dynamo};
+pub(crate) use dynamo_backend_common::transport::startup_deadline;
+pub(crate) use dynamo_backend_common::transport::v14::{status_to_dynamo, stream_status_to_dynamo};
 
+use crate::convert::TokenIdsPrompt;
 use crate::proto as pb;
 
 pub(crate) const CONTROL_SERVICE: &str = "vllm.Control";
 pub(crate) const INFERENCE_SERVICE: &str = "vllm.Inference";
+/// vLLM's health service for whether its engines take new requests: vLLM
+/// 0.34.0 added it, and reports NOT_SERVING while paused, asleep, or prepared
+/// for a checkpoint, and until a weight update finishes successfully.
+const READINESS_SERVICE: &str = "readiness";
 const DATA_PARALLEL_RANK_METADATA_KEY: &str = "x-data-parallel-rank";
 
 pub(crate) struct VllmClient {
@@ -131,6 +137,62 @@ impl VllmClient {
         }
     }
 
+    /// Whether vLLM takes new requests now, by its `readiness` health service,
+    /// or `None` when vLLM has no such service (before vLLM 0.34.0). A failed
+    /// check is retried every `retry_interval` until `deadline`, like the
+    /// checks in [`Self::wait_for_services`]: one transient error does not fail
+    /// start, and is not taken for vLLM's answer.
+    pub(crate) async fn check_readiness(
+        &self,
+        deadline: Instant,
+        retry_interval: Duration,
+    ) -> Result<Option<bool>, DynamoError> {
+        let started = Instant::now();
+        loop {
+            let mut client = HealthClient::new(self.pool.next_channel());
+            let last_status = match timeout_at(
+                deadline,
+                client.check(HealthCheckRequest {
+                    service: READINESS_SERVICE.to_string(),
+                }),
+            )
+            .await
+            {
+                Ok(Ok(response)) => {
+                    return Ok(Some(
+                        ServingStatus::try_from(response.into_inner().status)
+                            .is_ok_and(|status| status == ServingStatus::Serving),
+                    ));
+                }
+                Ok(Err(status))
+                    if matches!(
+                        status.code(),
+                        tonic::Code::NotFound | tonic::Code::Unimplemented
+                    ) =>
+                {
+                    tracing::info!(
+                        %status,
+                        "vLLM reports no `{READINESS_SERVICE}` gRPC health service (added in vLLM 0.34.0); the worker stays registered until engine loss or shutdown"
+                    );
+                    return Ok(None);
+                }
+                Ok(Err(status)) => format!("health check failed: {status}"),
+                Err(_) => "health check exceeded the startup deadline".to_string(),
+            };
+
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(dynamo_backend_common::error::cannot_connect(format!(
+                    "{READINESS_SERVICE} could not be read before the total vLLM startup deadline after {:?}: {last_status}",
+                    started.elapsed()
+                )));
+            }
+            tracing::debug!(%last_status, "vLLM readiness could not be read at start; retrying");
+            let retry_at = now.checked_add(retry_interval).unwrap_or(deadline);
+            sleep_until(retry_at.min(deadline)).await;
+        }
+    }
+
     pub(crate) async fn discover(
         &self,
         startup_deadline: Instant,
@@ -168,27 +230,26 @@ impl VllmClient {
         request: pb::GenerateRequest,
         data_parallel_rank: Option<u32>,
     ) -> Result<tonic::Streaming<pb::GenerateResponse>, DynamoError> {
-        let mut client = pb::inference_client::InferenceClient::new(self.pool.next_channel())
-            .max_encoding_message_size(self.pool.max_message_size())
-            .max_decoding_message_size(self.pool.max_message_size());
         let mut request = tonic::Request::new(request);
         if let Some(rank) = data_parallel_rank {
             request
                 .metadata_mut()
                 .insert(DATA_PARALLEL_RANK_METADATA_KEY, MetadataValue::from(rank));
         }
-        client
-            .generate_stream(request)
-            .await
-            .map(tonic::Response::into_inner)
-            .map_err(|status| stream_status_to_dynamo("GenerateStream", status))
+        // `InferenceClient::generate_stream`, with the prompt's token ids written in one pass.
+        generate_stream::<TokenIdsPrompt, _>(
+            self.pool.next_channel(),
+            request,
+            "/vllm.Inference/GenerateStream",
+            self.pool.max_message_size(),
+        )
+        .await
+        .map(tonic::Response::into_inner)
+        .map_err(|status| stream_status_to_dynamo("GenerateStream", status))
     }
 
     pub(crate) async fn kv_event_sources(&self) -> Result<Vec<pb::KvEventSource>, DynamoError> {
-        let mut client = pb::control_client::ControlClient::new(self.pool.next_channel())
-            .max_encoding_message_size(self.pool.max_message_size())
-            .max_decoding_message_size(self.pool.max_message_size());
-        client
+        self.control_client()
             .get_kv_event_sources(pb::GetKvEventSourcesRequest {})
             .await
             .map(tonic::Response::into_inner)
@@ -254,7 +315,7 @@ impl VllmClient {
 }
 
 pub(crate) fn protocol_error(message: impl Into<String>) -> DynamoError {
-    dynamo_sidecar_common::protocol_error("vLLM", message)
+    dynamo_backend_common::transport::protocol_error("vLLM", message)
 }
 
 /// Follows vLLM's overall gRPC health (`""`) until vLLM stops serving, and
@@ -282,6 +343,63 @@ pub(crate) async fn watch_health(channel: Channel, open_timeout: Duration) -> St
             Ok(None) => return "health stream ended".to_string(),
             Err(status) => return format!("health stream failed: {status}"),
         }
+    }
+}
+
+/// Follows vLLM's `readiness` health service into `ready`: `true` while it
+/// reports SERVING. Whenever the watch ends or fails, readiness is unknown, so
+/// `ready` turns `false` until the reopened watch reports it. Losing the engine
+/// is [`watch_health`]'s to report. Runs until dropped.
+pub(crate) async fn follow_readiness(
+    channel: Channel,
+    ready: watch::Sender<bool>,
+    open_timeout: Duration,
+    retry_interval: Duration,
+) {
+    let publish = |is_serving: bool| {
+        if ready.send_if_modified(|value| std::mem::replace(value, is_serving) != is_serving) {
+            tracing::debug!(is_serving, "vLLM readiness changed");
+        }
+    };
+    loop {
+        let request = HealthCheckRequest {
+            service: READINESS_SERVICE.to_string(),
+        };
+        match tokio::time::timeout(
+            open_timeout,
+            HealthClient::new(channel.clone()).watch(request),
+        )
+        .await
+        {
+            Ok(Ok(response)) => {
+                let mut stream = response.into_inner();
+                loop {
+                    match stream.message().await {
+                        Ok(Some(response)) => publish(
+                            ServingStatus::try_from(response.status)
+                                .is_ok_and(|status| status == ServingStatus::Serving),
+                        ),
+                        Ok(None) => {
+                            tracing::debug!("vLLM readiness watch ended; reopening");
+                            break;
+                        }
+                        Err(status) => {
+                            tracing::warn!(%status, "vLLM readiness watch failed; reopening");
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(Err(status)) => {
+                tracing::warn!(%status, "vLLM readiness watch did not open; reopening")
+            }
+            Err(_) => tracing::warn!(
+                ?open_timeout,
+                "vLLM readiness watch did not open; reopening"
+            ),
+        }
+        publish(false);
+        tokio::time::sleep(retry_interval).await;
     }
 }
 

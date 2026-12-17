@@ -68,23 +68,6 @@ impl<P: SequencePublisher + 'static> ActorSlots<P> {
         Ok(outcome)
     }
 
-    /// Expire the booking the attempt holds, if it still does.
-    pub(super) fn expire_if_booking(
-        &self,
-        request_id: &RequestId,
-        worker: WorkerWithDpRank,
-        attempt_id: AttemptId,
-        decay_now: Instant,
-    ) -> Result<LifecycleMutationOutcome, SequenceError> {
-        let outcome = self
-            .tracker
-            .expire_if_booking(request_id, worker, attempt_id, decay_now)?;
-        if outcome.is_applied() {
-            self.write_log.record(worker);
-        }
-        Ok(outcome)
-    }
-
     /// The rank of each write after the first `since`; see [`ActorWriteLog::written_since`].
     pub(super) fn written_since(
         &self,

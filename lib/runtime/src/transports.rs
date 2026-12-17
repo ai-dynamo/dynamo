@@ -10,5 +10,5 @@ pub mod etcd;
 pub mod event_plane;
 pub mod nats;
 pub mod tcp;
-mod utils;
-pub mod zmq;
+use dynamo_transports::utils;
+pub use dynamo_transports::zmq;

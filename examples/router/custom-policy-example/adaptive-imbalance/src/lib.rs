@@ -5,7 +5,6 @@
 
 mod controller;
 mod math;
-mod picker;
 mod scorer;
 mod state;
 mod ticker;
@@ -16,10 +15,11 @@ use std::time::Duration;
 use dynamo_kv_router::plugins::worker_selection::*;
 
 /// YAML `parameters:` for one policy instance. The cost reproduces the default policy's device-cache
-/// and load terms; with these defaults the weights stay at baseline under even load, so picks match the
-/// default policy's whenever the terms it omits (lower-tier and shared cache hits, credit decay,
-/// per-request weight overrides) are inactive. Weights only move once the smoothed imbalance passes
-/// `enter_threshold` or, with `slot_capacity` set, a worker is full.
+/// and load terms; with these defaults the weights stay at baseline while the load is even and no
+/// worker is full, so picks match the default policy's whenever the terms it omits (lower-tier and
+/// shared cache hits, credit decay, per-request weight overrides) are inactive. Weights only move
+/// once the smoothed imbalance passes `enter_threshold` or a worker is full, which is judged
+/// against `slot_capacity` or, without it, the worker's advertised `max_num_seqs`.
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Parameters {
@@ -42,6 +42,8 @@ pub(crate) struct Parameters {
     /// Active-request weight added at full split, in KV blocks per in-flight request; finite and
     /// non-negative. Scaling by `gain` keeps a baseline of 0 (the router default) at 0, and only this
     /// term counts in-flight requests (sequence slots) rather than KV blocks. 0 restores pure scaling.
+    /// Among workers that advertise different `max_num_seqs` it counts a worker's requests relative
+    /// to its slots.
     #[serde(default = "default_spread_active_request_weight")]
     pub(crate) spread_active_request_weight: f64,
     /// Minimum cycles in the current state before engaging or disengaging again; 0 disables the dwell.
@@ -58,11 +60,15 @@ pub(crate) struct Parameters {
     /// Smoothed imbalance below which the loop disengages, in `0..=1` and below `enter_threshold`.
     #[serde(default = "default_exit_threshold")]
     pub(crate) exit_threshold: f64,
-    /// Sequence slots per worker (the engine's `max_num_seqs`); absent disables the saturation rule.
-    /// The router does not expose this value to the policy, so it is configured here.
+    /// Sequence slots per worker (the engine's `max_num_seqs`); when set, it overrides the
+    /// advertised value for every worker. Absent uses each worker's advertised
+    /// `WorkerInfo::max_num_seqs()`, disabling the saturation rule only for workers that do not
+    /// report it. The standalone EPP registers workers without one, so it needs this set. The
+    /// advertised value is an estimate: set this when a worker serves fewer requests at once.
     #[serde(default)]
     pub(crate) slot_capacity: Option<u32>,
-    /// Fraction of `slot_capacity` at which the busiest worker counts as full, in `0..=1` and above 0.
+    /// Fraction of a worker's sequence slots (`slot_capacity`, or its advertised `max_num_seqs`)
+    /// at which that worker counts as full, in `0..=1` and above 0.
     /// A full worker engages the loop, and while a worker is full the loop does not disengage and
     /// keeps at least its engage-level split: a pool that is full but even has a low imbalance, and
     /// the affinity weights then send the next wave to a worker without a free slot.
@@ -213,10 +219,14 @@ impl Parameters {
         Duration::from_millis(self.stale_after_ms)
     }
 
-    /// In-flight requests at which a worker counts as full, or `None` when the hold is off.
-    pub(crate) fn saturation_requests(&self) -> Option<f64> {
+    /// In-flight requests at which a worker counts as full: `saturation_hold` of its sequence
+    /// slots, which are `slot_capacity` when the YAML sets it and the worker's `advertised`
+    /// `max_num_seqs` otherwise. `None` when neither is known, so that worker is never full.
+    pub(crate) fn saturation_requests(&self, advertised: Option<u64>) -> Option<f64> {
         self.slot_capacity
-            .map(|slots| f64::from(slots) * self.saturation_hold)
+            .map(u64::from)
+            .or(advertised)
+            .map(|slots| slots as f64 * self.saturation_hold)
     }
 
     /// The baseline cost weights and temperature: the router configuration with any overrides
@@ -247,11 +257,6 @@ fn provider(
     params
         .validate()
         .map_err(WorkerSelectionPolicyProviderError::new)?;
-    if params.slot_capacity.is_none() {
-        tracing::warn!(
-            "adaptive-imbalance: slot_capacity is not set; the loop engages only on imbalance above enter_threshold, not on a full worker"
-        );
-    }
 
     Ok(Arc::new(move |context| {
         let (set, temperature) = params.baseline(context.selection_config());
@@ -264,12 +269,17 @@ fn provider(
             context.worker_type().as_str(),
             vec![Box::new(scorer::AdaptiveScorer::new(
                 Arc::clone(&shared),
-                params.interval(),
-                params.stale_after(),
+                &params,
             ))],
-            Box::new(picker::AdaptivePicker::new(temperature)),
+            picker(SoftmaxPicker::new(temperature)),
         )
     }))
+}
+
+/// The picker of every adaptive-imbalance policy: `softmax`, set to honor a request's temperature
+/// override. The tests build their seeded picker here too, so they cover this setting.
+fn picker(softmax: SoftmaxPicker) -> Box<dyn WorkerPicker> {
+    Box::new(softmax.with_request_temperature_override(true))
 }
 
 /// Register the `adaptive-imbalance` policy type.
@@ -281,15 +291,10 @@ pub fn register(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
-
-    use dynamo_kv_router::plugins::worker_selection::*;
-    use dynamo_scheduler::RouterConfigOverride;
-    use dynamo_scheduler::host::{
-        KvSchedulerError, OverlapSignals, RoutingConstraints, ScheduleMode, SchedulingRequest,
-        WorkerConfigLike, WorkerSelectionInput, WorkerSelector,
+    use dynamo_kv_router::plugins::testing::{
+        CaseWorker, SelectionCase, SelectionCaseError, registered_policy,
     };
-    use dynamo_slot_tracker::WorkerLoadProjection;
+    use dynamo_kv_router::plugins::worker_selection::*;
 
     use super::*;
 
@@ -432,36 +437,22 @@ mod tests {
     }
 
     #[test]
-    fn yaml_slot_hold_is_off_by_default_and_set_from_slot_capacity() {
+    fn yaml_slot_capacity_overrides_the_advertised_slots_in_the_full_threshold() {
         let defaults = parse("{}").unwrap();
         assert_eq!(defaults.slot_capacity, None);
-        assert_eq!(defaults.saturation_requests(), None);
+        assert_eq!(defaults.saturation_requests(None), None);
+        assert_eq!(defaults.saturation_requests(Some(64)), Some(64.0 * 0.85));
 
         let held = parse("slot_capacity: 32").unwrap();
-        assert_eq!(held.saturation_requests(), Some(32.0 * 0.85));
+        assert_eq!(held.saturation_requests(None), Some(32.0 * 0.85));
+        assert_eq!(
+            held.saturation_requests(Some(64)),
+            Some(32.0 * 0.85),
+            "the YAML value wins over the advertised one"
+        );
         let custom = parse("slot_capacity: 32\nsaturation_hold: 0.5").unwrap();
-        assert_eq!(custom.saturation_requests(), Some(16.0));
+        assert_eq!(custom.saturation_requests(None), Some(16.0));
         assert!(parse("slot_capacity: -1").is_err());
-    }
-
-    struct TestWorker;
-
-    impl WorkerConfigLike for TestWorker {
-        fn data_parallel_start_rank(&self) -> u32 {
-            0
-        }
-
-        fn data_parallel_size(&self) -> u32 {
-            1
-        }
-
-        fn max_num_batched_tokens(&self) -> Option<u64> {
-            None
-        }
-
-        fn total_kv_blocks(&self) -> Option<u64> {
-            Some(1024)
-        }
     }
 
     /// Fixed picker seed, so sampled picks are the same on every run.
@@ -478,7 +469,8 @@ mod tests {
         (set, temperature)
     }
 
-    /// The adaptive scorer and picker wired into a policy, plus the state they share.
+    /// The adaptive scorer and picker wired into a policy, plus the state they share, with the
+    /// default parameters apart from the publish interval.
     fn adaptive_policy(
         baseline: (math::WeightSet, f64),
         interval: Duration,
@@ -487,57 +479,81 @@ mod tests {
     }
 
     fn adaptive_policy_with_view_ttl(
-        (set, temperature): (math::WeightSet, f64),
+        baseline: (math::WeightSet, f64),
         interval: Duration,
         view_ttl: Duration,
+    ) -> (Arc<state::SharedState>, WorkerSelectionPolicy) {
+        adaptive_policy_for(
+            baseline,
+            &Parameters {
+                interval_ms: interval.as_millis() as u64,
+                stale_after_ms: view_ttl.as_millis() as u64,
+                ..Parameters::default()
+            },
+        )
+    }
+
+    fn adaptive_policy_for(
+        (set, temperature): (math::WeightSet, f64),
+        params: &Parameters,
     ) -> (Arc<state::SharedState>, WorkerSelectionPolicy) {
         let shared = Arc::new(state::SharedState::new(state::Weights::baseline(set)));
         let policy = WorkerSelectionPolicy::new(
             "test",
             vec![Box::new(scorer::AdaptiveScorer::new(
                 Arc::clone(&shared),
-                interval,
-                view_ttl,
+                params,
             ))],
-            Box::new(picker::AdaptivePicker::with_seed(temperature, PICKER_SEED)),
+            picker(SoftmaxPicker::with_seed(temperature, PICKER_SEED)),
         );
         (shared, policy)
     }
 
-    /// A query-only request with a load projection for each listed worker and none for the rest.
-    fn request_with_loads(loads: &[(WorkerWithDpRank, usize)]) -> SchedulingRequest {
-        let mut request = SchedulingRequest {
-            accounting_attribution: Default::default(),
-            mode: ScheduleMode::QueryOnly { request_id: None },
-            token_seq: None,
-            isl_tokens: 16,
-            lora_name: None,
-            caller_hints: Default::default(),
-            affinity_target: None,
-            pinned_worker: None,
-            allowed_worker_ids: None,
-            routing_constraints: RoutingConstraints::default(),
-            router_config_override: None,
-            track_prefill_tokens: true,
-            policy_class: None,
-            session_context: None,
-            overlap: OverlapSignals::default(),
-            kv_transfer_candidates: None,
-            retain_kv_transfer_chain: false,
-            shared_cache_hits: None,
-            worker_loads: Default::default(),
-            resp_tx: None,
-        };
-        for &(worker, active_requests) in loads {
-            request.worker_loads.insert(
-                worker,
-                WorkerLoadProjection {
-                    active_requests,
-                    ..Default::default()
-                },
-            );
-        }
-        request
+    fn case_with_loads(loads: &[(WorkerId, usize)]) -> SelectionCase {
+        loads
+            .iter()
+            .fold(SelectionCase::new(16, 16), |case, &(id, active)| {
+                case.worker(
+                    id,
+                    CaseWorker::new()
+                        .total_kv_blocks(1024)
+                        .active_requests(active),
+                )
+            })
+    }
+
+    fn sorted_sample(shared: &state::SharedState) -> Vec<f64> {
+        let mut observed = shared.load_snapshot().active_requests.clone();
+        observed.sort_by(f64::total_cmp);
+        observed
+    }
+
+    #[test]
+    fn registers_policy_and_validates_parameters() {
+        let mut registry = RouterPluginRegistry::default();
+        register(&mut registry).unwrap();
+
+        let policy = registered_policy(
+            &registry,
+            "adaptive-imbalance",
+            "decode_active_request_weight: 1.0\nrouter_temperature: 0.0",
+            WorkerType::Aggregated,
+        )
+        .unwrap();
+        let selected = case_with_loads(&[(29, 0), (41, 2)])
+            .select(&policy)
+            .unwrap();
+        assert_eq!(selected, WorkerWithDpRank::from_worker_id(29));
+
+        assert!(matches!(
+            registered_policy(
+                &registry,
+                "adaptive-imbalance",
+                "slot_capacity: 0",
+                WorkerType::Aggregated,
+            ),
+            Err(WorkerSelectionPolicyRegistryError::Provider { .. })
+        ));
     }
 
     #[test]
@@ -545,51 +561,100 @@ mod tests {
         let (shared, policy) =
             adaptive_policy(load_aware_baseline(0.0), Parameters::default().interval());
 
-        let workers = HashMap::from([(41, TestWorker), (29, TestWorker)]);
-        let idle = WorkerWithDpRank::from_worker_id(29);
-        let busy = WorkerWithDpRank::from_worker_id(41);
-        let request = request_with_loads(&[(idle, 0), (busy, 2)]);
-
-        let selected = policy
-            .select_worker(WorkerSelectionInput::configured(
-                &workers,
-                &request,
-                request.eligibility(),
-                16,
-            ))
+        let selected = case_with_loads(&[(29, 0), (41, 2)])
+            .select(&policy)
             .unwrap();
-        assert_eq!(selected.worker, idle);
-
-        let mut observed = shared.load_snapshot().active_requests.clone();
-        observed.sort_by(f64::total_cmp);
+        assert_eq!(selected, WorkerWithDpRank::from_worker_id(29));
         assert_eq!(
-            observed,
+            sorted_sample(&shared),
             vec![0.0, 2.0],
             "the scorer feeds the loop's load sample"
         );
     }
 
-    struct TaintedWorker(HashSet<String>);
+    #[test]
+    fn scorer_publishes_each_observed_worker_with_its_advertised_max_num_seqs() {
+        let (shared, policy) = adaptive_policy_for(load_aware_baseline(0.0), &parse("{}").unwrap());
 
-    impl WorkerConfigLike for TaintedWorker {
-        fn data_parallel_start_rank(&self) -> u32 {
-            0
-        }
+        let worker = || CaseWorker::new().total_kv_blocks(1024);
+        SelectionCase::new(16, 16)
+            .worker(1, worker().max_num_seqs(32).active_requests(30))
+            .worker(2, worker().max_num_seqs(64).active_requests(5))
+            .worker(3, worker().active_requests(7))
+            .worker(4, worker().max_num_seqs(128).without_load_observation())
+            .select(&policy)
+            .unwrap();
 
-        fn data_parallel_size(&self) -> u32 {
-            1
-        }
+        let snapshot = shared.load_snapshot();
+        assert_eq!(
+            snapshot.active_requests.len(),
+            snapshot.slot_capacities.len()
+        );
+        let mut published: Vec<_> = snapshot
+            .active_requests
+            .iter()
+            .copied()
+            .zip(snapshot.slot_capacities.iter().copied())
+            .collect();
+        published.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(
+            published,
+            vec![(5.0, Some(64)), (7.0, None), (30.0, Some(32))],
+            "each observed worker's load is paired with its own capacity; worker 4 has no load \
+             observation, so it must not count as an idle worker"
+        );
+    }
 
-        fn max_num_batched_tokens(&self) -> Option<u64> {
-            None
-        }
+    #[test]
+    fn scorer_publishes_no_capacities_when_the_yaml_sets_slot_capacity() {
+        let (shared, policy) = adaptive_policy_for(
+            load_aware_baseline(0.0),
+            &parse("slot_capacity: 32").unwrap(),
+        );
 
-        fn total_kv_blocks(&self) -> Option<u64> {
-            Some(1024)
-        }
+        let worker = || CaseWorker::new().total_kv_blocks(1024).max_num_seqs(32);
+        SelectionCase::new(16, 16)
+            .worker(1, worker().active_requests(30))
+            .worker(2, worker().active_requests(5))
+            .select(&policy)
+            .unwrap();
 
-        fn taints(&self) -> &HashSet<String> {
-            &self.0
+        let snapshot = shared.load_snapshot();
+        assert_eq!(sorted_sample(&shared), vec![5.0, 30.0]);
+        assert!(
+            snapshot.slot_capacities.is_empty(),
+            "the YAML value overrides the advertised ones, so the scorer publishes none: {:?}",
+            snapshot.slot_capacities
+        );
+    }
+
+    #[test]
+    fn engaged_spread_picks_the_emptier_worker_when_capacities_differ() {
+        // 32 of 32 slots against 40 of 64: by request count alone the full worker looks emptier.
+        let full = WorkerWithDpRank::from_worker_id(1);
+        let roomy = WorkerWithDpRank::from_worker_id(2);
+        let worker = || CaseWorker::new().total_kv_blocks(1024);
+        let case = SelectionCase::new(16, 16)
+            .worker(1, worker().max_num_seqs(32).active_requests(32))
+            .worker(2, worker().max_num_seqs(64).active_requests(40));
+
+        // A YAML `slot_capacity` counts every worker as that size, so it spreads by request count.
+        for (yaml, expected) in [("{}", roomy), ("slot_capacity: 32", full)] {
+            let params = parse(yaml).unwrap();
+            let (set, _) = load_aware_baseline(0.0);
+            let (shared, policy) = adaptive_policy_for((set, 0.0), &params);
+            // The first request publishes the sample. One tick then engages on the full worker and
+            // publishes the weights, as the ticker does.
+            case.select(&policy).unwrap();
+            let mut controller =
+                controller::Controller::new(&params, state::Weights::baseline(set));
+            let update = controller
+                .tick(&shared.load_snapshot(), std::time::Instant::now())
+                .expect("a full worker engages the loop");
+            assert!(update.saturated, "{yaml}");
+            shared.publish_weights(update.weights);
+
+            assert_eq!(case.select(&policy).unwrap(), expected, "{yaml}");
         }
     }
 
@@ -598,110 +663,41 @@ mod tests {
         let (_, policy) =
             adaptive_policy(load_aware_baseline(0.0), Parameters::default().interval());
 
-        let workers = HashMap::from([
-            (41, TaintedWorker(HashSet::new())),
-            (29, TaintedWorker(HashSet::from(["fast".to_string()]))),
-        ]);
-        let idle = WorkerWithDpRank::from_worker_id(41);
-        let preferred = WorkerWithDpRank::from_worker_id(29);
         // Costs 1 (prefill) for the idle worker and 1 + 1 (prefill + one active request) for the
         // preferred one; the preference multiplies the latter by exp(-tanh(1)) ≈ 0.47, so it wins.
-        let mut request = request_with_loads(&[(idle, 0), (preferred, 1)]);
-        request
-            .routing_constraints
-            .preferred_taints
-            .insert("fast".into(), 1.0);
-
-        let selected = policy
-            .select_worker(WorkerSelectionInput::configured(
-                &workers,
-                &request,
-                request.eligibility(),
-                16,
-            ))
+        let selected = SelectionCase::new(16, 16)
+            .preferred_taint("fast", 1.0)
+            .worker(
+                41,
+                CaseWorker::new().total_kv_blocks(1024).active_requests(0),
+            )
+            .worker(
+                29,
+                CaseWorker::new()
+                    .total_kv_blocks(1024)
+                    .taint("fast")
+                    .active_requests(1),
+            )
+            .select(&policy)
             .unwrap();
-        assert_eq!(selected.worker, preferred);
-    }
-
-    #[test]
-    fn workers_without_a_load_projection_stay_out_of_the_load_sample() {
-        let (shared, policy) =
-            adaptive_policy(load_aware_baseline(0.0), Parameters::default().interval());
-
-        let workers = HashMap::from([(7, TestWorker), (8, TestWorker), (9, TestWorker)]);
-        let request = request_with_loads(&[
-            (WorkerWithDpRank::from_worker_id(7), 3),
-            (WorkerWithDpRank::from_worker_id(8), 1),
-        ]);
-
-        policy
-            .select_worker(WorkerSelectionInput::configured(
-                &workers,
-                &request,
-                request.eligibility(),
-                16,
-            ))
-            .unwrap();
-
-        let mut observed = shared.load_snapshot().active_requests.clone();
-        observed.sort_by(f64::total_cmp);
-        assert_eq!(
-            observed,
-            vec![1.0, 3.0],
-            "worker 9 has no load observation, so it must not count as an idle worker"
-        );
-    }
-
-    /// Selects on `workers` with one load projection per entry of `loads`.
-    fn select(
-        policy: &WorkerSelectionPolicy,
-        workers: &HashMap<u64, TestWorker>,
-        loads: &[(WorkerWithDpRank, usize)],
-    ) -> WorkerWithDpRank {
-        select_with_override(policy, workers, loads, None)
-    }
-
-    fn select_with_override(
-        policy: &WorkerSelectionPolicy,
-        workers: &HashMap<u64, TestWorker>,
-        loads: &[(WorkerWithDpRank, usize)],
-        router_config_override: Option<RouterConfigOverride>,
-    ) -> WorkerWithDpRank {
-        let mut request = request_with_loads(loads);
-        request.router_config_override = router_config_override;
-        policy
-            .select_worker(WorkerSelectionInput::configured(
-                workers,
-                &request,
-                request.eligibility(),
-                16,
-            ))
-            .unwrap()
-            .worker
+        assert_eq!(selected, WorkerWithDpRank::from_worker_id(29));
     }
 
     #[test]
     fn load_sample_is_published_at_most_once_per_interval() {
         let (shared, policy) = adaptive_policy(load_aware_baseline(0.0), Duration::from_secs(3600));
-        let workers = HashMap::from([(1, TestWorker), (2, TestWorker)]);
-        let (a, b) = (
-            WorkerWithDpRank::from_worker_id(1),
-            WorkerWithDpRank::from_worker_id(2),
-        );
 
-        select(&policy, &workers, &[(a, 1), (b, 2)]);
+        case_with_loads(&[(1, 1), (2, 2)]).select(&policy).unwrap();
         let first = shared.load_snapshot();
-        select(&policy, &workers, &[(a, 7), (b, 9)]);
+        case_with_loads(&[(1, 7), (2, 9)]).select(&policy).unwrap();
         let second = shared.load_snapshot();
 
         assert!(
             Arc::ptr_eq(&first, &second),
             "the second request lands inside the interval and must not publish"
         );
-        let mut observed = second.active_requests.clone();
-        observed.sort_by(f64::total_cmp);
         assert_eq!(
-            observed,
+            sorted_sample(&shared),
             vec![1.0, 2.0],
             "the first request publishes immediately"
         );
@@ -714,55 +710,24 @@ mod tests {
             // Zero interval: any request with a valid sample would publish.
             Duration::ZERO,
         );
-        let (a, b) = (
-            WorkerWithDpRank::from_worker_id(1),
-            WorkerWithDpRank::from_worker_id(2),
-        );
-        let pool = HashMap::from([(1, TestWorker), (2, TestWorker)]);
-        select(&policy, &pool, &[(a, 1), (b, 9)]);
+        case_with_loads(&[(1, 1), (2, 9)]).select(&policy).unwrap();
         let pool_sample = shared.load_snapshot();
 
-        let only_a = HashMap::from([(1, TestWorker)]);
-        assert_eq!(select(&policy, &only_a, &[(a, 4)]), a);
+        assert_eq!(
+            case_with_loads(&[(1, 4)]).select(&policy).unwrap(),
+            WorkerWithDpRank::from_worker_id(1)
+        );
         assert!(
             Arc::ptr_eq(&pool_sample, &shared.load_snapshot()),
             "a one-worker candidate set must not overwrite the two-worker sample"
         );
 
-        select(&policy, &pool, &[(a, 3), (b, 5)]);
-        let mut observed = shared.load_snapshot().active_requests.clone();
-        observed.sort_by(f64::total_cmp);
+        case_with_loads(&[(1, 3), (2, 5)]).select(&policy).unwrap();
         assert_eq!(
-            observed,
+            sorted_sample(&shared),
             vec![3.0, 5.0],
             "the next two-worker request still publishes"
         );
-    }
-
-    /// Selects on `workers` with only `allowed` eligible, as `allowed_worker_ids` restricts a request.
-    fn select_restricted(
-        policy: &WorkerSelectionPolicy,
-        workers: &HashMap<u64, TestWorker>,
-        loads: &[(WorkerWithDpRank, usize)],
-        allowed: &[u64],
-    ) -> WorkerWithDpRank {
-        let mut request = request_with_loads(loads);
-        request.allowed_worker_ids = Some(allowed.iter().copied().collect());
-        policy
-            .select_worker(WorkerSelectionInput::configured(
-                workers,
-                &request,
-                request.eligibility(),
-                16,
-            ))
-            .unwrap()
-            .worker
-    }
-
-    fn sorted_sample(shared: &state::SharedState) -> Vec<f64> {
-        let mut observed = shared.load_snapshot().active_requests.clone();
-        observed.sort_by(f64::total_cmp);
-        observed
     }
 
     #[test]
@@ -772,23 +737,19 @@ mod tests {
             // Zero interval: any request with a valid sample would publish.
             Duration::ZERO,
         );
-        let workers = HashMap::from([
-            (1, TestWorker),
-            (2, TestWorker),
-            (3, TestWorker),
-            (4, TestWorker),
-        ]);
-        let [w1, w2, w3, w4] = [1, 2, 3, 4].map(WorkerWithDpRank::from_worker_id);
         // The hotspot: two workers carry all the load.
-        let hot = [(w1, 20), (w2, 20), (w3, 0), (w4, 0)];
+        let hot = [(1, 20), (2, 20), (3, 0), (4, 0)];
 
         for round in 0..3 {
-            select(&policy, &workers, &hot);
+            case_with_loads(&hot).select(&policy).unwrap();
             assert_eq!(sorted_sample(&shared), vec![0.0, 0.0, 20.0, 20.0]);
             let pool_sample = shared.load_snapshot();
 
             // A request allowed only on the two hot workers sees [20, 20], which reads as balanced.
-            select_restricted(&policy, &workers, &hot, &[1, 2]);
+            case_with_loads(&hot)
+                .allowed_worker_ids([1, 2])
+                .select(&policy)
+                .unwrap();
             assert!(
                 Arc::ptr_eq(&pool_sample, &shared.load_snapshot()),
                 "round {round}: a restricted request must not replace the pool sample"
@@ -796,7 +757,9 @@ mod tests {
         }
 
         // An unrestricted request after the restricted ones still publishes.
-        select(&policy, &workers, &[(w1, 5), (w2, 6), (w3, 7), (w4, 8)]);
+        case_with_loads(&[(1, 5), (2, 6), (3, 7), (4, 8)])
+            .select(&policy)
+            .unwrap();
         assert_eq!(sorted_sample(&shared), vec![5.0, 6.0, 7.0, 8.0]);
     }
 
@@ -807,17 +770,14 @@ mod tests {
             Duration::ZERO,
             Duration::from_millis(20),
         );
-        let [w1, w2, w3] = [1, 2, 3].map(WorkerWithDpRank::from_worker_id);
-        let three = HashMap::from([(1, TestWorker), (2, TestWorker), (3, TestWorker)]);
-        select(&policy, &three, &[(w1, 1), (w2, 2), (w3, 3)]);
+        case_with_loads(&[(1, 1), (2, 2), (3, 3)])
+            .select(&policy)
+            .unwrap();
 
-        // Worker 3 leaves the pool; until the three-worker view expires, two workers look restricted.
-        let two = HashMap::from([(1, TestWorker), (2, TestWorker)]);
-        select(&policy, &two, &[(w1, 4), (w2, 5)]);
-        assert_eq!(sorted_sample(&shared), vec![1.0, 2.0, 3.0]);
-
+        // Worker 3 leaves the pool. Only the expiry is checked here: a slow runner can only overshoot
+        // the sleep. restricted_requests_do_not_replace_the_pool_sample covers the time before it.
         std::thread::sleep(Duration::from_millis(40));
-        select(&policy, &two, &[(w1, 4), (w2, 5)]);
+        case_with_loads(&[(1, 4), (2, 5)]).select(&policy).unwrap();
         assert_eq!(
             sorted_sample(&shared),
             vec![4.0, 5.0],
@@ -831,27 +791,22 @@ mod tests {
         // With PICKER_SEED the 20 sampled picks are fixed and include busier workers.
         let (_shared, policy) =
             adaptive_policy(load_aware_baseline(5.0), Parameters::default().interval());
-        let workers = HashMap::from([(1, TestWorker), (2, TestWorker), (3, TestWorker)]);
         let idle = WorkerWithDpRank::from_worker_id(1);
-        let loads = [
-            (idle, 0),
-            (WorkerWithDpRank::from_worker_id(2), 1),
-            (WorkerWithDpRank::from_worker_id(3), 2),
-        ];
+        let loads = [(1, 0), (2, 1), (3, 2)];
 
-        let sampled: Vec<_> = (0..20).map(|_| select(&policy, &workers, &loads)).collect();
+        // One case for every draw: each case holds its workers in a freshly seeded map, so a new
+        // case per draw would reorder the rows and a picker stuck on one row would look like sampling.
+        let case = case_with_loads(&loads);
+        let sampled: Vec<_> = (0..20).map(|_| case.select(&policy).unwrap()).collect();
         assert!(
-            sampled.iter().any(|w| *w != idle),
+            sampled.iter().any(|w| *w != sampled[0]),
             "without an override the baseline temperature samples: {sampled:?}"
         );
 
-        let zero = RouterConfigOverride {
-            router_temperature: Some(0.0),
-            ..RouterConfigOverride::default()
-        };
+        let override_case = case.router_temperature_override(0.0);
         for _ in 0..20 {
             assert_eq!(
-                select_with_override(&policy, &workers, &loads, Some(zero.clone())),
+                override_case.select(&policy).unwrap(),
                 idle,
                 "override 0 must be a deterministic argmin"
             );
@@ -866,16 +821,9 @@ mod tests {
             Parameters::default().baseline(&SelectionConfig::default()),
             Parameters::default().interval(),
         );
-        let workers: HashMap<u64, TestWorker> = HashMap::new();
-        let request = request_with_loads(&[]);
-        let result = policy.select_worker(WorkerSelectionInput::configured(
-            &workers,
-            &request,
-            request.eligibility(),
-            16,
-        ));
+        let result = SelectionCase::new(16, 16).select(&policy);
         assert!(
-            matches!(result, Err(KvSchedulerError::NoEndpoints)),
+            matches!(result, Err(SelectionCaseError::NoWorker(_))),
             "{:?}",
             result.err()
         );

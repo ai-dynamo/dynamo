@@ -11,6 +11,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
+use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use dynamo_backend_common::{
     BackendError, DisaggregationMode, ErrorType, FinishReason, GenerateContext, LLMEngine,
     MultimodalData, PrefillResult, PreprocessedRequest, RlAdminBaseUrl, RlWorkerMetadata,
@@ -20,7 +21,6 @@ use dynamo_runtime::discovery::{DiscoveryInstance, DiscoveryQuery, DiscoverySpec
 use dynamo_runtime::distributed::DistributedConfig;
 use dynamo_runtime::traits::DistributedRuntimeProvider;
 use dynamo_runtime::{DistributedRuntime, Runtime};
-use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use futures::{Stream, StreamExt};
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -34,7 +34,7 @@ use crate::engine::{VllmEngine, VllmEngineOptions};
 use crate::model::DiscoveredModel;
 use crate::proto as pb;
 use crate::test_fixtures::*;
-use dynamo_sidecar_common::{json_to_struct_v14, struct_to_json_v14};
+use dynamo_backend_common::transport::{json_to_struct_v14, struct_to_json_v14};
 
 #[derive(Clone, Default)]
 struct FakeVllm {
@@ -621,7 +621,7 @@ impl FakeServer {
                 .add_service(
                     pb::inference_server::InferenceServer::new(inference_service)
                         .max_encoding_message_size(64 * 1024 * 1024)
-                        .max_decoding_message_size(64 * 1024 * 1024),
+                        .max_decoding_message_size(80 * 1024 * 1024),
                 )
                 .add_service(pb::control_server::ControlServer::new(control_service))
                 .add_service(health_service)
@@ -1459,6 +1459,34 @@ async fn sleep_status_remains_advertised_without_sleep_mode() {
     assert!(!controls.contains("wake_up"));
 }
 
+/// Exercise the real prompt codec after preprocessing, independently of the HTTP media policy.
+#[tokio::test]
+async fn raised_message_size_forwards_large_video() {
+    let service = FakeVllm::default();
+    *service.model_info_override.lock().await = Some(multimodal_model_info());
+    let server = FakeServer::start(service).await;
+    let mut opts = options(&server.endpoint);
+    opts.transport.max_message_size_bytes = NonZeroUsize::new(72 * 1024 * 1024).unwrap();
+    opts.transport.connections = NonZeroUsize::MIN;
+    let (engine, _) = VllmEngine::connect(opts).await.unwrap();
+    engine.start(0).await.unwrap();
+
+    let mut input = request();
+    let uri = format!("data:video/mp4;base64,{}", "A".repeat(64 * 1024 * 1024));
+    input.multi_modal_data = Some(std::collections::HashMap::from([(
+        "video_url".to_string(),
+        vec![MultimodalData::RawUrl(uri.clone())],
+    )]));
+    input.output_options.prompt_logprobs = None;
+    let outputs = tokio::time::timeout(std::time::Duration::from_secs(15), collect(&engine, input))
+        .await
+        .expect("large video generation timed out");
+    assert_eq!(outputs[0].finish_reason, Some(FinishReason::Stop));
+    let requests = server.service.requests.lock().await;
+    assert!(matches!(&requests[0].media[0].source,
+        Some(pb::media_item::Source::DataUri(received)) if received == &uri));
+}
+
 #[tokio::test]
 async fn mixed_multimodal_media_is_forwarded_with_image_uuid_only() {
     let service = FakeVllm::default();
@@ -1908,7 +1936,7 @@ async fn lora_enablement_and_rl_coexistence() {
 
 #[tokio::test]
 async fn lora_lifecycle_preserves_identity_and_routing_metadata() {
-    use dynamo_llm::worker_type::WorkerType;
+    use dynamo_router_protocol::worker_type::WorkerType;
     let (server, engine, endpoint) =
         started_lora_engine(FakeVllm::default(), "lora_lifecycle").await;
     for card in endpoint
@@ -2467,8 +2495,22 @@ async fn multimodal_kv_sources_carry_the_resolved_image_token() {
         .to_string(),
     )
     .expect("write model config");
-    std::fs::write(model_dir.path().join("preprocessor_config.json"), "{}")
-        .expect("write processor config");
+    std::fs::write(
+        model_dir.path().join("preprocessor_config.json"),
+        json!({
+            "min_pixels": 3136,
+            "max_pixels": 12845056,
+            "patch_size": 14,
+            "temporal_patch_size": 2,
+            "merge_size": 2,
+            "image_mean": [0.48145466, 0.4578275, 0.40821073],
+            "image_std": [0.26862954, 0.26130258, 0.27577711],
+            "image_processor_type": "Qwen2VLImageProcessor",
+            "processor_class": "Qwen2_5_VLProcessor"
+        })
+        .to_string(),
+    )
+    .expect("write processor config");
 
     let service = FakeVllm::default();
     let mut discovered = model_info();
