@@ -64,6 +64,8 @@ const DEFAULT_GRPC_STARTUP_DEADLINE_SECS: u64 = 1800;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GrpcTransportConfig {
+    /// Serialized engine message limit in either direction, including Triton HTTP bodies.
+    pub max_message_size_bytes: NonZeroUsize,
     pub connections: NonZeroUsize,
     #[serde(
         rename = "connect_attempt_timeout_secs",
@@ -109,6 +111,8 @@ impl GrpcTransportConfig {
 impl Default for GrpcTransportConfig {
     fn default() -> Self {
         Self {
+            max_message_size_bytes: dynamo_runtime::config::env_config::max_request_size()
+                .unwrap_or(NonZeroUsize::new(DEFAULT_MAX_GRPC_MESSAGE_SIZE).unwrap()),
             connections: DEFAULT_GRPC_CONNECTIONS,
             connect_attempt_timeout: Duration::from_secs(DEFAULT_GRPC_CONNECT_ATTEMPT_TIMEOUT_SECS),
             retry_interval: Duration::from_secs(DEFAULT_GRPC_RETRY_INTERVAL_SECS),

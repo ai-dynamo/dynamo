@@ -110,6 +110,7 @@ pub fn lazy_channel(
 pub struct GrpcChannelPool {
     channels: Vec<Channel>,
     next: AtomicUsize,
+    max_message_size: usize,
 }
 
 impl GrpcChannelPool {
@@ -159,7 +160,15 @@ impl GrpcChannelPool {
         Ok(Self {
             channels,
             next: AtomicUsize::new(0),
+            max_message_size: transport.max_message_size_bytes.get(),
         })
+    }
+
+    /// The configured maximum gRPC message size, which clients built from
+    /// this pool's channels must apply in both directions (tonic defaults to
+    /// 4 MiB for decoding).
+    pub fn max_message_size(&self) -> usize {
+        self.max_message_size
     }
 
     pub fn len(&self) -> usize {
@@ -425,6 +434,7 @@ mod tests {
             connect_attempt_timeout: Duration::from_millis(50),
             retry_interval: Duration::from_millis(10),
             startup_deadline: Duration::from_millis(100),
+            ..GrpcTransportConfig::default()
         };
         let endpoint = GrpcEndpoint::parse(&address.to_string(), "--test-endpoint").unwrap();
         let result = tokio::time::timeout(

@@ -3359,14 +3359,14 @@ fn unsupported_media_type_error() -> ErrorResponse {
 /// Returns the standard error response for a request body that exceeds the
 /// configured size limit.
 pub(super) fn payload_too_large_error() -> ErrorResponse {
+    let (limit, setting) = dynamo_runtime::config::env_config::http_body_limit_with_setting();
     ErrorMessage::from_http_error(
         ErrorClass::PayloadTooLarge,
         HttpError {
             code: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
             message: format!(
-                "Request body exceeds the limit of {} MB set by {}",
-                get_body_limit() / (1024 * 1024),
-                env_llm::DYN_HTTP_BODY_LIMIT_MB
+                "Request body exceeds the limit of {} MB set by {setting}",
+                limit / (1024 * 1024),
             ),
         },
     )

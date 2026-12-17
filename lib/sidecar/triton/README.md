@@ -67,6 +67,7 @@ Therefore tensors are transferred as raw bytes as they do over gRPC.
 Triton's JSON model configuration is converted to the same protobuf `ModelConfig` that gRPC returns.
 Therefore Dynamo exposes identical model metadata on either protocol.
 The `--grpc-connect-attempt-timeout-secs <value>`, `--grpc-retry-interval-secs <value>`, and `--grpc-startup-deadline-secs <value>` options also govern the HTTP transport.
+The `--grpc-max-message-size-bytes <value>` option also caps HTTP request and response bodies, so both protocols accept the same payloads.
 The `--grpc-connections <value>` option applies only to gRPC.
 
 Ready models are discovered through Triton's `RepositoryIndex` API.

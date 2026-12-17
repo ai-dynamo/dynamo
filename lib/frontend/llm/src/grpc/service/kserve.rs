@@ -308,8 +308,14 @@ impl KserveTransport {
             builder = builder.initial_stream_window_size(size);
         }
 
+        let mut service = GrpcInferenceServiceServer::new(self.clone());
+        if let Some(limit) = dynamo_runtime::config::env_config::max_request_size() {
+            service = service
+                .max_decoding_message_size(limit.get())
+                .max_encoding_message_size(limit.get());
+        }
         builder
-            .add_service(GrpcInferenceServiceServer::new(self.clone()))
+            .add_service(service)
             .serve_with_shutdown(address.parse()?, observer.cancelled_owned())
             .await
             .inspect_err(|_| stop_token.cancel())?;
@@ -1680,6 +1686,50 @@ mod drain_tests {
             .expect("the request must reach the engine")
             .unwrap()
             .forget();
+    }
+
+    #[tokio::test]
+    async fn kserve_shared_limit_overrides_tonic_default() {
+        use dynamo_runtime::config::environment_names::request_plane::DYN_MAX_REQUEST_SIZE_MB;
+        // Isolate process-wide configuration from concurrent tests.
+        if std::env::var_os("TEST_KSERVE_LIMIT").is_none() {
+            for limit in [None, Some("1"), Some("8")] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.env_remove(DYN_MAX_REQUEST_SIZE_MB);
+                if let Some(mb) = limit {
+                    child.env(DYN_MAX_REQUEST_SIZE_MB, mb);
+                }
+                assert!(
+                    child
+                        .env("TEST_KSERVE_LIMIT", "1")
+                        .args(["--exact", std::thread::current().name().unwrap()])
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            return;
+        }
+        let (core, engine) = core_with_gated_model();
+        engine.release.add_permits(1);
+        let (mut client, server) = serve(&core).await;
+        let mut request = infer_request();
+        request.inputs[0].contents.as_mut().unwrap().bytes_contents[0] =
+            vec![b'a'; 5 * 1024 * 1024];
+        let result = tokio::time::timeout(Duration::from_secs(5), client.model_infer(request))
+            .await
+            .expect("KServe request timed out");
+        if std::env::var(DYN_MAX_REQUEST_SIZE_MB).as_deref() == Ok("8") {
+            result.expect("large request should reach the engine");
+        } else {
+            assert_eq!(result.unwrap_err().code(), tonic::Code::OutOfRange);
+        }
+        core.handle().lifecycle().shutdown_token().cancel();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

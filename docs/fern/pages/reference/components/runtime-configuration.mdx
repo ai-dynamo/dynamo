@@ -142,6 +142,27 @@ Unless a field is marked environment-only, it has both a CLI flag and an environ
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>json</Badge> <Badge intent="note" minimal>msgpack</Badge></span>
 </ParamField>
 
+<ParamField path="DYN_MAX_REQUEST_SIZE_MB" type="integer">
+  Set a common limit in MiB for HTTP bodies, TCP frames, KServe gRPC messages
+  and sidecar engine messages. KServe applies it to both requests and responses.
+  Each hop measures its own serialized size.
+  Set the same positive integer on all frontends and workers, including sidecars.
+  For example, set `DYN_MAX_REQUEST_SIZE_MB=128` across the deployment and
+  `DYN_HTTP_BODY_LIMIT_MB=32` on the frontend to cap HTTP uploads at 32 MiB.
+  Explicit HTTP and TCP settings take precedence, even when smaller.
+
+  If unset or invalid, HTTP keeps its 45 MiB default, TCP 32 MiB and sidecars
+  64 MiB. KServe keeps tonic's 4 MiB receive limit and its default send behavior.
+  The inline media limit (`DYN_MM_MAX_DATA_URL_MB`) applies separately.
+</ParamField>
+
+<ParamField path="DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES" type="integer" default="67108864">
+  Maximum bytes per engine gRPC message in either direction, including each
+  streamed response. Also applies to Triton HTTP bodies. Overrides
+  `DYN_MAX_REQUEST_SIZE_MB` on the sidecar. The sidecar flag
+  `--grpc-max-message-size-bytes` takes precedence over both settings.
+</ParamField>
+
 <ParamField path="DYN_TCP_MAX_MESSAGE_SIZE" type="integer" default="33554432">
   Maximum serialized TCP request-plane frame size in bytes (default 32 MiB), including the endpoint path and headers. This limit is independent of the HTTP ingress body limit. A chat-completions body can pass the HTTP check and still exceed the TCP limit after serialization. Inline data URLs are sent once in the multi-modal payload. Raise the TCP limit when workers must accept larger inline media frames.
 
