@@ -269,6 +269,8 @@ impl DiscoveredModel {
                 max_gpu_lora_count: self.supports_lora().then_some(self.max_loras()),
                 data_parallel_size: parallelism.map(|_| self.data_parallel_size_local()),
                 data_parallel_start_rank: parallelism.map(|_| self.data_parallel_range.start),
+                // vLLM before 0.36 does not report it (vllm-project/vllm#72932).
+                hash_lookahead_tokens: self.server.num_hash_lookahead_tokens.unwrap_or(0),
                 ..Default::default()
             }),
         })
@@ -763,6 +765,21 @@ mod tests {
         assert_eq!(llm.total_kv_blocks, Some(2048));
         assert_eq!(llm.data_parallel_size, Some(2));
         assert_eq!(llm.data_parallel_start_rank, Some(0));
+    }
+
+    #[test]
+    fn registers_the_reported_hash_lookahead() {
+        for (reported, registered) in [(Some(2), 2), (None, 0)] {
+            let mut server = server_info();
+            server.num_hash_lookahead_tokens = reported;
+            let llm = DiscoveredModel::from_proto(model_info(), server)
+                .unwrap()
+                .engine_config(true)
+                .unwrap()
+                .llm
+                .expect("LLM registration");
+            assert_eq!(llm.hash_lookahead_tokens, registered, "{reported:?}");
+        }
     }
 
     #[test]
