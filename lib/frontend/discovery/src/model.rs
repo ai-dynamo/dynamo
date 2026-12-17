@@ -2913,7 +2913,6 @@ mod tests {
         // No set knows the session yet, so the weighted choice (1 worker against 9) picks.
         assert!((1..ROUNDS).contains(&old_picks(Some(&session))));
 
-        // Its first request bound it to the only worker of the old set.
         old_bindings.bind(&session, 1);
         assert_eq!(old_picks(Some(&session)), ROUNDS);
         // Other sessions and requests without a session still spread by weight.

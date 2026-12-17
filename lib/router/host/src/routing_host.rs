@@ -578,7 +578,7 @@ impl RoutingHost {
         let target = self
             .affinity
             .as_ref()?
-            .query_target(session_id, None)
+            .peek_target(session_id)
             .ok()
             .flatten()?;
         self.affinity_target_is_valid(target).then_some(target)
