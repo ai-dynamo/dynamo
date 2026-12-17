@@ -2555,7 +2555,6 @@ mod tests {
             "{late:?}"
         );
 
-        // Stragglers that report `unhealthy` in time join the round.
         let paused = world(vec![unhealthy(), unhealthy(), dead(), unhealthy()]);
         assert_eq!(
             decide_now(&paused, &state, &mut joined, &p, t0 + 60 * S),

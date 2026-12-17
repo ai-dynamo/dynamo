@@ -2033,6 +2033,10 @@ async fn a_paused_survivor_stuck_past_the_pause_deadline_escalates() {
         let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, timing).await;
         fake.expect_pauses();
         fake.set_idle(0, idle);
+        if idle {
+            // Its pause settles on its own: no poll may show it `diagnosing`.
+            fake.settle_before_status(0);
+        }
         if refuse {
             fake.refuse_pause(3);
         }
@@ -2040,12 +2044,13 @@ async fn a_paused_survivor_stuck_past_the_pause_deadline_escalates() {
         let mut config = pause_settings("w-overdue", true);
         config.policy.pause_deadline = Duration::from_secs(1);
         let pause_deadline = config.policy.pause_deadline;
+        // Before the controller starts, so before any poll that could send a pause.
+        let died = Instant::now();
         let mut controller =
             Running::start_patient(&fake, config, file_store(state.path(), "w-overdue"));
         controller.formed().await;
         let escalator = controller.escalator.clone();
 
-        let died = Instant::now();
         fake.engine_dies(2);
         let Outcome::Escalated(reason) = controller.outcome().await else {
             panic!("{case}: expected an escalation");

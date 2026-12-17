@@ -290,6 +290,10 @@ struct Engine {
     next_pause_answer: Option<u16>,
     /// Serves no traffic, so it notices a dead peer only when woken.
     idle: bool,
+    /// Answers a status poll only once a pause has settled, so that no poll
+    /// shows the `diagnosing` of a pause that settles on its own. Only for
+    /// an engine whose pause does settle.
+    settle_before_status: bool,
     /// The front end does not answer (process gone, or the controller's
     /// network cannot reach it).
     unreachable: bool,
@@ -329,6 +333,7 @@ impl Engine {
             refuses_pause: false,
             next_pause_answer: None,
             idle: false,
+            settle_before_status: false,
             unreachable: false,
             gate: None,
             served_dead: false,
@@ -619,6 +624,12 @@ impl FakeWorld {
         self.engine(rank, |engine| engine.idle = idle);
     }
 
+    /// Rank `rank` answers no status poll while its pause is still settling
+    /// (see [`settle_pause`]). Set it only for a rank whose pause settles.
+    pub fn settle_before_status(&self, rank: u32) {
+        self.engine(rank, |engine| engine.settle_before_status = true);
+    }
+
     /// The ranks run without `--enable-fault-tolerance`: neither front end
     /// serves the fault-tolerance routes (Python 0.34.0
     /// `entrypoints/launchers/api_server/routers.py:92-97`; #69913
@@ -856,6 +867,17 @@ fn not_found(front_end: FrontEnd) -> Response {
 
 async fn status(State(front): State<Front>) -> Response {
     hang_if_unreachable(&front).await;
+    loop {
+        let settling = {
+            let world = front.world.lock().unwrap();
+            let engine = &world.engines[&front.rank];
+            engine.settle_before_status && engine.status == Status::Diagnosing
+        };
+        if !settling {
+            break;
+        }
+        tokio::time::sleep(ms(1)).await;
+    }
     let mut world = front.world.lock().unwrap();
     if !world.ft_routes {
         return not_found(world.front_end);
