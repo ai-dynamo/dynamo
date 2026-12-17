@@ -44,7 +44,7 @@ its default is never refused.
 | `--frontend-service-suffix <suffix>` | `-frontend` | Each frontend Service is named `<DGD name><suffix>`. Must not be empty or overlap the Pool Relay suffix. |
 | `--frontend-port-name <name>` | `http` | The frontend Service's named port for HTTP. Must not be empty. |
 | `--router-namespace <ns>` | Required | Namespace of the Global Router Service. |
-| `--router-service <name>` | Required | The Global Router Service, exported through MCS. With Karmada, at most 55 characters: see [How This Mode Lists Pools](#how-this-mode-lists-pools). |
+| `--router-service <name>` | Required | The Global Router Service, exported through MCS. A Service name: 1 to 63 lowercase letters, digits or `-`, starting and ending with a letter or digit. With Karmada, at most 55 characters: see [How This Mode Lists Pools](#how-this-mode-lists-pools). |
 | `--router-port-name <name>` | Required | The router Service's named port for state streams. |
 | `--cluster-region <cluster>=<region>` | None | A pool cluster's region, by the cluster's name in MCS, for a cluster whose imported slices give no region. The region has the format of a Kubernetes label value: 1 to 63 letters, digits, `-`, `_` or `.`, starting and ending with a letter or digit. Repeat for each cluster; each cluster once. |
 

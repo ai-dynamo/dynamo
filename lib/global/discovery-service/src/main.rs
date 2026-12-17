@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use clap::builder::NonEmptyStringValueParser;
+use clap::builder::{NonEmptyStringValueParser, TypedValueParser};
 use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
@@ -215,10 +215,12 @@ struct Args {
         required_if_eq_any = MCS_VALUES
     )]
     router_namespace: Option<String>,
-    /// The Global Router Service, exported through MCS.
+    /// The Global Router Service, exported through MCS. A Service name: 1 to
+    /// 63 lowercase letters, digits or `-`, starting and ending with a letter
+    /// or digit.
     #[arg(
         long,
-        value_parser = NonEmptyStringValueParser::new(),
+        value_parser = NonEmptyStringValueParser::new().try_map(parse_service_name),
         help_heading = WITH_MCS,
         required_if_eq_any = MCS_VALUES
     )]
@@ -341,6 +343,25 @@ fn is_label_value(value: &str) -> bool {
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// A name that a Service can have: a DNS-1123 label, which allows the leading
+/// digit that `RelaxedServiceNameValidation` permits. The router watch selects
+/// slices by this name, and the API server refuses a selector with a name of
+/// over 63 characters, on every retry.
+fn parse_service_name(value: String) -> Result<String, String> {
+    let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let edge = |c: Option<char>| c.is_some_and(allowed);
+    let rule = "a Service name has 1 to 63 lowercase letters, digits or `-`, beginning and \
+                ending with a letter or digit";
+    if value.len() > 63
+        || !edge(value.chars().next())
+        || !edge(value.chars().next_back())
+        || !value.chars().all(|c| allowed(c) || c == '-')
+    {
+        return Err(rule.to_owned());
+    }
+    Ok(value)
 }
 
 fn parse_dynamodb_endpoint(value: &str) -> Result<Url, String> {
@@ -1140,6 +1161,41 @@ mod tests {
             args[at + 1] = "";
             let error = parse_args(args).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidValue, "{flag}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_router_service_must_be_a_name_that_a_service_can_have() {
+        let longest = "r".repeat(63);
+        let longer = "r".repeat(64);
+        // With `=`, so that clap takes `-router` as the value, not a flag.
+        let parsed = |name: &str| {
+            let flag = format!("--router-service={name}");
+            let mut args = mcs(&[]);
+            let at = args
+                .iter()
+                .position(|arg| *arg == "--router-service")
+                .unwrap();
+            args.splice(at..at + 2, [flag.as_str()]);
+            parse_args(args)
+        };
+        for name in ["global-router", "0-router", longest.as_str()] {
+            assert!(parsed(name).is_ok(), "{name}");
+        }
+        for name in [
+            longer.as_str(),
+            "Global-Router",
+            "global_router",
+            "global.router",
+            "-router",
+            "router-",
+        ] {
+            let error = parsed(name).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ValueValidation, "{name}: {error}");
+            assert!(
+                error.to_string().contains("--router-service"),
+                "{name}: {error}"
+            );
         }
     }
 
