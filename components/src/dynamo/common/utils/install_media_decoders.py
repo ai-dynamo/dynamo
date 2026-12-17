@@ -8,8 +8,8 @@ FFmpeg is built for VP8/VP9 video (VP9 output), and the wider backend decode
 packages are not pre-installed. That keeps the distributed images small and
 their input-format surface narrow by default.
 
-Two input classes already work without this module. VP8/VP9 decode through the
-in-tree FFmpeg, and H.264/H.265 decode on the GPU through NVDEC
+Two input classes already work without this module. VP8/VP9 decode in the Rust
+frontend through libvpx, and H.264/H.265 decode on the GPU through NVDEC
 (``common.multimodal.nvdec_decoder``), which every backend routes to by default.
 
 This module covers what is left:
@@ -53,8 +53,8 @@ numpy, which the backend already provides. The install is idempotent (skipped
 when imports and OpenCV video support are available), serialized with a file
 lock, and bounded by a timeout so a stalled index cannot hang forever. The
 encode path (video output) is unaffected and stays on the in-tree FFmpeg. The
-optional Rust frontend decoder links FFmpeg's compiled-in decoders and is
-therefore not extended by an install here -- backend decode is.
+optional Rust frontend decoder decodes VP8/VP9 with libvpx and nothing else, so
+an install here does not extend it -- backend decode is.
 
 For air-gapped or allowlisted-network hosts, point pip at a local wheelhouse:
 

@@ -11,10 +11,10 @@ vLLM CPU and XPU runtimes can use the frontend software path:
 - H.264 and H.265 (HEVC) decode on the GPU using NVDEC, NVIDIA's dedicated
   hardware video decoder, through
   [PyNvVideoCodec](https://pypi.org/project/PyNvVideoCodec/).
-- VP8 and VP9 decode on the CPU through Dynamo's codec-limited, in-tree FFmpeg
-  when frontend decoding is enabled on vLLM, or SGLang on CUDA.
+- VP8 and VP9 decode on the CPU in the Dynamo frontend, through libvpx, when
+  frontend decoding is enabled on vLLM, or SGLang on CUDA.
 
-The in-tree FFmpeg does not include H.264, H.265, or AV1 decoders. Without
+The frontend decoder does not decode H.264, H.265, or AV1. Without
 frontend decoding, video input remains owned by the backend and requires its
 Python decode carrier (OpenCV, PyAV, or decord). The images deliberately omit
 those wider software-decode carriers by default; vLLM does ship OpenCV, but it
@@ -37,7 +37,7 @@ decoding.
 This page covers which GPUs provide NVDEC, what the container must expose, and how
 Dynamo behaves when hardware decode is unavailable.
 
-![H.264 and H.265 decode on the GPU with NVDEC. VP8 and VP9 decode on the CPU with the in-tree FFmpeg when frontend decoding is on. Video without frontend decoding is decoded by the backend's Python library.](../../../assets/img/video-decoding-paths.svg)
+![H.264 and H.265 decode on the GPU with NVDEC. VP8 and VP9 decode on the CPU with libvpx in the frontend when frontend decoding is on. Video without frontend decoding is decoded by the backend's Python library.](../../../assets/img/video-decoding-paths.svg)
 
 ## GPU support
 
@@ -159,7 +159,7 @@ The shipped images do not include a software H.264, H.265, or AV1 decoder.
 Therefore, if NVDEC is unavailable, H.264 and H.265 fail with an
 unsupported-codec error unless the backend's wider Python decode carrier is
 installed. AV1 also requires an additional carrier because Dynamo does not
-route it through NVDEC and the in-tree FFmpeg excludes it.
+route it through NVDEC and the frontend decoder does not decode it.
 
 Grant the container the `video` driver capability so NVDEC can serve H.264 and H.265.
 For VP8 and VP9, use frontend decoding on vLLM, or SGLang on CUDA. For
@@ -170,7 +170,7 @@ or transcode the input before sending it.
 
 ## Install Additional Decoders
 
-Dynamo's runtime images ship a deliberately small media stack: the in-tree FFmpeg decodes VP8 and VP9, NVDEC covers H.264 and H.265 on supported GPUs, and nothing else installs automatically. For AAC and other compressed audio, or for H.264 and H.265 on hosts without NVDEC, install a backend decoder package with `pip install`. No image rebuild is needed.
+Dynamo's runtime images ship a deliberately small media stack: the frontend decodes VP8 and VP9 with libvpx, NVDEC covers H.264 and H.265 on supported GPUs, and nothing else installs automatically. For AAC and other compressed audio, or for H.264 and H.265 on hosts without NVDEC, install a backend decoder package with `pip install`. No image rebuild is needed.
 
 See [Additional Media Decoders](../image-understanding/additional-media-decoders.md) for the per-backend packages, the bundled installer, Kubernetes and air-gapped setups, and version-pinning notes.
 
