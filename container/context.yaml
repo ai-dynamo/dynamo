@@ -72,11 +72,12 @@ dynamo:
   enable_gpu_memory_service: "true"
   # Built from source in wheel_builder with a narrow codec allowlist and
   # --build-suffix=_dynamo, so the SONAMEs cannot collide with the FFmpeg another
-  # wheel vendors. Keep in sync with native_packages.yaml's ffmpeg entry and with
-  # the ffmpeg-next/video-rs pins in lib/frontend/preprocessor/Cargo.toml, which track the FFmpeg
-  # major.
+  # wheel vendors. Keep in sync with native_packages.yaml's ffmpeg entry and
+  # codec_policy.yaml's floor; tests/dependencies/test_ffmpeg_version_consistency.py
+  # checks both. The Python workers use this build (the ffmpeg CLI and ffprobe).
+  # The Rust frontend does not link it, so no Cargo pin follows the FFmpeg major.
   ffmpeg_version: "9.1"
-  # ffmpeg build inputs (only consumed when ENABLE_MEDIA_FFMPEG=true).
+  # ffmpeg build inputs. wheel_builder builds FFmpeg for every framework.
   nv_codec_headers_ref: "n13.0.19.0"
   libvpx_ref: "v1.14.1"
   sccache_version: "v0.14.0"
@@ -151,8 +152,8 @@ sglang:
     # (framework, python stack, system libs) rather than hiding it. Per-arch stem;
     # the licenses stage appends -${TARGETARCH}.cdx.json. SGLang's codec-bearing
     # Python wheels are purged in sglang_runtime.Dockerfile; only the in-tree VP9
-    # ffmpeg is copied in. The CUDA and XPU Dynamo Rust wheels link against that
-    # same codec-limited build for frontend video decoding.
+    # ffmpeg is copied in. The CUDA and XPU Dynamo Rust wheels decode frontend
+    # video without it: they load the libvpx that is copied in beside it.
     baseline_sbom: cuda@0230b7f2
   # Opt-in runtime variants (render.py --variant <name>); see vllm.variants.
   variants:

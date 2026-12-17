@@ -27,17 +27,22 @@ RUN userdel -r ubuntu > /dev/null 2>&1 || true \
 
 ENV CARGO_TARGET_DIR=/opt/dynamo/target
 
-# Always copy FFmpeg so libs are available for Rust checks in CI.
-# libvpx.so* is included because the in-tree ffmpeg is built with --enable-libvpx,
-# so libavcodec.so has a runtime dependency on libvpx.so.9.
+# libvpx for frontend video decoding. The Rust frontend (cargo feature
+# media-ffmpeg) links no video library: the dynamo-multimodal crate loads
+# libvpx.so.9 (or .8, .7) at run time to decode VP8 and VP9, and without it
+# every video request fails with HTTP 500. The wheel of this image has the
+# feature only when ENABLE_MEDIA_FFMPEG=true, but the image also rebuilds and
+# tests the Rust crates, where the feature can be on.
+# No FFmpeg file is copied: this image has no ffmpeg CLI, and the headers,
+# libraries and pkg-config files that used to be copied here served only the
+# frontend's old FFmpeg decoder.
+# The check decides, not the copy: a base image that already has the library
+# is as good.
 RUN --mount=type=bind,from=wheel_builder,source=/usr/local/,target=/tmp/usr/local/ \
-    mkdir -p /usr/local/lib/pkgconfig && \
-    cp -rnL /tmp/usr/local/include/libav* /tmp/usr/local/include/libsw* /usr/local/include/ && \
-    cp -nL /tmp/usr/local/lib/libav*.so /tmp/usr/local/lib/libsw*.so /usr/local/lib/ && \
-    cp -nL /tmp/usr/local/lib/lib*vpx*.so* /usr/local/lib/ 2>/dev/null || true && \
-    cp -nL /tmp/usr/local/lib/pkgconfig/libav*.pc /tmp/usr/local/lib/pkgconfig/libsw*.pc /usr/local/lib/pkgconfig/ && \
-    cp -r /tmp/usr/local/src/ffmpeg /usr/local/src/ && \
-    ldconfig
+    { cp -nL /tmp/usr/local/lib/libvpx.so* /usr/local/lib/ || true; } && \
+    ldconfig && \
+    ldconfig -p | grep -E 'libvpx\.so\.(9|8|7) ' > /dev/null \
+      || { echo "ERROR: the dynamic loader finds no libvpx.so.9, .8 or .7; frontend video decoding needs one" >&2; exit 1; }
 
 # Runtime test images rebuild Rust crates, so carry the same version-matched
 # protoc binary and well-known schemas used by the wheel builder.

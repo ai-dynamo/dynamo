@@ -419,15 +419,14 @@ RUN --mount=type=bind,source=./container/deps/vllm/validate_torch_compile_smoke.
 # Copy the LGPL ffmpeg from wheel_builder: versioned shared libs (libav*.so*,
 # libsw*.so*) + libvpx + the LGPL CLI binary that imageio/diffusers target via
 # IMAGEIO_FFMPEG_EXE, plus the LGPL ffprobe that `vllm-rs` video decode needs (the
-# codec purge removed the distro one). This remains ungated by enable_media_ffmpeg so the
-# media-enabled runtime wheel and the omni video-export path always have their
-# required shared libraries and CLI available.
+# codec purge removed the distro one). This is not gated by enable_media_ffmpeg:
+# that flag only selects the frontend's video decoder, which links none of
+# these libraries, and the omni video-export path needs the CLI in every build.
+# The FFmpeg headers and pkg-config files are not copied: only the frontend's
+# old FFmpeg decoder was built against them.
 RUN --mount=type=bind,from=wheel_builder,source=/usr/local/,target=/tmp/usr/local/ \
-    mkdir -p /usr/local/lib/pkgconfig && \
-    cp -rnL /tmp/usr/local/include/libav* /tmp/usr/local/include/libsw* /usr/local/include/ && \
     cp -nL /tmp/usr/local/lib/libav*.so* /tmp/usr/local/lib/libsw*.so* /usr/local/lib/ && \
     cp -nL /tmp/usr/local/lib/lib*vpx*.so* /usr/local/lib/ 2>/dev/null || true && \
-    cp -nL /tmp/usr/local/lib/pkgconfig/libav*.pc /tmp/usr/local/lib/pkgconfig/libsw*.pc /usr/local/lib/pkgconfig/ && \
     cp -nL /tmp/usr/local/bin/ffmpeg /usr/local/bin/ffmpeg && \
     cp -nL /tmp/usr/local/bin/ffprobe /usr/local/bin/ffprobe && \
     cp -r /tmp/usr/local/src/ffmpeg /usr/local/src/ && \

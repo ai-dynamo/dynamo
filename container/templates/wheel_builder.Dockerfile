@@ -248,7 +248,6 @@ ENV SCCACHE_BUCKET=${USE_SCCACHE:+${SCCACHE_BUCKET}} \
 # build is VP9-only (libvpx) — it contains no H.264, H.265, or AAC encoder in
 # any form — so SGLang's video-generation handler gets a VP9 encoder to write
 # with, matching vLLM/TRT-LLM.
-# Build FFmpeg so libs are available for Rust checks in CI.
 # We build the ffmpeg CLI with the libvpx_vp9 encoder so Python code can encode
 # video without the GPL-licensed binary shipped by imageio-ffmpeg.
 # Stays LGPL-only AND royalty-free: --disable-gpl --disable-nonfree are preserved,
@@ -261,14 +260,19 @@ ENV SCCACHE_BUCKET=${USE_SCCACHE:+${SCCACHE_BUCKET}} \
 # the media formats we actually build and use, not ffmpeg's full default decoder
 # set. A blanket --disable-decoders/--disable-demuxers/--disable-parsers plus a
 # narrow allowlist keeps the shipped libav*.so limited to that set. The allowlist
-# covers three paths: (1) the encode CLI ingesting rawvideo frames from
-# imageio over a pipe and encoding with libvpx_vp9, and (2) the Rust media-ffmpeg
-# VideoDecoder decoding VP8/VP9 in mp4/webm/mkv (test fixtures are VP9-in-mp4).
-# No H.264 parser/decoder/encoder is enabled — H.264 is not built at all. Image
-# decode does not use ffmpeg (it goes through the Rust `image` crate), so no
-# still-image decoders are enabled here.
-# (3) vLLM's `vllm-rs` video decode runs `ffprobe`, then image2pipe/ppm (or
-# rawvideo) output: uncompressed, no royalty-bearing codec. Do not add --disable-ffprobe.
+# covers two paths: (1) the encode CLI ingesting rawvideo frames from
+# imageio over a pipe and encoding with libvpx_vp9, and (2) vLLM's `vllm-rs`
+# video decode, which runs `ffprobe`, then image2pipe/ppm (or rawvideo) output:
+# uncompressed, no royalty-bearing codec. Do not add --disable-ffprobe.
+# No H.264 parser/decoder/encoder is enabled — H.264 is not built at all. No
+# still-image decoder is enabled either.
+# The Rust frontend does not use this build. It decodes video through the
+# dynamo-multimodal crate, which links no libav* library and loads the libvpx
+# built below at run time. This comment used to name the frontend's FFmpeg
+# decoder as a reason for the VP8/VP9 decoders and parsers and the
+# mov/matroska demuxers. They stay, because the CLI and ffprobe read VP8/VP9
+# input with them: path (2), and the `ffprobe -count_frames` check of generated
+# videos in tests/utils/payloads.py.
 # The `fd` protocol is enabled alongside `pipe`: `ffmpeg -i -` reads stdin via
 # the `fd:` protocol on ffmpeg 8.x and 9.x (not `pipe:`), so omitting it breaks
 # the imageio encode path with "Protocol not found. Did you mean file:fd:?".
@@ -355,13 +359,6 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     # image: with the ffmpeg libraries missing from the cache the run fails with
     # "error while loading shared libraries" and the guard still passes.
     ldconfig && \
-    # --build-suffix renames the pkg-config files too, so `pkg-config libavformat`
-    # stops resolving and ffmpeg-sys-next's probe fails the Rust build outright.
-    # Canonical-name symlinks keep that working; each .pc still reports
-    # -lavformat_dynamo, so consumers link the suffixed library.
-    for pc in /usr/local/lib/pkgconfig/*_dynamo.pc; do \
-        ln -sf "$(basename "$pc")" "${pc%_dynamo.pc}.pc"; \
-    done && \
     # Positive check first: everything below is an absence test, and an absence
     # test over empty output proves nothing. VP9 is present here by construction.
     { /usr/local/bin/ffmpeg -hide_banner -encoders 2>/dev/null \
