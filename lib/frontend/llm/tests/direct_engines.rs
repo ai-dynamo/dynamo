@@ -760,7 +760,7 @@ async fn open_policy_session(
     manager: &ModelManager,
     frames: Vec<Frame>,
 ) -> Option<Result<ManyOut<FrameResponse>, dynamo_runtime::pipeline::Error>> {
-    let policy = match manager.select_action_engine(None) {
+    let (_, policy) = match manager.select_frame_engine(None, ModelType::Actions) {
         Ok(policy) => policy,
         Err(ModelManagerError::NoModelRegistered | ModelManagerError::ModelUnavailable(_)) => {
             return None;
@@ -810,7 +810,7 @@ async fn a_frame_replica_only_serves_its_advertised_model_types() {
         Err(ModelManagerError::ModelNotFound(_))
     ));
     assert!(matches!(
-        manager.select_action_engine(None),
+        manager.select_frame_engine(None, ModelType::Actions),
         Err(ModelManagerError::NoModelRegistered)
     ));
     assert!(model.get_transcriptions_engine().is_err());
@@ -1074,7 +1074,7 @@ async fn least_loaded_routes_action_sessions_to_idle_policy_until_active_session
         let manager = manager.clone();
         async move {
             let (tx, rx) = tokio::sync::mpsc::channel::<Frame>(4);
-            let policy = manager.select_action_engine(None).ok()?;
+            let (_, policy) = manager.select_frame_engine(None, ModelType::Actions).ok()?;
             let input = Context::new(RequestStream::new(Box::pin(
                 tokio_stream::wrappers::ReceiverStream::new(rx),
             )));

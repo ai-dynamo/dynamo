@@ -1417,36 +1417,9 @@ impl ModelManager {
             .get_transcriptions_engine()
     }
 
-    /// Select the action policy a session is for: the one `name` names, as a model or as
-    /// an alias, or with no name the only policy registered.
-    ///
-    /// - `ModelNotFound`: `name` is unknown or is not an action policy.
-    /// - `NoModelRegistered`: no name was given and no policy is registered.
-    /// - `ModelNameRequired`: no name was given and several policies are registered.
-    /// - `ModelUnavailable`: the policy has no worker set that can serve now.
-    ///
-    /// Without a name, every registered policy counts, also one that cannot serve now: a
-    /// session must not go to another policy because the one it was meant for is down.
-    pub fn select_action_engine(
-        &self,
-        name: Option<&str>,
-    ) -> Result<FrameStreamEngine, ModelManagerError> {
-        let catalog = self.catalog.load();
-        let model = match name {
-            Some(name) => catalog
-                .models
-                .get(name)
-                .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_string()))?,
-            None => match catalog.action_policies() {
-                [] => return Err(ModelManagerError::NoModelRegistered),
-                [only] => only,
-                _ => return Err(ModelManagerError::ModelNameRequired),
-            },
-        };
-        model.get_frame_engine(ModelType::Actions)
-    }
-
-    /// Select a named model or the only primary frame model serving this type.
+    /// Select a named model (or alias), or the only primary frame model of this type.
+    /// Without a name, unavailable models still count. A session must not switch
+    /// policies just because its intended policy is down.
     pub fn select_frame_engine(
         &self,
         name: Option<&str>,
@@ -1457,6 +1430,12 @@ impl ModelManager {
             catalog
                 .get_model(name)
                 .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_owned()))?
+        } else if model_type == ModelType::Actions {
+            match catalog.action_policies() {
+                [] => return Err(ModelManagerError::NoModelRegistered),
+                [only] => only,
+                _ => return Err(ModelManagerError::ModelNameRequired),
+            }
         } else {
             let mut candidates = catalog.models.iter().filter(|(name, model)| {
                 model.has_frame_engine(model_type) && !catalog.aliases.contains_key(*name)
@@ -5257,7 +5236,7 @@ mod tests {
     fn action_policy_selection_counts_primary_models_and_accepts_explicit_aliases() {
         fn not_found(manager: &ModelManager, name: &str) -> bool {
             matches!(
-                manager.select_action_engine(Some(name)),
+                manager.select_frame_engine(Some(name), ModelType::Actions),
                 Err(ModelManagerError::ModelNotFound(_))
             )
         }
@@ -5267,38 +5246,53 @@ mod tests {
             .add_completions_model("text", "ck", Arc::new(UncalledEngine))
             .unwrap();
         assert!(matches!(
-            manager.select_action_engine(None),
+            manager.select_frame_engine(None, ModelType::Actions),
             Err(ModelManagerError::NoModelRegistered)
         ));
         assert!(not_found(&manager, "text"));
 
         commit_action_policy(&manager, "first", &["first-alias", "another-alias"]);
-        let first = manager.select_action_engine(Some("first")).unwrap();
+        let first = manager
+            .select_frame_engine(Some("first"), ModelType::Actions)
+            .unwrap()
+            .1;
         for name in [None, Some("first-alias"), Some("another-alias")] {
             assert!(Arc::ptr_eq(
                 &first,
-                &manager.select_action_engine(name).unwrap()
+                &manager
+                    .select_frame_engine(name, ModelType::Actions)
+                    .unwrap()
+                    .1
             ));
         }
         assert!(not_found(&manager, "missing"));
 
         commit_action_policy(&manager, "second", &[]);
-        let second = manager.select_action_engine(Some("second")).unwrap();
+        let second = manager
+            .select_frame_engine(Some("second"), ModelType::Actions)
+            .unwrap()
+            .1;
         assert!(!Arc::ptr_eq(&first, &second));
         assert!(matches!(
-            manager.select_action_engine(None),
+            manager.select_frame_engine(None, ModelType::Actions),
             Err(ModelManagerError::ModelNameRequired)
         ));
         assert!(Arc::ptr_eq(
             &first,
-            &manager.select_action_engine(Some("first-alias")).unwrap()
+            &manager
+                .select_frame_engine(Some("first-alias"), ModelType::Actions)
+                .unwrap()
+                .1
         ));
 
         manager.remove_discovery_group("first").unwrap();
         assert!(not_found(&manager, "first-alias"));
         assert!(Arc::ptr_eq(
             &second,
-            &manager.select_action_engine(None).unwrap()
+            &manager
+                .select_frame_engine(None, ModelType::Actions)
+                .unwrap()
+                .1
         ));
     }
 
@@ -5313,17 +5307,19 @@ mod tests {
         });
         for name in [None, Some("down")] {
             assert!(matches!(
-                manager.select_action_engine(name),
+                manager.select_frame_engine(name, ModelType::Actions),
                 Err(ModelManagerError::ModelUnavailable(model)) if model == "down"
             ));
         }
 
         commit_action_policy(&manager, "up", &[]);
         assert!(matches!(
-            manager.select_action_engine(None),
+            manager.select_frame_engine(None, ModelType::Actions),
             Err(ModelManagerError::ModelNameRequired)
         ));
-        manager.select_action_engine(Some("up")).unwrap();
+        manager
+            .select_frame_engine(Some("up"), ModelType::Actions)
+            .unwrap();
     }
 
     /// Registers one model that occupies `model_type`. Returns false when this test has no
