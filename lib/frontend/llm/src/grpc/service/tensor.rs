@@ -15,6 +15,7 @@ use crate::grpc::service::{dispatch_error_status, log_fold_error};
 // Re-exported so the old per-module path keeps resolving for outside users.
 pub use crate::grpc::service::grpc_monitor_for_disconnects;
 use crate::http::service::metadata::extract_metadata_from_grpc;
+use crate::http::service::openai::metric_error_type_for_class;
 use dynamo_discovery::types::Annotated;
 
 use super::kserve;
@@ -87,25 +88,23 @@ pub(super) async fn tensor_unary_response(
     )
     .await
     .map_err(|e| {
+        inflight_guard.mark_error(metric_error_type_for_class(
+            dynamo_error::DynamoError::from(e.as_ref()).class(),
+        ));
         log_fold_error(e.as_ref());
         dispatch_error_status(e.as_ref(), "Failed to fold completions stream")
     });
-    let response = match tensor_response {
+    match tensor_response {
         Ok(response) => inference::ModelInferResponse::try_from(ExtendedNvCreateTensorResponse {
             response,
             set_raw_output_contents,
         })
-        .map_err(|e| Status::internal(format!("Failed to parse response: {}", e))),
+        .map_err(|e| {
+            inflight_guard.mark_error(ErrorType::Internal);
+            Status::internal(format!("Failed to parse response: {}", e))
+        }),
         Err(status) => Err(status),
-    };
-    if let Err(status) = &response {
-        inflight_guard.mark_error(if status.code() == tonic::Code::InvalidArgument {
-            ErrorType::Validation
-        } else {
-            ErrorType::Internal
-        });
     }
-    response
 }
 
 async fn tensor_response_parts(
@@ -161,7 +160,7 @@ async fn tensor_response_parts(
 
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(model);
 
-    let inflight_guard = state.metrics_clone().create_inflight_guard(
+    let mut inflight_guard = state.metrics_clone().create_inflight_guard(
         model,
         Endpoint::Tensor,
         streaming,
@@ -175,6 +174,9 @@ async fn tensor_response_parts(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
+        inflight_guard.mark_error(metric_error_type_for_class(
+            dynamo_error::DynamoError::from(e.as_ref()).class(),
+        ));
         // Deadline is checked before overload so a chain carrying both markers
         // keeps the deadline outcome. RESOURCE_EXHAUSTED mirrors the HTTP
         // surfaces' 429: the deadline elapsed waiting for capacity, so it is

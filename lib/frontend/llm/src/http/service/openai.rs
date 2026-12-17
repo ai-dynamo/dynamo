@@ -278,8 +278,11 @@ impl ErrorMessage {
     }
 
     pub(crate) fn is_overload(&self) -> bool {
-        // The metrics bucket also includes rate limits.
-        self.error_type == OVERLOADED_ERROR_TYPE
+        match self.metric_error_type {
+            Some(ErrorType::Overload) => true,
+            Some(_) => false,
+            None => self.error_type == OVERLOADED_ERROR_TYPE,
+        }
     }
 }
 
@@ -9526,6 +9529,43 @@ mod tests {
         assert!(!logs.contains("private adapter diagnostic"), "{logs}");
     }
 
+    #[test]
+    fn successful_access_log_ignores_overload_status_200() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::successful_access_log_ignores_overload_status_200"
+            ),
+            &[(
+                dynamo_runtime::config::environment_names::llm::DYN_HTTP_OVERLOAD_STATUS_CODE,
+                "200",
+            )],
+        ) {
+            return;
+        }
+        use std::io::{Read, Seek, SeekFrom};
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let mut output = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(output.try_clone().unwrap())
+            .finish();
+        let response = axum::http::Response::new(axum::body::Body::empty());
+        tracing::subscriber::with_default(subscriber, || {
+            crate::frontend_input::log_http_response(
+                &response,
+                std::time::Duration::ZERO,
+                &tracing::Span::none(),
+            );
+        });
+        output.seek(SeekFrom::Start(0)).unwrap();
+        let mut logs = String::new();
+        output.read_to_string(&mut logs).unwrap();
+        let record: serde_json::Value = serde_json::from_str(logs.trim()).unwrap();
+        assert_eq!(record["level"], "INFO");
+        assert_eq!(record["fields"]["status"], "200");
+    }
+
     /// Every server-error response logs its cause at the default level:
     /// capacity rejections at WARN, faults at ERROR, client errors below WARN.
     /// Only faults log at ERROR, across the cause, access and request lines.
@@ -9614,6 +9654,25 @@ mod tests {
             .expect("a capacity rejection is an error");
             assert_eq!(response.0, overload_status_code());
             log_pre_commit_error("first-event-overload", &response);
+            let limited = DynamoError::builder()
+                .class(ErrorClass::RateLimited)
+                .build();
+            let response = ErrorMessage::from_semantic_error(&limited).unwrap();
+            assert_eq!(
+                extract_error_type_from_response(&response),
+                ErrorType::Overload
+            );
+            log_pre_commit_error("first-event-rate-limit", &response);
+
+            let cancelled = axum::http::Response::builder()
+                .status(499)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            crate::frontend_input::log_http_response(
+                &cancelled,
+                Duration::ZERO,
+                &tracing::Span::none(),
+            );
 
             let response =
                 ErrorMessage::service_unavailable_with_body("model-not-ready-probe".to_string());
@@ -9706,6 +9765,13 @@ mod tests {
         );
         // A field named `message` would replace this line's message in JSONL logs.
         assert!(first_event.contains("error_message="), "{first_event}");
+
+        let rate_limited = line("first-event-rate-limit");
+        assert!(
+            rate_limited.trim_start().starts_with("WARN"),
+            "{rate_limited}"
+        );
+        assert!(!logs.contains("status=499"), "{logs}");
 
         let not_ready = line("model-not-ready-probe");
         assert!(not_ready.trim_start().starts_with("WARN"), "{not_ready}");

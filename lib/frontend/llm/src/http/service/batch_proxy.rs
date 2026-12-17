@@ -340,6 +340,9 @@ async fn forward(State(state): State<ProxyState>, request: Request) -> Response 
         }
     };
     let status = upstream.status();
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        tracing::warn!(status = %status.as_u16(), "Batch gateway returned service unavailable");
+    }
     let mut headers = upstream.headers().clone();
     remove_hop_headers(&mut headers);
     let mut chunks = upstream.bytes_stream();

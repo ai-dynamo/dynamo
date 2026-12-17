@@ -479,9 +479,12 @@ pub(crate) fn log_http_response(
     let latency_ms = latency.as_millis();
     // Load-shed and not-ready statuses are expected under load. A fault can share
     // the status (the overload code may be 503), so its cause line logs at ERROR.
-    if status == dynamo_error::http::overload_status_code()
-        || status == StatusCode::SERVICE_UNAVAILABLE
-        || status == StatusCode::TOO_MANY_REQUESTS
+    if status.as_u16() == 499 {
+        tracing::debug!(status = %status.as_u16(), latency_ms = %latency_ms, "http response sent");
+    } else if (status.is_client_error() || status.is_server_error())
+        && (status == dynamo_error::http::overload_status_code()
+            || status == StatusCode::SERVICE_UNAVAILABLE
+            || status == StatusCode::TOO_MANY_REQUESTS)
     {
         tracing::warn!(status = %status.as_u16(), latency_ms = %latency_ms, "http response sent");
     } else if status.is_server_error() || status.is_client_error() {

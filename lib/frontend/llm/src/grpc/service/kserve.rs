@@ -1399,6 +1399,121 @@ mod unary_tensor_metrics_tests {
         }
     }
 
+    struct UnavailableTensorEngine(bool);
+
+    #[async_trait::async_trait]
+    impl
+        AsyncEngine<
+            SingleIn<NvCreateTensorRequest>,
+            ManyOut<Annotated<NvCreateTensorResponse>>,
+            anyhow::Error,
+        > for UnavailableTensorEngine
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<NvCreateTensorRequest>,
+        ) -> anyhow::Result<ManyOut<Annotated<NvCreateTensorResponse>>> {
+            let error = dynamo_error::DynamoError::builder()
+                .class(dynamo_error::ErrorClass::Unavailable)
+                .build();
+            if !self.0 {
+                return Err(error.into());
+            }
+            let (_, context) = request.transfer(());
+            Ok(ResponseStream::new(
+                Box::pin(futures::stream::iter([Annotated {
+                    data: None,
+                    id: None,
+                    event: Some("error".into()),
+                    comment: None,
+                    error: Some(error),
+                }])),
+                context.context(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn unary_tensor_unavailability_keeps_completion_classification() {
+        use std::io::{Read, Seek, SeekFrom};
+        use tracing::instrument::WithSubscriber;
+        const MODEL: &str = "unavailable-tensor";
+        for mid_stream in [false, true] {
+            let svc = KserveService::builder().build().unwrap();
+            svc.state()
+                .manager()
+                .add_tensor_model(MODEL, "test", Arc::new(UnavailableTensorEngine(mid_stream)))
+                .unwrap();
+            let request = inference::ModelInferRequest {
+                model_name: MODEL.to_string(),
+                inputs: vec![inference::model_infer_request::InferInputTensor {
+                    name: "input".to_string(),
+                    datatype: "FP32".to_string(),
+                    shape: vec![1],
+                    contents: Some(inference::InferTensorContents {
+                        fp32_contents: vec![1.0],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let _interest_guard = crate::test_utils::tracing_interest_guard();
+            let mut output = tempfile::tempfile().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .with_writer(output.try_clone().unwrap())
+                .finish();
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                svc.model_infer(tonic::Request::new(request))
+                    .with_subscriber(subscriber),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.unwrap_err().code(), tonic::Code::Unavailable);
+            let metrics = svc.state().metrics_clone();
+            assert_eq!(metrics.get_inflight_count(MODEL), 0);
+            assert_eq!(
+                metrics.get_request_counter(
+                    MODEL,
+                    &Endpoint::Tensor,
+                    &RequestType::Unary,
+                    &RequestStatus::Error,
+                    &ErrorType::Unavailable
+                ),
+                1
+            );
+            assert_eq!(
+                metrics.get_request_counter(
+                    MODEL,
+                    &Endpoint::Tensor,
+                    &RequestType::Unary,
+                    &RequestStatus::Error,
+                    &ErrorType::Internal
+                ),
+                0
+            );
+            output.seek(SeekFrom::Start(0)).unwrap();
+            let mut logs = String::new();
+            output.read_to_string(&mut logs).unwrap();
+            let records: Vec<serde_json::Value> = logs
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert!(
+                !records.iter().any(|record| record["level"] == "ERROR"),
+                "{logs}"
+            );
+            let completion = records
+                .iter()
+                .find(|record| record["fields"]["message"] == "request completed")
+                .unwrap();
+            assert_eq!(completion["level"], "WARN");
+            assert_eq!(completion["fields"]["error_type"], "unavailable");
+        }
+    }
+
     #[tokio::test]
     async fn unary_tensor_metrics_include_response_conversion() {
         const MODEL: &str = "unary-tensor-metrics";
