@@ -4,13 +4,10 @@
 """Temporary reviewer-requested GPU-free checks; remove after remote CI passes."""
 
 import dataclasses
+import importlib
 
 import pytest
 
-from tests.fault_tolerance.cancellation import test_sglang as cancellation
-from tests.fault_tolerance.etcd_ha import test_sglang as etcd_ha
-from tests.router.test_router_e2e_with_vllm import VLLMProcess
-from tests.serve.test_sglang import sglang_config_with_cuda_assignment, sglang_configs
 from tests.utils.gpu_args import map_cuda_visible_devices
 
 pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
@@ -53,6 +50,8 @@ def test_cuda_assignment_rejects_hidden_devices(assignment):
 def test_vllm_workers_keep_the_runner_assignment(
     request, monkeypatch, assignment, kwargs, expected
 ):
+    from tests.router.test_router_e2e_with_vllm import VLLMProcess
+
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", assignment)
     process = VLLMProcess(request, **kwargs)
     assert [
@@ -61,14 +60,17 @@ def test_vllm_workers_keep_the_runner_assignment(
 
 
 @pytest.mark.sglang
-@pytest.mark.parametrize("harness", [cancellation, etcd_ha])
+@pytest.mark.parametrize("harness_name", ["cancellation", "etcd_ha"])
 @pytest.mark.parametrize("num_system_ports", [2], indirect=True)
 def test_sglang_fault_tolerance_workers_keep_the_runner_assignment(
-    request, monkeypatch, tmp_path, harness, dynamo_dynamic_ports
+    request, monkeypatch, tmp_path, harness_name, dynamo_dynamic_ports
 ):
+    harness = importlib.import_module(
+        f"tests.fault_tolerance.{harness_name}.test_sglang"
+    )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
-    if harness is cancellation:
+    if harness_name == "cancellation":
         prefill = harness.DynamoWorkerProcess(
             request,
             system_port=dynamo_dynamic_ports.system_ports[0],
@@ -99,6 +101,11 @@ def test_sglang_fault_tolerance_workers_keep_the_runner_assignment(
 def test_sglang_multimodal_defaults_only_an_unset_assignment(
     monkeypatch, config_name, assignment
 ):
+    from tests.serve.test_sglang import (
+        sglang_config_with_cuda_assignment,
+        sglang_configs,
+    )
+
     if assignment is None:
         monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     else:
@@ -114,6 +121,11 @@ def test_sglang_multimodal_defaults_only_an_unset_assignment(
 
 @pytest.mark.sglang
 def test_sglang_multimodal_retains_an_explicit_config_assignment(monkeypatch):
+    from tests.serve.test_sglang import (
+        sglang_config_with_cuda_assignment,
+        sglang_configs,
+    )
+
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     config = dataclasses.replace(
         sglang_configs["video_agg_fd_qwen"], env={"CUDA_VISIBLE_DEVICES": ""}
