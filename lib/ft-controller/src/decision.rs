@@ -2491,9 +2491,6 @@ mod tests {
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         assert_eq!(incident.faulted_at(), None);
 
-        // The steps end in time: every survivor reports `unhealthy`, the
-        // recovery deadline starts, and the round goes out. No survivor is
-        // held any more.
         let paused = world(vec![unhealthy(), unhealthy(), dead(), unhealthy()]);
         let scale_down = Decision::ScaleDown {
             removed: vec![2],
@@ -2791,8 +2788,6 @@ mod tests {
             Decision::Pause(vec![0, 2])
         );
         incident.record_pauses(&[0, 2], &[], &[], t0);
-        // Rank 0's front end still answers `healthy`, so rank 0 gets a
-        // second pause.
         let stale = world(vec![healthy(), dead(), diagnosing()]);
         let wait = decide_now(&stale, &state, &mut incident, &p, t0 + 3 * S / 2);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");

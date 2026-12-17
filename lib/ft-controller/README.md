@@ -402,8 +402,8 @@ on GPUs: only the fake front end of the tests drives it.
   30 s for the round after a margin. With `deepep_low_latency` (a fixed
   kernel timeout of about 130 s), raise `--pause-deadline`,
   `--recovery-deadline` and `engine_recovery_timeout_sec` together. With
-  `--pause-survivors`, `--pause-deadline` must be longer than 2 times
-  `--call-timeout` plus `--poll-interval` (4.5 s by default) and shorter
+  `--pause-survivors`, `--pause-deadline` must be longer than 3 times
+  `--call-timeout` plus `--poll-interval` (6.5 s by default) and shorter
   than `--recovery-deadline`. When `--cpu-distributed-timeout-seconds` is
   not set, a busy world escalates at the pause deadline. Waiting longer
   would not help: the stuck worker stays stuck for up to 1800 s, and the
@@ -468,7 +468,7 @@ and so on.
 | `--recovery-deadline` | `110s` | Escalate if not recovered this long after the first survivor fault |
 | `--retry-abort` | off | Send `{"abort": true}` with retry rounds (vLLM 0.34.0 ignores it) |
 | `--pause-survivors` | off | Send vLLM's `pause` order instead of a wake to healthy survivors while the pause trigger holds; every rank needs vllm#65200 (vLLM v0.36.0rc0 or later); not yet run on GPUs (see Pause) |
-| `--pause-deadline` | `75s` | With `--pause-survivors`: escalate when a survivor that a pause may have stopped still reports `diagnosing` this long after its last pause; must be longer than 2 × `--call-timeout` + `--poll-interval` and shorter than `--recovery-deadline` (see Pause) |
+| `--pause-deadline` | `75s` | With `--pause-survivors`: escalate when a survivor that a pause may have stopped still reports `diagnosing` this long after its last pause; must be longer than 3 × `--call-timeout` + `--poll-interval` and shorter than `--recovery-deadline` (see Pause) |
 | `--state-dir DIR` | required unless `--dry-run` | Epoch and last round record |
 | `--escalate-cmd TEMPLATE` | none | Run through `sh -c` when escalating (see Escalation command) |
 | `--escalate-timeout` | `30s` | Kill the escalation command and its process group after this |

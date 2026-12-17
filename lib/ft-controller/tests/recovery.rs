@@ -638,6 +638,8 @@ async fn an_unreachable_rank_escalates(front_end: FrontEnd) {
         let state = tempfile::tempdir().unwrap();
         let config = settings("w-gone");
         let grace = config.policy.unreachable_grace;
+        // Before the controller starts, so before any poll that could fail.
+        let fault_at = Instant::now();
         let mut controller = Running::start(&fake, config, file_store(state.path(), "w-gone"));
         controller.formed().await;
         let escalator = controller.escalator.clone();
@@ -645,7 +647,6 @@ async fn an_unreachable_rank_escalates(front_end: FrontEnd) {
         // The busy survivors report the fault, but nothing proves rank 2
         // dead: no round goes out, and once rank 2 has been unreachable for
         // the grace the controller escalates.
-        let fault_at = Instant::now();
         if gated {
             fake.answer_503(2, Some(RETIRED));
             fake.transient_fault();
@@ -655,9 +656,8 @@ async fn an_unreachable_rank_escalates(front_end: FrontEnd) {
         let Outcome::Escalated(reason) = controller.outcome().await else {
             panic!("gated={gated}: expected an escalation");
         };
-        // A poll that started just before the fault can be the first to fail.
         assert!(
-            fault_at.elapsed() >= grace - ms(20),
+            fault_at.elapsed() >= grace,
             "gated={gated}: escalated {:?} after the fault, before the grace",
             fault_at.elapsed()
         );
@@ -2088,7 +2088,9 @@ async fn a_paused_survivor_stuck_past_the_pause_deadline_escalates() {
 async fn stragglers_within_the_pause_deadline_join_the_round() {
     // Idle rank 0's pause takes at once, and its `unhealthy` starts the
     // recovery deadline. Busy ranks 1 and 3 stay `diagnosing` for their 1 s
-    // stuck step, within the 3 s pause deadline, then join the round.
+    // stuck step, within the pause deadline, then join the round. The pause
+    // deadline covers three of `start_patient`'s 5 s call timeouts, so a slow
+    // poll cannot escalate a world that is recovering.
     let stuck = Duration::from_secs(1);
     let timing = Timing {
         stuck_step: stuck,
@@ -2098,11 +2100,11 @@ async fn stragglers_within_the_pause_deadline_join_the_round() {
     fake.expect_pauses();
     fake.set_idle(0, true);
     let state = tempfile::tempdir().unwrap();
-    let mut controller = Running::start_patient(
-        &fake,
-        pause_settings("w-stragglers", true),
-        file_store(state.path(), "w-stragglers"),
-    );
+    let mut config = pause_settings("w-stragglers", true);
+    config.policy.pause_deadline = Duration::from_secs(16);
+    config.policy.recovery_deadline = Duration::from_secs(30);
+    let mut controller =
+        Running::start_patient(&fake, config, file_store(state.path(), "w-stragglers"));
     controller.formed().await;
 
     let died_at = Instant::now();

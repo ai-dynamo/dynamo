@@ -154,7 +154,7 @@ pub struct Cli {
     /// blocks it. Set this to about twice the longer of those two vLLM
     /// timeouts, plus 15 s; the default fits both at 30 s. It runs beside
     /// --recovery-deadline. With --pause-survivors it must be longer than
-    /// twice --call-timeout plus --poll-interval, and shorter than
+    /// 3 times --call-timeout plus --poll-interval, and shorter than
     /// --recovery-deadline.
     #[arg(long, value_parser = humantime::parse_duration, default_value = "75s")]
     pub pause_deadline: Duration,
@@ -279,12 +279,13 @@ impl Cli {
             humantime::format_duration(one_slow_poll)
         );
         if self.pause_survivors {
-            // From the poll that sends a pause, its answers, the next tick and
-            // that poll's status calls must fit. Each value is at most 1 day.
-            let first_look = self.call_timeout * 2 + self.poll_interval;
+            // The clock starts when the poll that sends a pause starts. That
+            // poll's status calls, the pause's answers, the next tick and the
+            // next poll's status calls must fit. Each value is at most 1 day.
+            let first_look = self.call_timeout * 3 + self.poll_interval;
             ensure!(
                 self.pause_deadline > first_look,
-                "--pause-deadline must be longer than twice --call-timeout plus --poll-interval ({}), or it can run out before a status poll shows a paused survivor",
+                "--pause-deadline must be longer than 3 times --call-timeout plus --poll-interval ({}), or it can run out before a status poll shows a paused survivor",
                 humantime::format_duration(first_look)
             );
             ensure!(
@@ -596,16 +597,17 @@ mod tests {
         let both = parse(&[&short_deadline[..], &["--pause-deadline", "50s"]].concat()).unwrap();
         assert!(both.members().is_ok());
 
-        // It must outlast the pause's answers, the next tick and that poll's
-        // status calls: 2 s + 500 ms + 2 s by default.
-        for short in ["4s", "4500ms"] {
+        // It must outlast the status calls of the poll that sends a pause, the
+        // pause's answers, the next tick and the next poll's status calls:
+        // 2 s + 2 s + 500 ms + 2 s by default.
+        for short in ["6s", "6500ms"] {
             let error = members_error(&[&pausing[..], &["--pause-deadline", short]].concat());
             assert!(
-                error.contains("must be longer than twice --call-timeout plus --poll-interval"),
+                error.contains("must be longer than 3 times --call-timeout plus --poll-interval"),
                 "{short}: {error}"
             );
         }
-        let just = parse(&[&pausing[..], &["--pause-deadline", "4501ms"]].concat()).unwrap();
+        let just = parse(&[&pausing[..], &["--pause-deadline", "6501ms"]].concat()).unwrap();
         assert!(just.members().is_ok());
 
         // Positive and at most 1 day, as every duration, with or without
