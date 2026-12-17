@@ -84,7 +84,7 @@ async fn unary_stream_503_logs_numeric_status() {
             Backend::Internal,
             StatusCode::INTERNAL_SERVER_ERROR,
             "ERROR",
-            "internal server error",
+            "Internal server error",
         ),
     ] {
         let error = ErrorEngine(vec![kind], true).error();
