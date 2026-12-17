@@ -13,10 +13,11 @@ import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import torch
+from vllm.config import KVTransferConfig
 from vllm.v1.engine.exceptions import EngineGenerateError
 
 import dynamo.llm as dynamo_llm
@@ -38,6 +39,7 @@ from dynamo.vllm.args import (
 from dynamo.vllm.constants import DisaggregationMode
 from dynamo.vllm.handlers import _translate_vllm_client_errors
 from dynamo.vllm.headless import build_headless_namespace
+from dynamo.vllm.state_agent import StateAgentSettings, state_agent_settings
 from dynamo.vllm.tests.conftest import make_cli_args_fixture
 
 # Get path relative to this test file
@@ -413,6 +415,18 @@ def test_pd_connector_importable_from_module_path():
     assert module.PdConnector.__name__ == "PdConnector"
 
 
+def _pd_connector_children(*classes):
+    """Stand in for MultiConnector.__init__: mocked children plus the
+    per-request state the real initializer sets up."""
+
+    def init(self, vllm_config, role, kv_cache_config):
+        self._connectors = [Mock(spec=cls) for cls in classes]
+        self._requests_to_connector = {}
+        self._extra_async_saves = {}
+
+    return init
+
+
 @pytest.mark.parametrize("offload", ["_LMCacheConnectorV1", "_FlexKVConnectorV1"])
 def test_pd_connector_checks_connector_order(monkeypatch, offload):
     """Test PdConnector takes LMCache or FlexKV first and NIXL second."""
@@ -421,22 +435,104 @@ def test_pd_connector_checks_connector_order(monkeypatch, offload):
     if offload_cls is None:
         pytest.skip(f"{offload} is not available in this vLLM build")
 
-    def children(*classes):
-        def init(self, vllm_config, role, kv_cache_config):
-            self._connectors = [Mock(spec=cls) for cls in classes]
-
-        return init
-
     monkeypatch.setattr(
-        pd.MultiConnector, "__init__", children(offload_cls, pd.NixlConnector)
+        pd.MultiConnector,
+        "__init__",
+        _pd_connector_children(offload_cls, pd.NixlConnector),
     )
     pd.PdConnector(vllm_config=None, role=None, kv_cache_config=None)
 
     monkeypatch.setattr(
-        pd.MultiConnector, "__init__", children(pd.NixlConnector, offload_cls)
+        pd.MultiConnector,
+        "__init__",
+        _pd_connector_children(pd.NixlConnector, offload_cls),
     )
     with pytest.raises(TypeError, match="first connector"):
         pd.PdConnector(vllm_config=None, role=None, kv_cache_config=None)
+
+
+@pytest.mark.parametrize("offload", ["_LMCacheConnectorV1", "_FlexKVConnectorV1"])
+def test_pd_connector_records_offload_hits(monkeypatch, offload):
+    """Test PdConnector records the offloading child as the owner of each hit,
+    so the scheduler's get_loaded_kv_cache_group_ids lookup finds it."""
+    pd = importlib.import_module("dynamo.vllm.pd_connector")
+    offload_cls = getattr(pd, offload)
+    if offload_cls is None:
+        pytest.skip(f"{offload} is not available in this vLLM build")
+
+    monkeypatch.setattr(
+        pd.MultiConnector,
+        "__init__",
+        _pd_connector_children(offload_cls, pd.NixlConnector),
+    )
+    connector = pd.PdConnector(vllm_config=None, role=None, kv_cache_config=None)
+    offload_child, nixl_child = connector._connectors
+
+    matches = {
+        "hit-async": (512, True),
+        "hit-sync": (256, False),
+        "miss": (0, False),
+        "pending": (None, False),
+    }
+    requests = {rid: SimpleNamespace(request_id=rid) for rid in matches}
+    offload_child.get_num_new_matched_tokens.side_effect = (
+        lambda request, num_computed_tokens: matches[request.request_id]
+    )
+
+    for i, (rid, request) in enumerate(requests.items()):
+        num_computed_tokens = 16 * i
+        assert (
+            connector.get_num_new_matched_tokens(request, num_computed_tokens)
+            == matches[rid]
+        )
+        offload_child.get_num_new_matched_tokens.assert_called_with(
+            request, num_computed_tokens
+        )
+    nixl_child.get_num_new_matched_tokens.assert_not_called()
+    assert connector._requests_to_connector == {"hit-async": 0, "hit-sync": 0}
+
+    matches["pending"] = (128, True)
+    connector.get_num_new_matched_tokens(requests["pending"], 0)
+    assert connector._requests_to_connector == {
+        "hit-async": 0,
+        "hit-sync": 0,
+        "pending": 0,
+    }
+
+    group_ids = {"hit-async": (0,), "hit-sync": (0, 1), "pending": (1,)}
+    offload_child.get_loaded_kv_cache_group_ids.side_effect = lambda request: group_ids[
+        request.request_id
+    ]
+    for rid, expected in group_ids.items():
+        assert connector.get_loaded_kv_cache_group_ids(requests[rid]) == expected
+    nixl_child.get_loaded_kv_cache_group_ids.assert_not_called()
+
+    # Cache-hit sources come from the offloading child, per request, instead
+    # of the base connector's EXTERNAL_UNSPECIFIED fallback. CacheHitSource is
+    # a StrEnum, so its values stand in for the members.
+    hit_sources = {
+        "hit-async": {"host": 384, "disk": 128},
+        "hit-sync": {"host": 256},
+        "pending": {"disk": 128},
+    }
+    offload_child.get_external_cache_hit_sources.side_effect = (
+        lambda request, num_external_tokens: hit_sources[request.request_id]
+    )
+    for rid, expected in hit_sources.items():
+        num_external_tokens = sum(expected.values())
+        assert (
+            connector.get_external_cache_hit_sources(requests[rid], num_external_tokens)
+            == expected
+        )
+        offload_child.get_external_cache_hit_sources.assert_called_with(
+            requests[rid], num_external_tokens
+        )
+    nixl_child.get_external_cache_hit_sources.assert_not_called()
+
+    for child in connector._connectors:
+        child.request_finished.return_value = (False, None)
+    connector.request_finished(requests["hit-async"], [])
+    assert connector._requests_to_connector == {"hit-sync": 0, "pending": 0}
 
 
 # _uses_nixl_connector / _reject_dynamo_connector tests
@@ -843,12 +939,131 @@ def test_kv_event_publisher_receives_video_token_id(monkeypatch):
     )
 
     publishers = vllm_main.setup_kv_event_publisher(
-        config, SimpleNamespace(), SimpleNamespace()
+        config, SimpleNamespace(), SimpleNamespace(num_hash_lookahead_tokens=0)
     )
 
     assert publishers is not None and len(publishers) == 1
     assert publisher.call_args.kwargs["image_token_id"] == 100
     assert publisher.call_args.kwargs["video_token_id"] == 200
+
+
+@pytest.mark.parametrize(
+    ("vllm_config", "expected"),
+    [
+        # vLLM 0.35 under MTP with three speculative tokens.
+        (SimpleNamespace(num_hash_lookahead_tokens=3), 3),
+        (SimpleNamespace(num_hash_lookahead_tokens=0), 0),
+    ],
+)
+def test_kv_event_publisher_receives_hash_lookahead(monkeypatch, vllm_config, expected):
+    """The publisher drops stores whose lookahead differs from this value, so
+    it must be the lookahead vLLM hashes with."""
+    vllm_main = _load_vllm_main()
+    publisher = Mock()
+    monkeypatch.setattr(vllm_main, "KvEventPublisher", publisher)
+    monkeypatch.setattr(vllm_main, "get_dp_range_for_worker", lambda _: (0, 1))
+    monkeypatch.setattr(vllm_main, "get_configured_kv_event_block_size", lambda _: 16)
+    monkeypatch.setattr(vllm_main, "_resolve_image_token_id", lambda *_: None)
+    monkeypatch.setattr(vllm_main, "_resolve_video_token_id", lambda _: None)
+    monkeypatch.setattr(
+        vllm_main.ZmqEventPublisher,
+        "offset_endpoint_port",
+        lambda endpoint, data_parallel_rank: endpoint,
+    )
+    config = SimpleNamespace(
+        engine_args=SimpleNamespace(
+            enable_prefix_caching=True,
+            kv_events_config=SimpleNamespace(
+                enable_kv_cache_events=True,
+                endpoint="tcp://*:5557",
+            ),
+        ),
+        enable_local_indexer=True,
+        kv_state_endpoint=None,
+    )
+
+    publishers = vllm_main.setup_kv_event_publisher(
+        config, SimpleNamespace(), vllm_config
+    )
+
+    assert publishers is not None and len(publishers) == 1
+    assert publisher.call_args.kwargs["hash_lookahead_tokens"] == expected
+
+
+_SELF_DESCRIBING = {"cpu_bytes_to_use": 1, "self_describing_kv_events": True}
+
+
+@pytest.mark.parametrize(
+    ("kv_connector", "extra_config", "warns"),
+    [
+        # What --kv-offloading-backend native builds.
+        ("OffloadingConnector", {"cpu_bytes_to_use": 1}, True),
+        ("OffloadingConnector", None, True),
+        ("OffloadingConnector", _SELF_DESCRIBING, False),
+        (
+            "MultiConnector",
+            {
+                "connectors": [
+                    {"kv_connector": "NixlConnector"},
+                    {"kv_connector": "OffloadingConnector"},
+                ]
+            },
+            True,
+        ),
+        (
+            "PdConnector",
+            {
+                "connectors": [
+                    {"kv_connector": "NixlConnector"},
+                    {
+                        "kv_connector": "OffloadingConnector",
+                        "kv_connector_extra_config": _SELF_DESCRIBING,
+                    },
+                ]
+            },
+            False,
+        ),
+        ("NixlConnector", None, False),
+        (None, None, False),
+    ],
+)
+def test_warns_when_offloaded_kv_is_invisible_to_router(
+    caplog, kv_connector, extra_config, warns
+):
+    vllm_main = _load_vllm_main()
+    vllm_config = _make_engine_cfg(kv_connector, extra_config)
+
+    with caplog.at_level(logging.WARNING, logger=vllm_main.logger.name):
+        vllm_main._warn_if_offloaded_kv_is_invisible_to_router(vllm_config)
+
+    assert ("self_describing_kv_events" in caplog.text) is warns
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("self_describing", [False, True])
+async def test_state_agent_setup_warns_when_offloaded_kv_is_invisible(
+    monkeypatch, caplog, self_describing
+):
+    vllm_main = _load_vllm_main()
+    monkeypatch.setattr(
+        vllm_main, "start_attachment_owner", AsyncMock(return_value=object())
+    )
+    monkeypatch.setattr(vllm_main, "_resolve_image_token_id", lambda *_: None)
+    monkeypatch.setattr(
+        vllm_main,
+        "_worker_topology_config",
+        lambda: SimpleNamespace(topology_domains={}),
+    )
+    config = SimpleNamespace()
+    endpoint = SimpleNamespace()
+    vllm_config = _make_engine_cfg(
+        "OffloadingConnector", {"self_describing_kv_events": self_describing}
+    )
+
+    with caplog.at_level(logging.WARNING, logger=vllm_main.logger.name):
+        await vllm_main.setup_kv_state_attachment_owner(config, endpoint, vllm_config)
+
+    assert ("self_describing_kv_events" in caplog.text) is not self_describing
 
 
 def _hybrid_vllm_config() -> SimpleNamespace:
@@ -867,6 +1082,7 @@ def _hybrid_vllm_config() -> SimpleNamespace:
         ),
         speculative_config=None,
         kv_transfer_config=None,
+        num_hash_lookahead_tokens=0,
         additional_config={
             "dynamo_kv_event_block_size": unit,
             "dynamo_kv_cache_groups": [
@@ -1002,6 +1218,123 @@ def test_should_register_model_fetch_weights_for_default_load_format():
     assert should_register_model_ignore_weights(config) is False
 
 
+class _FakeModelConfig:
+    architecture = "Qwen3ForCausalLM"
+    runner_type = "generate"
+    logprobs_mode = "raw_logprobs"
+    is_encoder_decoder = False
+    is_diffusion = False
+    is_moe = False
+    model_impl = "auto"
+    model_class_overrides = None
+    convert_type = "none"
+    max_model_len = 2048
+
+    def get_diff_sampling_param(self):
+        return {"temperature": 0.7}
+
+
+class _FakeEngineArgs:
+    enable_log_requests = False
+    enable_lora = False
+    disable_log_stats = True
+    load_format = "modelexpress"
+
+    def __init__(self, vllm_config, order):
+        self.kv_transfer_config = vllm_config.kv_transfer_config
+        self._vllm_config = vllm_config
+        self._order = order
+
+    def create_model_config(self):
+        raise AssertionError("setup_vllm_engine must not create ModelConfig twice")
+
+    def create_engine_config(self, usage_context):
+        self._order.append("create_engine_config")
+        return self._vllm_config
+
+
+class _FakeMetrics:
+    def __init__(self, **_kwargs):
+        pass
+
+    def set_model_load_time(self, _load_time):
+        pass
+
+
+def _engine_setup(monkeypatch, tmp_path, *, kv_transfer_config=None, dp_size=1):
+    """Fake the resolved config and the engine factory around setup_vllm_engine.
+
+    The factory records "engine_factory" in ``order`` and the vLLM config it
+    receives in ``engine_vllm_configs``.
+    """
+    vllm_main = _load_vllm_main()
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
+    monkeypatch.setenv("VLLM_NO_USAGE_STATS", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    # Isolate NIXL env so allow_nixl_telemetry_capture() cannot leak into later tests.
+    for var in (
+        "NIXL_TELEMETRY_ENABLE",
+        "NIXL_TELEMETRY_EXPORTER",
+        "NIXL_TELEMETRY_DIR",
+        "NIXL_TELEMETRY_PROMETHEUS_PORT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    order = []
+    engine_vllm_configs = []
+    vllm_config = SimpleNamespace(
+        additional_config={},
+        cache_config=SimpleNamespace(block_size=None),
+        model_config=_FakeModelConfig(),
+        structured_outputs_config=SimpleNamespace(backend="xgrammar"),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=1, scheduler_cls=None, async_scheduling=False
+        ),
+        parallel_config=SimpleNamespace(data_parallel_size=dp_size),
+        lora_config=None,
+        speculative_config=None,
+        kv_transfer_config=kv_transfer_config,
+        ec_transfer_config=None,
+    )
+
+    def from_vllm_config(vllm_config, **_kwargs):
+        order.append("engine_factory")
+        engine_vllm_configs.append(vllm_config)
+        return SimpleNamespace(vllm_config=vllm_config)
+
+    monkeypatch.setattr(vllm_main, "setup_multiprocess_prometheus", lambda: None)
+    monkeypatch.setattr(vllm_main, "LLMBackendMetrics", _FakeMetrics)
+    monkeypatch.setattr(
+        vllm_main, "AsyncLLM", SimpleNamespace(from_vllm_config=from_vllm_config)
+    )
+    monkeypatch.setattr(
+        vllm_main,
+        "get_engine_cache_info",
+        lambda _engine: {"block_size": 16},
+    )
+    config = SimpleNamespace(
+        component="backend",
+        namespace="dynamo",
+        engine_args=_FakeEngineArgs(vllm_config, order),
+        embedding_worker=False,
+        embedding_worker_processes=1,
+        systemone_serial=False,
+        dyn_tool_call_parser=None,
+        dyn_reasoning_parser=None,
+        gms_shadow_mode=False,
+        multimodal_embedding_cache_capacity_gb=0,
+        route_to_encoder=False,
+        served_model_name="Qwen/Qwen3-0.6B",
+    )
+    return SimpleNamespace(
+        main=vllm_main,
+        vllm_config=vllm_config,
+        config=config,
+        order=order,
+        engine_vllm_configs=engine_vllm_configs,
+    )
+
+
 @pytest.mark.parametrize(
     "shared_embedding, qualification, benchmark_enabled, dp_size, is_moe, rejects_benchmark",
     [
@@ -1033,76 +1366,18 @@ def test_setup_vllm_engine_validates_resolved_config_before_factory(
     is_moe,
     rejects_benchmark,
 ):
-    from dynamo.vllm import main as vllm_main
-
-    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
-    monkeypatch.setenv("VLLM_NO_USAGE_STATS", "1")
-    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-    order = []
-
-    # Isolate NIXL env so allow_nixl_telemetry_capture() cannot leak into later tests.
-    for var in (
-        "NIXL_TELEMETRY_ENABLE",
-        "NIXL_TELEMETRY_EXPORTER",
-        "NIXL_TELEMETRY_DIR",
-        "NIXL_TELEMETRY_PROMETHEUS_PORT",
-    ):
-        monkeypatch.delenv(var, raising=False)
-
-    class FakeModelConfig:
-        architecture = "Qwen3ForCausalLM"
-        runner_type = "generate"
-        logprobs_mode = "raw_logprobs"
-        is_encoder_decoder = False
-        is_diffusion = False
-        model_impl = "auto"
-        model_class_overrides = None
-        convert_type = "none"
-        max_model_len = 2048
-
-        def get_diff_sampling_param(self):
-            return {"temperature": 0.7}
-
-    vllm_config = SimpleNamespace(
-        additional_config={},
-        cache_config=SimpleNamespace(block_size=None),
-        model_config=FakeModelConfig(),
-        structured_outputs_config=SimpleNamespace(backend="xgrammar"),
-        scheduler_config=SimpleNamespace(
-            max_num_seqs=1, scheduler_cls=None, async_scheduling=False
-        ),
-        parallel_config=SimpleNamespace(data_parallel_size=dp_size),
-        lora_config=None,
-        speculative_config=None,
-        kv_transfer_config=None,
-        ec_transfer_config=None,
+    setup = _engine_setup(monkeypatch, tmp_path, dp_size=dp_size)
+    vllm_main, vllm_config, config, order = (
+        setup.main,
+        setup.vllm_config,
+        setup.config,
+        setup.order,
     )
     vllm_config.model_config.is_moe = is_moe
 
-    class FakeEngineArgs:
-        enable_log_requests = False
-        enable_lora = False
-        disable_log_stats = True
-        load_format = "modelexpress"
-
-        def create_model_config(self):
-            raise AssertionError("setup_vllm_engine must not create ModelConfig twice")
-
-        def create_engine_config(self, usage_context):
-            order.append("create_engine_config")
-            return vllm_config
-
-    engine_client = SimpleNamespace(vllm_config=vllm_config)
-
-    class FakeAsyncLLM:
-        @staticmethod
-        def from_vllm_config(**_kwargs):
-            order.append("engine_factory")
-            return engine_client
-
     def create_shared_engine(**_kwargs):
         order.append("shared_engine_factory")
-        return engine_client, vllm_config, None
+        return SimpleNamespace(vllm_config=vllm_config), vllm_config, None
 
     runtime_condition = decisions._unqualified_runtime_condition
 
@@ -1118,39 +1393,13 @@ def test_setup_vllm_engine_validates_resolved_config_before_factory(
     elif qualification == "scheduler":
         vllm_config.scheduler_config.scheduler_cls = "custom.Scheduler"
 
-    class FakeMetrics:
-        def __init__(self, **_kwargs):
-            pass
-
-        def set_model_load_time(self, _load_time):
-            pass
-
-    monkeypatch.setattr(vllm_main, "setup_multiprocess_prometheus", lambda: None)
-    monkeypatch.setattr(vllm_main, "LLMBackendMetrics", FakeMetrics)
-    monkeypatch.setattr(vllm_main, "AsyncLLM", FakeAsyncLLM)
     monkeypatch.setattr(
         vllm_main, "create_shared_embedding_engine_client", create_shared_engine
     )
-    monkeypatch.setattr(
-        vllm_main,
-        "get_engine_cache_info",
-        lambda _engine: {"block_size": 16},
-    )
 
-    config = SimpleNamespace(
-        component="backend",
-        namespace="dynamo",
-        engine_args=FakeEngineArgs(),
-        embedding_worker=shared_embedding,
-        embedding_worker_processes=2 if shared_embedding else 1,
-        systemone_serial=qualification != "disabled",
-        dyn_tool_call_parser=None,
-        dyn_reasoning_parser=None,
-        gms_shadow_mode=False,
-        multimodal_embedding_cache_capacity_gb=0,
-        route_to_encoder=False,
-        served_model_name="Qwen/Qwen3-0.6B",
-    )
+    config.embedding_worker = shared_embedding
+    config.embedding_worker_processes = 2 if shared_embedding else 1
+    config.systemone_serial = qualification != "disabled"
     if benchmark_enabled:
         config._benchmark_additional_config = {"mode": "agg"}
 
@@ -1183,6 +1432,36 @@ def test_setup_vllm_engine_validates_resolved_config_before_factory(
             if qualification == "disabled"
             else ["create_engine_config", "qualify", factory_name]
         )
+
+
+def test_setup_vllm_engine_gives_vllm_no_state_agent_section(monkeypatch, tmp_path):
+    """vLLM's OffloadingConnector rejects top-level extra-config keys that it
+    does not declare, so the engine must not get dynamo_state_agent. Dynamo's
+    own engine args keep the section for the state agent."""
+    owner = f"{'01' * 16}:{'02' * 16}/{'03' * 8}/{'a' * 32}"
+    transfer = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 1 << 30,
+            "dynamo_state_agent": {
+                "raw_advertise_host": "worker-a.example",
+                "cache_owner_ids": {"0": owner},
+            },
+        },
+    )
+    setup = _engine_setup(monkeypatch, tmp_path, kv_transfer_config=transfer)
+
+    setup.main.setup_vllm_engine(setup.config)
+
+    [engine_vllm_config] = setup.engine_vllm_configs
+    given = engine_vllm_config.kv_transfer_config
+    assert given.kv_connector_extra_config == {"cpu_bytes_to_use": 1 << 30}
+    assert given.kv_connector == "OffloadingConnector"
+    assert given.engine_id == transfer.engine_id
+    assert state_agent_settings(setup.config) == StateAgentSettings(
+        "worker-a.example", {0: owner}
+    )
 
 
 # --disaggregation-mode tests
@@ -2566,18 +2845,20 @@ class TestForwardPassMetricsActivation:
         assert engine_cfg.scheduler_cls == "example.CustomScheduler"
         assert "InstrumentedScheduler will NOT be injected" in caplog.text
 
-    def test_trace_only_starts_relay_on_default_port(self, monkeypatch):
+    def test_trace_only_groups_worker_ranks_on_default_ports(self, monkeypatch):
         vllm_main = _load_vllm_main()
         monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
         monkeypatch.setattr(
-            vllm_main, "get_dp_range_for_worker", lambda _config: (0, 1)
+            vllm_main, "get_dp_range_for_worker", lambda _config: (4, 2)
         )
 
         constructed = []
 
         class FakeRelay:
-            def __init__(self, **kwargs):
-                constructed.append(kwargs)
+            @classmethod
+            def for_ranks(cls, endpoint, first_rank, sockets):
+                constructed.append((endpoint, first_rank, sockets))
+                return cls()
 
         monkeypatch.setattr(dynamo_llm, "FpmEventRelay", FakeRelay, raising=False)
         dynamo_cfg = _make_dynamo_config(fpm_trace=True)
@@ -2588,10 +2869,7 @@ class TestForwardPassMetricsActivation:
         assert relays is not None
         assert len(relays) == 1
         assert constructed == [
-            {
-                "endpoint": endpoint,
-                "zmq_endpoint": "tcp://127.0.0.1:20380",
-            }
+            (endpoint, 4, ["tcp://127.0.0.1:20384", "tcp://127.0.0.1:20385"])
         ]
 
     @pytest.mark.parametrize(
@@ -3310,6 +3588,7 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
         ),
     )
     vllm_config = Mock(lora_config=None, model_config=Mock(max_model_len=2048))
+    vllm_config.num_hash_lookahead_tokens = 0
 
     await vllm_main.register_vllm_model(
         dynamo_llm.ModelInput.Tokens,
