@@ -811,7 +811,7 @@ impl AddressedPushRouter {
         context: &context::Context<()>,
         address: String,
         instance: Option<&Instance>,
-        request: Option<&T>,
+        request: Option<T>,
         input_stream: Option<crate::engine::DataStream<T>>,
         prologue_wait: PrologueWait,
     ) -> Result<ManyOut<U>, Error>
@@ -899,9 +899,12 @@ impl AddressedPushRouter {
             context,
             recv_registered.connection_info.clone(),
             send_registered.as_ref().map(|r| r.connection_info.clone()),
-            request,
+            request.as_ref(),
             payload_codec,
         )?;
+        // The frame carries the payload from here on. Holding the typed request through the
+        // send and the wait for the worker's prologue would keep a second copy of it.
+        drop(request);
         REQUEST_PLANE_QUEUE_SECONDS.observe(queue_start.elapsed().as_secs_f64());
 
         let tx_start = Instant::now();
@@ -1199,7 +1202,7 @@ where
                         &context,
                         address,
                         instance_info.as_ref(),
-                        Some(&request),
+                        Some(request),
                         None,
                         PrologueWait::Retained { acked },
                     )
@@ -1216,7 +1219,7 @@ where
             &context,
             address,
             instance_info.as_ref(),
-            Some(&request),
+            Some(request),
             None,
             prologue_wait,
         )
