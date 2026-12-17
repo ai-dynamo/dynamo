@@ -318,7 +318,7 @@ mod tests {
         let out = dir.path().join("out");
         let template = format!(
             "printf '%s|%s|%s' {{world}} \"$FT_CONTROLLER_REASON\" \"$FT_CONTROLLER_WORLD\" > {}",
-            out.display()
+            shell_quote(&out)
         );
         CommandEscalator::new(Some(template), Duration::from_secs(5))
             .escalate("w1", "no survivors; it's over")

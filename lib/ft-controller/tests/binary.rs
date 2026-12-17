@@ -41,6 +41,11 @@ fn base_args(world: &str, fake: &FakeWorld, ranks: &[u32]) -> Vec<String> {
     args
 }
 
+/// `path` as one POSIX shell word, whatever characters it holds.
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
+
 /// Starts the binary with its log in `log`.
 fn spawn(args: &[String], log: &Path) -> (Child, Lines<BufReader<ChildStdout>>) {
     let mut child = Command::new(BINARY)
@@ -107,8 +112,8 @@ async fn recovers_then_escalates_with_exit_code_3() {
         "3s".to_string(),
         "--escalate-cmd".to_string(),
         format!(
-            "printf '%s|%s' {{world}} \"$FT_CONTROLLER_REASON\" > '{}'",
-            marker.display()
+            "printf '%s|%s' {{world}} \"$FT_CONTROLLER_REASON\" > {}",
+            shell_quote(&marker)
         ),
     ]);
     let (mut child, mut lines) = spawn(&args, &log);
