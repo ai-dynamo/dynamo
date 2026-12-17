@@ -733,6 +733,7 @@ impl LLMEngine for SglangEngine {
                                 break;
                             }
                             Err(status) => {
+                                let status = dynamo_backend_common::transport::v14::response_status(status, max_message_size);
                                 yield Err(client::stream_status_to_dynamo("Generate", status));
                                 break;
                             }

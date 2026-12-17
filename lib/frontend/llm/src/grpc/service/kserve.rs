@@ -803,19 +803,9 @@ impl GrpcInferenceService for KserveTransport {
                 let Some(request) = request else {
                     break;
                 };
-                let request = match request {
-                    Err(e) => {
-                        tracing::error!("Unexpected gRPC failed to read request: {}", e);
-                        yield ModelStreamInferResponse {
-                            error_message: e.to_string(),
-                            infer_response: None
-                        };
-                        continue;
-                    }
-                    Ok(request) => {
-                        request
-                    }
-                };
+                // A decode error can leave the rejected body unread. Polling again
+                // would interpret those bytes as the next gRPC frame header.
+                let request = request?;
 
                 // Each message is a new inference. A draining frontend takes none:
                 // the stream holds an in-flight permit, so serving on would keep
@@ -1723,6 +1713,27 @@ mod drain_tests {
             result.expect("large request should reach the engine");
         } else {
             assert_eq!(result.unwrap_err().code(), tonic::Code::OutOfRange);
+        }
+        if std::env::var(DYN_MAX_REQUEST_SIZE_MB).as_deref() == Ok("1") {
+            let mut oversized = infer_request();
+            oversized.inputs[0]
+                .contents
+                .as_mut()
+                .unwrap()
+                .bytes_contents[0] = vec![b'a'; 2 * 1024 * 1024];
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut replies = client
+                    .model_stream_infer(tokio_stream::iter([oversized, infer_request()]))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                let status = replies.message().await.unwrap_err();
+                assert_eq!(status.code(), tonic::Code::OutOfRange);
+                assert!(replies.message().await.unwrap().is_none());
+                assert_eq!(engine.started.available_permits(), 0);
+            })
+            .await
+            .expect("oversized stream must terminate after one rejection");
         }
         core.handle().lifecycle().shutdown_token().cancel();
         tokio::time::timeout(Duration::from_secs(5), server)

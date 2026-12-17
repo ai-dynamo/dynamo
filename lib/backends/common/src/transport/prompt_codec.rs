@@ -122,15 +122,9 @@ where
     F: PromptField,
     Resp: Message + Default + 'static,
 {
-    // A tonic encode failure resets the stream and looks like a disconnected
-    // worker. Reject the request before opening the RPC so it is never retried.
     let request = request.map(PreparedRequest::<F>::new);
-    let size = request.get_ref().encoded_len();
-    if size > max_message_size {
-        return Err(Status::invalid_argument(format!(
-            "request of {size} bytes exceeds the {max_message_size}-byte limit"
-        )));
-    }
+    crate::transport::check_encoded_size(request.get_ref().encoded_len(), max_message_size)
+        .map_err(Status::invalid_argument)?;
     let mut client = tonic::client::Grpc::new(channel)
         .max_decoding_message_size(max_message_size)
         .max_encoding_message_size(max_message_size);

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use dynamo_backend_common::error::{cannot_connect, connection_timeout, stream_incomplete};
 use dynamo_backend_common::transport::v14::{
-    GrpcChannelPool, status_to_dynamo, stream_status_to_dynamo,
+    GrpcChannelPool, response_status, status_to_dynamo, stream_status_to_dynamo,
 };
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, json_to_struct_v14};
 use dynamo_backend_common::{BackendError, DynamoError};
@@ -225,20 +225,23 @@ impl PrefillClient {
         &self,
         request: PrefillRequest,
     ) -> Result<PrefillOutcome, DynamoError> {
+        let request = build_request(request)?;
+        self.pool.check_request_size(&request)?;
         let mut client = pb::inference_client::InferenceClient::new(self.pool.next_channel())
             .max_encoding_message_size(self.pool.max_message_size())
             .max_decoding_message_size(self.pool.max_message_size());
         let mut stream = client
-            .generate_stream(build_request(request)?)
+            .generate_stream(request)
             .await
             .map(tonic_v14::Response::into_inner)
             .map_err(|status| stream_status_to_dynamo("GenerateStream", status))?;
         let mut outcome = OutcomeBuilder::default();
-        while let Some(response) = stream
-            .message()
-            .await
-            .map_err(|status| stream_status_to_dynamo("GenerateStream", status))?
-        {
+        while let Some(response) = stream.message().await.map_err(|status| {
+            stream_status_to_dynamo(
+                "GenerateStream",
+                response_status(status, self.pool.max_message_size()),
+            )
+        })? {
             outcome.push(response)?;
         }
         outcome.finish()

@@ -25,12 +25,7 @@ pub fn cancelled(message: impl Into<String>) -> DynamoError {
 }
 
 pub fn status_to_dynamo(rpc: &str, status: tonic::Status) -> DynamoError {
-    status_to_dynamo_parts(
-        rpc,
-        status.message(),
-        status.code(),
-        status.metadata().is_empty(),
-    )
+    status_to_dynamo_parts(rpc, status.message(), status.code())
 }
 
 #[cfg(feature = "tonic-v14")]
@@ -39,7 +34,6 @@ pub fn status_to_dynamo_v14(rpc: &str, status: tonic_v14::Status) -> DynamoError
         rpc,
         status.message(),
         tonic::Code::from_i32(status.code() as i32),
-        status.metadata().is_empty(),
     )
 }
 
@@ -90,24 +84,7 @@ fn disconnected(rpc: &str, message: &str, code: tonic::Code) -> DynamoError {
     )
 }
 
-fn status_to_dynamo_parts(
-    rpc: &str,
-    message: &str,
-    code: tonic::Code,
-    empty_metadata: bool,
-) -> DynamoError {
-    // Both tonic versions report local decode limits as OutOfRange without a
-    // distinct source. A server rejecting the request with the same diagnostic
-    // includes response headers (such as content-type) in the status metadata.
-    if code == tonic::Code::OutOfRange
-        && empty_metadata
-        && message.starts_with("Error, decoded message length too large:")
-    {
-        return backend_error(
-            BackendError::Unknown,
-            format!("{rpc}: {message} ({code:?})"),
-        );
-    }
+fn status_to_dynamo_parts(rpc: &str, message: &str, code: tonic::Code) -> DynamoError {
     let message = format!("{rpc}: {message} ({code:?})");
     if code == tonic::Code::Unimplemented {
         return typed(ErrorType::NotImplemented, message);

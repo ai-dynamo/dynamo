@@ -17,7 +17,7 @@ use sha2::Sha256;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use dynamo_backend_common::error::connection_timeout;
-use dynamo_backend_common::transport::v14::{GrpcChannelPool, is_broken_stream};
+use dynamo_backend_common::transport::v14::{GrpcChannelPool, is_broken_stream, response_status};
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
 use tonic::transport::Channel;
@@ -150,14 +150,16 @@ impl TrtllmClient {
         self.pool.next_channel()
     }
 
+    fn encoder_response_limit(&self) -> usize {
+        // Leave room for the request ID and protobuf envelope, not image payloads.
+        self.pool
+            .max_message_size()
+            .min(crate::encoder_handoff::MAX_ENCODER_HANDOFF_BYTES * 2)
+    }
+
     fn encoder(&self) -> EncoderClient<Channel> {
         EncoderClient::new(self.pool.next_channel())
-            // Leave room for the request ID and protobuf envelope, not image payloads.
-            .max_decoding_message_size(
-                self.pool
-                    .max_message_size()
-                    .min(crate::encoder_handoff::MAX_ENCODER_HANDOFF_BYTES * 2),
-            )
+            .max_decoding_message_size(self.encoder_response_limit())
             .max_encoding_message_size(self.pool.max_message_size())
     }
 
@@ -443,11 +445,17 @@ impl TrtllmClient {
         &self,
         request: pb::EncodeRequest,
     ) -> Result<pb::EncodeResponse, DynamoError> {
+        self.pool.check_request_size(&request)?;
         self.encoder()
             .encode(request)
             .await
             .map(tonic::Response::into_inner)
-            .map_err(|status| stream_status_to_dynamo("Encode", status))
+            .map_err(|status| {
+                stream_status_to_dynamo(
+                    "Encode",
+                    response_status(status, self.encoder_response_limit()),
+                )
+            })
     }
 
     pub(crate) async fn release_encoder_handoff(
