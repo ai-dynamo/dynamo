@@ -324,4 +324,4 @@ strip = false
 # DO NOT MERGE: builds against the local dynamo-multimodal integration branch
 # (DIS-3712). Replace with a pin bump once the crate release exists.
 [patch.crates-io]
-dynamo-multimodal = { path = "../crates-integration/multimodal" }
+dynamo-multimodal = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "5b95259a50b401f48a30ad6ea8f78e86e5f301d3" }
