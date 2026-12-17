@@ -3,7 +3,7 @@
 
 use serde::Deserialize;
 use serde::Serialize;
-use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::IgnoredAny;
 
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 
@@ -271,76 +271,7 @@ pub enum ExtraKeyItem {
     /// Any shape no other variant decodes: `nil`, a map, another list, or a
     /// msgpack extension. It decodes so one such key does not drop the batch, and
     /// its block folds.
-    Opaque(OpaqueExtraKey),
-}
-
-/// An extra key of a shape no other variant decodes. Only its tag is kept, for
-/// the warning that counts these keys.
-#[derive(Debug, Clone)]
-pub struct OpaqueExtraKey {
-    /// A list's first element when it is a string, which names most tagged keys;
-    /// otherwise the kind of value: `nil`, `seq`, `map` or `ext`.
-    pub(super) tag: String,
-}
-
-/// Longest tag kept for logging; longer tags are cut at a character boundary.
-const MAX_OPAQUE_TAG_LEN: usize = 64;
-
-impl<'de> Deserialize<'de> for OpaqueExtraKey {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let mut tag = deserializer.deserialize_any(OpaqueTagVisitor)?;
-        tag.truncate(tag.floor_char_boundary(MAX_OPAQUE_TAG_LEN));
-        Ok(Self { tag })
-    }
-}
-
-/// Reads an opaque key's tag and skips the rest of the value.
-struct OpaqueTagVisitor;
-
-impl<'de> Visitor<'de> for OpaqueTagVisitor {
-    type Value = String;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-        formatter.write_str("a msgpack nil, array, map or extension")
-    }
-
-    fn visit_unit<E: de::Error>(self) -> Result<String, E> {
-        Ok("nil".to_owned())
-    }
-
-    /// rmp-serde reads a msgpack extension as a newtype around `(type, data)`.
-    fn visit_newtype_struct<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<String, D::Error> {
-        IgnoredAny::deserialize(deserializer)?;
-        Ok("ext".to_owned())
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<String, A::Error> {
-        let tag = match seq.next_element()? {
-            Some(FirstElement::Text(text)) => text,
-            Some(FirstElement::Other(_)) | None => "seq".to_owned(),
-        };
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(tag)
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<String, A::Error> {
-        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok("map".to_owned())
-    }
-}
-
-/// The first element of an opaque sequence.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum FirstElement {
-    Text(#[serde(deserialize_with = "deserialize_text")] String),
-    Other(IgnoredAny),
+    Opaque(IgnoredAny),
 }
 
 fn deserialize_text<'de, D>(deserializer: D) -> Result<String, D::Error>

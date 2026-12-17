@@ -8,7 +8,7 @@ use dynamo_kv_hashing::multimodal::{
 };
 use dynamo_kv_hashing::{LocalBlockHash, compute_hash_v2};
 
-use super::types::{ExtraKeyItem, OpaqueExtraKey};
+use super::types::ExtraKeyItem;
 
 // Must match _DYNAMO_CACHE_SALT_PREFIX in components/src/dynamo/vllm/handlers.py.
 pub const DYNAMO_CACHE_SALT_PREFIX: &str = "dynamo-cache-salt:";
@@ -104,8 +104,8 @@ fn has_unmapped_key(
             | ExtraKeyItem::Unsigned(_)
             | ExtraKeyItem::Float(_)
             | ExtraKeyItem::Bool(_) => true,
-            ExtraKeyItem::Opaque(key) => {
-                warn_unrecognized_key(key);
+            ExtraKeyItem::Opaque(_) => {
+                warn_unrecognized_key();
                 true
             }
             ExtraKeyItem::HashWithSignedOffset(_)
@@ -142,10 +142,9 @@ fn count_for_warning(counter: &AtomicU64) -> Option<u64> {
     count.is_power_of_two().then_some(count)
 }
 
-fn warn_unrecognized_key(key: &OpaqueExtraKey) {
+fn warn_unrecognized_key() {
     if let Some(count) = count_for_warning(&UNRECOGNIZED_KEYS) {
         tracing::warn!(
-            tag = key.tag.as_str(),
             unrecognized_keys = count,
             "Unrecognized KV event extra key: blocks that carry it do not match requests"
         );
