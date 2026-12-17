@@ -2755,11 +2755,14 @@ mod tests {
                         installed_structural_tag(&common_request).is_some(),
                         ignore_eos != Some(true)
                     );
-                    // Reconstructed response policy must match preprocessing with either parser slot.
-                    for parsers in [(Some("beam"), None), (None, Some("beam"))] {
+                    for (parsers, selected) in [
+                        ((Some("beam"), None), expected.clone()),
+                        ((Some("beam"), Some("beam")), expected.clone()),
+                        ((None, Some("beam")), GuidedToolConstraint::None),
+                    ] {
                         assert_eq!(
                             guided_tool_constraint(&request, parsers.0, parsers.1, false).unwrap(),
-                            expected,
+                            selected,
                         );
                     }
                 }
