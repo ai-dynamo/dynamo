@@ -161,11 +161,14 @@ SGLang workers expose operational endpoints via Dynamo's system server:
 
 ### Weight Checksums
 
-The route is available on Python SGLang text and multimodal workers (aggregated, prefill, and decode), embedding workers, and rerank workers when their tokenizer manager supports weight checks. Standalone multimodal encoders do not expose it.
+The `/engine/control/weights_checker` route is available on Python SGLang text and multimodal workers (aggregated, prefill, and decode), embedding workers, and rerank workers when their tokenizer manager supports weight checks. Standalone multimodal encoders do not expose it.
+
+Set `DYN_SYSTEM_PORT=8081` when starting the worker. The system server is disabled by default.
 
 Send a POST request to each worker's system port after loading weights and before serving traffic. Keep weights resident and avoid concurrent updates. For example, compare a local checkpoint load with a ModelExpress load:
 
 ```bash
+WORKER_URL=http://localhost:8081
 curl --fail-with-body -sS "$WORKER_URL/engine/control/weights_checker" \
   -H 'Content-Type: application/json' -d '{"action":"raw_checksum"}'
 ```
