@@ -149,26 +149,6 @@ impl Inner {
                     .pool_views(&pool.id)
                     .any(|(_, view)| view.ready_for(&pool.model))
         });
-        // A model that a known pool serves but no routable pool does is
-        // unready, not unserved: the model discovery lists for a pool still
-        // waiting, or one a live Relay view reports, ready or not.
-        let routable = pools
-            .iter()
-            .map(|pool| pool.model.as_str())
-            .collect::<HashSet<_>>();
-        let reported = discovery.pools().iter().flat_map(|pool| {
-            views
-                .pool_views(&pool.id)
-                .flat_map(|(_, view)| view.state.reported_models())
-                .map(String::as_str)
-        });
-        let unready = held
-            .iter()
-            .map(|pool| pool.model.as_str())
-            .chain(reported)
-            .filter(|model| !model.is_empty() && !routable.contains(model))
-            .map(str::to_owned)
-            .collect();
         // Until a pool reports, this replica cannot know what it serves.
         let now = Instant::now();
         let mut awaiting = self.awaiting.lock();
@@ -184,6 +164,15 @@ impl Inner {
         for pool in silent {
             awaiting.entry(pool.clone()).or_insert(now);
         }
+        // A pool with no view for AWAIT_REPORT stops holding its own model
+        // too, so a Relay that never connects does not mean retry forever.
+        // A live view reporting the model not ready holds it without limit:
+        // its workers are still loading.
+        let given_up = awaiting
+            .iter()
+            .filter(|(_, since)| **since + AWAIT_REPORT <= now)
+            .map(|(pool, _)| pool.clone())
+            .collect::<HashSet<_>>();
         let deadline = awaiting
             .values()
             .map(|since| *since + AWAIT_REPORT)
@@ -195,6 +184,39 @@ impl Inner {
             *current = deadline;
             changed
         });
+        // A model that a known pool serves but no routable pool does is
+        // unready, not unserved: the model discovery lists for a pool still
+        // waiting, or one a live Relay view reports, ready or not. A name some
+        // view reports ready, such as an alias or adapter of a routable
+        // model, is never unready: no later report will make it routable.
+        let (known, views) = (discovery.pools(), &*views);
+        let states = move || {
+            known
+                .iter()
+                .flat_map(move |pool| views.pool_views(&pool.id))
+                .map(|(_, view)| &view.state)
+        };
+        let ready = pools
+            .iter()
+            .map(|pool| pool.model.as_str())
+            .chain(
+                states()
+                    .flat_map(|state| state.ready_models())
+                    .map(String::as_str),
+            )
+            .collect::<HashSet<_>>();
+        let unready = held
+            .iter()
+            .filter(|pool| !given_up.contains(&pool.id))
+            .map(|pool| pool.model.as_str())
+            .chain(
+                states()
+                    .flat_map(|state| state.reported_models())
+                    .map(String::as_str),
+            )
+            .filter(|model| !model.is_empty() && !ready.contains(model))
+            .map(str::to_owned)
+            .collect();
         let next = PoolSnapshot::with_unready(pools.into_iter().cloned().collect(), unready)
             .awaiting_reports(deadline.is_some());
         self.snapshot.send_if_modified(|current| {
@@ -537,7 +559,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_pool_that_never_reports_stops_holding_unknown_models() {
+    async fn a_pool_that_never_reports_stops_holding_any_model() {
         let key = PoolKey::new("east", "dynamo", "blue").unwrap();
         let blue = Pool::new(
             &key,
@@ -545,6 +567,7 @@ mod tests {
             "east",
             vec!["http://blue:8000".parse().unwrap()],
         );
+        let pool = blue.id.clone();
         let (_sender, candidates) = watch::channel(Arc::new(PoolSnapshot::new(vec![blue])));
         let cancel = CancellationToken::new();
         let catalog = RelayGatedPoolCatalog::new(candidates, cancel.clone());
@@ -552,10 +575,61 @@ mod tests {
         assert!(current.borrow().is_unready("ghost"));
         tokio::time::sleep(AWAIT_REPORT - Duration::from_millis(1)).await;
         assert!(current.borrow().is_unready("ghost"));
+        assert!(current.borrow().is_unready("model"));
         tokio::time::sleep(Duration::from_millis(2)).await;
         assert!(!current.borrow().is_unready("ghost"));
-        // Discovery still lists the pool for its model.
+        // Discovery still lists the pool, but its Relay never came.
+        assert!(!current.borrow().is_unready("model"));
+
+        // A live Relay reporting the model not ready holds it without limit.
+        let mut view = catalog.open(RelaySourceKey {
+            pool: pool.clone(),
+            service: pool.to_string(),
+            replica: "1".into(),
+        });
+        view.replace_state_snapshot(0, Some(state(1, false)))
+            .unwrap();
+        tokio::time::sleep(AWAIT_REPORT * 3).await;
         assert!(current.borrow().is_unready("model"));
+
+        // Losing that view starts a new wait.
+        drop(view);
+        assert!(current.borrow().is_unready("model"));
+        tokio::time::sleep(AWAIT_REPORT + Duration::from_millis(1)).await;
+        assert!(!current.borrow().is_unready("model"));
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn an_alias_a_relay_reports_ready_is_never_unready() {
+        let key = PoolKey::new("east", "dynamo", "blue").unwrap();
+        let blue = Pool::new(
+            &key,
+            "qwen-canonical",
+            "east",
+            vec!["http://blue:8000".parse().unwrap()],
+        );
+        let pool = blue.id.clone();
+        let (_sender, candidates) = watch::channel(Arc::new(PoolSnapshot::new(vec![blue])));
+        let cancel = CancellationToken::new();
+        let catalog = RelayGatedPoolCatalog::new(candidates, cancel.clone());
+        let current = catalog.subscribe();
+        let mut view = catalog.open(RelaySourceKey {
+            pool: pool.clone(),
+            service: pool.to_string(),
+            replica: "1".into(),
+        });
+        // The fixture's catalog registers "qwen" as an alias of the model.
+        let state = |ready| loaded_state(super::fixtures::state(ready, 1, 1, 10));
+        view.replace_state_snapshot(0, Some(state(false))).unwrap();
+        assert!(current.borrow().is_unready("qwen-canonical"));
+        assert!(current.borrow().is_unready("qwen"));
+        view.upsert_state(1, state(true)).unwrap();
+        assert_eq!(current.borrow().pools().len(), 1);
+        assert!(!current.borrow().is_unready("qwen-canonical"));
+        // Only the canonical model routes, so the ready alias is unserved
+        // (404); no later report would let a 503 retry succeed.
+        assert!(!current.borrow().is_unready("qwen"));
         cancel.cancel();
     }
 
