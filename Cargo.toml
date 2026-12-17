@@ -96,7 +96,7 @@ keywords = ["llm", "genai", "inference", "nvidia", "distributed"]
 dynamo-router-policies = { path = "lib/router/plugins/builtin", version = "1.8.0" }
 dynamo-generate-format = { path = "lib/frontend/generate-format", version = "1.8.0" }
 dynamo-generate-format-catalog = { path = "lib/frontend/generate-format-catalog", version = "1.8.0" }
-# Published separately by https://github.com/ai-dynamo/aisimulate.
+# Published separately by https://github.com/ai-dynamo/aisim.
 aisim-core = { version = "=0.15.0" }
 
 # Local crates
@@ -307,13 +307,3 @@ lto = "thin"
 inherits = "release"
 debug = true
 strip = false
-
-# Release-only AISim source pin for Dynamo 1.8.0.
-[patch.crates-io]
-aisim-core = { git = "https://github.com/ai-dynamo/aisim.git", rev = "2eb0868a65e145d853132cdef86daf26354c1add" }
-
-# Private crate staging uses the Artifactory RC built from the same source.
-[workspace.metadata.artifactory.dependencies.aisim-core]
-version = "=0.15.0-rc.6"
-registry = "aisim"
-git-rev = "2eb0868a65e145d853132cdef86daf26354c1add"

@@ -257,7 +257,7 @@ def create_venv(python_spec: str) -> Path:
 
 
 def pip_install(venv_python: Path, wheelhouse: Path, requirements: list[str]) -> None:
-    # Bind AISim to the wheel built with this release candidate.
+    # Test the same AISim wheel that the images install.
     aisim = require_one_wheel(wheelhouse, "aisim")
     find_links = []
     for path in (wheelhouse, wheelhouse / "nixl"):
