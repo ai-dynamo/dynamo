@@ -34,7 +34,6 @@ use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_model_card::local_model::model_card_instance;
 use dynamo_model_card::local_model::runtime_config::{
     DIRECT_KV_EVENTS_ENDPOINTS_RUNTIME_KEY, DIRECT_KV_EVENTS_IDEMPOTENT_STORES_RUNTIME_KEY,
-    FRAME_CAPABILITY,
 };
 use dynamo_model_card::model_type::ModelInput;
 use dynamo_router_protocol::worker_type::WorkerType;
@@ -627,9 +626,7 @@ impl DirectEngineHost {
                 let mut card = local_model.into_card();
                 card.model_type = engine.model_type();
                 card.model_input = ModelInput::Text;
-                card.runtime_config
-                    .runtime_data
-                    .insert(FRAME_CAPABILITY.into(), true.into());
+                card.enable_frame_input();
                 card.worker_type = Some(WorkerType::Aggregated);
                 card
             }

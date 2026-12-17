@@ -224,8 +224,6 @@ pub struct WorkerSet {
     pub(crate) tensor_engine: Option<TensorStreamingEngine>,
     pub(crate) realtime_engine: Option<RealtimeBidirectionalEngine>,
     pub(crate) frame_engine: Option<FrameStreamEngine>,
-    // Resolve the experimental capability at discovery, once per worker set.
-    pub(super) uses_frame_input: bool,
     pub(crate) generate_engine: Option<GenerateStreamingEngine>,
     pub(crate) canonical_decision_engine: Option<DecisionWorkerStreamingEngine>,
 
@@ -285,7 +283,6 @@ impl WorkerSet {
             endpoint_id: None,
             topology_target: None,
             mdcsum,
-            uses_frame_input: card.uses_frame_input(),
             card,
             native_parser_overrides: Default::default(),
             excludes_images,
@@ -423,11 +420,6 @@ impl WorkerSet {
         self.realtime_engine.is_some()
     }
 
-    /// Realtime can use either a typed engine or a native WebSocket session.
-    pub fn supports_realtime(&self) -> bool {
-        self.has_realtime_engine() || self.frame_engine_for(ModelType::Realtime).is_some()
-    }
-
     pub fn has_frame_engine(&self) -> bool {
         self.frame_engine.is_some()
     }
@@ -437,8 +429,6 @@ impl WorkerSet {
             !model_type.is_empty()
                 && !model_type.supports_prefill()
                 && self.card.model_type.contains(model_type)
-                // Unmarked Actions cards can also expose typed endpoints.
-                && (self.uses_frame_input || model_type == ModelType::Actions)
         })
     }
 
@@ -782,7 +772,6 @@ impl WorkerSet {
             endpoint_id: self.endpoint_id.clone(),
             topology_target: self.topology_target.clone(),
             mdcsum: self.mdcsum.clone(),
-            uses_frame_input: false,
             card,
             native_parser_overrides: Default::default(),
             excludes_images: self.excludes_images,
@@ -1121,10 +1110,7 @@ mod tests {
     fn frame_engine_only_serves_advertised_model_types() {
         let mut card = ModelDeploymentCard::with_name_only("speech");
         card.model_type = ModelType::Transcriptions | ModelType::Prefill;
-        card.runtime_config.runtime_data.insert(
-            dynamo_model_card::local_model::runtime_config::FRAME_CAPABILITY.into(),
-            true.into(),
-        );
+        card.enable_frame_input();
         let mut ws = WorkerSet::new("ns".into(), card.mdcsum().into(), card);
         assert!(ws.frame_engine_for(ModelType::Transcriptions).is_none());
         ws.frame_engine = Some(Arc::new(StubFrameEngine));
