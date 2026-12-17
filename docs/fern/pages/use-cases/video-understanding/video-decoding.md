@@ -20,6 +20,20 @@ Python decode carrier (OpenCV, PyAV, or decord). The images deliberately omit
 those wider software-decode carriers by default; vLLM does ship OpenCV, but it
 is built without a video backend for still-image work only.
 
+The frontend decoder converts color in one of two ways, by the height of the
+video. For a VP8 or VP9 video of even height it sends the worker the same bytes
+as the video loader of the engine. For a video whose height is an odd number of
+pixels it does not: the video loaders of the engines convert the color of such
+frames with FFmpeg's scaler, and the frontend does not reproduce that result. It
+does not reject the video, because the worker accepts it without frontend
+decoding. It converts the color with its own equations instead. The frames show
+the same picture with small differences in pixel values (about 1 level of 255 on
+average on test clips, more where the color changes sharply). Models are expected
+to be resilient to that, but the output is not guaranteed to equal the output
+without frontend decoding. For the exact pixels of the engine, re-encode the
+video to an even height, or send it to a worker that does not use frontend
+decoding.
+
 This page covers which GPUs provide NVDEC, what the container must expose, and how
 Dynamo behaves when hardware decode is unavailable.
 
