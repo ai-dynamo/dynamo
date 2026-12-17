@@ -4,16 +4,18 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
-use dynamo_multimodal::models::qwen_vl::VideoPreResize;
+use dynamo_multimodal::models::qwen_vl::{QwenVlMedia, VideoPreResize};
 use dynamo_multimodal::video::sample::{
     CountRule, FrameRule, Rounding, UniformFrames, plan_frames,
 };
 
 use super::{
-    KvEventMmIdentity, QwenVideoPlaceholderTarget, QwenVideoProcessorContract, QwenVideoResizeMode,
-    QwenVideoRunlessBoundaryHash, SglangQwenVideoPreprocessContract, VideoRoutingInput,
-    VideoRoutingReplacement, dmm::DmmQwenVideo,
+    ExpandedMedia, KvEventMmIdentity, QwenVideoPlaceholderTarget, QwenVideoProcessorContract,
+    QwenVideoResizeMode, QwenVideoRunlessBoundaryHash, SglangQwenVideoPreprocessContract,
+    VideoRoutingInput, VideoRoutingItem, dmm::DmmQwenVideo,
 };
+use crate::MmRoutingEntry;
+use dynamo_frontend_protocols::TokenIdType;
 use dynamo_tokenizers::traits::Tokenizer;
 
 pub(super) struct Qwen3VideoRoutingSpec {
@@ -24,7 +26,10 @@ pub(super) struct Qwen3VideoRoutingSpec {
     tokenizer: Arc<dyn Tokenizer>,
 }
 
-struct PreparedVideoInput {
+/// One decoded video as the worker's processor takes it: after SGLang's frame
+/// pick and resize, when the worker runs them.
+#[derive(Debug, Clone)]
+pub(crate) struct QwenVideoItem {
     width: u32,
     height: u32,
     source_fps: f64,
@@ -95,41 +100,78 @@ impl Qwen3VideoRoutingSpec {
         })
     }
 
-    pub(super) fn build_replacement(
-        &self,
-        input: &VideoRoutingInput<'_>,
-    ) -> Result<VideoRoutingReplacement> {
-        let prepared = self.prepare_input(input)?;
-        let replacement_tokens = self.video.expand(
-            prepared.width,
-            prepared.height,
-            &prepared.frame_indices,
-            prepared.source_fps,
-            self.tokenizer.as_ref(),
-        )?;
-
+    /// The chat-template tokens that the worker's processor replaces with a
+    /// video.
+    fn target_tokens(&self) -> Vec<TokenIdType> {
         let video_token_id = self.video.video_token_id;
-        let target_tokens = match self.placeholder_target {
+        match self.placeholder_target {
             QwenVideoPlaceholderTarget::BareVideoToken => vec![video_token_id],
             QwenVideoPlaceholderTarget::VisionWrappedVideoToken => vec![
                 self.video.vision_start_token_id,
                 video_token_id,
                 self.video.vision_end_token_id,
             ],
-        };
+        }
+    }
 
-        Ok(VideoRoutingReplacement {
-            placeholder_token_id: video_token_id,
+    /// `token_ids` with the expansion of each of `entries` in place of its
+    /// placeholder: `image_token_id` for an image, the worker's target tokens
+    /// for a video. Every other id is text, also one that only looks like a
+    /// placeholder. Fails if the placeholders do not follow `entries` in
+    /// count and order, and if the Qwen processor refuses an entry.
+    pub(super) fn expand_prompt(
+        &self,
+        token_ids: &[TokenIdType],
+        entries: &[MmRoutingEntry],
+        image_token_id: Option<TokenIdType>,
+    ) -> Result<ExpandedMedia> {
+        let signed =
+            |ids: &[TokenIdType]| -> Vec<i32> { ids.iter().map(|id| id.cast_signed()).collect() };
+        let image_target = signed(image_token_id.as_slice());
+        let video_target = signed(&self.target_tokens());
+        let video_token_id = self.video.video_token_id;
+        let (mut targets, mut ids, mut media) = (Vec::new(), Vec::new(), Vec::new());
+        for entry in entries {
+            match entry {
+                MmRoutingEntry::Image { width, height, .. } => {
+                    ids.push(image_token_id.context("mm-routing: no image placeholder id")?);
+                    targets.push(image_target.as_slice());
+                    media.push(QwenVlMedia::Image {
+                        width: *width,
+                        height: *height,
+                    });
+                }
+                MmRoutingEntry::Video {
+                    video: VideoRoutingItem::Qwen(video),
+                    ..
+                } => {
+                    ids.push(video_token_id);
+                    targets.push(video_target.as_slice());
+                    media.push(QwenVlMedia::Video {
+                        width: video.width,
+                        height: video.height,
+                        frame_indices: &video.frame_indices,
+                        fps: video.source_fps,
+                    });
+                }
+                MmRoutingEntry::Video { .. } => {
+                    anyhow::bail!("mm-routing: a video replacement is not a Qwen video")
+                }
+            }
+        }
+        let tokenizer = self.tokenizer.as_ref();
+        let (tokens, spans) = (self.video).expand_prompt(token_ids, &targets, &media, tokenizer)?;
+        Ok(ExpandedMedia {
+            tokens,
+            spans: spans.into_iter().zip(ids).collect(),
             event_video_token_id: Some(video_token_id),
-            target_tokens,
-            replacement_tokens,
         })
     }
 
-    fn prepare_input(&self, input: &VideoRoutingInput<'_>) -> Result<PreparedVideoInput> {
+    pub(super) fn prepare_input(&self, input: &VideoRoutingInput<'_>) -> Result<QwenVideoItem> {
         let frame_indices = input.frame_indices()?;
         let Some(preprocess) = &self.sglang_preprocess else {
-            return Ok(PreparedVideoInput {
+            return Ok(QwenVideoItem {
                 width: input.width,
                 height: input.height,
                 source_fps: input.source_fps,
@@ -160,7 +202,7 @@ impl Qwen3VideoRoutingSpec {
             input.height as usize,
             input.width as usize,
         )?;
-        Ok(PreparedVideoInput {
+        Ok(QwenVideoItem {
             width: u32::try_from(width).context("mm-routing: resized video width exceeds u32")?,
             height: u32::try_from(height)
                 .context("mm-routing: resized video height exceeds u32")?,
@@ -178,10 +220,12 @@ mod tests {
     use dynamo_tokenizers::{Encoding, traits::DecodeResult};
 
     use super::*;
+    use crate::OpenAIPreprocessor;
     use crate::mm_routing::dmm::tests::RoutingTestTokenizer;
     use crate::mm_routing::image::ImageRoutingProcessor;
-    use crate::mm_routing::{VideoProcessorContracts, VideoRoutingProcessor};
-    use crate::{MmRoutingEntry, OpenAIPreprocessor};
+    use crate::mm_routing::{
+        VideoProcessorContracts, VideoRoutingProcessor, VideoRoutingReplacement,
+    };
 
     /// Maps each listed text to its ids, and any other text to `[0]`.
     struct LabelTokenizer(Vec<(&'static str, Vec<TokenIdType>)>);
@@ -210,6 +254,26 @@ mod tests {
     }
 
     impl Tokenizer for LabelTokenizer {}
+
+    impl Qwen3VideoRoutingSpec {
+        /// The tokens that replace the placeholder target of one video: the
+        /// expansion of a prompt that holds the target alone.
+        fn build_replacement(
+            &self,
+            input: &VideoRoutingInput<'_>,
+        ) -> Result<VideoRoutingReplacement> {
+            let video = VideoRoutingItem::Qwen(self.prepare_input(input)?);
+            let target_tokens = self.target_tokens();
+            let entry = MmRoutingEntry::Video { mm_hash: 0, video };
+            let expanded = self.expand_prompt(&target_tokens, &[entry], None)?;
+            Ok(VideoRoutingReplacement {
+                placeholder_token_id: self.video.video_token_id,
+                event_video_token_id: expanded.event_video_token_id,
+                target_tokens,
+                replacement_tokens: expanded.tokens,
+            })
+        }
+    }
 
     fn timestamp_tokenizer() -> Arc<dyn Tokenizer> {
         Arc::new(LabelTokenizer(vec![
@@ -542,6 +606,93 @@ mod tests {
         );
         assert_eq!(replacement.replacement_tokens[42], 151656);
         assert_eq!(replacement.replacement_tokens[43], 151653);
+    }
+
+    #[test]
+    fn expands_images_and_videos_at_their_placeholders() {
+        let [image, video, start, end] = QWEN3_VL_IDS;
+        let item = spec()
+            .prepare_input(&VideoRoutingInput {
+                frame_count: 2,
+                width: 32,
+                height: 32,
+                source_fps: 1.0,
+                frame_indices: &[0, 1],
+            })
+            .unwrap();
+        let entries = [
+            MmRoutingEntry::Image {
+                mm_hash: 1,
+                width: 16,
+                height: 16,
+            },
+            MmRoutingEntry::Video {
+                mm_hash: 2,
+                video: VideoRoutingItem::Qwen(item),
+            },
+        ];
+        // The last video id has no wrappers, so the worker replaces nothing there.
+        let prompt = [7, start, image, end, 8, start, video, end, 9, video];
+        let expanded = spec()
+            .expand_prompt(&prompt, &entries, Some(image))
+            .unwrap();
+
+        // The image is 1024 features inside its wrappers, which stay. The
+        // video's wrappers go: one timestamp, then one wrapped run of 16.
+        let mut expected = vec![7, start];
+        expected.extend([image; 1024]);
+        expected.extend([end, 8, 10, 11, 12, 13, start]);
+        expected.extend([video; 16]);
+        expected.extend([end, 9, video]);
+        assert_eq!(expanded.tokens, expected);
+        assert_eq!(expanded.spans, [(2..1026, image), (1028..1050, video)]);
+        assert_eq!(expanded.event_video_token_id, Some(video));
+
+        // The placeholders must follow the media in count and order.
+        for (prompt, entries, image_token_id) in [
+            (
+                &[7, start, video, end, image][..],
+                &entries[..],
+                Some(image),
+            ),
+            (&[7, image], &entries, Some(image)),
+            (&[7, image, start, video, end, image], &entries, Some(image)),
+            (
+                &[7, start, video, end, start, video, end],
+                &entries[1..],
+                None,
+            ),
+            // A video id alone is not the wrapped target.
+            (&[7, video], &entries[1..], None),
+            // An image needs the image placeholder.
+            (&[7, image, start, video, end], &entries, None),
+        ] {
+            assert!(
+                spec()
+                    .expand_prompt(prompt, entries, image_token_id)
+                    .is_err(),
+                "{prompt:?}"
+            );
+        }
+        // Without images in the request, an image id is text.
+        let expanded = spec()
+            .expand_prompt(&[image, start, video, end], &entries[1..], Some(image))
+            .unwrap();
+        assert_eq!(expanded.tokens[0], image);
+        assert_eq!(expanded.spans, [(1..23, video)]);
+
+        // A worker that replaces the video id alone keeps the wrappers of
+        // the chat template around the expansion.
+        let mut bare = spec();
+        bare.placeholder_target = QwenVideoPlaceholderTarget::BareVideoToken;
+        let expanded = bare
+            .expand_prompt(&[7, start, video, end, 9], &entries[1..], None)
+            .unwrap();
+        let mut expected = vec![7, start, 10, 11, 12, 13, start];
+        expected.extend([video; 16]);
+        expected.extend([end, end, 9]);
+        assert_eq!(expanded.tokens, expected);
+        assert_eq!(expanded.spans, [(2..24, video)]);
     }
 
     #[test]

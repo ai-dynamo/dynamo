@@ -1180,19 +1180,6 @@ pub struct MmImageEntry {
     pub height: u32,
 }
 
-/// One replacement tracked in both the worker-visible and canonical routing
-/// token spaces. Blocks with an exact placeholder/object mapping use the
-/// canonical pad-value form. For a timestamp/delimiter-only boundary block,
-/// the worker contract determines whether the hash also includes MM metadata.
-#[cfg(feature = "mm-routing")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TrackedMmRoutingReplacement {
-    mm_hash: u64,
-    target_tokens: Vec<TokenIdType>,
-    worker_tokens: Vec<TokenIdType>,
-    routing_tokens: Vec<TokenIdType>,
-}
-
 /// Modality-aware routing payload accumulated in original message order.
 #[cfg_attr(
     not(feature = "mm-routing"),
@@ -1338,129 +1325,147 @@ fn routing_image_expansion(
         .ok()
 }
 
-/// The replacement of one image placeholder for the tracked path: the image's
-/// expansion with its pad value at the feature positions for the router, and
-/// with the image token there as the worker's KV events see it.
+/// The routing tokens, the prompt length and the block metadata of a request
+/// that holds a video. `dynamo-multimodal` finds each entry's placeholder in
+/// `token_ids` and writes the entry's expansion there. The entry's pad value
+/// then goes over its placeholder ids, which is what the worker's event
+/// normalizer rewrites, and [`normalize_tracked_mm_blocks`] checks each block.
 #[cfg(feature = "mm-routing")]
-fn tracked_image_replacement(
-    image_token_id: TokenIdType,
-    mm_hash: u64,
-    expansion: &ExpandedImages,
-    index: usize,
-) -> TrackedMmRoutingReplacement {
-    let fill = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(mm_hash);
-    TrackedMmRoutingReplacement {
-        mm_hash,
-        target_tokens: vec![image_token_id],
-        worker_tokens: expansion.image_tokens(index, image_token_id),
-        routing_tokens: expansion.image_tokens(index, fill),
+fn expand_tracked_mm_media(
+    video_processor: Option<&mm_routing::VideoRoutingProcessor>,
+    routing_prepend_bos: Option<TokenIdType>,
+    entries: &[MmRoutingEntry],
+    token_ids: &[TokenIdType],
+    block_size: usize,
+    image_token_id: Option<TokenIdType>,
+) -> Result<TrackedMmBlocks> {
+    let expanded = match entries {
+        // A video alone, as the tokens that replace its target.
+        [
+            MmRoutingEntry::Video {
+                video: mm_routing::VideoRoutingItem::Replacement(replacement),
+                ..
+            },
+        ] => replacement.expand_prompt(token_ids)?,
+        _ => video_processor
+            .context("the model has no video routing processor")?
+            .expand_prompt(token_ids, entries, image_token_id)?,
+    };
+    // The spans index the expanded prompt, which the BOS id shifts.
+    let shift = usize::from(routing_prepend_bos.is_some());
+    let mut worker_tokens = Vec::with_capacity(shift + expanded.tokens.len());
+    worker_tokens.extend(routing_prepend_bos);
+    worker_tokens.extend_from_slice(&expanded.tokens);
+    let mut routing_tokens = worker_tokens.clone();
+    let mut spans = Vec::with_capacity(entries.len());
+    for (entry, (span, placeholder)) in entries.iter().zip(expanded.spans) {
+        let fill = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(entry.mm_hash());
+        let (start, end) = (shift + span.start, shift + span.end);
+        for token in &mut routing_tokens[start..end] {
+            if *token == placeholder {
+                *token = fill;
+            }
+        }
+        spans.push((start, end, entry.mm_hash()));
     }
+    normalize_tracked_mm_blocks(
+        worker_tokens,
+        routing_tokens,
+        &spans,
+        block_size,
+        image_token_id,
+        expanded.event_video_token_id,
+        video_processor.map_or(mm_routing::KvEventMmIdentity::MmMetadata, |processor| {
+            processor.kv_event_mm_identity()
+        }),
+    )
+}
+
+/// The routing tokens padded to whole blocks, the length of the expanded
+/// prompt, and the MM metadata of each block.
+#[cfg(feature = "mm-routing")]
+type TrackedMmBlocks = (
+    Vec<TokenIdType>,
+    usize,
+    Vec<Option<dynamo_kv_hashing::multimodal::BlockExtraInfo>>,
+);
+
+/// The routing tokens, the prompt length and the block metadata of a request
+/// whose images are checked block by block. `expansion` is the prompt as
+/// `dynamo-multimodal` lays the images out. The worker's KV events see the
+/// image token at each feature position, and the router's canonical form
+/// has the image's pad value there. [`normalize_tracked_mm_blocks`] then
+/// gives a block that holds only an image's fixed tokens the image's MM
+/// metadata.
+#[cfg(feature = "mm-routing")]
+fn expand_tracked_images(
+    routing_prepend_bos: Option<TokenIdType>,
+    images: &[MmImageEntry],
+    expansion: &ExpandedImages,
+    block_size: usize,
+    image_token_id: TokenIdType,
+) -> Result<TrackedMmBlocks> {
+    // The spans index the expanded prompt, which the BOS id shifts.
+    let shift = usize::from(routing_prepend_bos.is_some());
+    let mut worker_tokens = Vec::with_capacity(shift + expansion.tokens.len());
+    worker_tokens.extend(routing_prepend_bos);
+    worker_tokens.extend_from_slice(&expansion.tokens);
+    let mut routing_tokens = worker_tokens.clone();
+    let mut spans = Vec::with_capacity(images.len());
+    for ((image, span), ranges) in images
+        .iter()
+        .zip(&expansion.spans)
+        .zip(&expansion.feature_ranges)
+    {
+        let fill = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(image.mm_hash);
+        for range in ranges {
+            let features = shift + range.start..shift + range.end;
+            worker_tokens[features.clone()].fill(image_token_id);
+            routing_tokens[features].fill(fill);
+        }
+        spans.push((shift + span.start, shift + span.end, image.mm_hash));
+    }
+    normalize_tracked_mm_blocks(
+        worker_tokens,
+        routing_tokens,
+        &spans,
+        block_size,
+        Some(image_token_id),
+        None,
+        mm_routing::KvEventMmIdentity::MmMetadata,
+    )
 }
 
 /// Build the request-side hash representation that mirrors vLLM's event
-/// normalizer block by block.
+/// normalizer block by block. `worker_tokens` is the prompt as the worker's
+/// processor expands it, and `routing_tokens` the same prompt with canonical
+/// pad-value tokens. Each of `spans` is the start, the end and the MM hash of
+/// one media item in both.
 ///
 /// Most blocks use canonical pad-value tokens. If a feature-span boundary
 /// does not contain an exact ordered placeholder/object mapping, the worker's
 /// KV-event identity contract determines whether to keep those canonical
 /// tokens or fall back to worker tokens plus MM metadata.
 #[cfg(feature = "mm-routing")]
-fn apply_tracked_mm_replacements(
-    routing_prepend_bos: Option<TokenIdType>,
-    replacements: &[TrackedMmRoutingReplacement],
-    token_ids: &[TokenIdType],
+fn normalize_tracked_mm_blocks(
+    mut worker_tokens: Vec<TokenIdType>,
+    mut routing_tokens: Vec<TokenIdType>,
+    spans: &[(usize, usize, u64)],
     block_size: usize,
     image_token_id: Option<TokenIdType>,
     video_token_id: Option<TokenIdType>,
     kv_event_mm_identity: mm_routing::KvEventMmIdentity,
-) -> Result<(
-    Vec<TokenIdType>,
-    usize,
-    Vec<Option<dynamo_kv_hashing::multimodal::BlockExtraInfo>>,
-)> {
+) -> Result<TrackedMmBlocks> {
     use dynamo_kv_events::zmq_wire::{normalize_mm_placeholder_runs, normalize_mm_token_runs};
     use dynamo_kv_hashing::multimodal::{BlockExtraInfo, BlockMmObjectInfo};
 
     anyhow::ensure!(block_size > 0, "MM routing block size must be positive");
-    anyhow::ensure!(
-        replacements.iter().all(|replacement| {
-            !replacement.target_tokens.is_empty()
-                && replacement.worker_tokens.len() == replacement.routing_tokens.len()
-        }),
-        "tracked MM routing replacements must have a non-empty target and equal token lengths"
-    );
-
-    let replacement_tokens = replacements.iter().try_fold(0usize, |total, replacement| {
-        total
-            .checked_add(replacement.routing_tokens.len())
-            .context("MM routing replacement capacity overflow")
-    })?;
-    let capacity = token_ids
-        .len()
-        .checked_add(replacement_tokens)
-        .and_then(|value| value.checked_add(routing_prepend_bos.is_some() as usize))
-        .context("MM routing token capacity overflow")?;
-    let mut routing_tokens = Vec::with_capacity(capacity);
-    routing_tokens.extend(routing_prepend_bos);
-
-    // Placeholder targets are model/modality contracts, so many media objects
-    // normally share the same target. Deduplicate them once to keep the prompt
-    // scan proportional to the number of modalities rather than media objects.
-    let mut distinct_targets: Vec<&[TokenIdType]> = Vec::new();
-    for replacement in replacements {
-        let target = replacement.target_tokens.as_slice();
-        if !distinct_targets.contains(&target) {
-            distinct_targets.push(target);
-        }
-    }
-    let target_matches_at = |target: &[TokenIdType], token_index: usize| {
-        token_ids.get(token_index..token_index.saturating_add(target.len())) == Some(target)
-    };
-
-    let mut spans = Vec::with_capacity(replacements.len());
-    let mut replacement_index = 0usize;
-    let mut token_index = 0usize;
-    while token_index < token_ids.len() {
-        let text_end = token_ids[token_index..]
-            .iter()
-            .position(|token| distinct_targets.iter().any(|target| target[0] == *token))
-            .map_or(token_ids.len(), |offset| token_index + offset);
-        routing_tokens.extend_from_slice(&token_ids[token_index..text_end]);
-        token_index = text_end;
-        if token_index == token_ids.len() {
-            break;
-        }
-        if let Some(replacement) = replacements.get(replacement_index)
-            && target_matches_at(&replacement.target_tokens, token_index)
-        {
-            let start = routing_tokens.len();
-            routing_tokens.extend_from_slice(&replacement.routing_tokens);
-            spans.push((start, routing_tokens.len(), replacement));
-            token_index += replacement.target_tokens.len();
-            replacement_index += 1;
-            continue;
-        }
-
-        anyhow::ensure!(
-            !distinct_targets
-                .iter()
-                .any(|target| target_matches_at(target, token_index)),
-            "multimodal placeholders do not match request order"
-        );
-        routing_tokens.push(token_ids[token_index]);
-        token_index += 1;
-    }
-
-    anyhow::ensure!(
-        replacement_index == replacements.len(),
-        "tokenized prompt is missing multimodal placeholders"
-    );
     let expanded_prompt_len = routing_tokens.len();
     let padded_len = expanded_prompt_len.div_ceil(block_size) * block_size;
+    worker_tokens.resize(padded_len, 0);
     routing_tokens.resize(padded_len, 0);
 
     let mut block_mm_infos = vec![None; padded_len / block_size];
-    let mut worker_block = Vec::with_capacity(block_size);
     let mut first_span = 0usize;
     for (block_index, block_start) in (0..padded_len).step_by(block_size).enumerate() {
         let block_end = block_start + block_size;
@@ -1471,36 +1476,26 @@ fn apply_tracked_mm_replacements(
         {
             first_span += 1;
         }
-        let block_spans = || {
-            spans[first_span..]
-                .iter()
-                .take_while(|&&(start, _, _)| start < block_end)
-        };
-        let mm_hashes: Vec<u64> = block_spans()
-            .map(|(_, _, replacement)| replacement.mm_hash)
+        let mm_hashes: Vec<u64> = spans[first_span..]
+            .iter()
+            .take_while(|&&(start, _, _)| start < block_end)
+            .map(|&(_, _, mm_hash)| mm_hash)
             .collect();
         if mm_hashes.is_empty() {
             continue;
         }
 
-        // The worker's tokens differ from the routing tokens only inside the spans.
-        worker_block.clear();
-        worker_block.extend_from_slice(&routing_tokens[block_start..block_end]);
-        for &(start, end, replacement) in block_spans() {
-            let (from, to) = (start.max(block_start), end.min(block_end));
-            worker_block[from - block_start..to - block_start]
-                .copy_from_slice(&replacement.worker_tokens[from - start..to - start]);
-        }
+        let worker_block = &worker_tokens[block_start..block_end];
         let routing_block = &mut routing_tokens[block_start..block_end];
         let normalized = if video_token_id.is_some() {
-            normalize_mm_placeholder_runs(&worker_block, image_token_id, video_token_id, &mm_hashes)
+            normalize_mm_placeholder_runs(worker_block, image_token_id, video_token_id, &mm_hashes)
                 .map(|(tokens, _)| tokens)
         } else if let Some(image_token_id) = image_token_id
             && worker_block.contains(&image_token_id)
         {
             // This mirrors the legacy worker event path used by models such
             // as Nemotron, whose image and video embeddings share <image>.
-            normalize_mm_token_runs(&worker_block, image_token_id, &mm_hashes).and_then(
+            normalize_mm_token_runs(worker_block, image_token_id, &mm_hashes).and_then(
                 |(tokens, runs)| {
                     // With fewer runs than images, the worker drops a hash that the engine
                     // keeps, so the metadata branch makes this block miss instead.
@@ -1523,7 +1518,7 @@ fn apply_tracked_mm_replacements(
                 // The request-side routing block is therefore complete as-is.
             }
             None => {
-                routing_block.copy_from_slice(&worker_block);
+                routing_block.copy_from_slice(worker_block);
                 block_mm_infos[block_index] = Some(BlockExtraInfo {
                     mm_objects: mm_hashes
                         .into_iter()
@@ -1657,21 +1652,12 @@ impl ImageRoutingInputs<'_> {
                 self.block_size,
             )
         {
-            let replacements: Vec<_> = images
-                .iter()
-                .enumerate()
-                .map(|(index, image)| {
-                    tracked_image_replacement(image_token_id, image.mm_hash, &expansion, index)
-                })
-                .collect();
-            return apply_tracked_mm_replacements(
+            return expand_tracked_images(
                 self.prepend_bos,
-                &replacements,
-                token_ids,
+                images,
+                &expansion,
                 self.block_size,
-                Some(image_token_id),
-                None,
-                mm_routing::KvEventMmIdentity::MmMetadata,
+                image_token_id,
             )
             .inspect_err(|error| {
                 tracing::debug!(
@@ -4737,7 +4723,6 @@ impl OpenAIPreprocessor {
                                 n_frames = frame_count,
                                 width,
                                 height,
-                                replacement_tokens = video.replacement_tokens.len(),
                                 mm_hash,
                                 "video routing metadata resolved"
                             );
@@ -5089,86 +5074,17 @@ impl OpenAIPreprocessor {
                 );
                 return None;
             }
-            let mut replacements = Vec::with_capacity(entries.len());
-            let video_token_id = entries.iter().find_map(|entry| match entry {
-                MmRoutingEntry::Video { video, .. } => video.event_video_token_id,
-                MmRoutingEntry::Image { .. } => None,
-            });
-            if video_token_id.is_none() && entries.len() != 1 {
-                tracing::debug!(
-                    target: "mm_routing",
-                    "shared image/video placeholders support one video-only object; skipping exact routing for this media layout"
-                );
-                return None;
-            }
-            // The image layout plans no video placeholder, so the images are
-            // laid out on their own placeholders.
-            let image_expansion = if images.is_empty() {
-                None
-            } else {
-                Some(routing_image_expansion(
-                    self.tokenizer.as_ref(),
-                    self.image_token_counter.as_ref()?,
-                    &vec![image_token_id?; images.len()],
-                    &images,
-                    self.context_length as usize,
-                )?)
-            };
-            let mut next_image = 0;
-            for entry in entries {
-                let replacement = match entry {
-                    MmRoutingEntry::Image { mm_hash, .. } => {
-                        let replacement = tracked_image_replacement(
-                            image_token_id.expect("image token requirement checked above"),
-                            *mm_hash,
-                            image_expansion.as_ref().expect("one layout per image"),
-                            next_image,
-                        );
-                        next_image += 1;
-                        replacement
-                    }
-                    MmRoutingEntry::Video { mm_hash, video } => {
-                        let fill_token =
-                            dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(*mm_hash);
-                        TrackedMmRoutingReplacement {
-                            mm_hash: *mm_hash,
-                            target_tokens: video.target_tokens.clone(),
-                            worker_tokens: video.replacement_tokens.clone(),
-                            routing_tokens: video
-                                .replacement_tokens
-                                .iter()
-                                .map(|replacement_id| {
-                                    if *replacement_id == video.placeholder_token_id {
-                                        fill_token
-                                    } else {
-                                        *replacement_id
-                                    }
-                                })
-                                .collect(),
-                        }
-                    }
-                };
-                replacements.push(replacement);
-            }
-
             // Configured BOS is image-specific; video-only routing starts from
             // the frontend-tokenized prompt.
             let routing_bos =
                 routing_bos_to_prepend(self.routing_prepend_bos, image_counter_required);
-            let kv_event_mm_identity = self
-                .video_routing_processor
-                .as_ref()
-                .map_or(mm_routing::KvEventMmIdentity::MmMetadata, |processor| {
-                    processor.kv_event_mm_identity()
-                });
-            match apply_tracked_mm_replacements(
+            match expand_tracked_mm_media(
+                self.video_routing_processor.as_ref(),
                 routing_bos,
-                &replacements,
+                entries,
                 token_ids,
                 block_size,
                 image_token_id,
-                video_token_id,
-                kv_event_mm_identity,
             ) {
                 Ok(expanded) => expanded,
                 Err(error) => {
@@ -15315,23 +15231,8 @@ mod tests {
                     if !shared {
                         continue;
                     }
-                    let replacements: Vec<_> = images
-                        .iter()
-                        .enumerate()
-                        .map(|(index, image)| {
-                            tracked_image_replacement(18, image.mm_hash, &expansion, index)
-                        })
-                        .collect();
-                    let (tracked, prompt_len, infos) = apply_tracked_mm_replacements(
-                        bos,
-                        &replacements,
-                        &token_ids,
-                        block_size,
-                        Some(18),
-                        None,
-                        mm_routing::KvEventMmIdentity::MmMetadata,
-                    )
-                    .unwrap();
+                    let (tracked, prompt_len, infos) =
+                        expand_tracked_images(bos, images, &expansion, block_size, 18).unwrap();
                     let plain = expand_mm_routing_tokens(bos, images, &expansion);
                     let label = format!(
                         "{count} image(s), block {block_size}, text {text_len}, gap {gap}, bos {bos:?}"
@@ -22183,6 +22084,66 @@ mod tests {
         );
     }
 
+    /// One media item of the tests below: `worker_tokens` and
+    /// `routing_tokens` go in place of `target_tokens`.
+    #[cfg(feature = "mm-routing")]
+    struct TrackedMmRoutingReplacement {
+        mm_hash: u64,
+        target_tokens: Vec<TokenIdType>,
+        worker_tokens: Vec<TokenIdType>,
+        routing_tokens: Vec<TokenIdType>,
+    }
+
+    /// Writes each replacement over its target in `token_ids`, at the
+    /// positions that `dynamo-multimodal` finds, and gives the worker prompt
+    /// and the routing prompt to `normalize_tracked_mm_blocks`. That is what
+    /// `expand_tracked_mm_media` does with the layout of a request's media.
+    #[cfg(feature = "mm-routing")]
+    fn apply_tracked_mm_replacements(
+        routing_prepend_bos: Option<TokenIdType>,
+        replacements: &[TrackedMmRoutingReplacement],
+        token_ids: &[TokenIdType],
+        block_size: usize,
+        image_token_id: Option<TokenIdType>,
+        video_token_id: Option<TokenIdType>,
+        kv_event_mm_identity: mm_routing::KvEventMmIdentity,
+    ) -> Result<TrackedMmBlocks> {
+        let signed =
+            |ids: &[TokenIdType]| -> Vec<i32> { ids.iter().map(|id| id.cast_signed()).collect() };
+        let targets: Vec<_> = (replacements.iter())
+            .map(|replacement| signed(&replacement.target_tokens))
+            .collect();
+        let targets: Vec<_> = targets.iter().map(Vec::as_slice).collect();
+        let positions =
+            dynamo_multimodal::token_layout::placeholder_positions(&signed(token_ids), &targets)?;
+
+        let mut worker_tokens: Vec<_> = routing_prepend_bos.into_iter().collect();
+        let mut routing_tokens = worker_tokens.clone();
+        let mut spans = Vec::new();
+        let mut text_start = 0;
+        for (replacement, position) in replacements.iter().zip(positions) {
+            let text = &token_ids[text_start..position.start];
+            worker_tokens.extend_from_slice(text);
+            routing_tokens.extend_from_slice(text);
+            let start = worker_tokens.len();
+            worker_tokens.extend_from_slice(&replacement.worker_tokens);
+            routing_tokens.extend_from_slice(&replacement.routing_tokens);
+            spans.push((start, worker_tokens.len(), replacement.mm_hash));
+            text_start = position.end;
+        }
+        worker_tokens.extend_from_slice(&token_ids[text_start..]);
+        routing_tokens.extend_from_slice(&token_ids[text_start..]);
+        normalize_tracked_mm_blocks(
+            worker_tokens,
+            routing_tokens,
+            &spans,
+            block_size,
+            image_token_id,
+            video_token_id,
+            kv_event_mm_identity,
+        )
+    }
+
     #[cfg(feature = "mm-routing")]
     #[test]
     fn tracked_video_boundary_uses_native_metadata_only_when_needed() {
@@ -22511,6 +22472,78 @@ mod tests {
         );
     }
 
+    /// The request path writes a video replacement (Nemotron's) alone: same
+    /// input and same result as
+    /// `shared_placeholder_video_matches_legacy_worker_normalization`.
+    #[cfg(feature = "mm-routing")]
+    #[test]
+    fn video_replacement_alone_is_routed_by_the_request_path() {
+        use dynamo_kv_hashing::multimodal::pad_value_for_mm_hash;
+
+        let mdc = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        let mut preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
+        let preprocessor = Arc::get_mut(&mut preprocessor).unwrap();
+        preprocessor.routing_image_token_id = Some(18);
+        preprocessor.kv_cache_block_size = 4;
+        // A BOS id is for requests with images.
+        preprocessor.routing_prepend_bos = Some(1);
+        let mm_hash = 41;
+        let pad = pad_value_for_mm_hash(mm_hash);
+        let video = |target_tokens| MmRoutingEntry::Video {
+            mm_hash,
+            video: mm_routing::VideoRoutingItem::Replacement(mm_routing::VideoRoutingReplacement {
+                placeholder_token_id: 18,
+                event_video_token_id: None,
+                target_tokens,
+                replacement_tokens: vec![100, 19, 18, 18, 20, 101, 19, 18, 20],
+            }),
+        };
+
+        let info = preprocessor
+            .build_mm_exact_routing_info(&[video(vec![7])], &[7])
+            .unwrap();
+        assert_eq!(info.expanded_prompt_len, 9);
+        assert_eq!(
+            info.routing_token_ids,
+            [100, 19, pad, pad, 20, 101, 19, pad, 20, 0, 0, 0]
+        );
+        let hashes = |info: &Option<dynamo_kv_hashing::multimodal::BlockExtraInfo>| {
+            info.as_ref().map(|info| {
+                (info.mm_objects.iter())
+                    .map(|object| object.mm_hash)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(
+            info.block_mm_infos.iter().map(hashes).collect::<Vec<_>>(),
+            [None, None, Some(vec![mm_hash])]
+        );
+
+        // A target of several ids, with text on both sides.
+        let info = preprocessor
+            .build_mm_exact_routing_info(&[video(vec![7, 8])], &[5, 7, 8, 6])
+            .unwrap();
+        assert_eq!(info.expanded_prompt_len, 11);
+        assert_eq!(
+            info.routing_token_ids,
+            [5, 100, 19, pad, pad, 20, 101, 19, pad, 20, 6, 0]
+        );
+
+        // The prompt must hold the target once.
+        for prompt in [&[5, 7, 6][..], &[7, 8, 7, 8], &[8, 7]] {
+            assert!(
+                preprocessor
+                    .build_mm_exact_routing_info(&[video(vec![7, 8])], prompt)
+                    .is_none(),
+                "{prompt:?}"
+            );
+        }
+    }
+
     #[cfg(feature = "mm-routing")]
     #[test]
     fn routing_bos_preserves_image_behavior_and_skips_video_only_requests() {
@@ -22524,12 +22557,12 @@ mod tests {
     fn consecutive_video_entries_are_not_exactly_routable() {
         let video = |mm_hash| MmRoutingEntry::Video {
             mm_hash,
-            video: mm_routing::VideoRoutingReplacement {
+            video: mm_routing::VideoRoutingItem::Replacement(mm_routing::VideoRoutingReplacement {
                 placeholder_token_id: 3,
                 event_video_token_id: Some(3),
                 target_tokens: vec![3],
                 replacement_tokens: vec![3],
-            },
+            }),
         };
         let image = MmRoutingEntry::Image {
             mm_hash: 2,
