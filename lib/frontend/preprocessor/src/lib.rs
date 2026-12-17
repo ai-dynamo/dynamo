@@ -560,6 +560,56 @@ fn multimodal_content_parts(
     }
 }
 
+/// Frees the inline media (`data:` URLs, `input_audio` data) of a parsed request once the
+/// preprocessed request carries it. HTTP(S) URLs and the message structure stay.
+fn release_inline_media(messages: &mut [ChatCompletionRequestMessage]) {
+    use ChatCompletionRequestToolMessageContentPart as ToolPart;
+    use ChatCompletionRequestUserMessageContentPart as UserPart;
+
+    fn release(url: Option<&mut url::Url>) {
+        if let Some(url) = url
+            && url.scheme() == "data"
+            && let Ok(empty) = url::Url::parse("data:,")
+        {
+            *url = empty;
+        }
+    }
+    for message in messages {
+        match message {
+            ChatCompletionRequestMessage::User(message) => {
+                let ChatCompletionRequestUserMessageContent::Array(parts) = &mut message.content
+                else {
+                    continue;
+                };
+                for part in parts {
+                    match part {
+                        UserPart::ImageUrl(p) => release(p.image_url.as_mut().map(|m| &mut m.url)),
+                        UserPart::VideoUrl(p) => release(p.video_url.as_mut().map(|m| &mut m.url)),
+                        UserPart::AudioUrl(p) => release(p.audio_url.as_mut().map(|m| &mut m.url)),
+                        UserPart::InputAudio(p) => p.input_audio.data = String::new(),
+                        _ => {}
+                    }
+                }
+            }
+            ChatCompletionRequestMessage::Tool(message) => {
+                let ChatCompletionRequestToolMessageContent::Array(parts) = &mut message.content
+                else {
+                    continue;
+                };
+                for part in parts {
+                    match part {
+                        ToolPart::ImageUrl(p) => release(p.image_url.as_mut().map(|m| &mut m.url)),
+                        ToolPart::VideoUrl(p) => release(p.video_url.as_mut().map(|m| &mut m.url)),
+                        ToolPart::AudioUrl(p) => release(p.audio_url.as_mut().map(|m| &mut m.url)),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Media content types (`audio_url`, `input_audio`, `image_url`, `video_url`) carried by any
 /// message of a chat request, current turn or history, in sorted order. Empty
 /// for a text-only request.
@@ -3738,7 +3788,10 @@ impl OpenAIPreprocessor {
             builder.router(Some(router_params.clone()));
         }
 
+        // `build()` clones every field; move the media into the request instead.
+        let media = builder.take_multi_modal_data();
         let mut preprocessed = builder.build()?;
+        preprocessed.multi_modal_data = media;
         preprocessed.require_reasoning |=
             Self::is_minimax_m3_reasoning_parser(self.runtime_config.reasoning_parser.as_deref())
                 && prompt_injected_reasoning.legacy
@@ -9136,6 +9189,14 @@ impl
         let annotations_stream = stream::iter(annotations);
         drop(preprocessing);
 
+        // `common_request` owns the media now. Until the worker answers, the parsed request is
+        // only read for parser settings, unless a prefill warmup renders its messages again.
+        if common_request.multi_modal_data.is_some()
+            && !speculative_prefill::enabled(&request, runtime_lora.is_some())
+        {
+            release_inline_media(&mut request.inner.messages);
+        }
+
         // forward the common completion request to the next operator
         check_cancelled()?;
         let common_request = context.map(|_| common_request);
@@ -10561,6 +10622,43 @@ mod extra_args_media_copy_tests {
         request.common.continue_final_message = Some(false);
         let ordinary = preprocessor.apply_template(&request).unwrap().unwrap();
         assert_eq!(ordinary.as_str().matches("<｜deepseek_image｜>").count(), 2);
+    }
+
+    #[test]
+    fn release_inline_media_frees_inline_payloads_only() {
+        let data_url = inline_data_url();
+        let https_url = "https://example.com/img.png";
+        let mut request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                    {"type": "image_url", "image_url": {"url": https_url}},
+                    {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_1", "content": [
+                    {"type": "image_url", "image_url": {"url": data_url}}
+                ]}
+            ]
+        }))
+        .unwrap();
+
+        release_inline_media(&mut request.inner.messages);
+
+        let urls: Vec<String> = request
+            .inner
+            .messages
+            .iter()
+            .filter_map(multimodal_content_parts)
+            .flatten()
+            .filter_map(|part| part.media_info().unwrap())
+            .filter_map(|(_, url, _)| url.map(String::from))
+            .collect();
+        assert_eq!(
+            urls,
+            ["data:,", https_url, "data:audio/wav;base64,", "data:,"]
+        );
     }
 
     #[tokio::test]

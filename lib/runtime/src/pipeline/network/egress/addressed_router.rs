@@ -811,7 +811,7 @@ impl AddressedPushRouter {
         context: &context::Context<()>,
         address: String,
         instance: Option<&Instance>,
-        request: Option<&T>,
+        request: Option<T>,
         input_stream: Option<crate::engine::DataStream<T>>,
         prologue_wait: PrologueWait,
     ) -> Result<ManyOut<U>, Error>
@@ -899,9 +899,13 @@ impl AddressedPushRouter {
             context,
             recv_registered.connection_info.clone(),
             send_registered.as_ref().map(|r| r.connection_info.clone()),
-            request,
+            request.as_ref(),
             payload_codec,
         )?;
+        // The frame carries the payload from here on, so don't hold a second copy through the
+        // send and the wait for the worker's prologue. Memory a worker reads later is kept by
+        // the first-response guard, not by this request.
+        drop(request);
         REQUEST_PLANE_QUEUE_SECONDS.observe(queue_start.elapsed().as_secs_f64());
 
         let tx_start = Instant::now();
@@ -1199,7 +1203,7 @@ where
                         &context,
                         address,
                         instance_info.as_ref(),
-                        Some(&request),
+                        Some(request),
                         None,
                         PrologueWait::Retained { acked },
                     )
@@ -1216,7 +1220,7 @@ where
             &context,
             address,
             instance_info.as_ref(),
-            Some(&request),
+            Some(request),
             None,
             prologue_wait,
         )
@@ -1779,6 +1783,13 @@ mod tests {
 
     #[tokio::test]
     async fn first_response_guard_defers_cancellation_until_prologue() {
+        #[derive(Serialize)]
+        struct SignalsDrop {
+            value: u64,
+            #[serde(skip)]
+            _dropped: DropSignal,
+        }
+
         struct CapturingClient(tokio::sync::mpsc::Sender<ConnectionInfo>);
 
         #[async_trait::async_trait]
@@ -1845,8 +1856,14 @@ mod tests {
                             AddressedPushRouter::new(client, server).unwrap()
                         };
                         let (guard_dropped_tx, mut guard_dropped_rx) = oneshot::channel();
-                        let mut request =
-                            Context::new(AddressedRequest::new(1_u64, "worker".into()));
+                        let (request_dropped_tx, mut request_dropped_rx) = oneshot::channel();
+                        let mut request = Context::new(AddressedRequest::new(
+                            SignalsDrop {
+                                value: 1,
+                                _dropped: DropSignal(Some(request_dropped_tx)),
+                            },
+                            "worker".into(),
+                        ));
                         attach_first_response_guard(
                             &mut request,
                             Arc::new(DropSignal(Some(guard_dropped_tx))),
@@ -1858,6 +1875,9 @@ mod tests {
                             Ok::<_, anyhow::Error>(response)
                         });
                         let connection_info = connection_rx.recv().await.unwrap();
+                        // The frame is sent: the typed request is gone, the guard is not.
+                        assert_eq!(request_dropped_rx.try_recv(), Ok(()));
+                        assert_eq!(guard_dropped_rx.try_recv(), Err(TryRecvError::Empty));
                         let worker_context = Context::with_id_and_metadata(
                             (),
                             context.id().to_string(),
