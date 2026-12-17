@@ -24,6 +24,11 @@ MODEL="${MODEL:-Qwen/Qwen3-0.6B}"
 EXTRA_ARGS=()
 while [[ $# -gt 0 ]]; do
     case $1 in
+        --model=*|--model-path=*)
+            MODEL="${1#*=}"
+            : "${MODEL:?Missing model name}"
+            shift
+            ;;
         --model|--model-path)
             if [[ $# -lt 2 || "$2" == -* ]]; then
                 echo "Missing value for $1"
