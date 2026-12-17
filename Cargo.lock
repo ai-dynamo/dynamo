@@ -3563,14 +3563,19 @@ name = "dynamo-multimodal"
 version = "0.2.55"
 source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=61669678e6d430aef53d7a430fa77d2bc8de8630#61669678e6d430aef53d7a430fa77d2bc8de8630"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "gif",
  "image",
+ "ipnet",
  "libwebp-sys",
  "png",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "tokio",
  "turbojpeg",
+ "url",
  "xxhash-rust",
 ]
 

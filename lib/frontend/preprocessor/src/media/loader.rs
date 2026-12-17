@@ -11,6 +11,8 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
 
 use dynamo_memory::nixl::NixlAgent;
+use dynamo_multimodal::MmError;
+use dynamo_multimodal::fetch::{FetchFailure, FetchPolicy};
 use dynamo_protocols::types::ChatCompletionRequestUserMessageContentPart;
 use dynamo_runtime::error::{DynamoError, ErrorType};
 
@@ -176,20 +178,42 @@ fn media_input_error(public: &'static str, error: anyhow::Error) -> anyhow::Erro
         .into()
 }
 
-fn image_fetch_error(error: anyhow::Error) -> anyhow::Error {
-    let status = error
+/// Classify a failed [`MediaFetchClient::fetch`] with [`media_input_error`].
+///
+/// A `data:` URL whose base64 does not decode gets `decode_failed`: the
+/// payload reached the frontend and is not valid media. Any other failure
+/// gets `fetch_failed`.
+fn media_fetch_error(
+    fetch_failed: &'static str,
+    decode_failed: &'static str,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let bad_base64 = error
         .chain()
-        .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
-        .find_map(reqwest::Error::status);
-    let public = match status {
-        Some(reqwest::StatusCode::FORBIDDEN) => IMAGE_FETCH_FORBIDDEN_MESSAGE,
-        Some(reqwest::StatusCode::NOT_FOUND) => IMAGE_FETCH_NOT_FOUND_MESSAGE,
-        _ => IMAGE_FETCH_FAILED,
+        .any(|cause| cause.downcast_ref::<base64::DecodeError>().is_some());
+    let public = if bad_base64 {
+        decode_failed
+    } else {
+        fetch_failed
     };
     media_input_error(public, error)
 }
 
-pub(crate) fn is_policy_rejection(error: &anyhow::Error) -> bool {
+/// [`media_fetch_error`] for an image, with recovery advice for HTTP 403 and 404.
+fn image_fetch_error(error: anyhow::Error) -> anyhow::Error {
+    let cause: &(dyn std::error::Error + 'static) = error.as_ref();
+    let fetch_failed = match FetchFailure::of(cause) {
+        Some(FetchFailure::HttpStatus(403)) => IMAGE_FETCH_FORBIDDEN_MESSAGE,
+        Some(FetchFailure::HttpStatus(404)) => IMAGE_FETCH_NOT_FOUND_MESSAGE,
+        _ => IMAGE_FETCH_FAILED,
+    };
+    media_fetch_error(fetch_failed, IMAGE_DECODE_FAILED, error)
+}
+
+/// Whether `error` is a refusal by the media URL policy, or any other
+/// `InvalidArgument` [`DynamoError`]: the request must fail with HTTP 400.
+/// The other failures of a [`MediaFetchClient`] are not.
+pub fn is_policy_rejection(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
             .downcast_ref::<DynamoError>()
@@ -198,6 +222,7 @@ pub(crate) fn is_policy_rejection(error: &anyhow::Error) -> bool {
 }
 
 /// Restore policy classification when reqwest hides a redirect cause.
+#[cfg(feature = "mm-routing")]
 pub(crate) fn map_fetch_error(error: anyhow::Error) -> anyhow::Error {
     if is_policy_rejection(&error) {
         return error;
@@ -218,6 +243,150 @@ pub(crate) fn map_fetch_error(error: anyhow::Error) -> anyhow::Error {
         .into();
     }
     error
+}
+
+const REMOTE_URLS_DISABLED: &str = "Remote media URLs are disabled (DYN_MM_ALLOW_REMOTE_URLS=0); \
+     send the media inline as a data: URL instead";
+
+/// Give a failure of the `dynamo-multimodal` fetcher Dynamo's classification.
+///
+/// A policy refusal becomes an `InvalidArgument` [`DynamoError`] with the
+/// crate's message ([`is_policy_rejection`]). Every other failure keeps the
+/// crate's error, so its source chain still holds the HTTP status
+/// ([`FetchFailure::HttpStatus`]), a `base64::DecodeError` or the
+/// `std::io::Error` of a transport failure.
+fn fetch_error(error: MmError) -> anyhow::Error {
+    match FetchFailure::of(&error) {
+        Some(FetchFailure::PolicyRefused) => policy_rejection(error.to_string()).into(),
+        _ => error.into(),
+    }
+}
+
+/// The `dynamo-multimodal` policy of `config`. [`MediaFetchClient::new`]
+/// describes the fields that `config` does not set.
+fn fetch_policy(config: &MediaFetcher) -> FetchPolicy {
+    let mut policy = FetchPolicy::default();
+    policy.user_agent = config.user_agent.clone();
+    policy.allow_direct_ip = config.allow_direct_ip;
+    policy.allow_direct_port = config.allow_direct_port;
+    policy.allow_private_ips = config.allow_private_ips;
+    policy.allowed_media_domains = config.allowed_media_domains.clone();
+    policy.timeout = config.timeout;
+    policy.max_bytes = u64::MAX;
+    policy.max_data_url_bytes = usize::MAX;
+    policy.env_proxy = true;
+    policy
+}
+
+/// Refuse an `http(s)` URL when remote URLs are switched off
+/// (`DYN_MM_ALLOW_REMOTE_URLS`), which the crate has no field for.
+fn check_remote_urls(allow_remote_urls: bool, url: &url::Url) -> Result<()> {
+    if !allow_remote_urls && matches!(url.scheme(), "http" | "https") {
+        return Err(policy_rejection(REMOTE_URLS_DISABLED).into());
+    }
+    Ok(())
+}
+
+/// Check `url` against the media URL policy of `config` without resolving its
+/// host: scheme, remote-URL switch, embedded credentials, IP literal, port,
+/// blocked names and addresses, and the domain allowlist. A `data:` URL
+/// passes. It builds no HTTP client: use it for a URL that another process
+/// fetches. A [`MediaFetchClient`] of `config` enforces the same policy.
+///
+/// # Errors
+///
+/// A policy refusal ([`is_policy_rejection`]), or the crate's error for an
+/// `http(s)` URL it does not read (one longer than 16 KiB).
+pub fn check_media_url(config: &MediaFetcher, url: &url::Url) -> Result<()> {
+    check_remote_urls(config.allow_remote_urls, url)?;
+    fetch_policy(config)
+        .check_url(url.as_str())
+        .map_err(fetch_error)
+}
+
+/// The frontend's protected media fetcher: the `dynamo-multimodal`
+/// [`MediaFetcher`](dynamo_multimodal::fetch::MediaFetcher) under the policy
+/// of a [`MediaFetcher`] configuration.
+///
+/// The crate owns the URL policy, the blocked names and address ranges, the
+/// DNS filter, redirect revalidation and the HTTP client. This type adds what
+/// is Dynamo's own:
+///
+/// - `allow_remote_urls` (`DYN_MM_ALLOW_REMOTE_URLS`), which the crate has no
+///   field for. An `http(s)` URL is refused here before the crate sees it.
+/// - The error contract. A policy refusal is an `InvalidArgument`
+///   [`DynamoError`], which fails the request with HTTP 400. Any other failure
+///   is the crate's error with its source chain, for the caller to classify.
+///
+/// Build one and reuse it: it holds the connection pool. Call the async
+/// methods from a Tokio runtime.
+#[derive(Clone, Debug)]
+pub struct MediaFetchClient {
+    fetcher: dynamo_multimodal::fetch::MediaFetcher,
+    allow_remote_urls: bool,
+}
+
+impl MediaFetchClient {
+    /// Build the fetcher that enforces `config`.
+    ///
+    /// The rest of the policy is fixed here:
+    ///
+    /// - A download has no size cap. Dynamo never had one; the crate's 64 MiB
+    ///   default is not adopted here.
+    /// - A `data:` URL payload has no cap in the fetcher. The preprocessor
+    ///   applies `DYN_MM_MAX_DATA_URL_MB` to the whole URL, per request.
+    /// - The proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`,
+    ///   `ALL_PROXY`, `NO_PROXY`) are honored. They are read once, here.
+    ///
+    /// # Errors
+    ///
+    /// The HTTP client could not be built.
+    pub fn new(config: &MediaFetcher) -> Result<Self> {
+        Ok(Self {
+            fetcher: dynamo_multimodal::fetch::MediaFetcher::new(fetch_policy(config))?,
+            allow_remote_urls: config.allow_remote_urls,
+        })
+    }
+
+    /// [`check_media_url`], then resolve a hostname and refuse it
+    /// if an address it resolves to is blocked. [`fetch`](Self::fetch) runs
+    /// this check itself.
+    ///
+    /// # Errors
+    ///
+    /// As [`check_media_url`]. A failed DNS lookup is not a policy
+    /// refusal: it is the crate's error with the `std::io::Error` as source.
+    pub async fn check_url_with_dns(&self, url: &url::Url) -> Result<()> {
+        check_remote_urls(self.allow_remote_urls, url)?;
+        self.fetcher
+            .check_url_with_dns(url.as_str())
+            .await
+            .map_err(fetch_error)
+    }
+
+    /// Fetch the media at `url` into its raw bytes: the body of an `http(s)`
+    /// URL, or the decoded payload of a base64 `data:` URL.
+    ///
+    /// The configured timeout bounds the whole call, DNS lookup and `data:`
+    /// decoding included.
+    ///
+    /// # Errors
+    ///
+    /// - A policy refusal ([`is_policy_rejection`]) of the URL, of a redirect
+    ///   target, or of the addresses a host resolves to. The refused
+    ///   destination receives no request.
+    /// - Otherwise the crate's error: a status other than 2xx
+    ///   ([`FetchFailure::HttpStatus`]), an empty body, a `data:` URL that is
+    ///   not base64 (`base64::DecodeError` in the source chain when the
+    ///   payload does not decode), a timeout, or a DNS or transport failure
+    ///   with its `std::io::Error` in the source chain.
+    pub async fn fetch(&self, url: &url::Url) -> Result<Vec<u8>> {
+        check_remote_urls(self.allow_remote_urls, url)?;
+        self.fetcher
+            .fetch(url.as_str().to_owned())
+            .await
+            .map_err(fetch_error)
+    }
 }
 
 /// URL policy and HTTP client construction for a [`MediaFetcher`] configuration.
@@ -466,8 +635,7 @@ fn descriptor_bytes(d: &RdmaMediaDataDescriptor) -> u64 {
 
 pub(crate) struct MediaLoader {
     media_decoder: MediaDecoder,
-    http_client: reqwest::Client,
-    media_fetcher: MediaFetcher,
+    fetcher: MediaFetchClient,
     nixl_agent: NixlAgent,
     /// Optional byte-budgeted LRU cache of decoded + NIXL-registered media,
     /// keyed by URL hash. Each cache entry is shared via Arc; the underlying
@@ -511,7 +679,7 @@ impl MediaLoader {
         // Fall back to env-aware defaults so `DYN_MM_ALLOW_INTERNAL=1` is
         // honored even when the caller doesn't pass an explicit fetcher.
         let media_fetcher = media_fetcher.unwrap_or_else(MediaFetcher::from_env);
-        let http_client = media_fetcher.build_http_client()?;
+        let fetcher = MediaFetchClient::new(&media_fetcher)?;
 
         let nixl_agent = get_nixl_agent()?;
 
@@ -533,8 +701,7 @@ impl MediaLoader {
 
         Ok(Self {
             media_decoder,
-            http_client,
-            media_fetcher,
+            fetcher,
             nixl_agent,
             cache,
         })
@@ -618,14 +785,8 @@ impl MediaLoader {
                 })?;
 
                 let url = require_image_url(image_part)?;
-                self.media_fetcher
-                    .check_if_url_allowed_with_dns(url)
-                    .await
-                    .map_err(|e| media_input_error(IMAGE_FETCH_FAILED, e))?;
-                let data = EncodedMediaData::from_url(url, &self.http_client)
-                    .await
-                    .map_err(map_fetch_error)
-                    .map_err(image_fetch_error)?;
+                let bytes = self.fetcher.fetch(url).await.map_err(image_fetch_error)?;
+                let data = EncodedMediaData::from_bytes(bytes);
 
                 // Use runtime decoder if provided, with MDC limits enforced
                 let decoder =
@@ -661,14 +822,10 @@ impl MediaLoader {
                         .ok_or_else(|| {
                             anyhow::anyhow!("Cannot decode a video content part without a URL")
                         })?;
-                    self.media_fetcher
-                        .check_if_url_allowed_with_dns(url)
-                        .await
-                        .map_err(|e| media_input_error(VIDEO_FETCH_FAILED, e))?;
-                    let data = EncodedMediaData::from_url(url, &self.http_client)
-                        .await
-                        .map_err(map_fetch_error)
-                        .map_err(|e| media_input_error(VIDEO_FETCH_FAILED, e))?;
+                    let bytes = self.fetcher.fetch(url).await.map_err(|e| {
+                        media_fetch_error(VIDEO_FETCH_FAILED, VIDEO_DECODE_FAILED, e)
+                    })?;
+                    let data = EncodedMediaData::from_bytes(bytes);
 
                     // Use runtime decoder if provided, with MDC limits enforced
                     let decoder =
@@ -1159,7 +1316,7 @@ mod tests_non_nixl {
 
     /// Reads the request head so the test server never closes with unread
     /// request bytes, which would reset the connection instead of closing it.
-    async fn read_request_head(connection: &mut tokio::net::TcpStream) {
+    async fn read_request_head(connection: &mut tokio::net::TcpStream) -> String {
         use tokio::io::AsyncReadExt;
 
         let mut request = Vec::new();
@@ -1171,6 +1328,75 @@ mod tests_non_nixl {
             }
             request.extend_from_slice(&buf[..n]);
         }
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    /// Serves `respond(request head)` as a raw HTTP response to every
+    /// connection on a loopback port. Returns the port and the request heads
+    /// in the order they arrived.
+    async fn serve(
+        respond: impl Fn(&str) -> String + Send + 'static,
+    ) -> (u16, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&heads);
+        tokio::spawn(async move {
+            while let Ok((mut connection, _)) = listener.accept().await {
+                let head = read_request_head(&mut connection).await;
+                let response = respond(&head);
+                seen.lock().push(head);
+                let _ = connection.write_all(response.as_bytes()).await;
+                let _ = connection.shutdown().await;
+            }
+        });
+        (port, heads)
+    }
+
+    /// A raw HTTP response. `headers` is empty or lines that each end in CRLF.
+    fn response(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn client(config: MediaFetcher) -> MediaFetchClient {
+        MediaFetchClient::new(&config).unwrap()
+    }
+
+    /// Settings that allow the loopback test servers.
+    fn internal() -> MediaFetcher {
+        MediaFetcher {
+            allow_direct_ip: true,
+            allow_direct_port: true,
+            allow_private_ips: true,
+            ..Default::default()
+        }
+    }
+
+    /// A fetcher that may reach the loopback test servers.
+    fn internal_client() -> MediaFetchClient {
+        client(internal())
+    }
+
+    fn parse(url: &str) -> url::Url {
+        url::Url::parse(url).unwrap()
+    }
+
+    /// The type and public message of a failure that the loader classified.
+    fn classified(error: &anyhow::Error) -> (ErrorType, &str) {
+        let error = error
+            .downcast_ref::<DynamoError>()
+            .unwrap_or_else(|| panic!("unclassified error: {error:#}"));
+        (
+            error.error_type(),
+            error.public_message().expect("a public message"),
+        )
     }
 
     #[test]
@@ -1191,7 +1417,7 @@ mod tests_non_nixl {
     #[tokio::test]
     async fn image_fetch_errors_are_bad_requests_with_safe_recovery_message() {
         let mut server = mockito::Server::new_async().await;
-        let client = reqwest::Client::new();
+        let client = internal_client();
         for status in [403, 404] {
             let origin = server
                 .mock("GET", "/image?token=SECRET")
@@ -1202,7 +1428,8 @@ mod tests_non_nixl {
             let url = format!("{}/image?token=SECRET", server.url())
                 .parse()
                 .unwrap();
-            let error = EncodedMediaData::from_url(&url, &client)
+            let error = client
+                .fetch(&url)
                 .await
                 .expect_err("origin refused the image");
             let error = image_fetch_error(error);
@@ -1222,37 +1449,27 @@ mod tests_non_nixl {
     #[case(libc::ENFILE, ErrorType::Internal)]
     #[case(libc::ENOMEM, ErrorType::Internal)]
     #[case(libc::ECONNREFUSED, ErrorType::InvalidArgument)]
-    #[tokio::test]
-    async fn media_fetch_preserves_resource_failures(
-        #[case] errno: i32,
-        #[case] expected: ErrorType,
-    ) {
-        struct FailingResolver(i32);
-        impl Resolve for FailingResolver {
-            fn resolve(&self, _name: Name) -> Resolving {
-                let errno = self.0;
-                Box::pin(async move {
-                    Err(Box::new(std::io::Error::from_raw_os_error(errno))
-                        as Box<dyn std::error::Error + Send + Sync>)
-                })
-            }
-        }
+    fn media_fetch_preserves_resource_failures(#[case] errno: i32, #[case] expected: ErrorType) {
+        #[derive(Debug, thiserror::Error)]
+        #[error("connection failed")]
+        struct ConnectionFailed(#[source] std::io::Error);
 
-        // Inject an OS error through reqwest's real source chain without exhausting
-        // process-wide resources or depending on external DNS or HTTP services.
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .dns_resolver(Arc::new(FailingResolver(errno)))
-            .build()
-            .unwrap();
-        let url = "http://media.invalid/image?token=secret".parse().unwrap();
-        let error = EncodedMediaData::from_url(&url, &client)
-            .await
-            .expect_err("injected resolver error must prevent the fetch");
-        let error = media_input_error(IMAGE_FETCH_FAILED, map_fetch_error(error));
-        let classified = error.downcast_ref::<DynamoError>().unwrap();
-        assert_eq!(classified.error_type(), expected);
-        assert!(!classified.public_message().unwrap().contains("secret"));
+        // The fetcher takes no resolver, so a test cannot make it fail with a chosen
+        // OS error. Build the errors it returns instead: the OS error is the source
+        // of a failed DNS lookup, and is deeper in the chain of a transport failure
+        // (`test_transport_failure_is_not_a_policy_rejection` reads a real one).
+        let os_error = || std::io::Error::from_raw_os_error(errno);
+        let lookup = MmError::internal_with_source("could not resolve host 'secret'", os_error());
+        let transport = MmError::internal_with_source(
+            "media fetch failed for token=secret",
+            ConnectionFailed(os_error()),
+        );
+        for error in [lookup, transport] {
+            let error = image_fetch_error(fetch_error(error));
+            let classified = error.downcast_ref::<DynamoError>().unwrap();
+            assert_eq!(classified.error_type(), expected);
+            assert!(!classified.public_message().unwrap().contains("secret"));
+        }
     }
 
     #[cfg(feature = "media-ffmpeg")]
@@ -1332,13 +1549,13 @@ mod tests_non_nixl {
 
     #[test]
     fn test_direct_ip_blocked() {
-        let fetcher = MediaFetcher {
+        let policy = MediaFetcher {
             allow_direct_ip: false,
             ..Default::default()
         };
 
         let url = url::Url::parse("http://192.168.1.1/image.jpg").unwrap();
-        let error = fetcher.check_if_url_allowed(&url).unwrap_err();
+        let error = check_media_url(&policy, &url).unwrap_err();
         assert_invalid_argument_in_chain(error.as_ref());
         assert!(
             error
@@ -1349,7 +1566,7 @@ mod tests_non_nixl {
 
     #[test]
     fn test_remote_urls_blocked_when_disabled() {
-        let fetcher = MediaFetcher {
+        let policy = MediaFetcher {
             allow_direct_ip: true,
             allow_direct_port: true,
             allow_private_ips: true,
@@ -1362,24 +1579,24 @@ mod tests_non_nixl {
             "http://example.com/image.jpg",
         ] {
             let url = url::Url::parse(raw).unwrap();
-            let error = fetcher.check_if_url_allowed(&url).unwrap_err();
+            let error = check_media_url(&policy, &url).unwrap_err();
             assert_invalid_argument_in_chain(error.as_ref());
             assert!(error.to_string().contains("DYN_MM_ALLOW_REMOTE_URLS=0"));
         }
 
         let data_url = url::Url::parse("data:image/png;base64,dGVzdA==").unwrap();
-        assert!(fetcher.check_if_url_allowed(&data_url).is_ok());
+        assert!(check_media_url(&policy, &data_url).is_ok());
     }
 
     #[test]
     fn test_direct_port_blocked() {
-        let fetcher = MediaFetcher {
+        let policy = MediaFetcher {
             allow_direct_port: false,
             ..Default::default()
         };
 
         let url = url::Url::parse("http://example.com:8080/image.jpg").unwrap();
-        let error = fetcher.check_if_url_allowed(&url).unwrap_err();
+        let error = check_media_url(&policy, &url).unwrap_err();
         assert_invalid_argument_in_chain(error.as_ref());
         assert!(
             error
@@ -1394,24 +1611,26 @@ mod tests_non_nixl {
         allowed_domains.insert("trusted.com".to_string());
         allowed_domains.insert("example.com".to_string());
 
-        let fetcher = MediaFetcher {
+        let policy = MediaFetcher {
             allowed_media_domains: Some(allowed_domains),
             ..Default::default()
         };
 
         // Allowed domain should pass
         let url = url::Url::parse("https://trusted.com/image.jpg").unwrap();
-        assert!(fetcher.check_if_url_allowed(&url).is_ok());
+        assert!(check_media_url(&policy, &url).is_ok());
 
         // Disallowed domain should fail
         let url = url::Url::parse("https://untrusted.com/image.jpg").unwrap();
-        let error = fetcher.check_if_url_allowed(&url).unwrap_err();
+        let error = check_media_url(&policy, &url).unwrap_err();
         assert_invalid_argument_in_chain(error.as_ref());
         assert!(error.to_string().contains("allowed_media_domains"));
     }
 
     #[test]
     fn test_is_blocked_ip_ranges() {
+        use dynamo_multimodal::fetch::is_blocked_ip;
+
         for ip in [
             "127.0.0.1",
             "10.0.0.1",
@@ -1436,10 +1655,10 @@ mod tests_non_nixl {
 
     #[test]
     fn test_non_http_schemes_are_policy_rejections() {
-        let fetcher = MediaFetcher::default();
+        let policy = MediaFetcher::default();
         for scheme in ["file", "ftp"] {
             let url = url::Url::parse(&format!("{scheme}://example.com/x")).unwrap();
-            let error = fetcher.check_if_url_allowed(&url).unwrap_err();
+            let error = check_media_url(&policy, &url).unwrap_err();
             assert_invalid_argument_in_chain(error.as_ref());
         }
     }
@@ -1448,27 +1667,27 @@ mod tests_non_nixl {
     fn test_blocked_ip_literal_rejected_even_when_direct_ip_allowed() {
         // allow_direct_ip=true lets IP-literal URLs through the early check,
         // but the RFC-range blocklist must still reject cloud-metadata IPs.
-        let fetcher = MediaFetcher {
+        let policy = MediaFetcher {
             allow_direct_ip: true,
             ..Default::default()
         };
 
         let url = url::Url::parse("http://169.254.169.254/latest/meta-data/").unwrap();
-        let error = fetcher.check_if_url_allowed(&url).unwrap_err();
+        let error = check_media_url(&policy, &url).unwrap_err();
         assert_invalid_argument_in_chain(error.as_ref());
         assert!(error.to_string().contains("is in a blocked range"));
     }
 
     #[test]
     fn test_blocked_hostname_rejected() {
-        let fetcher = MediaFetcher::default();
+        let policy = MediaFetcher::default();
         for host in [
             "localhost",
             "metadata.google.internal",
             "kubernetes.default.svc",
         ] {
             let url = url::Url::parse(&format!("https://{host}/x")).unwrap();
-            let error = fetcher.check_if_url_allowed(&url).unwrap_err();
+            let error = check_media_url(&policy, &url).unwrap_err();
             assert_invalid_argument_in_chain(error.as_ref());
             assert!(
                 error.to_string().contains("blocked"),
@@ -1480,7 +1699,7 @@ mod tests_non_nixl {
     #[test]
     fn test_allow_private_ips_bypasses_blocklist() {
         // allow_private_ips=true is the escape hatch for on-prem / dev envs.
-        let fetcher = MediaFetcher {
+        let policy = MediaFetcher {
             allow_direct_ip: true,
             allow_private_ips: true,
             ..Default::default()
@@ -1488,23 +1707,15 @@ mod tests_non_nixl {
 
         // Both an IP literal in a blocked range and a blocked hostname
         // should pass when the opt-in flag is set.
-        assert!(
-            fetcher
-                .check_if_url_allowed(&url::Url::parse("http://10.0.0.5/x").unwrap())
-                .is_ok()
-        );
-        assert!(
-            fetcher
-                .check_if_url_allowed(&url::Url::parse("https://localhost/x").unwrap())
-                .is_ok()
-        );
+        assert!(check_media_url(&policy, &url::Url::parse("http://10.0.0.5/x").unwrap()).is_ok());
+        assert!(check_media_url(&policy, &url::Url::parse("https://localhost/x").unwrap()).is_ok());
     }
 
     #[test]
     fn test_hostname_blocklist_case_insensitive() {
-        let fetcher = MediaFetcher::default();
+        let policy = MediaFetcher::default();
         let url = url::Url::parse("https://Metadata.Google.Internal/x").unwrap();
-        let error = fetcher.check_if_url_allowed(&url).unwrap_err();
+        let error = check_media_url(&policy, &url).unwrap_err();
         assert_invalid_argument_in_chain(error.as_ref());
     }
 
@@ -1513,40 +1724,37 @@ mod tests_non_nixl {
         // FQDN form with a trailing dot must still match the blocklist;
         // `metadata.google.internal.` resolves to the same host as
         // `metadata.google.internal` at the DNS layer.
-        let fetcher = MediaFetcher::default();
+        let policy = MediaFetcher::default();
         let url = url::Url::parse("https://metadata.google.internal./x").unwrap();
-        let error = fetcher.check_if_url_allowed(&url).unwrap_err();
+        let error = check_media_url(&policy, &url).unwrap_err();
         assert_invalid_argument_in_chain(error.as_ref());
     }
 
     #[tokio::test]
     async fn test_check_with_dns_data_url_skips_resolution() {
         // data: URLs never touch the network, so the async path must early-return.
-        let fetcher = MediaFetcher::default();
+        let fetcher = client(MediaFetcher::default());
         let url = url::Url::parse("data:image/png;base64,iVBORw0KGgoAAAA=").unwrap();
-        fetcher.check_if_url_allowed_with_dns(&url).await.unwrap();
+        fetcher.check_url_with_dns(&url).await.unwrap();
     }
 
     #[tokio::test]
     async fn test_check_with_dns_public_ip_literal_passes() {
         // IP literals were already checked by the sync pass; async path is a no-op.
-        let fetcher = MediaFetcher {
+        let fetcher = client(MediaFetcher {
             allow_direct_ip: true,
             ..Default::default()
-        };
+        });
         let url = url::Url::parse("https://8.8.8.8/x").unwrap();
-        fetcher.check_if_url_allowed_with_dns(&url).await.unwrap();
+        fetcher.check_url_with_dns(&url).await.unwrap();
     }
 
     #[tokio::test]
     async fn test_check_with_dns_blocked_hostname_fails_before_resolution() {
         // The sync hostname-blocklist check fires before we attempt any DNS.
-        let fetcher = MediaFetcher::default();
+        let fetcher = client(MediaFetcher::default());
         let url = url::Url::parse("https://localhost/x").unwrap();
-        let error = fetcher
-            .check_if_url_allowed_with_dns(&url)
-            .await
-            .unwrap_err();
+        let error = fetcher.check_url_with_dns(&url).await.unwrap_err();
         assert_invalid_argument_in_chain(error.as_ref());
     }
 
@@ -1566,28 +1774,27 @@ mod tests_non_nixl {
             let (mut connection, _) = source.accept().await.unwrap();
             read_request_head(&mut connection).await;
             let response = format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/private\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{target_port}/private\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             connection.write_all(response.as_bytes()).await.unwrap();
         });
 
-        let fetcher = MediaFetcher {
-            // The source test server needs these two allowances. Private IPs
-            // remain blocked, which is the redirect verdict under test.
+        let fetcher = client(MediaFetcher {
+            // The fetcher checks the source URL too, so the loopback source
+            // must be allowed. The allowlist then refuses the redirect target,
+            // which is the redirect verdict under test.
             allow_direct_ip: true,
             allow_direct_port: true,
+            allow_private_ips: true,
+            allowed_media_domains: Some(HashSet::from(["127.0.0.1".to_string()])),
             ..Default::default()
-        };
+        });
         let error = fetcher
-            .build_http_client()
-            .unwrap()
-            .get(format!("http://127.0.0.1:{source_port}/redirect"))
-            .send()
+            .fetch(&parse(&format!("http://127.0.0.1:{source_port}/redirect")))
             .await
-            .expect_err("redirect to loopback must be rejected");
+            .expect_err("redirect to a host off the allowlist must be rejected");
         source_task.await.unwrap();
 
-        let error = map_fetch_error(error.into());
         assert_invalid_argument_in_chain(error.as_ref());
         assert!(
             tokio::time::timeout(Duration::from_millis(50), target.accept())
@@ -1616,23 +1823,13 @@ mod tests_non_nixl {
             }
         });
 
-        let fetcher = MediaFetcher {
-            allow_direct_ip: true,
-            allow_direct_port: true,
-            allow_private_ips: true,
-            ..Default::default()
-        };
-        let error = fetcher
-            .build_http_client()
-            .unwrap()
-            .get(format!("http://127.0.0.1:{source_port}/redirect"))
-            .send()
+        let error = internal_client()
+            .fetch(&parse(&format!("http://127.0.0.1:{source_port}/redirect")))
             .await
             .expect_err("redirect limit must stop the request");
         source_task.abort();
         assert!(source_task.await.unwrap_err().is_cancelled());
 
-        let error = map_fetch_error(error.into());
         assert_invalid_argument_in_chain(error.as_ref());
     }
 
@@ -1644,49 +1841,593 @@ mod tests_non_nixl {
         let port = listener.local_addr().unwrap().port();
         drop(listener);
 
-        let fetcher = MediaFetcher {
-            allow_direct_ip: true,
-            allow_direct_port: true,
-            allow_private_ips: true,
-            ..Default::default()
-        };
-        let error = fetcher
-            .build_http_client()
-            .unwrap()
-            .get(format!("http://127.0.0.1:{port}/unavailable"))
-            .send()
+        let error = internal_client()
+            .fetch(&parse(&format!("http://127.0.0.1:{port}/unavailable")))
             .await
             .expect_err("closed test port must reject the connection");
 
-        let error = map_fetch_error(error.into());
         assert!(!is_policy_rejection(&error));
+        // The OS error is still in the chain, where `media_input_error` looks
+        // for a file-descriptor or memory failure.
+        assert!(
+            error.chain().any(|cause| cause
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error)
+                == Some(libc::ECONNREFUSED)),
+            "{error:#}"
+        );
+        let error = image_fetch_error(error);
+        assert_eq!(
+            classified(&error),
+            (ErrorType::InvalidArgument, IMAGE_FETCH_FAILED)
+        );
     }
 
+    /// The URL check refuses a blocked hostname before any lookup. The filter
+    /// on the addresses a connection resolves is tested in `dynamo-multimodal`:
+    /// this fetcher has no entry point that skips the URL check.
     #[tokio::test]
-    async fn test_connection_time_dns_filter_is_terminal_and_makes_no_connection() {
+    async fn test_blocked_hostname_fetch_is_terminal_and_makes_no_connection() {
         let target = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
         let target_port = target.local_addr().unwrap().port();
-        let fetcher = MediaFetcher {
+        let fetcher = client(MediaFetcher {
             allow_direct_port: true,
             ..Default::default()
-        };
+        });
 
         let error = fetcher
-            .build_http_client()
-            .unwrap()
-            .get(format!("http://localhost:{target_port}/private"))
-            .send()
+            .fetch(&parse(&format!("http://localhost:{target_port}/private")))
             .await
-            .expect_err("localhost DNS result must be rejected at connect time");
+            .expect_err("localhost must be rejected");
 
-        assert_invalid_argument_in_chain(&error);
+        assert_invalid_argument_in_chain(error.as_ref());
         assert!(
             tokio::time::timeout(Duration::from_millis(50), target.accept())
                 .await
                 .is_err(),
-            "DNS-filtered target unexpectedly received a connection"
+            "blocked target unexpectedly received a connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_from_base64() {
+        // Simple base64 encoded "test" string: dGVzdA==
+        let data_url = url::Url::parse("data:text/plain;base64,dGVzdA==").unwrap();
+        let bytes = client(MediaFetcher::default())
+            .fetch(&data_url)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"test");
+    }
+
+    #[tokio::test]
+    async fn test_from_empty_base64() {
+        let data_url = url::Url::parse("data:text/plain;base64,").unwrap();
+        let result = client(MediaFetcher::default()).fetch(&data_url).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_from_invalid_base64() {
+        let data_url = url::Url::parse("data:invalid").unwrap();
+        let result = client(MediaFetcher::default()).fetch(&data_url).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_from_url_http() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/image.png")
+            .with_status(200)
+            .with_body(b"test data")
+            .create_async()
+            .await;
+
+        let url = url::Url::parse(&format!("{}/image.png", server.url())).unwrap();
+        let bytes = internal_client().fetch(&url).await.unwrap();
+        assert_eq!(bytes, b"test data");
+
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_from_url_http_404() {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/image.png")
+            .with_status(404)
+            .create_async()
+            .await;
+
+        let url = url::Url::parse(&format!("{}/image.png", server.url())).unwrap();
+        let result = internal_client().fetch(&url).await;
+        assert!(result.is_err());
+
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_from_unsupported_scheme() {
+        let ftp_url = url::Url::parse("ftp://example.com/image.png").unwrap();
+        let error = client(MediaFetcher::default())
+            .fetch(&ftp_url)
+            .await
+            .unwrap_err();
+        assert!(is_policy_rejection(&error));
+        assert!(
+            error
+                .to_string()
+                .contains("Only HTTP(S) and data URLs are allowed")
+        );
+    }
+
+    /// The fetcher's policy is the configuration plus three fixed choices: no
+    /// download cap, no `data:` payload cap, and the environment's proxies.
+    #[test]
+    fn test_fetch_policy_comes_from_the_config() {
+        let config = MediaFetcher {
+            user_agent: "media-test/1".to_string(),
+            allow_direct_ip: true,
+            allow_direct_port: true,
+            allow_private_ips: true,
+            allowed_media_domains: Some(HashSet::from(["example.com".to_string()])),
+            timeout: Some(Duration::from_secs(7)),
+            allow_remote_urls: false,
+        };
+        let fetcher = client(config.clone());
+        let policy = fetcher.fetcher.policy();
+        assert_eq!(policy.user_agent, config.user_agent);
+        assert!(policy.allow_direct_ip && policy.allow_direct_port && policy.allow_private_ips);
+        assert_eq!(policy.allowed_media_domains, config.allowed_media_domains);
+        assert_eq!(policy.timeout, config.timeout);
+        assert_eq!(policy.max_bytes, u64::MAX);
+        assert_eq!(policy.max_data_url_bytes, usize::MAX);
+        assert!(policy.env_proxy);
+        assert!(policy.proxy.is_none());
+        assert!(!fetcher.allow_remote_urls);
+        // The check without a fetcher has the same policy.
+        assert_eq!(
+            format!("{:?}", fetch_policy(&config)),
+            format!("{policy:?}")
+        );
+
+        let fetcher = client(MediaFetcher::default());
+        let policy = fetcher.fetcher.policy();
+        assert_eq!(policy.user_agent, "dynamo-ai/dynamo");
+        assert!(!policy.allow_direct_ip && !policy.allow_direct_port && !policy.allow_private_ips);
+        assert_eq!(policy.allowed_media_domains, None);
+        assert_eq!(policy.timeout, Some(Duration::from_secs(30)));
+        assert!(fetcher.allow_remote_urls);
+    }
+
+    /// `DYN_MM_ALLOW_REMOTE_URLS=0` stops a fetch before any connection and
+    /// leaves `data:` URLs alone.
+    #[tokio::test]
+    async fn test_remote_urls_switch_applies_to_fetch() {
+        let (port, heads) = serve(|_| response("200 OK", "", "media")).await;
+        let fetcher = client(MediaFetcher {
+            allow_direct_ip: true,
+            allow_direct_port: true,
+            allow_private_ips: true,
+            allow_remote_urls: false,
+            ..Default::default()
+        });
+
+        let url = parse(&format!("http://127.0.0.1:{port}/image.png"));
+        for error in [
+            fetcher.fetch(&url).await.unwrap_err(),
+            fetcher.check_url_with_dns(&url).await.unwrap_err(),
+        ] {
+            assert!(is_policy_rejection(&error));
+            assert!(error.to_string().contains("DYN_MM_ALLOW_REMOTE_URLS=0"));
+        }
+        assert!(heads.lock().is_empty());
+
+        let data_url = parse("data:image/png;base64,dGVzdA==");
+        assert_eq!(fetcher.fetch(&data_url).await.unwrap(), b"test");
+    }
+
+    /// The address ranges that `dynamo-multimodal` blocks and the former
+    /// in-house list did not.
+    #[test]
+    fn test_blocked_ranges_follow_the_crate() {
+        let policy = MediaFetcher {
+            allow_direct_ip: true,
+            ..Default::default()
+        };
+        for host in [
+            "192.31.196.1",
+            "192.52.193.1",
+            "192.88.99.1",
+            "[::7f00:1]",        // IPv4-compatible 127.0.0.1
+            "[::ffff:0:7f00:1]", // SIIT 127.0.0.1
+            "[64:ff9b::a00:1]",  // NAT64 10.0.0.1
+            "[64:ff9b:1::1]",    // local-use NAT64
+            "[100::1]",          // discard
+            "[2001::1]",         // Teredo
+            "[2001:10::1]",      // ORCHID
+            "[2001:db8::1]",     // documentation
+            "[2002:7f00:1::1]",  // 6to4 127.0.0.1
+            "[5f00::1]",         // SRv6
+            "[fec0::1]",         // site-local
+        ] {
+            let error = check_media_url(&policy, &parse(&format!("http://{host}/image.png")))
+                .expect_err(host);
+            assert!(is_policy_rejection(&error), "{host}: {error:#}");
+            assert!(
+                error.to_string().contains("is in a blocked range"),
+                "{host}: {error:#}"
+            );
+        }
+        // NAT64 of a public address is not blocked.
+        check_media_url(&policy, &parse("http://[64:ff9b::808:808]/image.png")).unwrap();
+    }
+
+    /// The names and name suffixes that `dynamo-multimodal` blocks and the
+    /// former in-house list did not.
+    #[test]
+    fn test_blocked_names_follow_the_crate() {
+        let policy = MediaFetcher::default();
+        for host in [
+            "broadcasthost",
+            "ip6-allnodes",
+            "ip6-allrouters",
+            "app.localhost",
+            "nas.localdomain",
+            "printer.local",
+            "db.internal",
+            "DB.Internal.",
+        ] {
+            let error = check_media_url(&policy, &parse(&format!("https://{host}/image.png")))
+                .expect_err(host);
+            assert!(is_policy_rejection(&error), "{host}: {error:#}");
+            assert!(error.to_string().contains("blocked"), "{host}: {error:#}");
+        }
+        // A suffix is matched at the end of the name, from a dot.
+        for url in [
+            "https://mylocal/image.png",
+            "https://internal.example.com/image.png",
+        ] {
+            check_media_url(&policy, &parse(url)).expect(url);
+        }
+
+        let internal = MediaFetcher {
+            allow_private_ips: true,
+            ..Default::default()
+        };
+        check_media_url(&internal, &parse("https://db.internal/image.png")).unwrap();
+    }
+
+    #[test]
+    fn test_url_credentials_are_refused() {
+        // The on-prem opt-in does not allow credentials either.
+        for policy in [MediaFetcher::default(), internal()] {
+            for url in [
+                "https://user:secret@example.com/image.png",
+                "https://user@example.com/image.png",
+            ] {
+                let error = check_media_url(&policy, &parse(url)).expect_err(url);
+                assert!(is_policy_rejection(&error), "{url}: {error:#}");
+                assert!(error.to_string().contains("credentials"), "{error:#}");
+                assert!(!error.to_string().contains("secret"), "{error:#}");
+            }
+        }
+    }
+
+    /// A URL over 16 KiB is refused before it is fetched. It is a failed
+    /// fetch, not a policy rejection, so the size probe stays recoverable.
+    #[tokio::test]
+    async fn test_overlong_url_is_refused_without_a_request() {
+        let (port, heads) = serve(|_| response("200 OK", "", "media")).await;
+        let fetcher = internal_client();
+        let base = format!("http://127.0.0.1:{port}/image.png?q=");
+
+        let longest = parse(&format!("{base}{}", "a".repeat(16 * 1024 - base.len())));
+        assert_eq!(longest.as_str().len(), 16 * 1024);
+        assert_eq!(fetcher.fetch(&longest).await.unwrap(), b"media");
+        assert_eq!(heads.lock().len(), 1);
+
+        let too_long = parse(&format!("{base}{}", "a".repeat(16 * 1024 - base.len() + 1)));
+        for error in [
+            check_media_url(&internal(), &too_long).unwrap_err(),
+            fetcher.fetch(&too_long).await.unwrap_err(),
+        ] {
+            assert!(!is_policy_rejection(&error), "{error:#}");
+            assert_eq!(
+                classified(&image_fetch_error(error)),
+                (ErrorType::InvalidArgument, IMAGE_FETCH_FAILED)
+            );
+        }
+        assert_eq!(heads.lock().len(), 1);
+    }
+
+    /// A redirect target gets no `Referer`, which would carry the query string
+    /// of the first URL, and gets the configured `User-Agent`.
+    #[tokio::test]
+    async fn test_redirect_sends_no_referer_and_keeps_the_user_agent() {
+        let (target_port, target_heads) = serve(|_| response("200 OK", "", "media")).await;
+        let (source_port, source_heads) = serve(move |_| {
+            let location = format!("Location: http://127.0.0.1:{target_port}/image.png\r\n");
+            response("302 Found", &location, "")
+        })
+        .await;
+
+        let url = parse(&format!(
+            "http://127.0.0.1:{source_port}/image.png?token=SECRET"
+        ));
+        assert_eq!(internal_client().fetch(&url).await.unwrap(), b"media");
+
+        let source_heads = source_heads.lock();
+        let target_heads = target_heads.lock();
+        assert_eq!((source_heads.len(), target_heads.len()), (1, 1));
+        for head in [&source_heads[0], &target_heads[0]] {
+            let head = head.to_ascii_lowercase();
+            assert!(head.contains("user-agent: dynamo-ai/dynamo\r\n"), "{head}");
+            assert!(!head.contains("referer:"), "{head}");
+            assert!(!head.contains("range:"), "{head}");
+        }
+        assert!(!target_heads[0].contains("SECRET"), "{}", target_heads[0]);
+    }
+
+    /// Three redirects are followed and the fourth is refused.
+    #[tokio::test]
+    async fn test_three_redirects_are_followed_and_a_fourth_is_refused() {
+        // `/N` redirects to `/N-1`; `/0` is the media.
+        let hop = |head: &str| {
+            let path = head.split(' ').nth(1).unwrap_or_default();
+            match path.trim_start_matches('/').parse::<u32>() {
+                Ok(0) => response("200 OK", "", "media"),
+                Ok(left) => response("302 Found", &format!("Location: /{}\r\n", left - 1), ""),
+                Err(_) => response("404 Not Found", "", ""),
+            }
+        };
+        let fetcher = internal_client();
+
+        let (port, heads) = serve(hop).await;
+        let three = parse(&format!("http://127.0.0.1:{port}/3"));
+        assert_eq!(fetcher.fetch(&three).await.unwrap(), b"media");
+        assert_eq!(heads.lock().len(), 4);
+
+        let (port, heads) = serve(hop).await;
+        let four = parse(&format!("http://127.0.0.1:{port}/4"));
+        let error = fetcher.fetch(&four).await.unwrap_err();
+        assert!(is_policy_rejection(&error), "{error:#}");
+        assert!(
+            error.to_string().contains("too many redirects"),
+            "{error:#}"
+        );
+        // The first request and three redirects; `/0` is never requested.
+        assert_eq!(heads.lock().len(), 4);
+    }
+
+    /// A `data:` URL must say `;base64`, in a header of at most 256 bytes.
+    /// Anything else is a failed fetch.
+    #[tokio::test]
+    async fn test_data_url_must_be_base64() {
+        let fetcher = client(MediaFetcher::default());
+        assert_eq!(
+            fetcher
+                .fetch(&parse("data:image/png;BASE64,dGVzdA=="))
+                .await
+                .unwrap(),
+            b"test"
+        );
+        let padding = "a".repeat(256);
+        for url in [
+            "data:image/png,dGVzdA==".to_string(),
+            "data:,dGVzdA==".to_string(),
+            "data:image/png;charset=utf-8,dGVzdA==".to_string(),
+            format!("data:image/png;x={padding};base64,dGVzdA=="),
+        ] {
+            let error = fetcher.fetch(&parse(&url)).await.expect_err(&url);
+            assert!(!is_policy_rejection(&error), "{url}: {error:#}");
+            assert_eq!(
+                classified(&image_fetch_error(error)),
+                (ErrorType::InvalidArgument, IMAGE_FETCH_FAILED),
+                "{url}"
+            );
+        }
+    }
+
+    /// Base64 that does not decode keeps the message of undecodable media,
+    /// as when the decoder read the payload.
+    #[tokio::test]
+    async fn test_bad_base64_keeps_the_decode_message() {
+        let fetcher = client(MediaFetcher::default());
+        for url in [
+            "data:image/png;base64,!!!not-base64",
+            "data:image/png;base64,dGVzdA",
+        ] {
+            let error = fetcher.fetch(&parse(url)).await.expect_err(url);
+            assert!(!is_policy_rejection(&error), "{url}: {error:#}");
+            assert_eq!(
+                classified(&image_fetch_error(error)),
+                (ErrorType::InvalidArgument, IMAGE_DECODE_FAILED),
+                "{url}"
+            );
+        }
+        // An empty payload was a failed fetch before too.
+        let error = fetcher
+            .fetch(&parse("data:image/png;base64,"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            classified(&image_fetch_error(error)),
+            (ErrorType::InvalidArgument, IMAGE_FETCH_FAILED)
+        );
+    }
+
+    /// The allowlist ignores letter case and a trailing dot, on both sides.
+    #[test]
+    fn test_domain_allowlist_ignores_case_and_trailing_dot() {
+        let policy = MediaFetcher {
+            allowed_media_domains: Some(HashSet::from([
+                "Trusted.COM".to_string(),
+                "cdn.example.com.".to_string(),
+            ])),
+            ..Default::default()
+        };
+        for url in [
+            "https://trusted.com/image.png",
+            "https://TRUSTED.com./image.png",
+            "https://cdn.example.com/image.png",
+        ] {
+            check_media_url(&policy, &parse(url)).expect(url);
+        }
+        let error =
+            check_media_url(&policy, &parse("https://sub.trusted.com/image.png")).unwrap_err();
+        assert!(error.to_string().contains("allowed_media_domains"));
+    }
+
+    /// The configured timeout ends a fetch whose server never answers. The
+    /// client still gets HTTP 400 with the fetch message.
+    #[tokio::test]
+    async fn test_timeout_ends_the_fetch_as_a_bad_request() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let silent = tokio::spawn(async move {
+            let (connection, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            drop(connection);
+        });
+        let fetcher = client(MediaFetcher {
+            allow_direct_ip: true,
+            allow_direct_port: true,
+            allow_private_ips: true,
+            timeout: Some(Duration::from_millis(200)),
+            ..Default::default()
+        });
+
+        let started = std::time::Instant::now();
+        let error = fetcher
+            .fetch(&parse(&format!("http://127.0.0.1:{port}/image.png")))
+            .await
+            .expect_err("the server never answers");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        silent.abort();
+
+        assert!(!is_policy_rejection(&error), "{error:#}");
+        assert_eq!(
+            classified(&image_fetch_error(error)),
+            (ErrorType::InvalidArgument, IMAGE_FETCH_FAILED)
+        );
+    }
+
+    /// A status that is not 2xx is a failed fetch, the 3xx that the client
+    /// does not follow and the 5xx of the origin included: HTTP 400 with the
+    /// fetch message.
+    #[tokio::test]
+    async fn test_statuses_other_than_2xx_are_failed_fetches() {
+        let (port, _) = serve(|head| {
+            let path = head.split(' ').nth(1).unwrap_or_default();
+            match path {
+                "/300" => response("300 Multiple Choices", "", "not the media"),
+                "/302" => response(
+                    "302 Found",
+                    "Location: data:image/png;base64,dGVzdA==\r\n",
+                    "not the media",
+                ),
+                "/410" => response("410 Gone", "", "gone"),
+                _ => response("500 Internal Server Error", "", "broken"),
+            }
+        })
+        .await;
+        let fetcher = internal_client();
+        for status in [300_u16, 302, 410, 500] {
+            let url = parse(&format!("http://127.0.0.1:{port}/{status}"));
+            let error = fetcher.fetch(&url).await.expect_err("not a 2xx");
+            assert!(!is_policy_rejection(&error), "{status}: {error:#}");
+            let cause: &(dyn std::error::Error + 'static) = error.as_ref();
+            assert_eq!(
+                FetchFailure::of(cause),
+                Some(FetchFailure::HttpStatus(status))
+            );
+            assert_eq!(
+                classified(&image_fetch_error(error)),
+                (ErrorType::InvalidArgument, IMAGE_FETCH_FAILED),
+                "{status}"
+            );
+        }
+    }
+
+    /// `HTTP_PROXY` carries the fetch, as with the former in-house client.
+    /// reqwest reads the variable when the client is built, so the fetch runs
+    /// in a child process that has it set.
+    #[test]
+    fn test_environment_proxy_carries_the_fetch() {
+        use std::io::{Read, Write};
+
+        const CHILD: &str = "DYNAMO_MEDIA_FETCH_PROXY_TEST_CHILD";
+        const URL: &str = "http://media.example.test/image.png";
+        if std::env::var_os(CHILD).is_some() {
+            // Private access is allowed, so the name is not resolved here.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let bytes = runtime
+                .block_on(internal_client().fetch(&parse(URL)))
+                .unwrap();
+            assert_eq!(bytes, b"media");
+            return;
+        }
+
+        let proxy = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = proxy.local_addr().unwrap().port();
+        let proxied = std::thread::spawn(move || {
+            let (mut connection, _) = proxy.accept().unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+                let n = connection.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                head.extend_from_slice(&buf[..n]);
+            }
+            connection
+                .write_all(response("200 OK", "", "media").as_bytes())
+                .unwrap();
+            String::from_utf8_lossy(&head).into_owned()
+        });
+
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "media::loader::tests_non_nixl::test_environment_proxy_carries_the_fetch",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HTTP_PROXY", format!("http://127.0.0.1:{port}"));
+        for name in [
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "REQUEST_METHOD",
+        ] {
+            child.env_remove(name);
+        }
+        let output = child.output().unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        // The proxy got the request in absolute form, for the origin's name.
+        let head = proxied.join().unwrap();
+        assert!(
+            head.starts_with(&format!("GET {URL} HTTP/1.1\r\n")),
+            "{head}"
         );
     }
 
@@ -1713,11 +2454,9 @@ mod tests_non_nixl {
                 return;
             }
         };
-        let media_fetcher = MediaFetcher::default();
         let loader = MediaLoader {
             media_decoder,
-            http_client: media_fetcher.build_http_client().unwrap(),
-            media_fetcher,
+            fetcher: client(MediaFetcher::default()),
             nixl_agent,
             cache: None,
         };
