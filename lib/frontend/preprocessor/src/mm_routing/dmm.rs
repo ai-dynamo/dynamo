@@ -300,6 +300,16 @@ fn nemotron_context(max_model_len: usize) -> Result<u32> {
 /// profile that routing plans. `dynamo-multimodal` resolves that checkpoint to
 /// the strict request budget. Nemotron 3.5 Super VL resolves to the same spec
 /// type with a per-image budget, and routing refuses it.
+///
+/// The spec does not name its checkpoint, so this reads two rule fields. That
+/// is exact at `dynamo-multimodal` 0.2.51, where `spec_from_model_dir` gives
+/// `closest_patch` with `strict` to Nano Omni only. It is not a contract of
+/// the crate: a release that resolves another checkpoint to this pair, or
+/// Nano Omni to another pair, changes what routing plans without a compile
+/// error. Read both Nemotron resolvers again at each crate bump. The tests
+/// fail if Nano Omni stops passing or Super VL starts to
+/// (`nemotron_super_vl_stays_refused`); no test can cover a checkpoint that a
+/// later release adds.
 fn is_nano_omni_vllm(spec: &NemotronVlSpec) -> bool {
     spec.tile_rule == NemotronVlTileRule::ClosestPatch
         && spec.request_budget == NemotronVlBudget::Strict
@@ -331,8 +341,22 @@ fn check_markers(markers: &[(&str, i32)], tokenizer: &dyn Tokenizer) -> Result<(
 }
 
 /// Writes `layout` over `ids` with `dynamo-multimodal`'s `apply_layout`. The
-/// layout itself gives each item's feature count, and the prompt has no
-/// length limit here.
+/// layout itself gives each item's feature count, and no token limit is set.
+///
+/// Three inputs that the writer before `apply_layout` wrote out now give an
+/// error, and the request then gets text-prefix routing only:
+/// - A media item that expands to zero tokens. `apply_layout` refuses it; the
+///   old writer wrote nothing in its place.
+/// - A negative id in a video expansion. `layout_tokens` refuses it; the old
+///   writer wrapped it to a large `u32`.
+/// - An expanded prompt of more than `u32::MAX` tokens. `apply_layout` keeps
+///   positions in `u32`; the old writer counted in `usize`.
+///
+/// No routed family gives any of the three today. Each planner gives a valid
+/// image at least one token or wraps it in markers, the ids come from
+/// validated spec fields and from the tokenizer, and a prompt of that length
+/// is more than 16 GiB of token ids. Check the first two again when a family
+/// is added or a `dynamo-multimodal` bump changes a layout.
 fn apply_token_layout(ids: &[i32], layout: &TokenLayout) -> Result<ExpandedPrompt> {
     let feature_counts: Vec<usize> = layout
         .segments
@@ -373,29 +397,25 @@ pub(super) struct DmmQwenVideo {
 
 impl DmmQwenVideo {
     pub(super) fn try_new(model_dir: &Path) -> Result<Self> {
-        let spec = spec_from_model_dir(model_dir)
-            .context("mm-routing: failed to resolve the Qwen video processor configuration")?;
-        let token_ids = spec.model_facts().map(|facts| facts.token_ids);
-        let ProcessorSpec::QwenVl(spec) = spec else {
+        let ProcessorSpec::QwenVl(spec) = spec_from_model_dir(model_dir)
+            .context("mm-routing: failed to resolve the Qwen video processor configuration")?
+        else {
             bail!("mm-routing: config.json does not resolve to a Qwen-VL processor");
         };
-        let token_ids = token_ids?;
-        // The facts name a video id only when the spec holds a video processor.
-        let video_token_id = token_ids.video.context(
+        // The three ids come from the video spec, which is what the crate's
+        // own video expansion reads. The id table of `model_facts` documents
+        // `image_start` and `image_end` for images only, so it is not a
+        // contract for the wrappers of a video.
+        let video = spec.video.as_ref().context(
             "mm-routing: dynamo-multimodal resolves no Qwen video processor for this checkpoint",
         )?;
-        // A spec with a video processor always names both wrappers: the two
-        // read the same `config.json` keys.
-        let wrapper = |id: Option<i32>| {
-            id.context("mm-routing: dynamo-multimodal names no Qwen vision wrapper token id")
-        };
         let token_id = |id: i32| {
             TokenIdType::try_from(id).context("mm-routing: Qwen video token id is negative")
         };
         Ok(Self {
-            video_token_id: token_id(video_token_id)?,
-            vision_start_token_id: token_id(wrapper(token_ids.image_start)?)?,
-            vision_end_token_id: token_id(wrapper(token_ids.image_end)?)?,
+            video_token_id: token_id(video.video_token_id)?,
+            vision_start_token_id: token_id(video.vision_start_token_id)?,
+            vision_end_token_id: token_id(video.vision_end_token_id)?,
             processor: Box::new(QwenVlProcessor::new(spec)?),
         })
     }
@@ -1365,17 +1385,22 @@ pub(crate) mod tests {
     }
 
     /// As `image_routing_tokens_are_pinned_for_each_family`, for a request that
-    /// also holds a video: each image is then a tracked replacement.
+    /// also holds a video: each image is then a tracked replacement. Kimi-K3 is
+    /// the family here whose image holds fixed ids around its feature run (the
+    /// size header before it, `<|media_end|>` after it), so its replacement is
+    /// more than the features. Nemotron is absent: a request that mixes its
+    /// images with a video gets no exact routing.
     #[test]
     fn mixed_media_routing_tokens_are_pinned_for_each_family() {
-        let (qwen, kimi_k25, glm, inkling2) = (
+        let (qwen, kimi_k25, kimi_k3, glm, inkling2) = (
             qwen3_vl_model_dir(),
             kimi_k25_model_dir(),
+            kimi_k3_model_dir("kimi_k3"),
             glm5_next_model_dir(),
             inkling2_model_dir("inkling2_loop", false),
         );
         type Pinned = [Option<(usize, u64, usize)>; 2];
-        let cases: [(&str, &Path, TokenIdType, Pinned); 4] = [
+        let cases: [(&str, &Path, TokenIdType, Pinned); 5] = [
             (
                 "qwen3_vl",
                 qwen.path(),
@@ -1392,6 +1417,15 @@ pub(crate) mod tests {
                 [
                     Some((2957, 0x1168b92345684da6, 0)),
                     Some((2958, 0xef2fbb35aa194be, 0)),
+                ],
+            ),
+            (
+                "kimi_k3",
+                kimi_k3.path(),
+                163605,
+                [
+                    Some((2991, 0xeedadb6b51e19723, 2)),
+                    Some((2992, 0x5cbe17e1ac51e3a5, 2)),
                 ],
             ),
             (
@@ -1426,6 +1460,9 @@ pub(crate) mod tests {
             preprocessor.image_token_counter = Some(counter(dir));
             preprocessor.routing_image_token_id = Some(placeholder);
             preprocessor.kv_cache_block_size = 16;
+            // Kimi-K3 encodes its size header with the host tokenizer. The
+            // other families do not read it.
+            preprocessor.tokenizer = Arc::new(RoutingTestTokenizer);
             let images = parity_images(2);
             let image = |image: &MmImageEntry| MmRoutingEntry::Image {
                 mm_hash: image.mm_hash,

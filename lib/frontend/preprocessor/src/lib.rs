@@ -14550,9 +14550,12 @@ mod tests {
         );
     }
 
+    /// `expand_mm_routing_tokens` only fills: `dynamo-multimodal` has already
+    /// placed each image's expansion. It writes each image's pad value over
+    /// that image's feature ranges, which the BOS id shifts by one.
     #[cfg(feature = "mm-routing")]
     #[test]
-    fn image_expansion_applies_placeholders_in_request_order() {
+    fn routing_tokens_fill_each_image_feature_range_after_the_bos() {
         let images = [
             MmImageEntry {
                 mm_hash: 0x1234,
