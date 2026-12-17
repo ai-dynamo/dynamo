@@ -9,6 +9,7 @@ subtitle: Run the public verl-recipe Dynamo rollout backend
 
 > [!WARNING]
 > The pinned snapshot and the install and launch commands below are a historical reference for `ai-dynamo[vllm]==1.4.*` with vLLM `0.26.0`.
+> The pinned recipe is incompatible with vLLM `0.32.0` and later because it still passes `wait_for_inflight_requests` to `AsyncLLM.pause_generation`, which vLLM removed in `0.32.0`.
 
 ## Integration Shape
 
