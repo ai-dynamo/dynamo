@@ -782,14 +782,16 @@ async fn a_frame_replica_only_serves_its_advertised_model_types() {
     .await;
     let model = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(model) = manager.get_committed_model("policy") {
+            if let Some(model) = manager.get_committed_model("policy")
+                && model.is_ready_to_serve()
+            {
                 break model;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the speech replica must register");
+    .expect("the speech replica must be ready to serve");
     assert_eq!(
         manager.served_model_types(),
         ModelType::Transcriptions | ModelType::Realtime
