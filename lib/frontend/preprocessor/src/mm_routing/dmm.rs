@@ -13,7 +13,6 @@ use dynamo_multimodal::models::kimi_k3::KimiK3Processor;
 use dynamo_multimodal::models::kimi_k25::KimiK25Processor;
 use dynamo_multimodal::models::nemotron_vl::{
     NemotronVlBudget, NemotronVlProcessor, NemotronVlSpec, NemotronVlTileRule, NemotronVlVideo,
-    VIDEO_SLOT_MARKER,
 };
 use dynamo_multimodal::models::qwen_vl::{QwenVlMedia, QwenVlProcessor};
 use dynamo_multimodal::processor::{
@@ -448,8 +447,8 @@ impl DmmQwenVideo {
 pub(super) struct DmmNemotronVideo {
     processor: Box<NemotronVlProcessor>,
     image_token_id: TokenIdType,
+    /// The chat template's `<video>` and the newline after it.
     target_tokens: Vec<TokenIdType>,
-    trailing_tokens: Vec<TokenIdType>,
     tokenizer: Arc<dyn Tokenizer>,
 }
 
@@ -488,13 +487,11 @@ impl DmmNemotronVideo {
         // followed by a newline. `<video>` is not an atomic Nemotron token, so
         // that boundary changes its final token ID and is part of the target.
         let target_tokens = encode(&format!("{}\n", video.placeholder))?;
-        let trailing_tokens = encode("\n")?;
         Ok(Self {
             image_token_id: TokenIdType::try_from(token_ids.image)
                 .context("mm-routing: Nemotron image token id is negative")?,
             processor: Box::new(NemotronVlProcessor::new(spec)?),
             target_tokens,
-            trailing_tokens,
             tokenizer,
         })
     }
@@ -503,18 +500,29 @@ impl DmmNemotronVideo {
         &self,
         input: &VideoRoutingInput<'_>,
     ) -> Result<VideoRoutingReplacement> {
-        let layout = self.processor.video_layout(
-            &[VIDEO_SLOT_MARKER],
-            &[NemotronVlVideo {
-                width: input.width,
-                height: input.height,
-                frame_indices: input.frame_indices()?,
-                fps: input.source_fps,
-            }],
-            &TokenizerText(self.tokenizer.as_ref()),
-        )?;
-        let mut replacement_tokens = layout_tokens(VIDEO_SLOT_MARKER, &layout)?;
-        replacement_tokens.extend_from_slice(&self.trailing_tokens);
+        let video = [NemotronVlVideo {
+            width: input.width,
+            height: input.height,
+            frame_indices: input.frame_indices()?,
+            fps: input.source_fps,
+        }];
+        let text = TokenizerText(self.tokenizer.as_ref());
+        // vLLM writes the video's replacement text into the prompt and encodes
+        // the prompt again, so the newline after `<video>` takes the ids it has
+        // next to that text. `rewrite_video_prompt` gives those ids, with a
+        // marker where the video goes.
+        let target = (self.target_tokens.iter())
+            .map(|&id| i32::try_from(id))
+            .collect::<Result<Vec<_>, _>>()
+            .context("mm-routing: Nemotron video target token id exceeds i32")?;
+        let prompt = self
+            .processor
+            .rewrite_video_prompt(&target, &video, &text)?;
+        let layout = self.processor.video_layout(&prompt, &video, &text)?;
+        let replacement_tokens = (apply_token_layout(&prompt, &layout)?.input_ids.into_iter())
+            .map(TokenIdType::try_from)
+            .collect::<Result<_, _>>()
+            .context("mm-routing: video layout token id is negative")?;
         Ok(VideoRoutingReplacement {
             placeholder_token_id: self.image_token_id,
             // vLLM expands both Nemotron images and videos with <image>. Keep
@@ -544,6 +552,26 @@ struct TokenizerText<'a>(&'a dyn Tokenizer);
 impl TextEncoder for TokenizerText<'_> {
     fn encode(&self, text: &str) -> dynamo_multimodal::Result<Vec<i32>> {
         text_ids(self.0.encode(text), text)
+    }
+
+    /// The text of `ids`, special tokens kept, which a prompt rewrite splits
+    /// at the video placeholder.
+    fn decode(&self, ids: &[i32]) -> dynamo_multimodal::Result<String> {
+        use dynamo_tokenizers::traits::DecodeResult;
+
+        let ids = (ids.iter())
+            .map(|&id| TokenIdType::try_from(id))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| MmError::invalid_input("mm-routing: cannot decode a negative token id"))?;
+        match self.0.decode(&ids, false) {
+            Ok(DecodeResult::Complete(text)) => Ok(text),
+            Ok(DecodeResult::Partial(_)) => Err(MmError::invalid_input(
+                "mm-routing: the prompt tokens end inside a character",
+            )),
+            Err(error) => Err(MmError::invalid_input(format!(
+                "mm-routing: failed to decode prompt tokens: {error}"
+            ))),
+        }
     }
 }
 
@@ -1532,23 +1560,69 @@ pub(crate) mod tests {
         );
     }
 
+    /// The text pieces that a test tokenizer knows, each with its ids.
+    type Pieces = [(&'static str, &'static [TokenIdType])];
+
+    /// Takes the longest piece at each position, so `<video>` ends in another
+    /// id when a newline follows it, as with the checkpoint's tokenizer.
+    fn encode_pieces(pieces: &Pieces, input: &str) -> anyhow::Result<Encoding> {
+        let mut ids = Vec::new();
+        let mut rest = input;
+        while !rest.is_empty() {
+            let piece = pieces
+                .iter()
+                .filter(|(piece, _)| rest.starts_with(piece))
+                .max_by_key(|(piece, _)| piece.len());
+            let Some(&(piece, piece_ids)) = piece else {
+                anyhow::bail!("unexpected tokenization input {input:?}");
+            };
+            ids.extend_from_slice(piece_ids);
+            rest = &rest[piece.len()..];
+        }
+        Ok(Encoding::Sp(ids))
+    }
+
+    /// Joins the pieces of `token_ids`: at each position the piece with the
+    /// most ids.
+    fn decode_pieces(pieces: &Pieces, token_ids: &[TokenIdType]) -> anyhow::Result<DecodeResult> {
+        let mut text = String::new();
+        let mut rest = token_ids;
+        while !rest.is_empty() {
+            let piece = pieces
+                .iter()
+                .filter(|(_, ids)| rest.starts_with(ids))
+                .max_by_key(|(_, ids)| ids.len());
+            let Some(&(piece, ids)) = piece else {
+                anyhow::bail!("unexpected token id {}", rest[0]);
+            };
+            text.push_str(piece);
+            rest = &rest[ids.len()..];
+        }
+        Ok(DecodeResult::Complete(text))
+    }
+
+    /// A tokenizer with one id for each frame label of the vLLM goldens.
     struct NemotronVideoTokenizer;
+
+    const NEMOTRON_VIDEO_PIECES: &Pieces = &[
+        ("<image>", &[18]),
+        ("<img>", &[19]),
+        ("</img>", &[20]),
+        ("<", &[1060]),
+        ("video", &[24073]),
+        (">\n", &[1561]),
+        (">", &[1062]),
+        (
+            "Frame 1 sampled at 0.00 seconds and frame 2 sampled at 0.03 seconds: ",
+            &[100],
+        ),
+        ("\nFrame 3 sampled at 0.07 seconds: ", &[101]),
+        ("\n", &[102]),
+    ];
 
     impl dynamo_tokenizers::traits::Encoder for NemotronVideoTokenizer {
         fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
-            let ids = match input {
-                "<video>\n" => vec![1060, 24073, 1561],
-                "\n" => vec![102],
-                "<image>" => vec![18],
-                "<img>" => vec![19],
-                "</img>" => vec![20],
-                "Frame 1 sampled at 0.00 seconds and frame 2 sampled at 0.03 seconds: " => {
-                    vec![100]
-                }
-                "\nFrame 3 sampled at 0.07 seconds: " => vec![101],
-                _ => anyhow::bail!("unexpected tokenization input {input:?}"),
-            };
-            Ok(Encoding::Sp(ids))
+            encode_pieces(NEMOTRON_VIDEO_PIECES, input)
         }
 
         fn encode_batch(&self, inputs: &[&str]) -> anyhow::Result<Vec<Encoding>> {
@@ -1559,10 +1633,10 @@ pub(crate) mod tests {
     impl dynamo_tokenizers::traits::Decoder for NemotronVideoTokenizer {
         fn decode(
             &self,
-            _token_ids: &[TokenIdType],
+            token_ids: &[TokenIdType],
             _skip_special_tokens: bool,
         ) -> anyhow::Result<DecodeResult> {
-            Ok(DecodeResult::Complete(String::new()))
+            decode_pieces(NEMOTRON_VIDEO_PIECES, token_ids)
         }
     }
 
@@ -1703,6 +1777,360 @@ pub(crate) mod tests {
             &replacement.replacement_tokens[258..],
             &[20, 101, 19, 20, 102]
         );
+    }
+
+    /// The whole replacement, id by id: for each group of two frames its
+    /// label, `<img>`, the `<image>` run and `</img>`, and after the last
+    /// group the newline that follows `<video>` in the chat template.
+    #[test]
+    fn video_replacement_tokens_are_pinned() {
+        let group = |label: TokenIdType, features: usize| {
+            let mut ids = vec![label, 19];
+            ids.extend(std::iter::repeat_n(18, features));
+            ids.push(20);
+            ids
+        };
+        // Two frames: one group.
+        assert_eq!(frames(2, 512, 512), [group(100, 256), vec![102]].concat());
+        // Three frames: the third is a group of its own.
+        assert_eq!(
+            frames(3, 512, 512),
+            [group(100, 256), group(101, 256), vec![102]].concat()
+        );
+        // With EVS pruning of one half, the second group keeps no token.
+        let input = VideoRoutingInput {
+            frame_count: 3,
+            width: 512,
+            height: 512,
+            source_fps: 30.0,
+            frame_indices: &[0, 1, 2],
+        };
+        let pruned = video_spec(0.5).unwrap().build_replacement(&input).unwrap();
+        assert_eq!(
+            pruned.replacement_tokens,
+            [group(100, 256), group(101, 0), vec![102]].concat()
+        );
+        assert_eq!(pruned.target_tokens, [1060, 24073, 1561]);
+    }
+
+    /// The checkpoint whose tokenizer the two tests below stand on. The FP8
+    /// repository of the model holds the same `tokenizer.json`.
+    const CHECKPOINT: &str = "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16";
+    const CHECKPOINT_REVISION: &str = "e5e9932441de940c9a62185c870ea5bcd4cd24e2";
+
+    /// The ids that the tokenizer of `CHECKPOINT` gives for the text of a
+    /// video of three frames at 30 frames per second, each piece encoded
+    /// alone. `</img>` and a newline after it encode to `[20, 1010]`.
+    const CHECKPOINT_PIECES: &Pieces = &[
+        ("<image>", &[18]),
+        ("<img>", &[19]),
+        ("</img>", &[20]),
+        ("<", &[1060]),
+        ("video", &[24073]),
+        (">\n", &[1561]),
+        (">", &[1062]),
+        (
+            "Frame 1 sampled at 0.00 seconds and frame 2 sampled at 0.03 seconds: ",
+            &[
+                9670, 1032, 1049, 43630, 1513, 1032, 1048, 1046, 1048, 1048, 12900, 1321, 6448,
+                1032, 1050, 43630, 1513, 1032, 1048, 1046, 1048, 1051, 12900, 1058, 1032,
+            ],
+        ),
+        (
+            "\nFrame 3 sampled at 0.07 seconds: ",
+            &[
+                1010, 9670, 1032, 1051, 43630, 1513, 1032, 1048, 1046, 1048, 1055, 12900, 1058,
+                1032,
+            ],
+        ),
+        ("\n", &[1010]),
+    ];
+
+    struct CheckpointPieces;
+
+    impl dynamo_tokenizers::traits::Encoder for CheckpointPieces {
+        fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
+            encode_pieces(CHECKPOINT_PIECES, input)
+        }
+
+        fn encode_batch(&self, inputs: &[&str]) -> anyhow::Result<Vec<Encoding>> {
+            inputs.iter().map(|input| self.encode(input)).collect()
+        }
+    }
+
+    impl dynamo_tokenizers::traits::Decoder for CheckpointPieces {
+        fn decode(
+            &self,
+            token_ids: &[TokenIdType],
+            _skip_special_tokens: bool,
+        ) -> anyhow::Result<DecodeResult> {
+            decode_pieces(CHECKPOINT_PIECES, token_ids)
+        }
+    }
+
+    impl Tokenizer for CheckpointPieces {}
+
+    /// The replacement of a video of three frames with the recorded ids of
+    /// the checkpoint's tokenizer: each frame label, `<img>`, the `<image>`
+    /// run and `</img>`, then the newline that follows `<video>`.
+    #[test]
+    fn video_replacement_has_the_ids_of_the_checkpoint_tokenizer() {
+        let dir = tempfile::tempdir().unwrap();
+        write_nemotron_omni_configs(dir.path());
+        let input = VideoRoutingInput {
+            frame_count: 3,
+            width: 512,
+            height: 512,
+            source_fps: 30.0,
+            frame_indices: &[0, 1, 2],
+        };
+        let label = |index: usize| CHECKPOINT_PIECES[7 + index].1;
+        for (pruning_rate, second_group) in [(0.0, 256), (0.5, 0)] {
+            let replacement =
+                DmmNemotronVideo::try_new(dir.path(), Arc::new(CheckpointPieces), pruning_rate)
+                    .unwrap()
+                    .build_replacement(&input)
+                    .unwrap();
+            let mut expected = label(0).to_vec();
+            expected.push(19);
+            expected.extend([18; 256]);
+            expected.push(20);
+            expected.extend(label(1));
+            expected.push(19);
+            expected.extend(std::iter::repeat_n(18, second_group));
+            expected.extend([20, 1010]);
+            assert_eq!(replacement.replacement_tokens, expected, "{pruning_rate}");
+            assert_eq!(replacement.target_tokens, [1060, 24073, 1561]);
+        }
+    }
+
+    /// The replacement built from its parts: each frame label encoded alone
+    /// and the markers, then the ids of a newline encoded alone.
+    fn video_replacement_by_parts(
+        video: &DmmNemotronVideo,
+        input: &VideoRoutingInput<'_>,
+    ) -> Vec<TokenIdType> {
+        use dynamo_multimodal::models::nemotron_vl::VIDEO_SLOT_MARKER;
+
+        let layout = video
+            .processor
+            .video_layout(
+                &[VIDEO_SLOT_MARKER],
+                &[NemotronVlVideo {
+                    width: input.width,
+                    height: input.height,
+                    frame_indices: input.frame_indices,
+                    fps: input.source_fps,
+                }],
+                &TokenizerText(video.tokenizer.as_ref()),
+            )
+            .unwrap();
+        let mut tokens = layout_tokens(VIDEO_SLOT_MARKER, &layout).unwrap();
+        tokens.extend(video.tokenizer.encode("\n").unwrap().token_ids());
+        tokens
+    }
+
+    /// Each run of `<image>` as one id: the form in which vLLM writes a
+    /// video's replacement into the prompt before it encodes the prompt.
+    fn one_image_per_run(ids: &[TokenIdType]) -> Vec<TokenIdType> {
+        let mut out = ids.to_vec();
+        out.dedup_by(|id, previous| *id == 18 && *previous == 18);
+        out
+    }
+
+    /// With the tokenizer file of `CHECKPOINT`, for seven videos and nine
+    /// prompts of the checkpoint's chat template:
+    ///
+    /// - the replacement is the one that `video_replacement_by_parts` gives;
+    /// - the routing prompt, which is the template's prompt with the ids of
+    ///   `<video>\n` replaced, has the ids of the prompt that vLLM encodes:
+    ///   the text with the replacement text in place of `<video>`.
+    ///
+    /// Three more prompts show where the ids of `<video>\n` are not in the
+    /// prompt, so the video has no exact routing: text right before
+    /// `<video>`, or a second newline after it.
+    #[test]
+    #[ignore = "downloads the 17 MB tokenizer.json of the checkpoint from Hugging Face"]
+    fn video_replacement_matches_the_checkpoint_tokenizer_file() {
+        let api = hf_hub::api::sync::ApiBuilder::new()
+            .with_progress(false)
+            .build()
+            .unwrap();
+        let repo = api.repo(hf_hub::Repo::with_revision(
+            CHECKPOINT.to_string(),
+            hf_hub::RepoType::Model,
+            CHECKPOINT_REVISION.to_string(),
+        ));
+        let file = repo.get("tokenizer.json").unwrap();
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(
+            dynamo_tokenizers::HuggingFaceTokenizer::from_file(file.to_str().unwrap()).unwrap(),
+        );
+        let ids = |text: &str| tokenizer.encode(text).unwrap().token_ids().to_vec();
+        for (text, expected) in CHECKPOINT_PIECES {
+            // `<`, `video` and `>` are the ids of `<video>` and of `<video>\n`.
+            if !["<", "video", ">", ">\n"].contains(text) {
+                assert_eq!(ids(text), *expected, "{text:?}");
+            }
+        }
+        assert_eq!(ids("<video>"), [1060, 24073, 1062]);
+        assert_eq!(ids("<video>\n"), [1060, 24073, 1561]);
+        assert_eq!(ids("</img>\n"), [20, 1010]);
+
+        // (frames, width, height, frames per second, EVS pruning rate)
+        let videos: [(usize, u32, u32, f64, f64); 7] = [
+            (3, 512, 512, 30.0, 0.0),
+            (3, 512, 512, 30.0, 0.5),
+            (1, 512, 512, 30.0, 0.0),
+            (8, 640, 360, 24.0, 0.0),
+            (5, 1280, 720, 29.97, 0.75),
+            (16, 3760, 1120, 60.0, 0.9),
+            (32, 320, 240, 1.0, 0.0),
+        ];
+        // The user turn of the checkpoint's chat template is `<video>` and a
+        // newline for each video, then the text.
+        let routed = [
+            "<video>\n",
+            "<video>\nDescribe this video.",
+            "<video>\n Describe this video.",
+            "<video>\n1. List the objects.\n2. Count them.",
+            "<|im_start|>user\n<video>\nWhat happens in the video?<|im_end|>\n<|im_start|>assistant\n<think>\n",
+            "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n<video>\nWhat happens in the video?<|im_end|>\n<|im_start|>assistant\n<think></think>",
+            "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>Hi!<|im_end|>\n<|im_start|>user\n<video>\nAnd this one?<|im_end|>\n<|im_start|>assistant\n<think>\n",
+            "<|im_start|>user\n<video>\n<video>\nCompare the two clips.<|im_end|>\n<|im_start|>assistant\n<think>\n",
+            "<|im_start|>user\n<video>\n\u{8fd9}\u{4e2a}\u{89c6}\u{9891}\u{91cc}\u{6709}\u{4ec0}\u{4e48}\u{ff1f}<|im_end|>\n<|im_start|>assistant\n<think>\n",
+        ];
+        let not_routed = [
+            "<|im_start|>user\nLook: <video>\nand tell me<|im_end|>\n",
+            "<|im_start|>user\n<video>\n\nWhat?<|im_end|>\n",
+            "<|im_start|>user\n<video><|im_end|>\n",
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        write_nemotron_omni_configs(dir.path());
+        for (frame_count, width, height, source_fps, pruning_rate) in videos {
+            let video =
+                DmmNemotronVideo::try_new(dir.path(), tokenizer.clone(), pruning_rate).unwrap();
+            let frame_indices: Vec<u64> = (0..frame_count as u64).collect();
+            let input = VideoRoutingInput {
+                frame_count,
+                width,
+                height,
+                source_fps,
+                frame_indices: &frame_indices,
+            };
+            let name = format!("{frame_count} frames of {width}x{height} at {source_fps}");
+            let replacement = video.build_replacement(&input).unwrap();
+            let by_parts = video_replacement_by_parts(&video, &input);
+            assert_eq!(replacement.replacement_tokens, by_parts, "{name}");
+
+            // The text that vLLM puts in place of `<video>`: the replacement
+            // without the newline, which the prompt holds already.
+            let newline = ids("\n");
+            let inline = one_image_per_run(&by_parts[..by_parts.len() - newline.len()]);
+            let text: String = tokenizer.decode(&inline, false).unwrap().into();
+            let target = replacement.target_tokens.as_slice();
+            let find =
+                |prompt: &[TokenIdType]| prompt.windows(target.len()).position(|w| w == target);
+            for prompt in routed {
+                let template = ids(prompt);
+                let at = find(&template).expect(prompt);
+                let routing = [
+                    &template[..at],
+                    replacement.replacement_tokens.as_slice(),
+                    &template[at + target.len()..],
+                ]
+                .concat();
+                let engine = ids(&prompt.replacen("<video>", &text, 1));
+                assert_eq!(one_image_per_run(&routing), engine, "{name}: {prompt:?}");
+            }
+            for prompt in not_routed {
+                assert_eq!(find(&ids(prompt)), None, "{prompt:?}");
+            }
+        }
+    }
+
+    /// `NemotronVideoTokenizer` with a marker that takes the white space next
+    /// to it, as an added token with `rstrip` or `lstrip` does.
+    enum StrippingTokenizer {
+        /// Encoding drops a newline after `</img>`.
+        NewlineAfterImage,
+        /// Decoding drops the space before `<img>`.
+        SpaceBeforeImage,
+    }
+
+    impl dynamo_tokenizers::traits::Encoder for StrippingTokenizer {
+        fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
+            match self {
+                Self::NewlineAfterImage => {
+                    NemotronVideoTokenizer.encode(&input.replace("</img>\n", "</img>"))
+                }
+                Self::SpaceBeforeImage => NemotronVideoTokenizer.encode(input),
+            }
+        }
+
+        fn encode_batch(&self, inputs: &[&str]) -> anyhow::Result<Vec<Encoding>> {
+            inputs.iter().map(|input| self.encode(input)).collect()
+        }
+    }
+
+    impl dynamo_tokenizers::traits::Decoder for StrippingTokenizer {
+        fn decode(
+            &self,
+            token_ids: &[TokenIdType],
+            skip_special_tokens: bool,
+        ) -> anyhow::Result<DecodeResult> {
+            let decoded = NemotronVideoTokenizer.decode(token_ids, skip_special_tokens)?;
+            Ok(match self {
+                Self::NewlineAfterImage => decoded,
+                Self::SpaceBeforeImage => {
+                    DecodeResult::Complete(decoded.as_str().replace(" <img>", "<img>"))
+                }
+            })
+        }
+    }
+
+    impl Tokenizer for StrippingTokenizer {}
+
+    /// The two inputs whose replacement differs from the one that routing
+    /// built before it called `rewrite_video_prompt`. That one was the
+    /// video's expansion and then the ids of a newline encoded alone, with
+    /// any tokenizer. Now the tokenizer encodes that newline after the
+    /// video's replacement text, as vLLM does, and must give the
+    /// replacement's ids back.
+    #[test]
+    fn video_replacement_follows_the_tokenizer_next_to_the_video() {
+        let dir = tempfile::tempdir().unwrap();
+        write_nemotron_omni_configs(dir.path());
+        let input = VideoRoutingInput {
+            frame_count: 2,
+            width: 512,
+            height: 512,
+            source_fps: 30.0,
+            frame_indices: &[0, 1],
+        };
+        let replacement = |tokenizer: Arc<dyn Tokenizer>| {
+            DmmNemotronVideo::try_new(dir.path(), tokenizer, 0.0)
+                .unwrap()
+                .build_replacement(&input)
+                .map(|replacement| replacement.replacement_tokens)
+        };
+
+        let mut expansion = vec![100, 19];
+        expansion.extend([18; 256]);
+        expansion.push(20);
+        // The tokenizer of the other tests: the newline is 102 in both places.
+        assert_eq!(
+            replacement(Arc::new(NemotronVideoTokenizer)).unwrap(),
+            [expansion.as_slice(), &[102]].concat()
+        );
+        // `</img>` takes the newline: no id for it. It was 102 before.
+        assert_eq!(
+            replacement(Arc::new(StrippingTokenizer::NewlineAfterImage)).unwrap(),
+            expansion
+        );
+        // The decoded replacement does not encode to its ids again: no
+        // replacement, so the request gets text-prefix routing. Before, the
+        // replacement was the expansion and 102.
+        assert!(replacement(Arc::new(StrippingTokenizer::SpaceBeforeImage)).is_err());
     }
 
     #[test]
