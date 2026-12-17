@@ -4,32 +4,11 @@ Dynamo's SGLang backend wraps SGLang's inference engine (`sgl.Engine`) and diffu
 generator (`DiffGenerator`) behind Dynamo's distributed runtime. It handles model
 registration, request routing, metrics, and disaggregated serving.
 
-## SGLang Backwards Compatibility
+## SGLang Version
 
-SGLang regularly moves/renames internal APIs between releases. Dynamo supports
-exactly one SGLang release: the one it pins. The pattern:
-
-1. **Only SGLang imports that have actually broken across a version upgrade go through
-   `_compat.py`.** Do not preemptively route every `sglang.*` import through the shim --
-   import directly until a real breakage is observed. When an upgrade breaks an import,
-   move that specific symbol into `_compat.py` and replace direct imports in component
-   code with the shim.
-2. A bump moves Dynamo to the new release in one change: update `_compat.py` (and any
-   direct imports) to the new layout and delete code that only served the old release.
-   Do not add try/except fallbacks for the previous release.
-3. If `_compat.py` becomes trivial re-exports, inline the imports and delete the file.
-
-The XPU image is bumped in its own PR and may lag the CUDA pin. Keep only the
-fallbacks it needs, inline at the call site with the comment "XPU only: keep until
-the XPU SGLang version is bumped to 1.0.0", and delete them in the XPU bump.
-
-Workarounds for bugs in the pinned release live next to their only caller, name the
-upstream fix, and are deleted by the bump that picks it up (for example
-`keep_dynamo_root_logging` in `main.py`).
-
-**When you encounter a new SGLang API breakage**: adapt `_compat.py` to the pinned
-release. Do not add fallbacks for older releases beyond the XPU exception above. Do not
-version-check with `sglang.__version__`.
+Dynamo supports one SGLang release: the one it pins. A bump deletes code that only
+served the old release. The XPU image may lag; its fallbacks are inline and marked
+"XPU only: keep until the XPU SGLang version is bumped to 1.0.0".
 
 **When you bump SGLang**: the frontend joins native `/generate` responses (streamed
 chunks into one unary response, prefill's prompt-side outputs into decode's) with rules
