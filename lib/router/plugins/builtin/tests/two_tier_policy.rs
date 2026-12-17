@@ -94,7 +94,7 @@ fn startup_policy_parameters_match_the_default_factory_for_every_role() {
                         RoutingPartitionRef::new("model", "default"),
                     ));
                 let expected = policy.runtime_config().unwrap();
-                let startup = startup_policy_parameters(&SelectionConfig::from(&config), role);
+                let startup = startup_policy_parameters(&SelectionConfig::from(&config));
                 assert_eq!(
                     &startup,
                     expected.parameters(),

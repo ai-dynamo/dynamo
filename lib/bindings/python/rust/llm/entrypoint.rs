@@ -310,7 +310,6 @@ impl KvRouterConfig {
         }
         dynamo_router_policies::startup_policy_parameters(
             &dynamo_worker_selection::host::SelectionConfig::from(&self.inner),
-            role,
         )
         .into_iter()
         .map(|(name, value)| match value.as_f64() {

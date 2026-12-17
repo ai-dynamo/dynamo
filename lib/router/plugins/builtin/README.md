@@ -16,6 +16,6 @@ SPDX-License-Identifier: Apache-2.0
 | Worker selection and request classifier | `thunderagent` | `src/thunderagent/` |
 | Request classifier | `output_length_prediction` | `src/output_length/` |
 
-The factory exports in `src/lib.rs` choose the default for live selection, seeded replay, and startup parameter discovery. Keep `default_factory` and `default_factory_with_rng` on the same implementation when changing the default. The host registry adds the routing modes and `register` adds the named policies.
+The factory exports in `src/lib.rs` choose the default for live selection and seeded replay, and `startup_policy_parameters` reports the parameters that default starts with without going through the factory. Keep `default_factory`, `default_factory_with_rng` and `startup_policy_parameters` on the same implementation when changing the default. The host registry adds the routing modes and the linear policy, so every host can select `dynamo-linear-cost-fn`; `register` adds the other named policies.
 
 To write your own policy, see [Custom worker selection](../../../../docs/fern/pages/developer-guide/knowledge-base/modular-components/router/custom-worker-selection.mdx). The router's design is in [`lib/router/README.md`](../../README.md).

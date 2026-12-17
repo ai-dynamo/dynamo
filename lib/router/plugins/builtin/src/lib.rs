@@ -21,11 +21,11 @@ pub use linear::{
 };
 pub use two_tier_cost_fn::{default_factory, default_factory_with_rng};
 
-/// The parameter map the default policy starts with for `role`, as live selection and replay
-/// report it. The two-tier thresholds are the same for every role.
+/// The parameter map the default policy starts with, as live selection and replay report it
+/// for every role. It does not go through [`default_factory`], so a change of default must
+/// change this function too.
 pub fn startup_policy_parameters(
     config: &worker_selection::SelectionConfig,
-    _role: worker_selection::WorkerType,
 ) -> serde_json::Map<String, serde_json::Value> {
     two_tier_cost_fn::startup_parameters(config)
 }

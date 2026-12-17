@@ -659,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn preferred_taint_scales_the_cost_as_in_the_default_policy() {
+    fn preferred_taint_scales_the_cost_as_in_the_linear_policy() {
         let (_, policy) =
             adaptive_policy(load_aware_baseline(0.0), Parameters::default().interval());
 
