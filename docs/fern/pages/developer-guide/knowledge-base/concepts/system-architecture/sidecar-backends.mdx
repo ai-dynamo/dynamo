@@ -142,43 +142,6 @@ API and streams responses back.
 | Dynamo sidecar | Engine registration and discovery, request forwarding over native gRPC, and event forwarding |
 | Inference engine | Native gRPC request serving, scheduling, sampling, token generation, KV cache, and GPU execution |
 
-## Message size limits
-
-Dynamo defaults to 64 MiB per HTTP request body, TCP frame, KServe gRPC message
-and sidecar engine message. To raise these limits to 128 MiB, set the same environment
-variable on the frontend and every worker or sidecar, including any global frontend.
-
-```bash
-export DYN_MAX_REQUEST_SIZE_MB=128
-```
-
-<Warning>
-  Upgrade workers before frontends when moving from the 32 MiB TCP default.
-  Otherwise, keep `DYN_TCP_MAX_MESSAGE_SIZE=33554432` on senders until all
-  workers accept the new limit. A larger frame can leave a request hanging
-  on an older worker.
-</Warning>
-
-A more specific setting wins even when it is smaller. For example, adding
-`DYN_HTTP_BODY_LIMIT_MB=32` limits HTTP uploads to 32 MiB while TCP and the
-engine connection keep the 128 MiB limit.
-
-| What to override | Setting | Unit |
-|---|---|---|
-| Frontend HTTP body | `DYN_HTTP_BODY_LIMIT_MB` | MiB |
-| TCP frame on both sender and receiver | `DYN_TCP_MAX_MESSAGE_SIZE` | Bytes |
-| Sidecar engine message | `DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES` | Bytes |
-
-The sidecar flag `--grpc-max-message-size-bytes` takes precedence over both
-environment variables. The limit applies to each serialized gRPC message in
-either direction, including each streamed response, and to Triton HTTP bodies.
-TensorRT-LLM also limits encoder handoff responses to 128 KiB.
-
-Allow room for serialization and framing. Each hop checks its own encoded
-size. The separate `DYN_MM_MAX_DATA_URL_MB` limit still defaults to 16 MiB per
-inline media URL. Gateways, engine servers and the NATS server's `max_payload`
-can impose their own limits.
-
 ## Container Packaging
 
 The sidecar Dockerfile builds all five engine-specific sidecar executables into

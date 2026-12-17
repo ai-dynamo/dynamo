@@ -38,7 +38,7 @@ impl Default for Limits {
             parts: 32,
             pixels: 16_000_000,
             total_pixels: 32_000_000,
-            // Leave room for the request-plane envelope below the previous
+            // Leave room for the request-plane envelope below the default
             // 32 MiB TCP frame cap, including 20 MiB of base64-encoded uploads.
             request_bytes: 28 * 1024 * 1024,
         }

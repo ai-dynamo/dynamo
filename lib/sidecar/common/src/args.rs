@@ -59,7 +59,7 @@ pub struct GrpcTransportArgs {
     pub grpc_startup_deadline_secs: u64,
 
     /// Per-message byte limit in both directions, including Triton HTTP bodies.
-    /// Overrides DYN_MAX_REQUEST_SIZE_MB (default 64 MiB).
+    /// Overrides DYN_MAX_REQUEST_SIZE_MB. The engine default is 64 MiB.
     #[arg(
         long = "grpc-max-message-size-bytes",
         env = dynamo_runtime::config::environment_names::request_plane::DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES,
@@ -72,7 +72,7 @@ impl GrpcTransportArgs {
         GrpcTransportConfig {
             max_message_size_bytes: self
                 .grpc_max_message_size_bytes
-                .unwrap_or_else(dynamo_runtime::config::env_config::max_request_size),
+                .unwrap_or_else(|| GrpcTransportConfig::default().max_message_size_bytes),
             connections: self.grpc_connections,
             connect_attempt_timeout: Duration::from_secs(self.grpc_connect_attempt_timeout_secs),
             retry_interval: Duration::from_secs(self.grpc_retry_interval_secs),

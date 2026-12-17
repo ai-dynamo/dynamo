@@ -6,23 +6,20 @@
 use std::{env::VarError, num::NonZeroUsize, str::FromStr, time::Duration};
 
 const MIB: usize = 1024 * 1024;
-pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 64 * MIB;
-const DEFAULT_LIMIT: NonZeroUsize = NonZeroUsize::new(DEFAULT_MAX_MESSAGE_SIZE).unwrap();
 
-/// Common fallback in bytes. Each transport's explicit limit takes precedence.
-pub fn max_request_size() -> NonZeroUsize {
+/// Optional deployment-wide limit in bytes. Each transport retains its own default.
+pub fn max_request_size() -> Option<NonZeroUsize> {
     use dynamo_env_names::request_plane::DYN_MAX_REQUEST_SIZE_MB;
-    let mb = parse_or_default(DYN_MAX_REQUEST_SIZE_MB, DEFAULT_MAX_MESSAGE_SIZE / MIB);
-    mb.checked_mul(MIB)
-        .and_then(NonZeroUsize::new)
-        .unwrap_or_else(|| {
-            tracing::warn!(
-                env_var = DYN_MAX_REQUEST_SIZE_MB,
-                mb,
-                "invalid message size, using default"
-            );
-            DEFAULT_LIMIT
-        })
+    let value = std::env::var(DYN_MAX_REQUEST_SIZE_MB).ok()?;
+    let limit = value
+        .parse::<usize>()
+        .ok()
+        .and_then(|mb| mb.checked_mul(MIB))
+        .and_then(NonZeroUsize::new);
+    if limit.is_none() {
+        tracing::warn!(env_var = DYN_MAX_REQUEST_SIZE_MB, %value, "invalid message size, using transport default");
+    }
+    limit
 }
 
 /// HTTP ingress uses MiB for both the override and shared setting.
@@ -36,14 +33,11 @@ pub fn http_body_limit_with_setting() -> (usize, &'static str) {
 
     // JSON handlers call this on every request. Preserve the dynamic HTTP
     // override and resolve the deployment fallback once.
-    static FALLBACK: std::sync::LazyLock<(usize, &'static str)> = std::sync::LazyLock::new(|| {
-        let setting = if std::env::var_os(DYN_MAX_REQUEST_SIZE_MB).is_some() {
-            DYN_MAX_REQUEST_SIZE_MB
-        } else {
-            DYN_HTTP_BODY_LIMIT_MB
-        };
-        (max_request_size().get(), setting)
-    });
+    static FALLBACK: std::sync::LazyLock<(usize, &'static str)> =
+        std::sync::LazyLock::new(|| match max_request_size() {
+            Some(limit) => (limit.get(), DYN_MAX_REQUEST_SIZE_MB),
+            None => (45 * MIB, DYN_HTTP_BODY_LIMIT_MB),
+        });
     std::env::var(DYN_HTTP_BODY_LIMIT_MB)
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
