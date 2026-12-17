@@ -13,9 +13,9 @@ use super::{
     check_tcp_request_max_message_size, parse_tcp_request_frame_header, tcp_request_endpoint_len,
     tcp_request_header_size, tcp_request_headers_len,
 };
-use crate::config::environment_names::request_plane::DYN_TCP_SHRINK_MESSAGE_SIZE;
-use crate::pipeline::network::get_tcp_max_message_size;
+use crate::get_tcp_max_message_size;
 use bytes::{Bytes, BytesMut};
+use dynamo_env_names::request_plane::DYN_TCP_SHRINK_MESSAGE_SIZE;
 use std::io;
 use std::sync::OnceLock;
 use tokio::io::{AsyncRead, AsyncReadExt};

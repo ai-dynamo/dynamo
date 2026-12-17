@@ -40,7 +40,7 @@ where
 /// Parse a positive whole number of seconds read from `name`. Zero or invalid
 /// input calls `warn` and returns `default`; an absent value returns `default` silently.
 /// The caller emits the warning so its transport log target is preserved.
-pub(crate) fn positive_secs_or_default(
+pub fn positive_secs_or_default(
     name: &str,
     value: Option<&str>,
     default: Duration,
@@ -89,9 +89,9 @@ macro_rules! env_config {
     };
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    pub(crate) fn capture_warnings(target: &str, action: impl FnOnce()) -> String {
+#[cfg(any(test, feature = "testing"))]
+pub mod tests {
+    pub fn capture_warnings(target: &str, action: impl FnOnce()) -> String {
         use std::io::{self, Write};
         use std::sync::{Arc, Mutex};
 
@@ -119,7 +119,9 @@ pub(crate) mod tests {
         let bytes = output.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
     }
-
+}
+#[cfg(test)]
+mod parsing_tests {
     const TEST_ENV: &str = "DYN_TEST_ENV_CONFIG_PARSE_OR_DEFAULT";
     const INVALID_TEST_ENV: &str = "DYN_TEST_ENV_CONFIG_INVALID";
 

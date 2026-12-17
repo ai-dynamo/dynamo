@@ -58,8 +58,10 @@ pub struct VllmEngine {
 }
 
 fn cancelled(state: &ResponseState) -> LLMEngineOutput {
-    LLMEngineOutput::cancelled()
-        .with_usage(state.completion_usage(state.reported_completion_tokens(), None))
+    LLMEngineOutput::cancelled().with_usage(state.completion_usage(
+        state.reported_completion_tokens(),
+        state.prompt_cached_tokens(),
+    ))
 }
 
 fn generate_stream_error(status: tonic::Status, has_prefill_handoff: bool) -> DynamoError {
@@ -897,7 +899,12 @@ impl LLMEngine for VllmEngine {
         let mut state = ResponseState::new(&request, self.mode);
         let data_parallel_rank = data_parallel_rank(&request, self.mode);
         let has_prefill_handoff = self.mode.is_decode() && request.prefill_result.is_some();
-        let mut proto_request = build_generate_request(request, request_id, self.mode)?;
+        let mut proto_request = build_generate_request(
+            request,
+            request_id,
+            self.mode,
+            self.model.reads_kv_hint_json(),
+        )?;
         if checks_controls && !self.model.reports_proto_0_6() {
             require_proto_0_6_controls(&proto_request, self.model.proto_version())?;
         }
@@ -1135,6 +1142,7 @@ impl LLMEngine for VllmEngine {
                 grpc.sleep(crate::proto::SleepRequest {
                     level,
                     mode: mode as i32,
+                    reset_connector: None,
                 })
                 .await
                 .map_err(|status| client::status_to_dynamo("Sleep", status))?;

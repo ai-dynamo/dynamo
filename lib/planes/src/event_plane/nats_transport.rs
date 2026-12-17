@@ -8,26 +8,26 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt;
 
-use super::transport::{EventTransportRx, EventTransportTx, WireStream};
-use crate::DistributedRuntime;
-use crate::discovery::EventTransportKind;
+use super::EventTransportKind;
+use super::{EventTransportRx, EventTransportTx, WireStream};
+use dynamo_transports::nats::Client;
 
 pub struct NatsTransport {
-    drt: DistributedRuntime,
+    client: Option<Client>,
     publish_subject: Option<async_nats::Subject>,
 }
 
 impl NatsTransport {
-    pub fn new(drt: DistributedRuntime) -> Self {
+    pub fn new(client: Option<Client>) -> Self {
         Self {
-            drt,
+            client,
             publish_subject: None,
         }
     }
 
-    pub fn new_publisher(drt: DistributedRuntime, subject: String) -> Self {
+    pub fn new_publisher(client: Option<Client>, subject: String) -> Self {
         Self {
-            drt,
+            client,
             publish_subject: Some(subject.into()),
         }
     }
@@ -40,9 +40,12 @@ impl EventTransportTx for NatsTransport {
             .publish_subject
             .clone()
             .unwrap_or_else(|| subject.into());
-        self.drt
-            .kv_router_nats_publish_subject(subject, envelope_bytes)
-            .await
+        let Some(client) = &self.client else {
+            // Approximate routing can run with event publishing disabled.
+            tracing::trace!("Skipping NATS publish (NATS not configured): {subject}");
+            return Ok(());
+        };
+        Ok(client.client().publish(subject, envelope_bytes).await?)
     }
 
     fn kind(&self) -> EventTransportKind {
@@ -53,10 +56,10 @@ impl EventTransportTx for NatsTransport {
 #[async_trait]
 impl EventTransportRx for NatsTransport {
     async fn subscribe(&self, subject: &str) -> Result<WireStream> {
-        let subscriber = self
-            .drt
-            .kv_router_nats_subscribe(subject.to_string())
-            .await?;
+        let Some(client) = &self.client else {
+            anyhow::bail!("KV router's EventSubscriber requires NATS");
+        };
+        let subscriber = client.client().subscribe(subject.to_string()).await?;
 
         let stream = subscriber.map(|msg| Ok(msg.payload));
 

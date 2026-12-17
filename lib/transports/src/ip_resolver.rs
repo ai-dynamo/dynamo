@@ -14,7 +14,7 @@ const DEFAULT_LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 static LOCAL_IP_FOR_ADVERTISE: OnceLock<IpAddr> = OnceLock::new();
 
 /// Read and normalize a host override from the environment.
-pub(crate) fn host_override_from_env(name: &str) -> anyhow::Result<Option<String>> {
+pub fn host_override_from_env(name: &str) -> anyhow::Result<Option<String>> {
     host_override_from_lookup(name, |key| std::env::var_os(key))
 }
 
@@ -95,7 +95,7 @@ fn up_ip_interfaces(
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum IpResolutionError {
+pub enum IpResolutionError {
     #[error("failed to enumerate network interfaces: {0}")]
     InterfaceEnumeration(#[source] Error),
 
@@ -113,14 +113,14 @@ pub(crate) enum IpResolutionError {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ResolvedHost {
+pub struct ResolvedHost {
     bind_ip: IpAddr,
     advertise_ip: IpAddr,
     used_loopback_fallback: bool,
 }
 
 impl ResolvedHost {
-    pub(crate) fn same_address(address: IpAddr) -> Self {
+    pub fn same_address(address: IpAddr) -> Self {
         Self {
             bind_ip: address,
             advertise_ip: address,
@@ -128,7 +128,7 @@ impl ResolvedHost {
         }
     }
 
-    pub(crate) fn loopback_fallback(address: IpAddr) -> Self {
+    pub fn loopback_fallback(address: IpAddr) -> Self {
         Self {
             bind_ip: address,
             advertise_ip: address,
@@ -136,15 +136,15 @@ impl ResolvedHost {
         }
     }
 
-    pub(crate) fn bind_ip(self) -> IpAddr {
+    pub fn bind_ip(self) -> IpAddr {
         self.bind_ip
     }
 
-    pub(crate) fn advertise_ip(self) -> IpAddr {
+    pub fn advertise_ip(self) -> IpAddr {
         self.advertise_ip
     }
 
-    pub(crate) fn used_loopback_fallback(self) -> bool {
+    pub fn used_loopback_fallback(self) -> bool {
         self.used_loopback_fallback
     }
 }
@@ -246,9 +246,7 @@ fn local_candidates<R: IpResolver>(resolver: &R) -> Result<AddressCandidates, Ip
 
 /// Resolve the preferred local bind and advertisement address from one
 /// interface snapshot. The system resolver excludes down interfaces on Unix.
-pub(crate) fn resolve_local_host<R: IpResolver>(
-    resolver: &R,
-) -> Result<ResolvedHost, IpResolutionError> {
+pub fn resolve_local_host<R: IpResolver>(resolver: &R) -> Result<ResolvedHost, IpResolutionError> {
     let candidates = local_candidates(resolver)?;
     if let Some(address) = candidates.preferred_non_loopback() {
         return Ok(ResolvedHost::same_address(address));
@@ -264,7 +262,7 @@ pub(crate) fn resolve_local_host<R: IpResolver>(
 /// Named dual-stack interfaces prefer the first usable IPv4 address in OS
 /// enumeration order. IPv6 is used when no usable IPv4 address exists.
 /// Surrounding whitespace is trimmed, and IPv4-mapped addresses use IPv4 rules.
-pub(crate) fn resolve_host_or_interface<R: IpResolver>(
+pub fn resolve_host_or_interface<R: IpResolver>(
     host_or_interface: &str,
     resolver: &R,
 ) -> Result<ResolvedHost, IpResolutionError> {
@@ -341,7 +339,7 @@ fn resolve_wildcard(
 /// Wildcard listeners prefer their bound family. An IPv6 wildcard listener also
 /// accepts IPv4 by default, so it falls back to a non-loopback IPv4 address on
 /// hosts without one for IPv6. An IPv4 wildcard never advertises IPv6.
-pub(crate) fn resolve_advertise_ip_for_bind<R: IpResolver>(
+pub fn resolve_advertise_ip_for_bind<R: IpResolver>(
     bind_ip: IpAddr,
     resolver: &R,
 ) -> Result<IpAddr, IpResolutionError> {
@@ -485,13 +483,13 @@ fn format_host(address: IpAddr) -> String {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
+#[cfg(any(test, feature = "testing"))]
+pub mod test_support {
     use super::*;
     use std::cell::Cell;
 
     #[derive(Clone, Copy)]
-    pub(crate) enum ProbeOutcome {
+    pub enum ProbeOutcome {
         Found(&'static str),
         NotFound,
         Strategy(&'static str),
@@ -513,17 +511,17 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) struct StubResolver {
-        pub(crate) ipv4: ProbeOutcome,
-        pub(crate) ipv6: ProbeOutcome,
-        pub(crate) interfaces: Vec<(&'static str, IpAddr)>,
-        pub(crate) down_interfaces: Vec<&'static str>,
-        pub(crate) interface_error: Option<ProbeOutcome>,
-        pub(crate) interface_calls: Cell<usize>,
+    pub struct StubResolver {
+        pub ipv4: ProbeOutcome,
+        pub ipv6: ProbeOutcome,
+        pub interfaces: Vec<(&'static str, IpAddr)>,
+        pub down_interfaces: Vec<&'static str>,
+        pub interface_error: Option<ProbeOutcome>,
+        pub interface_calls: Cell<usize>,
     }
 
     impl StubResolver {
-        pub(crate) fn new(ipv4: ProbeOutcome, ipv6: ProbeOutcome) -> Self {
+        pub fn new(ipv4: ProbeOutcome, ipv6: ProbeOutcome) -> Self {
             Self {
                 ipv4,
                 ipv6,
@@ -537,7 +535,7 @@ pub(crate) mod test_support {
             }
         }
 
-        pub(crate) fn not_found() -> Self {
+        pub fn not_found() -> Self {
             Self::new(ProbeOutcome::NotFound, ProbeOutcome::NotFound)
         }
     }

@@ -7,11 +7,11 @@
 //! providing a consistent interface across all transport types.
 
 use super::unified_client::{ClientStats, Headers, RequestPlaneClient};
-use crate::error::{DynamoError, ErrorType};
-use crate::metrics::transport_metrics::NATS_ERRORS_TOTAL;
+use crate::transport_metrics::NATS_ERRORS_TOTAL;
 use anyhow::Result;
 use async_trait::async_trait;
 use bytes::Bytes;
+use dynamo_error::{DynamoError, ErrorType};
 
 /// Client-facing message for oversized request payloads.
 ///

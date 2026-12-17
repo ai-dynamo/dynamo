@@ -31,7 +31,7 @@ pub type Headers = HashMap<String, String>;
 /// # Example
 ///
 /// ```ignore
-/// use dynamo_runtime::pipeline::network::egress::RequestPlaneClient;
+/// use dynamo_planes::request::unified_client::RequestPlaneClient;
 ///
 /// async fn send_request(client: &dyn RequestPlaneClient) -> Result<()> {
 ///     let mut headers = HashMap::new();
@@ -111,7 +111,7 @@ pub trait RequestPlaneClient: Send + Sync {
     /// Only TCP overrides this; NATS clients inherit the no-op.
     fn start_warmup(
         &self,
-        _instance_rx: tokio::sync::watch::Receiver<Vec<crate::component::Instance>>,
+        _instance_rx: tokio::sync::watch::Receiver<Vec<crate::request::Instance>>,
         _cancel_token: tokio_util::sync::CancellationToken,
     ) {
         // No-op default
