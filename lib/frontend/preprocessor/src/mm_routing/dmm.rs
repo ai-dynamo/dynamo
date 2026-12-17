@@ -300,6 +300,16 @@ fn nemotron_context(max_model_len: usize) -> Result<u32> {
 /// profile that routing plans. `dynamo-multimodal` resolves that checkpoint to
 /// the strict request budget. Nemotron 3.5 Super VL resolves to the same spec
 /// type with a per-image budget, and routing refuses it.
+///
+/// The spec does not name its checkpoint, so this reads two rule fields. That
+/// is exact at `dynamo-multimodal` 0.2.51, where `spec_from_model_dir` gives
+/// `closest_patch` with `strict` to Nano Omni only. It is not a contract of
+/// the crate: a release that resolves another checkpoint to this pair, or
+/// Nano Omni to another pair, changes what routing plans without a compile
+/// error. Read both Nemotron resolvers again at each crate bump. The tests
+/// fail if Nano Omni stops passing or Super VL starts to
+/// (`nemotron_super_vl_stays_refused`); no test can cover a checkpoint that a
+/// later release adds.
 fn is_nano_omni_vllm(spec: &NemotronVlSpec) -> bool {
     spec.tile_rule == NemotronVlTileRule::ClosestPatch
         && spec.request_budget == NemotronVlBudget::Strict
