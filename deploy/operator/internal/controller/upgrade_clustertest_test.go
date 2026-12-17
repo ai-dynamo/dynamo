@@ -29,6 +29,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -340,19 +341,30 @@ func TestClusterOperatorUpgrade(t *testing.T) {
 				}
 				if !isHistory && !item.promote && (strings.HasSuffix(relative, "/component") || strings.HasSuffix(relative, "/disaggregatedset")) && !t.Failed() {
 					t.Log("An intentional worker edit must reach every immediate worker template while Pods are blocked")
+					key := client.ObjectKeyFromObject(dgd)
 					var workers []string
-					current := getOnlyClusterDGD(t, ctx, env.Client(), namespace)
-					for i := range current.Spec.Components {
-						if current.Spec.Components[i].ComponentType == api.ComponentTypeFrontend {
-							continue
+					var desiredHash string
+					require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+						current := &api.DynamoGraphDeployment{}
+						if err := env.Client().Get(ctx, key, current); err != nil {
+							return err
 						}
-						workers = append(workers, current.Spec.Components[i].ComponentName)
-						container := &current.Spec.Components[i].PodTemplate.Spec.Containers[0]
-						container.Env = append(container.Env, corev1.EnvVar{Name: "WORKER_REVISION", Value: "2"})
-					}
-					desiredHash, err := dynamo.ComputeDGDWorkersSpecHash(current)
-					require.NoError(t, err)
-					require.NoError(t, env.Client().Update(ctx, current))
+
+						workers = workers[:0]
+						for i := range current.Spec.Components {
+							if current.Spec.Components[i].ComponentType == api.ComponentTypeFrontend {
+								continue
+							}
+							workers = append(workers, current.Spec.Components[i].ComponentName)
+							container := &current.Spec.Components[i].PodTemplate.Spec.Containers[0]
+							container.Env = append(container.Env, corev1.EnvVar{Name: "WORKER_REVISION", Value: "2"})
+						}
+
+						var err error
+						desiredHash, err = dynamo.ComputeDGDWorkersSpecHash(current)
+						require.NoError(t, err)
+						return env.Client().Update(ctx, current)
+					}))
 					require.EventuallyWithT(t, func(c *assert.CollectT) {
 						assert.NoError(c, upgradeWorkerEditError(captureUpgrade(t, env), workers, desiredHash))
 					}, 60*time.Second, 200*time.Millisecond, "worker edit did not reach every immediate template")
@@ -360,16 +372,25 @@ func TestClusterOperatorUpgrade(t *testing.T) {
 				}
 				if isHistory && strings.HasSuffix(relative, "/sglang-1.5") && !t.Failed() {
 					t.Log("A real worker environment edit must still request and persist a new generation")
-					current := getOnlyClusterDGD(t, ctx, env.Client(), namespace)
-					oldHash := current.Annotations[consts.AnnotationCurrentWorkerHashV2]
-					current.Spec.Components[0].PodTemplate.Spec.Containers[0].Env = append(current.Spec.Components[0].PodTemplate.Spec.Containers[0].Env, corev1.EnvVar{Name: "WORKER_REVISION", Value: "2"})
-					edit, err := rollout.planUnsupportedWorkerHashTransition(current)
-					require.NoError(t, err)
-					require.True(t, edit.hashChanged)
-					require.NoError(t, env.Client().Update(ctx, current))
+					key := client.ObjectKeyFromObject(dgd)
+					var oldHash string
+					require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+						current := &api.DynamoGraphDeployment{}
+						if err := env.Client().Get(ctx, key, current); err != nil {
+							return err
+						}
+
+						oldHash = current.Annotations[consts.AnnotationCurrentWorkerHashV2]
+						container := &current.Spec.Components[0].PodTemplate.Spec.Containers[0]
+						container.Env = append(container.Env, corev1.EnvVar{Name: "WORKER_REVISION", Value: "2"})
+						edit, err := rollout.planUnsupportedWorkerHashTransition(current)
+						require.NoError(t, err)
+						require.True(t, edit.hashChanged)
+						return env.Client().Update(ctx, current)
+					}))
 					require.Eventually(t, func() bool {
 						var live api.DynamoGraphDeployment
-						if env.Client().Get(ctx, client.ObjectKeyFromObject(current), &live) != nil {
+						if env.Client().Get(ctx, key, &live) != nil {
 							return false
 						}
 						want, err := dynamo.ComputeDGDWorkersSpecHash(&live)

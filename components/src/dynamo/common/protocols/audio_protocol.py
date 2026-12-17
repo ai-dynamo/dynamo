@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, StrictBool, StrictFloat, StrictInt, StrictStr
+from pydantic import BaseModel, Field, StrictFloat, StrictInt, StrictStr
 
 
 class AudioData(BaseModel):
@@ -38,16 +38,6 @@ class AudioNvExt(BaseModel):
     annotations: list[StrictStr] | None = None
     """
     Annotations for SSE stream events
-    """
-    frontend_accepts_audio_chunks: StrictBool | None = None
-    """
-    Internal frontend-to-worker compatibility signal.
-
-    New frontends set this before forwarding `/v1/audio/speech`. When absent
-    or false, workers must return one aggregated response so older frontends
-    do not decode only the first chunk during rolling upgrades.
-
-    TODO(v1.7): Remove after v1.4 leaves the N-2 compatibility window.
     """
     cfg_scale: StrictFloat | None = None
     """

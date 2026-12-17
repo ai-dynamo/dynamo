@@ -1,7 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# EXPERIMENTAL: engine-primary vLLM with the Dynamo native sidecar
+# Engine-primary vLLM with the Dynamo native sidecar
+
+# Mounts: the sidecar reads model and tokenizer files from the paths passed to the
+# engine. Mount every local path the engine uses into both `main` and `runtime`
+# at the same mountPath.
 
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
@@ -24,6 +28,8 @@ spec:
       spec:
         initContainers:
         - name: runtime
+          # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+          # (vllm-runtime), use command: [python3, -m, dynamo.vllm.sidecar].
           image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           command:
           - dynamo-vllm-sidecar
@@ -33,6 +39,7 @@ spec:
           restartPolicy: Always
         containers:
         - name: main
+          # Requires vLLM v0.32.0 or later for `vllm serve --grpc-port`.
           image: vllm/vllm-openai:<tag>
           env:
           - name: VLLM_USE_RUST_FRONTEND

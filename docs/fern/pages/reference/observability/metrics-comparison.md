@@ -8,11 +8,7 @@ title: Engine Metrics Comparison
 
 This document compares the Prometheus metrics exposed by the three inference backends supported by Dynamo: **vLLM**, **SGLang**, and **TensorRT-LLM**.
 
-For Dynamo's own runtime metrics (`dynamo_*`), see the [Metrics Guide](../../kubernetes/operations/observability.mdx). For backend-specific setup and details, see:
-
-- [vLLM Observability](../../developer-guide/knowledge-base/modular-components/backends/vllm/observability.md)
-- [SGLang Observability](../../developer-guide/knowledge-base/modular-components/backends/sglang/observability.md)
-- [TensorRT-LLM Observability](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/observability.md)
+For Dynamo's own runtime metrics (`dynamo_*`), see the [Metrics Guide](../../kubernetes/operations/observability.mdx). For engine-specific setup and details, see [Engine Observability](../../developer-guide/knowledge-base/modular-components/backends/observability.mdx), which has a tab for vLLM, SGLang, and TensorRT-LLM.
 
 | Framework | Metric Prefix | Unique Metrics | Version Tested | Required Flags |
 |-----------|---------------|----------------|----------------|----------------|

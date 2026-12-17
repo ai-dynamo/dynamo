@@ -23,9 +23,9 @@ A third trait is experimental and has no compatibility guarantee:
   protocol. Only the direct-mode host (`direct.rs`) serves it: it dispatches
   sessions in-process, with no adapter. The policy's card carries no routing
   of its own, so the frontend's router mode applies, and discovery rejects an
-  action card under any mode but round-robin and random: a frontend that
-  hosts one must refuse the other modes at startup. `dynamo.frontend` does
-  so by name, for `policy-scheduler` only; it does not check an engine
+  action card under any mode except round-robin, random, and least-loaded: a
+  frontend that hosts one must refuse the other modes at startup. `dynamo.frontend`
+  does so by name, for `policy-scheduler` only; it does not check another engine
   plugin's action engine (step 2 of
   [`../plugins/AGENTS.md`](../plugins/AGENTS.md)). A `Worker` rejects one.
 
@@ -107,6 +107,37 @@ opt-out and lets `run.rs` stay non-generic.
   as on SIGTERM (withdraw, grace period, drain, `cleanup`) and returns this
   error, so the process exits and its supervisor restarts it. `RawEngine`
   has the same method, and the `Worker` watches it the same way.
+- `readiness(&self) -> Option<watch::Receiver<bool>>` — optional, default
+  `None`. For an engine that stays alive while it takes no new requests
+  (paused, asleep); publish `false` whenever the engine cannot tell. The
+  `Worker` keeps the receiver once its engine routes open and reads the
+  latest value, under the lock that orders discovery changes, at every
+  decision to register. Guarantee: apart from the registration at start, it
+  starts registering only right after reading that the value is `true`, no
+  pause or sleep control holds the endpoint out (only its resume or wake
+  lifts that) and shutdown has not begun. Eventual, not at once: discovery
+  follows the value one discovery call at a time, a call that fails or
+  whose outcome is unknown is made again (at once after a control, every
+  second while it fails), and a request can still reach a worker that has
+  just turned `false`; the endpoint registered at start is withdrawn right
+  after if the value is `false` then. A resume or wake first waits for the
+  lock (held through any pause, sleep, resume or wake control's engine call
+  and any discovery call in progress), then answers after its engine call
+  and at most one discovery call. It registers the endpoint before
+  answering only if the latest value is `true` by then; otherwise the
+  endpoint returns when the value turns `true`. A resume or wake whose
+  engine call fails, or leaves the engine asleep, keeps the hold: the
+  endpoint stays out until a later resume or wake succeeds. The frontend sees a
+  registration a moment later, so a 200 does not mean the worker is
+  routable yet. A failed registration answers with an error and, while the
+  `Worker` follows the value, is retried at once; a failed removal before a
+  pause or sleep answers with an error, and the control does not run. On a
+  file-based discovery store, after a failed registration, that retry can
+  keep failing until the value turns `true` again or a resume or wake
+  registers the endpoint. Dropping the sender keeps the last value in
+  force; the `Worker` retries a failed call, then stops following. vLLM
+  reports it when it serves the `readiness` gRPC health service (vLLM
+  0.34.0 and later).
 - `cleanup(&self) -> Result<(), DynamoError>` — called exactly once.
   Runs after `start()` returns Ok on shutdown (even if registration /
   serve fails), **and** after `start()` raises — so implementations
@@ -344,7 +375,7 @@ dep just to read these fields off `PreprocessedRequest`.
        ))
    }
    ```
-   To serve the engine from a `--direct` frontend, or to build its sidecar through the same factory, register it as an engine plugin: see [`../plugins/AGENTS.md`](../plugins/AGENTS.md).
+   The sidecars Dynamo ships do not call `connect` themselves: each builds through its engine plugin's factory and calls `dynamo_sidecar_common::run_engine(engine_bootstrap(factory, url, worker))`. To serve the engine from a `--direct` frontend, or to build its sidecar through the same factory, register it as an engine plugin: see [`../plugins/AGENTS.md`](../plugins/AGENTS.md).
 5. Use `engine.rs` from `lib/backends/common/examples/mocker/` as a template for the `LLMEngine` implementation. That example is one self-contained binary, so it parses its own arguments in `from_args(argv)` and its `main.rs` calls `dynamo_backend_common::run(Arc::new(engine), config)`.
 6. Run the conformance test kit (see Testing below) against your engine.
 
@@ -612,11 +643,11 @@ Also available: `testing::mock_context()` and
 | `experimental.rs`, `experimental/` | Experimental APIs with no compatibility guarantee. `experimental.rs` only declares the submodules, one file per API. `experimental/actions.rs` holds the `ActionEngine` trait and re-exports its frame types. |
 | `adapter.rs` | `EngineAdapter` — bridges `LLMEngine` to `AsyncEngine` (token telemetry, disagg first-token, debug validator). `RawEngineAdapter` — bridges `RawEngine` to `AsyncEngine` (JSON passthrough, cancellation monitor; no token telemetry/disagg). `JsonProbeAdapter` — JSON health-check wrapper for the LLM path (the raw path is already JSON-shaped). |
 | `run.rs` | `pub fn run(engine, config)` (LLM) and `pub fn run_raw(engine, config)` (raw media) — entry points used by per-backend `main.rs`. Non-generic. |
-| `structural_tag.rs` | `StructuralTagFlag` (the `--dyn-structural-tag` value), its parser, and `resolve_structural_tag`. |
+| `structural_tag.rs` | `StructuralTagFlag` (the `--dyn-structural-tag` value, which an engine plugin's parameters also deserialize by the flag's rules), its parser, and `resolve_structural_tag`. |
 | `args.rs` | `CommonArgs`, the worker command-line flags a backend binary flattens; `dynamo-sidecar-common`'s `SidecarArgs` flattens it for gRPC sidecars. |
 | `disagg.rs` | `DisaggregationMode` enum (`Aggregated` / `Prefill` / `Decode` / `Encode`) with `clap::ValueEnum` derive. `registration_component()` is the component a role registers under. |
 | `error.rs` | Re-exports `DynamoError`, `ErrorType`, `BackendError` from `dynamo-runtime`, and the constructors `backend_error`, `invalid_argument`, `engine_shutdown`, `cannot_connect`, `connection_timeout`, `stream_incomplete`. No custom error types. |
-| `transport.rs`, `transport/` | The connection to an engine's native server: `GrpcEndpoint`, `HttpEndpoint`, `GrpcTransportConfig`, `GrpcChannelPool`, `lazy_channel`, `startup_deadline`, gRPC status mapping (`status_to_dynamo`, `stream_status_to_dynamo`, `protocol_error`) and `Struct` <-> JSON (`json_to_struct`, `struct_to_json`). The `tonic-v14` feature adds `transport::v14` and the `_v14` codecs for engines generated against prost 0.14. |
+| `transport.rs`, `transport/` | The connection to an engine's native server: `GrpcEndpoint`, `HttpEndpoint`, `GrpcTransportConfig` (an engine plugin's parameters deserialize it too, with durations in whole seconds), `GrpcChannelPool`, `lazy_channel`, `startup_deadline`, gRPC status mapping (`status_to_dynamo`, `stream_status_to_dynamo`, `protocol_error`) and `Struct` <-> JSON (`json_to_struct`, `struct_to_json`). The `tonic-v14` feature adds `transport::v14` and the `_v14` codecs for engines generated against prost 0.14. |
 | `validate.rs` | Debug-build stream validator. Compiled out in release. |
 | `testing.rs` | Conformance test kit. Gated behind the `testing` feature. |
 

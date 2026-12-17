@@ -57,7 +57,9 @@ session or a request without a session ID, to the least full pool in the
 nearest region. It goes elsewhere only when another pool has more than
 `--headroom-factor` (default 2) times that pool's spare capacity, choosing the
 nearest such pool, or when that pool is full, choosing the nearest pool with any
-room. The session's pin moves with it. Pins expire after
+room. The session's pin moves with it. Ties among equally full pools in the same
+region break by fewer pool-wide active prefill tokens (preferring pools with a
+complete prefill report over unknown). Pins expire after
 `--session-idle-secs` (default 1800) without a request, and are held in this
 process unless `--affinity-store dynamodb` shares them (see
 [Session affinity storage](#session-affinity-storage)).
@@ -132,6 +134,18 @@ After `--affinity-breaker-failures` consecutive failures (default 5) the
 frontend stops consulting storage for `--affinity-breaker-cooldown-ms` (default
 5000), so an outage costs one deadline per cooldown rather than one per
 request; a single request then retests it.
+
+The deadline is how long a request waits, not how long a call to the table may
+run. A call that has to open a connection (a DNS lookup, a TCP connect, a TLS
+handshake) can take longer than the deadline (20 ms by default), so a request that stops waiting leaves
+its call running, up to `--affinity-store-timeout-ms` (default 2000, or
+`--affinity-timeout-ms` if that is longer; setting it below
+`--affinity-timeout-ms` is an error). The call then finishes opening the
+connection, and later requests reuse it. Without this, a connection that takes
+longer than the deadline to open would never open, and after a restart of the
+table's endpoint, or anything else that drops the client's connections, storage
+would stay out of the path for good. At most 1024 calls run on this way at
+once; beyond that a call is cancelled at its request's deadline.
 
 A request that keeps its session's pool writes nothing. The binding is written
 when a session is new or its pin has expired, when it moves pools, when an
@@ -217,6 +231,14 @@ Credentials and region come from the standard AWS provider chain, with
 `--affinity-ddb-region` overriding the region and `--affinity-ddb-endpoint`
 pointing at DynamoDB Local for development. `--affinity-consistent-reads`
 (default true) asks for strongly consistent reads within the contacted region.
+
+An endpoint inside the cluster, addressed by its Service name, costs a DNS
+lookup for every new connection. Under Kubernetes' default `ndots:5`, a name
+with fewer than five dots, such as `ddb.<namespace>.svc.cluster.local`, is
+first tried against every search domain, and that can take longer than the
+whole affinity deadline. Give the name a trailing dot
+(`http://ddb.<namespace>.svc.cluster.local.:8000`) or lower `ndots` in the
+pod's `dnsConfig`, so a lookup goes straight to the name.
 
 #### Starting it
 

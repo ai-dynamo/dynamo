@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# EXPERIMENTAL: multinode TensorRT-LLM tensor parallelism (TP) with explicit leader and worker templates.
+# Multinode TensorRT-LLM tensor parallelism (TP) with explicit leader and worker templates.
 # Each engine group spans two Pods. The leader launches every MPI rank with
 # mpirun over SSH and runs the only Dynamo sidecar. The worker runs sshd.
-# See docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/sidecar.md#deploy-on-kubernetes.
+# See https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/backends/tensor-rt-llm/sidecar#deploy-on-kubernetes.
 # For a DGD created before operator 1.6.0, see docs/fern/pages/kubernetes/installation/multinode-orchestration.md#use-the-variables-in-a-dgd-created-before-160.
 
 apiVersion: v1
@@ -28,6 +28,9 @@ data:
         # Rank 0 publishes on the leader; the leader sidecar subscribes locally.
         endpoint: tcp://127.0.0.1:5557
 ---
+# Mounts: the sidecar loads the tokenizer from its own --model-path. Point it at
+# the same model as the engine; if it is a local path, mount it into `runtime`.
+
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 metadata:
@@ -42,7 +45,7 @@ spec:
       spec:
         containers:
         - name: main
-          # Same nightly as the sidecar below. Only this pairing was tested.
+          # Match the Dynamo release tag used on the sidecar below.
           image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<tag>
           env:
           - name: DYN_ROUTER_MODE
@@ -58,6 +61,8 @@ spec:
         spec:
           initContainers:
           - name: runtime
+            # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+            # (tensorrtllm-runtime), use command: [python3, -m, dynamo.trtllm.sidecar].
             # Requires OpenEngine routing discovery (ai-dynamo/dynamo#15087), which is not in the 1.6.x releases.
             image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
             restartPolicy: Always

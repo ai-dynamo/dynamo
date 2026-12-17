@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import logging
 from contextlib import aclosing, asynccontextmanager
 from copy import deepcopy
 from types import SimpleNamespace
@@ -452,33 +453,82 @@ def _abort_chunk(finish_reason):
     "processor_name", ["_process_token_stream", "_process_text_stream"]
 )
 @pytest.mark.parametrize(
-    ("status_code", "message", "err_type"),
+    ("status_code", "message", "err_type", "public_message"),
     [
         pytest.param(
             400,
             "Failed to compile json grammar: [04:33:48] "
             '/project/cpp/json_schema_converter.cc:2999: Unsupported type "invalid_type"\n',
             "BadRequestError",
+            "Invalid structured-output constraint",
             id="invalid-schema-type",
+        ),
+        pytest.param(
+            400,
+            "Failed to compile json grammar: [03:53:16] "
+            "/project/cpp/json_schema_converter.cc:4181: Cannot find field $defs in #/$defs/missing\n",
+            "BadRequestError",
+            "Invalid structured-output constraint",
+            id="missing-ref",
+        ),
+        pytest.param(
+            400,
+            "Failed to compile json grammar: [04:33:48] "
+            '/opt/source tree/cpp/json_schema_converter.cc:2999: Unsupported type "invalid_type"\n',
+            "BadRequestError",
+            "Invalid structured-output constraint",
+            id="posix-path-with-spaces",
+        ),
+        pytest.param(
+            400,
+            "Failed to compile json grammar: [04:33:48] "
+            r'C:\source tree\cpp\json_schema_converter.cc:2999: Unsupported type "invalid_type"'
+            "\n",
+            "BadRequestError",
+            "Invalid structured-output constraint",
+            id="windows-path-with-spaces",
+        ),
+        pytest.param(
+            400,
+            "x" * 8192 + "[04:33:48] /project/compiler.cc:2999: Unsupported type",
+            "BadRequestError",
+            "Invalid structured-output constraint",
+            id="compiler-location-past-log-limit",
+        ),
+        pytest.param(
+            400,
+            "Token ID 999999 is out of vocabulary [0, 151936)",
+            "BadRequestError",
+            "Token ID 999999 is out of vocabulary [0, 151936)",
+            id="authored-validation-error",
         ),
         pytest.param(
             422,
             "Request validation failed",
             "UnprocessableEntityError",
+            "Request validation failed",
             id="other-client-error",
         ),
         pytest.param(
             500,
             "Grammar compiler failed internally",
             "InternalServerError",
+            "Grammar compiler failed internally",
             id="backend-server-error",
         ),
     ],
 )
 async def test_error_abort_preserves_http_error_before_output(
-    processor_name, status_code, message, err_type, abort_context
+    processor_name,
+    status_code,
+    message,
+    err_type,
+    public_message,
+    abort_context,
+    caplog,
 ):
     """Raise the backend error before exposing placeholder output or token timing."""
+    caplog.set_level(logging.WARNING)
     handler = _new_decode_handler()
     finish_reason = {
         "type": "abort",
@@ -495,10 +545,17 @@ async def test_error_abort_preserves_http_error_before_output(
         await anext(stream)
 
     if status_code == 400:
-        assert str(error.value) == message
+        assert str(error.value) == public_message
+        assert "/project/" not in str(error.value)
+        assert ".cc:" not in str(error.value)
+        if public_message != message:
+            assert "Request request-id:" in caplog.text
+            assert message[:8192] in caplog.text
+            if len(message) > 8192:
+                assert message[8192:] not in caplog.text
     else:
         assert error.value.code == status_code
-        assert error.value.message == message
+        assert error.value.message == public_message
     abort_context.notify_first_token.assert_not_called()
 
 
@@ -506,15 +563,31 @@ async def test_error_abort_preserves_http_error_before_output(
 @pytest.mark.parametrize(
     "processor_name", ["_process_token_stream", "_process_text_stream"]
 )
+@pytest.mark.parametrize(
+    ("message", "public_message"),
+    [
+        pytest.param(
+            "Failed to compile json grammar: unsupported schema type",
+            "Failed to compile json grammar: unsupported schema type",
+            id="authored",
+        ),
+        pytest.param(
+            "Failed to compile json grammar: [03:53:16] "
+            '/project/cpp/json_schema_converter.cc:4175: Unsupported type "not_a_real_type"\n',
+            "Invalid structured-output constraint",
+            id="compiler-location",
+        ),
+    ],
+)
 async def test_error_abort_after_output_preserves_error_and_stops(
-    processor_name, abort_context
+    processor_name, message, public_message, abort_context, caplog
 ):
-    """Preserve an earlier delta, then terminate with the original validation error."""
+    """Preserve an earlier delta, then terminate with the public validation error."""
+    caplog.set_level(logging.WARNING)
     handler = _new_decode_handler()
     normal_chunk = _abort_chunk(None)
     normal_chunk["output_ids"] = [42]
     normal_chunk["text"] = "hello"
-    message = "Failed to compile json grammar: unsupported schema type"
     error_chunk = _abort_chunk(
         {
             "type": "abort",
@@ -537,7 +610,10 @@ async def test_error_abort_after_output_preserves_error_and_stops(
 
     with pytest.raises(InvalidArgument) as error:
         await anext(stream)
-    assert str(error.value) == message
+    assert str(error.value) == public_message
+    if public_message != message:
+        assert "Request request-id:" in caplog.text
+        assert message in caplog.text
 
     # Neither the abort's placeholder nor a successful terminal chunk can follow.
     with pytest.raises(StopAsyncIteration):
@@ -936,7 +1012,7 @@ async def test_native_generate_stream_forwards_opaque_response_and_token_ids():
     assert chunks[0]["engine_data"]["sglang_response"] is native_response
 
 
-async def _native_terminal_chunks(finish_reason, **usage):
+async def _native_terminal_chunks(finish_reason, public_finish_reason=None, **usage):
     """Run a non-terminal and a terminal native chunk through the decode path."""
     responses = [
         {"output_ids": [101], "meta_info": {"id": "r", "finish_reason": None}},
@@ -962,10 +1038,11 @@ async def _native_terminal_chunks(finish_reason, **usage):
             _Context(),
         )
     )
-    # The opaque response reaches the client unchanged and unmutated.
     assert responses == snapshot
+    if public_finish_reason is not None:
+        snapshot[1]["meta_info"]["finish_reason"] = public_finish_reason
     assert [c["engine_data"] for c in chunks] == [
-        {"sglang_response": r} for r in responses
+        {"sglang_response": r} for r in snapshot
     ]
     assert set(chunks[0]) == {"token_ids", "engine_data"}
     return chunks[1]
@@ -987,6 +1064,14 @@ async def _native_terminal_chunks(finish_reason, **usage):
             "error: bad grammar",
         ),
         (
+            {
+                "type": "abort",
+                "status_code": 400,
+                "message": "[04:33:48] /source tree/compiler.cc:123: invalid schema",
+            },
+            "error: Invalid structured-output constraint",
+        ),
+        (
             {"type": "abort", "message": "", "err_type": "InternalError"},
             "error: SGLang aborted the request with an error",
         ),
@@ -994,12 +1079,21 @@ async def _native_terminal_chunks(finish_reason, **usage):
     ],
 )
 async def test_native_generate_stream_maps_terminal_finish_reason(
-    finish_reason, expected
+    finish_reason, expected, caplog
 ):
-    final = await _native_terminal_chunks(finish_reason)
+    caplog.set_level(logging.WARNING)
+    public_finish_reason = None
+    if expected == "error: Invalid structured-output constraint":
+        public_finish_reason = {
+            **finish_reason,
+            "message": "Invalid structured-output constraint",
+        }
+    final = await _native_terminal_chunks(finish_reason, public_finish_reason)
     assert final["finish_reason"] == expected
     assert "stop_reason" not in final
     assert "completion_usage" not in final
+    if public_finish_reason is not None:
+        assert finish_reason["message"] in caplog.text
 
 
 @pytest.mark.asyncio
@@ -2467,7 +2561,8 @@ async def test_process_token_stream_waits_for_complete_usage_metadata(missing_fi
 
 
 @pytest.mark.asyncio
-async def test_process_token_stream_reports_metadata_changes_per_choice():
+@pytest.mark.parametrize("has_reasoning", [True, False])
+async def test_process_token_stream_reports_metadata_changes_per_choice(has_reasoning):
     handler = _new_decode_handler()
     responses = [
         {
@@ -2479,6 +2574,9 @@ async def test_process_token_stream_reports_metadata_changes_per_choice():
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "cached_tokens": cached_tokens,
+                "reasoning_tokens": (
+                    ({0: 4, 1: 8}[index] if reason else 1) if has_reasoning else 0
+                ),
             },
         }
         for index, prompt_tokens, completion_tokens, cached_tokens, reason in [
@@ -2495,7 +2593,7 @@ async def test_process_token_stream_reports_metadata_changes_per_choice():
     ]
 
     chunks = await _collect(
-        handler._process_token_stream(_stream(responses), _Context())
+        handler._process_token_stream(_stream(responses), _Context(), num_choices=2)
     )
 
     assert ["completion_usage" in chunk for chunk in chunks] == [
@@ -2518,7 +2616,18 @@ async def test_process_token_stream_reports_metadata_changes_per_choice():
     }
     assert "prompt_tokens_details" not in chunks[0]["completion_usage"]
     assert chunks[-2]["completion_usage"]["completion_tokens"] == 2
-    assert chunks[-1]["completion_usage"]["completion_tokens"] == 5
+    assert all(
+        "completion_tokens_details" not in chunk.get("completion_usage", {})
+        for chunk in chunks[:-1]
+    )
+    assert chunks[-1]["completion_usage"]["completion_tokens"] == 7
+    assert chunks[-1]["completion_usage"]["total_tokens"] == 11
+    if has_reasoning:
+        assert chunks[-1]["completion_usage"]["completion_tokens_details"] == {
+            "reasoning_tokens": 6
+        }
+    else:
+        assert "completion_tokens_details" not in chunks[-1]["completion_usage"]
 
 
 @pytest.mark.asyncio
@@ -2679,6 +2788,7 @@ async def test_generate_limits_prompt_and_completion_logprobs_independently(
     handler = _new_decode_handler(serving_mode=mode)
     handler._enable_frontend_decoding = False
     handler._mm_hashes_supported = False
+    handler._mm_routing_labels_supported = False
     handler._engine_supports_priority = False
     handler._routed_experts_kwargs = {}
     handler.enable_trace = False
@@ -3312,6 +3422,7 @@ async def test_supported_sampling_reaches_engine(mode, n):
     handler.serving_mode = mode
     handler._enable_frontend_decoding = False
     handler._mm_hashes_supported = False
+    handler._mm_routing_labels_supported = False
     handler._engine_supports_priority = False
     handler._routed_experts_kwargs = {}
     handler.enable_trace = False
@@ -3358,6 +3469,7 @@ async def test_parallel_sampling_omits_kv_cache_hit(n):
     handler = _new_decode_handler()
     handler._enable_frontend_decoding = False
     handler._mm_hashes_supported = False
+    handler._mm_routing_labels_supported = False
     handler._engine_supports_priority = False
     handler._routed_experts_kwargs = {}
     handler.enable_trace = False
@@ -3421,6 +3533,7 @@ async def test_disagg_decode_passes_prefill_dp_rank_to_engine(rank_kwarg, dp_ran
     handler.serving_mode = DisaggregationMode.DECODE
     handler._enable_frontend_decoding = False
     handler._mm_hashes_supported = False
+    handler._mm_routing_labels_supported = False
     handler._engine_supports_priority = False
     handler._routed_experts_kwargs = {}
     handler.enable_trace = False

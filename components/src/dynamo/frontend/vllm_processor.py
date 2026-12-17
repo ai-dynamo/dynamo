@@ -35,7 +35,10 @@ from dynamo.common.multimodal.mm_kwargs_transfer import (
     MmKwargsSender,
     MmKwargsShmSender,
 )
-from dynamo.common.multimodal.routing_utils import build_mm_routing_info_from_features
+from dynamo.common.multimodal.routing_utils import (
+    build_mm_routing_info_from_features,
+    mm_content_hash_hex,
+)
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.frontend.frontend_args import FrontendConfig
 from dynamo.llm import ModelCardInstanceId, PythonAsyncEngine, RoutedEngine
@@ -50,6 +53,7 @@ from dynamo.vllm.errors import vllm_client_error_to_public_error
 from .prepost import (
     StreamingPostProcessor,
     _glm_prompt_reasoning_open,
+    is_gemma4_parser_pair,
     preprocess_chat_request,
 )
 from .structural_tag_policy import (
@@ -500,7 +504,8 @@ def _group_mm_feature_metadata(
             continue
         modality = _mm_feature_modality(feature)
         placeholder = _serialize_mm_placeholder(feature.mm_position)
-        hashes_by_modality.setdefault(modality, []).append(mm_hash)
+        forwarded_hash = mm_content_hash_hex(mm_hash)
+        hashes_by_modality.setdefault(modality, []).append(forwarded_hash)
         placeholders_by_modality.setdefault(modality, []).append(placeholder)
 
     # Legacy flat fields are image-only.
@@ -907,7 +912,7 @@ class VllmProcessor:
                         "offset=%d, length=%d",
                         i,
                         _mm_feature_modality(f),
-                        f.mm_hash[:16] if f.mm_hash else "None",
+                        mm_content_hash_hex(f.mm_hash)[:16] if f.mm_hash else "None",
                         f.mm_position.offset,
                         f.mm_position.length,
                     )
@@ -1250,6 +1255,9 @@ class VllmProcessor:
                     stream_response=bool(request.get("stream", False)),
                     uses_dynamo_json_tool_call_fallback=(
                         pre.uses_dynamo_json_tool_call_fallback
+                    ),
+                    gemma4_parser_pair=is_gemma4_parser_pair(
+                        self.tool_parser_class, self.reasoning_parser_class
                     ),
                     backend_defers_grammar=self.backend_defers_grammar,
                     tool_catalog_names=tool_catalog_names,
@@ -1755,9 +1763,16 @@ class EngineFactory:
                         stream_interval,
                     )
 
+        # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) name this parameter log_stats;
+        # remove log_stats once they ship 0.35.
+        stats_kwarg = (
+            "collect_stats"
+            if "collect_stats" in inspect.signature(OutputProcessor.__init__).parameters
+            else "log_stats"
+        )
         output_processor = OutputProcessor(
             tokenizer,
-            log_stats=False,
+            **{stats_kwarg: False},
             stream_interval=stream_interval,
         )
         logger.info("vLLM OutputProcessor stream_interval=%d", stream_interval)

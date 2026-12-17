@@ -61,8 +61,8 @@ repos:
   - id: mixed-line-ending
   - id: requirements-txt-fixer
   - id: trailing-whitespace
-    # spdx_licenses/ holds verbatim upstream license texts — never reformat them.
-    exclude: (lib/frontend/llm/tests/data/deepseek-v3.2/.*\.txt$|^container/compliance/spdx_licenses/.*)
+    # spdx_licenses/ and licenses/ hold verbatim upstream license texts — never reformat them.
+    exclude: (lib/frontend/llm/tests/data/deepseek-v3.2/.*\.txt$|^container/compliance/spdx_licenses/.*|^container/compliance/licenses/.*)
 
 # Fast linting
 - repo: https://github.com/astral-sh/ruff-pre-commit
@@ -300,7 +300,7 @@ repos:
       additional_dependencies:
         - datamodel-code-generator==0.83.0
     - id: distroless-base-tags
-      name: Check the planner and operator distroless bases meet their floor
+      name: Check planner, operator, and global-discovery-mcs distroless floors
       entry: python3 tests/dependencies/test_distroless_base_tags.py
       language: python
       additional_dependencies: [pytest, pyyaml]

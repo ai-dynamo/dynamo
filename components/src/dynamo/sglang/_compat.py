@@ -27,6 +27,7 @@ import json
 import logging
 import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
 from functools import lru_cache
 from types import ModuleType
 from typing import Any
@@ -41,6 +42,8 @@ from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.arg_groups.overrides import model_config_of as sglang_model_config_of
 from sglang.srt.arg_groups.overrides import use_mla_backend as sglang_use_mla_backend
 from sglang.srt.configs.model_config import is_deepseek_dsa as sglang_is_dsa_model
+from sglang.srt.disaggregation.kv_events import BlockStored
+from sglang.srt.environ import envs
 from sglang.srt.parser.template_detection import detect_reasoning_pattern
 from sglang.srt.runtime_context import get_platform as sglang_get_platform
 from sglang.srt.runtime_context import publish as _sglang_publish
@@ -338,10 +341,16 @@ def sglang_has_wide_mm_pad_values() -> bool:
     # probe stays while callers keep the scalar-pad hash-forwarding path;
     # remove both together.
     try:
-        # Deferred: schedule_batch imports torch and other SGLang runtime modules.
-        from sglang.srt.managers.schedule_batch import MultimodalDataItem
+        # Deferred: these modules import torch and other SGLang runtime modules.
+        from sglang.srt.managers.req_types import MultimodalDataItem
     except ImportError:
-        return False
+        # XPU only: keep until the XPU SGLang version is bumped to 1.0.0.
+        # SGLang 0.5.23 keeps this class in schedule_batch (moved by
+        # sgl-project/sglang#48087).
+        try:
+            from sglang.srt.managers.schedule_batch import MultimodalDataItem
+        except ImportError:
+            return False
     return "pad_values" in MultimodalDataItem.__struct_fields__
 
 
@@ -353,6 +362,95 @@ def sglang_uses_engine_owned_mm_identity(mm_processor: Any = None) -> bool:
     return mm_processor is None or bool(
         getattr(mm_processor, "uses_wide_image_identity", False)
     )
+
+
+def supports_mm_routing_labels(engine: Any) -> bool:
+    """Whether async_generate accepts per-item routing labels.
+
+    Labels are routing metadata only: SGLang reports them as spans on its KV
+    events and never uses them for cache identity.
+    """
+    if getattr(engine, "async_generate", None) is None:
+        return False
+    return "mm_routing_labels" in filter_supported_async_generate_kwargs(
+        engine, {"mm_routing_labels": None}
+    )
+
+
+def supports_mm_request_cache_scope(engine: Any, server_args: Any) -> bool:
+    """Whether the normalizer can translate this worker's routing-label spans.
+
+    SGLang must echo labels and the caller's ``request_cache_salt``; every
+    block of the source then gets a Dynamo canonical ID.
+    """
+    return _supports_mm_request_cache_scope(
+        engine, server_args, routing_labels=supports_mm_routing_labels(engine)
+    )
+
+
+def _supports_mm_request_cache_scope(
+    engine: Any, server_args: Any, *, routing_labels: bool
+) -> bool:
+    kv_events_config = getattr(server_args, "kv_events_config", None)
+    if not kv_events_config or envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
+        return False
+    config = json.loads(kv_events_config)
+    # SGLang 1.0.0 (and XPU 0.5.23) lack the request namespace metadata from
+    # sgl-project/sglang#52712. Remove the probe at the bump that includes it.
+    if not (
+        config.get("format") == "dynamo"
+        and "request_cache_salt" in BlockStored.__struct_fields__
+        and routing_labels
+    ):
+        return False
+    manager = getattr(engine, "tokenizer_manager", None)
+    if manager is not None:
+        return getattr(manager, "mm_processor", None) is not None
+    # Non-leader nodes publish their local attention-DP ranks under the leader's
+    # worker ID. They have no tokenizer manager, so use the same conditions
+    # SGLang's TokenizerManager uses to initialize the shared model's processor.
+    return (
+        getattr(server_args, "node_rank", 0) > 0
+        and not getattr(server_args, "language_model_only", False)
+        and get_sglang_model_config(server_args).is_multimodal
+    )
+
+
+@dataclass(frozen=True)
+class MmRoutingMode:
+    """How Dynamo routes an engine's media, resolved once per engine.
+
+    The fields stay independent on the wire: a wide-pad build without request
+    scope excludes media blocks but keeps native IDs for text.
+    """
+
+    # Events carry SGLang's wide pad values; unlabeled media blocks are excluded.
+    engine_owned_mm_identity: bool
+    # ``async_generate`` accepts ``mm_routing_labels``.
+    routing_labels: bool
+    # Labeled spans are translated and every block gets a canonical ID.
+    request_cache_scope: bool
+
+
+_MM_ROUTING_MODE_ATTR = "_dynamo_mm_routing_mode"
+
+
+def sglang_mm_routing_mode(engine: Any, server_args: Any) -> MmRoutingMode:
+    """The engine's ``MmRoutingMode``, resolved on first use and kept on the engine
+    so registration, KV publishing and request handling agree."""
+    mode = getattr(engine, _MM_ROUTING_MODE_ATTR, None)
+    if isinstance(mode, MmRoutingMode):
+        return mode
+    routing_labels = supports_mm_routing_labels(engine)
+    mode = MmRoutingMode(
+        engine_owned_mm_identity=sglang_has_wide_mm_pad_values(),
+        routing_labels=routing_labels,
+        request_cache_scope=_supports_mm_request_cache_scope(
+            engine, server_args, routing_labels=routing_labels
+        ),
+    )
+    setattr(engine, _MM_ROUTING_MODE_ATTR, mode)
+    return mode
 
 
 def supports_external_mm_hashes(engine: Any) -> bool:
@@ -560,6 +658,36 @@ __all__ = [
     "supports_full_assistant_ebnf",
     "template_always_reasons",
     "supports_external_mm_hashes",
+    "MmRoutingMode",
+    "sglang_mm_routing_mode",
+    "supports_mm_routing_labels",
+    "supports_mm_request_cache_scope",
     "sglang_uses_engine_owned_mm_identity",
     "sglang_has_wide_mm_pad_values",
 ]
+
+
+try:
+    from sglang.srt.mem_cache.kv.memory.views import KVLayoutView
+except ImportError:
+    # XPU only: keep until the XPU SGLang version is bumped to 1.0.0.
+    # SGLang 0.5.23 has no KV layout views, so there is nothing to patch.
+    KVLayoutView = None
+
+
+def default_kv_view_follows_target_swa_ids() -> None:
+    """Give SGLang 1.0.0's KV layout views ``follows_target_swa_ids = False``.
+
+    With ``--enable-unified-memory``, a DFLASH draft runner's
+    ``token_to_kv_pool`` is a fused ``DraftMHAView`` or ``DraftMLAView``. These
+    views derive from ``KVLayoutView``, not ``KVCache``, so they lack the
+    ``KVCache`` default. ``dflash_worker_v2`` and ``hybrid_pool_assembler`` read
+    the attribute directly and crash on the first request. ``False`` is the
+    right value for a view: SGLang sets ``True`` only on a separately built
+    draft pool, never on a fused view. Must run in each scheduler process.
+    Remove once Dynamo pins an SGLang release whose views define the attribute.
+    """
+    if KVLayoutView is None:
+        return
+    if not hasattr(KVLayoutView, "follows_target_swa_ids"):
+        KVLayoutView.follows_target_swa_ids = False

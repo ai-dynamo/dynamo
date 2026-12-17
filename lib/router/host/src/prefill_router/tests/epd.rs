@@ -138,6 +138,7 @@ pub(super) async fn local_prefill_binding(namespace: &str) -> Arc<PrefillBinding
         router: Arc::new(host),
         prefill_router_mode: RouterMode::RoundRobin,
         encoder_result_requires_prefill: false,
+        owns_request_classifier: false,
     })
 }
 
@@ -251,7 +252,7 @@ impl ConditionalFixture {
             None,
             "decode",
             None,
-            false,
+            0,
             None,
             None,
         )
@@ -345,6 +346,7 @@ impl ConditionalFixture {
             router: self.host.clone(),
             prefill_router_mode: RouterMode::KV,
             encoder_result_requires_prefill: requires_prefill,
+            owns_request_classifier: false,
         })
     }
 }
@@ -442,6 +444,7 @@ async fn retired_prefill_enforces_handoff_consumption_policy() {
             router: prefill_host.clone(),
             prefill_router_mode: RouterMode::RoundRobin,
             encoder_result_requires_prefill: requires_prefill,
+            owns_request_classifier: false,
         });
         *router.target.lock() = Some(binding.target_id.clone());
         router.set_test_binding(Some(binding));

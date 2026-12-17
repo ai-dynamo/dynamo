@@ -106,7 +106,7 @@ impl Drop for PrefillTasks {
 /// Completed conversation and rendering settings for speculative next-turn prefill.
 /// Requests a history-only prompt with `add_generation_prompt = false`.
 #[derive(Default)]
-pub struct SpeculativePrefillRequest {
+struct SpeculativePrefillRequest {
     messages: Vec<ChatCompletionRequestMessage>,
     tools: Option<Value>,
     raw_tools: Option<Value>,
@@ -117,7 +117,8 @@ pub struct SpeculativePrefillRequest {
 }
 
 impl SpeculativePrefillRequest {
-    pub fn new(messages: Vec<ChatCompletionRequestMessage>) -> Self {
+    #[cfg(test)]
+    fn new(messages: Vec<ChatCompletionRequestMessage>) -> Self {
         Self {
             messages,
             ..Default::default()
@@ -688,6 +689,7 @@ mod tests {
     fn chunk(text: &str, finish: bool) -> Annotated<NvCreateChatCompletionStreamResponse> {
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 role: None,
@@ -770,14 +772,13 @@ mod tests {
         let vocab: serde_json::Map<_, _> = (0..256)
             .map(|byte| (format!("<0x{byte:02X}>"), json!(byte)))
             .collect();
-        let hf: tokenizers::Tokenizer = serde_json::from_value(json!({
+        let config = json!({
             "version": "1.0", "truncation": null, "padding": null,
             "added_tokens": [], "normalizer": null, "pre_tokenizer": null,
             "post_processor": null, "decoder": null,
             "model": {"type": "BPE", "vocab": vocab, "merges": [], "byte_fallback": true}
-        }))
-        .unwrap();
-        Arc::new(dynamo_tokenizers::HuggingFaceTokenizer::from_tokenizer(hf))
+        });
+        Arc::new(dynamo_tokenizers::HuggingFaceTokenizer::from_json(config).unwrap())
     }
 
     #[tokio::test]

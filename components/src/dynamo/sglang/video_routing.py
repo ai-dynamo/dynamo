@@ -3,6 +3,7 @@
 
 """Publish SGLang's effective Qwen video preprocessing contract."""
 
+import importlib
 import json
 import logging
 from collections.abc import Callable
@@ -13,21 +14,21 @@ import transformers
 
 from dynamo.llm import ModelRuntimeConfig
 
-sglang_qwen_vl: Optional[ModuleType]
-try:
-    from sglang.srt.multimodal import qwen_vl_media_processing as _sglang_qwen_vl
-except ImportError:
-    # XPU only: keep until the XPU SGLang version is bumped to 1.0.0.
-    # SGLang 0.5.23 keeps these constants in processors.qwen_vl (moved by
-    # sgl-project/sglang#46413).
+
+def import_qwen_vl_media_module() -> Optional[ModuleType]:
+    """Load the Qwen video constants without importing GPU code until needed."""
     try:
-        from sglang.srt.multimodal.processors import qwen_vl as _sglang_qwen_vl
+        return importlib.import_module("sglang.srt.multimodal.qwen_vl_media_processing")
     except ImportError:
-        sglang_qwen_vl = None
-    else:
-        sglang_qwen_vl = _sglang_qwen_vl
-else:
-    sglang_qwen_vl = _sglang_qwen_vl
+        pass
+    try:
+        # XPU only: keep until the XPU SGLang version is bumped to 1.0.0.
+        # SGLang 0.5.23 keeps these constants in processors.qwen_vl (moved by
+        # sgl-project/sglang#46413).
+        return importlib.import_module("sglang.srt.multimodal.processors.qwen_vl")
+    except ImportError:
+        return None
+
 
 qwen3_smart_resize: Optional[Callable[..., Any]]
 try:
@@ -124,6 +125,7 @@ def _resolve_qwen_video_processor_contract(engine: Any) -> Optional[dict[str, An
             "mm_process_config.video can change frame sampling or resizing"
         )
         return None
+    sglang_qwen_vl = import_qwen_vl_media_module()
     if sglang_qwen_vl is None:
         logger.warning(
             "Exact SGLang video-aware KV routing disabled because the installed "
