@@ -1148,6 +1148,13 @@ mod tests {
             scheduler.mark_prefill_completed(id).await.unwrap();
         }
 
+        // This lone head is due at 1,000 ms. Spending the promotion interval
+        // on it would delay the shared heap's head change until 1,100 ms.
+        let mut pinned = tracked("pinned");
+        pinned.pinned_worker = Some(WorkerWithDpRank::new(1, 0));
+        let pinned = submit(&scheduler, pinned).await;
+        tokio::time::advance(Duration::from_millis(40)).await;
+
         // Allow-lists share a heap even when their eligible workers differ.
         let mut long = tracked("long");
         long.allowed_worker_ids = Some(HashSet::from([0]));
@@ -1164,12 +1171,16 @@ mod tests {
         assert!(admitted_worker(&mut older).is_none());
         assert!(admitted_worker(&mut newer).is_none());
 
-        let admitted = tokio::time::timeout(Duration::from_millis(300), older)
+        // A is idle at 940 ms. Only the long request's budget at 1,040 ms
+        // should trigger a drain before the 1,080 ms cutoff.
+        let admitted = tokio::time::timeout(Duration::from_millis(140), older)
             .await
             .expect("promotion should expose the request eligible for the idle worker")
             .unwrap();
         assert_eq!(admitted.response.best_worker, WorkerWithDpRank::new(0, 0));
         assert!(admitted_worker(&mut newer).is_none());
+        drop(pinned);
+        scheduler.admission_barrier().await.unwrap();
         scheduler.free("right").await.unwrap();
         let admitted = tokio::time::timeout(Duration::from_secs(1), newer)
             .await

@@ -25,9 +25,8 @@ impl<
                 .pending
                 .next_promotion()
                 .filter(|_| !self.refresh_is_running());
-            let due_at = self
-                .pending
-                .next_expiry()
+            let expiry = self.pending.next_expiry();
+            let due_at = expiry
                 .into_iter()
                 .chain(self.gate_recheck_at)
                 .chain(promotion)
@@ -57,7 +56,13 @@ impl<
                 }, if due_at.is_some() => {
                     // A class deadline expires its roots, which unblocks their lanes on its own;
                     // only the gate's hold timer re-asks the lanes it holds.
-                    let gate_due = self.gate_recheck_at.is_some_and(|at| at <= Instant::now());
+                    let now = Instant::now();
+                    let gate_due = self.gate_recheck_at.is_some_and(|at| at <= now);
+                    if !gate_due && expiry.is_none_or(|at| at > now)
+                        && !self.pending.poll_promotion(now)
+                    {
+                        continue;
+                    }
                     if gate_due {
                         self.gate_recheck_at = None;
                     }

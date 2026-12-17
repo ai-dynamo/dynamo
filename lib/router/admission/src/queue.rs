@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Duration;
@@ -382,6 +382,12 @@ impl QueuePriority {
         self.due_low & EXPIRES != 0
     }
 
+    fn promoted(mut self) -> Self {
+        self.due_low &= !AGES;
+        self.due_high |= PROMOTED;
+        self
+    }
+
     /// The class due time the entry starts ordering by once it has passed.
     #[inline]
     fn ages_at(self) -> Option<DueKey> {
@@ -619,8 +625,11 @@ struct PolicyClassQueue<T> {
     /// lane root: in a non-EDF order, or behind an EDF root whose earlier class due time only
     /// orders the class.
     due_entries: BTreeSet<(DueKey, u64)>,
-    /// Class due times of a WSPT class's entries that have not been promoted, earliest first.
-    aging_entries: BTreeSet<(DueKey, u64)>,
+    /// A timer can compare a due entry with its lane head without scanning the heap.
+    aging_entries: BTreeMap<(DueKey, u64), (Option<LaneId>, QueuePriority)>,
+    /// Already due, but unable to displace their head when the timer fired. They
+    /// still promote at the next dispatch and must not arm the same timer again.
+    deferred_aging: BTreeSet<(DueKey, u64)>,
     /// With head expiry, the root of every lane, blocked or not, whose due time is finite.
     expiring_roots: BTreeSet<LaneRoot>,
     /// Lanes the dispatch gate holds. Only a full recheck re-asks them, so a capacity recheck,
@@ -1241,15 +1250,30 @@ impl<T> PolicyClassQueue<T> {
         }
     }
 
+    fn remove_aging_time(&mut self, entry: &PolicyQueueEntry<T>) {
+        if let Some(due) = entry.aging_key() {
+            let key = (due, entry.enqueue_seq);
+            let removed =
+                self.aging_entries.remove(&key).is_some() || self.deferred_aging.remove(&key);
+            debug_assert!(removed);
+        }
+    }
+
     /// Lets every entry whose class due time is at or before `now` order by it, and returns
     /// whether there was one. Each lane holding one is rebuilt; a blocked lane whose root
     /// changed is unblocked, because nothing has checked its new root.
     fn promote_overdue(&mut self, now: DueKey) -> bool {
         let mut overdue = FxHashSet::default();
-        while let Some(&(due, enqueue_seq)) = self.aging_entries.first()
+        while let Some((&(due, enqueue_seq), _)) = self.aging_entries.first_key_value()
             && due <= now
         {
             self.aging_entries.pop_first();
+            overdue.insert(enqueue_seq);
+        }
+        while let Some(&(due, enqueue_seq)) = self.deferred_aging.first()
+            && due <= now
+        {
+            self.deferred_aging.pop_first();
             overdue.insert(enqueue_seq);
         }
         if overdue.is_empty() {
@@ -1359,7 +1383,8 @@ impl<T> PolicyQueue<T> {
                     stats: PublishedStats::default(),
                     deficit: 0,
                     due_entries: BTreeSet::new(),
-                    aging_entries: BTreeSet::new(),
+                    aging_entries: BTreeMap::new(),
+                    deferred_aging: BTreeSet::new(),
                     expiring_roots: BTreeSet::new(),
                     gate_held: FxHashSet::default(),
                 })
@@ -1467,9 +1492,9 @@ impl<T> PolicyQueue<T> {
             .classes
             .iter()
             .filter_map(|class| {
-                let (due, _) = class.aging_entries.first()?;
+                let (&(due, _), _) = class.aging_entries.first_key_value()?;
                 let lanes = class.ready_by_lane.len() + usize::from(!class.pending.is_empty());
-                (class.stats.0.requests() > lanes).then_some(*due)
+                (class.stats.0.requests() > lanes).then_some(due)
             })
             .min()?
             .due_at(self.deadline_origin)?;
@@ -1477,6 +1502,39 @@ impl<T> PolicyQueue<T> {
             self.next_promotion_at
                 .map_or(due, |earliest| due.max(earliest)),
         )
+    }
+
+    /// Called when [`Self::next_promotion`] fires. A timer-only wake must not spend
+    /// the promotion interval unless a head can change. Check due entries once,
+    /// using the order both entries would have after the same promotion pass.
+    pub fn poll_promotion(&mut self, now: Instant) -> bool {
+        if self.next_promotion_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        let now = DueKey::new(self.deadline_origin, now);
+        for class in &mut self.classes {
+            while let Some((&(due, seq), &(lane, priority))) = class.aging_entries.first_key_value()
+                && due <= now
+            {
+                let head = class
+                    .lane(lane)
+                    .and_then(BinaryHeap::peek)
+                    .expect("aging lane vanished");
+                let head_priority = if head.aging_key().is_some_and(|at| at <= now) {
+                    head.priority.promoted()
+                } else {
+                    head.priority
+                };
+                if cmp_queue_order(priority.promoted(), seq, head_priority, head.enqueue_seq)
+                    .is_gt()
+                {
+                    return true;
+                }
+                class.aging_entries.pop_first();
+                class.deferred_aging.insert((due, seq));
+            }
+        }
+        false
     }
 
     /// The earliest due time at which an entry of the class expires.
@@ -1659,7 +1717,9 @@ impl<T> PolicyQueue<T> {
         };
         if ages {
             self.aging_queued = true;
-            class.aging_entries.insert((due, enqueue_seq));
+            class
+                .aging_entries
+                .insert((due, enqueue_seq), (lane.key(), entry.priority));
         }
         self.next_enqueue_seq = self.next_enqueue_seq.wrapping_add(1);
         add_stats(&class.stats.0, snapshot);
@@ -1754,7 +1814,7 @@ impl<T> PolicyQueue<T> {
             subtract_stats(&class.stats.0, entry.snapshot());
             self.pending_count -= 1;
             remove_due_time(&mut class.due_entries, entry);
-            remove_aging_time(&mut class.aging_entries, entry);
+            class.remove_aging_time(entry);
         }
         if class.ready_is_empty() {
             class.deficit = 0;
@@ -1952,7 +2012,7 @@ impl<T> PolicyQueue<T> {
         subtract_stats(&class.stats.0, entry.snapshot());
         self.pending_count -= 1;
         remove_due_time(&mut class.due_entries, &entry);
-        remove_aging_time(&mut class.aging_entries, &entry);
+        class.remove_aging_time(&entry);
         if class.ready_is_empty() {
             class.deficit = 0;
         }
@@ -1989,13 +2049,6 @@ fn remove_due_time<T>(due_entries: &mut BTreeSet<(DueKey, u64)>, entry: &PolicyQ
     }
 }
 
-fn remove_aging_time<T>(aging_entries: &mut BTreeSet<(DueKey, u64)>, entry: &PolicyQueueEntry<T>) {
-    if let Some(due) = entry.aging_key() {
-        let removed = aging_entries.remove(&(due, entry.enqueue_seq));
-        debug_assert!(removed);
-    }
-}
-
 /// Clears the aging flag of the lane's entries in `overdue` and restores the heap order.
 /// Returns whether the lane's root changed, or `None` when the lane holds none of them.
 fn promote_in_lane<T>(
@@ -2012,8 +2065,7 @@ fn promote_in_lane<T>(
     let mut entries = std::mem::take(lane).into_vec();
     for entry in &mut entries {
         if overdue.contains(&entry.enqueue_seq) {
-            entry.priority.due_low &= !AGES;
-            entry.priority.due_high |= PROMOTED;
+            entry.priority = entry.priority.promoted();
         }
     }
     *lane = BinaryHeap::from(entries);
@@ -2184,7 +2236,14 @@ impl<T> PolicyQueue<T> {
                 .iter()
                 .filter_map(|entry| entry.aging_key().map(|key| (key, entry.enqueue_seq)))
                 .collect::<BTreeSet<_>>();
-            assert_eq!(aging, class.aging_entries);
+            assert_eq!(
+                aging.len(),
+                class.aging_entries.len() + class.deferred_aging.len()
+            );
+            assert!(
+                aging.iter().all(|key| class.aging_entries.contains_key(key)
+                    || class.deferred_aging.contains(key))
+            );
             let roots = std::iter::once(None)
                 .chain(class.ready_by_lane.keys().copied().map(Some))
                 .filter_map(|lane| class.expiring_root(lane))
@@ -2410,6 +2469,7 @@ mod tests {
             queue.next_promotion(),
             Some(at(&queue, 5) + PROMOTION_INTERVAL)
         );
+        assert!(!queue.poll_promotion(at(&queue, 5)));
         queue.promote_overdue(at(&queue, 5) + PROMOTION_INTERVAL - Duration::from_millis(1));
         assert_eq!(pop(&mut queue), "costly-due-5");
         assert_eq!(pop(&mut queue), "cheap-due-60");
@@ -2421,16 +2481,72 @@ mod tests {
     fn promotion_wake_requires_a_request_behind_a_lane_head() {
         let mut queue = wspt_queue();
         let lane = QueueLane::Exact(WorkerWithDpRank::new(7, 0));
-        enqueue_wspt(&mut queue, lane, "pinned", 50, Some(60));
+        enqueue_wspt(&mut queue, lane, "pinned", 50, Some(1));
         enqueue_wspt(&mut queue, QueueLane::Shared, "cheap", 10, Some(60));
         assert_eq!(queue.next_promotion(), None);
         enqueue_wspt(&mut queue, QueueLane::Shared, "costly", 900, Some(5));
+        // The lone pinned entry cannot change a head. Charging the cooldown
+        // for it can let a younger request take the next available slot.
+        assert!(!queue.poll_promotion(queue.deadline_origin() + Duration::from_secs(1)));
         assert_eq!(
             queue.next_promotion(),
             Some(queue.deadline_origin() + Duration::from_secs(5))
         );
+        assert!(queue.poll_promotion(queue.deadline_origin() + Duration::from_secs(5)));
         queue.retain(|payload| *payload != "costly");
         assert_eq!(queue.next_promotion(), None);
+        queue.assert_indexes_match_entries();
+        queue.retain(|payload| *payload != "pinned");
+        queue.assert_indexes_match_entries();
+    }
+
+    #[test]
+    fn promotion_timer_breaks_equal_budget_ties_by_cost() {
+        let mut queue = wspt_queue();
+        let due = queue.deadline_origin() + Duration::from_secs(1);
+        enqueue_wspt(&mut queue, QueueLane::Shared, "first", 50, Some(1));
+        queue.promote_overdue(due);
+        enqueue_wspt(&mut queue, QueueLane::Shared, "costly", 90, Some(1));
+        assert!(!queue.poll_promotion(due + PROMOTION_INTERVAL));
+        assert_eq!(queue.next_promotion(), None);
+        enqueue_wspt(&mut queue, QueueLane::Shared, "cheap", 10, Some(1));
+        assert!(queue.poll_promotion(due + PROMOTION_INTERVAL));
+        queue.promote_overdue(due + PROMOTION_INTERVAL);
+        assert_eq!(pop(&mut queue), "cheap");
+        assert_eq!(pop(&mut queue), "first");
+        assert_eq!(pop(&mut queue), "costly");
+    }
+
+    #[test]
+    fn promotion_timer_respects_strict_priority() {
+        let mut queue = wspt_queue();
+        let origin = queue.deadline_origin();
+        enqueue_wspt(&mut queue, QueueLane::Shared, "older", 900, Some(1));
+        queue
+            .enqueue_with_due_at(
+                QueueMetadata {
+                    class_index: 0,
+                    snapshot: QueueSnapshot::new(10, 0),
+                    due_at: None,
+                    class_due_at: Some(origin + Duration::from_secs(5)),
+                    arrival_offset_secs: 0.0,
+                    lane_key: None,
+                },
+                1,
+                0.0,
+                1,
+                QueueLane::Shared,
+                "higher",
+            )
+            .unwrap();
+        assert!(!queue.poll_promotion(origin + Duration::from_secs(1)));
+        assert_eq!(
+            queue.next_promotion(),
+            Some(origin + Duration::from_secs(5))
+        );
+        queue.promote_overdue(origin + Duration::from_secs(1));
+        assert_eq!(pop(&mut queue), "higher");
+        assert_eq!(pop(&mut queue), "older");
     }
 
     #[test]
@@ -2460,7 +2576,11 @@ mod tests {
             .unwrap();
         queue.assert_indexes_match_entries();
 
-        // Entries that left before their due time are gone from the promotion index.
+        // None can pass an explicit deadline. A timer must not keep waking,
+        // but a later dispatch must still see the overdue survivors.
+        assert!(!queue.poll_promotion(origin + Duration::from_secs(5)));
+        assert_eq!(queue.next_promotion(), None);
+        queue.assert_indexes_match_entries();
         queue.retain(|payload| *payload != "cancelled" && *payload != "dispatched");
         queue.assert_indexes_match_entries();
         queue.promote_overdue(origin + Duration::from_secs(5));
@@ -2468,6 +2588,7 @@ mod tests {
         // The explicit deadline is later than the promoted entry's class due time and still
         // goes first.
         assert_eq!(pop(&mut queue), "explicit");
+        queue.assert_indexes_match_entries();
         assert_eq!(pop(&mut queue), "overdue");
         assert_eq!(queue.pending_count(), 0);
     }
@@ -2485,10 +2606,13 @@ mod tests {
 
         // Promotion puts the costly entry at the root; nothing has checked it, so the lane
         // is no longer parked and the next pass dispatches it.
-        queue.promote_overdue(queue.deadline_origin() + Duration::from_secs(5));
+        let due = queue.deadline_origin() + Duration::from_secs(5);
+        assert!(queue.poll_promotion(due));
+        queue.promote_overdue(due);
         assert_eq!(queue.class_lane_block_reason(0, lane), None);
         queue.assert_indexes_match_entries();
         assert_eq!(pop(&mut queue), "costly");
+        assert_eq!(queue.next_promotion(), None);
         assert_eq!(pop(&mut queue), "cheap");
         assert_eq!(queue.class_lane_counts(0), [0, 0, 0, 0]);
     }
