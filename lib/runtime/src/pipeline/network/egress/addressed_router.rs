@@ -80,8 +80,9 @@ fn is_migration_sensitive(err: &DynamoError) -> bool {
 /// Public for a [`StreamingDispatch`] that reaches its workers another way and
 /// must report such a failure as the request plane does.
 ///
-/// A typed [`ErrorClass::InvalidRequest`] or [`ErrorClass::NotImplemented`]
-/// refusal from the worker's prologue is returned as the worker's own error.
+/// A typed [`ErrorClass::InvalidRequest`], [`ErrorClass::NotImplemented`] or
+/// [`ErrorClass::PayloadTooLarge`] refusal from the worker's prologue is returned
+/// as the worker's own error.
 /// The worker is reachable and refused the request itself, so a
 /// [`ErrorType::CannotConnect`] ancestor would make fault detection quarantine
 /// a healthy worker and make migration resend a request every worker would
@@ -119,7 +120,7 @@ pub fn pre_stream_failure_error(error: StreamPrologueError) -> DynamoError {
 fn is_worker_request_rejection(class: ErrorClass) -> bool {
     matches!(
         class,
-        ErrorClass::InvalidRequest | ErrorClass::NotImplemented
+        ErrorClass::InvalidRequest | ErrorClass::NotImplemented | ErrorClass::PayloadTooLarge
     )
 }
 
@@ -1110,6 +1111,8 @@ fn detect_worker_rejection_response(res_bytes: &[u8]) -> Option<DynamoError> {
     // Bound diagnostic text from unrecognized workers.
     let detail = String::from_utf8_lossy(&res_bytes[..res_bytes.len().min(256)]).into_owned();
     if res_bytes.starts_with(ACK_REQUEST_TOO_LARGE_PREFIX.as_bytes())
+        // Compatibility with v1.8 and older workers during v1.9 rolling upgrades.
+        // TODO(v1.11): Remove when v1.8 falls outside the N-2 compatibility window.
         || res_bytes.starts_with(b"Read error: message too large:")
     {
         return Some(super::tcp_client::max_message_size_error(
@@ -1134,6 +1137,7 @@ fn detect_worker_rejection_response(res_bytes: &[u8]) -> Option<DynamoError> {
 #[cfg(test)]
 mod rejection_detection_tests {
     use super::*;
+    use crate::pipeline::network::ACK_REQUEST_TOO_LARGE_PREFIX;
 
     #[test]
     fn overload_payload_maps_to_worker_overloaded() {
@@ -1165,11 +1169,11 @@ mod rejection_detection_tests {
     }
 
     #[test]
-    fn current_and_legacy_size_rejections_are_invalid_arguments() {
-        for prefix in ["Request too large:", "Read error:"] {
+    fn current_and_legacy_size_rejections_are_payload_too_large() {
+        for prefix in [ACK_REQUEST_TOO_LARGE_PREFIX, "Read error:"] {
             let reply = format!("{prefix} message too large: 7315 bytes (max: 4096 bytes)");
             let err = detect_worker_rejection_response(reply.as_bytes()).unwrap();
-            assert_eq!(err.error_type(), ErrorType::InvalidArgument);
+            assert_eq!(err.error_type(), ErrorType::PayloadTooLarge);
             assert_eq!(
                 err.public_message(),
                 Some(crate::pipeline::network::egress::tcp_client::MAX_MESSAGE_SIZE_USER_MESSAGE)
@@ -1180,6 +1184,40 @@ mod rejection_detection_tests {
                     .any(|cause| cause.to_string().contains("7315"))
             );
         }
+    }
+
+    /// The ACK parser shipped in v1.7 and v1.8, without its comments.
+    /// It accepts any reply without a known prefix as success.
+    fn released_detect_worker_rejection_response(res_bytes: &[u8]) -> Option<DynamoError> {
+        const OVERLOAD_PREFIX: &[u8] = b"Server overloaded:";
+        let unavailable_prefix = crate::pipeline::network::ACK_UNAVAILABLE_PREFIX.as_bytes();
+
+        let error_type = if res_bytes.starts_with(OVERLOAD_PREFIX) {
+            ErrorType::WorkerOverloaded
+        } else if res_bytes.starts_with(unavailable_prefix) {
+            ErrorType::WorkerUnavailable
+        } else {
+            return None;
+        };
+
+        let msg = String::from_utf8_lossy(res_bytes).into_owned();
+        Some(
+            DynamoError::builder()
+                .error_type(error_type)
+                .message(msg)
+                .build(),
+        )
+    }
+
+    /// An older frontend must see a size rejection as an overload, not a successful
+    /// ACK, or it waits for a response stream the worker never opens. Overload also
+    /// keeps it from quarantining the healthy worker, as unavailable would.
+    #[test]
+    fn released_parser_does_not_mistake_size_rejection_for_success() {
+        let reply = format!("{ACK_REQUEST_TOO_LARGE_PREFIX} message too large: 7315 bytes");
+        let err = released_detect_worker_rejection_response(reply.as_bytes())
+            .expect("an older frontend must detect the rejection");
+        assert_eq!(err.error_type(), ErrorType::WorkerOverloaded);
     }
 
     #[test]

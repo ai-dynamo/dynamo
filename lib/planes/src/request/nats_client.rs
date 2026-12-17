@@ -50,7 +50,7 @@ impl NatsRequestClient {
 
     fn max_payload_error() -> DynamoError {
         DynamoError::builder()
-            .error_type(ErrorType::InvalidArgument)
+            .error_type(ErrorType::PayloadTooLarge)
             .message(MAX_PAYLOAD_USER_MESSAGE)
             .public_message(MAX_PAYLOAD_USER_MESSAGE)
             .build()
@@ -152,7 +152,7 @@ mod tests {
     fn max_payload_error_is_user_safe() {
         let err = NatsRequestClient::max_payload_error();
 
-        assert_eq!(err.error_type(), ErrorType::InvalidArgument);
+        assert_eq!(err.error_type(), ErrorType::PayloadTooLarge);
         assert!(err.message().contains("Request payload is too large"));
         assert_eq!(err.public_message(), Some(MAX_PAYLOAD_USER_MESSAGE));
         assert!(!err.message().contains("NATS"));

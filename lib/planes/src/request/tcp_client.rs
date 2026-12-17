@@ -1030,7 +1030,7 @@ fn cannot_connect_error(addr: SocketAddr, error: anyhow::Error) -> anyhow::Error
 
 pub fn max_message_size_error(cause: io::Error) -> DynamoError {
     DynamoError::builder()
-        .error_type(ErrorType::InvalidArgument)
+        .error_type(ErrorType::PayloadTooLarge)
         .message(MAX_MESSAGE_SIZE_USER_MESSAGE)
         .public_message(MAX_MESSAGE_SIZE_USER_MESSAGE)
         .cause(cause)
@@ -1968,7 +1968,7 @@ mod tests {
         let err = validate_request_frame_size(1025, 1024).unwrap_err();
         assert!(match_error_chain(
             err.as_ref(),
-            &[ErrorType::InvalidArgument],
+            &[ErrorType::PayloadTooLarge],
             &[]
         ));
         let typed = err.downcast_ref::<DynamoError>().unwrap();
@@ -2001,7 +2001,7 @@ mod tests {
             writer_notify.clone(),
         ));
         tokio::time::timeout(Duration::from_secs(1), async {
-            let drained = Bytes::from_static(b"Request too large: test");
+            let drained = Bytes::from(format!("{} test", crate::ACK_REQUEST_TOO_LARGE_PREFIX));
             let ack = TcpResponseMessage::new(drained.clone()).encode().unwrap();
             worker.write_all(&ack).await.unwrap();
             assert_eq!(first_rx.await.unwrap().unwrap(), drained);

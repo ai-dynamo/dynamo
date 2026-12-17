@@ -170,7 +170,7 @@ def _tcp_request_bytes_sent(frontend_port: int) -> float:
 
 
 @pytest.mark.pre_merge
-def test_completion_over_worker_frame_limit_returns_400(
+def test_completion_over_worker_frame_limit_returns_413(
     start_services_with_small_worker_limit,
 ) -> None:
     frontend_port = start_services_with_small_worker_limit
@@ -183,7 +183,7 @@ def test_completion_over_worker_frame_limit_returns_400(
     bytes_before = _tcp_request_bytes_sent(frontend_port)
     response = _send_completion_request(oversized, frontend_port, timeout=30)
 
-    assert response.status_code == 400, response.text
+    assert response.status_code == 413, response.text
     assert "Request payload is too large" in response.text
     # Verify the frontend sent the oversized request to the worker.
     bytes_after_rejection = _tcp_request_bytes_sent(frontend_port)

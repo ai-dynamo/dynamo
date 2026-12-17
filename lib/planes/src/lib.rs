@@ -28,9 +28,11 @@ pub const DEFAULT_TCP_MAX_MESSAGE_SIZE: usize = 32 * 1024 * 1024;
 pub const ACK_UNAVAILABLE_PREFIX: &str = "Server unavailable:";
 
 /// Prefix a request-plane server writes on the request connection when a request frame
-/// exceeds its `DYN_TCP_MAX_MESSAGE_SIZE`. Unlike [`ACK_UNAVAILABLE_PREFIX`], the client
-/// must not retry it on another worker.
-pub const ACK_REQUEST_TOO_LARGE_PREFIX: &str = "Request too large:";
+/// exceeds its `DYN_TCP_MAX_MESSAGE_SIZE`. Current clients must match it before the
+/// generic `Server overloaded:` prefix and must not retry it on another worker. Older
+/// clients recognize only that generic prefix, so they treat the reply as an overload
+/// instead of a successful ACK and do not wait for a response stream.
+pub const ACK_REQUEST_TOO_LARGE_PREFIX: &str = "Server overloaded: request too large:";
 
 static REQUEST_PLANE_PAYLOAD_CODEC: OnceLock<RequestPlanePayloadCodec> = OnceLock::new();
 dynamo_transports::env_config! {
