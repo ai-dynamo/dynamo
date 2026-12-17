@@ -176,24 +176,30 @@ Recommended with vLLM 0.35.0 and later:
   its queue. After a successful round it computes them again and
   finishes them. Their streams pause for the fault detection, the round
   and that recompute, and then continue. A dead rank's requests are not
-  kept. They wait until its engine gives up, `engine_recovery_timeout_sec`
-  (120 s by default) after its fault, and then fail. Leave `--retry-abort`
-  off: it aborts the requests that `recompute` kept. vLLM 0.34.0 refuses
-  the `request_failure_policy` key at startup. The controller has not yet
-  run on GPUs with `recompute`.
+  kept. They fail when its engine gives up, `engine_recovery_timeout_sec`
+  (120 s by default) after its fault, or sooner if escalation removes the
+  rank. A survivor's kept requests fail the same way when recovery fails.
+  Leave `--retry-abort` off: it aborts the requests that `recompute` kept.
+  A request whose input makes a step raise goes back in the queue too, so
+  it can fault the rank again after every `retry`. vLLM sets no limit, and
+  each recovery starts a new incident here. vLLM 0.34.0 refuses the
+  `request_failure_policy` key at startup. The controller has not yet run
+  on GPUs with `recompute`.
 - **Timeouts longer than a recovery.** With `recompute`, a survivor's
   streams are silent from the fault until its requests resume: fault
   detection, the round, then the recompute. vLLM 0.35.0's own
   fault-tolerance test allows 75 s for detection. That is two 30 s waits
   and a margin: a CPU collective timeout, which the test sets with
   `--cpu-distributed-timeout-seconds 30`, and the NIXL EP GPU kernel's
-  own timeout. Every read timeout on the request path, in clients,
+  own timeout. Without that flag, a CPU collective waits up to PyTorch's
+  1800 s. Every read timeout on the request path, in clients,
   proxies and load balancers, must be longer than detection plus
   `--recovery-deadline` (110 s by default) plus the recompute. With
   `dynamo.frontend` (Dynamo's HTTP server) in the request path, leave
   `DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS` unset or above that sum. Also set
   `DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS=15000` (15 s), so that proxies see
-  traffic.
+  traffic. Start every rank with `--sse-keep-alive-interval 15` as well,
+  so that proxies in front of `vllm serve` see traffic during the pause.
 
 ## Front ends
 
