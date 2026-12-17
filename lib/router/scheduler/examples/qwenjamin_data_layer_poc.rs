@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Live end-to-end POC: polls dummy custom metrics from live `qwenjamin-franklin` (`qf`) workers,
-//! ingests them into Dynamo's `DataLayerWriter`, and proves a custom Dynamo routing policy reads
-//! them on BOTH the request path (`WorkerInputs::WORKER_METRICS` + lent `&PoolSnapshot`) and the
-//! background path (`PoolStateHandle::changed().await`), shifting live routing decisions as soon
-//! as a worker's custom metrics flip.
+//! Live end-to-end POC: streams custom worker metrics over gRPC (`SubscribeMetrics`, mirroring
+//! `SubscribeKvEvents`) from live `qwenjamin-franklin` (`qf`) workers into Dynamo's
+//! `DataLayerWriter` via `MetricIngestManager` + `GrpcMetricSource`, and proves a custom Dynamo
+//! routing policy reads them on BOTH the request path (`WorkerInputs::WORKER_METRICS` + lent
+//! `&PoolSnapshot`) and the background path (`PoolStateHandle::changed().await`), shifting live
+//! routing decisions immediately when a worker's metrics flip via gRPC `SetMetrics`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -15,7 +16,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use dynamo_admission::{PolicyProfile, RouterQueuePolicy};
 use dynamo_kv_indexer::IndexerPolicy;
-use dynamo_router_data_layer::MetricId;
+use dynamo_router_data_layer::grpc_ingest::{
+    GetMetricsRequest, GrpcMetricSource, MetricEntry, SetMetricsRequest, WorkerMetricsClient,
+};
+use dynamo_router_data_layer::{MetricId, MetricIngestManager};
 use dynamo_router_protocol::WorkerType;
 use dynamo_router_protocol::identity::RoutingPartitionId;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
@@ -32,7 +36,6 @@ use dynamo_worker_selection::{
     WorkerPicker, WorkerScorer, WorkerSelectionPolicy, WorkerSelectionPolicyError,
     WorkerSelectionRequest,
 };
-use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
@@ -40,30 +43,8 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Clone)]
 struct WorkerEndpoint {
     worker_id: u64,
-    metrics_addr: String,
+    grpc_endpoint: String,
     http_addr: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct QfEngineLoad {
-    #[serde(default)]
-    running_requests: u32,
-    #[serde(default)]
-    queued_requests: u32,
-    #[serde(default)]
-    used_kv_blocks: Option<u64>,
-    #[serde(default)]
-    total_kv_blocks: Option<u64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct QfCustomMetricsPayload {
-    worker_label: String,
-    ready: bool,
-    observed_at_ms: u64,
-    revision: u64,
-    engine_load: QfEngineLoad,
-    metrics: BTreeMap<String, f64>,
 }
 
 struct QfCustomMetricScorer {
@@ -122,19 +103,20 @@ impl WorkerPicker for LowestCostPicker {
     }
 }
 
-async fn http_json_request(
-    addr: &str,
-    method: &str,
-    path: &str,
-    body: Option<&str>,
-) -> Result<String> {
+async fn probe_chat_completion(addr: &str, prompt: &str) -> Result<String> {
+    let req_body = serde_json::json!({
+        "model": "Qwen/Qwen4-35B-A3B-FP8",
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 24,
+        "temperature": 0.0
+    })
+    .to_string();
     let mut stream = TcpStream::connect(addr)
         .await
         .with_context(|| format!("connecting to {addr}"))?;
-    let payload = body.unwrap_or("");
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-        payload.len()
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
+        req_body.len()
     );
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;
@@ -147,42 +129,9 @@ async fn http_json_request(
     };
     let status_line = head.lines().next().unwrap_or("");
     if !status_line.contains(" 200 ") {
-        bail!("{method} http://{addr}{path} returned `{status_line}`: {resp_body}");
+        bail!("POST http://{addr}/v1/chat/completions returned `{status_line}`: {resp_body}");
     }
-    Ok(resp_body.to_string())
-}
-
-async fn fetch_qf_metrics(addr: &str) -> Result<QfCustomMetricsPayload> {
-    let body = http_json_request(addr, "GET", "/v1/custom_metrics", None).await?;
-    Ok(serde_json::from_str(&body)?)
-}
-
-async fn post_qf_metrics(addr: &str, updates: serde_json::Value) -> Result<QfCustomMetricsPayload> {
-    let body = http_json_request(
-        addr,
-        "POST",
-        "/v1/custom_metrics",
-        Some(&updates.to_string()),
-    )
-    .await?;
-    Ok(serde_json::from_str(&body)?)
-}
-
-async fn probe_chat_completion(addr: &str, prompt: &str) -> Result<String> {
-    let req_body = serde_json::json!({
-        "model": "Qwen/Qwen4-35B-A3B-FP8",
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": 24,
-        "temperature": 0.0
-    });
-    let body = http_json_request(
-        addr,
-        "POST",
-        "/v1/chat/completions",
-        Some(&req_body.to_string()),
-    )
-    .await?;
-    let parsed: serde_json::Value = serde_json::from_str(&body)?;
+    let parsed: serde_json::Value = serde_json::from_str(resp_body)?;
     let content = parsed["choices"][0]["message"]["content"]
         .as_str()
         .or_else(|| parsed["choices"][0]["message"]["reasoning_content"].as_str())
@@ -199,25 +148,31 @@ fn parse_workers() -> Result<Vec<WorkerEndpoint>> {
         if arg == "--worker" {
             let spec = args
                 .next()
-                .context("--worker requires id=metrics_addr[,http_addr]")?;
+                .context("--worker requires id=grpc_endpoint[,http_addr]")?;
             let (id_str, rest) = spec
                 .split_once('=')
-                .context("--worker expects id=metrics_addr[,http_addr]")?;
+                .context("--worker expects id=grpc_endpoint[,http_addr]")?;
             let worker_id: u64 = id_str.parse()?;
-            let (metrics_addr, http_addr) = match rest.split_once(',') {
-                Some((m, h)) => (m.to_string(), Some(h.to_string())),
+            let (grpc_raw, http_addr) = match rest.split_once(',') {
+                Some((g, h)) => (g.to_string(), Some(h.to_string())),
                 None => (rest.to_string(), None),
             };
+            let grpc_endpoint =
+                if grpc_raw.starts_with("http://") || grpc_raw.starts_with("https://") {
+                    grpc_raw
+                } else {
+                    format!("http://{grpc_raw}")
+                };
             workers.push(WorkerEndpoint {
                 worker_id,
-                metrics_addr,
+                grpc_endpoint,
                 http_addr,
             });
         }
     }
     if workers.is_empty() {
         bail!(
-            "usage: qwenjamin_data_layer_poc --worker 1=127.0.0.1:9101[,127.0.0.1:8101] --worker 2=127.0.0.1:9102[,127.0.0.1:8102]"
+            "usage: qwenjamin_data_layer_poc --worker 1=http://127.0.0.1:50151[,127.0.0.1:18101] --worker 2=http://127.0.0.1:50152[,127.0.0.1:18102]"
         );
     }
     Ok(workers)
@@ -256,15 +211,15 @@ fn make_select_request(req_id: &str) -> SelectRequest {
 #[tokio::main]
 async fn main() -> Result<()> {
     let workers = parse_workers()?;
-    println!("=== Dynamo DataLayer + qwenjamin-franklin Live POC ===");
+    println!("=== Dynamo DataLayer + qwenjamin-franklin Live gRPC Streaming POC ===");
     println!(
-        "Configured {} live qwenjamin-franklin worker(s):",
+        "Configured {} live qwenjamin-franklin worker(s) over gRPC SubscribeMetrics:",
         workers.len()
     );
     for w in &workers {
         println!(
-            "  worker_id={} metrics=http://{} http={:?}",
-            w.worker_id, w.metrics_addr, w.http_addr
+            "  worker_id={} metrics_grpc={} http={:?}",
+            w.worker_id, w.grpc_endpoint, w.http_addr
         );
     }
 
@@ -289,7 +244,6 @@ async fn main() -> Result<()> {
             while let Ok(snap) = handle.changed().await {
                 bg_snaps.fetch_add(1, Ordering::Relaxed);
                 bg_wcount.store(snap.len() as u64, Ordering::Relaxed);
-                // Compute pool-wide spread of qf_dummy_penalty_ms across ALL workers (even idle/busy).
                 let mut min_p = f64::INFINITY;
                 let mut max_p = f64::NEG_INFINITY;
                 for row in snap.iter() {
@@ -348,13 +302,12 @@ async fn main() -> Result<()> {
 
     let partition_key = RoutingPartitionId::new(DEFAULT_MODEL_NAME, default_routing_group());
 
-    // Register every live qwenjamin-franklin worker in Dynamo's SelectionCore.
     for w in &workers {
         core.upsert_worker(WorkerRequest {
             worker_id: w.worker_id,
             model_name: DEFAULT_MODEL_NAME.to_string(),
             routing_group: default_routing_group(),
-            endpoint: Some(format!("http://{}", w.metrics_addr)),
+            endpoint: Some(w.grpc_endpoint.clone()),
             kv_events_endpoint: None,
             kv_events_endpoints: HashMap::new(),
             replay_endpoint: None,
@@ -387,56 +340,57 @@ async fn main() -> Result<()> {
         .data_layer_writer(&partition_key)
         .context("DataLayerWriter missing for initialized partition")?;
 
-    // Background poller: reads live `/v1/custom_metrics` from each qwenjamin-franklin worker
-    // and writes directly into Dynamo's `DataLayerWriter`.
-    let poll_workers = workers.clone();
-    let poll_writer = writer.clone();
-    let poll_cancel = cancel.clone();
-    let poller = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_millis(50));
-        loop {
-            tokio::select! {
-                _ = poll_cancel.cancelled() => break,
-                _ = ticker.tick() => {
-                    for w in &poll_workers {
-                        if let Ok(payload) = fetch_qf_metrics(&w.metrics_addr).await {
-                            let rank = WorkerWithDpRank::new(w.worker_id, 0);
-                            if let Some(used) = payload.engine_load.used_kv_blocks {
-                                poll_writer.set_kv_used_blocks(rank, used, payload.observed_at_ms);
-                            }
-                            for (name, val) in &payload.metrics {
-                                poll_writer.set_custom_metric_by_name(
-                                    rank,
-                                    name,
-                                    *val,
-                                    payload.observed_at_ms,
-                                    true,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    // Wait for initial poll from all live qf workers.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    println!("\n--- Phase 1: Initial live custom metrics from qwenjamin-franklin workers ---");
+    // Open one gRPC server-streaming SubscribeMetrics subscription per worker (zero polling!).
+    let mut ingest = MetricIngestManager::new(writer.clone(), cancel.clone());
     for w in &workers {
-        let p = fetch_qf_metrics(&w.metrics_addr).await?;
+        ingest.spawn(GrpcMetricSource::new(
+            WorkerWithDpRank::new(w.worker_id, 0),
+            w.grpc_endpoint.clone(),
+        ));
+    }
+
+    // Wait for initial server-pushed gRPC snapshots from all workers.
+    let mut sub = writer.subscribe();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = sub.latest();
+        let all_present = workers.iter().all(|w| {
+            snap.get(WorkerWithDpRank::new(w.worker_id, 0))
+                .and_then(|r| r.metric_by_name("qf_dummy_penalty_ms"))
+                .is_some()
+        });
+        if all_present {
+            break;
+        }
+        tokio::time::timeout_at(deadline, sub.changed())
+            .await
+            .context("timed out waiting for initial gRPC SubscribeMetrics snapshots")??;
+    }
+
+    println!(
+        "\n--- Phase 1: Initial server-pushed gRPC metrics from qwenjamin-franklin workers ---"
+    );
+    for w in &workers {
+        let mut client = WorkerMetricsClient::connect(w.grpc_endpoint.clone()).await?;
+        let batch = client
+            .get_metrics(GetMetricsRequest {
+                data_parallel_rank: Some(0),
+            })
+            .await?;
         println!(
-            "  worker_id={} ({}) ready={} rev={} load=(run={}, q={}, kv={:?}/{:?}) metrics={:?}",
+            "  worker_id={} ({}) seq={} load=(run={}, q={}, kv={:?}/{:?}) metrics={:?}",
             w.worker_id,
-            p.worker_label,
-            p.ready,
-            p.revision,
-            p.engine_load.running_requests,
-            p.engine_load.queued_requests,
-            p.engine_load.used_kv_blocks,
-            p.engine_load.total_kv_blocks,
-            p.metrics
+            batch.worker_label,
+            batch.sequence_number,
+            batch.running_requests,
+            batch.queued_requests,
+            batch.used_kv_blocks,
+            batch.total_kv_blocks,
+            batch
+                .metrics
+                .iter()
+                .map(|m| (m.name.as_str(), m.value))
+                .collect::<Vec<_>>()
         );
     }
 
@@ -461,7 +415,7 @@ async fn main() -> Result<()> {
     {
         let reply = probe_chat_completion(
             http_addr,
-            "Reply with exactly three words: Dynamo DataLayer works.",
+            "Reply with exactly three words: gRPC DataLayer works.",
         )
         .await?;
         println!(
@@ -469,7 +423,8 @@ async fn main() -> Result<()> {
         );
     }
 
-    // Phase 2: Dynamically flip dummy metrics on the live qwenjamin-franklin workers!
+    // Phase 2: Flip dummy metrics via gRPC SetMetrics RPC -> server pushes immediately over
+    // SubscribeMetrics stream (zero polling!) -> SelectionCore immediately reroutes!
     let next_target = workers
         .iter()
         .find(|w| w.worker_id != winner1)
@@ -477,22 +432,62 @@ async fn main() -> Result<()> {
     let prev_winner = workers.iter().find(|w| w.worker_id == winner1).unwrap();
 
     println!(
-        "\n--- Phase 2: Flipping live dummy metrics via POST /v1/custom_metrics (penalize worker_id={} -> 500.0, favor worker_id={} -> 1.5) ---",
+        "\n--- Phase 2: Flipping live metrics via gRPC SetMetrics (penalize worker_id={} -> 500.0, favor worker_id={} -> 1.5) ---",
         prev_winner.worker_id, next_target.worker_id
     );
-    post_qf_metrics(
-        &prev_winner.metrics_addr,
-        serde_json::json!({ "qf_dummy_penalty_ms": 500.0, "qf_est_wait_ms": 120.0 }),
-    )
-    .await?;
-    post_qf_metrics(
-        &next_target.metrics_addr,
-        serde_json::json!({ "qf_dummy_penalty_ms": 1.5, "qf_est_wait_ms": 2.0 }),
-    )
-    .await?;
+    let mut prev_client = WorkerMetricsClient::connect(prev_winner.grpc_endpoint.clone()).await?;
+    prev_client
+        .set_metrics(SetMetricsRequest {
+            metrics: vec![
+                MetricEntry {
+                    name: "qf_dummy_penalty_ms".to_string(),
+                    value: 500.0,
+                },
+                MetricEntry {
+                    name: "qf_est_wait_ms".to_string(),
+                    value: 120.0,
+                },
+            ],
+            urgent: true,
+        })
+        .await?;
 
-    // Wait for poller to ingest updated custom metrics into Dynamo's DataLayer.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut next_client = WorkerMetricsClient::connect(next_target.grpc_endpoint.clone()).await?;
+    next_client
+        .set_metrics(SetMetricsRequest {
+            metrics: vec![
+                MetricEntry {
+                    name: "qf_dummy_penalty_ms".to_string(),
+                    value: 1.5,
+                },
+                MetricEntry {
+                    name: "qf_est_wait_ms".to_string(),
+                    value: 2.0,
+                },
+            ],
+            urgent: true,
+        })
+        .await?;
+
+    // Wait for server-pushed gRPC frames to land in DataLayer (typically <1 ms!).
+    let flip_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let snap = sub.latest();
+        let prev_val = snap
+            .get(WorkerWithDpRank::new(prev_winner.worker_id, 0))
+            .and_then(|r| r.metric_by_name("qf_dummy_penalty_ms"))
+            .map(|s| s.value);
+        let next_val = snap
+            .get(WorkerWithDpRank::new(next_target.worker_id, 0))
+            .and_then(|r| r.metric_by_name("qf_dummy_penalty_ms"))
+            .map(|s| s.value);
+        if prev_val == Some(500.0) && next_val == Some(1.5) {
+            break;
+        }
+        tokio::time::timeout_at(flip_deadline, sub.changed())
+            .await
+            .context("timed out waiting for gRPC pushed metric flip")??;
+    }
 
     let mut phase2_picks = Vec::new();
     for i in 0..5 {
@@ -512,7 +507,7 @@ async fn main() -> Result<()> {
     if let Some(http_addr) = next_target.http_addr.as_deref() {
         let reply = probe_chat_completion(
             http_addr,
-            "Reply with exactly three words: Rerouted to worker.",
+            "Reply with exactly three words: Rerouted over gRPC.",
         )
         .await?;
         println!(
@@ -521,9 +516,8 @@ async fn main() -> Result<()> {
         );
     }
 
-    // Phase 3: Print PoolSnapshot observed through PoolStateHandle.
-    let snap = writer.subscribe().latest();
-    println!("\n--- Phase 3: Columnar PoolSnapshot verification ---");
+    let snap = sub.latest();
+    println!("\n--- Phase 3: Columnar PoolSnapshot verification (gRPC push stream) ---");
     println!(
         "  PoolSnapshot seq={} workers={} custom_metric_columns={} bg_watcher_updates={} bg_observed_workers={}",
         snap.sequence,
@@ -554,10 +548,10 @@ async fn main() -> Result<()> {
         workers.len()
     );
 
+    ingest.shutdown().await;
     cancel.cancel();
-    let _ = poller.await;
     println!(
-        "\n=== POC SUCCEEDED: live qwenjamin-franklin dummy metrics drove Dynamo DataLayer routing! ==="
+        "\n=== POC SUCCEEDED: live qwenjamin-franklin gRPC SubscribeMetrics drove Dynamo DataLayer routing! ==="
     );
     Ok(())
 }

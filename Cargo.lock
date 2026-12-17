@@ -3901,13 +3901,19 @@ name = "dynamo-router-data-layer"
 version = "1.9.0"
 dependencies = [
  "arc-swap",
+ "async-trait",
  "dynamo-router-protocol",
  "dynamo-state-sync-core",
+ "http 1.4.1",
  "parking_lot",
+ "prost 0.13.5",
  "rustc-hash 2.1.2",
  "serde",
+ "serde_json",
  "tokio",
+ "tokio-stream",
  "tokio-util",
+ "tonic 0.13.1",
  "tracing",
 ]
 

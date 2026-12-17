@@ -8,6 +8,9 @@
 //! `tokio::sync::watch` stream for background consumers (`PoolStateHandle::changed`).
 //! Multi-replica synchronization attaches directly to [`dynamo_state_sync_core::ReplicaBus`].
 
+#[cfg(feature = "grpc")]
+pub mod grpc_ingest;
+pub mod ingest;
 mod layer;
 mod snapshot;
 mod sync;
@@ -15,6 +18,12 @@ mod sync;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "grpc")]
+pub use grpc_ingest::{GrpcMetricSource, MetricBatch, MetricEntry, WorkerMetricsClient};
+pub use ingest::{
+    ChannelMetricSource, HttpJsonMetricSource, MetricIngestManager, PrometheusMetricSource,
+    WorkerMetricBatch, WorkerMetricSource, parse_prometheus_text,
+};
 pub use layer::{DataLayer, DataLayerWriter, PoolStateClosed, PoolStateHandle, now_epoch_ms};
 pub use snapshot::{
     MetricColumn, MetricId, MetricSample, ModelLoadRow, PoolSnapshot, PoolSnapshotWire,

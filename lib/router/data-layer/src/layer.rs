@@ -29,6 +29,14 @@ pub fn now_epoch_ms() -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolStateClosed;
 
+impl std::fmt::Display for PoolStateClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("pool state channel closed")
+    }
+}
+
+impl std::error::Error for PoolStateClosed {}
+
 #[derive(Default)]
 struct MetricRegistry {
     by_name: FxHashMap<Arc<str>, MetricId>,
@@ -515,6 +523,41 @@ impl DataLayerWriter {
         let id = self.register_metric(name);
         self.set_custom_metric(worker, id, value, observed_at_ms, urgent);
         id
+    }
+
+    /// Apply a normalized [`crate::ingest::WorkerMetricBatch`] from any transport
+    /// (Prometheus, HTTP JSON, gRPC streaming, or push channel), flushing once when `urgent`.
+    pub fn ingest_batch(&self, batch: &crate::ingest::WorkerMetricBatch) {
+        let ts = batch.observed_at_ms.max(1);
+        let mut any_applied = false;
+        if let Some(used) = batch.kv_used_blocks
+            && self.apply_kv_used_blocks_local(batch.worker, used, ts)
+        {
+            any_applied = true;
+            self.broadcast_delta(&DataLayerDelta::KvUsedBlocks {
+                worker: batch.worker,
+                blocks: used,
+                observed_at_ms: ts,
+            });
+        }
+        for (name, value) in &batch.metrics {
+            if !value.is_finite() {
+                continue;
+            }
+            let id = self.register_metric(name);
+            if self.apply_custom_metric_local(batch.worker, id, *value, ts) {
+                any_applied = true;
+                self.broadcast_delta(&DataLayerDelta::CustomMetric {
+                    worker: batch.worker,
+                    name: name.clone(),
+                    value: *value,
+                    observed_at_ms: ts,
+                });
+            }
+        }
+        if any_applied && batch.urgent {
+            self.flush();
+        }
     }
 
     /// Update frontend-level model queue gauges.
