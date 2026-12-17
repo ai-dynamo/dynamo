@@ -1205,7 +1205,7 @@ impl ModelManager {
             .load()
             .models
             .iter()
-            .filter(|(_, model)| model.has_realtime_engine())
+            .filter(|(_, model)| model.engine_model_types().supports_realtime())
             .map(|(name, _)| name.clone())
             .collect()
     }

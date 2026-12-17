@@ -789,6 +789,7 @@ async fn a_frame_replica_only_serves_its_advertised_model_types() {
     .expect("the speech replica must register");
     // A generic frame router cannot service the typed transcription handler.
     assert_eq!(manager.served_model_types(), ModelType::Realtime);
+    assert_eq!(manager.list_realtime_models(), ["policy"]);
     assert!(manager.has_models_of_type(ModelType::Chat | ModelType::Realtime));
     assert!(!manager.has_models_of_type(ModelType::Actions));
     assert!(!model.has_transcriptions_engine());
