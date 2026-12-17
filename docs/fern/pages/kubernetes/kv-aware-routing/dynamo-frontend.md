@@ -109,8 +109,8 @@ two-tier policy ignores them, except that a credit of `0.0` turns its cache inpu
 `dynamo-linear-cost-fn`, or to replace the worker-ranking step with another policy, select one of
 the built-in worker-selection policies that ship with the Dynamo frontend. This needs
 configuration only — no custom image. It applies to this Frontend topology; the standalone EPP in
-the [GAIE topology](gateway-api.mdx) links no policy catalog and can select only
-`dynamo-linear-cost-fn`.
+the [GAIE topology](gateway-api.mdx) links no policy catalog: besides the default it can select
+only `dynamo-linear-cost-fn` and the routing-mode policies.
 
 Put the policy in a `ConfigMap`:
 

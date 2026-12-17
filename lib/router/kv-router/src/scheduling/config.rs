@@ -1032,7 +1032,9 @@ impl KvRouterConfig {
         .map(|selection| selection.label().to_owned()))
     }
 
-    /// Return worker roles with a non-default policy selected after applying standard precedence.
+    /// Return worker roles with a non-default policy selected for that role, by its own
+    /// override or its `worker_selection` entry. `DYN_ROUTER_WORKER_SELECTION_POLICY` names
+    /// every role at once, so it marks no role as explicitly configured.
     pub fn explicit_worker_selection_policy_types(
         &self,
     ) -> Result<Vec<WorkerType>, WorkerSelectionPolicyConfigError> {
@@ -1044,16 +1046,19 @@ impl KvRouterConfig {
         self.explicit_worker_selection_policy_types_from(selected)
     }
 
+    /// `selected` is the global override as the environment holds it. An unreadable value
+    /// fails here as it does when the policy is resolved; a readable one marks no role.
     fn explicit_worker_selection_policy_types_from(
         &self,
         selected: Result<Option<String>, VarError>,
     ) -> Result<Vec<WorkerType>, WorkerSelectionPolicyConfigError> {
+        selected.map_err(|source| WorkerSelectionPolicyConfigError::Environment { source })?;
         let WorkerSelectionPolicySelections {
             aggregated,
             prefill,
             decode,
             encode,
-        } = self.selected_worker_selection_policy_instances_from(selected)?;
+        } = self.selected_worker_selection_policy_instances_from(Ok(None))?;
         Ok([
             (WorkerType::Aggregated, aggregated),
             (WorkerType::Prefill, prefill),
@@ -2186,18 +2191,13 @@ worker_selection:
                 vec![WorkerType::Prefill],
             ),
             (
-                "global custom policy applies to every role",
+                "a global override alone marks no role",
                 &global_only_config,
                 Some("global"),
-                vec![
-                    WorkerType::Aggregated,
-                    WorkerType::Prefill,
-                    WorkerType::Decode,
-                    WorkerType::Encode,
-                ],
+                Vec::new(),
             ),
             (
-                "stage overrides take precedence over global policy",
+                "a global override leaves role-specific selections explicit",
                 &config,
                 Some("global"),
                 vec![
