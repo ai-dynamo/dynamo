@@ -44,7 +44,8 @@ pub trait SelectionHint: Send + Sync + 'static {
     const VERSION: &'static str;
     /// The worker inputs [`Self::payload`] reads. A payload can read only
     /// [`WorkerInputs::KV_COPY`], through [`BookedWorkerHintContext::kv_copy_locations`]; the
-    /// router rejects a hint that declares any other group.
+    /// router rejects a hint that declares any other group. Each hint reads only its own declared
+    /// inputs, even when another attached hint declares more.
     const INPUTS: WorkerInputs = WorkerInputs::NONE;
     /// The action payload. It must serialize to a JSON object.
     type Payload: Serialize;
@@ -123,10 +124,21 @@ impl<'a> BookedWorkerHintContext<'a> {
     /// [`SelectionHint::INPUTS`].
     ///
     /// `None` when there is no such copy, when the copy's source no longer advertises a control
-    /// endpoint, when the partition's KV index can't keep the request's block chain, or when the
-    /// policy reads no copy.
+    /// endpoint, when the partition's KV index can't keep the request's block chain, or when this
+    /// hint does not declare `KV_COPY`.
     pub fn kv_copy_locations(&self) -> Option<&'a KvCopyLocations<'a>> {
         self.kv_copy
+    }
+
+    /// This context as one hint sees it: each value behind an input group the hint did not
+    /// declare is left out.
+    fn restricted_to(&self, inputs: WorkerInputs) -> Self {
+        Self {
+            kv_copy: self
+                .kv_copy
+                .filter(|_| inputs.contains(WorkerInputs::KV_COPY)),
+            ..*self
+        }
     }
 }
 
@@ -336,7 +348,7 @@ impl<H: SelectionHint> ErasedHint for H {
     }
 
     fn build(&self, context: &BookedWorkerHintContext<'_>) -> Option<BuiltHint> {
-        let payload = self.payload(context)?;
+        let payload = self.payload(&context.restricted_to(H::INPUTS))?;
         let payload = match serde_json::to_value(payload) {
             Ok(serde_json::Value::Object(object)) => Ok(object),
             Ok(_) => Err("the payload is not a JSON object".to_string()),

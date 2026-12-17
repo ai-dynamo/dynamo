@@ -366,7 +366,8 @@ impl SelectionCore {
         // like bookings.
         let responsibilities = &entry.responsibilities;
         let hint_capable_workers = allow_cache_credit
-            && (responsibilities.score_kv_copy || (book && responsibilities.find_hint_kv_copy))
+            && (responsibilities.score_kv_copy
+                || (book && responsibilities.hint_inputs.contains(WorkerInputs::KV_COPY)))
             && entry.hint_capable_workers.load(Ordering::Relaxed);
         let retain_kv_transfer_chain =
             hint_capable_workers && entry.indexer.supports_kv_transfer_chain_retention();
@@ -606,14 +607,18 @@ impl SelectionCore {
                     routing_hashes,
                     session_id,
                     session_context,
-                    kv_copy: (!response.hints.is_empty())
-                        .then(|| {
-                            response
-                                .kv_copy_source
-                                .zip(response.kv_transfer_candidates.as_ref())
-                        })
-                        .flatten()
-                        .map(|(copy, candidates)| PendingKvCopy::new(copy, candidates)),
+                    kv_copy: (!response.hints.is_empty()
+                        && entry
+                            .responsibilities
+                            .hint_inputs
+                            .contains(WorkerInputs::KV_COPY))
+                    .then(|| {
+                        response
+                            .kv_copy_source
+                            .zip(response.kv_transfer_candidates.as_ref())
+                    })
+                    .flatten()
+                    .map(|(copy, candidates)| PendingKvCopy::new(copy, candidates)),
                     hints: std::mem::take(&mut response.hints),
                 },
                 Instant::now(),

@@ -50,7 +50,13 @@ pub(super) fn build_kv_hint_for_booked_worker(
             .is_some();
         let kv_copy = booking
             .kv_copy_source
-            .filter(|_| worker_accepts_hints)
+            .filter(|_| {
+                worker_accepts_hints
+                    && entry
+                        .responsibilities
+                        .hint_inputs
+                        .contains(WorkerInputs::KV_COPY)
+            })
             .zip(booking.kv_transfer_candidates)
             .and_then(|(copy, candidates)| {
                 let locations = kv_copy_locations(&*workers, candidates, &copy)?;

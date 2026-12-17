@@ -24,9 +24,9 @@ pub(crate) struct RouterResponsibilities {
     pub(crate) score_kv_copy: bool,
     /// The picker has attached hint rules: at booking, build the decided hints' payloads.
     pub(crate) build_hints: bool,
-    /// An attached hint reads [`WorkerInputs::KV_COPY`]: at booking, find the booked worker's
-    /// copy when the selection didn't score one.
-    pub(crate) find_hint_kv_copy: bool,
+    /// What the attached hints read, all together. At booking the router builds only these, for
+    /// example the booked worker's copy only when a hint declares [`WorkerInputs::KV_COPY`].
+    pub(crate) hint_inputs: WorkerInputs,
 }
 
 impl RouterResponsibilities {
@@ -104,7 +104,7 @@ pub(crate) fn resolve_role(
         prepare_inputs,
         score_kv_copy,
         build_hints: !hint_types.is_empty(),
-        find_hint_kv_copy: hint_inputs.contains(WorkerInputs::KV_COPY),
+        hint_inputs,
     })
 }
 

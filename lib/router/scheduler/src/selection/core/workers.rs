@@ -331,7 +331,9 @@ impl SelectionCore {
                 )
                 .map_err(|error| SelectionError::Internal(error.to_string()))?;
                 let worker_label = self.worker_type.as_str();
-                if responsibilities.score_kv_copy && !responsibilities.find_hint_kv_copy {
+                if responsibilities.score_kv_copy
+                    && !responsibilities.hint_inputs.contains(WorkerInputs::KV_COPY)
+                {
                     tracing::warn!(
                         partition = %key,
                         worker_type = worker_label,

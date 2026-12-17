@@ -5105,25 +5105,33 @@ mod attached_hints {
         fn fetch_and_record(picker: LowestCostPicker) -> impl WorkerPicker {
             record(picker).attach_hint(WorkerInputs::NONE, |_, _, _| Some(TestFetch))
         }
-        async fn recorded_copy<P: WorkerPicker + 'static>(
+        async fn booked_actions<P: WorkerPicker + 'static>(
             attach: fn(LowestCostPicker) -> P,
-        ) -> serde_json::Value {
+        ) -> Vec<dynamo_kv_hints::KvHintAction> {
             let (core, _entry, tokens) =
                 attached_hint_fixture(policy(overlap, attach), hint_capable).await;
             let response = reserve_pinned(&core, "copy", &tokens, 2).await;
-            let hint = response.kv_hint.expect("the recorder's hint");
-            let recorded = hint
-                .actions
+            response.kv_hint.expect("the recorder's hint").actions
+        }
+        fn recorded_copy(actions: &[dynamo_kv_hints::KvHintAction]) -> serde_json::Value {
+            let recorded = actions
                 .iter()
                 .find(|action| action.action_type == "test.record")
                 .expect("the recorder's action");
             recorded.payload["kv_copy"].clone()
         }
-        assert_eq!(recorded_copy(record).await, serde_json::json!(false));
-        assert_eq!(
-            recorded_copy(fetch_and_record).await,
-            serde_json::json!(true)
+        // No hint declares KV_COPY, so the router finds no copy.
+        let alone = booked_actions(record).await;
+        assert_eq!(recorded_copy(&alone), serde_json::json!(false));
+        // The fetch declares KV_COPY and gets the copy. The recorder declares nothing, so it
+        // still sees none.
+        let beside_fetch = booked_actions(fetch_and_record).await;
+        assert!(
+            beside_fetch
+                .iter()
+                .any(|action| action.action_type == "kv.fetch")
         );
+        assert_eq!(recorded_copy(&beside_fetch), serde_json::json!(false));
     }
 
     #[tokio::test]
