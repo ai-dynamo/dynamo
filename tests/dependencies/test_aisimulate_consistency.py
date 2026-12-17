@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-import re
+import json
 import sys
 import tomllib
 from importlib import metadata
@@ -32,6 +32,9 @@ LOCKFILES = (
     ROOT / "Cargo.lock",
     ROOT / "lib/bindings/python/Cargo.lock",
 )
+# crates.io checksum of aisim-core 0.15.0, built from ai-dynamo/aisim@2eb0868a65.
+AISIM_CORE_CHECKSUM = "0dbb371c57601af1b0c9b8834247fe8b445b4111a414e706ba8fcd01fde38e60"
+OPERATOR_AISIMULATE = ROOT / "deploy/operator/internal/aisimulate"
 
 
 def _root_configs() -> tuple[dict, dict]:
@@ -84,7 +87,7 @@ def _locked_cargo_version(path: Path) -> Version:
     assert (
         package.get("source") == "registry+https://github.com/rust-lang/crates.io-index"
     ), f"{path} must lock the published crates.io aisim-core"
-    assert re.fullmatch(r"[0-9a-f]{64}", package.get("checksum", ""))
+    assert package.get("checksum") == AISIM_CORE_CHECKSUM
     return Version(str(package["version"]))
 
 
@@ -136,6 +139,22 @@ def test_dynamo_pins_matching_published_aisim_versions() -> None:
     ).get("dependencies", {})
     assert cargo_version == python_version
     assert all(_locked_cargo_version(path) == cargo_version for path in LOCKFILES)
+
+
+def test_operator_schema_exports_the_published_aisim_version() -> None:
+    pinned = str(
+        _exact_version(
+            _requirements_file_aisimulate_requirement(AISIMULATE_REQUIREMENTS)
+        )
+    )
+    snapshot = OPERATOR_AISIMULATE / "schemas" / f"{pinned}.json"
+    assert snapshot.is_file(), f"commit the published AISim {pinned} schema snapshot"
+    latest = (OPERATOR_AISIMULATE / "schemas/latest.json").read_text(encoding="utf-8")
+    assert latest == snapshot.read_text(encoding="utf-8")
+    assert f"AISim {pinned} published distribution;" in json.loads(latest)["$comment"]
+    assert f'const SchemaVersion = "{pinned}"' in (
+        OPERATOR_AISIMULATE / "schema_version.go"
+    ).read_text(encoding="utf-8")
 
 
 def test_container_stages_the_published_aisim_wheel_through_its_pypi_stub() -> None:
