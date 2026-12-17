@@ -14,25 +14,26 @@ from __future__ import annotations
 from typing import Any
 
 
-def _named_tool_choice_name(tool_choice: Any) -> str | None:
+def named_tool_choice_name(tool_choice: Any) -> str | None:
     """Function name of a well-formed named tool choice, otherwise None.
 
-    Accepts both the typed vLLM parameter and the raw client dict left in
-    place on the request-validation fast path. An empty name is not a choice.
+    Accepts the typed vLLM parameter and the raw client dict left in place on
+    the request-validation fast path. An empty or missing name is not a choice,
+    so malformed values such as ``{}`` or ``{"type": "function"}`` are not
+    forced choices.
     """
     if isinstance(tool_choice, dict):
         function = tool_choice.get("function")
         name = function.get("name") if isinstance(function, dict) else None
-        if tool_choice.get("type") == "function" and isinstance(name, str) and name:
-            return name
+        if tool_choice.get("type") != "function":
+            return None
+    else:
+        if getattr(tool_choice, "type", None) != "function":
+            return None
+        name = getattr(getattr(tool_choice, "function", None), "name", None)
+    if not isinstance(name, str) or not name:
         return None
-
-    if getattr(tool_choice, "type", None) != "function":
-        return None
-    name = getattr(getattr(tool_choice, "function", None), "name", None)
-    if isinstance(name, str) and name:
-        return name
-    return None
+    return name
 
 
 def _tool_function_name(tool: Any) -> str | None:
@@ -59,7 +60,7 @@ def unsatisfiable_forced_tool_choice_message(
             return 'tool_choice is "required" but tools is empty'
         return None
 
-    name = _named_tool_choice_name(tool_choice)
+    name = named_tool_choice_name(tool_choice)
     if name is None:
         return None
     available = (

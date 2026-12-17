@@ -5,7 +5,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from dynamo.frontend.forced_tool_choice import unsatisfiable_forced_tool_choice_message
+from dynamo.frontend.forced_tool_choice import (
+    named_tool_choice_name,
+    unsatisfiable_forced_tool_choice_message,
+)
 
 pytestmark = [
     pytest.mark.unit,
@@ -37,6 +40,20 @@ def _named(name: str) -> dict:
 )
 def test_satisfiable_tool_choice_is_allowed(tool_choice, tools):
     assert unsatisfiable_forced_tool_choice_message(tool_choice, tools) is None
+
+
+@pytest.mark.parametrize(
+    "tool_choice",
+    [{}, {"type": "function"}, {"type": "function", "function": {}}, "auto", None],
+)
+def test_named_tool_choice_name_rejects_a_choice_that_names_nothing(tool_choice):
+    assert named_tool_choice_name(tool_choice) is None
+
+
+def test_named_tool_choice_name_reads_a_dict_and_a_typed_choice():
+    assert named_tool_choice_name(_named("lookup")) == "lookup"
+    typed = SimpleNamespace(type="function", function=SimpleNamespace(name="lookup"))
+    assert named_tool_choice_name(typed) == "lookup"
 
 
 def test_required_choice_with_no_tools_matches_the_rust_frontend():
