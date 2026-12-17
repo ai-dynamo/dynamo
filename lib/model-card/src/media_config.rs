@@ -103,6 +103,13 @@ impl Default for VideoDecoderLimits {
     }
 }
 
+/// Frontend video decoding options: a worker's on its model card, or a
+/// request's in `media_io_kwargs["video"]`.
+///
+/// The frontend keeps the frames that the worker's engine would keep with its
+/// own video loader. `fps` and `num_frames` are the keys of vLLM's
+/// `media_io_kwargs["video"]` and are read as vLLM's default loader reads
+/// them: both are upper bounds, and both may be set.
 #[cfg(feature = "media-ffmpeg")]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -110,18 +117,29 @@ pub struct VideoDecoder {
     #[serde(default)]
     pub limits: VideoDecoderLimits,
 
-    /// sample N frames per second
+    /// Keep at most this many frames per second of video.
     #[serde(default)]
     pub fps: Option<f64>,
-    /// sample at most N frames
+    /// Keep at most this many frames. Deprecated: Dynamo's older name for
+    /// `num_frames`, which no engine loader reads. With both set, the lower
+    /// one holds.
     #[serde(default)]
     pub max_frames: Option<u64>,
-    /// sample N frames in total (linspace)
+    /// Keep at most this many frames, spread evenly over the clip. `0` keeps
+    /// every frame.
     #[serde(default)]
     pub num_frames: Option<u64>,
-    /// fail if some frames fail to decode
+    /// Fail when a frame fails to decode. Off, the frames that decoded are
+    /// kept, as vLLM's default loader keeps the frames it could read.
     #[serde(default)]
     pub strict: bool,
+
+    /// The worker's own options, when a request's options took their place
+    /// in this struct: the engine's loader merges the two maps itself. Set by
+    /// the frontend's media loader; never part of a card or a request.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub deployment: Option<Box<VideoDecoder>>,
 }
 
 /// Media decoder configuration.
