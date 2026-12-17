@@ -1594,7 +1594,7 @@ mod tests {
     }
 
     struct FakeFrameEngine {
-        operations: ModelType,
+        model_types: ModelType,
         state: Arc<EngineState>,
         refusal: Option<DynamoError>,
     }
@@ -1602,7 +1602,7 @@ mod tests {
     #[async_trait]
     impl FrameEngine for FakeFrameEngine {
         fn model_type(&self) -> ModelType {
-            self.operations
+            self.model_types
         }
 
         async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
@@ -1694,7 +1694,7 @@ mod tests {
         dispatch.frames.write().insert(
             instance_id_for_url(A),
             Arc::new(FakeFrameEngine {
-                operations: ModelType::Realtime,
+                model_types: ModelType::Realtime,
                 state: Arc::default(),
                 refusal: None,
             }),
@@ -1724,7 +1724,7 @@ mod tests {
         dispatch.frames.write().insert(
             instance_id_for_url(A),
             Arc::new(FakeFrameEngine {
-                operations: ModelType::Actions,
+                model_types: ModelType::Actions,
                 state: Arc::default(),
                 refusal: Some(refusal),
             }),
@@ -1894,7 +1894,7 @@ mod tests {
         let factory_state = state.clone();
         let factory: DirectEngineFactory = Arc::new(move |_: &DirectEngineSpec| {
             let engine = Arc::new(FakeFrameEngine {
-                operations: ModelType::Actions,
+                model_types: ModelType::Actions,
                 state: factory_state.clone(),
                 refusal: None,
             });
@@ -1992,7 +1992,7 @@ mod tests {
 
         let config = WorkerConfig::default();
         let action = EngineKind::Frames(Arc::new(FakeFrameEngine {
-            operations: ModelType::Actions,
+            model_types: ModelType::Actions,
             state: Arc::default(),
             refusal: None,
         }));
@@ -2021,7 +2021,7 @@ mod tests {
         }
         let two = || {
             let engine: Arc<dyn FrameEngine> = Arc::new(FakeFrameEngine {
-                operations: ModelType::Actions,
+                model_types: ModelType::Actions,
                 state: Arc::default(),
                 refusal: None,
             });

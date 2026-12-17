@@ -772,7 +772,7 @@ async fn open_policy_session(
 }
 
 #[tokio::test]
-async fn a_frame_replica_only_serves_its_advertised_operations() {
+async fn a_frame_replica_only_serves_its_advertised_model_types() {
     let (drt, manager) = watch_frame_engines("direct-speech", &[A], |_| {
         Arc::new(EchoFrames(ModelType::Transcriptions | ModelType::Realtime))
     })
