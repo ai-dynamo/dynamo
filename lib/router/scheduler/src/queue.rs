@@ -1199,8 +1199,8 @@ impl<
 
     /// Select a worker from current scheduler state without entering admission.
     ///
-    /// This is for advisory policy probes that must not wait in the router
-    /// queue and must not book active scheduler state.
+    /// Both probes and selections used to route without tracking can bypass the
+    /// queue and leave scheduler capacity unchanged.
     pub async fn select_without_admission(
         &self,
         request: SchedulingRequest,

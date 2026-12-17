@@ -4,6 +4,7 @@
 //! One admission on the actor: select a worker, book it, respond.
 
 use super::*;
+use crate::types::ScheduleMode;
 
 struct SelectedWorkerForRequest {
     selection: WorkerSelectionResult,
@@ -142,7 +143,8 @@ impl<
                             self.block_size,
                         )
                         .with_resident_blocks(resident_blocks.as_deref().map(|counts| &**counts))
-                        .with_decode_progress(Some(&progress)),
+                        .with_decode_progress(Some(&progress))
+                        .with_preview(matches!(request.mode, ScheduleMode::Preview { .. })),
                         prepared,
                         trace,
                     )

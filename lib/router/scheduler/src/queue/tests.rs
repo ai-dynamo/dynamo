@@ -939,6 +939,47 @@ impl dynamo_worker_selection::WorkerPicker for PickWorker {
     }
 }
 
+/// Records whether each selection reaches the policy as a preview.
+struct RecordPreview(Arc<std::sync::Mutex<Vec<bool>>>);
+
+impl dynamo_worker_selection::WorkerPicker for RecordPreview {
+    fn required_worker_inputs(&self) -> WorkerInputs {
+        WorkerInputs::NONE
+    }
+
+    fn pick(
+        &self,
+        request: &dynamo_worker_selection::WorkerSelectionRequest<'_>,
+        _input: dynamo_worker_selection::WorkerInputView<'_>,
+    ) -> Result<usize, dynamo_worker_selection::WorkerSelectionPolicyError> {
+        self.0.lock().unwrap().push(request.is_preview());
+        Ok(0)
+    }
+}
+
+/// Probes are previews. Selections used for routing can update policy state with or
+/// without admission.
+#[tokio::test]
+async fn only_explicit_previews_reach_the_policy_as_previews() {
+    let previews = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let policy = dynamo_worker_selection::WorkerSelectionPolicy::new(
+        "test",
+        vec![],
+        Box::new(RecordPreview(Arc::clone(&previews))),
+    );
+    let (queue, _slots) = make_queue_with_custom_selector(2, 16, 64, None, policy);
+    let (mut probe, _probe_rx) = make_request("probe", 64);
+    probe.mode = ScheduleMode::Preview { request_id: None };
+    queue.select_without_admission(probe).await.unwrap();
+    let (mut unbooked, _unbooked_rx) = make_request("unbooked", 64);
+    unbooked.mode = ScheduleMode::QueryOnly { request_id: None };
+    queue.select_without_admission(unbooked).await.unwrap();
+    let (admitted, admitted_rx) = make_request("admitted", 64);
+    queue.enqueue(admitted).await;
+    admitted_rx.await.unwrap().unwrap();
+    assert_eq!(*previews.lock().unwrap(), [true, false, false]);
+}
+
 /// Picks the worker with the fewest active requests, read as the picker's own input;
 /// ties go to the lowest worker.
 struct FewestActiveRequests;
