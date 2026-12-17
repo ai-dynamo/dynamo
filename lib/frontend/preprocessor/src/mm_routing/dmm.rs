@@ -3,7 +3,7 @@
 
 //! Image routing counts from the `dynamo-multimodal` family planners.
 
-use std::{path::Path, sync::Arc};
+use std::{ops::Range, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use dynamo_multimodal::MmError;
@@ -20,6 +20,7 @@ use dynamo_multimodal::processor::{
     ExpansionPart, MediaMetadata, MmFamilyProcessor, Segment, TextEncoder, TokenLayout,
 };
 use dynamo_multimodal::registry::{MediaTokenIds, ProcessorSpec, spec_from_model_dir};
+use dynamo_multimodal::token_layout::{ExpandedPrompt, apply_layout};
 
 use dynamo_frontend_protocols::TokenIdType;
 use dynamo_tokenizers::{EncodeSegment, Encoding, traits::Tokenizer};
@@ -47,13 +48,33 @@ pub struct ImageRoutingProcessor {
     model_id: String,
 }
 
-/// One part of an image's expansion in the routing prompt.
+/// A prompt with each image placeholder replaced by the image's expansion, as
+/// `dynamo-multimodal` writes the family's token layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ImagePart {
-    /// Fixed ids, such as Nemotron's `<img>` and `</img>`.
-    Tokens(Vec<TokenIdType>),
-    /// The positions that take the image's features.
-    Features(usize),
+pub(crate) struct ExpandedImages {
+    /// The expanded prompt. Each feature position holds the family's feature id.
+    pub(crate) tokens: Vec<TokenIdType>,
+    /// The span of each image's expansion in `tokens`, in prompt order. Next
+    /// to the feature positions it can hold fixed ids, such as Nemotron's
+    /// `<img>` and `</img>`.
+    pub(crate) spans: Vec<Range<usize>>,
+    /// The runs of feature positions inside each image's span.
+    pub(crate) feature_ranges: Vec<Vec<Range<usize>>>,
+    /// Whether two placeholders in a row give one unbroken feature run: the
+    /// first image ends with features and the next one starts with them.
+    pub(crate) merges_feature_runs: bool,
+}
+
+impl ExpandedImages {
+    /// The expansion of image `index`, with `feature` at each feature position.
+    pub(crate) fn image_tokens(&self, index: usize, feature: TokenIdType) -> Vec<TokenIdType> {
+        let span = self.spans[index].clone();
+        let mut tokens = self.tokens[span.clone()].to_vec();
+        for range in &self.feature_ranges[index] {
+            tokens[range.start - span.start..range.end - span.start].fill(feature);
+        }
+        tokens
+    }
 }
 
 impl ImageRoutingProcessor {
@@ -170,15 +191,15 @@ impl ImageRoutingProcessor {
         matches!(self.planner, Planner::NemotronVl(_))
     }
 
-    /// Each image's expansion, in prompt order, from the family's token
-    /// layout of `input_ids`. `tokenizer` encodes the text of an expansion.
-    pub(crate) fn image_parts(
+    /// `input_ids` with each image placeholder expanded, in prompt order, by
+    /// the family's token layout. `tokenizer` encodes the text of an expansion.
+    pub(crate) fn expand_images(
         &self,
         input_ids: &[TokenIdType],
         dimensions: &[(u32, u32)],
         max_model_len: usize,
         tokenizer: &dyn Tokenizer,
-    ) -> Result<Vec<Vec<ImagePart>>> {
+    ) -> Result<ExpandedImages> {
         let ids = input_ids
             .iter()
             .map(|&id| i32::try_from(id))
@@ -197,22 +218,47 @@ impl ImageRoutingProcessor {
                 processor.layout_with_context(&ids, &media, nemotron_context(max_model_len)?)?
             }
         };
-        let parts = layout
+        let images: Vec<_> = layout
             .segments
-            .into_iter()
+            .iter()
             .filter_map(|segment| match segment {
-                Segment::Media { expansion, .. } => Some(expansion),
+                Segment::Media { src, expansion, .. } => Some((src, expansion)),
                 Segment::Text(_) => None,
             })
-            .map(|expansion| expansion.into_iter().map(image_part).collect())
-            .collect::<Result<Vec<_>>>()?;
+            .collect();
         anyhow::ensure!(
-            parts.len() == dimensions.len(),
+            images.len() == dimensions.len(),
             "mm-routing: image layout holds {} images, expected {}",
-            parts.len(),
+            images.len(),
             dimensions.len()
         );
-        Ok(parts)
+        let is_features =
+            |part: Option<&ExpansionPart>| matches!(part, Some(ExpansionPart::Feature { .. }));
+        let merges_feature_runs = images.windows(2).any(|pair| {
+            let ((first_src, first), (next_src, next)) = (pair[0], pair[1]);
+            first_src.end == next_src.start
+                && is_features(first.last())
+                && is_features(next.first())
+        });
+        let expanded = apply_token_layout(&ids, &layout)?;
+        let tokens = (expanded.input_ids.iter())
+            .map(|&id| TokenIdType::try_from(id))
+            .collect::<Result<Vec<_>, _>>()
+            .context("mm-routing: image layout token id is negative")?;
+        Ok(ExpandedImages {
+            tokens,
+            spans: (expanded.offsets.iter())
+                .map(|&(start, end)| start as usize..end as usize + 1)
+                .collect(),
+            feature_ranges: (expanded.feature_ranges.iter())
+                .map(|ranges| {
+                    (ranges.iter())
+                        .map(|range| range.start as usize..range.end as usize)
+                        .collect()
+                })
+                .collect(),
+            merges_feature_runs,
+        })
     }
 
     /// Checks the marker ids, and lays out one image when the family's prompt
@@ -220,7 +266,7 @@ impl ImageRoutingProcessor {
     pub(crate) fn check_tokenizer(&self, tokenizer: &dyn Tokenizer) -> Result<()> {
         check_markers(&self.markers, tokenizer)?;
         if matches!(self.planner, Planner::KimiK3(_)) {
-            self.image_parts(&[self.image_token_id], &[(224, 224)], usize::MAX, tokenizer)?;
+            self.expand_images(&[self.image_token_id], &[(224, 224)], usize::MAX, tokenizer)?;
         }
         Ok(())
     }
@@ -294,17 +340,38 @@ fn check_markers(markers: &[(&str, i32)], tokenizer: &dyn Tokenizer) -> Result<(
     Ok(())
 }
 
-fn image_part(part: ExpansionPart) -> Result<ImagePart> {
-    Ok(match part {
-        ExpansionPart::Feature { n, .. } => ImagePart::Features(n),
-        ExpansionPart::Literal(ids) => ImagePart::Tokens(
-            ids.into_iter()
-                .map(TokenIdType::try_from)
-                .collect::<Result<_, _>>()
-                .context("mm-routing: image layout token id is negative")?,
-        ),
-        _ => bail!("mm-routing: unknown image expansion part"),
-    })
+/// Writes `layout` over `ids` with `dynamo-multimodal`'s `apply_layout`. The
+/// layout itself gives each item's feature count, and no token limit is set.
+///
+/// Three inputs that the writer before `apply_layout` wrote out now give an
+/// error, and the request then gets text-prefix routing only:
+/// - A media item that expands to zero tokens. `apply_layout` refuses it; the
+///   old writer wrote nothing in its place.
+/// - A negative id in a video expansion. `layout_tokens` refuses it; the old
+///   writer wrapped it to a large `u32`.
+/// - An expanded prompt of more than `u32::MAX` tokens. `apply_layout` keeps
+///   positions in `u32`; the old writer counted in `usize`.
+///
+/// No routed family gives any of the three today. Each planner gives a valid
+/// image at least one token or wraps it in markers, the ids come from
+/// validated spec fields and from the tokenizer, and a prompt of that length
+/// is more than 16 GiB of token ids. Check the first two again when a family
+/// is added or a `dynamo-multimodal` bump changes a layout.
+fn apply_token_layout(ids: &[i32], layout: &TokenLayout) -> Result<ExpandedPrompt> {
+    let feature_counts: Vec<usize> = layout
+        .segments
+        .iter()
+        .filter_map(|segment| match segment {
+            Segment::Media { expansion, .. } => {
+                Some(expansion.iter().fold(0usize, |total, part| match part {
+                    ExpansionPart::Feature { n, .. } => total.saturating_add(*n),
+                    _ => total,
+                }))
+            }
+            Segment::Text(_) => None,
+        })
+        .collect();
+    Ok(apply_layout(ids, layout, &feature_counts, usize::MAX)?)
 }
 
 /// Kimi-K3's size header: each control token in it encodes to its id.
@@ -373,7 +440,7 @@ impl DmmQwenVideo {
             }],
             &TokenizerText(tokenizer),
         )?;
-        layout_tokens(layout)
+        layout_tokens(self.video_token_id as i32, &layout)
     }
 }
 
@@ -446,7 +513,7 @@ impl DmmNemotronVideo {
             }],
             &TokenizerText(self.tokenizer.as_ref()),
         )?;
-        let mut replacement_tokens = layout_tokens(layout)?;
+        let mut replacement_tokens = layout_tokens(VIDEO_SLOT_MARKER, &layout)?;
         replacement_tokens.extend_from_slice(&self.trailing_tokens);
         Ok(VideoRoutingReplacement {
             placeholder_token_id: self.image_token_id,
@@ -459,26 +526,17 @@ impl DmmNemotronVideo {
     }
 }
 
-/// The tokens of a layout whose prompt is one video placeholder.
-fn layout_tokens(layout: TokenLayout) -> Result<Vec<TokenIdType>> {
-    let mut tokens = Vec::new();
-    for segment in layout.segments {
-        let Segment::Media { expansion, .. } = segment else {
-            bail!("mm-routing: video layout holds text outside the placeholder");
-        };
-        for part in expansion {
-            match part {
-                ExpansionPart::Feature { id, n } => {
-                    tokens.extend(std::iter::repeat_n(id as TokenIdType, n));
-                }
-                ExpansionPart::Literal(ids) => {
-                    tokens.extend(ids.into_iter().map(|id| id as TokenIdType));
-                }
-                _ => bail!("mm-routing: unknown video expansion part"),
-            }
-        }
-    }
-    Ok(tokens)
+/// The tokens of `layout`, whose prompt is the one video `placeholder`.
+fn layout_tokens(placeholder: i32, layout: &TokenLayout) -> Result<Vec<TokenIdType>> {
+    anyhow::ensure!(
+        (layout.segments.iter()).all(|segment| matches!(segment, Segment::Media { .. })),
+        "mm-routing: video layout holds text outside the placeholder"
+    );
+    let expanded = apply_token_layout(&[placeholder], layout)?;
+    (expanded.input_ids.into_iter())
+        .map(TokenIdType::try_from)
+        .collect::<Result<_, _>>()
+        .context("mm-routing: video layout token id is negative")
 }
 
 struct TokenizerText<'a>(&'a dyn Tokenizer);
@@ -1090,7 +1148,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn image_parts_follow_each_planner_layout() {
+    fn image_expansions_follow_each_planner_layout() {
         let nemotron = tempfile::tempdir().unwrap();
         write_nemotron_omni_configs(nemotron.path());
         let (qwen, kimi, glm) = (
@@ -1107,32 +1165,38 @@ pub(crate) mod tests {
         ] {
             let processor = counter(dir);
             for pair in sizes.windows(2) {
-                let parts = processor
-                    .image_parts(
+                let expansion = processor
+                    .expand_images(
                         &[7, placeholder, 8, placeholder, 9],
                         pair,
                         16384,
                         &RoutingTestTokenizer,
                     )
                     .unwrap();
-                let expected: Vec<_> = processor
-                    .count_tokens_for_images(pair, 16384)
-                    .unwrap()
-                    .into_iter()
-                    .map(|n| match wrappers {
-                        None => vec![ImagePart::Features(n)],
-                        Some((start, end)) => vec![
-                            ImagePart::Tokens(vec![start]),
-                            ImagePart::Features(n),
-                            ImagePart::Tokens(vec![end]),
-                        ],
-                    })
-                    .collect();
-                assert_eq!(parts, expected, "{} {pair:?}", dir.display());
+                // Each image is its feature run, inside the wrappers if the
+                // family has them.
+                let mut expected = ExpandedImages {
+                    tokens: vec![7],
+                    spans: Vec::new(),
+                    feature_ranges: Vec::new(),
+                    merges_feature_runs: false,
+                };
+                let counts = processor.count_tokens_for_images(pair, 16384).unwrap();
+                for (n, text) in counts.into_iter().zip([8, 9]) {
+                    let start = expected.tokens.len();
+                    expected.tokens.extend(wrappers.map(|(start, _)| start));
+                    let features = expected.tokens.len()..expected.tokens.len() + n;
+                    expected.tokens.extend(std::iter::repeat_n(placeholder, n));
+                    expected.tokens.extend(wrappers.map(|(_, end)| end));
+                    expected.spans.push(start..expected.tokens.len());
+                    expected.feature_ranges.push(vec![features]);
+                    expected.tokens.push(text);
+                }
+                assert_eq!(expansion, expected, "{} {pair:?}", dir.display());
             }
             assert!(
                 processor
-                    .image_parts(&[7, 8], &sizes[..1], 16384, &RoutingTestTokenizer)
+                    .expand_images(&[7, 8], &sizes[..1], 16384, &RoutingTestTokenizer)
                     .is_err()
             );
         }
@@ -1439,7 +1503,7 @@ pub(crate) mod tests {
         let processor = counter(dir.path());
         let image = [(448, 448)];
         processor
-            .image_parts(
+            .expand_images(
                 &[7, 154830, 154854, 154831, 8],
                 &image,
                 4096,
@@ -1448,7 +1512,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(
             processor
-                .image_parts(&[154854, 154855], &image, 4096, &RoutingTestTokenizer)
+                .expand_images(&[154854, 154855], &image, 4096, &RoutingTestTokenizer)
                 .is_err()
         );
     }
