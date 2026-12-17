@@ -30,7 +30,7 @@ dynamo-session-affinity = { workspace = true }
 dynamo-slot-tracker = { workspace = true }
 
 # published
-dynamo-parsers = { workspace = true }
+dynamo-decisions = { workspace = true }
 dynamo-renderer = { workspace = true }
 dynamo-tokenizers = { workspace = true }
 

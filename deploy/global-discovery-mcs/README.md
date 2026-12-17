@@ -117,7 +117,7 @@ settings and every assertion.
 ## Run locally
 
 ```bash
-go run ./cmd/mcs-registry --region=local --log-level=debug
+go run ./cmd/mcs-registry --region=local --log-level=debug --allow-unauthenticated
 ```
 
 The registry listens on `:9090` (gRPC), `:8080` (REST) and `:9091`
@@ -178,6 +178,7 @@ wins.
 | `--max-message-bytes` | `4194304` | gRPC message size limit |
 | `--advertise-endpoints` | none | JSON list of `{"region","grpcUrl","httpUrl","primary"}` returned by `GetServerInfo` |
 | `--tls-cert-file`, `--tls-key-file` | none | TLS on the gRPC and REST listeners |
+| `--allow-unauthenticated` | `false` | Required. Callers are not authenticated, so any client that reaches the listeners can read and write every clusterset; restrict access to them |
 | `--shutdown-drain` | `5s` | Time reported not ready before the replica stops serving |
 | `--shutdown-timeout` | `25s` | Graceful stop of the gRPC and REST servers |
 | `--otel-enabled` | `false` | OTLP tracing configured by the `OTEL_*` environment |
@@ -190,7 +191,11 @@ Operations:
 
 - Readiness (`/readyz` and the gRPC health service) requires a store ping,
   one completed refresh of every clusterset the store knows, and a view
-  younger than three refresh intervals.
+  younger than three refresh intervals. Past that age, the clusterset's
+  leases are held until a refresh succeeds, so a store outage does not
+  expire clusters (see `docs/consistency.md`).
+- Callers are not authenticated. `--allow-unauthenticated` is required to
+  start; restrict access to the listeners with network policy.
 - On SIGTERM the replica reports not ready, drains for `--shutdown-drain`,
   ends watches with `UNAVAILABLE SHUTTING_DOWN`, stops REST and gRPC within
   `--shutdown-timeout` and flushes traces. Set

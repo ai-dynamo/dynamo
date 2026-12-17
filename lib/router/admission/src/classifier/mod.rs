@@ -231,6 +231,10 @@ impl crate::host::ClassifyRequestHostExt for ClassifyRequest {
         self
     }
 
+    fn policy_class_override(&self) -> Option<&str> {
+        self.overrides.policy_class.as_deref()
+    }
+
     fn lane_key(&self) -> Option<LaneKey> {
         self.overrides.lane_key
     }
@@ -246,6 +250,48 @@ pub type RequestClassifierError = dyn Error + Send + Sync + 'static;
 /// Cause delivered to the classifier when a request aborts. Produced by the
 /// router or the worker path, not by the classifier.
 pub type AbortCause = dyn Error + Send + Sync + 'static;
+
+/// Optional per-request inputs a [`RequestClassifier`] declares.
+///
+/// The host reads [`RequestClassifier::required_request_inputs`] once at install and
+/// collects only the declared inputs, so classifiers that leave them unset pay zero
+/// overhead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RequestInputs(u8);
+
+impl RequestInputs {
+    /// Request no optional per-request inputs.
+    pub const NONE: Self = Self(0);
+    /// Request stable content hashes for complete prompt blocks and streamed output blocks
+    /// of choice 0. [`RequestProgress::prompt_sequence_hashes`] and
+    /// [`RequestProgress::output_sequence_hashes`] share the configured public or keyed
+    /// domain even when active-sequence load tracking is disabled or randomized.
+    pub const OUTPUT_HASHES: Self = Self(1 << 0);
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+}
+
+impl std::ops::BitOr for RequestInputs {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
 
 /// Request lifecycle events, delivered to [`RequestClassifier::on_event`] one
 /// at a time in lifecycle order. A terminal event can arrive without a prior
@@ -326,6 +372,14 @@ pub trait RequestClassifier: Send + 'static {
     }
 
     async fn on_event(&mut self, _event: ClassifyEvent) {}
+
+    /// Declare optional per-request inputs the host should capture for this classifier.
+    ///
+    /// Read once at install. Defaults to [`RequestInputs::NONE`] so deployments pay zero
+    /// overhead when the active classifier does not request them.
+    fn required_request_inputs(&self) -> RequestInputs {
+        RequestInputs::NONE
+    }
 
     /// The classifier's dispatch gate, read once at install. With a gate installed, the router
     /// asks it about each queue head before dispatch and keeps a held head queued. Key the lane
@@ -410,14 +464,28 @@ impl<'a> DispatchHead<'a> {
 pub enum DispatchDecision {
     /// Dispatch now. `target` replaces the request's soft affinity target unless the request
     /// carries a hard pin; a custom selector may still pick another eligible worker, and
-    /// `Sent` reports the result.
-    Go { target: Option<WorkerWithDpRank> },
+    /// `Sent` reports the result. `backend_priority`, when `Some`, overrides the request's
+    /// engine-facing priority at dispatch time (after queue wait).
+    Go {
+        target: Option<WorkerWithDpRank>,
+        backend_priority: Option<i32>,
+    },
     /// Keep the head queued. The host asks again when [`DispatchRecheck::notify`] is called,
     /// when the worker set changes, and no later than `until` when it is set. A worker freeing
     /// capacity does not re-ask a held head: the gate knows what it waits for and must `notify`
     /// when that happens. An `until` that is not in the future arms no timer: the head waits for
     /// a `notify`.
     Hold { until: Option<Instant> },
+}
+
+impl DispatchDecision {
+    /// Convenience constructor for a `Go` decision without a dispatch-time backend priority.
+    pub const fn go(target: Option<WorkerWithDpRank>) -> Self {
+        Self::Go {
+            target,
+            backend_priority: None,
+        }
+    }
 }
 
 /// Wakes the router queue to ask the gate about its held heads again. Cheap to clone and to
@@ -433,6 +501,10 @@ impl DispatchRecheck {
 
     pub fn notify(&self) {
         (self.0)();
+    }
+
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<dyn Fn() + Send + Sync> {
+        Arc::downgrade(&self.0)
     }
 }
 
@@ -459,13 +531,24 @@ impl std::fmt::Debug for DispatchRecheck {
 /// the host takes the head out of the queue to admit it; admission can still fail, and the
 /// request's lifecycle then ends with [`ClassifyEvent::Aborted`] as for any other failure.
 pub trait DispatchGate: Send + Sync + 'static {
+    /// Before a dispatch pass, a gate that ranks keyed lanes can probe candidates in
+    /// preference order. The host accepts only the current head with room on its target.
+    /// Pass the key used to classify the request and stop at the first accepted candidate.
+    /// A readiness probe can run this hook too. Only a dispatch pass wakes the chosen lane.
+    fn prepare(
+        &self,
+        _can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
+    ) {
+    }
+
     fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision;
 
     /// The host took `head` out of the queue for admission with `target`, the `Go` target
     /// after the request's hard pin, if any, replaced it.
     fn dispatched(&self, _head: &DispatchHead<'_>, _target: Option<WorkerWithDpRank>) {}
 
-    /// Handed the recheck handle once, when the gate is installed. Keep it to wake the queue
-    /// when a hold's reason goes away.
+    /// Handed the recheck handle once, when the classifier is installed. Keep it to wake the
+    /// queue when a hold's reason goes away. The handle outlives a router rebuild: it wakes
+    /// every queue that still asks this gate.
     fn attach(&self, _recheck: DispatchRecheck) {}
 }

@@ -93,13 +93,13 @@ Every Dynamo process reads its own environment at startup, so set these on each 
 
   Read by the worker process at metrics-setup time, so set it on the worker, not the frontend. On vLLM it is only effective when `disable_log_stats` is false (the default).
 
-  For a walkthrough with a DGD snippet, see [Exposing Custom Component Metrics](../../developer-guide/knowledge-base/modular-components/backends/vllm/observability.md#exposing-custom-component-metrics).
+  For a walkthrough with a DGD snippet, see [Exposing Custom Component Metrics](../../developer-guide/knowledge-base/modular-components/backends/observability.mdx#exposing-custom-component-metrics).
 </ParamField>
 
 <ParamField path="NIXL_TELEMETRY_ENABLE" type="string" default="n">
   Enables [NIXL](https://github.com/ai-dynamo/nixl) telemetry. NIXL metrics track KV cache and embedding data transfers and are populated only during disaggregated serving or multimodal embedding transfers.
 
-  In vLLM model workers with the `ai-dynamo` wheel installed, the `dynamo_nixl_telemetry` plugin unsets a false `NIXL_TELEMETRY_ENABLE`, sets `NIXL_TELEMETRY_EXPORTER` to `NOP`, and unsets `NIXL_TELEMETRY_DIR`. NIXL collects transfer statistics in-process without exporting them. An unset or true enable value is left unchanged.
+  In vLLM model workers with the `ai-dynamo` wheel installed, the `dynamo_nixl_telemetry` plugin unsets a false `NIXL_TELEMETRY_ENABLE`, sets `NIXL_TELEMETRY_EXPORTER` to `NOP`, and unsets `NIXL_TELEMETRY_DIR`. NIXL collects transfer statistics in-process without exporting them. An unset or true enable value is left unchanged, but the plugin can change the exporter; see `NIXL_TELEMETRY_EXPORTER`.
 
   If you set `VLLM_PLUGINS`, include `dynamo_nixl_telemetry`. Without it, Ray model actors keep the inherited false value. With NIXL 1.4, this can cause disaggregated inference to fail after a KV transfer.
 
@@ -121,21 +121,29 @@ Every Dynamo process reads its own environment at startup, so set these on each 
 
   In vLLM workers, the `dynamo_nixl_telemetry` plugin replaces this value with `NOP` when `NIXL_TELEMETRY_ENABLE` is false. See the `NIXL_TELEMETRY_ENABLE` entry above.
 
+  When `NIXL_TELEMETRY_ENABLE` is true or unset, the plugin replaces `prometheus` with `prometheus_mp`, NIXL's multi-process exporter (NIXL 1.5.0 or later). Each vLLM rank builds its own NIXL agent. With `prometheus`, every rank tries to bind `NIXL_TELEMETRY_PROMETHEUS_PORT`, and NIXL runs each rank that loses the bind without telemetry, so vLLM fails every KV transfer on that rank. With `prometheus_mp`, one rank on each node binds the port and serves the metrics of every rank on that node, and each series carries a `pid` label for the process that wrote it. The ranks on a node share a directory; see `NIXL_TELEMETRY_MULTIPROC_DIR`. With an older NIXL, or when `NIXL_TELEMETRY_HISTOGRAM_BUCKETS_US` lists more than 32 bounds (the most a `prometheus_mp` store holds), the plugin leaves `prometheus` unchanged.
+
   **Operator preset:** `prometheus` on worker, prefill, and decode pods.
 </ParamField>
 
 <ParamField path="NIXL_TELEMETRY_PROMETHEUS_PORT" type="integer" default="9090 (NIXL fallback)">
-  Port for NIXL's Prometheus exporter — a separate port from the Dynamo metrics port. Each NIXL agent binds its own exporter, so every agent needs a port of its own; two agents pointed at the same port leave the second exporter unable to bind.
+  Port for NIXL's Prometheus exporter — a separate port from the Dynamo metrics port. With the `prometheus` exporter, each NIXL agent binds its own exporter, so every agent needs a port of its own; two agents pointed at the same port leave the second exporter unable to bind. With `prometheus_mp`, the agents that share a `NIXL_TELEMETRY_MULTIPROC_DIR` share this port.
 
   Give each worker a non-overlapping value when workers share a network namespace. Because each value is the base of an eight-port range (see below), `19090` for the prefill worker leaves `19098` as the next free base for the decode worker.
 
-  Within a single worker, treat this as the **base** of a range rather than one port. SGLang runs one scheduler process per node-local GPU and each builds its own NIXL agent, so Dynamo gives node-local rank *i* the port `base + i` and the operator declares the whole range on the pod as `nixl`, `nixl-1`, … so Prometheus scrapes every rank. Leave room for as many consecutive ports as the pod has GPUs (up to 8).
+  Within a single worker, treat this as the **base** of a range rather than one port. SGLang runs one scheduler process per node-local GPU and each builds its own NIXL agent, so Dynamo gives node-local rank *i* the port `base + i` and the operator declares the whole range on the pod as `nixl`, `nixl-1`, … so Prometheus scrapes every rank. Leave room for as many consecutive ports as the pod has GPUs (up to 8). With NIXL 1.5.0 or later, a vLLM worker uses this one port for all of its ranks on a node, through `prometheus_mp` (see `NIXL_TELEMETRY_EXPORTER`).
 
   Optional: with the exporter selected, NIXL binds a listener whether or not this is set. `19090` is Dynamo's convention rather than a NIXL default, and with this variable unset the exporter falls back to its own built-in `9090` — which is the `DYN_SYSTEM_PORT` operator preset, so set it explicitly to keep the two apart. A malformed or out-of-range value is not a fallback. NIXL 1.3.2 logs the exporter creation failure and continues without an exporter; NIXL 1.4.0 raises an error during agent construction. Dynamo's own port validation rejects these values before worker startup, independently of that version-specific NIXL behavior. NIXL accepts `0` as an ephemeral port, but Dynamo rejects it because that port cannot be declared or configured as a scrape target.
 
   Set a literal port between 1 and 65535, in decimal or hexadecimal (for example, `0x4a92` for `19090`). When reserving SGLang Prometheus rank ports, the operator rejects a value taken from `valueFrom`: it cannot resolve that value to declare the range as container ports.
 
   **Operator preset:** `19090` on worker, prefill, and decode pods.
+</ParamField>
+
+<ParamField path="NIXL_TELEMETRY_MULTIPROC_DIR" type="string">
+  Directory where every process behind one `prometheus_mp` endpoint writes its NIXL metrics. All ranks of a worker on one node must use the same directory, on a local filesystem rather than NFS. Ranks on another node write to that node's directory and are served by that node's endpoint, so scrape the endpoint on every node.
+
+  In vLLM workers, when the `dynamo_nixl_telemetry` plugin selects `prometheus_mp` and this variable is unset, each process uses `nixl-telemetry-<uid>-<port>` in the system temporary directory. Ranks on one node that do not inherit each other's environment, such as Ray actors, still arrive at the same directory. If that path exists but is not a private directory owned by the worker's user, the process uses a new private directory instead and logs a warning: its KV transfers still succeed, but its metrics may not be served.
 </ParamField>
 
 ## OpenTelemetry (traces and logs)
@@ -308,26 +316,47 @@ Every Dynamo process reads its own environment at startup, so set these on each 
 
 ## Forward Pass Metrics publication
 
-<ParamField path="DYN_FPM_PUBLISH_MODE" type="string" default="full">
-  On workers with Forward Pass Metrics (FPM) enabled, controls which frames reach the event plane. `full` publishes every
-  frame. Use `on_change` for live load monitoring. Local trace capture and health checks still
-  observe the full input stream in either mode.
+<ParamField path="DYN_FPM_PUBLISH_MODE" type="string" default="on_change">
+  Workers with Forward Pass Metrics (FPM) enabled use `on_change` by default. Significant load
+  changes can publish once 10 ms have elapsed per rank, and the next eligible sample refreshes
+  stable load after 500 ms. Set `full` to publish every frame to the event plane. Local trace capture
+  and health checks observe the full input stream in either mode.
   Dynamo ignores surrounding whitespace and accepts either mode case-insensitively.
   An unrecognized value logs a warning and selects `full`.
 
-  For each data-parallel rank, `on_change` publishes the first pass, every zero-duration frame
-  (including heartbeats and queue snapshots), and the first pass after one. During steady work it
-  publishes the next pass once 100 ms have elapsed since the last publication.
-  It sends the current frame immediately when a scheduled
-  or queued prefill or decode request count crosses zero, or changes by at least 8 requests
-  and 25%. A change of at least 256 tokens and 25% in either prefill tokens or decode KV tokens
-  also qualifies. Dynamo checks these totals separately for scheduled and queued requests.
-  All changes are measured against the last published frame for that rank.
+  When an engine supplies a shared `iteration_id`, a worker-local publisher prefers the newest
+  unsent iteration held by every rank. A change on any member selects the group once all members
+  meet the minimum interval. The publisher retains up to 16 unsent frames per rank to match
+  skewed arrivals. If a rank reaches its maximum interval without an eligible common iteration,
+  it publishes its own newest unsent frame. Each event keeps its original rank, counters and
+  iteration ID. Multi-node workers sample separately on each node, so their IDs can differ.
 
-  For synchronized ranks, Dynamo also publishes frames with iteration IDs 0, 1, 16, 17, 32, 33,
-  and so on. Subscribers can match these iterations when the ranks report the same ID.
-  Selected frames retain their original counters and iteration IDs, so skipped counters are expected.
-  Use `full` for per-pass capture or transport-loss diagnostics.
+  Independent ranks and frames without an iteration ID, including heartbeats and queue snapshots,
+  use per-rank sampling. Heartbeats and the next pass are eligible once the minimum interval
+  has elapsed. A single-rank publisher also considers numbered iterations 0, 1, 16, 17, and so on.
+  Opaque legacy frames pass through. Use `full` for per-pass capture or transport-loss diagnostics.
+
+  A load change qualifies when the scheduled or queued prefill or decode request count crosses
+  zero, or changes by at least 8 requests and 25%. A change of at least 256 tokens and 25% in
+  prefill tokens or decode KV tokens also qualifies. Each rank compares these totals with its
+  last successful publication.
+</ParamField>
+
+<ParamField path="DYN_FPM_MIN_PUBLISH_INTERVAL_MS" type="integer" default="10">
+  In `on_change` mode, sets the minimum time in milliseconds between successful publications for
+  each data-parallel rank. A synchronized group measures this interval from its most recent
+  member publication. For example, `50` caps each rank at 20 frames per second, including during
+  load changes. A first complete group is eligible immediately if no member has published yet.
+  A preceding heartbeat or queue snapshot starts that rank's minimum interval.
+</ParamField>
+
+<ParamField path="DYN_FPM_MAX_PUBLISH_INTERVAL_MS" type="integer" default="500">
+  In `on_change` mode, each rank measures its refresh interval from its last successful publication,
+  or from its first buffered input while waiting for its first complete group. An incoming
+  frame from any rank triggers the check. Only ranks with unsent data need a refresh; a quiet
+  publisher waits for input. A later common iteration resumes aligned publication.
+  Both intervals accept nonnegative integer milliseconds. Empty values use the corresponding
+  default. Invalid values or a minimum above the maximum log a warning and use both defaults.
 </ParamField>
 
 ## Forward Pass Metrics tracing

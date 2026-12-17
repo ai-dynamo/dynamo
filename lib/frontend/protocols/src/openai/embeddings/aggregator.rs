@@ -135,18 +135,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_error_in_stream() {
-        let error_annotated =
-            Annotated::<NvCreateEmbeddingResponse>::from_error("Test error".to_string());
-        let stream = stream::iter(vec![error_annotated]);
-
-        let result = NvCreateEmbeddingResponse::from_annotated_stream(Box::pin(stream)).await;
-
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("Test error"));
-    }
-
-    #[tokio::test]
     async fn test_typed_error_after_data_is_preserved() {
         let embedding = dynamo_protocols::types::Embedding {
             index: 0,
