@@ -12,6 +12,8 @@
 //! silently change the request's meaning, or when the response could not
 //! carry the result back.
 
+use tonic_v14 as tonic;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -86,6 +88,7 @@ pub(crate) fn build_generate_request(
             .and_then(|routing| routing.lora_name.clone())
             .unwrap_or_default(),
         extra: None,
+        ..Default::default()
     })
 }
 

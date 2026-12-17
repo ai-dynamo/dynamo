@@ -50,17 +50,19 @@ fn engine_options_map_onto_the_worker_registration() {
         assert_eq!(config.disaggregation_mode, mode);
     }
 
-    let encode = options(DisaggregationMode::Encode);
-    let mut route_to_encoder = options(AGG);
-    route_to_encoder.worker.route_to_encoder = true;
-    for (rejected, options) in [
-        ("encode mode", encode),
-        ("route-to-encoder", route_to_encoder),
-    ] {
-        assert!(
-            TrtllmEngine::from_options(options).is_err(),
-            "{rejected} is not supported by this sidecar"
-        );
+    let (_, encode) = TrtllmEngine::from_options(options(DisaggregationMode::Encode)).unwrap();
+    assert_eq!(encode.component, "encode");
+    assert!(!encode.enable_kv_routing);
+    for mode in [AGG, DisaggregationMode::Prefill] {
+        let mut configured = options(mode);
+        configured.worker.route_to_encoder = true;
+        let (_, config) = TrtllmEngine::from_options(configured).unwrap();
+        assert!(config.route_to_encoder);
+    }
+    for mode in [DisaggregationMode::Encode, DisaggregationMode::Decode] {
+        let mut configured = options(mode);
+        configured.worker.route_to_encoder = true;
+        assert!(TrtllmEngine::from_options(configured).is_err());
     }
     let mut empty_model_path = options(AGG);
     empty_model_path.model_path = "   ".to_string();

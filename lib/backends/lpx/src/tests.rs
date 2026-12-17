@@ -7,12 +7,12 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_backend_common::{
     BackendError, DisaggregationMode, DynamoError, ErrorType, GenerateContext, LLMEngine,
     LLMEngineOutput, OutputOptions, PrefillResult, PreprocessedRequest, PromptTokensDetails,
     SamplingOptions, StopConditions, WorkerConfig,
 };
-use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig};
 use futures::StreamExt;
 use serde_json::{Value, json};
 

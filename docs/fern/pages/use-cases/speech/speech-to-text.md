@@ -5,11 +5,13 @@ title: Speech to Text (STT)
 subtitle: Stream audio to a speech recognition model and receive transcripts over the /v1/realtime WebSocket
 ---
 
-Dynamo serves speech to text, also called automatic speech recognition (ASR),
-through the OpenAI Realtime API. A client opens a WebSocket to `/v1/realtime`,
-starts a `transcription` session, streams audio, and receives transcript events
-while it is still sending. Dynamo does not expose a REST
-`/v1/audio/transcriptions` endpoint.
+Dynamo serves streaming speech to text, also called automatic speech recognition
+(ASR), through the OpenAI Realtime API. A client opens a WebSocket to
+`/v1/realtime`, starts a `transcription` session, streams audio, and receives
+transcript events while it is still sending. For batch file uploads via REST,
+Dynamo also exposes `POST /v1/audio/transcriptions`, backed by a dedicated vLLM
+worker started with `--transcription-worker` (see
+`examples/backends/vllm/launch/agg_transcription.sh`).
 
 <Warning>
 Realtime transcription is experimental. The vLLM path was validated with
@@ -190,6 +192,6 @@ as the reference client implementation.
 
 - [Voice Pipelines](voice-pipelines.md): connect ASR to an LLM and TTS.
 - [Speech-to-Speech](speech-to-speech.md): one model that takes and returns audio.
-- [vLLM multimodal guide](../../developer-guide/knowledge-base/modular-components/backends/vllm/multimodal.md):
+- [vLLM multimodal guide](../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx):
   ask questions about audio with an audio-capable chat model through `audio_url`
   in `/v1/chat/completions`.

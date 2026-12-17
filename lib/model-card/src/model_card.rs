@@ -30,7 +30,6 @@ use derive_builder::Builder;
 use dynamo_kv_indexer::host::{ExplicitIdentityMap, IndexerIdentitySpec};
 use dynamo_runtime::{slug::Slug, storage::kv};
 use serde::{Deserialize, Serialize};
-use tokenizers::Tokenizer as HfTokenizer;
 
 use crate::media_config::{MediaDecoder, MediaFetcher};
 use dynamo_tokenizers::TokenIdType;
@@ -49,13 +48,15 @@ fn append_runtime_contract_checksum(
     let Some(value) = runtime_config.runtime_data.get(key) else {
         return;
     };
+    append_contract_checksum(bytes, key, value);
+}
+
+fn append_contract_checksum(bytes: &mut Vec<u8>, key: &str, value: &serde_json::Value) {
     let mut value = value.clone();
     canonicalize_json_object_keys(&mut value);
     let value = serde_json::to_vec(&value).expect("serializing serde_json::Value cannot fail");
 
-    // This contract controls model-visible media prompt expansion. Workers
-    // with different contracts must not share a cohort whose preprocessor is
-    // built from one representative card.
+    // Execution and preprocessing contracts are bound to one representative card.
     bytes.extend_from_slice(b"\0dynamo/model-card/runtime-contract/v1\0");
     bytes.extend_from_slice(&(key.len() as u64).to_be_bytes());
     bytes.extend_from_slice(key.as_bytes());
@@ -251,32 +252,6 @@ fn instrumented_tokenizer_cache(
 
 /// Identify model deployment cards in the key-value store
 pub const ROOT_PATH: &str = "v1/mdc";
-
-/// Extract the set of atomic special-token strings from a HuggingFace tokenizer.
-///
-/// "Special" here means `AddedToken { special: true, .. }` — these are the only tokens
-/// guaranteed atomic in BPE (won't be merged with surrounding bytes), so they are the
-/// only safe boundary points for the L1 prefix cache.
-fn extract_hf_special_tokens(hf: &HfTokenizer) -> Vec<String> {
-    let added = hf.get_added_tokens_decoder();
-    let mut out: Vec<String> = added
-        .values()
-        .filter(|t| t.special)
-        .map(|t| t.content.clone())
-        .collect();
-    out.sort();
-    out.dedup();
-    out
-}
-
-/// Exclusive bound for client token ids: the largest id plus one, added tokens
-/// included. Ids can have gaps, so the token count is not a bound.
-fn hf_token_id_bound(hf: &HfTokenizer) -> Option<usize> {
-    hf.get_vocab(true)
-        .into_values()
-        .max()
-        .map(|id| id as usize + 1)
-}
 
 /// serde `deserialize_with` that maps an explicitly-present value -- *including
 /// an explicit JSON `null`* -- to `Some`. Paired with `#[serde(default)]` (which
@@ -1145,20 +1120,6 @@ pub struct ModelDeploymentCard {
     #[builder(default)]
     pub architectural_max_context_length: Option<u32>,
 
-    /// Deprecated v1.2 MDC wire field.
-    ///
-    /// This is only a deserialization fallback and serialization projection. Canonical state
-    /// remains in `runtime_config.context_length` and `architectural_max_context_length`.
-    ///
-    /// TODO(v1.5): Remove after the temporary v1.2-to-v1.4 upgrade exception expires.
-    #[serde(
-        default,
-        rename = "context_length",
-        skip_serializing_if = "Option::is_none"
-    )]
-    #[builder(default, setter(skip))]
-    legacy_context_length: Option<u32>,
-
     /// Size of a KV cache block.
     /// Passed to the engine, KV router, and trace replay hash path.
     pub kv_cache_block_size: u32,
@@ -1250,7 +1211,7 @@ pub struct ModelDeploymentCard {
     #[serde(skip, default)]
     checksum: OnceLock<String>,
 
-    /// Set when this card loads its tokenizer. See `hf_token_id_bound`.
+    /// Set when this card loads its tokenizer: one more than its largest token id.
     #[serde(skip, default)]
     tokenizer_id_bound: OnceLock<Option<usize>>,
 }
@@ -1266,6 +1227,18 @@ pub enum ScoringBackend {
 }
 
 impl ScoringBackend {
+    pub fn decision_capabilities(self) -> dynamo_decisions::Capabilities {
+        dynamo_decisions::Capabilities {
+            max_questions: dynamo_decisions::ParseOptions::default().max_questions,
+            max_candidates: self.max_candidates(),
+            supports_predicate: true,
+            supports_choice: true,
+            supports_score: true,
+            measured_cache_reads: true,
+            prompt_format_version: 1,
+        }
+    }
+
     pub fn format(self) -> &'static str {
         match self {
             Self::Sglang => "sglang",
@@ -1299,26 +1272,13 @@ impl ModelDeploymentCard {
         ModelDeploymentCardBuilder::default()
     }
 
-    /// Return this card's explicit worker role, with compatibility for legacy cards.
+    /// Return this card's worker role.
     ///
-    /// Before `worker_type` was added, prefill cards used `ModelType::Prefill`; every other
-    /// worker was a full-request worker.
+    /// A card without `worker_type` is bucketed as aggregated only so it has a key; the
+    /// serving-readiness gate still refuses to vouch for its namespace.
     pub fn effective_worker_type(&self) -> dynamo_router_protocol::worker_type::WorkerType {
-        Self::resolve_worker_type(self.worker_type, self.model_type)
-    }
-
-    /// Resolve an explicit or legacy worker role without constructing a model card.
-    pub fn resolve_worker_type(
-        worker_type: Option<dynamo_router_protocol::worker_type::WorkerType>,
-        model_type: ModelType,
-    ) -> dynamo_router_protocol::worker_type::WorkerType {
-        worker_type.unwrap_or_else(|| {
-            if model_type.supports_prefill() {
-                dynamo_router_protocol::worker_type::WorkerType::Prefill
-            } else {
-                dynamo_router_protocol::worker_type::WorkerType::Aggregated
-            }
-        })
+        self.worker_type
+            .unwrap_or(dynamo_router_protocol::worker_type::WorkerType::Aggregated)
     }
 
     /// Create a ModelDeploymentCard where only the name is filled in.
@@ -1373,13 +1333,11 @@ impl ModelDeploymentCard {
         self.runtime_config
             .context_length
             .or(self.architectural_max_context_length)
-            .or(self.legacy_context_length)
             .unwrap_or(0)
     }
 
     pub(crate) fn for_mdc_wire(&self) -> Self {
         let mut card = self.clone();
-        card.legacy_context_length = Some(self.effective_context_length());
         card.runtime_config.normalize_structural_tag_compatibility();
         card
     }
@@ -1395,6 +1353,45 @@ impl ModelDeploymentCard {
     /// create the directory; the resolve pipeline owns that.
     pub fn local_dir(&self) -> PathBuf {
         mdc_local_path(&self.slug, self.mdcsum())
+    }
+
+    pub fn supports_decisions(&self) -> bool {
+        self.decision_profile().is_some()
+    }
+
+    pub fn decision_profile(
+        &self,
+    ) -> Option<(
+        crate::decision::DecisionExecution,
+        dynamo_decisions::Capabilities,
+    )> {
+        use crate::decision::{DECISION_WORKER_V1, DecisionExecution, WorkerDecisionCapabilities};
+        if let Some(value) = self.runtime_config.runtime_data.get(DECISION_WORKER_V1) {
+            // Presence is authoritative: malformed or ambiguous metadata cannot fall back to causal scoring.
+            if self
+                .runtime_config
+                .supports_runtime_capability(SGLANG_SYSTEMONE_SERIAL_V1)
+                || self.runtime_config.supports_runtime_capability(
+                    crate::local_model::runtime_config::VLLM_CAUSAL_DECISION_V1,
+                )
+                || self.worker_type
+                    != Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated)
+                || !self.needs.is_empty()
+            {
+                return None;
+            }
+            let capabilities = WorkerDecisionCapabilities::parse(value).ok()?;
+            return Some((
+                DecisionExecution::WorkerCanonicalV1,
+                capabilities.decision_capabilities(),
+            ));
+        }
+        self.systemone_backend().map(|backend| {
+            (
+                DecisionExecution::DynamoFrontend(backend),
+                backend.decision_capabilities(),
+            )
+        })
     }
 
     pub fn is_systemone_serial_eligible(&self) -> bool {
@@ -1582,6 +1579,13 @@ impl ModelDeploymentCard {
                     }
                 }
 
+                if let Some(value) = self.runtime_config.runtime_data.get(crate::decision::DECISION_WORKER_V1) {
+                    let normalized = crate::decision::WorkerDecisionCapabilities::parse(value)
+                        .ok().and_then(|caps| serde_json::to_value(caps).ok())
+                        .unwrap_or_else(|| value.clone());
+                    append_contract_checksum(&mut bytes_to_hash, crate::decision::DECISION_WORKER_V1, &normalized);
+                }
+
                 // Opaque JSON cannot be dispatched to older workers that ignore it.
                 if self.runtime_config.runtime_flag_enabled(
                     crate::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY,
@@ -1618,6 +1622,12 @@ impl ModelDeploymentCard {
                 ) {
                     bytes_to_hash
                         .extend_from_slice(b"\0disagg_prefill_cancel_anytime_v1\0true");
+                }
+
+                if self.runtime_config.runtime_flag_enabled(
+                    crate::local_model::runtime_config::SGLANG_EBNF_FULL_ASSISTANT_CAPABILITY,
+                ) {
+                    bytes_to_hash.extend_from_slice(b"\0sglang_ebnf_full_assistant\0true");
                 }
 
                 // TODO: Do we want any other user_data or runtime_config?
@@ -1806,90 +1816,40 @@ impl ModelDeploymentCard {
                     anyhow::anyhow!("Tokenizer is URL-backed ({:?})", checked_file.url())
                 })?;
 
-                // Load HF first — needed both for fallback and (if cache is on) for
-                // extracting special-token strings. Alternate backends do not re-expose
-                // `get_added_tokens_decoder`, so capture specials from the raw HF
-                // tokenizer before any swap.
-                let mut hf = HfTokenizer::from_file(p)
-                    .inspect_err(|err| {
-                        if let Some(serde_err) = err.downcast_ref::<serde_json::Error>()
-                            && let Ok(contents) = std::fs::read_to_string(p)
-                        {
-                            dynamo_tokenizers::log_json_err(
-                                &p.display().to_string(),
-                                &contents,
-                                serde_err,
-                            );
-                        }
-                    })
-                    .map_err(anyhow::Error::msg)
-                    .with_context(|| p.display().to_string())?;
-                // Apply the tokenizer_config.json special-token merge eagerly so
-                // `extract_hf_special_tokens` below sees the same specials the
-                // wrapped tokenizer will use. Without this the L1 prefix cache's
-                // boundary list would diverge from the actual tokenizer
-                // (e.g. Qwen2-VL's `<|image_pad|>` would be in the tokenizer
-                // but missing from the cache specials), letting chat prefixes
-                // straddle a special-token boundary and reducing hit rate.
-                if let Some(model_dir) = p.parent() {
-                    dynamo_tokenizers::hf::merge_special_tokens_from_config(&mut hf, model_dir);
-                }
-                self.tokenizer_id_bound
-                    .get_or_init(|| hf_token_id_bound(&hf));
-
-                // Disable any truncation baked into `tokenizer.json`: the HF
-                // `tokenizers` crate honors it on `encode()`, silently clipping every
-                // prompt (e.g. `stepfun-ai/Step-3.7-Flash-*` caps at 2048), unlike
-                // Python `transformers`, which resets it on load. Match that: never
-                // truncate implicitly; over-length prompts are rejected elsewhere.
-                if hf.get_truncation().is_some() {
-                    tracing::warn!(
-                        "tokenizer.json declares a truncation config; disabling it so \
-                         prompts are not silently clipped"
-                    );
-                    // Hard-fail rather than warn: if we can't clear it, the prompt
-                    // would still be silently clipped, defeating the purpose.
-                    hf.with_truncation(None)
-                        .map_err(anyhow::Error::msg)
-                        .context("failed to disable tokenizer.json truncation")?;
-                }
-
-                // Padding belongs to the batching layer, not individual online requests.
-                if hf.get_padding().is_some() {
-                    tracing::warn!(
-                        "tokenizer.json declares a padding config; disabling it for online \
-                         tokenization"
-                    );
-                    hf.with_padding(None);
-                }
-
-                // Hold onto specials before any move of `hf`.
-                let specials: Vec<String> = if cache_enabled {
-                    extract_hf_special_tokens(&hf)
-                } else {
-                    Vec::new()
-                };
-
-                // Merge already applied above; just wrap. Embedding
-                // tokenizers use the HF post-processor to apply BOS/EOS when
+                // Use the selected backend's vocabulary for the cache and token ID checks.
+                type Loaded = (
+                    Arc<dyn dynamo_tokenizers::traits::Tokenizer>,
+                    TokenizerBackend,
+                    Vec<String>,
+                    Option<usize>,
+                );
+                // Embedding tokenizers use the HF post-processor to apply BOS/EOS when
                 // requested; normal tokenizers keep their existing defaults.
-                let wrap_hf = |hf: HfTokenizer| {
-                    let tokenizer = dynamo_tokenizers::HuggingFaceTokenizer::from_tokenizer(hf);
-                    dynamo_tokenizers::traits::Tokenizer::with_options(tokenizer, options)
+                let load_hf = || -> anyhow::Result<Loaded> {
+                    let hf = dynamo_tokenizers::HuggingFaceTokenizer::from_file(p)
+                        .with_context(|| format!("model '{}' ({})", self.name(), p.display()))?;
+                    let specials = hf.special_tokens().to_vec();
+                    let id_bound = hf.token_id_bound();
+                    let hf = dynamo_tokenizers::traits::Tokenizer::with_options(hf, options);
+                    Ok((Arc::new(hf), TokenizerBackend::Default, specials, id_bound))
                 };
 
                 // Pick the inner backend.
-                let (raw, cache_backend): (
-                    Arc<dyn dynamo_tokenizers::traits::Tokenizer>,
-                    TokenizerBackend,
-                ) = match tokenizer_backend {
-                    TokenizerBackend::Default => (Arc::new(wrap_hf(hf)), TokenizerBackend::Default),
+                let (raw, cache_backend, specials, id_bound): Loaded = match tokenizer_backend {
+                    TokenizerBackend::Default => load_hf()?,
                     TokenizerBackend::Fastokens => {
                         if let Some(path_str) = p.to_str() {
                             match dynamo_tokenizers::FastTokenizer::from_file(path_str) {
                                 Ok(fast) => {
                                     tracing::info!("Using fastokens tokenizer backend");
-                                    (Arc::new(fast), TokenizerBackend::Fastokens)
+                                    let specials = fast.special_tokens().to_vec();
+                                    let id_bound = fast.token_id_bound();
+                                    (
+                                        Arc::new(fast),
+                                        TokenizerBackend::Fastokens,
+                                        specials,
+                                        id_bound,
+                                    )
                                 }
                                 Err(e) => {
                                     if !is_fallback_enabled {
@@ -1901,7 +1861,7 @@ impl ModelDeploymentCard {
                                         %e,
                                         "Failed to load fastokens, falling back to HuggingFace"
                                     );
-                                    (Arc::new(wrap_hf(hf)), TokenizerBackend::Default)
+                                    load_hf()?
                                 }
                             }
                         } else {
@@ -1915,7 +1875,7 @@ impl ModelDeploymentCard {
                                 path = %p.display(),
                                 "Tokenizer path contains non-UTF-8 characters, skipping fastokens; falling back to HuggingFace"
                             );
-                            (Arc::new(wrap_hf(hf)), TokenizerBackend::Default)
+                            load_hf()?
                         }
                     }
                     TokenizerBackend::Basetenkenizer => {
@@ -1923,7 +1883,14 @@ impl ModelDeploymentCard {
                             match dynamo_tokenizers::BasetenTokenizer::from_file(path_str) {
                                 Ok(baseten) => {
                                     tracing::info!("Using basetenkenizer tokenizer backend");
-                                    (Arc::new(baseten), TokenizerBackend::Basetenkenizer)
+                                    let specials = baseten.special_tokens().to_vec();
+                                    let id_bound = baseten.token_id_bound();
+                                    (
+                                        Arc::new(baseten),
+                                        TokenizerBackend::Basetenkenizer,
+                                        specials,
+                                        id_bound,
+                                    )
                                 }
                                 Err(e) => {
                                     if !is_fallback_enabled {
@@ -1935,7 +1902,7 @@ impl ModelDeploymentCard {
                                         %e,
                                         "Failed to load basetenkenizer, falling back to HuggingFace"
                                     );
-                                    (Arc::new(wrap_hf(hf)), TokenizerBackend::Default)
+                                    load_hf()?
                                 }
                             }
                         } else {
@@ -1949,10 +1916,11 @@ impl ModelDeploymentCard {
                                 path = %p.display(),
                                 "Tokenizer path contains non-UTF-8 characters, skipping basetenkenizer; falling back to HuggingFace"
                             );
-                            (Arc::new(wrap_hf(hf)), TokenizerBackend::Default)
+                            load_hf()?
                         }
                     }
                 };
+                self.tokenizer_id_bound.get_or_init(|| id_bound);
 
                 if cache_enabled && !options.add_special_tokens {
                     let shared_cache = shared_tokenizer_cache();
@@ -2462,7 +2430,6 @@ impl ModelDeploymentCard {
             chat_template_file,
             prompt_context: None, // TODO - auto-detect prompt context
             architectural_max_context_length,
-            legacy_context_length: None,
             kv_cache_block_size: 0, // set later
             migration_limit: 0,
             model_type: Default::default(),  // set later
@@ -2878,29 +2845,28 @@ impl PromptFormatterArtifact {
     }
 
     pub fn chat_template_from_disk(directory: &Path) -> Result<Option<Self>> {
-        // Try chat_template.jinja first (raw Jinja template)
-        let jinja_path = directory.join("chat_template.jinja");
-        if jinja_path.exists() {
-            let f = CheckedFile::from_disk(&jinja_path)
-                .with_context(|| format!("Failed to load {}", jinja_path.display()))?;
-            return Ok(Some(Self::HfChatTemplateJinja {
-                file: f,
-                is_custom: false,
-            }));
-        }
+        use dynamo_renderer::model::ChatTemplateFile;
 
-        // Try chat_template.json (JSON with "chat_template" key, e.g. Qwen3-Omni)
-        let json_path = directory.join("chat_template.json");
-        if json_path.exists() {
-            let f = CheckedFile::from_disk(&json_path)
-                .with_context(|| format!("Failed to load {}", json_path.display()))?;
-            return Ok(Some(Self::HfChatTemplateJson {
-                file: f,
+        let Some(source) = ChatTemplateFile::discover(directory) else {
+            return Ok(None);
+        };
+        let (path, is_jinja) = match source {
+            ChatTemplateFile::Jinja(path) => (path, true),
+            ChatTemplateFile::Json(path) => (path, false),
+        };
+        let file = CheckedFile::from_disk(&path)
+            .with_context(|| format!("Failed to load {}", path.display()))?;
+        Ok(Some(if is_jinja {
+            Self::HfChatTemplateJinja {
+                file,
                 is_custom: false,
-            }));
-        }
-
-        Ok(None)
+            }
+        } else {
+            Self::HfChatTemplateJson {
+                file,
+                is_custom: false,
+            }
+        }))
     }
 }
 
@@ -3117,7 +3083,7 @@ mod tests {
     #[test]
     fn other_tokenizers_keep_their_wire_form() {
         let card = ModelDeploymentCard::load_from_disk(
-            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            "../frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
             None,
         )
         .unwrap();
@@ -3288,8 +3254,9 @@ mod tests {
 
     #[test]
     pub fn test_config_json_llama3() -> anyhow::Result<()> {
-        let config_file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct/config.json");
+        let config_file = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct/config.json",
+        );
         let config = HFConfig::from_json_file(&config_file)?;
         assert_eq!(config.bos_token_id(), Some(128000));
         // eos_token_ids can be in any order as long as the set is correct
@@ -3300,8 +3267,9 @@ mod tests {
 
     #[test]
     pub fn test_config_json_llama4() -> anyhow::Result<()> {
-        let config_file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../llm/tests/data/sample-models/Llama-4-Scout-17B-16E-Instruct/config.json");
+        let config_file = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../frontend/llm/tests/data/sample-models/Llama-4-Scout-17B-16E-Instruct/config.json",
+        );
         let config = HFConfig::from_json_file(&config_file)?;
         assert_eq!(config.bos_token_id(), Some(200000));
         Ok(())
@@ -3313,7 +3281,8 @@ mod tests {
     #[test]
     fn test_invalid_json_but_py_accepts_it() {
         dynamo_runtime::logging::init();
-        let path = "../llm/tests/data/sample-models/NVIDIA-Nemotron-Nano-12B-v2-Base/config.json";
+        let path =
+            "../frontend/llm/tests/data/sample-models/NVIDIA-Nemotron-Nano-12B-v2-Base/config.json";
         let _ = HFConfig::from_json_file(path).unwrap();
     }
 
@@ -3323,7 +3292,7 @@ mod tests {
     #[test]
     fn test_config_json_qwen35_eos_from_tokenizer() -> anyhow::Result<()> {
         let config_file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../llm/tests/data/sample-models/mock-qwen3.5-0.8B/config.json");
+            .join("../frontend/llm/tests/data/sample-models/mock-qwen3.5-0.8B/config.json");
         let config = HFConfig::from_json_file(&config_file)?;
         let eos_token_id_set: HashSet<_> = config.eos_token_ids().iter().cloned().collect();
         // Must include both: 248044 (<|endoftext|>) from text_config and
@@ -3345,8 +3314,9 @@ mod tests {
     /// resolved through `added_tokens_decoder`.
     #[test]
     fn test_config_json_eos_bos_from_tokenizer_config_only() -> anyhow::Result<()> {
-        let config_file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../llm/tests/data/sample-models/mock-tokenizer-config-only/config.json");
+        let config_file = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../frontend/llm/tests/data/sample-models/mock-tokenizer-config-only/config.json",
+        );
         let config = HFConfig::from_json_file(&config_file)?;
         assert_eq!(config.bos_token_id(), Some(101));
         let eos: HashSet<_> = config.eos_token_ids().iter().cloned().collect();
@@ -3365,7 +3335,7 @@ mod tests {
     #[test]
     fn test_config_json_eos_bos_from_special_tokens_map() -> anyhow::Result<()> {
         let config_file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../llm/tests/data/sample-models/mock-special-tokens-only/config.json");
+            .join("../frontend/llm/tests/data/sample-models/mock-special-tokens-only/config.json");
         let config = HFConfig::from_json_file(&config_file)?;
         assert_eq!(config.bos_token_id(), Some(201));
         let eos: HashSet<_> = config.eos_token_ids().iter().cloned().collect();
@@ -3390,8 +3360,9 @@ mod tests {
     /// layout (ids/strings kept identical to the real model).
     #[test]
     fn test_config_json_eos_bos_from_tokenizer_json_fallback() -> anyhow::Result<()> {
-        let config_file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../llm/tests/data/sample-models/mock-tokenizer-json-fallback/config.json");
+        let config_file = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../frontend/llm/tests/data/sample-models/mock-tokenizer-json-fallback/config.json",
+        );
         let config = HFConfig::from_json_file(&config_file)?;
         let eos: HashSet<_> = config.eos_token_ids().iter().cloned().collect();
         assert!(
@@ -3533,7 +3504,7 @@ mod tests {
         std::fs::create_dir_all(&snapshot)?;
         std::fs::create_dir_all(&blobs)?;
         let src = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../llm/tests/data/sample-models/TinyLlama_v1.1");
+            .join("../frontend/llm/tests/data/sample-models/TinyLlama_v1.1");
         for entry in std::fs::read_dir(&src)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -3673,7 +3644,7 @@ mod tests {
     #[test]
     fn mdcsum_extras_distinguish_basename_at_equal_checksum() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../llm/tests/data/sample-models/TinyLlama_v1.1");
+            .join("../frontend/llm/tests/data/sample-models/TinyLlama_v1.1");
         let mut a = super::ModelDeploymentCard::load_from_disk(&src, None).unwrap();
         let mut b = super::ModelDeploymentCard::load_from_disk(&src, None).unwrap();
         a.extra_files.push(cf_for("/m/preprocessor_config.json"));
@@ -3686,7 +3657,7 @@ mod tests {
     #[test]
     fn mdcsum_extras_stable_across_read_order() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../llm/tests/data/sample-models/TinyLlama_v1.1");
+            .join("../frontend/llm/tests/data/sample-models/TinyLlama_v1.1");
         let mut a = super::ModelDeploymentCard::load_from_disk(&src, None).unwrap();
         let mut b = super::ModelDeploymentCard::load_from_disk(&src, None).unwrap();
         let cf1 = cf_for("/m/a.json");
@@ -4058,7 +4029,7 @@ mod ownership_tests {
                 serde_json::from_str(&card.to_json().unwrap()).unwrap();
             assert_eq!(
                 emitted["router_config"]["kv_router_config"]["router_prefill_load_model"],
-                "aic"
+                "ais"
             );
 
             for spelling in ["aic", "ais"] {
@@ -4090,18 +4061,21 @@ mod ownership_tests {
     }
 
     #[test]
-    fn context_length_wire_compatibility() {
+    fn top_level_context_length_is_ignored_and_not_written() {
         let card = ModelDeploymentCard::with_name_only("model");
-        let mut legacy_value = serde_json::to_value(&card).unwrap();
-        legacy_value["context_length"] = serde_json::json!(32_768);
+        let mut old_value = serde_json::to_value(&card).unwrap();
+        old_value["context_length"] = serde_json::json!(32_768);
 
-        let mut parsed: ModelDeploymentCard = serde_json::from_value(legacy_value).unwrap();
-        assert_eq!(parsed.effective_context_length(), 32_768);
+        // Older workers still send the top-level key; it must parse but carry no meaning.
+        let mut parsed: ModelDeploymentCard = serde_json::from_value(old_value).unwrap();
+        assert_eq!(parsed.effective_context_length(), 0);
 
         parsed.runtime_config.context_length = Some(8_192);
+        assert_eq!(parsed.effective_context_length(), 8_192);
         let wire_value: serde_json::Value =
             serde_json::from_str(&parsed.to_json().unwrap()).unwrap();
-        assert_eq!(wire_value["context_length"], 8_192);
+        assert!(wire_value.get("context_length").is_none());
+        assert_eq!(wire_value["runtime_config"]["context_length"], 8_192);
     }
 
     #[test]
@@ -4214,6 +4188,26 @@ mod ownership_tests {
     }
 
     #[test]
+    fn sglang_full_assistant_ebnf_isolates_worker_sets() {
+        use crate::local_model::runtime_config::SGLANG_EBNF_FULL_ASSISTANT_CAPABILITY;
+
+        let missing = ModelDeploymentCard::with_name_only("model");
+        let mut disabled = ModelDeploymentCard::with_name_only("model");
+        disabled.runtime_config.runtime_data.insert(
+            SGLANG_EBNF_FULL_ASSISTANT_CAPABILITY.to_string(),
+            false.into(),
+        );
+        let mut enabled = ModelDeploymentCard::with_name_only("model");
+        enabled.runtime_config.runtime_data.insert(
+            SGLANG_EBNF_FULL_ASSISTANT_CAPABILITY.to_string(),
+            true.into(),
+        );
+
+        assert_eq!(missing.mdcsum(), disabled.mdcsum());
+        assert_ne!(missing.mdcsum(), enabled.mdcsum());
+    }
+
+    #[test]
     fn responses_reasoning_policy_isolates_worker_sets() {
         use crate::local_model::runtime_config::RESPONSES_EMIT_RAW_REASONING_RUNTIME_KEY;
 
@@ -4274,8 +4268,8 @@ mod ownership_tests {
         }
 
         let enabled = card(|_| {});
-        assert!(enabled.is_systemone_serial_eligible());
-        assert!(card(|card| card.migration_limit = 1).is_systemone_serial_eligible());
+        assert!(enabled.supports_decisions());
+        assert!(card(|card| card.migration_limit = 1).supports_decisions());
         let unsupported: [fn(&mut ModelDeploymentCard); 10] = [
             |card| {
                 card.runtime_config
@@ -4313,7 +4307,7 @@ mod ownership_tests {
         ];
         for configure in unsupported {
             let unsupported = card(configure);
-            assert!(!unsupported.is_systemone_serial_eligible());
+            assert!(!unsupported.supports_decisions());
             assert_ne!(enabled.mdcsum(), unsupported.mdcsum());
             let feature_off = card(|card| {
                 configure(card);
@@ -4336,14 +4330,14 @@ mod ownership_tests {
         card.runtime_config
             .runtime_data
             .insert("vllm_causal_decision_v1".into(), true.into());
-        assert!(card.is_systemone_serial_eligible());
+        assert!(card.supports_decisions());
         let checksum = card.mdcsum().to_string();
         for key in ["vllm_inference_v1_generate", "vllm_causal_decision_v1"] {
             let mut unsupported = ModelDeploymentCard::with_name_only("model");
             unsupported.worker_type = card.worker_type;
             unsupported.runtime_config = card.runtime_config.clone();
             unsupported.runtime_config.runtime_data.remove(key);
-            assert!(!unsupported.is_systemone_serial_eligible());
+            assert!(!unsupported.supports_decisions());
             assert_ne!(checksum, unsupported.mdcsum());
         }
     }
@@ -4710,5 +4704,69 @@ mod worker_type_tests {
         );
         let restored: ModelDeploymentCard = serde_json::from_value(serialized).unwrap();
         assert!(restored.indexer_identity.is_none());
+    }
+    #[test]
+    fn canonical_worker_profiles_normalize_descriptors_and_isolate_capabilities() {
+        use crate::decision::{DECISION_WORKER_V1, DecisionExecution};
+        fn card(value: serde_json::Value) -> ModelDeploymentCard {
+            let mut card = ModelDeploymentCard::with_name_only("generic-model");
+            card.model_input = ModelInput::Tokens;
+            card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+            card.runtime_config.max_num_seqs = Some(16);
+            card.runtime_config.data_parallel_size = 4;
+            card.runtime_config
+                .runtime_data
+                .insert(DECISION_WORKER_V1.into(), value);
+            card
+        }
+        let descriptor = serde_json::json!({"max_questions":8,"max_candidates":64,
+            "question_types":["Predicate","Choice"],"measured_cache_reads":false,
+            "prompt_format_version":1});
+        for input in [ModelInput::Tokens, ModelInput::Text, ModelInput::Tensor] {
+            let mut independent = card(descriptor.clone());
+            independent.model_input = input;
+            assert!(matches!(
+                independent.decision_profile(),
+                Some((DecisionExecution::WorkerCanonicalV1, _))
+            ));
+        }
+        let object = card(descriptor.clone());
+        let string = card(serde_json::json!(
+            serde_json::to_string(&descriptor).unwrap()
+        ));
+        let (execution, caps) = object.decision_profile().unwrap();
+        assert_eq!(execution, DecisionExecution::WorkerCanonicalV1);
+        assert_eq!(caps.max_candidates, 64);
+        assert!(caps.supports_choice && caps.supports_predicate && !caps.supports_score);
+        assert!(!caps.measured_cache_reads);
+        assert_eq!(object.mdcsum(), string.mdcsum());
+        let mut reordered = descriptor.clone();
+        reordered["question_types"] = serde_json::json!(["Choice", "Predicate"]);
+        assert_eq!(object.mdcsum(), card(reordered).mdcsum());
+        let mut smaller = descriptor.clone();
+        smaller["max_candidates"] = serde_json::json!(2);
+        assert_ne!(object.mdcsum(), card(smaller).mdcsum());
+        for invalid in [
+            serde_json::Value::Bool(true),
+            serde_json::json!({}),
+            {
+                let mut value = descriptor.clone();
+                value["max_questions"] = serde_json::json!(0);
+                value
+            },
+            {
+                let mut value = descriptor.clone();
+                value["unknown_field"] = serde_json::json!(true);
+                value
+            },
+        ] {
+            assert!(card(invalid).decision_profile().is_none());
+        }
+        let mut ambiguous = card(descriptor);
+        ambiguous
+            .runtime_config
+            .runtime_data
+            .insert("sglang_systemone_serial_v1".into(), true.into());
+        assert!(ambiguous.decision_profile().is_none());
     }
 }

@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-pipeline"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "In-process asynchronous engines and operator graphs"
+
+[features]
+# Preserve the original PipelineError variants for dynamo-runtime users.
+# Local operator graphs build without any transport clients by default.
+runtime-errors = ["dep:async-nats", "dep:local-ip-address", "dep:prometheus", "dep:dynamo-transports"]
+
+[dependencies]
+anyhow = { workspace = true }
+async-nats = { workspace = true, optional = true }
+async-trait = { workspace = true }
+dynamo-transports = { workspace = true, optional = true }
+either = { workspace = true }
+futures = { workspace = true }
+local-ip-address = { version = "0.6.3", optional = true }
+prometheus = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }

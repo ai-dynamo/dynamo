@@ -101,8 +101,9 @@ class DynamoRuntimeConfig(ConfigBase):
     # rank. None leaves the gate on its environment settings, unlimited by
     # default; validate() exports a set value, which the gate reads from the
     # process environment when it is created (see
-    # lib/llm/src/admission_gate.rs).
+    # lib/backends/common/src/admission_gate.rs).
     engine_request_limit: Optional[int] = None
+    max_output_tokens: Optional[int] = None
     tcp_tls_cert_path: Optional[str] = None
     tcp_tls_key_path: Optional[str] = None
     tcp_tls_ca_cert_path: Optional[str] = None
@@ -160,6 +161,9 @@ class DynamoRuntimeConfig(ConfigBase):
             os.environ["DYN_FPM_TRACE"] = "1" if self.fpm_trace else "0"
 
         self._validate_output_modalities()
+
+        if self.max_output_tokens is not None and self.max_output_tokens <= 0:
+            raise ValueError("--max-output-tokens must be a positive integer")
 
         # Fail at startup on an invalid DYN_MM_* value, not on every request.
         # Imported here: dynamo.common.http imports this configuration package.
@@ -496,6 +500,17 @@ class DynamoRuntimeArgGroup(ArgGroup):
             f"env var: {_ENGINE_REQUEST_LIMIT_ENV} (legacy alias: "
             "DYN_ENGINE_REQUEST_LIMIT) | default: unlimited; backend admission "
             "control stays disabled unless an engine limit is set",
+        )
+
+        add_argument(
+            g,
+            flag_name="--max-output-tokens",
+            env_var="DYN_OUTPUT_TOKEN_LIMIT",
+            default=None,
+            arg_type=int,
+            help="Worker-side output token ceiling for vLLM, SGLang, and "
+            "TensorRT-LLM. Smaller client budgets are honored; larger budgets "
+            "are clamped. Disabled by default.",
         )
 
         add_argument(

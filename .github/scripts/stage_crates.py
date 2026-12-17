@@ -19,7 +19,7 @@ workspace dependents are skipped with a reason, and the rest of the graph keeps
 staging; the exit code is nonzero when anything failed so the workflow can
 report loudly without blocking the release.
 
-Non-publishable members (the python/c bindings, example binaries) are excluded by
+Non-publishable members (the python bindings, example binaries) are excluded by
 manifest-path; anything with `publish = false` is excluded too.
 """
 from __future__ import annotations
@@ -36,7 +36,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-# Manifest-path substrings whose crates are never published: python/C bindings,
+# Manifest-path substrings whose crates are never published: python bindings,
 # example binaries, and deploy/ components — deployable binaries/services (e.g. the
 # inference-gateway ext-proc) that are not library crates consumers pull from the
 # registry, and whose build scripts (envoy/protoc codegen) aren't wired up here.
