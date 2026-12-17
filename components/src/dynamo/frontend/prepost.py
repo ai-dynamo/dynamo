@@ -56,6 +56,10 @@ from dynamo.common.utils.structural_tag import (
 )
 from dynamo.llm.exceptions import InvalidArgument
 
+from .prompt_token_ids import (
+    apply_kimi_k3_tool_result_indices,
+    truncate_prompt_token_ids,
+)
 from .responses_history import responses_history_template, responses_tools_request
 from .structural_tag_policy import (
     ToolChoiceKind,
@@ -67,7 +71,7 @@ from .thinking import (
     apply_default_thinking_mode_to_template_kwargs,
     glm_prompt_reasoning_open,
 )
-from .utils import legacy_guided_decoding
+from .utils import PreprocessError, legacy_guided_decoding
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -836,6 +840,31 @@ def _response_format_after_reasoning(
     }
 
 
+def _resolve_vllm_chat_template(
+    tokenizer: TokenizerLike,
+    chat_template: str | None,
+    tools: list[dict[str, Any]] | None,
+    *,
+    model_config: ModelConfig | None,
+) -> str | None:
+    """Resolve vLLM's Jinja chat template, or None for a native renderer.
+
+    Tokenizers without a ``chat_template`` attribute (Mistral, Ergo) render
+    messages themselves and have no Jinja template; ``resolve_chat_template``
+    expects a Hugging Face tokenizer.
+    """
+    if not hasattr(tokenizer, "chat_template"):
+        return None
+    if model_config is None and chat_template is None:
+        try:
+            return tokenizer.get_chat_template(None, tools=tools)
+        except Exception:
+            return None
+    return resolve_chat_template(
+        tokenizer, chat_template, tools, model_config=model_config
+    )
+
+
 def _prepare_request(
     request: dict[str, Any] | ChatCompletionRequest,
     *,
@@ -875,7 +904,7 @@ def _prepare_request(
     ):
         # Resolve using the legacy function view so variant/override precedence
         # is unchanged, then switch the whole in-process view together.
-        resolved_responses_template = resolve_chat_template(
+        resolved_responses_template = _resolve_vllm_chat_template(
             tokenizer,
             request.get("chat_template"),
             request.get("tools"),
@@ -1007,7 +1036,7 @@ def _prepare_request(
         resolved_responses_template or request_for_sampling.chat_template,
         request.get("responses_history_phases") if isinstance(request, dict) else None,
         lambda: resolved_responses_template
-        or resolve_chat_template(
+        or _resolve_vllm_chat_template(
             tokenizer,
             request_for_sampling.chat_template,
             tool_dicts,
@@ -1109,6 +1138,25 @@ async def preprocess_chat_request(
         and adjusted_structured_guidance != client_structured_guidance
         else None
     )
+    positional_history = (
+        request.get("positional_tool_history")
+        if isinstance(request, dict)
+        and getattr(tokenizer, "chat_template", None) is None
+        and chat_params.chat_template is None
+        else None
+    )
+    result_indices = (
+        request.get("positional_tool_result_indices")
+        if positional_history is not None
+        else None
+    )
+    if positional_history is not None:
+        messages = positional_history
+    if result_indices:
+        # Correct indices against the full history before shortening the prompt.
+        truncation = chat_params.chat_template_kwargs.get("truncation")
+        chat_params.chat_template_kwargs["truncation"] = False
+
     # Render first: whether generation starts inside a reasoning block depends
     # on the rendered prompt (e.g. a template that ends the generation prompt
     # with an open think tag), and the tool-call grammar must match it.
@@ -1123,6 +1171,22 @@ async def preprocess_chat_request(
             add_special_tokens=request_for_sampling.add_special_tokens,
         )
         tokens = list(encoded.input_ids)
+
+    if result_indices:
+        try:
+            tokens = apply_kimi_k3_tool_result_indices(
+                tokenizer,
+                tokens,
+                result_indices,
+                result_count=sum(message.get("role") == "tool" for message in messages),
+            )
+        except PreprocessError as exc:
+            raise InvalidArgument(str(exc)) from exc
+        tokens = truncate_prompt_token_ids(
+            tokenizer,
+            tokens,
+            {**chat_params.chat_template_kwargs, "truncation": truncation},
+        )
 
     tool_guided_decoding = build_tool_call_guided_decoding(
         request_for_sampling,

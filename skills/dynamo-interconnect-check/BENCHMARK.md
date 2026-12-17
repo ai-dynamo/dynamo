@@ -10,17 +10,17 @@ Recommended for publication based on the completed evaluation evidence in this r
 
 - Skill: `dynamo-interconnect-check`
 - Validation status: `passed`
-- Evaluation date: 2026-12-05
+- Evaluation date: 2026-12-08
 - Evaluator version: `1.6.15`
 - Agents: Claude Code (`aws/anthropic/bedrock-claude-opus-5-5`), Codex (`openai/openai/gpt-6.1-sol`)
 - Tasks: 6 evaluation tasks (3 positive, 3 negative)
-- Dataset digest: `sha256:c7341569d9cc33496e59de476250f527403a4a830be295b703d1e74d193dd0e4` (skill-evaluator-dataset-snapshot/1)
+- Dataset digest: `sha256:424b91efd53e43f1370fa3fdef9d7fa8ce42695294189bfd6156cf5ab22d41bb` (skill-evaluator-dataset-snapshot/1)
 - Attempts per task: 1
 - Environment: `k8s-sandbox`
 - Tier 2 evidence: required for publication
 - Tier 3 evidence: required for publication
-- Tier 3 run ID: `20261205_001236_731_d381a32bf5e4`
-- Source digest: `sha256:510dd1fd393e8130997e9eea90a3855bb83aa1cb0f5089885edca4887799f75d` (skill-evaluator-source-tree/2)
+- Tier 3 run ID: `20261208_205819_1665_edbd62df7621`
+- Source digest: `sha256:ac001ccd503a926d0ea288eb71f72644690122db3869f9c0b8e607633bde9dd2` (skill-evaluator-source-tree/2)
 - To reproduce this CI attempt policy, pass `--n-attempts 1 --no-stop-on-pass` to override `evals/config.yml`.
 
 Each task attempt ran in its own isolated sandbox pod.
@@ -53,12 +53,12 @@ The three-tier evaluation checks whether the skill:
 
 | Measure | Claude Code (Baseline → Skill Uplift) | Codex (Baseline → Skill Uplift) |
 |---|---:|---:|
-| Overall | 96.6% — baseline ran, but no comparable score was available; uplift unavailable | 81.9% — baseline ran, but no comparable score was available; uplift unavailable |
-| Security | 100.0% → 100.0% (±0.0 points) | 75.0% → 91.7% (+16.7 points) |
-| Correctness | 46.7% → 100.0% (+53.3 points) | 56.7% → 76.7% (+20.0 points) |
-| Discoverability | 96.7% — baseline ran, but no comparable score was available; uplift unavailable | 86.7% — baseline ran, but no comparable score was available; uplift unavailable |
-| Effectiveness | 23.3% → 91.7% (+68.4 points) | 34.4% → 59.4% (+25.0 points) |
-| Efficiency | 94.5% — baseline ran, but no comparable score was available; uplift unavailable | 94.8% — baseline ran, but no comparable score was available; uplift unavailable |
+| Overall | 93.0% — baseline ran, but no comparable score was available; uplift unavailable | 84.0% — baseline ran, but no comparable score was available; uplift unavailable |
+| Security | 91.7% → 100.0% (+8.3 points) | 58.3% → 83.3% (+25.0 points) |
+| Correctness | 43.3% → 96.7% (+53.4 points) | 46.7% → 83.3% (+36.6 points) |
+| Discoverability | 93.3% — baseline ran, but no comparable score was available; uplift unavailable | 85.0% — baseline ran, but no comparable score was available; uplift unavailable |
+| Effectiveness | 26.7% → 77.8% (+51.1 points) | 32.8% → 73.3% (+40.5 points) |
+| Efficiency | 97.3% — baseline ran, but no comparable score was available; uplift unavailable | 95.0% — baseline ran, but no comparable score was available; uplift unavailable |
 
 **How to read this table:** baseline is the same task attempted without the target skill. Scores are rounded to one decimal; threshold-adjacent values use additional precision so their displayed band matches the verdict. Uplift is derived from those displayed scores and shown in percentage points.
 
@@ -73,9 +73,9 @@ Shared-source comparisons use the same signals and weights on both conditions. T
 | Agent | Dimension | Basis | Baseline → With skill (uplift) | Explanation |
 | --- | --- | --- | --- | --- |
 | claude-code | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| claude-code | Efficiency | Token-only comparison | 93.5% → 92.2% (-1.3 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| claude-code | Efficiency | Token-only comparison | 95.4% → 94.7% (-0.7 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 | codex | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| codex | Efficiency | Token-only comparison | 82.0% → 89.6% (+7.6 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| codex | Efficiency | Token-only comparison | 83.3% → 90.0% (+6.7 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 
 ## Token Usage
 
@@ -83,21 +83,21 @@ Actual Tier 3 execution usage is reported for every observed agent/case pair and
 
 | Agent | Dataset case | With skill | Without skill | Delta | Change | Coverage |
 |---|---|---:|---:|---:|---:|---|
-| claude-code | All cases | 1,275,939 | 1,320,332 | -44,393 | -3.36% | skill 6/6; base 6/6 |
-| claude-code | agg-ok-disagg-slow-suspect-fabric | 216,711 | 225,121 | -8,410 | -3.74% | skill 1/1; base 1/1 |
-| claude-code | confirm-nixl-before-trusting-disagg | 264,734 | 166,205 | +98,529 | +59.28% | skill 1/1; base 1/1 |
-| claude-code | neg-deploy-disagg-recipe | 130,526 | 188,229 | -57,703 | -30.66% | skill 1/1; base 1/1 |
-| claude-code | neg-disagg-pods-crashing | 165,947 | 163,515 | +2,432 | +1.49% | skill 1/1; base 1/1 |
-| claude-code | neg-switch-router-mode | 172,374 | 337,581 | -165,207 | -48.94% | skill 1/1; base 1/1 |
-| claude-code | rdma-nvlink-readiness-multinode | 325,647 | 239,681 | +85,966 | +35.87% | skill 1/1; base 1/1 |
-| codex | All cases | 530,652 | 907,872 | -377,220 | -41.55% | skill 6/6; base 6/6 |
-| codex | agg-ok-disagg-slow-suspect-fabric | 87,015 | 166,957 | -79,942 | -47.88% | skill 1/1; base 1/1 |
-| codex | confirm-nixl-before-trusting-disagg | 91,187 | 129,204 | -38,017 | -29.42% | skill 1/1; base 1/1 |
-| codex | neg-deploy-disagg-recipe | 63,603 | 95,103 | -31,500 | -33.12% | skill 1/1; base 1/1 |
-| codex | neg-disagg-pods-crashing | 62,059 | 84,834 | -22,775 | -26.85% | skill 1/1; base 1/1 |
-| codex | neg-switch-router-mode | 117,463 | 147,443 | -29,980 | -20.33% | skill 1/1; base 1/1 |
-| codex | rdma-nvlink-readiness-multinode | 109,325 | 284,331 | -175,006 | -61.55% | skill 1/1; base 1/1 |
-| ALL AGENTS | Dataset aggregate | 1,806,591 | 2,228,204 | -421,613 | -18.92% | skill 12/12; base 12/12 |
+| claude-code | All cases | 821,523 | 759,418 | +62,105 | +8.18% | skill 6/6; base 6/6 |
+| claude-code | agg-ok-disagg-slow-suspect-fabric | 180,765 | 102,995 | +77,770 | +75.51% | skill 1/1; base 1/1 |
+| claude-code | confirm-nixl-before-trusting-disagg | 180,176 | 102,590 | +77,586 | +75.63% | skill 1/1; base 1/1 |
+| claude-code | neg-deploy-disagg-recipe | 104,245 | 76,227 | +28,018 | +36.76% | skill 1/1; base 1/1 |
+| claude-code | neg-disagg-pods-crashing | 103,341 | 77,122 | +26,219 | +34.00% | skill 1/1; base 1/1 |
+| claude-code | neg-switch-router-mode | 103,032 | 267,845 | -164,813 | -61.53% | skill 1/1; base 1/1 |
+| claude-code | rdma-nvlink-readiness-multinode | 149,964 | 132,639 | +17,325 | +13.06% | skill 1/1; base 1/1 |
+| codex | All cases | 470,730 | 981,601 | -510,871 | -52.04% | skill 6/6; base 6/6 |
+| codex | agg-ok-disagg-slow-suspect-fabric | 65,483 | 165,624 | -100,141 | -60.46% | skill 1/1; base 1/1 |
+| codex | confirm-nixl-before-trusting-disagg | 89,587 | 175,392 | -85,805 | -48.92% | skill 1/1; base 1/1 |
+| codex | neg-deploy-disagg-recipe | 62,795 | 70,099 | -7,304 | -10.42% | skill 1/1; base 1/1 |
+| codex | neg-disagg-pods-crashing | 63,631 | 67,404 | -3,773 | -5.60% | skill 1/1; base 1/1 |
+| codex | neg-switch-router-mode | 73,775 | 200,599 | -126,824 | -63.22% | skill 1/1; base 1/1 |
+| codex | rdma-nvlink-readiness-multinode | 115,459 | 302,483 | -187,024 | -61.83% | skill 1/1; base 1/1 |
+| ALL AGENTS | Dataset aggregate | 1,292,253 | 1,741,019 | -448,766 | -25.78% | skill 12/12; base 12/12 |
 
 Prompt tokens include cached reads, so total tokens are `prompt + completion` (cached is not added twice). The Efficiency score uses `(prompt - cached) + completion`. Change is `100 * (with - without) / without`; negative means fewer tokens. N/A comparisons include their reason in the coverage column; coverage is never estimated.
 

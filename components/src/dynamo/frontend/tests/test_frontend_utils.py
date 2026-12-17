@@ -31,13 +31,16 @@ class TestMakeBackendError:  # FRONTEND.8 — BackendError construction
         assert err["error"]["message"] == "image load failed: 403"
         assert err["error"]["type"] == "backend_error"
 
-    def test_none_message_uses_fallback(self):
-        resp = {"status": "error", "message": None}
-        err = make_backend_error(resp)
-        assert err["error"]["message"] == "unknown backend error"
-
-    def test_missing_message_uses_fallback(self):
-        resp = {"status": "error"}
+    @pytest.mark.parametrize(
+        "resp",
+        [
+            {"status": "error", "message": None},
+            {"status": "error"},
+            {"status": "error", "message": ""},
+        ],
+        ids=["none_message", "missing_message", "empty_string_message"],
+    )
+    def test_missing_or_empty_message_uses_fallback(self, resp):
         err = make_backend_error(resp)
         assert err["error"]["message"] == "unknown backend error"
 
@@ -76,11 +79,6 @@ class TestValidateLegacyGuidedDecodingConstraints:
         # caller who believes it constrained the output.
         with pytest.raises(InvalidArgument, match="guided_choice must be a list"):
             validate_legacy_guided_decoding_constraints({"guided_choice": choice})
-
-    def test_empty_string_message_uses_fallback(self):
-        resp = {"status": "error", "message": ""}
-        err = make_backend_error(resp)
-        assert err["error"]["message"] == "unknown backend error"
 
 
 class TestResolveChatTemplate:
