@@ -490,6 +490,108 @@ async fn teardown_with_live_clients<F: WireFixture>() -> (Outputs, Vec<u32>) {
 }
 
 #[tokio::test]
+async fn sglang_managed_admission_tracks_every_local_rank() {
+    use dynamo_backend_common::admission::AdmissionIdentity;
+    use dynamo_backend_common::serving::{EngineServingState, EngineServingStates};
+    use dynamo_sglang::SglangEngine;
+
+    async fn observe(
+        states: &mut EngineServingStates,
+        matches: impl Fn(&EngineServingState) -> bool,
+    ) -> EngineServingState {
+        bounded(
+            "SGLang observation",
+            states.wait_for(|s| s.as_ref().is_some_and(&matches)),
+        )
+        .await
+        .unwrap()
+        .clone()
+        .unwrap()
+    }
+
+    let mut ranks = sglang_fixture::Fixture::start_node(
+        Controller::default(),
+        FixtureConfig::default(),
+        sglang_fixture::NodeConfig::listeners(2),
+    )
+    .await;
+    for rank in &ranks {
+        rank.set_health(Some(false));
+    }
+    let args = <dynamo_sglang_sidecar::args::Args as clap::Parser>::try_parse_from([
+        "sidecar",
+        "--grpc-endpoint",
+        &ranks[0].endpoint(),
+        "--controller-managed",
+        "--grpc-retry-interval-secs",
+        "1",
+    ])
+    .unwrap();
+    let (engine, worker) = SglangEngine::connect(args.engine_options()).await.unwrap();
+    assert!(worker.controller_managed);
+    bounded("start paused", engine.start(0)).await.unwrap();
+    let mut states = engine.serving_states().unwrap();
+    let paused = observe(&mut states, |_| true).await;
+    assert!(!paused.ready);
+
+    let set_version = |rank: usize, version: Option<&str>| {
+        ranks[rank]
+            .weights
+            .send(Ok(version.map(str::to_owned)))
+            .unwrap();
+    };
+    set_version(0, Some("42"));
+    set_version(1, Some("41"));
+    let mixed = observe(&mut states, |s| s.revision >= paused.revision + 2).await;
+    assert!(!mixed.ready && mixed.weight_version.is_none());
+    set_version(1, Some("42"));
+    let ready = observe(&mut states, |s| s.ready).await;
+    let mut expected = AdmissionIdentity {
+        engine_instance_id: ready.instance_id,
+        observation_epoch: ready.observation_epoch,
+        weight_version: "42".into(),
+    };
+    engine.verify_serving_admission(&expected).await.unwrap();
+
+    // Change only what a new subscription sees, leaving the live stream at 42.
+    ranks[1].weights.send_if_modified(|label| {
+        *label = Ok(Some("43".into()));
+        false
+    });
+    assert!(engine.verify_serving_admission(&expected).await.is_err());
+    assert!(states.borrow().as_ref().unwrap().ready);
+
+    set_version(1, None);
+    observe(&mut states, |s| !s.ready).await;
+    set_version(1, Some("42"));
+    let resumed = observe(&mut states, |s| s.ready).await;
+    assert_ne!(resumed.observation_epoch, expected.observation_epoch);
+    expected.observation_epoch = resumed.observation_epoch;
+    engine.verify_serving_admission(&expected).await.unwrap();
+
+    ranks[1]
+        .weights
+        .send(Err(tonic_v14::Status::unavailable("lost stream")))
+        .unwrap();
+    bounded("withdraw on loss", states.wait_for(Option::is_none))
+        .await
+        .unwrap();
+    set_version(1, Some("42"));
+    let reconnected = observe(&mut states, |s| s.ready).await;
+    assert_ne!(reconnected.observation_epoch, expected.observation_epoch);
+    assert!(engine.verify_serving_admission(&expected).await.is_err());
+    engine.begin_shutdown().await;
+    bounded("stop watching", states.wait_for(|_| false))
+        .await
+        .unwrap_err();
+    engine.cleanup().await.unwrap();
+    drop(engine);
+    for rank in &mut ranks {
+        rank.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn sglang_shutdown_releases_pending_health_check() {
     use dynamo_sglang::proto::{HealthCheckRequest, sglang_service_client::SglangServiceClient};
 
