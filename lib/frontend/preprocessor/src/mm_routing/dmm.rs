@@ -507,7 +507,10 @@ fn text_ids(encoding: anyhow::Result<Encoding>, text: &str) -> dynamo_multimodal
 pub(crate) mod tests {
     use super::*;
     use crate::mm_routing::image::resolve_exact_routing_image_token_id;
-    use crate::{MmRoutingEntry, OpenAIPreprocessor};
+    use crate::{
+        ImageRoutingInputs, MmImageEntry, MmRoutingEntry, OpenAIPreprocessor,
+        RoutingImageDimensionPolicy,
+    };
     use dynamo_model_card::checked_file::CheckedFile;
     use dynamo_model_card::model_card::{ModelDeploymentCard, ModelInfoType};
     use dynamo_tokenizers::traits::DecodeResult;
@@ -1132,6 +1135,301 @@ pub(crate) mod tests {
                     .image_parts(&[7, 8], &sizes[..1], 16384, &RoutingTestTokenizer)
                     .is_err()
             );
+        }
+    }
+
+    /// One number for a routing token sequence, so a test can pin it.
+    fn routing_digest(tokens: &[TokenIdType]) -> u64 {
+        let bytes: Vec<u8> = tokens.iter().flat_map(|id| id.to_le_bytes()).collect();
+        xxhash_rust::xxh3::xxh3_64(&bytes)
+    }
+
+    const PARITY_SIZES: [(u32, u32); 3] = [(1920, 1080), (448, 448), (13, 15)];
+
+    fn parity_images(count: usize) -> Vec<MmImageEntry> {
+        (0..count)
+            .map(|image| MmImageEntry {
+                mm_hash: 0x1234_5678_9abc_def0 + 0x1111 * image as u64,
+                width: PARITY_SIZES[image].0,
+                height: PARITY_SIZES[image].1,
+            })
+            .collect()
+    }
+
+    /// The routing tokens of an image-only request: their length and digest.
+    fn parity_expand(
+        counter: &ImageRoutingProcessor,
+        placeholder: TokenIdType,
+        prepend_bos: Option<TokenIdType>,
+        images: &[MmImageEntry],
+        prompt: &[TokenIdType],
+    ) -> Option<(usize, u64)> {
+        let (tokens, expanded_prompt_len) = ImageRoutingInputs {
+            tokenizer: &RoutingTestTokenizer,
+            counter,
+            image_token_id: placeholder,
+            prepend_bos,
+            context_length: 16384,
+            block_size: 16,
+            dimension_policy: RoutingImageDimensionPolicy::Encoded,
+        }
+        .expand(images, prompt)?;
+        assert_eq!(expanded_prompt_len, tokens.len());
+        Some((tokens.len(), routing_digest(&tokens)))
+    }
+
+    /// Pins the routing tokens that the image writer gives each routed family
+    /// for one, two and three images, with and without a BOS id. The values
+    /// were recorded from the writer that this crate had before it took
+    /// `dynamo-multimodal`'s `apply_layout`, so a change here changes routing.
+    #[test]
+    fn image_routing_tokens_are_pinned_for_each_family() {
+        let nemotron = tempfile::tempdir().unwrap();
+        write_nemotron_omni_configs(nemotron.path());
+        let (qwen, kimi_k25, kimi_k3, glm, inkling2) = (
+            qwen3_vl_model_dir(),
+            kimi_k25_model_dir(),
+            kimi_k3_model_dir("kimi_k3"),
+            glm5_next_model_dir(),
+            inkling2_model_dir("inkling2_loop", false),
+        );
+        type Pinned = [Option<(usize, u64)>; 8];
+        let cases: [(&str, &Path, TokenIdType, Pinned); 6] = [
+            (
+                "qwen3_vl",
+                qwen.path(),
+                151655,
+                [
+                    Some((2042, 0x1a89984c031cbd8e)),
+                    Some((2043, 0x557a136351df0d2c)),
+                    Some((2239, 0x6c8cafd75b8652dc)),
+                    Some((2240, 0x4d5d50aa2d7c73a0)),
+                    Some((2312, 0x1ec6cd18913a8559)),
+                    Some((2313, 0xb46bba68171dfadc)),
+                    None,
+                    None,
+                ],
+            ),
+            (
+                "kimi_k25",
+                kimi_k25.path(),
+                163605,
+                [
+                    Some((2693, 0xa45c3a7430e96f5)),
+                    Some((2694, 0x88bd4ae626d747cc)),
+                    Some((2950, 0xefbbd215abc54ea0)),
+                    Some((2951, 0xfc016488cc7b5b4)),
+                    Some((2952, 0x3c7eea2e56758c7b)),
+                    Some((2953, 0xc11f2fca1d47420)),
+                    None,
+                    None,
+                ],
+            ),
+            (
+                "kimi_k3",
+                kimi_k3.path(),
+                163605,
+                [
+                    Some((2711, 0x6515a7a47a44ebb3)),
+                    Some((2712, 0x290685484115c2ab)),
+                    Some((2984, 0xae46409e71b1c143)),
+                    Some((2985, 0xec1ce641734aeaeb)),
+                    Some((3000, 0x40390929aad64188)),
+                    Some((3001, 0xce3e3f840b8104a)),
+                    Some((2983, 0x48cf13a21d0be1b8)),
+                    Some((2984, 0x6cc59d6f6711a4ff)),
+                ],
+            ),
+            (
+                "glm5_next",
+                glm.path(),
+                154854,
+                [
+                    Some((2693, 0xa45c3a7430e96f5)),
+                    Some((2694, 0x88bd4ae626d747cc)),
+                    Some((2950, 0xefbbd215abc54ea0)),
+                    Some((2951, 0xfc016488cc7b5b4)),
+                    Some((2971, 0xa04c648464d4ae67)),
+                    Some((2972, 0x79770c178d94f07b)),
+                    None,
+                    None,
+                ],
+            ),
+            (
+                "nemotron_nano_omni",
+                nemotron.path(),
+                18,
+                [
+                    Some((2044, 0x19a5613ad211f68f)),
+                    Some((2045, 0x69167aed10b86b9)),
+                    Some((2303, 0x1fb267668308593e)),
+                    Some((2304, 0xb62cce7c8380c837)),
+                    Some((2562, 0x775f38b648ea56f5)),
+                    Some((2563, 0xb45c2df3472fd404)),
+                    Some((2302, 0x7007950c7717e0df)),
+                    Some((2303, 0x86d4ea288703fee)),
+                ],
+            ),
+            (
+                "inkling2",
+                inkling2.path(),
+                200054,
+                [
+                    Some((1298, 0x27571e0c73e1ce4)),
+                    Some((1299, 0xd63987e985ce89e7)),
+                    Some((1443, 0x821f2d47a8a72f2c)),
+                    Some((1444, 0x53f21f3e76dc5a65)),
+                    Some((1445, 0xec9bb756ca035ac3)),
+                    Some((1446, 0xc301749f42b6cd56)),
+                    None,
+                    None,
+                ],
+            ),
+        ];
+        for (name, dir, placeholder, pinned) in cases {
+            let counter = counter(dir);
+            let mut routed = Vec::new();
+            for count in 1..=3 {
+                // 7 <image> 8 <image> 9 <image> 10
+                let mut prompt = vec![7];
+                for image in 0..count {
+                    prompt.extend([placeholder, 8 + image as TokenIdType]);
+                }
+                for prepend_bos in [None, Some(1)] {
+                    routed.push(parity_expand(
+                        &counter,
+                        placeholder,
+                        prepend_bos,
+                        &parity_images(count),
+                        &prompt,
+                    ));
+                }
+            }
+            // Two placeholders in a row. A family whose images are bare feature
+            // runs is refused; one that wraps each image is routed.
+            for prepend_bos in [None, Some(1)] {
+                routed.push(parity_expand(
+                    &counter,
+                    placeholder,
+                    prepend_bos,
+                    &parity_images(2),
+                    &[7, placeholder, placeholder, 8],
+                ));
+            }
+            assert_eq!(routed, pinned, "{name}");
+        }
+    }
+
+    /// As `image_routing_tokens_are_pinned_for_each_family`, for a request that
+    /// also holds a video: each image is then a tracked replacement. Kimi-K3 is
+    /// the family here whose image holds fixed ids around its feature run (the
+    /// size header before it, `<|media_end|>` after it), so its replacement is
+    /// more than the features. Nemotron is absent: a request that mixes its
+    /// images with a video gets no exact routing.
+    #[test]
+    fn mixed_media_routing_tokens_are_pinned_for_each_family() {
+        let (qwen, kimi_k25, kimi_k3, glm, inkling2) = (
+            qwen3_vl_model_dir(),
+            kimi_k25_model_dir(),
+            kimi_k3_model_dir("kimi_k3"),
+            glm5_next_model_dir(),
+            inkling2_model_dir("inkling2_loop", false),
+        );
+        type Pinned = [Option<(usize, u64, usize)>; 2];
+        let cases: [(&str, &Path, TokenIdType, Pinned); 5] = [
+            (
+                "qwen3_vl",
+                qwen.path(),
+                151655,
+                [
+                    Some((2246, 0xcc2f64da3463664d, 0)),
+                    Some((2247, 0x4f4d5c92710832a2, 1)),
+                ],
+            ),
+            (
+                "kimi_k25",
+                kimi_k25.path(),
+                163605,
+                [
+                    Some((2957, 0x1168b92345684da6, 0)),
+                    Some((2958, 0xef2fbb35aa194be, 0)),
+                ],
+            ),
+            (
+                "kimi_k3",
+                kimi_k3.path(),
+                163605,
+                [
+                    Some((2991, 0xeedadb6b51e19723, 2)),
+                    Some((2992, 0x5cbe17e1ac51e3a5, 2)),
+                ],
+            ),
+            (
+                "glm5_next",
+                glm.path(),
+                154854,
+                [
+                    Some((2957, 0x1168b92345684da6, 0)),
+                    Some((2958, 0xef2fbb35aa194be, 0)),
+                ],
+            ),
+            (
+                "inkling2",
+                inkling2.path(),
+                200054,
+                [
+                    Some((1450, 0xeb5f91ea4fc6685c, 0)),
+                    Some((1451, 0xb32da20fe96b668e, 0)),
+                ],
+            ),
+        ];
+        // A video placeholder that no family above reads as its own.
+        const VIDEO: TokenIdType = 900_001;
+        for (name, dir, placeholder, pinned) in cases {
+            let mdc = ModelDeploymentCard::load_from_disk(
+                "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+                None,
+            )
+            .unwrap();
+            let mut preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
+            let preprocessor = Arc::get_mut(&mut preprocessor).unwrap();
+            preprocessor.image_token_counter = Some(counter(dir));
+            preprocessor.routing_image_token_id = Some(placeholder);
+            preprocessor.kv_cache_block_size = 16;
+            // Kimi-K3 encodes its size header with the host tokenizer. The
+            // other families do not read it.
+            preprocessor.tokenizer = Arc::new(RoutingTestTokenizer);
+            let images = parity_images(2);
+            let image = |image: &MmImageEntry| MmRoutingEntry::Image {
+                mm_hash: image.mm_hash,
+                width: image.width,
+                height: image.height,
+            };
+            let entries = [
+                image(&images[0]),
+                MmRoutingEntry::Video {
+                    mm_hash: 0x0fed_cba9_8765_4321,
+                    placeholder_token_id: VIDEO,
+                    event_video_token_id: Some(VIDEO),
+                    target_tokens: vec![VIDEO],
+                    replacement_tokens: vec![11, 12, VIDEO, VIDEO, VIDEO, 13],
+                },
+                image(&images[1]),
+            ];
+            let prompt = [7, placeholder, 8, VIDEO, 9, placeholder, 10];
+            let mut routed = Vec::new();
+            for prepend_bos in [None, Some(1)] {
+                preprocessor.routing_prepend_bos = prepend_bos;
+                let info = preprocessor.build_mm_exact_routing_info(&entries, &prompt);
+                routed.push(info.map(|info| {
+                    (
+                        info.expanded_prompt_len,
+                        routing_digest(&info.routing_token_ids),
+                        info.block_mm_infos.iter().flatten().count(),
+                    )
+                }));
+            }
+            assert_eq!(routed, pinned, "{name}");
         }
     }
 
