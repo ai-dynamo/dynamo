@@ -169,25 +169,22 @@ def _media_io_kwargs(request: dict, modality: str) -> dict:
     return modality_kwargs
 
 
-def _request_background(request: dict) -> tuple[int, int, int] | None:
-    """The colour that media_io_kwargs['image'] pastes transparency on.
+_WHITE = (255, 255, 255)
 
-    Checked as vLLM checks it. None means white, the default. The worker
-    supports no image_mode other than RGB, so it rejects any other.
+
+def _image_background(image_kwargs: dict) -> tuple[int, int, int]:
+    """The colour these image media_io_kwargs paste transparency on.
+
+    Checked as vLLM checks it, so it raises TypeError or ValueError for
+    options vLLM rejects. The worker supports no image_mode other than RGB,
+    so it rejects any other with ValueError.
     """
-    image_kwargs = _media_io_kwargs(request, "image")
-    if not image_kwargs:
-        return None
-    try:
-        image_io = ImageMediaIO(
-            **({"image_mode": "RGB"} | image_kwargs), decoded_budget=None
-        )
-    except (TypeError, ValueError) as exc:
-        raise InvalidArgument(f"media_io_kwargs['image']: {exc}") from exc
+    image_io = ImageMediaIO(
+        **({"image_mode": "RGB"} | image_kwargs), decoded_budget=None
+    )
     if image_io.image_mode != "RGB":
-        raise InvalidArgument("media_io_kwargs['image']['image_mode'] must be 'RGB'")
-    background = image_io.rgba_background_color
-    return None if background == (255, 255, 255) else background
+        raise ValueError("image_mode must be 'RGB'")
+    return image_io.rgba_background_color
 
 
 def _build_user_mm_uuids(
@@ -433,11 +430,26 @@ class VllmMultimodalRequestProcessor:
             getattr(engine_client, "vllm_config", None), "model_config", None
         )
         hf_config = getattr(model_config, "hf_config", None)
-        to_rgb = (
-            inkling2_rgb
-            if getattr(hf_config, "model_type", None) in INKLING2_MODEL_TYPES
-            else vllm_rgb
-        )
+        # The server's --media-io-kwargs image options. vLLM merges request
+        # options over them, so the worker does too.
+        multimodal_config = getattr(model_config, "multimodal_config", None)
+        self._server_image_kwargs: dict[str, Any] = (
+            getattr(multimodal_config, "media_io_kwargs", None) or {}
+        ).get("image", {})
+        try:
+            self._server_background = _image_background(self._server_image_kwargs)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"--media-io-kwargs['image']: {exc}") from exc
+        # The server colour is the loader's own conversion, so its decoded-image
+        # cache still serves requests that set no colour. A configured colour
+        # wins over the Inkling 2 checkerboard, as in DynamoMediaConnector.
+        to_rgb: Any
+        if self._server_background != _WHITE:
+            to_rgb = functools.partial(vllm_rgb, background=self._server_background)
+        elif getattr(hf_config, "model_type", None) in INKLING2_MODEL_TYPES:
+            to_rgb = inkling2_rgb
+        else:
+            to_rgb = vllm_rgb
         self.image_loader = image_loader or ImageLoader(
             enable_frontend_decoding=enable_frontend_decoding, to_rgb=to_rgb
         )
@@ -471,6 +483,22 @@ class VllmMultimodalRequestProcessor:
                 )
             )
         self.use_unified_vision_chunk = use_unified_vision_chunk
+
+    def _request_background(self, request: dict) -> tuple[int, int, int]:
+        """The colour the request's images paste transparency on.
+
+        The request's media_io_kwargs['image'] merged over the server's, as
+        vLLM merges them. A request that makes the options invalid gets
+        InvalidArgument.
+        """
+        request_kwargs = _media_io_kwargs(request, "image")
+        if not request_kwargs:
+            return self._server_background
+        merged = ImageMediaIO.merge_kwargs(self._server_image_kwargs, request_kwargs)
+        try:
+            return _image_background(merged)
+        except (TypeError, ValueError) as exc:
+            raise InvalidArgument(f"media_io_kwargs['image']: {exc}") from exc
 
     def _kimi_k3_pad_expansion(self) -> Optional[tuple[int, list[int]]]:
         """Return the structural-pad mapping for Kimi K3.
@@ -808,10 +836,11 @@ class VllmMultimodalRequestProcessor:
 
             vllm_mm_data: dict[str, Any] = {}
             image_items = mm_map.get(IMAGE_URL_KEY, [])
-            background = _request_background(request) if image_items else None
+            background = self._request_background(request) if image_items else _WHITE
+            # The loader's own conversion already uses the server colour.
             image_to_rgb = (
                 None
-                if background is None
+                if background == self._server_background
                 else functools.partial(vllm_rgb, background=background)
             )
 
@@ -821,8 +850,10 @@ class VllmMultimodalRequestProcessor:
             # requests preserve all of their inputs.
             if self.embedding_loader is not None:
                 image_items_for_encoder: list[Any] = []
-                # The encode worker gets no media_io_kwargs.
-                supported = background is None
+                # The encode worker gets no media_io_kwargs, so it can only
+                # serve white, whether the colour comes from the server or
+                # the request.
+                supported = background == _WHITE
                 for item in image_items:
                     if isinstance(item, dict) and UUID_ONLY_VARIANT_KEY in item:
                         supported = False
@@ -1218,11 +1249,15 @@ class VllmMultimodalRequestProcessor:
             prompt_kwargs["mm_processor_kwargs"] = mm_processor_kwargs
         raw_mm_data = request.get("multi_modal_data") or {}
         background = (
-            _request_background(request) if raw_mm_data.get(IMAGE_URL_KEY) else None
+            self._request_background(request)
+            if raw_mm_data.get(IMAGE_URL_KEY)
+            else _WHITE
         )
-        if background is not None:
+        if background != _WHITE:
             # vLLM hashes media_io_kwargs with each item, so a cached item
             # with another background is not reused under the same UUID.
+            # vLLM does not merge server options into a TokensPrompt, so the
+            # merged colour goes here even when only the server sets it.
             prompt_kwargs["media_io_kwargs"] = {
                 "image": {"rgba_background_color": list(background)}
             }
