@@ -487,6 +487,10 @@ impl SharedTcpServer {
     }
 
     pub async fn remove_handler(&self, endpoint_path: &str, endpoint_name: &str) {
+        let _ = self.remove_and_drain(endpoint_path, endpoint_name).await;
+    }
+
+    async fn remove_and_drain(&self, endpoint_path: &str, endpoint_name: &str) -> Result<()> {
         if let Some((_, handler)) = self.handlers.remove(endpoint_path) {
             handler
                 .system_health
@@ -498,14 +502,19 @@ impl SharedTcpServer {
                 "Unregistered TCP endpoint handler"
             );
 
-            super::drain_inflight(
+            let remaining = super::drain_inflight(
                 handler.inflight.clone(),
                 handler.notify.clone(),
                 endpoint_name,
                 crate::runtime::graceful_shutdown_timeout(),
             )
             .await;
+            anyhow::ensure!(
+                remaining == 0,
+                "TCP endpoint still has {remaining} active requests"
+            );
         }
+        Ok(())
     }
 
     /// Start the server (legacy method - prefer bind_and_start for new code).
@@ -787,9 +796,8 @@ impl super::unified_server::RequestPlaneServer for SharedTcpServer {
         endpoint_id: &EndpointId,
         instance_id: u64,
     ) -> Result<()> {
-        self.remove_handler(&instance_path(endpoint_id, instance_id), &endpoint_id.name)
-            .await;
-        Ok(())
+        self.remove_and_drain(&instance_path(endpoint_id, instance_id), &endpoint_id.name)
+            .await
     }
 
     fn address(&self) -> String {

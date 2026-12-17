@@ -627,12 +627,16 @@ impl pb::control_server::Control for FakeVllm {
 struct FakeServer {
     endpoint: String,
     service: FakeVllm,
-    shutdown: Option<oneshot::Sender<()>>,
+    shutdown: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl FakeServer {
     async fn start(service: FakeVllm) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        Self::serve(service, TcpListener::bind("127.0.0.1:0").await.unwrap()).await
+    }
+
+    async fn serve(service: FakeVllm, listener: TcpListener) -> Self {
         let address = listener.local_addr().expect("address");
         let (shutdown, shutdown_rx) = oneshot::channel();
         let inference_service = service.clone();
@@ -644,7 +648,7 @@ impl FakeServer {
         health
             .set_service_status(INFERENCE_SERVICE, HealthServingStatus::Serving)
             .await;
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             tonic::transport::Server::builder()
                 .add_service(
                     pb::inference_server::InferenceServer::new(inference_service)
@@ -662,16 +666,14 @@ impl FakeServer {
         Self {
             endpoint: format!("http://{address}"),
             service,
-            shutdown: Some(shutdown),
+            shutdown,
+            task,
         }
     }
-}
 
-impl Drop for FakeServer {
-    fn drop(&mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
+    async fn stop(self) {
+        drop(self.shutdown);
+        self.task.await.unwrap();
     }
 }
 
@@ -2705,6 +2707,63 @@ async fn component_honors_config_for_aggregated_but_fixes_disagg_roles() {
         assert_eq!(config.component, expected_component);
         assert_eq!(config.route_to_encoder, expected_route_to_encoder);
     }
+}
+
+#[tokio::test]
+async fn reconnect_rejects_an_instance_change_during_startup() {
+    let server = FakeServer::start(FakeVllm::default()).await;
+    let mut engine = engine(
+        &server.endpoint,
+        DisaggregationMode::Aggregated,
+        2,
+        model_info(),
+    );
+    engine.bind_connection(&Default::default()).unwrap();
+    let mut replaced = server_info();
+    replaced.instance_id = "another-instance".into();
+    *server.service.server_info_override.lock().await = Some(replaced);
+    let error = engine.start(0).await.unwrap_err();
+    assert!(error.to_string().contains("instance changed"), "{error}");
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn old_client_cannot_abort_on_the_replacement_engine() {
+    // Keep the address reserved across the two servers.
+    let socket = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .into_std()
+        .unwrap();
+    let listener = TcpListener::from_std(socket.try_clone().unwrap()).unwrap();
+    let first = FakeServer::serve(FakeVllm::default(), listener).await;
+    let endpoint = GrpcEndpoint::parse(&first.endpoint, "--grpc-endpoint").unwrap();
+    let transport = GrpcTransportConfig {
+        connections: NonZeroUsize::MIN,
+        ..Default::default()
+    };
+    let lost = tokio_util::sync::CancellationToken::new();
+    let limit = std::time::Duration::from_secs(5);
+    let client = VllmClient::connect_for_instance(
+        &endpoint,
+        transport,
+        tokio::time::Instant::now() + limit,
+        &server_info().instance_id,
+        lost.clone(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(limit, first.stop()).await.unwrap();
+    let next = FakeServer::serve(FakeVllm::default(), TcpListener::from_std(socket).unwrap()).await;
+    tokio::time::timeout(limit, async {
+        while !lost.is_cancelled() {
+            client.abort("old-request".into()).await.unwrap_err();
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a redial must signal engine loss");
+    assert!(next.service.control_calls.lock().await.is_empty());
 }
 
 #[tokio::test]

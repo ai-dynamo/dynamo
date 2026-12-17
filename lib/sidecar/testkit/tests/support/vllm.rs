@@ -105,14 +105,12 @@ impl Fixture {
                 .is_none()
         );
     }
-}
 
-impl SidecarFixture for Fixture {
-    type Engine = VllmEngine;
-    type Protocol = Adapter;
-    const GENERATE_OPENING: GenerateOpening = GenerateOpening::WaitsForHeaders;
-
-    async fn start(control: Controller<Adapter>, config: FixtureConfig) -> Self {
+    pub async fn start_at(
+        control: Controller<Adapter>,
+        config: FixtureConfig,
+        address: std::net::SocketAddr,
+    ) -> Self {
         let mut args = fast_engine_args(EngineType::Vllm);
         args.speedup_ratio = config.speedup_ratio;
         let service = VllmMockerService::new(
@@ -132,7 +130,10 @@ impl SidecarFixture for Fixture {
         let scripted = Arc::new(Mutex::new(HashMap::new()));
         let served_model_name = Arc::new(Mutex::new(None));
         let reasoning_parser = Arc::new(Mutex::new(String::new()));
+        // A replacement on the same address still has a new engine ID.
+        static NEXT_INSTANCE: AtomicUsize = AtomicUsize::new(1);
         let controlled = ControlledService {
+            instance_id: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
             inner: service.clone(),
             control,
             scripted: scripted.clone(),
@@ -159,7 +160,7 @@ impl SidecarFixture for Fixture {
             health_requested,
             readiness_check_failures: readiness_check_failures.clone(),
         });
-        let server = TestServer::start(move |listener, shutdown| async move {
+        let server = TestServer::start_at(address, move |listener, shutdown| async move {
             tonic::transport::Server::builder()
                 .add_service(
                     InferenceServer::new(controlled)
@@ -188,6 +189,16 @@ impl SidecarFixture for Fixture {
             health,
             readiness_check_failures,
         }
+    }
+}
+
+impl SidecarFixture for Fixture {
+    type Engine = VllmEngine;
+    type Protocol = Adapter;
+    const GENERATE_OPENING: GenerateOpening = GenerateOpening::WaitsForHeaders;
+
+    async fn start(control: Controller<Adapter>, config: FixtureConfig) -> Self {
+        Self::start_at(control, config, "127.0.0.1:0".parse().unwrap()).await
     }
 
     async fn engine(&self) -> Self::Engine {
@@ -386,6 +397,7 @@ impl WireFixture for Fixture {
 
 #[derive(Clone)]
 struct ControlledService {
+    instance_id: usize,
     inner: VllmMockerService,
     control: Controller<Adapter>,
     scripted: Arc<Mutex<HashMap<String, Vec<pb::GenerateResponse>>>>,
@@ -438,6 +450,15 @@ macro_rules! delegate_control {
     ($($method:ident($request:ty) -> $response:ty;)*) => {
         #[tonic::async_trait]
         impl Control for ControlledService {
+            async fn get_server_info(
+                &self,
+                request: Request<pb::GetServerInfoRequest>,
+            ) -> Result<Response<pb::ServerInfo>, Status> {
+                let mut response = self.inner.get_server_info(request).await?;
+                response.get_mut().instance_id = self.instance_id.to_string();
+                Ok(response)
+            }
+
             async fn get_model_info(
                 &self,
                 request: Request<pb::GetModelInfoRequest>,
@@ -463,7 +484,6 @@ macro_rules! delegate_control {
 }
 
 delegate_control! {
-    get_server_info(pb::GetServerInfoRequest) -> pb::ServerInfo;
     abort(pb::AbortRequest) -> pb::AbortResponse;
     shutdown(pb::ShutdownRequest) -> pb::ShutdownResponse;
     load_lora(pb::LoadLoraRequest) -> pb::LoadLoraResponse;

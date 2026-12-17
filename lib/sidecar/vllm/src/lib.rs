@@ -59,13 +59,20 @@ fn bootstrap(
     ),
     DynamoError,
 > {
+    let reconnect = args.reconnect_on_engine_loss;
     let options = args.engine_options();
     options.validate()?;
-    let factory = plugin::engine_factory(VllmParameters::from_options(&options));
-    Ok(dynamo_sidecar_common::engine_bootstrap(
+    let parameters = VllmParameters::from_options(&options);
+    let factory = if reconnect {
+        plugin::reconnecting_engine_factory(parameters)
+    } else {
+        plugin::engine_factory(parameters)
+    };
+    Ok(dynamo_sidecar_common::engine_bootstrap_with_reconnect(
         factory,
         options.endpoint.as_str(),
         options.worker,
+        reconnect.then_some(options.transport.retry_interval),
     ))
 }
 

@@ -104,9 +104,11 @@ opt-out and lets `run.rs` stay non-generic.
   `Worker`.
 - `engine_lost(&self) -> DynamoError` — optional, default never resolves.
   Resolves once the engine can no longer serve. The `Worker` then shuts down
-  as on SIGTERM (withdraw, grace period, drain, `cleanup`) and returns this
-  error, so the process exits and its supervisor restarts it. `RawEngine`
-  has the same method, and the `Worker` watches it the same way.
+  as on SIGTERM (withdraw, grace period, drain, `cleanup`). By default the
+  worker returns the error and the process exits. Only the native vLLM
+  sidecar accepts `--reconnect-on-engine-loss`. It keeps the runtime and
+  worker ID and retries after cleanup succeeds. `RawEngine` has the same
+  loss signal.
 - `readiness(&self) -> Option<watch::Receiver<bool>>` — optional, default
   `None`. For an engine that stays alive while it takes no new requests
   (paused, asleep); publish `false` whenever the engine cannot tell. The

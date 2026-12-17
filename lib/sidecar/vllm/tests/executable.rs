@@ -26,6 +26,7 @@ fn executable_exposes_native_grpc_configuration() {
         "--disaggregation-mode",
         "--grpc-connect-attempt-timeout-secs",
         "--grpc-retry-interval-secs",
+        "--reconnect-on-engine-loss",
         "--grpc-startup-deadline-secs",
     ] {
         assert!(stdout.contains(flag), "missing {flag} in help output");
@@ -35,6 +36,7 @@ fn executable_exposes_native_grpc_configuration() {
         "DYN_SIDECAR_GRPC_CONNECTIONS",
         "DYN_SIDECAR_GRPC_CONNECT_ATTEMPT_TIMEOUT_SECS",
         "DYN_SIDECAR_GRPC_RETRY_INTERVAL_SECS",
+        "DYN_SIDECAR_RECONNECT_ON_ENGINE_LOSS",
         "DYN_SIDECAR_GRPC_STARTUP_DEADLINE_SECS",
     ] {
         assert!(stdout.contains(env), "missing {env} in help output");

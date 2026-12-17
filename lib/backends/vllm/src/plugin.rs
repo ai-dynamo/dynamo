@@ -105,14 +105,31 @@ pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginR
 /// parsers. vLLM does not report its disaggregation role, so the target's worker settings carry
 /// it.
 pub fn engine_factory(parameters: VllmParameters) -> EngineFactory {
+    factory(parameters, None)
+}
+
+/// Keep the first compatible model across calls. One factory belongs to one
+/// sidecar, never to a set of independently configured engine targets.
+pub fn reconnecting_engine_factory(parameters: VllmParameters) -> EngineFactory {
+    factory(parameters, Some(Arc::new(std::sync::OnceLock::new())))
+}
+
+fn factory(
+    parameters: VllmParameters,
+    baseline: Option<Arc<std::sync::OnceLock<crate::model::DiscoveredModel>>>,
+) -> EngineFactory {
     Arc::new(move |target: EngineTarget| {
         let parameters = parameters.clone();
+        let baseline = baseline.clone();
         async move {
             let mut options =
                 VllmEngineOptions::new(GrpcEndpoint::parse(&target.url, "--grpc-endpoint")?);
             parameters.apply(&mut options)?;
             options.worker = target.worker;
-            let (engine, config) = VllmEngine::connect(options).await?;
+            let (mut engine, config) = VllmEngine::connect(options).await?;
+            if let Some(baseline) = baseline {
+                engine.bind_connection(&baseline)?;
+            }
             Ok(EngineBuild::one(EngineKind::Llm(Arc::new(engine)), config))
         }
         .boxed()

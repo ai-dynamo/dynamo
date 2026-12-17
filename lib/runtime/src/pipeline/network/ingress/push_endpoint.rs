@@ -52,7 +52,7 @@ impl PushEndpoint {
             .lock()
             .set_endpoint_registered(endpoint_name_local.as_str());
 
-        loop {
+        let stopped = loop {
             let req = tokio::select! {
                 biased;
 
@@ -64,10 +64,7 @@ impl PushEndpoint {
                 // process shutdown
                 _ = self.cancellation_token.cancelled() => {
                     tracing::info!("PushEndpoint received cancellation signal, shutting down service");
-                    if let Err(e) = endpoint.stop().await {
-                        tracing::warn!("Failed to stop NATS service: {:?}", e);
-                    }
-                    break;
+                    break endpoint.stop().await;
                 }
             };
 
@@ -140,9 +137,9 @@ impl PushEndpoint {
                     notify_clone.notify_one();
                 });
             } else {
-                break;
+                break Ok(());
             }
-        }
+        };
 
         system_health
             .lock()
@@ -150,13 +147,17 @@ impl PushEndpoint {
 
         // await for all inflight requests to complete if graceful shutdown
         if self.graceful_shutdown {
-            super::drain_inflight(
+            let remaining = super::drain_inflight(
                 inflight,
                 notify,
                 endpoint_name_local.as_str(),
                 crate::runtime::graceful_shutdown_timeout(),
             )
             .await;
+            anyhow::ensure!(
+                remaining == 0,
+                "NATS endpoint still has {remaining} active requests"
+            );
         } else {
             tracing::info!(
                 endpoint_name = endpoint_name_local.as_str(),
@@ -164,6 +165,7 @@ impl PushEndpoint {
             );
         }
 
+        stopped?;
         Ok(())
     }
 }

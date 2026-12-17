@@ -74,6 +74,11 @@ impl EngineRouteRegistry {
         }
     }
 
+    /// Release a control or update callback after its worker has stopped.
+    pub fn unregister(&self, route: &str) {
+        self.routes.write().remove(route);
+    }
+
     pub fn routes(&self) -> Vec<String> {
         self.routes.read().keys().cloned().collect()
     }

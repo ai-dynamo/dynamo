@@ -300,9 +300,13 @@ impl SystemHealth {
             return;
         }
 
-        // Create and store the notifiers for this endpoint (idempotent).
+        // A reconnect replaces the target but reuses the monitor and its
+        // notifiers. Only the first registration starts a monitor.
         {
             let mut notifiers = self.health_check_notifiers.write().unwrap();
+            if notifiers.contains_key(&key) {
+                return;
+            }
             notifiers.entry(key.clone()).or_default();
         }
 
@@ -324,7 +328,12 @@ impl SystemHealth {
         }
     }
 
-    /// Get all health check targets
+    /// Remove the target while preserving its monitor for a replacement.
+    pub(crate) fn unregister_health_check_target(&self, endpoint: &str) {
+        self.health_check_targets.write().unwrap().remove(endpoint);
+        self.set_endpoint_health_status(endpoint, HealthStatus::NotReady);
+    }
+
     pub fn get_health_check_targets(&self) -> Vec<(String, HealthCheckTarget)> {
         let targets = self.health_check_targets.read().unwrap();
         targets

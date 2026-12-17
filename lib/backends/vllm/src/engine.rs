@@ -34,6 +34,8 @@ use crate::proto as pb;
 pub struct VllmEngine {
     endpoint: GrpcEndpoint,
     model: DiscoveredModel,
+    /// Pin the RPC channels to this engine when the sidecar owns reconnection.
+    connection_scoped: bool,
     mode: DisaggregationMode,
     transport: GrpcTransportConfig,
     client: OnceCell<VllmClient>,
@@ -136,6 +138,7 @@ impl VllmEngine {
             is_hot_swap_requested: is_hot_swap_requested(),
             endpoint,
             model,
+            connection_scoped: false,
             mode,
             transport,
             client: OnceCell::new(),
@@ -163,6 +166,22 @@ impl VllmEngine {
             "Discovering vLLM model metadata");
         let model = bootstrap_discover(endpoint, transport, bootstrap_deadline).await?;
         Self::from_discovered(options, model)
+    }
+
+    pub(crate) fn bind_connection(
+        &mut self,
+        baseline: &std::sync::OnceLock<DiscoveredModel>,
+    ) -> Result<(), DynamoError> {
+        if self.model.instance_id().is_empty() {
+            return Err(client::protocol_error(
+                "vLLM reconnect requires ServerInfo.instance_id",
+            ));
+        }
+        baseline
+            .get_or_init(|| self.model.clone())
+            .ensure_replacement_compatible(&self.model)?;
+        self.connection_scoped = true;
+        Ok(())
     }
 
     fn from_discovered(
@@ -726,11 +745,12 @@ impl VllmEngine {
         }
     }
 
-    async fn unpublish_all_loras(&self) {
+    async fn unpublish_all_loras(&self) -> Result<(), DynamoError> {
+        let mut result = Ok(());
         let mut state = self.lifecycle.updates.lock().await;
         state.is_reconciled = false;
         let Ok(endpoint) = self.ready_endpoint() else {
-            return;
+            return Ok(());
         };
         state
             .pending_unpublish
@@ -743,9 +763,13 @@ impl VllmEngine {
                 }
                 Err(error) => {
                     tracing::warn!(%error, lora_name = %name, "failed to unpublish LoRA discovery record during shutdown");
+                    if self.connection_scoped {
+                        result = result.and(Err(error));
+                    }
                 }
             }
         }
+        result
     }
 }
 
@@ -765,7 +789,18 @@ impl LLMEngine for VllmEngine {
             "connecting to vLLM gRPC"
         );
         let startup_deadline = client::startup_deadline(self.transport.startup_deadline)?;
-        let client = VllmClient::connect(&self.endpoint, self.transport, startup_deadline).await?;
+        let client = if self.connection_scoped {
+            VllmClient::connect_for_instance(
+                &self.endpoint,
+                self.transport,
+                startup_deadline,
+                self.model.instance_id(),
+                self.lost.clone(),
+            )
+            .await?
+        } else {
+            VllmClient::connect(&self.endpoint, self.transport, startup_deadline).await?
+        };
         client
             .wait_for_services(
                 &[CONTROL_SERVICE, INFERENCE_SERVICE],
@@ -844,6 +879,9 @@ impl LLMEngine for VllmEngine {
         request: dynamo_backend_common::PreprocessedRequest,
         ctx: GenerateContext,
     ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
+        if self.connection_scoped && self.lost.is_cancelled() {
+            return Err(client::engine_shutdown("vLLM engine disconnected"));
+        }
         if request_has_multimodal_input(&request) && !self.model.supports_multimodal {
             return Err(client::invalid_argument(format!(
                 "model `{}` does not advertise multimodal support",
@@ -1228,9 +1266,9 @@ impl LLMEngine for VllmEngine {
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {
-        self.unpublish_all_loras().await;
+        let result = self.unpublish_all_loras().await;
         self.cancel.cancel();
-        Ok(())
+        result
     }
 
     async fn engine_lost(&self) -> DynamoError {

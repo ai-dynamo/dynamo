@@ -1425,6 +1425,16 @@ fn model_with_updated_taints(
     Ok(candidate)
 }
 
+/// File discovery reports a missing key if pause or readiness already
+/// withdrew a registration. Only teardown can treat that as success.
+pub fn ignore_missing_registration(error: anyhow::Error) -> Result<()> {
+    use crate::storage::kv::StoreError;
+    match error.downcast_ref::<StoreError>() {
+        Some(StoreError::MissingKey(_)) => Ok(()),
+        _ => Err(error),
+    }
+}
+
 /// Discovery trait for service discovery across different backends
 #[async_trait]
 pub trait Discovery: Send + Sync {

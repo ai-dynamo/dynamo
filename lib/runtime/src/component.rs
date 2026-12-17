@@ -350,6 +350,21 @@ impl Endpoint {
         &self.component
     }
 
+    /// Release the local state of a stopped worker before reusing its name.
+    /// The worker must own its top-level namespace exclusively.
+    pub fn release_worker_namespace(self) {
+        let drt = self.drt();
+        drt.local_endpoint_registry().unregister(self.name());
+        drt.system_health()
+            .lock()
+            .unregister_health_check_target(self.name());
+        // Cached components hold references back to this namespace.
+        let namespace = self.component.namespace();
+        namespace.component_cache.clear();
+        drt.get_metrics_registry()
+            .remove_child_registry(namespace.get_metrics_registry());
+    }
+
     /// Record the topology role already advertised for this serving endpoint.
     pub fn set_lifecycle_operation_role(
         &self,

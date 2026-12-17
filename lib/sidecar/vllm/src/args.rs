@@ -20,6 +20,10 @@ pub struct Args {
     #[command(flatten)]
     pub sidecar: SidecarArgs,
 
+    /// Keep the sidecar alive after engine loss and retry the same endpoint until shutdown.
+    #[arg(long, env = "DYN_SIDECAR_RECONNECT_ON_ENGINE_LOSS")]
+    pub reconnect_on_engine_loss: bool,
+
     /// Optional controller-routable vLLM HTTP base URL for RL compatibility operations.
     #[arg(
         long,

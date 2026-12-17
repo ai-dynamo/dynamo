@@ -120,7 +120,7 @@ impl HealthCheckManager {
                         // Timeout - send health check for this specific endpoint
                         debug!("Canary timer expired for {}, sending health check", endpoint_subject);
 
-                        // Get the health check payload for this endpoint
+                        // The monitor can outlive its target across a reconnect.
                         let target = manager.drt.system_health().lock().get_health_check_target(&endpoint_subject);
 
                         if let Some(target) = target {
@@ -128,13 +128,6 @@ impl HealthCheckManager {
                                 Ok(sent) => canary = Some(sent),
                                 Err(e) => error!("Failed to send health check for {}: {}", endpoint_subject, e),
                             }
-                        } else {
-                            // This should never happen - targets are registered at startup and never removed
-                            error!(
-                                "CRITICAL: Health check target for {} disappeared unexpectedly! This indicates a bug. Stopping health check task.",
-                                endpoint_subject
-                            );
-                            break;
                         }
                     }
 
@@ -151,8 +144,6 @@ impl HealthCheckManager {
                     }
                 }
             }
-
-            info!("Health check task for {} exiting", endpoint_subject);
         });
 
         // Store the task handle

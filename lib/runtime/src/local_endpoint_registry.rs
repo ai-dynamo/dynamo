@@ -49,6 +49,11 @@ impl LocalEndpointRegistry {
         self.engines.insert(endpoint_name, engine);
     }
 
+    /// Forget a stopped engine before another one takes the same endpoint.
+    pub(crate) fn unregister(&self, endpoint_name: &str) {
+        self.engines.remove(endpoint_name);
+    }
+
     /// Get a registered local endpoint
     ///
     /// The async engine if found, None otherwise

@@ -882,6 +882,14 @@ impl MetricsRegistry {
         guard.push(child.clone());
     }
 
+    /// Detach a whole subtree when its owner stops on a long-lived runtime.
+    pub fn remove_child_registry(&self, child: &MetricsRegistry) {
+        self.child_registries
+            .write()
+            .unwrap()
+            .retain(|r| !Arc::ptr_eq(&r.prometheus_registry, &child.prometheus_registry));
+    }
+
     /// Attach a plain `prometheus::Registry` as a child, so both `/metrics`
     /// (`prometheus_expfmt_combined`) and the OTLP export
     /// (`metric_families_combined`) include its families. The registry is

@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{future::Future, sync::Arc};
+use std::{future::Future, sync::Arc, time::Duration};
+
+use dynamo_backend_common::error::{engine_shutdown, invalid_argument};
+use dynamo_backend_common::worker::ConnectionExit;
 
 use anyhow::Context;
 use dynamo_backend_common::plugins::{EngineBuild, EngineFactory, EngineHost, EngineTarget};
@@ -41,8 +44,8 @@ pub fn run<E: LLMEngine + 'static>(
 }
 
 /// [`run`] for what an engine plugin's factory builds: each engine is hosted in its own
-/// `Worker`, and when one stops the others are shut down; a node that serves no engine runs its
-/// task until shutdown. The `Worker` rejects a kind it does not serve.
+/// `Worker`, and when one stops the others are shut down. A custom sidecar
+/// task owns its own lifecycle until shutdown.
 pub fn run_engine(
     (runtime_config, bootstrap): (
         RuntimeConfig,
@@ -65,9 +68,88 @@ pub fn engine_bootstrap(
     RuntimeConfig,
     impl Future<Output = Result<EngineBuild, DynamoError>> + use<>,
 ) {
+    engine_bootstrap_with_reconnect(factory, url, worker, None)
+}
+
+/// Retain the engine factory only for single-engine sidecars that opt in.
+/// As for ordinary bootstrap, the first discovery error fails startup.
+pub fn engine_bootstrap_with_reconnect(
+    factory: EngineFactory,
+    url: &str,
+    worker: WorkerConfig,
+    retry_interval: Option<Duration>,
+) -> (
+    RuntimeConfig,
+    impl Future<Output = Result<EngineBuild, DynamoError>> + use<>,
+) {
     let runtime = worker.runtime.clone();
     let target = EngineTarget::new(url, EngineHost::Sidecar, worker);
-    (runtime, async move { factory(target).await })
+    (runtime, async move {
+        let Some(interval) = retry_interval else {
+            return factory(target).await;
+        };
+        let first = factory(target.clone()).await?;
+        Ok(EngineBuild::Node(Box::new(move |drt, shutdown| {
+            Box::pin(serve_connections(
+                drt, shutdown, factory, target, first, interval,
+            ))
+        })))
+    })
+}
+
+async fn serve_connections(
+    drt: DistributedRuntime,
+    shutdown: CancellationToken,
+    factory: EngineFactory,
+    target: EngineTarget,
+    mut build: EngineBuild,
+    retry_interval: Duration,
+) -> Result<(), DynamoError> {
+    let runtime_shutdown = drt.runtime().shutdown_started_token();
+    let mut paused = false;
+    let mut initial = true;
+    loop {
+        let (engine, config) = match build {
+            EngineBuild::Engines(mut engines) if engines.len() == 1 => engines.remove(0),
+            _ => return Err(invalid_argument("reconnect requires one serving engine")),
+        };
+        match Worker::from_kind(engine, config)
+            .run_connection(drt.clone(), &shutdown, paused)
+            .await?
+        {
+            ConnectionExit::Shutdown => return Ok(()),
+            ConnectionExit::EngineLost {
+                reason,
+                paused: held,
+            } => {
+                tracing::warn!(%reason, "Engine disconnected; waiting for a replacement");
+                paused = held;
+                initial = false;
+            }
+            ConnectionExit::StartFailed(error) if initial => return Err(error),
+            ConnectionExit::StartFailed(error) => {
+                tracing::warn!(%error, "Replacement engine failed to start");
+            }
+            _ => return Err(engine_shutdown("Unexpected worker exit during reconnect")),
+        }
+        // The factory bounds each probe, including a wait for native
+        // readiness. After serving once, there is no overall outage limit.
+        build = loop {
+            let retry = async {
+                tokio::time::sleep(retry_interval).await;
+                factory(target.clone()).await
+            };
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return Ok(()),
+                _ = runtime_shutdown.cancelled() => return Err(engine_shutdown("Runtime stopped during reconnect")),
+                result = retry => match result {
+                    Ok(build) => break build,
+                    Err(error) => tracing::warn!(%error, "Could not reconnect to engine; retrying"),
+                }
+            }
+        };
+    }
 }
 
 /// Run a sidecar task with the shared runtime and process-signal lifecycle.
