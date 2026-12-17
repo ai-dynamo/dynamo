@@ -5272,9 +5272,10 @@ impl OpenAIPreprocessor {
         Self::dimensions_from_image_bytes(&bytes, dimension_policy, true)
     }
 
-    /// `bytes` may be a prefix of the image. An EXIF block it cuts off is an
-    /// error, so the caller can fetch more, unless `last_attempt`; then the
-    /// stored size is used.
+    /// `bytes` may be a prefix of the image. `dynamo-multimodal` reads the
+    /// stored size from the header, as Pillow's `Image.open(...).size` does.
+    /// An EXIF block that the prefix cuts off is an error, so the caller can
+    /// fetch more, unless `last_attempt`; then the stored size is used.
     #[cfg(feature = "mm-routing")]
     fn dimensions_from_image_bytes(
         bytes: &[u8],
@@ -5284,18 +5285,22 @@ impl OpenAIPreprocessor {
         use image::{ImageDecoder, ImageFormat, ImageReader, metadata::Orientation};
         use std::io::Cursor;
 
-        let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-        let format = reader.format();
-        let mut decoder = reader.into_decoder()?;
-        let (width, height) = decoder.dimensions();
+        let (height, width) = dynamo_multimodal::image::decode::dimensions(bytes)?;
+        let (width, height) = (u32::try_from(width)?, u32::try_from(height)?);
         if dimension_policy == RoutingImageDimensionPolicy::Encoded {
             return Ok((width, height));
         }
 
-        let exif = if format == Some(ImageFormat::WebP) {
+        // The EXIF orientation still comes from the `image` crate's decoder.
+        // A header that this decoder refuses has no size under this policy.
+        let format = image::guess_format(bytes)?;
+        let exif = if format == ImageFormat::WebP {
             media::exif_orientation(bytes, ImageFormat::WebP)
         } else {
-            decoder.orientation().map_err(Into::into)
+            ImageReader::with_format(Cursor::new(bytes), format)
+                .into_decoder()?
+                .orientation()
+                .map_err(Into::into)
         };
         let orientation = match exif {
             Ok(orientation) => orientation,
