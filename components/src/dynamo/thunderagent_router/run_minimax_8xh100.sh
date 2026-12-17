@@ -9,12 +9,23 @@ set -euo pipefail
 
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 source "$SCRIPT_DIR/../../../../examples/common/launch_utils.sh"
+source "$SCRIPT_DIR/../../../../examples/common/gpu_utils.sh"
 
 POLICY="${1:-}"
 if [[ "$POLICY" != "ta" && "$POLICY" != "kv" ]]; then
     echo "usage: $0 ta|kv" >&2
     exit 2
 fi
+
+WORKER_GPU_DEVICES=()
+for ((worker = 0; worker < 2; worker++)); do
+    GPU_DEVICES=""
+    for ((slot = 0; slot < 4; slot++)); do
+        GPU_DEVICE=$(assigned_gpu_id "$((worker * 4 + slot))")
+        GPU_DEVICES="${GPU_DEVICES:+$GPU_DEVICES,}$GPU_DEVICE"
+    done
+    WORKER_GPU_DEVICES+=("$GPU_DEVICES")
+done
 
 trap dynamo_exit_trap EXIT
 
@@ -36,7 +47,7 @@ export DYN_EVENT_PLANE=zmq
 mkdir -p "$DYN_FILE_KV"
 
 DYN_SYSTEM_PORT=8181 DYN_FORWARDPASS_METRIC_PORT=20081 \
-VLLM_NIXL_SIDE_CHANNEL_PORT=20097 CUDA_VISIBLE_DEVICES=0,1,2,3 \
+VLLM_NIXL_SIDE_CHANNEL_PORT=20097 CUDA_VISIBLE_DEVICES="${WORKER_GPU_DEVICES[0]}" \
 python -m dynamo.vllm \
     --model "$MODEL_PATH" --served-model-name "$WORKER_MODEL" \
     --tensor-parallel-size 4 --block-size "$BLOCK_SIZE" \
@@ -46,7 +57,7 @@ python -m dynamo.vllm \
     --kv-events-config '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:20080","enable_kv_cache_events":true}' &
 
 DYN_SYSTEM_PORT=8182 DYN_FORWARDPASS_METRIC_PORT=20082 \
-VLLM_NIXL_SIDE_CHANNEL_PORT=20098 CUDA_VISIBLE_DEVICES=4,5,6,7 \
+VLLM_NIXL_SIDE_CHANNEL_PORT=20098 CUDA_VISIBLE_DEVICES="${WORKER_GPU_DEVICES[1]}" \
 python -m dynamo.vllm \
     --model "$MODEL_PATH" --served-model-name "$WORKER_MODEL" \
     --tensor-parallel-size 4 --block-size "$BLOCK_SIZE" \

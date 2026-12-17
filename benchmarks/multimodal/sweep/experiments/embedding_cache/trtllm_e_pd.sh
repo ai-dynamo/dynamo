@@ -46,7 +46,6 @@ trap cleanup EXIT INT TERM
 python3 -m dynamo.frontend &
 DYNAMO_PID=$!
 
-# run encode worker
 CUDA_VISIBLE_DEVICES="$ENCODE_CUDA_VISIBLE_DEVICES" python3 -m dynamo.trtllm \
   --model-path "$MODEL_PATH" \
   --extra-engine-args "$ENCODE_ENGINE_ARGS" \
@@ -57,7 +56,6 @@ CUDA_VISIBLE_DEVICES="$ENCODE_CUDA_VISIBLE_DEVICES" python3 -m dynamo.trtllm \
   --disaggregation-mode encode &
 ENCODE_PID=$!
 
-# run PD worker 1
 CUDA_VISIBLE_DEVICES="$PD_CUDA_VISIBLE_DEVICES" python3 -m dynamo.trtllm \
   --model-path "$MODEL_PATH" \
   --extra-engine-args "$PD_ENGINE_ARGS" \
