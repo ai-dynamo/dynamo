@@ -152,13 +152,10 @@ impl TranscriptionForm {
     }
 }
 
-/// Largest request body this route accepts. The audio crosses the request plane
-/// base64-encoded, at 4/3 of its size, so a larger upload than this would pass the HTTP body
-/// limit but exceed the default 32 MiB TCP frame, and the client would get a generic 400
-/// instead of a 413.
+/// Route-specific upload budget before base64 expansion.
 const MAX_UPLOAD_BYTES: usize = 23 * 1024 * 1024;
 
-// The encoded upload must leave room for the request-plane envelope below the 32 MiB frame.
+// Keep encoded audio and its envelope within the original 32 MiB budget.
 const _: () = assert!(MAX_UPLOAD_BYTES.div_ceil(3) * 4 + 1024 * 1024 < 32 * 1024 * 1024);
 
 /// The route's body limit: the HTTP body limit, capped at [`MAX_UPLOAD_BYTES`].

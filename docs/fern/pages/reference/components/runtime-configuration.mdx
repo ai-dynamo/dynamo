@@ -156,10 +156,7 @@ Unless a field is marked environment-only, it has both a CLI flag and an environ
   If a request passes KServe but exceeds the TCP frame limit, the gRPC client
   receives `OUT_OF_RANGE` when Dynamo rejects the frame.
 
-  If unset or invalid, HTTP, KServe, sidecars and TCP receivers default to
-  64 MiB. TCP senders keep a 32 MiB default for compatibility with older workers.
-  Both `DYN_MAX_REQUEST_SIZE_MB` and `DYN_TCP_MAX_MESSAGE_SIZE` change the TCP
-  send and receive limits. Update all workers before raising the frontend limit.
+  If unset or invalid, HTTP, KServe, sidecars and TCP default to 64 MiB.
   The inline media limit (`DYN_MM_MAX_DATA_URL_MB`) applies separately.
 </ParamField>
 
@@ -168,10 +165,12 @@ Unless a field is marked environment-only, it has both a CLI flag and an environ
   streamed response. Also applies to Triton HTTP bodies. Overrides
   `DYN_MAX_REQUEST_SIZE_MB` on the sidecar. The sidecar flag
   `--grpc-max-message-size-bytes` takes precedence over both settings.
+  Engine servers enforce their own receive limits. Check `VLLM_HTTP_MAX_REQUEST_BODY_SIZE`
+  on vLLM Rust servers and `SGLANG_TONIC_PAYLOAD` on SGLang servers (both in bytes).
 </ParamField>
 
-<ParamField path="DYN_TCP_MAX_MESSAGE_SIZE" type="integer">
-  Maximum serialized TCP request-plane frame size in bytes, including the endpoint path and headers. Overrides `DYN_MAX_REQUEST_SIZE_MB` for both directions. Defaults to 32 MiB for sending and 64 MiB for receiving. This limit is independent of the HTTP ingress body limit. A chat-completions body can pass the HTTP check and still exceed the TCP limit after serialization. Inline data URLs are sent once in the multi-modal payload. Raise the TCP limit when workers must accept larger inline media frames.
+<ParamField path="DYN_TCP_MAX_MESSAGE_SIZE" type="integer" default="67108864">
+  Maximum serialized TCP request-plane frame size in bytes, including the endpoint path and headers. Overrides `DYN_MAX_REQUEST_SIZE_MB` for both directions. Defaults to 64 MiB. This limit is independent of the HTTP ingress body limit. A chat-completions body can pass the HTTP check and still exceed the TCP limit after serialization. Inline data URLs are sent once in the multi-modal payload. Raise the TCP limit when workers must accept larger inline media frames.
 
   Set the same value on every frontend and worker. The frontend returns HTTP 413 before sending a frame that exceeds its own limit. If a worker has a lower limit, it discards the oversized frame, sends a size rejection, and keeps the connection open. Requests behind that frame wait while the worker drains it.
 
