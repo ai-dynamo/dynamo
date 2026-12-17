@@ -19,6 +19,7 @@ use axum::{
     response::Response,
     routing::get,
 };
+use dynamo_backend_common::experimental::frames::RequestHead;
 use dynamo_discovery::ModelManagerError;
 use dynamo_model_card::model_type::ModelType;
 use dynamo_protocols::experimental::openpi;
@@ -68,7 +69,10 @@ async fn handle_socket(
         .manager()
         .select_frame_engine(model.as_deref(), ModelType::Actions)
     {
-        Ok((_, engine)) => return relay(ws_rx, ws_tx, engine).await,
+        Ok((name, engine)) => {
+            let head = RequestHead::websocket(openpi::PATH, name);
+            return relay(ws_rx, ws_tx, engine, head).await;
+        }
         Err(error) => error,
     };
     let mut reply = openpi::TextError::policy_unavailable();

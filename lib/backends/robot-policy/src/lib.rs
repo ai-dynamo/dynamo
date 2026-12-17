@@ -16,7 +16,9 @@ use bytes::Bytes;
 use dynamo_backend_common::{
     DynamoError, EngineConfig,
     error::{cannot_connect, engine_shutdown, invalid_argument},
-    experimental::frames::{Frame, FrameEngine, FrameKind, FrameResponse, ModelType},
+    experimental::frames::{
+        Frame, FrameEngine, FrameKind, FrameResponse, ModelType, RequestHead, ResponseHead,
+    },
     transport::{GrpcEndpoint, lazy_channel},
 };
 use dynamo_runtime::{
@@ -231,7 +233,11 @@ impl FrameEngine for PolicyReplica {
         Ok(())
     }
 
-    async fn generate(&self, frames: ManyIn<Frame>) -> Result<ManyOut<FrameResponse>, DynamoError> {
+    async fn generate(
+        &self,
+        head: RequestHead,
+        frames: ManyIn<Frame>,
+    ) -> Result<(ResponseHead, ManyOut<FrameResponse>), DynamoError> {
         if self.closed.is_cancelled() {
             return Err(engine_shutdown("policy replica stopped"));
         }
@@ -244,6 +250,9 @@ impl FrameEngine for PolicyReplica {
         // started has no metadata to send, and refuses too.
         if !self.is_serving.load(Ordering::Relaxed) {
             return Err(cannot_connect(format!("{}: not serving", self.url)));
+        }
+        if !head.websocket {
+            return Err(invalid_argument("OpenPI requires a WebSocket session"));
         }
         let context = frames.context();
         let input = frames
@@ -315,7 +324,10 @@ impl FrameEngine for PolicyReplica {
                 if done { break; }
             }
         };
-        Ok(ResponseStream::new(Box::pin(stream), context))
+        Ok((
+            ResponseHead::switching_protocols(),
+            ResponseStream::new(Box::pin(stream), context),
+        ))
     }
 }
 
