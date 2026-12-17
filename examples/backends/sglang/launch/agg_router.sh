@@ -54,11 +54,8 @@ fi
 
 MODEL="Qwen/Qwen3-0.6B"
 
-IFS=',' read -r -a GPU_DEVICES <<< "${CUDA_VISIBLE_DEVICES:-0,1}"
-if [[ -z "${GPU_DEVICES[0]}" || -z "${GPU_DEVICES[1]}" ]]; then
-    echo "CUDA_VISIBLE_DEVICES must name two GPUs" >&2
-    exit 1
-fi
+GPU_0=$(assigned_gpu_id 0)
+GPU_1=$(assigned_gpu_id 1)
 
 GPU_MEM_ARGS=$(build_sglang_gpu_mem_args)
 
@@ -84,7 +81,7 @@ if [ "$APPROX_MODE" = false ]; then
 fi
 
 OTEL_SERVICE_NAME=dynamo-worker-1 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT_WORKER1:-8081} \
-CUDA_VISIBLE_DEVICES="${GPU_DEVICES[0]}" python3 -m dynamo.sglang \
+CUDA_VISIBLE_DEVICES="${GPU_0}" python3 -m dynamo.sglang \
   --model-path "$MODEL" \
   --served-model-name "$MODEL" \
   --page-size 16 \
@@ -97,7 +94,7 @@ CUDA_VISIBLE_DEVICES="${GPU_DEVICES[0]}" python3 -m dynamo.sglang \
   "${TRACE_ARGS[@]}" &
 
 OTEL_SERVICE_NAME=dynamo-worker-2 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT_WORKER2:-8082} \
-CUDA_VISIBLE_DEVICES="${GPU_DEVICES[1]}" python3 -m dynamo.sglang \
+CUDA_VISIBLE_DEVICES="${GPU_1}" python3 -m dynamo.sglang \
   --model-path "$MODEL" \
   --served-model-name "$MODEL" \
   --page-size 16 \

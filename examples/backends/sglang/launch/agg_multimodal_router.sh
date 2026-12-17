@@ -113,6 +113,16 @@ COMMON_ENV=(
     "DYN_MM_ALLOW_INTERNAL=1"
 )
 
+GPU_IDS=()
+for i in $(seq 1 "${NUM_WORKERS}"); do
+    if [[ "${SINGLE_GPU}" == "true" ]]; then
+        GPU_ID=$(inherited_gpu_id)
+    else
+        GPU_ID=$(assigned_gpu_id "$((i - 1))")
+    fi
+    GPU_IDS+=("${GPU_ID}")
+done
+
 GPU_MEM_ARGS=$(build_sglang_gpu_mem_args)
 
 # Per-worker DYN_SYSTEM_PORT{i} and DYN_VLLM_KV_EVENT_PORT{i} come from the test
@@ -128,7 +138,7 @@ for i in $(seq 1 "${NUM_WORKERS}"); do
     WORKER_PORTS+=("${WORKER_PORT}")
     KV_EVENTS_PORT=$(dyn_port DYN_VLLM_KV_EVENT_PORT "$i" $((KV_EVENTS_PORT_BASE + (i - 1))))
     KV_EVENTS_PORTS+=("${KV_EVENTS_PORT}")
-    if [[ "${SINGLE_GPU}" == "true" ]]; then GPU_ID=$(inherited_gpu_id); else GPU_ID=$((i - 1)); fi
+    GPU_ID="${GPU_IDS[i-1]}"
 
     KV_EVENTS_CONFIG="{\"publisher\":\"zmq\",\"topic\":\"kv-events\",\"endpoint\":\"tcp://*:${KV_EVENTS_PORT}\"}"
 

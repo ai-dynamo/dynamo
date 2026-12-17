@@ -54,11 +54,8 @@ if [ "$ENABLE_OTEL" = true ]; then
     TRACE_ARGS+=(--enable-trace --otlp-traces-endpoint localhost:4317)
 fi
 
-IFS=',' read -r -a GPU_DEVICES <<< "${CUDA_VISIBLE_DEVICES:-0,1}"
-if [[ -z "${GPU_DEVICES[0]}" || -z "${GPU_DEVICES[1]}" ]]; then
-    echo "CUDA_VISIBLE_DEVICES must name two GPUs" >&2
-    exit 1
-fi
+GPU_0=$(assigned_gpu_id 0)
+GPU_1=$(assigned_gpu_id 1)
 
 GPU_MEM_ARGS=$(build_sglang_gpu_mem_args)
 
@@ -80,7 +77,7 @@ python3 -m dynamo.frontend &
 # harnesses can set one simple pair for disaggregated deployments.
 OTEL_SERVICE_NAME=dynamo-worker-prefill DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT1:-8081} \
 DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT=${DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT:-60} \
-CUDA_VISIBLE_DEVICES="${GPU_DEVICES[0]}" python3 -m "$WORKER_MODULE" \
+CUDA_VISIBLE_DEVICES="${GPU_0}" python3 -m "$WORKER_MODULE" \
   --enable-multimodal \
   --model-path "$MODEL" \
   --served-model-name "$MODEL" \
@@ -99,7 +96,7 @@ CUDA_VISIBLE_DEVICES="${GPU_DEVICES[0]}" python3 -m "$WORKER_MODULE" \
 
 # run decode worker
 OTEL_SERVICE_NAME=dynamo-worker-decode DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT2:-8082} \
-CUDA_VISIBLE_DEVICES="${GPU_DEVICES[1]}" python3 -m "$WORKER_MODULE" \
+CUDA_VISIBLE_DEVICES="${GPU_1}" python3 -m "$WORKER_MODULE" \
   --enable-multimodal \
   --model-path "$MODEL" \
   --served-model-name "$MODEL" \

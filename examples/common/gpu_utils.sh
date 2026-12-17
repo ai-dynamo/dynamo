@@ -20,6 +20,7 @@
 #       Note: TensorRT-LLM uses build_trtllm_override_args_with_mem() instead (requires JSON merging)
 #
 #   inherited_gpu_id  → first inherited CUDA_VISIBLE_DEVICES entry; fails if missing
+#   assigned_gpu_id INDEX → inherited entry at INDEX, or INDEX for standalone runs
 #
 # Usage:
 #   GPU_MEM_ARGS=$(build_sglang_gpu_mem_args)
@@ -58,6 +59,24 @@ inherited_gpu_id() {
     local device="${devices%%,*}"
     if [[ -z "$device" ]]; then
         echo "CUDA_VISIBLE_DEVICES must name a GPU for single-GPU mode" >&2
+        return 1
+    fi
+    printf '%s\n' "$device"
+}
+
+
+# Map a logical GPU index through the assignment without selecting an unassigned card.
+assigned_gpu_id() {
+    local index="$1"
+    if [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+        printf '%s\n' "$index"
+        return 0
+    fi
+    local -a devices
+    IFS=',' read -r -a devices <<< "$CUDA_VISIBLE_DEVICES"
+    local device="${devices[index]:-}"
+    if [[ -z "$device" ]]; then
+        echo "CUDA_VISIBLE_DEVICES must name a GPU at index $index" >&2
         return 1
     fi
     printf '%s\n' "$device"

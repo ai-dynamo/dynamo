@@ -103,6 +103,8 @@ The default model is `Qwen/Qwen3-VL-2B-Instruct`.
 
 In single-GPU mode (`--single-gpu` or `SINGLE_GPU=true`), set `CUDA_VISIBLE_DEVICES` to the assigned GPU, for example `CUDA_VISIBLE_DEVICES=1`. All workers use its first entry. An unset or empty first entry is an error; there is no GPU 0 fallback.
 
+In multi-GPU mode, workers use successive entries of `CUDA_VISIBLE_DEVICES`. With no assignment, they use GPUs 0 through `NUM_WORKERS - 1`. An assignment with fewer entries than workers is an error.
+
 **Configuration**
 
 | Variable | Default | Description |
@@ -235,6 +237,7 @@ The default model is `Qwen/Qwen3-0.6B`. The script declares a GPU requirement of
 | `DYN_SYSTEM_PORT2` | `8082` | System and metrics port for the second worker. |
 | `DYN_SYSTEM_PORT3` | `8083` | System and metrics port for the third worker. |
 | `DYN_SYSTEM_PORT4` | `8084` | System and metrics port for the fourth worker. |
+| `CUDA_VISIBLE_DEVICES` | `0,1,2,3` | Prefill workers use the first two entries. Decode workers use the fourth and third entries, respectively. |
 
 **Command-line flags:** `--enable-otel` enables OpenTelemetry tracing.
 
