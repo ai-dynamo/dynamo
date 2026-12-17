@@ -105,17 +105,16 @@ fn vllm_loader_options(decoder: &VideoDecoder) -> VllmLoaderOptions {
 /// the worker's and the request's options as `VideoMediaIO` merges them.
 ///
 /// SGLang's loader (`load_video` in `srt/multimodal/media_io.py`, v1.0.0, on
-/// torchcodec) keeps no frames itself: it
-/// hands the model's processor the whole clip, and the processor picks. So
-/// the frontend sends the whole clip, as torchcodec reports it, and the
-/// processor then picks from it what it would pick in SGLang alone. SGLang
-/// has no options for this; the frontend's are bounds of its own on what it
-/// decodes and sends, with a request's in place of the worker's. When one
-/// binds, the frames are spread by index as SGLang's `sample_video_frames`
-/// spreads them (`srt/multimodal/media_io.py`, v1.0.0), and SGLang's
-/// processor then samples a second time, over frames that are no longer the
-/// source clip. That result is not SGLang's own; the media README says what
-/// differs and what would fix it.
+/// torchcodec) keeps no frames itself: it hands the model's processor the
+/// whole clip, and the processor picks. So the frontend sends the whole
+/// clip, as torchcodec reports it, and the processor then picks from it what
+/// it would pick in SGLang alone. SGLang has no options for this; the
+/// frontend's are bounds of its own on what it decodes and sends, with a
+/// request's in place of the worker's. When one binds, the frames are spread
+/// by index as SGLang's `sample_video_frames` spreads them (same file), and
+/// SGLang's processor then samples a second time, over frames that are no
+/// longer the source clip. That result is not SGLang's own; the media README
+/// says what differs and what would fix it.
 fn loader_plan(
     config: &VideoDecoder,
     info: &VideoInfo,
@@ -136,9 +135,7 @@ fn loader_plan(
             let facts = info.loader_facts(LoaderLibrary::TorchCodec);
             let num_frames = frame_bound(config).filter(|bound| *bound > 0);
             let rule = match config.fps.filter(|fps| *fps > 0.0) {
-                Some(fps) => {
-                    LinspaceFrames::sglang(fps, num_frames.unwrap_or(u64::MAX), facts.fps)
-                }
+                Some(fps) => LinspaceFrames::sglang(fps, num_frames.unwrap_or(u64::MAX), facts.fps),
                 None => LinspaceFrames {
                     num_frames,
                     fps: None,
@@ -526,7 +523,10 @@ mod tests {
         assert_eq!(decoded.tensor_info.dtype, DataType::UINT8);
         let metadata = video_metadata(decoded);
         assert_eq!(metadata.total_num_frames, u64::from(total_frames));
-        assert_eq!((metadata.source_fps, metadata.source_duration), (1.0, 100.0));
+        assert_eq!(
+            (metadata.source_fps, metadata.source_duration),
+            (1.0, 100.0)
+        );
         // The first and the last frame of the clip are always the ends.
         assert_eq!(metadata.frames_indices[0], 0);
         if kept > 1 {
@@ -1161,11 +1161,20 @@ mod tests {
         // numpy's linspace: start + i * step, truncated.
         let step = 99.0 / (kept as f64 - 1.0);
         let linspace: Vec<u64> = (0..kept)
-            .map(|i| if i + 1 == kept { 99 } else { (i as f64 * step) as u64 })
+            .map(|i| {
+                if i + 1 == kept {
+                    99
+                } else {
+                    (i as f64 * step) as u64
+                }
+            })
             .collect();
         assert_eq!(metadata.frames_indices, linspace);
         assert_eq!(metadata.total_num_frames, 100);
-        assert_eq!((metadata.source_fps, metadata.source_duration), (1.0, 100.0));
+        assert_eq!(
+            (metadata.source_fps, metadata.source_duration),
+            (1.0, 100.0)
+        );
     }
 
     /// SGLang's loader has no partial result: a file its library cannot read
@@ -1235,9 +1244,10 @@ mod tests {
                     .set_engine_specific(FRONTEND_VIDEO_LOADER_RUNTIME_KEY, name)
                     .unwrap();
             }
-            let mut media_decoder: MediaDecoder =
-                serde_json::from_value(serde_json::json!({"image": {}, "video": {"max_frames": 32}}))
-                    .unwrap();
+            let mut media_decoder: MediaDecoder = serde_json::from_value(
+                serde_json::json!({"image": {}, "video": {"max_frames": 32}}),
+            )
+            .unwrap();
             crate::media::set_video_loader(&mut media_decoder, &runtime_config);
             assert!(media_decoder.image.is_some());
             media_decoder.video.map(|video| video.loader)

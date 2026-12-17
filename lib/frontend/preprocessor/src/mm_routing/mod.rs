@@ -292,7 +292,10 @@ mod tests {
             source_fps: 2.0,
             frame_indices,
         };
-        assert_eq!(input(&[0, 3, 3, 9], 4).frame_indices().unwrap(), [0, 3, 3, 9]);
+        assert_eq!(
+            input(&[0, 3, 3, 9], 4).frame_indices().unwrap(),
+            [0, 3, 3, 9]
+        );
 
         let error = |frame_indices, frame_count| {
             input(frame_indices, frame_count)
