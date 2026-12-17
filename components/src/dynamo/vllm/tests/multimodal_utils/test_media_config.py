@@ -92,6 +92,20 @@ def test_frontend_media_config_applies_exif_orientation():
     assert media_config.create_frontend_media_config(False) == (None, None)
 
 
+def test_media_decoder_names_the_exif_data_of_the_turn():
+    # SGLang and TRT-LLM build a bare MediaDecoder: it names no EXIF data, and
+    # the frontend reads the default.
+    decoder = MediaDecoder()
+    assert decoder.exif_sources == "vllm_rs"
+
+    decoder.exif_sources = "pillow"
+    assert decoder.exif_sources == "pillow"
+
+    with pytest.raises(ValueError, match="exiftool"):
+        decoder.exif_sources = "exiftool"
+    assert decoder.exif_sources == "pillow"
+
+
 @pytest.mark.parametrize("model_type", ["inkling2", "inkling2_loop"])
 def test_frontend_media_config_leaves_exif_orientation_off_for_inkling2(model_type):
     media_config = pytest.importorskip("dynamo.vllm.multimodal_utils.media_config")

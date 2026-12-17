@@ -94,6 +94,17 @@ register_model(
 
 When the model card sets `apply_exif_orientation`, the width and height limits apply to the image after the turn.
 
+### EXIF orientation (set by the worker, not overridable at runtime via `media_io_kwargs`)
+
+The worker receives pixels and no metadata, so the frontend turns an image by its EXIF orientation when the image loader of the worker's engine would. Two fields of the model card's media decoder (`MediaDecoder` in the Python bindings) say so:
+
+- **apply_exif_orientation** (bool, default `false`): turn the image by its EXIF orientation.
+- **exif_sources** (`"vllm_rs"` or `"pillow"`, default `"vllm_rs"`): the EXIF data that the orientation is read from, as `ExifSources` of `dynamo-multimodal` defines the two sets. `"vllm_rs"` is what the Rust frontend that vLLM ships reads. `"pillow"` is what Pillow's `ImageOps.exif_transpose` reads: it also reads a PNG `eXIf` chunk after the pixel data (the last `eXIf` chunk of the file decides), the legacy PNG `Raw profile type exif` text chunk, and a PNG or WebP EXIF block that starts with the `Exif\0\0` of a JPEG segment; of several JPEG EXIF segments, the first with a TIFF block decides (`"vllm_rs"`: the last); and when the EXIF data holds no orientation, it reads `tiff:Orientation` of an XMP packet (a JPEG APP1 segment, a PNG text chunk `XML:com.adobe.xmp`, a WebP `XMP ` chunk that the `VP8X` chunk flags).
+
+With `"pillow"`, a PNG whose XMP packet is compressed (`zTXt`, or `iTXt` with its compression flag) and whose EXIF data holds no orientation is rejected with HTTP 400: Pillow reads the packet and `dynamo-multimodal` does not, so the frontend cannot tell how the worker's loader would turn the image. `"vllm_rs"` reads no XMP.
+
+A card without `exif_sources` means `"vllm_rs"`, and a worker that leaves the default does not write the field. A frontend that predates the field ignores it and reads `"vllm_rs"`.
+
 ## Video decoding options
 
 The frontend decodes a video in place of the worker's engine. The worker must get what the engine's own video loader would have decoded, so the frontend follows that loader's rules, which it takes from `dynamo-multimodal`: which frames to keep, what the clip's frame count, rate and duration are, and what to do with a damaged file. A worker names its engine's loader in its runtime data (`frontend_video_loader`: `vllm` or `sglang`). A worker that does not name one gets vLLM's.
