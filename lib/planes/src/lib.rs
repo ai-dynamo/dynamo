@@ -22,11 +22,17 @@ use std::sync::OnceLock;
 /// Shared default maximum TCP message size across request-plane components.
 pub const DEFAULT_TCP_MAX_MESSAGE_SIZE: usize = 32 * 1024 * 1024;
 
-/// Prefix a request-plane server writes on the request connection to reject a request it cannot
-/// serve. The client matches on it to classify the reply as a rejection rather than the success
-/// ACK; anything it does not recognise is read as the ACK and it waits for a response stream.
-/// Both ends must use this constant.
+/// TCP workers send this prefix when an endpoint has no handler or the worker pool
+/// channel is closed. The frontend maps these replies to `WorkerUnavailable` by
+/// default. Older Dynamo clients rely on this prefix to recognize the rejection.
 pub const ACK_UNAVAILABLE_PREFIX: &str = "Server unavailable:";
+
+/// Prefix a request-plane server writes on the request connection when a request frame
+/// exceeds its `DYN_TCP_MAX_MESSAGE_SIZE`. Current clients must match it before the
+/// generic `Server overloaded:` prefix and must not retry it on another worker. Older
+/// clients recognize only that generic prefix, so they treat the reply as an overload
+/// instead of a successful ACK and do not wait for a response stream.
+pub const ACK_REQUEST_TOO_LARGE_PREFIX: &str = "Server overloaded: request too large:";
 
 static REQUEST_PLANE_PAYLOAD_CODEC: OnceLock<RequestPlanePayloadCodec> = OnceLock::new();
 dynamo_transports::env_config! {
