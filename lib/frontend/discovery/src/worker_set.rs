@@ -420,11 +420,6 @@ impl WorkerSet {
         self.realtime_engine.is_some()
     }
 
-    /// Realtime can use either a typed engine or a native WebSocket session.
-    pub fn supports_realtime(&self) -> bool {
-        self.has_realtime_engine() || self.frame_engine_for(ModelType::Realtime).is_some()
-    }
-
     pub fn has_frame_engine(&self) -> bool {
         self.frame_engine.is_some()
     }

@@ -320,13 +320,15 @@ impl Model {
     /// The catalog uses this mapping from engines to [`ModelType`] flags for both
     /// `has_models_of_type` and `served_model_types`.
     ///
-    /// For HTTP routes, a worker set must pass the corresponding `has_*_engine`
-    /// check for the typed engine. Realtime uses `supports_realtime` because
-    /// native WebSocket frames can also serve the route without implementing
-    /// Dynamo's realtime event schema.
-    pub(crate) fn engine_model_types(&self) -> ModelType {
+    /// A frame router serves every model type advertised by its worker set.
+    /// Typed worker sets contribute the types of their installed engines.
+    pub fn engine_model_types(&self) -> ModelType {
         let mut types = ModelType::empty();
         for worker_set in self.worker_sets.load().values() {
+            if worker_set.has_frame_engine() {
+                types |= worker_set.card().model_type.difference(ModelType::Prefill);
+                continue;
+            }
             for (has_engine, model_type) in [
                 (worker_set.has_chat_engine(), ModelType::Chat),
                 (worker_set.has_completions_engine(), ModelType::Completions),
@@ -339,8 +341,7 @@ impl Model {
                 ),
                 (worker_set.has_videos_engine(), ModelType::Videos),
                 (worker_set.has_tensor_engine(), ModelType::TensorBased),
-                (worker_set.supports_realtime(), ModelType::Realtime),
-                (worker_set.has_action_engine(), ModelType::Actions),
+                (worker_set.has_realtime_engine(), ModelType::Realtime),
                 (worker_set.has_classify_engine(), ModelType::Classify),
                 (worker_set.has_pooling_engine(), ModelType::Pooling),
                 (worker_set.has_rerank_engine(), ModelType::Rerank),
