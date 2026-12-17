@@ -1568,8 +1568,11 @@ class StreamingPostProcessor:
 
     def _vllm_holds_back_text(self) -> bool:
         """Whether vLLM sends token ids before their text (stop strings)."""
+        stop = self.sampling_params.stop
+        # The request's `stop` may be a plain string: it is copied as is.
+        stops = [stop] if isinstance(stop, str) else stop or ()
         return not self.sampling_params.include_stop_str_in_output and any(
-            len(stop) > 1 for stop in self.sampling_params.stop or ()
+            len(s) > 1 for s in stops
         )
 
     @property

@@ -7657,6 +7657,7 @@ class TestStopBufferedText:
         reasoning_parser,
         tool_parser=None,
         stop=None,
+        stop_as_string=False,
         stream_interval=1,
         step_tokens=1,
         stream_response=True,
@@ -7676,6 +7677,10 @@ class TestStopBufferedText:
             skip_special_tokens=False,
             output_kind=RequestOutputKind.DELTA,
         )
+        if stop_as_string:
+            # The constructor turns a string into a list. The frontend copies
+            # the request's value with setattr, so a plain string reaches here.
+            (sampling_params.stop,) = stop
         # vLLM 0.33 and 0.34 call it log_stats; remove once every image ships 0.35.
         stats_kwarg = (
             "collect_stats"
@@ -7784,6 +7789,27 @@ class TestStopBufferedText:
 
         assert result["reasoning"].strip() == "I need the 🤔 weather."
         assert result["content"].strip() == lead.strip()
+        assert result["names"] == ["get_weather"]
+        assert json.loads(result["arguments"]) == {"city": "Paris"}
+        assert result["finish_reason"] == "tool_calls"
+
+    @pytest.mark.parametrize("stream_response", [True, False])
+    @pytest.mark.parametrize("stream_interval", [1, 3, 20])
+    def test_tool_call_survives_a_plain_string_stop(
+        self, tokenizer, stream_interval, stream_response
+    ):
+        """The OpenAI API allows ``"stop": "\\nObservation:"``."""
+        result = self._run(
+            tokenizer,
+            f"<think>\nI need the weather.\n</think>\n\n{_STOP_BUFFER_CALL}",
+            reasoning_parser="qwen3",
+            tool_parser="hermes",
+            stop=self.STOP,
+            stop_as_string=True,
+            stream_interval=stream_interval,
+            stream_response=stream_response,
+        )
+
         assert result["names"] == ["get_weather"]
         assert json.loads(result["arguments"]) == {"city": "Paris"}
         assert result["finish_reason"] == "tool_calls"
