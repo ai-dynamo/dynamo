@@ -429,7 +429,6 @@ def _vllm_pixels(
     image_kwargs: dict | None = None,
     server_image_kwargs: dict | None = None,
 ) -> tuple[str, tuple[int, int], bytes]:
-    # vLLM's merge of --media-io-kwargs image options with the request's.
     merged = ImageMediaIO.merge_kwargs(server_image_kwargs, image_kwargs)
     image_io = ImageMediaIO(image_mode="RGB", **merged)
     return _pixels(image_io.load_bytes(content).media)

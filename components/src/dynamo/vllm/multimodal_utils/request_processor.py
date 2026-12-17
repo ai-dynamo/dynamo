@@ -440,9 +440,8 @@ class VllmMultimodalRequestProcessor:
             self._server_background = _image_background(self._server_image_kwargs)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"--media-io-kwargs['image']: {exc}") from exc
-        # The server colour is the loader's own conversion, so its decoded-image
-        # cache still serves requests that set no colour. A configured colour
-        # wins over the Inkling 2 checkerboard, as in DynamoMediaConnector.
+        # The server colour is the loader's own conversion, so its image cache
+        # serves requests that set none. It wins over the Inkling 2 checkerboard.
         to_rgb: Any
         if self._server_background != _WHITE:
             to_rgb = functools.partial(vllm_rgb, background=self._server_background)
@@ -851,8 +850,7 @@ class VllmMultimodalRequestProcessor:
             if self.embedding_loader is not None:
                 image_items_for_encoder: list[Any] = []
                 # The encode worker gets no media_io_kwargs, so it can only
-                # serve white, whether the colour comes from the server or
-                # the request.
+                # serve white, whether the server or the request sets the colour.
                 supported = background == _WHITE
                 for item in image_items:
                     if isinstance(item, dict) and UUID_ONLY_VARIANT_KEY in item:
