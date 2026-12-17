@@ -411,15 +411,13 @@ RUN rm -rf \
 # (libav*.so*, libsw*.so*) + libvpx + the in-tree CLI binary that imageio targets
 # via IMAGEIO_FFMPEG_EXE. On CUDA the upstream ffmpeg was purged above; the XPU
 # base ships none. Either way this is the only ffmpeg CLI in the image; the
-# video-generation handler (DiffGenerator) encodes libvpx-vp9 with it, and the
-# media-ffmpeg runtime wheel links its libav* for frontend video decoding. Same
-# pattern as vllm_runtime.Dockerfile.
+# video-generation handler (DiffGenerator) encodes libvpx-vp9 with it. The
+# frontend's video decoder links none of these libraries, so the FFmpeg headers
+# and pkg-config files, which only its old FFmpeg decoder was built against,
+# are not copied. Same pattern as vllm_runtime.Dockerfile.
 RUN --mount=type=bind,from=wheel_builder,source=/usr/local/,target=/tmp/usr/local/ \
-    mkdir -p /usr/local/lib/pkgconfig && \
-    cp -rnL /tmp/usr/local/include/libav* /tmp/usr/local/include/libsw* /usr/local/include/ && \
     cp -nL /tmp/usr/local/lib/libav*.so* /tmp/usr/local/lib/libsw*.so* /usr/local/lib/ && \
     cp -nL /tmp/usr/local/lib/lib*vpx*.so* /usr/local/lib/ 2>/dev/null || true && \
-    cp -nL /tmp/usr/local/lib/pkgconfig/libav*.pc /tmp/usr/local/lib/pkgconfig/libsw*.pc /usr/local/lib/pkgconfig/ && \
     cp -nL /tmp/usr/local/bin/ffmpeg /usr/local/bin/ffmpeg && \
     cp -r /tmp/usr/local/src/ffmpeg /usr/local/src/ && \
     ldconfig
