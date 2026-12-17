@@ -17,7 +17,8 @@ use tokio_util::sync::CancellationToken;
 /// A full observation of one engine incarnation, not a controller enable command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineServingState {
-    pub instance_id: u64,
+    /// Opaque boot identity from the engine, independent of the discovery instance.
+    pub instance_id: String,
     pub revision: u64,
     pub ready: bool,
     /// Changes on reconnect even if engine incarnation/revision are unchanged.
@@ -164,13 +165,15 @@ pub(crate) async fn follow_engine_state(
 
 async fn reconcile(
     membership: &EndpointMembership,
-    registered_instance: &mut Option<u64>,
+    registered_instance: &mut Option<String>,
     readiness_hold: &mut Option<ReadinessHold>,
     observation: Option<&EngineServingState>,
 ) -> anyhow::Result<()> {
     let endpoint = &membership.endpoint;
     let eligible = observation.filter(|state| state.ready);
-    if eligible.is_some_and(|state| *registered_instance == Some(state.instance_id)) {
+    if eligible
+        .is_some_and(|state| registered_instance.as_deref() == Some(state.instance_id.as_str()))
+    {
         return Ok(());
     }
 
@@ -184,7 +187,7 @@ async fn reconcile(
     *registered_instance = None;
     if let Some(state) = eligible {
         membership.register().await?;
-        *registered_instance = Some(state.instance_id);
+        *registered_instance = Some(state.instance_id.clone());
         drop(readiness_hold.take());
         super::worker::set_worker_health(endpoint, HealthStatus::Ready);
     }
@@ -295,7 +298,7 @@ mod tests {
                 );
                 membership.discovery = discovery.clone();
                 let (states, receiver) = watch::channel(Some(EngineServingState {
-                    instance_id: 1,
+                    instance_id: "engine-1".into(),
                     revision: 1,
                     ready: true,
                     observation_epoch: 1,
@@ -384,7 +387,7 @@ mod tests {
             .await
             .unwrap();
         let (tx, rx) = watch::channel(Some(EngineServingState {
-            instance_id: 1,
+            instance_id: "engine-1".into(),
             revision: 1,
             ready: true,
             observation_epoch: 1,

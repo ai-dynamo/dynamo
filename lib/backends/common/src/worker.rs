@@ -5280,7 +5280,7 @@ mod handoff_and_lifecycle_tests {
             async {
                 let (endpoint, _, mut worker, engine_config) = payload_free_serving_worker().await;
                 let state = crate::EngineServingState {
-                    instance_id: 42,
+                    instance_id: "d243b31e-64b9-417e-ad36-4acda850ddca".into(),
                     revision: 1,
                     ready: true,
                     observation_epoch: 1,
@@ -5316,8 +5316,8 @@ mod handoff_and_lifecycle_tests {
                     .build()
                     .unwrap();
                 let status = admission_reaches(&client, &base, false).await;
-                let identity =
-                    crate::admission::AdmissionIdentity::from_observation(&state).unwrap();
+                let identity = &status["observed"];
+                assert_eq!(identity["engine_instance_id"], state.instance_id);
                 let response = client
                     .post(format!("{base}/engine/admission/admit"))
                     .json(&serde_json::json!({

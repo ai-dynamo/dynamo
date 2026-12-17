@@ -40,15 +40,18 @@ fn rejection(class: ErrorClass, message: impl Into<String>) -> DynamoError {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AdmissionIdentity {
-    pub engine_instance_id: u64,
+    pub engine_instance_id: String,
     pub observation_epoch: u64,
     pub weight_version: String,
 }
 
 impl AdmissionIdentity {
     pub(crate) fn from_observation(state: &EngineServingState) -> Option<Self> {
+        if state.instance_id.trim().is_empty() || state.observation_epoch == 0 {
+            return None;
+        }
         Some(Self {
-            engine_instance_id: state.instance_id,
+            engine_instance_id: state.instance_id.clone(),
             observation_epoch: state.observation_epoch,
             weight_version: state
                 .weight_version
@@ -227,7 +230,7 @@ impl ControllerAdmission {
                     );
                     if let Some(identity) = &command.expected {
                         anyhow::ensure!(
-                            identity.engine_instance_id != 0
+                            !identity.engine_instance_id.trim().is_empty()
                                 && identity.observation_epoch != 0
                                 && !identity.weight_version.trim().is_empty(),
                             rejection(ErrorClass::InvalidRequest, "invalid expected identity")
@@ -370,7 +373,7 @@ mod tests {
 
     fn observation() -> EngineServingState {
         EngineServingState {
-            instance_id: 42,
+            instance_id: "engine-a".into(),
             revision: 1,
             ready: true,
             observation_epoch: 1,
@@ -514,7 +517,7 @@ mod tests {
         assert!(admit(command(6, &observation())).await.is_err());
         admit(command(7, &state)).await.unwrap();
         wait_published(&gate, true, 7).await;
-        state.instance_id += 1;
+        state.instance_id = "engine-b".into();
         state.revision = 1;
         tx.send_replace(Some(state.clone()));
         wait_published(&gate, false, 7).await;
@@ -597,7 +600,7 @@ mod tests {
             ),
             (
                 admit.clone(),
-                json!({"session": session, "revision": 1, "expected": {"engine_instance_id":0, "observation_epoch":1, "weight_version":"17"}}),
+                json!({"session": session, "revision": 1, "expected": {"engine_instance_id":" ", "observation_epoch":1, "weight_version":"17"}}),
                 ErrorClass::InvalidRequest,
             ),
             (
