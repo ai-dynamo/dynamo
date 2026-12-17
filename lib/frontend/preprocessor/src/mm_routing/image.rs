@@ -3,8 +3,8 @@
 
 //! Common image-token accounting and placeholder resolution for MM-aware routing.
 //!
-//! The families that `dynamo-multimodal` plans use its planners. Other model
-//! types get no processor, so MM-aware routing is off for them.
+//! The families that `dynamo-multimodal` resolves use its processors. Other
+//! model types get no processor, so MM-aware routing is off for them.
 
 use std::path::Path;
 
@@ -52,7 +52,9 @@ pub(crate) fn routing_placeholder_token_id(
     image_token_id
 }
 
-/// Resolve the worker-side placeholder id from static model prerequisites.
+/// Resolve the worker-side image id from static model prerequisites: the id
+/// at each feature position, whose runs a worker rewrites in its KV events.
+/// For Llama 4 it is another id than the one that marks an image in a prompt.
 /// An explicit config token is not enough when the image-token counter or
 /// prompt layout is unavailable. Request-time frontend readiness is carried
 /// separately by frontend-issued canonical MM UUIDs in worker KV events.
@@ -61,7 +63,7 @@ pub fn resolve_exact_routing_image_token_id(
     model_dir: &Path,
 ) -> Option<TokenIdType> {
     let counter = ImageRoutingProcessor::try_new(model_id, model_dir).ok()?;
-    Some(routing_placeholder_token_id(model_id, &counter))
+    Some(counter.feature_token_id)
 }
 
 /// Read + parse a JSON file under `model_dir`. Warns on read or parse

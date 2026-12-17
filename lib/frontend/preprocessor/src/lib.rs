@@ -1539,7 +1539,14 @@ impl ImageRoutingInputs<'_> {
                 })
             })
             .collect::<Option<_>>()?;
-        let (mut expanded, expanded_prompt_len) = self.expand(&images, token_ids)?;
+        // Generate sends no MM metadata for a block that holds only structural
+        // tokens, so it routes only images that are one bare feature run.
+        let expansion = self.layout(&images, token_ids)?;
+        if expansion.has_structural_tokens() {
+            return None;
+        }
+        let mut expanded = expand_mm_routing_tokens(self.prepend_bos, &images, &expansion);
+        let expanded_prompt_len = expanded.len();
         let total_tokens = expanded.len().div_ceil(self.block_size) * self.block_size;
         expanded.resize(total_tokens, 0);
         let mm_hashes = images.iter().map(|image| image.mm_hash).collect();
