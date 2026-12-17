@@ -65,6 +65,10 @@ on:
         default: false
         type: boolean
 
+concurrency:
+  group: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/pull-request/') && format('fern-docs-{0}', github.ref_name) || format('fern-docs-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/pull-request/') }}
+
 permissions:
   contents: write
   pull-requests: write
@@ -111,7 +115,7 @@ jobs:
     # on main a documented-symbol change must republish the generated API
     # reference pages or the live site shows the previous code.
     if: |
-      always() &&
+      always() && !cancelled() &&
       github.ref_type != 'tag' &&
       (
         needs.changed-files.outputs.docs == 'true' ||
@@ -504,7 +508,7 @@ jobs:
           # Directory layout is the durable signal — IA work renames labels.
           yq '[.navigation[] | select(.tab == "reference") | .layout[]
               | select([.. | select(has("path")) | .path]
-                       | all_c(test("/reference/general/")))]' \
+                       | (length > 0 and all_c(test("/reference/general/"))))]' \
             docs-checkout/fern/versions/dev.yml > /tmp/reference_general_entries.yml
 
           if [ "$(yq 'length' /tmp/reference_general_entries.yml)" = "0" ]; then
@@ -522,12 +526,16 @@ jobs:
             # (v1.3.0.yml is `tab: docs`), and yq -i normalizes whitespace, so
             # touching them is pure churn. This stays inert until the first tag
             # is cut after the tab restructure.
-            if [ "$(yq '[.navigation[]? | select(.tab? == "reference") | .layout[]? | select([.. | select(has("path")) | .path] | all_c(test("/pages-dev/reference/general/")))] | length' "$vfile")" != "0" ]; then
+            if [ "$(yq '[.navigation[]? | select(.tab? == "reference") | .layout[]? | select([.. | select(has("path")) | .path] | (length > 0 and all_c(test("/pages-dev/reference/general/"))))] | length' "$vfile")" != "0" ]; then
+              # Strip only entries whose pages are all shared reference/general/
+              # pages, matching the extraction predicate above. Mixed sections
+              # such as Enterprise Support combine one shared page with versioned
+              # pages, so they stay in released version navs.
               ENTRIES=/tmp/reference_general_entries.yml \
                 yq -i '(.navigation[] | select(.tab == "reference") | .layout) |=
                        (load(strenv(ENTRIES))
                         + [.[] | select([.. | select(has("path")) | .path]
-                                        | any_c(test("/pages-dev/reference/general/")) | not)])' "$vfile"
+                                        | (length > 0 and all_c(test("/pages-dev/reference/general/"))) | not)])' "$vfile"
               echo "Synced shared Reference nav into $vfile"
             else
               echo "Skipped (no shared Reference entries): $vfile"

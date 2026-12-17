@@ -31,7 +31,7 @@ imageio==2.38.2
 imageio-ffmpeg>=0.6.0  # binary skipped per --no-binary directive at top of file
 # vLLM 0.35.0 bundles 0.5.7.post1 (pre-LMCache#6457, reads removed resumed_req_ids);
 # 0.5.8 fixes LMCacheMPConnector on vLLM 0.34+ and ships working cp314 cuda_ops.
-# CUDA only: stripped for enterprise, XPU, and CPU in vllm_runtime.Dockerfile.
+# CUDA only: stripped for XPU and CPU in vllm_runtime.Dockerfile.
 lmcache==0.5.8
 # Refresh the upstream image's bundled mooncake wheel: older builds vendor a
 # stale Go dependency set inside libetcd_wrapper.so, and current wheels carry
@@ -71,13 +71,17 @@ pyasn1>=0.6.5,<0.7
 # CUDA only: stripped for the XPU and CPU images in vllm_runtime.Dockerfile.
 pydantic==2.13.5
 pydantic-core==2.46.5
-PyNvVideoCodec==2.2.4
+PyNvVideoCodec==3.0.0
 # Dynamo installs with --no-deps, so declare the shared image-cache client
 # explicitly instead of relying on LMCache's unbounded transitive dependency.
 redis>=6.2.0,<9.0.0
 # Direct runtime dependency for dynamo.vllm --realtime 24->16 kHz resampling
 # (previously pulled in transitively via vllm-omni).
 scipy==1.18.1
+# vllm/vllm-openai:v0.35.0 ships urllib3 1.26.13, where parse_url() rejects
+# ephemeral tcp://<host>:0 ports in split_zmq_path() and breaks multi-node DP
+# coordinator startup (vllm#72367). urllib3 has no runtime dependencies.
+urllib3>=2.8.0,<3
 # The upstream vllm-openai base installs uv as a Python distribution. Nothing on
 # the runtime path imports it; refresh it to the current release line. uv has no
 # dependencies.

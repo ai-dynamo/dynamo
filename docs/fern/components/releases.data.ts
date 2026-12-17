@@ -719,6 +719,8 @@ export interface EnterpriseArtifact {
   component: string;
   /** Pull reference or chart URL; `{tag}` takes the enterprise release tag. */
   ref: string;
+  /** First supported enterprise release (major.minor.patch), inclusive. */
+  since?: string;
 }
 
 /** The curated -enterprise publication set on NGC. */
@@ -727,6 +729,7 @@ export const ENTERPRISE_ARTIFACTS: EnterpriseArtifact[] = [
   { component: "TensorRT-LLM runtime", ref: "nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime-enterprise:{tag}" },
   { component: "vLLM runtime", ref: "nvcr.io/nvidia/ai-dynamo/vllm-runtime-enterprise:{tag}" },
   { component: "Dynamo Frontend", ref: "nvcr.io/nvidia/ai-dynamo/dynamo-frontend-enterprise:{tag}" },
+  { component: "Dynamo Sidecar", ref: "nvcr.io/nvidia/ai-dynamo/dynamo-sidecar-enterprise:{tag}", since: "1.8.0" },
   { component: "Dynamo Kubernetes Operator", ref: "nvcr.io/nvidia/ai-dynamo/kubernetes-operator-enterprise:{tag}" },
   { component: "Dynamo Platform Helm chart", ref: "https://helm.ngc.nvidia.com/nvidia/ai-dynamo/charts/dynamo-platform-enterprise-{tag}.tgz" },
 ];
@@ -815,7 +818,6 @@ export const ARTIFACTS: Artifact[] = [
     description: "Dynamo Sidecar, which runs Dynamo beside a stock SGLang, TensorRT-LLM, or vLLM engine",
     meta: "CPU-only · AMD64/ARM64",
     href: `${NGC_C}/dynamo-sidecar/tags`,
-    badge: "Experimental",
     tags: [{ label: "1.7.1", clipboard: "nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:1.7.1" }],
   },
   {

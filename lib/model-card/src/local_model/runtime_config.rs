@@ -19,8 +19,7 @@ use dynamo_kv_hints::{
 use dynamo_runtime::{config::is_truthy, protocols::EndpointId};
 use dynamo_slot_tracker::host::MAX_DATA_PARALLEL_RANKS_PER_WORKER;
 
-use crate::parser_family::{ConfiguredParsers, unified_family_names};
-use dynamo_parsers::tool_calling::parsers::get_available_tool_parsers;
+use crate::parser_family::ConfiguredParsers;
 
 /// The structural-tag types live in `dynamo-model-card-types`, so the frontend
 /// protocols name them without the runtime; they keep their path here.
@@ -374,6 +373,12 @@ pub struct ModelRuntimeConfig {
     #[serde(default = "default_eagle")]
     pub enable_eagle: bool,
 
+    /// Tokens after each KV block that the engine's block hashes also cover.
+    /// Published only for lookaheads `enable_eagle` cannot express (more than one
+    /// token); read it through [`Self::hash_lookahead_tokens`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_hash_lookahead_tokens: Option<u32>,
+
     #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub taints: HashSet<String>,
 
@@ -468,6 +473,7 @@ impl Default for ModelRuntimeConfig {
             runtime_data: HashMap::new(),
             disaggregated_endpoint: None,
             enable_eagle: false,
+            kv_hash_lookahead_tokens: None,
             taints: HashSet::new(),
             stable_routing_id: None,
             topology_domains: HashMap::new(),
@@ -512,6 +518,23 @@ impl ModelRuntimeConfig {
             tool_call_parser: self.tool_call_parser.as_deref(),
             reasoning_parser: self.reasoning_parser.as_deref(),
         }
+    }
+
+    /// Tokens after each KV block that the engine's block hashes cover: one for an
+    /// Eagle-style engine, none for plain block hashes. Older workers publish only
+    /// `enable_eagle`.
+    pub fn hash_lookahead_tokens(&self) -> u32 {
+        self.kv_hash_lookahead_tokens
+            .unwrap_or_else(|| u32::from(self.enable_eagle))
+    }
+
+    /// Publish the hash lookahead. `enable_eagle` keeps describing the one-token
+    /// window so older frontends hash prompts the same way; a wider lookahead is
+    /// only visible through `kv_hash_lookahead_tokens` and leaves older frontends
+    /// on plain hashing.
+    pub fn set_hash_lookahead_tokens(&mut self, lookahead_tokens: u32) {
+        self.enable_eagle = lookahead_tokens == 1;
+        self.kv_hash_lookahead_tokens = (lookahead_tokens > 1).then_some(lookahead_tokens);
     }
 
     /// Whether the configured grammar can replay distinct Responses phases.
@@ -600,6 +623,10 @@ impl dynamo_scheduler::host::WorkerConfigLike for ModelRuntimeConfig {
 
     fn total_kv_blocks(&self) -> Option<u64> {
         self.total_kv_blocks
+    }
+
+    fn max_num_seqs(&self) -> Option<u64> {
+        self.max_num_seqs
     }
 
     fn kv_hint_transfer_metadata_for_dp_rank(
@@ -709,28 +736,6 @@ fn validate_model_runtime_config(config: &ModelRuntimeConfig) -> Result<(), Vali
     config
         .data_parallel_rank_range()
         .map_err(|error| validation_error("invalid_data_parallel_rank_range", error))?;
-
-    if let Some(parser) = config
-        .tool_call_parser
-        .as_deref()
-        .filter(|parser| !parser.is_empty())
-    {
-        let mut supported = get_available_tool_parsers();
-        // Unified parser names live outside the v1 registry; normalize the union
-        // for a stable error message.
-        supported.extend_from_slice(unified_family_names());
-        supported.sort_unstable();
-        supported.dedup();
-        if !supported.contains(&parser) {
-            return Err(validation_error(
-                "unsupported_tool_call_parser",
-                format!(
-                    "tool_call_parser '{parser}' is not supported; available parsers: {}",
-                    supported.join(", ")
-                ),
-            ));
-        }
-    }
 
     if let Some(domain) = &config.kv_transfer_domain
         && !config.topology_domains.contains_key(domain)
@@ -928,9 +933,6 @@ impl ModelRuntimeConfig {
 mod tests {
     use super::*;
 
-    /// Dynamo tool-parser names served by the `dynamo-parsers-v2` tool-call registry.
-    const V2_FAMILIES: &[&str] = &["qwen3_coder", "deepseek_v4", "deepseek-v4", "deepseekv4"];
-
     #[test]
     fn responses_reasoning_default_follows_deployment_policy() {
         let mut config = ModelRuntimeConfig {
@@ -953,6 +955,36 @@ mod tests {
         assert!(!config.responses_emit_raw_reasoning());
         config.runtime_data.clear();
         assert!(config.responses_emit_raw_reasoning());
+    }
+
+    #[test]
+    fn hash_lookahead_tokens_stays_compatible_with_enable_eagle() {
+        // Cards from workers that only know `enable_eagle`.
+        let legacy_eagle: ModelRuntimeConfig =
+            serde_json::from_value(serde_json::json!({"enable_eagle": true})).unwrap();
+        assert_eq!(legacy_eagle.hash_lookahead_tokens(), 1);
+        assert_eq!(ModelRuntimeConfig::default().hash_lookahead_tokens(), 0);
+
+        // A wider lookahead has no `enable_eagle` encoding; the new field wins.
+        let wide: ModelRuntimeConfig =
+            serde_json::from_value(serde_json::json!({"kv_hash_lookahead_tokens": 3})).unwrap();
+        assert_eq!(wide.hash_lookahead_tokens(), 3);
+
+        // Writers keep `enable_eagle` for one token, so older frontends hash the
+        // same window, and publish the new field only when it is needed.
+        let mut config = ModelRuntimeConfig::default();
+        config.set_hash_lookahead_tokens(1);
+        assert!(config.enable_eagle);
+        assert_eq!(config.kv_hash_lookahead_tokens, None);
+        config.set_hash_lookahead_tokens(3);
+        assert!(!config.enable_eagle);
+        assert_eq!(config.hash_lookahead_tokens(), 3);
+        assert_eq!(
+            serde_json::to_value(&config).unwrap()["kv_hash_lookahead_tokens"],
+            3
+        );
+        config.set_hash_lookahead_tokens(0);
+        assert_eq!(config.hash_lookahead_tokens(), 0);
     }
 
     #[test]
@@ -1616,23 +1648,23 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_config_checks_tool_call_parser() {
-        let validate = |parser: &str| {
-            ModelRuntimeConfig {
-                tool_call_parser: Some(parser.to_string()),
+    fn test_validate_config_accepts_arbitrary_parser_names() {
+        for (tool_call_parser, reasoning_parser) in [
+            (Some(""), None),
+            (Some("hermes"), Some("qwen3")),
+            (Some("qwen3_coder"), None),
+            (Some("muse_glimmer"), Some("muse_glimmer")),
+            (Some("engine_native_tool"), Some("engine_native_reasoning")),
+        ] {
+            let config = ModelRuntimeConfig {
+                tool_call_parser: tool_call_parser.map(str::to_string),
+                reasoning_parser: reasoning_parser.map(str::to_string),
                 ..Default::default()
-            }
-            .validate_config()
-        };
-
-        // Every v2 or unified parser must remain valid at registration.
-        for &parser in V2_FAMILIES.iter().chain(unified_family_names()) {
-            assert!(validate(parser).is_ok(), "{parser} must be supported");
+            };
+            assert!(
+                config.validate_config().is_ok(),
+                "{tool_call_parser:?} / {reasoning_parser:?}"
+            );
         }
-        assert!(validate("").is_ok());
-
-        let error = validate("not_registered").unwrap_err();
-        assert!(error.contains("not_registered"));
-        assert!(error.contains("muse_glimmer"));
     }
 }
