@@ -7,6 +7,7 @@ Tests for the tool-stripping behaviour of _prepare_request when
 tool_choice='none' and the exclude_tools_when_tool_choice_none flag.
 """
 
+import inspect
 import json
 from copy import deepcopy
 from types import SimpleNamespace
@@ -24,7 +25,10 @@ from _tool_guidance_parity import (
     parity_tool,
     tool_choice_value,
 )
+from huggingface_hub import constants as hf_constants
+from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer
+from vllm.config import DeviceConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionToolsParam
 from vllm.reasoning import ReasoningParserManager
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
@@ -38,6 +42,7 @@ from dynamo.frontend.prepost import (
     StreamingPostProcessor,
     _prepare_request,
     build_tool_call_guided_decoding,
+    is_gemma4_parser_pair,
 )
 from dynamo.llm.exceptions import (
     HttpError,
@@ -2644,14 +2649,21 @@ async def test_generator_inner_follows_rendered_glm_reasoning_state(
 @pytest.mark.asyncio
 @pytest.mark.core
 @pytest.mark.parametrize(
-    ("parser_name", "guidance", "backend_defers_grammar"),
+    ("parser_name", "guidance", "backend_defers_grammar", "include_reasoning"),
     [
-        (parser, guidance, defers)
+        (parser, guidance, defers, False)
         for parser in ("glm45", "glm47")
         for guidance in ("named", "required", "json")
         for defers in (False, True)
     ]
-    + [("qwen3", guidance, False) for guidance in ("named", "required")],
+    + [("qwen3", guidance, False, False) for guidance in ("named", "required")]
+    # Non-GLM parsers rely on the worker grammar policy alone (DYN-5947).
+    + [
+        (parser, guidance, True, False)
+        for parser in ("deepseek_v41", "qwen3")
+        for guidance in ("named", "required")
+    ]
+    + [("deepseek_v41", "required", True, True)],
 )
 @pytest.mark.parametrize("combined_chunk", [False, True], ids=["split", "combined"])
 @pytest.mark.filterwarnings(
@@ -2664,14 +2676,16 @@ async def test_guided_json_follows_worker_grammar_scheduling(
     parser_name,
     guidance,
     backend_defers_grammar,
+    include_reasoning,
     combined_chunk,
 ):
     """Immediate and delayed worker grammars must both preserve hidden tool calls."""
+    thinking = not parser_name.startswith("glm")
     request = {
         "model": MODEL,
         "messages": [{"role": "user", "content": "Hi"}],
-        "chat_template_kwargs": {"enable_thinking": parser_name == "qwen3"},
-        "include_reasoning": False,
+        "chat_template_kwargs": {"enable_thinking": thinking, "thinking": thinking},
+        "include_reasoning": include_reasoning,
         "stream": True,
     }
     answer = '{"city":"Paris"}'
@@ -2695,7 +2709,7 @@ async def test_guided_json_follows_worker_grammar_scheduling(
         parser_name,
         backend_defers_grammar,
     )
-    if parser_name != "qwen3":
+    if parser_name.startswith("glm") or backend_defers_grammar:
         assert metadata["reasoning_ended"] is (not backend_defers_grammar)
         assert post.reasoning_is_done is (not backend_defers_grammar)
     pieces = ["plan", "</think>", answer] if backend_defers_grammar else [answer]
@@ -2714,7 +2728,8 @@ async def test_guided_json_follows_worker_grammar_scheduling(
         )
         if choice:
             deltas.append(choice["delta"])
-    assert not any(delta.get("reasoning_content") for delta in deltas)
+    reasoning = "".join(delta.get("reasoning_content") or "" for delta in deltas)
+    assert reasoning == ("plan" if include_reasoning else "")
     calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
     if guidance == "json":
         assert "".join(delta.get("content", "") for delta in deltas) == answer
@@ -3312,7 +3327,16 @@ class TestRoutedEnginePath:
             frames.append({"index": 1, "token_ids": [], "finish_reason": "length"})
         engine = _FakeRoutedEngine(frames)
         processor = _make_processor(module, engine)
-        processor.output_processor = module.OutputProcessor(tokenizer, log_stats=False)
+        # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) use log_stats; remove once they ship 0.35.
+        stats_kwarg = (
+            "collect_stats"
+            if "collect_stats"
+            in inspect.signature(module.OutputProcessor.__init__).parameters
+            else "log_stats"
+        )
+        processor.output_processor = module.OutputProcessor(
+            tokenizer, **{stats_kwarg: False}
+        )
         response_stream = processor._generate_and_stream(
             "external", request, _base_preproc(), vllm_preproc, posts
         )
@@ -3486,7 +3510,14 @@ class TestRoutedEnginePath:
             [{"token_ids": frame_ids, "finish_reason": "eos", "stop_reason": 2}]
         )
         processor = _make_processor(module, engine)
-        processor.output_processor = module.OutputProcessor(tokenizer, log_stats=False)
+        stats_kwarg = (
+            "collect_stats"
+            if "collect_stats" in inspect.signature(module.OutputProcessor).parameters
+            else "log_stats"
+        )
+        processor.output_processor = module.OutputProcessor(
+            tokenizer, **{stats_kwarg: False}
+        )
 
         steps = [
             step
@@ -3592,7 +3623,16 @@ class TestRoutedEnginePath:
         items.append({"token_ids": [42], "index": 0})
         routed_engine = _FakeRoutedEngine(items)
         processor = _make_processor(module, routed_engine)
-        processor.output_processor = module.OutputProcessor(tokenizer, log_stats=False)
+        # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) use log_stats; remove once they ship 0.35.
+        stats_kwarg = (
+            "collect_stats"
+            if "collect_stats"
+            in inspect.signature(module.OutputProcessor.__init__).parameters
+            else "log_stats"
+        )
+        processor.output_processor = module.OutputProcessor(
+            tokenizer, **{stats_kwarg: False}
+        )
         if other_request:
             processor.output_processor.add_request(
                 module.msgspec_replace(
@@ -4563,6 +4603,332 @@ class TestControlMarkerStrip:
         assert self._content(post, "<|im_end|>408<|im_end|>") == "408"
 
 
+class _Gemma4ChannelTokenizer:
+    """The Qwen3 fixture plus Gemma 4's channel special tokens.
+
+    Ids match google/gemma-4-E2B-it: `<|channel>`=100, `<channel|>`=101, and
+    `thought\n` encodes to [45518, 107]. Keeps the file on its one model.
+    """
+
+    OPEN_ID = 100
+    CLOSE_ID = 101
+    LABEL_IDS = (45518, 107)
+
+    def __init__(self, base):
+        self._base = base
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+    @property
+    def all_special_tokens(self):
+        return [*self._base.all_special_tokens, "<|channel>", "<channel|>"]
+
+    def convert_tokens_to_ids(self, token):
+        ids = {"<|channel>": self.OPEN_ID, "<channel|>": self.CLOSE_ID}
+        if token in ids:
+            return ids[token]
+        return self._base.convert_tokens_to_ids(token)
+
+    def encode(self, text, add_special_tokens=True):
+        if text == "thought\n" and not add_special_tokens:
+            return list(self.LABEL_IDS)
+        return self._base.encode(text, add_special_tokens=add_special_tokens)
+
+
+_G4 = _Gemma4ChannelTokenizer
+# (text, id) per generated token, as the engine detokenizes them.
+_G4_LABEL_EMPTY = [
+    ("", _G4.OPEN_ID),
+    ("thought", _G4.LABEL_IDS[0]),
+    ("\n", _G4.LABEL_IDS[1]),
+    ("", _G4.CLOSE_ID),
+    ("final", 7),
+    (" answer", 8),
+]
+_G4_RAW_EMPTY = [
+    ("<|channel>", _G4.OPEN_ID),
+    ("thought", _G4.LABEL_IDS[0]),
+    ("\n", _G4.LABEL_IDS[1]),
+    ("<channel|>", _G4.CLOSE_ID),
+    ("final", 7),
+    (" answer", 8),
+]
+_G4_LABEL_NON_EMPTY = [
+    ("", _G4.OPEN_ID),
+    ("thought", _G4.LABEL_IDS[0]),
+    ("\n", _G4.LABEL_IDS[1]),
+    ("private", 9),
+    ("", _G4.CLOSE_ID),
+    ("final", 7),
+    (" answer", 8),
+]
+_G4_LABEL_WITHOUT_CHANNEL = [
+    ("thought", _G4.LABEL_IDS[0]),
+    ("\n", _G4.LABEL_IDS[1]),
+    ("final", 7),
+    (" answer", 8),
+]
+
+
+def _gemma4_parser_classes():
+    return (
+        ToolParserManager.get_tool_parser("gemma4"),
+        ReasoningParserManager.get_reasoning_parser("gemma4"),
+    )
+
+
+class TestGemma4EmptyThoughtChannel:
+    """A leading empty Gemma 4 thought channel must not reach content.
+
+    With the Gemma 4 parser pair configured, enable_thinking=false, and no
+    tools, no parser runs, so the special tokens are removed but the plain
+    `thought\n` label would leak. Mirrors the no-tool cases of
+    assert_gemma4_without_enable_thinking in
+    lib/llm/tests/postprocessor_parsing_stream.rs: every split point across
+    two deltas plus a final empty chunk.
+    """
+
+    @staticmethod
+    def _post(
+        tokenizer,
+        *,
+        gemma4_parser_pair=True,
+        chat_template_kwargs=None,
+        response_reasoning_ended=None,
+    ):
+        request = json.loads(json.dumps(TOOL_REQUEST))
+        request.pop("tools", None)
+        request, _, _, _, _ = _prepare_request(
+            request, tokenizer=tokenizer, tool_parser_class=None
+        )
+        _, reasoning_parser_class = _gemma4_parser_classes()
+        return StreamingPostProcessor(
+            tokenizer=_Gemma4ChannelTokenizer(tokenizer),
+            request_for_sampling=request,
+            sampling_params=SamplingParams(),
+            prompt_token_ids=[],
+            tool_parser=None,
+            reasoning_parser_class=reasoning_parser_class,
+            chat_template_kwargs=(
+                {"enable_thinking": False}
+                if chat_template_kwargs is None
+                else chat_template_kwargs
+            ),
+            response_reasoning_ended=response_reasoning_ended,
+            stream_response=True,
+            gemma4_parser_pair=gemma4_parser_pair,
+        )
+
+    @staticmethod
+    def _stream(post, deltas):
+        """Feed (text, token_ids) deltas plus a final empty stop chunk."""
+        pieces = []
+        chunks = [*deltas, ("", [])]
+        for i, (text, token_ids) in enumerate(chunks):
+            last = i == len(chunks) - 1
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text=text,
+                    token_ids=list(token_ids),
+                    finish_reason="stop" if last else None,
+                    logprobs=None,
+                )
+            )
+            if last:
+                assert choice is not None and choice["finish_reason"] == "stop"
+            if choice is not None and choice["delta"].get("content"):
+                pieces.append(choice["delta"]["content"])
+        return "".join(pieces)
+
+    @staticmethod
+    def _text_splits(text):
+        """Every char split into two text-only deltas (no token ids)."""
+        return [[(text[:k], []), (text[k:], [])] for k in range(len(text) + 1)]
+
+    @staticmethod
+    def _token_splits(tokens):
+        """Every token-boundary split into two deltas carrying their ids."""
+        splits = []
+        for k in range(len(tokens) + 1):
+            deltas = []
+            for part in (tokens[:k], tokens[k:]):
+                deltas.append(
+                    ("".join(t for t, _ in part), [token_id for _, token_id in part])
+                )
+            splits.append(deltas)
+        return splits
+
+    def _assert_all_splits(self, tokenizer, splits, expected, **post_kwargs):
+        for deltas in splits:
+            post = self._post(tokenizer, **post_kwargs)
+            assert self._stream(post, deltas) == expected, deltas
+
+    def test_pair_detected_from_parser_classes(self):
+        tool_parser_class, reasoning_parser_class = _gemma4_parser_classes()
+        assert is_gemma4_parser_pair(tool_parser_class, reasoning_parser_class)
+        assert not is_gemma4_parser_pair(None, reasoning_parser_class)
+        assert not is_gemma4_parser_pair(tool_parser_class, None)
+        assert not is_gemma4_parser_pair(
+            ToolParserManager.get_tool_parser("hermes"), reasoning_parser_class
+        )
+
+    def test_raw_empty_channel_text_is_stripped(self, tokenizer):
+        self._assert_all_splits(
+            tokenizer,
+            self._text_splits("<|channel>thought\n<channel|>final answer"),
+            "final answer",
+        )
+
+    def test_raw_empty_channel_tokens_are_stripped(self, tokenizer):
+        self._assert_all_splits(
+            tokenizer, self._token_splits(_G4_RAW_EMPTY), "final answer"
+        )
+
+    def test_bare_label_after_channel_token_is_stripped(self, tokenizer):
+        """skip_special_tokens=true leaves only `thought\n`; the ids prove it."""
+        self._assert_all_splits(
+            tokenizer, self._token_splits(_G4_LABEL_EMPTY), "final answer"
+        )
+
+    @pytest.mark.parametrize("whitespace", ["\n", " \n\t"])
+    @pytest.mark.parametrize(
+        "tokens", [_G4_LABEL_EMPTY, _G4_RAW_EMPTY], ids=["hidden", "visible"]
+    )
+    def test_empty_channel_after_whitespace_is_stripped(
+        self, tokenizer, whitespace, tokens
+    ):
+        """Leading whitespace must be skipped in both the text and token checks."""
+        prefix = [
+            (tokenizer.decode([token_id]), token_id)
+            for token_id in tokenizer.encode(whitespace, add_special_tokens=False)
+        ]
+        self._assert_all_splits(
+            tokenizer, self._token_splits([*prefix, *tokens]), "final answer"
+        )
+        post = self._post(tokenizer)
+        deltas = [(text, [token_id]) for text, token_id in [*prefix, *tokens]]
+        assert self._stream(post, deltas) == "final answer"
+
+    @pytest.mark.parametrize(
+        "tokens, expected",
+        [
+            (_G4_LABEL_WITHOUT_CHANNEL, "thought\nfinal answer"),
+            (_G4_LABEL_NON_EMPTY, "thought\nprivatefinal answer"),
+        ],
+        ids=["ordinary-label", "non-empty-channel"],
+    )
+    def test_whitespace_before_other_text_is_preserved(
+        self, tokenizer, tokens, expected
+    ):
+        """Whitespace does not make a label or a non-empty channel removable."""
+        prefix = [
+            (tokenizer.decode([token_id]), token_id)
+            for token_id in tokenizer.encode("\n", add_special_tokens=False)
+        ]
+        self._assert_all_splits(
+            tokenizer, self._token_splits([*prefix, *tokens]), "\n" + expected
+        )
+
+    def test_one_token_per_chunk_is_stripped(self, tokenizer):
+        post = self._post(tokenizer)
+        deltas = [(text, [token_id]) for text, token_id in _G4_LABEL_EMPTY]
+        assert self._stream(post, deltas) == "final answer"
+
+    @pytest.mark.parametrize("whitespace", ["", "\n"])
+    def test_text_lagging_ids_is_stripped(self, tokenizer, whitespace):
+        """A request `stop` makes vLLM's detokenizer hold text back, so the
+        channel ids can be complete while the text is still `thought`."""
+        post = self._post(tokenizer)
+        deltas = [
+            (whitespace, tokenizer.encode(whitespace, add_special_tokens=False)),
+            ("", [100]),
+            ("thought", [45518]),
+            ("", [107]),
+            ("", [101]),
+            ("\nfinal", [7]),
+            (" answer", [8]),
+        ]
+        assert self._stream(post, deltas) == "final answer"
+
+    def test_plain_answer_is_unchanged(self, tokenizer):
+        self._assert_all_splits(
+            tokenizer, self._text_splits("final answer"), "final answer"
+        )
+
+    @pytest.mark.parametrize(
+        "splits",
+        [
+            pytest.param(
+                lambda cls: cls._token_splits(_G4_LABEL_WITHOUT_CHANNEL),
+                id="token-ids",
+            ),
+            pytest.param(
+                lambda cls: cls._text_splits("thought\nfinal answer"),
+                id="no-token-ids",
+            ),
+        ],
+    )
+    def test_answer_starting_with_thought_label_is_unchanged(self, tokenizer, splits):
+        """Without the channel token ids the label is ordinary answer text."""
+        self._assert_all_splits(
+            tokenizer,
+            splits(TestGemma4EmptyThoughtChannel),
+            "thought\nfinal answer",
+        )
+
+    def test_non_empty_channel_is_not_stripped(self, tokenizer):
+        """Only the empty channel is removed; the markers still are."""
+        self._assert_all_splits(
+            tokenizer,
+            self._token_splits(_G4_LABEL_NON_EMPTY),
+            "thought\nprivatefinal answer",
+        )
+        raw_text = {_G4.OPEN_ID: "<|channel>", _G4.CLOSE_ID: "<channel|>"}
+        raw_non_empty = [
+            (raw_text.get(token_id, text), token_id)
+            for text, token_id in _G4_LABEL_NON_EMPTY
+        ]
+        self._assert_all_splits(
+            tokenizer, self._token_splits(raw_non_empty), "thought\nprivatefinal answer"
+        )
+
+    @pytest.mark.parametrize(
+        "deltas, expected",
+        [
+            ([("<|chan", [])], "<|chan"),
+            ([("thou", [])], "thou"),
+            ([("", [_G4.OPEN_ID]), ("thought", [_G4.LABEL_IDS[0]])], "thought"),
+            ([("  ", [])], "  "),
+            ([("<|channel>thought\n<channel|>", [])], None),
+        ],
+        ids=["raw-prefix", "label-prefix", "label-with-ids", "whitespace", "full"],
+    )
+    def test_undecided_buffer_is_flushed_at_eof(self, tokenizer, deltas, expected):
+        post = self._post(tokenizer)
+        content = self._stream(post, deltas)
+        assert content == (expected or "")
+
+    @pytest.mark.parametrize(
+        "post_kwargs",
+        [
+            {"gemma4_parser_pair": False},
+            {"chat_template_kwargs": {}, "response_reasoning_ended": True},
+            {
+                "chat_template_kwargs": {"enable_thinking": True},
+                "response_reasoning_ended": True,
+            },
+        ],
+        ids=["parser-pair-not-configured", "thinking-unset", "thinking-enabled"],
+    )
+    def test_cleanup_needs_pair_and_disabled_thinking(self, tokenizer, post_kwargs):
+        post = self._post(tokenizer, **post_kwargs)
+        assert post._fast_plain_text and not post._empty_thought_pending
+        deltas = [(text, [token_id]) for text, token_id in _G4_LABEL_EMPTY]
+        assert self._stream(post, deltas) == "thought\nfinal answer"
+
+
 class TestToolCallGuidedDecoding:
     def _request(self, tokenizer, **overrides):
         raw_request = {**TOOL_REQUEST, "tool_choice": "auto", **overrides}
@@ -4837,6 +5203,182 @@ class TestToolCallGuidedDecoding:
         function = choice["delta"]["tool_calls"][0]["function"]
         assert function["name"] == "get_weather"
         assert json.loads(function["arguments"]) == {"city": "Paris"}
+
+    # poolside_v1 declines JSON guidance for forced choices, so nothing constrains
+    # the native call's name; a named choice must still expose only that tool.
+    @pytest.mark.parametrize("stream_response", [False, True], ids=["batch", "stream"])
+    @pytest.mark.parametrize(
+        "selected, generated",
+        [
+            ("get_weather", ["get_weather", "search_books"]),
+            ("get_weather", ["search_books", "get_weather", "search_books"]),
+            ("get_weather", ["search_books", "get_weather", "get_weather"]),
+            ("search_books", ["get_weather"]),
+            (None, ["search_books", "get_weather"]),
+        ],
+        ids=["selected_first", "selected_second", "dense", "none_selected", "auto"],
+    )
+    def test_named_choice_drops_other_native_tool_calls(
+        self, tokenizer, selected, generated, stream_response
+    ):
+        from openai.lib.streaming.chat import ChatCompletionStreamState
+        from openai.types.chat import ChatCompletionChunk
+        from vllm.tool_parsers.poolside_v1_tool_parser import PoolsideV1ToolParser
+
+        arguments = {"get_weather": {"city": "Paris"}, "search_books": {"query": "x"}}
+        search_tool = {
+            "type": "function",
+            "function": {
+                "name": "search_books",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                },
+            },
+        }
+        request = self._request(
+            tokenizer,
+            tools=[TOOL_REQUEST["tools"][0], search_tool],
+            tool_choice=(
+                {"type": "function", "function": {"name": selected}}
+                if selected
+                else "auto"
+            ),
+        )
+        parser = PoolsideV1ToolParser(tokenizer, request.tools)
+        assert not parser.supports_required_and_named
+        native_output = "".join(
+            f"<tool_call>{name}\n"
+            + "".join(
+                f"<arg_key>{key}</arg_key><arg_value>{value}</arg_value>"
+                for key, value in arguments[name].items()
+            )
+            + "</tool_call>"
+            for name in generated
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=request,
+            sampling_params=SamplingParams(),
+            prompt_token_ids=[],
+            tool_parser=parser,
+            reasoning_parser_class=None,
+            chat_template_kwargs={},
+            stream_response=stream_response,
+        )
+        # Small text pieces split markers, names and arguments across chunks.
+        pieces = [native_output[i : i + 5] for i in range(0, len(native_output), 5)]
+        choices = []
+        for position, piece in enumerate(pieces):
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text=piece,
+                    token_ids=[],
+                    finish_reason="stop" if position == len(pieces) - 1 else None,
+                    logprobs=None,
+                )
+            )
+            if choice is not None:
+                choices.append(choice)
+
+        expected = [name for name in generated if selected in (None, name)]
+        emitted = [
+            call for choice in choices for call in choice["delta"].get("tool_calls", [])
+        ]
+        assert {call["index"] for call in emitted} == set(range(len(expected)))
+        assert all(
+            call["function"]["name"] in expected
+            for call in emitted
+            if call.get("function", {}).get("name")
+        )
+        assert not any(choice["delta"].get("content") for choice in choices)
+        assert choices[-1]["finish_reason"] == ("tool_calls" if expected else "stop")
+
+        state = ChatCompletionStreamState()
+        for choice in choices:
+            state.handle_chunk(
+                ChatCompletionChunk(
+                    id="test",
+                    created=0,
+                    model=MODEL,
+                    object="chat.completion.chunk",
+                    choices=[choice],
+                )
+            )
+        calls = state.current_completion_snapshot.choices[0].message.tool_calls or []
+        assert [call.function.name for call in calls] == expected
+        assert [json.loads(call.function.arguments) for call in calls] == [
+            arguments[name] for name in expected
+        ]
+
+    def test_named_choice_holds_arguments_sent_before_the_name(self, tokenizer):
+        def call(index, name=None, arguments=None):
+            return prepost_module.DeltaToolCall(
+                index=index,
+                id=f"call_{index}" if name else None,
+                type="function" if name else None,
+                function=prepost_module.DeltaFunctionCall(
+                    name=name, arguments=arguments
+                ),
+            )
+
+        # Each call's arguments start before its name arrives; index 1 calls
+        # another tool and must be dropped with its early fragment.
+        script = iter(
+            [
+                [call(0, arguments='{"city": ')],
+                [call(0, name="get_weather")],
+                [call(0, arguments='"Paris"}'), call(1, arguments='{"query": ')],
+                [call(1, name="search_books"), call(1, arguments='"x"}')],
+            ]
+        )
+
+        class ScriptedParser(_PassthroughStreamingToolParser):
+            def extract_tool_calls_streaming(self, **kwargs):
+                return prepost_module.DeltaMessage(tool_calls=next(script))
+
+        request = self._request(
+            tokenizer,
+            tool_choice={"type": "function", "function": {"name": "get_weather"}},
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=request,
+            sampling_params=SamplingParams(),
+            prompt_token_ids=[],
+            tool_parser=ScriptedParser(tokenizer),
+            reasoning_parser_class=None,
+            chat_template_kwargs={},
+        )
+        emitted = []
+        for position in range(4):
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text="x",
+                    token_ids=[],
+                    finish_reason="stop" if position == 3 else None,
+                    logprobs=None,
+                )
+            )
+            if choice is not None:
+                emitted.extend(choice["delta"].get("tool_calls", []))
+
+        assert {tool_call["index"] for tool_call in emitted} == {0}
+        names = [tool_call["function"].get("name") for tool_call in emitted]
+        assert [name for name in names if name] == ["get_weather"]
+        arguments = "".join(
+            tool_call["function"].get("arguments") or "" for tool_call in emitted
+        )
+        assert json.loads(arguments) == {"city": "Paris"}
+
+    def test_drop_warning_bounds_model_generated_tool_names(self):
+        # Markup parsers take everything up to a delimiter as the name.
+        assert prepost_module._tool_name_for_log("search_books") == "'search_books'"
+        logged = prepost_module._tool_name_for_log("x" * 10_000)
+        assert len(logged) < 100
+        assert logged.endswith("(10000 chars)")
 
     def test_structural_tag_builder_error_uses_forced_json_fallback(self, tokenizer):
         class RaisingParser(_FakeStructuralTagParser):
@@ -7082,6 +7624,84 @@ class TestBufferedToolPathReasoningSplit:
         assert content == '{"city":"Paris"}'
         assert reasoning == "Reasoning here."
 
+    @pytest.mark.parametrize("single_token_chunks", [0, 5])
+    def test_json_fallback_after_deferred_grammar_with_one_token_parser(
+        self, tokenizer, single_token_chunks
+    ):
+        """Forced-tool JSON after reasoning must not stream through hunyuan_a13b.
+
+        The worker starts the grammar after reasoning, so the reasoning parser
+        splits the output; a multi-token chunk must not reach its one-token
+        streaming split.
+        """
+        pieces = [
+            (14023, "<"),
+            (771, "think"),
+            (397, ">\n"),
+            (1000, "Reasoning"),
+            (1001, " here."),
+            (198, "\n"),
+            (524, "</"),
+            (27963, "think"),
+            (397, ">\n"),
+            (27, "<"),
+            (9399, "answer"),
+            (397, ">\n"),
+            (2000, '[{"name":"get_weather",'),
+            (2001, '"parameters":{"city":"Paris"}}]'),
+            (198, "\n"),
+            (524, "</"),
+            (9399, "answer"),
+            (29, ">"),
+        ]
+        request = SimpleNamespace(
+            include_reasoning=True,
+            tool_choice="required",
+            parallel_tool_calls=None,
+            tools=None,
+            model_fields=frozenset(),
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=request,
+            sampling_params=SamplingParams(),
+            prompt_token_ids=tokenizer.encode(
+                "<|im_start|>assistant\n", add_special_tokens=False
+            ),
+            tool_parser=None,
+            reasoning_parser_class=ReasoningParserManager.get_reasoning_parser(
+                "hunyuan_a13b"
+            ),
+            chat_template_kwargs={},
+            response_reasoning_ended=False,
+            uses_dynamo_json_tool_call_fallback=True,
+            backend_defers_grammar=True,
+            tool_catalog_names=frozenset({"get_weather"}),
+        )
+        chunks = [[piece] for piece in pieces[:single_token_chunks]]
+        chunks.append(pieces[single_token_chunks:])
+        deltas = []
+        for n, chunk in enumerate(chunks):
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text="".join(text for _, text in chunk),
+                    token_ids=[token_id for token_id, _ in chunk],
+                    finish_reason="stop" if n == len(chunks) - 1 else None,
+                    logprobs=None,
+                )
+            )
+            if choice:
+                deltas.append(choice["delta"])
+
+        assert not any(delta.get("content") for delta in deltas)
+        assert "".join(d.get("reasoning_content") or "" for d in deltas) == (
+            "Reasoning here."
+        )
+        calls = [call for delta in deltas for call in delta.get("tool_calls", [])]
+        assert [call["function"]["name"] for call in calls] == ["get_weather"]
+        assert json.loads(calls[0]["function"]["arguments"]) == {"city": "Paris"}
+
 
 @pytest.mark.parametrize(
     "backend",
@@ -7330,3 +7950,120 @@ async def test_backend_checks_surviving_caller_and_parser_tags(
             request, **(kwargs | {"structural_tag_backend": "auto"})
         )
         assert result.guided_decoding == known.guided_decoding
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("truncation_side", ["left", "right"])
+@pytest.mark.asyncio
+async def test_kimi_k3_sparse_result_native_renderer(
+    real_vllm_processor_module, monkeypatch, truncation_side
+):
+    # A model marker would make the shared predownload fixture fetch weights.
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.setattr(hf_constants, "HF_HUB_OFFLINE", False)
+    local_dir = snapshot_download(
+        "moonshotai/Kimi-K3",
+        allow_patterns=["*.json", "*.py", "*.tiktoken", "*.model", "*.jinja", "*.txt"],
+    )
+    module = real_vllm_processor_module
+    model_config = module.ModelConfig(
+        model=local_dir, trust_remote_code=True, max_model_len=4096
+    )
+    input_processor = module.InputProcessor(
+        module.VllmConfig(
+            model_config=model_config,
+            device_config=DeviceConfig(device="cpu"),
+            load_config=module.LoadConfig(load_format="dummy"),
+            cache_config=module.CacheConfig(),
+        )
+    )
+    tokenizer = input_processor.get_tokenizer()
+    tokenizer.truncation_side = truncation_side
+    request = {
+        "model": "moonshotai/Kimi-K3",
+        "messages": [
+            {"role": "user", "content": "Read both files"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": f"read_{call_id}", "arguments": "{}"},
+                    }
+                    for call_id in ("a", "b")
+                ],
+            },
+            {"role": "tool", "tool_call_id": "b", "content": "result b"},
+        ],
+        "chat_template_kwargs": {"thinking": False},
+    }
+    request["positional_tool_history"] = deepcopy(request["messages"])
+    request["positional_tool_result_indices"] = [[0, 2]]
+    result = await prepost_module.preprocess_chat_request(
+        request,
+        tokenizer=tokenizer,
+        renderer=input_processor.renderer,
+        tool_parser_class=None,
+        model_config=model_config,
+    )
+    prompt = tokenizer.decode(result.prompt_token_ids, skip_special_tokens=False)
+    assert (
+        '<|open|>message role="tool" tool="read_b" index="2"<|sep|>result b' in prompt
+    ), prompt
+    assert 'tool="read_b" index="1"' not in prompt, prompt
+
+    limit = len(result.prompt_token_ids) - 1
+    truncated_request = deepcopy(request)
+    truncated_request["chat_template_kwargs"].update(truncation=True, max_length=limit)
+    truncated = await prepost_module.preprocess_chat_request(
+        truncated_request,
+        tokenizer=tokenizer,
+        renderer=input_processor.renderer,
+        tool_parser_class=None,
+        model_config=model_config,
+    )
+    assert truncated.prompt_token_ids == (
+        result.prompt_token_ids[-limit:]
+        if truncation_side == "left"
+        else result.prompt_token_ids[:limit]
+    )
+    assert (
+        '<|open|>message role="tool" tool="read_b" index="2"<|sep|>result b'
+        in tokenizer.decode(truncated.prompt_token_ids, skip_special_tokens=False)
+    )
+
+    canonical = deepcopy(request)
+    canonical["messages"].insert(
+        -1, {"role": "tool", "tool_call_id": "a", "content": "result a"}
+    )
+    canonical["positional_tool_history"] = deepcopy(canonical["messages"])
+    canonical.pop("positional_tool_result_indices")
+    canonical_result = await prepost_module.preprocess_chat_request(
+        canonical,
+        tokenizer=tokenizer,
+        renderer=input_processor.renderer,
+        tool_parser_class=None,
+        model_config=model_config,
+    )
+    canonical_prompt = tokenizer.decode(
+        canonical_result.prompt_token_ids, skip_special_tokens=False
+    )
+    for call_id, index in [("a", 1), ("b", 2)]:
+        assert (
+            f'<|open|>message role="tool" tool="read_{call_id}" index="{index}"'
+            f"<|sep|>result {call_id}" in canonical_prompt
+        ), canonical_prompt
+
+    reversed_request = deepcopy(canonical)
+    reversed_request["messages"][-2:] = reversed_request["messages"][-2:][::-1]
+    # Rust supplies normalized call order to the Python processor.
+    reversed_result = await prepost_module.preprocess_chat_request(
+        reversed_request,
+        tokenizer=tokenizer,
+        renderer=input_processor.renderer,
+        tool_parser_class=None,
+        model_config=model_config,
+    )
+    assert reversed_result.prompt_token_ids == canonical_result.prompt_token_ids

@@ -56,6 +56,10 @@ from dynamo.common.utils.structural_tag import (
 )
 from dynamo.llm.exceptions import InvalidArgument
 
+from .prompt_token_ids import (
+    apply_kimi_k3_tool_result_indices,
+    truncate_prompt_token_ids,
+)
 from .responses_history import responses_history_template, responses_tools_request
 from .structural_tag_policy import (
     ToolChoiceKind,
@@ -67,7 +71,7 @@ from .thinking import (
     apply_default_thinking_mode_to_template_kwargs,
     glm_prompt_reasoning_open,
 )
-from .utils import legacy_guided_decoding
+from .utils import PreprocessError, legacy_guided_decoding
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -154,6 +158,27 @@ def _is_named_tool_choice(tool_choice: Any) -> bool:
             and bool(function.get("name"))
         )
     return False
+
+
+def _named_tool_choice_name(tool_choice: Any) -> str | None:
+    """The function a named tool choice selects, or None for any other choice."""
+    if not _is_named_tool_choice(tool_choice):
+        return None
+    if isinstance(tool_choice, ChatCompletionNamedToolChoiceParam):
+        return tool_choice.function.name
+    return tool_choice["function"]["name"]
+
+
+# Parsers that write their own markup do not bound the tool name, so cap what
+# a drop warning copies from model output.
+_MAX_LOGGED_TOOL_NAME_CHARS = 64
+_MAX_LOGGED_TOOL_NAMES = 4
+
+
+def _tool_name_for_log(name: str) -> str:
+    if len(name) <= _MAX_LOGGED_TOOL_NAME_CHARS:
+        return repr(name)
+    return f"{name[:_MAX_LOGGED_TOOL_NAME_CHARS]!r}... ({len(name)} chars)"
 
 
 def _is_forced_tool_choice(tool_choice: Any) -> bool:
@@ -815,6 +840,31 @@ def _response_format_after_reasoning(
     }
 
 
+def _resolve_vllm_chat_template(
+    tokenizer: TokenizerLike,
+    chat_template: str | None,
+    tools: list[dict[str, Any]] | None,
+    *,
+    model_config: ModelConfig | None,
+) -> str | None:
+    """Resolve vLLM's Jinja chat template, or None for a native renderer.
+
+    Tokenizers without a ``chat_template`` attribute (Mistral, Ergo) render
+    messages themselves and have no Jinja template; ``resolve_chat_template``
+    expects a Hugging Face tokenizer.
+    """
+    if not hasattr(tokenizer, "chat_template"):
+        return None
+    if model_config is None and chat_template is None:
+        try:
+            return tokenizer.get_chat_template(None, tools=tools)
+        except Exception:
+            return None
+    return resolve_chat_template(
+        tokenizer, chat_template, tools, model_config=model_config
+    )
+
+
 def _prepare_request(
     request: dict[str, Any] | ChatCompletionRequest,
     *,
@@ -854,7 +904,7 @@ def _prepare_request(
     ):
         # Resolve using the legacy function view so variant/override precedence
         # is unchanged, then switch the whole in-process view together.
-        resolved_responses_template = resolve_chat_template(
+        resolved_responses_template = _resolve_vllm_chat_template(
             tokenizer,
             request.get("chat_template"),
             request.get("tools"),
@@ -986,7 +1036,7 @@ def _prepare_request(
         resolved_responses_template or request_for_sampling.chat_template,
         request.get("responses_history_phases") if isinstance(request, dict) else None,
         lambda: resolved_responses_template
-        or resolve_chat_template(
+        or _resolve_vllm_chat_template(
             tokenizer,
             request_for_sampling.chat_template,
             tool_dicts,
@@ -1088,6 +1138,25 @@ async def preprocess_chat_request(
         and adjusted_structured_guidance != client_structured_guidance
         else None
     )
+    positional_history = (
+        request.get("positional_tool_history")
+        if isinstance(request, dict)
+        and getattr(tokenizer, "chat_template", None) is None
+        and chat_params.chat_template is None
+        else None
+    )
+    result_indices = (
+        request.get("positional_tool_result_indices")
+        if positional_history is not None
+        else None
+    )
+    if positional_history is not None:
+        messages = positional_history
+    if result_indices:
+        # Correct indices against the full history before shortening the prompt.
+        truncation = chat_params.chat_template_kwargs.get("truncation")
+        chat_params.chat_template_kwargs["truncation"] = False
+
     # Render first: whether generation starts inside a reasoning block depends
     # on the rendered prompt (e.g. a template that ends the generation prompt
     # with an open think tag), and the tool-call grammar must match it.
@@ -1102,6 +1171,22 @@ async def preprocess_chat_request(
             add_special_tokens=request_for_sampling.add_special_tokens,
         )
         tokens = list(encoded.input_ids)
+
+    if result_indices:
+        try:
+            tokens = apply_kimi_k3_tool_result_indices(
+                tokenizer,
+                tokens,
+                result_indices,
+                result_count=sum(message.get("role") == "tool" for message in messages),
+            )
+        except PreprocessError as exc:
+            raise InvalidArgument(str(exc)) from exc
+        tokens = truncate_prompt_token_ids(
+            tokenizer,
+            tokens,
+            {**chat_params.chat_template_kwargs, "truncation": truncation},
+        )
 
     tool_guided_decoding = build_tool_call_guided_decoding(
         request_for_sampling,
@@ -1288,6 +1373,38 @@ def _compile_marker_strip_re(strippable: tuple[str, ...]) -> "re.Pattern[str] | 
     return re.compile("|".join(re.escape(m) for m in ordered))
 
 
+_GEMMA4_CHANNEL_OPEN = "<|channel>"
+_GEMMA4_CHANNEL_CLOSE = "<channel|>"
+_GEMMA4_THOUGHT_LABEL = "thought\n"
+# Same marker as GEMMA4_EMPTY_THOUGHT_CHANNEL in lib/llm/src/preprocessor.rs.
+_GEMMA4_EMPTY_THOUGHT_CHANNEL = (
+    f"{_GEMMA4_CHANNEL_OPEN}{_GEMMA4_THOUGHT_LABEL}{_GEMMA4_CHANNEL_CLOSE}"
+)
+
+
+def is_gemma4_parser_pair(
+    tool_parser_class: type[ToolParser] | None,
+    reasoning_parser_class: type[ReasoningParser] | None,
+) -> bool:
+    """Whether the deployment pairs vLLM's Gemma 4 tool and reasoning parsers.
+
+    Keyed on parser identity, not model name, like is_gemma4_tool_parser in
+    lib/llm/src/preprocessor.rs.
+    """
+    if tool_parser_class is None or reasoning_parser_class is None:
+        return False
+    try:
+        from vllm.parser.engine.registered_adapters import (
+            Gemma4ParserReasoningAdapter,
+            Gemma4ParserToolAdapter,
+        )
+    except ImportError:
+        return False
+    return issubclass(tool_parser_class, Gemma4ParserToolAdapter) and issubclass(
+        reasoning_parser_class, Gemma4ParserReasoningAdapter
+    )
+
+
 class StreamingPostProcessor:
     def __init__(
         self,
@@ -1303,15 +1420,20 @@ class StreamingPostProcessor:
         response_reasoning_ended: bool | None = None,
         stream_response: bool = True,
         uses_dynamo_json_tool_call_fallback: bool = False,
+        gemma4_parser_pair: bool = False,
+        backend_defers_grammar: bool = False,
         tool_catalog_names: frozenset[str] | None = None,
+        request_id: str | None = None,
     ) -> None:
         self.tokenizer = tokenizer
+        self.request_id = request_id
         self.request_for_sampling = request_for_sampling
         self.sampling_params = sampling_params
         self.tool_parser = tool_parser
         self.stream_response = stream_response
         self.reasoning_is_done = bool(response_reasoning_ended)
         self._uses_dynamo_json_tool_call_fallback = uses_dynamo_json_tool_call_fallback
+        self._backend_defers_grammar = backend_defers_grammar
         self._tool_catalog_names = tool_catalog_names
         # See https://github.com/ai-dynamo/dynamo/issues/8636 —
         # when the chat template runs with enable_thinking=False,
@@ -1354,6 +1476,26 @@ class StreamingPostProcessor:
         self._reasoning_parser_streaming_started = False
         self._tool_parser_streaming_started = False
 
+        # Gemma 4 with thinking off may write an empty thought channel itself; strip
+        # only that leading channel, like disabled_reasoning_start in preprocessor.rs.
+        self._empty_thought_pending = (
+            gemma4_parser_pair
+            and self._fast_plain_text
+            and chat_template_kwargs.get("enable_thinking") is False
+        )
+        self._empty_thought_text = ""
+        self._empty_thought_ids: list[int] = []
+        self._empty_thought_channel_ids: list[int] | None = None
+        if self._empty_thought_pending and {
+            _GEMMA4_CHANNEL_OPEN,
+            _GEMMA4_CHANNEL_CLOSE,
+        } <= set(getattr(tokenizer, "all_special_tokens", ())):
+            self._empty_thought_channel_ids = [
+                tokenizer.convert_tokens_to_ids(_GEMMA4_CHANNEL_OPEN),
+                *tokenizer.encode(_GEMMA4_THOUGHT_LABEL, add_special_tokens=False),
+                tokenizer.convert_tokens_to_ids(_GEMMA4_CHANNEL_CLOSE),
+            ]
+
         # Every ORIGINAL generated token id for this choice, in order (NVBug
         # 6678449b). The count is delegated to the pinned vLLM parser's own
         # `count_reasoning_tokens`, so it is never re-derived from parser output.
@@ -1395,6 +1537,16 @@ class StreamingPostProcessor:
         self.previous_text = ""
         self.previous_token_ids: list[int] = []
         self.in_progress_tool_calls: dict[int, DeltaToolCall] = {}
+        # The parser may not constrain the tool name, so enforce a named tool_choice
+        # per parser index; only a call's first streaming delta carries its name.
+        self._selected_tool_name = (
+            _named_tool_choice_name(request_for_sampling.tool_choice)
+            if tool_parser is not None or uses_dynamo_json_tool_call_fallback
+            else None
+        )
+        self._accepted_tool_call_indices: dict[int, int] = {}
+        self._rejected_tool_call_indices: set[int] = set()
+        self._unnamed_tool_call_deltas: dict[int, DeltaToolCall] = {}
         # Per-choice tracking (https://github.com/ai-dynamo/dynamo/issues/8636) of whether a tool_call delta was
         # emitted on that choice, keyed by `output.index`. Required because
         # `n > 1` requests stream multiple choices interleaved; a remap on
@@ -1407,6 +1559,8 @@ class StreamingPostProcessor:
         self._tool_text_buffer: str | None = None
         self._pending_tool_opener = ""
         self._dynamo_json_fallback_chunks: dict[int, list[str]] = {}
+        # Whole output of a fallback request whose reasoning is split at the end.
+        self._dynamo_json_fallback_raw_chunks: dict[int, list[str]] = {}
         # Reasoning and answer text of the buffered non-streaming tool path.
         self._buffered_reasoning = ""
         self._buffered_content = ""
@@ -1438,13 +1592,8 @@ class StreamingPostProcessor:
             known_tool_names = frozenset(
                 tool.function.name for tool in self.request_for_sampling.tools or []
             )
-        tool_choice = self.request_for_sampling.tool_choice
-        required_tool_name = None
-        if _is_named_tool_choice(tool_choice):
-            if isinstance(tool_choice, ChatCompletionNamedToolChoiceParam):
-                required_tool_name = tool_choice.function.name
-            else:
-                required_tool_name = tool_choice["function"]["name"]
+        required_tool_name = self._selected_tool_name
+        if required_tool_name is not None:
             tool_calls = [
                 {
                     "name": required_tool_name,
@@ -1521,6 +1670,22 @@ class StreamingPostProcessor:
 
         delta.update(role="assistant", tool_calls=tool_calls)
         return self._build_choice(output, delta)
+
+    def _process_dynamo_json_fallback_after_text_split(
+        self, output: Any
+    ) -> dict[str, Any] | None:
+        chunks = self._dynamo_json_fallback_raw_chunks.setdefault(output.index, [])
+        chunks.append(output.text or "")
+        if not output.finish_reason:
+            return None
+        assert self.reasoning_parser is not None
+        reasoning, content = self.reasoning_parser.extract_reasoning(
+            "".join(self._dynamo_json_fallback_raw_chunks.pop(output.index)),
+            request=self.request_for_sampling,
+        )
+        return self._process_dynamo_json_fallback_tool_calls(
+            output, content=content, reasoning=reasoning
+        )
 
     def _should_buffer_for_non_streaming_tool_parse(self) -> bool:
         return (
@@ -1685,7 +1850,32 @@ class StreamingPostProcessor:
         self._tool_parser_streaming_started = False
         extracted = self.tool_parser.extract_tool_calls(text, self.request_for_sampling)
         if extracted.tools_called:
-            for i, tool_call in enumerate(extracted.tool_calls):
+            tool_calls = extracted.tool_calls
+            if self._selected_tool_name is not None:
+                tool_calls = [
+                    call
+                    for call in tool_calls
+                    if call.function.name == self._selected_tool_name
+                ]
+                dropped_names = [
+                    call.function.name
+                    for call in extracted.tool_calls
+                    if call.function.name != self._selected_tool_name
+                ]
+                if dropped_names:
+                    logger.warning(
+                        "request %s: dropping %d tool call(s) that do not match "
+                        "the named tool_choice %r: %s%s",
+                        self.request_id,
+                        len(dropped_names),
+                        self._selected_tool_name,
+                        ", ".join(
+                            _tool_name_for_log(name)
+                            for name in dropped_names[:_MAX_LOGGED_TOOL_NAMES]
+                        ),
+                        ", ..." if len(dropped_names) > _MAX_LOGGED_TOOL_NAMES else "",
+                    )
+            for i, tool_call in enumerate(tool_calls):
                 self._add_tool_call_from_extracted(i, tool_call)
             return self._compose_delta_message(
                 saved_reasoning, extracted.content or None
@@ -1713,6 +1903,42 @@ class StreamingPostProcessor:
             delta_token_ids=delta_token_ids,
             request=self.request_for_sampling,
         )
+
+    def _admit_streaming_tool_calls(
+        self, tool_calls: list[DeltaToolCall]
+    ) -> list[DeltaToolCall]:
+        """Keep only deltas of calls to the selected tool, with client indices."""
+        admitted: list[DeltaToolCall] = []
+        for tool_delta in tool_calls:
+            index = tool_delta.index
+            if index in self._rejected_tool_call_indices:
+                continue
+            client_index = self._accepted_tool_call_indices.get(index)
+            if client_index is None:
+                held = self._unnamed_tool_call_deltas.pop(index, None)
+                if held is not None:
+                    tool_delta = self._merge_tool_call(held, tool_delta)
+                name = tool_delta.function.name if tool_delta.function else None
+                if not name:
+                    self._unnamed_tool_call_deltas[index] = tool_delta
+                    continue
+                if name != self._selected_tool_name:
+                    self._rejected_tool_call_indices.add(index)
+                    logger.warning(
+                        "request %s: dropping tool call that does not match the "
+                        "named tool_choice %r: %s",
+                        self.request_id,
+                        self._selected_tool_name,
+                        _tool_name_for_log(name),
+                    )
+                    continue
+                client_index = len(self._accepted_tool_call_indices)
+                self._accepted_tool_call_indices[index] = client_index
+            if client_index != index:
+                # Copy: the parser may still hold this delta by its own index.
+                tool_delta = tool_delta.model_copy(update={"index": client_index})
+            admitted.append(tool_delta)
+        return admitted
 
     def _merge_streaming_tool_calls(self, tool_calls: list[DeltaToolCall]) -> None:
         for tool_delta in tool_calls:
@@ -1867,19 +2093,93 @@ class StreamingPostProcessor:
             delta = {}
         return self._build_choice(output, delta)
 
+    def _strip_leading_empty_thought(self, output: Any, delta_text: str) -> str | None:
+        """Drop a leading empty Gemma 4 thought channel from the fast path.
+
+        Returns None while the buffered text could still become the channel,
+        otherwise the text to emit. Follows strip_leading_reasoning_start_from_stream
+        in lib/llm/src/preprocessor.rs: leading whitespace is ignored for
+        matching, a full match is removed, and a mismatch or the end of the
+        stream flushes the buffer unchanged.
+        """
+        self._empty_thought_text += delta_text
+        self._empty_thought_ids.extend(output.token_ids or [])
+        buffered = self._empty_thought_text
+        trimmed = buffered.lstrip()
+        # The ids decide the bare-label form; once markers were removed the text
+        # alone cannot tell an empty channel from an answer starting "thought\n".
+        channel_ids = self._empty_thought_channel_ids
+        ids = self._empty_thought_ids
+        if channel_ids is not None and ids and ids[0] != channel_ids[0]:
+            try:
+                channel_start = ids.index(channel_ids[0])
+            except ValueError:
+                channel_start = len(ids)
+            # Match lstrip() without treating ordinary text or hidden special
+            # tokens before the opener as whitespace.
+            prefix = self.tokenizer.decode(
+                ids[:channel_start], skip_special_tokens=False
+            )
+            if prefix.isspace():
+                ids = ids[channel_start:]
+        ids_complete = (
+            channel_ids is not None and ids[: len(channel_ids)] == channel_ids
+        )
+        ids_partial = (
+            channel_ids is not None
+            and len(ids) < len(channel_ids)
+            and ids == channel_ids[: len(ids)]
+        )
+
+        remainder: str | None = None
+        if trimmed.startswith(_GEMMA4_EMPTY_THOUGHT_CHANNEL):
+            remainder = trimmed[len(_GEMMA4_EMPTY_THOUGHT_CHANNEL) :]
+        elif ids_complete and trimmed.startswith(_GEMMA4_THOUGHT_LABEL):
+            remainder = trimmed[len(_GEMMA4_THOUGHT_LABEL) :]
+        elif not output.finish_reason and (
+            _GEMMA4_EMPTY_THOUGHT_CHANNEL.startswith(trimmed)
+            # Also hold after the ids are complete: a request `stop` makes
+            # vLLM's detokenizer hold text back, so text can lag the ids.
+            or (
+                (ids_partial or ids_complete)
+                and _GEMMA4_THOUGHT_LABEL.startswith(trimmed)
+            )
+        ):
+            return None
+
+        self._empty_thought_pending = False
+        self._empty_thought_text = ""
+        self._empty_thought_ids = []
+        return buffered if remainder is None else remainder
+
     def process_output(self, output: Any) -> dict[str, Any] | None:
         # BEFORE any branch below: every path must feed the ledger, including
         # the ones that emit nothing for this chunk.
         """Parse one engine chunk into a response choice, or wait for buffered output."""
         if self.reasoning_parser is not None:
             self._reasoning_token_ids.extend(output.token_ids or [])
+        # Fallback JSON skips the reasoning parser unless output may still open
+        # with reasoning (GLM prompt state, or a worker that defers the grammar).
         if self._uses_dynamo_json_tool_call_fallback and (
-            not isinstance(self.reasoning_parser, Glm47MoeParserReasoningAdapter)
+            self.reasoning_parser is None
             or self.reasoning_is_done
+            or not (
+                isinstance(self.reasoning_parser, Glm47MoeParserReasoningAdapter)
+                or self._backend_defers_grammar
+            )
         ):
             return self._process_dynamo_json_fallback_tool_calls(
                 output, content=output.text
             )
+        # A parser that is not engine-based may read one token per streaming
+        # call (hunyuan_a13b asserts it), and the tool call waits for the last
+        # chunk anyway, so split the whole output with extract_reasoning().
+        if (
+            self._uses_dynamo_json_tool_call_fallback
+            and self.reasoning_parser is not None
+            and not self.reasoning_parser.engine_based_streaming
+        ):
+            return self._process_dynamo_json_fallback_after_text_split(output)
         if (
             not self._uses_dynamo_json_tool_call_fallback
             and self._should_buffer_for_non_streaming_tool_parse()
@@ -1894,6 +2194,11 @@ class StreamingPostProcessor:
         delta_text = output.text or ""
         delta: dict[str, Any] = {}
         if self._fast_plain_text:
+            if self._empty_thought_pending:
+                held = self._strip_leading_empty_thought(output, delta_text)
+                if held is None:
+                    return None
+                delta_text = held
             if delta_text:
                 delta = {
                     "role": "assistant",
@@ -2119,6 +2424,12 @@ class StreamingPostProcessor:
             elif output.finish_reason:
                 choice = self._build_choice(output, {})
         else:
+            if delta_message.tool_calls and self._selected_tool_name is not None:
+                # Filter before the branches below: a chunk whose calls are all
+                # dropped must still reach the finish_reason branch.
+                delta_message.tool_calls = self._admit_streaming_tool_calls(
+                    delta_message.tool_calls
+                )
             if delta_message.tool_calls:
                 self._merge_streaming_tool_calls(delta_message.tool_calls)
 

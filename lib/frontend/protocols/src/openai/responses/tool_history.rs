@@ -88,9 +88,27 @@ impl PromptToolHistory {
 pub struct ToolResultIndices {
     result_count: usize,
     corrections: HashMap<usize, usize>,
+    has_rewritten_tool_results: bool,
 }
 
 impl ToolResultIndices {
+    /// Whether positional history converted an unmatched tool result to user text.
+    pub fn has_rewritten_tool_results(&self) -> bool {
+        self.has_rewritten_tool_results
+    }
+
+    /// `(rendered result ordinal, 1-based call index)` pairs, for a renderer
+    /// outside this crate that applies the same correction.
+    fn sorted_corrections(&self) -> Vec<(usize, usize)> {
+        let mut corrections: Vec<_> = self
+            .corrections
+            .iter()
+            .map(|(&ordinal, &index)| (ordinal, index))
+            .collect();
+        corrections.sort_unstable();
+        corrections
+    }
+
     fn append(&mut self, matched: &mut Vec<(usize, Message)>, settled: &mut Vec<Message>) {
         matched.sort_unstable_by_key(|(index, _)| *index);
         for (ordinal, (index, message)) in matched.drain(..).enumerate() {
@@ -156,12 +174,16 @@ impl ToolResultIndices {
     }
 }
 
+/// A positional history and the `(result ordinal, 1-based call index)` pairs
+/// its rendered tool result headers need, as `ToolResultIndices::apply` uses.
+pub type PythonPositionalToolHistory = (Vec<Message>, Vec<(usize, usize)>);
+
 impl NvCreateChatCompletionRequest {
     /// Alternate history for an in-process positional renderer selected by Python.
     pub fn python_positional_tool_history(
         &self,
         parsers: ConfiguredParsers<'_>,
-    ) -> anyhow::Result<Option<Vec<Message>>> {
+    ) -> anyhow::Result<Option<PythonPositionalToolHistory>> {
         let can_select_positional_renderer = [
             Some(self.inner.model.as_str()),
             parsers.tool_call_parser,
@@ -192,7 +214,8 @@ impl NvCreateChatCompletionRequest {
         } else {
             self.inner.messages.clone()
         };
-        Ok(Some(positional_tool_history(messages).0))
+        let (messages, indices) = positional_tool_history(messages);
+        Ok(Some((messages, indices.sorted_corrections())))
     }
 }
 
@@ -238,6 +261,7 @@ fn positional_tool_history(messages: Vec<Message>) -> (Vec<Message>, ToolResultI
             if let Some(&index) = calls.get(&tool.tool_call_id) {
                 matched.push((index, Message::Tool(tool)));
             } else {
+                indices.has_rewritten_tool_results = true;
                 let id = tool.tool_call_id;
                 let mut parts = vec![UserPart::Text(
                     ChatCompletionRequestMessageContentPartText {
@@ -328,10 +352,11 @@ mod tests {
                 {"role":"tool","tool_call_id":"a","content":"continued"}
             ]}))
             .unwrap();
-        let normalized = request
+        let (normalized, result_indices) = request
             .python_positional_tool_history(Default::default())
             .unwrap()
             .unwrap();
+        assert!(result_indices.is_empty());
         PromptToolHistory::Positional.prepare_request(&mut request);
         assert_eq!(request.inner.messages, normalized);
         let value = serde_json::to_value(&normalized).unwrap();
