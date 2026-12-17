@@ -54,7 +54,7 @@ controller polls once per `--call-timeout`.
    a `--pause-survivors` pause may have stopped starts the deadline only
    when it reports `unhealthy`, not when it reports `diagnosing`: that
    `diagnosing` can come from the pause and last a whole stuck step (see
-   Pause).
+   Pause). `--pause-deadline` bounds that wait (see Pause).
    An unreachable rank never starts the deadline, and neither does a rank
    that reports `dead`, even if it reported `diagnosing` or `unhealthy` on
    its way: it is no survivor. While no survivor reports a fault,
@@ -134,8 +134,10 @@ that reported `dead` answers again; a round recovers some survivors and
 fails on others; a survivor works on, or finished, a round this controller
 did not send), a round has not ended when its time runs out (an order a
 survivor has not taken up may still start, and one still in flight has not
-ended, so no new round can safely follow), the round budget is spent, the
-recovery deadline passes, a round cannot be recorded or its end passes
+ended, so no new round can safely follow), a survivor that a pause may have
+stopped still reports `diagnosing`, or went silent after it did,
+`--pause-deadline` after its last pause (see Pause), the round budget is
+spent, the recovery deadline passes, a round cannot be recorded or its end passes
 while it is recorded (it is then never sent), or, after a restart, a round
 is due while no controller saw the last round that removed ranks recover
 the world (see Restarts).
@@ -349,11 +351,50 @@ on GPUs: only the fake front end of the tests drives it.
   end answers `healthy` until its engine tells it about the pause. Any other fault report,
   such as the `unhealthy` of an idle survivor whose pause took, still
   starts the deadline, which can then run out while a paused survivor is
-  still `diagnosing`. While no survivor's report has started
-  the deadline, the controller escalates only on other evidence, such as a
-  rank that stays unreachable for `--unreachable-grace`; once the incident
-  has lasted `--recovery-deadline`, it logs an error every 30 s that names
-  the paused survivors still `diagnosing`.
+  still `diagnosing`. `--pause-deadline` bounds how long a paused survivor
+  may stay `diagnosing` (next bullet).
+- **Pause deadline (`--pause-deadline`, 75 s by default).** vLLM sets no
+  timer on `diagnosing`. A paused survivor leaves it only when its current
+  step ends. That takes milliseconds when the engine is idle. It takes about
+  30 s to 60 s when vLLM's `--cpu-distributed-timeout-seconds` and
+  `nixl_ep`'s `--all2all-timeout-seconds` are 30 s. It takes up to about
+  1920 s when `--cpu-distributed-timeout-seconds` is not set, and forever in
+  a frozen engine (inferred from vLLM's code). A round needs every survivor
+  `unhealthy`, so one such survivor blocks it. So the controller escalates
+  when a survivor that a pause may have stopped still reports `diagnosing`
+  `--pause-deadline` after the poll that sent it that pause. A survivor that
+  stops answering after it reported `diagnosing` still counts: inside vLLM
+  it still waits. A later pause that its front end accepts, or does not
+  answer, starts the time again; a declined one (HTTP 4xx) does not. A
+  survivor stops counting once it reports anything else. A survivor whose
+  own fault report already started `--recovery-deadline` never counts, and
+  neither does any survivor of a sent round. So the pause deadline can fire
+  only before the first round. It runs beside `--recovery-deadline`, and
+  whichever runs out first escalates. It still applies after an HTTP 400
+  turned pauses off. Pauses that front ends declined, and a dry run's
+  pauses, start none.
+- **Sizing the pause deadline.** Set it to about 2 times the longer of
+  vLLM's `--cpu-distributed-timeout-seconds` and `nixl_ep`'s
+  `--all2all-timeout-seconds`, plus about 15 s. The default of 75 s is
+  30 s + 30 s + 15 s, the same sum vLLM's own fault-tolerance test uses to
+  detect a fault. A survivor whose pause took at once starts vLLM's own
+  clock (`engine_recovery_timeout_sec`, 120 s by default) at about the
+  pause. So check that this clock covers `--pause-deadline` plus your round
+  plus one poll: with the defaults that leaves about 45 s for both, so about
+  30 s for the round after a margin. With `deepep_low_latency` (a fixed
+  kernel timeout of about 130 s), raise `--pause-deadline`,
+  `--recovery-deadline` and `engine_recovery_timeout_sec` together. With
+  `--pause-survivors`, `--pause-deadline` must be longer than 2 times
+  `--call-timeout` plus `--poll-interval` (4.5 s by default) and shorter
+  than `--recovery-deadline`. When `--cpu-distributed-timeout-seconds` is
+  not set, a busy world escalates at the pause deadline. Waiting longer
+  would not help: the stuck worker stays stuck for up to 1800 s, and the
+  round's worker call has no timeout (inferred from vLLM's code).
+- **Not covered.** A survivor whose pause may have arrived but that never
+  shows it keeps answering `healthy`, for example a frozen engine or a lost
+  pause. It starts no deadline. If no other survivor reports a fault, the
+  controller only logs an error every 30 s, as without `--pause-survivors`.
+  So does a survivor that stops answering before it ever showed its pause.
 - **No pause while no round can follow.** A restarted controller that has
   not confirmed the last round that removed ranks wakes survivors instead
   (see Restarts). When the round would need a new store port and none is
@@ -365,7 +406,8 @@ on GPUs: only the fake front end of the tests drives it.
   reaches an engine no longer `healthy`, although the poll showed it
   `healthy`, makes vLLM log an ERROR such as `cannot pause: status is ...`,
   after its front end answered 202. The controller still counts that survivor as paused, so
-  its own `diagnosing` starts no deadline; its `unhealthy` does.
+  its own `diagnosing` starts no deadline; its `unhealthy` does;
+  `--pause-deadline` bounds that `diagnosing`.
 - **What vLLM's own tests cover.** A pause of idle survivors before a
   `scale_down` of rank 0, whose data-parallel coordinator they kill along
   with its worker; and a pause followed by `retry` with no dead rank. No
@@ -408,6 +450,7 @@ and so on.
 | `--recovery-deadline` | `110s` | Escalate if not recovered this long after the first survivor fault |
 | `--retry-abort` | off | Send `{"abort": true}` with retry rounds (vLLM 0.34.0 ignores it) |
 | `--pause-survivors` | off | Send vLLM's `pause` order instead of a wake to healthy survivors while the pause trigger holds; every rank needs vllm#65200 (vLLM v0.36.0rc0 or later); not yet run on GPUs (see Pause) |
+| `--pause-deadline` | `75s` | With `--pause-survivors`: escalate when a survivor that a pause may have stopped still reports `diagnosing` this long after its last pause; must be longer than 2 × `--call-timeout` + `--poll-interval` and shorter than `--recovery-deadline` (see Pause) |
 | `--state-dir DIR` | required unless `--dry-run` | Epoch and last round record |
 | `--escalate-cmd TEMPLATE` | none | Run through `sh -c` when escalating |
 | `--escalate-timeout` | `30s` | Kill the escalation command and its process group after this |
@@ -455,7 +498,7 @@ at most one day.
   `unhealthy` survivor. But a survivor still `diagnosing` from an earlier
   controller's pause counts as not paused: its `diagnosing` starts
   `--recovery-deadline` at once, which can run out, and escalate, before
-  its stuck step ends.
+  its stuck step ends. No pause deadline applies to it.
   To protect a world that was restarted some other way, delete
   `<world>.round.json` first; the epoch file keeps request ids unique.
 - **Escalation fails closed.** The controller logs at error level, marks the
@@ -473,7 +516,8 @@ at most one day.
   watches again once every rank is healthy. As it sends no wakes or pauses,
   idle survivors never notice a fault, so a dry run often ends on the
   deadline. It logs the pauses it would send, at most 3 per rank and
-  incident, as a real run sends.
+  incident, as a real run sends. It sends no pause, so no pause deadline
+  applies.
 - **Exit codes.** 0 after SIGINT or SIGTERM, 1 when the controller itself
   fails (for example an unreadable state directory), 2 for bad arguments or
   a world that contradicts them (an engine id that is not its rank, a
@@ -577,7 +621,11 @@ engine meets the dead peer can be made to hang (`wake_hang` for a woken
 idle engine, `stuck_step` for a busy one), as a stand-in for the collective
 timeout. So a test shows that a paused idle world recovers without that
 wait, and another that a paused survivor stuck in such a step starts the
-deadline only at its real fault. vLLM handles a pause after its 202
+deadline only at its real fault. Another stuck longer than
+`--pause-deadline` escalates at it, also next to an idle survivor whose
+`unhealthy` already runs the recovery deadline, and after another front end
+refused its pause with 400. Pauses that every front end refuses, or that
+never show, start no pause deadline. vLLM handles a pause after its 202
 answer, so a status poll can still show the rank `healthy`: a test lets
 every pause reach its engine only after one more poll, and the controller
 sends no second pause. Another test has a gateway answer a pause with 429:

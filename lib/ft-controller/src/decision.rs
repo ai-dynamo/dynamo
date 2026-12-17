@@ -52,10 +52,10 @@ pub struct Policy {
     /// is not `healthy`. A survivor a pause may have stopped in this incident
     /// is the exception (see [`Incident::paused`]): its `diagnosing` can come
     /// from the pause and last a whole stuck step, so it counts only from its
-    /// `unhealthy`. If the fault clears (every
-    /// survivor that reported it answers `healthy` again) before any round
-    /// is sent and while no rank reported `dead`, the time stops; the next
-    /// fault starts it again.
+    /// `unhealthy`; `pause_deadline` bounds that wait. If the fault clears
+    /// (every survivor that reported it answers `healthy` again) before any
+    /// round is sent and while no rank reported `dead`, the time stops; the
+    /// next fault starts it again.
     pub recovery_deadline: Duration,
     /// Send vLLM's `pause` order (vllm#65200) instead of a wake to survivors
     /// still healthy, at once, while the pause trigger holds
@@ -68,6 +68,21 @@ pub struct Policy {
     /// And turn it off while no round can follow, as when a restarted host
     /// has not confirmed its last removal.
     pub pause_survivors: bool,
+    /// How long a survivor that a pause may have stopped (see
+    /// [`Incident::paused`]) may go on reporting `diagnosing`, or stay silent
+    /// after it did, counted from the poll that sent its last pause that may
+    /// have reached it; then [`decide`] escalates. vLLM sets no timer on
+    /// `diagnosing`: a busy engine leaves it only when its current step ends
+    /// (about 30 s to 60 s with vLLM's `--cpu-distributed-timeout-seconds`
+    /// 30, up to about 1920 s without it, never in a frozen engine), and a
+    /// round needs every survivor `unhealthy`. It never holds a survivor
+    /// whose own fault report started the recovery deadline, so it cannot
+    /// fire after a round. Pauses already sent keep it when the host turns
+    /// `pause_survivors` off. Must be positive. Keep it longer than two
+    /// status call timeouts plus the poll interval, and shorter than
+    /// `recovery_deadline`: the binary's command line checks both, and a
+    /// host with its own `EngineFt` must check them too.
+    pub pause_deadline: Duration,
 }
 
 /// The latest evidence about one rank.
@@ -129,10 +144,11 @@ pub enum Decision {
     Wake(Vec<u32>),
     /// Send vLLM's `pause` order to each of these healthy survivors, so it
     /// stops and reports `unhealthy` now instead of after a collective
-    /// timeout. A pause is no round. Once the pauses' answers are in, the
-    /// host calls [`Incident::record_pauses`] with that instant and the
-    /// ranks they certainly missed; a dry run calls it too, with every rank
-    /// missed.
+    /// timeout. A pause is no round. Once the pauses' answers are in, and
+    /// before it decides again, the host calls [`Incident::record_pauses`]
+    /// with that instant and the ranks they certainly missed; a dry run calls
+    /// it too, with every rank missed. The pause deadline of each rank this
+    /// pause may reach counts from this poll.
     Pause(Vec<u32>),
     /// Every rank is healthy again and no round was sent: the fault cleared
     /// by itself, for example a rank the controller could not reach answers
@@ -181,8 +197,9 @@ pub struct Incident {
     /// Pauses are no rounds: they stay out of `rounds_sent` and `sent_to`.
     /// This log bounds the pauses per rank, dry runs included.
     pauses: BTreeMap<u32, SendLog>,
-    /// Survivors a pause may have stopped (see [`Incident::paused`]).
-    maybe_paused: BTreeSet<u32>,
+    /// Survivors a pause may have stopped (see [`Incident::paused`]), each
+    /// with its pause deadline's start.
+    maybe_paused: BTreeMap<u32, PauseMark>,
     /// When [`decide`] last ran. The host polls between two calls, so the
     /// poll that `decide` judges was sent after this.
     decided_at: Option<Instant>,
@@ -193,6 +210,18 @@ pub struct Incident {
 struct SendLog {
     attempts: u32,
     last: Instant,
+}
+
+/// A pause that may have stopped one survivor.
+#[derive(Clone, Copy, Debug)]
+struct PauseMark {
+    /// The poll that sent the rank's last pause that may have reached it.
+    /// The pause deadline counts from here.
+    sent: Instant,
+    /// The rank has answered `diagnosing` since that pause, and not
+    /// `healthy` since. One that then stops answering stays marked: inside
+    /// vLLM it still waits, as `fault_since` assumes.
+    showed: bool,
 }
 
 /// Pauses per survivor and incident. vLLM shows an accepted pause a moment
@@ -218,7 +247,7 @@ impl Incident {
             sent_to: BTreeSet::new(),
             wakes: BTreeMap::new(),
             pauses: BTreeMap::new(),
-            maybe_paused: BTreeSet::new(),
+            maybe_paused: BTreeMap::new(),
             decided_at: None,
         }
     }
@@ -264,11 +293,23 @@ impl Incident {
     /// so it counts as one that did. A declined pause leaves the rank as it
     /// was: an earlier pause of this incident may still have stopped it (a
     /// front end can decline a second pause because the first one took).
-    /// Only a `healthy` answer ends that (see [`Incident::paused`]).
+    /// Only a `healthy` answer ends that (see [`Incident::paused`]). Each
+    /// rank it may have reached starts its pause deadline again, from the
+    /// poll that returned [`Decision::Pause`].
     pub fn record_pauses(&mut self, ranks: &[u32], missed: &[u32], now: Instant) {
         record_sends(&mut self.pauses, ranks, now);
-        self.maybe_paused
-            .extend(ranks.iter().copied().filter(|rank| !missed.contains(rank)));
+        // The host records pauses before it decides again, so `decided_at`
+        // is the poll that sent them: the pause deadline counts from there.
+        let sent = self.decided_at.unwrap_or(now);
+        for &rank in ranks.iter().filter(|rank| !missed.contains(rank)) {
+            self.maybe_paused.insert(
+                rank,
+                PauseMark {
+                    sent,
+                    showed: false,
+                },
+            );
+        }
     }
 
     /// A round was sent to `survivors`.
@@ -306,8 +347,20 @@ impl Incident {
     /// poll sent `wake_after` or more after its last pause's answer, which
     /// would show that the pauses missed it. Such a rank's `diagnosing` can
     /// come from the pause, so it starts no recovery deadline.
+    /// [`Policy::pause_deadline`] bounds that.
     pub fn paused(&self, rank: u32) -> bool {
-        self.maybe_paused.contains(&rank)
+        self.maybe_paused.contains_key(&rank)
+    }
+
+    /// How long the pause deadline has held survivor `rank`: since the poll
+    /// that sent its last pause that may have reached it, if it answered
+    /// `diagnosing` since (and at most stopped answering after that), and no
+    /// fault report of its own started the recovery deadline. Every survivor
+    /// of a sent round has one, so this is `None` after the first round.
+    fn held_by_pause(&self, rank: u32, now: Instant) -> Option<Duration> {
+        let mark = self.maybe_paused.get(&rank)?;
+        (mark.showed && !self.fault_since.contains_key(&rank))
+            .then(|| now.saturating_duration_since(mark.sent))
     }
 
     /// Survivor `rank` answers `healthy` on a poll sent after `polled_after`.
@@ -316,7 +369,9 @@ impl Incident {
     /// front end answered them: from then on its `diagnosing` is its own
     /// fault report again.
     /// An earlier poll shows nothing: the front end answers `healthy` until
-    /// its engine tells it about the pause, a moment after the 202.
+    /// its engine tells it about the pause, a moment after the 202. Any
+    /// `healthy` answer ends the hold of the pause deadline, until the rank
+    /// answers `diagnosing` again.
     fn answered_healthy(&mut self, rank: u32, policy: &Policy, polled_after: Option<Instant>) {
         let missed = self
             .pauses
@@ -327,6 +382,9 @@ impl Incident {
             });
         if missed {
             self.maybe_paused.remove(&rank);
+        } else if let Some(mark) = self.maybe_paused.get_mut(&rank) {
+            // Not stuck now: only a later `diagnosing` holds it again.
+            mark.showed = false;
         }
     }
 
@@ -438,7 +496,11 @@ fn classify(observation: &Observation) -> Class {
 /// escalation still comes before any pause, a round that could not get a
 /// store address included. A survivor a pause may have stopped starts the
 /// recovery deadline only when it reports `unhealthy` (see
-/// [`Incident::paused`]).
+/// [`Incident::paused`]). One that still reports `diagnosing`, or stopped
+/// answering after it did, `pause_deadline` after the poll that sent its
+/// last pause that may have reached it escalates, unless a fault report of
+/// its own started the recovery deadline. That check comes right after the
+/// recovery deadline's.
 ///
 /// Call it once per status poll, after the poll: the previous call's `now`
 /// stands for when the poll was sent.
@@ -501,8 +563,11 @@ pub fn decide(
                 // A paused survivor reports `diagnosing` as soon as the pause
                 // arrives, but vLLM's own recovery clock starts only after
                 // its `unhealthy`: a busy engine gets there only when its
-                // current step ends. So the deadline waits for that too.
-                if !incident.paused(rank) {
+                // current step ends. So the deadline waits for that too, up
+                // to the pause deadline.
+                if let Some(mark) = incident.maybe_paused.get_mut(&rank) {
+                    mark.showed = true;
+                } else {
                     incident.fault_since.entry(rank).or_insert(now);
                 }
                 not_ready.push(format!("{rank} (diagnosing)"));
@@ -629,6 +694,35 @@ pub fn decide(
                     .unwrap_or("every survivor was ready for a round")
             ));
         }
+    }
+    // A survivor a pause may have stopped reports `diagnosing` until its
+    // current step ends, and vLLM sets no timer on that. Its `diagnosing`
+    // starts no recovery deadline, so this bounds it. One that stops
+    // answering after it did still waits inside vLLM.
+    let overdue: Vec<(u32, Duration)> = survivors
+        .iter()
+        .filter_map(|&rank| {
+            let held = incident.held_by_pause(rank, now)?;
+            (held >= policy.pause_deadline).then_some((rank, held))
+        })
+        .collect();
+    if !overdue.is_empty() {
+        let ranks: Vec<u32> = overdue.iter().map(|&(rank, _)| rank).collect();
+        let why: Vec<String> = overdue
+            .iter()
+            .map(|&(rank, held)| {
+                format!(
+                    "{rank} for {}: {}",
+                    secs(held),
+                    describe(&observations[&rank])
+                )
+            })
+            .collect();
+        return Decision::Escalate(format!(
+            "pause deadline of {} exhausted: paused survivors {ranks:?} have not reported unhealthy since their last pause ({}); a round needs every survivor to report unhealthy",
+            secs(policy.pause_deadline),
+            why.join("; ")
+        ));
     }
 
     // The round that would go out now removes exactly the ranks that
@@ -941,6 +1035,7 @@ mod tests {
             max_rounds: 3,
             recovery_deadline: 110 * S,
             pause_survivors: false,
+            pause_deadline: 75 * S,
         }
     }
 
@@ -2250,6 +2345,378 @@ mod tests {
         assert!(
             matches!(wait, Decision::Wait(ref why) if why.contains("in flight")),
             "{wait:?}"
+        );
+    }
+
+    #[test]
+    fn the_pause_deadline_runs_from_the_poll_that_sent_the_pause() {
+        let t0 = Instant::now();
+        let p = pausing();
+        let state = store(4);
+        let idle = world(vec![healthy(), healthy(), dead(), healthy()]);
+        let mut incident = Incident::new(t0);
+        assert_eq!(
+            decide(&idle, &state, &mut incident, &p, t0),
+            Decision::Pause(vec![0, 1, 3])
+        );
+        // The pauses' answers came in 1 s late. The pause deadline still
+        // counts from the poll that sent them.
+        incident.record_pauses(&[0, 1, 3], &[], t0 + S);
+        // Busy survivors: each pause shows at once, but the steps stuck on
+        // the dead peer go on. Their `diagnosing` starts no recovery
+        // deadline.
+        let stopping = world(vec![diagnosing(), diagnosing(), dead(), diagnosing()]);
+        let wait = decide(&stopping, &state, &mut incident, &p, t0 + 2 * S);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        let mut joined = incident.clone();
+        let wait = decide(&stopping, &state, &mut incident, &p, t0 + 74 * S);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        assert_eq!(incident.faulted_at(), None);
+
+        // The steps end in time: every survivor reports `unhealthy`, the
+        // recovery deadline starts, and the round goes out. No survivor is
+        // held any more.
+        let paused = world(vec![unhealthy(), unhealthy(), dead(), unhealthy()]);
+        let scale_down = Decision::ScaleDown {
+            removed: vec![2],
+            store: None,
+        };
+        assert_eq!(
+            decide(&paused, &state, &mut joined, &p, t0 + 74 * S),
+            scale_down
+        );
+        assert_eq!(joined.faulted_at(), Some(t0 + 74 * S));
+        assert_eq!(
+            decide(&paused, &state, &mut joined, &p, t0 + 80 * S),
+            scale_down
+        );
+
+        // They do not: 75 s after the poll that sent the pauses, not after
+        // their answers, the controller escalates.
+        let expected = "pause deadline of 75.000s exhausted: paused survivors [0, 1, 3] have not reported unhealthy since their last pause (0 for 75.000s: diagnosing; 1 for 75.000s: diagnosing; 3 for 75.000s: diagnosing); a round needs every survivor to report unhealthy";
+        assert_eq!(
+            decide(&stopping, &state, &mut incident, &p, t0 + 75 * S),
+            Decision::Escalate(expected.to_string())
+        );
+    }
+
+    #[test]
+    fn the_pause_deadline_runs_from_each_survivors_last_pause_beside_the_recovery_deadline() {
+        let t0 = Instant::now();
+        let p = pausing();
+        let state = store(4);
+        let idle = world(vec![healthy(), healthy(), dead(), healthy()]);
+        let mut incident = Incident::new(t0);
+        assert_eq!(
+            decide(&idle, &state, &mut incident, &p, t0),
+            Decision::Pause(vec![0, 1, 3])
+        );
+        incident.record_pauses(&[0, 1, 3], &[], t0);
+        // Rank 3 does not show its pause in time, so it gets another one,
+        // which restarts its pause deadline.
+        let one_late = world(vec![diagnosing(), diagnosing(), dead(), healthy()]);
+        let wait = decide(&one_late, &state, &mut incident, &p, t0 + S);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        assert_eq!(
+            decide(&one_late, &state, &mut incident, &p, t0 + 2 * S),
+            Decision::Pause(vec![3])
+        );
+        incident.record_pauses(&[3], &[], t0 + 2 * S);
+        let stopping = world(vec![diagnosing(), diagnosing(), dead(), diagnosing()]);
+        let wait = decide(&stopping, &state, &mut incident, &p, t0 + 3 * S);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        let mut joined = incident.clone();
+        let mut straggler = incident.clone();
+
+        // Ranks 0 and 1 run out first; rank 3 has 2 s left.
+        let wait = decide(&stopping, &state, &mut incident, &p, t0 + 74 * S);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        let late = decide(&stopping, &state, &mut incident, &p, t0 + 75 * S);
+        assert!(
+            matches!(late, Decision::Escalate(ref why) if why.contains("paused survivors [0, 1]") && why.contains("0 for 75.000s: diagnosing") && !why.contains("3 for")),
+            "{late:?}"
+        );
+
+        // Stragglers that report `unhealthy` in time join the round.
+        let paused = world(vec![unhealthy(), unhealthy(), dead(), unhealthy()]);
+        assert_eq!(
+            decide(&paused, &state, &mut joined, &p, t0 + 60 * S),
+            Decision::ScaleDown {
+                removed: vec![2],
+                store: None
+            }
+        );
+
+        // Ranks 0 and 1 report `unhealthy` and start the recovery deadline.
+        // Rank 3 is still held by its own pause deadline, which runs out
+        // first.
+        let one_stuck = world(vec![unhealthy(), unhealthy(), dead(), diagnosing()]);
+        let wait = decide(&one_stuck, &state, &mut straggler, &p, t0 + 70 * S);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        assert_eq!(straggler.faulted_at(), Some(t0 + 70 * S));
+        let wait = decide(&one_stuck, &state, &mut straggler, &p, t0 + 76 * S);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        let late = decide(&one_stuck, &state, &mut straggler, &p, t0 + 77 * S);
+        assert!(
+            matches!(late, Decision::Escalate(ref why) if why.contains("paused survivors [3]") && !why.contains("recovery deadline")),
+            "{late:?}"
+        );
+    }
+
+    #[test]
+    fn the_pause_deadline_ignores_pausing_turned_off() {
+        let t0 = Instant::now();
+        let state = store(3);
+        // Rank 0's own `diagnosing` starts the recovery deadline and the
+        // pauses.
+        let first = world(vec![diagnosing(), healthy(), healthy()]);
+        let mut incident = Incident::new(t0);
+        assert_eq!(
+            decide(&first, &state, &mut incident, &pausing(), t0),
+            Decision::Pause(vec![1, 2])
+        );
+        assert_eq!(incident.faulted_at(), Some(t0));
+        // Rank 1 took its pause. Rank 2's front end refused it (HTTP 400), so
+        // the host turns pauses off for the rest of its run. Rank 2's own
+        // `diagnosing` is its fault report; rank 1's still comes from the
+        // pause, and the pause deadline still bounds it.
+        incident.record_pauses(&[1, 2], &[2], t0);
+        let stopping = world(vec![unhealthy(), diagnosing(), diagnosing()]);
+        for at in [S, 74 * S] {
+            let wait = decide(&stopping, &state, &mut incident, &policy(), t0 + at);
+            assert!(matches!(wait, Decision::Wait(_)), "at {at:?}: {wait:?}");
+        }
+        let late = decide(&stopping, &state, &mut incident, &policy(), t0 + 75 * S);
+        assert!(
+            matches!(late, Decision::Escalate(ref why) if why.contains("pause deadline") && why.contains("paused survivors [1]") && !why.contains("recovery deadline")),
+            "{late:?}"
+        );
+    }
+
+    #[test]
+    fn a_survivor_whose_own_fault_counts_is_never_held() {
+        let t0 = Instant::now();
+        let p = pausing();
+        let state = store(4);
+        let idle = world(vec![healthy(), healthy(), dead(), healthy()]);
+        let stopping = world(vec![diagnosing(), diagnosing(), dead(), diagnosing()]);
+        let paused_at_t0 = || {
+            let mut incident = Incident::new(t0);
+            assert_eq!(
+                decide(&idle, &state, &mut incident, &p, t0),
+                Decision::Pause(vec![0, 1, 3])
+            );
+            incident
+        };
+
+        // A dry run sends no pause: every `diagnosing` is the survivor's own
+        // fault report, and only the recovery deadline runs.
+        let mut incident = paused_at_t0();
+        incident.record_pauses(&[0, 1, 3], &[0, 1, 3], t0);
+        for at in [S, 80 * S] {
+            let wait = decide(&stopping, &state, &mut incident, &p, t0 + at);
+            assert!(matches!(wait, Decision::Wait(_)), "at {at:?}: {wait:?}");
+        }
+        let late = decide(&stopping, &state, &mut incident, &p, t0 + 111 * S);
+        assert!(
+            matches!(late, Decision::Escalate(ref why) if why.contains("recovery deadline") && !why.contains("pause deadline")),
+            "{late:?}"
+        );
+
+        // After a round every survivor is in the recovery deadline's count,
+        // so a paused survivor that reports `diagnosing` again is not held.
+        let mut incident = paused_at_t0();
+        incident.record_pauses(&[0, 1, 3], &[], t0);
+        let ready = world(vec![unhealthy(), unhealthy(), dead(), unhealthy()]);
+        assert_eq!(
+            decide(&ready, &state, &mut incident, &p, t0 + S),
+            Decision::ScaleDown {
+                removed: vec![2],
+                store: None
+            }
+        );
+        incident.record_round([0, 1, 3]);
+        let one_stuck = world(vec![unhealthy(), unhealthy(), dead(), diagnosing()]);
+        let wait = decide(&one_stuck, &state, &mut incident, &p, t0 + 80 * S);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        let late = decide(&one_stuck, &state, &mut incident, &p, t0 + 111 * S);
+        assert!(
+            matches!(late, Decision::Escalate(ref why) if why.contains("recovery deadline") && !why.contains("pause deadline")),
+            "{late:?}"
+        );
+
+        // A paused survivor that reports `dead` is no survivor: it is scaled
+        // down with the other dead rank, not held.
+        let mut incident = paused_at_t0();
+        incident.record_pauses(&[0, 1, 3], &[], t0);
+        let one_diagnosing = world(vec![unhealthy(), diagnosing(), dead(), unhealthy()]);
+        let wait = decide(&one_diagnosing, &state, &mut incident, &p, t0 + S);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        let died = world(vec![unhealthy(), dead(), dead(), unhealthy()]);
+        for at in [70 * S, 80 * S] {
+            assert_eq!(
+                decide(&died, &state, &mut incident, &p, t0 + at),
+                Decision::ScaleDown {
+                    removed: vec![1, 2],
+                    store: None
+                },
+                "at {at:?}"
+            );
+        }
+
+        // A status this controller does not know is a fault report of its
+        // own: the recovery deadline counts it, and the pause deadline does
+        // not hold the rank.
+        let mut incident = paused_at_t0();
+        incident.record_pauses(&[0, 1, 3], &[], t0);
+        let wait = decide(&one_diagnosing, &state, &mut incident, &p, t0 + S);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        let odd = world(vec![
+            unhealthy(),
+            report(EngineStatus::Unknown("x".to_string())),
+            dead(),
+            unhealthy(),
+        ]);
+        for at in [70 * S, 80 * S] {
+            let wait = decide(&odd, &state, &mut incident, &p, t0 + at);
+            assert!(matches!(wait, Decision::Wait(_)), "at {at:?}: {wait:?}");
+        }
+        assert_eq!(incident.faulted_at(), Some(t0 + S));
+    }
+
+    #[test]
+    fn a_paused_survivor_that_stops_answering_after_diagnosing_stays_held() {
+        /// Decides once a second over `seconds`, recording pauses and wakes
+        /// as the host does. Returns the seconds that paused and those that
+        /// woke; anything but a pause, a wake or a wait fails the test.
+        fn each_second(
+            observations: &BTreeMap<u32, Observation>,
+            state: &StoreState,
+            incident: &mut Incident,
+            policy: &Policy,
+            t0: Instant,
+            seconds: std::ops::RangeInclusive<u64>,
+        ) -> (Vec<u64>, Vec<u64>) {
+            let mut pauses = Vec::new();
+            let mut wakes = Vec::new();
+            for second in seconds {
+                let now = t0 + Duration::from_secs(second);
+                match decide(observations, state, incident, policy, now) {
+                    Decision::Pause(ranks) => {
+                        incident.record_pauses(&ranks, &[], now);
+                        pauses.push(second);
+                    }
+                    Decision::Wake(ranks) => {
+                        incident.record_wakes(&ranks, now);
+                        wakes.push(second);
+                    }
+                    Decision::Wait(_) => {}
+                    other => panic!("at {second} s: {other:?}"),
+                }
+            }
+            (pauses, wakes)
+        }
+
+        let t0 = Instant::now();
+        let p = pausing();
+        let state = store(3);
+        let idle = world(vec![healthy(), healthy(), dead()]);
+
+        // Rank 0 shows its pause, then its front end stops answering. Inside
+        // vLLM it still waits, so it stays held. No survivor reports a fault,
+        // so the lost-rank rule (10 s) does not apply: only the pause
+        // deadline ends the wait.
+        let mut incident = Incident::new(t0);
+        assert_eq!(
+            decide(&idle, &state, &mut incident, &p, t0),
+            Decision::Pause(vec![0, 1])
+        );
+        incident.record_pauses(&[0, 1], &[], t0);
+        let showed = world(vec![diagnosing(), healthy(), dead()]);
+        let wait = decide(&showed, &state, &mut incident, &p, t0 + S);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        let silent = world(vec![unreachable(t0 + 3 * S / 2), healthy(), dead()]);
+        each_second(&silent, &state, &mut incident, &p, t0, 2..=74);
+        let late = decide(&silent, &state, &mut incident, &p, t0 + 75 * S);
+        assert!(
+            matches!(late, Decision::Escalate(ref why) if why.contains("paused survivors [0]") && why.contains("0 for 75.000s: unreachable: connection refused")),
+            "{late:?}"
+        );
+
+        // Rank 0 never answers after its pause: nothing shows it stuck, so
+        // it is not held. Lost contact alone never escalates.
+        let mut incident = Incident::new(t0);
+        assert_eq!(
+            decide(&idle, &state, &mut incident, &p, t0),
+            Decision::Pause(vec![0, 1])
+        );
+        incident.record_pauses(&[0, 1], &[], t0);
+        let never = world(vec![unreachable(t0 + S / 2), healthy(), dead()]);
+        each_second(&never, &state, &mut incident, &p, t0, 1..=300);
+        assert_eq!(incident.faulted_at(), None);
+
+        // No survivor ever shows its pause: three pauses, then wakes, and
+        // no escalation.
+        let mut incident = Incident::new(t0);
+        let (pauses, wakes) = each_second(&idle, &state, &mut incident, &p, t0, 0..=300);
+        assert_eq!(pauses, [0, 2, 4]);
+        assert_eq!(wakes.first(), Some(&6));
+        assert_eq!(incident.faulted_at(), None);
+    }
+
+    #[test]
+    fn a_declined_later_pause_keeps_the_clock_of_the_one_that_counts() {
+        let t0 = Instant::now();
+        let p = pausing();
+        let state = store(3);
+        let mut incident = Incident::new(t0);
+        let idle = world(vec![healthy(), dead(), healthy()]);
+        assert_eq!(
+            decide(&idle, &state, &mut incident, &p, t0),
+            Decision::Pause(vec![0, 2])
+        );
+        incident.record_pauses(&[0, 2], &[], t0);
+        // Rank 0's front end still answers `healthy`, so rank 0 gets a
+        // second pause.
+        let stale = world(vec![healthy(), dead(), diagnosing()]);
+        let wait = decide(&stale, &state, &mut incident, &p, t0 + 3 * S / 2);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        assert_eq!(
+            decide(&stale, &state, &mut incident, &p, t0 + 2 * S),
+            Decision::Pause(vec![0])
+        );
+        let mut accepted = incident.clone();
+        let stopping = world(vec![diagnosing(), dead(), diagnosing()]);
+
+        // Its front end declines the second pause (HTTP 4xx). The first one
+        // took, so rank 0's pause deadline still counts from t0.
+        incident.record_pauses(&[0], &[0], t0 + 2 * S);
+        for at in [5 * S / 2, 74 * S] {
+            let wait = decide(&stopping, &state, &mut incident, &p, t0 + at);
+            assert!(matches!(wait, Decision::Wait(_)), "at {at:?}: {wait:?}");
+        }
+        let late = decide(&stopping, &state, &mut incident, &p, t0 + 75 * S);
+        assert!(
+            matches!(late, Decision::Escalate(ref why) if why.contains("paused survivors [0, 2]")),
+            "{late:?}"
+        );
+
+        // Its front end accepts the second pause, which restarts rank 0's
+        // pause deadline from the poll that sent it, 2 s later.
+        accepted.record_pauses(&[0], &[], t0 + 2 * S);
+        for at in [5 * S / 2, 74 * S] {
+            let wait = decide(&stopping, &state, &mut accepted, &p, t0 + at);
+            assert!(matches!(wait, Decision::Wait(_)), "at {at:?}: {wait:?}");
+        }
+        let late = decide(&stopping, &state, &mut accepted, &p, t0 + 75 * S);
+        assert!(
+            matches!(late, Decision::Escalate(ref why) if why.contains("paused survivors [2]") && !why.contains("0 for")),
+            "{late:?}"
+        );
+        let later = decide(&stopping, &state, &mut accepted, &p, t0 + 77 * S);
+        assert!(
+            matches!(later, Decision::Escalate(ref why) if why.contains("paused survivors [0, 2]") && why.contains("0 for 75.000s")),
+            "{later:?}"
         );
     }
 

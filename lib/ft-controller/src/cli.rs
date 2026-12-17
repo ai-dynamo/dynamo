@@ -106,9 +106,10 @@ pub struct Cli {
     /// rank that reports dead is no survivor, even if it reported a fault
     /// first. A survivor that --pause-survivors may have paused counts only
     /// from its unhealthy: its diagnosing can come from the pause and last a
-    /// whole stuck step. Keep it under vLLM's engine_recovery_timeout_sec (120 s by
-    /// default). A fault that clears before any round, with no rank that
-    /// reported dead, stops it; the next fault starts it again.
+    /// whole stuck step; --pause-deadline bounds that. Keep it under vLLM's
+    /// engine_recovery_timeout_sec (120 s by default). A fault that clears
+    /// before any round, with no rank that reported dead, stops it; the next
+    /// fault starts it again.
     #[arg(long, value_parser = humantime::parse_duration, default_value = "110s")]
     pub recovery_deadline: Duration,
 
@@ -132,10 +133,28 @@ pub struct Cli {
     /// 400 answer to a pause, no rank gets a pause for the rest of the run,
     /// and survivors are woken instead. A rank still healthy --wake-after
     /// after a pause gets another one, up to 3 per incident, and is then
-    /// woken. By default vLLM aborts the unfinished requests of a paused
-    /// engine. Not yet run on GPUs.
+    /// woken. A survivor that still reports diagnosing --pause-deadline after
+    /// its last pause escalates. By default vLLM aborts the unfinished
+    /// requests of a paused engine. Not yet run on GPUs.
     #[arg(long)]
     pub pause_survivors: bool,
+
+    /// With --pause-survivors: escalate when a survivor that a pause may have
+    /// stopped still reports diagnosing, or stopped answering after it did,
+    /// this long after the poll that sent its last pause. Its diagnosing
+    /// starts no --recovery-deadline, and vLLM sets no timer on it: it lasts
+    /// until the engine's current step ends. That takes about 30 s to 60 s
+    /// when vLLM's --cpu-distributed-timeout-seconds and nixl_ep's
+    /// --all2all-timeout-seconds are 30 s, up to about 1920 s when
+    /// --cpu-distributed-timeout-seconds is not set, and forever in a frozen
+    /// engine. A round needs every survivor unhealthy, so one such survivor
+    /// blocks it. Set this to about twice the longer of those two vLLM
+    /// timeouts, plus 15 s; the default fits both at 30 s. It runs beside
+    /// --recovery-deadline. With --pause-survivors it must be longer than
+    /// twice --call-timeout plus --poll-interval, and shorter than
+    /// --recovery-deadline.
+    #[arg(long, value_parser = humantime::parse_duration, default_value = "75s")]
+    pub pause_deadline: Duration,
 
     /// Directory for the controller epoch and the last round record.
     #[arg(long, required_unless_present = "dry_run")]
@@ -236,6 +255,7 @@ impl Cli {
             ("--wake-max-gap", self.wake_max_gap),
             ("--wake-timeout", self.wake_timeout),
             ("--recovery-deadline", self.recovery_deadline),
+            ("--pause-deadline", self.pause_deadline),
             ("--escalate-timeout", self.escalate_timeout),
         ];
         let round_timeout = self.round_timeout.map(|value| ("--round-timeout", value));
@@ -252,6 +272,20 @@ impl Cli {
             "--unreachable-grace must be longer than --call-timeout plus --poll-interval ({}), or one slow status call escalates the world",
             humantime::format_duration(one_slow_poll)
         );
+        if self.pause_survivors {
+            // From the poll that sends a pause, its answers, the next tick and
+            // that poll's status calls must fit. Each value is at most 1 day.
+            let first_look = self.call_timeout * 2 + self.poll_interval;
+            ensure!(
+                self.pause_deadline > first_look,
+                "--pause-deadline must be longer than twice --call-timeout plus --poll-interval ({}), or it can run out before a status poll shows a paused survivor",
+                humantime::format_duration(first_look)
+            );
+            ensure!(
+                self.pause_deadline < self.recovery_deadline,
+                "--pause-deadline must be shorter than --recovery-deadline: a survivor whose pause took at once starts the recovery deadline at about the pause, and the round must still fit after a slower one reports unhealthy"
+            );
+        }
         ensure!(self.max_rounds >= 1, "--max-rounds must be at least 1");
         Ok(members)
     }
@@ -267,6 +301,7 @@ impl Cli {
                 max_rounds: self.max_rounds,
                 recovery_deadline: self.recovery_deadline,
                 pause_survivors: self.pause_survivors,
+                pause_deadline: self.pause_deadline,
             },
             round_timeout: self.round_timeout,
             retry_abort: self.retry_abort,
@@ -406,6 +441,7 @@ mod tests {
         assert_eq!(settings.policy.unreachable_grace, Duration::from_secs(10));
         assert_eq!(settings.policy.wake_max_gap, Duration::from_secs(30));
         assert_eq!(settings.policy.recovery_deadline, Duration::from_secs(110));
+        assert_eq!(settings.policy.pause_deadline, Duration::from_secs(75));
         assert_eq!(settings.round_timeout, None, "rounds run to the deadline");
         assert_eq!(settings.store_port_base, 29650);
         assert_eq!(settings.policy.max_rounds, 3);
@@ -542,6 +578,80 @@ mod tests {
         let on = parse(&["--rank", "0=http://a:1", "--pause-survivors"]).unwrap();
         assert!(on.members().is_ok());
         assert!(on.settings().policy.pause_survivors);
+    }
+
+    #[test]
+    fn pause_deadline_is_checked_only_with_pause_survivors() {
+        let rank = ["--rank", "0=http://a:1"];
+        let pausing = ["--rank", "0=http://a:1", "--pause-survivors"];
+        let on = parse(&pausing).unwrap();
+        assert!(on.members().is_ok());
+        assert_eq!(on.settings().policy.pause_deadline, Duration::from_secs(75));
+
+        // A survivor whose pause took at once starts the recovery deadline at
+        // about the pause, so the pause deadline must end first.
+        for long in ["110s", "2m"] {
+            let error = members_error(&[&pausing[..], &["--pause-deadline", long]].concat());
+            assert!(
+                error.contains("must be shorter than --recovery-deadline"),
+                "{long}: {error}"
+            );
+        }
+        let short_deadline = [&pausing[..], &["--recovery-deadline", "60s"]].concat();
+        let error = members_error(&short_deadline);
+        assert!(
+            error.contains("must be shorter than --recovery-deadline"),
+            "{error}"
+        );
+        let both = parse(&[&short_deadline[..], &["--pause-deadline", "50s"]].concat()).unwrap();
+        assert!(both.members().is_ok());
+
+        // It must outlast the pause's answers, the next tick and that poll's
+        // status calls: 2 s + 500 ms + 2 s by default.
+        for short in ["4s", "4500ms"] {
+            let error = members_error(&[&pausing[..], &["--pause-deadline", short]].concat());
+            assert!(
+                error.contains("must be longer than twice --call-timeout plus --poll-interval"),
+                "{short}: {error}"
+            );
+        }
+        let just = parse(&[&pausing[..], &["--pause-deadline", "4501ms"]].concat()).unwrap();
+        assert!(just.members().is_ok());
+
+        // Positive and at most 1 day, as every duration, with or without
+        // --pause-survivors.
+        for args in [&rank[..], &pausing[..]] {
+            let zero = members_error(&[args, &["--pause-deadline", "0s"]].concat());
+            assert!(zero.contains("--pause-deadline must be positive"), "{zero}");
+        }
+        let huge = members_error(&[&rank[..], &["--pause-deadline", "2days"]].concat());
+        assert!(huge.contains("--pause-deadline must be at most"), "{huge}");
+
+        // Without --pause-survivors the value is unused, so it is not checked
+        // against the other flags.
+        let unused = parse(&[&rank[..], &["--recovery-deadline", "5s"]].concat()).unwrap();
+        assert!(unused.members().is_ok());
+        let tiny = parse(&[&rank[..], &["--pause-deadline", "1s"]].concat()).unwrap();
+        assert!(tiny.members().is_ok());
+
+        // Scaled values pass: 3 s is longer than 520 ms and shorter than 5 s.
+        let scaled = parse(&[
+            "--rank",
+            "0=http://a:1",
+            "--pause-survivors",
+            "--poll-interval",
+            "20ms",
+            "--call-timeout",
+            "250ms",
+            "--unreachable-grace",
+            "400ms",
+            "--recovery-deadline",
+            "5s",
+            "--pause-deadline",
+            "3s",
+        ])
+        .unwrap();
+        assert!(scaled.members().is_ok());
     }
 
     #[test]
