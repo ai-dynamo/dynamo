@@ -78,14 +78,34 @@ def max_data_url_bytes() -> int:
     return value * 1024 * 1024
 
 
+# The Rust frontend checks the same media URLs with the policy of the
+# dynamo-multimodal crate (ai-dynamo/frontend-crates, multimodal/src/fetch.rs).
+# The frontend and the workers must refuse the same destinations, so the lists
+# and rules below are copies of the crate's:
+#
+#   _BLOCKED_IP_NETWORKS      BLOCKED_IP_NETWORKS
+#   _NAT64_WELL_KNOWN_PREFIX  is_well_known_nat64
+#   is_blocked_ip             is_blocked_ip
+#   _BLOCKED_HOSTS            BLOCKED_HOSTS
+#   _BLOCKED_HOST_SUFFIXES    BLOCKED_SUFFIXES
+#   the name match in validate_url: FetchPolicy::check
+#
+# Change them only together with the crate. The Rust test
+# test_python_worker_blocklists_agree_with_the_crate reads this file
+# (lib/frontend/preprocessor/src/media/loader.rs).
+#
+# The copies cover the blocked destinations only. The crate also refuses a URL
+# with credentials (user:password@host). The workers fetch such a URL.
+
 # IP ranges that must never be reachable from a user-controlled URL.
 # Source: RFC1918 (private), RFC6598 (CGNAT), RFC5735 (loopback, link-local,
 # 0.0.0.0/8), RFC4193 (ULA), RFC4291 (IPv6 loopback / link-local), RFC6890
 # (reserved). Link-local 169.254/16 covers the AWS / OpenStack metadata IP.
-#
-# The Rust frontend must refuse every network and hostname listed here. Its
-# test test_python_worker_blocklists_are_refused reads this file
-# (lib/frontend/preprocessor/src/media/loader.rs).
+# Also the IPv6 ranges that carry or translate to IPv4, and so can reach a
+# private address through a tunnel or translator (IPv4-compatible ::/96, which
+# holds :: and ::1, IPv4-translated ::ffff:0:0:0/96, local-use NAT64
+# 64:ff9b:1::/48, 6to4 2002::/16, Teredo 2001::/32, SRv6 5f00::/16), and the
+# deprecated, discard, documentation and special-purpose ranges.
 _BLOCKED_IP_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
     ipaddress.ip_network("0.0.0.0/8"),
     ipaddress.ip_network("10.0.0.0/8"),
@@ -95,6 +115,9 @@ _BLOCKED_IP_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] 
     ipaddress.ip_network("172.16.0.0/12"),
     ipaddress.ip_network("192.0.0.0/24"),
     ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("192.31.196.0/24"),
+    ipaddress.ip_network("192.52.193.0/24"),
+    ipaddress.ip_network("192.88.99.0/24"),
     ipaddress.ip_network("192.168.0.0/16"),
     ipaddress.ip_network("198.18.0.0/15"),
     ipaddress.ip_network("198.51.100.0/24"),
@@ -102,20 +125,35 @@ _BLOCKED_IP_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] 
     ipaddress.ip_network("224.0.0.0/4"),
     ipaddress.ip_network("240.0.0.0/4"),
     ipaddress.ip_network("255.255.255.255/32"),
-    ipaddress.ip_network("::/128"),
-    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("::/96"),
     ipaddress.ip_network("::ffff:0:0/96"),
+    ipaddress.ip_network("::ffff:0:0:0/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+    ipaddress.ip_network("100::/64"),
+    ipaddress.ip_network("2001::/32"),
+    ipaddress.ip_network("2001:10::/28"),
+    ipaddress.ip_network("2001:db8::/32"),
+    ipaddress.ip_network("2002::/16"),
+    ipaddress.ip_network("5f00::/16"),
     ipaddress.ip_network("fc00::/7"),
     ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fec0::/10"),
     ipaddress.ip_network("ff00::/8"),
 )
 
+# The well-known NAT64 prefix. A translator sends a packet for an address in
+# it to the IPv4 address in the last 32 bits, so that address decides.
+_NAT64_WELL_KNOWN_PREFIX: Final = ipaddress.ip_network("64:ff9b::/96")
+
 # Hostnames that resolve to cloud metadata / internal services regardless of
-# DNS records. Matched case-insensitively.
+# DNS records. Matched case-insensitively, ignoring a trailing dot.
 _BLOCKED_HOSTS: frozenset[str] = frozenset(
     {
         "localhost",
         "localhost.localdomain",
+        "broadcasthost",
+        "ip6-allnodes",
+        "ip6-allrouters",
         "ip6-localhost",
         "ip6-loopback",
         "metadata",
@@ -124,6 +162,14 @@ _BLOCKED_HOSTS: frozenset[str] = frozenset(
         "kubernetes.default",
         "kubernetes.default.svc",
     }
+)
+
+# Name suffixes that never name a public host. Matched like _BLOCKED_HOSTS.
+_BLOCKED_HOST_SUFFIXES: tuple[str, ...] = (
+    ".localhost",
+    ".localdomain",
+    ".local",
+    ".internal",
 )
 
 
@@ -212,12 +258,21 @@ def describe_error_detail(detail: str, limit: int = SOURCE_LABEL_LIMIT) -> str:
 
 
 def is_blocked_ip(ip_text: str) -> bool:
-    """Return True if ``ip_text`` parses as an IP inside one of the blocked ranges."""
+    """Return True if ``ip_text`` parses as an IP inside one of the blocked ranges.
+
+    An address in the well-known NAT64 prefix is also blocked when the IPv4
+    address that it embeds is.
+    """
     try:
         ip = ipaddress.ip_address(ip_text)
     except ValueError:
         return False
-    return any(ip in net for net in _BLOCKED_IP_NETWORKS)
+    if any(ip in net for net in _BLOCKED_IP_NETWORKS):
+        return True
+    if ip in _NAT64_WELL_KNOWN_PREFIX:
+        embedded = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        return any(embedded in net for net in _BLOCKED_IP_NETWORKS)
+    return False
 
 
 @dataclass(frozen=True)
@@ -330,7 +385,11 @@ async def validate_url(url: str, policy: UrlValidationPolicy) -> str:
     if not host:
         raise UrlValidationError(f"URL has no host component: {label!r}")
 
-    if not policy.allow_private_ips and host in _BLOCKED_HOSTS:
+    # A trailing dot names the same host.
+    name = host.rstrip(".")
+    if not policy.allow_private_ips and (
+        name in _BLOCKED_HOSTS or name.endswith(_BLOCKED_HOST_SUFFIXES)
+    ):
         raise UrlValidationError(
             f"Host '{describe_media_source(host)}' is blocked "
             "(resolves to internal service)"
