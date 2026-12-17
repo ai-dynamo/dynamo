@@ -4,15 +4,15 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
-use dynamo_multimodal::models::qwen_vl::{QwenVlMedia, VideoPreResize};
+use dynamo_multimodal::models::qwen_vl::{QWEN3_VL_FRAMES, QwenVlMedia, VideoPreResize};
 use dynamo_multimodal::video::sample::{
     CountRule, FrameRule, Rounding, UniformFrames, plan_frames,
 };
 
 use super::{
-    ExpandedMedia, KvEventMmIdentity, QwenVideoPlaceholderTarget, QwenVideoProcessorContract,
-    QwenVideoResizeMode, QwenVideoRunlessBoundaryHash, SglangQwenVideoPreprocessContract,
-    VideoRoutingInput, VideoRoutingItem, dmm::DmmQwenVideo,
+    ExpandedMedia, KvEventMmIdentity, QwenVideoFrameSampling, QwenVideoPlaceholderTarget,
+    QwenVideoProcessorContract, QwenVideoResizeMode, QwenVideoRunlessBoundaryHash,
+    SglangQwenVideoPreprocessContract, VideoRoutingInput, VideoRoutingItem, dmm::DmmQwenVideo,
 };
 use crate::MmRoutingEntry;
 use dynamo_frontend_protocols::TokenIdType;
@@ -23,6 +23,7 @@ pub(super) struct Qwen3VideoRoutingSpec {
     placeholder_target: QwenVideoPlaceholderTarget,
     runless_boundary_hash: QwenVideoRunlessBoundaryHash,
     sglang_preprocess: Option<SglangVideoPreprocess>,
+    frame_sampling: QwenVideoFrameSampling,
     tokenizer: Arc<dyn Tokenizer>,
 }
 
@@ -96,6 +97,7 @@ impl Qwen3VideoRoutingSpec {
             placeholder_target: processor_contract.placeholder_target,
             runless_boundary_hash: processor_contract.runless_boundary_hash,
             sglang_preprocess,
+            frame_sampling: processor_contract.frame_sampling,
             tokenizer,
         })
     }
@@ -168,6 +170,36 @@ impl Qwen3VideoRoutingSpec {
         })
     }
 
+    /// The source frames that the Transformers processor of a vLLM worker
+    /// keeps of the `decoded` frames.
+    ///
+    /// vLLM's video loader lets the processor sample a clip of which it kept
+    /// every frame (`do_sample_frames` of `VideoLoader.create_hf_metadata`),
+    /// and a worker whose contract says `complete_clips` passes that flag for
+    /// a frontend-decoded clip by the same rule. The processor then keeps the
+    /// frames of `Qwen3VLVideoProcessor.sample_frames`, which vLLM computes
+    /// again from the clip's frame count and rate for the timestamps
+    /// (`_get_video_second_idx` in `vllm/model_executor/models/qwen3_vl.py`).
+    /// Of any other clip, and for any other worker, the processor takes the
+    /// decoded frames as they are.
+    fn vllm_processor_frames(
+        &self,
+        input: &VideoRoutingInput<'_>,
+        decoded: &[u64],
+    ) -> Result<Vec<u64>> {
+        let complete = decoded.len() as u64 == input.total_frames;
+        if self.frame_sampling != QwenVideoFrameSampling::CompleteClips || !complete {
+            return Ok(decoded.to_vec());
+        }
+        plan_frames(
+            &FrameRule::Uniform(QWEN3_VL_FRAMES),
+            input.total_frames,
+            input.source_fps,
+            None,
+        )
+        .context("mm-routing: Qwen video processor frame sampling failed")
+    }
+
     pub(super) fn prepare_input(&self, input: &VideoRoutingInput<'_>) -> Result<QwenVideoItem> {
         let frame_indices = input.frame_indices()?;
         let Some(preprocess) = &self.sglang_preprocess else {
@@ -175,7 +207,7 @@ impl Qwen3VideoRoutingSpec {
                 width: input.width,
                 height: input.height,
                 source_fps: input.source_fps,
-                frame_indices: frame_indices.to_vec(),
+                frame_indices: self.vllm_processor_frames(input, frame_indices)?,
             });
         };
 
@@ -351,6 +383,7 @@ mod tests {
             resize_mode: QwenVideoResizeMode::RoundTiesEven,
             runless_boundary_hash: QwenVideoRunlessBoundaryHash::MmMetadata,
             sglang_preprocess: None,
+            frame_sampling: QwenVideoFrameSampling::Never,
         }
     }
 
@@ -423,6 +456,7 @@ mod tests {
                 height: 240,
                 source_fps: 30.0,
                 frame_indices: &frame_indices,
+                total_frames: frame_count as u64,
             };
 
             assert_eq!(spec.prepare_input(&input).unwrap().frame_indices.len(), 2);
@@ -438,6 +472,7 @@ mod tests {
             height: 240,
             source_fps: 30.0,
             frame_indices: &frame_indices,
+            total_frames: 1,
         };
         let mut spec = production_geometry_spec();
         spec.sglang_preprocess = Some(sglang_preprocess(sglang_preprocess_contract()).unwrap());
@@ -454,6 +489,7 @@ mod tests {
             resize_mode: QwenVideoResizeMode::RoundTiesEven,
             runless_boundary_hash: QwenVideoRunlessBoundaryHash::TokensOnly,
             sglang_preprocess: Some(invalid),
+            frame_sampling: QwenVideoFrameSampling::Never,
         };
 
         let error = Qwen3VideoRoutingSpec::from_model_dir(
@@ -479,6 +515,7 @@ mod tests {
             height: 240,
             source_fps: 30.0,
             frame_indices: &frame_indices,
+            total_frames: 301,
         };
         let mut spec = production_geometry_spec();
         spec.sglang_preprocess = Some(
@@ -521,6 +558,7 @@ mod tests {
             height: 240,
             source_fps: 30.0,
             frame_indices: &frame_indices,
+            total_frames: 511,
         };
         let mut spec = production_geometry_spec();
         spec.sglang_preprocess = Some(
@@ -556,6 +594,7 @@ mod tests {
             height: 1080,
             source_fps: 2.0,
             frame_indices: &frame_indices,
+            total_frames: 400,
         };
         let mut spec = production_geometry_spec();
         spec.sglang_preprocess = Some(
@@ -587,6 +626,7 @@ mod tests {
             height: 32,
             source_fps: 1.0,
             frame_indices: &frame_indices,
+            total_frames: 4,
         };
 
         let replacement = spec().build_replacement(&input).unwrap();
@@ -618,6 +658,7 @@ mod tests {
                 height: 32,
                 source_fps: 1.0,
                 frame_indices: &[0, 1],
+                total_frames: 2,
             })
             .unwrap();
         let entries = [
@@ -704,6 +745,7 @@ mod tests {
             height: 32,
             source_fps: 1.0,
             frame_indices: &frame_indices,
+            total_frames: 2,
         };
 
         let mut video_token_spec = spec();
@@ -736,6 +778,7 @@ mod tests {
             height: 32,
             source_fps: 2.0,
             frame_indices: &frame_indices,
+            total_frames: 3,
         };
 
         let replacement = spec().build_replacement(&input).unwrap();
@@ -751,6 +794,7 @@ mod tests {
             height: 32,
             source_fps: 1.0,
             frame_indices: &frame_indices,
+            total_frames: 4,
         };
         assert!(spec().build_replacement(&input).is_err());
     }
@@ -777,6 +821,7 @@ mod tests {
                 height,
                 source_fps: 24.0,
                 frame_indices: &frame_indices,
+                total_frames: frame_count as u64,
             };
             assert_eq!(
                 group_shape(&spec, &input).unwrap(),
@@ -784,6 +829,370 @@ mod tests {
                 "geometry mismatch for {frame_count} frames at {width}x{height}"
             );
         }
+    }
+
+    /// Encodes a timestamp label as the tokenizer of Qwen/Qwen3-VL-2B-Instruct
+    /// does: `<`, a token for each digit, `.`, ` seconds` and `>`.
+    struct Qwen3LabelTokenizer;
+
+    impl dynamo_tokenizers::traits::Encoder for Qwen3LabelTokenizer {
+        fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
+            let seconds = input
+                .strip_prefix('<')
+                .and_then(|label| label.strip_suffix(" seconds>"))
+                .with_context(|| format!("{input:?} is not a timestamp label"))?;
+            let mut ids = vec![27];
+            for symbol in seconds.chars() {
+                ids.push(match symbol.to_digit(10) {
+                    Some(digit) => 15 + digit,
+                    None if symbol == '.' => 13,
+                    None => anyhow::bail!("{input:?} is not a timestamp label"),
+                });
+            }
+            ids.extend([6486, 29]);
+            Ok(Encoding::Sp(ids))
+        }
+
+        fn encode_batch(&self, inputs: &[&str]) -> anyhow::Result<Vec<Encoding>> {
+            inputs.iter().map(|input| self.encode(input)).collect()
+        }
+    }
+
+    impl dynamo_tokenizers::traits::Decoder for Qwen3LabelTokenizer {
+        fn decode(
+            &self,
+            _token_ids: &[TokenIdType],
+            _skip_special_tokens: bool,
+        ) -> anyhow::Result<DecodeResult> {
+            Ok(DecodeResult::Complete(String::new()))
+        }
+    }
+
+    impl Tokenizer for Qwen3LabelTokenizer {}
+
+    /// A clip that the frontend decoded for a vLLM worker, and the prompt that
+    /// vLLM's processor built for it.
+    struct RecordedClip {
+        /// The source frame of each frame that the frontend sent.
+        sent: Vec<u64>,
+        /// The frame count, rate, width and height of the clip.
+        total: u64,
+        fps: f64,
+        width: u32,
+        height: u32,
+        /// The source frames that the processor kept of a worker that lets it
+        /// sample a clip of which the frontend kept every frame.
+        keeps: Vec<u64>,
+        /// The seconds in the label of each temporal group of that prompt, the
+        /// pads of each group, and the tokens of the video in all.
+        seconds: &'static [&'static str],
+        pads: usize,
+        tokens: usize,
+        /// The tokens of the video for a worker that passes the frames as
+        /// they are.
+        tokens_as_sent: usize,
+    }
+
+    /// Recorded on CPU with vLLM 0.35.0 and transformers 5.25.1: the prompt of
+    /// `Qwen3VLMultiModalProcessor.apply` for Qwen/Qwen3-VL-2B-Instruct
+    /// (revision `89644892e4d8`), given the frames that the frontend decodes
+    /// for a vLLM worker and the metadata that the worker builds from the
+    /// frontend's (`VideoLoader._normalize_frontend_metadata`). With
+    /// `do_sample_frames` as vLLM's own loader sets it, the prompt and the
+    /// pixels equal those of vLLM's default video loader on the same file,
+    /// for every clip here. `tokens_as_sent` is the prompt for
+    /// `do_sample_frames: False`.
+    fn recorded_vllm_clips() -> Vec<RecordedClip> {
+        fn clip(
+            sent: Vec<u64>,
+            (total, fps): (u64, f64),
+            (width, height): (u32, u32),
+            keeps: Option<Vec<u64>>,
+            seconds: &'static [&'static str],
+            (pads, tokens, tokens_as_sent): (usize, usize, usize),
+        ) -> RecordedClip {
+            RecordedClip {
+                keeps: keeps.unwrap_or_else(|| sent.clone()),
+                sent,
+                total,
+                fps,
+                width,
+                height,
+                seconds,
+                pads,
+                tokens,
+                tokens_as_sent,
+            }
+        }
+        let all = |frames: u64| (0..frames).collect::<Vec<u64>>();
+        let small = (320, 240);
+        vec![
+            // 8 frames at 2 fps, 16x16: 2 frames per second are all 8.
+            clip(
+                all(8),
+                (8, 2.0),
+                (16, 16),
+                None,
+                &["0.2", "1.2", "2.2", "3.2"],
+                (1, 36, 36),
+            ),
+            // The 6 frames of an MP4 whose container counts 7, because its edit
+            // list cuts one. vLLM's loader counts 7 too, so the processor takes
+            // the 6 as they are.
+            clip(
+                all(6),
+                (7, 10.0),
+                (32, 32),
+                None,
+                &["0.1", "0.2", "0.5"],
+                (1, 27, 27),
+            ),
+            // 10 frames at 30 fps.
+            clip(
+                all(10),
+                (10, 30.0),
+                small,
+                Some(vec![0, 3, 6, 9]),
+                &["0.1", "0.2"],
+                (80, 176, 440),
+            ),
+            // 10 frames at 1 fps: 2 frames per second are all 10.
+            clip(
+                all(10),
+                (10, 1.0),
+                small,
+                None,
+                &["0.5", "2.5", "4.5", "6.5", "8.5"],
+                (80, 440, 440),
+            ),
+            // 10 frames at 10 fps.
+            clip(
+                all(10),
+                (10, 10.0),
+                small,
+                Some(vec![0, 3, 6, 9]),
+                &["0.1", "0.8"],
+                (80, 176, 440),
+            ),
+            clip(
+                all(12),
+                (12, 30.0),
+                small,
+                Some(vec![0, 4, 7, 11]),
+                &["0.1", "0.3"],
+                (80, 176, 528),
+            ),
+            clip(
+                all(20),
+                (20, 30.0),
+                small,
+                Some(vec![0, 6, 13, 19]),
+                &["0.1", "0.5"],
+                (80, 176, 880),
+            ),
+            clip(
+                all(30),
+                (30, 30.0),
+                (1280, 720),
+                Some(vec![0, 10, 19, 29]),
+                &["0.2", "0.8"],
+                (880, 1776, 12090),
+            ),
+            // 32 frames, the most that the frontend keeps by default.
+            clip(
+                all(32),
+                (32, 30.0),
+                small,
+                Some(vec![0, 10, 21, 31]),
+                &["0.2", "0.9"],
+                (80, 176, 1408),
+            ),
+            // 33 frames: the frontend keeps 32, so the processor takes them.
+            clip(
+                (0..=30).chain([32]).collect(),
+                (33, 30.0),
+                small,
+                None,
+                &[
+                    "0.0", "0.1", "0.1", "0.2", "0.3", "0.3", "0.4", "0.5", "0.6", "0.6", "0.7",
+                    "0.8", "0.8", "0.9", "0.9", "1.0",
+                ],
+                (80, 1408, 1408),
+            ),
+            // 100 frames: the frontend keeps 32.
+            clip(
+                vec![
+                    0, 3, 6, 9, 12, 15, 19, 22, 25, 28, 31, 35, 38, 41, 44, 47, 51, 54, 57, 60, 63,
+                    67, 70, 73, 76, 79, 83, 86, 89, 92, 95, 99,
+                ],
+                (100, 30.0),
+                small,
+                None,
+                &[
+                    "0.1", "0.2", "0.5", "0.7", "0.9", "1.1", "1.3", "1.5", "1.8", "1.9", "2.2",
+                    "2.4", "2.6", "2.8", "3.0", "3.2",
+                ],
+                (80, 1408, 1408),
+            ),
+            // 100 frames, and the request asks for 8 (`num_frames`).
+            clip(
+                vec![0, 14, 28, 42, 56, 70, 84, 99],
+                (100, 30.0),
+                small,
+                None,
+                &["0.2", "1.2", "2.1", "3.0"],
+                (80, 352, 352),
+            ),
+            // 100 frames, and the request asks for all of them (`num_frames` 0).
+            clip(
+                all(100),
+                (100, 30.0),
+                small,
+                Some(vec![0, 20, 40, 59, 79, 99]),
+                &["0.3", "1.6", "3.0"],
+                (80, 264, 4400),
+            ),
+            // The same for 90 frames at 29.97 fps, 45 frames, and 300 frames.
+            clip(
+                all(90),
+                (90, 29.97002997002997),
+                small,
+                Some(vec![0, 18, 36, 53, 71, 89]),
+                &["0.3", "1.5", "2.7"],
+                (80, 264, 3960),
+            ),
+            clip(
+                all(45),
+                (45, 30.0),
+                small,
+                Some(vec![0, 15, 29, 44]),
+                &["0.2", "1.2"],
+                (80, 176, 2024),
+            ),
+            clip(
+                all(300),
+                (300, 30.0),
+                small,
+                Some(vec![
+                    0, 16, 31, 47, 63, 79, 94, 110, 126, 142, 157, 173, 189, 205, 220, 236, 252,
+                    268, 283, 299,
+                ]),
+                &[
+                    "0.3", "1.3", "2.4", "3.4", "4.5", "5.5", "6.6", "7.6", "8.7", "9.7",
+                ],
+                (80, 880, 13200),
+            ),
+            // 10 frames at 1 fps, 3840x2160.
+            clip(
+                all(10),
+                (10, 1.0),
+                (3840, 2160),
+                None,
+                &["0.5", "2.5", "4.5", "6.5", "8.5"],
+                (2442, 12250, 12250),
+            ),
+        ]
+    }
+
+    /// For a vLLM worker that says it lets the processor sample a complete
+    /// clip, the replacement is the prompt that vLLM's processor builds. For a
+    /// worker that does not say so, it is the prompt of the frames as they
+    /// were sent, as before.
+    #[test]
+    fn replacement_is_the_prompt_of_the_vllm_processor_for_recorded_clips() {
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(Qwen3LabelTokenizer);
+        let ids = |text: &str| tokenizer.encode(text).unwrap().token_ids().to_vec();
+        // The ids that the checkpoint's tokenizer gives these labels.
+        assert_eq!(ids("<0.2 seconds>"), [27, 15, 13, 17, 6486, 29]);
+        assert_eq!(ids("<10.5 seconds>"), [27, 16, 15, 13, 20, 6486, 29]);
+
+        let spec = |frame_sampling| {
+            spec_for(
+                PRODUCTION,
+                QwenVideoProcessorContract {
+                    frame_sampling,
+                    ..contract(QwenVideoPlaceholderTarget::VisionWrappedVideoToken)
+                },
+                tokenizer.clone(),
+            )
+        };
+        let samples = spec(QwenVideoFrameSampling::CompleteClips);
+        let as_sent = spec(QwenVideoFrameSampling::Never);
+        for clip in recorded_vllm_clips() {
+            let input = VideoRoutingInput {
+                frame_count: clip.sent.len(),
+                width: clip.width,
+                height: clip.height,
+                source_fps: clip.fps,
+                frame_indices: &clip.sent,
+                total_frames: clip.total,
+            };
+            let name = format!(
+                "{} of {} frames at {} fps, {}x{}",
+                clip.sent.len(),
+                clip.total,
+                clip.fps,
+                clip.width,
+                clip.height
+            );
+
+            let kept = samples.prepare_input(&input).unwrap().frame_indices;
+            assert_eq!(kept, clip.keeps, "{name}");
+            let mut prompt = Vec::new();
+            for seconds in clip.seconds {
+                prompt.extend(ids(&format!("<{seconds} seconds>")));
+                prompt.push(151652);
+                prompt.extend(std::iter::repeat_n(151656, clip.pads));
+                prompt.push(151653);
+            }
+            assert_eq!(prompt.len(), clip.tokens, "{name}");
+            let replacement = samples.build_replacement(&input).unwrap();
+            assert_eq!(replacement.replacement_tokens, prompt, "{name}");
+
+            let kept = as_sent.prepare_input(&input).unwrap().frame_indices;
+            assert_eq!(kept, clip.sent, "{name}");
+            let replacement = as_sent.build_replacement(&input).unwrap();
+            assert_eq!(
+                replacement.replacement_tokens.len(),
+                clip.tokens_as_sent,
+                "{name}"
+            );
+        }
+    }
+
+    /// The processor samples only a clip of which the frontend kept every
+    /// frame. The first frames of a longer clip are not such a clip, though
+    /// their indices start at 0 and have no gap.
+    #[test]
+    fn a_clip_that_the_frontend_sampled_is_not_sampled_again() {
+        let mut spec = production_geometry_spec();
+        spec.frame_sampling = QwenVideoFrameSampling::CompleteClips;
+        let input = |frame_indices, total_frames| VideoRoutingInput {
+            frame_count: 8,
+            width: 320,
+            height: 240,
+            source_fps: 30.0,
+            frame_indices,
+            total_frames,
+        };
+        let frames: Vec<u64> = (0..8).collect();
+        let kept_by = |spec: &Qwen3VideoRoutingSpec, input: &VideoRoutingInput<'_>| {
+            spec.prepare_input(input).unwrap().frame_indices
+        };
+        // All 8 frames of the clip: 2 frames per second are fewer than the 4
+        // that the processor keeps at least.
+        assert_eq!(kept_by(&spec, &input(&frames, 8)), [0, 2, 5, 7]);
+        // The first 8 frames of 9, as a lenient decode gives them for a clip
+        // whose last frame is damaged, or whose container counts a frame that
+        // the video does not have.
+        assert_eq!(kept_by(&spec, &input(&frames, 9)), frames);
+
+        // An SGLang worker samples by its own contract, whatever this field
+        // holds.
+        spec.sglang_preprocess = Some(sglang_preprocess(sglang_preprocess_contract()).unwrap());
+        let sglang = kept_by(&spec, &input(&frames, 8));
+        spec.frame_sampling = QwenVideoFrameSampling::Never;
+        assert_eq!(kept_by(&spec, &input(&frames, 8)), sglang);
     }
 
     #[test]
@@ -924,6 +1333,7 @@ mod tests {
                         height,
                         source_fps,
                         frame_indices: &frame_indices,
+                        total_frames: frame_indices.last().map_or(1, |last| last + 1),
                     };
                     let video = processor.video_item(&input).ok()?;
                     MmRoutingEntry::Video { mm_hash, video }
@@ -979,6 +1389,7 @@ mod tests {
             height: 32,
             source_fps: 1.0,
             frame_indices: &[0, 1],
+            total_frames: 2,
         };
         let entries = [
             MmRoutingEntry::Image {
@@ -1423,6 +1834,7 @@ mod tests {
             resize_mode: QwenVideoResizeMode::RoundTiesEven,
             runless_boundary_hash: QwenVideoRunlessBoundaryHash::TokensOnly,
             sglang_preprocess: Some(sglang_preprocess_contract()),
+            frame_sampling: QwenVideoFrameSampling::Never,
         };
         let contracts = [
             contract(QwenVideoPlaceholderTarget::BareVideoToken),

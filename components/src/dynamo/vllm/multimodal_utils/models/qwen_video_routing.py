@@ -31,6 +31,11 @@ QWEN_VIDEO_TARGET_BARE = "bare_video_token"
 QWEN_VIDEO_TARGET_WRAPPED = "vision_wrapped_video_token"
 QWEN_VIDEO_RESIZE_LEGACY_CEIL = "legacy_ceil"
 QWEN_VIDEO_RESIZE_ROUND_TIES_EVEN = "round_ties_even"
+# The worker lets the model's processor sample a frontend-decoded clip of which
+# the frontend kept every frame, as vLLM's own video loader does
+# (`VideoLoader._normalize_frontend_metadata` sets `do_sample_frames`). A worker
+# that does not publish this passes the frames as they are.
+QWEN_VIDEO_FRAME_SAMPLING_COMPLETE_CLIPS = "complete_clips"
 QWEN_VIDEO_MODEL_TYPES = {"qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe"}
 QWEN_VIDEO_ARCHITECTURES = {
     "Qwen3VLForConditionalGeneration",
@@ -164,6 +169,7 @@ def _resolve_qwen_video_processor_contract(
     return {
         "placeholder_target": placeholder_target,
         "resize_mode": resize_mode,
+        "frame_sampling": QWEN_VIDEO_FRAME_SAMPLING_COMPLETE_CLIPS,
     }
 
 

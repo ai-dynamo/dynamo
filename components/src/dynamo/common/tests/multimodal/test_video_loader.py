@@ -314,6 +314,60 @@ async def test_load_video_batch_takes_frontend_frame_indices(monkeypatch):
     }
 
 
+@pytest.mark.parametrize(
+    ("indices", "total_frames", "processor_samples"),
+    [
+        # The frontend kept every frame of the clip: the processor samples, as
+        # it does for a clip that vLLM's own loader kept whole.
+        ([0, 1, 2], 3, True),
+        ([0], 1, True),
+        # The frontend picked frames: the processor takes them as they are.
+        ([0, 2, 5], 6, False),
+        ([0], 45, False),
+        # The container counts a frame that the video does not have. vLLM's
+        # loader counts 7 too and gets 6 frames.
+        ([0, 1, 2, 3, 4, 5], 7, False),
+    ],
+)
+def test_frontend_metadata_sets_do_sample_frames_as_vllm_loader_does(
+    indices, total_frames, processor_samples
+):
+    """vLLM: `do_sample_frames = len(frames_indices) == total_num_frames`."""
+    rust_metadata = {
+        "Video": {
+            "source_fps": 2.0,
+            "source_duration": total_frames / 2.0,
+            "sampled_timestamps": [index / 2.0 for index in indices],
+            "frames_indices": indices,
+            "total_num_frames": total_frames,
+        }
+    }
+
+    metadata = VideoLoader._normalize_frontend_metadata(rust_metadata, len(indices))
+
+    assert metadata["do_sample_frames"] is processor_samples
+    assert metadata["frames_indices"] == indices
+    assert metadata["total_num_frames"] == total_frames
+
+
+def test_frontend_metadata_of_an_older_frontend_is_never_sampled():
+    # An older frontend sends timestamps only, here for every frame of a
+    # 3-frame clip. Its frames stay as they are, as before.
+    rust_metadata = {
+        "Video": {
+            "source_fps": 2.0,
+            "source_duration": 1.5,
+            "sampled_timestamps": [0.0, 0.5, 1.0],
+        }
+    }
+
+    metadata = VideoLoader._normalize_frontend_metadata(rust_metadata, 3)
+
+    assert metadata["frames_indices"] == [0, 1, 2]
+    assert metadata["total_num_frames"] == 3
+    assert metadata["do_sample_frames"] is False
+
+
 @pytest.mark.asyncio
 async def test_decode_video_bytes_routes_h264_to_nvdec(monkeypatch):
     loader = VideoLoader()
