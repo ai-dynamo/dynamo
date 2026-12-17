@@ -477,6 +477,7 @@ COPY deploy/inference-gateway/ext-proc/ /opt/dynamo/deploy/inference-gateway/ext
 COPY deploy/inference-gateway/sidecar/ /opt/dynamo/deploy/inference-gateway/sidecar/
 
 # Stage the pinned PyPI wheel unchanged. AISim ships its own Rust notices.
+# SGLang and TRT-LLM resolve its dependencies against their installed packages.
 COPY container/deps/requirements.aisimulate.txt /opt/dynamo/container/deps/requirements.aisimulate.txt
 RUN --mount=type=cache,target=/root/.cache/pip,sharing=shared \
     source ${VIRTUAL_ENV}/bin/activate && \

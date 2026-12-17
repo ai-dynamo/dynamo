@@ -2424,12 +2424,6 @@ name = "pycountry"
 allow = ["LGPL-2.1-only"]
 reason = "Data-only ISO country/currency tables; LGPL applies to data files; mere aggregation"
 
-[[exceptions]]
-type = "python"
-name = "termplotlib"
-allow = ["GPL-3.0-or-later"]
-reason = "Developer/diagnostic utility only; confirmed with sglang owner as not invoked from our serving path. Mere aggregation — no GPL code is linked, imported, or executed during normal runtime."
-
 # --- Sglang's added Boost & X11 vendor variants ---
 # These packages reference a long tail of permissive LicenseRef-* tokens
 # that come bundled inside libboost-* / libbsd0 / libstemmer0d. All are
