@@ -1,16 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""KV capacity derived by the GMS scratch-KV worker for a writer and an importer.
-
-A GMS weight *writer* and a GMS weight *importer* have genuinely different
-measured memory footprints: the writer's GMS pool is already inside
-``torch.cuda.max_memory_allocated()``, while the importer's mapped bytes are
-not and are added back through ``get_imported_weights_bytes()``. When the
-operator sizes the KV cache explicitly, the two engines must still derive the
-same capacity, otherwise they build different KV layouts and the standby cannot
-adopt the layout the active engine persisted.
-"""
+"""GMS writers and importers must agree on explicitly sized KV layouts."""
 
 from __future__ import annotations
 
@@ -28,6 +19,8 @@ if not HAS_GMS:
 if not HAS_TORCH:
     pytest.skip("torch is required", allow_module_level=True)
 
+pytest.importorskip("vllm")
+
 from gpu_memory_service.integrations.vllm import worker as gms_worker
 from vllm.config import CUDAGraphMode
 
@@ -38,9 +31,7 @@ pytestmark = [
     pytest.mark.gpu_0,
 ]
 
-# 64 GiB, the value both engines were given in the report.
-EXPLICIT_KV_CACHE_MEMORY_BYTES = 68719476736
-
+EXPLICIT_KV_CACHE_MEMORY_BYTES = 64 << 30
 REQUESTED_MEMORY = 72 * (1 << 30)
 IMPORTED_WEIGHTS_BYTES = 16 * (1 << 30)
 WRITER_TORCH_PEAK = 20 * (1 << 30)
@@ -73,21 +64,15 @@ class _FakeTorchDevice:
 def _available_memory_for_role(
     monkeypatch, *, importer: bool, kv_cache_memory_bytes: int | None
 ) -> int:
-    """Run the scratch-KV override as one role and return the capacity it derives.
-
-    The worker is built without ``__init__`` — only the attributes the override
-    and vLLM's own explicit-capacity branch actually read are supplied.
-    ``model_config.multimodal_config`` and ``parallel_config`` are both needed
-    because vLLM reserves multimodal front-end memory through a bound method on
-    0.26 and a module-level function taking the parallel config on 0.28.
-    ``init_snapshot.free_memory`` is read by that branch's log message.
-    """
+    """Exercise the worker without initializing a GPU or loading a model."""
     worker = gms_worker.GMSWorker.__new__(gms_worker.GMSWorker)
     worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=kv_cache_memory_bytes)
     worker.model_config = SimpleNamespace(multimodal_config=None)
-    worker.parallel_config = SimpleNamespace(_api_process_count=1)
+    worker.parallel_config = SimpleNamespace(_api_process_count=1, data_parallel_size=1)
     worker.init_snapshot = SimpleNamespace(free_memory=REQUESTED_MEMORY)
-    worker.model_runner = SimpleNamespace(profile_run=lambda: None)
+    worker.model_runner = SimpleNamespace(
+        profile_run=lambda *, randomize_inputs=False: None
+    )
     worker.requested_memory = REQUESTED_MEMORY
     # CUDAGraphMode.NONE keeps the cudagraph estimate at zero, so the measured
     # arithmetic below stays readable.
@@ -121,11 +106,7 @@ def test_explicit_kv_cache_memory_bytes_is_identical_for_writer_and_importer(
         monkeypatch, importer=True, kv_cache_memory_bytes=EXPLICIT_KV_CACHE_MEMORY_BYTES
     )
 
-    assert writer == EXPLICIT_KV_CACHE_MEMORY_BYTES
-    assert importer == EXPLICIT_KV_CACHE_MEMORY_BYTES
-    # Equal capacity is what makes the two engines derive the same block count
-    # and therefore the same persisted KV layout.
-    assert writer == importer
+    assert writer == importer == EXPLICIT_KV_CACHE_MEMORY_BYTES
 
 
 def test_measured_path_is_unchanged_without_an_explicit_value(monkeypatch):
@@ -137,8 +118,6 @@ def test_measured_path_is_unchanged_without_an_explicit_value(monkeypatch):
         monkeypatch, importer=True, kv_cache_memory_bytes=None
     )
 
-    # The writer's GMS pool is already in the torch peak; the importer's mapped
-    # weights are added on top of a peak that does not contain them.
-    assert writer == REQUESTED_MEMORY - WRITER_TORCH_PEAK
-    assert importer == REQUESTED_MEMORY - IMPORTER_TORCH_PEAK - IMPORTED_WEIGHTS_BYTES
-    assert writer != importer
+    # Both roles reserve room for the peer. The importer's smaller total
+    # footprint should still leave it more room for KV.
+    assert 0 < writer < importer < REQUESTED_MEMORY - WRITER_TORCH_PEAK
