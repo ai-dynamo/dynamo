@@ -31,11 +31,27 @@ use dynamo_model_card::media_config::{VideoDecoder, VideoLoader};
 /// and H.265 are refused; the backends decode them in hardware.
 const ACCEPTED_CODECS: VideoCodecs = VideoCodecs::only(&[VideoCodec::Vp8, VideoCodec::Vp9]);
 
-/// How decoded YUV becomes RGB: the crate's default, the BT.601 or BT.709
-/// equations (by the bitstream's tags) in `f32`. The FFmpeg decoder this
-/// replaced converted with swscale, whose bytes differ from these by up to 3
-/// levels per channel (measured against FFmpeg 6.1 on x86-64).
-const RGB_CONVERSION: RgbConversion = RgbConversion::Float;
+/// How decoded YUV becomes RGB: as FFmpeg's swscale converts it
+/// (`RgbConversion::Swscale`: the bytes of FFmpeg 6.1 on x86-64, by the
+/// bitstream's BT.601 or BT.709 tag), because swscale is what the engines'
+/// loaders convert with. vLLM's default loader reads frames through OpenCV,
+/// which converts to BGR24 with swscale (`SWS_BICUBIC`,
+/// `cap_ffmpeg_impl.hpp`) before vLLM swaps the channels; SGLang's and
+/// vLLM's torchcodec return swscale's RGB24. Without a change of size the
+/// scaler flag selects no filter: swscale takes its unscaled YUV 4:2:0 to
+/// RGB path for frames of even height.
+///
+/// The crate does not reproduce swscale for frames of odd height, where
+/// swscale takes its general path, and refuses them, so those take the
+/// crate's default conversion (the BT.601 / BT.709 equations in `f32`),
+/// which differs from swscale by up to 3 levels per channel.
+fn rgb_conversion(height: u32) -> RgbConversion {
+    if height.is_multiple_of(2) {
+        RgbConversion::Swscale
+    } else {
+        RgbConversion::Float
+    }
+}
 
 /// What the worker's engine would have got from its own video loader next to
 /// the frames: the clip as the loader's library reports it, and which of its
@@ -227,16 +243,17 @@ fn decode_video(config: &VideoDecoder, bytes: Vec<u8>) -> Result<DecodedMediaDat
     let (facts, indices) =
         loader_plan(config, &video.info()).map_err(|error| video_decode_error(error, None))?;
 
+    let conversion = rgb_conversion(video.info().height);
     let (frames, frames_indices) = if strict {
         let frames = video
-            .decode_with(&indices, None, &limits, RGB_CONVERSION)
+            .decode_with(&indices, None, &limits, conversion)
             .map_err(|error| video_decode_error(error, cpu_decoder_unavailable()))?;
         (frames, indices)
     } else {
         // Keeps the frames that decoded. A frame that fails takes the
         // requested frames after it with it, up to the next key frame.
         let kept = video
-            .decode_lenient(&indices, None, &limits, RGB_CONVERSION)
+            .decode_lenient(&indices, None, &limits, conversion)
             .map_err(|error| video_decode_error(error, cpu_decoder_unavailable()))?;
         if let Some(error) = &kept.first_failure {
             tracing::debug!(
@@ -815,6 +832,61 @@ mod tests {
                 let error = format!("{error:#}");
                 assert!(error.contains("8-bit 4:2:0"), "{filename}: {error}");
             }
+        }
+    }
+
+    /// Frames are the bytes vLLM's default video loader returns. Each value
+    /// is the XXH3-64 (python-xxhash 4.1.0) of every frame of the clip, read
+    /// as vLLM v0.35.0's `OpenCVVideoBackendMixin` reads frames, with
+    /// opencv-python-headless 5.1.0.95 (its own FFmpeg: libavcodec 63.1,
+    /// swscale 10.1) on x86-64: `cv2.VideoCapture(io.BytesIO(data),
+    /// cv2.CAP_FFMPEG, [])`, `grab`, `retrieve`, then
+    /// `cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)`.
+    ///
+    /// The first five values are also what the `ffmpeg` command of FFmpeg
+    /// 6.1.1 writes (`ffmpeg -i <clip> -vf scale=flags=area -pix_fmt rgb24
+    /// -f rawvideo`), so two FFmpeg majors and two scaler flags agree.
+    #[rstest]
+    #[case("240p_10.mp4", 0x69e1_7f4c_04ac_cbb8)]
+    #[case("triangle_240p_10.mp4", 0x63b8_39e9_e027_4d6f)]
+    #[case("webm_nonzero_start_6.webm", 0xf001_4d5c_5130_5a00)]
+    #[case("vp9_gop4_faststart_8.mp4", 0x8709_b81d_9e42_e4ec)]
+    #[case("2p_10.mp4", 0xdc5a_611f_74d2_9e9e)]
+    #[case("webm_audio_outlasts_video_6.webm", 0x8f4f_0e38_8d9e_5e06)]
+    #[case("240p_100.mp4", 0x5a72_e6ce_2be9_27a4)]
+    fn test_pixels_are_those_of_the_vllm_loader(#[case] filename: &str, #[case] hash: u64) {
+        // No bound, so that every frame is decoded.
+        let decoder = VideoDecoder {
+            limits: VideoDecoderLimits { max_alloc: None },
+            num_frames: Some(0),
+            strict: true,
+            ..Default::default()
+        };
+        let decoded = decoder
+            .decode(EncodedMediaData::from_bytes(read_media(filename)))
+            .unwrap();
+        assert_eq!(
+            xxhash_rust::xxh3::xxh3_64(&rgb(&decoded)),
+            hash,
+            "{filename}"
+        );
+    }
+
+    /// A video of odd height decodes, with the crate's default conversion:
+    /// the swscale conversion refuses it. These frames are not the bytes of
+    /// vLLM's loader: read as in `test_pixels_are_those_of_the_vllm_loader`,
+    /// 73% of this clip's bytes differ, by up to 48 levels. Fixture (FFmpeg
+    /// 6.1.1):
+    /// `ffmpeg -f lavfi -i testsrc2=size=32x32:rate=2 -vf scale=16:17
+    /// -frames:v 2 -c:v libvpx-vp9 -g 1 -pix_fmt yuv420p -an -fflags +bitexact
+    /// -strict -2 vp9_odd_height_2.mp4`.
+    #[test]
+    fn test_odd_height_video_decodes() {
+        assert_eq!(rgb_conversion(17), RgbConversion::Float);
+        assert_eq!(rgb_conversion(16), RgbConversion::Swscale);
+        for strict in [false, true] {
+            let decoded = decode_all(read_media("vp9_odd_height_2.mp4"), strict).unwrap();
+            assert_eq!(decoded.tensor_info.shape, vec![2, 17, 16, 3]);
         }
     }
 
