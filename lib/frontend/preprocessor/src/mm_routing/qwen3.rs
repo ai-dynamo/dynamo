@@ -173,9 +173,15 @@ impl Qwen3VideoRoutingSpec {
 #[cfg(test)]
 mod tests {
     use dynamo_frontend_protocols::TokenIdType;
+    use dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo;
+    use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_tokenizers::{Encoding, traits::DecodeResult};
 
     use super::*;
+    use crate::mm_routing::dmm::tests::RoutingTestTokenizer;
+    use crate::mm_routing::image::ImageRoutingProcessor;
+    use crate::mm_routing::{VideoProcessorContracts, VideoRoutingProcessor};
+    use crate::{MmRoutingEntry, OpenAIPreprocessor};
 
     /// Maps each listed text to its ids, and any other text to `[0]`.
     struct LabelTokenizer(Vec<(&'static str, Vec<TokenIdType>)>);
@@ -690,6 +696,672 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "mm-routing: Qwen video resize mode legacy_ceil (transformers 5.0 to 5.14) is not supported"
+        );
+    }
+
+    /// Qwen3.5's image, video, vision start and vision end ids.
+    const QWEN3_5_IDS: [u32; 4] = [248056, 248057, 248053, 248054];
+
+    /// One media item of a pinned request.
+    #[derive(Clone, Copy, Debug)]
+    enum Media {
+        /// Width and height.
+        Image(u32, u32),
+        /// Sampled frames, width, height, source fps, and the source frames
+        /// from one sampled frame to the next.
+        Video(usize, u32, u32, f64, u64),
+    }
+
+    /// One piece of a pinned prompt.
+    #[derive(Clone, Copy, Debug)]
+    enum Piece {
+        /// This many text tokens.
+        Text(usize),
+        /// One token with this id.
+        Token(TokenIdType),
+        /// The image id alone.
+        Image,
+        /// The image id inside the vision wrappers, as the chat template writes it.
+        WrappedImage,
+        /// The video id alone.
+        Video,
+        /// The video id inside the vision wrappers, as the chat template writes it.
+        WrappedVideo,
+    }
+
+    fn pinned_prompt([image, video, start, end]: [u32; 4], pieces: &[Piece]) -> Vec<TokenIdType> {
+        let mut prompt = Vec::new();
+        for piece in pieces {
+            match *piece {
+                Piece::Text(count) => {
+                    for _ in 0..count {
+                        prompt.push(2000 + prompt.len() as TokenIdType);
+                    }
+                }
+                Piece::Token(id) => prompt.push(id),
+                Piece::Image => prompt.push(image),
+                Piece::WrappedImage => prompt.extend([start, image, end]),
+                Piece::Video => prompt.push(video),
+                Piece::WrappedVideo => prompt.extend([start, video, end]),
+            }
+        }
+        prompt
+    }
+
+    /// The routing entries of `media`, as the request path builds them with
+    /// `processor`. A video that the processor refuses when it is decoded
+    /// leaves the request without exact routing.
+    fn pinned_entries(
+        processor: &VideoRoutingProcessor,
+        media: &[Media],
+    ) -> Option<Vec<MmRoutingEntry>> {
+        let entry = |(item, media): (usize, &Media)| {
+            let mm_hash = 0x1234_5678_9abc_def0 + 0x1111 * item as u64;
+            Some(match *media {
+                Media::Image(width, height) => MmRoutingEntry::Image {
+                    mm_hash,
+                    width,
+                    height,
+                },
+                Media::Video(frame_count, width, height, source_fps, stride) => {
+                    let frame_indices: Vec<_> = (0..frame_count as u64)
+                        .map(|frame| frame * stride)
+                        .collect();
+                    let input = VideoRoutingInput {
+                        frame_count,
+                        width,
+                        height,
+                        source_fps,
+                        frame_indices: &frame_indices,
+                    };
+                    let video = processor.video_item(&input).ok()?;
+                    MmRoutingEntry::Video { mm_hash, video }
+                }
+            })
+        };
+        media.iter().enumerate().map(entry).collect()
+    }
+
+    /// One request in full: an image and a video, each inside the vision
+    /// wrappers, for a vLLM worker that replaces the wrapped video id.
+    #[test]
+    fn qwen_image_and_video_routing_tokens_in_full() {
+        use dynamo_kv_hashing::multimodal::pad_value_for_mm_hash;
+
+        let [image, video, start, end] = QWEN3_VL_IDS;
+        let dir = tempfile::tempdir().unwrap();
+        write_model_dir(
+            dir.path(),
+            "qwen3_vl",
+            QWEN3_VL_IDS,
+            TINY,
+            serde_json::json!({}),
+        );
+        let processor = VideoRoutingProcessor::try_new(
+            dir.path(),
+            timestamp_tokenizer(),
+            VideoProcessorContracts {
+                qwen: Some(contract(
+                    QwenVideoPlaceholderTarget::VisionWrappedVideoToken,
+                )),
+                nemotron: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let mdc = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        let mut preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
+        let preprocessor = Arc::get_mut(&mut preprocessor).unwrap();
+        preprocessor.image_token_counter =
+            Some(ImageRoutingProcessor::try_new("qwen3_vl", dir.path()).unwrap());
+        preprocessor.routing_image_token_id = Some(image);
+        preprocessor.kv_cache_block_size = 16;
+
+        let (image_hash, video_hash) = (41, 42);
+        let video_input = VideoRoutingInput {
+            frame_count: 2,
+            width: 32,
+            height: 32,
+            source_fps: 1.0,
+            frame_indices: &[0, 1],
+        };
+        let entries = [
+            MmRoutingEntry::Image {
+                mm_hash: image_hash,
+                width: 16,
+                height: 16,
+            },
+            MmRoutingEntry::Video {
+                mm_hash: video_hash,
+                video: processor.video_item(&video_input).unwrap(),
+            },
+        ];
+        preprocessor.video_routing_processor = Some(processor);
+        let prompt = [7, start, image, end, 8, start, video, end, 9];
+        let info = preprocessor
+            .build_mm_exact_routing_info(&entries, &prompt)
+            .unwrap();
+
+        // The image is 1024 features inside its wrappers, which stay. The
+        // video's wrappers go: one timestamp, then one wrapped run of 16.
+        // Each feature position holds the pad value of the item's hash.
+        let mut tokens = vec![7, start];
+        tokens.extend([pad_value_for_mm_hash(image_hash); 1024]);
+        tokens.extend([end, 8, 10, 11, 12, 13, start]);
+        tokens.extend([pad_value_for_mm_hash(video_hash); 16]);
+        tokens.extend([end, 9]);
+        assert_eq!(info.expanded_prompt_len, tokens.len());
+        tokens.resize(tokens.len().div_ceil(16) * 16, 0);
+        assert_eq!(info.routing_token_ids, tokens);
+        // Each block holds a run of its item's features, so none needs MM
+        // metadata.
+        assert!(info.block_mm_infos.iter().all(Option::is_none));
+    }
+
+    /// One number for all that a router reads of `info`: the prompt length,
+    /// the routing tokens, and the blocks that carry MM metadata.
+    fn info_digest(info: &MmRoutingInfo) -> u64 {
+        let mut bytes = (info.expanded_prompt_len as u64).to_le_bytes().to_vec();
+        bytes.extend(
+            info.routing_token_ids
+                .iter()
+                .flat_map(|id| id.to_le_bytes()),
+        );
+        for (block, extra) in info.block_mm_infos.iter().enumerate() {
+            let Some(extra) = extra else { continue };
+            bytes.extend((block as u64).to_le_bytes());
+            for object in &extra.mm_objects {
+                bytes.extend(object.mm_hash.to_le_bytes());
+                bytes.extend((object.offsets.len() as u64).to_le_bytes());
+            }
+        }
+        xxhash_rust::xxh3::xxh3_64(&bytes)
+    }
+
+    /// The exact routing of one request, with the preprocessor's video
+    /// processor: its prompt length and digest.
+    fn pinned_routing(
+        preprocessor: &OpenAIPreprocessor,
+        media: &[Media],
+        prompt: &[TokenIdType],
+    ) -> Option<(usize, u64)> {
+        let processor = preprocessor.video_routing_processor.as_ref()?;
+        let entries = pinned_entries(processor, media)?;
+        let info = preprocessor.build_mm_exact_routing_info(&entries, prompt)?;
+        Some((info.expanded_prompt_len, info_digest(&info)))
+    }
+
+    /// One number for the routing of many requests, and how many were routed.
+    fn results_digest(results: &[Option<(usize, u64)>]) -> (usize, u64) {
+        let mut bytes = Vec::new();
+        for result in results {
+            let (routed, len, digest) = result.map_or((0, 0, 0), |(len, digest)| (1, len, digest));
+            bytes.extend(
+                [routed as u64, len as u64, digest]
+                    .map(u64::to_le_bytes)
+                    .concat(),
+            );
+        }
+        (
+            results.iter().flatten().count(),
+            xxhash_rust::xxh3::xxh3_64(&bytes),
+        )
+    }
+
+    /// SplitMix64.
+    fn next_random(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = *state;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+
+    fn pick<T: Copy>(state: &mut u64, choices: &[T]) -> T {
+        choices[(next_random(state) % choices.len() as u64) as usize]
+    }
+
+    /// A request of one to three media items. One choice in each list is a
+    /// size or a frame count that the processor refuses. Now and then the
+    /// prompt holds a token that only looks like a placeholder or like a part
+    /// of one, or loses a piece.
+    fn sweep_request(state: &mut u64, ids: [u32; 4]) -> (Vec<Media>, Vec<TokenIdType>) {
+        const IMAGES: [(u32, u32); 8] = [
+            (1920, 1080),
+            (448, 448),
+            (13, 15),
+            (640, 480),
+            (333, 447),
+            (1024, 768),
+            (16, 2048),
+            (1, 255),
+        ];
+        const FRAMES: [usize; 8] = [2, 3, 4, 5, 8, 16, 31, 1];
+        const FRAME_SIZES: [(u32, u32); 8] = [
+            (320, 240),
+            (426, 240),
+            (641, 359),
+            (224, 224),
+            (1280, 720),
+            (32, 32),
+            (3760, 1120),
+            (16, 4000),
+        ];
+        let mut media = Vec::new();
+        let mut pieces = vec![Piece::Text(pick(state, &[0, 1, 7, 20]))];
+        for _ in 0..pick(state, &[1, 2, 2, 3, 3]) {
+            let wrapped = !next_random(state).is_multiple_of(8);
+            if next_random(state) % 5 < 3 {
+                let (width, height) = pick(state, &IMAGES);
+                media.push(Media::Image(width, height));
+                pieces.push(if wrapped {
+                    Piece::WrappedImage
+                } else {
+                    Piece::Image
+                });
+            } else {
+                let (width, height) = pick(state, &FRAME_SIZES);
+                media.push(Media::Video(
+                    pick(state, &FRAMES),
+                    width,
+                    height,
+                    pick(state, &[1.0, 24.0, 29.97, 30.0]),
+                    pick(state, &[1, 2, 15]),
+                ));
+                pieces.push(if wrapped {
+                    Piece::WrappedVideo
+                } else {
+                    Piece::Video
+                });
+            }
+            // No text leaves two placeholders adjacent.
+            pieces.push(Piece::Text(pick(state, &[0, 0, 1, 5, 40])));
+        }
+        let position = next_random(state) as usize % pieces.len();
+        match next_random(state) % 16 {
+            0 => pieces.insert(position, Piece::Image),
+            1 => pieces.insert(position, Piece::Video),
+            2 => pieces.insert(position, Piece::Token(ids[2])),
+            3 => pieces.insert(position, Piece::Token(ids[3])),
+            4 => pieces.insert(position, Piece::Token(u32::MAX)),
+            5 => {
+                pieces.remove(position);
+            }
+            _ => {}
+        }
+        (media, pinned_prompt(ids, &pieces))
+    }
+
+    /// A request, its prompt, and one digit for each worker contract: how many
+    /// of its four runs get exact routing. The contracts are vLLM with the
+    /// video id alone as the target, vLLM with the wrapped target, and SGLang
+    /// with each. The runs are two block sizes, each with and without a BOS id.
+    type PinnedCase = (
+        &'static str,
+        &'static [Media],
+        &'static [Piece],
+        &'static str,
+    );
+
+    const PINNED_CASES: &[PinnedCase] = {
+        use Media::{Image as I, Video as V};
+        use Piece::{Image, Text, Token, Video, WrappedImage, WrappedVideo};
+        &[
+            (
+                "one video, 2 frames",
+                &[V(2, 320, 240, 30.0, 15)],
+                &[Text(3), WrappedVideo, Text(2)],
+                "4444",
+            ),
+            (
+                "one video, 4 frames",
+                &[V(4, 426, 240, 24.0, 12)],
+                &[Text(3), WrappedVideo, Text(2)],
+                "4444",
+            ),
+            (
+                "one video, 5 frames",
+                &[V(5, 641, 359, 29.97, 15)],
+                &[Text(20), WrappedVideo, Text(2)],
+                "4444",
+            ),
+            (
+                "one video, 8 frames, alone in the prompt",
+                &[V(8, 1280, 720, 30.0, 30)],
+                &[WrappedVideo],
+                "4444",
+            ),
+            (
+                "one video, 31 frames",
+                &[V(31, 1920, 1080, 30.0, 1)],
+                &[Text(3), WrappedVideo, Text(40)],
+                "4444",
+            ),
+            (
+                "one video, its id without the wrappers",
+                &[V(3, 224, 224, 1.0, 1)],
+                &[Text(3), Video, Text(2)],
+                "4040",
+            ),
+            (
+                "image, video",
+                &[I(1920, 1080), V(4, 426, 240, 24.0, 12)],
+                &[Text(2), WrappedImage, Text(5), WrappedVideo, Text(1)],
+                "4444",
+            ),
+            (
+                "video, image",
+                &[V(5, 641, 359, 29.97, 15), I(448, 448)],
+                &[Text(2), WrappedVideo, Text(5), WrappedImage, Text(1)],
+                "4444",
+            ),
+            (
+                "image, video, image",
+                &[I(448, 448), V(8, 1280, 720, 30.0, 30), I(13, 15)],
+                &[
+                    Text(2),
+                    WrappedImage,
+                    Text(5),
+                    WrappedVideo,
+                    Text(9),
+                    WrappedImage,
+                    Text(1),
+                ],
+                "4444",
+            ),
+            (
+                "video, image, video",
+                &[
+                    V(2, 320, 240, 30.0, 15),
+                    I(1920, 1080),
+                    V(3, 224, 224, 1.0, 1),
+                ],
+                &[
+                    Text(2),
+                    WrappedVideo,
+                    Text(5),
+                    WrappedImage,
+                    Text(9),
+                    WrappedVideo,
+                    Text(1),
+                ],
+                "4444",
+            ),
+            (
+                "image, image, video",
+                &[I(448, 448), I(1920, 1080), V(4, 426, 240, 24.0, 12)],
+                &[
+                    Text(2),
+                    WrappedImage,
+                    Text(5),
+                    WrappedImage,
+                    Text(9),
+                    WrappedVideo,
+                    Text(1),
+                ],
+                "4444",
+            ),
+            (
+                "adjacent: image id, wrapped video",
+                &[I(448, 448), V(4, 426, 240, 24.0, 12)],
+                &[Text(1), Image, WrappedVideo, Text(1)],
+                "4444",
+            ),
+            (
+                "adjacent: image id, video id",
+                &[I(448, 448), V(4, 426, 240, 24.0, 12)],
+                &[Text(1), Image, Video, Text(1)],
+                "4040",
+            ),
+            (
+                "adjacent: wrapped video, image id",
+                &[V(4, 426, 240, 24.0, 12), I(448, 448)],
+                &[Text(1), WrappedVideo, Image, Text(1)],
+                "4444",
+            ),
+            (
+                "adjacent: video id, image id",
+                &[V(4, 426, 240, 24.0, 12), I(448, 448)],
+                &[Text(1), Video, Image, Text(1)],
+                "4040",
+            ),
+            (
+                "adjacent: two image ids, then a video",
+                &[I(448, 448), I(13, 15), V(2, 320, 240, 30.0, 15)],
+                &[Text(1), Image, Image, Text(2), WrappedVideo],
+                "4444",
+            ),
+            (
+                "adjacent: image id, wrapped video, image id",
+                &[I(13, 15), V(2, 320, 240, 30.0, 15), I(448, 448)],
+                &[Image, WrappedVideo, Image],
+                "4444",
+            ),
+            (
+                "adjacent: image id, video id, image id",
+                &[I(13, 15), V(2, 320, 240, 30.0, 15), I(448, 448)],
+                &[Image, Video, Image],
+                "4040",
+            ),
+            (
+                "two videos with text between them",
+                &[V(2, 320, 240, 30.0, 15), V(4, 426, 240, 24.0, 12)],
+                &[WrappedVideo, Text(3), WrappedVideo],
+                "0000",
+            ),
+            (
+                "placeholders in another order than the media",
+                &[I(448, 448), V(2, 320, 240, 30.0, 15)],
+                &[WrappedVideo, Text(2), WrappedImage],
+                "0000",
+            ),
+            (
+                "no video placeholder",
+                &[I(448, 448), V(2, 320, 240, 30.0, 15)],
+                &[WrappedImage, Text(2)],
+                "0000",
+            ),
+            (
+                "no image placeholder",
+                &[I(448, 448), V(2, 320, 240, 30.0, 15)],
+                &[Text(2), WrappedVideo],
+                "0000",
+            ),
+            (
+                "one video placeholder too many",
+                &[V(2, 320, 240, 30.0, 15)],
+                &[WrappedVideo, Text(2), WrappedVideo],
+                "0000",
+            ),
+            (
+                "one image placeholder too many",
+                &[I(448, 448), V(2, 320, 240, 30.0, 15)],
+                &[WrappedImage, WrappedImage, WrappedVideo],
+                "0000",
+            ),
+            (
+                "an image id in a request without images",
+                &[V(2, 320, 240, 30.0, 15)],
+                &[Text(1), Image, Text(1), WrappedVideo],
+                "2222",
+            ),
+            (
+                "a video id without the wrappers beside the video",
+                &[V(2, 320, 240, 30.0, 15)],
+                &[Text(1), Video, Text(1), WrappedVideo],
+                "0000",
+            ),
+            (
+                "an image id a few blocks before the video, in a request without images",
+                &[V(2, 320, 240, 30.0, 15)],
+                &[Image, Text(70), WrappedVideo],
+                "4444",
+            ),
+            (
+                "a video id without the wrappers a few blocks before the video",
+                &[V(2, 320, 240, 30.0, 15)],
+                &[Video, Text(70), WrappedVideo],
+                "0404",
+            ),
+            (
+                "the largest token id in the text",
+                &[I(448, 448), V(2, 320, 240, 30.0, 15)],
+                &[Token(u32::MAX), WrappedImage, WrappedVideo],
+                "4444",
+            ),
+            (
+                "a video too thin to resize",
+                &[V(2, 16, 4000, 30.0, 15)],
+                &[WrappedVideo],
+                "0000",
+            ),
+            (
+                "an image too thin to resize, and a video",
+                &[I(1, 255), V(2, 320, 240, 30.0, 15)],
+                &[WrappedImage, WrappedVideo],
+                "0000",
+            ),
+            (
+                "a video of one frame",
+                &[V(1, 320, 240, 30.0, 15)],
+                &[WrappedVideo],
+                "0000",
+            ),
+        ]
+    };
+
+    /// For the named cases and for the sweep: how many requests were routed,
+    /// and the digest of all the results.
+    type Pinned = ((usize, u64), (usize, u64));
+
+    /// Indexed by the family's ids (Qwen3-VL's, then Qwen3.5's) and by the
+    /// worker contract, in the order of a `PinnedCase`.
+    const PINNED: [[Pinned; 4]; 2] = [
+        [
+            ((82, 0xcb0e144748c0f3c8), (849, 0xb7e95a43d3cb9a34)),
+            ((70, 0xa9626dca378b82d5), (801, 0x958f3c1c73794d5b)),
+            ((82, 0x1f364ecef3188eed), (849, 0x6503d0f68bb87aad)),
+            ((70, 0xf3a1357c34dc0887), (801, 0x9fb20c7ab79b8f89)),
+        ],
+        [
+            ((82, 0xfa01157a3beda632), (849, 0xa8559af2c8d80ea3)),
+            ((70, 0x5271110d37038c25), (801, 0xa199f6cf3577ea7c)),
+            ((82, 0xde11f3fbb767a292), (849, 0xfe94ccb10c7f60cb)),
+            ((70, 0x6eea49523ed8fca9), (801, 0x9d33c99048efe670)),
+        ],
+    ];
+
+    const SWEEP_REQUESTS: usize = 2000;
+
+    /// Pins the exact routing of Qwen requests that hold a video: video-only
+    /// and mixed with images, for each Qwen model type that
+    /// `dynamo-multimodal` gives a video processor, and for each worker
+    /// contract. Every request runs with and without a BOS id and with two
+    /// block sizes. The values were recorded from the writer that this crate
+    /// had before `dynamo-multimodal` laid out the request's prompt: it wrote
+    /// the layout of each item over the placeholders that it found itself. A
+    /// change here changes routing.
+    #[test]
+    fn qwen_video_routing_is_pinned_for_each_family_and_worker_contract() {
+        let sglang = |placeholder_target| QwenVideoProcessorContract {
+            placeholder_target,
+            resize_mode: QwenVideoResizeMode::RoundTiesEven,
+            runless_boundary_hash: QwenVideoRunlessBoundaryHash::TokensOnly,
+            sglang_preprocess: Some(sglang_preprocess_contract()),
+        };
+        let contracts = [
+            contract(QwenVideoPlaceholderTarget::BareVideoToken),
+            contract(QwenVideoPlaceholderTarget::VisionWrappedVideoToken),
+            sglang(QwenVideoPlaceholderTarget::BareVideoToken),
+            sglang(QwenVideoPlaceholderTarget::VisionWrappedVideoToken),
+        ];
+        let mdc = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        let mut preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
+        let preprocessor = Arc::get_mut(&mut preprocessor).unwrap();
+        let mut failures = Vec::new();
+        for (model_type, ids, ids_group) in [
+            ("qwen3_vl", QWEN3_VL_IDS, 0),
+            ("qwen3_vl_moe", QWEN3_VL_IDS, 0),
+            ("qwen3_5", QWEN3_5_IDS, 1),
+            ("qwen3_5_moe", QWEN3_5_IDS, 1),
+            ("qwen4_exp", QWEN3_VL_IDS, 0),
+            ("qwen4_moe", QWEN3_VL_IDS, 0),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_model_dir(
+                dir.path(),
+                model_type,
+                ids,
+                PRODUCTION,
+                serde_json::json!({}),
+            );
+            preprocessor.image_token_counter =
+                Some(ImageRoutingProcessor::try_new(model_type, dir.path()).unwrap());
+            preprocessor.routing_image_token_id = Some(ids[0]);
+            // For each named case, one digit for each contract.
+            let mut routed = vec![String::new(); PINNED_CASES.len()];
+            for (index, contract) in contracts.iter().enumerate() {
+                preprocessor.video_routing_processor = VideoRoutingProcessor::try_new(
+                    dir.path(),
+                    Arc::new(RoutingTestTokenizer),
+                    VideoProcessorContracts {
+                        qwen: Some(*contract),
+                        nemotron: None,
+                    },
+                )
+                .unwrap();
+
+                let mut named = Vec::new();
+                for ((_, media, pieces, _), routed) in PINNED_CASES.iter().zip(&mut routed) {
+                    let prompt = pinned_prompt(ids, pieces);
+                    let start = named.len();
+                    for block_size in [16, 64] {
+                        for prepend_bos in [None, Some(1)] {
+                            preprocessor.kv_cache_block_size = block_size;
+                            preprocessor.routing_prepend_bos = prepend_bos;
+                            named.push(pinned_routing(preprocessor, media, &prompt));
+                        }
+                    }
+                    routed.push_str(&named[start..].iter().flatten().count().to_string());
+                }
+
+                let mut state = 3712;
+                let mut sweep = Vec::new();
+                for _ in 0..SWEEP_REQUESTS {
+                    let (media, prompt) = sweep_request(&mut state, ids);
+                    preprocessor.kv_cache_block_size = pick(&mut state, &[1, 8, 16, 32, 64]);
+                    preprocessor.routing_prepend_bos = pick(&mut state, &[None, Some(1)]);
+                    // One request in eight runs without an image placeholder,
+                    // as when the model's image routing is off.
+                    preprocessor.routing_image_token_id =
+                        Some(ids[0]).filter(|_| !next_random(&mut state).is_multiple_of(8));
+                    sweep.push(pinned_routing(preprocessor, &media, &prompt));
+                }
+                preprocessor.routing_image_token_id = Some(ids[0]);
+
+                let pinned = (results_digest(&named), results_digest(&sweep));
+                if pinned != PINNED[ids_group][index] {
+                    failures.push(format!("{model_type}, contract {index}: {pinned:#x?}"));
+                }
+            }
+            for ((name, _, _, expected), routed) in PINNED_CASES.iter().zip(&routed) {
+                if routed != expected {
+                    failures.push(format!("{model_type}, {name}: routed {routed}"));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "routing differs from the pinned values:\n{}",
+            failures.join("\n")
         );
     }
 }
