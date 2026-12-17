@@ -181,7 +181,7 @@ impl<
 > SchedulerQueueActor<P, C, Sel>
 {
     /// Whether the drain is waiting for an overlap refresh to end.
-    fn refresh_is_running(&self) -> bool {
+    pub(super) fn refresh_is_running(&self) -> bool {
         self.head_refresher
             .as_ref()
             .is_some_and(HeadRefresher::is_running)

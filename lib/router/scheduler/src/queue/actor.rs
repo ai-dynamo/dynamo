@@ -19,11 +19,17 @@ impl<
         affinity_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             self.turn_prepared.begin_turn();
-            let due_at = self
+            // The refresh completion triggers a drain. An overdue timer during the
+            // refresh would wake the actor repeatedly without promoting anything.
+            let promotion = self
                 .pending
-                .next_expiry()
+                .next_promotion()
+                .filter(|_| !self.refresh_is_running());
+            let expiry = self.pending.next_expiry();
+            let due_at = expiry
                 .into_iter()
                 .chain(self.gate_recheck_at)
+                .chain(promotion)
                 .min();
             let has_affinity_backlog = self.pending.has_affinity_backlog();
             let command = tokio::select! {
@@ -50,7 +56,13 @@ impl<
                 }, if due_at.is_some() => {
                     // A class deadline expires its roots, which unblocks their lanes on its own;
                     // only the gate's hold timer re-asks the lanes it holds.
-                    let gate_due = self.gate_recheck_at.is_some_and(|at| at <= Instant::now());
+                    let now = Instant::now();
+                    let gate_due = self.gate_recheck_at.is_some_and(|at| at <= now);
+                    if !gate_due && expiry.is_none_or(|at| at > now)
+                        && !self.pending.poll_promotion(now)
+                    {
+                        continue;
+                    }
                     if gate_due {
                         self.gate_recheck_at = None;
                     }
