@@ -546,6 +546,8 @@ The vLLM worker pastes a transparent image on a white background, as vLLM does. 
 
 The worker also uses a colour set on it with vLLM's `--media-io-kwargs '{"image": {"rgba_background_color": [255, 0, 0]}}'`, and a request colour overrides it. A separate encode worker uses the colour set with its own `--media-io-kwargs`, so set the same option on both workers. The vLLM worker sends an image to the encode worker only when both its own colour and the request's colour are white. Otherwise it loads the image itself.
 
+For Inkling 2, the vLLM worker uses a gray checkerboard when no server colour is set. An explicit server colour replaces it, including white.
+
 With `--frontend-decoding`, the frontend rejects a request's `media_io_kwargs` image option with a 400 when the request has a media URL, including a `data:` URL, and ignores it when the request's only media are UUID-only images. vLLM then uses the cached image.
 
 #### Aggregated Serving

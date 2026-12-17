@@ -428,7 +428,7 @@ class VllmMultimodalRequestProcessor:
         # The server colour is the loader's own conversion, so its image cache
         # serves requests that set none. It wins over the Inkling 2 checkerboard.
         to_rgb: Any
-        if self._server_background != _WHITE:
+        if "rgba_background_color" in self._server_image_kwargs:
             to_rgb = functools.partial(vllm_rgb, background=self._server_background)
         elif getattr(hf_config, "model_type", None) in INKLING2_MODEL_TYPES:
             to_rgb = inkling2_rgb
@@ -1237,7 +1237,13 @@ class VllmMultimodalRequestProcessor:
             if raw_mm_data.get(IMAGE_URL_KEY)
             else _WHITE
         )
-        if background != _WHITE:
+        if raw_mm_data.get(IMAGE_URL_KEY) and (
+            background != _WHITE
+            or (
+                self._server_background == _WHITE
+                and "rgba_background_color" in self._server_image_kwargs
+            )
+        ):
             # vLLM hashes media_io_kwargs with each item, so a cached item
             # with another background is not reused under the same UUID.
             # vLLM does not merge server options into a TokensPrompt, so the

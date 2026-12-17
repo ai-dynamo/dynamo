@@ -3493,15 +3493,28 @@ async def test_inkling2_image_loader_composites_transparency_on_checkerboard():
 
 
 @pytest.mark.asyncio
-async def test_inkling2_image_loader_composites_transparency_on_server_colour():
+@pytest.mark.parametrize(
+    "server_image_kwargs",
+    [_red_background(), _white_background()],
+    ids=["red", "white"],
+)
+async def test_inkling2_image_loader_composites_transparency_on_server_colour(
+    server_image_kwargs,
+):
     """A configured --media-io-kwargs colour replaces the checkerboard, as in the connector."""
     processor, _ = _inkling2_processor(
         real_image_loader=True,
-        server_media_io_kwargs={"image": _red_background()},
+        server_media_io_kwargs={"image": server_image_kwargs},
     )
     content = _rgba_ink_png()
     data_url = f"data:image/png;base64,{base64.b64encode(content).decode()}"
 
     loaded = await processor.image_loader.load_image(data_url)
 
-    assert _pixels(loaded) == _vllm_pixels(content, _red_background())
+    assert _pixels(loaded) == _vllm_pixels(content, server_image_kwargs)
+
+    request = {**_image_request(content), "token_ids": [_INKLING2_MARKER_ID]}
+    result = await processor.extract_multimodal_data(request, "request-1", None)
+    assert _pixels(result["image"]) == _vllm_pixels(content, server_image_kwargs)
+    prompt = await _build_prompt(processor, request, result, None)
+    assert prompt["media_io_kwargs"] == {"image": server_image_kwargs}
