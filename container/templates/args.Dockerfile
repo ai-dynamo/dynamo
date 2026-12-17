@@ -51,7 +51,11 @@ ARG NATS_COMMIT={{ context.dynamo.nats_commit }}
 ARG ETCD_VERSION={{ context.dynamo.etcd_version }}
 ARG ETCD_COMMIT={{ context.dynamo.etcd_commit }}
 
-ARG ENABLE_MEDIA_FFMPEG={{ context[framework].enable_media_ffmpeg }}
+# Frontend video decoding in the Dynamo wheel (cargo feature media-video).
+ARG ENABLE_MEDIA_VIDEO={{ context[framework].enable_media_video }}
+# Deprecated name of ENABLE_MEDIA_VIDEO, from when the frontend decoded video
+# with FFmpeg. Empty unless a build passes it; when set, it wins.
+ARG ENABLE_MEDIA_FFMPEG=
 ARG FFMPEG_VERSION={{ context.dynamo.ffmpeg_version }}
 ARG LIBVPX_REF={{ context.dynamo.libvpx_ref }}
 {% if device in ("cuda", "xpu") -%}

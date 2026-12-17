@@ -417,6 +417,7 @@ COPY components/ /opt/dynamo/components/
 # Build ai-dynamo (pure Python) and ai-dynamo-runtime (maturin) wheels
 ARG USE_SCCACHE
 ARG TARGETARCH
+ARG ENABLE_MEDIA_VIDEO
 ARG ENABLE_MEDIA_FFMPEG
 RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token \
     --mount=type=secret,id=aws-role-arn,env=AWS_ROLE_ARN \
@@ -434,7 +435,9 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     cd /opt/dynamo && \
     uv build --wheel --out-dir /opt/dynamo/dist && \
     cd /opt/dynamo/lib/bindings/python && \
-    if [ "$ENABLE_MEDIA_FFMPEG" = "true" ]; then \
+    # ENABLE_MEDIA_FFMPEG is the deprecated name of ENABLE_MEDIA_VIDEO; a build
+    # that still passes it keeps its meaning.
+    if [ "${ENABLE_MEDIA_FFMPEG:-$ENABLE_MEDIA_VIDEO}" = "true" ]; then \
     # The wheel with frontend video decoding. It links no video library: the
     # decoder loads libvpx at run time, so the wheel needs a libvpx.so.9 (or .8,
     # .7) on the host and fails video requests without one.

@@ -345,7 +345,8 @@ ENV IMAGEIO_FFMPEG_EXE=/usr/local/bin/ffmpeg
 # - Copy the in-tree LGPL ffmpeg from wheel_builder. The TRT-LLM diffusion
 #   handler always encodes video (video_handler.py -> encode_to_video_bytes), so
 #   the CLI and its libav*/libvpx libraries must ship, with IMAGEIO_FFMPEG_EXE
-#   pointing imageio at it. Not gated by enable_media_ffmpeg for that reason.
+#   pointing imageio at it. Not gated by enable_media_video, which only
+#   selects the frontend's video decoder.
 #
 # - Remove upstream's opencv-python-headless and the ffmpeg copies it vendors
 #   under opencv_python_headless.libs/. cv2 is an optional video extra upstream
