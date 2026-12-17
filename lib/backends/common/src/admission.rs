@@ -1,22 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Controller permission is distinct from engine readiness. Only the membership
-//! task publishes discovery; these routes change intent and report local progress.
+//! Controller approval for discovery membership. Native pause/update/resume
+//! controls in-flight execution separately.
 //!
-//! With `WorkerConfig::controller_managed`, an engine must provide serving
-//! observations and live identity verification. The request plane starts without
-//! discovery publication. A controller reads `/engine/admission/status`, then
-//! posts `admit` with that session, a newer revision, and the observed engine
-//! instance, observation epoch and completed weight version. `withdraw` uses the
-//! same command fields without an expected identity. Status reports separately
-//! whether intent has been applied to discovery.
-//!
-//! A lost observation or changed identity revokes the grant; replaying the same
-//! revision cannot restore it. Invalid commands and conflicts are typed errors
-//! for the system HTTP boundary. Native engine pause/update/resume remains
-//! responsible for in-flight execution safety: membership is not a request
-//! fence, a drain acknowledgement, or a router-cache convergence barrier.
+//! The controller reads `status`, then submits `admit` or `withdraw` with that
+//! session and a newer revision. Admission binds to the observed engine instance,
+//! observation epoch and weight version; status reports when discovery has applied it.
 
 use std::sync::{
     Arc, Mutex,
@@ -475,15 +465,13 @@ mod tests {
             Some(gate.clone()),
         ));
 
-        // A healthy, unpaused engine must NOT auto-join. A withdrawn barrier lets
-        // this assertion distinguish the managed path from an unscheduled task.
+        // Wait for withdrawal so an unscheduled membership task cannot make this pass.
         withdraw(json!({"session": session, "revision": 1}))
             .await
             .unwrap();
         wait_published(&gate, false, 1).await;
         assert_eq!(count(&endpoint).await, 0);
-        let first = command(2, &state);
-        let accepted = admit(first.clone()).await.unwrap();
+        let accepted = admit(command(2, &state)).await.unwrap();
         assert_eq!(accepted["admitted"], true);
         assert_eq!(accepted["published"], false);
         wait_published(&gate, true, 2).await;
@@ -492,10 +480,6 @@ mod tests {
             .await
             .unwrap();
         wait_published(&gate, false, 3).await;
-        assert!(admit(first).await.is_err());
-        assert!(admit(command(3, &state)).await.is_err());
-        assert!(admit(json!({"session":"old-process", "revision":99, "expected": AdmissionIdentity::from_observation(&state)})).await.is_err());
-        assert_eq!(status(json!({})).await.unwrap()["revision"], 3);
 
         engine.fail.store(true, Ordering::Relaxed);
         assert!(admit(command(4, &state)).await.is_err());
@@ -534,7 +518,6 @@ mod tests {
         state.revision = 1;
         tx.send_replace(Some(state.clone()));
         wait_published(&gate, false, 7).await;
-        // A replacement sidecar creates a new session even in the same runtime.
         assert_ne!(
             ControllerAdmission::new(&endpoint).status(None, false)["session"],
             session

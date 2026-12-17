@@ -455,23 +455,25 @@ mod tests {
     async fn typed_handler_errors_preserve_status_and_public_reason() {
         use crate::error::{DynamoError, ErrorClass};
         for status_aware in [false, true] {
-            for (class, expected) in [
-                (ErrorClass::InvalidRequest, 400),
-                (ErrorClass::Conflict, 409),
-                (ErrorClass::Unavailable, 503),
-                (ErrorClass::DeadlineExceeded, 504),
-                (ErrorClass::Internal, 500),
+            for (class, expected, with_public_message) in [
+                (ErrorClass::InvalidRequest, 400, true),
+                (ErrorClass::Conflict, 409, true),
+                (ErrorClass::Unavailable, 503, true),
+                (ErrorClass::DeadlineExceeded, 504, true),
+                (ErrorClass::Internal, 500, true),
+                (ErrorClass::Conflict, 409, false),
             ] {
                 let registry = EngineRouteRegistry::new();
                 let rejection = move || {
-                    anyhow::Error::new(
-                        DynamoError::builder()
-                            .class(class)
-                            .diagnostic("private verification diagnostic")
-                            .public_message("control command rejected")
-                            .build(),
-                    )
-                    .context("callback context")
+                    let builder = DynamoError::builder()
+                        .class(class)
+                        .diagnostic("private verification diagnostic");
+                    let error = if with_public_message {
+                        builder.public_message("control command rejected").build()
+                    } else {
+                        builder.build()
+                    };
+                    anyhow::Error::new(error).context("callback context")
                 };
                 if status_aware {
                     registry
@@ -505,39 +507,15 @@ mod tests {
                 assert_eq!(response.status().as_u16(), expected);
                 let body = to_bytes(response.into_body(), 4096).await.unwrap();
                 let body: Value = serde_json::from_slice(&body).unwrap();
-                assert_eq!(body["message"], "control command rejected");
+                let expected_message = if with_public_message {
+                    "control command rejected"
+                } else {
+                    "Request conflict"
+                };
+                assert_eq!(body["message"], expected_message);
                 assert!(!body.to_string().contains("private"));
             }
         }
-    }
-
-    #[tokio::test]
-    async fn typed_errors_without_public_details_use_the_shared_safe_message() {
-        use crate::error::{DynamoError, ErrorClass};
-        let registry = EngineRouteRegistry::new();
-        registry.register(
-            "control/admit",
-            Arc::new(|_| {
-                Box::pin(async {
-                    Err(DynamoError::builder()
-                        .class(ErrorClass::Conflict)
-                        .diagnostic("private sidecar identity")
-                        .build()
-                        .into())
-                })
-            }),
-        );
-        let response = dispatch(
-            &registry,
-            "control/admit".into(),
-            Method::POST,
-            Bytes::from("{}"),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let body = to_bytes(response.into_body(), 4096).await.unwrap();
-        let body: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["message"], "Request conflict");
     }
 
     #[tokio::test]

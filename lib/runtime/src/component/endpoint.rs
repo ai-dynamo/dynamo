@@ -296,9 +296,7 @@ impl EndpointConfigBuilder {
             _ => unreachable!("endpoint discovery spec returned a non-endpoint instance"),
         };
 
-        // Create cleanup task that unregisters on cancellation. This is deliberately
-        // attempted for deferred endpoints too: they may have been registered after
-        // startup through Endpoint::register_endpoint_instance.
+        // Deferred endpoints may have registered after startup and still need discovery cleanup.
         let endpoint_name_for_cleanup = endpoint_name_for_task;
         let server_for_cleanup = server;
         let cancel_token_for_cleanup = endpoint_shutdown_token.clone();
@@ -587,29 +585,31 @@ mod tests {
             .unwrap();
         assert!(endpoint_instances(&drt, "deferred").await.is_empty());
 
+        deferred_endpoint
+            .register_endpoint_instance()
+            .await
+            .unwrap();
         deferred.shutdown().await.unwrap();
         assert!(endpoint_instances(&drt, "deferred").await.is_empty());
 
-        for register_later in [false, true] {
-            let endpoint = component.endpoint(if register_later {
-                "registered_later"
-            } else {
-                "never_registered"
-            });
-            let started = endpoint
-                .endpoint_builder()
-                .handler(TestIngress::new())
-                .start_without_registration()
+        let never_registered = component
+            .endpoint("never_registered")
+            .endpoint_builder()
+            .handler(TestIngress::new())
+            .start_without_registration()
+            .await
+            .unwrap();
+        assert!(
+            endpoint_instances(&drt, "never_registered")
                 .await
-                .unwrap();
-            assert!(endpoint_instances(&drt, &endpoint.name).await.is_empty());
-            if register_later {
-                endpoint.register_endpoint_instance().await.unwrap();
-                assert_eq!(endpoint_instances(&drt, &endpoint.name).await.len(), 1);
-            }
-            started.shutdown().await.unwrap();
-            assert!(endpoint_instances(&drt, &endpoint.name).await.is_empty());
-        }
+                .is_empty()
+        );
+        never_registered.shutdown().await.unwrap();
+        assert!(
+            endpoint_instances(&drt, "never_registered")
+                .await
+                .is_empty()
+        );
 
         automatic.shutdown().await.unwrap();
         assert!(endpoint_instances(&drt, "automatic").await.is_empty());

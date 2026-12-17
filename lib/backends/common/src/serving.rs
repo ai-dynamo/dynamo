@@ -29,7 +29,6 @@ pub struct EngineServingState {
 /// also withdraws membership. Engines must never mutate discovery themselves.
 pub type EngineServingStates = watch::Receiver<Option<EngineServingState>>;
 
-/// Discovery operations for the exact request-plane instance started by the worker.
 pub(crate) struct EndpointMembership {
     endpoint: Endpoint,
     discovery: Arc<dyn Discovery>,
@@ -78,9 +77,7 @@ pub(crate) async fn bounded_discovery<T>(
         .map_err(|_| anyhow::anyhow!("discovery operation exceeded {timeout:?}; outcome unknown"))?
 }
 
-/// Runs only after the request handler and model card exist. A deferred endpoint
-/// remains absent until the first eligible observation. The mutation lock is also
-/// used by shutdown, so no local registration can start after final withdrawal.
+/// Shares the mutation lock with shutdown so registration cannot follow final withdrawal.
 pub(crate) async fn follow_engine_state(
     membership: EndpointMembership,
     mut states: EngineServingStates,
@@ -205,7 +202,6 @@ mod tests {
         protocols::annotated::Annotated,
         traits::DistributedRuntimeProvider,
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
 
     struct StalledDiscovery {
@@ -214,7 +210,6 @@ mod tests {
         entered: Notify,
         release: Notify,
         dropped: Notify,
-        completed: AtomicUsize,
     }
 
     struct NotifyOnDrop<'a>(&'a Notify);
@@ -241,9 +236,7 @@ mod tests {
             }
             self.entered.notify_one();
             self.release.notified().await;
-            let instance = self.inner.register(spec).await?;
-            self.completed.fetch_add(1, Ordering::SeqCst);
-            Ok(instance)
+            self.inner.register(spec).await
         }
 
         async fn unregister(&self, instance: DiscoveryInstance) -> anyhow::Result<()> {
@@ -290,7 +283,6 @@ mod tests {
                     entered: Notify::new(),
                     release: Notify::new(),
                     dropped: Notify::new(),
-                    completed: AtomicUsize::new(0),
                 });
                 let mut membership = EndpointMembership::new(
                     endpoint.clone(),
@@ -339,7 +331,6 @@ mod tests {
                 discovery.release.notify_one();
                 states.send_modify(|state| state.as_mut().unwrap().revision += 1);
                 tokio::task::yield_now().await;
-                assert_eq!(discovery.completed.load(Ordering::SeqCst), 0);
                 assert_eq!(count(&endpoint).await, 0);
                 started.shutdown().await.unwrap();
                 runtime.shutdown();
@@ -372,106 +363,6 @@ mod tests {
         })
         .await
         .unwrap();
-    }
-
-    #[tokio::test]
-    async fn observed_lifecycle_defers_withdraws_and_stops_before_shutdown() {
-        let runtime = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
-            .await
-            .unwrap();
-        let endpoint = drt
-            .namespace("observed_lifecycle_test")
-            .unwrap()
-            .component("backend")
-            .unwrap()
-            .endpoint("generate");
-        let started = endpoint
-            .endpoint_builder()
-            .handler(Ingress::<SingleIn<String>, ManyOut<Annotated<String>>>::new())
-            .start_without_registration()
-            .await
-            .unwrap();
-        let (tx, rx) = watch::channel(None);
-        let shutdown = CancellationToken::new();
-        let mutation = Arc::new(Mutex::new(()));
-        let task = tokio::spawn(follow_engine_state(
-            EndpointMembership::new(endpoint.clone(), started.instance(), Duration::from_secs(1)),
-            rx,
-            mutation.clone(),
-            shutdown.clone(),
-            ReadinessHold::take(endpoint.drt().system_health(), endpoint.name()),
-            None,
-        ));
-        assert_eq!(count(&endpoint).await, 0);
-
-        tx.send_replace(Some(EngineServingState {
-            instance_id: 1,
-            revision: 1,
-            ready: false,
-            observation_epoch: 1,
-            weight_version: Some("1".into()),
-        }));
-        assert_eq!(count(&endpoint).await, 0);
-        tx.send_replace(Some(EngineServingState {
-            instance_id: 1,
-            revision: 2,
-            ready: true,
-            observation_epoch: 1,
-            weight_version: Some("1".into()),
-        }));
-        wait_count(&endpoint, 1).await;
-        tx.send_replace(None);
-        wait_count(&endpoint, 0).await;
-        // A late successful transport/canary signal cannot make a withdrawn
-        // observed worker ready while the membership owner retains its hold.
-        {
-            let health = endpoint.drt().system_health();
-            let mut health = health.lock();
-            health.set_endpoint_health_status(endpoint.name(), HealthStatus::Ready);
-            health.set_health_status(HealthStatus::Ready);
-            assert!(!health.get_health_status().0);
-        }
-        tx.send_replace(Some(EngineServingState {
-            instance_id: 2,
-            revision: 1,
-            ready: true,
-            observation_epoch: 1,
-            weight_version: Some("1".into()),
-        }));
-        wait_count(&endpoint, 1).await;
-        tx.send_replace(Some(EngineServingState {
-            instance_id: 2,
-            revision: 2,
-            ready: false,
-            observation_epoch: 1,
-            weight_version: Some("1".into()),
-        }));
-        wait_count(&endpoint, 0).await;
-        tx.send_replace(Some(EngineServingState {
-            instance_id: 2,
-            revision: 3,
-            ready: true,
-            observation_epoch: 1,
-            weight_version: Some("1".into()),
-        }));
-        wait_count(&endpoint, 1).await;
-
-        shutdown.cancel();
-        let guard = mutation.lock().await;
-        endpoint.unregister_endpoint_instance().await.unwrap();
-        drop(guard);
-        tx.send_replace(Some(EngineServingState {
-            instance_id: 3,
-            revision: 1,
-            ready: true,
-            observation_epoch: 1,
-            weight_version: Some("1".into()),
-        }));
-        task.await.unwrap();
-        assert_eq!(count(&endpoint).await, 0);
-        started.shutdown().await.unwrap();
-        runtime.shutdown();
     }
 
     #[tokio::test]

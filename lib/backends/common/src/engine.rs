@@ -218,8 +218,8 @@ pub trait LLMEngine: Send + Sync + 'static {
     /// Start the engine and return registration metadata.
     ///
     /// After this returns, the engine MUST be ready to accept `generate()`
-    /// calls unless it supplies `serving_states()`. Observed engines can remain
-    /// paused: `Worker` starts deferred and waits for an eligible observation.
+    /// calls unless `controller_managed` is enabled. Managed engines may remain
+    /// paused while the worker waits for observation and controller approval.
     /// Use interior mutability for any state allocated here.
     ///
     /// `worker_id` is an opaque, runtime-allocated unique identifier for

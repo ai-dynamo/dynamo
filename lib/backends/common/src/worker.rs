@@ -1440,11 +1440,6 @@ impl Worker {
             return Ok(());
         }
 
-        // First instant the worker is serviceable: every mandatory endpoint is
-        // registered, the token is uncancelled, and engine routes are open. The
-        // hold taken before registration is what kept the runtime from reporting
-        // ready before this point; drop it here, because the write below
-        // publishes readiness through the very signal it suppresses.
         let mut membership_task = if let Some(states) = serving_states {
             set_worker_health(&endpoint, HealthStatus::NotReady);
             let admission = self.config.controller_managed.then(|| {
@@ -4865,6 +4860,14 @@ mod handoff_and_lifecycle_tests {
                 }));
                 let revoked = admission_reaches(&client, &base, false).await;
                 assert_eq!(revoked["admitted"], false);
+                // Late health signals cannot override the membership owner's hold.
+                {
+                    let health = endpoint.drt().system_health();
+                    let mut health = health.lock();
+                    health.set_endpoint_health_status(endpoint.name(), HealthStatus::Ready);
+                    health.set_health_status(HealthStatus::Ready);
+                    assert!(!health.get_health_status().0);
+                }
                 let response = client
                     .post(format!("{base}/engine/control/resume_generation"))
                     .json(&serde_json::json!({}))
