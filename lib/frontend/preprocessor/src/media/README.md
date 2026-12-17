@@ -7,7 +7,7 @@ Media that cannot be fetched or decoded (an unreachable URL, a timeout, bad base
 
 ## URL policy
 
-Media is fetched by `dynamo_multimodal::fetch::MediaFetcher`, from the `fetch` feature of the [`dynamo-multimodal`](https://github.com/ai-dynamo/frontend-crates/tree/main/multimodal) crate. The crate owns the URL policy, the blocked names and address ranges, the DNS filter and the HTTP client. `MediaFetchClient` in `loader.rs` builds that fetcher from the `MediaFetcher` settings and adds Dynamo's own rules. A URL that the policy refuses fails the request with HTTP 400.
+Media is fetched by `dynamo_multimodal::fetch::MediaFetcher`, from the `fetch` feature of the [`dynamo-multimodal`](https://github.com/ai-dynamo/frontend-crates/tree/main/multimodal) crate. The crate owns the URL policy, the blocked names and address ranges, the DNS filter and the HTTP client. `MediaFetchClient` in `loader.rs` builds that fetcher from the `MediaFetcher` settings and adds Dynamo's own rules. `check_media_url` checks a URL against the same policy without a fetcher, for a caller that hands the URL to another process. A URL that the policy refuses fails the request with HTTP 400.
 
 - Only `http`, `https` and `data:` URLs are fetched. A `data:` URL must be base64 (`data:image/png;base64,...`).
 - A host given as an IP address and an explicit port are refused unless `allow_direct_ip` and `allow_direct_port` are set.
