@@ -200,9 +200,18 @@ pub struct Incident {
     /// Survivors a pause may have stopped (see [`Incident::paused`]), each
     /// with its pause deadline's start.
     maybe_paused: BTreeMap<u32, PauseMark>,
-    /// When [`decide`] last ran. The host polls between two calls, so the
-    /// poll that `decide` judges was sent after this.
-    decided_at: Option<Instant>,
+    /// Survivors with a pause of this incident that got no usable answer
+    /// (none, a timeout or a 5xx). That pause may still be on its way, held
+    /// by something in between, and arrive after the round has recovered the
+    /// engine. vLLM's `pause` checks neither the request id nor the engine's
+    /// recoveries, so it would stop the recovered engine. Such a rank gets
+    /// no further pause in this incident, only wakes, which do no harm when
+    /// they arrive late.
+    unanswered_pauses: BTreeSet<u32>,
+    /// When the poll that [`decide`] last judged was sent. The host records
+    /// the pauses that decision returned before it decides again, so this is
+    /// the poll that sent them.
+    polled_at: Option<Instant>,
 }
 
 /// The wakes, or the pauses, that went to one rank in this incident.
@@ -227,7 +236,8 @@ struct PauseMark {
 /// Pauses per survivor and incident. vLLM shows an accepted pause a moment
 /// after its 202 (it reports `diagnosing` before the engine even stops), so
 /// a rank still healthy `wake_after` after a pause most likely did not get
-/// it. After the last one the rank is woken instead.
+/// it. After the last one the rank is woken instead, as it is at once after
+/// a pause that got no answer.
 const PAUSES_PER_RANK: u32 = 3;
 
 /// What one healthy survivor gets on this poll.
@@ -248,7 +258,8 @@ impl Incident {
             wakes: BTreeMap::new(),
             pauses: BTreeMap::new(),
             maybe_paused: BTreeMap::new(),
-            decided_at: None,
+            unanswered_pauses: BTreeSet::new(),
+            polled_at: None,
         }
     }
 
@@ -293,14 +304,20 @@ impl Incident {
     /// so it counts as one that did. A declined pause leaves the rank as it
     /// was: an earlier pause of this incident may still have stopped it (a
     /// front end can decline a second pause because the first one took).
-    /// Only a `healthy` answer ends that (see [`Incident::paused`]). Each
-    /// rank it may have reached starts its pause deadline again, from the
-    /// poll that returned [`Decision::Pause`].
-    pub fn record_pauses(&mut self, ranks: &[u32], missed: &[u32], now: Instant) {
+    /// Only a `healthy` answer ends that (see [`Incident::paused`]).
+    /// `unanswered` lists the ranks among them whose pause got no usable
+    /// answer: they get no further pause in this incident. Each rank the
+    /// pause may have reached starts its pause deadline again, from the poll
+    /// that returned [`Decision::Pause`].
+    pub fn record_pauses(
+        &mut self,
+        ranks: &[u32],
+        missed: &[u32],
+        unanswered: &[u32],
+        now: Instant,
+    ) {
         record_sends(&mut self.pauses, ranks, now);
-        // The host records pauses before it decides again, so `decided_at`
-        // is the poll that sent them: the pause deadline counts from there.
-        let sent = self.decided_at.unwrap_or(now);
+        let sent = self.polled_at.unwrap_or(now);
         for &rank in ranks.iter().filter(|rank| !missed.contains(rank)) {
             self.maybe_paused.insert(
                 rank,
@@ -310,6 +327,7 @@ impl Incident {
                 },
             );
         }
+        self.unanswered_pauses.extend(unanswered);
     }
 
     /// A round was sent to `survivors`.
@@ -363,7 +381,7 @@ impl Incident {
             .then(|| now.saturating_duration_since(mark.sent))
     }
 
-    /// Survivor `rank` answers `healthy` on a poll sent after `polled_after`.
+    /// Survivor `rank` answers `healthy` on a poll sent at `polled_at`.
     /// A poll sent `wake_after` or more after its last pause's answer shows
     /// that its pauses missed it (see [`PAUSES_PER_RANK`]), whatever its
     /// front end answered them: from then on its `diagnosing` is its own
@@ -372,14 +390,11 @@ impl Incident {
     /// its engine tells it about the pause, a moment after the 202. Any
     /// `healthy` answer ends the hold of the pause deadline, until the rank
     /// answers `diagnosing` again.
-    fn answered_healthy(&mut self, rank: u32, policy: &Policy, polled_after: Option<Instant>) {
+    fn answered_healthy(&mut self, rank: u32, policy: &Policy, polled_at: Instant) {
         let missed = self
             .pauses
             .get(&rank)
-            .zip(polled_after)
-            .is_some_and(|(log, sent)| {
-                sent.saturating_duration_since(log.last) >= policy.wake_after
-            });
+            .is_some_and(|log| polled_at.saturating_duration_since(log.last) >= policy.wake_after);
         if missed {
             self.maybe_paused.remove(&rank);
         } else if let Some(mark) = self.maybe_paused.get_mut(&rank) {
@@ -389,8 +404,9 @@ impl Incident {
 
     /// What healthy survivor `rank` gets on this poll. While `pausing`: a
     /// pause, then another one `wake_after` after the last while fewer than
-    /// [`PAUSES_PER_RANK`] went to it; the first wake comes `wake_after`
-    /// after the last of them. Otherwise a wake, when one is due. Wakes keep
+    /// [`PAUSES_PER_RANK`] went to it and each of them got an answer; the
+    /// first wake comes `wake_after` after the last of them. Otherwise a
+    /// wake, when one is due. Wakes keep
     /// their own log, so once pausing is off (after a refusal, or while a
     /// rank is a suspect) the first wake is due `wake_after` after the
     /// incident started, however recent the last pause.
@@ -402,7 +418,7 @@ impl Incident {
             if now.saturating_duration_since(log.last) < policy.wake_after {
                 return Nudge::Nothing;
             }
-            if log.attempts < PAUSES_PER_RANK {
+            if log.attempts < PAUSES_PER_RANK && !self.unanswered_pauses.contains(&rank) {
                 return Nudge::Pause;
             }
         }
@@ -491,7 +507,9 @@ fn classify(observation: &Observation) -> Class {
 /// (vLLM's own reports, unlike lost contact or an unknown status); and every
 /// survivor answers its status polls, and none works on a recovery. The
 /// first pause goes out at once. A rank still healthy `wake_after` after a
-/// pause gets another one, up to 3 per incident, and is then woken. Every
+/// pause gets another one, up to 3 per incident, and is then woken; after a
+/// pause that got no answer it is only woken (see
+/// [`Incident::record_pauses`]). Every
 /// escalation still comes before any pause, a round that could not get a
 /// store address included. A survivor a pause may have stopped starts the
 /// recovery deadline only when it reports `unhealthy` (see
@@ -501,16 +519,17 @@ fn classify(observation: &Observation) -> Class {
 /// its own started the recovery deadline. That check comes right after the
 /// recovery deadline's.
 ///
-/// Call it once per status poll, after the poll: the previous call's `now`
-/// stands for when the poll was sent.
+/// Call it once per status poll, after the poll. `polled_at` is when that
+/// poll was sent, and `now` is no earlier than its last answer.
 pub fn decide(
     observations: &BTreeMap<u32, Observation>,
     store: &StoreState,
     incident: &mut Incident,
     policy: &Policy,
+    polled_at: Instant,
     now: Instant,
 ) -> Decision {
-    let polled_after = incident.decided_at.replace(now);
+    incident.polled_at = Some(polled_at);
     let mut survivors = Vec::new();
     let mut healthy = Vec::new();
     let mut recovering = Vec::new();
@@ -548,7 +567,7 @@ pub fn decide(
         survivors.push(rank);
         match class {
             Class::Healthy => {
-                incident.answered_healthy(rank, policy, polled_after);
+                incident.answered_healthy(rank, policy, polled_at);
                 healthy.push(rank);
             }
             Class::Unhealthy => {
@@ -1084,6 +1103,17 @@ mod tests {
         (0u32..).zip(observations).collect()
     }
 
+    /// Decides on a poll sent at `now` that every rank answered at once.
+    fn decide_now(
+        observations: &BTreeMap<u32, Observation>,
+        store: &StoreState,
+        incident: &mut Incident,
+        policy: &Policy,
+        now: Instant,
+    ) -> Decision {
+        decide(observations, store, incident, policy, now, now)
+    }
+
     fn after_round(
         request_id: &str,
         status: EngineStatus,
@@ -1103,7 +1133,7 @@ mod tests {
         let t0 = Instant::now();
         let obs = world(vec![unhealthy(), unhealthy(), dead(), unhealthy()]);
         let mut incident = Incident::new(t0);
-        let decision = decide(&obs, &store(4), &mut incident, &policy(), t0 + S);
+        let decision = decide_now(&obs, &store(4), &mut incident, &policy(), t0 + S);
         assert_eq!(
             decision,
             Decision::ScaleDown {
@@ -1119,7 +1149,7 @@ mod tests {
         let t0 = Instant::now();
         let obs = world(vec![dead(), dead(), unhealthy(), unhealthy()]);
         let mut incident = Incident::new(t0);
-        let decision = decide(&obs, &store(4), &mut incident, &policy(), t0 + S);
+        let decision = decide_now(&obs, &store(4), &mut incident, &policy(), t0 + S);
         assert_eq!(
             decision,
             Decision::ScaleDown {
@@ -1142,7 +1172,7 @@ mod tests {
         let obs: BTreeMap<u32, Observation> =
             [(1, unhealthy()), (2, unhealthy()), (3, unhealthy())].into();
         let mut incident = Incident::new(t0);
-        let decision = decide(&obs, &state, &mut incident, &policy(), t0 + S);
+        let decision = decide_now(&obs, &state, &mut incident, &policy(), t0 + S);
         assert_eq!(
             decision,
             Decision::Retry {
@@ -1159,7 +1189,7 @@ mod tests {
         let t0 = Instant::now();
         let obs = world(vec![unhealthy(); 4]);
         let mut incident = Incident::new(t0);
-        let decision = decide(&obs, &store(4), &mut incident, &policy(), t0);
+        let decision = decide_now(&obs, &store(4), &mut incident, &policy(), t0);
         assert_eq!(decision, Decision::Retry { store: None });
     }
 
@@ -1168,7 +1198,7 @@ mod tests {
         let t0 = Instant::now();
         let obs = world(vec![unhealthy(), unreachable(t0), unhealthy()]);
         let mut incident = Incident::new(t0);
-        let early = decide(&obs, &store(3), &mut incident, &policy(), t0 + 9 * S);
+        let early = decide_now(&obs, &store(3), &mut incident, &policy(), t0 + 9 * S);
         assert!(
             matches!(early, Decision::Wait(ref why) if why.contains("[1]")),
             "{early:?}"
@@ -1176,7 +1206,7 @@ mod tests {
         // From the grace on it escalates, never scales down, and comes before
         // the recovery deadline.
         for at in [10, 1000] {
-            let late = decide(&obs, &store(3), &mut incident, &policy(), t0 + at * S);
+            let late = decide_now(&obs, &store(3), &mut incident, &policy(), t0 + at * S);
             assert!(
                 matches!(late, Decision::Escalate(ref why) if why.contains("ranks [1]") && why.contains("cannot be proven dead") && !why.contains("recovery deadline")),
                 "at {at}: {late:?}"
@@ -1192,7 +1222,7 @@ mod tests {
         };
         let obs = world(vec![unhealthy(), gated, unhealthy()]);
         let mut incident = Incident::new(t0);
-        let decision = decide(&obs, &store(3), &mut incident, &policy(), t0 + 10 * S);
+        let decision = decide_now(&obs, &store(3), &mut incident, &policy(), t0 + 10 * S);
         assert!(
             matches!(decision, Decision::Escalate(ref why) if why.contains("cannot be proven dead") && why.contains("HTTP 503")),
             "{decision:?}"
@@ -1206,14 +1236,14 @@ mod tests {
         // Inside the grace it waits, and once rank 2 answers again the dead
         // rank alone is scaled down.
         let mut incident = Incident::new(t0);
-        let wait = decide(&mixed, &store(4), &mut incident, &policy(), t0 + 9 * S);
+        let wait = decide_now(&mixed, &store(4), &mut incident, &policy(), t0 + 9 * S);
         assert!(
             matches!(wait, Decision::Wait(ref why) if why.contains("[2]")),
             "{wait:?}"
         );
         let back = world(vec![unhealthy(), dead(), unhealthy(), unhealthy()]);
         assert_eq!(
-            decide(&back, &store(4), &mut incident, &policy(), t0 + 9 * S),
+            decide_now(&back, &store(4), &mut incident, &policy(), t0 + 9 * S),
             Decision::ScaleDown {
                 removed: vec![1],
                 store: None
@@ -1223,7 +1253,7 @@ mod tests {
         // Past the grace, the unreachable rank cannot be proven dead: no
         // scale-down at all.
         let mut incident = Incident::new(t0);
-        let decision = decide(&mixed, &store(4), &mut incident, &policy(), t0 + 10 * S);
+        let decision = decide_now(&mixed, &store(4), &mut incident, &policy(), t0 + 10 * S);
         assert!(
             matches!(decision, Decision::Escalate(ref why) if why.contains("ranks [2]") && why.contains("cannot be proven dead")),
             "{decision:?}"
@@ -1236,11 +1266,11 @@ mod tests {
         let t0 = Instant::now();
         let mut incident = Incident::new(t0);
         let blip = world(vec![unhealthy(), unreachable(t0), unhealthy()]);
-        let wait = decide(&blip, &store(3), &mut incident, &policy(), t0 + 9 * S);
+        let wait = decide_now(&blip, &store(3), &mut incident, &policy(), t0 + 9 * S);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         // It answers again, unhealthy like the others: the usual retry.
         let back = world(vec![unhealthy(); 3]);
-        let decision = decide(&back, &store(3), &mut incident, &policy(), t0 + 9 * S);
+        let decision = decide_now(&back, &store(3), &mut incident, &policy(), t0 + 9 * S);
         assert_eq!(decision, Decision::Retry { store: None });
     }
 
@@ -1255,15 +1285,15 @@ mod tests {
         let mut incident = Incident::new(t0);
         let state = store(4);
 
-        let before = decide(&obs, &state, &mut incident, &p, t0 + S);
+        let before = decide_now(&obs, &state, &mut incident, &p, t0 + S);
         assert!(matches!(before, Decision::Wait(_)), "{before:?}");
         let expect_wake_at = |at: u32, quiet_before: bool, incident: &mut Incident| {
             if quiet_before {
-                let early = decide(&obs, &state, incident, &p, t0 + (at - 1) * S);
+                let early = decide_now(&obs, &state, incident, &p, t0 + (at - 1) * S);
                 assert!(matches!(early, Decision::Wait(_)), "at {at}: {early:?}");
             }
             assert_eq!(
-                decide(&obs, &state, incident, &p, t0 + at * S),
+                decide_now(&obs, &state, incident, &p, t0 + at * S),
                 Decision::Wake(vec![1, 3]),
                 "at {at}"
             );
@@ -1278,9 +1308,9 @@ mod tests {
         expect_wake_at(34, true, &mut incident);
 
         // The deadline runs from rank 0's fault, seen at t0 + 1 s.
-        let last_chance = decide(&obs, &state, &mut incident, &p, t0 + 110 * S);
+        let last_chance = decide_now(&obs, &state, &mut incident, &p, t0 + 110 * S);
         assert_eq!(last_chance, Decision::Wake(vec![1, 3]));
-        let gave_up = decide(&obs, &state, &mut incident, &p, t0 + 111 * S);
+        let gave_up = decide_now(&obs, &state, &mut incident, &p, t0 + 111 * S);
         assert!(
             matches!(gave_up, Decision::Escalate(ref why) if why.contains("deadline") && why.contains("healthy [1, 3]")),
             "{gave_up:?}"
@@ -1297,7 +1327,7 @@ mod tests {
         let mut wakes = Vec::new();
         for second in 0..=1000u64 {
             let now = t0 + Duration::from_secs(second);
-            match decide(&obs, &state, &mut incident, &p, now) {
+            match decide_now(&obs, &state, &mut incident, &p, now) {
                 Decision::Wake(ranks) => {
                     assert_eq!(ranks, [0, 2]);
                     incident.record_wakes(&ranks, now);
@@ -1321,19 +1351,19 @@ mod tests {
         let gone = world(vec![healthy(), unreachable(t0), healthy()]);
 
         let mut incident = Incident::new(t0);
-        decide(&gone, &store(3), &mut incident, &policy(), t0 + 10 * S);
+        decide_now(&gone, &store(3), &mut incident, &policy(), t0 + 10 * S);
         assert!(incident.dead().is_empty());
         let back = world(vec![healthy(); 3]);
-        let decision = decide(&back, &store(3), &mut incident, &policy(), t0 + 11 * S);
+        let decision = decide_now(&back, &store(3), &mut incident, &policy(), t0 + 11 * S);
         assert_eq!(decision, Decision::Cleared);
         assert!(incident.dead().is_empty());
 
         // Back but faulted, like every other rank: a retry, not a
         // scale-down of a live rank.
         let mut incident = Incident::new(t0);
-        decide(&gone, &store(3), &mut incident, &policy(), t0 + 10 * S);
+        decide_now(&gone, &store(3), &mut incident, &policy(), t0 + 10 * S);
         let faulted = world(vec![unhealthy(); 3]);
-        let decision = decide(&faulted, &store(3), &mut incident, &policy(), t0 + 11 * S);
+        let decision = decide_now(&faulted, &store(3), &mut incident, &policy(), t0 + 11 * S);
         assert_eq!(decision, Decision::Retry { store: None });
     }
 
@@ -1343,7 +1373,7 @@ mod tests {
         let mut incident = Incident::new(t0);
         let first = world(vec![unhealthy(), dead(), unhealthy()]);
         assert_eq!(
-            decide(&first, &store(3), &mut incident, &policy(), t0),
+            decide_now(&first, &store(3), &mut incident, &policy(), t0),
             Decision::ScaleDown {
                 removed: vec![1],
                 store: None
@@ -1352,7 +1382,7 @@ mod tests {
         // The round failed, and the rank it removed answers again.
         incident.record_round([0, 2]);
         let back = world(vec![unhealthy(), healthy(), unhealthy()]);
-        let decision = decide(&back, &store(3), &mut incident, &policy(), t0 + S);
+        let decision = decide_now(&back, &store(3), &mut incident, &policy(), t0 + S);
         assert!(
             matches!(decision, Decision::Escalate(ref why) if why.contains("conflicting")),
             "{decision:?}"
@@ -1368,7 +1398,7 @@ mod tests {
         // Rank 1 is out of reach from t0 while the survivors stay healthy.
         let quiet = world(vec![healthy(), unreachable(t0), healthy()]);
         for at in [10, 200, 500] {
-            let decision = decide(&quiet, &state, &mut incident, &p, t0 + at * S);
+            let decision = decide_now(&quiet, &state, &mut incident, &p, t0 + at * S);
             assert!(
                 !matches!(decision, Decision::Escalate(_)),
                 "at {at}: {decision:?}"
@@ -1378,11 +1408,11 @@ mod tests {
         // Rank 1 answers again, reporting dead, and rank 0 faults at 500 s:
         // vLLM's clock and the deadline start now.
         let faulted = world(vec![unhealthy(), dead(), healthy()]);
-        decide(&faulted, &state, &mut incident, &p, t0 + 500 * S);
+        decide_now(&faulted, &state, &mut incident, &p, t0 + 500 * S);
         assert_eq!(incident.faulted_at(), Some(t0 + 500 * S));
-        let before = decide(&faulted, &state, &mut incident, &p, t0 + 609 * S);
+        let before = decide_now(&faulted, &state, &mut incident, &p, t0 + 609 * S);
         assert!(!matches!(before, Decision::Escalate(_)), "{before:?}");
-        let after = decide(&faulted, &state, &mut incident, &p, t0 + 610 * S);
+        let after = decide_now(&faulted, &state, &mut incident, &p, t0 + 610 * S);
         assert!(
             matches!(after, Decision::Escalate(ref why) if why.contains("deadline")),
             "{after:?}"
@@ -1399,28 +1429,28 @@ mod tests {
         // `dead` (vLLM's on_fault, then on_executor_failed), while the
         // survivors still answer healthy.
         let diagnosing = world(vec![healthy(), report(EngineStatus::Diagnosing), healthy()]);
-        decide(&diagnosing, &state, &mut incident, &p, t0);
+        decide_now(&diagnosing, &state, &mut incident, &p, t0);
         assert_eq!(incident.faulted_at(), Some(t0));
         let died = world(vec![healthy(), dead(), healthy()]);
-        decide(&died, &state, &mut incident, &p, t0 + S);
+        decide_now(&died, &state, &mut incident, &p, t0 + S);
         assert_eq!(incident.faulted_at(), None);
         // The survivors fault 30 s later: their recovery clocks start now.
         let faulted = world(vec![unhealthy(), dead(), unhealthy()]);
-        decide(&faulted, &state, &mut incident, &p, t0 + 30 * S);
+        decide_now(&faulted, &state, &mut incident, &p, t0 + 30 * S);
         assert_eq!(incident.faulted_at(), Some(t0 + 30 * S));
         let scale_down = Decision::ScaleDown {
             removed: vec![1],
             store: None,
         };
         assert_eq!(
-            decide(&faulted, &state, &mut incident, &p, t0 + 110 * S),
+            decide_now(&faulted, &state, &mut incident, &p, t0 + 110 * S),
             scale_down
         );
         assert_eq!(
-            decide(&faulted, &state, &mut incident, &p, t0 + 139 * S),
+            decide_now(&faulted, &state, &mut incident, &p, t0 + 139 * S),
             scale_down
         );
-        let after = decide(&faulted, &state, &mut incident, &p, t0 + 140 * S);
+        let after = decide_now(&faulted, &state, &mut incident, &p, t0 + 140 * S);
         assert!(
             matches!(after, Decision::Escalate(ref why) if why.contains("recovery deadline")),
             "{after:?}"
@@ -1436,22 +1466,22 @@ mod tests {
         // Rank 1 reports `diagnosing` first, rank 0 faults 5 s later, and
         // then rank 1 reports `dead`.
         let diagnosing = world(vec![healthy(), report(EngineStatus::Diagnosing), healthy()]);
-        decide(&diagnosing, &state, &mut incident, &p, t0);
+        decide_now(&diagnosing, &state, &mut incident, &p, t0);
         let faulted = world(vec![
             unhealthy(),
             report(EngineStatus::Diagnosing),
             healthy(),
         ]);
-        decide(&faulted, &state, &mut incident, &p, t0 + 5 * S);
+        decide_now(&faulted, &state, &mut incident, &p, t0 + 5 * S);
         assert_eq!(incident.faulted_at(), Some(t0));
         let died = world(vec![unhealthy(), dead(), healthy()]);
-        decide(&died, &state, &mut incident, &p, t0 + 6 * S);
+        decide_now(&died, &state, &mut incident, &p, t0 + 6 * S);
         // The deadline runs from rank 0's fault: neither from rank 1's report
         // nor from its death.
         assert_eq!(incident.faulted_at(), Some(t0 + 5 * S));
-        let before = decide(&died, &state, &mut incident, &p, t0 + 114 * S);
+        let before = decide_now(&died, &state, &mut incident, &p, t0 + 114 * S);
         assert!(!matches!(before, Decision::Escalate(_)), "{before:?}");
-        let after = decide(&died, &state, &mut incident, &p, t0 + 115 * S);
+        let after = decide_now(&died, &state, &mut incident, &p, t0 + 115 * S);
         assert!(
             matches!(after, Decision::Escalate(ref why) if why.contains("recovery deadline")),
             "{after:?}"
@@ -1467,7 +1497,7 @@ mod tests {
             report(EngineStatus::Unknown("paused".to_string())),
         ]);
         let mut incident = Incident::new(t0);
-        let decision = decide(&obs, &store(3), &mut incident, &policy(), t0 + 5 * S);
+        let decision = decide_now(&obs, &store(3), &mut incident, &policy(), t0 + 5 * S);
         assert!(
             matches!(decision, Decision::Wait(ref why) if why.contains("1 (diagnosing)") && why.contains("paused")),
             "{decision:?}"
@@ -1480,7 +1510,7 @@ mod tests {
         let busy = after_round(ID, EngineStatus::Unhealthy, Some(FtState::Recovering));
         let obs = world(vec![busy.clone(), unhealthy(), healthy()]);
         let mut incident = Incident::new(t0);
-        let decision = decide(&obs, &store(3), &mut incident, &policy(), t0 + 5 * S);
+        let decision = decide_now(&obs, &store(3), &mut incident, &policy(), t0 + 5 * S);
         assert!(
             matches!(decision, Decision::Wait(ref why) if why.contains("in flight")),
             "{decision:?}"
@@ -1490,13 +1520,13 @@ mod tests {
         // the grace does not cut it short: the deadline bounds it.
         let partial = world(vec![busy, unhealthy(), unreachable(t0)]);
         let mut incident = Incident::new(t0);
-        let decision = decide(&partial, &store(3), &mut incident, &policy(), t0 + 50 * S);
+        let decision = decide_now(&partial, &store(3), &mut incident, &policy(), t0 + 50 * S);
         assert!(
             matches!(decision, Decision::Wait(ref why) if why.contains("in flight")),
             "{decision:?}"
         );
         // The deadline ends that wait while the recovery is still in flight.
-        let late = decide(&partial, &store(3), &mut incident, &policy(), t0 + 160 * S);
+        let late = decide_now(&partial, &store(3), &mut incident, &policy(), t0 + 160 * S);
         assert!(
             matches!(late, Decision::Escalate(ref why) if why.contains("recovery deadline") && why.contains("in flight")),
             "{late:?}"
@@ -1513,7 +1543,7 @@ mod tests {
         // while rank 2 is out of reach: the deadline starts at 50 s.
         let busy = after_round(ID, EngineStatus::Unhealthy, Some(FtState::Recovering));
         let partial = world(vec![busy, unhealthy(), unreachable(t0)]);
-        let decision = decide(&partial, &state, &mut incident, &p, t0 + 50 * S);
+        let decision = decide_now(&partial, &state, &mut incident, &p, t0 + 50 * S);
         assert!(
             matches!(decision, Decision::Wait(ref why) if why.contains("in flight")),
             "{decision:?}"
@@ -1525,13 +1555,13 @@ mod tests {
         // out.
         let over = world(vec![healthy(), healthy(), unreachable(t0)]);
         for at in [100, 160, 400] {
-            let decision = decide(&over, &state, &mut incident, &p, t0 + at * S);
+            let decision = decide_now(&over, &state, &mut incident, &p, t0 + at * S);
             assert_eq!(decision, Decision::Wake(vec![0, 1]), "at {at}");
             assert_eq!(incident.faulted_at(), None, "at {at}");
         }
         // Between wakes it waits, and says why.
         incident.record_wakes(&[0, 1], t0 + 400 * S);
-        let quiet = decide(&over, &state, &mut incident, &p, t0 + 401 * S);
+        let quiet = decide_now(&over, &state, &mut incident, &p, t0 + 401 * S);
         assert!(
             matches!(quiet, Decision::Wait(ref why) if why.contains("which is no fault report")),
             "{quiet:?}"
@@ -1539,7 +1569,7 @@ mod tests {
         // A new fault starts the deadline again, and rank 2, unreachable far
         // past the grace, cannot be proven dead: escalate at once.
         let again = world(vec![unhealthy(), unhealthy(), unreachable(t0)]);
-        let decision = decide(&again, &state, &mut incident, &p, t0 + 402 * S);
+        let decision = decide_now(&again, &state, &mut incident, &p, t0 + 402 * S);
         assert!(
             matches!(decision, Decision::Escalate(ref why) if why.contains("cannot be proven dead") && !why.contains("recovery deadline")),
             "{decision:?}"
@@ -1554,7 +1584,7 @@ mod tests {
         let state = store(2);
         let mut incident = Incident::new(t0);
         // Rank 0 faults at 30 s while rank 1, hung, still answers healthy.
-        decide(
+        decide_now(
             &world(vec![unhealthy(), healthy()]),
             &state,
             &mut incident,
@@ -1565,16 +1595,16 @@ mod tests {
         // One status poll of rank 0 fails. Its fault has not cleared: inside
         // vLLM it still waits, and its own 120 s clock still runs.
         let blip = world(vec![unreachable(t0 + 100 * S), healthy()]);
-        let decision = decide(&blip, &state, &mut incident, &p, t0 + 102 * S);
+        let decision = decide_now(&blip, &state, &mut incident, &p, t0 + 102 * S);
         assert!(!matches!(decision, Decision::Escalate(_)), "{decision:?}");
         assert_eq!(incident.faulted_at(), Some(t0 + 30 * S));
         // Every poll fails for one step: still not cleared.
         let dark = world(vec![unreachable(t0 + 103 * S), unreachable(t0 + 103 * S)]);
-        decide(&dark, &state, &mut incident, &p, t0 + 104 * S);
+        decide_now(&dark, &state, &mut incident, &p, t0 + 104 * S);
         assert_eq!(incident.faulted_at(), Some(t0 + 30 * S));
         // The deadline still ends it 110 s after the fault, before vLLM's own
         // exit at 120 s.
-        let late = decide(&blip, &state, &mut incident, &p, t0 + 140 * S);
+        let late = decide_now(&blip, &state, &mut incident, &p, t0 + 140 * S);
         assert!(
             matches!(late, Decision::Escalate(ref why) if why.contains("recovery deadline")),
             "{late:?}"
@@ -1591,7 +1621,7 @@ mod tests {
         };
         let state = store(3);
         let mut incident = Incident::new(t0);
-        decide(
+        decide_now(
             &world(vec![unhealthy(), dead(), healthy()]),
             &state,
             &mut incident,
@@ -1602,15 +1632,15 @@ mod tests {
         // Rank 0 answers healthy again while rank 2 is out of reach. Rank 1
         // reported dead, so the deadline keeps running.
         let quiet = world(vec![healthy(), dead(), unreachable(t0 + 6 * S)]);
-        let decision = decide(&quiet, &state, &mut incident, &p, t0 + 8 * S);
+        let decision = decide_now(&quiet, &state, &mut incident, &p, t0 + 8 * S);
         assert!(
             matches!(decision, Decision::Wait(ref why) if why.contains("earlier survivor fault")),
             "{decision:?}"
         );
         assert_eq!(incident.faulted_at(), Some(t0 + 5 * S));
-        let before = decide(&quiet, &state, &mut incident, &p, t0 + 114 * S);
+        let before = decide_now(&quiet, &state, &mut incident, &p, t0 + 114 * S);
         assert!(!matches!(before, Decision::Escalate(_)), "{before:?}");
-        let after = decide(&quiet, &state, &mut incident, &p, t0 + 115 * S);
+        let after = decide_now(&quiet, &state, &mut incident, &p, t0 + 115 * S);
         assert!(
             matches!(after, Decision::Escalate(ref why) if why.contains("recovery deadline") && why.contains("earlier survivor fault")),
             "{after:?}"
@@ -1622,7 +1652,7 @@ mod tests {
         let t0 = Instant::now();
         let p = policy();
         let mut incident = Incident::new(t0);
-        let none = decide(
+        let none = decide_now(
             &world(vec![dead(), dead()]),
             &store(2),
             &mut incident,
@@ -1634,17 +1664,17 @@ mod tests {
         let obs = world(vec![unhealthy(), unhealthy()]);
         let mut incident = Incident::new(t0);
         assert_eq!(
-            decide(&obs, &store(2), &mut incident, &p, t0),
+            decide_now(&obs, &store(2), &mut incident, &p, t0),
             Decision::Retry { store: None }
         );
-        let late = decide(&obs, &store(2), &mut incident, &p, t0 + 110 * S);
+        let late = decide_now(&obs, &store(2), &mut incident, &p, t0 + 110 * S);
         assert!(matches!(late, Decision::Escalate(ref why) if why.contains("deadline")));
 
         let mut incident = Incident::new(t0);
         for _ in 0..3 {
             incident.record_round([0, 1]);
         }
-        let spent = decide(&obs, &store(2), &mut incident, &p, t0 + S);
+        let spent = decide_now(&obs, &store(2), &mut incident, &p, t0 + S);
         assert!(matches!(spent, Decision::Escalate(ref why) if why.contains("budget")));
     }
 
@@ -1665,7 +1695,7 @@ mod tests {
                 incident.record_round([0, 1, 2]);
             }
             // With a round left, the controller waits or wakes.
-            let waits = decide(&obs, &store(3), &mut incident, &p, t0 + 5 * S);
+            let waits = decide_now(&obs, &store(3), &mut incident, &p, t0 + 5 * S);
             assert!(
                 matches!(waits, Decision::Wait(_) | Decision::Wake(_)),
                 "{label}: {waits:?}"
@@ -1673,7 +1703,7 @@ mod tests {
             // With none left, only an escalation can end the incident, so it
             // comes at once instead of at the recovery deadline.
             incident.record_round([0, 1, 2]);
-            let spent = decide(&obs, &store(3), &mut incident, &p, t0 + 5 * S);
+            let spent = decide_now(&obs, &store(3), &mut incident, &p, t0 + 5 * S);
             assert!(
                 matches!(spent, Decision::Escalate(ref why) if why.starts_with("round budget of 3 exhausted")),
                 "{label}: {spent:?}"
@@ -1687,7 +1717,7 @@ mod tests {
         let obs = world(vec![unreachable(t0); 3]);
         let mut incident = Incident::new(t0);
         for at in [0, 10, 110, 1000] {
-            let decision = decide(&obs, &store(3), &mut incident, &policy(), t0 + at * S);
+            let decision = decide_now(&obs, &store(3), &mut incident, &policy(), t0 + at * S);
             assert!(
                 matches!(decision, Decision::Wait(ref why) if why.contains("[0, 1, 2]")),
                 "at {at}: {decision:?}"
@@ -1706,12 +1736,12 @@ mod tests {
         let obs = world(vec![busy, unhealthy(), unreachable(t0)]);
         let mut incident = Incident::new(t0);
         incident.record_round([0, 1, 2]);
-        let early = decide(&obs, &store(3), &mut incident, &policy(), t0 + 9 * S);
+        let early = decide_now(&obs, &store(3), &mut incident, &policy(), t0 + 9 * S);
         assert!(
             matches!(early, Decision::Wait(ref why) if why.contains("in flight")),
             "{early:?}"
         );
-        let late = decide(&obs, &store(3), &mut incident, &policy(), t0 + 10 * S);
+        let late = decide_now(&obs, &store(3), &mut incident, &policy(), t0 + 10 * S);
         assert!(
             matches!(late, Decision::Escalate(ref why) if why.contains("ranks [2]") && why.contains("cannot be proven dead")),
             "{late:?}"
@@ -1721,7 +1751,7 @@ mod tests {
         let gone = world(vec![unreachable(t0); 3]);
         let mut incident = Incident::new(t0);
         incident.record_round([0, 1, 2]);
-        let decision = decide(&gone, &store(3), &mut incident, &policy(), t0 + 10 * S);
+        let decision = decide_now(&gone, &store(3), &mut incident, &policy(), t0 + 10 * S);
         assert!(
             matches!(decision, Decision::Escalate(ref why) if why.contains("ranks [0, 1, 2]")),
             "{decision:?}"
@@ -1734,7 +1764,7 @@ mod tests {
         let mut incident = Incident::new(t0);
         incident.record_round([0, 1, 3]);
         let obs = world(vec![unhealthy(), dead(), dead(), unhealthy()]);
-        let decision = decide(&obs, &store(4), &mut incident, &policy(), t0 + S);
+        let decision = decide_now(&obs, &store(4), &mut incident, &policy(), t0 + S);
         assert!(
             matches!(decision, Decision::Escalate(ref why) if why.contains("rank 1")),
             "{decision:?}"
@@ -1747,19 +1777,19 @@ mod tests {
         let mut incident = Incident::new(t0);
         let first = world(vec![unhealthy(), dead(), healthy()]);
         assert!(matches!(
-            decide(&first, &store(3), &mut incident, &policy(), t0),
+            decide_now(&first, &store(3), &mut incident, &policy(), t0),
             Decision::Wait(_)
         ));
         assert_eq!(incident.dead().get(&1), Some(&DeadCause::Reported));
         // Gone for good is consistent...
         let gone = world(vec![unhealthy(), unreachable(t0), healthy()]);
         assert!(matches!(
-            decide(&gone, &store(3), &mut incident, &policy(), t0 + S),
+            decide_now(&gone, &store(3), &mut incident, &policy(), t0 + S),
             Decision::Wait(_)
         ));
         // ...a restarted process is not, even before any round.
         let back = world(vec![unhealthy(), healthy(), healthy()]);
-        let decision = decide(&back, &store(3), &mut incident, &policy(), t0 + S);
+        let decision = decide_now(&back, &store(3), &mut incident, &policy(), t0 + S);
         assert!(
             matches!(decision, Decision::Escalate(ref why) if why.contains("conflicting")),
             "{decision:?}"
@@ -1772,13 +1802,13 @@ mod tests {
         let mut incident = Incident::new(t0);
         let reported = world(vec![healthy(), dead(), healthy()]);
         assert!(matches!(
-            decide(&reported, &store(3), &mut incident, &policy(), t0),
+            decide_now(&reported, &store(3), &mut incident, &policy(), t0),
             Decision::Wait(_)
         ));
         // Its front end exits; long after the grace the survivors fault.
         let gone = world(vec![unhealthy(), unreachable(t0 + S), unhealthy()]);
         assert_eq!(
-            decide(&gone, &store(3), &mut incident, &policy(), t0 + 30 * S),
+            decide_now(&gone, &store(3), &mut incident, &policy(), t0 + 30 * S),
             Decision::ScaleDown {
                 removed: vec![1],
                 store: None
@@ -1794,12 +1824,12 @@ mod tests {
         // see: no survivor answers.
         let obs = world(vec![dead(), unreachable(t0), unreachable(t0)]);
         let mut incident = Incident::new(t0);
-        let early = decide(&obs, &store(3), &mut incident, &policy(), t0 + 9 * S);
+        let early = decide_now(&obs, &store(3), &mut incident, &policy(), t0 + 9 * S);
         assert!(
             matches!(early, Decision::Wait(ref why) if why.contains("[1, 2]")),
             "{early:?}"
         );
-        let late = decide(&obs, &store(3), &mut incident, &policy(), t0 + 10 * S);
+        let late = decide_now(&obs, &store(3), &mut incident, &policy(), t0 + 10 * S);
         assert!(
             matches!(late, Decision::Escalate(ref why) if why.contains("ranks [1, 2]") && why.contains("cannot be proven dead")),
             "{late:?}"
@@ -1813,7 +1843,7 @@ mod tests {
         let mut incident = Incident::new(t0);
         for second in 0..=200u64 {
             let now = t0 + Duration::from_secs(second);
-            match decide(&obs, &store(4), &mut incident, &policy(), now) {
+            match decide_now(&obs, &store(4), &mut incident, &policy(), now) {
                 Decision::Wake(ranks) => incident.record_wakes(&ranks, now),
                 Decision::Wait(_) => {}
                 other => panic!("at {second} s: {other:?}"),
@@ -1829,7 +1859,7 @@ mod tests {
         state.next_port = u32::from(u16::MAX) + 1;
         let obs = world(vec![dead(), unhealthy()]);
         let mut incident = Incident::new(t0);
-        let decision = decide(&obs, &state, &mut incident, &policy(), t0);
+        let decision = decide_now(&obs, &state, &mut incident, &policy(), t0);
         assert!(matches!(decision, Decision::Escalate(ref why) if why.contains("port range")));
     }
 
@@ -1842,7 +1872,7 @@ mod tests {
         let idle = world(vec![healthy(), healthy(), dead(), healthy()]);
         let mut incident = Incident::new(t0);
         assert_eq!(
-            decide(&idle, &store(4), &mut incident, &pausing(), t0),
+            decide_now(&idle, &store(4), &mut incident, &pausing(), t0),
             Decision::Pause(vec![0, 1, 3])
         );
         // A survivor's own `diagnosing` or `unhealthy` is a trigger too.
@@ -1850,17 +1880,17 @@ mod tests {
             let obs = world(vec![faulted, healthy()]);
             let mut incident = Incident::new(t0);
             assert_eq!(
-                decide(&obs, &store(2), &mut incident, &pausing(), t0),
+                decide_now(&obs, &store(2), &mut incident, &pausing(), t0),
                 Decision::Pause(vec![1]),
                 "{label}"
             );
         }
         // Without the option the idle world waits, then gets the usual wakes.
         let mut incident = Incident::new(t0);
-        let early = decide(&idle, &store(4), &mut incident, &policy(), t0);
+        let early = decide_now(&idle, &store(4), &mut incident, &policy(), t0);
         assert!(matches!(early, Decision::Wait(_)), "{early:?}");
         assert_eq!(
-            decide(&idle, &store(4), &mut incident, &policy(), t0 + 2 * S),
+            decide_now(&idle, &store(4), &mut incident, &policy(), t0 + 2 * S),
             Decision::Wake(vec![0, 1, 3])
         );
     }
@@ -1877,7 +1907,7 @@ mod tests {
         let mut wakes = Vec::new();
         for second in 0..=1000u64 {
             let now = t0 + Duration::from_secs(second);
-            match decide(&lost, &state, &mut incident, &p, now) {
+            match decide_now(&lost, &state, &mut incident, &p, now) {
                 Decision::Wake(ranks) => {
                     assert_eq!(ranks, [0, 2]);
                     incident.record_wakes(&ranks, now);
@@ -1899,7 +1929,7 @@ mod tests {
         let mut incident = Incident::new(t0);
         for second in 0..=100u64 {
             let now = t0 + Duration::from_secs(second);
-            match decide(&odd, &state, &mut incident, &p, now) {
+            match decide_now(&odd, &state, &mut incident, &p, now) {
                 Decision::Wake(ranks) => incident.record_wakes(&ranks, now),
                 Decision::Wait(_) => {}
                 other => panic!("at {second} s: {other:?}"),
@@ -1911,16 +1941,16 @@ mod tests {
         // answers again, the pause goes out.
         let mixed = world(vec![healthy(), dead(), unreachable(t0), healthy()]);
         let mut incident = Incident::new(t0);
-        let wait = decide(&mixed, &store(4), &mut incident, &p, t0);
+        let wait = decide_now(&mixed, &store(4), &mut incident, &p, t0);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         assert_eq!(
-            decide(&mixed, &store(4), &mut incident, &p, t0 + 2 * S),
+            decide_now(&mixed, &store(4), &mut incident, &p, t0 + 2 * S),
             Decision::Wake(vec![0, 3])
         );
         incident.record_wakes(&[0, 3], t0 + 2 * S);
         let back = world(vec![healthy(), dead(), healthy(), healthy()]);
         assert_eq!(
-            decide(&back, &store(4), &mut incident, &p, t0 + 3 * S),
+            decide_now(&back, &store(4), &mut incident, &p, t0 + 3 * S),
             Decision::Pause(vec![0, 2, 3])
         );
     }
@@ -1932,10 +1962,10 @@ mod tests {
         let first = world(vec![unhealthy(), healthy(), healthy()]);
         let mut incident = Incident::new(t0);
         assert_eq!(
-            decide(&first, &state, &mut incident, &pausing(), t0),
+            decide_now(&first, &state, &mut incident, &pausing(), t0),
             Decision::Pause(vec![1, 2])
         );
-        incident.record_pauses(&[1, 2], &[2], t0);
+        incident.record_pauses(&[1, 2], &[2], &[], t0);
         // Rank 1 took its pause. Rank 2's front end refused it (HTTP 400), so
         // the host turns pauses off for the rest of its run. Rank 2 gets the
         // usual wakes, the first `wake_after` after the incident started, and
@@ -1944,7 +1974,7 @@ mod tests {
         let mut wakes = Vec::new();
         for second in 1..=60u64 {
             let now = t0 + Duration::from_secs(second);
-            match decide(&mixed, &state, &mut incident, &policy(), now) {
+            match decide_now(&mixed, &state, &mut incident, &policy(), now) {
                 Decision::Wake(ranks) => {
                     assert_eq!(ranks, [2]);
                     incident.record_wakes(&ranks, now);
@@ -1960,7 +1990,7 @@ mod tests {
         let later = t0 + 100 * S;
         let mut incident = Incident::new(later);
         assert_eq!(
-            decide(&mixed, &state, &mut incident, &pausing(), later),
+            decide_now(&mixed, &state, &mut incident, &pausing(), later),
             Decision::Pause(vec![2])
         );
     }
@@ -1978,10 +2008,10 @@ mod tests {
         // One poll every 0.5 s for 40 s; `half` counts half seconds.
         for half in 0..=80u32 {
             let now = t0 + half * S / 2;
-            match decide(&obs, &state, &mut incident, &p, now) {
+            match decide_now(&obs, &state, &mut incident, &p, now) {
                 Decision::Pause(ranks) => {
                     assert_eq!(ranks, [1]);
-                    incident.record_pauses(&ranks, &[], now);
+                    incident.record_pauses(&ranks, &[], &[], now);
                     pauses.push(half);
                 }
                 Decision::Wake(ranks) => {
@@ -2009,15 +2039,15 @@ mod tests {
         let idle = world(vec![healthy(), healthy(), dead()]);
         let mut incident = Incident::new(t0);
         assert_eq!(
-            decide(&idle, &state, &mut incident, &p, t0),
+            decide_now(&idle, &state, &mut incident, &p, t0),
             Decision::Pause(vec![0, 1])
         );
-        incident.record_pauses(&[0, 1], &[], t0);
+        incident.record_pauses(&[0, 1], &[], &[], t0);
         // The pauses show at once as `diagnosing`. That is no fault yet:
         // vLLM's own clock starts only after the rank reports `unhealthy`,
         // and so does the recovery deadline.
         let stopping = world(vec![diagnosing(), diagnosing(), dead()]);
-        let wait = decide(&stopping, &state, &mut incident, &p, t0 + S);
+        let wait = decide_now(&stopping, &state, &mut incident, &p, t0 + S);
         assert!(
             matches!(wait, Decision::Wait(ref why) if why.contains("0 (diagnosing)")),
             "{wait:?}"
@@ -2031,17 +2061,17 @@ mod tests {
             store: None,
         };
         assert_eq!(
-            decide(&paused, &state, &mut incident, &p, t0 + 2 * S),
+            decide_now(&paused, &state, &mut incident, &p, t0 + 2 * S),
             scale_down
         );
         assert_eq!(incident.faulted_at(), Some(t0 + 2 * S));
         assert_eq!(incident.rounds_sent(), 0);
         // The deadline runs from that `unhealthy`.
         assert_eq!(
-            decide(&paused, &state, &mut incident, &p, t0 + 111 * S),
+            decide_now(&paused, &state, &mut incident, &p, t0 + 111 * S),
             scale_down
         );
-        let late = decide(&paused, &state, &mut incident, &p, t0 + 112 * S);
+        let late = decide_now(&paused, &state, &mut incident, &p, t0 + 112 * S);
         assert!(
             matches!(late, Decision::Escalate(ref why) if why.contains("recovery deadline")),
             "{late:?}"
@@ -2050,10 +2080,10 @@ mod tests {
         // A paused rank that then reports dead is scaled down with the
         // others: a pause is no round, so this is no death after a round.
         let mut incident = Incident::new(t0);
-        incident.record_pauses(&[0, 1], &[], t0);
+        incident.record_pauses(&[0, 1], &[], &[], t0);
         let died = world(vec![unhealthy(), dead(), dead()]);
         assert_eq!(
-            decide(&died, &state, &mut incident, &p, t0 + S),
+            decide_now(&died, &state, &mut incident, &p, t0 + S),
             Decision::ScaleDown {
                 removed: vec![1, 2],
                 store: None
@@ -2071,10 +2101,10 @@ mod tests {
         // get a pause.
         let idle = world(vec![healthy(), dead(), healthy()]);
         assert_eq!(
-            decide(&idle, &state, &mut incident, &p, t0),
+            decide_now(&idle, &state, &mut incident, &p, t0),
             Decision::Pause(vec![0, 2])
         );
-        incident.record_pauses(&[0, 2], &[], t0);
+        incident.record_pauses(&[0, 2], &[], &[], t0);
         // Both are busy: the pause cannot end the step that hangs on the dead
         // peer, so they report `diagnosing` until it ends. Then rank 2's
         // front end stops answering. Rank 0's `diagnosing` is still vLLM's
@@ -2082,12 +2112,12 @@ mod tests {
         // with any other fault report, although no deadline runs yet.
         let lost_at = t0 + S;
         let lost = world(vec![diagnosing(), dead(), unreachable(lost_at)]);
-        let wait = decide(&lost, &state, &mut incident, &p, lost_at + 9 * S);
+        let wait = decide_now(&lost, &state, &mut incident, &p, lost_at + 9 * S);
         assert!(
             matches!(wait, Decision::Wait(ref why) if why.contains("ranks [2] are unreachable; escalating")),
             "{wait:?}"
         );
-        let gone = decide(&lost, &state, &mut incident, &p, lost_at + 10 * S);
+        let gone = decide_now(&lost, &state, &mut incident, &p, lost_at + 10 * S);
         assert!(
             matches!(gone, Decision::Escalate(ref why) if why.contains("cannot be proven dead")),
             "{gone:?}"
@@ -2106,17 +2136,17 @@ mod tests {
         let stopping = world(vec![diagnosing(), diagnosing(), dead(), diagnosing()]);
         let mut incident = Incident::new(t0);
         assert_eq!(
-            decide(&idle, &state, &mut incident, &p, t0),
+            decide_now(&idle, &state, &mut incident, &p, t0),
             Decision::Pause(vec![0, 1, 3])
         );
         // Rank 0's front end accepted its pause, and rank 3's pause got no
         // answer: either pause may have stopped its rank. Rank 1's front end
         // declined its pause (HTTP 4xx).
-        incident.record_pauses(&[0, 1, 3], &[1], t0);
+        incident.record_pauses(&[0, 1, 3], &[1], &[3], t0);
         assert!(incident.paused(0) && !incident.paused(1) && incident.paused(3));
         // All three report `diagnosing`. Only rank 1's is surely its own
         // fault report, and it starts the deadline.
-        let wait = decide(&stopping, &state, &mut incident, &p, t0 + S);
+        let wait = decide_now(&stopping, &state, &mut incident, &p, t0 + S);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         assert_eq!(incident.faulted_at(), Some(t0 + S));
 
@@ -2124,12 +2154,12 @@ mod tests {
         // own fault report.
         let mut incident = Incident::new(t0);
         assert_eq!(
-            decide(&idle, &state, &mut incident, &p, t0),
+            decide_now(&idle, &state, &mut incident, &p, t0),
             Decision::Pause(vec![0, 1, 3])
         );
-        incident.record_pauses(&[0, 1, 3], &[0, 1, 3], t0);
+        incident.record_pauses(&[0, 1, 3], &[0, 1, 3], &[], t0);
         assert!([0, 1, 3].iter().all(|&rank| !incident.paused(rank)));
-        let wait = decide(&stopping, &state, &mut incident, &p, t0 + S);
+        let wait = decide_now(&stopping, &state, &mut incident, &p, t0 + S);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         assert_eq!(incident.faulted_at(), Some(t0 + S));
     }
@@ -2142,27 +2172,34 @@ mod tests {
         let mut incident = Incident::new(t0);
         let idle = world(vec![healthy(), dead(), healthy()]);
         assert_eq!(
-            decide(&idle, &state, &mut incident, &p, t0),
+            decide_now(&idle, &state, &mut incident, &p, t0),
             Decision::Pause(vec![0, 2])
         );
         // Both front ends accept their pause (HTTP 202).
-        incident.record_pauses(&[0, 2], &[], t0);
+        incident.record_pauses(&[0, 2], &[], &[], t0);
         // Rank 0's front end still answers `healthy`, on polls sent too soon
         // to show the pause, so rank 0 gets a second pause. Its front end
         // declines that one (HTTP 4xx, such as a 429 from a gateway).
         let stale = world(vec![healthy(), dead(), diagnosing()]);
-        let wait = decide(&stale, &state, &mut incident, &p, t0 + 3 * S / 2);
+        let wait = decide_now(&stale, &state, &mut incident, &p, t0 + 3 * S / 2);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         assert_eq!(
-            decide(&stale, &state, &mut incident, &p, t0 + 2 * S),
+            decide(
+                &stale,
+                &state,
+                &mut incident,
+                &p,
+                t0 + 3 * S / 2,
+                t0 + 2 * S
+            ),
             Decision::Pause(vec![0])
         );
-        incident.record_pauses(&[0], &[0], t0 + 2 * S);
+        incident.record_pauses(&[0], &[0], &[], t0 + 2 * S);
         assert!(incident.paused(0));
         // The first pause took. Rank 0's `diagnosing` comes from it, so it
         // starts no deadline.
         let stopping = world(vec![diagnosing(), dead(), diagnosing()]);
-        let wait = decide(&stopping, &state, &mut incident, &p, t0 + 5 * S / 2);
+        let wait = decide_now(&stopping, &state, &mut incident, &p, t0 + 5 * S / 2);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         assert_eq!(incident.faulted_at(), None);
     }
@@ -2175,15 +2212,16 @@ mod tests {
         let idle = world(vec![healthy(), healthy(), dead(), healthy()]);
         let mut incident = Incident::new(t0);
         assert_eq!(
-            decide(&idle, &state, &mut incident, &p, t0),
+            decide_now(&idle, &state, &mut incident, &p, t0),
             Decision::Pause(vec![0, 1, 3])
         );
-        incident.record_pauses(&[0, 1, 3], &[], t0);
-        // The next poll ends late: rank 3's front end stopped answering, and
-        // its status call timed out. Rank 0 answered at once, before its
-        // engine told its front end about the pause, so its `healthy` shows
-        // nothing, although the poll ended `wake_after` (2 s) after the
-        // pause. With a rank unreachable, rank 0 gets a wake, not a pause.
+        incident.record_pauses(&[0, 1, 3], &[], &[], t0);
+        // The next poll, sent at 0.5 s, ends late: rank 3's front end stopped
+        // answering, and its status call timed out. Rank 0 answered at once,
+        // before its engine told its front end about the pause, so its
+        // `healthy` shows nothing, although the poll ended `wake_after` (2 s)
+        // after the pause. With a rank unreachable, rank 0 gets a wake, not a
+        // pause.
         let late = world(vec![
             healthy(),
             diagnosing(),
@@ -2192,7 +2230,7 @@ mod tests {
         ]);
         let at = t0 + 5 * S / 2;
         assert_eq!(
-            decide(&late, &state, &mut incident, &p, at),
+            decide(&late, &state, &mut incident, &p, t0 + S / 2, at),
             Decision::Wake(vec![0])
         );
         incident.record_wakes(&[0], at);
@@ -2206,19 +2244,94 @@ mod tests {
             dead(),
             unreachable(t0 + S / 2),
         ]);
-        let wait = decide(&stopping, &state, &mut took, &p, at + S);
+        let wait = decide_now(&stopping, &state, &mut took, &p, at + S);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         assert_eq!(took.faulted_at(), None);
 
         // The pause missed: the next poll, sent `wake_after` after the pause,
         // still finds rank 0 healthy. From then on its `diagnosing` is its
         // own fault report and starts the deadline.
-        let wait = decide(&late, &state, &mut incident, &p, at + S);
+        let wait = decide_now(&late, &state, &mut incident, &p, at + S);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         assert!(!incident.paused(0));
-        let wait = decide(&stopping, &state, &mut incident, &p, at + 2 * S);
+        let wait = decide_now(&stopping, &state, &mut incident, &p, at + 2 * S);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         assert_eq!(incident.faulted_at(), Some(at + 2 * S));
+    }
+
+    #[test]
+    fn a_slow_poll_counts_from_when_it_was_sent_not_from_the_last_decision() {
+        // Polls every 3 s. Rank 0's front end answers its pause with 202 at
+        // 0.1 s, but its engine never pauses.
+        let t0 = Instant::now();
+        let p = pausing();
+        let state = store(3);
+        let mut incident = Incident::new(t0);
+        let idle = world(vec![healthy(), dead(), healthy()]);
+        assert_eq!(
+            decide_now(&idle, &state, &mut incident, &p, t0),
+            Decision::Pause(vec![0, 2])
+        );
+        incident.record_pauses(&[0, 2], &[], &[], t0 + S / 10);
+        assert!(incident.paused(0));
+        // The next poll goes out at 3 s, `wake_after` (2 s) and more after
+        // that answer, and rank 0 still answers `healthy`: the pause missed
+        // it, although the last decision came at 0 s.
+        let missed = world(vec![healthy(), dead(), diagnosing()]);
+        assert_eq!(
+            decide(
+                &missed,
+                &state,
+                &mut incident,
+                &p,
+                t0 + 3 * S,
+                t0 + 3 * S + S / 10
+            ),
+            Decision::Pause(vec![0])
+        );
+        assert!(!incident.paused(0));
+        // Its front end declines the second pause (HTTP 4xx). That leaves
+        // no pause in force, so rank 0's later `diagnosing` is its own fault
+        // report and starts the deadline.
+        incident.record_pauses(&[0], &[0], &[], t0 + 3 * S + S / 5);
+        assert!(!incident.paused(0));
+        let faulted = world(vec![diagnosing(), dead(), diagnosing()]);
+        let wait = decide_now(&faulted, &state, &mut incident, &p, t0 + 6 * S);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        assert_eq!(incident.faulted_at(), Some(t0 + 6 * S));
+    }
+
+    #[test]
+    fn a_pause_that_got_no_answer_is_not_sent_again_and_the_rank_is_woken() {
+        // Rank 0's pause gets no answer (a timeout, or a 503 from a gateway
+        // that may still deliver it). Rank 2's is answered with 202 and its
+        // engine never pauses.
+        let t0 = Instant::now();
+        let p = pausing();
+        let state = store(3);
+        let mut incident = Incident::new(t0);
+        let idle = world(vec![healthy(), dead(), healthy()]);
+        assert_eq!(
+            decide_now(&idle, &state, &mut incident, &p, t0),
+            Decision::Pause(vec![0, 2])
+        );
+        incident.record_pauses(&[0, 2], &[], &[0], t0);
+        // The unanswered pause may have arrived, so it delays rank 0's
+        // deadline as any pause does.
+        assert!(incident.paused(0) && incident.paused(2));
+        let wait = decide_now(&idle, &state, &mut incident, &p, t0 + S);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        // Both are still healthy `wake_after` later. A second pause to rank 0
+        // could reach its engine after the first one, which may arrive after
+        // the round has recovered it, so rank 0 gets a wake. Rank 2's pause
+        // was answered, so it gets another.
+        assert_eq!(
+            decide_now(&idle, &state, &mut incident, &p, t0 + 2 * S),
+            Decision::Pause(vec![2])
+        );
+        incident.record_pauses(&[2], &[], &[], t0 + 2 * S);
+        let woken = decide_now(&idle, &state, &mut incident, &p, t0 + 5 * S / 2);
+        assert_eq!(woken, Decision::Wake(vec![0]));
     }
 
     #[test]
@@ -2234,13 +2347,13 @@ mod tests {
         // The pauses' poll planned this round too: had no port been left,
         // it would have escalated instead (see below).
         assert_eq!(
-            decide(&idle, &state, &mut incident, &p, t0),
+            decide_now(&idle, &state, &mut incident, &p, t0),
             Decision::Pause(vec![0, 1, 3])
         );
-        incident.record_pauses(&[0, 1, 3], &[], t0);
+        incident.record_pauses(&[0, 1, 3], &[], &[], t0);
         let paused = world(vec![unhealthy(), unhealthy(), dead(), unhealthy()]);
         assert_eq!(
-            decide(&paused, &state, &mut incident, &p, t0 + S),
+            decide_now(&paused, &state, &mut incident, &p, t0 + S),
             Decision::ScaleDown {
                 removed: vec![2],
                 store: Some(StoreAddr {
@@ -2271,17 +2384,20 @@ mod tests {
             incident.record_round([0, 1, 2]);
         }
         let obs = world(vec![unhealthy(), healthy(), unhealthy()]);
-        escalates(decide(&obs, &state, &mut incident, &p, t0), "round budget");
+        escalates(
+            decide_now(&obs, &state, &mut incident, &p, t0),
+            "round budget",
+        );
 
         // The deadline has passed. Rank 1 was diagnosing until then, so no
         // pause was due before.
         let mut incident = Incident::new(t0);
         let before = world(vec![unhealthy(), diagnosing(), unhealthy()]);
-        let wait = decide(&before, &state, &mut incident, &p, t0);
+        let wait = decide_now(&before, &state, &mut incident, &p, t0);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         let healed = world(vec![unhealthy(), healthy(), unhealthy()]);
         escalates(
-            decide(&healed, &state, &mut incident, &p, t0 + 110 * S),
+            decide_now(&healed, &state, &mut incident, &p, t0 + 110 * S),
             "recovery deadline",
         );
 
@@ -2290,11 +2406,11 @@ mod tests {
         let mut incident = Incident::new(t0);
         let lost = world(vec![unhealthy(), unreachable(t0), healthy()]);
         assert_eq!(
-            decide(&lost, &state, &mut incident, &p, t0 + 9 * S),
+            decide_now(&lost, &state, &mut incident, &p, t0 + 9 * S),
             Decision::Wake(vec![2])
         );
         escalates(
-            decide(&lost, &state, &mut incident, &p, t0 + 10 * S),
+            decide_now(&lost, &state, &mut incident, &p, t0 + 10 * S),
             "cannot be proven dead",
         );
 
@@ -2303,7 +2419,7 @@ mod tests {
         incident.record_round([0, 1, 2]);
         let died = world(vec![unhealthy(), dead(), healthy()]);
         escalates(
-            decide(&died, &state, &mut incident, &p, t0),
+            decide_now(&died, &state, &mut incident, &p, t0),
             "died after a recovery round",
         );
 
@@ -2311,12 +2427,12 @@ mod tests {
         // `dead` answer is a trigger.
         let mut incident = Incident::new(t0);
         assert_eq!(
-            decide(&died, &state, &mut incident, &p, t0),
+            decide_now(&died, &state, &mut incident, &p, t0),
             Decision::Pause(vec![2])
         );
         let back = world(vec![unhealthy(), healthy(), healthy()]);
         escalates(
-            decide(&back, &state, &mut incident, &p, t0 + S),
+            decide_now(&back, &state, &mut incident, &p, t0 + S),
             "conflicting evidence",
         );
 
@@ -2329,18 +2445,21 @@ mod tests {
         let mut incident = Incident::new(t0);
         let host_died = world(vec![dead(), healthy(), unhealthy()]);
         escalates(
-            decide(&host_died, &used_up, &mut incident, &p, t0),
+            decide_now(&host_died, &used_up, &mut incident, &p, t0),
             "port range",
         );
         used_up.rebuilt = true;
         let mut incident = Incident::new(t0);
-        escalates(decide(&died, &used_up, &mut incident, &p, t0), "port range");
+        escalates(
+            decide_now(&died, &used_up, &mut incident, &p, t0),
+            "port range",
+        );
 
         // A recovery in flight is waited for, never paused.
         let busy = after_round(ID, EngineStatus::Unhealthy, Some(FtState::Recovering));
         let in_flight = world(vec![busy, healthy(), dead()]);
         let mut incident = Incident::new(t0);
-        let wait = decide(&in_flight, &state, &mut incident, &p, t0 + 5 * S);
+        let wait = decide_now(&in_flight, &state, &mut incident, &p, t0 + 5 * S);
         assert!(
             matches!(wait, Decision::Wait(ref why) if why.contains("in flight")),
             "{wait:?}"
@@ -2355,20 +2474,20 @@ mod tests {
         let idle = world(vec![healthy(), healthy(), dead(), healthy()]);
         let mut incident = Incident::new(t0);
         assert_eq!(
-            decide(&idle, &state, &mut incident, &p, t0),
+            decide_now(&idle, &state, &mut incident, &p, t0),
             Decision::Pause(vec![0, 1, 3])
         );
         // The pauses' answers came in 1 s late. The pause deadline still
         // counts from the poll that sent them.
-        incident.record_pauses(&[0, 1, 3], &[], t0 + S);
+        incident.record_pauses(&[0, 1, 3], &[], &[], t0 + S);
         // Busy survivors: each pause shows at once, but the steps stuck on
         // the dead peer go on. Their `diagnosing` starts no recovery
         // deadline.
         let stopping = world(vec![diagnosing(), diagnosing(), dead(), diagnosing()]);
-        let wait = decide(&stopping, &state, &mut incident, &p, t0 + 2 * S);
+        let wait = decide_now(&stopping, &state, &mut incident, &p, t0 + 2 * S);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         let mut joined = incident.clone();
-        let wait = decide(&stopping, &state, &mut incident, &p, t0 + 74 * S);
+        let wait = decide_now(&stopping, &state, &mut incident, &p, t0 + 74 * S);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         assert_eq!(incident.faulted_at(), None);
 
@@ -2381,12 +2500,12 @@ mod tests {
             store: None,
         };
         assert_eq!(
-            decide(&paused, &state, &mut joined, &p, t0 + 74 * S),
+            decide_now(&paused, &state, &mut joined, &p, t0 + 74 * S),
             scale_down
         );
         assert_eq!(joined.faulted_at(), Some(t0 + 74 * S));
         assert_eq!(
-            decide(&paused, &state, &mut joined, &p, t0 + 80 * S),
+            decide_now(&paused, &state, &mut joined, &p, t0 + 80 * S),
             scale_down
         );
 
@@ -2394,7 +2513,7 @@ mod tests {
         // their answers, the controller escalates.
         let expected = "pause deadline of 75.000s exhausted: paused survivors [0, 1, 3] have not reported unhealthy since their last pause (0 for 75.000s: diagnosing; 1 for 75.000s: diagnosing; 3 for 75.000s: diagnosing); a round needs every survivor to report unhealthy";
         assert_eq!(
-            decide(&stopping, &state, &mut incident, &p, t0 + 75 * S),
+            decide_now(&stopping, &state, &mut incident, &p, t0 + 75 * S),
             Decision::Escalate(expected.to_string())
         );
     }
@@ -2407,30 +2526,30 @@ mod tests {
         let idle = world(vec![healthy(), healthy(), dead(), healthy()]);
         let mut incident = Incident::new(t0);
         assert_eq!(
-            decide(&idle, &state, &mut incident, &p, t0),
+            decide_now(&idle, &state, &mut incident, &p, t0),
             Decision::Pause(vec![0, 1, 3])
         );
-        incident.record_pauses(&[0, 1, 3], &[], t0);
+        incident.record_pauses(&[0, 1, 3], &[], &[], t0);
         // Rank 3 does not show its pause in time, so it gets another one,
         // which restarts its pause deadline.
         let one_late = world(vec![diagnosing(), diagnosing(), dead(), healthy()]);
-        let wait = decide(&one_late, &state, &mut incident, &p, t0 + S);
+        let wait = decide_now(&one_late, &state, &mut incident, &p, t0 + S);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         assert_eq!(
-            decide(&one_late, &state, &mut incident, &p, t0 + 2 * S),
+            decide_now(&one_late, &state, &mut incident, &p, t0 + 2 * S),
             Decision::Pause(vec![3])
         );
-        incident.record_pauses(&[3], &[], t0 + 2 * S);
+        incident.record_pauses(&[3], &[], &[], t0 + 2 * S);
         let stopping = world(vec![diagnosing(), diagnosing(), dead(), diagnosing()]);
-        let wait = decide(&stopping, &state, &mut incident, &p, t0 + 3 * S);
+        let wait = decide_now(&stopping, &state, &mut incident, &p, t0 + 3 * S);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         let mut joined = incident.clone();
         let mut straggler = incident.clone();
 
         // Ranks 0 and 1 run out first; rank 3 has 2 s left.
-        let wait = decide(&stopping, &state, &mut incident, &p, t0 + 74 * S);
+        let wait = decide_now(&stopping, &state, &mut incident, &p, t0 + 74 * S);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
-        let late = decide(&stopping, &state, &mut incident, &p, t0 + 75 * S);
+        let late = decide_now(&stopping, &state, &mut incident, &p, t0 + 75 * S);
         assert!(
             matches!(late, Decision::Escalate(ref why) if why.contains("paused survivors [0, 1]") && why.contains("0 for 75.000s: diagnosing") && !why.contains("3 for")),
             "{late:?}"
@@ -2439,7 +2558,7 @@ mod tests {
         // Stragglers that report `unhealthy` in time join the round.
         let paused = world(vec![unhealthy(), unhealthy(), dead(), unhealthy()]);
         assert_eq!(
-            decide(&paused, &state, &mut joined, &p, t0 + 60 * S),
+            decide_now(&paused, &state, &mut joined, &p, t0 + 60 * S),
             Decision::ScaleDown {
                 removed: vec![2],
                 store: None
@@ -2450,12 +2569,12 @@ mod tests {
         // Rank 3 is still held by its own pause deadline, which runs out
         // first.
         let one_stuck = world(vec![unhealthy(), unhealthy(), dead(), diagnosing()]);
-        let wait = decide(&one_stuck, &state, &mut straggler, &p, t0 + 70 * S);
+        let wait = decide_now(&one_stuck, &state, &mut straggler, &p, t0 + 70 * S);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         assert_eq!(straggler.faulted_at(), Some(t0 + 70 * S));
-        let wait = decide(&one_stuck, &state, &mut straggler, &p, t0 + 76 * S);
+        let wait = decide_now(&one_stuck, &state, &mut straggler, &p, t0 + 76 * S);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
-        let late = decide(&one_stuck, &state, &mut straggler, &p, t0 + 77 * S);
+        let late = decide_now(&one_stuck, &state, &mut straggler, &p, t0 + 77 * S);
         assert!(
             matches!(late, Decision::Escalate(ref why) if why.contains("paused survivors [3]") && !why.contains("recovery deadline")),
             "{late:?}"
@@ -2471,7 +2590,7 @@ mod tests {
         let first = world(vec![diagnosing(), healthy(), healthy()]);
         let mut incident = Incident::new(t0);
         assert_eq!(
-            decide(&first, &state, &mut incident, &pausing(), t0),
+            decide_now(&first, &state, &mut incident, &pausing(), t0),
             Decision::Pause(vec![1, 2])
         );
         assert_eq!(incident.faulted_at(), Some(t0));
@@ -2479,13 +2598,13 @@ mod tests {
         // the host turns pauses off for the rest of its run. Rank 2's own
         // `diagnosing` is its fault report; rank 1's still comes from the
         // pause, and the pause deadline still bounds it.
-        incident.record_pauses(&[1, 2], &[2], t0);
+        incident.record_pauses(&[1, 2], &[2], &[], t0);
         let stopping = world(vec![unhealthy(), diagnosing(), diagnosing()]);
         for at in [S, 74 * S] {
-            let wait = decide(&stopping, &state, &mut incident, &policy(), t0 + at);
+            let wait = decide_now(&stopping, &state, &mut incident, &policy(), t0 + at);
             assert!(matches!(wait, Decision::Wait(_)), "at {at:?}: {wait:?}");
         }
-        let late = decide(&stopping, &state, &mut incident, &policy(), t0 + 75 * S);
+        let late = decide_now(&stopping, &state, &mut incident, &policy(), t0 + 75 * S);
         assert!(
             matches!(late, Decision::Escalate(ref why) if why.contains("pause deadline") && why.contains("paused survivors [1]") && !why.contains("recovery deadline")),
             "{late:?}"
@@ -2502,7 +2621,7 @@ mod tests {
         let paused_at_t0 = || {
             let mut incident = Incident::new(t0);
             assert_eq!(
-                decide(&idle, &state, &mut incident, &p, t0),
+                decide_now(&idle, &state, &mut incident, &p, t0),
                 Decision::Pause(vec![0, 1, 3])
             );
             incident
@@ -2511,12 +2630,12 @@ mod tests {
         // A dry run sends no pause: every `diagnosing` is the survivor's own
         // fault report, and only the recovery deadline runs.
         let mut incident = paused_at_t0();
-        incident.record_pauses(&[0, 1, 3], &[0, 1, 3], t0);
+        incident.record_pauses(&[0, 1, 3], &[0, 1, 3], &[], t0);
         for at in [S, 80 * S] {
-            let wait = decide(&stopping, &state, &mut incident, &p, t0 + at);
+            let wait = decide_now(&stopping, &state, &mut incident, &p, t0 + at);
             assert!(matches!(wait, Decision::Wait(_)), "at {at:?}: {wait:?}");
         }
-        let late = decide(&stopping, &state, &mut incident, &p, t0 + 111 * S);
+        let late = decide_now(&stopping, &state, &mut incident, &p, t0 + 111 * S);
         assert!(
             matches!(late, Decision::Escalate(ref why) if why.contains("recovery deadline") && !why.contains("pause deadline")),
             "{late:?}"
@@ -2525,10 +2644,10 @@ mod tests {
         // After a round every survivor is in the recovery deadline's count,
         // so a paused survivor that reports `diagnosing` again is not held.
         let mut incident = paused_at_t0();
-        incident.record_pauses(&[0, 1, 3], &[], t0);
+        incident.record_pauses(&[0, 1, 3], &[], &[], t0);
         let ready = world(vec![unhealthy(), unhealthy(), dead(), unhealthy()]);
         assert_eq!(
-            decide(&ready, &state, &mut incident, &p, t0 + S),
+            decide_now(&ready, &state, &mut incident, &p, t0 + S),
             Decision::ScaleDown {
                 removed: vec![2],
                 store: None
@@ -2536,9 +2655,9 @@ mod tests {
         );
         incident.record_round([0, 1, 3]);
         let one_stuck = world(vec![unhealthy(), unhealthy(), dead(), diagnosing()]);
-        let wait = decide(&one_stuck, &state, &mut incident, &p, t0 + 80 * S);
+        let wait = decide_now(&one_stuck, &state, &mut incident, &p, t0 + 80 * S);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
-        let late = decide(&one_stuck, &state, &mut incident, &p, t0 + 111 * S);
+        let late = decide_now(&one_stuck, &state, &mut incident, &p, t0 + 111 * S);
         assert!(
             matches!(late, Decision::Escalate(ref why) if why.contains("recovery deadline") && !why.contains("pause deadline")),
             "{late:?}"
@@ -2547,14 +2666,14 @@ mod tests {
         // A paused survivor that reports `dead` is no survivor: it is scaled
         // down with the other dead rank, not held.
         let mut incident = paused_at_t0();
-        incident.record_pauses(&[0, 1, 3], &[], t0);
+        incident.record_pauses(&[0, 1, 3], &[], &[], t0);
         let one_diagnosing = world(vec![unhealthy(), diagnosing(), dead(), unhealthy()]);
-        let wait = decide(&one_diagnosing, &state, &mut incident, &p, t0 + S);
+        let wait = decide_now(&one_diagnosing, &state, &mut incident, &p, t0 + S);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         let died = world(vec![unhealthy(), dead(), dead(), unhealthy()]);
         for at in [70 * S, 80 * S] {
             assert_eq!(
-                decide(&died, &state, &mut incident, &p, t0 + at),
+                decide_now(&died, &state, &mut incident, &p, t0 + at),
                 Decision::ScaleDown {
                     removed: vec![1, 2],
                     store: None
@@ -2567,8 +2686,8 @@ mod tests {
         // own: the recovery deadline counts it, and the pause deadline does
         // not hold the rank.
         let mut incident = paused_at_t0();
-        incident.record_pauses(&[0, 1, 3], &[], t0);
-        let wait = decide(&one_diagnosing, &state, &mut incident, &p, t0 + S);
+        incident.record_pauses(&[0, 1, 3], &[], &[], t0);
+        let wait = decide_now(&one_diagnosing, &state, &mut incident, &p, t0 + S);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         let odd = world(vec![
             unhealthy(),
@@ -2577,7 +2696,7 @@ mod tests {
             unhealthy(),
         ]);
         for at in [70 * S, 80 * S] {
-            let wait = decide(&odd, &state, &mut incident, &p, t0 + at);
+            let wait = decide_now(&odd, &state, &mut incident, &p, t0 + at);
             assert!(matches!(wait, Decision::Wait(_)), "at {at:?}: {wait:?}");
         }
         assert_eq!(incident.faulted_at(), Some(t0 + S));
@@ -2600,9 +2719,9 @@ mod tests {
             let mut wakes = Vec::new();
             for second in seconds {
                 let now = t0 + Duration::from_secs(second);
-                match decide(observations, state, incident, policy, now) {
+                match decide_now(observations, state, incident, policy, now) {
                     Decision::Pause(ranks) => {
-                        incident.record_pauses(&ranks, &[], now);
+                        incident.record_pauses(&ranks, &[], &[], now);
                         pauses.push(second);
                     }
                     Decision::Wake(ranks) => {
@@ -2627,16 +2746,16 @@ mod tests {
         // deadline ends the wait.
         let mut incident = Incident::new(t0);
         assert_eq!(
-            decide(&idle, &state, &mut incident, &p, t0),
+            decide_now(&idle, &state, &mut incident, &p, t0),
             Decision::Pause(vec![0, 1])
         );
-        incident.record_pauses(&[0, 1], &[], t0);
+        incident.record_pauses(&[0, 1], &[], &[], t0);
         let showed = world(vec![diagnosing(), healthy(), dead()]);
-        let wait = decide(&showed, &state, &mut incident, &p, t0 + S);
+        let wait = decide_now(&showed, &state, &mut incident, &p, t0 + S);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         let silent = world(vec![unreachable(t0 + 3 * S / 2), healthy(), dead()]);
         each_second(&silent, &state, &mut incident, &p, t0, 2..=74);
-        let late = decide(&silent, &state, &mut incident, &p, t0 + 75 * S);
+        let late = decide_now(&silent, &state, &mut incident, &p, t0 + 75 * S);
         assert!(
             matches!(late, Decision::Escalate(ref why) if why.contains("paused survivors [0]") && why.contains("0 for 75.000s: unreachable: connection refused")),
             "{late:?}"
@@ -2646,10 +2765,10 @@ mod tests {
         // it is not held. Lost contact alone never escalates.
         let mut incident = Incident::new(t0);
         assert_eq!(
-            decide(&idle, &state, &mut incident, &p, t0),
+            decide_now(&idle, &state, &mut incident, &p, t0),
             Decision::Pause(vec![0, 1])
         );
-        incident.record_pauses(&[0, 1], &[], t0);
+        incident.record_pauses(&[0, 1], &[], &[], t0);
         let never = world(vec![unreachable(t0 + S / 2), healthy(), dead()]);
         each_second(&never, &state, &mut incident, &p, t0, 1..=300);
         assert_eq!(incident.faulted_at(), None);
@@ -2669,17 +2788,24 @@ mod tests {
         let mut incident = Incident::new(t0);
         let idle = world(vec![healthy(), dead(), healthy()]);
         assert_eq!(
-            decide(&idle, &state, &mut incident, &p, t0),
+            decide_now(&idle, &state, &mut incident, &p, t0),
             Decision::Pause(vec![0, 2])
         );
-        incident.record_pauses(&[0, 2], &[], t0);
+        incident.record_pauses(&[0, 2], &[], &[], t0);
         // Rank 0's front end still answers `healthy`, so rank 0 gets a
         // second pause.
         let stale = world(vec![healthy(), dead(), diagnosing()]);
-        let wait = decide(&stale, &state, &mut incident, &p, t0 + 3 * S / 2);
+        let wait = decide_now(&stale, &state, &mut incident, &p, t0 + 3 * S / 2);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         assert_eq!(
-            decide(&stale, &state, &mut incident, &p, t0 + 2 * S),
+            decide(
+                &stale,
+                &state,
+                &mut incident,
+                &p,
+                t0 + 3 * S / 2,
+                t0 + 2 * S
+            ),
             Decision::Pause(vec![0])
         );
         let mut accepted = incident.clone();
@@ -2687,32 +2813,32 @@ mod tests {
 
         // Its front end declines the second pause (HTTP 4xx). The first one
         // took, so rank 0's pause deadline still counts from t0.
-        incident.record_pauses(&[0], &[0], t0 + 2 * S);
+        incident.record_pauses(&[0], &[0], &[], t0 + 2 * S);
         for at in [5 * S / 2, 74 * S] {
-            let wait = decide(&stopping, &state, &mut incident, &p, t0 + at);
+            let wait = decide_now(&stopping, &state, &mut incident, &p, t0 + at);
             assert!(matches!(wait, Decision::Wait(_)), "at {at:?}: {wait:?}");
         }
-        let late = decide(&stopping, &state, &mut incident, &p, t0 + 75 * S);
+        let late = decide_now(&stopping, &state, &mut incident, &p, t0 + 75 * S);
         assert!(
             matches!(late, Decision::Escalate(ref why) if why.contains("paused survivors [0, 2]")),
             "{late:?}"
         );
 
         // Its front end accepts the second pause, which restarts rank 0's
-        // pause deadline from the poll that sent it, 2 s later.
-        accepted.record_pauses(&[0], &[], t0 + 2 * S);
+        // pause deadline from the poll that sent it, 1.5 s later.
+        accepted.record_pauses(&[0], &[], &[], t0 + 2 * S);
         for at in [5 * S / 2, 74 * S] {
-            let wait = decide(&stopping, &state, &mut accepted, &p, t0 + at);
+            let wait = decide_now(&stopping, &state, &mut accepted, &p, t0 + at);
             assert!(matches!(wait, Decision::Wait(_)), "at {at:?}: {wait:?}");
         }
-        let late = decide(&stopping, &state, &mut accepted, &p, t0 + 75 * S);
+        let late = decide_now(&stopping, &state, &mut accepted, &p, t0 + 75 * S);
         assert!(
             matches!(late, Decision::Escalate(ref why) if why.contains("paused survivors [2]") && !why.contains("0 for")),
             "{late:?}"
         );
-        let later = decide(&stopping, &state, &mut accepted, &p, t0 + 77 * S);
+        let later = decide_now(&stopping, &state, &mut accepted, &p, t0 + 77 * S);
         assert!(
-            matches!(later, Decision::Escalate(ref why) if why.contains("paused survivors [0, 2]") && why.contains("0 for 75.000s")),
+            matches!(later, Decision::Escalate(ref why) if why.contains("paused survivors [0, 2]") && why.contains("0 for 75.500s")),
             "{later:?}"
         );
     }

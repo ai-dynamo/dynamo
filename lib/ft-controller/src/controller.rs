@@ -575,21 +575,34 @@ struct Runner {
     wakes: JoinSet<()>,
 }
 
+/// What one batch of pauses learned about each rank.
+#[derive(Debug, Default)]
+struct PauseAnswers {
+    /// Ranks this pause certainly missed: every rank in a dry run, and each
+    /// rank whose front end, or something in between, declined it (any HTTP
+    /// 4xx, the 400 included). Their `diagnosing` stays their own fault
+    /// report.
+    missed: Vec<u32>,
+    /// Ranks whose pause got no usable answer (none, a timeout or a 5xx).
+    /// It may have arrived, or may still arrive.
+    unanswered: Vec<u32>,
+}
+
 impl Runner {
     async fn step(&mut self) -> Result<ControlFlow<Outcome>, ConfigError> {
         self.reap_wakes();
-        self.poll().await?;
+        let polled_at = self.poll().await?;
         let now = Instant::now();
         let phase = std::mem::replace(&mut self.phase, Phase::Forming);
         let next = match phase {
             Phase::Forming => match self.forming(now) {
                 // Decide on the poll that completed formation before the next
                 // poll replaces it, so a `dead` answer in it is not lost.
-                Phase::Watching => self.watching(now).await,
+                Phase::Watching => self.watching(polled_at, now).await,
                 phase => ControlFlow::Continue(phase),
             },
-            Phase::Watching => self.watching(now).await,
-            Phase::Deciding(episode) => self.deciding(episode, now).await,
+            Phase::Watching => self.watching(polled_at, now).await,
+            Phase::Deciding(episode) => self.deciding(episode, polled_at, now).await,
             Phase::InRound(episode, round) => self.in_round(episode, *round, now).await,
             Phase::Parked => ControlFlow::Continue(self.parked()),
         };
@@ -602,10 +615,10 @@ impl Runner {
         })
     }
 
-    /// Polls every member, or only the survivors while a round is in flight.
-    /// A front end that serves another rank's engine is a configuration
-    /// error.
-    async fn poll(&mut self) -> Result<(), ConfigError> {
+    /// Polls every member, or only the survivors while a round is in flight,
+    /// and returns when the poll was sent. A front end that serves another
+    /// rank's engine is a configuration error.
+    async fn poll(&mut self) -> Result<Instant, ConfigError> {
         let targets: Vec<u32> = match &self.phase {
             Phase::InRound(_, round) => round.survivors.iter().copied().collect(),
             _ => self.members.keys().copied().collect(),
@@ -646,7 +659,7 @@ impl Runner {
             }
             self.observations.insert(rank, observation);
         }
-        Ok(())
+        Ok(started)
     }
 
     fn forming(&mut self, now: Instant) -> Phase {
@@ -678,7 +691,7 @@ impl Runner {
         Phase::Forming
     }
 
-    async fn watching(&mut self, now: Instant) -> ControlFlow<Outcome, Phase> {
+    async fn watching(&mut self, polled_at: Instant, now: Instant) -> ControlFlow<Outcome, Phase> {
         if decision::all_healthy(self.observations.values()) {
             self.confirm_last_round();
             return ControlFlow::Continue(Phase::Watching);
@@ -701,12 +714,13 @@ impl Runner {
             })
             .fold(now, Instant::min);
         let episode = Episode::new(started, self.settings.remind_every);
-        self.deciding(episode, now).await
+        self.deciding(episode, polled_at, now).await
     }
 
     async fn deciding(
         &mut self,
         mut episode: Episode,
+        polled_at: Instant,
         now: Instant,
     ) -> ControlFlow<Outcome, Phase> {
         let dead_before = episode.incident.dead().clone();
@@ -725,6 +739,7 @@ impl Runner {
             &self.store,
             &mut episode.incident,
             &policy,
+            polled_at,
             now,
         );
         // The engines may still count the ranks of an unconfirmed removal as
@@ -781,14 +796,17 @@ impl Runner {
             }
             Decision::Pause(ranks) => {
                 episode.alarm_if_stalled(now, stall_grace, &unreachable, &stopping);
-                let missed = self.pause(&ranks, &episode, now).await;
+                let answers = self.pause(&ranks, &episode, now).await;
                 // A dry run records the pauses it would send too, so it logs
                 // at most 3 per rank and incident, then the wakes. The pauses
                 // count from when their answers were in: a front end shows an
                 // accepted pause only a moment after its 202.
-                episode
-                    .incident
-                    .record_pauses(&ranks, &missed, Instant::now());
+                episode.incident.record_pauses(
+                    &ranks,
+                    &answers.missed,
+                    &answers.unanswered,
+                    Instant::now(),
+                );
                 ControlFlow::Continue(Phase::Deciding(episode))
             }
             Decision::Cleared => {
@@ -858,24 +876,25 @@ impl Runner {
 
     /// Sends vLLM's `pause` order to `ranks`, all at once with one request
     /// id, and waits for the answers, each for at most the call timeout. A
-    /// rank whose pause may not have arrived, and that is still healthy
-    /// `wake_after` later, gets another pause if it has had fewer than 3 and
-    /// pausing is still allowed (for example, no HTTP 400 so far and every
-    /// survivor answering); otherwise it is woken. An HTTP 400 means that
-    /// the front end does not know `pause`: then no rank gets a pause for
-    /// the rest of the run. Any other answer, such as a 408 or 429 from
-    /// something in between, or none, leaves pausing on. A dry run sends
-    /// nothing.
-    ///
-    /// Returns the ranks this pause certainly missed: every rank in a dry
-    /// run, and each rank whose front end, or something in between, declined
-    /// it (any HTTP 4xx, the 400 included). Their `diagnosing` stays their
-    /// own fault report.
-    async fn pause(&mut self, ranks: &[u32], episode: &Episode, now: Instant) -> Vec<u32> {
+    /// rank still healthy `wake_after` later gets another pause if it has
+    /// had fewer than 3, each of them got an answer, and pausing is still
+    /// allowed (for example, no HTTP 400 so far and every survivor
+    /// answering); otherwise it is woken. A pause that got no answer may
+    /// still arrive after the round has recovered the engine, which it would
+    /// then stop: vLLM's `pause` checks neither the request id nor the
+    /// engine's recoveries. A second pause could only add to that. An HTTP
+    /// 400 means that the front end does not know `pause`: then no rank gets
+    /// a pause for the rest of the run. Any other answer, such as a 408 or
+    /// 429 from something in between, or none, leaves pausing on. A dry run
+    /// sends nothing.
+    async fn pause(&mut self, ranks: &[u32], episode: &Episode, now: Instant) -> PauseAnswers {
         if self.settings.dry_run {
             info!(phase = "pause", ranks = ?ranks, elapsed = %episode.elapsed(now), "dry run: would pause healthy survivors");
             self.emit(Event::WouldPause(ranks.to_vec()));
-            return ranks.to_vec();
+            return PauseAnswers {
+                missed: ranks.to_vec(),
+                unanswered: Vec::new(),
+            };
         }
         self.pauses += 1;
         let order = pause_order(pause_id(&self.settings.world, self.epoch, self.pauses));
@@ -893,11 +912,8 @@ impl Runner {
             Some(async move { (rank, engine.apply(order).await) })
         });
         let mut refused = false;
-        let mut missed = Vec::new();
+        let mut answers = PauseAnswers::default();
         for (rank, answer) in join_all(sends).await {
-            if matches!(answer, Err(ApplyError::Refused { .. })) {
-                missed.push(rank);
-            }
             match answer {
                 Ok(()) => debug!(rank, %request_id, "pause accepted"),
                 Err(error @ ApplyError::Refused { status: 400, .. }) => {
@@ -908,18 +924,31 @@ impl Runner {
                         "front end does not know pause (it needs vllm#65200); waking survivors instead for the rest of the run"
                     );
                     refused = true;
+                    answers.missed.push(rank);
                 }
-                Err(error) => warn!(
-                    rank,
-                    %request_id,
-                    %error,
-                    "pause may not have arrived; a rank still healthy wake_after later gets another pause (at most 3, none while pausing is off) or a wake"
-                ),
+                Err(error @ ApplyError::Refused { .. }) => {
+                    warn!(
+                        rank,
+                        %request_id,
+                        %error,
+                        "pause declined; a rank still healthy wake_after later gets another pause (at most 3, none while pausing is off) or a wake"
+                    );
+                    answers.missed.push(rank);
+                }
+                Err(error @ ApplyError::NoAnswer(_)) => {
+                    warn!(
+                        rank,
+                        %request_id,
+                        %error,
+                        "pause may not have arrived, and may still arrive late; this rank gets no further pause in this incident, only wakes"
+                    );
+                    answers.unanswered.push(rank);
+                }
             }
         }
         self.pause_refused |= refused;
         self.emit(Event::Paused(ranks.to_vec()));
-        missed
+        answers
     }
 
     async fn start_round(
@@ -1375,7 +1404,14 @@ mod tests {
         // No rank is dead or unreachable yet: nothing to alarm about.
         assert!(!episode.alarm_if_stalled(t0 + 200 * S, grace, &[], &[]));
 
-        decision::decide(&observations, &store, &mut episode.incident, &policy, t0);
+        decision::decide(
+            &observations,
+            &store,
+            &mut episode.incident,
+            &policy,
+            t0,
+            t0,
+        );
         assert_eq!(
             episode.incident.dead().keys().copied().collect::<Vec<_>>(),
             [1]
@@ -1398,9 +1434,16 @@ mod tests {
             ..policy.clone()
         };
         let mut paused = Episode::new(t0, 30 * S);
-        let first = decision::decide(&observations, &store, &mut paused.incident, &pausing, t0);
+        let first = decision::decide(
+            &observations,
+            &store,
+            &mut paused.incident,
+            &pausing,
+            t0,
+            t0,
+        );
         assert_eq!(first, Decision::Pause(vec![0, 2]));
-        paused.incident.record_pauses(&[0, 2], &[], t0);
+        paused.incident.record_pauses(&[0, 2], &[], &[], t0);
         let diagnosing =
             || Observation::Report(EngineReport::with_status(EngineStatus::Diagnosing));
         let stopping: BTreeMap<u32, Observation> = [
@@ -1413,7 +1456,14 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        decision::decide(&stopping, &store, &mut paused.incident, &pausing, t0 + S);
+        decision::decide(
+            &stopping,
+            &store,
+            &mut paused.incident,
+            &pausing,
+            t0 + S,
+            t0 + S,
+        );
         assert_eq!(paused.incident.faulted_at(), None);
         assert!(!paused.alarm_if_stalled(t0 + 60 * S, grace, &[], &[0, 2]));
         assert!(paused.alarm_if_stalled(t0 + grace, grace, &[], &[0, 2]));
@@ -1452,6 +1502,7 @@ mod tests {
             &mut recovered.incident,
             &policy,
             t0 + 5 * S,
+            t0 + 5 * S,
         );
         assert!(!recovered.alarm_if_stalled(t0 + grace, grace, &[2], &[]));
         decision::decide(
@@ -1459,6 +1510,7 @@ mod tests {
             &store,
             &mut recovered.incident,
             &policy,
+            t0 + 20 * S,
             t0 + 20 * S,
         );
         assert_eq!(recovered.incident.faulted_at(), None);

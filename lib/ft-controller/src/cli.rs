@@ -133,9 +133,11 @@ pub struct Cli {
     /// 400 answer to a pause, no rank gets a pause for the rest of the run,
     /// and survivors are woken instead. A rank still healthy --wake-after
     /// after a pause gets another one, up to 3 per incident, and is then
-    /// woken. A survivor that still reports diagnosing --pause-deadline after
-    /// its last pause escalates. By default vLLM aborts the unfinished
-    /// requests of a paused engine. Not yet run on GPUs.
+    /// woken; after a pause that got no answer it is only woken, as that
+    /// pause may still arrive. A survivor that still reports diagnosing
+    /// --pause-deadline after its last pause escalates. By default vLLM
+    /// aborts the unfinished requests of a paused engine. Not yet run on
+    /// GPUs.
     #[arg(long)]
     pub pause_survivors: bool,
 
