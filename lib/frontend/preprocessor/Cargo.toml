@@ -22,7 +22,9 @@ media-ffmpeg = [
 ]
 # Per-image token counts for multimodal-aware KV routing. dynamo-llm forwards its own
 # mm-routing feature here. The feature compiles the routing code only: the crate
-# always links dynamo-multimodal.
+# always links dynamo-multimodal. So does every binary that depends on this crate,
+# with or without the feature: the Python wheel, the vLLM and SGLang sidecars,
+# and the Envoy ext-proc server (deploy/inference-gateway/ext-proc).
 mm-routing = []
 # Exports the `test_fixtures` module that dynamo-llm's HTTP tests reuse.
 testing = []
@@ -116,6 +118,9 @@ ndarray = { version = "0.16" }
 # Shared multimodal code: the image and video planners of mm_routing, and
 # helpers that the media path uses with or without the mm-routing feature.
 # Default features stay off: nothing here needs parallel pixel processing.
+# The crate builds libjpeg-turbo (turbojpeg-sys, through cmake) and libwebp
+# (libwebp-sys) from source, so every build of this crate needs cmake and a C
+# compiler.
 # Pinned exactly: token counts can change between releases, so re-check a bump
 # against the engines.
 dynamo-multimodal = { version = "=0.2.51", default-features = false }
