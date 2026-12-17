@@ -42,8 +42,9 @@ This checklist is an advisory pilot. Apply a concern only where the change makes
 5. Flag duplicate runs: a new trigger that starts the same jobs a second time for one event, such
    as `push` together with `pull_request` on the same branch, or a `create:` trigger beside an
    existing one. Flag a new workflow, or a newly expensive one, without a `concurrency:` group
-   that cancels superseded runs, and a job other than a required-status aggregator whose bare
-   `always()` keeps it running after its run is cancelled.
+   that cancels superseded runs. Flag a job whose work should stop on cancellation when its bare
+   `always()` keeps it running after its run is cancelled. Exempt required-status aggregators and
+   teardown jobs that must finish releasing test resources after cancellation.
 
 ## Reporting findings
 
