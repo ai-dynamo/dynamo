@@ -184,8 +184,6 @@ mod tests {
                 r#"notify "{world} is down" '{world}' {x} {worl {World}"#,
                 r#"notify "'w-1.a_b' is down" ''w-1.a_b'' {x} {worl {World}"#,
             ),
-            // A name made of digits stays an argument, not a redirection.
-            ("notify {world}>log", "notify 'w-1.a_b'>log"),
             (
                 r#"notify "$FT_CONTROLLER_REASON""#,
                 r#"notify "$FT_CONTROLLER_REASON""#,
@@ -193,6 +191,19 @@ mod tests {
         ] {
             assert_eq!(render(template, "w-1.a_b").as_deref(), Ok(rendered));
         }
+    }
+
+    #[test]
+    fn a_numeric_world_name_stays_an_argument_not_a_redirection() {
+        assert_eq!(
+            render("notify {world}>log", "2").as_deref(),
+            Ok("notify '2'>log")
+        );
+    }
+
+    /// `path` as one POSIX shell word, whatever characters it holds.
+    fn shell_quote(path: &std::path::Path) -> String {
+        format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
     }
 
     #[test]
@@ -248,7 +259,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ran = dir.path().join("ran");
         let ran = ran.display();
-        // Each attempt to break out of the quoting around a value.
         let reason = format!(
             r#"it's "done" $(touch {ran}) `touch {ran}` '; touch {ran}; ' \ * {{world}} ${{HOME}}"#
         );
@@ -267,7 +277,7 @@ mod tests {
                 format!("[w1|{reason}]"),
             ),
         ] {
-            let command = format!("{template} > '{}'", out.display());
+            let command = format!("{template} > {}", shell_quote(&out));
             CommandEscalator::new(Some(command), Duration::from_secs(5))
                 .escalate("w1", &reason)
                 .await
@@ -288,7 +298,7 @@ mod tests {
     async fn a_refused_template_runs_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let ran = dir.path().join("ran");
-        let template = format!("touch '{}'; notify {{reason}}", ran.display());
+        let template = format!("touch {}; notify {{reason}}", shell_quote(&ran));
         let error = CommandEscalator::new(Some(template), Duration::from_secs(5))
             .escalate("w1", "r")
             .await
