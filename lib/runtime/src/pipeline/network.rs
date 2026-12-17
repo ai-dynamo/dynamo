@@ -8,258 +8,57 @@
 //! - TCP with length-prefixed protocol for high-performance scenarios
 //! - NATS for legacy/messaging-based deployments
 
-pub mod codec;
 pub mod egress;
 pub mod ingress;
 pub mod manager;
 pub mod quic_response;
 pub mod tcp;
+mod tombstones;
+pub mod velo_response;
 
-use crate::SystemHealth;
+use crate::error::DynamoError;
 use crate::traits::DistributedRuntimeProvider;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
 use async_trait::async_trait;
 use bytes::Bytes;
-use codec::{TwoPartCodec, TwoPartMessage, TwoPartMessageType};
+#[cfg(test)]
+use codec::TwoPartMessage;
+use codec::{TwoPartCodec, TwoPartMessageType};
 use derive_builder::Builder;
 use futures::StreamExt;
 // io::Cursor, TryStreamExt
-use super::{AsyncEngine, AsyncEngineContext, AsyncEngineContextProvider, ResponseStream};
+use super::{AsyncEngine, AsyncEngineContext, AsyncEngineContextProvider};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
-    AsyncTransportEngine, Context, Data, Error, ManyIn, ManyOut, PipelineError, PipelineIO,
-    SegmentSource, ServiceBackend, ServiceEngine, SingleIn, Source, context,
+    AsyncTransportEngine, Context, Data, Error, ManyOut, PipelineError, PipelineIO, SegmentSource,
+    ServiceEngine, SingleIn, context,
 };
 use crate::metrics::MetricsHierarchy;
-use crate::metrics::prometheus_names::work_handler;
 use crate::protocols::maybe_error::MaybeError;
+use crate::telemetry::LifecycleOperationRole;
 use ingress::push_handler::WorkHandlerMetrics;
-use prometheus::{CounterVec, Histogram, IntCounter, IntCounterVec, IntGauge};
 
-/// Shared default maximum TCP message size across request-plane components.
-pub(crate) const DEFAULT_TCP_MAX_MESSAGE_SIZE: usize = 32 * 1024 * 1024;
-
-/// Prefix a request-plane server writes on the request connection to reject a request it cannot
-/// serve. The client matches on it to classify the reply as a rejection rather than the success
-/// ACK; anything it does not recognise is read as the ACK and it waits for a response stream.
-/// Both ends must use this constant.
-pub(crate) const ACK_UNAVAILABLE_PREFIX: &str = "Server unavailable:";
-
-static REQUEST_PLANE_PAYLOAD_CODEC: OnceLock<RequestPlanePayloadCodec> = OnceLock::new();
-static RESPONSE_PLANE_MODE: OnceLock<ResponsePlaneMode> = OnceLock::new();
-
-/// Process-wide response transport. Frontends and workers must use the same mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ResponsePlaneMode {
-    #[default]
-    Tcp,
-    Quic,
-}
-
-impl ResponsePlaneMode {
-    pub fn configured() -> Result<Self> {
-        if let Some(mode) = RESPONSE_PLANE_MODE.get() {
-            return Ok(*mode);
-        }
-        let value =
-            std::env::var(crate::config::environment_names::response_plane::DYN_RESPONSE_PLANE)
-                .ok();
-        let mode = Self::from_config_value(value.as_deref())?;
-        Ok(*RESPONSE_PLANE_MODE.get_or_init(|| mode))
-    }
-
-    fn from_config_value(value: Option<&str>) -> Result<Self> {
-        match value {
-            None | Some("tcp") => Ok(Self::Tcp),
-            Some("quic") => Ok(Self::Quic),
-            Some(other) => anyhow::bail!(
-                "invalid {} value '{other}'; expected 'tcp' or 'quic'",
-                crate::config::environment_names::response_plane::DYN_RESPONSE_PLANE
-            ),
-        }
-    }
-
-    pub fn from_transport_name(transport: &str) -> Result<Self> {
-        match transport {
-            "tcp_server" => Ok(Self::Tcp),
-            quic_response::TRANSPORT_NAME => Ok(Self::Quic),
-            other => anyhow::bail!("unsupported response transport '{other}'"),
-        }
-    }
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Tcp => "tcp",
-            Self::Quic => "quic",
-        }
-    }
-}
-
-crate::env_config! {
-    /// Read the configured TCP max message size once and share it across client,
-    /// server, and zero-copy decoder code paths.
-    pub(crate) fn get_tcp_max_message_size() -> usize =
-        crate::config::environment_names::request_plane::DYN_TCP_MAX_MESSAGE_SIZE,
-        default = DEFAULT_TCP_MAX_MESSAGE_SIZE;
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RequestPlanePayloadCodec {
-    /// The serde default deliberately remains JSON for wire compatibility with
-    /// control messages produced before the payload codec field existed.
-    #[default]
-    Json,
-    Msgpack,
-}
-
-impl RequestPlanePayloadCodec {
-    pub fn configured() -> Self {
-        *REQUEST_PLANE_PAYLOAD_CODEC.get_or_init(Self::from_env)
-    }
-
-    fn from_env() -> Self {
-        let value =
-            std::env::var(crate::config::environment_names::request_plane::DYN_REQUEST_PLANE_CODEC)
-                .ok();
-        Self::from_config_value(value.as_deref())
-    }
-
-    fn from_config_value(value: Option<&str>) -> Self {
-        match value {
-            None | Some("") | Some("msgpack") => Self::Msgpack,
-            Some("json") => Self::Json,
-            Some(other) => {
-                tracing::warn!(
-                    env_var =
-                        crate::config::environment_names::request_plane::DYN_REQUEST_PLANE_CODEC,
-                    value = other,
-                    "invalid request plane payload codec, defaulting to msgpack"
-                );
-                Self::Msgpack
-            }
-        }
-    }
-
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::Json => "json",
-            Self::Msgpack => "msgpack",
-        }
-    }
-
-    pub fn encode<T: Serialize>(&self, value: &T) -> Result<Vec<u8>> {
-        match self {
-            Self::Json => Ok(serde_json::to_vec(value)?),
-            Self::Msgpack => Ok(rmp_serde::to_vec_named(value)?),
-        }
-    }
-
-    /// Encode into a caller-owned writer, so a hot path can reuse one buffer
-    /// across frames instead of allocating per frame.
-    ///
-    /// Emits the same bytes as [`Self::encode`], which
-    /// `encode_into_matches_encode_byte_for_byte` pins for both codecs.
-    pub fn encode_into<T, W>(&self, value: &T, writer: &mut W) -> Result<()>
-    where
-        T: Serialize + ?Sized,
-        W: std::io::Write,
-    {
-        match self {
-            Self::Json => Ok(serde_json::to_writer(writer, value)?),
-            Self::Msgpack => Ok(rmp_serde::encode::write_named(writer, value)?),
-        }
-    }
-
-    pub fn decode<T: DeserializeOwned>(&self, bytes: &[u8]) -> Result<T> {
-        match self {
-            Self::Json => Ok(serde_json::from_slice(bytes)?),
-            Self::Msgpack => Ok(rmp_serde::from_slice(bytes)?),
-        }
-    }
-}
-
-/// Starting capacity for a buffer that one response frame is encoded into.
-///
-/// Matches `serde_json::to_vec`'s own default so msgpack — which otherwise
-/// starts at zero — stops regrowing its buffer on every streamed frame.
-pub const RESPONSE_ENCODE_CAPACITY_HINT: usize = 128;
+pub use dynamo_planes::response::ResponsePlaneMode;
+pub(crate) use dynamo_planes::{
+    ACK_UNAVAILABLE_PREFIX, RequestControlMessage, RequestType, ResponseType,
+};
+pub use dynamo_planes::{
+    ConnectionInfo, ControlMessage, DEFAULT_SEND_BUFFER_COUNT, RESPONSE_ENCODE_CAPACITY_HINT,
+    RequestPlanePayloadCodec, ResponseStreamPrologue, StreamPrologueError, StreamSender,
+    StreamType, WorkQueueConsumer, codec,
+};
 
 pub trait Codable: PipelineIO + Serialize + for<'de> Deserialize<'de> {}
 impl<T: PipelineIO + Serialize + for<'de> Deserialize<'de>> Codable for T {}
 
-/// `WorkQueueConsumer` is a generic interface for a work queue that can be used to send and receive
-#[async_trait]
-pub trait WorkQueueConsumer {
-    async fn dequeue(&self) -> Result<Bytes, String>;
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum StreamType {
-    Request,
-    Response,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum RequestType {
-    SingleIn,
-    ManyIn,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ResponseType {
-    SingleOut,
-    ManyOut,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct RequestControlMessage {
-    pub(crate) id: String,
-    pub(crate) request_type: RequestType,
-    pub(crate) response_type: ResponseType,
-    #[serde(default)]
-    pub(crate) payload_codec: RequestPlanePayloadCodec,
-    pub(crate) connection_info: ConnectionInfo,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub(crate) metadata: std::collections::BTreeMap<String, String>,
-    /// Wall-clock send timestamp (nanos since UNIX epoch) for transport latency breakdown.
-    /// Uses `SystemTime` so accuracy depends on NTP sync between frontend and backend hosts.
-    /// Reliable for single-machine profiling; treat cross-host values as approximate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) frontend_send_ts_ns: Option<u64>,
-    /// For bidirectional dispatch (`request_type == ManyIn`): connection info the
-    /// worker dials back to in order to receive subsequent request frames. `None`
-    /// for the unary path, which is the wire-compatible default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) request_stream_connection_info: Option<ConnectionInfo>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ControlMessage {
-    Stop,
-    Kill,
-    Sentinel,
-}
-
-/// This is the first message in a `ResponseStream`. This is not a message that gets process
-/// by the general pipeline, but is a control message that is awaited before the
-/// [`AsyncEngine::generate`] method is allowed to return.
-///
-/// If an error is present, the [`AsyncEngine::generate`] method will return the error instead
-/// of returning the `ResponseStream`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ResponseStreamPrologue {
-    error: Option<String>,
-}
-
-pub type StreamProvider<T> = tokio::sync::oneshot::Receiver<Result<T, String>>;
+/// Resolves once the worker's response stream is established, or with a
+/// [`StreamPrologueError`] carrying both the failure's display text and, when
+/// the worker sent one, its [`crate::error::ErrorType`], so the requesting side
+/// can classify a pre-stream failure without parsing the message.
+pub type StreamProvider<T> = tokio::sync::oneshot::Receiver<Result<T, StreamPrologueError>>;
 
 /// Owning `Drop` here (rather than on `RegisteredStream`) lets `into_parts()`
 /// move the public fields out by plain destructure.
@@ -273,9 +72,9 @@ impl Drop for Cleanup {
     }
 }
 
-/// Awaitable handle for a stream sender or receiver. Drop without calling
-/// `into_parts()` runs the optional cleanup closure, removing the
-/// registration from the stream server's maps.
+/// Awaitable handle for a stream sender or receiver. Dropping the handle without
+/// a successful `wait()` or a call to `into_parts()` runs the optional cleanup
+/// closure, removing the registration from the stream server's maps.
 pub struct RegisteredStream<T> {
     pub connection_info: ConnectionInfo,
     pub stream_provider: StreamProvider<T>,
@@ -330,6 +129,21 @@ impl<T> RegisteredStream<T> {
         cleanup.0.take();
         (connection_info, stream_provider)
     }
+
+    /// Await the stream provider, keeping registration cleanup armed until success.
+    ///
+    /// An error or a dropped future removes the registration from the transport.
+    /// Once the stream is established, cleanup is disarmed and the transport owns
+    /// the stream's remaining lifecycle.
+    pub async fn wait(
+        mut self,
+    ) -> Result<Result<T, StreamPrologueError>, tokio::sync::oneshot::error::RecvError> {
+        let result = (&mut self.stream_provider).await;
+        if matches!(result, Ok(Ok(_))) {
+            self.cleanup.0.take();
+        }
+        result
+    }
 }
 
 /// After registering a stream, the [`PendingConnections`] object is returned to the caller. This
@@ -357,6 +171,36 @@ pub trait ResponseService {
     async fn register(&self, options: StreamOptions) -> PendingConnections;
 }
 
+/// A response plane that registers each response stream by id and leaves any
+/// request stream to the TCP callback server. QUIC and Velo work this way.
+#[async_trait]
+pub(crate) trait RegisteredResponsePlane: Send + Sync {
+    /// QUIC ignores `defer_cancellation_until_prologue`.
+    fn register_stream(
+        self: Arc<Self>,
+        context: Arc<dyn AsyncEngineContext>,
+        defer_cancellation_until_prologue: bool,
+    ) -> Result<RegisteredStream<StreamReceiver>>;
+
+    /// Link a registration to its worker. Returns `false` and cancels the
+    /// registration when discovery has just removed that worker.
+    async fn associate_instance(
+        &self,
+        registration_id: uuid::Uuid,
+        instance: &crate::discovery::EndpointInstanceId,
+    ) -> bool;
+
+    async fn cancel_response(&self, registration_id: uuid::Uuid);
+
+    /// Cancel every registration linked to `instance` and tombstone it.
+    async fn cancel_instance_streams(
+        &self,
+        instance: &crate::discovery::EndpointInstanceId,
+    ) -> usize;
+
+    async fn clear_instance_tombstone(&self, instance: &crate::discovery::EndpointInstanceId);
+}
+
 #[cfg(test)]
 mod registered_stream_tests {
     use super::*;
@@ -375,7 +219,7 @@ mod registered_stream_tests {
         let flag = Arc::new(AtomicBool::new(false));
         let flag_clone = flag.clone();
 
-        let (_tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let (_tx, rx) = tokio::sync::oneshot::channel::<Result<(), StreamPrologueError>>();
         let stream = RegisteredStream::new(dummy_conn_info(), rx).with_cleanup(move || {
             flag_clone.store(true, Ordering::SeqCst);
         });
@@ -395,7 +239,7 @@ mod registered_stream_tests {
         let flag = Arc::new(AtomicBool::new(false));
         let flag_clone = flag.clone();
 
-        let (_tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let (_tx, rx) = tokio::sync::oneshot::channel::<Result<(), StreamPrologueError>>();
         let stream = RegisteredStream::new(dummy_conn_info(), rx).with_cleanup(move || {
             flag_clone.store(true, Ordering::SeqCst);
         });
@@ -410,106 +254,95 @@ mod registered_stream_tests {
         );
     }
 
-    /// `RegisteredStream` with no cleanup configured must drop cleanly.
-    #[test]
-    fn drop_without_cleanup_is_a_noop() {
-        let (_tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
-        let stream: RegisteredStream<()> = RegisteredStream::new(dummy_conn_info(), rx);
-        drop(stream); // must not panic; nothing observable to assert beyond that
-    }
-}
+    #[tokio::test]
+    async fn successful_wait_disarms_cleanup() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_clone = flag.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let stream = RegisteredStream::new(dummy_conn_info(), rx).with_cleanup(move || {
+            flag_clone.store(true, Ordering::SeqCst);
+        });
 
-// #[derive(Debug, Clone, Serialize, Deserialize)]
-// struct Handshake {
-//     request_id: String,
-//     worker_id: Option<String>,
-//     error: Option<String>,
-// }
-
-// impl Handshake {
-//     pub fn validate(&self) -> Result<(), String> {
-//         if let Some(e) = &self.error {
-//             return Err(e.clone());
-//         }
-//         Ok(())
-//     }
-// }
-
-// this probably needs to be come a ResponseStreamSender
-// since the prologue in this scenario sender telling the receiver
-// that all is good and it's ready to send
-//
-// in the RequestStreamSender, the prologue would be coming from the
-// receiver, so the sender would have to await the prologue which if
-// was not an error, would indicate the RequestStreamReceiver is read
-// to receive data.
-pub struct StreamSender {
-    tx: tokio::sync::mpsc::Sender<TwoPartMessage>,
-    prologue: Option<ResponseStreamPrologue>,
-}
-
-impl StreamSender {
-    pub async fn send(&self, data: Bytes) -> Result<()> {
-        Ok(self.tx.send(TwoPartMessage::from_data(data)).await?)
+        tx.send(Ok(42)).unwrap();
+        assert_eq!(stream.wait().await.unwrap().unwrap(), 42);
+        assert!(
+            !flag.load(Ordering::SeqCst),
+            "successful wait must disarm cleanup"
+        );
     }
 
-    pub async fn send_control(&self, control: ControlMessage) -> Result<()> {
-        let bytes = serde_json::to_vec(&control)?;
-        Ok(self
-            .tx
-            .send(TwoPartMessage::from_header(bytes.into()))
-            .await?)
+    #[tokio::test]
+    async fn failed_prologue_wait_runs_cleanup() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_clone = flag.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), StreamPrologueError>>();
+        let stream = RegisteredStream::new(dummy_conn_info(), rx).with_cleanup(move || {
+            flag_clone.store(true, Ordering::SeqCst);
+        });
+        let error = StreamPrologueError::from_message("worker rejected request");
+
+        tx.send(Err(error.clone())).unwrap();
+        assert_eq!(stream.wait().await.unwrap().unwrap_err(), error);
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "failed prologue must run cleanup"
+        );
     }
 
-    #[allow(clippy::needless_update)]
-    pub async fn send_prologue(&mut self, error: Option<String>) -> Result<(), String> {
-        // leaving the original logic in place for now
-        // error overrides the dissolved prologue, but the only field on `ResponseStreamPrologue` is `error`
-        // so the second argument can never be used, and the value of error passed by the caller would always be used
-        if let Some(_prologue) = self.prologue.take() {
-            // let prologue = ResponseStreamPrologue { error, ..prologue };
-            let prologue = ResponseStreamPrologue { error };
-            let header_bytes: Bytes = match serde_json::to_vec(&prologue) {
-                Ok(b) => b.into(),
-                Err(err) => {
-                    tracing::error!(%err, "send_prologue: ResponseStreamPrologue did not serialize to a JSON array");
-                    return Err("Invalid prologue".to_string());
-                }
-            };
-            self.tx
-                .send(TwoPartMessage::from_header(header_bytes))
-                .await
-                .map_err(|e| e.to_string())?;
-        } else {
-            panic!("Prologue already sent; or not set; logic error");
-        }
-        Ok(())
+    #[tokio::test]
+    async fn closed_provider_wait_runs_cleanup() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_clone = flag.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), StreamPrologueError>>();
+        let stream = RegisteredStream::new(dummy_conn_info(), rx).with_cleanup(move || {
+            flag_clone.store(true, Ordering::SeqCst);
+        });
+
+        drop(tx);
+        assert!(stream.wait().await.is_err());
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "closed provider must run cleanup"
+        );
     }
 }
 
 pub struct StreamReceiver {
-    rx: tokio::sync::mpsc::Receiver<Bytes>,
+    rx: ByteReceiver,
 }
 
-/// Connection Info is encoded as JSON and then again serialized has part of the Transport
-/// Layer. The double serialization is not performance critical as it is only done once per
-/// connection. The primary reason storing the ConnecitonInfo has a JSON string is for type
-/// erasure. The Transport Layer will check the [`ConnectionInfo::transport`] type and then
-/// route it to the appropriate instance of the Transport, which will then deserialize the
-/// [`ConnectionInfo::info`] field to its internal connection info object.
-///
-/// Optionally, this object could become strongly typed for which all possible combinations
-/// of transport and connection info would need to be enumerated.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConnectionInfo {
-    pub transport: String,
-    pub info: String,
+/// Existing socket queues and Velo anchors share the response decoder.
+/// Velo is polled directly; it needs no second data queue.
+enum ByteReceiver {
+    Channel(tokio::sync::mpsc::Receiver<Bytes>),
+    Velo(Box<velo_response::VeloResponseReceiver>),
 }
 
-/// Default number of frames buffered between the data-plane socket task and the
-/// engine consumer/producer for a single stream. Preserves the historically
-/// hard-coded mpsc channel capacity used by the TCP transport.
-pub const DEFAULT_SEND_BUFFER_COUNT: usize = 64;
+impl From<tokio::sync::mpsc::Receiver<Bytes>> for ByteReceiver {
+    fn from(rx: tokio::sync::mpsc::Receiver<Bytes>) -> Self {
+        Self::Channel(rx)
+    }
+}
+
+impl ByteReceiver {
+    // TCP request streams and existing socket tests use the byte-only API.
+    async fn recv(&mut self) -> Option<Bytes> {
+        self.next().await.and_then(|result| result.ok())
+    }
+}
+
+impl futures::Stream for ByteReceiver {
+    type Item = Result<Bytes, DynamoError>;
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match self.get_mut() {
+            Self::Channel(rx) => rx.poll_recv(cx).map(|item| item.map(Ok)),
+            Self::Velo(rx) => std::pin::Pin::new(rx.as_mut()).poll_next(cx),
+        }
+    }
+}
 
 /// When registering a new TransportStream on the server, the caller specifies if the
 /// stream is a sender, receiver or both.
@@ -531,6 +364,10 @@ pub struct StreamOptions {
     /// Register with the server that this connection will have a server-side Receiver
     /// that can be picked up by the Response/Reverse pipeline
     pub enable_response_stream: bool,
+
+    /// Preserve guarded dispatch setup until the worker sends its prologue.
+    #[builder(default)]
+    pub defer_cancellation_until_prologue: bool,
 
     /// The number of frames buffered between the data-plane socket task and the
     /// engine consumer/producer before backpressure kicks in. Drives the mpsc
@@ -556,14 +393,15 @@ pub struct Egress<Req: PipelineIO, Resp: PipelineIO> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_SEND_BUFFER_COUNT, IngressResponseEncoder, NetworkStreamWrapper,
-        RequestControlMessage, RequestPlanePayloadCodec, RequestType, ResponsePlaneMode,
-        ResponseType, SerdeIngressPayloadAdapter, StreamOptions,
+        Ingress, IngressResponseEncoder, ManyOut, NetworkStreamWrapper, RequestControlMessage,
+        RequestPlanePayloadCodec, RequestType, ResponsePlaneMode, ResponseStreamPrologue,
+        ResponseType, SerdeIngressPayloadAdapter, SingleIn, StreamPrologueError,
     };
-    use crate::engine::AsyncEngineContextProvider;
-    use crate::pipeline::Context;
+    use crate::error::{BackendError, DynamoError, ErrorType};
     use crate::protocols::annotated::Annotated;
+    use crate::telemetry::LifecycleOperationRole;
     use serde::{Deserialize, Serialize};
+    use std::sync::{Arc, OnceLock};
 
     #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
     struct TestPayload {
@@ -573,21 +411,153 @@ mod tests {
     }
 
     #[test]
+    fn prologue_without_typed_error_field_still_decodes() {
+        let legacy = br#"{"error":"Generate Error: something went wrong"}"#;
+        let prologue: ResponseStreamPrologue =
+            serde_json::from_slice(legacy).expect("a prologue without the typed field must decode");
+
+        assert_eq!(
+            prologue.error.as_deref(),
+            Some("Generate Error: something went wrong")
+        );
+        assert!(
+            prologue.typed_error.is_none(),
+            "an absent typed error must decode to None, not fail"
+        );
+    }
+
+    /// Pins the `String` compat shim on the widened `StreamProvider` error:
+    /// `str` methods and `String` conversion must keep resolving without a
+    /// field access, or the source break gets wider than intended.
+    #[test]
+    fn stream_prologue_error_substitutes_for_the_previous_string() {
+        let err = StreamPrologueError::from_message("malformed prologue: bad header");
+
+        assert!(err.contains("malformed prologue"));
+        assert!(err.starts_with("malformed"));
+        assert_eq!(err.len(), "malformed prologue: bad header".len());
+        assert_eq!(&err[..9], "malformed");
+        assert_eq!(err.as_ref() as &str, "malformed prologue: bad header");
+
+        let converted: StreamPrologueError = "from a &str".into();
+        assert_eq!(converted.message, "from a &str");
+        assert!(converted.typed_error.is_none());
+
+        let converted: StreamPrologueError = String::from("from a String").into();
+        assert_eq!(converted.message, "from a String");
+    }
+
+    #[test]
+    fn prologue_round_trips_the_typed_error() {
+        for error_type in [
+            ErrorType::Backend(BackendError::InvalidArgument),
+            ErrorType::NotImplemented,
+        ] {
+            let prologue = ResponseStreamPrologue {
+                error: Some("Generate Error: unsupported input".to_string()),
+                typed_error: Some(
+                    DynamoError::builder()
+                        .error_type(error_type)
+                        .message("unsupported input")
+                        .build(),
+                ),
+            };
+
+            let encoded = serde_json::to_vec(&prologue).expect("prologue should serialize");
+            let decoded: ResponseStreamPrologue =
+                serde_json::from_slice(&encoded).expect("prologue should deserialize");
+
+            assert_eq!(decoded, prologue);
+            assert_eq!(
+                decoded.typed_error.map(|e| e.error_type()),
+                Some(error_type)
+            );
+        }
+    }
+
+    #[test]
+    fn prologue_accepts_a_known_legacy_typed_error() {
+        let legacy = br#"{
+            "error":"Generate Error: unsupported input",
+            "typed_error":{"error_type":"InvalidArgument","message":"unsupported input"}
+        }"#;
+        let prologue: ResponseStreamPrologue =
+            serde_json::from_slice(legacy).expect("a known legacy typed error must decode");
+        let error = prologue
+            .typed_error
+            .expect("a known legacy typed error must remain typed");
+
+        assert_eq!(error.error_type(), ErrorType::InvalidArgument);
+        assert_eq!(error.class(), ErrorType::InvalidRequest);
+        assert_eq!(error.reason().as_str(), "request.invalid_argument");
+    }
+
+    #[test]
+    fn prologue_ignores_a_future_legacy_typed_error() {
+        let future = br#"{
+            "error":"Generate Error: future failure",
+            "typed_error":{"error_type":"VariantFromTheFuture","message":"future failure"}
+        }"#;
+        let prologue: ResponseStreamPrologue = serde_json::from_slice(future)
+            .expect("a future legacy typed error must not reject the prologue");
+
+        assert!(prologue.typed_error.is_none());
+    }
+
+    #[test]
+    fn prologue_fails_closed_for_a_future_semantic_class() {
+        let future = br#"{
+            "error":"Generate Error: future failure",
+            "typed_error":{
+                "class":"FutureErrorClass",
+                "reason":"runtime.internal",
+                "public":{"type":"message","message":"must not escape"}
+            }
+        }"#;
+        let prologue: ResponseStreamPrologue = serde_json::from_slice(future)
+            .expect("a future semantic class must not reject the prologue");
+        let error = prologue
+            .typed_error
+            .expect("semantic errors use the DynamoError fail-closed identity");
+
+        assert_eq!(error.class(), ErrorType::Internal);
+        assert_eq!(error.reason().as_str(), "runtime.invalid_error");
+        assert!(error.public_details().is_none());
+    }
+
+    #[test]
     fn response_plane_mode_parses_supported_values() {
-        assert_eq!(
-            ResponsePlaneMode::from_config_value(None).unwrap(),
-            ResponsePlaneMode::Tcp
-        );
-        assert_eq!(
-            ResponsePlaneMode::from_config_value(Some("tcp")).unwrap(),
-            ResponsePlaneMode::Tcp
-        );
-        assert_eq!(
-            ResponsePlaneMode::from_config_value(Some("quic")).unwrap(),
-            ResponsePlaneMode::Quic
-        );
-        assert!(ResponsePlaneMode::from_config_value(Some("")).is_err());
-        assert!(ResponsePlaneMode::from_config_value(Some("invalid")).is_err());
+        let parse = ResponsePlaneMode::from_config_value;
+        assert_eq!(parse(None).unwrap(), ResponsePlaneMode::Tcp);
+        assert_eq!(parse(Some("tcp")).unwrap(), ResponsePlaneMode::Tcp);
+        assert_eq!(parse(Some("quic")).unwrap(), ResponsePlaneMode::Quic);
+        assert_eq!(parse(Some("velo")).unwrap(), ResponsePlaneMode::Velo);
+        assert!(parse(Some("")).is_err());
+        assert!(parse(Some("invalid")).is_err());
+    }
+
+    #[test]
+    fn velo_gives_way_to_tcp_while_tls_is_set() {
+        use ResponsePlaneMode::{Quic, Tcp, Velo};
+        let tls = ["DYN_TCP_TLS_CA_CERT_PATH"];
+
+        assert_eq!(Velo.tcp_if_tls_set(&tls), Tcp);
+        assert_eq!(Velo.tcp_if_tls_set(&[]), Velo);
+        // Only a Velo selection falls back.
+        assert_eq!(Tcp.tcp_if_tls_set(&tls), Tcp);
+        assert_eq!(Quic.tcp_if_tls_set(&tls), Quic);
+    }
+
+    #[test]
+    fn response_plane_default_change_warns_only_on_the_tcp_default() {
+        let applies = ResponsePlaneMode::default_change_applies;
+        let tls = ["DYN_TCP_TLS_CA_CERT_PATH"];
+
+        assert!(applies(None, &[]));
+        assert!(!applies(Some("tcp"), &[]));
+        assert!(!applies(Some("velo"), &[]));
+        // Under TLS the velo default falls back to tcp, so nothing changes.
+        assert!(!applies(None, &tls));
     }
 
     #[test]
@@ -615,31 +585,23 @@ mod tests {
     }
 
     #[test]
-    fn stream_options_send_buffer_count_defaults_to_64() {
-        let context = Context::new(());
-        let options = StreamOptions::builder()
-            .context(context.context())
-            .enable_request_stream(true)
-            .enable_response_stream(true)
-            .build()
-            .expect("stream options should build");
+    fn ingress_observes_lifecycle_role_set_after_binding() {
+        let ingress = Ingress::<SingleIn<String>, ManyOut<String>>::new();
+        let endpoint_role = Arc::new(OnceLock::new());
 
-        assert_eq!(DEFAULT_SEND_BUFFER_COUNT, 64);
-        assert_eq!(options.send_buffer_count, DEFAULT_SEND_BUFFER_COUNT);
-    }
+        ingress
+            .lifecycle_operation_role
+            .set(endpoint_role.clone())
+            .expect("new ingress lifecycle role source must be empty");
+        assert_eq!(ingress.registered_lifecycle_role(), None);
 
-    #[test]
-    fn stream_options_send_buffer_count_overrides_default() {
-        let context = Context::new(());
-        let options = StreamOptions::builder()
-            .context(context.context())
-            .enable_request_stream(true)
-            .enable_response_stream(true)
-            .send_buffer_count(128)
-            .build()
-            .expect("stream options should build");
-
-        assert_eq!(options.send_buffer_count, 128);
+        endpoint_role
+            .set(LifecycleOperationRole::Prefill)
+            .expect("new endpoint lifecycle role cell must be empty");
+        assert_eq!(
+            ingress.registered_lifecycle_role(),
+            Some(LifecycleOperationRole::Prefill)
+        );
     }
 
     #[test]
@@ -811,12 +773,26 @@ where
 }
 
 /// Result of encoding one response item for the request plane.
-pub struct EncodedResponseFrame {
-    pub bytes: Bytes,
+///
+/// `B` is `()` when the bytes went into the caller's buffer instead, through
+/// [`IngressResponseEncoder::encode_response_into`].
+pub struct EncodedResponseFrame<B = Bytes> {
+    pub bytes: B,
     pub is_error: bool,
     /// Stop consuming the engine stream after publishing this frame. The
     /// normal complete-final frame is still sent.
     pub stop_stream: bool,
+}
+
+impl<B> EncodedResponseFrame<B> {
+    /// The same frame, with `f` applied to its bytes.
+    pub fn map<C>(self, f: impl FnOnce(B) -> C) -> EncodedResponseFrame<C> {
+        EncodedResponseFrame {
+            bytes: f(self.bytes),
+            is_error: self.is_error,
+            stop_stream: self.stop_stream,
+        }
+    }
 }
 
 /// Converts request-plane bytes into the item consumed by an ingress engine.
@@ -842,6 +818,31 @@ where
         response: Option<U>,
         complete_final: bool,
     ) -> impl std::future::Future<Output = std::result::Result<EncodedResponseFrame, PipelineError>> + Send;
+
+    /// Encode a response like [`encode_response`](Self::encode_response), but
+    /// append its bytes to `buffer`, after the frame header a transport may
+    /// already have written there.
+    ///
+    /// The default copies `encode_response`'s bytes in. That is the one copy a
+    /// transport would otherwise make to frame them; an adapter that serializes
+    /// straight into `buffer` saves it.
+    fn encode_response_into(
+        &self,
+        payload_codec: RequestPlanePayloadCodec,
+        response: Option<U>,
+        complete_final: bool,
+        buffer: &mut Vec<u8>,
+    ) -> impl std::future::Future<
+        Output = std::result::Result<EncodedResponseFrame<()>, PipelineError>,
+    > + Send {
+        async move {
+            let frame = self
+                .encode_response(payload_codec, response, complete_final)
+                .await?;
+            buffer.extend_from_slice(&frame.bytes);
+            Ok(frame.map(drop))
+        }
+    }
 }
 
 /// Complete request/response payload adapter for an ingress engine.
@@ -886,6 +887,35 @@ where
     }
 }
 
+impl SerdeIngressPayloadAdapter {
+    fn serialize_response<U: Serialize + MaybeError>(
+        payload_codec: RequestPlanePayloadCodec,
+        response: Option<U>,
+        complete_final: bool,
+        buffer: &mut Vec<u8>,
+    ) -> std::result::Result<EncodedResponseFrame<()>, PipelineError> {
+        let is_error = response
+            .as_ref()
+            .is_some_and(|response| response.err().is_some());
+        let wrapper = NetworkStreamWrapper {
+            data: response,
+            complete_final,
+        };
+        payload_codec.encode_into(&wrapper, buffer).map_err(|err| {
+            PipelineError::SerializationError(format!(
+                "Failed serializing {} request-plane response: {}",
+                payload_codec.name(),
+                err
+            ))
+        })?;
+        Ok(EncodedResponseFrame {
+            bytes: (),
+            is_error,
+            stop_stream: false,
+        })
+    }
+}
+
 impl<U> IngressResponseEncoder<U> for SerdeIngressPayloadAdapter
 where
     U: Data + Serialize + MaybeError,
@@ -898,39 +928,46 @@ where
         complete_final: bool,
     ) -> impl std::future::Future<Output = std::result::Result<EncodedResponseFrame, PipelineError>> + Send
     {
-        let is_error = response
-            .as_ref()
-            .is_some_and(|response| response.err().is_some());
-        let wrapper = NetworkStreamWrapper {
-            data: response,
-            complete_final,
-        };
         let mut bytes = Vec::with_capacity(RESPONSE_ENCODE_CAPACITY_HINT);
-        let encoded = payload_codec
-            .encode_into(&wrapper, &mut bytes)
-            .map(|()| bytes)
-            .map_err(|err| {
-                PipelineError::SerializationError(format!(
-                    "Failed serializing {} request-plane response: {}",
-                    payload_codec.name(),
-                    err
-                ))
-            });
-        std::future::ready(encoded.map(|bytes| EncodedResponseFrame {
-            bytes: bytes.into(),
-            is_error,
-            stop_stream: false,
-        }))
+        let encoded = Self::serialize_response(payload_codec, response, complete_final, &mut bytes);
+        std::future::ready(encoded.map(|frame| frame.map(|()| bytes.into())))
+    }
+
+    fn encode_response_into(
+        &self,
+        payload_codec: RequestPlanePayloadCodec,
+        response: Option<U>,
+        complete_final: bool,
+        buffer: &mut Vec<u8>,
+    ) -> impl std::future::Future<
+        Output = std::result::Result<EncodedResponseFrame<()>, PipelineError>,
+    > + Send {
+        std::future::ready(Self::serialize_response(
+            payload_codec,
+            response,
+            complete_final,
+            buffer,
+        ))
     }
 }
 
 pub struct Ingress<Req: PipelineIO, Resp: PipelineIO, Adapter = SerdeIngressPayloadAdapter> {
-    segment: OnceLock<Arc<SegmentSource<Req, Resp>>>,
+    /// Called directly for each request: the engine's stream is the call's
+    /// return value, so no response map sits between them.
+    engine: OnceLock<ServiceEngine<Req, Resp>>,
+    /// Ids whose engine call has not returned; refuses a second request with one.
+    in_flight_ids: ingress::inflight::InFlightIds,
     metrics: OnceLock<Arc<WorkHandlerMetrics>>,
     /// Endpoint-specific notifier for health check timer resets
     endpoint_health_check_notifier: OnceLock<Arc<tokio::sync::Notify>>,
+    /// Resolved response transport of the bound endpoint's runtime.
+    response_plane: OnceLock<ResponsePlaneMode>,
     quic_response_client_pool: OnceLock<Arc<quic_response::QuicResponseClientPool>>,
+    velo_response_service: tokio::sync::OnceCell<Arc<velo_response::VeloResponseService>>,
+    velo_response_owner: OnceLock<std::sync::Weak<velo_response::RuntimeService>>,
     payload_adapter: Arc<Adapter>,
+    lifecycle_operation_role: OnceLock<Arc<OnceLock<LifecycleOperationRole>>>,
+    track_response_completion: OnceLock<bool>,
 }
 
 impl<Req: PipelineIO + Sync, Resp: PipelineIO> Ingress<Req, Resp> {
@@ -953,6 +990,14 @@ impl<Req: PipelineIO + Sync, Resp: PipelineIO> Ingress<Req, Resp> {
     pub fn for_engine(engine: ServiceEngine<Req, Resp>) -> Result<Arc<Self>> {
         Self::for_engine_with_adapter(engine, SerdeIngressPayloadAdapter)
     }
+
+    /// Build a worker ingress with the role fixed by its startup configuration.
+    pub fn for_engine_with_lifecycle_role(
+        engine: ServiceEngine<Req, Resp>,
+        role: LifecycleOperationRole,
+    ) -> Result<Arc<Self>> {
+        Self::for_engine_with_adapter_and_lifecycle_role(engine, SerdeIngressPayloadAdapter, role)
+    }
 }
 
 impl<Req, Resp, Adapter> Ingress<Req, Resp, Adapter>
@@ -963,20 +1008,46 @@ where
 {
     pub fn new_with_adapter(payload_adapter: Adapter) -> Arc<Self> {
         Arc::new(Self {
-            segment: OnceLock::new(),
+            engine: OnceLock::new(),
+            in_flight_ids: Default::default(),
             metrics: OnceLock::new(),
             endpoint_health_check_notifier: OnceLock::new(),
+            response_plane: OnceLock::new(),
             quic_response_client_pool: OnceLock::new(),
+            velo_response_service: tokio::sync::OnceCell::new(),
+            velo_response_owner: OnceLock::new(),
             payload_adapter: Arc::new(payload_adapter),
+            lifecycle_operation_role: OnceLock::new(),
+            track_response_completion: OnceLock::new(),
         })
     }
 
-    pub fn attach(&self, segment: Arc<SegmentSource<Req, Resp>>) -> Result<()> {
-        self.segment
-            .set(segment)
-            .map_err(|_| anyhow::anyhow!("Segment already set"))
+    fn new_with_adapter_and_lifecycle_role(
+        payload_adapter: Adapter,
+        lifecycle_operation_role: LifecycleOperationRole,
+    ) -> Arc<Self> {
+        let ingress = Self::new_with_adapter(payload_adapter);
+        let role = Arc::new(OnceLock::new());
+        role.set(lifecycle_operation_role)
+            .expect("new lifecycle role cell must be empty");
+        ingress
+            .lifecycle_operation_role
+            .set(role)
+            .expect("new ingress lifecycle role source must be empty");
+        ingress
     }
 
+    pub fn attach(&self, segment: Arc<SegmentSource<Req, Resp>>) -> Result<()> {
+        self.set_engine(segment)
+    }
+
+    fn set_engine(&self, engine: ServiceEngine<Req, Resp>) -> Result<()> {
+        self.engine
+            .set(engine)
+            .map_err(|_| anyhow::anyhow!("Ingress engine already set"))
+    }
+
+    #[cfg(all(test, feature = "integration"))]
     pub(crate) fn set_quic_response_client_pool(
         &self,
         pool: Arc<quic_response::QuicResponseClientPool>,
@@ -994,6 +1065,29 @@ where
         }
         let pool = quic_response::process_client_pool_from_env()?;
         Ok(self.quic_response_client_pool.get_or_init(|| pool).clone())
+    }
+
+    async fn velo_response_service(
+        &self,
+    ) -> Result<&Arc<velo_response::VeloResponseService>, PipelineError> {
+        let owner = self
+            .velo_response_owner
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| {
+                PipelineError::Generic(
+                    "Velo ingress must be bound to a live runtime endpoint".into(),
+                )
+            })?;
+        if owner.is_closed() {
+            return Err(PipelineError::Generic(
+                "Velo response runtime is shut down".into(),
+            ));
+        }
+        self.velo_response_service
+            .get_or_try_init(|| owner.service())
+            .await
+            .map_err(|error| PipelineError::Generic(error.to_string()))
     }
 
     pub fn add_metrics(
@@ -1016,6 +1110,11 @@ where
             endpoint.get_metrics_registry(),
         );
 
+        if endpoint.track_response_completion {
+            let _ = endpoint
+                .inflight_requests
+                .set(metrics.inflight_requests.clone());
+        }
         self.metrics
             .set(Arc::new(metrics))
             .map_err(|_| anyhow::anyhow!("Metrics already set"))
@@ -1025,15 +1124,18 @@ where
         engine: ServiceEngine<Req, Resp>,
         payload_adapter: Adapter,
     ) -> Result<Arc<Self>> {
-        let frontend = SegmentSource::<Req, Resp>::new();
-        let backend = ServiceBackend::from_engine(engine);
-
-        // create the pipeline
-        let pipeline = frontend.link(backend)?.link_terminal(frontend)?;
-
         let ingress = Ingress::new_with_adapter(payload_adapter);
-        ingress.attach(pipeline)?;
+        ingress.set_engine(engine)?;
+        Ok(ingress)
+    }
 
+    pub fn for_engine_with_adapter_and_lifecycle_role(
+        engine: ServiceEngine<Req, Resp>,
+        payload_adapter: Adapter,
+        role: LifecycleOperationRole,
+    ) -> Result<Arc<Self>> {
+        let ingress = Ingress::new_with_adapter_and_lifecycle_role(payload_adapter, role);
+        ingress.set_engine(engine)?;
         Ok(ingress)
     }
 
@@ -1041,10 +1143,37 @@ where
     fn metrics(&self) -> Option<&Arc<WorkHandlerMetrics>> {
         self.metrics.get()
     }
+
+    fn registered_lifecycle_role(&self) -> Option<LifecycleOperationRole> {
+        self.lifecycle_operation_role
+            .get()
+            .and_then(|role| role.get())
+            .copied()
+    }
+
+    fn bind_endpoint_config(&self, endpoint: &crate::component::Endpoint) {
+        let _ = self.response_plane.set(endpoint.drt().response_plane());
+        let _ = self
+            .track_response_completion
+            .set(endpoint.track_response_completion);
+        // Endpoint tasks retain this ingress. Keep a weak back-reference so
+        // those tasks cannot keep their own Tokio runtime alive.
+        let _ = self.velo_response_owner.set(Arc::downgrade(
+            &endpoint.drt().runtime().velo_response_service(),
+        ));
+        // Keep an explicitly constructed ingress role; otherwise observe model
+        // registration even when it happens after the endpoint starts serving.
+        let _ = self
+            .lifecycle_operation_role
+            .set(endpoint.lifecycle_operation_role());
+    }
 }
 
 #[async_trait]
 pub trait PushWorkHandler: Send + Sync {
+    /// Bind endpoint identity independently of metrics registration.
+    fn bind_endpoint(&self, _endpoint: &crate::component::Endpoint) {}
+
     async fn handle_payload(
         &self,
         payload: Bytes,

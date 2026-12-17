@@ -28,7 +28,7 @@ pub use kube::{KubeDiscoveryClient, hash_container_name, hash_pod_name};
 
 pub mod utils;
 use crate::{
-    component::{DeviceType, Instance, TransportType},
+    component::{DeviceType, TransportType},
     pipeline::network::RequestPlanePayloadCodec,
 };
 pub use utils::watch_and_extract_field;
@@ -36,109 +36,7 @@ pub use utils::watch_and_extract_field;
 /// Largest publisher ID exactly representable by float64-backed JSON metadata.
 pub(crate) const MAX_JSON_SAFE_PUBLISHER_ID: u64 = (1 << 53) - 1;
 
-/// Transport kind for event plane - used for configuration and env var selection.
-///
-/// This enum represents the *type* of transport without connection details.
-/// Use `EventTransport` when you need the full transport configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum EventTransportKind {
-    /// NATS Core pub/sub
-    Nats,
-    /// ZMQ pub/sub
-    #[default]
-    Zmq,
-}
-
-impl EventTransportKind {
-    /// Parse from environment variable `DYN_EVENT_PLANE`.
-    ///
-    /// Returns `Zmq` if the variable is not set or is empty: ZMQ is the default
-    /// event plane for all backends. NATS remains available as an explicit opt-in
-    /// (`DYN_EVENT_PLANE=nats`). When you have access to a runtime, prefer
-    /// `DistributedRuntime::default_event_transport_kind`, which resolves the same
-    /// default through the configured discovery backend.
-    ///
-    /// Returns an error for unrecognised values.
-    pub fn from_env() -> Result<Self> {
-        match std::env::var(crate::config::environment_names::event_plane::DYN_EVENT_PLANE)
-            .as_deref()
-        {
-            Ok("nats") => Ok(Self::Nats),
-            Ok("zmq") | Ok("") | Err(_) => Ok(Self::Zmq),
-            Ok(other) => anyhow::bail!(
-                "Invalid DYN_EVENT_PLANE value '{}'. Valid values: 'nats', 'zmq'",
-                other
-            ),
-        }
-    }
-
-    /// Logs a warning if an invalid value is encountered.
-    pub fn from_env_or_default() -> Self {
-        Self::from_env().unwrap_or_else(|e| {
-            tracing::warn!("{e}, defaulting to ZMQ");
-            Self::Zmq
-        })
-    }
-
-    /// Get the default codec for this transport kind.
-    /// NATS defaults to JSON, ZMQ defaults to MsgPack.
-    pub fn default_codec(&self) -> EventCodecKind {
-        match self {
-            Self::Nats => EventCodecKind::Json,
-            Self::Zmq => EventCodecKind::Msgpack,
-        }
-    }
-}
-
-/// Codec kind for event plane serialization.
-///
-/// This enum represents the serialization format for event envelopes and payloads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EventCodecKind {
-    /// JSON codec - human-readable, good for debugging
-    Json,
-    /// MessagePack codec - compact binary format
-    Msgpack,
-}
-
-impl EventCodecKind {
-    /// Parse from environment variable `DYN_EVENT_PLANE_CODEC`.
-    /// Returns None if not set, allowing transport to select default.
-    /// Returns error for invalid values.
-    pub fn from_env() -> Result<Option<Self>> {
-        match std::env::var(crate::config::environment_names::event_plane::DYN_EVENT_PLANE_CODEC)
-            .as_deref()
-        {
-            Err(_) => Ok(None), // Not set
-            Ok("") => Ok(None), // Empty
-            Ok("json") => Ok(Some(Self::Json)),
-            Ok("msgpack") => Ok(Some(Self::Msgpack)),
-            Ok(other) => anyhow::bail!(
-                "Invalid DYN_EVENT_PLANE_CODEC value '{}'. Valid values: 'json', 'msgpack'",
-                other
-            ),
-        }
-    }
-
-    /// Parse from environment variable with transport-specific default.
-    /// Logs a warning if an invalid value is encountered.
-    pub fn from_env_or_transport_default(transport: EventTransportKind) -> Self {
-        Self::from_env()
-            .unwrap_or_else(|e| {
-                tracing::warn!(
-                    "{}, defaulting to {:?} for {:?}",
-                    e,
-                    transport.default_codec(),
-                    transport
-                );
-                None
-            })
-            .unwrap_or_else(|| transport.default_codec())
-    }
-}
-
+pub use dynamo_planes::event_plane::{EventCodecKind, EventTransportKind};
 /// Transport configuration for event plane channels.
 ///
 /// This enum carries both the transport kind and its connection configuration.
@@ -570,7 +468,7 @@ pub enum DiscoverySpec {
         component: String,
         endpoint: String,
         /// ModelDeploymentCard serialized as JSON
-        /// This allows lib/runtime to remain independent of lib/llm types
+        /// This allows lib/runtime to remain independent of lib/frontend/llm types
         /// DiscoverySpec.from_model() and DiscoveryInstance.deserialize_model() are ergonomic helpers to create and deserialize the model card.
         card_json: serde_json::Value,
         /// Optional suffix appended after instance_id in the key path (e.g., for LoRA adapters)
@@ -720,7 +618,7 @@ pub enum DiscoveryInstance {
         endpoint: String,
         instance_id: u64,
         /// ModelDeploymentCard serialized as JSON
-        /// This allows lib/runtime to remain independent of lib/llm types
+        /// This allows lib/runtime to remain independent of lib/frontend/llm types
         card_json: serde_json::Value,
         /// Optional suffix appended after instance_id in the key path (e.g., for LoRA adapters)
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -922,42 +820,7 @@ impl DiscoveryInstance {
     }
 }
 
-/// Unique identifier for an endpoint instance
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct EndpointInstanceId {
-    pub namespace: String,
-    pub component: String,
-    pub endpoint: String,
-    pub instance_id: u64,
-}
-
-impl EndpointInstanceId {
-    /// Converts to a path string.
-    pub fn to_path(&self) -> String {
-        format!(
-            "{}/{}/{}/{:x}",
-            self.namespace, self.component, self.endpoint, self.instance_id
-        )
-    }
-
-    /// Parses an endpoint instance path.
-    pub fn from_path(path: &str) -> Result<Self> {
-        let parts: Vec<&str> = path.split('/').collect();
-        if parts.len() != 4 {
-            anyhow::bail!(
-                "Invalid EndpointInstanceId path: expected 4 parts, got {}",
-                parts.len()
-            );
-        }
-        Ok(Self {
-            namespace: parts[0].to_string(),
-            component: parts[1].to_string(),
-            endpoint: parts[2].to_string(),
-            instance_id: u64::from_str_radix(parts[3], 16)
-                .map_err(|e| anyhow::anyhow!("Invalid instance_id hex: {}", e))?,
-        })
-    }
-}
+pub use dynamo_planes::EndpointInstanceId;
 
 /// Unique identifier for a model card instance
 /// The combination of (namespace, component, endpoint, instance_id, model_suffix) uniquely identifies a model card
@@ -1193,6 +1056,13 @@ pub enum DiscoveryEvent {
     ModelTaintsUpdated(ModelTaintsUpdate),
     /// An instance was removed (identified by its unique ID)
     Removed(DiscoveryInstanceId),
+    /// The full set of instances that match the query at one moment.
+    ///
+    /// Sent once at startup, after the `Added` events of the same snapshot, and again after a
+    /// backend resync. A consumer that holds state from another source, such as an earlier
+    /// stream or a [`Discovery::list`] call, replaces it with the payload. One that builds its
+    /// state from this stream alone can ignore the event.
+    Resync(Vec<DiscoveryInstance>),
 }
 
 /// A scoped, idempotent update to an existing model card's routing taints.
@@ -1208,6 +1078,7 @@ pub type DiscoveryStream = Pin<Box<dyn Stream<Item = Result<DiscoveryEvent>> + S
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ModelRegistrationIdentity {
     display_name: String,
+    aliases: Vec<String>,
     source_path: Option<String>,
     is_lora: bool,
 }
@@ -1218,10 +1089,30 @@ impl ModelRegistrationIdentity {
     }
 
     fn is_compatible_with(&self, other: &Self) -> bool {
-        if self.is_lora || other.is_lora {
+        if self.is_lora != other.is_lora {
+            let (adapter, base) = if self.is_lora {
+                (self, other)
+            } else {
+                (other, self)
+            };
+            adapter.base_identity() == base.base_identity()
+                && adapter.display_name != base.display_name
+                && !base.aliases.contains(&adapter.display_name)
+        } else if self.is_lora {
             self.base_identity() == other.base_identity()
         } else {
+            // Preserve existing same-name registration compatibility across local model paths.
             self.display_name == other.display_name
+                || self.source_path.as_deref().is_some_and(|source| {
+                    !source.is_empty()
+                        && other.source_path.as_deref() == Some(source)
+                        && !self.aliases.contains(&other.display_name)
+                        && !other.aliases.contains(&self.display_name)
+                        && !self
+                            .aliases
+                            .iter()
+                            .any(|alias| other.aliases.contains(alias))
+                })
         }
     }
 }
@@ -1241,11 +1132,20 @@ fn extract_model_registration_identity(
         .get("source_path")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned);
+    let aliases = card_json
+        .get("aliases")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect();
     let is_lora =
         model_suffix.is_some() || card_json.get("lora").is_some_and(|value| !value.is_null());
 
     Ok(ModelRegistrationIdentity {
         display_name,
+        aliases,
         source_path,
         is_lora,
     })
@@ -1474,6 +1374,20 @@ pub(crate) fn reconcile_discovery_snapshot(
     (events, next)
 }
 
+/// Reconcile an authoritative snapshot after a backend resync.
+///
+/// Returns the changes between `known` and the snapshot, then one [`DiscoveryEvent::Resync`]
+/// with the reconciled set. `known` becomes the reconciled set.
+pub(crate) fn resync_discovery_events(
+    known: &mut HashMap<DiscoveryInstanceId, DiscoveryInstance>,
+    current: HashMap<DiscoveryInstanceId, DiscoveryInstance>,
+) -> Vec<DiscoveryEvent> {
+    let (mut events, reconciled) = reconcile_discovery_snapshot(known, current);
+    *known = reconciled;
+    events.push(DiscoveryEvent::Resync(known.values().cloned().collect()));
+    events
+}
+
 fn model_with_updated_taints(
     existing: &DiscoveryInstance,
     mut taints: HashSet<String>,
@@ -1514,6 +1428,13 @@ fn model_with_updated_taints(
 /// Discovery trait for service discovery across different backends
 #[async_trait]
 pub trait Discovery: Send + Sync {
+    /// Probe required discovery connectivity without registering a worker.
+    /// In-process implementations have no remote dependency. Remote backends
+    /// override this with a read against their authoritative store.
+    async fn check_connection(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Returns a unique identifier for this worker (e.g lease id if using etcd or generated id for memory store)
     /// Endpoint and model objects created by this worker use this ID. Event
     /// channels and sources use a publisher-level ID because a worker can own
@@ -1581,6 +1502,16 @@ pub trait Discovery: Send + Sync {
     /// Backend-specific raw registration implementation.
     async fn register_internal(&self, spec: DiscoverySpec) -> Result<DiscoveryInstance>;
 
+    /// Register `instance` under its own instance id instead of this client's.
+    ///
+    /// A process that serves engines it does not run (the frontend's direct-engine
+    /// mode) publishes one endpoint and model card per engine this way. Backends
+    /// that only publish their own identity reject it.
+    async fn register_instance(&self, instance: DiscoveryInstance) -> Result<DiscoveryInstance> {
+        let _ = instance;
+        anyhow::bail!("this discovery backend registers only its own instance id")
+    }
+
     /// Replace the caller-managed taints of this worker's existing base model card.
     async fn update_model_taints(
         &self,
@@ -1616,7 +1547,21 @@ pub trait Discovery: Send + Sync {
     /// This is a one-time snapshot without watching for changes
     async fn list(&self, query: DiscoveryQuery) -> Result<Vec<DiscoveryInstance>>;
 
-    /// Returns a stream of discovery events (Added/Removed) for the given discovery query
+    /// Returns a stream of discovery events for the given discovery query
+    ///
+    /// The watch is established before this returns. A backend still initializing waits for it,
+    /// and fails the call if that initialization ends first.
+    ///
+    /// The stream starts with the state at establishment: one `Added` per matching instance,
+    /// then one [`DiscoveryEvent::Resync`] holding the same set, empty when nothing matches.
+    /// Later changes follow that `Resync`, which never replays over them.
+    ///
+    /// A backend that falls behind sends the changes it missed, then one `Resync` of the full
+    /// set. A change that started and ended inside the gap is not reported.
+    ///
+    /// Replace any state held from an earlier stream or a [`Discovery::list`] call on every
+    /// `Resync`. Instances that left are absent from it, with no `Removed` event to report them.
+    ///
     /// The optional cancellation token can be used to stop the watch stream
     async fn list_and_watch(
         &self,
@@ -1624,15 +1569,147 @@ pub trait Discovery: Send + Sync {
         cancel_token: Option<CancellationToken>,
     ) -> Result<DiscoveryStream>;
 
+    /// Also discover the model cards of workers that registered but are not ready yet. Their
+    /// endpoints, event channels and event sources stay hidden until they are ready. One-way
+    /// and process-wide: it applies to every list and watch, including those already open.
+    /// Backends that publish a card as soon as it is registered have nothing to do. Kubernetes
+    /// discovery applies it only in Pod mode.
+    fn include_starting_model_cards(&self) {}
+
     /// Clean up resources held by this discovery backend.
     /// For KV store backends, this deletes owned registrations immediately rather than
     /// waiting for TTL expiry. Default is a no-op for backends that don't need cleanup.
     fn shutdown(&self) {}
 }
 
+/// The `list_and_watch` startup contract, checked the same way against every backend, and the
+/// helpers backend tests use to consume the startup events.
+#[cfg(test)]
+pub(crate) mod startup_contract {
+    use super::*;
+    use futures::StreamExt;
+    use std::collections::HashSet;
+    use std::time::Duration;
+
+    const EVENT_TIMEOUT: Duration = Duration::from_secs(2);
+    /// Long enough for a late event to arrive on the memory and file stores.
+    const QUIET_PERIOD: Duration = Duration::from_millis(200);
+
+    /// The contract watches model cards, the one instance kind every backend updates in place.
+    fn query() -> DiscoveryQuery {
+        DiscoveryQuery::ComponentModels {
+            namespace: "contract".to_string(),
+            component: "comp".to_string(),
+        }
+    }
+
+    fn model_spec(endpoint: &str) -> DiscoverySpec {
+        DiscoverySpec::Model {
+            namespace: "contract".to_string(),
+            component: "comp".to_string(),
+            endpoint: endpoint.to_string(),
+            card_json: serde_json::json!({
+                "display_name": "model",
+                "runtime_config": {"taints": ["initial"]}
+            }),
+            model_suffix: None,
+        }
+    }
+
+    pub(crate) async fn next(stream: &mut DiscoveryStream) -> DiscoveryEvent {
+        tokio::time::timeout(EVENT_TIMEOUT, stream.next())
+            .await
+            .expect("the stream sent no event")
+            .expect("the stream ended")
+            .expect("the stream reported an error")
+    }
+
+    /// Consumes the startup snapshot of a watch opened on an empty registry.
+    pub(crate) async fn expect_empty_snapshot(stream: &mut DiscoveryStream) {
+        assert_eq!(next(stream).await, DiscoveryEvent::Resync(vec![]));
+    }
+
+    async fn assert_quiet(stream: &mut DiscoveryStream) {
+        if let Ok(event) = tokio::time::timeout(QUIET_PERIOD, stream.next()).await {
+            panic!("unexpected event after the sequence: {event:?}");
+        }
+    }
+
+    /// Checks the startup contract against an empty `discovery`.
+    ///
+    /// A watch on the empty registry sends one empty `Resync` and nothing else. A populated
+    /// registry arrives as `Added` events then one `Resync` of the same set. A registration, an
+    /// update, and a removal made right after `list_and_watch` returns follow that snapshot,
+    /// which still holds the pre-update state, in whatever order the backend chooses.
+    pub(crate) async fn check(discovery: &dyn Discovery) {
+        let mut stream = discovery.list_and_watch(query(), None).await.unwrap();
+        expect_empty_snapshot(&mut stream).await;
+        assert_quiet(&mut stream).await;
+        drop(stream);
+
+        let first = discovery.register(model_spec("first")).await.unwrap();
+        let second = discovery.register(model_spec("second")).await.unwrap();
+        let DiscoveryInstanceId::Model(second_id) = second.id() else {
+            panic!("expected a model instance");
+        };
+        let mut stream = discovery.list_and_watch(query(), None).await.unwrap();
+        // Mutate before the stream is read: the snapshot is already captured.
+        let third = discovery.register(model_spec("third")).await.unwrap();
+        discovery
+            .update_model_taints(second_id.clone(), HashSet::from(["updated".to_string()]))
+            .await
+            .unwrap();
+        discovery.unregister(first.clone()).await.unwrap();
+
+        let initial = HashSet::from([first.id(), second.id()]);
+        let mut added = HashSet::new();
+        for _ in 0..2 {
+            let DiscoveryEvent::Added(instance) = next(&mut stream).await else {
+                panic!("expected an Added event in the startup burst");
+            };
+            added.insert(instance.id());
+        }
+        assert_eq!(added, initial);
+        let DiscoveryEvent::Resync(snapshot) = next(&mut stream).await else {
+            panic!("expected one Resync after the Added burst");
+        };
+        assert_eq!(
+            snapshot
+                .iter()
+                .map(DiscoveryInstance::id)
+                .collect::<HashSet<_>>(),
+            initial
+        );
+        assert!(
+            snapshot.contains(&second),
+            "the snapshot must hold the pre-update instance, got {snapshot:?}"
+        );
+
+        let changes = [
+            next(&mut stream).await,
+            next(&mut stream).await,
+            next(&mut stream).await,
+        ];
+        let expected = [
+            DiscoveryEvent::Added(third),
+            DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+                id: second_id,
+                taints: vec!["updated".to_string()],
+            }),
+            DiscoveryEvent::Removed(first.id()),
+        ];
+        assert!(
+            expected.iter().all(|event| changes.contains(event)),
+            "expected {expected:?} after the snapshot, got {changes:?}"
+        );
+        assert_quiet(&mut stream).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::component::Instance;
 
     #[test]
     fn endpoint_channel_id_path_round_trips_reserved_segments() {

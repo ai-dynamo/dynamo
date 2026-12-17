@@ -12,7 +12,15 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 
+from dynamo.vllm.tests.test_structured_output_validation import (
+    native_validation_config as native_validation_config,
+)
+
 try:
+    from PIL import Image
+    from vllm.exceptions import VLLMValidationError
+
+    from dynamo.llm.exceptions import InvalidArgument
     from dynamo.vllm.omni.stage_worker import (
         OmniStageWorker,
         _create_engine,
@@ -21,6 +29,7 @@ try:
         _prepare_connector_payload,
         _Proxy,
         _stage_config_to_dict,
+        _uses_nixl_connector,
     )
     from dynamo.vllm.omni.utils import _build_sampling_params
 except ImportError:
@@ -29,6 +38,7 @@ except ImportError:
 pytestmark = [
     pytest.mark.unit,
     pytest.mark.vllm,
+    pytest.mark.multimodal,
     pytest.mark.gpu_0,
     pytest.mark.pre_merge,
     pytest.mark.profiled_vram_gib(0),
@@ -86,13 +96,218 @@ def _make_stage_config(**overrides):
     return SimpleNamespace(**defaults)
 
 
-def _make_worker(engine=None, stage_config=None, connectors=None, stage_id=0):
+def _make_worker(
+    engine=None, stage_config=None, connectors=None, stage_id=0, output_modalities=None
+):
     return OmniStageWorker(
         engine=engine or _MockEngine(),
         stage_config=stage_config or _make_stage_config(),
         connectors=connectors or {},
         stage_id=stage_id,
+        output_modalities=output_modalities,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("routed", [False, True], ids=["direct", "stage0"])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("enum_values", [("ok",), ()], ids=["valid", "invalid"])
+async def test_json_schema_without_supported_stage_rejected_before_engine_dispatch(
+    routed, streaming, enum_values
+):
+    engine = _MockEngine()
+    worker = _make_worker(engine=engine)
+    request = {
+        "messages": [{"role": "user", "content": "Respond with JSON"}],
+        "stream": streaming,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {"type": "string", "enum": list(enum_values)},
+            },
+        },
+    }
+    if routed:
+        request["request_id"] = "json-schema-request"
+
+    with pytest.raises(InvalidArgument) as caught:
+        _ = [chunk async for chunk in worker.generate(request, _MockContext())]
+
+    assert str(caught.value) == (
+        "response_format.type=json_schema is not supported by this "
+        "Dynamo vLLM-Omni configuration"
+    )
+    assert engine.received_prompt is None
+    assert engine.received_request_id is None
+
+
+def _json_schema_request(*, valid=True, streaming=False, routed=True):
+    request = {
+        "messages": [{"role": "user", "content": "Respond with JSON"}],
+        "stream": streaming,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "value": {"type": "string", "enum": ["ok"] if valid else []}
+                    },
+                    "required": ["value"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+    }
+    if routed:
+        request["request_id"] = "json-schema-request"
+    return request
+
+
+def _schema_stage_config(**overrides):
+    fields = dict(
+        stage_id=0,
+        stage_type="llm",
+        is_comprehension=True,
+        final_output=True,
+        final_output_type="text",
+    )
+    fields.update(overrides)
+    return _make_stage_config(**fields)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("routed", [False, True], ids=["direct", "stage0"])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("valid", [False, True], ids=["invalid", "valid"])
+async def test_json_schema_native_validation_without_sampling_defaults(
+    native_validation_config, routed, streaming, valid
+):
+    from vllm.config import StructuredOutputsConfig
+    from vllm.sampling_params import StructuredOutputsParams
+
+    model, tokenizer = native_validation_config
+    received = []
+    engine = _MockEngine()
+    original_generate = engine.generate
+
+    def generate(prompt, *, request_id, sampling_params_list):
+        async def stream():
+            params = sampling_params_list[0]
+            received.append(params)
+            params.verify(
+                model, None, StructuredOutputsConfig(backend="xgrammar"), tokenizer
+            )
+            async for chunk in original_generate(
+                prompt, request_id=request_id, sampling_params_list=sampling_params_list
+            ):
+                yield chunk
+
+        return stream()
+
+    engine.generate = generate
+    worker = _make_worker(
+        engine=engine, stage_config=_schema_stage_config(), output_modalities=["text"]
+    )
+    request = _json_schema_request(valid=valid, streaming=streaming, routed=routed)
+    response = worker.generate(request, _MockContext())
+    if valid:
+        chunks = [chunk async for chunk in response]
+        assert len(chunks) == 1
+        assert "shm_meta" in chunks[0]
+        assert "sampling_params_list" not in chunks[0]
+    else:
+        with pytest.raises(
+            InvalidArgument,
+            match="^Invalid JSON schema: enum array must not be empty$",
+        ):
+            _ = [chunk async for chunk in response]
+    assert len(received) == 1
+    assert isinstance(received[0].structured_outputs, StructuredOutputsParams)
+    assert (
+        received[0].structured_outputs.json
+        == request["response_format"]["json_schema"]["schema"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_json_schema_does_not_leak_into_next_request_or_stage(
+    native_validation_config,
+):
+    from vllm.config import StructuredOutputsConfig
+
+    model, tokenizer = native_validation_config
+    engine = _MockEngine()
+    original_generate = engine.generate
+
+    def generate(prompt, *, request_id, sampling_params_list):
+        async def stream():
+            if sampling_params_list is not None:
+                sampling_params_list[0].verify(
+                    model, None, StructuredOutputsConfig(backend="xgrammar"), tokenizer
+                )
+            async for chunk in original_generate(
+                prompt, request_id=request_id, sampling_params_list=sampling_params_list
+            ):
+                yield chunk
+
+        return stream()
+
+    engine.generate = generate
+    connector = MagicMock()
+    connector.put.return_value = (True, 0, {"name": "text-result"})
+    worker = _make_worker(
+        engine=engine,
+        stage_config=_schema_stage_config(),
+        connectors={("0", "1"): connector},
+        output_modalities=["text"],
+    )
+
+    constrained = [
+        chunk async for chunk in worker.generate(_json_schema_request(), _MockContext())
+    ]
+    first_params = engine.received_sampling_params_list[0]
+    assert first_params.structured_outputs is not None
+    assert "sampling_params_list" not in constrained[0]
+    assert "response_format" not in constrained[0]
+    assert "response_format" not in constrained[0]["original_prompt"]
+
+    with pytest.raises(InvalidArgument, match="^Invalid JSON schema:"):
+        _ = [
+            chunk
+            async for chunk in worker.generate(
+                _json_schema_request(valid=False), _MockContext()
+            )
+        ]
+
+    request = {"messages": [{"role": "user", "content": "ordinary text"}]}
+    _ = [chunk async for chunk in worker.generate(request, _MockContext())]
+    assert engine.received_sampling_params_list is None
+
+
+@pytest.mark.asyncio
+async def test_json_schema_engine_failure_propagates_without_error_chunk():
+    failure = RuntimeError("private-schema-compiler-diagnostic")
+    engine = _MockEngine()
+
+    async def generate(*args, **kwargs):
+        raise failure
+        yield
+
+    engine.generate = generate
+    worker = _make_worker(
+        engine=engine, stage_config=_schema_stage_config(), output_modalities=["text"]
+    )
+
+    with pytest.raises(RuntimeError) as caught:
+        _ = [
+            chunk
+            async for chunk in worker.generate(_json_schema_request(), _MockContext())
+        ]
+
+    assert caught.value is failure
 
 
 @pytest.mark.asyncio
@@ -183,7 +398,7 @@ async def test_stage_connector_refs_builds_engine_core_request():
 
     # The engine should receive an OmniEngineCoreRequest (not the raw dict)
     assert hasattr(engine.received_prompt, "prompt_token_ids")
-    assert engine.received_prompt.prompt_token_ids == [100, 200, 300]
+    assert list(engine.received_prompt.prompt_token_ids) == [100, 200, 300]
     # Output processor should have been registered
     engine.engine.output_processors[0].add_request.assert_called_once()
 
@@ -496,6 +711,12 @@ def test_prepare_connector_payload_preserves_empty_attr_positions():
     assert payload["_dynamo_completion_output_attrs"] == [{}]
 
 
+def test_stage_connectors_without_config_file():
+    resolved_path = _ensure_stage_connectors(None, [])
+    assert resolved_path is None
+    assert not _uses_nixl_connector(resolved_path, [])
+
+
 def test_ensure_stage_connectors_adds_missing_shared_memory_edge(tmp_path):
     config_path = tmp_path / "glm_image.yaml"
     config_path.write_text(
@@ -659,6 +880,79 @@ def test_build_sampling_params_user_overrides_yaml_defaults():
     assert sp.guidance_scale == 5.0  # YAML default preserved
 
 
+def _llm_stage_with_sampling_defaults():
+    return SimpleNamespace(
+        stage_type="llm",
+        default_sampling_params={
+            "temperature": 0.7,
+            "top_p": 0.8,
+            "top_k": 20,
+            "min_p": 0.05,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("temperature", "expected"),
+    [
+        (0.0, (0.0, 1.0, 0, 0.0)),
+        # vLLM raises 0 < temperature < 0.01 to 0.01, so this is not greedy.
+        (1e-6, (0.01, 0.8, 20, 0.05)),
+    ],
+    ids=["greedy", "tiny-temperature"],
+)
+def test_build_sampling_params_llm_applies_vllm_post_init_after_overrides(
+    temperature, expected
+):
+    result = _build_sampling_params(
+        _llm_stage_with_sampling_defaults(), {"temperature": temperature}
+    )
+    assert result is not None
+    sp = result[0]
+    assert (sp.temperature, sp.top_p, sp.top_k, sp.min_p) == expected
+
+
+def test_build_sampling_params_llm_rejects_out_of_range_greedy_values():
+    with pytest.raises(VLLMValidationError, match="top_p"):
+        _build_sampling_params(
+            _llm_stage_with_sampling_defaults(), {"temperature": 0.0, "top_p": 0.0}
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "upstream",
+    [
+        {"engine_inputs": {"prompt": "hi"}},
+        SimpleNamespace(outputs=[SimpleNamespace(token_ids=[100, 200, 300])]),
+    ],
+    ids=["raw-prompt", "upstream-tokens"],
+)
+async def test_invalid_sampling_override_raises_invalid_argument(upstream):
+    engine = _MockEngine()
+    in_connector = MagicMock()
+    in_connector.get.return_value = upstream
+    stage_config = _llm_stage_with_sampling_defaults()
+    stage_config.engine_input_source = [0]
+    worker = OmniStageWorker(
+        engine=engine,
+        stage_config=stage_config,
+        connectors={("0", "1"): in_connector},
+        stage_id=1,
+    )
+    request = {
+        "request_id": "req-invalid-top-p",
+        "original_prompt": {"prompt": "hi"},
+        "stage_connector_refs": {"0": {"name": "ref0"}},
+        "sampling_params_list": {"temperature": 0.0, "top_p": 0.0},
+    }
+
+    with pytest.raises(InvalidArgument, match="top_p"):
+        _ = [chunk async for chunk in worker.generate(request, _MockContext())]
+
+    assert engine.received_prompt is None
+
+
 def test_build_sampling_params_no_defaults_returns_none():
     """No default_sampling_params on stage_config -> returns None."""
     stage_config = SimpleNamespace(stage_type="llm")
@@ -696,6 +990,35 @@ async def test_image_request_with_default_sampling_params():
 
     assert not any("error" in c for c in chunks)
     assert engine.received_sampling_params_list is not None
+
+
+@pytest.mark.asyncio
+async def test_routed_video_request_passes_negative_prompt_to_engine():
+    engine = _MockEngine()
+    worker = OmniStageWorker(
+        engine=engine,
+        stage_config=_make_stage_config(
+            stage_type="diffusion",
+            final_output=True,
+            default_sampling_params={"num_inference_steps": 4, "guidance_scale": 3.0},
+        ),
+        connectors={},
+        stage_id=0,
+        output_modalities=["video"],
+    )
+    request = {
+        "request_id": "video-negative-prompt-req",
+        "model": "test-model",
+        "prompt": "a small boat",
+        "size": "320x192",
+        "nvext": {"num_frames": 9, "negative_prompt": "blurry, distorted"},
+    }
+
+    chunks = [chunk async for chunk in worker.generate(request, _MockContext())]
+
+    assert not any("error" in c for c in chunks)
+    assert engine.received_prompt["prompt"] == "a small boat"
+    assert engine.received_prompt["negative_prompt"] == "blurry, distorted"
 
 
 @pytest.mark.asyncio
@@ -852,18 +1175,89 @@ def test_create_engine_omits_env_when_stage_declares_none():
     assert "env" not in deploy["stages"][0]
 
 
-def test_create_engine_resolves_pipeline_with_the_configured_deploy_config():
-    _, factory = _single_stage_deploy_config(
-        SimpleNamespace(
-            engine_args=SimpleNamespace(model_stage="dit"),
-            runtime=SimpleNamespace(devices="0"),
-            final_output_type="image",
-        ),
-        deploy_config_path="/deploy/dit_only.yaml",
-    )
+@pytest.mark.parametrize(
+    "pipeline,stage_id,model_stage,sampling",
+    [
+        ("qwen3_tts", 1, "code2wav", {"temperature": 0.0, "max_tokens": 8}),
+        ("wan2_2_ti2v", 0, "dit", {"num_inference_steps": 3}),
+        ("glm_image", 1, "dit", {"num_inference_steps": 3}),
+    ],
+)
+def test_create_engine_preserves_resolved_stage_config(
+    monkeypatch, tmp_path, pipeline, stage_id, model_stage, sampling
+):
+    from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
 
-    factory.get_pipeline_config.assert_called_once_with(
-        model="model",
-        trust_remote_code=False,
-        deploy_config_path="/deploy/dit_only.yaml",
+    from dynamo.vllm.omni.utils import resolve_stage_configs
+
+    model = str(tmp_path)
+    (tmp_path / "config.json").write_text('{"model_type": "qwen3_tts"}')
+    deploy_path = tmp_path / "deploy.yaml"
+    deploy_path.write_text(
+        yaml.safe_dump(
+            {
+                "pipeline": pipeline,
+                "async_chunk": False,
+                "stages": [{"stage_id": i} for i in range(stage_id)]
+                + [
+                    {
+                        "stage_id": stage_id,
+                        "devices": "0",
+                        "env": {"OMP_NUM_THREADS": "4"},
+                        "default_sampling_params": sampling,
+                    }
+                ],
+            }
+        )
     )
+    _, stages = resolve_stage_configs(
+        model, trust_remote_code=False, deploy_config_path=str(deploy_path)
+    )
+    stage = stages[stage_id]
+    assert stage.engine_args.model_stage == model_stage
+    assert stage.engine_input_source == ([0] if stage_id else [])
+    params = _build_sampling_params(stage, None)[0]
+    for name, value in sampling.items():
+        assert getattr(params, name) == value
+
+    if pipeline == "glm_image":
+        source_image = Image.new("RGB", (32, 32))
+        worker = _make_worker(stage_config=stage, stage_id=stage_id)
+        upstream = _Proxy(
+            engine_outputs=[
+                SimpleNamespace(outputs=[SimpleNamespace(cumulative_token_ids=[1])])
+            ]
+        )
+        prompt = {
+            "prompt": "Turn the image blue",
+            "height": 32,
+            "width": 32,
+            "multi_modal_data": {"image": source_image},
+        }
+        result = worker._process_stage_inputs([upstream], prompt)
+        assert result["pil_image"] is source_image
+
+    resolved = []
+
+    def capture_engine(**kwargs):
+        _, single_stage = resolve_stage_configs(
+            kwargs["model"],
+            trust_remote_code=kwargs["trust_remote_code"],
+            deploy_config_path=kwargs["deploy_config"],
+        )
+        resolved.extend(single_stage)
+        return MagicMock()
+
+    monkeypatch.setattr("dynamo.vllm.omni.stage_worker.AsyncOmni", capture_engine)
+    registry_before = set(OMNI_PIPELINES)
+    _create_engine(model, stage, stage.stage_type, stage_id, False, str(deploy_path))
+    assert set(OMNI_PIPELINES) == registry_before
+    assert len(resolved) == 1
+    actual = resolved[0]
+    assert actual.stage_id == 0
+    assert actual.engine_args.model_stage == model_stage
+    assert actual.runtime.devices == "0"
+    assert actual.runtime.env == {"OMP_NUM_THREADS": "4"}
+    assert actual.engine_input_source == []
+    for name, value in sampling.items():
+        assert actual.default_sampling_params[name] == value

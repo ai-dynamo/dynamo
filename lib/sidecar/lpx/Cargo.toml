@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-lpx-sidecar"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Dynamo LPX sidecar: hosts the LPX engine from dynamo-lpx in a Dynamo worker."
+
+[[bin]]
+name = "dynamo-lpx-sidecar"
+path = "src/main.rs"
+
+[features]
+# On for the sidecar image's SBOM (its shared build links vLLM's mm-routing here).
+default = ["mm-routing", "jemalloc"]
+mm-routing = ["dynamo-lpx/mm-routing"]
+# jemalloc as the binary's global allocator.
+jemalloc = ["dynamo-sidecar-common/jemalloc"]
+
+[dependencies]
+dynamo-backend-common = { workspace = true }
+dynamo-lpx = { workspace = true }
+# The system server settings a standby rank answers its probes on.
+dynamo-runtime = { workspace = true }
+dynamo-sidecar-common = { workspace = true }
+
+anyhow = { workspace = true }
+axum = { workspace = true }
+clap = { version = "4", features = ["derive", "env"] }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

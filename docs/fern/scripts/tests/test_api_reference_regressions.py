@@ -46,16 +46,43 @@ def _reference_layout() -> list[dict[str, Any]]:
 
 
 def _top_level(label: str) -> dict[str, Any]:
-    """Return the top-level Reference entry titled ``label``.
+    """Return the Reference entry titled ``label``.
 
-    Python API, Rust API, and Kubernetes API are siblings directly under the
-    tab, so one lookup serves all three regardless of whether an entry is a
-    ``section`` or a ``page``.
+    API Reference is a section at the top level of the tab. Python API, Rust
+    API, and Kubernetes API are siblings directly inside it, so one lookup
+    serves all of them regardless of whether an entry is a ``section`` or a
+    ``page``.
     """
     for entry in _reference_layout():
         if entry.get("section") == label or entry.get("page") == label:
             return entry
-    raise AssertionError(f"{label} not found at the top level of the reference tab")
+    for entry in _api_surfaces():
+        if entry.get("section") == label or entry.get("page") == label:
+            return entry
+    raise AssertionError(f"{label} not found in the reference tab")
+
+
+def _api_surfaces() -> list[dict[str, Any]]:
+    """Return the entries inside the API Reference section."""
+    for entry in _reference_layout():
+        if entry.get("section") == "API Reference":
+            return entry.get("contents", [])
+    raise AssertionError("API Reference section not found in the reference tab")
+
+
+def _route(entry: dict[str, Any]) -> str | None:
+    """Return the slug path an entry publishes under, including its parent.
+
+    Fern joins a nested entry's slug to its section's slug, so an API surface
+    inside the ``api`` section with slug ``python`` publishes at ``api/python``.
+    """
+    slug = entry.get("slug")
+    if entry is _api_landing() or slug is None:
+        return slug
+    for child in _api_surfaces():
+        if child is entry or child == entry:
+            return f"{_api_landing().get('slug')}/{slug}"
+    return slug
 
 
 def _api_landing() -> dict[str, Any]:
@@ -198,17 +225,17 @@ def test_python_module_pages_are_visible_in_sidebar() -> None:
 
 
 def test_reference_tab_lists_python_rust_and_kubernetes_as_peers() -> None:
-    """The three language surfaces must be top-level siblings in the tab.
+    """The three language surfaces must be siblings inside API Reference.
 
     Python, Rust, and Kubernetes document one public surface each, so none of
-    them belongs a level below the others. Nesting Python and Rust under a
-    generic wrapper led the tab with the wrapper rather than with a language.
+    them belongs a level below the others.
     """
-    for entry in (_python_api_section(), _rust_api_entry(), _kubernetes_api_section()):
-        assert entry.get("icon"), (
-            f"{entry.get('section') or entry.get('page')} must carry an icon so "
-            "the three language surfaces read as peers in the sidebar"
-        )
+    entries = (_python_api_section(), _rust_api_entry(), _kubernetes_api_section())
+    icons = [bool(entry.get("icon")) for entry in entries]
+    assert all(icons) or not any(icons), (
+        "Python, Rust, and Kubernetes API must all carry an icon or none, so the "
+        "three language surfaces read as peers in the sidebar"
+    )
 
     _api_landing()
 
@@ -228,9 +255,9 @@ def test_every_api_surface_shares_the_api_slug_prefix() -> None:
     move published routes, so all four are asserted together.
     """
     assert _api_landing().get("slug") == "api"
-    assert _python_api_section().get("slug") == "api/python"
-    assert _rust_api_entry().get("slug") == "api/rust"
-    assert _kubernetes_api_section().get("slug") == "api/kubernetes"
+    assert _route(_python_api_section()) == "api/python"
+    assert _route(_rust_api_entry()) == "api/rust"
+    assert _route(_kubernetes_api_section()) == "api/kubernetes"
 
     redirects = yaml.safe_load(DOCS_YML.read_text(encoding="utf-8"))["redirects"]
     destinations = {r["destination"].split("#", 1)[0] for r in redirects}
@@ -257,15 +284,12 @@ def test_api_surfaces_are_contiguous_in_the_sidebar() -> None:
     Glossary -- so the three language surfaces never read as one group even
     though they were siblings.
     """
-    labels = [
-        entry.get("section") or entry.get("page") for entry in _reference_layout()
-    ]
+    labels = [entry.get("section") or entry.get("page") for entry in _api_surfaces()]
     positions = [
-        labels.index(name)
-        for name in ("API Reference", "Python API", "Rust API", "Kubernetes API")
+        labels.index(name) for name in ("Python API", "Rust API", "Kubernetes API")
     ]
     assert positions == list(
-        range(positions[0], positions[0] + 4)
+        range(positions[0], positions[0] + 3)
     ), f"API surfaces must be contiguous; found them at {positions} in {labels}"
 
 
@@ -494,6 +518,18 @@ def test_kubernetes_field_type_links_resolve(
     assert local_link_targets <= rendered_anchors
 
 
+def test_kubernetes_embedded_server_backlinks_survive(
+    kubernetes_page: _KubernetesPage,
+) -> None:
+    _, mdx = kubernetes_page
+    section = mdx.split('<Accordion id="server"', 1)[1].split("</Accordion>", 1)[0]
+    backlinks = section.split("**Appears in:** ", 1)[1].split("\n", 1)[0]
+    assert backlinks == (
+        "[MetricsServer](#metricsserver), [ServerConfiguration](#serverconfiguration), "
+        "[WebhookServer](#webhookserver)"
+    )
+
+
 def test_kubernetes_external_type_links_leave_the_type_attribute(
     kubernetes_page: _KubernetesPage,
 ) -> None:
@@ -571,6 +607,28 @@ def test_pre_merge_gates_every_api_generator_input() -> None:
     assert "steps.filter.outputs.api_docs_any_modified" in action
 
 
+K8S_DRIFT_GATE_STEP = "Fail if the committed Kubernetes API reference was stale"
+
+
+def _publish_step_run(step_name: str) -> str:
+    """Return a fern-docs.yml step's `run` body, parsed rather than grepped.
+
+    Substring-matching the whole workflow cannot tell a real command from the
+    same text inside a comment, so an assertion can pass on prose while the
+    command it guards has changed underneath it.
+    """
+    document = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "fern-docs.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    for job in document["jobs"].values():
+        for step in job.get("steps", []):
+            if step.get("name") == step_name:
+                return step.get("run", "")
+    raise AssertionError(f"fern-docs.yml has no step named {step_name!r}")
+
+
 def test_pre_merge_runs_all_api_generators_hermetically() -> None:
     workflow = (REPO_ROOT / ".github" / "workflows" / "pre-merge.yml").read_text(
         encoding="utf-8"
@@ -598,9 +656,52 @@ def test_pre_merge_runs_all_api_generators_hermetically() -> None:
     assert "gen_kubernetes_api.py --check" in workflow
     # The publish and preview paths must GENERATE the pages before syncing
     # them to the docs-website branch (dev sync and version snapshots both).
+    # Asserted against the parsed `run` body, not the file text: the step's
+    # comment names these same commands, so a whole-file substring check would
+    # pass on prose after the command itself changed.
+    generate = _publish_step_run("Generate API references")
     for generator in ("python", "rust"):
-        assert f"gen_{generator}_api.py --check" not in publish
-    assert "gen_kubernetes_api.py --check" in publish
+        assert f"gen_{generator}_api.py --check" not in generate
+    # Kubernetes output stays committed, but publish REGENERATES it rather than
+    # gating on it. As `--check` this step failed, which skipped the sync and
+    # publish steps below, so a main left stale by merge skew silently froze the
+    # live site. The probe records drift and the gate below fails the run after
+    # the site is current.
+    assert re.search(r"gen_kubernetes_api\.py$", generate, re.MULTILINE)
+    assert "gen_kubernetes_api.py --check" in generate
+    assert "kubernetes_drift=true" in generate
+    gate = _publish_step_run(K8S_DRIFT_GATE_STEP)
+    assert "exit 1" in gate
+    # Wiring and polarity, not only shape. `steps.<id>` for an id that does
+    # not exist renders empty, so dropping or renaming `id: api_refs`, or
+    # inverting either the probe or the gate, leaves the gate permanently
+    # inert while every assertion above still passes. Nothing else in the repo
+    # catches a dangling step reference: no hook or workflow runs actionlint.
+    fern_docs = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "fern-docs.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    by_name = {
+        step.get("name"): step
+        for step in fern_docs["jobs"]["preview-or-publish-docs"]["steps"]
+    }
+    assert by_name[K8S_DRIFT_GATE_STEP]["if"] == (
+        "${{ !cancelled() && steps."
+        f"{by_name['Generate API references']['id']}"
+        ".outputs.kubernetes_drift == 'true' }}"
+    )
+    assert re.search(
+        r"--check[^\n]*then\n\s*echo \"kubernetes_drift=false\"[^\n]*\n"
+        r"\s*else\n\s*echo \"kubernetes_drift=true\"",
+        generate,
+    )
+    # The regenerated page is rsynced before the gate runs, so write mode needs
+    # its own floor: a generator that exits 0 on a gutted page must not publish.
+    assert "regenerated_bytes" in generate
+    assert "committed_bytes * 4 / 5" in generate
+    # The gate is only honest if it runs after the site has been published.
+    assert publish.index("Publish Docs") < publish.index(K8S_DRIFT_GATE_STEP)
     assert "Generate API references" in publish
     assert "Generate API references at the tag" in publish
     # fern check validates nav paths, so the fern-check job must materialize
@@ -674,15 +775,23 @@ def test_kubernetes_type_anchors_are_globally_unique(
     assert len(all_anchors) == len(set(all_anchors))
 
 
-def test_kubernetes_type_references_stay_package_local(
+def test_kubernetes_type_references_resolve_on_same_page(
     kubernetes_package_pairs: _KubernetesPackagePairs,
 ) -> None:
     _, packages = kubernetes_package_pairs
+    all_anchors = {type_.anchor for package in packages for type_ in package.types}
     for package in packages:
         package_anchors = {type_.anchor for type_ in package.types}
-        refs = list(package.resource_types)
-        refs.extend(ref for type_ in package.types for ref in type_.appears_in)
-        assert all(ref.anchor in package_anchors for ref in refs)
+        assert all(ref.anchor in package_anchors for ref in package.resource_types)
+        refs = [ref for type_ in package.types for ref in type_.appears_in]
+        field_anchors = {
+            match.group("anchor")
+            for type_ in package.types
+            for field in type_.fields
+            for match in kubernetes_api_discovery.LINK_RE.finditer(field.type)
+        }
+        assert all(ref.anchor in all_anchors for ref in refs)
+        assert field_anchors <= all_anchors
 
 
 def test_kubernetes_field_links_follow_package_remaps(

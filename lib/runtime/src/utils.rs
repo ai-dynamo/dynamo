@@ -4,12 +4,12 @@
 pub use tokio::time::{Duration, Instant};
 
 pub mod graceful_shutdown;
-pub mod ip_resolver;
+pub use dynamo_transports::ip_resolver;
 pub mod pool;
-pub mod stream;
-pub mod task;
+pub mod retry;
 pub mod tasks;
 pub mod typed_prefix_watcher;
 
 pub use graceful_shutdown::{GracefulShutdownTracker, GracefulTaskGuard};
+#[allow(deprecated)]
 pub use ip_resolver::{local_ip_for_advertise, tcp_rpc_host_from_env};

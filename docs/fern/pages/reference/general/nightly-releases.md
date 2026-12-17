@@ -26,12 +26,12 @@ Every night, the [Nightly CI pipeline](https://github.com/ai-dynamo/dynamo/blob/
 
 - **Runtime container images (CUDA 13):** `vllm-runtime-nightly`, `sglang-runtime-nightly`, and `tensorrtllm-runtime-nightly` to NGC, each with an Elastic Fabric Adapter (EFA) variant under a `-efa` tag suffix.
 - **Component container images:** `kubernetes-operator-nightly`, `dynamo-planner-nightly`, and `dynamo-frontend-nightly` to NGC.
-- **Python wheels:** `ai-dynamo`, `ai-dynamo-runtime`, and `kvbm` to the NVIDIA prerelease index at [pypi.nvidia.com](https://pypi.nvidia.com/).
+- **Python wheels:** `ai-dynamo` and `ai-dynamo-runtime` to the NVIDIA prerelease index at [pypi.nvidia.com](https://pypi.nvidia.com/).
 - **Helm chart:** [`dynamo-platform-nightly`](https://catalog.ngc.nvidia.com/orgs/nvidia/teams/ai-dynamo/helm-charts/dynamo-platform-nightly) to the NGC Helm registry, kept separate from the stable `dynamo-platform` chart.
 
 The runtime images and the wheels gate the release: if any of them fails to build, that night publishes nothing. The component images, the EFA variants, and the Helm chart stage fail-soft, so a flake in one of them skips that artifact for the night without holding back the rest.
 
-Nightly does not publish Rust crates — for those, use a [stable or pre-release build](release-artifacts.mdx).
+Nightly does not publish Rust crates — for those, use a [stable or prerelease build](release-artifacts.mdx).
 
 ## Installing Nightly Containers
 
@@ -72,7 +72,7 @@ Backend extras such as `ai-dynamo[vllm]` and `ai-dynamo[sglang]` use the same fl
 
 ## Backend Versions
 
-Nightlies track `main`, so the backend versions they ship change as `main` advances. To find which nightly or stable build ships a given backend version, and get the exact pull or install command, use the build selector in the [Kubernetes Quickstart](../../kubernetes/getting-started/quickstart.mdx#install-dynamo).
+Nightlies track `main`, so the backend versions they ship change as `main` advances. The build selector in [Install Dynamo](../../cli/installation/install-dynamo.mdx) lists the last three versions of each backend and the newest nightly that shipped each one, with the exact install command. For Kubernetes image variables, use the selector in the [Kubernetes Quickstart](../../kubernetes/getting-started/quickstart.mdx#install-dynamo).
 
 To confirm the exact versions a specific nightly shipped, read them from the pulled image:
 
@@ -82,6 +82,6 @@ docker run --rm nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:latest pip show vl
 
 ## See Also
 
-- [Release Artifacts](release-artifacts.mdx) — stable and pre-release artifact inventory
+- [Release Artifacts](release-artifacts.mdx) — stable and prerelease artifact inventory
 - [Compatibility](compatibility.mdx) — hardware, platform, CUDA, and driver support
-- [Model Early Access Builds](model-early-access-builds.mdx) — model-specific pre-release container builds
+- [Model Early Access Builds](model-early-access-builds.mdx) — model-specific prerelease container builds

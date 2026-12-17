@@ -25,11 +25,78 @@ var (
 	betaGVK  = nvidiacomv1beta1.DynamoGraphDeploymentGVK
 )
 
-// Warning describes a non-fatal part of an override that was ignored to
-// preserve the identity or topology of the generated blueprint.
+type deprecatedDGDOverrideTarget struct {
+	backendFramework string
+	replacementHint  string
+	candidates       []string
+}
+
+// Keep migration guidance and topology-aware translation candidates together.
+var deprecatedDGDOverrideTargets = map[string]deprecatedDGDOverrideTarget{
+	"VllmWorker": {
+		backendFramework: "vllm",
+		replacementHint:  "worker",
+		candidates:       []string{"worker"},
+	},
+	"VllmPrefillWorker": {
+		backendFramework: "vllm",
+		replacementHint:  "prefill",
+		candidates:       []string{"prefill"},
+	},
+	"VllmDecodeWorker": {
+		backendFramework: "vllm",
+		replacementHint:  "worker (aggregate) or decode (disaggregated)",
+		candidates:       []string{"worker", "decode"},
+	},
+	"TRTLLMPrefillWorker": {
+		backendFramework: "trtllm",
+		replacementHint:  "prefill",
+		candidates:       []string{"prefill"},
+	},
+	"TRTLLMDecodeWorker": {
+		backendFramework: "trtllm",
+		replacementHint:  "decode",
+		candidates:       []string{"decode"},
+	},
+	"SGLangPrefillWorker": {
+		backendFramework: "sglang",
+		replacementHint:  "prefill",
+		candidates:       []string{"prefill"},
+	},
+	"SGLangDecodeWorker": {
+		backendFramework: "sglang",
+		replacementHint:  "worker (aggregate) or decode (disaggregated)",
+		candidates:       []string{"worker", "decode"},
+	},
+	"SglangPrefillWorker": {
+		backendFramework: "sglang",
+		replacementHint:  "prefill",
+		candidates:       []string{"prefill"},
+	},
+	"SglangDecodeWorker": {
+		backendFramework: "sglang",
+		replacementHint:  "worker (aggregate) or decode (disaggregated)",
+		candidates:       []string{"worker", "decode"},
+	},
+}
+
+// DeprecatedDGDOverrideTargetReplacementHint returns migration guidance for a deprecated target name.
+func DeprecatedDGDOverrideTargetReplacementHint(name string) (string, bool) {
+	target, found := deprecatedDGDOverrideTargets[name]
+	if !found {
+		return "", false
+	}
+	return target.replacementHint, true
+}
+
+// Warning describes a non-fatal compatibility translation or sanitization
+// applied while preserving the generated blueprint identity and topology.
 type Warning struct {
 	Path    string
 	Message string
+
+	// Discarded reports sanitization that strict callers must reject atomically.
+	Discarded bool
 }
 
 func (w Warning) String() string {
@@ -37,6 +104,36 @@ func (w Warning) String() string {
 		return w.Message
 	}
 	return w.Path + ": " + w.Message
+}
+
+// TargetNotFoundError identifies an override entry absent from the generated topology.
+type TargetNotFoundError struct {
+	Target string
+}
+
+func (e *TargetNotFoundError) Error() string {
+	return fmt.Sprintf("override target %q is not present in the generated blueprint", e.Target)
+}
+
+// ApplyStrict applies a v1beta1 override atomically and rejects any discarded fields.
+// It returns the merged DGD and the prepared override with canonical component names.
+// Both inputs must be non-nil. Neither input is mutated, including when application fails.
+func ApplyStrict(blueprint, override *unstructured.Unstructured) (*unstructured.Unstructured, *unstructured.Unstructured, error) {
+	if override.GroupVersionKind() != betaGVK {
+		return nil, nil, fmt.Errorf("override must be %s %s", betaGVK.GroupVersion(), betaGVK.Kind)
+	}
+
+	// The compatibility merge may translate legacy names, but strict callers never lose fields.
+	merged, prepared, warnings, err := apply(blueprint, override)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, warning := range warnings {
+		if warning.Discarded {
+			return nil, nil, fmt.Errorf("override %s: %s", warning.Path, warning.Message)
+		}
+	}
+	return merged, prepared, nil
 }
 
 // Apply overlays a partial DGD override onto a complete DGD blueprint.
@@ -51,23 +148,31 @@ func Apply(
 	blueprint *unstructured.Unstructured,
 	override *unstructured.Unstructured,
 ) (*unstructured.Unstructured, []Warning, error) {
+	merged, _, warnings, err := apply(blueprint, override)
+	return merged, warnings, err
+}
+
+// apply also returns the exact partial object passed to the structural merge.
+func apply(
+	blueprint, override *unstructured.Unstructured,
+) (*unstructured.Unstructured, *unstructured.Unstructured, []Warning, error) {
 	blueprintGVK, err := validateDGD(blueprint, "blueprint")
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	overrideGVK, err := validateDGD(override, "override")
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	schemas, err := loadDGDSchemas()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	crossVersion := blueprintGVK != overrideGVK
 	if crossVersion {
 		if _, err := schemas.typeConverter.ObjectToTyped(blueprint); err != nil {
-			return nil, nil, fmt.Errorf("validate %s blueprint before conversion: %w", blueprintGVK.GroupVersion(), err)
+			return nil, nil, nil, fmt.Errorf("validate %s blueprint before conversion: %w", blueprintGVK.GroupVersion(), err)
 		}
 	}
 
@@ -75,7 +180,7 @@ func Apply(
 	if crossVersion {
 		working, err = convertDGD(working, overrideGVK)
 		if err != nil {
-			return nil, nil, fmt.Errorf(
+			return nil, nil, nil, fmt.Errorf(
 				"convert complete blueprint from %s to %s: %w",
 				blueprintGVK.GroupVersion(),
 				overrideGVK.GroupVersion(),
@@ -91,35 +196,35 @@ func Apply(
 		schemas.rootByAPIVersion[overrideGVK.Version],
 	)
 	if err != nil {
-		return nil, warnings, err
+		return nil, nil, warnings, err
 	}
 
 	baseTyped, err := schemas.typeConverter.ObjectToTyped(working)
 	if err != nil {
-		return nil, warnings, fmt.Errorf("validate %s blueprint for merge: %w", overrideGVK.GroupVersion(), err)
+		return nil, nil, warnings, fmt.Errorf("validate %s blueprint for merge: %w", overrideGVK.GroupVersion(), err)
 	}
 	partialTyped, err := schemas.typeConverter.ObjectToTyped(partial)
 	if err != nil {
-		return nil, warnings, fmt.Errorf("validate %s override: %w", overrideGVK.GroupVersion(), err)
+		return nil, nil, warnings, fmt.Errorf("validate %s override: %w", overrideGVK.GroupVersion(), err)
 	}
 	mergedTyped, err := baseTyped.Merge(partialTyped)
 	if err != nil {
-		return nil, warnings, fmt.Errorf("merge %s override: %w", overrideGVK.GroupVersion(), err)
+		return nil, nil, warnings, fmt.Errorf("merge %s override: %w", overrideGVK.GroupVersion(), err)
 	}
 	mergedObject, err := schemas.typeConverter.TypedToObject(mergedTyped)
 	if err != nil {
-		return nil, warnings, fmt.Errorf("materialize merged %s DGD: %w", overrideGVK.GroupVersion(), err)
+		return nil, nil, warnings, fmt.Errorf("materialize merged %s DGD: %w", overrideGVK.GroupVersion(), err)
 	}
 	merged, ok := mergedObject.(*unstructured.Unstructured)
 	if !ok {
-		return nil, warnings, fmt.Errorf("materialize merged DGD: expected unstructured object, got %T", mergedObject)
+		return nil, nil, warnings, fmt.Errorf("materialize merged DGD: expected unstructured object, got %T", mergedObject)
 	}
 	merged.SetGroupVersionKind(overrideGVK)
 
 	if crossVersion {
 		merged, err = convertDGD(merged, blueprintGVK)
 		if err != nil {
-			return nil, warnings, fmt.Errorf(
+			return nil, nil, warnings, fmt.Errorf(
 				"convert complete merged DGD from %s back to %s: %w",
 				overrideGVK.GroupVersion(),
 				blueprintGVK.GroupVersion(),
@@ -128,10 +233,10 @@ func Apply(
 		}
 		merged.SetGroupVersionKind(blueprintGVK)
 		if _, err := schemas.typeConverter.ObjectToTyped(merged); err != nil {
-			return nil, warnings, fmt.Errorf("validate final %s DGD: %w", blueprintGVK.GroupVersion(), err)
+			return nil, nil, warnings, fmt.Errorf("validate final %s DGD: %w", blueprintGVK.GroupVersion(), err)
 		}
 	}
-	return merged, warnings, nil
+	return merged, partial, warnings, nil
 }
 
 func validateDGD(object *unstructured.Unstructured, role string) (schema.GroupVersionKind, error) {
@@ -207,15 +312,21 @@ func prepareOverride(
 		return nil, warnings, err
 	}
 
+	// Read the generated backend once so legacy aliases cannot cross backend boundaries.
+	backendFramework, _, err := unstructured.NestedString(blueprint.Object, "spec", "backendFramework")
+	if err != nil {
+		return nil, warnings, fmt.Errorf("blueprint spec.backendFramework must be a string: %w", err)
+	}
+
 	switch gvk {
 	case alphaGVK:
-		more, err := prepareAlphaServices(blueprint, partial)
+		more, err := prepareAlphaServices(blueprint, partial, backendFramework)
 		warnings = append(warnings, more...)
 		if err != nil {
 			return nil, warnings, err
 		}
 	case betaGVK:
-		more, err := prepareBetaComponents(blueprint, partial)
+		more, err := prepareBetaComponents(blueprint, partial, backendFramework)
 		warnings = append(warnings, more...)
 		if err != nil {
 			return nil, warnings, err
@@ -236,7 +347,7 @@ func sanitizeMetadata(override *unstructured.Unstructured) ([]Warning, error) {
 		return nil, nil
 	}
 
-	allowed := map[string]interface{}{}
+	allowed := map[string]any{}
 	for _, key := range []string{"annotations", "labels"} {
 		if value, ok := metadata[key]; ok {
 			allowed[key] = value
@@ -246,7 +357,7 @@ func sanitizeMetadata(override *unstructured.Unstructured) ([]Warning, error) {
 	// Cross-version conversion stores round-trip state in reserved annotations.
 	// Letting an override replace it could silently corrupt preserved fields.
 	if value, ok := allowed["annotations"]; ok {
-		if annotations, ok := value.(map[string]interface{}); ok {
+		if annotations, ok := value.(map[string]any); ok {
 			reserved := make([]string, 0)
 			for key := range annotations {
 				if nvidiacomv1alpha1.IsDynamoGraphDeploymentConversionAnnotation(key) {
@@ -260,8 +371,9 @@ func sanitizeMetadata(override *unstructured.Unstructured) ([]Warning, error) {
 			}
 			if len(reserved) > 0 {
 				warnings = append(warnings, Warning{
-					Path:    "metadata.annotations",
-					Message: "ignored reserved operator keys: " + strings.Join(reserved, ", "),
+					Discarded: true,
+					Path:      "metadata.annotations",
+					Message:   "ignored reserved operator keys: " + strings.Join(reserved, ", "),
 				})
 			}
 		}
@@ -284,13 +396,14 @@ func sanitizeMetadata(override *unstructured.Unstructured) ([]Warning, error) {
 		return warnings, nil
 	}
 	warnings = append([]Warning{{
-		Path:    "metadata",
-		Message: "ignored identity/runtime fields: " + strings.Join(ignored, ", "),
+		Discarded: true,
+		Path:      "metadata",
+		Message:   "ignored identity/runtime fields: " + strings.Join(ignored, ", "),
 	}}, warnings...)
 	return warnings, nil
 }
 
-func rejectNullValues(value interface{}, path string, openAPISchema *apixv1.JSONSchemaProps) error {
+func rejectNullValues(value any, path string, openAPISchema *apixv1.JSONSchemaProps) error {
 	if value == nil {
 		if isUntypedPreservedSchema(openAPISchema) {
 			return nil
@@ -299,7 +412,7 @@ func rejectNullValues(value interface{}, path string, openAPISchema *apixv1.JSON
 	}
 
 	switch typed := value.(type) {
-	case map[string]interface{}:
+	case map[string]any:
 		keys := make([]string, 0, len(typed))
 		for key := range typed {
 			keys = append(keys, key)
@@ -318,7 +431,7 @@ func rejectNullValues(value interface{}, path string, openAPISchema *apixv1.JSON
 				return err
 			}
 		}
-	case []interface{}:
+	case []any:
 		var itemSchema *apixv1.JSONSchemaProps
 		if openAPISchema != nil && openAPISchema.Items != nil {
 			itemSchema = openAPISchema.Items.Schema
@@ -367,6 +480,7 @@ func isUntypedPreservedSchema(openAPISchema *apixv1.JSONSchemaProps) bool {
 func prepareAlphaServices(
 	blueprint *unstructured.Unstructured,
 	override *unstructured.Unstructured,
+	backendFramework string,
 ) ([]Warning, error) {
 	baseServices, _, err := unstructured.NestedMap(blueprint.Object, "spec", "services")
 	if err != nil {
@@ -380,31 +494,51 @@ func prepareAlphaServices(
 		return nil, nil
 	}
 
+	// Resolve map keys in deterministic order so warnings and failures are stable.
 	names := make([]string, 0, len(overrideServices))
 	for name := range overrideServices {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 
-	warnings := make([]Warning, 0)
-	for _, name := range names {
-		if _, exists := baseServices[name]; !exists {
-			delete(overrideServices, name)
-			warnings = append(warnings, Warning{
-				Path:    "spec.services." + name,
-				Message: "ignored because the generated blueprint has no such service",
-			})
-			continue
-		}
-		if name == "Frontend" || name == "Planner" {
-			continue
-		}
-		if err := appendAlphaWorkerArgs(baseServices[name], overrideServices[name]); err != nil {
-			return warnings, fmt.Errorf("spec.services.%s.extraPodSpec.mainContainer.args: %w", name, err)
-		}
+	baseNames := make(map[string]struct{}, len(baseServices))
+	for name := range baseServices {
+		baseNames[name] = struct{}{}
 	}
 
-	if err := unstructured.SetNestedMap(override.Object, overrideServices, "spec", "services"); err != nil {
+	// Rebuild the sparse service map with every target matched or translated.
+	resolvedServices := make(map[string]any, len(overrideServices))
+	resolvedSources := make(map[string]string, len(overrideServices))
+	warnings := make([]Warning, 0)
+	for _, name := range names {
+		resolvedName, translated, err := resolveDGDOverrideTarget(baseNames, backendFramework, name)
+		if err != nil {
+			return warnings, fmt.Errorf("spec.services.%s: %w", name, err)
+		}
+		if previous, exists := resolvedSources[resolvedName]; exists {
+			return warnings, fmt.Errorf(
+				"spec.services.%s: override targets %q and %q both resolve to generated service %q",
+				name,
+				previous,
+				name,
+				resolvedName,
+			)
+		}
+
+		service := overrideServices[name]
+		if translated {
+			warnings = append(warnings, deprecatedTargetTranslationWarning("spec.services."+name, name, resolvedName))
+		}
+		if resolvedName != "Frontend" && resolvedName != "Planner" {
+			if err := appendAlphaWorkerArgs(baseServices[resolvedName], service); err != nil {
+				return warnings, fmt.Errorf("spec.services.%s.extraPodSpec.mainContainer.args: %w", name, err)
+			}
+		}
+		resolvedServices[resolvedName] = service
+		resolvedSources[resolvedName] = name
+	}
+
+	if err := unstructured.SetNestedMap(override.Object, resolvedServices, "spec", "services"); err != nil {
 		return warnings, fmt.Errorf("prepare alpha override services: %w", err)
 	}
 	return warnings, nil
@@ -413,12 +547,12 @@ func prepareAlphaServices(
 // appendAlphaWorkerArgs preserves the legacy v1alpha1 profiler contract, where
 // worker args extend the generated command line. V1beta1 intentionally follows
 // the CRD's atomic-list semantics and replaces container args instead.
-func appendAlphaWorkerArgs(baseValue, overrideValue interface{}) error {
-	base, ok := baseValue.(map[string]interface{})
+func appendAlphaWorkerArgs(baseValue, overrideValue any) error {
+	base, ok := baseValue.(map[string]any)
 	if !ok {
 		return fmt.Errorf("blueprint service must be an object, got %T", baseValue)
 	}
-	partial, ok := overrideValue.(map[string]interface{})
+	partial, ok := overrideValue.(map[string]any)
 	if !ok {
 		return fmt.Errorf("override service must be an object, got %T", overrideValue)
 	}
@@ -460,6 +594,7 @@ func appendAlphaWorkerArgs(baseValue, overrideValue interface{}) error {
 func prepareBetaComponents(
 	blueprint *unstructured.Unstructured,
 	override *unstructured.Unstructured,
+	backendFramework string,
 ) ([]Warning, error) {
 	baseComponents, _, err := unstructured.NestedSlice(blueprint.Object, "spec", "components")
 	if err != nil {
@@ -473,9 +608,11 @@ func prepareBetaComponents(
 		return nil, nil
 	}
 
-	baseByName := make(map[string]map[string]interface{}, len(baseComponents))
+	// Index generated components once for target resolution and merge preparation.
+	baseByName := make(map[string]map[string]any, len(baseComponents))
+	baseNames := make(map[string]struct{}, len(baseComponents))
 	for i, value := range baseComponents {
-		component, ok := value.(map[string]interface{})
+		component, ok := value.(map[string]any)
 		if !ok {
 			return nil, fmt.Errorf("beta blueprint spec.components[%d] must be an object, got %T", i, value)
 		}
@@ -484,12 +621,15 @@ func prepareBetaComponents(
 			return nil, fmt.Errorf("beta blueprint spec.components[%d].name must be a non-empty string", i)
 		}
 		baseByName[name] = component
+		baseNames[name] = struct{}{}
 	}
 
-	filtered := make([]interface{}, 0, len(overrideComponents))
+	// Resolve every sparse component entry before structural merge can consume it.
+	filtered := make([]any, 0, len(overrideComponents))
+	resolvedSources := make(map[string]string, len(overrideComponents))
 	warnings := make([]Warning, 0)
 	for i, value := range overrideComponents {
-		component, ok := value.(map[string]interface{})
+		component, ok := value.(map[string]any)
 		if !ok {
 			return warnings, fmt.Errorf("beta override spec.components[%d] must be an object, got %T", i, value)
 		}
@@ -497,20 +637,35 @@ func prepareBetaComponents(
 		if !ok || name == "" {
 			return warnings, fmt.Errorf("beta override spec.components[%d].name must be a non-empty string", i)
 		}
-		baseComponent, exists := baseByName[name]
-		if !exists {
-			warnings = append(warnings, Warning{
-				Path:    fmt.Sprintf("spec.components[name=%s]", name),
-				Message: "ignored because the generated blueprint has no such component",
-			})
-			continue
+
+		resolvedName, translated, err := resolveDGDOverrideTarget(baseNames, backendFramework, name)
+		if err != nil {
+			return warnings, fmt.Errorf("spec.components[name=%s]: %w", name, err)
+		}
+		if previous, exists := resolvedSources[resolvedName]; exists {
+			return warnings, fmt.Errorf(
+				"spec.components[name=%s]: override targets %q and %q both resolve to generated component %q",
+				name,
+				previous,
+				name,
+				resolvedName,
+			)
+		}
+		if translated {
+			component["name"] = resolvedName
+			warnings = append(warnings, deprecatedTargetTranslationWarning(
+				fmt.Sprintf("spec.components[name=%s]", name),
+				name,
+				resolvedName,
+			))
 		}
 
 		// Materialize explicit append directives before structural merge consumes them.
-		if err := materializeBetaContainerArgsAppends(component, baseComponent, i); err != nil {
+		if err := materializeBetaContainerArgsAppends(component, baseByName[resolvedName], i); err != nil {
 			return warnings, err
 		}
 		filtered = append(filtered, component)
+		resolvedSources[resolvedName] = name
 	}
 
 	if err := unstructured.SetNestedSlice(override.Object, filtered, "spec", "components"); err != nil {
@@ -519,9 +674,69 @@ func prepareBetaComponents(
 	return warnings, nil
 }
 
+func resolveDGDOverrideTarget(
+	baseNames map[string]struct{},
+	backendFramework string,
+	name string,
+) (string, bool, error) {
+	if _, exists := baseNames[name]; exists {
+		return name, false, nil
+	}
+
+	deprecated, found := deprecatedDGDOverrideTargets[name]
+	if !found {
+		return "", false, &TargetNotFoundError{Target: name}
+	}
+	if deprecated.backendFramework != backendFramework {
+		return "", false, fmt.Errorf(
+			"deprecated override target %q belongs to backend %q and cannot be translated for generated backend %q",
+			name,
+			deprecated.backendFramework,
+			backendFramework,
+		)
+	}
+
+	// Match legacy aliases only against targets present in the selected topology.
+	matches := make([]string, 0, len(deprecated.candidates))
+	for _, candidate := range deprecated.candidates {
+		if _, exists := baseNames[candidate]; exists {
+			matches = append(matches, candidate)
+		}
+	}
+
+	switch len(matches) {
+	case 0:
+		return "", false, fmt.Errorf(
+			"deprecated override target %q cannot be translated because the generated blueprint contains none of the compatible targets: %s",
+			name,
+			strings.Join(deprecated.candidates, ", "),
+		)
+	case 1:
+		return matches[0], true, nil
+	default:
+		return "", false, fmt.Errorf(
+			"deprecated override target %q cannot be translated unambiguously because the generated blueprint contains multiple compatible targets: %s",
+			name,
+			strings.Join(matches, ", "),
+		)
+	}
+}
+
+func deprecatedTargetTranslationWarning(path, oldName, newName string) Warning {
+	return Warning{
+		Path: path,
+		Message: fmt.Sprintf(
+			"deprecated override target %q translated to %q; use %q directly. Legacy-name translation will be removed in a future release",
+			oldName,
+			newName,
+			newName,
+		),
+	}
+}
+
 func materializeBetaContainerArgsAppends(
-	component map[string]interface{},
-	baseComponent map[string]interface{},
+	component map[string]any,
+	baseComponent map[string]any,
 	componentIndex int,
 ) error {
 	// Read the override containers that may carry append directives.
@@ -541,7 +756,7 @@ func materializeBetaContainerArgsAppends(
 	modified := false
 	for containerIndex, value := range containers {
 		// Require object-shaped containers before inspecting custom modifiers.
-		container, ok := value.(map[string]interface{})
+		container, ok := value.(map[string]any)
 		if !ok {
 			return fmt.Errorf("beta override spec.components[%d].podTemplate.spec.containers[%d] must be an object, got %T", componentIndex, containerIndex, value)
 		}
@@ -551,7 +766,7 @@ func materializeBetaContainerArgsAppends(
 		}
 
 		// Keep the modifier surface intentionally limited to args append.
-		modifierMap, ok := modifier.(map[string]interface{})
+		modifierMap, ok := modifier.(map[string]any)
 		if !ok || len(modifierMap) != 1 || modifierMap["args"] != "append" {
 			return fmt.Errorf("beta override spec.components[%d].podTemplate.spec.containers[%d].$patch only supports args: append", componentIndex, containerIndex)
 		}
@@ -615,10 +830,10 @@ func materializeBetaContainerArgsAppends(
 }
 
 func betaBlueprintContainerByName(
-	component map[string]interface{},
+	component map[string]any,
 	name string,
 	componentIndex int,
-) (map[string]interface{}, error) {
+) (map[string]any, error) {
 	// Append targets must already exist in the generated blueprint.
 	containers, found, err := unstructured.NestedSlice(
 		component,
@@ -635,7 +850,7 @@ func betaBlueprintContainerByName(
 
 	// Match containers by the same name key used by structural merge.
 	for containerIndex, value := range containers {
-		container, ok := value.(map[string]interface{})
+		container, ok := value.(map[string]any)
 		if !ok {
 			return nil, fmt.Errorf("beta blueprint spec.components[%d].podTemplate.spec.containers[%d] must be an object, got %T", componentIndex, containerIndex, value)
 		}

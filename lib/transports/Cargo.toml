@@ -1,0 +1,62 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-transports"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Transport clients, sockets, TLS and framing"
+
+[features]
+velo-ucx = ["velo/ucx"]
+testing = ["dep:rcgen", "dep:tempfile", "dep:tracing-subscriber"]
+
+[dependencies]
+anyhow = { workspace = true }
+arc-swap = { version = "1" }
+async-nats = { workspace = true }
+bincode = { version = "1" }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+derive_builder = { workspace = true }
+dynamo-env-names = { workspace = true }
+dynamo-truthy = { workspace = true }
+futures = { workspace = true }
+local-ip-address = "0.6.3"
+nuid = { version = "0.5" }
+quinn.workspace = true
+rcgen = { workspace = true, optional = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2.workspace = true
+socket2 = { version = "0.5.8", features = ["all"] }
+tempfile = { workspace = true, optional = true }
+thiserror = { workspace = true }
+tmq = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, optional = true }
+url = { workspace = true }
+uuid = { workspace = true }
+validator = { workspace = true }
+velo.workspace = true
+xxhash-rust = { workspace = true }
+zmq = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.30.1", default-features = false, features = ["net"] }
+
+[dev-dependencies]
+figment = { version = "0.10.19", features = ["env", "json", "toml", "test"] }
+rcgen = { workspace = true }
+rstest = { version = "0.23.0" }
+temp-env = { version = "0.3.6", features = ["async_closure"] }
+tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }

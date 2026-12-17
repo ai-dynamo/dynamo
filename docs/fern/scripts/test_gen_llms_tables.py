@@ -9,10 +9,12 @@ pytest config ignores docs/, so the standalone pytest.ini beside this file
 supplies the marker registrations.
 """
 
+import json
 import sys
 from pathlib import Path
 
 import pytest
+from packaging.version import Version
 
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -187,3 +189,99 @@ class TestAgainstRealData:
         table = gen.driver_floor_table(real)
         assert table.startswith("| Driver |")
         assert "TensorRT-LLM" in table
+
+
+class TestEnterpriseArtifacts:
+    ARTIFACTS = [
+        {"component": "vLLM runtime", "ref": "nvcr.io/x/vllm-runtime-enterprise:{tag}"},
+        {"component": "Chart", "ref": "https://h/charts/platform-enterprise-{tag}.tgz"},
+    ]
+
+    def test_newest_enterprise_release_sets_line_and_tag(self):
+        body = gen.render_enterprise_artifacts(
+            {
+                "RELEASES": [
+                    {"version": "v1.6.0"},
+                    {"version": "v1.5.1", "enterprise": "Oct 6, 2026"},
+                    {"version": "v1.5.0", "enterprise": "Sep 28, 2026"},
+                ],
+                "ENTERPRISE_ARTIFACTS": self.ARTIFACTS,
+            }
+        )
+        assert "The Dynamo 1.5 release line" in body
+        assert "| vLLM runtime | `nvcr.io/x/vllm-runtime-enterprise:1.5.1` |" in body
+        assert "platform-enterprise-1.5.1.tgz" in body
+
+    def test_renders_from_the_checked_in_module(self) -> None:
+        data = gen.parse_data_module(gen.DATA_TS)
+        release = next(r for r in data["RELEASES"] if r.get("enterprise"))
+        tag = release["version"].removeprefix("v")
+        expected = [
+            a["ref"].replace("{tag}", tag)
+            for a in data["ENTERPRISE_ARTIFACTS"]
+            if "since" not in a or Version(a["since"]) <= Version(tag)
+        ]
+        body = gen.render_enterprise_artifacts(data)
+        assert body.count("-enterprise") == len(expected)
+        assert all(f"`{ref}`" in body for ref in expected)
+        assert "{tag}" not in body
+
+    @pytest.mark.parametrize(
+        "tag, has_sidecar",
+        [
+            ("1.7.0", False),
+            ("1.7.1", False),
+            ("1.7.1.post1", False),
+            ("1.8.0", True),
+            ("1.10.0", True),
+        ],
+    )
+    def test_supported_set_by_release(self, tag: str, has_sidecar: bool) -> None:
+        data = gen.parse_data_module(gen.DATA_TS)
+        data["RELEASES"] = [{"version": f"v{tag}", "enterprise": "Dec 3, 2026"}]
+        body = gen.render_enterprise_artifacts(data)
+        artifacts = data["ENTERPRISE_ARTIFACTS"]
+        excluded = sum(
+            1 for a in artifacts if "since" in a and Version(a["since"]) > Version(tag)
+        )
+        assert body.count("-enterprise") == len(artifacts) - excluded
+        assert (f"dynamo-sidecar-enterprise:{tag}`" in body) == has_sidecar
+        assert "{tag}" not in body
+
+    def test_json_gives_enterprise_dates_an_iso_twin(self):
+        real = gen.parse_data_module(gen.DATA_TS)
+        releases = json.loads(gen.build_json(real))["releases"]
+        dated = [r for r in releases if "enterprise" in r]
+        assert dated
+        for rel in dated:
+            assert rel["enterpriseIso"] == gen.iso_date(rel["enterprise"])
+
+
+class TestGeneratedNightlyLedger:
+    def test_loads_generated_rows(self, tmp_path: Path):
+        path = tmp_path / "nightly.generated.ts"
+        path.write_text(
+            "export const NIGHTLY_BUILDS = [\n"
+            '  { version: "1.5.0.dev20260914", date: "Sep 14, 2026", '
+            'packages: ["ai-dynamo", "ai-dynamo-runtime", "kvbm"] },\n'
+            "];\n"
+        )
+
+        assert gen.load_nightly_builds(path) == [
+            {
+                "version": "1.5.0.dev20260914",
+                "date": "Sep 14, 2026",
+                "packages": ["ai-dynamo", "ai-dynamo-runtime", "kvbm"],
+            }
+        ]
+
+    def test_rejects_incomplete_generated_rows(self, tmp_path: Path):
+        path = tmp_path / "nightly.generated.ts"
+        path.write_text(
+            'export const NIGHTLY_BUILDS = [{ version: "1.5.0.dev20260914" }];\n'
+        )
+
+        with pytest.raises(
+            gen.TSParseError, match="require version, date, and packages"
+        ):
+            gen.load_nightly_builds(path)

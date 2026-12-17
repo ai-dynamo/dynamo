@@ -5,7 +5,7 @@
 
 use serde::Deserialize;
 
-use super::{DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId, DiscoveryStream};
+use super::{DiscoveryEvent, DiscoveryInstanceId, DiscoveryStream};
 
 /// Collapse state keyed by full `DiscoveryInstanceId` into a flat HashMap<u64, V>.
 /// When multiple entries share the same instance_id (e.g., base model +
@@ -124,6 +124,7 @@ where
                     }
                 }
                 Ok(DiscoveryEvent::ModelTaintsUpdated(_)) => {}
+                Ok(DiscoveryEvent::Resync(_)) => {}
                 Ok(DiscoveryEvent::Removed(id)) => {
                     let had_entry = state.contains_key(&id);
 

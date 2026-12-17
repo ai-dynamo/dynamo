@@ -10,18 +10,15 @@ import time
 from typing import Any, AsyncGenerator, Dict
 
 from vllm import SamplingParams
+from vllm_omni.diffusion.data import DiffusionParallelConfig
 from vllm_omni.entrypoints import AsyncOmni
-
-try:
-    from vllm_omni.diffusion.data import DiffusionParallelConfig
-except ImportError:
-    DiffusionParallelConfig = None  # type: ignore[assignment, misc]
 
 from dynamo._core import Context
 from dynamo.common.protocols.audio_protocol import NvAudioSpeechResponse
 from dynamo.common.utils.output_modalities import RequestType
 from dynamo.vllm.handlers import BaseWorkerHandler, build_sampling_params
 from dynamo.vllm.lora_state import LoRAState
+from dynamo.vllm.omni.utils import resolve_stage_configs
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +32,7 @@ class BaseOmniHandler(BaseWorkerHandler[Dict[str, Any], Dict[str, Any]]):
         config,
         default_sampling_params: Dict[str, Any],
         shutdown_event: asyncio.Event | None = None,
+        engine_class: type[AsyncOmni] | None = None,
     ):
         """Initialize handler with AsyncOmni orchestrator.
 
@@ -43,6 +41,8 @@ class BaseOmniHandler(BaseWorkerHandler[Dict[str, Any], Dict[str, Any]]):
             config: Parsed Config object from args.py.
             default_sampling_params: Default sampling parameters dict.
             shutdown_event: Optional asyncio event for graceful shutdown.
+            engine_class: Engine to build instead of ``AsyncOmni``; the realtime
+                worker passes ``DuplexOmni``.
         """
         logger.info(
             f"Initializing {self.__class__.__name__} for multi-stage pipelines "
@@ -50,7 +50,7 @@ class BaseOmniHandler(BaseWorkerHandler[Dict[str, Any], Dict[str, Any]]):
         )
 
         omni_kwargs = self._build_omni_kwargs(config)
-        self.engine_client = AsyncOmni(**omni_kwargs)
+        self.engine_client = (engine_class or AsyncOmni)(**omni_kwargs)
 
         # Initialize attributes needed from BaseWorkerHandler
         # We don't call super().__init__() because VllmEngineMonitor expects AsyncLLM,
@@ -75,6 +75,8 @@ class BaseOmniHandler(BaseWorkerHandler[Dict[str, Any], Dict[str, Any]]):
         self.shutdown_event = shutdown_event
 
         self._lora_state = LoRAState()
+        self._paused = False
+        self._pause_lock = asyncio.Lock()
         # Properties loaded_loras, _lora_load_locks, _lora_load_locks_guard are now
         # available through LoRAState. No direct assignment needed since properties
         # are backed by _lora_state after initialization.
@@ -126,30 +128,31 @@ class BaseOmniHandler(BaseWorkerHandler[Dict[str, Any], Dict[str, Any]]):
         if config.stage_configs_path:
             omni_kwargs["deploy_config"] = config.stage_configs_path
 
+        _, stage_configs = resolve_stage_configs(
+            config.model,
+            trust_remote_code=config.engine_args.trust_remote_code,
+            deploy_config_path=config.stage_configs_path,
+        )
+        forward_diffusion_options = any(
+            stage.stage_type == "diffusion" for stage in stage_configs
+        )
         for field, value in dataclasses.asdict(config.diffusion).items():
-            if value is not None:
+            if value is not None and (
+                forward_diffusion_options or field == "enforce_eager"
+            ):
                 omni_kwargs[field] = value
 
         # These three fields are shared vLLM engine settings. Keep their CLI
         # source in engine_args while forwarding them to Omni's diffusion
         # topology explicitly.
-        if DiffusionParallelConfig is not None:
-            parallel_config = DiffusionParallelConfig(
-                tensor_parallel_size=getattr(
-                    config.engine_args, "tensor_parallel_size", 1
-                ),
-                pipeline_parallel_size=getattr(
-                    config.engine_args, "pipeline_parallel_size", 1
-                ),
-                data_parallel_size=getattr(config.engine_args, "data_parallel_size", 1),
-                **dataclasses.asdict(config.parallel),
-            )
-            omni_kwargs["parallel_config"] = parallel_config
-        else:
-            logger.warning(
-                "DiffusionParallelConfig not available; "
-                "skipping parallel config for AsyncOmni"
-            )
+        omni_kwargs["parallel_config"] = DiffusionParallelConfig(
+            tensor_parallel_size=getattr(config.engine_args, "tensor_parallel_size", 1),
+            pipeline_parallel_size=getattr(
+                config.engine_args, "pipeline_parallel_size", 1
+            ),
+            data_parallel_size=getattr(config.engine_args, "data_parallel_size", 1),
+            **dataclasses.asdict(config.parallel),
+        )
 
         return omni_kwargs
 

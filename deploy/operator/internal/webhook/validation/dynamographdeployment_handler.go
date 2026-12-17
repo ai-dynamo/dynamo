@@ -92,32 +92,31 @@ func (h *DynamoGraphDeploymentHandler) ValidateUpdate(
 
 	logger.Info("validate update", "name", newObj.Name, "namespace", newObj.Namespace)
 
-	// Skip validation if the resource is being deleted (to allow finalizer removal)
-	if !newObj.DeletionTimestamp.IsZero() {
-		logger.Info("skipping validation for resource being deleted", "name", newObj.Name)
-		return nil, nil
-	}
-
 	// Create validator with manager for API group detection and perform validation.
 	validator := NewDynamoGraphDeploymentValidator(h.mgr)
 	runtimeVersionSource := runtimeVersionValidationSourceForRequest(ctx, nvidiacomv1beta1.DynamoGraphDeploymentGVK)
-	warnings, err := validator.validate(ctx, newObj, runtimeVersionSource, true)
-	if err != nil {
-		return warnings, err
-	}
 
-	// Get user info from admission request context for identity-based validation
+	// Unavailable caller identity must not grant replica or provider ownership permissions.
 	var userInfo *authenticationv1.UserInfo
 	req, err := admission.RequestFromContext(ctx)
 	if err != nil {
 		logger.Error(err, "failed to get admission request from context, replica changes for DGDSA-enabled services will be rejected")
-		// userInfo remains nil, so scaling-adapter replica validation fails closed.
 	} else {
 		userInfo = &req.UserInfo
 	}
 
-	// Validate stateful rules (immutability + replicas protection)
-	updateWarnings, err := validator.ValidateUpdate(
+	// A finalizer can hold an object terminating for an arbitrary period, so
+	// admission still has to protect durable controller-owned metadata during
+	// that window. Only the metadata rules run: anything that judges the new
+	// object on its own can refuse the cleanup update a legacy object needs and
+	// leave it impossible to finalize.
+	if !newObj.DeletionTimestamp.IsZero() {
+		logger.Info("validating metadata-only update on terminating resource", "name", newObj.Name)
+		return validator.ValidateTerminatingUpdate(ctx, oldObj, newObj, userInfo, h.operatorPrincipal)
+	}
+
+	// Return validation warnings even when the update is rejected.
+	warnings, err := validator.ValidateUpdate(
 		ctx,
 		oldObj,
 		newObj,
@@ -131,10 +130,8 @@ func (h *DynamoGraphDeploymentHandler) ValidateUpdate(
 			username = userInfo.Username
 		}
 		logger.Info("validation failed", "error", err.Error(), "user", username)
-		return updateWarnings, err
+		return warnings, err
 	}
-	// Combine warnings
-	warnings = append(warnings, updateWarnings...)
 	return warnings, nil
 }
 

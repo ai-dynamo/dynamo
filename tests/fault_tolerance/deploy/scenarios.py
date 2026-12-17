@@ -25,6 +25,10 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Pattern
 from typing_extensions import Required, TypedDict
 
 from tests.deploy.dgd_utils import DeploymentSpec, ManagedDeployment
+from tests.fault_tolerance.deploy.worker_names import (
+    WORKER_MAP,
+    get_worker_service_name,
+)
 
 if TYPE_CHECKING:
     from tests.fault_tolerance.deploy.base_checker import BaseChecker
@@ -84,40 +88,22 @@ class DeploymentInfo(TypedDict, total=False):
 OVERFLOW_SUFFIX = f"_{TestPhase.OVERFLOW.name.lower()}"
 RECOVERY_SUFFIX = f"_{TestPhase.RECOVERY.name.lower()}"
 
-# Worker name mapping for different backends
-WORKER_MAP = {
-    "vllm": {
-        "decode": "VllmDecodeWorker",
-        "prefill": "VllmPrefillWorker",
-    },
-    "sglang": {
-        "decode": "decode",
-        "prefill": "prefill",
-    },
-    "trtllm": {
-        "decode": "decode",
-        "decode_agg": "TRTLLMWorker",  # Aggregated uses different name
-        "prefill": "prefill",
-    },
-}
-
 # Process ready patterns for recovery detection
 WORKER_READY_PATTERNS: Dict[str, Pattern] = {
     # Frontend
     "Frontend": re.compile(r"added model"),
-    # vLLM workers
-    "VllmDecodeWorker": re.compile(
-        r"VllmWorker for (?P<model_name>.*?) has been initialized"
-    ),
-    "VllmPrefillWorker": re.compile(
-        r"VllmWorker for (?P<model_name>.*?) has been initialized"
-    ),
-    # SGLang workers - look for their specific initialization messages
+    # vLLM and SGLang workers (shared short names)
     "decode": re.compile(
-        r"Model registration succeeded|Decode worker handler initialized|Worker handler initialized"
+        r"worker for (?P<model_name>.*?) has been initialized"
+        r"|Model registration succeeded|Decode worker handler initialized|Worker handler initialized"
+    ),
+    "worker": re.compile(
+        r"worker for (?P<model_name>.*?) has been initialized"
+        r"|Model registration succeeded|Worker handler initialized"
     ),
     "prefill": re.compile(
-        r"Model registration succeeded|Prefill worker handler initialized|Worker handler initialized"
+        r"worker for (?P<model_name>.*?) has been initialized"
+        r"|Model registration succeeded|Prefill worker handler initialized|Worker handler initialized"
     ),
     # TensorRT-LLM workers
     "TRTLLMWorker": re.compile(
@@ -650,19 +636,39 @@ class TerminateProcessFailure(Failure):
     ) -> list[str]:
         """Execute process termination failure injection."""
         service_pod_dict = deployment.get_pods(self.service_names)
+        # A targeted service with no pods gets no fault, and the scenario would
+        # pass as a fault-free run. Check every service before any kill.
+        services_without_pods = [
+            name for name in self.service_names if not service_pod_dict.get(name)
+        ]
+        if services_without_pods:
+            raise RuntimeError(
+                f"No pods found for {services_without_pods}; nothing to "
+                f"terminate for {self.process_name!r}"
+            )
         pod_names: list[str] = []
         for service_name, pods in service_pod_dict.items():
             for pod in pods:
                 # Log diagnostics before termination
                 self._log_pod_diagnostics(pod, "BEFORE PROCESS TERMINATION")
 
-                processes = deployment.get_processes(pod)
+                processes = [
+                    process
+                    for process in deployment.get_processes(pod)
+                    if self.process_name in process.command
+                ]
+                # A scenario that kills nothing must fail, not pass as a
+                # fault-free run.
+                if not processes:
+                    raise RuntimeError(
+                        f"No process matching {self.process_name!r} in "
+                        f"{service_name} pod {pod.name}; nothing to terminate"
+                    )
                 for process in processes:
-                    if self.process_name in process.command:
-                        logger.info(
-                            f"Terminating {service_name} pod {pod} Pid {process.pid} Command {process.command}"
-                        )
-                        process.kill(self.signal)
+                    logger.info(
+                        f"Terminating {service_name} pod {pod} Pid {process.pid} Command {process.command}"
+                    )
+                    process.kill(self.signal)
 
                 # Wait for pod to recover after process termination
                 logger.info(
@@ -768,14 +774,10 @@ def _set_replicas(deployment_spec, backend, deploy_type, replicas):
     spec["Frontend"].replicas = replicas
 
     if backend in WORKER_MAP:
-        # For trtllm agg deployments, use different worker name
-        if backend == "trtllm" and deploy_type == "agg":
-            decode_worker = WORKER_MAP[backend]["decode_agg"]
-        else:
-            decode_worker = WORKER_MAP[backend]["decode"]
+        worker_service = get_worker_service_name(backend, deploy_type)
 
-        # always scale decode
-        spec[decode_worker].replicas = replicas
+        # Always scale the aggregate worker or disaggregated decode worker.
+        spec[worker_service].replicas = replicas
         # scale prefill only for disagg
         if deploy_type == "disagg":
             spec[WORKER_MAP[backend]["prefill"]].replicas = replicas
@@ -788,21 +790,17 @@ def _set_tensor_parallel(
     spec = deployment_spec["spec"]
 
     if backend in WORKER_MAP:
-        # For trtllm agg deployments, use different worker name
-        if backend == "trtllm" and deploy_type == "agg":
-            decode_worker = WORKER_MAP[backend]["decode_agg"]
-        else:
-            decode_worker = WORKER_MAP[backend]["decode"]
+        worker_service = get_worker_service_name(backend, deploy_type)
         prefill_worker = WORKER_MAP[backend]["prefill"]
 
         if deploy_type == "agg":
             if hasattr(spec, "set_tensor_parallel"):
-                spec.set_tensor_parallel(tp_size, [decode_worker])
+                spec.set_tensor_parallel(tp_size, [worker_service])
             else:
-                spec[decode_worker].tensor_parallel_size = tp_size
+                spec[worker_service].tensor_parallel_size = tp_size
         elif deploy_type == "disagg":
             spec[prefill_worker].tensor_parallel_size = tp_size
-            spec[decode_worker].tensor_parallel_size = tp_size
+            spec[worker_service].tensor_parallel_size = tp_size
 
 
 def _create_deployments_for_backend(backend: str) -> Dict[str, DeploymentInfo]:
@@ -918,7 +916,7 @@ DEPLOYMENT_SPECS.update(_create_moe_deployments_for_backend("vllm"))
 #
 # Example:
 #
-#   "prefill_worker": [Failure(30, "VllmPrefillWorker", "dynamo.vllm", "SIGKILL")],
+#   "prefill_worker": [Failure(30, "prefill", "dynamo.vllm", "SIGKILL")],
 #
 # terminates 1 prefill worker after 30 seconds
 def _create_backend_failures(backend, deploy_type="disagg"):
@@ -930,11 +928,7 @@ def _create_backend_failures(backend, deploy_type="disagg"):
     """
     workers = WORKER_MAP[backend]
 
-    # Use correct worker name based on deployment type
-    if backend == "trtllm" and deploy_type == "agg":
-        decode_worker = workers["decode_agg"]
-    else:
-        decode_worker = workers["decode"]
+    worker_service = get_worker_service_name(backend, deploy_type)
 
     prefill_worker = workers["prefill"]
     process_name = f"dynamo.{backend}"
@@ -948,10 +942,10 @@ def _create_backend_failures(backend, deploy_type="disagg"):
         "frontend_pod": [DeletePodFailure(30, ["Frontend"])],
         "decode_worker": [
             TerminateProcessFailure(
-                30, [decode_worker], "SIGKILL", process_name=process_name
+                30, [worker_service], "SIGKILL", process_name=process_name
             )
         ],
-        "decode_worker_pod": [DeletePodFailure(30, [decode_worker])],
+        "decode_worker_pod": [DeletePodFailure(30, [worker_service])],
         "prefill_worker": [
             TerminateProcessFailure(
                 30, [prefill_worker], "SIGKILL", process_name=process_name
@@ -964,7 +958,7 @@ def _create_backend_failures(backend, deploy_type="disagg"):
     if backend == "vllm":
         failures["vllm_decode_engine_core"] = [
             TerminateProcessFailure(
-                30, [decode_worker], "SIGKILL", process_name="VLLM::EngineCore"
+                30, [worker_service], "SIGKILL", process_name="VLLM::EngineCore"
             )
         ]
         failures["vllm_prefill_engine_core"] = [
@@ -975,12 +969,12 @@ def _create_backend_failures(backend, deploy_type="disagg"):
     elif backend == "sglang":
         failures["sglang_decode_scheduler"] = [
             TerminateProcessFailure(
-                30, [decode_worker], "SIGKILL", process_name="sglang::scheduler"
+                30, [worker_service], "SIGKILL", process_name="sglang::scheduler"
             )
         ]
         failures["sglang_decode_detokenizer"] = [
             TerminateProcessFailure(
-                30, [decode_worker], "SIGKILL", process_name="sglang::detokenizer"
+                30, [worker_service], "SIGKILL", process_name="sglang::detokenizer"
             )
         ]
         failures["sglang_prefill_scheduler"] = [
@@ -994,14 +988,17 @@ def _create_backend_failures(backend, deploy_type="disagg"):
             )
         ]
     elif backend == "trtllm":
+        # TRT-LLM runs each engine rank as an MPI child of the worker; no
+        # process is named TRTLLM::EngineCore.
+        trtllm_rank = "mpi4py.futures.server"
         failures["trtllm_decode_engine_core"] = [
             TerminateProcessFailure(
-                30, [decode_worker], "SIGKILL", process_name="TRTLLM::EngineCore"
+                30, [worker_service], "SIGKILL", process_name=trtllm_rank
             )
         ]
         failures["trtllm_prefill_engine_core"] = [
             TerminateProcessFailure(
-                30, [prefill_worker], "SIGKILL", process_name="TRTLLM::EngineCore"
+                30, [prefill_worker], "SIGKILL", process_name=trtllm_rank
             )
         ]
 
@@ -1240,11 +1237,8 @@ def add_token_overflow_scenarios():
 
         workers = WORKER_MAP[backend]
 
-        # Get the correct decode worker name
-        if backend == "trtllm" and is_agg:
-            decode_worker = workers["decode_agg"]
-        else:
-            decode_worker = workers["decode"]
+        deploy_type = "agg" if is_agg else "disagg"
+        worker_service = get_worker_service_name(backend, deploy_type)
 
         prefill_worker = workers["prefill"]
 
@@ -1258,9 +1252,9 @@ def add_token_overflow_scenarios():
 
         # Add arguments to appropriate workers
         if is_agg:
-            # For aggregated, add only to decode worker
+            # For aggregated, add only to the generic worker.
             deployment_spec.add_arg_to_service(
-                decode_worker, arg_name, str(MAX_SEQ_LEN)
+                worker_service, arg_name, str(MAX_SEQ_LEN)
             )
         else:
             # For disaggregated, add to both prefill and decode workers
@@ -1268,7 +1262,7 @@ def add_token_overflow_scenarios():
                 prefill_worker, arg_name, str(MAX_SEQ_LEN)
             )
             deployment_spec.add_arg_to_service(
-                decode_worker, arg_name, str(MAX_SEQ_LEN)
+                worker_service, arg_name, str(MAX_SEQ_LEN)
             )
 
         # Create overflow failure
@@ -1320,10 +1314,7 @@ def add_rolling_upgrade_scenarios():
             service_names: list[str] = []
 
             # setting replicas to 2 so we have availability of 1 replica at a time
-            if worker_mode == "agg" and backend == "trtllm":
-                service_names.append(WORKER_MAP[backend]["decode_agg"])
-            else:
-                service_names.append(WORKER_MAP[backend]["decode"])
+            service_names.append(get_worker_service_name(backend, worker_mode))
 
             if worker_mode == "disagg":
                 service_names.append(WORKER_MAP[backend]["prefill"])

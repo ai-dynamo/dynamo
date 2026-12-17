@@ -7,6 +7,7 @@ import os
 import sys
 
 import uvloop
+from sglang.srt.plugins import load_plugins
 
 from dynamo.common.config_dump import dump_config
 from dynamo.common.constants import DisaggregationMode
@@ -17,8 +18,16 @@ from dynamo.common.snapshot.restore_context import (
 )
 from dynamo.common.utils.runtime import create_runtime
 from dynamo.runtime.logging import configure_dynamo_logging
-from dynamo.sglang._compat import override_server_args
+from dynamo.sglang._compat import keep_dynamo_root_logging, override_server_args
 from dynamo.sglang.args import parse_args
+from dynamo.sglang.gateway import (
+    build_gateway_engine,
+    effective_gateway_workers,
+    gateway_worker_count,
+    is_gateway_child,
+    reserve_system_port_for_children,
+    validate_gateway_mode,
+)
 from dynamo.sglang.init_diffusion import (
     init_image_diffusion,
     init_llm_diffusion,
@@ -31,6 +40,8 @@ from dynamo.sglang.init_multimodal import (
     init_multimodal_prefill_worker,
     init_multimodal_worker,
 )
+from dynamo.sglang.init_rerank import init_rerank
+from dynamo.sglang.nixl_telemetry import install_scheduler_process_wrapper
 from dynamo.sglang.shutdown import install_graceful_shutdown
 from dynamo.sglang.snapshot import prepare_snapshot_engine
 
@@ -39,10 +50,21 @@ logger = logging.getLogger(__name__)
 
 
 async def worker(argv: list[str] | None = None):
+    if is_gateway_child():
+        load_plugins()
     if argv is None:
         argv = sys.argv[1:]
     config = await parse_args(argv)
     dump_config(config.dynamo_args.dump_config_to, config)
+
+    # Must run before any sgl.Engine is constructed: it changes how the engine
+    # launches its scheduler processes, each of which needs its own exporter port
+    # and, under pure data parallelism, the publisher's KV metrics address.
+    install_scheduler_process_wrapper()
+    # SGLang 1.0.0 logging workaround: keeps Dynamo's root logger after SGLang
+    # resets it. Remove once Dynamo pins an SGLang release that includes
+    # sgl-project/sglang#50803 (see keep_dynamo_root_logging).
+    keep_dynamo_root_logging()
 
     if (
         config.server_args.load_format == "gms"
@@ -56,12 +78,22 @@ async def worker(argv: list[str] | None = None):
             load_format=setup_gms(config.server_args),
         )
 
+    gateway_count = effective_gateway_workers(config.server_args, config.dynamo_args)
+    validate_gateway_mode(config.server_args, config.dynamo_args, gateway_count)
+    if gateway_worker_count(config.server_args, config.dynamo_args) > 1:
+        reserve_system_port_for_children()
+
     # Snapshot mode: engine must be created before runtime so CRIU captures no
     # NATS/etcd connections.
-    snapshot_controller = await prepare_snapshot_engine(config.server_args)
+    snapshot_controller = await prepare_snapshot_engine(config)
 
     dynamo_args = config.dynamo_args
     snapshot_engine = None
+    attached_engine = None
+    if snapshot_controller is None and is_gateway_child():
+        # Spawned by gateway.serve_via_gateway_children: share the parent's engine
+        # through a TokenizerWorker instead of launching schedulers.
+        attached_engine = build_gateway_engine()
     if snapshot_controller is not None:
         snapshot_engine = snapshot_controller.engine
         dynamo_args = await refresh_snapshot_restore_config(
@@ -70,6 +102,7 @@ async def worker(argv: list[str] | None = None):
         )
 
     shutdown_event = asyncio.Event()
+    terminal_event = asyncio.Event()
     shutdown_endpoints: list = []
     runtime, loop = create_runtime(
         discovery_backend=dynamo_args.discovery_backend,
@@ -77,6 +110,8 @@ async def worker(argv: list[str] | None = None):
         event_plane=dynamo_args.event_plane,
         response_plane=dynamo_args.response_plane,
     )
+    # Manual drain checks the plane; record the one the runtime resolved.
+    dynamo_args.response_plane = runtime.response_plane
 
     # Keep the flock alive for process lifetime. Linux releases it on exit.
     if snapshot_controller is not None:
@@ -85,7 +120,7 @@ async def worker(argv: list[str] | None = None):
         )
 
     run_deferred_handlers = install_graceful_shutdown(
-        loop, runtime, shutdown_endpoints, shutdown_event
+        loop, runtime, shutdown_endpoints, shutdown_event, terminal_event=terminal_event
     )
     logger.info(
         "Signal handlers set up for graceful shutdown "
@@ -99,6 +134,10 @@ async def worker(argv: list[str] | None = None):
     elif config.dynamo_args.video_generation_worker:
         await init_video_diffusion(
             runtime, config, shutdown_endpoints, run_deferred_handlers
+        )
+    elif config.dynamo_args.rerank_worker:
+        await init_rerank(
+            runtime, config, shutdown_event, shutdown_endpoints, run_deferred_handlers
         )
     elif config.dynamo_args.embedding_worker:
         await init_embedding(
@@ -149,6 +188,8 @@ async def worker(argv: list[str] | None = None):
             shutdown_endpoints,
             run_deferred_handlers,
             snapshot_engine=snapshot_engine,
+            attached_engine=attached_engine,
+            terminal_event=terminal_event,
         )
     else:
         await init_prefill(
@@ -158,6 +199,8 @@ async def worker(argv: list[str] | None = None):
             shutdown_endpoints,
             run_deferred_handlers,
             snapshot_engine=snapshot_engine,
+            attached_engine=attached_engine,
+            terminal_event=terminal_event,
         )
 
 

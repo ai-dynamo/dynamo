@@ -6,6 +6,10 @@ sidebar-title: Using the Dynamo Frontend
 subtitle: Configure the Dynamo Frontend to select the worker most likely to have the prompt prefix cached.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 In this topology, the Dynamo Frontend receives each request and selects the worker most likely to already hold the prompt's KV cache prefix. Use it when clients send requests directly to a Dynamo Frontend Service. If a Kubernetes Gateway receives requests first, use [GAIE with Dynamo](gateway-api.mdx) instead.
 
 Turning it on in a DynamoGraphDeployment (DGD) takes two steps: switch the **Frontend** into KV mode, and have the **workers** publish KV cache events so the router knows what each worker has cached. This is a [how-to](../model-deployment/deploy-with-dgd.md) for an existing deployment. For the routing cost model and concepts, see [Routing Concepts](../../developer-guide/knowledge-base/modular-components/router/routing-concepts.md); for the full flag and environment-variable reference, see the [Frontend Configuration Reference](../../reference/components/frontend-configuration.mdx#router).
@@ -34,7 +38,7 @@ spec:
           - kv
 ```
 
-That alone gives you cache-aware routing using load signals. To make routing decisions from real cache contents, complete the next step.
+That alone turns on the KV router, but until workers publish KV events it has no cache contents to use and routes by load only. To route by what each worker has cached, complete the next step.
 
 </Step>
 
@@ -43,7 +47,7 @@ That alone gives you cache-aware routing using load signals. To make routing dec
 For the router to track which blocks each worker holds, workers must publish KV cache events. On a vLLM worker, add `--kv-events-config`:
 
 ```yaml
-  - name: VllmPrefillWorker
+  - name: prefill
     type: prefill
     podTemplate:
       spec:
@@ -114,9 +118,6 @@ data:
   worker-selection.yaml: |
     worker_selection:
       aggregated: dynamo-two-tier-cost-fn
-      instances:
-        - name: dynamo-two-tier-cost-fn
-          type: dynamo-two-tier-cost-fn
 ```
 
 Mount it on the Frontend and point `--router-policy-config` at the mounted file:

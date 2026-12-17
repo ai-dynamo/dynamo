@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context as TaskContext, Poll};
 
 use futures::Stream;
+use tracing::Instrument;
 
 use crate::engine::{AsyncEngineContext, AsyncEngineContextProvider, AsyncEngineStream, Data};
 use crate::error::{BackendError, DynamoError, ErrorType};
@@ -149,6 +150,29 @@ pub fn record_route_error(span: &tracing::Span, err: &(dyn StdError + 'static)) 
     }
 }
 
+/// A bidirectional caller can disconnect while the selected worker is still opening its
+/// stream. At that point there is no response-stream guard to record the cancelled attempt.
+pub(super) async fn instrument_bidirectional_setup<F: Future>(
+    span: &tracing::Span,
+    setup: F,
+) -> F::Output {
+    struct PendingSetup<'a>(Option<&'a tracing::Span>);
+
+    impl Drop for PendingSetup<'_> {
+        fn drop(&mut self) {
+            if let Some(span) = self.0 {
+                let _guard = span.enter();
+                finish_cancelled(span, "stream_drop");
+            }
+        }
+    }
+
+    let mut pending = PendingSetup((!span.is_disabled()).then_some(span));
+    let output = setup.instrument(span.clone()).await;
+    pending.0 = None;
+    output
+}
+
 /// Keep the client-side route span alive until the response stream reaches a
 /// terminal outcome. This is intentionally outside fault-detection wrappers so
 /// synthetic disconnect/timeout items are reflected on the route span.
@@ -172,18 +196,20 @@ where
 
 pub fn error_type_from_chain(err: &(dyn StdError + 'static)) -> ErrorType {
     let mut current = Some(err);
-    let mut first = None;
+    let mut fallback = None;
     while let Some(error) = current {
         if let Some(dynamo_error) = error.downcast_ref::<DynamoError>() {
             let error_type = dynamo_error.error_type();
-            first.get_or_insert(error_type);
-            if error_type != ErrorType::Unknown {
+            fallback.get_or_insert(error_type);
+            if error_type != ErrorType::Unknown
+                && dynamo_error.reason().as_str() != "runtime.unclassified"
+            {
                 return error_type;
             }
         }
         current = error.source();
     }
-    first.unwrap_or(ErrorType::Unknown)
+    fallback.unwrap_or(ErrorType::Unknown)
 }
 
 pub fn error_type_name(error_type: ErrorType) -> &'static str {
@@ -197,7 +223,7 @@ pub fn error_type_name(error_type: ErrorType) -> &'static str {
         ErrorType::Cancelled => "cancelled",
         ErrorType::ResourceExhausted => "resource_exhausted",
         ErrorType::Unavailable => "unavailable",
-        ErrorType::WorkerOverloaded => "worker_overloaded",
+        ErrorType::WorkerOverloaded | ErrorType::WorkerRankOverloaded(_) => "worker_overloaded",
         ErrorType::WorkerUnavailable => "worker_unavailable",
         ErrorType::Backend(BackendError::Unknown) => "backend_unknown",
         ErrorType::Backend(BackendError::InvalidArgument) => "backend_invalid_argument",
@@ -208,6 +234,20 @@ pub fn error_type_name(error_type: ErrorType) -> &'static str {
         ErrorType::Backend(BackendError::Cancelled) => "backend_cancelled",
         ErrorType::Backend(BackendError::EngineShutdown) => "engine_shutdown",
         ErrorType::Backend(BackendError::StreamIncomplete) => "stream_incomplete",
+        ErrorType::Backend(BackendError::WorkerOverloaded) => "backend_worker_overloaded",
+        ErrorType::InvalidRequest => "invalid_request",
+        ErrorType::Unauthenticated => "unauthenticated",
+        ErrorType::PermissionDenied => "permission_denied",
+        ErrorType::NotFound => "not_found",
+        ErrorType::Conflict => "conflict",
+        ErrorType::PayloadTooLarge => "payload_too_large",
+        ErrorType::UnsupportedMedia => "unsupported_media",
+        ErrorType::RateLimited => "rate_limited",
+        ErrorType::CapacityExhausted => "capacity_exhausted",
+        ErrorType::BackendProtocol => "backend_protocol",
+        ErrorType::DeadlineExceeded => "deadline_exceeded",
+        ErrorType::NotImplemented => "not_implemented",
+        ErrorType::Internal => "internal",
     }
 }
 
@@ -234,10 +274,27 @@ fn error_outcome(error_type: ErrorType) -> &'static str {
         ErrorType::InvalidArgument | ErrorType::Backend(BackendError::InvalidArgument) => {
             "rejected"
         }
-        ErrorType::ResourceExhausted | ErrorType::WorkerOverloaded => "rejected",
+        ErrorType::ResourceExhausted
+        | ErrorType::WorkerOverloaded
+        | ErrorType::WorkerRankOverloaded(_)
+        | ErrorType::Backend(BackendError::WorkerOverloaded) => "rejected",
         ErrorType::Unavailable | ErrorType::WorkerUnavailable => "unavailable",
-        ErrorType::Cancelled | ErrorType::Backend(BackendError::Cancelled) => "cancelled",
+        // Deadline expiry matches the HTTP metric classification, which labels
+        // deadline-exceeded 429 responses as `cancelled`.
+        ErrorType::DeadlineExceeded
+        | ErrorType::Cancelled
+        | ErrorType::Backend(BackendError::Cancelled) => "cancelled",
         ErrorType::Unknown | ErrorType::Backend(BackendError::Unknown) => "error",
+        ErrorType::InvalidRequest
+        | ErrorType::Unauthenticated
+        | ErrorType::PermissionDenied
+        | ErrorType::NotFound
+        | ErrorType::Conflict
+        | ErrorType::PayloadTooLarge
+        | ErrorType::UnsupportedMedia
+        | ErrorType::RateLimited
+        | ErrorType::CapacityExhausted => "rejected",
+        ErrorType::BackendProtocol | ErrorType::NotImplemented | ErrorType::Internal => "error",
     }
 }
 
@@ -300,8 +357,19 @@ impl<U: Data> RouteSpanStream<U> {
         }
     }
 
+    fn finish_client_disconnect(&mut self) -> bool {
+        if self.context.is_client_disconnected() {
+            self.finish_with(|span| finish_cancelled(span, "client_disconnect"));
+            true
+        } else {
+            false
+        }
+    }
+
     fn finish_from_context(&mut self) -> bool {
-        if self.context.is_killed() {
+        if self.finish_client_disconnect() {
+            true
+        } else if self.context.is_killed() {
             self.finish_with(|span| finish_cancelled(span, "kill"));
             true
         } else if self.context.is_stopped() {
@@ -324,7 +392,9 @@ where
 
         match &poll {
             Poll::Ready(Some(item)) => {
-                if let Some(error) = item.err() {
+                if let Some(error) = item.err()
+                    && !self.finish_client_disconnect()
+                {
                     let error_type = error.error_type();
                     if is_cancelled(error_type) {
                         self.finish_with(|span| finish_cancelled(span, "context"));
@@ -382,7 +452,6 @@ mod tests {
     use tracing_subscriber::Layer;
     use tracing_subscriber::layer::{Context as TraceContext, SubscriberExt};
     use tracing_subscriber::registry::LookupSpan;
-    use tracing_subscriber::util::SubscriberInitExt;
 
     use super::*;
 
@@ -512,12 +581,49 @@ mod tests {
         captured.fields.lock().unwrap().get(name).cloned()
     }
 
+    #[test]
+    fn deadline_exceeded_is_a_cancelled_route_outcome() {
+        assert_eq!(
+            error_type_name(ErrorType::DeadlineExceeded),
+            "deadline_exceeded"
+        );
+        assert_eq!(error_outcome(ErrorType::DeadlineExceeded), "cancelled");
+    }
+
+    #[tokio::test]
+    async fn abandoned_bidirectional_setup_finishes_the_route_span_as_cancelled() {
+        let captured = Arc::new(Captured::default());
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(CaptureLayer(captured.clone())),
+        );
+        let span = test_span();
+        instrument_bidirectional_setup(&span, std::future::ready(())).await;
+        assert_eq!(field(&captured, "request.outcome"), None);
+        let mut pending = Box::pin(instrument_bidirectional_setup(
+            &span,
+            std::future::pending::<()>(),
+        ));
+        assert!(futures::poll!(&mut pending).is_pending());
+        drop(pending);
+        assert_eq!(
+            field(&captured, "request.outcome").as_deref(),
+            Some("cancelled")
+        );
+        assert_eq!(
+            field(&captured, "cancellation.signal").as_deref(),
+            Some("stream_drop")
+        );
+    }
+
     #[tokio::test]
     async fn route_span_covers_attempt_lifecycle_and_retry_metadata() {
         let captured = Arc::new(Captured::default());
-        let _subscriber = tracing_subscriber::registry()
-            .with(CaptureLayer(captured.clone()))
-            .set_default();
+        // Do not install a global LogTracer: other tests initialize logging.
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(CaptureLayer(captured.clone())),
+        );
 
         let mut request = Context::new(());
         let trace_context = attach_route_trace_context(
@@ -554,6 +660,22 @@ mod tests {
         assert_eq!(
             field(&captured, "migration.tokens_completed").as_deref(),
             Some("42")
+        );
+
+        reset(&captured);
+        let context = Context::new(()).context();
+        let inner = ResponseStream::new(Box::pin(stream::empty::<TestItem>()), context.clone());
+        let mut closed_by_client = wrap_route_span(inner, test_span());
+        context.mark_client_disconnected();
+        assert!(!context.is_stopped() && !context.is_killed());
+        assert!(closed_by_client.next().await.is_none());
+        assert_eq!(
+            field(&captured, "request.outcome").as_deref(),
+            Some("cancelled")
+        );
+        assert_eq!(
+            field(&captured, "cancellation.signal").as_deref(),
+            Some("client_disconnect")
         );
 
         reset(&captured);

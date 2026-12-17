@@ -7,8 +7,12 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
+
+from dynamo.common.utils.env import env_bool as common_env_bool
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +55,16 @@ async def first_endpoint_response(
             await aclose()
 
 
-def require_lora_load_request(request: Mapping[str, Any] | None) -> tuple[str, str]:
+@dataclass(frozen=True)
+class LoRALoadRequest:
+    """A validated URI-based LoRA load request."""
+
+    lora_name: str
+    uri: str
+    load_inplace: bool = False
+
+
+def require_lora_load_request(request: Mapping[str, Any] | None) -> LoRALoadRequest:
     """Validate the shared URI-based LoRA load request shape."""
     if request is None or not isinstance(request, Mapping):
         raise RLAdminValidationError(
@@ -61,6 +74,14 @@ def require_lora_load_request(request: Mapping[str, Any] | None) -> tuple[str, s
     lora_name = request.get("lora_name")
     if not isinstance(lora_name, str) or not lora_name:
         raise RLAdminValidationError("'lora_name' is required and must be a string")
+    if re.fullmatch(r"dyn-lora-[0-9a-f]{32}", lora_name):
+        raise RLAdminValidationError(
+            "'dyn-lora-' names are reserved for request-time adapters"
+        )
+    if common_env_bool("DYN_LORA_RUNTIME_LOAD_ENABLED") and "|" in lora_name:
+        raise RLAdminValidationError(
+            "'|' in lora_name is reserved for request-time adapter identifiers"
+        )
 
     source = request.get("source")
     if not source or not isinstance(source, Mapping):
@@ -70,7 +91,11 @@ def require_lora_load_request(request: Mapping[str, Any] | None) -> tuple[str, s
     if not isinstance(lora_uri, str) or not lora_uri:
         raise RLAdminValidationError("'source.uri' is required and must be a string")
 
-    return lora_name, lora_uri
+    load_inplace = request.get("load_inplace", False)
+    if not isinstance(load_inplace, bool):
+        raise RLAdminValidationError("'load_inplace' must be a boolean")
+
+    return LoRALoadRequest(lora_name, lora_uri, load_inplace)
 
 
 def require_lora_unload_request(request: Mapping[str, Any] | None) -> str:
@@ -81,7 +106,10 @@ def require_lora_unload_request(request: Mapping[str, Any] | None) -> str:
     lora_name = request.get("lora_name")
     if not isinstance(lora_name, str) or not lora_name:
         raise RLAdminValidationError("'lora_name' is required and must be a string")
-
+    if re.fullmatch(r"dyn-lora-[0-9a-f]{32}", lora_name):
+        raise RLAdminValidationError(
+            "'dyn-lora-' names are reserved for request-time adapters"
+        )
     return lora_name
 
 
@@ -93,9 +121,17 @@ class RLRouteRegistry:
         runtime: Any,
         *,
         logger_: logging.Logger | None = None,
+        world_size: int | None = None,
     ) -> None:
+        if world_size is not None and (
+            isinstance(world_size, bool)
+            or not isinstance(world_size, int)
+            or world_size < 1
+        ):
+            raise ValueError("world_size must be a positive integer")
         self._runtime = runtime
         self._logger = logger_ or logger
+        self._world_size = world_size
         self.routes: dict[str, RLRouteHandler] = {}
 
     def add_route(self, name: str, handler: RLRouteHandler) -> None:
@@ -116,6 +152,9 @@ class RLRouteRegistry:
             system_url = system_url_fn()
             if system_url:
                 response["system_url"] = system_url
+
+        if self._world_size is not None:
+            response["world_size"] = self._world_size
 
         return response
 

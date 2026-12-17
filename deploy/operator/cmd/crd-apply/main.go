@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -17,7 +18,6 @@ import (
 	apiextensionsclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/yaml"
@@ -31,6 +31,7 @@ const (
 func main() {
 	crdsDir := flag.String("crds-dir", "/opt/dynamo-operator/crds/", "Directory containing CRD YAML files")
 	version := flag.String("version", "", "Operator version to stamp on CRDs")
+	lpxEnabled := flag.Bool("lpx-enabled", false, "Install the experimental LPXGraphDeployment CRD")
 	conversionWebhookServiceName := flag.String(
 		"conversion-webhook-service-name",
 		"",
@@ -84,6 +85,9 @@ func main() {
 			log.Error(err, "unable to unmarshal CRD", "file", filePath)
 			os.Exit(1)
 		}
+		if crd.Name == "lpxgraphdeployments.nvidia.com" && !*lpxEnabled {
+			continue
+		}
 
 		if *version != "" {
 			if crd.Annotations == nil {
@@ -100,7 +104,8 @@ func main() {
 			os.Exit(1)
 		}
 
-		patchData, err := yaml.Marshal(crd)
+		// Compact JSON avoids expanding large CRD schemas into oversized YAML requests.
+		patchData, err := json.Marshal(crd)
 		if err != nil {
 			log.Error(err, "unable to marshal CRD for patch", "crd", crd.Name)
 			os.Exit(1)
@@ -113,7 +118,7 @@ func main() {
 			patchData,
 			metav1.PatchOptions{
 				FieldManager: fieldManager,
-				Force:        ptr.To(true),
+				Force:        new(true),
 			},
 		)
 		if err != nil {

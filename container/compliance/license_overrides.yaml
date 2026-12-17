@@ -31,6 +31,16 @@ overrides:
   # LicenseRef-NVIDIA-Proprietary (matches what the modern nvidia-*-cu13
   # wheels publish in License-Expression).
   - ecosystem: python
+    name: nvidia-cuda-cccl
+    license: LicenseRef-NVIDIA-Proprietary
+    source: "NVIDIA CUDA Toolkit EULA — https://docs.nvidia.com/cuda/eula/index.html"
+
+  - ecosystem: python
+    name: nvidia-cuda-crt
+    license: LicenseRef-NVIDIA-Proprietary
+    source: "NVIDIA CUDA Toolkit EULA — https://docs.nvidia.com/cuda/eula/index.html"
+
+  - ecosystem: python
     name: nvidia-cuda-cupti
     license: LicenseRef-NVIDIA-Proprietary
     source: "NVIDIA CUDA Toolkit EULA — https://docs.nvidia.com/cuda/eula/index.html"
@@ -149,6 +159,11 @@ overrides:
 
   - ecosystem: python
     name: nvidia-nvshmem-cu13
+    license: LicenseRef-NVIDIA-Proprietary
+    source: "NVIDIA NVSHMEM License — https://docs.nvidia.com/nvshmem/api/eula.html"
+
+  - ecosystem: python
+    name: nvshmem4py-cu13
     license: LicenseRef-NVIDIA-Proprietary
     source: "NVIDIA NVSHMEM License — https://docs.nvidia.com/nvshmem/api/eula.html"
 
@@ -303,7 +318,33 @@ overrides:
   - { ecosystem: dpkg, name: libnvjpeg-dev-13-0,               license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
   - { ecosystem: dpkg, name: libnvptxcompiler-13-0,            license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
   - { ecosystem: dpkg, name: libnvvm-13-0,                     license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+
+  # --- CUDA 13.2 toolkit dpkgs (vllm/vllm-openai:v0.35.0+) ---
+  # Same NVIDIA EULA as the 13.0 variants above.
+  - { ecosystem: dpkg, name: cuda-cccl-13-2,                   license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+  # arm64 only. Its copyright file is the CUDA EULA, whose CUDA-GDB clause the parser reads as GPL-3.0.
+  - { ecosystem: dpkg, name: cuda-compat-orin-13-2,            license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+  - { ecosystem: dpkg, name: cuda-crt-13-2,                   license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+  - { ecosystem: dpkg, name: cuda-cudart-13-2,                 license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+  - { ecosystem: dpkg, name: cuda-cudart-dev-13-2,             license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+  - { ecosystem: dpkg, name: cuda-culibos-dev-13-2,            license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+  - { ecosystem: dpkg, name: cuda-cuobjdump-13-2,              license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+  - { ecosystem: dpkg, name: cuda-driver-dev-13-2,             license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+  - { ecosystem: dpkg, name: cuda-keyring,                     license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Repository Keyring — https://docs.nvidia.com/cuda/eula/index.html" }
+  - { ecosystem: dpkg, name: cuda-nvcc-13-2,                   license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+  - { ecosystem: dpkg, name: cuda-nvrtc-13-2,                  license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+  - { ecosystem: dpkg, name: cuda-nvrtc-dev-13-2,              license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+  - { ecosystem: dpkg, name: cuda-toolkit-13-2-config-common,  license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+  - { ecosystem: dpkg, name: libcublas-13-2,                   license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+  - { ecosystem: dpkg, name: libcublas-dev-13-2,               license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+  - { ecosystem: dpkg, name: libcurand-13-2,                   license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+  - { ecosystem: dpkg, name: libcurand-dev-13-2,               license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+  - { ecosystem: dpkg, name: libnvptxcompiler-13-2,            license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
+  - { ecosystem: dpkg, name: libnvvm-13-2,                     license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUDA Toolkit EULA" }
   - { ecosystem: dpkg, name: mlnx-dpdk,                        license: "BSD-3-Clause", source: "Mellanox build of upstream DPDK — https://www.dpdk.org/about/legal/" }
+  # TRT-LLM 1.3.0rc27's base removes this package and keeps its ld.so.conf.d conffile.
+  # The .deb (DOCA 3.5.0 repo) ships no copyright file; its only SPDX tags are BSD-3-Clause.
+  - { ecosystem: dpkg, name: dpdk-community,                   license: "BSD-3-Clause", source: "NVIDIA DOCA build of upstream DPDK — https://www.dpdk.org/about/legal/" }
 
   # --- NVIDIA DOCA SDK (cuda-dl-base 25.11 ships these) ---
   - { ecosystem: dpkg, name: doca-sdk-common,                  license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA DOCA SDK License — https://developer.nvidia.com/doca" }
@@ -354,6 +395,7 @@ overrides:
   - { ecosystem: python, name: blobfile,                  license: "MIT",       source: "blobfile upstream — https://github.com/christopher-hesse/blobfile/blob/master/LICENSE" }
   - { ecosystem: python, name: cache-dit,                 license: "Apache-2.0",  source: "cache-dit upstream — https://github.com/vipshop/cache-dit/blob/main/LICENSE" }
   - { ecosystem: python, name: deep-ep,                   license: "MIT",       source: "deep-ep upstream — https://github.com/deepseek-ai/DeepEP/blob/main/LICENSE" }
+  - { ecosystem: python, name: fastokens,                 license: "Apache-2.0", source: "Crusoe fastokens — https://github.com/crusoecloud/fastokens/blob/main/LICENSE" }
   - { ecosystem: python, name: gguf,                      license: "MIT",       source: "gguf (llama.cpp Python binding) — https://github.com/ggerganov/llama.cpp/blob/master/LICENSE" }
   - { ecosystem: python, name: google-crc32c,             license: "Apache-2.0",  source: "google-crc32c upstream — https://github.com/googleapis/python-crc32c/blob/main/LICENSE" }
   - { ecosystem: python, name: helion,                    license: "BSD-3-Clause",  source: "PyTorch Helion — https://github.com/pytorch/helion/blob/main/LICENSE" }
@@ -375,6 +417,7 @@ overrides:
   - { ecosystem: python, name: nvidia-cutlass-dsl-libs-cu12, license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA CUTLASS DSL libs — CUDA 12 variant split wheel introduced in 4.6.0; same NVIDIA proprietary license as nvidia-cutlass-dsl" }
   - { ecosystem: python, name: nvidia-mathdx,             license: LicenseRef-NVIDIA-Proprietary, source: "NVIDIA MathDx SDK license — https://docs.nvidia.com/cuda/mathdx/license.html" }
   - { ecosystem: python, name: openai-harmony,            license: "MIT",       source: "openai-harmony upstream — https://github.com/openai/harmony/blob/main/LICENSE" }
+  - { ecosystem: python, name: oss-harmony,               license: "Apache-2.0", source: "oss-harmony 0.0.11 — https://github.com/oss-harmony/harmony/blob/76e849426cc092f84509e31a17027755f67d662a/LICENSE" }
   - { ecosystem: python, name: pandas,                    license: "BSD-3-Clause",  source: "pandas upstream — https://github.com/pandas-dev/pandas/blob/main/LICENSE" }
   - { ecosystem: python, name: pathspec,                  license: "MPL-2.0",   source: "pathspec upstream — https://github.com/cpburnz/python-pathspec/blob/master/LICENSE" }
   - { ecosystem: python, name: prompt-toolkit,            license: "BSD-3-Clause",  source: "prompt-toolkit upstream — https://github.com/prompt-toolkit/python-prompt-toolkit/blob/main/LICENSE" }
@@ -399,6 +442,13 @@ overrides:
   - { ecosystem: python, name: omegaconf,                  license: "BSD-3-Clause", source: "OmegaConf upstream — https://github.com/omry/omegaconf/blob/main/LICENSE" }
   - { ecosystem: python, name: sgl-deep-ep,                license: "MIT",          source: "SGLang DeepEP — https://github.com/sgl-project/DeepEP/blob/main/LICENSE" }
   - { ecosystem: python, name: webencodings,               license: "BSD-3-Clause", source: "webencodings upstream — https://github.com/gsnedders/python-webencodings/blob/master/LICENSE" }
+
+  # --- Sglang v1.0.0 runtime — Python packages with missing license metadata ---
+  # The v1.0.0-cu130-runtime image resolves azure-identity to 1.4.1, which pulls
+  # in msal-extensions 0.2.2 and portalocker 1.7.1; neither declares an SPDX
+  # license. Each wheel's bundled LICENSE file confirms the license below.
+  - { ecosystem: python, name: msal-extensions,            license: "MIT",          source: "msal-extensions upstream — https://github.com/AzureAD/microsoft-authentication-extensions-for-python/blob/0.2.2/LICENSE" }
+  - { ecosystem: python, name: portalocker,                license: "PSF-2.0",      source: "portalocker upstream — https://github.com/wolph/portalocker/blob/v1.7.1/LICENSE" }
 
   # --- Sglang cuda12.9 — Go module additions (UNKNOWN from syft) ---
   # All well-known projects; syft can't run go-license-detector against
@@ -469,6 +519,14 @@ overrides:
   # It carries no License field in Cargo.toml; per the sglang root LICENSE the
   # workspace is Apache-2.0.
   - { ecosystem: rust, name: sgl-model-gateway,                 license: "Apache-2.0",   source: "sgl-project/sglang root LICENSE — Apache-2.0" }
+
+  # --- NIM SDK Rust crates (vLLM and SGLang enterprise bases, nim_sdk wheel SBOM) ---
+  # First-party NIM workspace crates with no Cargo.toml license field; the
+  # nim_sdk wheel's LICENSE places them under the NVIDIA Software License Agreement.
+  - { ecosystem: rust, name: modelscope-hub,  license: LicenseRef-NVIDIA-Proprietary, source: "nim_sdk wheel LICENSE — https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/" }
+  - { ecosystem: rust, name: nim-retry,       license: LicenseRef-NVIDIA-Proprietary, source: "nim_sdk wheel LICENSE — https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/" }
+  - { ecosystem: rust, name: nim-sdk,         license: LicenseRef-NVIDIA-Proprietary, source: "nim_sdk wheel LICENSE — https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/" }
+  - { ecosystem: rust, name: nim-sdk-runtime, license: LicenseRef-NVIDIA-Proprietary, source: "nim_sdk wheel LICENSE — https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/" }
 
   # --- sglang dpkg additions: X11/font/tk stack ---
   # The upstream sglang image installs the X11/font stack to support
@@ -1036,3 +1094,7 @@ overrides:
   - { ecosystem: python, name: kaleido,       license: "MIT", source: "Plotly Kaleido — https://github.com/plotly/kaleido/blob/main/LICENSE.txt (MIT)" }
   - { ecosystem: python, name: choreographer, license: "MIT", source: "Plotly Choreographer — https://github.com/plotly/choreographer/blob/main/LICENSE.md (MIT)" }
   - { ecosystem: python, name: logistro,      license: "MIT", source: "GeoPozo logistro — https://github.com/geopozo/logistro/blob/main/LICENSE (MIT)" }
+
+  - { ecosystem: python, name: instanttensor, license: "Apache-2.0", source: "https://github.com/scitix/InstantTensor/blob/v0.1.9/LICENSE" }
+  - { ecosystem: python, name: sigstore-models, license: "MIT", source: "https://github.com/astral-sh/sigstore-models/blob/v0.0.6/LICENSE" }
+  - { ecosystem: rust, name: tsp-asn1, license: "Apache-2.0", source: "https://github.com/trailofbits/rfc3161-client/blob/v1.0.8/LICENSE" }

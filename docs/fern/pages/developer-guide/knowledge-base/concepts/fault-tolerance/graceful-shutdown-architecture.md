@@ -40,12 +40,15 @@ for sig in (signal.SIGTERM, signal.SIGINT):
 ```
 
 The `graceful_shutdown()` function:
+
 1. Logs the shutdown signal
 2. Unregisters all endpoints from discovery
 3. Waits for a configurable grace period (`DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS`, default 5s)
-4. Calls `runtime.shutdown()` to invalidate endpoints and stop accepting new requests
-5. Waits for in-flight requests (based on `graceful_shutdown` per endpoint)
-6. Returns to allow cleanup to proceed
+4. Awaits the optional `drain_callback` and `pre_shutdown_callback`, in that order
+5. Sets `shutdown_event`, if provided, to initiate cancellation of unfinished requests
+6. Awaits the optional `cleanup_callback` before runtime teardown
+7. Calls `runtime.shutdown()` to initiate runtime shutdown
+8. Returns while the runtime waits for request handlers to finish, including with an error (based on `graceful_shutdown` per endpoint)
 
 The aggregate wait in `runtime.shutdown()` is bounded by
 `DYN_RUNTIME_GRACEFUL_SHUTDOWN_TIMEOUT_SECS`, which defaults to 900 seconds
@@ -94,6 +97,8 @@ The Frontend uses a separate HTTP drain state before it cancels the distributed 
 5. Continue tracking accepted `/v1/realtime` WebSocket sessions until their tasks exit, even though the HTTP upgrade response has completed.
 6. After `DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS` expires (default `5` seconds), enter the stopping state and cancel runtime state.
 
+The KServe gRPC frontend drains through the same sequence and timeout. While it drains it reports not ready, rejects new inference RPCs with `UNAVAILABLE`, and ends open streams that are idle. It waits for the RPCs in flight, and cancels the ones still running when the timeout expires.
+
 This separates readiness from liveness: traffic is removed promptly without turning an intentional
 drain into a restart loop.
 
@@ -101,7 +106,7 @@ drain into a restart loop.
 
 Backend workers always use `graceful_shutdown=True`, meaning they wait for in-flight requests to complete until the engine is stopped. Request migration is configured at the **frontend** level via `--migration-limit`:
 
-- When migration is enabled at the frontend, disconnected streams from failed workers are automatically retried on healthy workers
+- When migration is enabled at the frontend, requests interrupted by worker failure or graceful shutdown after grace expires are retried on healthy workers, subject to the retry budget and request limits
 - Workers don't need to know about migration configuration - they simply complete their work or signal incomplete streams
 - See [Request Migration Architecture](request-migration-architecture.md) for details on how migration works
 
@@ -206,7 +211,7 @@ Kubernetes uses health endpoints to determine pod readiness:
 
 - **During shutdown**: Endpoints become unavailable
 - **Readiness probe fails**: Traffic stops routing to the pod
-- **Graceful draining**: Existing requests complete
+- **Graceful draining**: Existing requests have time to complete
 
 ## Related Documentation
 
@@ -214,3 +219,4 @@ Kubernetes uses health endpoints to determine pod readiness:
 - [Request Migration Architecture](request-migration-architecture.md) - How requests migrate during shutdown
 - [Request Cancellation Architecture](request-cancellation-architecture.md) - Canceling in-flight requests
 - [Health Check Reference](../../../../reference/observability/health-checks.mdx) - Liveness and readiness endpoints
+- [Test Fault Handling](test-fault-handling.mdx#stop-a-worker-gracefully) - Stop a worker with SIGTERM and confirm it drains

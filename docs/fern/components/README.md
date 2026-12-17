@@ -43,6 +43,19 @@ import { RecipeStyles } from "@/components/RecipeStyles";
 <RecipeStyles />
 ```
 
+### RecipeCount
+
+On the Recipes overview only, inline where a count appears. It counts the
+page's `[data-recipe-card]` elements, or the target ids in their
+`data-targets`, after the page loads.
+
+```mdx
+import { RecipeCount } from "@/components/RecipeCount";
+
+<h3><RecipeCount of="families" /> model families</h3>
+<strong><RecipeCount of="configurations" /></strong>
+```
+
 ### ReferenceStyles
 
 Once per Reference page that uses the Reference components, immediately after
@@ -76,6 +89,17 @@ import { BlogStyles } from "@/components/BlogStyles";
 <BlogStyles />
 ```
 
+### TableCodeStyles
+
+Once on each Planner page whose tables hold long identifiers, immediately
+after the imports. Stops field names in table cells from splitting mid-word.
+
+```mdx
+import { TableCodeStyles } from "@/components/TableCodeStyles";
+
+<TableCodeStyles />
+```
+
 ### TerminalDemo
 
 Props are documented in the component's own header.
@@ -98,6 +122,75 @@ import { TerminalDemo } from "@/components/TerminalDemo";
   speed={1.2}
 />
 ```
+
+### SharingMethodPicker
+
+A figure whose panels act as tabs: clicking a panel shows its explanation
+underneath. Used on the GPU Sharing overview. The page supplies the `<img>`,
+so Fern rewrites its relative path, and one `SharingMethod` of Markdown per
+panel, so the text stays in the page source. `regions` gives each panel's
+`[x, y, width, height]` in the figure's viewBox units, in the same order as the
+`SharingMethod` children.
+
+```mdx
+import { SharingMethodPicker, SharingMethod } from "@/components/SharingMethodPicker";
+
+<SharingMethodPicker
+  size={[1096, 396]}
+  regions={[[24, 62, 250, 318], [290, 62, 250, 318]]}
+  initial={0}
+  hint="Select a method in the figure to read how it works."
+>
+<img src="../../../assets/img/figure.svg" alt="..." />
+<SharingMethod title="First">
+
+Markdown for the first panel.
+
+</SharingMethod>
+<SharingMethod title="Second">
+
+Markdown for the second panel.
+
+</SharingMethod>
+</SharingMethodPicker>
+```
+
+## Generated Modules
+
+`nightly-selector-data.generated.ts` is gitignored and rebuilt by the docs
+workflow on every publish, so neither the install selectors nor the Release
+Artifacts nightly ledger serves a pin that a human forgot to refresh.
+`install-selector-data.ts` and `NightlyBuilds.tsx` both import it, so a fresh
+clone has no module to resolve until it is generated once:
+
+```bash
+python3 docs/fern/scripts/gen_nightly_selector.py            # real data, needs network
+python3 docs/fern/scripts/gen_nightly_selector.py --offline  # empty module, no network
+```
+
+The offline form writes a valid empty module; the selectors then render their
+"not currently available" state for the nightly channel, and the ledger panel
+renders the same state. Without `--offline` the generator fails rather than
+write a module that resolved nothing — an unreachable required wheel index, no
+selector rows, or fewer than `NIGHTLY_LEDGER_BUILDS` complete ledger rows — so a
+publish cannot replace live nightly rows with nothing, blank the ledger, or
+strip every wheel command.
+
+A ledger row is written only for a night whose `ai-dynamo` and
+`ai-dynamo-runtime` wheels both published, because `ai-dynamo` pins the runtime
+wheel to the same version. `kvbm` is reported when that night published it and is
+never required: it was removed in v1.8.0. The ledger and
+the selectors' `latest` rows resolve from that same installable wheel set, so the
+ledger is never older than they are; it can be newer, because a `latest` row
+falls back to the wheel of its own container-tag night when a backend pin moved
+since.
+
+`simulate_docs_website.sh` generates its own empty copy into the scratch
+checkout via `--out`, so running the composition check leaves the module here
+alone.
+
+`events.generated.ts` and `publisher-logos.generated.ts` are committed instead,
+refreshed by their own workflows, and need no local step.
 
 ## Adding A Component
 

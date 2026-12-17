@@ -20,7 +20,8 @@ The prefill router is automatically created when:
 Key characteristics of the prefill router:
 - **Always disables active block tracking** (`track_active_blocks=false`) since prefill workers do not perform decode.
 - **Runs between preprocessing and decode routing** and returns handoff metadata for the selected decode worker.
-- **Uses decode-only routing when no prefill router is active.** Once a request has been dispatched to prefill, a prefill or handoff failure is returned to the request; it does not retry through an aggregated decode-only path.
+- **Uses decode-only routing when no prefill service is registered.** Once a request has been dispatched to prefill, a prefill or handoff failure is returned to the request; it does not retry through an aggregated decode-only path.
+- **Rejects requests while the prefill router is activating.** At startup or during a rollout, decode workers can become routable shortly before the frontend finishes setting up the prefill router. Requests in that window get HTTP 503 (`prefill routing for model <model> in namespace <namespace> is still activating`) instead of being sent to decode without prefill, which a disaggregated-only decode worker would reject. The window is usually brief; clients should retry. Frontend [request migration](../../concepts/fault-tolerance/request-migration-architecture.md) does not cover it, because a migrated request is re-dispatched to the same, still-activating route.
 
 Key characteristics of the decode routing stage in disaggregated mode:
 - **Disables overlap scoring** (`overlap_score_credit=0`) because decode routing should not chase prefix reuse.
@@ -70,29 +71,6 @@ await prefill_endpoint.serve_endpoint(prefill_handler.generate)
 
 The following diagram shows an overview of the major components in disaggregated serving:
 
-```mermaid
-graph TD
-    HTTP[HTTP]
-    ROUTER[Router]
-    PREFILL[Prefill Worker]
-    DECODE[Decode Worker]
-
-    classDef worker_style fill:#f3e5f5,stroke:#333,stroke-width:2px,color:#333;
-    classDef router_style fill:#2e8b57,stroke:#333,stroke-width:2px,color:#fff;
-
-    class PREFILL,DECODE worker_style
-    class ROUTER router_style
-
-    HTTP <--> |"request/response"| ROUTER
-    ROUTER --> |"1. send to prefill"| PREFILL
-    PREFILL --> |"2. return NIXL metadata"| ROUTER
-    ROUTER --> |"3. send with metadata"| DECODE
-    DECODE --> |"4. stream response"| ROUTER
-
-    PREFILL -.-> |"publish kv events"| ROUTER
-
-    linkStyle 0,1,2,3,4 stroke:#8b4513,stroke-width:2px
-    linkStyle 5 stroke:#2196f3,stroke-width:2px
-```
+![A client sends an HTTP request to the frontend. The prefill router sends it to a prefill worker (step 1), which computes the prompt's KV cache and returns transfer metadata (step 2). The router sends the request with that metadata to a decode worker (step 3). The decode worker reads the KV blocks from the prefill worker over NIXL (step 4) and streams tokens back through the frontend to the client (step 5). Both workers publish KV events, which the routers use for later decisions.](../../../../../assets/img/router-disaggregated-flow.svg)
 
 When topology-aware KV transfer is enabled, the prefill router also derives decode `RoutingConstraints` from the selected prefill worker's runtime topology metadata before the request enters the decode router.

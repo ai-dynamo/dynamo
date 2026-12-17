@@ -21,19 +21,41 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import binascii
 import logging
-from typing import Final
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from typing import Any, Final, TypeVar
 from urllib.parse import unquote, urlparse
 from urllib.request import url2pathname
 
+from dynamo._core import b64decode as _b64decode
 from dynamo.common.http.url_validator import (
+    SOURCE_LABEL_LIMIT,
+    MediaSizeError,
     UrlValidationError,
     UrlValidationPolicy,
+    describe_media_source,
     validate_local_path,
 )
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
+
+# describe_media_source now lives beside the validators, which have to bound a
+# client-supplied source in their own messages and cannot import this package
+# (it pulls in torch). Re-exported here because callers import it from here.
+__all__ = [
+    "LOCAL_MEDIA_SCHEMES",
+    "SOURCE_LABEL_LIMIT",
+    "decode_data_uri",
+    "decode_data_uri_head",
+    "describe_media_source",
+    "is_local_media_url",
+    "off_loop_if_large",
+    "read_local_media_bytes",
+]
 
 # Schemes this module can turn into bytes. http(s) is deliberately absent: it
 # belongs to fetch_bytes, which applies SSRF revalidation on every redirect hop.
@@ -45,48 +67,94 @@ def is_local_media_url(url: str) -> bool:
     return urlparse(url).scheme in LOCAL_MEDIA_SCHEMES
 
 
-# Longest a media source may render as inside an error message or log line.
-# Generous enough to keep an ordinary URL intact and identifiable.
-SOURCE_LABEL_LIMIT: Final = 120
+def _padding_len(body: str) -> int:
+    """Count trailing ``=`` without copying a multi-megabyte ``body``."""
+    end = len(body)
+    while body.endswith("=", 0, end):
+        block = body[max(0, end - 4096) : end]
+        end -= len(block) - len(block.rstrip("="))
+    return len(body) - end
 
 
-def describe_media_source(source: str, limit: int = SOURCE_LABEL_LIMIT) -> str:
-    """Render ``source`` as a bounded label safe to put in an error or log.
-
-    A ``data:`` URI carries the whole media payload inline, so echoing one into
-    an error message serializes megabytes of base64 -- to the client, and to
-    every log sink that records the failure. Describe those by media type and
-    size instead, never by content. Other sources are truncated, since a URL
-    identifies the request without being unbounded.
-    """
-    if not isinstance(source, str):
-        return "<non-string media source>"
-    if source.startswith("data:"):
-        meta = source[len("data:") :].partition(",")[0]
-        media_type = meta.split(";")[0] or "application/octet-stream"
-        return f"data:{media_type} ({len(source)} chars, payload elided)"
-    if len(source) > limit:
-        return f"{source[:limit]}... ({len(source)} chars)"
-    return source
-
-
-def _decode_data_uri(url: str) -> bytes:
+def decode_data_uri(url: str, max_bytes: int | None = None) -> bytes:
     """Decode a ``data:`` URI body to bytes.
 
     Only base64 payloads are accepted: a percent-encoded body would have to be
     re-encoded to bytes by guessing a charset, and media data URIs are base64
-    in practice.
+    in practice. ``max_bytes`` bounds the decoded size before anything is
+    decoded, as ``fetch_bytes`` bounds a download.
+
+    The payload is located by index and decoded in place by ``dynamo._core``
+    with the GIL released. ``str.partition`` or a slice would copy the whole
+    payload under the GIL, and ``base64.b64decode`` holds the GIL for the whole
+    decode, which stalls every other Python thread on a multi-megabyte payload.
     """
-    _, _, remainder = url.partition(":")
-    meta, sep, payload = remainder.partition(",")
-    if not sep:
+    meta_start = url.find(":") + 1
+    comma = url.find(",", meta_start) if meta_start else -1
+    if comma == -1:
         raise UrlValidationError("Malformed data URI: missing ',' separator")
-    if "base64" not in meta.split(";"):
+    if "base64" not in url[meta_start:comma].split(";"):
         raise UrlValidationError("Unsupported data URI: expected base64 payload")
+    body, start = url, comma + 1
+    if max_bytes is not None:
+        # Percent escapes can triple each base64 character. Bound the raw
+        # payload before unquoting, then check the decoded size below.
+        max_encoded_chars = 4 * ((max_bytes + 2) // 3)
+        if len(body) - start > 3 * max_encoded_chars:
+            raise MediaSizeError(
+                f"Data URI payload exceeds the maximum allowed size ({max_bytes} bytes)"
+            )
+    # Percent escapes are rare: only then copy the payload to unquote it.
+    if body.find("%", start) != -1:
+        body, start = unquote(body[start:]), 0
+    if max_bytes is not None:
+        # Padding after complete base64 quartets is accepted, so count symbols.
+        if (len(body) - start - _padding_len(body)) * 3 // 4 > max_bytes:
+            raise MediaSizeError(
+                f"Data URI payload exceeds the maximum allowed size ({max_bytes} bytes)"
+            )
     try:
-        return base64.b64decode(unquote(payload), validate=True)
-    except (binascii.Error, ValueError) as exc:
+        return _b64decode(body, start)
+    except ValueError as exc:
         raise UrlValidationError(f"Malformed base64 in data URI: {exc}") from exc
+
+
+# Hashing or decoding a data: URL this short takes under 0.1 ms, about what the
+# hops to a worker thread and back cost. A longer one would stall the event loop.
+_INLINE_DATA_URL_CHARS: Final = 64 * 1024
+
+# Its own small pool, so that a burst of inline media cannot fill asyncio's
+# default executor, which the Pillow decodes and other to_thread callers share.
+# Two threads suffice for images: hashing and decoding one takes a small
+# fraction of the time of the Pillow decode that follows.
+_DATA_URL_EXECUTOR: Final = ThreadPoolExecutor(
+    max_workers=2, thread_name_prefix="mm-data-url"
+)
+
+
+async def off_loop_if_large(func: Callable[..., _T], url: str, **kwargs: Any) -> _T:
+    """Call ``func(url, **kwargs)``, on a data-URL thread when ``url`` is long.
+
+    This spares the event loop only if ``func`` releases the GIL, as
+    :func:`decode_data_uri` does.
+    """
+    if len(url) <= _INLINE_DATA_URL_CHARS:
+        return func(url, **kwargs)
+    return await asyncio.get_running_loop().run_in_executor(
+        _DATA_URL_EXECUTOR, partial(func, url, **kwargs)
+    )
+
+
+def decode_data_uri_head(url: str, num_bytes: int) -> bytes:
+    """Decode about the first ``num_bytes`` of a base64 ``data:`` URI body.
+
+    Reads only a prefix of ``url``, so the cost does not grow with the
+    payload. For a payload vLLM has already base64-decoded, which is
+    unescaped base64.
+    """
+    start = url.index(",") + 1
+    num_chars = 4 * -(-num_bytes // 3)
+    return base64.b64decode(url[start : start + num_chars])
 
 
 async def read_local_media_bytes(url: str, policy: UrlValidationPolicy) -> bytes:
@@ -98,7 +166,7 @@ async def read_local_media_bytes(url: str, policy: UrlValidationPolicy) -> bytes
     """
     scheme = urlparse(url).scheme
     if scheme == "data":
-        return _decode_data_uri(url)
+        return decode_data_uri(url)
     if scheme != "file":
         raise UrlValidationError(f"Unsupported local media scheme: {scheme!r}")
 

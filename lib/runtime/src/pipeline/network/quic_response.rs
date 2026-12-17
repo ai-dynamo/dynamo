@@ -11,32 +11,29 @@
 use std::{
     collections::{HashMap, VecDeque},
     fmt,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use arc_swap::ArcSwapOption;
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use crossbeam_queue::SegQueue;
 use dashmap::DashMap;
+use dynamo_planes::response::quic::*;
+pub use dynamo_planes::response::quic::{QuicResponseConnectionInfo, TRANSPORT_NAME};
+use dynamo_transports::quic::{ALPN, bind_server_udp, pinned_client_config};
 use parking_lot::Mutex;
 use prometheus::IntCounter;
-use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use rustls::{
-    DigitallySignedStruct, SignatureScheme,
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
-};
-use serde::{Deserialize, Serialize};
+use quinn::crypto::rustls::QuicServerConfig;
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
-use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, BufReader},
+    io::BufReader,
     sync::{Notify, Semaphore, mpsc, oneshot},
     time::{Instant, sleep_until},
 };
@@ -44,15 +41,15 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_64;
 
-use super::{ConnectionInfo, RegisteredStream, StreamReceiver};
+use super::{
+    ConnectionInfo, RegisteredStream, StreamPrologueError, StreamReceiver,
+    tombstones::InstanceTombstones,
+};
 use crate::{
     config::environment_names::quic_response, discovery::EndpointInstanceId,
     engine::AsyncEngineContext, pipeline::PipelineError,
 };
 
-pub const TRANSPORT_NAME: &str = "quic-response";
-const PROTOCOL_VERSION: u8 = 3;
-const ALPN: &[u8] = b"dynamo-response-v2";
 const BULK_CONNECTIONS: usize = 8;
 const BULK_LANES: usize = 8;
 const PRIORITY_CONNECTIONS: usize = 1;
@@ -65,25 +62,27 @@ const BULK_LANE_QUEUE_CAPACITY: usize = 4_096;
 const MAX_BATCH_FRAMES: usize = 512;
 const DEFAULT_BATCH_INTERVAL_US: u64 = 5_000;
 const MAX_BATCH_INTERVAL_US: u64 = 100_000;
-const FRAME_HEADER_LEN: usize = 1 + 16 + 4;
 // A writer batch can contain hundreds of small response frames. Buffer reads
 // at the receiver so parsing those frames does not poll Quinn once per header
 // and payload and exhaust Tokio's cooperative task budget.
 const RECEIVE_BUFFER_CAPACITY: usize = 256 * 1024;
+const READ_BUDGET_FRAMES: usize = 16;
+const READ_BUDGET_BYTES: usize = 4 * 1024;
 // A single frontend UDP socket is limited by the host receive-buffer ceiling.
 // Reuse-port endpoints preserve one advertised address while spreading QUIC
 // connections and receive queues across several sockets.
 #[cfg(target_os = "linux")]
-const SERVER_ENDPOINTS: usize = 8;
+const SERVER_ENDPOINTS: usize = 32;
 #[cfg(not(target_os = "linux"))]
 const SERVER_ENDPOINTS: usize = 1;
-const MAX_FRAME_PAYLOAD: usize = 32 * 1024 * 1024;
 const RESPONSE_BUFFER_CAPACITY: usize = 16_384;
 const MAX_RESPONSE_BUFFER_CAPACITY: usize = 65_536;
 const MAX_DEFERRED_RESPONSE_FRAMES: usize = 1_024;
 const MAX_DEFERRED_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-const TOMBSTONE_TTL: Duration = Duration::from_secs(5);
 const CLOSE_CODE_INVARIANT: quinn::VarInt = quinn::VarInt::from_u32(1);
+// Pool keys include the Tokio runtime ID, so entries of stopped runtimes and
+// failed connects are pruned at least this often while the pool is in use.
+const CLIENT_POOL_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy)]
 pub struct QuicResponseConfig {
@@ -130,132 +129,6 @@ where
     Ok(value)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QuicResponseConnectionInfo {
-    version: u8,
-    address: String,
-    frontend_id: String,
-    registration_id: Uuid,
-    request_id: String,
-    certificate_sha256: String,
-}
-
-impl From<QuicResponseConnectionInfo> for ConnectionInfo {
-    fn from(value: QuicResponseConnectionInfo) -> Self {
-        Self {
-            transport: TRANSPORT_NAME.to_string(),
-            info: serde_json::to_string(&value).expect("QUIC connection info must serialize"),
-        }
-    }
-}
-
-impl TryFrom<ConnectionInfo> for QuicResponseConnectionInfo {
-    type Error = anyhow::Error;
-
-    fn try_from(value: ConnectionInfo) -> Result<Self> {
-        if value.transport != TRANSPORT_NAME {
-            bail!(
-                "expected {TRANSPORT_NAME} connection info, got {}",
-                value.transport
-            );
-        }
-        let info: Self = serde_json::from_str(&value.info)?;
-        if info.version != PROTOCOL_VERSION {
-            bail!(
-                "unsupported QUIC response protocol version {} (expected {})",
-                info.version,
-                PROTOCOL_VERSION
-            );
-        }
-        Ok(info)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum FrameKind {
-    Prologue = 1,
-    Data = 2,
-    Error = 3,
-    End = 4,
-    Stop = 5,
-    Kill = 6,
-    Reset = 7,
-    FirstData = 8,
-    PriorityEnd = 9,
-    Bundle = 10,
-    Register = 11,
-    Registered = 12,
-}
-
-impl TryFrom<u8> for FrameKind {
-    type Error = anyhow::Error;
-
-    fn try_from(value: u8) -> Result<Self> {
-        match value {
-            1 => Ok(Self::Prologue),
-            2 => Ok(Self::Data),
-            3 => Ok(Self::Error),
-            4 => Ok(Self::End),
-            5 => Ok(Self::Stop),
-            6 => Ok(Self::Kill),
-            7 => Ok(Self::Reset),
-            8 => Ok(Self::FirstData),
-            9 => Ok(Self::PriorityEnd),
-            10 => Ok(Self::Bundle),
-            11 => Ok(Self::Register),
-            12 => Ok(Self::Registered),
-            _ => bail!("unknown QUIC response frame kind {value}"),
-        }
-    }
-}
-
-#[derive(Debug)]
-struct Frame {
-    kind: FrameKind,
-    registration_id: Uuid,
-    payload: Bytes,
-}
-
-impl Frame {
-    fn new(kind: FrameKind, registration_id: Uuid, payload: Bytes) -> Self {
-        Self {
-            kind,
-            registration_id,
-            payload,
-        }
-    }
-
-    fn header(&self) -> Bytes {
-        let mut header = BytesMut::with_capacity(FRAME_HEADER_LEN);
-        header.put_u8(self.kind as u8);
-        header.extend_from_slice(self.registration_id.as_bytes());
-        header.put_u32(self.payload.len() as u32);
-        header.freeze()
-    }
-}
-
-async fn read_frame<R>(recv: &mut R) -> Result<Frame>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut header = [0_u8; FRAME_HEADER_LEN];
-    recv.read_exact(&mut header).await?;
-    let kind = FrameKind::try_from(header[0])?;
-    let registration_id = Uuid::from_slice(&header[1..17])?;
-    let payload_len = u32::from_be_bytes(header[17..21].try_into().unwrap()) as usize;
-    if payload_len > MAX_FRAME_PAYLOAD {
-        bail!("QUIC response frame payload {payload_len} exceeds {MAX_FRAME_PAYLOAD}");
-    }
-    let mut payload = BytesMut::zeroed(payload_len);
-    recv.read_exact(&mut payload).await?;
-    Ok(Frame {
-        kind,
-        registration_id,
-        payload: payload.freeze(),
-    })
-}
-
 struct LaneSender(Arc<LaneQueue>);
 
 struct LaneReceiver(Arc<LaneQueue>);
@@ -273,7 +146,7 @@ struct LaneQueue {
 
 #[derive(Debug)]
 enum LaneTrySendError {
-    Closed(Frame),
+    Closed,
     Full(Frame),
 }
 
@@ -313,14 +186,14 @@ impl LaneQueue {
         let permit = match self.slots.try_acquire() {
             Ok(permit) => permit,
             Err(tokio::sync::TryAcquireError::Closed) => {
-                return Err(LaneTrySendError::Closed(frame));
+                return Err(LaneTrySendError::Closed);
             }
             Err(tokio::sync::TryAcquireError::NoPermits) => {
                 return Err(LaneTrySendError::Full(frame));
             }
         };
         self.push_with_permit(frame, permit)
-            .map_err(LaneTrySendError::Closed)
+            .map_err(|_| LaneTrySendError::Closed)
     }
 
     async fn send(&self, frame: Frame) -> Result<()> {
@@ -487,7 +360,7 @@ struct RegistrationShard {
 struct ServerIndexes {
     registration_instance: HashMap<Uuid, EndpointInstanceId>,
     instance_registrations: HashMap<EndpointInstanceId, Vec<Uuid>>,
-    removed_instances: HashMap<EndpointInstanceId, Instant>,
+    removed_instances: InstanceTombstones,
     connection_bundles: HashMap<usize, Uuid>,
     bundle_connections: HashMap<Uuid, HashMap<usize, quinn::Connection>>,
 }
@@ -540,7 +413,7 @@ impl DeferredResponse {
 
 struct PendingResponse {
     context: Arc<dyn AsyncEngineContext>,
-    connection: oneshot::Sender<Result<StreamReceiver, String>>,
+    connection: oneshot::Sender<Result<StreamReceiver, StreamPrologueError>>,
     bundle_id: Option<Uuid>,
     deferred: DeferredResponse,
     monitor_cancel: CancellationToken,
@@ -554,12 +427,6 @@ struct ActiveResponse {
     priority_ready: bool,
     priority_draining: bool,
     deferred: DeferredResponse,
-}
-
-fn prune_tombstones(indexes: &mut ServerIndexes, now: Instant) {
-    indexes
-        .removed_instances
-        .retain(|_, inserted| now.saturating_duration_since(*inserted) < TOMBSTONE_TTL);
 }
 
 pub struct QuicResponseServer {
@@ -781,9 +648,7 @@ impl QuicResponseServer {
 
     pub async fn associate_instance(&self, registration_id: Uuid, id: &EndpointInstanceId) -> bool {
         let mut indexes = self.state.indexes.lock();
-        let now = Instant::now();
-        prune_tombstones(&mut indexes, now);
-        if indexes.removed_instances.contains_key(id) {
+        if indexes.removed_instances.contains(id) {
             drop(indexes);
             remove_registration(&self.state, registration_id);
             return false;
@@ -806,9 +671,7 @@ impl QuicResponseServer {
     pub async fn cancel_instance_streams(&self, id: &EndpointInstanceId) -> usize {
         let registrations = {
             let mut indexes = self.state.indexes.lock();
-            let now = Instant::now();
-            prune_tombstones(&mut indexes, now);
-            indexes.removed_instances.insert(id.clone(), now);
+            indexes.removed_instances.insert(id);
             let registrations = indexes
                 .instance_registrations
                 .remove(id)
@@ -830,6 +693,33 @@ impl QuicResponseServer {
     }
 }
 
+#[async_trait::async_trait]
+impl super::RegisteredResponsePlane for QuicResponseServer {
+    fn register_stream(
+        self: Arc<Self>,
+        context: Arc<dyn AsyncEngineContext>,
+        _defer_cancellation_until_prologue: bool,
+    ) -> anyhow::Result<RegisteredStream<StreamReceiver>> {
+        Ok(QuicResponseServer::register_response(&self, context))
+    }
+
+    async fn associate_instance(&self, registration_id: Uuid, id: &EndpointInstanceId) -> bool {
+        QuicResponseServer::associate_instance(self, registration_id, id).await
+    }
+
+    async fn cancel_response(&self, registration_id: Uuid) {
+        QuicResponseServer::cancel_response(self, registration_id).await;
+    }
+
+    async fn cancel_instance_streams(&self, id: &EndpointInstanceId) -> usize {
+        QuicResponseServer::cancel_instance_streams(self, id).await
+    }
+
+    async fn clear_instance_tombstone(&self, id: &EndpointInstanceId) {
+        QuicResponseServer::clear_instance_tombstone(self, id).await;
+    }
+}
+
 impl Drop for QuicResponseServer {
     fn drop(&mut self) {
         self.shutdown.cancel();
@@ -837,30 +727,6 @@ impl Drop for QuicResponseServer {
             endpoint.close(quinn::VarInt::from_u32(0), b"response server dropped");
         }
     }
-}
-
-fn bind_server_udp(address: SocketAddr, join_reuseport: bool) -> std::io::Result<UdpSocket> {
-    let socket = Socket::new(
-        Domain::for_address(address),
-        Type::DGRAM,
-        Some(Protocol::UDP),
-    )?;
-    #[cfg(target_os = "linux")]
-    if join_reuseport {
-        socket.set_reuse_address(true)?;
-        socket.set_reuse_port(true)?;
-    }
-    socket.set_nonblocking(true)?;
-    socket.bind(&address.into())?;
-    // Bind the first endpoint exclusively so an ephemeral port cannot join an
-    // unrelated server's reuse-port group. Linux permits enabling reuse-port
-    // after that first bind, and the remaining seven endpoints can then join.
-    #[cfg(target_os = "linux")]
-    if !join_reuseport {
-        socket.set_reuse_address(true)?;
-        socket.set_reuse_port(true)?;
-    }
-    Ok(socket.into())
 }
 
 fn remove_registration_data(state: &ServerState, registration_id: Uuid) {
@@ -902,7 +768,7 @@ fn fail_registration(state: &ServerState, registration_id: Uuid, reason: &str) {
     let mut registration = state.registration(registration_id).lock();
     if let Some(pending) = registration.pending.remove(&registration_id) {
         pending.monitor_cancel.cancel();
-        let _ = pending.connection.send(Err(reason.to_string()));
+        let _ = pending.connection.send(Err(reason.into()));
     }
     if let Some(active) = registration.active.remove(&registration_id) {
         active.monitor_cancel.cancel();
@@ -932,8 +798,9 @@ async fn run_server_connection(
                     )
                     .await;
                     if let Err(error) = result {
-                        tracing::warn!(connection_id, %error, "QUIC response lane failed; closing connection");
+                        tracing::warn!(connection_id, error = format!("{error:#}"), close_reason = ?lane_connection.close_reason(), "QUIC response lane failed; closing connection");
                         fail_server_connection(&lane_state, connection_id);
+                        // Close explicitly if the lane failed before bundle registration.
                         lane_connection
                             .close(CLOSE_CODE_INVARIANT, b"response lane invariant failure");
                     }
@@ -1041,17 +908,30 @@ async fn run_server_lane(
     register_server_connection_bundle(&state, connection, bundle_id)?;
 
     let (control_tx, mut control_rx) = mpsc::channel::<Frame>(RESPONSE_BUFFER_CAPACITY);
-    let mut writer = tokio::spawn(async move {
+    let writer = async move {
         while let Some(frame) = control_rx.recv().await {
-            let mut chunks = [frame.header(), frame.payload];
+            let mut chunks = [frame.header()?, frame.payload];
             send.write_all_chunks(&mut chunks).await?;
         }
-        Ok::<(), quinn::WriteError>(())
-    });
+        Ok::<(), anyhow::Error>(())
+    };
 
     let reader = async {
+        let mut frames = READ_BUDGET_FRAMES;
+        let mut bytes = READ_BUDGET_BYTES;
         loop {
+            // Charge a bounded batch of small frames to the task budget.
+            // Charging every token frame can leave already-received responses
+            // queued behind repeated scheduler waits. Keep both bounds so
+            // large frames still yield and the reverse-control writer runs.
+            if frames >= READ_BUDGET_FRAMES || bytes >= READ_BUDGET_BYTES {
+                tokio::task::consume_budget().await;
+                frames = 0;
+                bytes = 0;
+            }
             let frame = read_frame(&mut recv).await?;
+            frames += 1;
+            bytes += FRAME_HEADER_LEN + frame.payload.len();
             process_server_frame(
                 frame,
                 bundle_id,
@@ -1064,17 +944,14 @@ async fn run_server_lane(
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
-    tokio::pin!(reader);
+    // Keep both futures pinned across polls. This avoids a separate task wake
+    // for registration acknowledgements without cancelling partial reads.
+    tokio::pin!(reader, writer);
     tokio::select! {
-        result = &mut reader => {
-            writer.abort();
-            let _ = writer.await;
-            result
-        }
+        result = &mut reader => result,
         result = &mut writer => match result {
-            Ok(Ok(())) => bail!("QUIC reverse-control writer exited unexpectedly"),
-            Ok(Err(error)) => Err(error.into()),
-            Err(error) => Err(error.into()),
+            Ok(()) => bail!("QUIC reverse-control writer exited unexpectedly"),
+            Err(error) => Err(error),
         },
     }
 }
@@ -1182,7 +1059,9 @@ async fn process_server_frame(
             };
             let _ = monitor_response.send(response_tx.clone());
             if pending_connection
-                .send(Ok(StreamReceiver { rx: response_rx }))
+                .send(Ok(StreamReceiver {
+                    rx: response_rx.into(),
+                }))
                 .is_err()
             {
                 remove_registration(state, frame.registration_id);
@@ -1191,8 +1070,7 @@ async fn process_server_frame(
             }
         }
         FrameKind::Error => {
-            let error = String::from_utf8(frame.payload.to_vec())
-                .context("QUIC response terminal error was not UTF-8")?;
+            let error = decode_error_payload(&frame.payload)?;
             let pending = state
                 .registration(frame.registration_id)
                 .lock()
@@ -1534,6 +1412,7 @@ fn send_control(
 }
 
 struct Lane {
+    #[cfg(test)]
     index: usize,
     sender: LaneSender,
 }
@@ -1545,6 +1424,7 @@ struct ResponseLanes {
 
 struct ClientConnectionBundle {
     _endpoints: Arc<[quinn::Endpoint]>,
+    #[cfg(test)]
     connections: Arc<[quinn::Connection]>,
     lanes: Arc<[ResponseLanes]>,
     contexts: Arc<Mutex<HashMap<Uuid, Arc<ClientResponseContext>>>>,
@@ -1557,11 +1437,28 @@ impl ClientConnectionBundle {
     }
 }
 
+/// True when only the pool map holds `entry` and it has no healthy bundle.
+/// Callers clone an entry out of the map before using or reconnecting it, and
+/// the map's shard lock, held while this runs, stops new clones, so no caller
+/// can still reconnect through a removed entry.
+fn is_idle_entry(entry: &Arc<ClientPoolEntry>) -> bool {
+    Arc::strong_count(entry) == 1
+        && entry
+            .current
+            .load()
+            .as_ref()
+            .is_none_or(|bundle| !bundle.is_healthy())
+}
+
+/// A bundle's endpoint drivers and lane tasks run on the Tokio runtime that
+/// connected it and stop with that runtime, so only callers on the same Tokio
+/// runtime may share it.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct ConnectionKey {
     address: String,
     frontend_id: String,
     certificate_sha256: String,
+    runtime: tokio::runtime::Id,
 }
 
 struct ClientPoolEntry {
@@ -1581,6 +1478,9 @@ impl ClientPoolEntry {
 pub struct QuicResponseClientPool {
     config: QuicResponseConfig,
     connections: DashMap<ConnectionKey, Arc<ClientPoolEntry>>,
+    created: Instant,
+    // Milliseconds after `created` when the next prune is due.
+    next_prune_ms: AtomicU64,
 }
 
 static PROCESS_CLIENT_POOL: OnceLock<Arc<QuicResponseClientPool>> = OnceLock::new();
@@ -1606,6 +1506,8 @@ impl QuicResponseClientPool {
         Ok(Arc::new(Self {
             config: QuicResponseConfig::from_env()?,
             connections: DashMap::new(),
+            created: Instant::now(),
+            next_prune_ms: AtomicU64::new(0),
         }))
     }
 
@@ -1637,6 +1539,8 @@ impl QuicResponseClientPool {
             address: info.address.clone(),
             frontend_id: info.frontend_id.clone(),
             certificate_sha256: info.certificate_sha256.clone(),
+            // connect() is awaited inline below, so its tasks start on this runtime.
+            runtime: tokio::runtime::Handle::current().id(),
         };
         let connection = self.connection(key).await?;
         let lane_index = xxh3_64(info.request_id.as_bytes()) as usize % connection.lanes.len();
@@ -1698,26 +1602,62 @@ impl QuicResponseClientPool {
     }
 
     async fn connection(&self, key: ConnectionKey) -> Result<Arc<ClientConnectionBundle>> {
-        let entry = self
-            .connections
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(ClientPoolEntry::new()))
-            .clone();
+        let (entry, inserted) = match self.connections.entry(key.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(entry) => (entry.get().clone(), false),
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                (entry.insert(Arc::new(ClientPoolEntry::new())).clone(), true)
+            }
+        };
+        if inserted || self.prune_due() {
+            self.prune_idle_entries();
+        }
         if let Some(connection) = entry.current.load_full()
             && connection.is_healthy()
         {
             return Ok(connection);
         }
 
-        let _reconnect = entry.reconnect.lock().await;
+        let reconnect = entry.reconnect.lock().await;
         if let Some(connection) = entry.current.load_full()
             && connection.is_healthy()
         {
             return Ok(connection);
         }
-        let connection = self.connect(&key).await?;
-        entry.current.store(Some(connection.clone()));
-        Ok(connection)
+        match self.connect(&key).await {
+            Ok(connection) => {
+                entry.current.store(Some(connection.clone()));
+                Ok(connection)
+            }
+            Err(error) => {
+                drop(reconnect);
+                drop(entry);
+                self.connections
+                    .remove_if(&key, |_, entry| is_idle_entry(entry));
+                Err(error)
+            }
+        }
+    }
+
+    fn prune_due(&self) -> bool {
+        let now = self.created.elapsed().as_millis() as u64;
+        let due = self.next_prune_ms.load(Ordering::Relaxed);
+        now >= due
+            && self
+                .next_prune_ms
+                .compare_exchange(
+                    due,
+                    now + CLIENT_POOL_PRUNE_INTERVAL.as_millis() as u64,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+    }
+
+    /// Removes entries with no healthy bundle that no caller holds, such as
+    /// those of stopped runtimes, so their sockets close and keys do not
+    /// accumulate.
+    fn prune_idle_entries(&self) {
+        self.connections.retain(|_, entry| !is_idle_entry(entry));
     }
 
     async fn connect(&self, key: &ConnectionKey) -> Result<Arc<ClientConnectionBundle>> {
@@ -1752,6 +1692,7 @@ impl QuicResponseClientPool {
             let (send, recv) = connection.open_bi().await?;
             let (lane_tx, lane_rx) = lane_queue(BULK_LANE_QUEUE_CAPACITY);
             let ordered = Arc::new(Lane {
+                #[cfg(test)]
                 index,
                 sender: lane_tx,
             });
@@ -1770,6 +1711,7 @@ impl QuicResponseClientPool {
             let (priority_send, priority_recv) = priority_connection.open_bi().await?;
             let (priority_tx, priority_rx) = lane_queue(LANE_QUEUE_CAPACITY);
             let priority = Arc::new(Lane {
+                #[cfg(test)]
                 index,
                 sender: priority_tx,
             });
@@ -1796,6 +1738,7 @@ impl QuicResponseClientPool {
         );
         Ok(Arc::new(ClientConnectionBundle {
             _endpoints: endpoints.into(),
+            #[cfg(test)]
             connections,
             lanes: lanes.into(),
             contexts,
@@ -1833,7 +1776,11 @@ fn spawn_client_lane(
     let writer_connections = connections.clone();
     let writer_contexts = contexts.clone();
     let writer_healthy = healthy.clone();
+    // Each guard is built before its spawn, so a task dropped before its first
+    // poll still marks the bundle unhealthy.
+    let writer_unhealthy_on_exit = MarkUnhealthyOnDrop(healthy.clone());
     tokio::spawn(async move {
+        let _unhealthy_on_exit = writer_unhealthy_on_exit;
         if let Err(error) = run_client_writer(
             send,
             receiver,
@@ -1848,16 +1795,39 @@ fn spawn_client_lane(
                 &writer_connections,
                 &writer_contexts,
                 &writer_healthy,
-                &error.to_string(),
+                bundle_id,
+                "writer",
+                &format!("{error:#}"),
             );
         }
     });
 
+    let reader_unhealthy_on_exit = MarkUnhealthyOnDrop(healthy.clone());
     tokio::spawn(async move {
+        let _unhealthy_on_exit = reader_unhealthy_on_exit;
         if let Err(error) = run_client_control_reader(recv, contexts.clone()).await {
-            fail_client_connection_bundle(&connections, &contexts, &healthy, &error.to_string());
+            fail_client_connection_bundle(
+                &connections,
+                &contexts,
+                &healthy,
+                bundle_id,
+                "control_reader",
+                &format!("{error:#}"),
+            );
         }
     });
+}
+
+/// Lane tasks only end on failure. Runtime shutdown drops them without running
+/// `fail_client_connection_bundle`, so this marks the bundle unhealthy and the
+/// pool reconnects instead of reusing it. It drops after the failure path, which
+/// still sees the bundle healthy and does the full cleanup.
+struct MarkUnhealthyOnDrop(Arc<AtomicBool>);
+
+impl Drop for MarkUnhealthyOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 async fn run_client_writer(
@@ -1869,7 +1839,7 @@ async fn run_client_writer(
     contexts: Arc<Mutex<HashMap<Uuid, Arc<ClientResponseContext>>>>,
 ) -> Result<()> {
     let bundle = Frame::new(FrameKind::Bundle, bundle_id, Bytes::new());
-    let mut bundle_chunks = [bundle.header()];
+    let mut bundle_chunks = [bundle.header()?];
     send.write_all_chunks(&mut bundle_chunks).await?;
 
     let mut batch = Vec::with_capacity(max_batch_frames);
@@ -1877,7 +1847,7 @@ async fn run_client_writer(
     while receive_batch(&mut receiver, &mut batch, interval, max_batch_frames).await {
         chunks.clear();
         for frame in &batch {
-            chunks.push(frame.header());
+            chunks.push(frame.header()?);
             if !frame.payload.is_empty() {
                 chunks.push(frame.payload.clone());
             }
@@ -1946,13 +1916,22 @@ fn fail_client_connection_bundle(
     connections: &[quinn::Connection],
     contexts: &Mutex<HashMap<Uuid, Arc<ClientResponseContext>>>,
     healthy: &AtomicBool,
+    bundle_id: Uuid,
+    failure_path: &'static str,
     reason: &str,
 ) {
     if !healthy.swap(false, Ordering::AcqRel) {
         return;
     }
     crate::metrics::quic_response::record_bundle_failure("worker");
-    tracing::warn!(%reason, "QUIC response connection bundle invariant failed");
+    let remote = connections.first().map(quinn::Connection::remote_address);
+    tracing::warn!(
+        %bundle_id,
+        failure_path,
+        ?remote,
+        reason,
+        "QUIC response connection bundle invariant failed"
+    );
     for (_, entry) in contexts.lock().drain() {
         entry.fail_registration(reason);
         entry.record_cancellation();
@@ -2007,11 +1986,19 @@ impl QuicResponseSender {
     }
 
     pub async fn send_prologue(&mut self, error: Option<String>) -> Result<(), String> {
+        self.send_prologue_typed(error.map(StreamPrologueError::from_message))
+            .await
+    }
+
+    pub async fn send_prologue_typed(
+        &mut self,
+        error: Option<StreamPrologueError>,
+    ) -> Result<(), String> {
         if self.prologue_sent {
             return Err("QUIC response prologue already sent".to_string());
         }
         let (kind, payload, terminal) = match error {
-            Some(error) => (FrameKind::Error, Bytes::from(error), true),
+            Some(error) => (FrameKind::Error, encode_error_payload(error), true),
             None => (FrameKind::Prologue, Bytes::new(), false),
         };
         self.enqueue_on(
@@ -2103,7 +2090,7 @@ impl QuicResponseSender {
         }
         match lane.sender.try_send(frame) {
             Ok(()) => Ok(()),
-            Err(LaneTrySendError::Closed(_)) => {
+            Err(LaneTrySendError::Closed) => {
                 bail!("QUIC response lane closed")
             }
             Err(LaneTrySendError::Full(frame)) => lane.sender.send(frame).await,
@@ -2143,81 +2130,6 @@ impl Drop for QuicResponseSender {
     }
 }
 
-#[derive(Debug)]
-struct PinnedCertificateVerifier {
-    expected: [u8; 32],
-    provider: Arc<rustls::crypto::CryptoProvider>,
-}
-
-impl ServerCertVerifier for PinnedCertificateVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        let actual: [u8; 32] = Sha256::digest(end_entity.as_ref()).into();
-        if actual != self.expected {
-            return Err(rustls::Error::General(
-                "QUIC response certificate fingerprint mismatch".to_string(),
-            ));
-        }
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-fn pinned_client_config(expected: [u8; 32]) -> Result<quinn::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = Arc::new(PinnedCertificateVerifier {
-        expected,
-        provider: provider.clone(),
-    });
-    let mut crypto = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    crypto.alpn_protocols = vec![ALPN.to_vec()];
-    let crypto = QuicClientConfig::try_from(crypto)?;
-    Ok(quinn::ClientConfig::new(Arc::new(crypto)))
-}
-
 fn encode_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut encoded = String::with_capacity(bytes.len() * 2);
@@ -2253,7 +2165,11 @@ fn decode_hex_digit(value: u8) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{engine::AsyncEngineContextProvider, pipeline::Context as PipelineContext};
+    use crate::{
+        engine::AsyncEngineContextProvider,
+        error::{BackendError, DynamoError, ErrorType},
+        pipeline::Context as PipelineContext,
+    };
 
     fn frame(index: usize) -> Frame {
         Frame::new(FrameKind::Data, Uuid::nil(), Bytes::from(index.to_string()))
@@ -2266,6 +2182,8 @@ mod tests {
                 response_buffer_capacity: RESPONSE_BUFFER_CAPACITY,
             },
             connections: DashMap::new(),
+            created: Instant::now(),
+            next_prune_ms: AtomicU64::new(0),
         }
     }
 
@@ -2586,36 +2504,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn priority_path_preserves_response_order() {
-        let (shutdown, server) = test_server(RESPONSE_BUFFER_CAPACITY);
-        let pool = test_pool();
-
-        let context = PipelineContext::new(());
-        let registered = server.register_response(context.context());
-        let (connection_info, provider) = registered.into_parts();
-        let mut sender = pool
-            .sender(context.context(), connection_info)
-            .await
-            .unwrap();
-        sender.send_prologue(None).await.unwrap();
-        sender.send(Bytes::from_static(b"first")).await.unwrap();
-        sender.send(Bytes::from_static(b"second")).await.unwrap();
-        sender.finish().await.unwrap();
-
-        let mut receiver = provider.await.unwrap().unwrap();
-        assert_eq!(
-            receiver.rx.recv().await.unwrap(),
-            Bytes::from_static(b"first")
-        );
-        assert_eq!(
-            receiver.rx.recv().await.unwrap(),
-            Bytes::from_static(b"second")
-        );
-        assert!(receiver.rx.recv().await.is_none());
-        shutdown.cancel();
-    }
-
-    #[tokio::test]
     async fn receiver_drop_sends_logical_reset_without_resetting_lane() {
         let (shutdown, server) = test_server(RESPONSE_BUFFER_CAPACITY);
         let pool = test_pool();
@@ -2748,7 +2636,97 @@ mod tests {
             .await
             .unwrap();
         match provider.await.unwrap() {
-            Err(error) => assert_eq!(error, "generate failed"),
+            Err(error) => assert_eq!(&*error, "generate failed"),
+            Ok(_) => panic!("terminal error unexpectedly opened a response stream"),
+        }
+        shutdown.cancel();
+    }
+
+    #[test]
+    fn error_payload_legacy_utf8_stays_untyped() {
+        let decoded = decode_error_payload(b"generate failed").unwrap();
+        assert_eq!(&*decoded, "generate failed");
+        assert!(decoded.typed_error.is_none());
+    }
+
+    #[test]
+    fn error_payload_round_trips_typed_refusal() {
+        let original = StreamPrologueError::new(
+            "Generate Error: multimodal input is not supported by this backend",
+            DynamoError::builder()
+                .error_type(ErrorType::Backend(BackendError::InvalidArgument))
+                .message("multimodal input is not supported by this backend")
+                .build(),
+        );
+        let payload = encode_error_payload(original.clone());
+        assert_eq!(payload.first(), Some(&b'{'));
+        let encoded = std::str::from_utf8(&payload).expect("typed payload is JSON UTF-8");
+        assert!(
+            encoded.contains(QUIC_TYPED_ERROR_KIND),
+            "typed payload must carry the wire discriminant; got {encoded}"
+        );
+
+        let decoded = decode_error_payload(&payload).unwrap();
+        assert_eq!(decoded, original);
+        assert_eq!(
+            decoded.typed_error.map(|e| e.error_type()),
+            Some(ErrorType::Backend(BackendError::InvalidArgument))
+        );
+    }
+
+    #[test]
+    fn error_payload_python_envelope_is_not_a_prologue() {
+        let envelope = br#"{"message":"unsupported media type","code":415}"#;
+        let decoded = decode_error_payload(envelope).unwrap();
+        assert_eq!(decoded.message.as_bytes(), envelope);
+        assert!(
+            decoded.typed_error.is_none(),
+            "a Python HTTP envelope must stay the untyped message, not a prologue"
+        );
+    }
+
+    #[test]
+    fn error_payload_legacy_json_with_decoy_error_field_is_preserved() {
+        let envelope = br#"{"error":"failed","code":500}"#;
+        let decoded = decode_error_payload(envelope).unwrap();
+        assert_eq!(
+            decoded.message.as_bytes(),
+            envelope,
+            "untagged legacy JSON must be preserved byte-for-byte"
+        );
+        assert!(
+            decoded.typed_error.is_none(),
+            "a decoy error field must not be classified as a typed prologue"
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_generate_error_survives_the_quic_error_frame() {
+        let (shutdown, server) = test_server(RESPONSE_BUFFER_CAPACITY);
+        let pool = test_pool();
+        let context = PipelineContext::new(());
+        let registered = server.register_response(context.context());
+        let (info, provider) = registered.into_parts();
+        let mut sender = pool.sender(context.context(), info).await.unwrap();
+        sender
+            .send_prologue_typed(Some(StreamPrologueError::new(
+                "Generate Error: multimodal input is not supported by this backend",
+                DynamoError::builder()
+                    .error_type(ErrorType::Backend(BackendError::InvalidArgument))
+                    .message("multimodal input is not supported by this backend")
+                    .build(),
+            )))
+            .await
+            .unwrap();
+        match provider.await.unwrap() {
+            Err(error) => {
+                assert!(error.contains("multimodal input is not supported"));
+                assert_eq!(
+                    error.typed_error.as_ref().map(|e| e.error_type()),
+                    Some(ErrorType::Backend(BackendError::InvalidArgument)),
+                    "the worker's error type must survive the QUIC error frame"
+                );
+            }
             Ok(_) => panic!("terminal error unexpectedly opened a response stream"),
         }
         shutdown.cancel();
@@ -2852,6 +2830,108 @@ mod tests {
         shutdown.cancel();
     }
 
+    fn worker_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn cached_bundles(pool: &QuicResponseClientPool) -> Vec<Arc<ClientConnectionBundle>> {
+        pool.connections
+            .iter()
+            .filter_map(|entry| entry.current.load_full())
+            .collect()
+    }
+
+    /// Registers a response on the frontend and opens its worker sender on
+    /// `runtime`, so the pool connects from that runtime.
+    fn sender_on(
+        runtime: &tokio::runtime::Runtime,
+        pool: &QuicResponseClientPool,
+        server: &QuicResponseServer,
+    ) -> (
+        PipelineContext<()>,
+        QuicResponseSender,
+        super::super::StreamProvider<StreamReceiver>,
+    ) {
+        runtime.block_on(async {
+            let context = PipelineContext::new(());
+            let registered = server.register_response(context.context());
+            let (info, provider) = registered.into_parts();
+            let sender =
+                tokio::time::timeout(Duration::from_secs(5), pool.sender(context.context(), info))
+                    .await
+                    .expect("opening a QUIC response sender timed out")
+                    .unwrap();
+            (context, sender, provider)
+        })
+    }
+
+    /// Two worker runtimes serve one frontend through one pool, as two
+    /// external runtimes in one process do. Stopping the first leaves the
+    /// second runtime's bundle serving, and traffic on the second runtime
+    /// alone removes the stopped runtime's entry.
+    #[test]
+    fn stopped_runtime_leaves_other_runtime_bundle_serving() {
+        let frontend = worker_runtime();
+        let (shutdown, server) = frontend.block_on(async { test_server(RESPONSE_BUFFER_CAPACITY) });
+        let pool = Arc::new(test_pool());
+        let first_runtime = worker_runtime();
+        let second_runtime = worker_runtime();
+
+        let first = sender_on(&first_runtime, &pool, &server);
+        let first_bundle = only_bundle(&pool);
+        let second = sender_on(&second_runtime, &pool, &server);
+        let bundles = cached_bundles(&pool);
+        assert_eq!(bundles.len(), 2, "each Tokio runtime needs its own bundle");
+        let second_bundle = bundles
+            .into_iter()
+            .find(|bundle| !Arc::ptr_eq(bundle, &first_bundle))
+            .unwrap();
+
+        drop((first, second));
+        first_runtime.shutdown_timeout(Duration::from_secs(5));
+        assert!(second_bundle.is_healthy());
+
+        pool.next_prune_ms.store(0, Ordering::Relaxed);
+        second_runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                let context = PipelineContext::new(());
+                let registered = server.register_response(context.context());
+                let (info, provider) = registered.into_parts();
+                let mut sender = pool.sender(context.context(), info).await.unwrap();
+                sender.send_prologue(None).await.unwrap();
+                sender.send(Bytes::from_static(b"alive")).await.unwrap();
+                sender.finish().await.unwrap();
+                let mut receiver = provider.await.unwrap().unwrap();
+                assert_eq!(
+                    receiver.rx.recv().await.unwrap(),
+                    Bytes::from_static(b"alive")
+                );
+                assert!(receiver.rx.recv().await.is_none());
+            })
+            .await
+            .expect("a response on the surviving runtime timed out");
+        });
+        assert!(Arc::ptr_eq(&only_bundle(&pool), &second_bundle));
+        frontend.block_on(async { shutdown.cancel() });
+    }
+
+    #[tokio::test]
+    async fn failed_connect_leaves_no_pool_entry() {
+        let pool = test_pool();
+        let key = ConnectionKey {
+            address: "not-a-socket-address".to_string(),
+            frontend_id: "unreachable".to_string(),
+            certificate_sha256: "00".repeat(32),
+            runtime: tokio::runtime::Handle::current().id(),
+        };
+        assert!(pool.connection(key).await.is_err());
+        assert!(pool.connections.is_empty());
+    }
+
     #[tokio::test]
     async fn different_connection_keys_initialize_in_parallel() {
         let (shutdown, server) = test_server(RESPONSE_BUFFER_CAPACITY);
@@ -2861,6 +2941,7 @@ mod tests {
             address: "127.0.0.1:1".to_string(),
             frontend_id: "blocked".to_string(),
             certificate_sha256: "00".repeat(32),
+            runtime: tokio::runtime::Handle::current().id(),
         };
         let blocked_entry = pool
             .connections

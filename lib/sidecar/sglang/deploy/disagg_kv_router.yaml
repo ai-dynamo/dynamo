@@ -1,24 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# EXPERIMENTAL. Disaggregated SGLang sidecars behind Dynamo's KV-aware router.
-#
-# This deploys two prefill and two decode worker pods. Each pod colocates the
-# Rust sidecar with a stock SGLang engine. All engines publish KV-cache events
-# over ZMQ, matching the local SGLang disaggregated KV-router launcher. KV cache
-# moves from prefill to decode over NIXL/RDMA.
-#
-# SGLang binds 0.0.0.0 so its bootstrap server is reachable across pods. The
-# native gRPC service is therefore also exposed on the pod network; restrict it
-# with NetworkPolicy. ZMQ publishers bind all pod interfaces, and each sidecar
-# connects over its pod IP so GetServerInfo's wildcard becomes routable.
-#
-# PREREQUISITES / CAVEATS:
-#   - RDMA/NIXL: engines need rdma/ib devices, IPC_LOCK, and shared memory; tune
-#     UCX for your fabric.
-#   - Model, served model name, page size, and TP must match across both roles.
-#   - No published sidecar image yet; build lib/sidecar/Dockerfile and set
-#     <your-registry> below.
+# Replace <tag> with a supported SGLang image tag before deploying.
+# Engine-primary disaggregated SGLang with KV-aware routing
+
+# Mounts: the sidecar reads model and tokenizer files from the paths passed to the
+# engine. Mount every local path the engine uses into both `main` and `runtime`
+# at the same mountPath.
 
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
@@ -33,49 +21,74 @@ spec:
       spec:
         containers:
         - name: main
-          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.3.0
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<tag>
           env:
           - name: DYN_ROUTER_MODE
             value: kv
 
   - name: SGLangPrefillWorker
-    type: worker
+    type: prefill
     replicas: 2
+    sharedMemorySize: 10Gi
     podTemplate:
       spec:
-        volumes:
-        - name: dshm
-          emptyDir:
-            medium: Memory
-            sizeLimit: 10Gi
         initContainers:
-        - name: sglang-engine
-          image: lmsysorg/sglang:v0.5.19
+        - name: runtime
+          # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+          # (sglang-runtime), use command: [python3, -m, dynamo.sglang.sidecar].
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
+          command:
+          - dynamo-sglang-sidecar
+          args:
+          - --grpc-endpoint
+          - 127.0.0.1:30001
           restartPolicy: Always
+          envFrom:
+          - secretRef:
+              name: hf-token-secret
+              optional: true
+        containers:
+        - name: main
+          image: lmsysorg/sglang:<tag>
           securityContext:
             capabilities:
               add: ["IPC_LOCK"]
+          # All probes pass only for HealthCheckResponse.healthy=true;
+          # its raw protobuf encoding is 0x08 0x01.
           startupProbe:
             exec:
               command:
               - python3
               - -c
-              - import grpc; grpc.insecure_channel('127.0.0.1:30001').unary_unary('/sglang.runtime.v1.SglangService/HealthCheck')(b'', timeout=3)
-            periodSeconds: 5
-            timeoutSeconds: 10
-            failureThreshold: 60
+              - import grpc; r=grpc.insecure_channel('127.0.0.1:30001').unary_unary('/sglang.api.v1.SglangService/HealthCheck')(b'', timeout=3); raise SystemExit(0 if r == b'\x08\x01' else 1)
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 180
           readinessProbe:
             exec:
               command:
               - python3
               - -c
-              - import grpc; grpc.insecure_channel('127.0.0.1:30001').unary_unary('/sglang.runtime.v1.SglangService/HealthCheck')(b'', timeout=3)
-            periodSeconds: 10
-            timeoutSeconds: 10
+              - import grpc; r=grpc.insecure_channel('127.0.0.1:30001').unary_unary('/sglang.api.v1.SglangService/HealthCheck')(b'', timeout=3); raise SystemExit(0 if r == b'\x08\x01' else 1)
+            periodSeconds: 5
+            timeoutSeconds: 5
             failureThreshold: 3
+          livenessProbe:
+            exec:
+              command:
+              - python3
+              - -c
+              - import grpc; r=grpc.insecure_channel('127.0.0.1:30001').unary_unary('/sglang.api.v1.SglangService/HealthCheck')(b'', timeout=3); raise SystemExit(0 if r == b'\x08\x01' else 1)
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          env:
+          - name: SGLANG_RUST_SERVER
+            value: "1"
           envFrom:
           - secretRef:
               name: hf-token-secret
+              optional: true
           resources:
             limits:
               nvidia.com/gpu: "1"
@@ -84,9 +97,6 @@ spec:
               nvidia.com/gpu: "1"
               rdma/ib: "1"
               ephemeral-storage: 2Gi
-          volumeMounts:
-          - name: dshm
-            mountPath: /dev/shm
           command:
           - python3
           - -m
@@ -96,56 +106,49 @@ spec:
           - Qwen/Qwen3-0.6B
           - --host
           - 0.0.0.0
+          # Listener k binds --port + k and --grpc-port + k. With --dp-size or
+          # --attn-dp-size N, keep the two ports at least N apart.
           - --port
           - "30000"
           - --grpc-port
           - "30001"
+          # If requests can queue for over 300 s, add --grpc-response-timeout-secs
+          # 3600: SGLang's gRPC server ends a stream that long without output, and
+          # queue time counts. Needs SGLang v1.0.0+; in-process dynamo.sglang has none.
           - --incremental-streaming-output
           - --disaggregation-mode
           - prefill
-          - --disaggregation-bootstrap-port
-          - "8998"
           - --disaggregation-transfer-backend
           - nixl
           - --page-size
           - "64"
           - --kv-events-config
           - '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557"}'
-        containers:
-        - name: main
-          image: <your-registry>/dynamo-sidecar:1.3.0
+
+  - name: SGLangDecodeWorker
+    type: decode
+    replicas: 2
+    sharedMemorySize: 10Gi
+    podTemplate:
+      spec:
+        initContainers:
+        - name: runtime
+          # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+          # (sglang-runtime), use command: [python3, -m, dynamo.sglang.sidecar].
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           command:
           - dynamo-sglang-sidecar
           args:
           - --grpc-endpoint
-          - $(POD_IP):30001
-          env:
-          - name: POD_IP
-            valueFrom:
-              fieldRef:
-                fieldPath: status.podIP
-          - name: SGLANG_DISAGGREGATION_BOOTSTRAP_HOST
-            valueFrom:
-              fieldRef:
-                fieldPath: status.podIP
+          - 127.0.0.1:30001
+          restartPolicy: Always
           envFrom:
           - secretRef:
               name: hf-token-secret
-
-  - name: SGLangDecodeWorker
-    type: worker
-    replicas: 2
-    podTemplate:
-      spec:
-        volumes:
-        - name: dshm
-          emptyDir:
-            medium: Memory
-            sizeLimit: 10Gi
-        initContainers:
-        - name: sglang-engine
-          image: lmsysorg/sglang:v0.5.19
-          restartPolicy: Always
+              optional: true
+        containers:
+        - name: main
+          image: lmsysorg/sglang:<tag>
           securityContext:
             capabilities:
               add: ["IPC_LOCK"]
@@ -154,22 +157,35 @@ spec:
               command:
               - python3
               - -c
-              - import grpc; grpc.insecure_channel('127.0.0.1:30001').unary_unary('/sglang.runtime.v1.SglangService/HealthCheck')(b'', timeout=3)
-            periodSeconds: 5
-            timeoutSeconds: 10
-            failureThreshold: 60
+              - import grpc; r=grpc.insecure_channel('127.0.0.1:30001').unary_unary('/sglang.api.v1.SglangService/HealthCheck')(b'', timeout=3); raise SystemExit(0 if r == b'\x08\x01' else 1)
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 180
           readinessProbe:
             exec:
               command:
               - python3
               - -c
-              - import grpc; grpc.insecure_channel('127.0.0.1:30001').unary_unary('/sglang.runtime.v1.SglangService/HealthCheck')(b'', timeout=3)
-            periodSeconds: 10
-            timeoutSeconds: 10
+              - import grpc; r=grpc.insecure_channel('127.0.0.1:30001').unary_unary('/sglang.api.v1.SglangService/HealthCheck')(b'', timeout=3); raise SystemExit(0 if r == b'\x08\x01' else 1)
+            periodSeconds: 5
+            timeoutSeconds: 5
             failureThreshold: 3
+          livenessProbe:
+            exec:
+              command:
+              - python3
+              - -c
+              - import grpc; r=grpc.insecure_channel('127.0.0.1:30001').unary_unary('/sglang.api.v1.SglangService/HealthCheck')(b'', timeout=3); raise SystemExit(0 if r == b'\x08\x01' else 1)
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          env:
+          - name: SGLANG_RUST_SERVER
+            value: "1"
           envFrom:
           - secretRef:
               name: hf-token-secret
+              optional: true
           resources:
             limits:
               nvidia.com/gpu: "1"
@@ -178,9 +194,6 @@ spec:
               nvidia.com/gpu: "1"
               rdma/ib: "1"
               ephemeral-storage: 2Gi
-          volumeMounts:
-          - name: dshm
-            mountPath: /dev/shm
           command:
           - python3
           - -m
@@ -190,34 +203,22 @@ spec:
           - Qwen/Qwen3-0.6B
           - --host
           - 0.0.0.0
+          # Listener k binds --port + k and --grpc-port + k. With --dp-size or
+          # --attn-dp-size N, keep the two ports at least N apart.
           - --port
           - "30000"
           - --grpc-port
           - "30001"
+          # If requests can queue for over 300 s, add --grpc-response-timeout-secs
+          # 3600: SGLang's gRPC server ends a stream that long without output, and
+          # queue time counts. Needs SGLang v1.0.0+; in-process dynamo.sglang has none.
           - --incremental-streaming-output
           - --disaggregation-mode
           - decode
-          - --disaggregation-bootstrap-port
-          - "8998"
           - --disaggregation-transfer-backend
           - nixl
           - --page-size
           - "64"
           - --kv-events-config
           - '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557"}'
-        containers:
-        - name: main
-          image: <your-registry>/dynamo-sidecar:1.3.0
-          command:
-          - dynamo-sglang-sidecar
-          args:
-          - --grpc-endpoint
-          - $(POD_IP):30001
-          env:
-          - name: POD_IP
-            valueFrom:
-              fieldRef:
-                fieldPath: status.podIP
-          envFrom:
-          - secretRef:
-              name: hf-token-secret
+  backendFramework: sglang

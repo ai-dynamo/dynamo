@@ -20,6 +20,7 @@ package validation
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,9 +28,12 @@ import (
 	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dra"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -37,15 +41,31 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 )
 
-const (
-	// maxCombinedResourceNameLength is kept as a local alias for readability.
-	maxCombinedResourceNameLength = consts.MaxCombinedGroveResourceNameLength
-)
-
 type clusterTopologyInfo struct {
 	name        string
 	domainIndex map[string]int
 	domains     []string
+}
+
+// lpxComponentGateErrors freezes existing LPX graph components when the integration is disabled.
+// ctx, newSpec, and fldPath are non-nil; oldSpec is nil for a new component.
+func lpxComponentGateErrors(
+	ctx context.Context,
+	newSpec, oldSpec *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
+	fldPath *field.Path,
+	source runtimeVersionValidationSource,
+) field.ErrorList {
+	if !newSpec.IsLPX() || features.MustGateFrom(ctx).Enabled(features.LPX) ||
+		(oldSpec != nil && apiequality.Semantic.DeepEqual(newSpec, oldSpec)) {
+		return nil
+	}
+
+	// Conversion preserves the source service name, so gate diagnostics can target the submitted API.
+	typePath := fldPath.Child("type")
+	if source == runtimeVersionSourceV1Alpha1 {
+		typePath = field.NewPath("spec", "services").Key(newSpec.ComponentName).Child("componentType")
+	}
+	return field.ErrorList{field.Forbidden(typePath, "LPX components require lpx.enabled=true")}
 }
 
 // invalidDynamoGraphDeploymentError converts allErrs for dgd into an API error.
@@ -90,11 +110,7 @@ func hasV1Alpha1CompatibilityFields(dgd *nvidiacomv1alpha1.DynamoGraphDeployment
 			service.DynamoNamespace != nil ||
 			hasDeprecatedAutoscaling ||
 			len(service.VolumeMounts) > 0 ||
-			service.SharedMemory != nil ||
-			service.EPPConfig != nil ||
-			service.FrontendSidecar != nil ||
-			service.Failover != nil ||
-			(service.GPUMemoryService != nil && !service.GPUMemoryService.Enabled) {
+			service.FrontendSidecar != nil {
 			return true
 		}
 	}
@@ -133,6 +149,23 @@ func readGroveClusterTopology(ctx context.Context, mgr ctrl.Manager, name string
 	return info, nil
 }
 
+// supportedWorkloadProviders lists the workload programs the controller
+// implements. Both the create-side and update-side metadata rules read this so
+// the set is stated once.
+func supportedWorkloadProviders() []string {
+	return []string{
+		consts.WorkloadProviderComponent,
+		consts.WorkloadProviderGrove,
+		consts.WorkloadProviderDisaggregatedSet,
+	}
+}
+
+// isSupportedWorkloadProvider reports whether value names a workload program
+// the controller implements.
+func isSupportedWorkloadProvider(value string) bool {
+	return slices.Contains(supportedWorkloadProviders(), value)
+}
+
 func grovePathwayForDynamoGraphDeployment(
 	groveEnabled bool,
 	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
@@ -145,6 +178,11 @@ func grovePathwayForDynamoGraphDeployment(
 		case consts.WorkloadProviderGrove:
 			return true, ""
 		case consts.WorkloadProviderComponent:
+			return false, fmt.Sprintf(
+				"requires the Grove pathway, but workload provider %q is selected",
+				provider,
+			)
+		case consts.WorkloadProviderDisaggregatedSet:
 			return false, fmt.Sprintf(
 				"requires the Grove pathway, but workload provider %q is selected",
 				provider,
@@ -172,24 +210,6 @@ func grovePathwayForDynamoGraphDeployment(
 	return true, ""
 }
 
-func dgdComponentResourceNameLength(
-	dgdName string,
-	components []nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
-	component *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
-) (int, string) {
-	pcsName := dynamo.PCSNameForDGD(dgdName, components)
-	componentName := component.ComponentName
-	combinedLength := len(pcsName) + len(strings.ToLower(componentName))
-	detail := "PCS name + component name"
-
-	if component.UsesPCSG() {
-		longestPodCliqueName := dynamo.LongestPodCliqueNameForDGDComponent(componentName, component)
-		combinedLength += len(longestPodCliqueName)
-		detail = fmt.Sprintf("PCS name + PCSG name + longest PodClique name %q", longestPodCliqueName)
-	}
-	return combinedLength, detail
-}
-
 func hasIntraPodFailover(spec *nvidiacomv1beta1.DynamoGraphDeploymentSpec) bool {
 	for i := range spec.Components {
 		failover := failoverFor(&spec.Components[i])
@@ -198,6 +218,44 @@ func hasIntraPodFailover(spec *nvidiacomv1beta1.DynamoGraphDeploymentSpec) bool 
 		}
 	}
 	return false
+}
+
+// backendFrameworkChangeBlockers returns the reasons a component prevents a
+// change of the graph backend framework. Old and new state both count, so one
+// update cannot drop a blocking setting and change the framework together.
+// newComponent must not be nil. oldComponent is nil for a component the old
+// graph did not have.
+func backendFrameworkChangeBlockers(
+	newComponent *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
+	oldComponent *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
+) []string {
+	states := []*nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{newComponent}
+	if oldComponent != nil {
+		states = append(states, oldComponent)
+	}
+
+	var planner, multinode, checkpoint, failover bool
+	for _, component := range states {
+		planner = planner || component.ComponentType == nvidiacomv1beta1.ComponentTypePlanner
+		multinode = multinode || component.GetNumberOfNodes() > 1
+		checkpoint = checkpoint || dynamo.GetCheckpoint(component) != nil
+		failover = failover || failoverFor(component) != nil || gpuMemoryServiceFor(component) != nil
+	}
+
+	var blockers []string
+	if planner {
+		blockers = append(blockers, "is a planner")
+	}
+	if multinode {
+		blockers = append(blockers, "is multinode")
+	}
+	if checkpoint {
+		blockers = append(blockers, "has experimental.checkpoint enabled")
+	}
+	if failover {
+		blockers = append(blockers, "sets experimental.failover or experimental.gpuMemoryService")
+	}
+	return blockers
 }
 
 func componentsByName(
@@ -316,6 +374,28 @@ func effectiveNumberOfGPUsV1Beta1(
 		return effectiveNumberOfGPUs{path: resourcesPath}
 	}
 	return effectiveNumberOfGPUs{path: containersPath}
+}
+
+// effectivePodGPUCountV1Beta1 returns the scalar GPU scheduling footprint of the component Pod template.
+func effectivePodGPUCountV1Beta1(
+	ctx context.Context,
+	component *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
+	fldPath *field.Path,
+) (effectiveNumberOfGPUs, error) {
+	podSpecPath := fldPath.Child("podTemplate", "spec")
+	if component.PodTemplate == nil {
+		return effectiveNumberOfGPUs{path: podSpecPath}, nil
+	}
+
+	count, err := dra.ResolvePodGPUCount(ctx, nil, "", &component.PodTemplate.Spec)
+	if err != nil {
+		return effectiveNumberOfGPUs{}, err
+	}
+	return effectiveNumberOfGPUs{
+		value:   strconv.Itoa(count),
+		present: true,
+		path:    podSpecPath,
+	}, nil
 }
 
 func sortedComponentNames(

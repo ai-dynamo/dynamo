@@ -13,22 +13,48 @@ use kube::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tokio::sync::{RwLock, broadcast, mpsc};
+use tokio::sync::{RwLock, broadcast, mpsc, watch};
 
 use super::crd::DynamoWorkerMetadata;
 use super::utils::{KubeDiscoveryMode, PodInfo, extract_endpoint_info, extract_ready_containers};
 
 mod state;
 
-use state::{BatchChanges, CachedCrMetadata, JoinTable, ReadinessIndex, ReadyEntry, StateChange};
+use state::{
+    BatchChanges, CachedCrMetadata, JoinTable, ReadinessEntry, ReadinessIndex, StateChange,
+};
 
 const SOURCE_CHANNEL_CAPACITY: usize = 1024;
+
+/// The daemon's progress toward its first complete view of the cluster.
+///
+/// A list or watch waits for `Ready`. `Stopped` and `Failed` end that wait with an error, so a
+/// caller never takes an empty `list_state` for an empty cluster.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum DaemonState {
+    /// A reflector has not completed its initial list.
+    Pending,
+    /// Both reflectors completed their initial list, and `list_state` holds the result.
+    Ready,
+    /// The daemon's cancellation token fired.
+    Stopped,
+    Failed(String),
+}
+
+/// The instances the daemon has joined from the cluster, by instance id.
+pub(super) type ListState = Arc<RwLock<HashMap<u64, Arc<DiscoveryMetadata>>>>;
+
+pub(super) struct DaemonOutputs {
+    pub(super) list_state: ListState,
+    pub(super) event_tx: broadcast::Sender<DiscoveryEvent>,
+    pub(super) state_tx: watch::Sender<DaemonState>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum ReadinessEvent {
     Apply {
         object_key: String,
-        entries: Vec<(String, ReadyEntry)>,
+        entries: Vec<(String, ReadinessEntry)>,
     },
     Delete {
         object_key: String,
@@ -47,20 +73,28 @@ enum DiscoverySource {
     Pod(reflector::Store<Pod>),
 }
 
-fn endpoint_slice_update(slice: &EndpointSlice) -> Option<(String, Vec<(String, ReadyEntry)>)> {
+/// Lists starting Pods too; the join decides whether their model cards are published.
+fn endpoint_slice_update(slice: &EndpointSlice) -> Option<(String, Vec<(String, ReadinessEntry)>)> {
     let object_key = slice.metadata.name.clone()?;
     let entries = extract_endpoint_info(slice)
         .into_iter()
-        .map(|(instance_id, cr_key, pod_uid)| (cr_key, ReadyEntry::new(instance_id, pod_uid)))
+        .map(|(instance_id, cr_key, pod_uid, is_ready)| {
+            let entry = if is_ready {
+                ReadinessEntry::ready(instance_id, pod_uid)
+            } else {
+                ReadinessEntry::starting(instance_id, pod_uid)
+            };
+            (cr_key, entry)
+        })
         .collect();
     Some((object_key, entries))
 }
 
-fn pod_update(pod: &Pod) -> Option<(String, Vec<(String, ReadyEntry)>)> {
+fn pod_update(pod: &Pod) -> Option<(String, Vec<(String, ReadinessEntry)>)> {
     let object_key = pod.metadata.name.clone()?;
     let entries = extract_ready_containers(pod)
         .into_iter()
-        .map(|(instance_id, cr_key, pod_uid)| (cr_key, ReadyEntry::new(instance_id, pod_uid)))
+        .map(|(instance_id, cr_key, pod_uid)| (cr_key, ReadinessEntry::ready(instance_id, pod_uid)))
         .collect();
     Some((object_key, entries))
 }
@@ -114,9 +148,10 @@ impl DiscoverySource {
         kube_client: KubeClient,
         events: mpsc::Sender<ReadinessEvent>,
     ) -> Self {
-        let labels = Config::default()
-            .labels("nvidia.com/dynamo-discovery-backend=kubernetes")
-            .labels("nvidia.com/dynamo-discovery-enabled=true");
+        // One selector with both labels: a second `Config::labels` call would replace the first.
+        let labels = Config::default().labels(
+            "nvidia.com/dynamo-discovery-backend=kubernetes,nvidia.com/dynamo-discovery-enabled=true",
+        );
 
         match pod_info.mode {
             KubeDiscoveryMode::Pod => {
@@ -202,6 +237,8 @@ pub(super) struct DiscoveryDaemon {
     kube_client: KubeClient,
     pod_info: PodInfo,
     cancel_token: CancellationToken,
+    /// Turns on when the client opts in to the model cards of starting workers.
+    starting_model_cards: watch::Receiver<bool>,
 }
 
 impl DiscoveryDaemon {
@@ -209,28 +246,28 @@ impl DiscoveryDaemon {
         kube_client: KubeClient,
         pod_info: PodInfo,
         cancel_token: CancellationToken,
+        starting_model_cards: watch::Receiver<bool>,
     ) -> Result<Self> {
         Ok(Self {
             kube_client,
             pod_info,
             cancel_token,
+            starting_model_cards,
         })
     }
 
-    pub async fn run(
-        self,
-        list_state: Arc<RwLock<HashMap<u64, Arc<DiscoveryMetadata>>>>,
-        event_tx: broadcast::Sender<DiscoveryEvent>,
-    ) -> Result<()> {
+    /// Reports `Ready` once both reflectors completed their initial list and `list_state` holds
+    /// the result, and the terminal state when it ends.
+    pub async fn run(self, outputs: DaemonOutputs) {
         tracing::info!("Discovery daemon starting");
 
-        let (readiness_tx, mut readiness_rx) = mpsc::channel(SOURCE_CHANNEL_CAPACITY);
+        let (readiness_tx, readiness_rx) = mpsc::channel(SOURCE_CHANNEL_CAPACITY);
         let source = DiscoverySource::new(&self.pod_info, self.kube_client.clone(), readiness_tx);
 
         let metadata_crs: Api<DynamoWorkerMetadata> =
             Api::namespaced(self.kube_client.clone(), &self.pod_info.pod_namespace);
         let (cr_reader, cr_writer) = reflector::store();
-        let (cr_tx, mut cr_rx) = mpsc::channel(SOURCE_CHANNEL_CAPACITY);
+        let (cr_tx, cr_rx) = mpsc::channel(SOURCE_CHANNEL_CAPACITY);
 
         tracing::info!(
             "Daemon watching DynamoWorkerMetadata CRs in namespace: {}",
@@ -257,65 +294,128 @@ impl DiscoveryDaemon {
             }
         });
 
-        let mut join_table = JoinTable::new();
-        let mut readiness_index = ReadinessIndex::default();
-        let mut valid_cr_cache: HashMap<String, CachedCrMetadata> = HashMap::new();
-
-        loop {
-            let mut changes = BatchChanges::default();
-
-            tokio::select! {
-                _ = self.cancel_token.cancelled() => {
-                    tracing::info!("Discovery daemon received cancellation");
-                    break;
-                }
-                event = readiness_rx.recv() => {
-                    let Some(event) = event else {
-                        anyhow::bail!("Readiness reflector stream stopped");
-                    };
-                    apply_readiness_event(
-                        event,
-                        &source,
-                        &mut readiness_index,
-                        &mut join_table,
-                        &mut changes,
-                    );
-                }
-                event = cr_rx.recv() => {
-                    let Some(event) = event else {
-                        anyhow::bail!("DynamoWorkerMetadata reflector stream stopped");
-                    };
-                    apply_cr_event(
-                        event,
-                        &cr_reader,
-                        &mut valid_cr_cache,
-                        &mut join_table,
-                        &mut changes,
-                    );
-                }
+        let state = match event_loop(
+            source,
+            cr_reader,
+            readiness_rx,
+            cr_rx,
+            self.starting_model_cards,
+            &outputs,
+            &self.cancel_token,
+        )
+        .await
+        {
+            Ok(()) => {
+                tracing::info!("Discovery daemon stopped");
+                DaemonState::Stopped
             }
+            Err(error) => {
+                tracing::error!(%error, "Discovery daemon failed");
+                DaemonState::Failed(error.to_string())
+            }
+        };
+        outputs.state_tx.send_replace(state);
+    }
+}
 
-            let publication = changes.finish(&join_table);
-            if !publication.state_changes.is_empty() || !publication.events.is_empty() {
-                let mut state = list_state.write().await;
-                for change in publication.state_changes {
-                    match change {
-                        StateChange::Upsert(instance_id, metadata) => {
-                            state.insert(instance_id, metadata);
-                        }
-                        StateChange::Remove(instance_id) => {
-                            state.remove(&instance_id);
-                        }
-                    }
+async fn starting_model_cards_included(flag: &mut watch::Receiver<bool>) {
+    if flag.wait_for(|include| *include).await.is_err() {
+        // Every client handle is gone with the flag off, so it can no longer turn on.
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Each reflector sends one `Rebuild` after its initial list. `Ready` waits for both, because
+/// only then does the join table hold every instance the cluster had at start. Returns `Ok` on
+/// cancellation and an error when a reflector stream ends.
+async fn event_loop(
+    source: DiscoverySource,
+    cr_reader: reflector::Store<DynamoWorkerMetadata>,
+    mut readiness_rx: mpsc::Receiver<ReadinessEvent>,
+    mut cr_rx: mpsc::Receiver<CrEvent>,
+    mut starting_model_cards: watch::Receiver<bool>,
+    outputs: &DaemonOutputs,
+    cancel_token: &CancellationToken,
+) -> Result<()> {
+    let mut join_table = JoinTable::new();
+    let mut readiness_index = ReadinessIndex::default();
+    let mut valid_cr_cache: HashMap<String, CachedCrMetadata> = HashMap::new();
+    let mut has_readiness_list = false;
+    let mut has_cr_list = false;
+
+    loop {
+        let mut changes = BatchChanges::default();
+
+        tokio::select! {
+            _ = cancel_token.cancelled() => {
+                tracing::info!("Discovery daemon received cancellation");
+                return Ok(());
+            }
+            event = readiness_rx.recv() => {
+                let Some(event) = event else {
+                    anyhow::bail!("Readiness reflector stream stopped");
+                };
+                if matches!(event, ReadinessEvent::Rebuild) {
+                    has_readiness_list = true;
                 }
-                for event in publication.events {
-                    event_tx.send(event).ok();
+                apply_readiness_event(
+                    event,
+                    &source,
+                    &mut readiness_index,
+                    &mut join_table,
+                    &mut changes,
+                );
+            }
+            event = cr_rx.recv() => {
+                let Some(event) = event else {
+                    anyhow::bail!("DynamoWorkerMetadata reflector stream stopped");
+                };
+                if matches!(event, CrEvent::Rebuild) {
+                    has_cr_list = true;
                 }
+                apply_cr_event(
+                    event,
+                    &cr_reader,
+                    &mut valid_cr_cache,
+                    &mut join_table,
+                    &mut changes,
+                );
+            }
+            // Starting workers already in the table publish their cards now, without waiting
+            // for another EndpointSlice update.
+            _ = starting_model_cards_included(&mut starting_model_cards),
+                if !join_table.includes_starting_model_cards() =>
+            {
+                join_table.include_starting_model_cards(&mut changes);
             }
         }
 
-        tracing::info!("Discovery daemon stopped");
-        Ok(())
+        let publication = changes.finish(&join_table);
+        if !publication.state_changes.is_empty() || !publication.events.is_empty() {
+            let mut state = outputs.list_state.write().await;
+            for change in publication.state_changes {
+                match change {
+                    StateChange::Upsert(instance_id, metadata) => {
+                        state.insert(instance_id, metadata);
+                    }
+                    StateChange::Remove(instance_id) => {
+                        state.remove(&instance_id);
+                    }
+                }
+            }
+            for event in publication.events {
+                outputs.event_tx.send(event).ok();
+            }
+        }
+
+        // Ready follows the list_state write, so a caller that waits for it sees both lists.
+        if has_readiness_list && has_cr_list && *outputs.state_tx.borrow() == DaemonState::Pending {
+            tracing::info!(
+                instances = join_table.known.len(),
+                "Discovery daemon completed its initial sync"
+            );
+            outputs.state_tx.send_replace(DaemonState::Ready);
+        }
     }
 }
 
@@ -409,7 +509,7 @@ fn read_cr_object(
     let cr_name = cr.metadata.name.clone()?;
     let generation = cr.metadata.generation.unwrap_or(0);
     let uid = cr.metadata.uid.clone();
-    let resource_version = cr.metadata.resource_version.as_deref().unwrap_or("unknown");
+    let rv_for_log = cr.metadata.resource_version.as_deref().unwrap_or("unknown");
     let owner_pod_uid = cr
         .metadata
         .owner_references
@@ -421,7 +521,7 @@ fn read_cr_object(
         tracing::debug!(
             cr_name,
             uid = %uid.as_deref().unwrap_or("unknown"),
-            resource_version,
+            resource_version = rv_for_log,
             generation,
             managed_fields = ?managed_fields_summary(cr),
             "DynamoWorkerMetadata CR has null spec.data; reusing last valid metadata if available"
@@ -439,6 +539,14 @@ fn read_cr_object(
         return Some((cr_name, cached));
     }
 
+    if let Some(cached) = valid_cr_cache.get(&cr_name)
+        && cached.uid == uid
+        && cached.resource_version.is_some()
+        && cached.resource_version == cr.metadata.resource_version
+    {
+        return Some((cr_name, Some(cached.clone())));
+    }
+
     match super::crd::deserialize_metadata(cr.spec.data.clone()) {
         Ok(metadata) => {
             tracing::trace!("Loaded metadata from CR '{cr_name}'");
@@ -446,6 +554,7 @@ fn read_cr_object(
                 metadata: Arc::new(metadata),
                 uid,
                 owner_pod_uid,
+                resource_version: cr.metadata.resource_version.clone(),
             };
             valid_cr_cache.insert(cr_name.clone(), cached.clone());
             Some((cr_name, Some(cached)))
@@ -454,7 +563,7 @@ fn read_cr_object(
             tracing::warn!(
                 cr_name,
                 uid = %uid.as_deref().unwrap_or("unknown"),
-                resource_version,
+                resource_version = rv_for_log,
                 generation,
                 managed_fields = ?managed_fields_summary(cr),
                 %error,
@@ -526,15 +635,291 @@ mod tests {
     use super::*;
     use crate::component::{Instance, TransportType};
     use crate::discovery::{DiscoveryEvent, DiscoveryInstance};
-    use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ManagedFieldsEntry, OwnerReference};
+    use k8s_openapi::api::core::v1::{ContainerStatus, PodStatus};
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
+        ManagedFieldsEntry, ObjectMeta, OwnerReference,
+    };
+    use std::time::Duration;
 
     const TEST_POD_UID: &str = "pod-uid-test";
+    const TEST_POD_NAME: &str = "worker-a";
+
+    #[tokio::test]
+    async fn event_loop_reports_ready_after_both_initial_lists_with_the_state_written() {
+        let target = super::super::utils::KubeDiscoveryTarget::Container(
+            TEST_POD_NAME.to_string(),
+            "main".to_string(),
+        );
+        let instance = DiscoveryInstance::Endpoint(Instance {
+            namespace: "ns".to_string(),
+            component: "comp".to_string(),
+            endpoint: "ep".to_string(),
+            instance_id: target.instance_id(),
+            transport: TransportType::Tcp("127.0.0.1:1234".to_string()),
+            device_type: None,
+            request_plane_codec: None,
+        });
+        let mut metadata = DiscoveryMetadata::new();
+        metadata.register_endpoint(instance.clone()).unwrap();
+        let cr =
+            super::super::crd::build_cr(&target.cr_name(), TEST_POD_NAME, TEST_POD_UID, &metadata)
+                .unwrap();
+        let pod = Pod {
+            metadata: ObjectMeta {
+                name: Some(TEST_POD_NAME.to_string()),
+                uid: Some(TEST_POD_UID.to_string()),
+                ..Default::default()
+            },
+            status: Some(PodStatus {
+                container_statuses: Some(vec![ContainerStatus {
+                    name: "main".to_string(),
+                    ready: true,
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let (pod_reader, mut pod_writer) = reflector::store();
+        pod_writer.apply_watcher_event(&watcher::Event::Apply(pod));
+        let (cr_reader, mut cr_writer) = reflector::store();
+        cr_writer.apply_watcher_event(&watcher::Event::Apply(cr));
+        let (readiness_tx, readiness_rx) = mpsc::channel(SOURCE_CHANNEL_CAPACITY);
+        let (cr_tx, cr_rx) = mpsc::channel(SOURCE_CHANNEL_CAPACITY);
+        let (state_tx, mut state_rx) = watch::channel(DaemonState::Pending);
+        let list_state: ListState = Arc::new(RwLock::new(HashMap::new()));
+        let outputs = DaemonOutputs {
+            list_state: list_state.clone(),
+            event_tx: broadcast::channel(16).0,
+            state_tx,
+        };
+        let cancel_token = CancellationToken::new();
+        let task = tokio::spawn({
+            let cancel_token = cancel_token.clone();
+            async move {
+                event_loop(
+                    DiscoverySource::Pod(pod_reader),
+                    cr_reader,
+                    readiness_rx,
+                    cr_rx,
+                    watch::channel(false).1,
+                    &outputs,
+                    &cancel_token,
+                )
+                .await
+            }
+        });
+
+        readiness_tx.send(ReadinessEvent::Rebuild).await.unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(*state_rx.borrow(), DaemonState::Pending);
+
+        cr_tx.send(CrEvent::Rebuild).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            state_rx.wait_for(|state| *state == DaemonState::Ready),
+        )
+        .await
+        .expect("both initial lists must make the daemon ready")
+        .unwrap();
+        let listed: Vec<_> = list_state
+            .read()
+            .await
+            .values()
+            .flat_map(|metadata| metadata.get_all_endpoints())
+            .collect();
+        assert_eq!(listed, vec![instance]);
+
+        cancel_token.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    /// A starting Pod with a CR lists nothing by default. Once starting model cards are
+    /// included, its card is listed without another EndpointSlice update, and readiness adds
+    /// only the endpoint. Otherwise both wait for readiness.
+    #[rstest::rstest]
+    #[case::included(true)]
+    #[case::default(false)]
+    #[tokio::test]
+    async fn event_loop_lists_a_starting_pods_model_card_once_included(#[case] include: bool) {
+        use super::super::utils::{KubeDiscoveryTarget, test_slice};
+        use crate::discovery::DiscoveryQuery;
+
+        let target = KubeDiscoveryTarget::Pod(TEST_POD_NAME.to_string());
+        let endpoint = DiscoveryInstance::Endpoint(Instance {
+            namespace: "ns".to_string(),
+            component: "comp".to_string(),
+            endpoint: "ep".to_string(),
+            instance_id: target.instance_id(),
+            transport: TransportType::Tcp("127.0.0.1:1234".to_string()),
+            device_type: None,
+            request_plane_codec: None,
+        });
+        let model = DiscoveryInstance::Model {
+            namespace: "ns".to_string(),
+            component: "comp".to_string(),
+            endpoint: "ep".to_string(),
+            instance_id: target.instance_id(),
+            card_json: serde_json::json!({"display_name": "model"}),
+            model_suffix: None,
+        };
+        let mut metadata = DiscoveryMetadata::new();
+        metadata.register_endpoint(endpoint.clone()).unwrap();
+        metadata.register_model_card(model.clone()).unwrap();
+        let cr =
+            super::super::crd::build_cr(&target.cr_name(), TEST_POD_NAME, TEST_POD_UID, &metadata)
+                .unwrap();
+        let slice = |ready: bool| {
+            test_slice(
+                "slice-a",
+                &[(TEST_POD_NAME, TEST_POD_UID, Some(ready), Some(false))],
+            )
+        };
+
+        let (slice_reader, mut slice_writer) = reflector::store();
+        slice_writer.apply_watcher_event(&watcher::Event::Apply(slice(false)));
+        let (cr_reader, mut cr_writer) = reflector::store();
+        cr_writer.apply_watcher_event(&watcher::Event::Apply(cr));
+        let (readiness_tx, readiness_rx) = mpsc::channel(SOURCE_CHANNEL_CAPACITY);
+        let (cr_tx, cr_rx) = mpsc::channel(SOURCE_CHANNEL_CAPACITY);
+        let (state_tx, mut state_rx) = watch::channel(DaemonState::Pending);
+        let (starting_model_cards, starting_model_cards_rx) = watch::channel(false);
+        let list_state: ListState = Arc::new(RwLock::new(HashMap::new()));
+        let event_tx = broadcast::channel(16).0;
+        let mut events = event_tx.subscribe();
+        let outputs = DaemonOutputs {
+            list_state: list_state.clone(),
+            event_tx,
+            state_tx,
+        };
+        let cancel_token = CancellationToken::new();
+        let task = tokio::spawn({
+            let cancel_token = cancel_token.clone();
+            async move {
+                event_loop(
+                    DiscoverySource::EndpointSlice(slice_reader),
+                    cr_reader,
+                    readiness_rx,
+                    cr_rx,
+                    starting_model_cards_rx,
+                    &outputs,
+                    &cancel_token,
+                )
+                .await
+            }
+        });
+        let listed = |query: DiscoveryQuery| {
+            let list_state = list_state.clone();
+            async move {
+                list_state
+                    .read()
+                    .await
+                    .values()
+                    .flat_map(|metadata| metadata.filter(&query))
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        readiness_tx.send(ReadinessEvent::Rebuild).await.unwrap();
+        cr_tx.send(CrEvent::Rebuild).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            state_rx.wait_for(|state| *state == DaemonState::Ready),
+        )
+        .await
+        .expect("both initial lists must make the daemon ready")
+        .unwrap();
+        assert!(listed(DiscoveryQuery::AllEndpoints).await.is_empty());
+        assert!(listed(DiscoveryQuery::AllModels).await.is_empty());
+        assert!(events.try_recv().is_err());
+
+        let model = if include {
+            starting_model_cards.send_replace(true);
+            let added = tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .expect("including starting model cards must publish the card")
+                .unwrap();
+            assert_eq!(added, DiscoveryEvent::Added(model.clone()));
+            assert!(events.try_recv().is_err());
+            assert!(listed(DiscoveryQuery::AllEndpoints).await.is_empty());
+            assert_eq!(listed(DiscoveryQuery::AllModels).await, vec![model.clone()]);
+
+            // The container restarts in place and registers a different card. Watchers get
+            // the new card, and a fresh list agrees, before the endpoint returns.
+            let restarted = DiscoveryInstance::Model {
+                namespace: "ns".to_string(),
+                component: "comp".to_string(),
+                endpoint: "ep".to_string(),
+                instance_id: target.instance_id(),
+                card_json: serde_json::json!({"display_name": "model", "total_kv_blocks": 99}),
+                model_suffix: None,
+            };
+            let mut metadata = DiscoveryMetadata::new();
+            metadata.register_endpoint(endpoint.clone()).unwrap();
+            metadata.register_model_card(restarted.clone()).unwrap();
+            let cr = super::super::crd::build_cr(
+                &target.cr_name(),
+                TEST_POD_NAME,
+                TEST_POD_UID,
+                &metadata,
+            )
+            .unwrap();
+            cr_tx.send(CrEvent::Apply(cr)).await.unwrap();
+            for expected in [
+                DiscoveryEvent::Removed(model.id()),
+                DiscoveryEvent::Added(restarted.clone()),
+            ] {
+                let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+                    .await
+                    .expect("a changed card of a starting worker must be replaced")
+                    .unwrap();
+                assert_eq!(event, expected);
+            }
+            assert!(events.try_recv().is_err());
+            assert!(listed(DiscoveryQuery::AllEndpoints).await.is_empty());
+            assert_eq!(
+                listed(DiscoveryQuery::AllModels).await,
+                vec![restarted.clone()]
+            );
+            restarted
+        } else {
+            model
+        };
+
+        let event = endpoint_slice_event(watcher::Event::Apply(slice(true))).unwrap();
+        readiness_tx.send(event).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("readiness must publish the endpoint")
+            .unwrap();
+        let mut published = vec![first];
+        while let Ok(event) = events.try_recv() {
+            published.push(event);
+        }
+        let mut expected = vec![DiscoveryEvent::Added(endpoint.clone())];
+        if !include {
+            expected.push(DiscoveryEvent::Added(model.clone()));
+        }
+        assert_eq!(published.len(), expected.len(), "{published:?}");
+        for event in &expected {
+            assert!(published.contains(event), "{published:?}");
+        }
+        assert_eq!(listed(DiscoveryQuery::AllEndpoints).await, vec![endpoint]);
+        assert_eq!(listed(DiscoveryQuery::AllModels).await, vec![model]);
+
+        cancel_token.cancel();
+        task.await.unwrap().unwrap();
+    }
 
     fn make_cached(uid: &str) -> CachedCrMetadata {
         CachedCrMetadata {
             metadata: Arc::new(DiscoveryMetadata::new()),
             uid: Some(uid.to_string()),
             owner_pod_uid: Some(TEST_POD_UID.to_string()),
+            resource_version: None,
         }
     }
 
@@ -554,6 +939,7 @@ mod tests {
             metadata: Arc::new(meta),
             uid: Some(uid.to_string()),
             owner_pod_uid: Some(TEST_POD_UID.to_string()),
+            resource_version: None,
         }
     }
 
@@ -562,61 +948,6 @@ mod tests {
             .iter()
             .map(|(k, id)| (k.to_string(), (*id, TEST_POD_UID.to_string())))
             .collect()
-    }
-
-    #[test]
-    fn join_table_detects_cr_recreated_with_same_generation() {
-        let mut table = JoinTable::new();
-
-        table.apply_readiness_scan(readiness(&[("worker-a", 1u64)]));
-
-        table.apply_cr_scan(HashMap::from([(
-            "worker-a".to_string(),
-            make_cached_with_endpoint("uid-1"),
-        )]));
-        assert!(table.known.contains_key(&1u64));
-
-        table.apply_cr_scan(HashMap::from([(
-            "worker-a".to_string(),
-            make_cached_with_endpoint("uid-2"),
-        )]));
-        assert_eq!(table.cr_uid("worker-a"), Some("uid-2"));
-    }
-
-    #[test]
-    fn join_table_removes_immediately_when_pod_not_ready() {
-        let mut table = JoinTable::new();
-
-        table.apply_readiness_scan(readiness(&[("worker-a", 1u64)]));
-        table.apply_cr_scan(HashMap::from([(
-            "worker-a".to_string(),
-            make_cached_with_endpoint("uid-1"),
-        )]));
-        assert!(table.known.contains_key(&1u64));
-
-        let events = table.apply_readiness_scan(HashMap::new());
-        assert!(!table.known.contains_key(&1u64));
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, DiscoveryEvent::Removed(_)))
-        );
-    }
-
-    #[test]
-    fn join_table_adds_when_cr_arrives_after_pod_ready() {
-        let mut table = JoinTable::new();
-
-        let events = table.apply_readiness_scan(readiness(&[("worker-a", 1u64)]));
-        assert!(events.is_empty(), "no CR yet, should have no events");
-        assert!(!table.known.contains_key(&1u64));
-
-        let events = table.apply_cr_scan(HashMap::from([(
-            "worker-a".to_string(),
-            make_cached_with_endpoint("uid-1"),
-        )]));
-        assert!(!events.is_empty());
-        assert!(table.known.contains_key(&1u64));
     }
 
     #[test]
@@ -717,6 +1048,42 @@ mod tests {
     }
 
     #[test]
+    fn read_cr_object_reuses_the_parse_until_the_cr_is_written() {
+        let metadata = DiscoveryMetadata::new();
+        let cr = |uid: &str, resource_version: &str| {
+            let mut cr =
+                super::super::crd::build_cr("worker-a", "worker-a", TEST_POD_UID, &metadata)
+                    .unwrap();
+            cr.metadata.uid = Some(uid.to_string());
+            cr.metadata.resource_version = Some(resource_version.to_string());
+            cr
+        };
+        let mut cache = HashMap::new();
+        let mut read =
+            |cr: DynamoWorkerMetadata| read_cr_object(&cr, &mut cache).unwrap().1.unwrap();
+
+        let first = read(cr("uid-1", "1"));
+        assert!(Arc::ptr_eq(
+            &first.metadata,
+            &read(cr("uid-1", "1")).metadata
+        ));
+        let written = read(cr("uid-1", "2"));
+        assert!(!Arc::ptr_eq(&first.metadata, &written.metadata));
+        let recreated = read(cr("uid-2", "2"));
+        assert!(!Arc::ptr_eq(&written.metadata, &recreated.metadata));
+        let unversioned = || {
+            let mut cr = cr("uid-2", "2");
+            cr.metadata.resource_version = None;
+            cr
+        };
+        let first_unversioned = read(unversioned());
+        assert!(!Arc::ptr_eq(
+            &first_unversioned.metadata,
+            &read(unversioned()).metadata
+        ));
+    }
+
+    #[test]
     fn relist_events_only_wake_on_init_done() {
         assert!(endpoint_slice_event(watcher::Event::Init).is_none());
         assert!(pod_event(watcher::Event::Init).is_none());
@@ -736,45 +1103,6 @@ mod tests {
             cr_event(watcher::Event::InitDone),
             Some(CrEvent::Rebuild)
         ));
-    }
-
-    #[test]
-    fn join_requires_matching_pod_uid() {
-        // Pod U2 arrives while old CR still has owner=U1 — must not join.
-        let mut table = JoinTable::new();
-
-        let new_left: HashMap<String, (u64, String)> =
-            HashMap::from([("worker-0".to_string(), (1u64, "pod-uid-U2".to_string()))]);
-        table.apply_readiness_scan(new_left);
-
-        let mut cr = make_cached_with_endpoint("cr-uid-1");
-        cr.owner_pod_uid = Some("pod-uid-U1".to_string()); // old owner
-        let events = table.apply_cr_scan(HashMap::from([("worker-0".to_string(), cr)]));
-
-        assert!(
-            events.is_empty(),
-            "stale CR owner must not join new pod incarnation"
-        );
-        assert!(!table.known.contains_key(&1u64));
-    }
-
-    #[test]
-    fn join_succeeds_when_pod_uid_matches_cr_owner() {
-        let mut table = JoinTable::new();
-
-        let new_left: HashMap<String, (u64, String)> =
-            HashMap::from([("worker-0".to_string(), (1u64, "pod-uid-U1".to_string()))]);
-        table.apply_readiness_scan(new_left);
-
-        let mut cr = make_cached_with_endpoint("cr-uid-1");
-        cr.owner_pod_uid = Some("pod-uid-U1".to_string());
-        let events = table.apply_cr_scan(HashMap::from([("worker-0".to_string(), cr)]));
-
-        assert!(
-            !events.is_empty(),
-            "matching UIDs must produce Added events"
-        );
-        assert!(table.known.contains_key(&1u64));
     }
 
     #[test]

@@ -26,7 +26,6 @@ use futures::Future;
 use once_cell::sync::OnceCell;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use tokio::{signal, task::JoinHandle};
 
 /// The one Tokio runtime for this process.
@@ -67,7 +66,6 @@ pub const DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT_RELEASE: u64 = 30;
 #[derive(Debug, Clone)]
 pub struct Worker {
     runtime: Runtime,
-    config: RuntimeConfig,
 }
 
 impl Worker {
@@ -92,7 +90,7 @@ impl Worker {
         })?;
 
         let runtime = Runtime::from_handle(rt.handle().clone())?;
-        Ok(Worker { runtime, config })
+        Ok(Worker { runtime })
     }
 
     /// Share the process-wide runtime, creating it on first use.
@@ -144,6 +142,15 @@ impl Worker {
     /// find out whether it would be the owner.
     pub fn has_existing_runtime() -> bool {
         RT.get().is_some()
+    }
+
+    /// The process-wide runtime, if one was ever created. Never creates one.
+    ///
+    /// Unlike [`Worker::ensure_process_runtime`], this returns `None` rather than building a
+    /// runtime, so a caller running at process exit can ask about the runtime without starting
+    /// worker threads on the way out.
+    pub fn existing_process_runtime() -> Option<&'static tokio::runtime::Runtime> {
+        RT.get()
     }
 
     pub fn tokio_runtime(&self) -> anyhow::Result<&'static tokio::runtime::Runtime> {
@@ -260,8 +267,7 @@ impl Worker {
             return Err(anyhow::anyhow!("Worker already initialized"));
         }
         let runtime = Runtime::from_current()?;
-        let config = RuntimeConfig::from_settings()?;
-        Ok(Worker { runtime, config })
+        Ok(Worker { runtime })
     }
 }
 

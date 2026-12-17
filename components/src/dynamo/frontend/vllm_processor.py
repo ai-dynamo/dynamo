@@ -6,7 +6,7 @@
 #
 
 import asyncio
-import json
+import inspect
 import logging
 import os
 import time
@@ -17,9 +17,9 @@ from typing import Any
 
 from msgspec.structs import replace as msgspec_replace
 from vllm.config import CacheConfig, LoadConfig, ModelConfig, VllmConfig
-from vllm.entrypoints.chat_utils import load_chat_template
 from vllm.exceptions import VLLMClientError
 from vllm.reasoning import ReasoningParser, ReasoningParserManager
+from vllm.renderers.chat_utils import load_chat_template
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.tasks import GENERATION_TASKS
 from vllm.tokenizers import TokenizerLike
@@ -35,22 +35,43 @@ from dynamo.common.multimodal.mm_kwargs_transfer import (
     MmKwargsSender,
     MmKwargsShmSender,
 )
-from dynamo.common.multimodal.routing_utils import build_mm_routing_info_from_features
+from dynamo.common.multimodal.routing_utils import (
+    build_mm_routing_info_from_features,
+    mm_content_hash_hex,
+)
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.frontend.frontend_args import FrontendConfig
 from dynamo.llm import ModelCardInstanceId, PythonAsyncEngine, RoutedEngine
-from dynamo.llm.exceptions import HttpError
-from dynamo.vllm.errors import vllm_client_error_to_http_error
+from dynamo.llm.exceptions import (
+    HttpError,
+    InvalidArgument,
+    RoutedEngineError,
+    WorkerUnavailable,
+)
+from dynamo.vllm.errors import vllm_client_error_to_public_error
 
-from .prepost import StreamingPostProcessor, preprocess_chat_request
+from .prepost import (
+    StreamingPostProcessor,
+    _glm_prompt_reasoning_open,
+    preprocess_chat_request,
+)
+from .structural_tag_policy import (
+    runtime_backend_defers_grammar,
+    runtime_structural_tag_backend,
+    runtime_structural_tag_excludes_reasoning,
+    runtime_structural_tag_options,
+)
 from .thinking import runtime_default_thinking_mode
 from .utils import (
+    PromptLogprobsAccumulator,
     as_error_envelope,
     backend_invalid_argument_to_http_error,
     extract_mm_urls,
     handle_engine_error,
     make_internal_error,
-    random_uuid,
+    nvext_extra_field_requested,
+    parsed_finish_reason,
+    request_id_from_context,
     resolve_chat_template,
 )
 
@@ -61,65 +82,349 @@ _FINISH_REASON_MAP: dict[str, FinishReason] = {
     "eos": FinishReason.STOP,
     "stop": FinishReason.STOP,
     "length": FinishReason.LENGTH,
-    "error": FinishReason.ERROR,
     "cancelled": FinishReason.ABORT,
     "content_filter": FinishReason.STOP,
 }
 
 
-class _ReasoningUsageAnnotator:
-    """Report reasoning-token usage on the PYTHON chat-processor path.
+def _sampling_logprobs_count(logprobs: Any, top_logprobs: Any) -> int | None:
+    """Map OpenAI chat logprobs onto vLLM ``SamplingParams.logprobs``.
 
-    NVBug 6678449b. dynamo #12181 added this, but only to the RUST OpenAIPreprocessor
-    (lib/llm/src/preprocessor.rs). `--dyn-chat-processor vllm` selects this Python path,
-    which bypasses that code entirely -- and the worker's _build_completion_usage()
-    emits no `completion_tokens_details` key at all, so `reasoning_tokens` is ABSENT
-    (not null) from usage.
-
-    The count is NOT derived here. Each StreamingPostProcessor accumulates
-    `reasoning_token_total` where the reasoning parser CLASSIFIES its output; this
-    class only sums those totals and annotates usage. Deriving it here -- from the
-    choices this path emits -- is what reported zero whenever the response projection
-    dropped or deferred the reasoning (include_reasoning=false, and the non-streaming
-    tool path's terminal-delta buffering).
-
-    Streaming classification stays chunk-granular, matching the Rust: a chunk carrying
-    both reasoning and visible content counts entirely as reasoning. The non-streaming
-    tool path has no per-chunk classification, so it counts the parsed reasoning text
-    exactly; that is more precise than the Rust rather than divergent from it.
-    A positive backend-supplied count stays authoritative.
+    ``SamplingParams.logprobs`` is an integer count of extra alternatives.
+    When ``logprobs`` is true, the count comes from ``top_logprobs``. An
+    omitted ``top_logprobs`` is ``0``: the sampled token, with an empty
+    alternative list. ``0`` is a real count, so callers must distinguish it
+    from ``None``.
     """
+    if logprobs is not True:
+        return None
+    if top_logprobs is None:
+        return 0
+    if (
+        isinstance(top_logprobs, int)
+        and not isinstance(top_logprobs, bool)
+        and top_logprobs >= 0
+    ):
+        return top_logprobs
+    return None
 
-    __slots__ = ("_post_processors",)
 
-    def __init__(self, post_processors: dict[int, StreamingPostProcessor]) -> None:
-        self._post_processors = post_processors
+def _choice_top_logprobs(request: dict[str, Any]) -> int | None:
+    """How many alternatives each response logprob entry lists.
 
-    @property
-    def total(self) -> int:
-        return sum(
-            post.reasoning_token_total for post in self._post_processors.values()
+    With explicit ``logprob_token_ids`` the worker scores the sampled token and
+    each named id, and vLLM's chat server lists them all, whatever
+    ``top_logprobs`` says.
+    """
+    count = _sampling_logprobs_count(
+        request.get("logprobs"), request.get("top_logprobs")
+    )
+    if count is not None and (token_ids := request.get("logprob_token_ids")):
+        return len(token_ids) + 1
+    return count
+
+
+def _reject_unsupported_chat_logprobs(logprobs: Any, top_logprobs: Any) -> None:
+    """Validate chat logprob options before preprocessing.
+
+    ``parse_logprob_options`` ignores every negative count, so forwarding one
+    returns HTTP 200 with the logprobs omitted. Chat ``logprobs`` is a
+    boolean; an integer belongs on ``/v1/completions``, which stays on the
+    Rust preprocessor.
+    """
+    if isinstance(logprobs, int) and not isinstance(logprobs, bool):
+        raise HttpError(
+            400,
+            "Validation: `logprobs` on /v1/chat/completions must be a boolean.",
+        )
+    if isinstance(top_logprobs, int) and not isinstance(top_logprobs, bool):
+        if top_logprobs < 0:
+            raise HttpError(
+                400,
+                "Validation: `top_logprobs` must be an integer >= 0, got "
+                f"{top_logprobs}. A negative count is dropped by the worker "
+                "and the logprobs would be omitted from the response.",
+            )
+        if top_logprobs > 0 and logprobs is not True:
+            raise HttpError(
+                400,
+                "Validation: when using `top_logprobs`, "
+                "`logprobs` must be set to true.",
+            )
+        return
+    if logprobs is True and top_logprobs is not None:
+        raise HttpError(
+            400,
+            "Validation: `top_logprobs` must be an integer >= 0.",
         )
 
-    def annotate(self, usage: dict[str, Any]) -> dict[str, Any]:
-        """Return a COPY of usage carrying reasoning_tokens; never mutates the input."""
-        annotated = dict(usage)
-        details = dict(annotated.get("completion_tokens_details") or {})
-        # Only a POSITIVE backend count is authoritative. Missing, zero and
-        # negative all fall back to our own tally -- a negative would otherwise
-        # survive, since -1 is truthy.
-        backend = details.get("reasoning_tokens")
-        if not isinstance(backend, int) or backend <= 0:
-            details["reasoning_tokens"] = self.total
-        annotated["completion_tokens_details"] = details
-        return annotated
+
+def _utf8_bytes(token: str | None) -> list[int] | None:
+    if not token:
+        return None
+    return list(token.encode("utf-8"))
 
 
-def map_finish_reason(raw_reason: str | None) -> FinishReason | None:
+def _chat_choice_logprobs(
+    records: list[dict[str, Any]],
+    top_count: int | None,
+    tokenizer: TokenizerLike,
+    return_tokens_as_token_ids: bool = False,
+) -> dict[str, Any] | None:
+    """Build OpenAI ``choices[].logprobs`` from normalized worker records.
+
+    Each record has ``token_id``, ``logprob``, and ``top``. ``top`` is the
+    raw per-position list of ``{rank, token_id, token, logprob, bytes}``,
+    which may omit the sampled token. The content entry keeps the sampled token.
+    ``top_logprobs`` on the entry is the rank-sorted prefix of length
+    ``top_count``. ``0`` is an empty list. ``token_id`` is omitted.
+    ``return_tokens_as_token_ids`` formats every token and its bytes as
+    ``token_id:<id>``.
+    """
+    if not records:
+        return None
+    content: list[dict[str, Any]] = []
+    for record in records:
+        token_id = record["token_id"]
+        selected_logprob = record["logprob"]
+        raw_position = record["top"]
+        ranked_position = sorted(
+            (entry for entry in raw_position if isinstance(entry, dict)),
+            key=lambda entry: (
+                rank
+                if isinstance(rank := entry.get("rank"), int)
+                and not isinstance(rank, bool)
+                else 10**9
+            ),
+        )
+        top_entries: list[dict[str, Any]] = []
+        selected_token = None
+        selected_bytes = None
+        for raw_entry in ranked_position:
+            if "logprob" not in raw_entry:
+                continue
+            token = raw_entry.get("token") or ""
+            if not isinstance(token, str):
+                token = str(token)
+            try:
+                entry_logprob = float(raw_entry["logprob"])
+            except (TypeError, ValueError):
+                continue
+            raw_token_id = raw_entry.get("token_id")
+            entry_token_id = (
+                raw_token_id
+                if isinstance(raw_token_id, int) and not isinstance(raw_token_id, bool)
+                else None
+            )
+            if return_tokens_as_token_ids:
+                if entry_token_id is None:
+                    continue
+                token = f"token_id:{entry_token_id}"
+                entry_bytes = _utf8_bytes(token)
+            else:
+                if raw_entry.get("token") is None and entry_token_id is not None:
+                    token = tokenizer.decode(entry_token_id)
+                entry_bytes = raw_entry.get("bytes")
+                if not isinstance(entry_bytes, list):
+                    entry_bytes = _utf8_bytes(token)
+            if (
+                isinstance(top_count, int)
+                and not isinstance(top_count, bool)
+                and top_count > 0
+                and len(top_entries) < top_count
+            ):
+                top_entries.append(
+                    {
+                        "token": token,
+                        "logprob": entry_logprob,
+                        "bytes": entry_bytes,
+                    }
+                )
+            if (
+                not return_tokens_as_token_ids
+                and entry_token_id is not None
+                and entry_token_id == token_id
+                and selected_token is None
+            ):
+                selected_token = token
+                selected_bytes = entry_bytes
+        if return_tokens_as_token_ids:
+            selected_token = f"token_id:{token_id}"
+            selected_bytes = _utf8_bytes(selected_token)
+        elif selected_token is None:
+            selected_token = tokenizer.decode(token_id)
+            selected_bytes = list(selected_token.encode("utf-8", errors="replace"))
+        content.append(
+            {
+                "token": selected_token,
+                "logprob": selected_logprob,
+                "bytes": selected_bytes,
+                "top_logprobs": top_entries,
+            }
+        )
+    return {"content": content}
+
+
+def _append_worker_logprobs(
+    pending: list[dict[str, Any]],
+    token_ids: list[int],
+    log_probs: Any,
+    top_logprobs: Any,
+) -> None:
+    """Append one worker chunk. A misaligned chunk is left out entirely."""
+    if (
+        not isinstance(log_probs, list)
+        or not token_ids
+        or len(log_probs) != len(token_ids)
+    ):
+        return
+    positions = top_logprobs if isinstance(top_logprobs, list) else []
+    records: list[dict[str, Any]] = []
+    for index, token_id in enumerate(token_ids):
+        try:
+            selected = float(log_probs[index])
+            token_id_int = int(token_id)
+        except (TypeError, ValueError):
+            return
+        raw_position = (
+            positions[index]
+            if index < len(positions) and isinstance(positions[index], list)
+            else []
+        )
+        records.append(
+            {"token_id": token_id_int, "logprob": selected, "top": raw_position}
+        )
+    pending.extend(records)
+
+
+def _take_emitted_logprobs(
+    pending: list[dict[str, Any]],
+    emitted_ids: list[int],
+) -> list[dict[str, Any]] | None:
+    """Consume the pending prefix that matches ids the output processor emitted.
+
+    Returns None without consuming when the prefix does not match. The caller
+    drops the remainder so a leftover record cannot sit at the front of the
+    next chunk.
+    """
+    if len(pending) < len(emitted_ids):
+        return None
+    for index, token_id in enumerate(emitted_ids):
+        if pending[index]["token_id"] != token_id:
+            return None
+    taken = pending[: len(emitted_ids)]
+    del pending[: len(emitted_ids)]
+    return taken
+
+
+def _apply_choice_logprobs(
+    choice: dict[str, Any] | None,
+    post: Any,
+    output: Any,
+    pending: list[dict[str, Any]],
+    emitted_ids: list[int],
+    top_count: int | None,
+    return_tokens_as_token_ids: bool = False,
+) -> None:
+    """Attach logprobs for the token ids this output processor yield exposed.
+
+    Worker chunks land in ``pending`` before the processor emits. A missing
+    choice (tool parsing, JSON fallback, empty plain-text deltas) keeps both
+    buffers. ``emitted_ids`` is the processor's own token ids since the
+    previous emitted choice. ``previous_token_ids`` is parser history and is
+    not this cursor.
+
+    Once a choice is emitted, anything left in ``pending`` is dropped. That
+    covers a trimmed stop token and a prefix that does not match, so the next
+    chunk can align again. Hidden reasoning drops both buffers. An emitted
+    choice with nothing to attach sets ``logprobs`` to None.
+    """
+    if top_count is None or post._suppress_reasoning_output:
+        pending.clear()
+        emitted_ids.clear()
+        if choice is not None:
+            choice["logprobs"] = None
+        return
+
+    for token_id in getattr(output, "token_ids", None) or []:
+        try:
+            emitted_ids.append(int(token_id))
+        except (TypeError, ValueError):
+            if choice is not None:
+                choice["logprobs"] = None
+            pending.clear()
+            emitted_ids.clear()
+            return
+    if choice is None:
+        return
+
+    taken = _take_emitted_logprobs(pending, emitted_ids)
+    emitted_ids.clear()
+    pending.clear()
+    if taken is None or not taken:
+        choice["logprobs"] = None
+        return
+    choice["logprobs"] = _chat_choice_logprobs(
+        taken,
+        top_count,
+        tokenizer=post.tokenizer,
+        return_tokens_as_token_ids=return_tokens_as_token_ids,
+    )
+
+
+def _parsed_step(
+    choice: dict[str, Any],
+    post: StreamingPostProcessor,
+    raw_finish_reason: Any,
+    stop_reason: Any,
+    *,
+    local_stop: bool = False,
+) -> dict[str, Any]:
+    """One step of a choice for Dynamo to build a response chunk from.
+
+    ``choice`` is what the post-processor parsed. The step that ends the choice
+    carries its reasoning-token count: the parser recounts every token the
+    choice generated, so it is asked once. ``local_stop`` says vLLM matched a
+    stop string the worker did not report.
+    """
+    step = {
+        "_dynamo_parsed": True,
+        "index": choice["index"],
+        "delta": choice["delta"],
+        "logprobs": choice.get("logprobs"),
+    }
+    finish_reason = parsed_finish_reason(
+        choice.get("finish_reason"), raw_finish_reason, local_stop=local_stop
+    )
+    if finish_reason is not None:
+        step["finish_reason"] = finish_reason
+        step["reasoning_tokens"] = post.reasoning_token_total
+        if stop_reason is not None:
+            step["stop_reason"] = stop_reason
+    return step
+
+
+def _finish_reason_error_message(
+    raw_reason: str | dict[str, Any] | None,
+) -> str | None:
+    """Extract a backend error before OpenAI finish-reason projection."""
+    if isinstance(raw_reason, dict):
+        error_message = raw_reason.get("error")
+        return error_message if isinstance(error_message, str) else None
+    if isinstance(raw_reason, str) and raw_reason.startswith("error"):
+        _, separator, detail = raw_reason.partition(":")
+        return detail.strip() if separator and detail.strip() else raw_reason
+    return None
+
+
+def map_finish_reason(
+    raw_reason: str | dict[str, Any] | None,
+) -> FinishReason | None:
     if raw_reason is None:
         return None
-    if raw_reason.startswith("error"):
-        return FinishReason.ERROR
+    if isinstance(raw_reason, dict):
+        logger.warning("Malformed error finish_reason from router")
+        return None
     if raw_reason.startswith("abort"):
         return FinishReason.ABORT
     if raw_reason.startswith("content_filter"):
@@ -140,19 +445,6 @@ def _runtime_config_context_length(mdc: ModelDeploymentCard) -> int | None:
     if type(context_length) is not int or context_length <= 0:
         return None
     return context_length
-
-
-def _runtime_config_structural_tag_options(
-    mdc: ModelDeploymentCard,
-) -> tuple[str, str, str]:
-    runtime_config = mdc.runtime_config()
-    if not isinstance(runtime_config, dict):
-        return "off", "auto", "auto"
-    return (
-        runtime_config.get("structural_tag_mode", "off"),
-        runtime_config.get("structural_tag_scope", "auto"),
-        runtime_config.get("structural_tag_schema", "auto"),
-    )
 
 
 def _ensure_chat_template(
@@ -211,7 +503,8 @@ def _group_mm_feature_metadata(
             continue
         modality = _mm_feature_modality(feature)
         placeholder = _serialize_mm_placeholder(feature.mm_position)
-        hashes_by_modality.setdefault(modality, []).append(mm_hash)
+        forwarded_hash = mm_content_hash_hex(mm_hash)
+        hashes_by_modality.setdefault(modality, []).append(forwarded_hash)
         placeholders_by_modality.setdefault(modality, []).append(placeholder)
 
     # Legacy flat fields are image-only.
@@ -238,6 +531,57 @@ class _ReasoningParserMetadata:
     parser_kwargs: dict[str, Any] | None
 
 
+def _ensure_reasoning_parser_output_capable(
+    parser_name: str,
+    parser_class: type[ReasoningParser],
+    tokenizer: TokenizerLike,
+    chat_template_kwargs: dict[str, Any],
+    model_config: Any,
+) -> None:
+    # vLLM ships boundary-only parsers (e.g. GptOssReasoningParser) that raise
+    # NotImplementedError from every output-parsing method, while this
+    # processor calls extract_reasoning_streaming per request. Probe once here
+    # so the combination is rejected at engine setup instead of failing every
+    # request with a 500 (issue #14936). The probe constructor mirrors the
+    # production construction sites (chat_template_kwargs, model_config).
+    probe = parser_class(
+        tokenizer,
+        chat_template_kwargs=chat_template_kwargs,
+        model_config=model_config,
+    )
+    try:
+        inspect.signature(probe.extract_reasoning_streaming).bind(
+            "", "", "", [], [], []
+        )
+    except TypeError as e:
+        raise RuntimeError(
+            f"reasoning_parser {parser_name!r} ({parser_class.__name__}) has an "
+            f"extract_reasoning_streaming signature this processor cannot call: {e}"
+        ) from e
+    try:
+        probe.extract_reasoning_streaming("", "", "", [], [], [])
+    except NotImplementedError as e:
+        msg = (
+            f"reasoning_parser {parser_name!r} ({parser_class.__name__}) only "
+            "provides boundary detection; this processor needs a parser that "
+            "implements extract_reasoning_streaming (issue #14936)"
+        )
+        if parser_name == "openai_gptoss":
+            msg += (
+                "; gpt-oss output parsing requires HarmonyParser, which this "
+                "processor does not support yet"
+            )
+        raise RuntimeError(msg) from e
+    except Exception as e:
+        # Parsers are not contracted to accept empty input; the probe only
+        # proves the method is implemented, so log and accept.
+        logger.debug(
+            "reasoning_parser %r probe raised %r on empty input; accepting",
+            parser_name,
+            e,
+        )
+
+
 def _build_reasoning_parser_metadata(
     reasoning_parser_class: type[ReasoningParser] | None,
     tokenizer: TokenizerLike,
@@ -245,11 +589,40 @@ def _build_reasoning_parser_metadata(
     request_for_sampling: Any,
     prompt_token_ids: list[int],
     model_config: Any = None,
+    guided_decoding: dict[str, Any] | None = None,
+    backend_defers_grammar: bool = False,
 ) -> _ReasoningParserMetadata:
+    """Choose worker and response reasoning controls from request and prompt state."""
     if reasoning_parser_class is None:
         return _ReasoningParserMetadata(None, None, None)
 
     parser_kwargs = {"chat_template_kwargs": chat_template_kwargs}
+    bare_json = guided_decoding is not None and (
+        "json" in guided_decoding or "regex" in guided_decoding
+    )
+    # A known GLM prompt state overrides the thinking flags. vLLM's GLM parser
+    # reads every marker as content when both flags are false, so its kwargs follow.
+    glm_open = _glm_prompt_reasoning_open(
+        prompt_token_ids,
+        tokenizer=tokenizer,
+        reasoning_parser_class=reasoning_parser_class,
+        request_for_sampling=request_for_sampling,
+    )
+    if glm_open is not None:
+        # Bare JSON starts immediately unless the worker advertises that it
+        # delays the grammar. Display preferences do not decide that boundary.
+        reasoning_ended = not glm_open or (bare_json and not backend_defers_grammar)
+        return _ReasoningParserMetadata(
+            reasoning_ended,
+            reasoning_ended,
+            {
+                "chat_template_kwargs": {
+                    **chat_template_kwargs,
+                    "thinking": glm_open,
+                    "enable_thinking": glm_open,
+                }
+            },
+        )
     if chat_template_kwargs.get("enable_thinking") is False:
         return _ReasoningParserMetadata(True, True, parser_kwargs)
     if getattr(request_for_sampling, "_grammar_from_tool_parser", False):
@@ -274,6 +647,7 @@ def _build_reasoning_parser_metadata(
     engine_reasoning_ended = (
         True
         if not getattr(request_for_sampling, "include_reasoning", True)
+        and not (bare_json and backend_defers_grammar)
         else response_reasoning_ended
     )
     return _ReasoningParserMetadata(
@@ -304,6 +678,16 @@ def _inject_routing_metadata(
 
     if mm_routing_info is not None:
         target["mm_routing_info"] = mm_routing_info
+
+
+def _request_cache_salt(request: dict[str, Any]) -> str | None:
+    """Match the public precedence of Rust's ``request_cache_salt``."""
+    nvext = request.get("nvext")
+    salt = nvext.get("cache_salt") if isinstance(nvext, dict) else None
+    if isinstance(salt, str) and salt:
+        return salt
+    salt = request.get("cache_salt")
+    return salt if isinstance(salt, str) and salt else None
 
 
 async def _build_engine_inputs(
@@ -350,6 +734,21 @@ def _normalize_vllm_image_parts(messages: list[Any]) -> None:
                 image_url["detail"] = "auto"
 
 
+def _disabled_as_unset(value: Any, requested: Any) -> Any:
+    """Send a disabled top_k or min_p as unset unless the client disabled it.
+
+    vLLM disables top_k at 0 or -1 and min_p at 0. vllm-proto 0.3 also uses 0
+    for "unset", so the vLLM gRPC sidecar rejects these values. If the client
+    did not disable the control, it is disabled here only because
+    generation_config does not enable it or because greedy sampling reset it.
+    A backend that reads the same generation_config then samples the same way.
+    A backend override of generation_config now applies instead of this 0.
+    """
+    if value <= 0 and (requested is None or requested > 0):
+        return None
+    return value
+
+
 class VllmProcessor:
     def __init__(
         self,
@@ -361,11 +760,13 @@ class VllmProcessor:
         routed_engine: RoutedEngine,
         block_size: int = 16,
         enable_auto_tool_choice: bool = False,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
         default_thinking_mode: str | None = None,
         structural_tag_mode: str = "off",
         structural_tag_scope: str = "auto",
         structural_tag_schema: str = "auto",
+        structural_tag_excludes_reasoning: bool = False,
+        backend_defers_grammar: bool = False,
+        structural_tag_backend: str | None = None,
     ):
         self.tokenizer = tokenizer
         self.input_processor = input_processor
@@ -376,25 +777,33 @@ class VllmProcessor:
         self.exclude_tools_when_tool_choice_none = True
         self.block_size = block_size
         self.enable_auto_tool_choice = enable_auto_tool_choice
-        self.default_chat_template_kwargs = default_chat_template_kwargs
         self.default_thinking_mode = default_thinking_mode
         self.structural_tag_mode = structural_tag_mode
         self.structural_tag_scope = structural_tag_scope
         self.structural_tag_schema = structural_tag_schema
+        self.structural_tag_excludes_reasoning = structural_tag_excludes_reasoning
+        self.backend_defers_grammar = backend_defers_grammar
+        self.structural_tag_backend = structural_tag_backend
         # Sender for mm_kwargs transfer — instantiated lazily on first MM request.
         # MmKwargsShmSender for same-node transfers (default), MmKwargsNixlSender
         # for cross-node RDMA. Controlled by DYNAMO_MM_TRANSFER env var.
         self._sender: MmKwargsSender | None = None
         # Set DYNAMO_DISABLE_NIXL_MM=1 to disable mm_kwargs transfer entirely.
         # Set DYNAMO_MM_TRANSFER to choose transfer mode:
-        #   shm (default): shared memory. Same-node only (~2ms). If the
-        #     backend can't read the segment (cross-node), it falls back to
-        #     normal processing (backend runs HF processor).
+        #   shm (default): shared memory. The frontend and worker must share an
+        #     IPC namespace. A failed read uses raw-media fallback only when the
+        #     request already carries it; otherwise the worker fails closed.
         #   nixl: NIXL RDMA. Works cross-node via IB.
         self.nixl_mm_enabled = os.environ.get("DYNAMO_DISABLE_NIXL_MM", "") != "1"
         transfer_mode = os.environ.get("DYNAMO_MM_TRANSFER", "shm").lower()
         self.use_shm_transfer = transfer_mode == "shm"
         logger.info("[mm-routing] Transfer mode: %s", transfer_mode)
+        if self.nixl_mm_enabled and self.use_shm_transfer:
+            logger.info(
+                "[mm-routing] SHM transfer requires the frontend and worker to "
+                "share /dev/shm; use DYNAMO_MM_TRANSFER=nixl for separate "
+                "pods or nodes"
+            )
 
     def _get_eos_token_ids(self) -> list[int]:
         """Return EOS token ids using tokenizer metadata.
@@ -502,7 +911,7 @@ class VllmProcessor:
                         "offset=%d, length=%d",
                         i,
                         _mm_feature_modality(f),
-                        f.mm_hash[:16] if f.mm_hash else "None",
+                        mm_content_hash_hex(f.mm_hash)[:16] if f.mm_hash else "None",
                         f.mm_position.offset,
                         f.mm_position.length,
                     )
@@ -510,8 +919,8 @@ class VllmProcessor:
             # Transfer pre-processed mm_kwargs to the backend so it can skip
             # the HF processor.  Strategy:
             #   - shm (default): shared memory, same-node only (~2ms).
-            #     Cross-node backends fail gracefully and fall back to
-            #     normal processing.
+            #     The worker fails closed if it cannot read the segment and
+            #     the request does not carry raw media.
             #   - nixl: NIXL RDMA (works cross-node via IB).
             if not self.nixl_mm_enabled:
                 logger.debug(
@@ -578,26 +987,23 @@ class VllmProcessor:
         except VLLMClientError as exc:
             # vLLM 0.27 replaced many request-side ValueError/TypeError raises
             # with this hierarchy. Preserve vLLM's 400/404/422 distinction at
-            # Dynamo's HTTP boundary.
-            raise vllm_client_error_to_http_error(exc) from exc
+            # Dynamo's HTTP boundary. A 400 keeps its reason for the client.
+            raise vllm_client_error_to_public_error(exc) from exc
 
     async def _generator_inner(
         self, request: dict[str, Any], context: Any | None = None
     ) -> AsyncGenerator[dict[str, Any], None]:
-        request_id = random_uuid()
+        """Preprocess a chat request and yield responses from the routed engine.
 
-        logprobs = request.get("logprobs")
-        top_logprobs = request.get("top_logprobs")
-        if (
-            logprobs is True
-            or (isinstance(logprobs, int) and not isinstance(logprobs, bool))
-            or top_logprobs not in (None, 0)
-        ):
-            raise HttpError(
-                400,
-                "Validation: `logprobs` and `top_logprobs` are not supported by the "
-                "vLLM chat processor (--dyn-chat-processor vllm).",
-            )
+        Local vLLM processing handles tokenization and response assembly, while
+        routing metadata and worker arguments carry request settings to inference.
+        """
+        request_id = request_id_from_context(context)
+
+        _reject_unsupported_chat_logprobs(
+            request.get("logprobs"),
+            request.get("top_logprobs"),
+        )
 
         messages = request.get("messages") or []
         _normalize_vllm_image_parts(messages)
@@ -618,11 +1024,14 @@ class VllmProcessor:
                 model_config=self.input_processor.model_config,
                 exclude_tools_when_tool_choice_none=self.exclude_tools_when_tool_choice_none,
                 enable_auto_tool_choice=self.enable_auto_tool_choice,
-                default_chat_template_kwargs=self.default_chat_template_kwargs,
                 default_thinking_mode=self.default_thinking_mode,
                 structural_tag_mode=self.structural_tag_mode,
                 structural_tag_scope=self.structural_tag_scope,
                 structural_tag_schema=self.structural_tag_schema,
+                structural_tag_excludes_reasoning=self.structural_tag_excludes_reasoning,
+                backend_defers_grammar=self.backend_defers_grammar,
+                structural_tag_backend=self.structural_tag_backend,
+                request_id=context.id() if context is not None else request_id,
             )
 
         request_for_sampling = pre.request_for_sampling
@@ -658,20 +1067,32 @@ class VllmProcessor:
         sampling_fields = (
             set(getattr(SamplingParams, "__annotations__", ()))
             & set(type(request_for_sampling).model_fields)
-        ) - {"max_tokens", "logprobs", "output_kind"}
+        ) - {"max_tokens", "logprobs", "output_kind", "thinking_token_budget"}
         for k in sorted(sampling_fields):
             v = getattr(request_for_sampling, k, None)
             if v is not None:
                 setattr(sampling_params, k, v)
-        # nvext.max_thinking_tokens is enforced on the worker, not here. The
+        # Chat logprobs is a boolean. SamplingParams.logprobs is the integer
+        # alternative count, so it stays out of the field copy above.
+        sampling_params.logprobs = _sampling_logprobs_count(
+            request_for_sampling.logprobs,
+            getattr(request_for_sampling, "top_logprobs", None),
+        )
+        # Explicit logprob_token_ids set the width, so vLLM's verify rejects a
+        # top-k count next to them; the worker nulls it the same way.
+        if getattr(sampling_params, "logprob_token_ids", None):
+            sampling_params.logprobs = None
+        # Response metadata is opt-in, even if generation_config enables it.
+        if request.get("prompt_logprobs") is None or (
+            request.get("stream") is True
+            and not nvext_extra_field_requested(request, "prompt_logprobs")
+        ):
+            sampling_params.prompt_logprobs = None
+        # The thinking token budget is enforced on the worker, not here. The
         # frontend's InputProcessor is built without reasoning_config (it only
         # tokenizes), so setting sampling_params.thinking_token_budget would
-        # cause process_inputs._validate_params to reject the request. Pluck
-        # the value out of nvext and pass it directly into dynamo_preproc
-        # below.
-        nvext_max_thinking_tokens = (request.get("nvext") or {}).get(
-            "max_thinking_tokens"
-        )
+        # cause process_inputs._validate_params to reject the request.
+        cache_salt = _request_cache_salt(request)
 
         with _nvtx.annotate("mm_frontend:process_inputs", color="orange"):
             # render_messages_async returns a raw prompt. Convert it to a typed
@@ -682,7 +1103,7 @@ class VllmProcessor:
                 self.input_processor.renderer,
                 engine_prompt,
                 tokens,
-                cache_salt=request_for_sampling.cache_salt,
+                cache_salt=cache_salt,
                 mm_processor_kwargs=request_for_sampling.mm_processor_kwargs,
                 defer_multimodal_processing=mm_uuids is not None,
             )
@@ -705,9 +1126,16 @@ class VllmProcessor:
             request_for_sampling,
             tokens,
             self.input_processor.model_config,
+            guided_decoding=guided_decoding,
+            backend_defers_grammar=self.backend_defers_grammar,
         )
 
-        # Convert to a Python object that has fields that match our PreprocessedRequest
+        # The fields of a PreprocessedRequest that depend on vLLM's rendering,
+        # tokenizer, parsers or sampling defaults. Every value vLLM resolved
+        # into `sp` is sent, because the generation config can set it without
+        # the client. RoutedEngine.generate fills the rest from the client's
+        # request: routing hints, the cache salt, nvext and sampling
+        # passthrough arguments, and the sampling and stop values not set here.
         sp = vllm_preproc.sampling_params
         dynamo_preproc = {
             "model": request["model"],
@@ -718,7 +1146,6 @@ class VllmProcessor:
                 "stop_token_ids": sp.stop_token_ids,
                 "min_tokens": sp.min_tokens,
                 "ignore_eos": sp.ignore_eos,
-                "max_thinking_tokens": nvext_max_thinking_tokens,
             },
             "sampling_options": {
                 "n": sp.n,
@@ -727,8 +1154,8 @@ class VllmProcessor:
                 "repetition_penalty": sp.repetition_penalty,
                 "temperature": sp.temperature,
                 "top_p": sp.top_p,
-                "top_k": sp.top_k,
-                "min_p": sp.min_p,
+                "top_k": _disabled_as_unset(sp.top_k, request_for_sampling.top_k),
+                "min_p": _disabled_as_unset(sp.min_p, request_for_sampling.min_p),
                 "seed": sp.seed,
             },
             "output_options": {
@@ -738,7 +1165,6 @@ class VllmProcessor:
             },
             "eos_token_ids": self._get_eos_token_ids(),
             "annotations": [],
-            "routing": request.get("routing"),
         }
         if guided_decoding is not None:
             dynamo_preproc["sampling_options"]["guided_decoding"] = guided_decoding
@@ -789,10 +1215,19 @@ class VllmProcessor:
                     "mm_processor_kwargs"
                 ] = request_for_sampling.mm_processor_kwargs
 
+            tool_catalog_names = None
+            if pre.uses_dynamo_json_tool_call_fallback and (
+                catalog := request.get("chat_template_tools")
+            ):
+                tool_catalog_names = frozenset(
+                    tool["function"]["name"] for tool in catalog
+                )
+
             def new_post_processor() -> StreamingPostProcessor:
                 # vLLM tool parsers keep mutable streaming state. Give every
                 # n>1 choice its own parser instead of reusing the parser that
                 # adjusted the shared request during preprocessing.
+                """Create independent parser state for one response choice."""
                 choice_tool_parser = (
                     self.tool_parser_class(self.tokenizer, request_for_sampling.tools)
                     if tool_parser is not None and self.tool_parser_class is not None
@@ -805,7 +1240,13 @@ class VllmProcessor:
                     prompt_token_ids=tokens,
                     tool_parser=choice_tool_parser,
                     reasoning_parser_class=self.reasoning_parser_class,
-                    chat_template_kwargs=chat_template_kwargs,
+                    # Same kwargs as the worker's parser, which may follow
+                    # the rendered prompt rather than the request (GLM).
+                    chat_template_kwargs=(
+                        reasoning_metadata.parser_kwargs["chat_template_kwargs"]
+                        if reasoning_metadata.parser_kwargs is not None
+                        else chat_template_kwargs
+                    ),
                     model_config=self.input_processor.model_config,
                     response_reasoning_ended=(
                         reasoning_metadata.response_reasoning_ended
@@ -814,6 +1255,9 @@ class VllmProcessor:
                     uses_dynamo_json_tool_call_fallback=(
                         pre.uses_dynamo_json_tool_call_fallback
                     ),
+                    backend_defers_grammar=self.backend_defers_grammar,
+                    tool_catalog_names=tool_catalog_names,
+                    request_id=request_id,
                 )
 
             # StreamingPostProcessor keeps delta/tool/reasoning parser state, so
@@ -827,7 +1271,6 @@ class VllmProcessor:
                 request_id,
                 request,
                 dynamo_preproc,
-                tokens,
                 vllm_preproc,
                 post_processors,
                 mm_routing_info=mm_routing_info,
@@ -843,7 +1286,6 @@ class VllmProcessor:
         request_id: str,
         request: dict[str, Any],
         dynamo_preproc: dict[str, Any],
-        tokens: list[int],
         vllm_preproc: EngineCoreRequest,
         post_processors: dict[int, StreamingPostProcessor],
         mm_routing_info: dict[str, Any] | None = None,
@@ -896,19 +1338,14 @@ class VllmProcessor:
                 output_request_ids[output_idx] = child_request_id
                 registered_request_ids.append(child_request_id)
 
-        # Rust postprocessor is bypassed on this path, so emit the multimodal
-        # content-part counts here too (else frontend metrics report zero media).
-        input_tokens = len(tokens)
-        cumulative_output_tokens = 0
-        # Per-request reasoning-token usage (NVBug 6678449b); see
-        # _ReasoningUsageAnnotator. Must be per-request, never module-level.
-        # The counts live on the post-processors, which are per-request too.
-        reasoning_usage = _ReasoningUsageAnnotator(post_processors)
-        _mm_counts, _ = extract_mm_urls(request.get("messages") or [])
-        _mm_counts = _mm_counts or {}
-        image_count = len(_mm_counts.get("image_url", []))
-        video_count = len(_mm_counts.get("video_url", []))
-        audio_count = len(_mm_counts.get("audio_url", []))
+        locally_finished = False
+        pending_choice_logprobs: dict[int, list[dict[str, Any]]] = {}
+        emitted_choice_tokens: dict[int, list[int]] = {}
+        choice_top_logprobs = _choice_top_logprobs(request)
+        return_tokens_as_token_ids = request.get("return_tokens_as_token_ids") is True
+        prompt_logprobs = PromptLogprobsAccumulator(request)
+        pending_terminals: dict[int, dict[str, Any]] = {}
+        locally_stopped_requests: set[str] = set()
 
         try:
             _inject_routing_metadata(dynamo_preproc, dynamo_preproc, mm_routing_info)
@@ -949,10 +1386,25 @@ class VllmProcessor:
                     )
                     break
 
-                # Count before any choice gate — tool/reasoning parsers may
-                # consume tokens without emitting a visible delta.
-                chunk_tokens = len(engine_response.get("token_ids") or [])
-                cumulative_output_tokens += chunk_tokens
+                raw_finish_reason = engine_response.get("finish_reason")
+                error_message = _finish_reason_error_message(raw_finish_reason)
+                if error_message is not None:
+                    logger.error(
+                        "Router reported a generation error for request %s: %s",
+                        request_id,
+                        error_message,
+                    )
+                    yield as_error_envelope(
+                        make_internal_error(request_id, error_message)
+                    )
+                    break
+
+                prompt_logprobs.update(engine_response)
+                engine_report = {
+                    key: engine_response[key]
+                    for key in ("completion_usage", "engine_data")
+                    if engine_response.get(key) is not None
+                }
 
                 output_idx = engine_response.get("index", 0) or 0
                 output_request_id = output_request_ids.get(output_idx)
@@ -970,9 +1422,59 @@ class VllmProcessor:
                     )
                     break
 
-                raw_finish_reason = engine_response.get("finish_reason")
                 finish_reason = map_finish_reason(raw_finish_reason)
                 stop_reason = engine_response.get("stop_reason")
+                if pending_terminals and finish_reason in (
+                    FinishReason.ERROR,
+                    FinishReason.ABORT,
+                ):
+                    yield as_error_envelope(
+                        make_internal_error(request_id, raw_finish_reason)
+                    )
+                    break
+
+                if pending_terminals and (
+                    not prompt_logprobs.needs_payload or finish_reason is not None
+                ):
+                    for pending_idx in list(pending_terminals):
+                        if prompt_logprobs.needs_payload and pending_idx != output_idx:
+                            continue
+                        terminal = pending_terminals.pop(pending_idx)
+                        # Another choice's report leaves below, on its own index.
+                        if pending_idx == output_idx:
+                            terminal.update(engine_report)
+                            engine_report = {}
+                        yield terminal
+
+                if output_request_id in locally_stopped_requests:
+                    if locally_finished and not pending_terminals:
+                        break
+                    # The choice ended here, but the worker's late usage still counts.
+                    if engine_report:
+                        yield {
+                            "_dynamo_parsed": True,
+                            "index": output_idx,
+                            **engine_report,
+                        }
+                    continue
+
+                # Count active choices before processing: tool/reasoning
+                # parsers may consume tokens without emitting a visible delta.
+                # vLLM trims this list in place when it matches a stop string, so
+                # tokens after the stop are neither counted nor returned.
+                token_ids = (
+                    engine_response.get("token_ids") or []
+                    if output_request_id in self.output_processor.request_states
+                    else []
+                )
+
+                if choice_top_logprobs is not None:
+                    _append_worker_logprobs(
+                        pending_choice_logprobs.setdefault(output_idx, []),
+                        engine_response["token_ids"],
+                        engine_response.get("log_probs"),
+                        engine_response.get("top_logprobs"),
+                    )
 
                 output_kwargs: dict[str, Any] = {
                     "request_id": output_request_id,
@@ -995,10 +1497,15 @@ class VllmProcessor:
                     [vllm_response]
                 )
 
-                if vllm_out.reqs_to_abort:
-                    pass
+                locally_stopped_requests.update(vllm_out.reqs_to_abort)
+                # Choices share a routed stream; a local stop on one must not
+                # cancel siblings that are still generating.
+                locally_finished = bool(locally_stopped_requests) and not any(
+                    child_id in self.output_processor.request_states
+                    for child_id in registered_request_ids
+                )
 
-                choices = []
+                steps: dict[int, dict[str, Any]] = {}
                 postprocess_error = False
                 if vllm_out.request_outputs:
                     for output in vllm_out.request_outputs[0].outputs:
@@ -1018,49 +1525,87 @@ class VllmProcessor:
                             postprocess_error = True
                             break
                         choice = post.process_output(output)
+                        if output.index == output_idx:
+                            if choice_top_logprobs is not None:
+                                _apply_choice_logprobs(
+                                    choice,
+                                    post,
+                                    output,
+                                    pending_choice_logprobs.setdefault(
+                                        output.index, []
+                                    ),
+                                    emitted_choice_tokens.setdefault(output.index, []),
+                                    choice_top_logprobs,
+                                    return_tokens_as_token_ids=return_tokens_as_token_ids,
+                                )
+                            elif choice is not None:
+                                choice["logprobs"] = None
                         if choice:
-                            choices.append(choice)
+                            # vLLM names a stop string it matched itself. That
+                            # stop cut the output, so it is the reason, ahead of
+                            # what the worker reports in the same frame.
+                            vllm_stop_reason = getattr(output, "stop_reason", None)
+                            local_stop = (
+                                isinstance(vllm_stop_reason, str)
+                                and vllm_stop_reason != stop_reason
+                            )
+                            steps[output.index] = _parsed_step(
+                                choice,
+                                post,
+                                raw_finish_reason,
+                                vllm_stop_reason
+                                if local_stop or stop_reason is None
+                                else stop_reason,
+                                local_stop=local_stop,
+                            )
 
                 if postprocess_error:
                     # Stop: the error frame is terminal, so do not read more.
                     break
 
-                # One envelope per iteration carries both data and metrics so
-                # client cancellation can't drop the annotation between yields.
-                envelope: dict[str, Any] = {"_dynamo_annotated": True}
-                if choices:
-                    dynamo_out = {
-                        "id": request_id,
-                        "choices": choices,
-                        "created": int(time.time()),
-                        "model": request["model"],
-                        "object": "chat.completion.chunk",
-                    }
-                    if usage := engine_response.get("completion_usage"):
-                        dynamo_out["usage"] = reasoning_usage.annotate(usage)
-                    envelope["data"] = dynamo_out
+                # The engine's tokens and report count now, for its own choice,
+                # whether or not the parsers released anything for it.
+                accounting: dict[str, Any] | None = None
+                if token_ids or engine_report:
+                    accounting = {"token_ids": token_ids, **engine_report}
 
-                metrics = {
-                    "input_tokens": input_tokens,
-                    "output_tokens": cumulative_output_tokens,
-                    "chunk_tokens": chunk_tokens,
-                }
-                # Include nonzero counts on every frame (text-only carries nothing).
-                if image_count:
-                    metrics["image_count"] = image_count
-                if video_count:
-                    metrics["video_count"] = video_count
-                if audio_count:
-                    metrics["audio_count"] = audio_count
-                envelope["event"] = "llm_metrics"
-                envelope["comment"] = [json.dumps(metrics)]
+                for step_idx, step in steps.items():
+                    if (
+                        output_request_ids.get(step_idx) in locally_stopped_requests
+                        and prompt_logprobs.needs_payload
+                    ):
+                        # vLLM removed this choice's state at the local stop.
+                        # Keep its last step until the worker's metadata arrives.
+                        pending_terminals[step_idx] = step
+                        continue
+                    if step_idx == output_idx and accounting is not None:
+                        step.update(accounting)
+                        accounting = None
+                    yield step
+                if accounting is not None:
+                    yield {"_dynamo_parsed": True, "index": output_idx, **accounting}
 
-                yield envelope
+                if locally_finished and not pending_terminals:
+                    break
+            else:
+                for terminal in pending_terminals.values():
+                    yield terminal
             _nvtx.end_range(rng_stream)
         except VLLMClientError:
             # Preserve request-side 400/404/422 errors for generator(), which
             # translates them at Dynamo's HTTP boundary. The generic handler
             # below is reserved for genuine internal failures.
+            raise
+        except WorkerUnavailable:
+            # The routed pipeline rejected the request as retryable (for example,
+            # prefill routing is still activating). An error envelope would turn
+            # that 503 into a 500; let the binding restore the class instead.
+            raise
+        except InvalidArgument:
+            raise
+        except RoutedEngineError:
+            # Keep the worker's error class (for example CapacityExhausted, HTTP 529);
+            # an error envelope would turn it into a 500.
             raise
         except Exception as e:
             backend_error = backend_invalid_argument_to_http_error(e)
@@ -1144,6 +1689,10 @@ class EngineFactory:
             "tokenizer_mode": tokenizer_mode,
             "config_format": config_format,
             "trust_remote_code": trust_remote_code,
+            # No cap here (vLLM's -1). The Rust frontend has already checked
+            # the count against the serving model's limit, which follows
+            # worker membership; a cap fixed at build time would go stale.
+            "max_logprobs": -1,
         }
         context_length = _runtime_config_context_length(mdc)
         if context_length:
@@ -1154,6 +1703,11 @@ class EngineFactory:
                 "from runtime_config.context_length",
                 context_length,
             )
+        # Preserve vLLM defaults when optional frontend arguments are absent.
+        for name in ("renderer_num_workers", "mm_processor_cache_gb"):
+            value = getattr(self.flags, name, None)
+            if value is not None:
+                model_config_kwargs[name] = value
         model_config = ModelConfig(**model_config_kwargs)
         # Use processor_only cache so tensor data persists across requests.
         # The default "lru" sender cache drops tensor data on cache hits
@@ -1175,9 +1729,11 @@ class EngineFactory:
         # Register dynamo's ImageLoader as vLLM's media connector so the
         # renderer uses our LRU cache + in-flight dedup for image fetching.
         # This eliminates data URI encoding overhead entirely.
-        if os.environ.get("VLLM_MEDIA_CONNECTOR") != "dynamo":
-            os.environ["VLLM_MEDIA_CONNECTOR"] = "dynamo"
-        import dynamo.common.multimodal.media_connector  # noqa: F401
+        from dynamo.common.multimodal.media_connector import (
+            configure_vllm_media_connector,
+        )
+
+        configure_vllm_media_connector(model_config)
 
         input_processor = InputProcessor(vllm_config)
         tokenizer = input_processor.get_tokenizer()
@@ -1203,9 +1759,16 @@ class EngineFactory:
                         stream_interval,
                     )
 
+        # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) name this parameter log_stats;
+        # remove log_stats once they ship 0.35.
+        stats_kwarg = (
+            "collect_stats"
+            if "collect_stats" in inspect.signature(OutputProcessor.__init__).parameters
+            else "log_stats"
+        )
         output_processor = OutputProcessor(
             tokenizer,
-            log_stats=False,
+            **{stats_kwarg: False},
             stream_interval=stream_interval,
         )
         logger.info("vLLM OutputProcessor stream_interval=%d", stream_interval)
@@ -1225,14 +1788,45 @@ class EngineFactory:
             reasoning_parser_class = ReasoningParserManager.get_reasoning_parser(
                 reasoning_parser_name
             )
+            _ensure_reasoning_parser_output_capable(
+                reasoning_parser_name,
+                reasoning_parser_class,
+                tokenizer,
+                self.config.default_chat_template_kwargs or {},
+                model_config,
+            )
         else:
             reasoning_parser_class = None
         default_thinking_mode = runtime_default_thinking_mode(mdc.runtime_config())
+        runtime_config = mdc.runtime_config()
         (
             structural_tag_mode,
             structural_tag_scope,
             structural_tag_schema,
-        ) = _runtime_config_structural_tag_options(mdc)
+        ) = runtime_structural_tag_options(runtime_config)
+        structural_tag = (
+            runtime_config.get("structural_tag")
+            if isinstance(runtime_config, dict)
+            else None
+        )
+        if isinstance(structural_tag, dict):
+            unsupported_options = [
+                name
+                for name, default in (
+                    ("allow_tool_calls_with_structured_output", False),
+                    ("exclude_special_tokens", None),
+                    ("tool_arguments_any_order", False),
+                )
+                if structural_tag.get(name, default) != default
+            ]
+            if unsupported_options:
+                logger.warning(
+                    "vLLM chat processor ignores unsupported structural-tag option(s): %s",
+                    ", ".join(unsupported_options),
+                )
+        structural_tag_excludes_reasoning = runtime_structural_tag_excludes_reasoning(
+            runtime_config
+        )
 
         block_size = self.config.kv_cache_block_size or 16
 
@@ -1245,13 +1839,13 @@ class EngineFactory:
             routed_engine,
             block_size=block_size,
             enable_auto_tool_choice=enable_auto_tool_choice,
-            default_chat_template_kwargs=getattr(
-                self.flags, "default_chat_template_kwargs", None
-            ),
             default_thinking_mode=default_thinking_mode,
             structural_tag_mode=structural_tag_mode,
             structural_tag_scope=structural_tag_scope,
             structural_tag_schema=structural_tag_schema,
+            structural_tag_excludes_reasoning=structural_tag_excludes_reasoning,
+            backend_defers_grammar=runtime_backend_defers_grammar(runtime_config),
+            structural_tag_backend=runtime_structural_tag_backend(runtime_config),
         )
         gen.exclude_tools_when_tool_choice_none = (
             self.config.exclude_tools_when_tool_choice_none

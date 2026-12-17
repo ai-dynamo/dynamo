@@ -13,7 +13,8 @@ use crate::metrics::work_handler_pool::{
     WORK_HANDLER_QUEUE_DEPTH,
 };
 use crate::pipeline::network::PushWorkHandler;
-use anyhow::{Context, Result};
+use crate::{protocols::EndpointId, transports::tcp::instance_path};
+use anyhow::Result;
 use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
@@ -21,14 +22,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 type BoxRead = Box<dyn AsyncRead + Unpin + Send>;
 type BoxWrite = Box<dyn AsyncWrite + Unpin + Send>;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
-use tokio_util::bytes::BytesMut;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
@@ -87,13 +87,6 @@ struct WorkItem {
     namespace: String,
     component_name: String,
     endpoint_name: String,
-}
-
-/// Handler-map key and request path for one endpoint instance. Several instances in one process
-/// share this server, so the key must carry the instance id; register and unregister must agree on
-/// the format or a teardown removes the wrong handler, or none.
-fn instance_path(endpoint_name: &str, instance_id: u64) -> String {
-    format!("{instance_id:x}/{endpoint_name}")
 }
 
 /// Shared TCP server that handles multiple endpoints on a single port
@@ -390,6 +383,15 @@ impl SharedTcpServer {
                     match accept_result {
                         Ok((stream, peer_addr)) => {
                             tracing::trace!("Accepted TCP connection from {peer_addr}");
+                            // The per-request ACK frame is small; with Nagle on it waits for
+                            // the client's delayed ACK of the previous frame (~40 ms).
+                            if let Err(e) = stream.set_nodelay(true) {
+                                tracing::warn!(
+                                    peer_addr = %peer_addr,
+                                    error = %e,
+                                    "Failed to set TCP_NODELAY on request-plane connection"
+                                );
+                            }
 
                             let handlers = self.handlers.clone();
                             let work_tx = self.work_tx.clone();
@@ -526,8 +528,6 @@ impl SharedTcpServer {
         engine_sem: Arc<Semaphore>,
         queue_capacity: usize,
     ) -> Result<()> {
-        use crate::pipeline::network::codec::{TcpRequestMessage, TcpResponseMessage};
-
         // Channel for sending responses to the write task (zero-copy Bytes)
         let (response_tx, response_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
 
@@ -623,8 +623,12 @@ impl SharedTcpServer {
                 "Received TCP request"
             );
 
-            // Look up handler (lock-free read with DashMap)
-            let handler = handlers.get(endpoint_path).map(|h| h.clone());
+            // Count admission before releasing the map guard: removal must not
+            // observe zero inflight while this request still holds the handler.
+            let handler = handlers.get(endpoint_path).map(|h| {
+                h.inflight.fetch_add(1, Ordering::SeqCst);
+                h.clone()
+            });
 
             let handler = match handler {
                 Some(h) => h,
@@ -642,8 +646,6 @@ impl SharedTcpServer {
                     continue;
                 }
             };
-
-            handler.inflight.fetch_add(1, Ordering::SeqCst);
 
             // Build work item
             // NOTE: payload is Bytes (Arc-counted), so cloning is extremely cheap
@@ -744,8 +746,13 @@ impl super::unified_server::RequestPlaneServer for SharedTcpServer {
         component_name: String,
         system_health: Arc<Mutex<SystemHealth>>,
     ) -> Result<()> {
+        let endpoint_id = EndpointId {
+            namespace: namespace.clone(),
+            component: component_name.clone(),
+            name: endpoint_name.clone(),
+        };
         self.register_endpoint(
-            instance_path(&endpoint_name, instance_id),
+            instance_path(&endpoint_id, instance_id),
             service_handler,
             instance_id,
             namespace,
@@ -757,8 +764,30 @@ impl super::unified_server::RequestPlaneServer for SharedTcpServer {
     }
 
     async fn unregister_endpoint(&self, endpoint_name: &str, instance_id: u64) -> Result<()> {
-        // Other instances in this process may serve the same endpoint name; remove only ours.
-        self.remove_handler(&instance_path(endpoint_name, instance_id), endpoint_name)
+        let path = {
+            let mut matches = self.handlers.iter().filter(|entry| {
+                entry.value().endpoint_name == endpoint_name
+                    && entry.value().instance_id == instance_id
+            });
+            let path = matches.next().map(|entry| entry.key().clone());
+            anyhow::ensure!(
+                matches.next().is_none(),
+                "Ambiguous endpoint {endpoint_name}/{instance_id:x}; use unregister_endpoint_instance"
+            );
+            path
+        };
+        if let Some(path) = path {
+            self.remove_handler(&path, endpoint_name).await;
+        }
+        Ok(())
+    }
+
+    async fn unregister_endpoint_instance(
+        &self,
+        endpoint_id: &EndpointId,
+        instance_id: u64,
+    ) -> Result<()> {
+        self.remove_handler(&instance_path(endpoint_id, instance_id), &endpoint_id.name)
             .await;
         Ok(())
     }
@@ -790,18 +819,12 @@ mod tests {
     use crate::pipeline::network::ingress::unified_server::RequestPlaneServer;
     use crate::tls_utils::test_certs::self_signed_pair;
     use async_trait::async_trait;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
-    use tokio::time::Instant;
 
     /// Mock handler that simulates slow request processing for testing
     struct SlowMockHandler {
-        /// Tracks if a request is currently being processed
-        request_in_flight: Arc<AtomicBool>,
         /// Notifies when request processing starts
         request_started: Arc<Notify>,
-        /// Notifies when request processing completes
-        request_completed: Arc<Notify>,
         /// Duration to simulate request processing
         processing_duration: Duration,
     }
@@ -809,9 +832,7 @@ mod tests {
     impl SlowMockHandler {
         fn new(processing_duration: Duration) -> Self {
             Self {
-                request_in_flight: Arc::new(AtomicBool::new(false)),
                 request_started: Arc::new(Notify::new()),
-                request_completed: Arc::new(Notify::new()),
                 processing_duration,
             }
         }
@@ -824,7 +845,6 @@ mod tests {
             _payload: Bytes,
             _request_id: Option<String>,
         ) -> Result<(), PipelineError> {
-            self.request_in_flight.store(true, Ordering::SeqCst);
             self.request_started.notify_one();
 
             tracing::debug!(
@@ -837,8 +857,6 @@ mod tests {
 
             tracing::debug!("SlowMockHandler: Request completed");
 
-            self.request_in_flight.store(false, Ordering::SeqCst);
-            self.request_completed.notify_one();
             Ok(())
         }
 
@@ -872,12 +890,6 @@ mod tests {
         // Create SharedTcpServer
         let server = SharedTcpServer::new(bind_addr, cancellation_token.clone()).unwrap();
 
-        // Create a handler that takes 1s to process requests
-        let handler = Arc::new(SlowMockHandler::new(Duration::from_secs(1)));
-        let request_started = handler.request_started.clone();
-        let request_completed = handler.request_completed.clone();
-        let request_in_flight = handler.request_in_flight.clone();
-
         // Register endpoint
         let endpoint_path = "test_endpoint".to_string();
         let system_health = ready_system_health();
@@ -885,7 +897,7 @@ mod tests {
         server
             .register_endpoint(
                 endpoint_path.clone(),
-                handler.clone() as Arc<dyn PushWorkHandler>,
+                Arc::new(SlowMockHandler::new(Duration::ZERO)),
                 1,
                 "test_namespace".to_string(),
                 "test_component".to_string(),
@@ -904,169 +916,168 @@ mod tests {
             .expect("Handler should be registered")
             .clone();
 
-        // Spawn a task that simulates an inflight request
-        let request_task = tokio::spawn({
-            let handler = handler.clone();
-            async move {
-                let payload = Bytes::from("test payload");
-                handler.handle_payload(payload, None).await
-            }
-        });
-
         // Increment inflight counter manually to simulate the request being tracked
         endpoint_handler.inflight.fetch_add(1, Ordering::SeqCst);
 
-        // Wait for request to start processing
-        tokio::select! {
-            _ = request_started.notified() => {
-                tracing::debug!("Request processing started");
-            }
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                panic!("Timeout waiting for request to start");
-            }
-        }
-
-        // Verify request is in flight
+        let unregister = server.unregister_endpoint("test_endpoint", 1);
+        tokio::pin!(unregister);
         assert!(
-            request_in_flight.load(Ordering::SeqCst),
-            "Request should be in flight"
-        );
-
-        // Now unregister the endpoint while request is inflight
-        let unregister_start = Instant::now();
-        tracing::debug!("Starting unregister_endpoint with inflight request");
-
-        // Spawn unregister in a separate task so we can monitor its behavior
-        let unregister_task = tokio::spawn({
-            let server = server.clone();
-            let endpoint_path = endpoint_path.clone();
-            async move {
-                server.remove_handler(&endpoint_path, "test_endpoint").await;
-                Instant::now()
-            }
-        });
-
-        // Give unregister a moment to remove handler and start waiting
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        // Verify that unregister_endpoint hasn't returned yet (it should be waiting)
-        assert!(
-            !unregister_task.is_finished(),
+            futures::poll!(unregister.as_mut()).is_pending(),
             "unregister_endpoint should still be waiting for inflight request"
         );
-
-        tracing::debug!("Verified unregister is waiting, now waiting for request to complete");
-
-        // Wait for the request to complete
-        tokio::select! {
-            _ = request_completed.notified() => {
-                tracing::debug!("Request completed");
-            }
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                panic!("Timeout waiting for request to complete");
-            }
-        }
 
         // Decrement inflight counter and notify (simulating what the real code does)
         endpoint_handler.inflight.fetch_sub(1, Ordering::SeqCst);
         endpoint_handler.notify.notify_one();
 
-        // Now wait for unregister to complete
-        let unregister_end = tokio::time::timeout(Duration::from_secs(2), unregister_task)
+        tokio::time::timeout(Duration::from_secs(2), unregister)
             .await
             .expect("unregister_endpoint should complete after inflight request finishes")
-            .expect("unregister task should not panic");
-
-        let unregister_duration = unregister_end - unregister_start;
-
-        tracing::debug!("unregister_endpoint completed in {:?}", unregister_duration);
-
-        // Verify unregister_endpoint waited for the inflight request
-        assert!(
-            unregister_duration >= Duration::from_secs(1),
-            "unregister_endpoint should have waited ~1s for inflight request, but only took {:?}",
-            unregister_duration
-        );
-
-        // Verify request completed successfully
-        assert!(
-            !request_in_flight.load(Ordering::SeqCst),
-            "Request should have completed"
-        );
-
-        // Wait for request task to finish
-        request_task
-            .await
-            .expect("Request task should complete")
-            .expect("Request should succeed");
+            .expect("unregister_endpoint should succeed");
 
         tracing::info!("Test passed: unregister_endpoint properly waited for inflight TCP request");
     }
 
-    async fn send_ack(client: &TcpRequestClient, addr: SocketAddr, path: &str) -> Bytes {
+    async fn send_ack(client: &TcpRequestClient, address: &str) -> Bytes {
         tokio::time::timeout(
             Duration::from_secs(5),
             client.send_request(
-                format!("{addr}/{path}"),
+                address.to_string(),
                 Bytes::from_static(b"payload"),
                 Headers::new(),
             ),
         )
         .await
-        .unwrap_or_else(|_| panic!("no ACK within 5s for {path}"))
+        .unwrap_or_else(|_| panic!("no ACK within 5s for {address}"))
         .expect("request-plane send should succeed")
     }
 
     #[tokio::test]
-    async fn unregister_endpoint_removes_only_the_callers_instance() {
-        crate::logging::init();
+    async fn unregister_endpoint_removes_only_the_matching_endpoint_instance() {
+        let endpoint = EndpointId {
+            namespace: "test_namespace".into(),
+            component: "test_component".into(),
+            name: "generate".into(),
+        };
+        let survivors = [
+            (endpoint.clone(), 0xb),
+            (
+                EndpointId {
+                    namespace: "other_namespace".into(),
+                    ..endpoint.clone()
+                },
+                0xa,
+            ),
+            (
+                EndpointId {
+                    component: "other_component".into(),
+                    ..endpoint.clone()
+                },
+                0xa,
+            ),
+        ];
 
-        let cancellation_token = CancellationToken::new();
-        let server =
-            SharedTcpServer::new("127.0.0.1:0".parse().unwrap(), cancellation_token.clone())
-                .unwrap();
-        let addr = server.clone().bind_and_start().await.unwrap();
+        let id = |namespace: &str, component: &str, name: &str| EndpointId {
+            namespace: namespace.into(),
+            component: component.into(),
+            name: name.into(),
+        };
+        let cases = survivors
+            .into_iter()
+            .map(|(survivor, instance_id)| (endpoint.clone(), survivor, instance_id))
+            .chain([
+                (id("a/b", "c", "d"), id("a", "b/c", "d"), 0xa),
+                (id("a", "b/c", "d"), id("a", "b", "c/d"), 0xa),
+                (id("a/b", "c", "d"), id("a%2Fb", "c", "d"), 0xa),
+            ]);
 
-        let system_health = ready_system_health();
-        let plane: &dyn RequestPlaneServer = server.as_ref();
-        let removed = Arc::new(SlowMockHandler::new(Duration::ZERO));
-        let survivor = Arc::new(SlowMockHandler::new(Duration::ZERO));
-        for (instance_id, handler) in [(0xa_u64, removed), (0xb_u64, survivor.clone())] {
+        for (endpoint, survivor_endpoint, survivor_id) in cases {
+            let cancel = CancellationToken::new();
+            let server =
+                SharedTcpServer::new("127.0.0.1:0".parse().unwrap(), cancel.clone()).unwrap();
+            let addr = server.clone().bind_and_start().await.unwrap();
+            let plane: &dyn RequestPlaneServer = server.as_ref();
+            let removed = Arc::new(SlowMockHandler::new(Duration::ZERO));
+            let survivor = Arc::new(SlowMockHandler::new(Duration::ZERO));
+            for (id, instance_id, handler) in [
+                (&endpoint, 0xa, removed.clone()),
+                (&survivor_endpoint, survivor_id, survivor.clone()),
+            ] {
+                plane
+                    .register_endpoint(
+                        id.name.clone(),
+                        handler,
+                        instance_id,
+                        id.namespace.clone(),
+                        id.component.clone(),
+                        ready_system_health(),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            if survivor_id == 0xa && survivor_endpoint.name == endpoint.name {
+                assert!(
+                    plane
+                        .unregister_endpoint(&endpoint.name, 0xa)
+                        .await
+                        .is_err()
+                );
+            }
+
+            // The second registration must not redirect requests for the first.
+            let client = TcpRequestClient::new().unwrap();
+            let removed_address = format!("{addr}/{}", instance_path(&endpoint, 0xa));
+            assert!(send_ack(&client, &removed_address).await.is_empty());
+            let delivered_to_removed = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::select! {
+                    _ = removed.request_started.notified() => true,
+                    _ = survivor.request_started.notified() => false,
+                }
+            })
+            .await
+            .expect("a registered handler should receive the request");
+            assert!(
+                delivered_to_removed,
+                "request redirected to {survivor_endpoint:?}/{survivor_id:x}"
+            );
+
+            // Removing one registration must preserve every distinct endpoint instance.
             plane
-                .register_endpoint(
-                    "generate".to_string(),
-                    handler as Arc<dyn PushWorkHandler>,
-                    instance_id,
-                    "test_namespace".to_string(),
-                    "test_component".to_string(),
-                    system_health.clone(),
-                )
+                .unregister_endpoint_instance(&endpoint, 0xa)
                 .await
                 .unwrap();
+            let address = format!("{addr}/{}", instance_path(&survivor_endpoint, survivor_id));
+            let ack = send_ack(&client, &address).await;
+            assert!(
+                ack.is_empty(),
+                "survivor {survivor_endpoint:?}/{survivor_id:x} rejected: {ack:?}"
+            );
+            tokio::time::timeout(Duration::from_secs(5), survivor.request_started.notified())
+                .await
+                .expect("surviving handler should receive the request");
+
+            let ack = send_ack(&client, &removed_address).await;
+            assert!(
+                ack.starts_with(crate::pipeline::network::ACK_UNAVAILABLE_PREFIX.as_bytes()),
+                "removed endpoint must reject new requests: {ack:?}"
+            );
+            // With one match left, the original API must still remove that registration.
+            plane
+                .unregister_endpoint(&survivor_endpoint.name, survivor_id)
+                .await
+                .unwrap();
+            assert!(
+                send_ack(&client, &address)
+                    .await
+                    .starts_with(crate::pipeline::network::ACK_UNAVAILABLE_PREFIX.as_bytes())
+            );
+            plane
+                .unregister_endpoint(&survivor_endpoint.name, survivor_id)
+                .await
+                .unwrap();
+            cancel.cancel();
         }
-
-        plane.unregister_endpoint("generate", 0xa).await.unwrap();
-
-        let client = TcpRequestClient::new().unwrap();
-
-        let ack = send_ack(&client, addr, "b/generate").await;
-        assert!(
-            ack.is_empty(),
-            "surviving instance should return the success ACK, got {:?}",
-            String::from_utf8_lossy(&ack)
-        );
-        tokio::time::timeout(Duration::from_secs(5), survivor.request_started.notified())
-            .await
-            .expect("surviving instance's handler should still receive requests");
-
-        let ack = send_ack(&client, addr, "a/generate").await;
-        assert!(
-            ack.starts_with(crate::pipeline::network::ACK_UNAVAILABLE_PREFIX.as_bytes()),
-            "removed instance should be rejected on the ACK, got {:?}",
-            String::from_utf8_lossy(&ack)
-        );
-
-        cancellation_token.cancel();
     }
 
     ///////////////////// TESTS FOR CONCURRENCY BOUNDING /////////////////////
@@ -1129,6 +1140,8 @@ mod tests {
     #[tokio::test]
     async fn test_worker_pool_bounds_concurrency() {
         crate::logging::init();
+
+        let permit_observations_before = WORK_HANDLER_PERMIT_WAIT_SECONDS.get_sample_count();
 
         // Use a small pool size for testing
         let pool_size = 3;
@@ -1200,6 +1213,11 @@ mod tests {
             0,
             "All requests should have completed"
         );
+        assert!(
+            WORK_HANDLER_PERMIT_WAIT_SECONDS.get_sample_count()
+                >= permit_observations_before + total_requests as u64,
+            "permit_wait histogram should record at least one sample per dispatched work item"
+        );
 
         tracing::info!(
             "Test passed: max concurrent {} <= pool size {}",
@@ -1208,66 +1226,6 @@ mod tests {
         );
 
         // Cleanup
-        cancellation_token.cancel();
-    }
-
-    #[tokio::test]
-    async fn test_worker_pool_metrics_are_observed() {
-        crate::logging::init();
-
-        // Monotonic histogram counters: safe to assert even with parallel tests
-        // moving the gauges.
-        let permit_observations_before = WORK_HANDLER_PERMIT_WAIT_SECONDS.get_sample_count();
-
-        let pool_size = 2;
-        let total_requests = 4;
-        let (work_tx, work_rx) = tokio::sync::mpsc::channel::<WorkItem>(total_requests);
-        let cancellation_token = CancellationToken::new();
-        SharedTcpServer::start_worker_pool(
-            Arc::new(Semaphore::new(pool_size)),
-            work_rx,
-            cancellation_token.clone(),
-        );
-
-        let handler = Arc::new(ConcurrencyTrackingHandler::new(Duration::from_millis(25)));
-        let inflight = Arc::new(AtomicU64::new(0));
-        let notify = Arc::new(Notify::new());
-
-        for i in 0..total_requests {
-            inflight.fetch_add(1, Ordering::SeqCst);
-            // Mirror the production read_loop's inc so handle_work_item's dec has a pair.
-            WORK_HANDLER_QUEUE_DEPTH.inc();
-            let work_item = WorkItem {
-                service_handler: handler.clone() as Arc<dyn PushWorkHandler>,
-                payload: Bytes::from(format!("request {}", i)),
-                headers: std::collections::HashMap::new(),
-                inflight: inflight.clone(),
-                notify: notify.clone(),
-                instance_id: 1,
-                namespace: "test".to_string(),
-                component_name: "test".to_string(),
-                endpoint_name: "test".to_string(),
-            };
-            work_tx.send(work_item).await.expect("send should succeed");
-        }
-
-        // Wait for all work to drain
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while inflight.load(Ordering::SeqCst) > 0 {
-                notify.notified().await;
-            }
-        })
-        .await
-        .expect("all requests should complete");
-
-        // permit_wait histogram is monotonic and records one sample per dispatched
-        // work item — reliable across parallel test threads.
-        assert!(
-            WORK_HANDLER_PERMIT_WAIT_SECONDS.get_sample_count()
-                >= permit_observations_before + total_requests as u64,
-            "permit_wait histogram should record at least one sample per dispatched work item"
-        );
-
         cancellation_token.cancel();
     }
 
@@ -1294,6 +1252,13 @@ mod tests {
 
     #[tokio::test]
     async fn new_no_tls_env_is_plaintext() {
+        if crate::test_utils::run_isolated(
+            concat!(module_path!(), "::new_no_tls_env_is_plaintext"),
+            &[],
+        ) {
+            return;
+        }
+
         let token = CancellationToken::new();
         temp_env::with_vars_unset(["DYN_TCP_TLS_CERT_PATH", "DYN_TCP_TLS_KEY_PATH"], || {
             let server =
@@ -1305,6 +1270,13 @@ mod tests {
 
     #[tokio::test]
     async fn new_partial_tls_config_errors() {
+        if crate::test_utils::run_isolated(
+            concat!(module_path!(), "::new_partial_tls_config_errors"),
+            &[],
+        ) {
+            return;
+        }
+
         let (cert, key) = self_signed_pair();
         let cert_str = cert.path().to_str().unwrap();
         let key_str = key.path().to_str().unwrap();
@@ -1338,6 +1310,13 @@ mod tests {
 
     #[tokio::test]
     async fn new_both_paths_enables_tls() {
+        if crate::test_utils::run_isolated(
+            concat!(module_path!(), "::new_both_paths_enables_tls"),
+            &[],
+        ) {
+            return;
+        }
+
         let (cert, key) = self_signed_pair();
         let token = CancellationToken::new();
         temp_env::with_vars(

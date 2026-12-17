@@ -9,24 +9,37 @@ Entry point for the GlobalPlanner component.
 Usage:
     DYN_NAMESPACE=global-infra python -m dynamo.global_planner
 
-With authorization:
+From a config file:
     DYN_NAMESPACE=global-infra python -m dynamo.global_planner \\
-        --managed-namespaces app-ns-1 app-ns-2
+        --config /etc/global-planner/config.yaml
 """
 
 import asyncio
 import logging
 import os
+import signal
+from typing import Any
 
 from pydantic import BaseModel
 
-from dynamo.global_planner.argparse_config import create_global_planner_parser
+from dynamo.global_planner.argparse_config import (
+    create_global_planner_parser,
+    resolve_config,
+)
+from dynamo.global_planner.config import GlobalPlannerConfig
+from dynamo.global_planner.managed_controller import ManagedAllocationController
+from dynamo.global_planner.managed_handler import ManagedRequestHandler
+from dynamo.global_planner.managed_kubernetes import ManagedKubernetesCapacity
 from dynamo.global_planner.scale_handler import ScaleRequestHandler
 from dynamo.runtime import DistributedRuntime, dynamo_worker
 from dynamo.runtime.logging import configure_dynamo_logging
 
 configure_dynamo_logging()
 logger = logging.getLogger(__name__)
+
+# How long the endpoints get to drain after a stop signal; well inside the
+# 60 s termination grace period of an operator-created pod.
+_SERVE_STOP_TIMEOUT_S = 10.0
 
 
 class HealthCheckRequest(BaseModel):
@@ -36,7 +49,7 @@ class HealthCheckRequest(BaseModel):
 
 
 @dynamo_worker()
-async def main(runtime: DistributedRuntime, args):
+async def main(runtime: DistributedRuntime, config: GlobalPlannerConfig):
     """Initialize and run GlobalPlanner.
 
     The GlobalPlanner is a centralized scaling service that:
@@ -47,7 +60,7 @@ async def main(runtime: DistributedRuntime, args):
 
     Args:
         runtime: Dynamo runtime instance
-        args: Parsed command-line arguments
+        config: Validated GlobalPlanner configuration
     """
     # Get Dynamo namespace from environment variable
     namespace = os.environ.get("DYN_NAMESPACE")
@@ -61,52 +74,41 @@ async def main(runtime: DistributedRuntime, args):
     logger.info("Starting GlobalPlanner")
     logger.info("=" * 60)
     logger.info(f"Namespace: {namespace}")
-    logger.info(f"Environment: {args.environment}")
-
-    if args.managed_namespaces:
-        logger.info("Authorization: ENABLED")
-        logger.info(f"Authorized namespaces: {args.managed_namespaces}")
-    else:
-        logger.info("Authorization: DISABLED (accepting all namespaces)")
-
-    if args.no_operation:
-        logger.info(
-            "No-operation mode: ENABLED (scale requests will be logged, not executed)"
-        )
-    else:
-        logger.info("No-operation mode: DISABLED")
-
-    if args.max_total_gpus >= 0:
-        logger.info(f"Max total GPUs: {args.max_total_gpus}")
-    else:
-        logger.info("Max total GPUs: UNLIMITED")
-
-    if args.min_total_gpus >= 0:
-        logger.info(f"Min total GPUs: {args.min_total_gpus}")
-    else:
-        logger.info("Min total GPUs: DISABLED")
-
-    # Intent cache TTL governs pair freshness for BOTH floor and ceiling
-    # pairing, so log it whenever either bound is active.
-    if args.min_total_gpus >= 0 or args.max_total_gpus >= 0:
-        logger.info(f"Intent cache TTL seconds: {args.intent_cache_ttl_seconds}")
-
+    config.log_summary()
     logger.info("=" * 60)
 
     # Get K8s namespace (where GlobalPlanner pod is running)
     k8s_namespace = os.environ.get("POD_NAMESPACE", "default")
     logger.info(f"Running in Kubernetes namespace: {k8s_namespace}")
 
-    # Create scale request handler
-    handler = ScaleRequestHandler(
-        runtime=runtime,
-        managed_namespaces=args.managed_namespaces,
-        k8s_namespace=k8s_namespace,
-        no_operation=args.no_operation,
-        max_total_gpus=args.max_total_gpus,
-        min_total_gpus=args.min_total_gpus,
-        intent_cache_ttl_seconds=args.intent_cache_ttl_seconds,
-    )
+    # Create the scale request handler: managed allocation is opt-in.
+    managed = config.managed_allocation
+    controller: ManagedAllocationController | None = None
+    handler: ManagedRequestHandler | ScaleRequestHandler
+    if managed is not None:
+        controller = ManagedAllocationController(
+            managed.policy,
+            ManagedKubernetesCapacity(managed.policy, k8s_namespace),
+            poll_interval_seconds=managed.poll_interval_seconds,
+            operation_timeout_seconds=managed.operation_timeout_seconds,
+        )
+        handler = managed_handler = ManagedRequestHandler(managed, controller)
+        authorized_namespaces: list[str] | str = list(
+            managed.caller_namespaces.values()
+        )
+    else:
+        authorized_namespaces = config.managed_namespaces or "all"
+        handler = ScaleRequestHandler(
+            runtime=runtime,
+            managed_namespaces=config.managed_namespaces,
+            k8s_namespace=k8s_namespace,
+            no_operation=config.no_operation,
+            max_total_gpus=config.max_total_gpus,
+            min_total_gpus=config.min_total_gpus,
+            intent_cache_ttl_seconds=config.intent_cache_ttl_seconds,
+            priority_config=config.priority,
+            gpu_cost_config=config.gpu_cost,
+        )
 
     logger.info("Serving endpoints...")
     scale_endpoint = runtime.endpoint(f"{namespace}.GlobalPlanner.scale_request")
@@ -118,11 +120,15 @@ async def main(runtime: DistributedRuntime, args):
             "status": "healthy",
             "component": "GlobalPlanner",
             "namespace": namespace,
-            "managed_namespaces": args.managed_namespaces or "all",
+            "managed_namespaces": authorized_namespaces,
+            "allocation_phase": controller.phase.value if controller else "legacy",
+            "allocation_reason": controller.reason if controller else None,
         }
 
     logger.info("  ✓ scale_request - Receives scaling requests from Planners")
     logger.info("  ✓ health - Health check endpoint")
+    if controller is not None:
+        logger.info("  ✓ allocation_status - Managed allocation status")
     logger.info("=" * 60)
     logger.info("GlobalPlanner is ready and waiting for scale requests")
     logger.info("=" * 60)
@@ -138,16 +144,97 @@ async def main(runtime: DistributedRuntime, args):
     # health-check target so system_health flips to Ready once the endpoint
     # is live. The payload shape matches HealthCheckRequest so if canary
     # probing is ever enabled it can deserialize cleanly.
-    await asyncio.gather(
+    operations = [
         scale_endpoint.serve_endpoint(handler.scale_request),
         health_endpoint.serve_endpoint(
             health_check,
             health_check_payload={"text": "health"},
         ),
-    )
+    ]
+    if controller is not None:
+        status_endpoint = runtime.endpoint(
+            f"{namespace}.GlobalPlanner.allocation_status"
+        )
+        operations.extend(
+            [
+                status_endpoint.serve_endpoint(managed_handler.allocation_status),
+                controller.run(),
+            ]
+        )
+    # Cancel the remaining operations when any one fails, so a stopped
+    # controller never leaves endpoints accepting demand it cannot serve.
+    tasks = [asyncio.ensure_future(operation) for operation in operations]
+    # controller.run() is the last operation; the rest serve endpoints.
+    controller_task = tasks[-1] if controller is not None else None
+    serve_tasks = [task for task in tasks if task is not controller_task]
+
+    # Nothing else in the process handles SIGTERM, and as container PID 1 a
+    # signal without a handler is dropped, so the pod would run until SIGKILL.
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    installed: list[signal.Signals] = []
+
+    def on_signal(sig: signal.Signals) -> None:
+        if stop.is_set():
+            return  # a second signal must not interrupt the shutdown
+        logger.info("%s received; stopping GlobalPlanner", sig.name)
+        stop.set()
+        # Cancel here, not after main wakes: a controller wakeup that is
+        # already queued would otherwise start a new scaling operation.
+        if controller_task is not None:
+            controller_task.cancel()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, on_signal, sig)
+            installed.append(sig)
+        except (NotImplementedError, RuntimeError, ValueError) as exc:
+            # No signal handlers on this platform or off the main thread.
+            logger.warning(
+                "Cannot install a GlobalPlanner %s handler: %s", sig.name, exc
+            )
+
+    operations_done = asyncio.gather(*tasks)
+    stop_requested = asyncio.ensure_future(stop.wait())
+    waiters: set[asyncio.Future[Any]] = {operations_done, stop_requested}
+    try:
+        await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        # The signal cancels the controller, which also ends operations_done.
+        if not stop.is_set():
+            await operations_done
+            return
+        # Let the controller stop before the endpoints; an in-flight
+        # Kubernetes call is bounded by its HTTP timeout.
+        if controller_task is not None:
+            await asyncio.wait([controller_task])
+        runtime.shutdown()
+        _, pending = await asyncio.wait(serve_tasks, timeout=_SERVE_STOP_TIMEOUT_S)
+        if pending:
+            logger.warning(
+                "GlobalPlanner endpoints did not stop within %.0f s; cancelling",
+                _SERVE_STOP_TIMEOUT_S,
+            )
+        # A failure during the stop must still fail the process.
+        for task in tasks:
+            if task.done() and not task.cancelled():
+                error = task.exception()
+                if error is not None:
+                    raise error
+        logger.info("GlobalPlanner stopped")
+    finally:
+        stop_requested.cancel()
+        operations_done.cancel()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        # After a signal, cancelling the controller ends the gather with
+        # CancelledError; mark it retrieved so asyncio does not log it.
+        if operations_done.done() and not operations_done.cancelled():
+            operations_done.exception()
+        for sig in installed:
+            loop.remove_signal_handler(sig)
 
 
 if __name__ == "__main__":
     parser = create_global_planner_parser()
-    args = parser.parse_args()
-    asyncio.run(main(args))
+    asyncio.run(main(resolve_config(parser.parse_args())))

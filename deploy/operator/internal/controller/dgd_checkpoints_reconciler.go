@@ -21,8 +21,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 
+	podcontract "github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/imdario/mergo"
 	corev1 "k8s.io/api/core/v1"
@@ -42,13 +44,17 @@ import (
 	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/checkpoint"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	disaggregatedset "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/disaggregatedset"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/discovery"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dra"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/gms"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/semanticenv"
 )
 
 // dgdCheckpointsResult is the cohesive output consumed by later workload
@@ -116,52 +122,49 @@ func (r *dgdCheckpointsReconciler) Reconcile(
 			startupPolicy = nvidiacomv1alpha1.CheckpointStartupPolicyImmediate
 		}
 
-		// Derive the compatibility identity expected by captured and restored workers.
-		workerHash, err := checkpointWorkerHashForComponent(dgd, componentName)
-		if err != nil {
-			return dgdCheckpointsResult{}, fmt.Errorf("failed to compute checkpoint worker hash for component %s: %w", componentName, err)
-		}
-		workerComponent := dynamo.IsWorkerComponent(string(component.ComponentType))
-		var expectedWorkerHash *string
-		if workerComponent {
-			expectedWorkerHash = &workerHash
-		}
-
 		var info *checkpoint.CheckpointInfo
-		if workerComponent && workerHash == "" {
-			// Grove records the active worker generation after synchronizing its
-			// first PodCliqueSet. Do not capture or resolve a generation-less
-			// worker while that durable identity is still being initialized.
-			logger.Info("Waiting for active worker hash before checkpoint reconciliation", "component", componentName)
-			info = &checkpoint.CheckpointInfo{
-				Enabled:        true,
-				CheckpointName: checkpointName,
-				StartupPolicy:  startupPolicy,
+		var err error
+		if !hasCheckpointRef {
+			// The rollout hash remains the automatic-capture generation key. It is
+			// deliberately separate from the portable snapshot compatibility hash.
+			workerHash, hashErr := checkpointWorkerHashForComponent(dgd, componentName)
+			if hashErr != nil {
+				return dgdCheckpointsResult{}, fmt.Errorf("failed to compute checkpoint worker hash for component %s: %w", componentName, hashErr)
 			}
-			if hasCheckpointRef {
-				// Explicit restore must remain fail-closed while compatibility
-				// identity is unavailable, even when Immediate was requested.
-				info.StartupPolicy = nvidiacomv1alpha1.CheckpointStartupPolicyWaitForCheckpoint
+			workerComponent := dynamo.IsWorkerComponent(string(component.ComponentType))
+			if workerComponent && workerHash == "" {
+				// Grove records the active worker generation after synchronizing its
+				// first PodCliqueSet. Do not capture or resolve a generation-less
+				// worker while that durable identity is still being initialized.
+				logger.Info("Waiting for active worker hash before checkpoint reconciliation", "component", componentName)
+				info = &checkpoint.CheckpointInfo{
+					Enabled:          true,
+					CheckpointName:   checkpointName,
+					StartupPolicy:    startupPolicy,
+					AutomaticCapture: true,
+				}
 			} else {
-				info.AutomaticCapture = true
+				info, err = r.reconcileAutomaticSnapshotJob(
+					ctx,
+					dgd,
+					componentName,
+					component,
+					workerHash,
+					startupPolicy,
+				)
 			}
-		} else if !hasCheckpointRef {
-			info, err = r.reconcileAutomaticSnapshotJob(
-				ctx,
-				dgd,
-				componentName,
-				component,
-				workerHash,
-				startupPolicy,
-			)
 		} else {
+			compatibilityHash, hashErr := r.snapshotCompatibilityHashForComponent(dgd, componentName, component)
+			if hashErr != nil {
+				return dgdCheckpointsResult{}, fmt.Errorf("failed to compute snapshot compatibility hash for component %s: %w", componentName, hashErr)
+			}
 			// Resolve explicit references against the standalone PodSnapshot API.
 			info, err = checkpoint.ResolvePodSnapshotForService(
 				ctx,
 				r.Client,
 				dgd.Namespace,
 				alphaCheckpointConfig,
-				expectedWorkerHash,
+				compatibilityHash,
 				checkpoint.ExplicitPodSnapshotUse(),
 			)
 		}
@@ -202,6 +205,81 @@ func (r *dgdCheckpointsReconciler) Reconcile(
 	return result, nil
 }
 
+// servingPathFrameworkForComponent resolves the framework the component's
+// serving rendering path uses, derived from the durable workload provider.
+func servingPathFrameworkForComponent(
+	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
+	component *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
+	graphBackendFramework string,
+) string {
+	provider := dgd.Annotations[consts.KubeAnnotationWorkloadProvider]
+	var dsSelection map[string]string
+	if provider == consts.WorkloadProviderDisaggregatedSet {
+		selection, _ := disaggregatedset.Select(dgd)
+		dsSelection = selection.ComponentToRole
+	}
+	return dynamo.ServingPathBackendFramework(
+		dgd, component, graphBackendFramework, provider == consts.WorkloadProviderGrove, dsSelection,
+	)
+}
+
+// checkpointBackendFramework resolves the component's engine as its serving
+// rendering path does, so snapshot jobs agree with the rendered workload.
+func checkpointBackendFramework(
+	dynamoDeployment *nvidiacomv1beta1.DynamoGraphDeployment,
+	component *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
+) (dynamo.BackendFramework, error) {
+	graphBackendFramework, err := dynamo.BackendFrameworkForGeneratedDCDs(dynamoDeployment)
+	if err != nil {
+		return "", err
+	}
+	return dynamo.DetermineBackendFrameworkForComponent(
+		component,
+		servingPathFrameworkForComponent(dynamoDeployment, component, graphBackendFramework),
+	)
+}
+
+func (r *dgdCheckpointsReconciler) snapshotCompatibilityHashForComponent(
+	dynamoDeployment *nvidiacomv1beta1.DynamoGraphDeployment,
+	componentName string,
+	component *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
+) (string, error) {
+	backendFramework, err := checkpointBackendFramework(dynamoDeployment, component)
+	if err != nil {
+		return "", fmt.Errorf("determine backend framework: %w", err)
+	}
+	if backendFramework == "" || backendFramework == dynamo.BackendFrameworkNoop {
+		return "", fmt.Errorf("backend framework could not be determined; set spec.backendFramework or use a recognizable worker command")
+	}
+	podTemplate, err := r.buildCheckpointJobPodTemplate(
+		dynamoDeployment,
+		component,
+		componentName,
+		backendFramework,
+	)
+	if err != nil {
+		return "", fmt.Errorf("build compatibility pod template: %w", err)
+	}
+	targetContainerName := consts.MainContainerName
+	if checkpointConfig := dynamo.GetCheckpoint(component); checkpointConfig != nil && checkpointConfig.TargetContainerName != "" {
+		targetContainerName = checkpointConfig.TargetContainerName
+	}
+	gmsMode, gmsDeviceClassName, err := snapshotGMSCompatibility(
+		gms.ToAlphaSpec(dynamo.GetGPUMemoryService(component)),
+	)
+	if err != nil {
+		return "", err
+	}
+	return checkpoint.ComputeSnapshotCompatibilityHash(
+		&podTemplate,
+		targetContainerName,
+		string(backendFramework),
+		gmsMode,
+		gmsDeviceClassName,
+		compatibility.OrderedEnvironmentVariables.Enabled(dynamoDeployment.Annotations),
+	)
+}
+
 // reconcileAutomaticSnapshotJob converges one DGD-managed automatic capture
 // and returns the restore observation consumed by workload rendering.
 //
@@ -219,15 +297,7 @@ func (r *dgdCheckpointsReconciler) reconcileAutomaticSnapshotJob(
 		return nil, fmt.Errorf("checkpoint config is required")
 	}
 
-	checkpointID := checkpoint.DGDCheckpointID(
-		dynamoDeployment.Namespace,
-		dynamoDeployment.Name,
-		string(dynamoDeployment.UID),
-		componentName,
-		workerHash,
-	)
-
-	backendFramework, err := dynamo.BackendFrameworkForComponent(component, dynamoDeployment)
+	backendFramework, err := checkpointBackendFramework(dynamoDeployment, component)
 	if err != nil {
 		return nil, fmt.Errorf("failed to determine backend framework for component %s: %w", componentName, err)
 	}
@@ -273,6 +343,30 @@ func (r *dgdCheckpointsReconciler) reconcileAutomaticSnapshotJob(
 			gmsSpec.ExtraClientContainers = append([]string(nil), checkpointConfig.Job.GMSClientContainers...)
 		}
 	}
+	gmsMode, gmsDeviceClassName, err := snapshotGMSCompatibility(gmsSpec)
+	if err != nil {
+		return nil, err
+	}
+	compatibilityHash, err := checkpoint.ComputeSnapshotCompatibilityHash(
+		&podTemplate,
+		targetContainerName,
+		string(backendFramework),
+		gmsMode,
+		gmsDeviceClassName,
+		compatibility.OrderedEnvironmentVariables.Enabled(dynamoDeployment.Annotations),
+	)
+	if err != nil {
+		return nil, err
+	}
+	checkpointID := checkpoint.DGDCheckpointID(
+		dynamoDeployment.Namespace,
+		dynamoDeployment.Name,
+		string(dynamoDeployment.UID),
+		componentName,
+		workerHash,
+		compatibilityHash,
+		consts.SnapshotCompatibilityVersion,
+	)
 	var checkpointGMSClaimTemplateName string
 	if gmsSpec != nil && gmsSpec.Enabled {
 		checkpointGMSClaimTemplateName = checkpointGMSResourceClaimTemplateName(checkpointID)
@@ -280,16 +374,12 @@ func (r *dgdCheckpointsReconciler) reconcileAutomaticSnapshotJob(
 		if err != nil {
 			return nil, fmt.Errorf("invalid GPU resource requirements for GMS checkpoint %s/%s: %w", dynamoDeployment.Name, componentName, err)
 		}
-		checkpointGMSDeviceClassName := gmsSpec.DeviceClassName
-		if checkpointGMSDeviceClassName == "" {
-			checkpointGMSDeviceClassName = dra.DefaultDeviceClassName
-		}
 		if err := r.syncCheckpointGMSResourceClaimTemplate(
 			ctx,
 			dynamoDeployment,
 			checkpointGMSClaimTemplateName,
 			checkpointGMSGPUCount,
-			checkpointGMSDeviceClassName,
+			gmsDeviceClassName,
 		); err != nil {
 			return nil, err
 		}
@@ -307,11 +397,6 @@ func (r *dgdCheckpointsReconciler) reconcileAutomaticSnapshotJob(
 		deletionPolicy = nvidiacomv1alpha1.CheckpointDeletionPolicyDelete
 	}
 
-	gmsMode, err := automaticSnapshotGMSMode(gmsSpec)
-	if err != nil {
-		return nil, err
-	}
-
 	// SnapshotJob owns the one-shot capture state machine while Dynamo supplies
 	// the rendered workload and compatibility metadata.
 	desired := buildAutomaticSnapshotJob(
@@ -319,6 +404,7 @@ func (r *dgdCheckpointsReconciler) reconcileAutomaticSnapshotJob(
 		componentName,
 		checkpointID,
 		workerHash,
+		compatibilityHash,
 		podTemplate,
 		targetContainerName,
 		deletionPolicy,
@@ -342,15 +428,11 @@ func (r *dgdCheckpointsReconciler) reconcileAutomaticSnapshotJob(
 		return nil, err
 	}
 
-	var expectedWorkerHash *string
-	if dynamo.IsWorkerComponent(string(component.ComponentType)) {
-		expectedWorkerHash = &workerHash
-	}
 	return r.resolveAutomaticSnapshotJob(
 		ctx,
 		snapshotJob,
 		dynamo.ToAlphaCheckpointConfig(checkpointConfig),
-		expectedWorkerHash,
+		compatibilityHash,
 		startupPolicy,
 	)
 }
@@ -362,6 +444,7 @@ func buildAutomaticSnapshotJob(
 	componentName string,
 	checkpointID string,
 	workerHash string,
+	compatibilityHash string,
 	podTemplate corev1.PodTemplateSpec,
 	targetContainerName string,
 	deletionPolicy nvidiacomv1alpha1.CheckpointDeletionPolicy,
@@ -384,32 +467,26 @@ func buildAutomaticSnapshotJob(
 	// The generated PodSnapshot carries both lifecycle identity and immutable
 	// restore compatibility metadata; Snapshot owns its runtime fields.
 	snapshotLabels := make(map[string]string, len(labels))
-	for key, value := range labels {
-		snapshotLabels[key] = value
-	}
+	maps.Copy(snapshotLabels, labels)
 	snapshotAnnotations := map[string]string{
 		consts.CheckpointAutoAnnotation:               consts.KubeLabelValueTrue,
 		consts.CheckpointDeletionPolicyAnnotation:     string(deletionPolicy),
 		consts.CheckpointOwnerUIDAnnotation:           string(dgd.UID),
 		consts.SnapshotCompatibilityVersionAnnotation: consts.SnapshotCompatibilityVersion,
-		consts.SnapshotWorkerHashAnnotation:           workerHash,
+		consts.SnapshotCompatibilityHashAnnotation:    compatibilityHash,
 		consts.SnapshotGMSModeAnnotation:              gmsMode,
 	}
 
 	return &snapshotv1alpha1.SnapshotJob{
-		TypeMeta: metav1.TypeMeta{
-			APIVersion: snapshotv1alpha1.GroupVersion.String(),
-			Kind:       "SnapshotJob",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        name,
-			Namespace:   dgd.Namespace,
-			Labels:      labels,
-			Annotations: annotations,
-		},
+		APIVersion:  snapshotv1alpha1.GroupVersion.String(),
+		Kind:        "SnapshotJob",
+		Name:        name,
+		Namespace:   dgd.Namespace,
+		Labels:      labels,
+		Annotations: annotations,
 		Spec: snapshotv1alpha1.SnapshotJobSpec{
 			PodTemplate:           podTemplate,
-			ActiveDeadlineSeconds: ptr.To(automaticSnapshotActiveDeadlineSeconds),
+			ActiveDeadlineSeconds: new(automaticSnapshotActiveDeadlineSeconds),
 			PodSnapshotTemplate: snapshotv1alpha1.PodSnapshotTemplate{
 				Metadata: &snapshotv1alpha1.PodSnapshotTemplateMetadata{
 					Labels:      snapshotLabels,
@@ -451,10 +528,9 @@ func (r *dgdCheckpointsReconciler) syncAutomaticSnapshotJob(
 		return created, nil
 	}
 
-	// A deterministic name may be reused only by this graph incarnation.
-	// Capture inputs that participate in the worker hash select a new name;
-	// inputs outside that hash intentionally preserve the existing one-shot job,
-	// matching the previous automatic-capture invalidation contract.
+	// A deterministic name may be reused only by this graph incarnation and
+	// compatibility contract. Capture inputs covered by either the worker hash
+	// or compatibility hash select a fresh immutable one-shot job.
 	if existing.Annotations[consts.CheckpointAutoAnnotation] != consts.KubeLabelValueTrue ||
 		existing.Annotations[consts.CheckpointOwnerUIDAnnotation] != string(dgd.UID) {
 		return nil, fmt.Errorf("SnapshotJob %s already exists and is not managed by DGD uid %q", key, dgd.UID)
@@ -468,15 +544,11 @@ func (r *dgdCheckpointsReconciler) syncAutomaticSnapshotJob(
 	if updated.Labels == nil {
 		updated.Labels = map[string]string{}
 	}
-	for key, value := range desired.Labels {
-		updated.Labels[key] = value
-	}
+	maps.Copy(updated.Labels, desired.Labels)
 	if updated.Annotations == nil {
 		updated.Annotations = map[string]string{}
 	}
-	for key, value := range desired.Annotations {
-		updated.Annotations[key] = value
-	}
+	maps.Copy(updated.Annotations, desired.Annotations)
 	if deletionPolicy == nvidiacomv1alpha1.CheckpointDeletionPolicyDelete {
 		if err := controllerutil.SetControllerReference(dgd, updated, r.Scheme()); err != nil {
 			return nil, fmt.Errorf("set DGD owner on automatic SnapshotJob %s: %w", key, err)
@@ -550,14 +622,15 @@ func (r *dgdCheckpointsReconciler) resolveAutomaticSnapshotJob(
 	ctx context.Context,
 	snapshotJob *snapshotv1alpha1.SnapshotJob,
 	config *nvidiacomv1alpha1.ServiceCheckpointConfig,
-	expectedWorkerHash *string,
+	expectedCompatibilityHash string,
 	startupPolicy nvidiacomv1alpha1.CheckpointStartupPolicy,
 ) (*checkpoint.CheckpointInfo, error) {
 	info := &checkpoint.CheckpointInfo{
-		Enabled:          true,
-		AutomaticCapture: true,
-		CheckpointName:   snapshotJob.Status.PodSnapshotName,
-		StartupPolicy:    startupPolicy,
+		Enabled:                   true,
+		AutomaticCapture:          true,
+		CheckpointName:            snapshotJob.Status.PodSnapshotName,
+		StartupPolicy:             startupPolicy,
+		SnapshotCompatibilityHash: expectedCompatibilityHash,
 	}
 	if snapshotv1alpha1.IsSnapshotJobFailed(snapshotJob) {
 		failed := meta.FindStatusCondition(snapshotJob.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionFailed)
@@ -586,13 +659,13 @@ func (r *dgdCheckpointsReconciler) resolveAutomaticSnapshotJob(
 	// Completion, not capture alone, is the restore boundary because helper
 	// containers such as the GMS saver may still be persisting state.
 	refConfig := config.DeepCopy()
-	refConfig.CheckpointRef = ptr.To(snapshotJob.Status.PodSnapshotName)
+	refConfig.CheckpointRef = new(snapshotJob.Status.PodSnapshotName)
 	resolved, err := checkpoint.ResolvePodSnapshotForService(
 		ctx,
 		r.Client,
 		snapshotJob.Namespace,
 		refConfig,
-		expectedWorkerHash,
+		expectedCompatibilityHash,
 		checkpoint.ManagedPodSnapshotUse(types.UID(snapshotJob.Annotations[consts.CheckpointOwnerUIDAnnotation])),
 	)
 	if apierrors.IsNotFound(err) {
@@ -619,15 +692,21 @@ func (r *dgdCheckpointsReconciler) resolveAutomaticSnapshotJob(
 	return resolved, nil
 }
 
-func automaticSnapshotGMSMode(spec *nvidiacomv1alpha1.GPUMemoryServiceSpec) (string, error) {
+func snapshotGMSCompatibility(
+	spec *nvidiacomv1alpha1.GPUMemoryServiceSpec,
+) (string, string, error) {
 	if spec == nil || !spec.Enabled {
-		return consts.SnapshotGMSModeDisabled, nil
+		return consts.SnapshotGMSModeDisabled, "", nil
+	}
+	deviceClassName := spec.DeviceClassName
+	if deviceClassName == "" {
+		deviceClassName = dra.DefaultDeviceClassName
 	}
 	switch spec.Mode {
 	case "", nvidiacomv1alpha1.GMSModeIntraPod:
-		return string(nvidiacomv1alpha1.GMSModeIntraPod), nil
+		return string(nvidiacomv1alpha1.GMSModeIntraPod), deviceClassName, nil
 	default:
-		return "", fmt.Errorf("automatic SnapshotJob has unsupported gpuMemoryService mode %q", spec.Mode)
+		return "", "", fmt.Errorf("snapshot has unsupported gpuMemoryService mode %q", spec.Mode)
 	}
 }
 
@@ -696,6 +775,7 @@ func (r *dgdCheckpointsReconciler) adoptCheckpointGMSResourceClaimTemplate(
 	return nil
 }
 
+// prepareCheckpointGMSPodTemplate requires non-nil podTemplate and gmsSpec.
 func prepareCheckpointGMSPodTemplate(
 	podTemplate *corev1.PodTemplateSpec,
 	targetContainerName string,
@@ -719,7 +799,7 @@ func prepareCheckpointGMSPodTemplate(
 			return fmt.Errorf("gpuMemoryService client container %q: %w", clientContainerName, err)
 		}
 	}
-	ensureCheckpointGMSPodClaim(&podTemplate.Spec, checkpointGMSResourceClaimTemplateName(checkpointID))
+	dra.ApplyPodClaim(&podTemplate.Spec, checkpointGMSResourceClaimTemplateName(checkpointID))
 	checkpoint.EnsureIntraPodGPUMemoryService(
 		&podTemplate.Spec,
 		[]*corev1.Container{targetContainer},
@@ -727,36 +807,6 @@ func prepareCheckpointGMSPodTemplate(
 		true,
 	)
 	return nil
-}
-
-func ensureCheckpointGMSPodClaim(podSpec *corev1.PodSpec, claimTemplateName string) {
-	foundToleration := false
-	for i := range podSpec.Tolerations {
-		toleration := podSpec.Tolerations[i]
-		if toleration.Key == consts.KubeResourceGPUNvidia && toleration.Effect == corev1.TaintEffectNoSchedule {
-			foundToleration = true
-			break
-		}
-	}
-	if !foundToleration {
-		podSpec.Tolerations = append(podSpec.Tolerations, corev1.Toleration{
-			Key:      consts.KubeResourceGPUNvidia,
-			Operator: corev1.TolerationOpExists,
-			Effect:   corev1.TaintEffectNoSchedule,
-		})
-	}
-
-	podClaim := corev1.PodResourceClaim{
-		Name:                      dra.ClaimName,
-		ResourceClaimTemplateName: &claimTemplateName,
-	}
-	for i := range podSpec.ResourceClaims {
-		if podSpec.ResourceClaims[i].Name == dra.ClaimName {
-			podSpec.ResourceClaims[i] = podClaim
-			return
-		}
-	}
-	podSpec.ResourceClaims = append(podSpec.ResourceClaims, podClaim)
 }
 
 func (r *dgdCheckpointsReconciler) deleteAutoCheckpointsForDGD(
@@ -935,18 +985,44 @@ func (r *dgdCheckpointsReconciler) buildCheckpointJobPodTemplate(
 		targetContainerName = checkpointConfig.TargetContainerName
 	}
 
-	// Create a copy of the component spec stripped of features that buildCheckpointJob
+	// Checkpoint jobs preserve the legacy leader/common template semantics. They
+	// materialize one engine process, not a separate multinode worker role.
+	componentForJob := component.DeepCopy()
+	if dynamo.HasRolePodTemplates(component) {
+		var err error
+		componentForJob, err = dynamo.EffectiveComponentForRole(component, dynamo.RoleLeader)
+		if err != nil {
+			return corev1.PodTemplateSpec{}, fmt.Errorf("resolve checkpoint leader template: %w", err)
+		}
+	}
+
+	// Strip features that buildCheckpointJob
 	// or the checkpoint controller handle independently. GenerateBasePodSpec would
 	// otherwise apply DGD-specific transforms (DRA claims, GMS server sidecar,
 	// frontend sidecar, failover transforms) that conflict with the checkpoint path's
 	// own setup.
-	componentForJob := component.DeepCopy()
 	componentForJob.Experimental = nil
 	componentForJob.FrontendSidecar = nil
 
+	// Retain job overrides as a fourth user layer before final composition.
+	var jobEnvironment map[string]semanticenv.Layer
+	if config := dynamo.GetCheckpoint(component); config != nil && config.Job != nil && config.Job.PodTemplate != nil {
+		jobEnvironment = make(map[string]semanticenv.Layer)
+		for _, container := range config.Job.PodTemplate.Spec.Containers {
+			// Other regular containers are discarded, then job-only sidecars are added fresh.
+			if container.Name != targetContainerName {
+				continue
+			}
+			jobEnvironment[container.Name] = semanticenv.Layer{
+				Source: "experimental.checkpoint.job.podTemplate.spec.containers[name=" + container.Name + "].env",
+				Env:    container.Env,
+			}
+		}
+	}
+
 	// Use the normal DGD path so graph-level defaults such as spec.env,
 	// annotations, labels, and pod-template metadata are applied consistently.
-	podSpec, err := dynamo.GeneratePodSpecForComponent(
+	podSpec, environment, err := dynamo.GeneratePodSpecForComponentStaged(
 		componentForJob,
 		backendFramework,
 		r.dockerSecretRetriever,
@@ -958,6 +1034,7 @@ func (r *dgdCheckpointsReconciler) buildCheckpointJobPodTemplate(
 		componentName,
 		nil,                                     // Use default deployer
 		func() (int64, error) { return 0, nil }, // Checkpoint jobs are single-node
+		jobEnvironment,
 	)
 	if err != nil {
 		return corev1.PodTemplateSpec{}, fmt.Errorf("failed to generate base pod spec: %w", err)
@@ -988,22 +1065,16 @@ func (r *dgdCheckpointsReconciler) buildCheckpointJobPodTemplate(
 	// explicit checkpoint.job.podTemplate overrides (applied below).
 	podLabels := map[string]string{}
 	podAnnotations := map[string]string{}
-	if component.PodTemplate != nil {
-		for k, v := range component.PodTemplate.Labels {
-			podLabels[k] = v
-		}
-		for k, v := range component.PodTemplate.Annotations {
-			podAnnotations[k] = v
-		}
+	if componentForJob.PodTemplate != nil {
+		maps.Copy(podLabels, componentForJob.PodTemplate.Labels)
+		maps.Copy(podAnnotations, componentForJob.PodTemplate.Annotations)
 	}
 	podLabels[consts.KubeLabelDynamoComponent] = componentName
 
 	podTemplate := corev1.PodTemplateSpec{
-		ObjectMeta: metav1.ObjectMeta{
-			Labels:      podLabels,
-			Annotations: podAnnotations,
-		},
-		Spec: *podSpec,
+		Labels:      podLabels,
+		Annotations: podAnnotations,
+		Spec:        *podSpec,
 	}
 	if checkpointConfig := dynamo.GetCheckpoint(component); checkpointConfig != nil && checkpointConfig.Job != nil {
 		if overrides := checkpointConfig.Job.PodTemplate; overrides != nil {
@@ -1011,17 +1082,13 @@ func (r *dgdCheckpointsReconciler) buildCheckpointJobPodTemplate(
 				if podTemplate.Labels == nil {
 					podTemplate.Labels = make(map[string]string, len(overrides.Labels))
 				}
-				for k, v := range overrides.Labels {
-					podTemplate.Labels[k] = v
-				}
+				maps.Copy(podTemplate.Labels, overrides.Labels)
 			}
 			if len(overrides.Annotations) > 0 {
 				if podTemplate.Annotations == nil {
 					podTemplate.Annotations = make(map[string]string, len(overrides.Annotations))
 				}
-				for k, v := range overrides.Annotations {
-					podTemplate.Annotations[k] = v
-				}
+				maps.Copy(podTemplate.Annotations, overrides.Annotations)
 			}
 
 			overlay := overrides.Spec.DeepCopy()
@@ -1056,10 +1123,16 @@ func (r *dgdCheckpointsReconciler) buildCheckpointJobPodTemplate(
 
 				baseEnv := existing.Env
 				user := override.DeepCopy()
+				if environment != nil {
+					// The target's job environment is already retained as its fourth source.
+					user.Env = nil
+				}
 				if err := mergo.Merge(existing, *user, mergo.WithOverride); err != nil {
 					return corev1.PodTemplateSpec{}, fmt.Errorf("failed to merge SnapshotJob container %q: %w", override.Name, err)
 				}
-				existing.Env = dynamo.MergeEnvs(baseEnv, user.Env)
+				if environment == nil {
+					existing.Env = dynamo.MergeEnvsForOrigin(dynamoDeployment.Annotations, baseEnv, override.Env)
+				}
 				if user.LivenessProbe != nil {
 					existing.LivenessProbe = user.LivenessProbe.DeepCopy()
 				}
@@ -1070,7 +1143,79 @@ func (r *dgdCheckpointsReconciler) buildCheckpointJobPodTemplate(
 					existing.StartupProbe = user.StartupProbe.DeepCopy()
 				}
 			}
+
+			// Replacement containers own only their job sources, never discarded serving inputs.
+			if environment != nil {
+				for _, group := range []struct {
+					field      string
+					overrides  []corev1.Container
+					containers []corev1.Container
+				}{{"initContainers", initContainers, podTemplate.Spec.InitContainers}, {"containers", containers, podTemplate.Spec.Containers}} {
+					for _, override := range group.overrides {
+						if group.field == "containers" && override.Name == targetContainerName {
+							continue
+						}
+						container := common.FindContainerByName(group.containers, override.Name)
+						if container == nil {
+							return corev1.PodTemplateSpec{}, fmt.Errorf("SnapshotJob override %q is missing from %s", override.Name, group.field)
+						}
+						environment.Register(container, semanticenv.Layer{
+							Source: "experimental.checkpoint.job.podTemplate.spec." + group.field + "[name=" + override.Name + "].env", Env: override.Env,
+						})
+					}
+				}
+			}
 		}
+	}
+
+	// Snapshot preloads cuInterpose by prefixing the target command with its
+	// launcher, so capture covers CUDA memory shared between processes, such as
+	// NCCL cuMem and NVLS buffers. An explicit DGD annotation takes precedence.
+	if _, set := podTemplate.Annotations[podcontract.CuInterposeAnnotation]; !set {
+		podTemplate.Annotations[podcontract.CuInterposeAnnotation] = "enabled"
+	}
+	if strings.TrimSpace(podTemplate.Annotations[podcontract.CuInterposeAnnotation]) == "enabled" {
+		target, err := findPodTemplateContainer(&podTemplate, targetContainerName)
+		if err != nil {
+			return corev1.PodTemplateSpec{}, err
+		}
+		if len(target.Command) == 0 {
+			return corev1.PodTemplateSpec{}, fmt.Errorf("checkpoint target container %q must set command for Snapshot's cuInterpose launcher, or the DGD must set %s: disabled", targetContainerName, podcontract.CuInterposeAnnotation)
+		}
+	}
+
+	// Prepare capture defaults for snapshot-backed intra-pod failover.
+	if dynamo.IsIntraPodFailoverEnabled(component) {
+		targetContainer, err := findPodTemplateContainer(&podTemplate, targetContainerName)
+		if err != nil {
+			return corev1.PodTemplateSpec{}, err
+		}
+		dynamo.PrepareSnapshotFailoverCapture(targetContainer, environment)
+	}
+
+	// All surviving sources are now known; record logical GMS bindings before
+	// hashing, while physical sidecar and claim setup remains checkpoint-ID dependent.
+	environment.Capture(&podTemplate.Spec)
+	if service := dynamo.GetGPUMemoryService(component); environment != nil && service != nil && (service.Mode == "" || service.Mode == nvidiacomv1beta1.GMSModeIntraPod) {
+		clients := []string{targetContainerName}
+		if config := dynamo.GetCheckpoint(component); config != nil && config.Job != nil {
+			clients = append(clients, config.Job.GMSClientContainers...)
+		}
+		for _, name := range clients {
+			container, err := findPodTemplateContainer(&podTemplate, name)
+			if err != nil {
+				return corev1.PodTemplateSpec{}, err
+			}
+			environment.Bind(container, "operator.gpuMemoryService", gms.ClientEnvironment(true))
+		}
+	}
+	// Selecting a helper capture does not transfer the main engine's port policy.
+	var engineContainers []string
+	if targetContainerName == consts.MainContainerName && dynamo.GetComponentDynamoSidecar(componentForJob) == nil {
+		engineContainers = []string{consts.MainContainerName}
+	}
+	if err := dynamo.FinalizePodEnvironment(&podTemplate.Spec, environment, backendFramework, engineContainers, func() (int64, error) { return 0, nil }); err != nil {
+		return corev1.PodTemplateSpec{}, err
 	}
 	return podTemplate, nil
 }

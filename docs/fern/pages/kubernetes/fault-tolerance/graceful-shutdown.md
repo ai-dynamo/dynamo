@@ -7,6 +7,8 @@ subtitle: Let workers finish in-flight requests and release resources cleanly wh
 
 When Kubernetes terminates a pod (rollout, scale-down, node drain), Dynamo workers stop accepting new requests, keep serving in-flight ones through a grace period, then release engine and connection resources before exiting. This is **on by default** — every component handles `SIGTERM`/`SIGINT` and drains automatically. The steps below tune *how long* it waits and make sure interrupted requests are recovered.
 
+Once shutdown proceeds past the grace period and any backend-specific draining, workers initiate cancellation of unfinished requests. The Frontend can migrate these requests to a healthy worker when migration is enabled and policy permits it; otherwise the client receives an error. Exhausted retries or an exceeded sequence-length cap can prevent recovery.
+
 The knobs are three timeouts plus enabling migration. The default flow: endpoints unregister from discovery immediately, workers serve for a short grace period, then endpoints drain (bounded by a timeout) before resources are cleaned up.
 
 > **How it works:** the signal handlers, the `graceful_shutdown()` sequence, per-backend `cleanup()` code, and error-initiated shutdown are documented in [Graceful Shutdown Architecture](../../developer-guide/knowledge-base/concepts/fault-tolerance/graceful-shutdown-architecture.md).
@@ -20,12 +22,13 @@ Dynamo operator-created pods default to **60 seconds**. Set a longer value when 
 time or high utilization can keep admitted requests active beyond that window:
 
 ```yaml
-apiVersion: nvidia.com/v1alpha1
+apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 spec:
-  services:
-    VllmWorker:
-      extraPodSpec:
+  components:
+  - name: worker
+    podTemplate:
+      spec:
         terminationGracePeriodSeconds: 180  # allow time for request draining
 ```
 
@@ -44,7 +47,7 @@ Three environment variables control Dynamo's internal draining. Set the HTTP tim
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS` | `5` | How long the Frontend waits for admitted HTTP and WebSocket inference requests to finish before it cancels runtime state. |
+| `DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS` | `5` | How long the Frontend waits for admitted HTTP, WebSocket, and KServe gRPC inference requests to finish before it cancels runtime state. |
 | `DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS` | `5` | How long workers keep serving after endpoints unregister from discovery, before endpoints are invalidated. |
 | `DYN_RUNTIME_GRACEFUL_SHUTDOWN_TIMEOUT_SECS` | `900` | Upper bound on waiting for in-flight requests to finish. If draining exceeds this, Dynamo logs the remaining endpoint count and tears down anyway. |
 
@@ -54,7 +57,7 @@ The defaults are sound for most deployments. Raise the relevant timeout only for
 
 <Step title="Enable migration so drained requests retry">
 
-Draining lets *current* requests finish, but a request interrupted by an unexpected worker loss still needs somewhere to go. Enable [request migration](request-migration.md) on the Frontend so disconnected streams are retried on healthy workers. Set `DYN_MIGRATION_LIMIT` in the Frontend `env:` (or `--migration-limit` in its `args:`):
+Draining lets *current* requests finish during the grace period set by `DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS`, but a request interrupted after the shutdown grace period expires or by an unexpected worker loss still needs somewhere to go. Enable [request migration](request-migration.md) on the Frontend for rolling upgrades and scale-downs as well, so eligible interrupted requests are retried on healthy workers. Set `DYN_MIGRATION_LIMIT` in the Frontend `env:` (or `--migration-limit` in its `args:`):
 
 ```yaml
   - name: Frontend
@@ -90,7 +93,7 @@ During Frontend shutdown, `/health` returns 503 so readiness routing stops, whil
 finish or `DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS` expires.
 
 During worker shutdown, endpoints unregister and stop receiving new work while admitted requests
-complete. If a pod receives `SIGKILL` before draining finishes, increase
+have time to complete. If a pod receives `SIGKILL` before draining finishes, increase
 `terminationGracePeriodSeconds` (step 1) or lower the relevant internal timeout (step 2).
 
 </Step>
@@ -107,3 +110,4 @@ If you author your own worker with the Dynamo SDK, the `graceful_shutdown` param
 - [Request Migration](request-migration.md) - How interrupted requests migrate to healthy workers
 - [Request Cancellation Architecture](../../developer-guide/knowledge-base/concepts/fault-tolerance/request-cancellation-architecture.md) - Canceling in-flight requests
 - [Health Check Reference](../../reference/observability/health-checks.mdx) - Liveness and readiness endpoints
+- [Test Fault Handling](../../developer-guide/knowledge-base/concepts/fault-tolerance/test-fault-handling.mdx#stop-a-worker-gracefully) - Stop a worker with SIGTERM and confirm it drains

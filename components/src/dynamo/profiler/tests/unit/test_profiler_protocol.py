@@ -4,6 +4,8 @@
 """Unit tests for profiler config_modifiers/protocol helpers."""
 
 import copy
+import errno
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -32,9 +34,16 @@ try:
         EngineType,
         SearchStrategy,
     )
+    from dynamo.profiler.utils.dgd_materialization import (
+        DGDMaterializationPurpose,
+        materialize_dgd,
+    )
     from dynamo.profiler.utils.dgdr_v1beta1_types import (
         DynamoGraphDeploymentRequestSpec,
         OverridesSpec,
+    )
+    from dynamo.profiler.utils.model_info import (
+        model_ref_allows_implicit_trust_remote_code,
     )
     from dynamo.profiler.utils.profile_common import ProfilerOperationalConfig
 except ImportError:
@@ -116,6 +125,48 @@ def test_build_dgd_config_preserves_type_meta(backend: str, mode: str) -> None:
 
 
 @pytest.mark.parametrize("backend", ["vllm", "sglang"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--http-port", "9000"],
+        ["--http-port=9000"],
+        ["--http-port", "8000", "--http-port=9000"],
+        ["--http-port=8000", "--http-port", "9000"],
+        ["--http-port", "8000", "--http-port", "9000"],
+    ],
+)
+def test_get_port_preserves_frontend_cli_port(backend: str, args: list[str]) -> None:
+    config = {
+        "metadata": {"name": "test"},
+        "spec": {"components": [_make_component("Frontend", "frontend", args=args)]},
+    }
+
+    assert CONFIG_MODIFIERS[backend].get_port(config) == 9000
+
+
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        [],
+        ["--http-port"],
+        ["--http-port", "9000", "--http-port"],
+        ["--http-port=invalid"],
+        ["--http-port", "invalid"],
+    ],
+)
+def test_get_port_defaults_when_port_is_unavailable(
+    backend: str, args: list[str]
+) -> None:
+    config = {
+        "metadata": {"name": "test"},
+        "spec": {"components": [_make_component("Frontend", "frontend", args=args)]},
+    }
+
+    assert CONFIG_MODIFIERS[backend].get_port(config) == DYNAMO_RUN_DEFAULT_PORT
+
+
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
 def test_get_port_defaults_when_frontend_has_no_main_container(backend: str) -> None:
     config = {
         "metadata": {"name": "test"},
@@ -167,7 +218,7 @@ def test_dgd_serialization_omits_unset_optional_fields() -> None:
 @pytest.mark.parametrize(
     ("backend", "worker_name"),
     [
-        ("vllm", "VllmDecodeWorker"),
+        ("vllm", "worker"),
         ("sglang", "decode"),
         ("trtllm", "TRTLLMWorker"),
     ],
@@ -188,7 +239,7 @@ def test_aggregate_worker_lookup_resolves_generic_component(
 @pytest.mark.parametrize(
     ("backend", "worker_name"),
     [
-        ("vllm", "VllmDecodeWorker"),
+        ("vllm", "worker"),
         ("sglang", "decode"),
         ("trtllm", "TRTLLMWorker"),
     ],
@@ -220,7 +271,7 @@ def test_convert_vllm_disagg_decode_removes_disaggregation_role() -> None:
             "--disaggregation-mode",
             "decode",
             "--kv-transfer-config",
-            '{"kv_connector":"NixlConnector","kv_role":"kv_both"}',
+            '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}',
         ]
     )
 
@@ -233,7 +284,7 @@ def test_convert_vllm_disagg_decode_removes_disaggregation_role() -> None:
     assert "--disaggregation-mode" not in converted_args
     assert not any(arg.startswith("--disaggregation-mode=") for arg in converted_args)
     assert converted_args[converted_args.index("--kv-transfer-config") + 1] == (
-        '{"kv_connector":"NixlConnector","kv_role":"kv_both"}'
+        '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
     )
 
 
@@ -255,18 +306,20 @@ def test_build_dgd_config_vllm_disagg_restores_runtime_args() -> None:
     assert prefill_args[prefill_args.index("--disaggregation-mode") + 1] == "prefill"
     assert (
         prefill_args[prefill_args.index("--kv-transfer-config") + 1]
-        == '{"kv_connector":"NixlConnector","kv_role":"kv_both"}'
+        == '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
     )
     assert decode_args[decode_args.index("--tensor-parallel-size") + 1] == "4"
     assert decode_args[decode_args.index("--disaggregation-mode") + 1] == "decode"
-    assert "--kv-transfer-config" not in decode_args
+    assert (
+        decode_args[decode_args.index("--kv-transfer-config") + 1]
+        == '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
+    )
 
 
 def test_build_dgd_config_vllm_disagg_preserves_explicit_kv_config() -> None:
     """An explicit connector remains authoritative while worker roles are canonical."""
-    custom_kv_config = (
-        '{"kv_connector":"NixlConnector","kv_role":"kv_both","kv_buffer_device":"cpu"}'
-    )
+    custom_prefill_kv_config = '{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_buffer_device":"cpu"}'
+    custom_decode_kv_config = '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_buffer_device":"cpu"}'
     modifier = CONFIG_MODIFIERS["vllm"]
     dgd_config = modifier.build_dgd_config(
         mode="disagg",
@@ -274,9 +327,13 @@ def test_build_dgd_config_vllm_disagg_preserves_explicit_kv_config() -> None:
         image="example/vllm:test",
         prefill_cli_args=[
             "--disaggregation-mode=decode",
-            f"--kv-transfer-config '{custom_kv_config}'",
+            f"--kv-transfer-config '{custom_prefill_kv_config}'",
         ],
-        decode_cli_args=["--disaggregation-mode", "prefill"],
+        decode_cli_args=[
+            "--disaggregation-mode",
+            "prefill",
+            f"--kv-transfer-config '{custom_decode_kv_config}'",
+        ],
     )
 
     prefill_args = next(
@@ -290,14 +347,22 @@ def test_build_dgd_config_vllm_disagg_preserves_explicit_kv_config() -> None:
         if component.get("type") == "decode"
     )
 
+    for args in (prefill_args, decode_args):
+        assert not any(arg.startswith("--disaggregation-mode=") for arg in args)
     assert prefill_args.count("--disaggregation-mode") == 1
     assert prefill_args[prefill_args.index("--disaggregation-mode") + 1] == "prefill"
     assert prefill_args.count("--kv-transfer-config") == 1
     assert (
-        prefill_args[prefill_args.index("--kv-transfer-config") + 1] == custom_kv_config
+        prefill_args[prefill_args.index("--kv-transfer-config") + 1]
+        == custom_prefill_kv_config
     )
     assert decode_args.count("--disaggregation-mode") == 1
     assert decode_args[decode_args.index("--disaggregation-mode") + 1] == "decode"
+    assert decode_args.count("--kv-transfer-config") == 1
+    assert (
+        decode_args[decode_args.index("--kv-transfer-config") + 1]
+        == custom_decode_kv_config
+    )
 
 
 def test_build_dgd_config_vllm_disagg_removes_legacy_role_flags() -> None:
@@ -327,6 +392,136 @@ def test_build_dgd_config_vllm_disagg_removes_legacy_role_flags() -> None:
         assert "--is-decode-worker" not in args
         assert args.count("--disaggregation-mode") == 1
         assert args[args.index("--disaggregation-mode") + 1] == expected_mode
+
+
+@pytest.mark.parametrize("backend", ["sglang", "trtllm"])
+def test_build_dgd_config_disagg_sets_canonical_worker_roles(backend: str) -> None:
+    """AIC tuning args replace blueprint args, so the worker role is re-applied."""
+    modifier = CONFIG_MODIFIERS[backend]
+    dgd_config = modifier.build_dgd_config(
+        mode="disagg",
+        model_name="test/model",
+        image=f"example/{backend}:test",
+        prefill_cli_args=["--tensor-parallel-size", "1"],
+        decode_cli_args=["--disaggregation-mode=prefill"],
+    )
+
+    for component_type in ("prefill", "decode"):
+        args = _main_container(_component_by_type(dgd_config, component_type))["args"]
+        assert not any(arg.startswith("--disaggregation-mode=") for arg in args)
+        assert args.count("--disaggregation-mode") == 1
+        assert args[args.index("--disaggregation-mode") + 1] == component_type
+
+
+def test_build_dgd_config_trtllm_disagg_restores_runtime_args() -> None:
+    modifier = CONFIG_MODIFIERS["trtllm"]
+    dgd_config = modifier.build_dgd_config(
+        mode="disagg",
+        model_name="test/model",
+        image="example/trtllm:test",
+        prefill_cli_args=["--tensor-parallel-size", "1"],
+        decode_cli_args=["--tensor-parallel-size", "2"],
+    )
+
+    prefill_args = _main_container(_component_by_type(dgd_config, "prefill"))["args"]
+    decode_args = _main_container(_component_by_type(dgd_config, "decode"))["args"]
+
+    assert prefill_args.count("--publish-kv-events") == 1
+    assert "--publish-kv-events" not in decode_args
+
+
+@pytest.mark.parametrize(
+    "prefill_kv_event_flag",
+    [
+        "--no-publish-kv-events",
+        "--no-publish-events-and-metrics",
+        "--publish-events-and-metrics",
+    ],
+)
+def test_build_dgd_config_trtllm_disagg_preserves_explicit_kv_events(
+    prefill_kv_event_flag: str,
+) -> None:
+    modifier = CONFIG_MODIFIERS["trtllm"]
+    dgd_config = modifier.build_dgd_config(
+        mode="disagg",
+        model_name="test/model",
+        image="example/trtllm:test",
+        prefill_cli_args=[prefill_kv_event_flag],
+        decode_cli_args=["--publish-kv-events"],
+    )
+
+    prefill_args = _main_container(_component_by_type(dgd_config, "prefill"))["args"]
+    decode_args = _main_container(_component_by_type(dgd_config, "decode"))["args"]
+
+    assert prefill_kv_event_flag in prefill_args
+    assert "--publish-kv-events" not in prefill_args
+    assert decode_args.count("--publish-kv-events") == 1
+
+
+def test_build_dgd_config_sglang_disagg_restores_runtime_args() -> None:
+    modifier = CONFIG_MODIFIERS["sglang"]
+    dgd_config = modifier.build_dgd_config(
+        mode="disagg",
+        model_name="test/model",
+        image="example/sglang:test",
+        prefill_cli_args=["--tensor-parallel-size", "1"],
+        decode_cli_args=["--tensor-parallel-size", "2"],
+    )
+
+    prefill_args = _main_container(_component_by_type(dgd_config, "prefill"))["args"]
+    decode_args = _main_container(_component_by_type(dgd_config, "decode"))["args"]
+
+    blueprint_args = _main_container(
+        _component_by_type(modifier.load_default_config(mode="disagg"), "prefill")
+    )["args"]
+    blueprint_port = blueprint_args[
+        blueprint_args.index("--disaggregation-bootstrap-port") + 1
+    ]
+
+    for args in (prefill_args, decode_args):
+        assert args[args.index("--disaggregation-transfer-backend") + 1] == "nixl"
+        assert args.count("--disaggregation-bootstrap-port") == 1
+        assert args[args.index("--disaggregation-bootstrap-port") + 1] == blueprint_port
+        assert args[args.index("--host") + 1] == "0.0.0.0"
+
+
+def test_build_dgd_config_sglang_disagg_preserves_explicit_runtime_args() -> None:
+    modifier = CONFIG_MODIFIERS["sglang"]
+    dgd_config = modifier.build_dgd_config(
+        mode="disagg",
+        model_name="test/model",
+        image="example/sglang:test",
+        prefill_cli_args=[
+            "--disaggregation-transfer-backend=mooncake",
+            "--disaggregation-bootstrap-port=30001",
+            "--host=::",
+        ],
+        decode_cli_args=[
+            "--disaggregation-transfer-backend",
+            "mooncake",
+            "--disaggregation-bootstrap-port",
+            "30001",
+        ],
+    )
+
+    prefill_args = _main_container(_component_by_type(dgd_config, "prefill"))["args"]
+    decode_args = _main_container(_component_by_type(dgd_config, "decode"))["args"]
+
+    assert "--disaggregation-transfer-backend" not in prefill_args
+    assert "--disaggregation-transfer-backend=mooncake" in prefill_args
+    assert "--disaggregation-bootstrap-port" not in prefill_args
+    assert "--disaggregation-bootstrap-port=30001" in prefill_args
+    assert "--host" not in prefill_args
+    assert "--host=::" in prefill_args
+    assert decode_args.count("--disaggregation-transfer-backend") == 1
+    assert (
+        decode_args[decode_args.index("--disaggregation-transfer-backend") + 1]
+        == "mooncake"
+    )
+    assert decode_args.count("--disaggregation-bootstrap-port") == 1
+    assert (
+        decode_args[decode_args.index("--disaggregation-bootstrap-port") + 1] == "30001"
+    )
 
 
 @pytest.mark.parametrize("mode", ["agg", "disagg"])
@@ -425,11 +620,129 @@ def test_build_dgd_config_shapes_multinode_worker_resources() -> None:
     )
 
     decode_component = _component_by_type(dgd_config, "decode")
+    decode_args = _main_container(decode_component)["args"]
+    assert decode_args[decode_args.index("--data-parallel-size") + 1] == "16"
+    assert "--attn-dp-size" not in decode_args
     assert (
         _main_container(decode_component)["resources"]["limits"]["nvidia.com/gpu"]
         == "8"
     )
     assert decode_component.get("multinode") is None
+
+
+def test_build_dgd_config_vllm_dep_keeps_multinode_worker_resources() -> None:
+    """vLLM engine-managed DP ranks remain one multinode worker."""
+    modifier = CONFIG_MODIFIERS["vllm"]
+    dgd_config = modifier.build_dgd_config(
+        mode="disagg",
+        model_name="test/model",
+        image="nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.1.1",
+        prefill_cli_args=[
+            "--tensor-parallel-size",
+            "1",
+            "--pipeline-parallel-size",
+            "1",
+            "--data-parallel-size",
+            "16",
+            "--enable-expert-parallel",
+        ],
+        prefill_replicas=1,
+        prefill_gpus=16,
+        decode_cli_args=["--tensor-parallel-size", "8"],
+        decode_replicas=1,
+        decode_gpus=8,
+        num_gpus_per_node=8,
+    )
+
+    prefill_component = _component_by_type(dgd_config, "prefill")
+    prefill_container = _main_container(prefill_component)
+    prefill_args = prefill_container["args"]
+
+    assert prefill_args[prefill_args.index("--tensor-parallel-size") + 1] == "1"
+    assert prefill_args[prefill_args.index("--pipeline-parallel-size") + 1] == "1"
+    assert prefill_args[prefill_args.index("--data-parallel-size") + 1] == "16"
+    assert prefill_container["resources"]["limits"]["nvidia.com/gpu"] == "8"
+    assert prefill_component["multinode"] == {"nodeCount": 2}
+
+
+@pytest.mark.parametrize("setter_name", ["set_config_tp_size", "set_config_tep_size"])
+def test_vllm_parallel_setters_place_from_final_args(setter_name: str) -> None:
+    """vLLM setters must not size placement from stale template arguments."""
+    modifier = CONFIG_MODIFIERS["vllm"]
+    config = modifier.load_default_config(mode="agg")
+    worker = _component_by_type(config, "worker")
+    _main_container(worker)["args"] = [
+        "--tensor-parallel-size",
+        "1",
+    ]
+
+    result = getattr(modifier, setter_name)(
+        config,
+        16,
+        num_gpus_per_node=8,
+    )
+
+    worker = _component_by_type(result, "worker")
+    args = _main_container(worker)["args"]
+    assert args[args.index("--tensor-parallel-size") + 1] == "16"
+    assert _main_container(worker)["resources"]["limits"]["nvidia.com/gpu"] == "8"
+    assert worker["multinode"] == {"nodeCount": 2}
+
+
+@pytest.mark.parametrize("setter_name", ["set_config_tp_size", "set_config_tep_size"])
+def test_vllm_parallel_setters_preserve_pipeline_parallel_placement(
+    setter_name: str,
+) -> None:
+    """DP=1 must not hide pipeline-parallel ranks from placement sizing."""
+    modifier = CONFIG_MODIFIERS["vllm"]
+    config = modifier.load_default_config(mode="agg")
+    worker = _component_by_type(config, "worker")
+    _main_container(worker)["args"] = [
+        "--tensor-parallel-size",
+        "8",
+        "--pipeline-parallel-size",
+        "2",
+        "--data-parallel-size",
+        "1",
+    ]
+
+    result = getattr(modifier, setter_name)(
+        config,
+        8,
+        num_gpus_per_node=8,
+    )
+
+    worker = _component_by_type(result, "worker")
+    args = _main_container(worker)["args"]
+    assert args[args.index("--tensor-parallel-size") + 1] == "8"
+    assert args[args.index("--pipeline-parallel-size") + 1] == "2"
+    assert args[args.index("--data-parallel-size") + 1] == "1"
+    assert _main_container(worker)["resources"]["limits"]["nvidia.com/gpu"] == "8"
+    assert worker["multinode"] == {"nodeCount": 2}
+
+
+@pytest.mark.parametrize(
+    "setter_name",
+    ["set_config_tp_size", "set_config_tep_size", "set_config_dep_size"],
+)
+def test_sglang_parallel_setters_place_from_final_args(setter_name: str) -> None:
+    """SGLang setters must not size placement from stale template arguments."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    config = modifier.load_default_config(mode="agg")
+    worker = _component_by_type(config, "worker")
+    _main_container(worker)["args"] = ["--tp", "1"]
+
+    result = getattr(modifier, setter_name)(
+        config,
+        16,
+        num_gpus_per_node=8,
+    )
+
+    worker = _component_by_type(result, "worker")
+    args = _main_container(worker)["args"]
+    assert args[args.index("--tp") + 1] == "16"
+    assert _main_container(worker)["resources"]["limits"]["nvidia.com/gpu"] == "8"
+    assert worker["multinode"] == {"nodeCount": 2}
 
 
 def test_build_dgd_config_sglang_prefill_mrr_one_sets_dp_safe_cuda_graph_bs() -> None:
@@ -455,7 +768,7 @@ def test_build_dgd_config_sglang_prefill_mrr_one_sets_dp_safe_cuda_graph_bs() ->
         decode_cli_args=[
             "--max-running-requests",
             "512",
-            "--cuda-graph-bs",
+            "--cuda-graph-bs-decode",
             "1",
         ],
         decode_replicas=2,
@@ -467,8 +780,8 @@ def test_build_dgd_config_sglang_prefill_mrr_one_sets_dp_safe_cuda_graph_bs() ->
 
     assert prefill_args.count("--max-running-requests") == 1
     assert prefill_args[prefill_args.index("--max-running-requests") + 1] == "2"
-    assert prefill_args.count("--cuda-graph-bs") == 1
-    assert prefill_args[prefill_args.index("--cuda-graph-bs") + 1] == "2"
+    assert prefill_args.count("--cuda-graph-bs-decode") == 1
+    assert prefill_args[prefill_args.index("--cuda-graph-bs-decode") + 1] == "2"
 
 
 @pytest.mark.parametrize(
@@ -497,7 +810,7 @@ def test_sglang_prefill_dp_limits_normalize_shell_joined_args() -> None:
     assert "--max-running-requests 1" not in normalized
     assert normalized.count("--max-running-requests") == 1
     assert normalized[normalized.index("--max-running-requests") + 1] == "2"
-    assert normalized[normalized.index("--cuda-graph-bs") + 1] == "2"
+    assert normalized[normalized.index("--cuda-graph-bs-decode") + 1] == "2"
 
 
 @pytest.mark.parametrize(
@@ -538,7 +851,7 @@ def test_build_dgd_config_sglang_prefill_keeps_existing_cuda_graph_bs() -> None:
         prefill_cli_args=[
             "--max-running-requests",
             "1",
-            "--cuda-graph-bs=1",
+            "--cuda-graph-bs-decode=1",
         ],
         prefill_replicas=2,
         prefill_gpus=4,
@@ -553,9 +866,337 @@ def test_build_dgd_config_sglang_prefill_keeps_existing_cuda_graph_bs() -> None:
     cuda_graph_bs_args = [
         arg
         for arg in prefill_args
-        if arg == "--cuda-graph-bs" or arg.startswith("--cuda-graph-bs=")
+        if arg == "--cuda-graph-bs-decode" or arg.startswith("--cuda-graph-bs-decode=")
     ]
-    assert cuda_graph_bs_args == ["--cuda-graph-bs=1"]
+    assert cuda_graph_bs_args == ["--cuda-graph-bs-decode=1"]
+
+
+@pytest.mark.parametrize(
+    "mode, role", [("agg", "worker"), ("disagg", "decode"), ("disagg", "prefill")]
+)
+def test_build_dgd_config_sglang_renames_removed_cuda_graph_args(
+    mode: str, role: str
+) -> None:
+    """Generated legacy CUDA graph flags must use names SGLang 0.5.21 accepts."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    worker_args = [
+        "--max-running-requests",
+        "96",
+        "--cuda-graph-bs 1 2 16 16 96 88 104",
+        "--cuda-graph-max-bs=128",
+    ]
+    dgd_config = modifier.build_dgd_config(
+        mode=mode,
+        model_name="Qwen/Qwen3-0.6B",
+        image="example/sglang:test",
+        agg_cli_args=list(worker_args),
+        # MRR 1 makes prefill run its CUDA graph safety check after the rename.
+        prefill_cli_args=["--max-running-requests", "1", *worker_args[2:]],
+        decode_cli_args=list(worker_args),
+    )
+
+    args = _main_container(_component_by_type(dgd_config, role))["args"]
+
+    assert "--cuda-graph-bs" not in args
+    assert not any(arg.startswith("--cuda-graph-max-bs=") for arg in args)
+    assert args.count("--cuda-graph-bs-decode") == 1
+    start = args.index("--cuda-graph-bs-decode") + 1
+    assert args[start : start + 7] == ["1", "2", "16", "16", "96", "88", "104"]
+    assert "--cuda-graph-max-bs-decode=128" in args
+
+
+@pytest.mark.parametrize(
+    "mode, role", [("agg", "worker"), ("disagg", "decode"), ("disagg", "prefill")]
+)
+@pytest.mark.parametrize("runtime_version", ["1.6.2", "1.8.0-rc.1"])
+def test_build_dgd_config_sglang_translates_removed_dp_attention_args(
+    mode: str, role: str, runtime_version: str
+) -> None:
+    """Generated attention DP must use the target worker image's CLI."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    worker_args = [
+        "--tensor-parallel-size",
+        "4",
+        "--data-parallel-size",
+        "4",
+        "--enable-dp-attention",
+        "--max-running-requests",
+        "512",
+    ]
+    dgd_config = modifier.build_dgd_config(
+        mode=mode,
+        model_name="Qwen/Qwen3-30B-A3B",
+        image=f"nvcr.io/nvidia/ai-dynamo/sglang-runtime:{runtime_version}",
+        agg_cli_args=list(worker_args),
+        agg_gpus=4,
+        prefill_cli_args=list(worker_args),
+        prefill_gpus=4,
+        decode_cli_args=list(worker_args),
+        decode_gpus=4,
+        num_gpus_per_node=8,
+    )
+
+    container = _main_container(_component_by_type(dgd_config, role))
+    args = container["args"]
+
+    assert container["image"].endswith(f":{runtime_version}")
+    if runtime_version == "1.6.2":
+        assert "--enable-dp-attention" in args
+        assert args[args.index("--data-parallel-size") + 1] == "4"
+        assert "--attn-dp-size" not in args
+        return
+
+    assert "--enable-dp-attention" not in args
+    assert not any(
+        arg == key or arg.startswith(f"{key}=")
+        for arg in args
+        for key in ("--data-parallel-size", "--dp-size", "--dp")
+    )
+    assert args.count("--attn-dp-size") == 1
+    assert args[args.index("--attn-dp-size") + 1] == "4"
+    assert args[args.index("--tensor-parallel-size") + 1] == "4"
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == "4"
+
+
+@pytest.mark.parametrize(
+    "mode, role", [("agg", "worker"), ("disagg", "decode"), ("disagg", "prefill")]
+)
+@pytest.mark.parametrize(
+    "dp_args",
+    [
+        ["--dp-size="],
+        ["--dp-size"],
+        ["--dp-size", "bad"],
+        ["--dp-size", "0"],
+        ["--dp-size", "-1"],
+    ],
+)
+def test_build_dgd_config_sglang_rejects_empty_dp_size_with_dp_attention(
+    mode: str,
+    role: str,
+    dp_args: list[str],
+) -> None:
+    """Every worker role must reject a missing or invalid legacy DP width."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    worker_args = ["--enable-dp-attention", *dp_args]
+    with pytest.raises(ValueError, match="SGLang data parallel size must"):
+        modifier.build_dgd_config(
+            mode=mode,
+            model_name="Qwen/Qwen3-30B-A3B",
+            image="nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0-rc.1",
+            agg_cli_args=worker_args if role == "worker" else [],
+            prefill_cli_args=worker_args if role == "prefill" else [],
+            decode_cli_args=worker_args if role == "decode" else [],
+        )
+
+
+@pytest.mark.parametrize(
+    "mode, role", [("agg", "worker"), ("disagg", "decode"), ("disagg", "prefill")]
+)
+@pytest.mark.parametrize(
+    "attn_args", [["--attn-dp-size", "1"], ["--attention-data-parallel-size=1"]]
+)
+def test_build_dgd_config_sglang_migrates_default_attention_dp(
+    mode: str, role: str, attn_args: list[str]
+) -> None:
+    modifier = CONFIG_MODIFIERS["sglang"]
+    worker_args = [
+        "--tp-size",
+        "4",
+        "--dp-size",
+        "4",
+        "--enable-dp-attention",
+        *attn_args,
+    ]
+    dgd_config = modifier.build_dgd_config(
+        mode=mode,
+        model_name="Qwen/Qwen3-30B-A3B",
+        image="nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0-rc.1",
+        agg_cli_args=list(worker_args),
+        agg_gpus=4,
+        prefill_cli_args=list(worker_args),
+        prefill_gpus=4,
+        decode_cli_args=list(worker_args),
+        decode_gpus=4,
+    )
+    container = _main_container(_component_by_type(dgd_config, role))
+    args = container["args"]
+    assert args[args.index("--attn-dp-size") + 1] == "4"
+    assert "--dp-size" not in args
+    assert "--enable-dp-attention" not in args
+    assert args[args.index("--tp-size") + 1] == "4"
+    assert container["resources"]["limits"]["nvidia.com/gpu"] == "4"
+
+
+def test_build_dgd_config_sglang_legacy_default_attention_dp_prefill_limits() -> None:
+    modifier = CONFIG_MODIFIERS["sglang"]
+    dgd_config = modifier.build_dgd_config(
+        mode="disagg",
+        model_name="Qwen/Qwen3-30B-A3B",
+        image="nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1",
+        prefill_cli_args=[
+            "--tp-size",
+            "4",
+            "--dp-size",
+            "4",
+            "--enable-dp-attention",
+            "--attn-dp-size",
+            "1",
+            "--max-running-requests",
+            "1",
+        ],
+        prefill_gpus=4,
+    )
+    args = _main_container(_component_by_type(dgd_config, "prefill"))["args"]
+    assert "--enable-dp-attention" in args
+    assert args[args.index("--dp-size") + 1] == "4"
+    assert args[args.index("--attn-dp-size") + 1] == "1"
+    assert args[args.index("--max-running-requests") + 1] == "4"
+    assert args[args.index("--cuda-graph-bs-decode") + 1] == "4"
+
+
+def test_build_dgd_config_sglang_preserves_explicit_attention_dp_replicas() -> None:
+    modifier = CONFIG_MODIFIERS["sglang"]
+    dgd_config = modifier.build_dgd_config(
+        mode="agg",
+        model_name="Qwen/Qwen3-30B-A3B",
+        image="nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0-rc.1",
+        agg_cli_args=[
+            "--tp-size",
+            "4",
+            "--dp-size",
+            "2",
+            "--enable-dp-attention",
+            "--attn-dp-size",
+            "4",
+        ],
+        agg_gpus=8,
+    )
+    args = _main_container(_component_by_type(dgd_config, "worker"))["args"]
+    assert args[args.index("--attn-dp-size") + 1] == "4"
+    assert args[args.index("--dp-size") + 1] == "2"
+    assert "--enable-dp-attention" not in args
+
+
+@pytest.mark.parametrize(
+    "mode, role", [("agg", "worker"), ("disagg", "decode"), ("disagg", "prefill")]
+)
+@pytest.mark.parametrize("runtime_version", ["1.6.2", "1.8.0-rc.1"])
+def test_build_dgd_config_sglang_splits_removed_disable_cuda_graph(
+    mode: str, role: str, runtime_version: str
+) -> None:
+    """SGLang 1.0.0 removed --disable-cuda-graph; emit both per-phase flags."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    worker_args = ["--max-running-requests", "1", "--disable-cuda-graph"]
+    dgd_config = modifier.build_dgd_config(
+        mode=mode,
+        model_name="Qwen/Qwen3-0.6B",
+        image=f"nvcr.io/nvidia/ai-dynamo/sglang-runtime:{runtime_version}",
+        agg_cli_args=list(worker_args),
+        prefill_cli_args=list(worker_args),
+        decode_cli_args=list(worker_args),
+    )
+
+    args = _main_container(_component_by_type(dgd_config, role))["args"]
+
+    if runtime_version == "1.6.2":
+        assert "--disable-cuda-graph" in args
+        assert "--disable-decode-cuda-graph" not in args
+        assert "--disable-prefill-cuda-graph" not in args
+        return
+
+    assert "--disable-cuda-graph" not in args
+    assert args.count("--disable-decode-cuda-graph") == 1
+    assert args.count("--disable-prefill-cuda-graph") == 1
+    # With CUDA graphs off, prefill needs no safe capture batch size.
+    assert "--cuda-graph-bs-decode" not in args
+
+
+@pytest.mark.parametrize(
+    "attention_args",
+    [
+        ["--attn-dp-size", "4", "--attention-data-parallel-size", "4"],
+        ["--attn-dp-size=4", "--attention-data-parallel-size=4"],
+        [
+            "--attn-dp-size",
+            "2",
+            "--attn-dp-size",
+            "4",
+            "--attention-data-parallel-size",
+            "2",
+            "--attention-data-parallel-size",
+            "4",
+            "--enable-dp-attention",
+            "--enable-dp-attention",
+        ],
+    ],
+)
+@pytest.mark.parametrize("setter", ["set_config_tp_size", "set_config_tep_size"])
+def test_sglang_tp_setter_clears_attention_dp(
+    attention_args: list[str], setter: str
+) -> None:
+    """Pure TP must not keep attention DP from a translated config."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    config = modifier.load_default_config(mode="disagg")
+    component = _component_by_type(config, "decode")
+    _main_container(component)["args"] = [
+        "--tp",
+        "4",
+        *attention_args,
+    ]
+
+    if setter == "set_config_tp_size":
+        result = modifier.set_config_tp_size(config, tp_size=2, num_gpus_per_node=8)
+    else:
+        result = modifier.set_config_tep_size(config, tep_size=2, num_gpus_per_node=8)
+    args = _main_container(_component_by_type(result, "decode"))["args"]
+
+    assert args[args.index("--tp") + 1] == "2"
+    assert not any(
+        arg == key or arg.startswith(f"{key}=")
+        for arg in args
+        for key in (
+            "--attn-dp-size",
+            "--attention-data-parallel-size",
+            "--enable-dp-attention",
+        )
+    )
+    assert (
+        _main_container(_component_by_type(result, "decode"))["resources"]["limits"][
+            "nvidia.com/gpu"
+        ]
+        == "2"
+    )
+
+
+def test_sglang_prefill_dp_limits_use_attn_dp_size() -> None:
+    normalized = _normalize_prefill_dp_limits(
+        ["--attn-dp-size", "2", "--max-running-requests", "1"]
+    )
+
+    assert normalized[normalized.index("--max-running-requests") + 1] == "2"
+    assert normalized[normalized.index("--cuda-graph-bs-decode") + 1] == "2"
+
+
+def test_sglang_dep_uses_attn_dp_size() -> None:
+    """SGLang 1.0.0 rejects --enable-dp-attention; DEP sizes attention DP directly."""
+    modifier = CONFIG_MODIFIERS["sglang"]
+    config = modifier.load_default_config(mode="disagg")
+    component = _component_by_type(config, "decode")
+    _main_container(component)["args"] = [
+        "--dp",
+        "2",
+        "--enable-dp-attention",
+    ]
+
+    result = modifier.set_config_dep_size(config, dep_size=4, num_gpus_per_node=8)
+    args = _main_container(_component_by_type(result, "decode"))["args"]
+
+    assert args[args.index("--tp") + 1] == "4"
+    assert args[args.index("--attn-dp-size") + 1] == "4"
+    assert args[args.index("--ep") + 1] == "4"
+    assert "--dp" not in args
+    assert "--enable-dp-attention" not in args
 
 
 def test_sglang_set_prefill_config_uses_effective_mrr_override() -> None:
@@ -581,8 +1222,8 @@ def test_sglang_set_prefill_config_uses_effective_mrr_override() -> None:
 
     assert args.count("--max-running-requests") == 1
     assert args[args.index("--max-running-requests") + 1] == "2"
-    assert args.count("--cuda-graph-bs") == 1
-    assert args[args.index("--cuda-graph-bs") + 1] == "2"
+    assert args.count("--cuda-graph-bs-decode") == 1
+    assert args[args.index("--cuda-graph-bs-decode") + 1] == "2"
 
 
 def test_vllm_mamba_align_raises_max_num_batched_tokens() -> None:
@@ -698,7 +1339,7 @@ def test_vllm_model_runtime_constraints_update_worker_configs() -> None:
             "components": [
                 _make_component("Frontend", "frontend"),
                 _make_component(
-                    "VllmPrefillWorker",
+                    "prefill",
                     "prefill",
                     args=[
                         "--max-model-len=6500",
@@ -709,7 +1350,7 @@ def test_vllm_model_runtime_constraints_update_worker_configs() -> None:
                     ],
                 ),
                 _make_component(
-                    "VllmDecodeWorker",
+                    "decode",
                     "decode",
                     args=[
                         "--max-model-len",
@@ -737,8 +1378,8 @@ def test_vllm_model_runtime_constraints_update_worker_configs() -> None:
         result = modifier.apply_model_runtime_constraints(config, "nemotron")
 
     components = _components_by_name(result)
-    prefill_args = _main_container(components["VllmPrefillWorker"])["args"]
-    args = _main_container(components["VllmDecodeWorker"])["args"]
+    prefill_args = _main_container(components["prefill"])["args"]
+    args = _main_container(components["decode"])["args"]
     assert prefill_args[prefill_args.index("--max-model-len") + 1] == "2048"
     assert prefill_args[prefill_args.index("--max-num-batched-tokens") + 1] == "8320"
     assert args[args.index("--max-model-len") + 1] == "2048"
@@ -756,7 +1397,7 @@ def test_vllm_model_runtime_constraints_skip_partial_decode_config() -> None:
             "components": [
                 _make_component("Frontend", "frontend"),
                 {
-                    "name": "VllmDecodeWorker",
+                    "name": "decode",
                     "type": "decode",
                     "podTemplate": {"spec": {"containers": []}},
                 },
@@ -766,7 +1407,7 @@ def test_vllm_model_runtime_constraints_skip_partial_decode_config() -> None:
 
     result = modifier.apply_model_runtime_constraints(config, "nemotron")
 
-    decode_component = _components_by_name(result)["VllmDecodeWorker"]
+    decode_component = _components_by_name(result)["decode"]
     assert decode_component["type"] == "decode"
     assert decode_component["podTemplate"]["spec"]["containers"] == []
 
@@ -1348,7 +1989,7 @@ def test_materialize_dgd_injects_trust_remote_code_for_vllm() -> None:
         materialize_dgd,
     )
 
-    cfg = _make_dgd_with_workers("VllmDecodeWorker")
+    cfg = _make_dgd_with_workers("decode")
     with (
         patch(
             "dynamo.profiler.utils.dgd_materialization.model_has_auto_map",
@@ -1367,7 +2008,7 @@ def test_materialize_dgd_injects_trust_remote_code_for_vllm() -> None:
         )
 
     components = _components_by_name(result)
-    decode_args = _main_container(components["VllmDecodeWorker"])["args"]
+    decode_args = _main_container(components["decode"])["args"]
     assert decode_args[-1] == "--trust-remote-code"
     # Original args preserved.
     assert decode_args[:-1] == ["--model", "some/model", "--tp", "1"]
@@ -1411,7 +2052,7 @@ def test_materialize_dgd_skips_trust_when_no_auto_map() -> None:
         materialize_dgd,
     )
 
-    cfg = _make_dgd_with_workers("VllmDecodeWorker")
+    cfg = _make_dgd_with_workers("decode")
     with patch(
         "dynamo.profiler.utils.dgd_materialization.model_has_auto_map",
         return_value=False,
@@ -1423,7 +2064,7 @@ def test_materialize_dgd_skips_trust_when_no_auto_map() -> None:
             model_name_or_path="some/model",
         )
 
-    args = _main_container(_components_by_name(result)["VllmDecodeWorker"])["args"]
+    args = _main_container(_components_by_name(result)["decode"])["args"]
     assert "--trust-remote-code" not in args
 
 
@@ -1433,7 +2074,7 @@ def test_materialize_dgd_fails_closed_for_mutable_remote_ref() -> None:
         materialize_dgd,
     )
 
-    cfg = _make_dgd_with_workers("VllmDecodeWorker")
+    cfg = _make_dgd_with_workers("decode")
     with (
         patch(
             "dynamo.profiler.utils.dgd_materialization.model_has_auto_map",
@@ -1486,9 +2127,9 @@ def test_materialize_dgd_remote_ref_with_explicit_override_skips_error() -> None
         materialize_dgd,
     )
 
-    cfg = _make_dgd_with_workers("VllmDecodeWorker")
+    cfg = _make_dgd_with_workers("decode")
     # Simulate user override having already appended the flag.
-    _main_container(_components_by_name(cfg)["VllmDecodeWorker"])["args"].append(
+    _main_container(_components_by_name(cfg)["decode"])["args"].append(
         "--trust-remote-code"
     )
 
@@ -1510,7 +2151,7 @@ def test_materialize_dgd_remote_ref_with_explicit_override_skips_error() -> None
             model_name_or_path="some/remote-model",
         )
 
-    args = _main_container(_components_by_name(result)["VllmDecodeWorker"])["args"]
+    args = _main_container(_components_by_name(result)["decode"])["args"]
     assert args.count("--trust-remote-code") == 1
 
 
@@ -1521,7 +2162,7 @@ def test_materialize_dgd_trust_injection_is_idempotent() -> None:
         materialize_dgd,
     )
 
-    cfg = _make_dgd_with_workers("VllmDecodeWorker")
+    cfg = _make_dgd_with_workers("decode")
     with (
         patch(
             "dynamo.profiler.utils.dgd_materialization.model_has_auto_map",
@@ -1545,7 +2186,7 @@ def test_materialize_dgd_trust_injection_is_idempotent() -> None:
             model_name_or_path="some/model",
         )
 
-    args = _main_container(_components_by_name(result2)["VllmDecodeWorker"])["args"]
+    args = _main_container(_components_by_name(result2)["decode"])["args"]
     assert args.count("--trust-remote-code") == 1
 
 
@@ -1556,8 +2197,8 @@ def test_materialize_dgd_respects_existing_trust_flag() -> None:
         materialize_dgd,
     )
 
-    cfg = _make_dgd_with_workers("VllmDecodeWorker")
-    _main_container(_components_by_name(cfg)["VllmDecodeWorker"])["args"].append(
+    cfg = _make_dgd_with_workers("decode")
+    _main_container(_components_by_name(cfg)["decode"])["args"].append(
         "--trust-remote-code"
     )
 
@@ -1578,7 +2219,7 @@ def test_materialize_dgd_respects_existing_trust_flag() -> None:
             model_name_or_path="some/model",
         )
 
-    args = _main_container(_components_by_name(result)["VllmDecodeWorker"])["args"]
+    args = _main_container(_components_by_name(result)["decode"])["args"]
     assert args.count("--trust-remote-code") == 1
 
 
@@ -1588,7 +2229,7 @@ def test_materialize_dgd_excludes_frontend_and_planner() -> None:
         materialize_dgd,
     )
 
-    cfg = _make_dgd_with_workers("VllmDecodeWorker")
+    cfg = _make_dgd_with_workers("decode")
     cfg["spec"]["components"].append(
         _make_component("Planner", "planner", args=["--interval", "30"])
     )
@@ -1629,7 +2270,7 @@ def test_materialize_dgd_shell_form_worker() -> None:
         "spec": {
             "components": [
                 _make_component(
-                    "VllmDecodeWorker",
+                    "decode",
                     "decode",
                     command=["sh", "-c"],
                     args=[
@@ -1657,9 +2298,7 @@ def test_materialize_dgd_shell_form_worker() -> None:
             model_name_or_path="some/model",
         )
 
-    result_args = _main_container(_components_by_name(result)["VllmDecodeWorker"])[
-        "args"
-    ]
+    result_args = _main_container(_components_by_name(result)["decode"])["args"]
     # Must still be a single-element list (shell form preserved).
     assert isinstance(result_args, list) and len(result_args) == 1
     assert result_args[0].endswith("--trust-remote-code")
@@ -1682,9 +2321,7 @@ def test_materialize_dgd_shell_form_worker() -> None:
             model_name_or_path="some/model",
         )
 
-    result2_args = _main_container(_components_by_name(result2)["VllmDecodeWorker"])[
-        "args"
-    ]
+    result2_args = _main_container(_components_by_name(result2)["decode"])["args"]
     assert len(result2_args) == 1
     assert result2_args[0].count("--trust-remote-code") == 1
 
@@ -1708,7 +2345,7 @@ def test_materialize_dgd_shell_form_preserves_syntax() -> None:
         "spec": {
             "components": [
                 _make_component(
-                    "VllmDecodeWorker",
+                    "decode",
                     "decode",
                     command=["sh", "-c"],
                     args=[original_cmd],
@@ -1733,12 +2370,86 @@ def test_materialize_dgd_shell_form_preserves_syntax() -> None:
             model_name_or_path="some/model",
         )
 
-    result_args = _main_container(_components_by_name(result)["VllmDecodeWorker"])[
-        "args"
-    ]
+    result_args = _main_container(_components_by_name(result)["decode"])["args"]
     assert len(result_args) == 1
     # The original shell syntax (&&, export) must be preserved verbatim.
     assert result_args[0] == original_cmd + " --trust-remote-code"
+
+
+@pytest.mark.parametrize(
+    ("path_kind", "expected"),
+    [
+        ("directory", True),
+        ("symlink", True),
+        ("file", False),
+        ("missing", False),
+        ("child_of_file", False),
+    ],
+)
+def test_implicit_trust_requires_local_directory(tmp_path, path_kind, expected):
+    model_path = tmp_path / "model"
+    if path_kind == "directory":
+        model_path.mkdir()
+    elif path_kind == "symlink":
+        target = tmp_path / "snapshot"
+        target.mkdir()
+        model_path.symlink_to(target, target_is_directory=True)
+    elif path_kind in ("file", "child_of_file"):
+        model_path.touch()
+        if path_kind == "child_of_file":
+            model_path /= "child"
+
+    assert model_ref_allows_implicit_trust_remote_code(model_path) is expected
+
+
+@pytest.mark.parametrize("explicit_trust", [False, True])
+def test_materialize_dgd_inaccessible_model_path(
+    tmp_path, monkeypatch, caplog, explicit_trust
+):
+    model_path = tmp_path / "model"
+    model_path.mkdir()
+    (model_path / "config.json").write_text("{}")
+    error = PermissionError(errno.EACCES, "Cannot inspect model", str(model_path))
+    original_stat = Path.stat
+
+    def stat(self, *args, **kwargs):
+        if self == model_path:
+            raise error
+        return original_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    config = _make_dgd_with_workers("decode")
+    if explicit_trust:
+        _main_container(_components_by_name(config)["decode"])["args"].append(
+            "--trust-remote-code"
+        )
+    original_config = copy.deepcopy(config)
+
+    if explicit_trust:
+        result = materialize_dgd(
+            config,
+            purpose=DGDMaterializationPurpose.FINAL_OUTPUT,
+            runtime_backend="vllm",
+            model_name_or_path=str(model_path),
+        )
+        assert result == original_config
+    else:
+        with pytest.raises(RuntimeError, match="Cannot inspect model path") as exc:
+            materialize_dgd(
+                config,
+                purpose=DGDMaterializationPurpose.FINAL_OUTPUT,
+                runtime_backend="vllm",
+                model_name_or_path=str(model_path),
+            )
+        assert exc.value.__cause__ is error
+        assert str(model_path) in str(exc.value)
+        assert "symlink ownership" in str(exc.value)
+        assert "modelCache.pvcModelPath" in str(exc.value)
+        assert "mutable remote" not in str(exc.value)
+
+    assert config == original_config
+    assert "auto_map detection is inconclusive" in caplog.text
+    assert "injecting --trust-remote-code" not in caplog.text
 
 
 def test_model_has_auto_map_returns_true_on_unexpected_error() -> None:
