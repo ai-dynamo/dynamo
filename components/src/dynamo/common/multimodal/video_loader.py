@@ -384,16 +384,29 @@ class VideoLoader:
                 "Decoded video timestamp count must match the transferred frame count"
             )
 
-        frame_indices = [
-            max(0, round(float(timestamp) * source_fps))
-            for timestamp in sampled_timestamps
-        ]
-        # A shortened final interval can round the duration below its last source frame.
-        total_num_frames = max(
-            frame_count,
-            round(source_duration * source_fps),
-            max(frame_indices, default=-1) + 1,
-        )
+        # A frontend that sends the engine loader's own frame indices and frame
+        # count is taken at its word. An older one sends timestamps only.
+        frame_indices = rust_metadata.get("frames_indices")
+        total_num_frames = rust_metadata.get("total_num_frames")
+        if frame_indices and total_num_frames:
+            if len(frame_indices) != frame_count:
+                raise ValueError(
+                    "Decoded video frame index count must match the transferred "
+                    "frame count"
+                )
+            frame_indices = [int(index) for index in frame_indices]
+            total_num_frames = int(total_num_frames)
+        else:
+            frame_indices = [
+                max(0, round(float(timestamp) * source_fps))
+                for timestamp in sampled_timestamps
+            ]
+            # A shortened final interval can round the duration below its last source frame.
+            total_num_frames = max(
+                frame_count,
+                round(source_duration * source_fps),
+                max(frame_indices, default=-1) + 1,
+            )
         return {
             "fps": source_fps,
             "duration": source_duration,
