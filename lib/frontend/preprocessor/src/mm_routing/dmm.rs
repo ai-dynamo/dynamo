@@ -1501,10 +1501,12 @@ pub(crate) mod tests {
                 image(&images[0]),
                 MmRoutingEntry::Video {
                     mm_hash: 0x0fed_cba9_8765_4321,
-                    placeholder_token_id: VIDEO,
-                    event_video_token_id: Some(VIDEO),
-                    target_tokens: vec![VIDEO],
-                    replacement_tokens: vec![11, 12, VIDEO, VIDEO, VIDEO, 13],
+                    video: VideoRoutingReplacement {
+                        placeholder_token_id: VIDEO,
+                        event_video_token_id: Some(VIDEO),
+                        target_tokens: vec![VIDEO],
+                        replacement_tokens: vec![11, 12, VIDEO, VIDEO, VIDEO, 13],
+                    },
                 },
                 image(&images[1]),
             ];

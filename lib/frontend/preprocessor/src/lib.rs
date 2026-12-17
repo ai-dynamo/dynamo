@@ -1158,17 +1158,34 @@ enum MmRoutingEntry {
         width: u32,
         height: u32,
     },
+    #[cfg(feature = "mm-routing")]
     #[cfg_attr(
         not(feature = "media-video"),
         allow(dead_code, reason = "video entries require the frontend video decoder")
     )]
     Video {
         mm_hash: u64,
-        placeholder_token_id: TokenIdType,
-        event_video_token_id: Option<TokenIdType>,
-        target_tokens: Vec<TokenIdType>,
-        replacement_tokens: Vec<TokenIdType>,
+        video: mm_routing::VideoRoutingItem,
     },
+}
+
+impl MmRoutingEntry {
+    /// The entry of an image, and `None` for a video.
+    fn image(&self) -> Option<MmImageEntry> {
+        match *self {
+            Self::Image {
+                mm_hash,
+                width,
+                height,
+            } => Some(MmImageEntry {
+                mm_hash,
+                width,
+                height,
+            }),
+            #[cfg(feature = "mm-routing")]
+            Self::Video { .. } => None,
+        }
+    }
 }
 
 #[cfg(feature = "mm-routing")]
@@ -4242,21 +4259,7 @@ impl OpenAIPreprocessor {
                 token_ids,
             )
             .await?;
-        Ok(entries
-            .into_iter()
-            .filter_map(|entry| match entry {
-                MmRoutingEntry::Image {
-                    mm_hash,
-                    width,
-                    height,
-                } => Some(MmImageEntry {
-                    mm_hash,
-                    width,
-                    height,
-                }),
-                MmRoutingEntry::Video { .. } => None,
-            })
-            .collect())
+        Ok(entries.iter().filter_map(MmRoutingEntry::image).collect())
     }
 
     async fn gather_multi_modal_data_with_image_tokens<
@@ -4550,30 +4553,23 @@ impl OpenAIPreprocessor {
                                 rdma_descriptor.video_dimensions()?;
                             let metadata = rdma_descriptor.video_metadata()?;
                             let mm_hash = rdma_descriptor.video_content_hash()?;
-                            let routing =
-                                processor.build_replacement(&mm_routing::VideoRoutingInput {
-                                    frame_count,
-                                    width,
-                                    height,
-                                    source_fps: metadata.source_fps,
-                                    frame_indices: &metadata.frames_indices,
-                                })?;
+                            let video = processor.video_item(&mm_routing::VideoRoutingInput {
+                                frame_count,
+                                width,
+                                height,
+                                source_fps: metadata.source_fps,
+                                frame_indices: &metadata.frames_indices,
+                            })?;
                             tracing::debug!(
                                 target: "mm_routing",
                                 n_frames = frame_count,
                                 width,
                                 height,
-                                replacement_tokens = routing.replacement_tokens.len(),
+                                replacement_tokens = video.replacement_tokens.len(),
                                 mm_hash,
                                 "video routing metadata resolved"
                             );
-                            Ok(MmRoutingEntry::Video {
-                                mm_hash,
-                                placeholder_token_id: routing.placeholder_token_id,
-                                event_video_token_id: routing.event_video_token_id,
-                                target_tokens: routing.target_tokens,
-                                replacement_tokens: routing.replacement_tokens,
-                            })
+                            Ok(MmRoutingEntry::Video { mm_hash, video })
                         })();
                         match video_entry {
                             Ok(entry) => mm_routing_entries.push(entry),
@@ -4892,21 +4888,7 @@ impl OpenAIPreprocessor {
             );
             return None;
         }
-        let images: Vec<MmImageEntry> = entries
-            .iter()
-            .filter_map(|entry| match entry {
-                MmRoutingEntry::Image {
-                    mm_hash,
-                    width,
-                    height,
-                } => Some(MmImageEntry {
-                    mm_hash: *mm_hash,
-                    width: *width,
-                    height: *height,
-                }),
-                MmRoutingEntry::Video { .. } => None,
-            })
-            .collect();
+        let images: Vec<MmImageEntry> = entries.iter().filter_map(MmRoutingEntry::image).collect();
         let (mut expanded, expanded_prompt_len, block_mm_infos) = if images.len() == entries.len() {
             let (expanded, expanded_prompt_len) = ImageRoutingInputs {
                 tokenizer: self.tokenizer.as_ref(),
@@ -4933,10 +4915,7 @@ impl OpenAIPreprocessor {
             }
             let mut replacements = Vec::with_capacity(entries.len());
             let video_token_id = entries.iter().find_map(|entry| match entry {
-                MmRoutingEntry::Video {
-                    event_video_token_id,
-                    ..
-                } => *event_video_token_id,
+                MmRoutingEntry::Video { video, .. } => video.event_video_token_id,
                 MmRoutingEntry::Image { .. } => None,
             });
             if video_token_id.is_none() && entries.len() != 1 {
@@ -4977,23 +4956,18 @@ impl OpenAIPreprocessor {
                             routing_tokens,
                         }
                     }
-                    MmRoutingEntry::Video {
-                        mm_hash,
-                        placeholder_token_id,
-                        event_video_token_id: _,
-                        target_tokens,
-                        replacement_tokens,
-                    } => {
+                    MmRoutingEntry::Video { mm_hash, video } => {
                         let fill_token =
                             dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(*mm_hash);
                         TrackedMmRoutingReplacement {
                             mm_hash: *mm_hash,
-                            target_tokens: target_tokens.clone(),
-                            worker_tokens: replacement_tokens.clone(),
-                            routing_tokens: replacement_tokens
+                            target_tokens: video.target_tokens.clone(),
+                            worker_tokens: video.replacement_tokens.clone(),
+                            routing_tokens: video
+                                .replacement_tokens
                                 .iter()
                                 .map(|replacement_id| {
-                                    if *replacement_id == *placeholder_token_id {
+                                    if *replacement_id == video.placeholder_token_id {
                                         fill_token
                                     } else {
                                         *replacement_id
@@ -21877,10 +21851,12 @@ mod tests {
     fn consecutive_video_entries_are_not_exactly_routable() {
         let video = |mm_hash| MmRoutingEntry::Video {
             mm_hash,
-            placeholder_token_id: 3,
-            event_video_token_id: Some(3),
-            target_tokens: vec![3],
-            replacement_tokens: vec![3],
+            video: mm_routing::VideoRoutingReplacement {
+                placeholder_token_id: 3,
+                event_video_token_id: Some(3),
+                target_tokens: vec![3],
+                replacement_tokens: vec![3],
+            },
         };
         let image = MmRoutingEntry::Image {
             mm_hash: 2,
