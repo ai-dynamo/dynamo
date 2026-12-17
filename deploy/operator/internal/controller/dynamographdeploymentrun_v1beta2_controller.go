@@ -1904,7 +1904,9 @@ func (r *DynamoGraphDeploymentRunV1beta2Reconciler) releaseRunJobStart(
 				return commoncontroller.CheckControllerOwnership(gate, job, r.Scheme())
 			}
 			gate.Immutable = new(true)
-			return controllerutil.SetControllerReference(job, gate, r.Scheme())
+
+			// Garbage-collect the ConfigMap with the Job without requiring access to jobs/finalizers.
+			return controllerutil.SetControllerReference(job, gate, r.Scheme(), controllerutil.WithBlockOwnerDeletion(false))
 		}); err != nil {
 			return fmt.Errorf("release start of Run Job %q: %w", job.Name, err)
 		}

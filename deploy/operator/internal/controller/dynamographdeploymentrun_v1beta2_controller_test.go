@@ -933,11 +933,9 @@ func TestV1beta2RunControllerDoesNotRetryAnAmbiguousJobCreate(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		persisted bool
-		late      bool
 	}{
 		{name: "the API server created the Job", persisted: true},
-		{name: "the Job is absent"},
-		{name: "the API server creates the Job after the Run ends", late: true},
+		{name: "the API server creates the Job after the Run ends"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			attempts := 0
@@ -990,25 +988,24 @@ func TestV1beta2RunControllerDoesNotRetryAnAmbiguousJobCreate(t *testing.T) {
 			if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != dgdrRunReasonJobMissing {
 				t.Fatalf("Completed condition = %+v, want True/%s", condition, dgdrRunReasonJobMissing)
 			}
-			if test.late {
-				t.Log("A late Job requires a start ConfigMap that the terminal Run never creates")
-				if err := apiClient.Create(t.Context(), pendingJob); err != nil {
-					t.Fatalf("commit the outstanding Create: %v", err)
-				}
-				job := f.job()
-				volume, ok := dgdrRunVolume(job.Spec.Template.Spec.Volumes, dgdrRunServiceAccountVolume)
-				if !ok || volume.Projected == nil || !slices.ContainsFunc(volume.Projected.Sources, func(source corev1.VolumeProjection) bool {
-					return source.ConfigMap != nil && source.ConfigMap.Name == startKey.Name && !ptr.Deref(source.ConfigMap.Optional, false)
-				}) {
-					t.Fatalf("late Job is missing the required start ConfigMap projection: %+v", volume)
-				}
-				f.reconcile()
-				if err := f.client.Get(t.Context(), startKey, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
-					t.Fatalf("start ConfigMap error = %v, want the gate to stay closed", err)
-				}
-				if jobs := f.jobs(); len(jobs) != 0 {
-					t.Fatalf("Jobs = %d, want the late Job stopped", len(jobs))
-				}
+
+			t.Log("A late Job requires a start ConfigMap that the terminal Run never creates")
+			if err := apiClient.Create(t.Context(), pendingJob); err != nil {
+				t.Fatalf("commit the outstanding Create: %v", err)
+			}
+			job := f.job()
+			volume, ok := dgdrRunVolume(job.Spec.Template.Spec.Volumes, dgdrRunServiceAccountVolume)
+			if !ok || volume.Projected == nil || !slices.ContainsFunc(volume.Projected.Sources, func(source corev1.VolumeProjection) bool {
+				return source.ConfigMap != nil && source.ConfigMap.Name == startKey.Name && !ptr.Deref(source.ConfigMap.Optional, false)
+			}) {
+				t.Fatalf("late Job is missing the required start ConfigMap projection: %+v", volume)
+			}
+			f.reconcile()
+			if err := f.client.Get(t.Context(), startKey, &corev1.ConfigMap{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("start ConfigMap error = %v, want the gate to stay closed", err)
+			}
+			if jobs := f.jobs(); len(jobs) != 0 {
+				t.Fatalf("Jobs = %d, want the late Job stopped", len(jobs))
 			}
 		})
 	}
