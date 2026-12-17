@@ -154,11 +154,6 @@ impl KvCopySource {
         }
     }
 
-    /// The worker and rank that receives the blocks.
-    pub fn target(&self) -> WorkerWithDpRank {
-        self.target
-    }
-
     /// The worker or cache owner the blocks come from.
     pub fn source(&self) -> KvTransferCandidateSource {
         self.choice.source
@@ -168,16 +163,9 @@ impl KvCopySource {
     pub(crate) fn source_prefix_blocks(&self) -> usize {
         self.choice.prefix_blocks
     }
-
-    /// Blocks the copy adds beyond the target's device and host-pinned prefix; at least one.
-    pub fn additional_blocks(&self) -> usize {
-        self.choice
-            .prefix_blocks
-            .saturating_sub(self.local_prefix_blocks)
-    }
 }
 
-pub use dynamo_worker_selection::experimental::hint::KvCopyLocations;
+use dynamo_worker_selection::experimental::hint::KvCopyLocations;
 
 /// The locations of `copy`, read from the current snapshots: `workers` for a worker source and
 /// the candidates' routing snapshot for a cache owner. `None` when the source no longer advertises

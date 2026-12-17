@@ -37,7 +37,7 @@ pub use config::{
 };
 pub use filter::{RoutingEligibility, WorkerEligibilityError};
 pub use identity::default_routing_group;
-pub use kv_hints::{KvCopyLocations, KvCopySource};
+pub use kv_hints::KvCopySource;
 pub use local::LocalScheduler;
 pub use overlap::{
     CacheHitEstimates, OverlapAnalysis, OverlapScoresResponse, OverlapSignals,

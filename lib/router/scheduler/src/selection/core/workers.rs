@@ -334,7 +334,8 @@ impl SelectionCore {
                 if responsibilities.score_kv_copy && !responsibilities.find_hint_kv_copy {
                     tracing::warn!(
                         partition = %key,
-                        "the worker-selection policy for {worker_label} credits KV copies in its cost, but no attached hint reads the booked worker's copy, so no worker is sent the copies the cost credits"
+                        worker_type = worker_label,
+                        "The worker-selection policy credits KV copies in its cost, but no attached hint reads the booked worker's copy, so no worker is sent the copies the cost credits"
                     );
                 }
                 let slots = Arc::new(ActiveSequencesMultiWorker::new_with_options(

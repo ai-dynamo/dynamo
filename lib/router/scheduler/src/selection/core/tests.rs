@@ -77,7 +77,9 @@ impl dynamo_worker_selection::experimental::hint::SelectionHint for TestFetch {
 }
 
 /// The `kv.fetch` payload for `copy`, as `KvFetch` encodes it.
-fn encode_fetch(copy: &crate::kv_hints::KvCopyLocations<'_>) -> KvSourceLocationsPayload {
+fn encode_fetch(
+    copy: &dynamo_worker_selection::experimental::hint::KvCopyLocations<'_>,
+) -> KvSourceLocationsPayload {
     KvSourceLocationsPayload {
         source_control_endpoint: copy.source_address().to_string(),
         block_hashes: copy.chain()[..copy.source_prefix_blocks()].to_vec(),
