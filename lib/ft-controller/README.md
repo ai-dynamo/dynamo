@@ -355,8 +355,8 @@ at most one day.
   in vLLM errors are escaped.
 - **Escalation command.** `--escalate-cmd` runs through `sh -c` with the
   world name in `FT_CONTROLLER_WORLD` and the reason in
-  `FT_CONTROLLER_REASON`. `{world}` in the template becomes the world name,
-  which `--world` limits to letters, digits, `-`, `_` and `.`. The reason
+  `FT_CONTROLLER_REASON`. `{world}` in the template becomes the world name in
+  single quotes, which `--world` limits to letters, digits, `-`, `_` and `.`. The reason
   can carry text from a front end, such as a vLLM error, and the shell runs
   text put into its command as code, so the reason never goes there: a
   template with `{reason}` makes the controller refuse to start (exit code

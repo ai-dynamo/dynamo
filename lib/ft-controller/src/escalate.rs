@@ -24,7 +24,7 @@ pub trait Escalator: Send + Sync {
 /// The command gets the world name and the reason in its environment, as
 /// `FT_CONTROLLER_WORLD` and `FT_CONTROLLER_REASON`. The reason can carry
 /// text from a front end, such as a vLLM error, so it never becomes part of
-/// the command's text: `{world}` in the template becomes the world name, and
+/// the command's text: `{world}` in the template becomes the world name in single quotes, and
 /// a template with `{reason}` is refused, and nothing runs (see [`render`]).
 /// On Unix the command runs in its own process group, and after `timeout`
 /// the whole group is killed: the shell and everything it started. A process
@@ -118,9 +118,11 @@ fn kill_group(child: &tokio::process::Child) {
 /// for another program (`awk '...'`, `sh -c "..."`). So the reason, which
 /// can carry text from a front end, is never put into the command's text;
 /// the command reads it from `FT_CONTROLLER_REASON`. A world name is put in
-/// as is, since it can hold only characters that mean nothing to the shell:
-/// ASCII letters, digits, `-`, `_` and `.`, starting with a letter or digit.
-/// This checks that again, so the guarantee does not rest on the caller. Any other text, braces included, is kept as is.
+/// in single quotes, since it can hold only characters that mean nothing to
+/// the shell: ASCII letters, digits, `-`, `_` and `.`, starting with a letter
+/// or digit. A template that uses `{world}` gets that checked again, so the
+/// guarantee does not rest on the caller. Any other text, braces included, is
+/// kept as is.
 pub fn render(template: &str, world: &str) -> Result<String, String> {
     if template.contains("{reason}") {
         return Err(
@@ -131,24 +133,40 @@ pub fn render(template: &str, world: &str) -> Result<String, String> {
                 .to_string(),
         );
     }
-    if !is_plain_name(world) {
+    if !template.contains("{world}") {
+        return Ok(template.to_string());
+    }
+    if let Err(reason) = check_world_name(world) {
         return Err(format!(
-            "the world name {world:?} cannot go into a shell command as is; \
+            "the world name cannot go into a shell command: it {reason}; \
              read it from the environment instead, as \"$FT_CONTROLLER_WORLD\""
         ));
     }
-    Ok(template.replace("{world}", world))
+    // In single quotes, so a name such as `2` cannot become part of a
+    // redirection (`notify {world}>log`).
+    Ok(template.replace("{world}", &format!("'{world}'")))
 }
 
-/// Whether `name` means nothing to the shell wherever it stands: 1 to 64
-/// ASCII letters, digits, `-`, `_` and `.`, starting with a letter or digit,
-/// so it is no option either. `--world` takes only such names.
-fn is_plain_name(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+/// Checks a world name, the one validator for `--world` and for `render`.
+///
+/// A valid name is 1 to 64 ASCII letters, digits, `-`, `_` and `.`, starting
+/// with a letter or digit. It then means nothing to the shell wherever it
+/// stands, and it is no option either. The error completes the sentence "it
+/// ...".
+pub fn check_world_name(world: &str) -> Result<(), &'static str> {
+    if world.is_empty() || world.len() > 64 {
+        return Err("must be 1 to 64 characters");
+    }
+    if !world
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err("may only use ASCII letters, digits, '-', '_' and '.'");
+    }
+    if !world.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+        return Err("must start with a letter or digit");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -156,17 +174,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_world_name_goes_in_as_is_and_other_text_is_kept() {
+    fn the_world_name_goes_in_single_quoted_and_other_text_is_kept() {
         for (template, rendered) in [
             (
                 "kubectl delete pod -l world={world}",
-                "kubectl delete pod -l world=w-1.a_b",
+                "kubectl delete pod -l world='w-1.a_b'",
             ),
-            // Inside quotes too, since the name means nothing to the shell.
             (
                 r#"notify "{world} is down" '{world}' {x} {worl {World}"#,
-                r#"notify "w-1.a_b is down" 'w-1.a_b' {x} {worl {World}"#,
+                r#"notify "'w-1.a_b' is down" ''w-1.a_b'' {x} {worl {World}"#,
             ),
+            // A name made of digits stays an argument, not a redirection.
+            ("notify {world}>log", "notify 'w-1.a_b'>log"),
             (
                 r#"notify "$FT_CONTROLLER_REASON""#,
                 r#"notify "$FT_CONTROLLER_REASON""#,
@@ -214,6 +233,14 @@ mod tests {
             assert!(error.contains("FT_CONTROLLER_WORLD"), "{world:?}: {error}");
         }
         assert!(render("kill {world}", &"w".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn a_template_without_the_world_placeholder_takes_any_world_name() {
+        assert_eq!(
+            render(r#"notify "$FT_CONTROLLER_WORLD""#, "team A").as_deref(),
+            Ok(r#"notify "$FT_CONTROLLER_WORLD""#)
+        );
     }
 
     #[tokio::test]

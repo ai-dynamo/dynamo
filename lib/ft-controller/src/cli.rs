@@ -14,7 +14,7 @@ use reqwest::Url;
 
 use crate::controller::{MAX_DURATION, Settings};
 use crate::decision::Policy;
-use crate::escalate::render;
+use crate::escalate::{check_world_name, render};
 
 /// How often a standing problem (ranks that never answer while forming, and
 /// ranks that are dead or unreachable while no survivor reports a fault) is
@@ -119,8 +119,8 @@ pub struct Cli {
 
     /// Command run through `sh -c` when escalating, with the world name in
     /// FT_CONTROLLER_WORLD and the reason in FT_CONTROLLER_REASON. {world}
-    /// becomes the world name. Read the reason as "$FT_CONTROLLER_REASON":
-    /// a template with {reason} is refused, since the reason can carry text
+    /// becomes the world name in single quotes. Read the reason as
+    /// "$FT_CONTROLLER_REASON": a template with {reason} is refused, since the reason can carry text
     /// from a front end.
     #[arg(long, value_name = "TEMPLATE")]
     pub escalate_cmd: Option<String>,
@@ -157,7 +157,7 @@ pub struct Member {
 impl Cli {
     /// Checks the arguments together and returns the members by rank.
     pub fn members(&self) -> Result<BTreeMap<u32, Member>> {
-        check_world_name(&self.world)?;
+        check_world_name(&self.world).map_err(|reason| anyhow!("--world {reason}"))?;
         let mut members = BTreeMap::new();
         for (rank, url) in &self.ranks {
             let member = Member {
@@ -264,25 +264,6 @@ fn check_bounded(flag: &str, value: Duration) -> Result<()> {
         value <= MAX_DURATION,
         "{flag} must be at most {}",
         humantime::format_duration(MAX_DURATION)
-    );
-    Ok(())
-}
-
-/// World names go into request ids and file names.
-fn check_world_name(world: &str) -> Result<()> {
-    ensure!(
-        !world.is_empty() && world.len() <= 64,
-        "--world must be 1 to 64 characters"
-    );
-    ensure!(
-        world
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
-        "--world {world:?} may only use ASCII letters, digits, '-', '_' and '.'"
-    );
-    ensure!(
-        world.starts_with(|c: char| c.is_ascii_alphanumeric()),
-        "--world {world:?} must start with a letter or digit"
     );
     Ok(())
 }
