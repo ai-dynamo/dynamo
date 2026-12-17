@@ -36,6 +36,7 @@ from tests.router.common import (
     _test_router_threshold_none_disables_rejection,
     _test_router_two_routers,
     _test_session_affinity,
+    _test_session_affinity_across_worker_sets,
 )
 from tests.router.e2e_harness import (
     allocate_frontend_ports,
@@ -624,6 +625,49 @@ def test_mocker_session_affinity(
             block_size=BLOCK_SIZE,
             request=request,
             router_ports=allocate_frontend_ports(request, 2),
+            test_payload=TEST_PAYLOAD,
+            store_backend=store_backend,
+        )
+
+
+@pytest.mark.parametrize("store_backend", ["etcd", "file"])
+@pytest.mark.timeout(180)
+def test_mocker_session_affinity_across_worker_sets(
+    request,
+    runtime_services_dynamic_ports,
+    predownload_tokenizers,
+    file_storage_backend,
+    store_backend,
+):
+    """A session keeps its worker while a second, larger WorkerSet serves the model."""
+    mocker_args = {
+        "speedup_ratio": SPEEDUP_RATIO,
+        "block_size": BLOCK_SIZE,
+    }
+    # Worker generations of one deployment share a namespace prefix.
+    namespace_prefix = f"test-namespace-{generate_random_suffix()}"
+
+    def workers(generation: str, num_mockers: int) -> MockerProcess:
+        return MockerProcess(
+            request,
+            mocker_args=mocker_args,
+            num_mockers=num_mockers,
+            store_backend=store_backend,
+            namespace=f"{namespace_prefix}-{generation}",
+        )
+
+    # The initial set has its own stack so that the scenario can retire it while
+    # the replacement set and the frontend keep running.
+    with contextlib.ExitStack() as initial_stack:
+        initial_workers = initial_stack.enter_context(workers("a", NUM_MOCKERS))
+        _test_session_affinity_across_worker_sets(
+            initial_workers=initial_workers,
+            replacement_workers_factory=lambda: workers("b", NUM_MOCKERS + 1),
+            retire_initial_workers=initial_stack.close,
+            namespace_prefix=namespace_prefix,
+            block_size=BLOCK_SIZE,
+            request=request,
+            frontend_port=allocate_frontend_ports(request, 1)[0],
             test_payload=TEST_PAYLOAD,
             store_backend=store_backend,
         )

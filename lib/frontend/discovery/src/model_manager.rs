@@ -8,6 +8,7 @@ use std::{
 
 use arc_swap::ArcSwap;
 use dashmap::{DashMap, mapref::entry::Entry};
+use dynamo_frontend_protocols::nvext::SessionAffinityId;
 use dynamo_kv_hints::KvTransferEnforcement;
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::worker_selection::WorkerInputs;
@@ -1583,9 +1584,13 @@ impl ModelManager {
             .get_chat_engine_with_parsing_for_capability(capability)
     }
 
+    /// Select the chat engine for `model`. `session` is the request's session, if it has
+    /// one: while several WorkerSets serve the model, the set that holds the session's
+    /// worker is selected.
     pub fn get_chat_completions_selection(
         &self,
         model: &str,
+        session: Option<&SessionAffinityId>,
     ) -> Result<(String, ChatEngineSelection), ModelManagerError> {
         let catalog = self.catalog.load();
         let canonical = catalog
@@ -1597,7 +1602,7 @@ impl ModelManager {
             .models
             .get(canonical)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_chat_engine_with_image_policy()?;
+            .get_chat_engine_with_image_policy(session)?;
         Ok((canonical.to_owned(), selection))
     }
 
@@ -1605,6 +1610,7 @@ impl ModelManager {
         &self,
         model: &str,
         capability: &str,
+        session: Option<&SessionAffinityId>,
     ) -> Result<Option<(String, ChatEngineSelection)>, ModelManagerError> {
         let catalog = self.catalog.load();
         let canonical = catalog
@@ -1616,13 +1622,14 @@ impl ModelManager {
             .models
             .get(canonical)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_chat_engine_with_image_policy_for_capability(Some(capability))?;
+            .get_chat_engine_with_image_policy_for_capability(Some(capability), session)?;
         Ok(selection.map(|selection| (canonical.to_owned(), selection)))
     }
 
     pub fn get_completions_engine_with_parsing(
         &self,
         model: &str,
+        session: Option<&SessionAffinityId>,
     ) -> Result<
         (
             OpenAICompletionsStreamingEngine,
@@ -1635,7 +1642,7 @@ impl ModelManager {
             .models
             .get(model)
             .ok_or_else(|| ModelManagerError::ModelNotFound(model.to_string()))?
-            .get_completions_engine_with_parsing()
+            .get_completions_engine_for_session(session)
     }
 
     pub fn get_generate_engine_with_parsing(
@@ -3657,7 +3664,7 @@ mod tests {
         let selection = resolve(&pinned).unwrap().unwrap();
         assert_eq!(selection.source_uri.as_str(), source);
         assert!(matches!(
-            chat_selection(&pinned, "base", None),
+            chat_selection(&pinned, "base", None, None),
             Err(ModelManagerError::ModelUnavailable(_))
         ));
         assert_eq!(resolve(&before), Err(RuntimeLoraError::BaseModelNotFound));

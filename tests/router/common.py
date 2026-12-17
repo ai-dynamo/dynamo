@@ -737,6 +737,159 @@ def _test_session_affinity(
         asyncio.run(run_test())
 
 
+def _test_session_affinity_across_worker_sets(
+    initial_workers,
+    replacement_workers_factory: Callable[[], Any],
+    retire_initial_workers: Callable[[], None],
+    namespace_prefix: str,
+    block_size: int,
+    request,
+    frontend_port: int,
+    test_payload: dict[str, Any],
+    store_backend: str = "etcd",
+    rounds: int = 20,
+):
+    """Verify a session keeps its worker while two WorkerSets serve one model.
+
+    This is a rolling update as the frontend sees it: the replacement workers
+    register under another namespace of the same prefix, so the model has two
+    WorkerSets until the initial workers leave. The replacement set must be the
+    larger one, so that a weighted choice between the sets would move the session.
+    """
+    with FrontendRouterProcess(
+        request,
+        block_size,
+        frontend_port,
+        namespace_prefix,
+        store_backend,
+        router_mode="kv",
+        min_initial_workers=initial_workers.num_workers,
+        event_plane="nats",
+        session_affinity_ttl_secs=300,
+        extra_env={"DYN_NAMESPACE_PREFIX": namespace_prefix},
+    ):
+        frontend_url = f"http://localhost:{frontend_port}"
+        chat_url = f"{frontend_url}/v1/chat/completions"
+        ready_url = f"{frontend_url}/v1/models/{test_payload['model']}/ready"
+
+        async def run_test() -> None:
+            runtime = get_runtime(store_backend, "nats")
+
+            async def worker_ids(workers) -> set[int]:
+                endpoint = runtime.endpoint(
+                    f"{workers.namespace}.{workers.component_name}.generate"
+                )
+                return set(
+                    await poll_for_worker_instances(endpoint, workers.num_workers)
+                )
+
+            async def wait_for_served_workers(
+                client: aiohttp.ClientSession, expected: dict[str, int]
+            ) -> None:
+                """Wait until the frontend serves these worker counts per namespace."""
+                served: dict[str, int] = {}
+                for _ in range(300):
+                    async with client.get(ready_url) as response:
+                        body = await response.json()
+                    served = {
+                        namespace: sum(
+                            role.get("workers", 0)
+                            for role in state.get("worker_types", {}).values()
+                        )
+                        for namespace, state in body.get("namespaces", {}).items()
+                    }
+                    if all(
+                        served.get(namespace, 0) == count
+                        for namespace, count in expected.items()
+                    ):
+                        return
+                    await asyncio.sleep(0.2)
+                raise AssertionError(
+                    f"frontend serves {served}, expected {expected}: {body}"
+                )
+
+            async def send(client: aiohttp.ClientSession, session_id: str) -> int:
+                """Send one request of a session and return the worker that served it."""
+                payload = {
+                    **test_payload,
+                    "stream": True,
+                    "max_tokens": 1,
+                    "nvext": {"extra_fields": ["worker_id"]},
+                }
+                async with client.post(
+                    chat_url, json=payload, headers={"x-dynamo-session-id": session_id}
+                ) as response:
+                    body = await response.text()
+                    assert response.status == 200, body
+                served_by = [
+                    chunk["nvext"]["worker_id"]["decode_worker_id"]
+                    for chunk in parse_sse_json_chunks(body)
+                    if chunk.get("nvext", {}).get("worker_id")
+                ]
+                assert served_by, body
+                return served_by[-1]
+
+            initial_ids = await worker_ids(initial_workers)
+            await wait_for_frontend_ready(
+                frontend_url=frontend_url,
+                expected_num_workers=initial_workers.num_workers,
+                timeout=120,
+                engine_workers=initial_workers,
+                store_backend=store_backend,
+                request_plane="nats",
+            )
+
+            session_id = f"rollout-{uuid.uuid4()}"
+            async with aiohttp.ClientSession() as client:
+                bound = await send(client, session_id)
+                assert bound in initial_ids, (bound, initial_ids)
+
+                with replacement_workers_factory() as replacement_workers:
+                    assert replacement_workers.num_workers > len(initial_ids)
+                    replacement_ids = await worker_ids(replacement_workers)
+                    assert replacement_ids.isdisjoint(initial_ids)
+                    await wait_for_served_workers(
+                        client,
+                        {
+                            initial_workers.namespace: len(initial_ids),
+                            replacement_workers.namespace: len(replacement_ids),
+                        },
+                    )
+
+                    # The session has a worker, so the larger set must not take it.
+                    served_by = [await send(client, session_id) for _ in range(rounds)]
+                    assert served_by == [bound] * rounds, (
+                        f"session bound to worker {bound} of {sorted(initial_ids)} "
+                        f"was served by {served_by} while {sorted(replacement_ids)} "
+                        "served the same model"
+                    )
+
+                    # Sessions without a worker still reach both sets.
+                    new_sessions = {
+                        await send(client, f"new-{uuid.uuid4()}")
+                        for _ in range(rounds * 2)
+                    }
+                    assert new_sessions & initial_ids, new_sessions
+                    assert new_sessions & replacement_ids, new_sessions
+
+                    # The session's worker leaves: it binds once to a replacement
+                    # worker and stays there.
+                    retire_initial_workers()
+                    await wait_for_served_workers(
+                        client,
+                        {
+                            initial_workers.namespace: 0,
+                            replacement_workers.namespace: len(replacement_ids),
+                        },
+                    )
+                    rebound = await send(client, session_id)
+                    assert rebound in replacement_ids, (rebound, replacement_ids)
+                    served_by = [await send(client, session_id) for _ in range(rounds)]
+                    assert served_by == [rebound] * rounds, (rebound, served_by)
+
+        asyncio.run(run_test())
+
+
 def _test_remote_indexer_decisions(
     engine_workers,
     model_name: str,
