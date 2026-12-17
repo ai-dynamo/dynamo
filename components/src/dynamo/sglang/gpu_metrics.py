@@ -18,12 +18,17 @@ try:
 except ImportError:  # Non-CUDA installations do not ship nvidia-ml-py.
     pynvml = None
 
+try:
+    from sglang.srt.weight_cache.protocol import compute_local_gpu_id
+except ImportError:  # Allow test collection in images without SGLang.
+    compute_local_gpu_id = None
+
 _READ_TIMEOUT_S = 1.0
 
 
 def local_gpu_ordinals(args: Any) -> list[int]:
-    # Only the worker needs SGLang. Use the same placement helper as its Engine.
-    from sglang.srt.weight_cache.protocol import compute_local_gpu_id
+    if compute_local_gpu_id is None:
+        raise RuntimeError("GPU placement requires SGLang's compute_local_gpu_id")
 
     pp, tp = node_local_launch_shape(args)
     dp, attention_dp = sglang_dp_layout(args)

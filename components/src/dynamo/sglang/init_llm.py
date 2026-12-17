@@ -22,6 +22,7 @@ from dynamo.common.constants import DisaggregationMode
 from dynamo.common.utils.endpoint_types import parse_endpoint_types
 from dynamo.llm import ModelInput, ModelType, WorkerType
 from dynamo.runtime import DistributedRuntime
+from dynamo.sglang._disagg import get_sglang_worker_group_id
 from dynamo.sglang.args import Config
 from dynamo.sglang.drain_controls import (
     configure_worker_drain,
@@ -36,6 +37,8 @@ from dynamo.sglang.gateway import (
     owns_engine_metrics,
     serve_via_gateway_children,
 )
+from dynamo.sglang.gpu_metrics import GpuMetrics
+from dynamo.sglang.gpu_metrics_route import snapshot_endpoint
 from dynamo.sglang.health_check import (
     SglangDisaggHealthCheckPayload,
     SglangHealthCheckPayload,
@@ -60,10 +63,6 @@ def _gpu_metrics_endpoints(
     args = config.dynamo_args
     if not args.enable_worker_gpu_metrics or not owns_engine_metrics():
         return []
-
-    from dynamo.sglang._disagg import get_sglang_worker_group_id
-    from dynamo.sglang.gpu_metrics import GpuMetrics
-    from dynamo.sglang.gpu_metrics_route import snapshot_endpoint
 
     reader = GpuMetrics(
         config.server_args, get_sglang_worker_group_id(config.server_args)

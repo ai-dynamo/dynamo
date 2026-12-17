@@ -168,8 +168,12 @@ namespaces, add `--data-urlencode 'namespace=my-deployment'`. The route returns
 400 for a missing or ambiguous selection, 404 for an unknown model or deployment,
 and 503 if no enabled worker responds.
 
-Each request reads the latest NVML GPU utilization sample for each local CUDA
-device. `workers` is keyed by diagnostic instance ID. Each device reports its
+Each node reads GPU utilization from the NVIDIA Management Library (NVML) on
+demand. A request can share a read that started before it arrived. Each request
+waits up to one second for the read. If it times out, the node reports
+`gpu_read_timeout` with no samples and the read continues for other callers.
+
+`workers` is keyed by diagnostic instance ID. Each device reports its
 CUDA ordinal, physical UUID, `value` in percent and `sampled_at_unix_seconds`.
 GPU utilization measures activity across the entire device, including other
 processes. It does not measure KV cache occupancy or per-request usage.

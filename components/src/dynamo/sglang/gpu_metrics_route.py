@@ -15,8 +15,10 @@ from urllib.parse import parse_qs
 
 from pydantic import BaseModel, Field
 
+from dynamo.llm import FrontendResponse, FrontendRoute
+
 if TYPE_CHECKING:
-    from dynamo.llm import FrontendExtensionContext, FrontendRoute
+    from dynamo.llm import FrontendExtensionContext
     from dynamo.runtime import Client
 
 _MAX_AGE_S = 5.0
@@ -167,8 +169,6 @@ class _Snapshots:
 
 def routes() -> list[FrontendRoute]:
     """Register the diagnostic only when explicitly loaded as a route extension."""
-    from dynamo.llm import FrontendResponse, FrontendRoute
-
     snapshots = lru_cache(maxsize=64)(_Snapshots)
 
     async def handler(ctx: FrontendExtensionContext) -> Any:

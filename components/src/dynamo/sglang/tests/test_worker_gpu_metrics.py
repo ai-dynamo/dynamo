@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-import sys
 import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -15,6 +14,7 @@ from dynamo.sglang import gpu_metrics_route as route
 pytestmark = [
     pytest.mark.unit,
     pytest.mark.sglang,
+    pytest.mark.core,
     pytest.mark.gpu_0,
     pytest.mark.profiled_vram_gib(0),
     pytest.mark.pre_merge,
@@ -112,13 +112,18 @@ def test_driver_samples_preserve_zero_and_isolate_unavailable_cards(monkeypatch)
 @pytest.mark.asyncio
 async def test_deadline_does_not_start_a_second_driver_read(monkeypatch):
     release = threading.Event()
-    read = Mock(side_effect=lambda args: {"devices": []} if release.wait(5) else {})
+
+    def blocked_read(args):
+        release.wait()
+        return {"devices": []}
+
+    read = Mock(side_effect=blocked_read)
     monkeypatch.setattr(worker, "_read_node", read)
     monkeypatch.setattr(worker, "_READ_TIMEOUT_S", 0.02)
     reader = worker.GpuMetrics(_args(), None)
     try:
         for _ in range(2):
-            reply = await anext(reader.snapshot({}))
+            reply = await asyncio.wait_for(anext(reader.snapshot({})), 1)
             assert reply["error"] == "gpu_read_timeout"
             assert reply["role"] == "aggregated"
     finally:
@@ -220,14 +225,10 @@ async def test_fanout_keeps_successful_peers(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_route_scopes_discovery_and_reuses_client(monkeypatch):
-    monkeypatch.setitem(
-        sys.modules,
-        "dynamo.llm",
-        SimpleNamespace(
-            FrontendRoute=lambda method, path, handler, **kwargs: handler,
-            FrontendResponse=lambda code, body: code,
-        ),
+    monkeypatch.setattr(
+        route, "FrontendRoute", lambda method, path, handler, **kwargs: handler
     )
+    monkeypatch.setattr(route, "FrontendResponse", lambda code, body: code)
     (handler,) = route.routes()
 
     async def stream():
