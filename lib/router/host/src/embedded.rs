@@ -416,14 +416,12 @@ impl EmbeddedSelection {
         operation: SelectionOperation<'_>,
         allow_cache_credit: bool,
         refresh: Option<dynamo_scheduler::host::RequestEligibilityRefresh>,
-        normalized: Option<Box<dynamo_scheduler::host::NormalizedPrompt>>,
     ) -> SelectionRun {
         // Keep the selection state out of the frontend's nested request future.
-        let run = Box::pin(self.service.core().run_selection_with_normalized_prompt(
+        let run = Box::pin(self.service.core().run_selection_with_refresh(
             operation,
             allow_cache_credit,
             refresh,
-            normalized,
         ))
         .await;
         self.observe_queue(match &run.result {
@@ -536,6 +534,7 @@ pub(crate) fn worker_request_from_runtime_config(
                 .unwrap_or(DEFAULT_MAX_BATCHED_TOKENS),
         ),
         total_kv_blocks: config.total_kv_blocks,
+        max_num_seqs: config.max_num_seqs,
         cache_owner_capacity_blocks: config.cache_owner_capacity_blocks,
         stable_routing_id: config.stable_routing_id.clone(),
         lookahead_tokens: Some(lookahead_tokens),
@@ -615,6 +614,7 @@ mod tests {
             data_parallel_size: 2,
             max_num_batched_tokens: Some(8192),
             total_kv_blocks: Some(4096),
+            max_num_seqs: Some(128),
             cache_owner_capacity_blocks: Some(1024),
             stable_routing_id: Some("worker-0".to_string()),
             ..ModelRuntimeConfig::default()
@@ -642,6 +642,7 @@ mod tests {
         assert_eq!(request.data_parallel_size, Some(2));
         assert_eq!(request.max_num_batched_tokens, Some(8192));
         assert_eq!(request.total_kv_blocks, Some(4096));
+        assert_eq!(request.max_num_seqs, Some(128));
         assert_eq!(request.cache_owner_capacity_blocks, Some(1024));
         assert_eq!(request.stable_routing_id.as_deref(), Some("worker-0"));
         assert!(request.taints.contains("gpu=h100"));

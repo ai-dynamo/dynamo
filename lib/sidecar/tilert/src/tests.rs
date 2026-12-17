@@ -236,6 +236,9 @@ fake_control! {
     finish_weight_update(FinishWeightUpdateRequest) -> FinishWeightUpdateResponse,
     update_weight_version(UpdateWeightVersionRequest) -> UpdateWeightVersionResponse,
     get_weight_version(GetWeightVersionRequest) -> GetWeightVersionResponse,
+    reset_prefix_cache(ResetPrefixCacheRequest) -> ResetPrefixCacheResponse,
+    start_profile(StartProfileRequest) -> StartProfileResponse,
+    stop_profile(StopProfileRequest) -> StopProfileResponse,
 }
 
 async fn decode_health(State(shared): State<SharedState>) -> StatusCode {
@@ -517,8 +520,13 @@ async fn request_runs_prefill_then_streams_decode() {
     // The decode stage samples without top-k or top-p, so the prefill must too.
     let sampling = prefill.sampling.as_ref().unwrap();
     assert_eq!((sampling.top_k, sampling.top_p), (Some(0), Some(1.0)));
+    let Some(pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(kv_struct)) =
+        prefill.kv.clone().unwrap().kv_transfer_params_encoding
+    else {
+        panic!("missing kv_transfer_params");
+    };
     let kv = dynamo_backend_common::transport::struct_to_json_v14(
-        prefill.kv.clone().unwrap().kv_transfer_params.unwrap(),
+        kv_struct,
         "test",
         "kv_transfer_params",
     )
@@ -875,7 +883,14 @@ async fn prefill_sends_neutral_sampling_explicitly() {
     assert_eq!(shared.prefill_requests.len(), 2);
     for prefill in &shared.prefill_requests {
         assert_eq!(prefill.sampling.as_ref().unwrap().min_p, Some(0.0));
-        assert_eq!(prefill.decoding.as_ref().unwrap().repetition_penalty, 1.0);
+        assert_eq!(
+            prefill.decoding.as_ref().unwrap().presence_penalty,
+            Some(0.0)
+        );
+        assert_eq!(
+            prefill.decoding.as_ref().unwrap().repetition_penalty,
+            Some(1.0)
+        );
     }
 }
 
@@ -891,7 +906,7 @@ async fn penalties_reach_both_engines_when_the_decode_supports_them() {
 
     let shared = fakes.shared.lock().unwrap();
     let prefill = shared.prefill_requests[0].decoding.as_ref().unwrap();
-    assert_eq!(prefill.repetition_penalty, 1.5);
+    assert_eq!(prefill.repetition_penalty, Some(1.5));
     assert_eq!(
         shared.decode_bodies[0]["sampling"]["repetition_penalty"],
         json!(1.5)

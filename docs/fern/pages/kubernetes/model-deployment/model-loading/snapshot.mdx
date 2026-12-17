@@ -43,10 +43,10 @@ name, or omit the field if the default runtime provides GPU support.
 
 The multi-GPU example uses tensor and expert parallelism across eight GPUs.
 Both examples are adapted from [Snapshot's framework recipes](https://github.com/ai-dynamo/snapshot/pull/456).
-Dynamo retains the KV cache during TensorRT-LLM capture; the GLM configuration
-limits its allocation to 10% of free GPU memory. The standalone recipe instead
-releases KV before capture, so its artifact sizes and restore timings do not
-apply to this adaptation.
+Dynamo puts the TensorRT-LLM KV cache to sleep before capture and wakes it
+after restore. The GLM configuration allocates 10% of free GPU memory to the
+cache. DeepSeek V4.1 Flash requires the CSA2 cache manager, which does not
+support KV cache sleep in TensorRT-LLM 1.4.0rc5.
 
 Set `RELEASE_VERSION` to your chosen published [Dynamo release](https://github.com/ai-dynamo/dynamo/releases),
 without the leading `v`. Use the same value for the
@@ -88,12 +88,14 @@ before capturing, especially if you retain multiple artifacts.
 
 For a test installation, enable the bundled Snapshot chart and the Dynamo
 integration together. The platform chart selects the matching Snapshot version;
-no separate Snapshot version is needed.
+no separate Snapshot version is needed. If you already use Snapshot 0.2.0,
+follow the [upgrade procedure](#upgrade-from-snapshot-020) before upgrading
+either Snapshot or Dynamo.
 
 ```bash
 helm upgrade --install dynamo-platform \
   "https://helm.ngc.nvidia.com/nvidia/ai-dynamo/charts/dynamo-platform-${RELEASE_VERSION}.tgz" \
-  --namespace "$PLATFORM_NAMESPACE" --create-namespace --reuse-values \
+  --namespace "$PLATFORM_NAMESPACE" --create-namespace --reset-then-reuse-values \
   --set global.snapshot.install=true \
   --set dynamo-operator.checkpoint.enabled=true \
   --set-string snapshot.storage.pvc.storageClass="$RWX_STORAGE_CLASS" \
@@ -108,7 +110,11 @@ kubectl get crd snapshotjobs.nvidia.com podsnapshots.nvidia.com
 ```
 
 For an existing platform release, use its name, namespace, and version.
-`--reuse-values` preserves its settings. The Snapshot chart creates an RWX
+`--reset-then-reuse-values`, which needs Helm v3.14 or later, preserves the
+values you supplied and applies the new defaults across the entire platform
+release. Review changes to those defaults before upgrading. Plain
+`--reuse-values` would carry over the previous chart's defaults, including
+Snapshot timeout keys that newer Snapshot charts refuse. The Snapshot chart creates an RWX
 artifact PVC; use `snapshot.storage.pvc` values to customize its size or reuse an
 existing claim. See [Snapshot storage configuration](https://github.com/ai-dynamo/snapshot/blob/main/docs/operate/configure-storage.md).
 
@@ -246,6 +252,111 @@ The model-cache PVC and the Snapshot installation remain available for other
 workloads. See the [checkpoint configuration reference](../../../reference/kubernetes-api/dynamo-component-deployment.mdx#experimentalspec)
 for reuse and retention rules.
 
+## Upgrade from Snapshot 0.2.0
+
+<Warning>
+If any worker in a DynamoGraphDeployment (DGD) uses checkpointing, plan for
+two worker rollouts. Dynamo uses a shared worker hash, so both updates can
+replace **all workers in that DGD**, including workers without checkpointing.
+DGDs that do not use checkpointing need no workload changes for this migration.
+
+Reserve enough GPUs to run capture and replacement Pods alongside serving
+workers. Without spare capacity the rollout can stall. If the rollout drains
+old workers first, service can stop until replacements are ready.
+</Warning>
+
+Snapshot 0.3 requires AppArmor or SELinux labels that 0.2.0 captures lack.
+The upgraded operator can immediately capture an old worker image that cannot
+read the destination environment when the restore proxy skips its entrypoint.
+
+During automatic capture, `Immediate` lets new workers start cold.
+`WaitForCheckpoint` keeps new replicas at zero until capture succeeds.
+A rolling update can keep old workers serving. With `Recreate`, old workers
+stop before replacements start. Plan for downtime in that case.
+
+1. Save each affected DGD manifest. Check which components use automatic
+   capture and which use an explicit `checkpointRef`.
+2. **Before upgrading either Snapshot or Dynamo**, remove
+   `experimental.checkpoint` from all affected components in one update per
+   DGD. Choose how to handle traffic before applying this change.
+
+   - **Rolling update.** Allow replacement workers to
+     start cold. Wait for the rollout to finish and verify inference.
+   - **Use a maintenance window.** If you manage replicas manually and can
+     scale all workers to zero, drain traffic first. Set all worker replica
+     counts to zero in the same update that removes checkpointing. Wait for
+     workers to stop. This avoids starting intermediate cold workers.
+
+   Wait for outstanding captures to finish before upgrading.
+3. Upgrade an external Snapshot installation to 0.3.2 or later first. If you
+   use the bundled chart with custom timeouts, [migrate the timeout keys](#migrate-custom-timeouts)
+   before running Helm. Upgrade the Dynamo platform and wait for the operators
+   and Snapshot agents to be ready.
+4. Prepare the final manifest from the saved copy. Set worker images to the
+   matching Dynamo release. Update any target container image overrides in
+   `experimental.checkpoint.job.podTemplate`. A stale override can capture
+   the old image even after you change the serving image.
+5. For explicit references, take a new snapshot with the upgraded worker and
+   operator. Wait for the compatible PodSnapshot to be ready in the consumer's
+   namespace and set `checkpointRef` to its name in the final manifest.
+6. **Apply the final manifest once per DGD** so the image changes and restored
+   checkpoint settings roll out together. For a maintenance window, include
+   the saved replica counts in this update. Applying images separately can
+   trigger another cold rollout. Wait for captures and the rollout to finish.
+7. Verify inference and confirm that a newly created worker restores from the
+   expected PodSnapshot. With `Immediate`, check a Pod created after capture
+   completes. Workers that started cold keep running when the snapshot becomes
+   ready. If you drained traffic, resume it after verification.
+
+### Migrate custom timeouts
+
+If you explicitly set either Snapshot timeout in a bundled 0.2.0 installation,
+export the release's user-supplied values before upgrading. Use your platform
+release name and namespace.
+
+```bash
+helm get values dynamo-platform -n "$PLATFORM_NAMESPACE" -o yaml > platform-overrides.yaml
+```
+
+In the exported file, rename each legacy key that is present and keep its value.
+
+| Legacy key | New key |
+| --- | --- |
+| `snapshot.config.checkpoint.checkpointTimeoutSeconds` | `snapshot.config.checkpoint.timeoutSeconds` |
+| `snapshot.config.restore.restoreTimeoutSeconds` | `snapshot.config.restore.timeoutSeconds` |
+
+Run the platform upgrade command above with `--reset-values -f platform-overrides.yaml`
+in place of `--reset-then-reuse-values`. This loads the new chart defaults and
+your edited overrides. Reusing the old release values would reintroduce the
+legacy keys, which Snapshot 0.3.2 rejects.
+
+### Review old automatic snapshots
+
+After you verify the replacement captures and restored workers, list the old
+`v2` automatic snapshots for this DGD. The command checks the current DGD's
+UID and includes only snapshots with deletion policy `Delete`.
+
+```bash
+DGD_UID=$(kubectl get "dgd/$DGD" -n "$NAMESPACE" -o jsonpath='{.metadata.uid}')
+kubectl get podsnapshot -n "$NAMESPACE" \
+  -l "nvidia.com/dynamo-graph-deployment-name=$DGD" -o json \
+  | jq -r --arg uid "${DGD_UID:?Missing DGD UID}" '.items[].metadata
+      | .annotations as $a
+      | select($a["nvidia.com/dynamo-checkpoint-owner-uid"] == $uid)
+      | select($a["nvidia.com/dynamo-auto-checkpoint"] == "true")
+      | select($a["nvidia.com/dynamo-snapshot-compatibility-version"] == "v2")
+      | select($a["nvidia.com/dynamo-checkpoint-deletion-policy"] == "Delete")
+      | .name'
+```
+
+To reclaim space, verify that a listed snapshot is no longer in use. Set
+`OLD_SNAPSHOT` to that name and delete it individually. Keep snapshots marked
+`Retain`.
+
+```bash
+kubectl delete "podsnapshot/${OLD_SNAPSHOT:?Choose a verified snapshot}" -n "$NAMESPACE"
+```
+
 ## Use a Custom Worker Entrypoint
 
 Restore admission accepts a worker container only if it directly runs
@@ -274,14 +385,24 @@ if __name__ == "__main__":
     main()
 ```
 
-In standby mode the function writes the destination Pod's restore context and
-replaces the process with `sleep infinity`, so nothing initializes before the
-checkpointed worker resumes. Otherwise it returns and the worker starts normally.
+On nodes without the Snapshot restore proxy, the function replaces the restore
+container's command with `sleep infinity` so it stays idle during restore. On
+other nodes, the restore proxy replaces the command before the module starts.
+The node agent writes `refresh-environment` into the control directory in both
+cases. Dynamo reads it after `restore-complete` to pick up the restore Pod's
+identity and runtime settings.
+
+Set `securityContext.runAsUser` and `securityContext.runAsGroup` on the worker
+container in both the capture and restore Pods to the UID and GID the worker
+runs as. Snapshot writes `refresh-environment` with mode `0600`, owned by the
+user the destination container starts as. If the entrypoint starts as root
+and drops privileges, the restored worker cannot read the file. See the
+[Snapshot workload contract](https://github.com/ai-dynamo/snapshot/blob/v0.3.2/docs/reference/workload-contract.md#refreshing-the-environment).
 
 ### Configure the component
 
-Enable checkpointing and set the custom `command`; nothing else changes compared
-with the Dynamo modules:
+Enable checkpointing and set the custom `command`. Replace the example UID
+and GID with the worker's IDs.
 
 ```yaml
 spec:
@@ -295,6 +416,9 @@ spec:
         spec:
           containers:
             - name: main
+              securityContext:
+                runAsUser: 1000
+                runAsGroup: 1000
               command: ["python3", "-m", "my_worker"]
 ```
 

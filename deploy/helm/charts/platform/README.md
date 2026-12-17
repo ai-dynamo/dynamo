@@ -297,6 +297,36 @@ this upgrade. Step 2 removes it before the upgrade, and step 5 creates it again.
 
 #### Dependency compatibility
 
+##### Snapshot 0.3.2
+
+**Change:** The platform chart bundles Snapshot 0.3.2. Existing Snapshot 0.2.0
+captures cannot be restored after the upgrade.
+
+**Affected:** DynamoGraphDeployments (DGDs) with checkpointing enabled on at
+least one worker. This Snapshot change does not roll workers in DGDs that do
+not use checkpointing.
+
+> [!WARNING]
+> Plan for two worker rollouts per affected DGD. Both can replace every worker
+> in that DGD, including workers without checkpointing. The first rollout
+> starts workers cold. The second can reduce serving capacity or interrupt
+> service while Dynamo takes new snapshots. Reserve GPUs for capture and
+> replacement workers or schedule a maintenance window.
+
+**Action:** Follow the [Snapshot upgrade guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/kubernetes/model-deployment/model-loading/snapshot.mdx#upgrade-from-snapshot-020)
+before upgrading either Snapshot or Dynamo. Disable checkpointing on affected
+components and wait for the rollout to finish. Upgrade external Snapshot
+installations to 0.3.2 or later before upgrading Dynamo. For the bundled chart,
+use `--reset-then-reuse-values` with default timeouts. For custom 0.2.0 timeouts,
+migrate the keys and use `--reset-values -f platform-overrides.yaml`.
+
+**Existing deployments:** After the platform upgrade, apply matching worker
+images, capture image overrides and checkpoint settings together in one update
+per DGD. Replace explicit `checkpointRef` values with ready, compatible snapshots
+in that update. During automatic capture, `Immediate` allows new workers to
+start cold. `WaitForCheckpoint` holds new replicas at zero until the snapshot
+is ready. Availability depends on whether old workers keep serving.
+
 ##### AISimulate 0.15.0.dev202612010000000115
 
 **Change:** Dynamo now pins AISimulate `0.15.0.dev202612010000000115`, replacing
@@ -1166,7 +1196,7 @@ Kubernetes: `>=1.30.0-0`
 | https://charts.bitnami.com/bitnami | etcd | 12.0.18 |
 | https://nats-io.github.io/k8s/helm/charts/ | nats | 1.3.2 |
 | oci://ghcr.io/ai-dynamo/grove | grove(grove-charts) | v0.2.1-beta1 |
-| oci://ghcr.io/ai-dynamo/snapshot | snapshot | 0.2.0 |
+| oci://ghcr.io/ai-dynamo/snapshot | snapshot | 0.3.2 |
 | oci://ghcr.io/kai-scheduler/kai-scheduler | kai-scheduler | 0.19.1 |
 
 ## Values

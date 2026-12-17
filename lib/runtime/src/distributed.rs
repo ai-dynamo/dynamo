@@ -850,33 +850,15 @@ impl DistributedRuntime {
         subject: String,
         payload: bytes::Bytes,
     ) -> anyhow::Result<()> {
-        self.kv_router_nats_publish_subject(subject.into(), payload)
+        use crate::transports::event_plane::{EventTransportTx, nats_transport::NatsTransport};
+
+        NatsTransport::new(self.event_nats_client())
+            .publish(&subject, payload)
             .await
     }
 
-    pub(crate) async fn kv_router_nats_publish_subject(
-        &self,
-        subject: async_nats::Subject,
-        payload: bytes::Bytes,
-    ) -> anyhow::Result<()> {
-        let Some(nats_client) = self.nats_client.as_ref() else {
-            // NATS not available - this is expected in approximate mode (--no-kv-events)
-            tracing::trace!("Skipping NATS publish (NATS not configured): {subject}");
-            return Ok(());
-        };
-        Ok(nats_client.client().publish(subject, payload).await?)
-    }
-
-    /// TODO: This is a temporary KV router measure for component/component.rs EventSubscriber impl for
-    /// Component, to allow it to subscribe to NATS. KV Router is the only user.
-    pub(crate) async fn kv_router_nats_subscribe(
-        &self,
-        subject: String,
-    ) -> Result<async_nats::Subscriber> {
-        let Some(nats_client) = self.nats_client.as_ref() else {
-            anyhow::bail!("KV router's EventSubscriber requires NATS");
-        };
-        Ok(nats_client.client().subscribe(subject).await?)
+    pub(crate) fn event_nats_client(&self) -> Option<transports::nats::Client> {
+        self.nats_client.clone()
     }
 
     /// TODO (karenc): This is a temporary KV router measure for worker query requests.
