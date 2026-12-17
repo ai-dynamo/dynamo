@@ -116,14 +116,19 @@ impl WorkerPicker for LowestCostPicker {
     }
 }
 
-/// A policy of [`CopyCreditScorer`] and [`LowestCostPicker`] with the `kv.fetch` hint attached,
-/// as the `kvcr` policy attaches it: every booking sends a fetch of the booked worker's copy.
-fn copy_credit_policy_factory(copy_credit: f64) -> WorkerSelectionPolicyFactory {
+/// A policy of [`CopyCreditScorer`] and [`LowestCostPicker`]. `with_hint` attaches the `kv.fetch`
+/// hint as the `kvcr` policy does: every booking sends a fetch of the booked worker's copy.
+fn copy_credit_policy_factory(copy_credit: f64, with_hint: bool) -> WorkerSelectionPolicyFactory {
     Arc::new(move |context| {
+        let picker: Box<dyn WorkerPicker> = if with_hint {
+            Box::new(LowestCostPicker.attach_hint(WorkerInputs::NONE, |_, _, _| Some(KvFetch)))
+        } else {
+            Box::new(LowestCostPicker)
+        };
         WorkerSelectionPolicy::new(
             context.worker_type().as_str(),
             vec![Box::new(CopyCreditScorer { copy_credit })],
-            Box::new(LowestCostPicker.attach_hint(WorkerInputs::NONE, |_, _, _| Some(KvFetch))),
+            picker,
         )
     })
 }
@@ -142,7 +147,7 @@ fn core_with_copy_credit(
         1,
         CancellationToken::new(),
         SelectionCacheConfig::default(),
-        copy_credit_policy_factory(copy_credit),
+        copy_credit_policy_factory(copy_credit, true),
         SelectionHost::default(),
     )
     .expect("core");
@@ -155,11 +160,13 @@ fn core_with_workers(
     workers: u64,
     hints: bool,
     queue_gate: bool,
+    policy: WorkerSelectionPolicyFactory,
 ) -> SelectionCore {
     core_with_config(
         runtime,
         workers,
         hints,
+        policy,
         KvRouterConfig {
             use_kv_events: true,
             // A fractional queue threshold of 1.0 enables the class-queue gate on every
@@ -175,14 +182,9 @@ fn core_with_config(
     runtime: &tokio::runtime::Runtime,
     workers: u64,
     hints: bool,
+    policy: WorkerSelectionPolicyFactory,
     config: KvRouterConfig,
 ) -> SelectionCore {
-    // The reference policy attaches no hints, so `hints` runs a policy that attaches `kv.fetch`.
-    let policy = if hints {
-        copy_credit_policy_factory(0.0)
-    } else {
-        reference_policy_factory()
-    };
     let core = local_selection_core_with_host(
         config,
         1,
@@ -350,7 +352,9 @@ fn bench_select_and_reserve(c: &mut Criterion) {
     for &workers in &[8u64, 64, 512] {
         for hints in [false, true] {
             let runtime = runtime();
-            let core = core_with_workers(&runtime, workers, hints, false);
+            // Both arms run one policy, so the gap is the attached `kv.fetch`.
+            let policy = copy_credit_policy_factory(0.0, hints);
+            let core = core_with_workers(&runtime, workers, hints, false, policy);
             let mut sequence = 0u64;
             group.bench_with_input(
                 BenchmarkId::new(if hints { "hints" } else { "no_hints" }, workers),
@@ -438,7 +442,7 @@ fn bench_queue_gate(c: &mut Criterion) {
     group.throughput(Throughput::Elements(1));
     for &workers in &[64u64, 512, 4096] {
         let runtime = runtime();
-        let core = core_with_workers(&runtime, workers, false, true);
+        let core = core_with_workers(&runtime, workers, false, true, reference_policy_factory());
         let mut sequence = 0u64;
         group.bench_with_input(
             BenchmarkId::new("no_hints_queue_gate", workers),
