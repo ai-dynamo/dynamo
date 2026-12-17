@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 from dynamo.common.output_token_limit import cap_output_tokens
 from dynamo.common.utils.guided_json import reject_nonprogressing_guided_json_ref_cycles
+from dynamo.common.utils.token_ids import token_ids_len
 from dynamo.llm import HttpError, ModelInput, ModelRuntimeConfig, ModelType, WorkerType
 
 VLLM_GENERATE_CAPABILITY = "vllm_inference_v1_generate"
@@ -149,7 +150,7 @@ def _image_features(
             raise ValueError("TITO image routing hash count or value is invalid")
         hashes = routing_hashes
 
-    prompt_length = len(request["token_ids"])
+    prompt_length = token_ids_len(request["token_ids"])
     restored_ranges: list[PlaceholderRange] = []
     for item in ranges:
         if not isinstance(item, dict):
