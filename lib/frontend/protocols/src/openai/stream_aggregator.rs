@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_runtime::error::DynamoError;
+use dynamo_error::DynamoError;
 use futures::{Stream, StreamExt};
 
 use crate::types::Annotated;
@@ -67,10 +67,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_runtime::{
-        error::{BackendError, ErrorType},
-        protocols::maybe_error::MaybeError,
-    };
+    use dynamo_error::{BackendError, ErrorType, MaybeError};
     use futures::stream;
     use serde::Deserialize;
 

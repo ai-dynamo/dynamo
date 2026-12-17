@@ -9,7 +9,8 @@ use crate::{
     openai::stream_aggregator::{StreamAggregable, aggregate_stream},
 };
 
-use dynamo_runtime::{engine::DataStream, error::DynamoError};
+use crate::DataStream;
+use dynamo_error::DynamoError;
 use futures::Stream;
 
 impl StreamAggregable for NvCreatePoolingResponse {
@@ -125,21 +126,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_error_in_stream() {
-        let error_annotated =
-            Annotated::<NvCreatePoolingResponse>::from_error("Test error".to_string());
-        let stream = stream::iter(vec![error_annotated]);
-        let result = NvCreatePoolingResponse::from_annotated_stream(Box::pin(stream)).await;
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("Test error"));
-    }
-
-    #[tokio::test]
     async fn preserves_typed_stream_errors() {
-        use dynamo_runtime::{
-            error::{BackendError, ErrorType},
-            protocols::maybe_error::MaybeError,
-        };
+        use dynamo_error::{BackendError, ErrorType, MaybeError};
 
         let backend_error = DynamoError::builder()
             .error_type(ErrorType::Backend(BackendError::InvalidArgument))

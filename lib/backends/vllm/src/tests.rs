@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use dynamo_backend_common::{
-    BackendError, DisaggregationMode, ErrorType, FinishReason, GenerateContext, LLMEngine,
-    MultimodalData, PrefillResult, PreprocessedRequest, RlAdminBaseUrl, RlWorkerMetadata,
+    BackendError, DisaggregationMode, ErrorType, FinishReason, GenerateContext, KvHint,
+    KvHintAction, LLMEngine, MultimodalData, PrefillResult, PreprocessedRequest, RlAdminBaseUrl,
+    RlWorkerMetadata,
 };
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_runtime::discovery::{DiscoveryInstance, DiscoveryQuery, DiscoverySpec};
@@ -35,6 +36,8 @@ use crate::model::DiscoveredModel;
 use crate::proto as pb;
 use crate::test_fixtures::*;
 use dynamo_backend_common::transport::{json_to_struct_v14, struct_to_json_v14};
+use pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParams;
+use pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams;
 
 #[derive(Clone, Default)]
 struct FakeVllm {
@@ -191,7 +194,10 @@ impl pb::inference_server::Inference for FakeVllm {
         let request_kv = request
             .kv
             .as_ref()
-            .and_then(|kv| kv.kv_transfer_params.clone())
+            .and_then(|kv| match kv.kv_transfer_params_encoding.clone() {
+                Some(KvTransferParams(value)) => Some(value),
+                _ => None,
+            })
             .map(|value| struct_to_json_v14(value, "vLLM", "kv_transfer_params"))
             .transpose()
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -252,6 +258,7 @@ impl pb::inference_server::Inference for FakeVllm {
                 } else {
                     Vec::new()
                 },
+                ..Default::default()
             };
             yield pb::GenerateResponse {
                 prompt_info: Some(prompt_info),
@@ -593,6 +600,27 @@ impl pb::control_server::Control for FakeVllm {
         Ok(Response::new(pb::GetWeightVersionResponse {
             weight_version: self.weight_version.lock().await.clone(),
         }))
+    }
+
+    async fn reset_prefix_cache(
+        &self,
+        _request: Request<pb::ResetPrefixCacheRequest>,
+    ) -> Result<Response<pb::ResetPrefixCacheResponse>, Status> {
+        Err(Status::unimplemented("reset_prefix_cache"))
+    }
+
+    async fn start_profile(
+        &self,
+        _request: Request<pb::StartProfileRequest>,
+    ) -> Result<Response<pb::StartProfileResponse>, Status> {
+        Err(Status::unimplemented("start_profile"))
+    }
+
+    async fn stop_profile(
+        &self,
+        _request: Request<pb::StopProfileRequest>,
+    ) -> Result<Response<pb::StopProfileResponse>, Status> {
+        Err(Status::unimplemented("stop_profile"))
     }
 }
 
@@ -1004,6 +1032,77 @@ async fn started_engine(model: pb::ModelInfo, server: pb::ServerInfo) -> (FakeSe
     );
     engine.start(0).await.expect("start");
     (fake, engine)
+}
+
+fn kv_fetch(action_id: &str, block_hashes: Vec<u64>) -> KvHintAction {
+    KvHintAction {
+        action_id: action_id.to_string(),
+        action_type: "kv.fetch".to_string(),
+        action_version: "1.0".to_string(),
+        payload: BTreeMap::from([
+            (
+                "source_control_endpoint".to_string(),
+                json!("tcp://127.0.0.1:23280"),
+            ),
+            ("block_hashes".to_string(), json!(block_hashes)),
+        ]),
+    }
+}
+
+const LARGE_HASH: u64 = (1u64 << 63) + 1;
+
+async fn sent_kv_hints(version: &str) -> pb::KvHintsEnvelope {
+    let mut server = server_info();
+    server.engine_version = version.into();
+    let (fake, engine) = started_engine(model_info(), server).await;
+    let mut request = request();
+    request.kv_hint = Some(KvHint::new(
+        "msg-123",
+        vec![
+            kv_fetch("a1", vec![11, 22]),
+            kv_fetch("a2", vec![11, LARGE_HASH]),
+        ],
+    ));
+    collect_result(&engine, request).await.unwrap();
+    engine.cleanup().await.unwrap();
+    fake.service.requests.lock().await[0]
+        .kv_hints
+        .take()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn kv_hint_encoding_follows_engine_version() {
+    let hints = sent_kv_hints("0.36.0rc0").await;
+    assert_eq!(hints.protocol_version, "0.1");
+    assert_eq!(hints.message_id, "msg-123");
+    let [a1, a2] = hints.actions.as_slice() else {
+        panic!("expected a1 and a2, got {:?}", hints.actions);
+    };
+    assert_eq!((a1.action_id.as_str(), a2.action_id.as_str()), ("a1", "a2"));
+    let Some(pb::kv_hint_action::PayloadEncoding::PayloadJson(raw)) = a2.payload_encoding.as_ref()
+    else {
+        panic!("expected payload_json");
+    };
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(raw).unwrap(),
+        json!({"source_control_endpoint": "tcp://127.0.0.1:23280", "block_hashes": [11, LARGE_HASH]})
+    );
+
+    let legacy = sent_kv_hints("0.35.0").await;
+    let [action] = legacy.actions.as_slice() else {
+        panic!("expected only a1, got {:?}", legacy.actions);
+    };
+    assert_eq!(action.action_id, "a1");
+    let Some(pb::kv_hint_action::PayloadEncoding::Payload(payload)) =
+        action.payload_encoding.clone()
+    else {
+        panic!("expected Struct payload");
+    };
+    assert_eq!(
+        struct_to_json_v14(payload, "vLLM", "kv_hints action payload").unwrap(),
+        json!({"source_control_endpoint": "tcp://127.0.0.1:23280", "block_hashes": [11, 22]})
+    );
 }
 
 // Regression: servers before vllm-proto 0.6.0 can't confirm they read the
@@ -1679,7 +1778,7 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
                 .kv
                 .as_ref()
                 .expect("encode cache parameters")
-                .ec_transfer_params
+                .ec_transfer_params_encoding
                 .is_none()
         );
     }
@@ -1713,16 +1812,15 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
             .cloned()
             .expect("downstream request");
         assert_eq!(wire_media(&downstream_wire), expected_media, "{topology}");
-        let forwarded_ec = struct_to_json_v14(
-            downstream_wire
-                .kv
-                .as_ref()
-                .and_then(|kv| kv.ec_transfer_params.clone())
-                .expect("forwarded EC metadata"),
-            "vLLM",
-            "ec_transfer_params",
-        )
-        .expect("EC metadata JSON");
+        let Some(EcTransferParams(forwarded_ec_struct)) = downstream_wire
+            .kv
+            .as_ref()
+            .and_then(|kv| kv.ec_transfer_params_encoding.clone())
+        else {
+            panic!("{topology}: missing forwarded EC metadata");
+        };
+        let forwarded_ec = struct_to_json_v14(forwarded_ec_struct, "vLLM", "ec_transfer_params")
+            .expect("EC metadata JSON");
         assert_eq!(forwarded_ec, expected_ec, "{topology}");
 
         if mode.is_prefill() {
@@ -1759,13 +1857,13 @@ async fn assert_encoder_cache_handoff(mut source_request: PreprocessedRequest) {
                 .expect("decode request");
             assert_eq!(wire_media(&decode_wire), expected_media);
             let decode_cache = decode_wire.kv.expect("decode cache parameters");
-            assert!(decode_cache.kv_transfer_params.is_some());
-            let decode_ec = struct_to_json_v14(
-                decode_cache.ec_transfer_params.expect("decode EC metadata"),
-                "vLLM",
-                "ec_transfer_params",
-            )
-            .expect("decode EC metadata JSON");
+            assert!(decode_cache.kv_transfer_params_encoding.is_some());
+            let Some(EcTransferParams(decode_ec_struct)) = decode_cache.ec_transfer_params_encoding
+            else {
+                panic!("missing decode EC metadata");
+            };
+            let decode_ec = struct_to_json_v14(decode_ec_struct, "vLLM", "ec_transfer_params")
+                .expect("decode EC metadata JSON");
             assert_eq!(decode_ec, expected_ec);
         }
     }
@@ -2571,12 +2669,12 @@ async fn prefill_decode_handoff_is_opaque_and_repeatable() {
 
         let requests = server.service.requests.lock().await;
         let decode_wire = requests.last().unwrap().kv.as_ref().unwrap();
-        let decoded = struct_to_json_v14(
-            decode_wire.kv_transfer_params.clone().unwrap(),
-            "vLLM",
-            "kv_transfer_params",
-        )
-        .unwrap();
+        let Some(KvTransferParams(decode_kv_struct)) =
+            decode_wire.kv_transfer_params_encoding.clone()
+        else {
+            panic!("missing decode kv_transfer_params");
+        };
+        let decoded = struct_to_json_v14(decode_kv_struct, "vLLM", "kv_transfer_params").unwrap();
         // Every field round-trips opaquely except remote_port, which the sidecar
         // stringifies so vLLM builds a valid NIXL side-channel URL (a protobuf
         // Struct number would reach the engine as `20097.0`).

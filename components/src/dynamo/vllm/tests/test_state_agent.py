@@ -10,6 +10,8 @@ import pytest
 
 pytest.importorskip("vllm.config")
 
+from vllm.config import KVTransferConfig  # noqa: E402
+
 from dynamo.common import kv_state_agent  # noqa: E402
 from dynamo.common.kv_state_agent import worker_raw_topic  # noqa: E402
 from dynamo.vllm import state_agent  # noqa: E402
@@ -87,6 +89,28 @@ def test_state_agent_config_rejects_ambiguous_identity_and_host_before_start():
     )
 
 
+def test_state_agent_worker_rejects_recurrent_kv_events(monkeypatch):
+    """Recurrent checkpoint events need a direct publisher, so a state-agent
+    worker refuses the option at startup."""
+    config = _config({"4": _owner("a")})
+    config.headless = False
+    config.realtime = False
+    config.embedding_worker = False
+    config.classify_worker = False
+    config.disaggregation_mode = state_agent.DisaggregationMode.AGGREGATED
+
+    monkeypatch.delenv("DYN_VLLM_RECURRENT_KV_EVENTS", raising=False)
+    state_agent.validate_state_agent_worker(config)
+
+    monkeypatch.setenv("DYN_VLLM_RECURRENT_KV_EVENTS", "1")
+    with pytest.raises(ValueError, match="require a direct publisher"):
+        state_agent.validate_state_agent_worker(config)
+
+    # A worker without a state agent is not this check's concern.
+    config.engine_args.kv_transfer_config.kv_connector_extra_config = {}
+    state_agent.validate_state_agent_worker(config)
+
+
 @pytest.mark.asyncio
 async def test_closed_lifecycle_rejects_and_closes_late_owner():
     lifecycle = state_agent.StateAgentLifecycle()
@@ -160,6 +184,50 @@ def test_cli_validates_state_agent_after_vllm_engine_config():
     assert state_agent.state_agent_settings(config) is not None
     # The worker publishes on its state-agent topic, not the configured one.
     assert config.engine_args.kv_events_config.topic == worker_raw_topic([_owner("a")])
+
+
+def test_drop_state_agent_section_copies_only_when_the_key_is_set():
+    section = {
+        "raw_advertise_host": "worker-a.example",
+        "cache_owner_ids": {"0": _owner("a")},
+    }
+    expected = state_agent.StateAgentSettings("worker-a.example", {0: _owner("a")})
+    nixl = {"kv_connector": "NixlConnector", "kv_role": "kv_producer"}
+    for connector, extra, kept in (
+        (
+            "OffloadingConnector",
+            {"cpu_bytes_to_use": 1, "dynamo_state_agent": section},
+            {"cpu_bytes_to_use": 1},
+        ),
+        (
+            "MultiConnector",
+            {"connectors": [nixl], "dynamo_state_agent": section},
+            {"connectors": [nixl]},
+        ),
+    ):
+        transfer = KVTransferConfig(
+            kv_connector=connector, kv_role="kv_both", kv_connector_extra_config=extra
+        )
+        config = SimpleNamespace(
+            engine_args=SimpleNamespace(kv_transfer_config=transfer)
+        )
+        vllm_config = SimpleNamespace(kv_transfer_config=transfer)
+        state_agent.drop_state_agent_section(vllm_config)
+        assert vllm_config.kv_transfer_config.kv_connector_extra_config == kept
+        assert vllm_config.kv_transfer_config.engine_id == transfer.engine_id
+        assert state_agent.state_agent_settings(config) == expected
+
+    transfer = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"cpu_bytes_to_use": 1},
+    )
+    vllm_config = SimpleNamespace(kv_transfer_config=transfer)
+    state_agent.drop_state_agent_section(vllm_config)
+    assert vllm_config.kv_transfer_config is transfer
+    vllm_config = SimpleNamespace(kv_transfer_config=None)
+    state_agent.drop_state_agent_section(vllm_config)
+    assert vllm_config.kv_transfer_config is None
 
 
 @pytest.mark.asyncio

@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 
 use dynamo_state_sync::membership::kv_state_agent::{
     KV_STATE_ATTACHMENT_INTENT_TOPIC_V2, KV_STATE_HOST_TOPIC_V2, KvStateAttachmentIntent,
-    KvStateHostAdvertisement, KvStateIngressProtocol,
+    KvStateHostAdvertisement, KvStateIngressProtocol, RouterHintAdvertisement,
 };
 
 const HOST_COMPONENT: &str = "kv_state_agent";
@@ -55,6 +55,7 @@ pub struct KvStateAttachmentDescriptor {
     pub image_token_id: Option<u32>,
     pub video_token_id: Option<u32>,
     pub engine_owned_mm_identity: bool,
+    pub mm_request_cache_scope: bool,
     pub process_local_inventory: bool,
     pub router_hint_source: Option<RouterHintSourceMetadata>,
 }
@@ -151,8 +152,12 @@ fn materialize_intents(
                 image_token_id: descriptor.image_token_id,
                 video_token_id: descriptor.video_token_id,
                 engine_owned_mm_identity: descriptor.engine_owned_mm_identity,
+                mm_request_cache_scope: descriptor.mm_request_cache_scope,
                 process_local_inventory: descriptor.process_local_inventory,
-                router_hint_source: descriptor.router_hint_source,
+                router_hint_source: RouterHintAdvertisement::new(
+                    descriptor.router_hint_source,
+                    descriptor.mm_request_cache_scope,
+                ),
             },
         );
     }
@@ -640,6 +645,7 @@ mod tests {
                     image_token_id: Some(99),
                     video_token_id: Some(100),
                     engine_owned_mm_identity: rank == 7,
+                    mm_request_cache_scope: rank == 7,
                     process_local_inventory: rank == 7,
                     router_hint_source: None,
                 }
