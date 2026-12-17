@@ -57,6 +57,9 @@ type ModelProjection struct {
 	agentReplicas   int
 	// localPartitionIDs lists the runtime partitions that run on the Cyborg GPU, in build order.
 	localPartitionIDs []int
+	// cyborgPartitions has, for each Cyborg partition of the build in pipeline order,
+	// the number of entries that partitions has for it: zero for a local partition.
+	cyborgPartitions []int
 	// checkpoint is the build checkpoint projected into the Cyborg conductor, or nil.
 	// Projecting or dropping it leaves the digest unchanged. The build's
 	// contentID still hashes the whole deployment contract, so a rebuild whose
@@ -66,6 +69,13 @@ type ModelProjection struct {
 
 func (p *ModelProjection) Checkpoint() *Checkpoint {
 	return p.checkpoint
+}
+
+// CyborgPartitions returns, for each Cyborg partition of the build in pipeline
+// order, the number of scheduler partitions that the request has for it. A
+// partition that runs on the Cyborg GPU has none. The caller must not change it.
+func (p *ModelProjection) CyborgPartitions() []int {
+	return p.cyborgPartitions
 }
 
 // AgentReplicas returns the number of LPU Agent Pods that the projection requires.

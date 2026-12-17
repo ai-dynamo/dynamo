@@ -20,9 +20,11 @@
 
 pub mod attempt;
 pub mod columns;
+pub mod endpoint;
 pub mod identity;
 pub mod session;
 pub mod worker;
 pub mod worker_type;
 
+pub use endpoint::EndpointId;
 pub use worker_type::WorkerType;

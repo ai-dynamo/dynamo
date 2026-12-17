@@ -30,11 +30,9 @@ pub fn fixture(
     prompt_tokens: usize,
 ) -> (HashMap<u64, TestWorker>, SchedulingRequest) {
     let mut request = SchedulingRequest {
-        accounting_attribution: Default::default(),
         mode: ScheduleMode::QueryOnly { request_id: None },
         token_seq: None,
         isl_tokens: prompt_tokens,
-        lora_name: None,
         caller_hints: Default::default(),
         affinity_target: None,
         pinned_worker: None,

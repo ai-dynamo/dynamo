@@ -2,14 +2,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Planner Live Retune
-subtitle: Let the Planner tune the KV router and its own scaling parameters on a running DynamoGraphDeployment from its recorded traffic, through DGDR v1beta2 search runs.
+subtitle: Re-evaluate router and scaling settings against recent traffic on a development deployment.
 ---
+
+import { TableCodeStyles } from "@/components/TableCodeStyles";
+
+<TableCodeStyles />
 
 > [!CAUTION]
 > **Experimental, development clusters only.** Live retune builds on DGDR v1beta2, which is
 > available without an API feature gate. Retune remains disabled by default and writes
 > router parameters through the frontend admin API, which has no authentication. Do not enable it
 > on a cluster that serves production traffic.
+
+Autoscaling changes how many workers serve traffic. Retune changes the router
+and Planner settings used to serve that traffic. Use it to test whether settings
+that worked for an earlier workload still suit the current request mix.
 
 Live retune is the Kubernetes form of [Periodic Retune](../../developer-guide/knowledge-base/modular-components/planner/planner-guide.md#periodic-retune-experimental).
 Every `retune.interval_seconds`, the Planner cuts the window of request traces that just ended,
@@ -18,7 +26,7 @@ router and Planner parameters, scores the candidates the Runs report on `retune.
 keeps the current parameters unless a candidate beats them by more than
 `retune.min_improvement_percentage`. Outside advisory mode it then sets the winning router
 parameters on every frontend router with `PATCH /router_policy` and applies the winning Planner
-parameters to itself.
+parameters to itself. A simulated improvement still needs validation on the live workload.
 
 Live retune searches the three router knobs a DGDR Request can express,
 `overlap_score_credit`, `prefill_load_scale` and `temperature`, in one of two setups:
@@ -92,8 +100,12 @@ This applies to all DGDR trace Runs, not only those the Planner creates.
 - **Run Job scheduling.** The namespace needs a LimitRange for the Run Jobs, and the operator
   must discover GPUs, through DCGM or GPU discovery with labeled nodes. See
   [Auto Deploy with DGDR](auto-deploy-with-dgdr.md#prerequisites).
-- **A public model.** The Run Job has no Hugging Face credentials and no model mount, so
-  `retune.dgdr.model` must be a public Hugging Face repository id that AISimulate can resolve.
+- **A model that AISimulate can resolve.** Set `retune.dgdr.model` to a Hugging Face repository ID.
+  For gated repositories, provision the [Hugging Face Secret](dgdr-v1beta2.md#authenticate-to-hugging-face)
+  in the DGD namespace. The Run Job has no model mount. Each retune Run downloads the AISimulate
+  operation data and needs Hugging Face access. Hand-authored v1beta2 Requests can configure
+  `spec.aisim.huggingFaceToken` and `spec.aisim.dataCache` for
+  [searches in a restricted network](dgdr-v1beta2.md#run-a-search-in-a-restricted-network).
 - **A ReadWriteMany claim** in the DGD namespace, dedicated to traces and writable by the user
   the frontend and Planner containers run as. The operator does not provision the claim. The
   Planner writes each window file with mode `0644`, so the Run Job, which reads it as UID 1000
@@ -591,9 +603,10 @@ The Planner exports these on `metric_reporting_prometheus_port`:
 | Missing or unsupported Planner launch binding | P4/P10 cannot resolve the operator-provided settings; inspecting launch flags cannot replace the binding |
 | Router overrides hidden in environment values, variable references, shell scripts, or image entrypoints | The remaining direct-flag checks do not reconstruct effective runtime configuration |
 | Raising `overlap_score_credit` on a frontend that starts it at 0: an omitted credit then searches only 0, and a written positive value fails P4 | A live router rejects a positive credit after starting at 0 |
-| Private, fine-tuned or local-path models | The Run Job has no Hugging Face credentials or model mount |
+| Local-path models or models that AISimulate cannot resolve | The Run Job has no model mount and must resolve the model by its Hugging Face repository ID |
+| Run Jobs without access to Hugging Face | Retune Requests omit `spec.aisim.dataCache`, so every Run downloads the AISimulate operation data |
 | Several frontends without router replica sync | AISimulate simulates one router |
 | EPP or Gateway API Inference Extension frontends, `frontendSidecar`, TLS frontends | No `/router_policy` there, different addressing, or certificates |
 | Run Job resources, deadline and tolerations | Fixed by the DGDR Run Job |
-| Time-based segment rotation and a segment count limit | The frontend trace writer rotates by size only |
+| A segment count limit | The frontend does not prune request trace segments |
 | A separate or authenticated admin listener | Not available in the frontend yet |

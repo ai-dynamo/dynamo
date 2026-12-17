@@ -48,8 +48,8 @@ depend on is in [`../AGENTS.md`](../AGENTS.md).
 - `migration.rs`, `migration/`: `Migration`, the pipeline operator that retries a failed
   request on another worker, and `migration/realtime/`, the replay journal of realtime sessions
   (called by the HTTP realtime service in `dynamo-llm`).
-- `lora_routing.rs`, `routing_policy.rs`: the hosted candidate policy and the KV admission
-  policy hooks, and their LoRA implementations.
+- `lora_routing.rs`: LoRA hosted candidate selection and KV admission policies.
+- `lora_demand.rs`: booking-owned LoRA demand leases and the endpoint-scoped frontend feed.
 
 Two neighbours live elsewhere: the worker-side KV event publisher lives in `dynamo-backend-common`
 (`lib/backends/common/src/kv_publisher/`), and `lib/frontend/discovery/src/shared_cache.rs` in
@@ -82,8 +82,17 @@ The state these stages read is kept up to date by the crate `dynamo-state-sync`
 - A preview never books capacity and never creates an affinity binding.
 - Validate request-supplied worker pins only at initial selection. A pinned worker that
   disappears after a preview or at dispatch is a service failure, not a client error.
-- Decode and aggregated routing own the classifier lifecycle. The prefill hop must not start
-  one.
+- Aggregated routing owns its classifier lifecycle. In disaggregated P/D routing, a KV-routed
+  prefill binding owns `RequestClassifier` + `DispatchGate`, and `PrefillRouter` owns the
+  request's `RequestLifecycle` from before prefill selection to the end of the decode response
+  stream: it emits `Sent(prefill_worker)` and drives `Responding` / `Completed` / `Aborted`
+  from the stream decode returns. Decode starts no lifecycle there. A prefill binding without
+  the classifier starts none. `PrefillRouter` resumes a lifecycle that a classified attempt
+  parked on every later attempt, a pass-through included, so decode never resumes it. Only a
+  binding with the classifier reports its worker to the lifecycle. Conditional disaggregation
+  and a configured `request_classifier` are rejected together at startup validation.
+- What the bindings of one `PrefillRouter` share, as the classifier runtime, is scoped to the
+  router's cancellation token.
 - Never drop a decode leg that carries staged KV before it reaches its worker, except when its
   cleanup budget runs out.
 - Fail closed while the prefill target is `Pending`. Pass through only when `Untargeted`.

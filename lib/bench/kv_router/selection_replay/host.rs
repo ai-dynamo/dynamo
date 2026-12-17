@@ -21,10 +21,9 @@ use dynamo_router_protocol::identity::{DEFAULT_ROUTING_GROUP, RoutingPartitionId
 use dynamo_router_protocol::worker::WorkerId;
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_scheduler::host::{
-    CatalogReconciler, DEFAULT_MODEL_NAME, HostCache, HostEligibility, HostHints, HostLoad,
-    HostReplicaChannels, HostReplicaSyncFactory, HostReplication, HostTelemetry, KvEventIngress,
-    KvIndexSource, RejectThresholdsProvider, SchedulerLoadSink, SelectionHost, SelectionPartition,
-    WorkerRequest,
+    CatalogReconciler, DEFAULT_MODEL_NAME, HostCache, HostHints, HostLoad, HostReplicaChannels,
+    HostReplicaSyncFactory, HostReplication, HostTelemetry, KvEventIngress, KvIndexSource,
+    RejectThresholdsProvider, SchedulerLoadSink, SelectionHost, SelectionPartition, WorkerRequest,
 };
 use dynamo_slot_tracker::host::{
     ActiveSequenceEvent, BusyThresholds, ReplicaRequestLeaseObserver, ReplicaWorkerPolicy,
@@ -103,7 +102,7 @@ fn workers(params: &WorkloadParams) -> Vec<WorkerRequest> {
             data_parallel_size: Some(params.dp_size),
             max_num_batched_tokens: Some(params.max_num_batched_tokens as u64),
             total_kv_blocks: Some(params.num_gpu_blocks as u64),
-            is_eagle: Some(false),
+            lookahead_tokens: Some(0),
             ..WorkerRequest::default()
         })
         .collect()
@@ -159,7 +158,7 @@ impl BenchHost {
         let load = HostLoad {
             prefill_estimator: None,
             overloaded_workers: Some(Arc::new(move || Some(Arc::clone(&none_overloaded)))),
-            available_workers: Some(Arc::new(move |_| Some(Arc::clone(&all_workers)))),
+            available_workers: Some(Arc::new(move || Some(Arc::clone(&all_workers)))),
             reject_thresholds: busy
                 .is_configured()
                 .then(|| Arc::new(move || busy) as RejectThresholdsProvider),
@@ -202,7 +201,6 @@ impl BenchHost {
                 shared: None,
                 index: KvIndexSource::Owned(Arc::new(HostIngress(indexer.clone()))),
             },
-            eligibility: HostEligibility::default(),
             telemetry: HostTelemetry {
                 scheduler_load: Some(Arc::new(NoopLoadSink)),
             },
@@ -222,7 +220,7 @@ impl BenchHost {
             .ensure_partition(
                 RoutingPartitionId::new(DEFAULT_MODEL_NAME, DEFAULT_ROUTING_GROUP),
                 params.block_size,
-                false,
+                0,
             )
             .context("create selection partition")?;
         CatalogReconciler::new(Arc::clone(service.core()))

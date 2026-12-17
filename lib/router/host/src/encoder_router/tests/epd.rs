@@ -629,7 +629,7 @@ async fn runtime_lora_media_is_rejected_before_encode_but_text_remains_passthrou
         .store(EncoderLifecycleState::Active as u8, Ordering::Release);
     let downstream = Arc::new(CaptureEngine::default());
     let mut request = multimodal_request();
-    request.routing_mut().lora_resolution_version =
+    request.routing_mut().runtime_lora.lora_resolution_version =
         Some(dynamo_lora::runtime::RUNTIME_LORA_PROTOCOL_VERSION);
     let error = router
         .generate(SingleIn::new(request.clone()), downstream.clone())

@@ -5,7 +5,7 @@ use futures::Stream;
 
 use crate::openai::stream_aggregator::{StreamAggregable, aggregate_stream};
 use crate::types::Annotated;
-use dynamo_runtime::error::DynamoError;
+use dynamo_error::DynamoError;
 
 use super::NvImagesResponse;
 
