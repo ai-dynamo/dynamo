@@ -1119,6 +1119,71 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn wspt_promotion_can_expose_work_without_another_capacity_event() {
+        let mut class = PolicyProfile::synthetic(None, RouterQueuePolicy::Wspt)
+            .default_class()
+            .clone();
+        class.slo_ttft_ms = std::num::NonZeroU32::new(1_000);
+        class.busy_thresholds =
+            BusyThresholds::default().with_request_busy_threshold_frac(Some(1.0));
+        let worker = SimpleWorkerConfig {
+            max_num_seqs: Some(1),
+            ..Default::default()
+        };
+        let cancel = CancellationToken::new();
+        let (scheduler, slots, _configs) = local_test_scheduler_with(
+            HashMap::from([(0, worker.clone()), (1, worker)]),
+            PolicyProfile::from_classes(vec![class], None).unwrap(),
+            16,
+            cancel.clone(),
+            false,
+            None,
+            true,
+        );
+        for (id, worker_id) in [("left", 0), ("right", 1)] {
+            let mut active = tracked(id);
+            active.pinned_worker = Some(WorkerWithDpRank::new(worker_id, 0));
+            scheduler.schedule_request(active).await.unwrap();
+            scheduler.mark_prefill_completed(id).await.unwrap();
+        }
+
+        // Allow-lists share a heap even when their eligible workers differ.
+        let mut long = tracked("long");
+        long.allowed_worker_ids = Some(HashSet::from([0]));
+        long.isl_tokens = 640;
+        let mut older = submit(&scheduler, long).await;
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let mut short = tracked("short");
+        short.allowed_worker_ids = Some(HashSet::from([1]));
+        short.isl_tokens = 16;
+        let mut newer = submit(&scheduler, short).await;
+        tokio::time::advance(Duration::from_millis(400)).await;
+        scheduler.free("left").await.unwrap();
+        scheduler.admission_barrier().await.unwrap();
+        assert!(admitted_worker(&mut older).is_none());
+        assert!(admitted_worker(&mut newer).is_none());
+
+        let admitted = tokio::time::timeout(Duration::from_millis(300), older)
+            .await
+            .expect("promotion should expose the request eligible for the idle worker")
+            .unwrap();
+        assert_eq!(admitted.response.best_worker, WorkerWithDpRank::new(0, 0));
+        assert!(admitted_worker(&mut newer).is_none());
+        scheduler.free("right").await.unwrap();
+        let admitted = tokio::time::timeout(Duration::from_secs(1), newer)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.response.best_worker, WorkerWithDpRank::new(1, 0));
+        for id in ["long", "short"] {
+            scheduler.mark_prefill_completed(id).await.unwrap();
+            scheduler.free(id).await.unwrap();
+        }
+        slots.assert_completely_drained(Instant::now());
+        cancel.cancel();
+    }
+
     fn tracked(request_id: &str) -> ScheduleRequest {
         request(ScheduleMode::Tracked {
             request_id: request_id.to_string(),

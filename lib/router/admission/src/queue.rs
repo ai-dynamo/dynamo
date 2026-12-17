@@ -1308,6 +1308,8 @@ pub struct PolicyQueue<T> {
     /// time, and [`Self::next_expiry`] reads none. It is never cleared, so no removal path
     /// has to maintain it.
     expiry_queued: bool,
+    /// Like `expiry_queued`, lets queues that never age a request skip the class scan.
+    aging_queued: bool,
     /// Origin of every due-time key, fixed at construction: an EDF class due time can stay
     /// queued past its due time, so keys taken at different times must share one origin.
     deadline_origin: Instant,
@@ -1367,6 +1369,7 @@ impl<T> PolicyQueue<T> {
             next_enqueue_seq: 0,
             pending_count: 0,
             expiry_queued: false,
+            aging_queued: false,
             deadline_origin: Instant::now(),
             next_promotion_at: None,
             candidates: vec![None; class_count],
@@ -1437,10 +1440,9 @@ impl<T> PolicyQueue<T> {
     }
 
     /// Moves each WSPT entry whose class due time is at or before `now` ahead of its class's
-    /// entries without a due time, earliest due time first. Call it before extracting: the
-    /// order only matters then, so the queue needs no timer for it. A call within
-    /// [`PROMOTION_INTERVAL`] of one that promoted an entry does nothing, so an entry can be
-    /// promoted that much late. Offline replay does not call it and keeps the unpromoted order.
+    /// entries without a due time, earliest due time first. Call it before extracting.
+    /// Successive promotion passes are at least [`PROMOTION_INTERVAL`] apart.
+    /// Offline replay does not call it and keeps the unpromoted order.
     pub fn promote_overdue(&mut self, now: Instant) {
         if self.next_promotion_at.is_some_and(|at| now < at) {
             return;
@@ -1453,6 +1455,28 @@ impl<T> PolicyQueue<T> {
         if promoted {
             self.next_promotion_at = Some(now + PROMOTION_INTERVAL);
         }
+    }
+
+    /// When the actor should wake to reconsider a blocked head. With at most one
+    /// entry per lane every request is already visible to the dispatch predicate.
+    pub fn next_promotion(&self) -> Option<Instant> {
+        if !self.aging_queued || self.pending_count < 2 {
+            return None;
+        }
+        let due = self
+            .classes
+            .iter()
+            .filter_map(|class| {
+                let (due, _) = class.aging_entries.first()?;
+                let lanes = class.ready_by_lane.len() + usize::from(!class.pending.is_empty());
+                (class.stats.0.requests() > lanes).then_some(*due)
+            })
+            .min()?
+            .due_at(self.deadline_origin)?;
+        Some(
+            self.next_promotion_at
+                .map_or(due, |earliest| due.max(earliest)),
+        )
     }
 
     /// The earliest due time at which an entry of the class expires.
@@ -1634,6 +1658,7 @@ impl<T> PolicyQueue<T> {
             payload,
         };
         if ages {
+            self.aging_queued = true;
             class.aging_entries.insert((due, enqueue_seq));
         }
         self.next_enqueue_seq = self.next_enqueue_seq.wrapping_add(1);
@@ -2381,11 +2406,31 @@ mod tests {
         let mut queue = filled();
         queue.promote_overdue(at(&queue, 5));
         enqueue_wspt(&mut queue, QueueLane::Shared, "late-due-1", 5_000, Some(1));
+        assert_eq!(
+            queue.next_promotion(),
+            Some(at(&queue, 5) + PROMOTION_INTERVAL)
+        );
         queue.promote_overdue(at(&queue, 5) + PROMOTION_INTERVAL - Duration::from_millis(1));
         assert_eq!(pop(&mut queue), "costly-due-5");
         assert_eq!(pop(&mut queue), "cheap-due-60");
         queue.promote_overdue(at(&queue, 5) + PROMOTION_INTERVAL);
         assert_eq!(pop(&mut queue), "late-due-1");
+    }
+
+    #[test]
+    fn promotion_wake_requires_a_request_behind_a_lane_head() {
+        let mut queue = wspt_queue();
+        let lane = QueueLane::Exact(WorkerWithDpRank::new(7, 0));
+        enqueue_wspt(&mut queue, lane, "pinned", 50, Some(60));
+        enqueue_wspt(&mut queue, QueueLane::Shared, "cheap", 10, Some(60));
+        assert_eq!(queue.next_promotion(), None);
+        enqueue_wspt(&mut queue, QueueLane::Shared, "costly", 900, Some(5));
+        assert_eq!(
+            queue.next_promotion(),
+            Some(queue.deadline_origin() + Duration::from_secs(5))
+        );
+        queue.retain(|payload| *payload != "costly");
+        assert_eq!(queue.next_promotion(), None);
     }
 
     #[test]

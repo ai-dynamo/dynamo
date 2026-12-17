@@ -19,11 +19,18 @@ impl<
         affinity_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             self.turn_prepared.begin_turn();
+            // The refresh completion triggers a drain. An overdue timer during the
+            // refresh would wake the actor repeatedly without promoting anything.
+            let promotion = self
+                .pending
+                .next_promotion()
+                .filter(|_| !self.refresh_is_running());
             let due_at = self
                 .pending
                 .next_expiry()
                 .into_iter()
                 .chain(self.gate_recheck_at)
+                .chain(promotion)
                 .min();
             let has_affinity_backlog = self.pending.has_affinity_backlog();
             let command = tokio::select! {
