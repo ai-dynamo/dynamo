@@ -22,6 +22,8 @@ pub mod request_envelope;
 pub mod request_metrics;
 pub mod responses_truncation;
 #[cfg(all(test, feature = "mm-routing"))]
+mod routing_image_size_tests;
+#[cfg(all(test, feature = "mm-routing"))]
 mod sglang_mm_prefix_tests;
 mod speculative_prefill;
 pub mod structural_tag;
