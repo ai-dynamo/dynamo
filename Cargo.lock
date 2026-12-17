@@ -3684,7 +3684,6 @@ dependencies = [
  "insta",
  "ipnet",
  "libc",
- "libloading",
  "lru",
  "minijinja",
  "mockito",

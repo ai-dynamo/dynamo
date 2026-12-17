@@ -2966,7 +2966,6 @@ dependencies = [
  "galil-seiferas",
  "image",
  "libc",
- "libloading",
  "lru",
  "minijinja",
  "moka",
