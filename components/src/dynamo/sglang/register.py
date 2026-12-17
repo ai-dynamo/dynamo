@@ -77,6 +77,9 @@ from dynamo.sglang.state_agent import inventory_sources
 from dynamo.sglang.video_routing import publish_sglang_qwen_video_processor_contract
 
 SGLANG_HICACHE_MOONCAKE_RUNTIME_KEY = "sglang_hicache_mooncake"
+# Names the engine whose video loader the frontend stands in for when it
+# decodes video (dynamo-model-card: FRONTEND_VIDEO_LOADER_RUNTIME_KEY).
+FRONTEND_VIDEO_LOADER_RUNTIME_KEY = "frontend_video_loader"
 SPEC_DECODE_RUNTIME_KEY = "spec_decode"
 SGLANG_SYSTEMONE_SERIAL_V1 = "sglang_systemone_serial_v1"
 TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY = (
@@ -321,6 +324,12 @@ async def _register_model_with_runtime_config(
     media_fetcher = None
     if getattr(dynamo_args, "frontend_decoding", False):
         media_decoder, media_fetcher = _build_media_decoder_and_fetcher()
+        # Without this the frontend takes vLLM's loader. Older frontends
+        # ignore the key.
+        if runtime_config is not None:
+            runtime_config.set_engine_specific(
+                FRONTEND_VIDEO_LOADER_RUNTIME_KEY, json.dumps("sglang")
+            )
 
     # Advertise the worker's LoRA slot budget on the BASE registration so the frontend allocator
     # can place adapters onto idle-but-LoRA-capable workers before any adapter is loaded here.

@@ -277,6 +277,44 @@ async def test_load_video_batch_normalizes_rust_frontend_metadata(
 
 
 @pytest.mark.asyncio
+async def test_load_video_batch_takes_frontend_frame_indices(monkeypatch):
+    """Indices and frame count from the frontend win over the legacy timestamps."""
+    loader = VideoLoader(enable_frontend_decoding=False)
+    loader._enable_frontend_decoding = True
+    loader._nixl_connector = object()
+
+    frames = np.zeros((3, 2, 2, 3), dtype=np.uint8)
+    rust_metadata = {
+        "Video": {
+            "source_fps": 2.0,
+            "source_duration": 3.0,
+            # Not index / fps on purpose: they must not be read.
+            "sampled_timestamps": [0.0, 0.1, 0.2],
+            "frames_indices": [0, 2, 5],
+            "total_num_frames": 6,
+        }
+    }
+    monkeypatch.setattr(
+        video_loader_module,
+        "read_decoded_media_via_nixl",
+        AsyncMock(return_value=(frames, rust_metadata)),
+    )
+
+    [(_, metadata)] = await loader.load_video_batch(
+        [{"Decoded": {"shape": [3, 2, 2, 3]}}]
+    )
+
+    assert metadata == {
+        "fps": 2.0,
+        "duration": 3.0,
+        "frames_indices": [0, 2, 5],
+        "total_num_frames": 6,
+        "video_backend": "dynamo_frontend",
+        "do_sample_frames": False,
+    }
+
+
+@pytest.mark.asyncio
 async def test_decode_video_bytes_routes_h264_to_nvdec(monkeypatch):
     loader = VideoLoader()
     frames = np.zeros((2, 4, 6, 3), dtype=np.uint8)

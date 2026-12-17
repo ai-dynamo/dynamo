@@ -1,12 +1,23 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::{Once, OnceLock};
+//! Frontend video decoding: the driver around `dynamo_multimodal::video_decode`.
+//!
+//! The frontend decodes a video in place of the worker's engine, so the
+//! worker must get what the engine's own video loader would have decoded.
+//! Which frames that loader keeps, what it takes the clip to be and what it
+//! does with a damaged file are the engine's rules, and they come from
+//! `dynamo-multimodal`. What is decided here is the driver's: whether to
+//! decode strictly, the codecs and the limits, and the error class.
+
+use std::sync::Once;
 
 use anyhow::Result;
 use dynamo_multimodal::MmError;
+use dynamo_multimodal::video::sample::{FrameRule, LinspaceFrames, VllmLoaderOptions, plan_frames};
 use dynamo_multimodal::video_decode::{
-    RgbConversion, Video, VideoBackend, VideoCodec, VideoCodecs, VideoDecodeLimits,
+    LoaderFacts, LoaderLibrary, RgbConversion, Video, VideoBackend, VideoCodec, VideoCodecs,
+    VideoDecodeLimits, VideoInfo, cpu_decoder_unavailable,
 };
 use dynamo_runtime::error::{DynamoError, ErrorType};
 use ndarray::Array4;
@@ -14,21 +25,26 @@ use serde::{Deserialize, Serialize};
 
 use super::Decoder;
 use crate::media::{DecodedMediaData, EncodedMediaData, decoders::DecodedMediaMetadata};
-use dynamo_model_card::media_config::VideoDecoder;
-
-/// Small time buffer (seconds) to avoid edge cases when seeking near frame boundaries
-const FRAME_TIME_BUFFER_SECS: f64 = 0.001;
+use dynamo_model_card::media_config::{VideoDecoder, VideoLoader};
 
 /// The codecs the frontend decodes: the royalty-free ones, on the CPU. H.264
 /// and H.265 are refused; the backends decode them in hardware.
 const ACCEPTED_CODECS: VideoCodecs = VideoCodecs::only(&[VideoCodec::Vp8, VideoCodec::Vp9]);
 
-/// How decoded YUV becomes RGB: as swscale converted it in the FFmpeg decoder
-/// this replaced (`RgbConversion::Swscale`: the bytes of FFmpeg 6.1 on
-/// x86-64, by the bitstream's BT.601 or BT.709 tag). The crate does not
-/// reproduce swscale for frames of odd height and refuses them, so those
-/// take its default conversion, which differs from swscale by up to 3 levels
-/// per channel.
+/// How decoded YUV becomes RGB: as FFmpeg's swscale converts it
+/// (`RgbConversion::Swscale`: the bytes of FFmpeg 6.1 on x86-64, by the
+/// bitstream's BT.601 or BT.709 tag), because swscale is what the engines'
+/// loaders convert with. vLLM's default loader reads frames through OpenCV,
+/// which converts to BGR24 with swscale (`SWS_BICUBIC`,
+/// `cap_ffmpeg_impl.hpp`) before vLLM swaps the channels; SGLang's and
+/// vLLM's torchcodec return swscale's RGB24. Without a change of size the
+/// scaler flag selects no filter: swscale takes its unscaled YUV 4:2:0 to
+/// RGB path for frames of even height.
+///
+/// The crate does not reproduce swscale for frames of odd height, where
+/// swscale takes its general path, and refuses them, so those take the
+/// crate's default conversion (the BT.601 / BT.709 equations in `f32`),
+/// which differs from swscale by up to 3 levels per channel.
 fn rgb_conversion(height: u32) -> RgbConversion {
     if height.is_multiple_of(2) {
         RgbConversion::Swscale
@@ -37,147 +53,110 @@ fn rgb_conversion(height: u32) -> RgbConversion {
     }
 }
 
-/// The names `dynamo_multimodal::video_decode` loads libvpx by.
-const LIBVPX_NAMES: [&str; 4] = ["libvpx.so.9", "libvpx.so.8", "libvpx.so.7", "libvpx.so"];
-
+/// What the worker's engine would have got from its own video loader next to
+/// the frames: the clip as the loader's library reports it, and which of its
+/// frames these are. vLLM's loader returns the same four values as `fps`,
+/// `duration`, `frames_indices` and `total_num_frames` (v0.35.0,
+/// `VideoLoader.create_hf_metadata` in `vllm/multimodal/video.py`). The
+/// field names and their order are the wire format
+/// (`dynamo_frontend_protocols::worker::decoded_media::DecodedVideoMetadata`)
+/// and part of the video content hash.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub(crate) struct VideoMetadata {
+    /// Frames per second of the clip.
     pub(crate) source_fps: f64,
+    /// Seconds the clip lasts.
     pub(crate) source_duration: f64,
+    /// `frames_indices[i] / source_fps`: the time the engines give a frame.
+    /// For workers that predate `frames_indices`, which take
+    /// `round(timestamp * source_fps)` and so get the same indices.
+    // TODO(v1.11): remove when v1.8 workers leave the N-2 window.
     pub(crate) sampled_timestamps: Vec<f64>,
+    /// The source frame of each frame sent, in display order from 0.
+    pub(crate) frames_indices: Vec<u64>,
+    /// How many frames the clip has.
+    pub(crate) total_num_frames: u64,
 }
 
-/// A time in microseconds, as `video-rs` held the sampling targets
-/// (`Time::from_secs` and `Time::as_secs` over FFmpeg's `AV_TIME_BASE`).
-/// Kept so the targets, and with them the frames picked, stay those of the
-/// FFmpeg decoder this replaced.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Time(i64);
-
-impl Time {
-    const UNITS_PER_SEC: f32 = 1_000_000.0;
-
-    fn from_secs(secs: f32) -> Self {
-        Self((secs * Self::UNITS_PER_SEC).round() as i64)
-    }
-
-    fn as_secs(&self) -> f32 {
-        self.0 as f32 * (1.0 / Self::UNITS_PER_SEC)
+/// The most frames a decoder's options keep. `max_frames` is Dynamo's older
+/// name for the bound that vLLM calls `num_frames`; with both set, the lower
+/// one holds.
+fn frame_bound(decoder: &VideoDecoder) -> Option<u64> {
+    match (decoder.num_frames, decoder.max_frames) {
+        (Some(num_frames), Some(max_frames)) => Some(num_frames.min(max_frames)),
+        (num_frames, max_frames) => num_frames.or(max_frames),
     }
 }
 
-/// Seconds rounded to `f32`, as the FFmpeg decoder reported every time and
-/// the frame rate. It rounded the container's integer ticks; this rounds the
-/// crate's `f64` seconds, so the last bit of the `f32` can differ.
-fn f32_secs(secs: f64) -> f64 {
-    f64::from(secs as f32)
+/// A decoder's sampling options as the `video` map of vLLM's
+/// `media_io_kwargs`.
+fn vllm_loader_options(decoder: &VideoDecoder) -> VllmLoaderOptions {
+    VllmLoaderOptions {
+        num_frames: frame_bound(decoder).map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+        fps: decoder.fps,
+    }
 }
 
-/// A frame's time from the first frame of the video, given the player times
-/// of both. Each is rounded to `f32` before the subtraction, as before.
-fn sample_timestamp(time: f64, start_time: f64) -> f64 {
-    f32_secs(time) - f32_secs(start_time)
-}
-
-fn get_num_requested_frames(
+/// The clip as the engine's video loader takes it to be, and the frames that
+/// loader keeps of it for these options.
+///
+/// vLLM's default loader (`opencv`): the frame count, rate and duration that
+/// OpenCV reports, and `VideoBackend.compute_frames_index_to_sample` over
+/// the worker's and the request's options as `VideoMediaIO` merges them.
+///
+/// SGLang's loader (`load_video` in `srt/multimodal/media_io.py`, v1.0.0, on
+/// torchcodec) keeps no frames itself: it hands the model's processor the
+/// whole clip, and the processor picks. So the frontend sends the whole
+/// clip, as torchcodec reports it, and the processor then picks from it what
+/// it would pick in SGLang alone. SGLang has no options for this; the
+/// frontend's are bounds of its own on what it decodes and sends, with a
+/// request's in place of the worker's. When one binds, the frames are spread
+/// by index as SGLang's `sample_video_frames` spreads them (same file), and
+/// SGLang's processor then samples a second time, over frames that are no
+/// longer the source clip. That result is not SGLang's own; the media README
+/// says what differs and what would fix it.
+fn loader_plan(
     config: &VideoDecoder,
-    duration_secs: f64,
-    frame_rate: f64,
-    mut total_frames: u64,
-) -> Result<u64> {
-    if total_frames == 0 && duration_secs > 0.0 && frame_rate > 0.0 {
-        total_frames = (duration_secs * frame_rate) as u64;
-    }
-
-    anyhow::ensure!(total_frames > 0, "Cannot determine the video frame count");
-
-    let requested_frames = if let Some(target_fps) = config.fps {
-        // fps based sampling
-        anyhow::ensure!(duration_secs > 0.0, "Cannot determine the video duration");
-        (duration_secs * target_fps) as u64
-    } else {
-        // frame count based sampling; the last fallback is to decode all frames
-        config.num_frames.unwrap_or(total_frames)
-    };
-
-    let requested_frames = requested_frames
-        .min(config.max_frames.unwrap_or(requested_frames))
-        .max(1);
-
-    anyhow::ensure!(
-        requested_frames > 0 && requested_frames <= total_frames,
-        "Cannot decode {requested_frames} frames from {total_frames} total frames",
-    );
-
-    Ok(requested_frames)
-}
-
-fn check_max_alloc(width: u32, height: u32, requested_frames: u64, max_alloc: u64) -> Result<()> {
-    let requested_alloc = u64::from(width)
-        .checked_mul(u64::from(height))
-        .and_then(|size| size.checked_mul(requested_frames))
-        .and_then(|size| size.checked_mul(3))
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "Video dimensions {requested_frames}x{width}x{height}x3 exceed max alloc {max_alloc}"
-            )
-        })?;
-    anyhow::ensure!(
-        requested_alloc <= max_alloc,
-        "Video dimensions {requested_frames}x{width}x{height}x3 exceed max alloc {max_alloc}"
-    );
-    Ok(())
-}
-
-fn get_target_times(
-    requested_frames: u64,
-    duration_secs: f64,
-    frame_rate: f64,
-) -> Result<Vec<Time>> {
-    anyhow::ensure!(
-        requested_frames > 0,
-        "Invalid requested frames {requested_frames}"
-    );
-    anyhow::ensure!(duration_secs > 0.0, "Invalid duration {duration_secs}");
-    anyhow::ensure!(frame_rate > 0.0, "Invalid frame rate {frame_rate}");
-
-    let frame_duration = 1.0 / frame_rate;
-    // Add small buffer to avoid edge cases
-    // Variable frame rate might not work well here
-    let last_frame_time = (duration_secs - frame_duration - FRAME_TIME_BUFFER_SECS).max(0.0);
-
-    if requested_frames == 1 {
-        return Ok(vec![Time::from_secs(last_frame_time as f32 / 2.0)]);
-    }
-
-    Ok((0..requested_frames)
-        .map(|i| {
-            let time_secs = (i as f64 * last_frame_time) / (requested_frames as f64 - 1.0);
-            Time::from_secs(time_secs.max(0.0) as f32)
-        })
-        .collect())
-}
-
-/// The frames to decode, as indices into `frame_times` (the player time of
-/// every frame, in display order): for each target time in turn, the first
-/// frame at or after it. A frame serves one target only, so fewer frames than
-/// targets come back when the targets run past the last frame.
-fn select_frames(frame_times: &[f64], start_time: f64, target_times: &[Time]) -> Vec<u64> {
-    let mut indices = Vec::with_capacity(target_times.len());
-    for (index, &time) in frame_times.iter().enumerate() {
-        let Some(target) = target_times.get(indices.len()) else {
-            break;
-        };
-        if sample_timestamp(time, start_time) >= target.as_secs() as f64 {
-            indices.push(index as u64);
+    info: &VideoInfo,
+) -> dynamo_multimodal::Result<(LoaderFacts, Vec<u64>)> {
+    match config.loader {
+        VideoLoader::Vllm => {
+            let options = vllm_loader_options(config);
+            let (deployment, request) = match &config.deployment {
+                Some(deployment) => (vllm_loader_options(deployment), options),
+                None => (options, VllmLoaderOptions::default()),
+            };
+            let facts = info.loader_facts(LoaderLibrary::OpenCv);
+            let rule = FrameRule::Linspace(LinspaceFrames::vllm(&deployment, &request)?);
+            let indices = plan_frames(&rule, facts.total_frames, facts.fps, Some(facts.duration))?;
+            Ok((facts, indices))
+        }
+        VideoLoader::Sglang => {
+            let facts = info.loader_facts(LoaderLibrary::TorchCodec);
+            let num_frames = frame_bound(config).filter(|bound| *bound > 0);
+            let rule = match config.fps.filter(|fps| *fps > 0.0) {
+                Some(fps) => LinspaceFrames::sglang(fps, num_frames.unwrap_or(u64::MAX), facts.fps),
+                None => LinspaceFrames {
+                    num_frames,
+                    fps: None,
+                },
+            };
+            // `sample_video_frames` takes the duration to be frames over rate.
+            let indices = plan_frames(
+                &FrameRule::Linspace(rule),
+                facts.total_frames,
+                facts.fps,
+                None,
+            )?;
+            Ok((facts, indices))
         }
     }
-    indices
 }
 
 /// What the frontend lets the crate decode: VP8 and VP9, on the CPU, with at
-/// most `max_alloc` bytes of RGB output. The crate's other limits keep their
-/// defaults (8192 x 8192 frames, a 512 MiB WebM / Matroska file).
+/// most `max_alloc` bytes of RGB output, which the crate checks for the
+/// frames asked for before it decodes any. The crate's other limits keep
+/// their defaults (8192 x 8192 frames, a 512 MiB WebM / Matroska file).
 fn decode_limits(max_alloc: u64) -> VideoDecodeLimits {
     let mut limits = VideoDecodeLimits::default();
     limits.codecs = ACCEPTED_CODECS;
@@ -186,29 +165,16 @@ fn decode_limits(max_alloc: u64) -> VideoDecodeLimits {
     limits
 }
 
-/// Whether libvpx can be loaded. The crate loads it at run time and reports
-/// its absence as an unsupported video, which is the host's fault, not the
-/// client's; this tells the two apart. Checked once per process.
-fn libvpx_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        LIBVPX_NAMES.iter().any(|name| {
-            // SAFETY: libvpx runs no code that depends on this process when
-            // it is loaded, and the crate loads the same library to decode.
-            unsafe { libloading::Library::new(name) }.is_ok()
-        })
-    })
-}
-
 /// Warn once, when a model that takes video is loaded, if no video can be
-/// decoded on this host.
+/// decoded on this host: the crate loads its CPU decoder (libvpx) at run time.
 pub(crate) fn warn_if_libvpx_unavailable() {
     static WARNING: Once = Once::new();
-    if !libvpx_available() {
+    if let Some(reason) = cpu_decoder_unavailable() {
         WARNING.call_once(|| {
             tracing::warn!(
-                "frontend video decoding is enabled, but libvpx could not be loaded \
-                 (tried {LIBVPX_NAMES:?}); video requests will fail"
+                %reason,
+                "frontend video decoding is enabled, but the CPU video decoder is \
+                 unavailable; video requests will fail"
             );
         });
     }
@@ -242,78 +208,50 @@ fn video_open_error(error: MmError) -> anyhow::Error {
 }
 
 /// The error for a video that opened and did not decode; see
-/// [`video_open_error`]. A missing libvpx is also a host fault.
-fn video_decode_error(error: MmError, libvpx_available: bool) -> anyhow::Error {
-    match error {
-        MmError::Internal { .. } => host_fault(format!("failed to decode the video: {error}")),
-        MmError::Unsupported { .. } if !libvpx_available => host_fault(format!(
-            "failed to decode the video: libvpx could not be loaded \
-             (tried {LIBVPX_NAMES:?}): {error}"
+/// [`video_open_error`]. The crate reports a host without its CPU decoder as
+/// an unsupported video; `cpu_decoder_unavailable` is its answer to whether
+/// this host is one (`dynamo_multimodal::video_decode::cpu_decoder_unavailable`),
+/// and that is a host fault too.
+fn video_decode_error(error: MmError, cpu_decoder_unavailable: Option<String>) -> anyhow::Error {
+    match (error, cpu_decoder_unavailable) {
+        (error @ MmError::Internal { .. }, _) => {
+            host_fault(format!("failed to decode the video: {error}"))
+        }
+        (error @ MmError::Unsupported { .. }, Some(reason)) => host_fault(format!(
+            "failed to decode the video: the CPU video decoder is unavailable ({reason}): {error}"
         )),
-        error => anyhow::Error::new(error).context("failed to decode the video"),
+        (error, _) => anyhow::Error::new(error).context("failed to decode the video"),
     }
 }
 
 fn decode_video(config: &VideoDecoder, bytes: Vec<u8>) -> Result<DecodedMediaData> {
-    let max_alloc = config.limits.max_alloc.unwrap_or(u64::MAX);
-    let limits = decode_limits(max_alloc);
-    // Not strict: also open an MP4 whose media data is cut short, and decode
-    // the frames that are there.
-    let video = if config.strict {
+    let limits = decode_limits(config.limits.max_alloc.unwrap_or(u64::MAX));
+    // Not strict is vLLM's default loader: an MP4 whose media data is cut
+    // short is the frames that arrived, and a frame that cannot be read is
+    // left out. SGLang's loader has no partial result (`load_video` fails,
+    // and torchcodec's `get_frames_at` raises), so it is always strict.
+    let strict = config.strict || config.loader == VideoLoader::Sglang;
+    let video = if strict {
         Video::open(&bytes, &limits)
     } else {
         Video::open_lenient(&bytes, &limits)
     }
     .map_err(video_open_error)?;
-    let info = video.info();
+    let (facts, indices) =
+        loader_plan(config, &video.info()).map_err(|error| video_decode_error(error, None))?;
 
-    // The rate the container declares, else frames over duration.
-    let source_fps = f32_secs(info.declared_fps.unwrap_or(info.fps));
-    anyhow::ensure!(
-        source_fps.is_finite(),
-        "Cannot determine the video frame rate"
-    );
-    // The video track's own duration: an audio track that outlasts the video
-    // does not stretch the sampling.
-    let source_duration = f32_secs(info.video_duration);
-
-    // Duration and frame count come from file metadata and might be inaccurate.
-    let requested_frames =
-        get_num_requested_frames(config, source_duration, source_fps, info.frame_count)?;
-    let (width, height) = (info.width, info.height);
-    anyhow::ensure!(
-        width > 0 && height > 0,
-        "Invalid video dimensions {width}x{height}"
-    );
-    check_max_alloc(width, height, requested_frames, max_alloc)?;
-    let target_times = get_target_times(requested_frames, source_duration, source_fps)?;
-
-    // Times are counted from the first frame of the video, not from the
-    // start of the container's timeline.
-    let frame_times = video.frame_times();
-    let indices = select_frames(&frame_times, info.start_time, &target_times);
-    anyhow::ensure!(
-        !config.strict || indices.len() == target_times.len(),
-        "Reached the end of the video after selecting {} of {requested_frames} requested frames",
-        indices.len()
-    );
-    anyhow::ensure!(
-        !indices.is_empty(),
-        "Failed to decode any frames, check for video corruption"
-    );
-
-    let conversion = rgb_conversion(height);
-    let (frames, indices) = if config.strict {
+    let conversion = rgb_conversion(video.info().height);
+    let (frames, frames_indices) = if strict {
         let frames = video
             .decode_with(&indices, None, &limits, conversion)
-            .map_err(|error| video_decode_error(error, libvpx_available()))?;
+            .map_err(|error| video_decode_error(error, cpu_decoder_unavailable()))?;
         (frames, indices)
     } else {
         // Keeps the frames that decoded. A frame that fails takes the
         // requested frames after it with it, up to the next key frame.
         let kept = video
             .decode_lenient(&indices, None, &limits, conversion)
-            .map_err(|error| video_decode_error(error, libvpx_available()))?;
+            .map_err(|error| video_decode_error(error, cpu_decoder_unavailable()))?;
         if let Some(error) = &kept.first_failure {
             tracing::debug!(
                 %error,
@@ -324,28 +262,18 @@ fn decode_video(config: &VideoDecoder, bytes: Vec<u8>) -> Result<DecodedMediaDat
         (kept.frames, kept.indices)
     };
 
-    let num_frames_decoded = frames.frame_count();
-    anyhow::ensure!(
-        num_frames_decoded > 0,
-        "Failed to decode any frames, check for video corruption"
-    );
-    anyhow::ensure!(
-        num_frames_decoded == indices.len(),
-        "The decoder returned {num_frames_decoded} frames for {} frame indices",
-        indices.len()
-    );
-    let sampled_timestamps = indices
-        .iter()
-        .map(|&index| sample_timestamp(frame_times[index as usize], info.start_time))
-        .collect();
-
-    let shape = (num_frames_decoded, frames.height(), frames.width(), 3);
+    let shape = (frames_indices.len(), frames.height(), frames.width(), 3);
     let array = Array4::from_shape_vec(shape, frames.into_rgb())?;
     let mut decoded: DecodedMediaData = array.try_into()?;
     decoded.tensor_info.metadata = Some(DecodedMediaMetadata::Video(VideoMetadata {
-        source_fps,
-        source_duration,
-        sampled_timestamps,
+        source_fps: facts.fps,
+        source_duration: facts.duration,
+        sampled_timestamps: frames_indices
+            .iter()
+            .map(|&index| index as f64 / facts.fps)
+            .collect(),
+        frames_indices,
+        total_num_frames: facts.total_frames,
     }));
     Ok(decoded)
 }
@@ -356,6 +284,9 @@ impl Decoder for VideoDecoder {
             Some(r) => {
                 let mut d = r.clone();
                 d.limits.clone_from(&self.limits);
+                d.loader = self.loader;
+                // The engine's loader merges the two sets of options itself.
+                d.deployment = Some(Box::new(self.clone()));
                 d
             }
             None => self.clone(),
@@ -363,16 +294,6 @@ impl Decoder for VideoDecoder {
     }
 
     fn decode(&self, data: EncodedMediaData) -> Result<DecodedMediaData> {
-        anyhow::ensure!(
-            self.fps.is_none() || self.num_frames.is_none(),
-            "fps and num_frames cannot be specified at the same time"
-        );
-
-        anyhow::ensure!(
-            self.max_frames.is_none() || self.num_frames.is_none(),
-            "max_frames and num_frames cannot be specified at the same time"
-        );
-
         decode_video(self, data.into_bytes()?)
     }
 }
@@ -443,17 +364,6 @@ mod tests {
     }
 
     #[test]
-    fn test_max_alloc_uses_checked_multiplication() {
-        assert!(check_max_alloc(224, 224, u64::MAX, u64::MAX).is_err());
-    }
-
-    #[test]
-    fn test_max_alloc_checks_total_rgb_frame_bytes() {
-        assert!(check_max_alloc(2, 2, 10, 120).is_ok());
-        assert!(check_max_alloc(2, 2, 10, 119).is_err());
-    }
-
-    #[test]
     fn test_unsupported_codec_error_is_actionable() {
         // H.264 fixture: the frontend decodes only VP8/VP9, so opening
         // must fail -- and with the re-encode guidance, not a bare
@@ -464,11 +374,8 @@ mod tests {
             b64_encoded: false,
         };
         let decoder = VideoDecoder {
-            limits: VideoDecoderLimits::default(),
-            fps: None,
-            max_frames: None,
             num_frames: Some(2),
-            strict: false,
+            ..Default::default()
         };
 
         let err = decoder.decode(encoded).expect_err("h264 must not decode");
@@ -502,17 +409,17 @@ mod tests {
         }
     }
 
+    /// `num_frames` frames spread over the clip by index:
+    /// `np.linspace(0, total - 1, n, dtype=int)`, as vLLM v0.35.0's
+    /// `VideoBackend.compute_frames_index_to_sample` picks them.
     #[test]
     fn test_decode_video_num_frames() {
         let (encoded_data, width, height, _total_frames) = load_test_video("240p_10.mp4");
 
         let requested_frames = 5u64;
         let decoder = VideoDecoder {
-            limits: VideoDecoderLimits::default(),
-            fps: None,
-            max_frames: None,
             num_frames: Some(requested_frames),
-            strict: false,
+            ..Default::default()
         };
 
         let decoded = decoder.decode(encoded_data).unwrap();
@@ -522,76 +429,54 @@ mod tests {
         assert_eq!(decoded.tensor_info.shape[2], width as usize);
         assert_eq!(decoded.tensor_info.shape[3], 3);
         assert_eq!(decoded.tensor_info.dtype, DataType::UINT8);
+        // linspace(0, 9, 5) is 0, 2.25, 4.5, 6.75, 9.
+        assert_eq!(video_metadata(decoded).frames_indices, [0, 2, 4, 6, 9]);
     }
 
+    /// What vLLM's default loader returns for Dynamo's two WebM fixtures.
+    /// The frame indices are the `frames_indices` that vLLM v0.35.0's
+    /// `VideoBackend.load_bytes` returned for the same file and options
+    /// (opencv-python-headless 5.1.0.95), with the deployment's `num_frames`
+    /// at 32 as Dynamo's vLLM worker sets it. The count, rate and duration
+    /// are what its `get_video_metadata` returned. Both are recorded in
+    /// `dynamo-multimodal` (`tests/video_engine_loader.rs`,
+    /// `tests/fixtures/video_decode/loader_facts.txt`).
+    ///
+    /// The first clip starts 5 s into its container and the audio of the
+    /// second outlasts its video: neither changes the result, because the
+    /// loader counts frames and does not read times.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn test_decode_video_samples_relative_to_nonzero_stream_start() {
-        let path = format!(
-            "{}/../llm/tests/data/media/webm_nonzero_start_6.webm",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let bytes =
-            std::fs::read(&path).unwrap_or_else(|_| panic!("Failed to read test video: {}", path));
-        let decoder = VideoDecoder {
-            num_frames: Some(3),
+    #[rstest]
+    #[case("webm_nonzero_start_6.webm", serde_json::json!({"num_frames": 3}), &[0, 2, 5])]
+    #[case("webm_nonzero_start_6.webm", serde_json::json!({"fps": 1.0}), &[0, 2, 5])]
+    #[case("webm_audio_outlasts_video_6.webm", serde_json::json!({}), &[0, 1, 2, 3, 4, 5])]
+    fn test_frames_and_metadata_are_those_of_the_vllm_loader(
+        #[case] filename: &str,
+        #[case] request: serde_json::Value,
+        #[case] frames_indices: &[u64],
+    ) {
+        let deployment = VideoDecoder {
+            max_frames: Some(32),
             ..Default::default()
         };
+        let request: VideoDecoder = serde_json::from_value(request).unwrap();
 
-        let decoded = decoder
-            .decode(EncodedMediaData {
-                bytes,
-                b64_encoded: false,
-            })
+        let decoded = deployment
+            .with_runtime(Some(&request))
+            .decode(EncodedMediaData::from_bytes(read_media(filename)))
             .unwrap();
 
-        assert_eq!(decoded.tensor_info.shape, vec![3, 224, 224, 3]);
-        let Some(DecodedMediaMetadata::Video(metadata)) = decoded.tensor_info.metadata else {
-            panic!("missing video metadata");
-        };
-        assert!((metadata.source_duration - 3.0).abs() < 0.01);
-        assert_eq!(metadata.sampled_timestamps.len(), 3);
-        for (actual, expected) in metadata.sampled_timestamps.iter().zip([0.0, 1.5, 2.5]) {
-            assert!((actual - expected).abs() < 0.01);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_decode_video_uses_video_duration_when_audio_outlasts_video() {
-        let path = format!(
-            "{}/../llm/tests/data/media/webm_audio_outlasts_video_6.webm",
-            env!("CARGO_MANIFEST_DIR")
+        assert_eq!(
+            decoded.tensor_info.shape,
+            vec![frames_indices.len(), 224, 224, 3]
         );
-        let bytes =
-            std::fs::read(&path).unwrap_or_else(|_| panic!("Failed to read test video: {}", path));
-        let decoder = VideoDecoder {
-            num_frames: Some(6),
-            ..Default::default()
-        };
-
-        let decoded = decoder
-            .decode(EncodedMediaData {
-                bytes,
-                b64_encoded: false,
-            })
-            .unwrap();
-
-        assert_eq!(decoded.tensor_info.shape, vec![6, 224, 224, 3]);
-        let Some(DecodedMediaMetadata::Video(metadata)) = decoded.tensor_info.metadata else {
-            panic!("missing video metadata");
-        };
-        assert!((metadata.source_duration - 3.0).abs() < 0.01);
-        assert!(
-            (metadata
-                .sampled_timestamps
-                .last()
-                .copied()
-                .unwrap_or_default()
-                - 2.5)
-                .abs()
-                < 0.01
-        );
+        let metadata = video_metadata(decoded);
+        assert_eq!(metadata.frames_indices, frames_indices);
+        assert_eq!(metadata.total_num_frames, 6);
+        assert_eq!((metadata.source_fps, metadata.source_duration), (2.0, 3.0));
+        // The legacy field: each frame's index over the rate.
+        let times: Vec<f64> = frames_indices.iter().map(|&i| i as f64 / 2.0).collect();
+        assert_eq!(metadata.sampled_timestamps, times);
     }
 
     #[test]
@@ -610,34 +495,90 @@ mod tests {
         assert_eq!(decoded.tensor_info.shape[3], 3);
     }
 
-    #[test]
-    fn test_decode_video_fps_sampling() {
-        let (encoded_data, width, height, _total_frames) = load_test_video("240p_100.mp4");
-
-        let target_fps = 0.5f64;
-        let decoder = VideoDecoder {
-            limits: VideoDecoderLimits::default(),
-            fps: Some(target_fps),
-            max_frames: None,
-            num_frames: None,
-            strict: false,
-        };
+    /// `fps` is an upper bound next to `num_frames`, which is 32 when nobody
+    /// sets it (vLLM v0.35.0, `VideoMediaIO.__init__`): the loader keeps
+    /// `min(num_frames, total, floor(duration * fps))` frames
+    /// (`VideoBackend.compute_frames_index_to_sample`). The clip has 100
+    /// frames at 1 fps.
+    #[rstest]
+    // floor(100 s * 0.5) is 50, over the default of 32.
+    #[case(serde_json::json!({"fps": 0.5}), 32)]
+    // `num_frames` 0 sets no bound, as vLLM's -1.
+    #[case(serde_json::json!({"fps": 0.5, "num_frames": 0}), 50)]
+    #[case(serde_json::json!({"fps": 0.5, "num_frames": 64}), 50)]
+    #[case(serde_json::json!({"fps": 0.5, "num_frames": 8}), 8)]
+    #[case(serde_json::json!({"fps": 0.05, "num_frames": 8}), 5)]
+    // An `fps` that leaves less than one frame still keeps one.
+    #[case(serde_json::json!({"fps": 0.001}), 1)]
+    fn test_decode_video_fps_sampling(#[case] options: serde_json::Value, #[case] kept: usize) {
+        let (encoded_data, width, height, total_frames) = load_test_video("240p_100.mp4");
+        let decoder: VideoDecoder = serde_json::from_value(options).unwrap();
 
         let decoded = decoder.decode(encoded_data).unwrap();
 
-        // fps * duration calculation - video decoder uses duration from file
-        // Source file is at 1fps, should get exactly 50 frames
-        assert_eq!(decoded.tensor_info.shape[0], 50);
-        assert_eq!(decoded.tensor_info.shape[1], height as usize);
-        assert_eq!(decoded.tensor_info.shape[2], width as usize);
-        assert_eq!(decoded.tensor_info.shape[3], 3);
+        assert_eq!(
+            decoded.tensor_info.shape,
+            vec![kept, height as usize, width as usize, 3]
+        );
         assert_eq!(decoded.tensor_info.dtype, DataType::UINT8);
+        let metadata = video_metadata(decoded);
+        assert_eq!(metadata.total_num_frames, u64::from(total_frames));
+        assert_eq!(
+            (metadata.source_fps, metadata.source_duration),
+            (1.0, 100.0)
+        );
+        // The first and the last frame of the clip are always the ends.
+        assert_eq!(metadata.frames_indices[0], 0);
+        if kept > 1 {
+            assert_eq!(metadata.frames_indices[kept - 1], 99);
+        }
     }
 
-    /// The metadata of a sampled decode, exactly. The values follow from the
-    /// sampling rule on a 10 s clip at 1 fps: five targets from 0 to 8.999 s,
-    /// each taking the first frame at or after it. They are not taken from a
-    /// run of the FFmpeg decoder, which no longer builds here.
+    /// A request's options merge into the worker's as vLLM merges them
+    /// (v0.35.0, `VideoMediaIO.merge_kwargs` and `VideoMediaIO.__init__`): a
+    /// request key replaces the worker's; a request with `num_frames` and no
+    /// `fps` drops the worker's `fps`; one with `fps` and no `num_frames`
+    /// drops the worker's `num_frames`, which is then 32. The crate checks
+    /// the merge against vLLM's own code; this checks that both sets of
+    /// options reach it. The clip has 10 frames at 1 fps.
+    #[rstest]
+    // (the worker's options, the request's, the frames kept)
+    #[case(serde_json::json!({"max_frames": 4}), None, &[0, 3, 6, 9])]
+    #[case(serde_json::json!({"max_frames": 4}), Some(serde_json::json!({"num_frames": 2})), &[0, 9])]
+    // The worker's bound of 4 is dropped: floor(10 s * 0.5) = 5 frames.
+    #[case(serde_json::json!({"max_frames": 4}), Some(serde_json::json!({"fps": 0.5})), &[0, 2, 4, 6, 9])]
+    // A request that sets neither key keeps the worker's.
+    #[case(serde_json::json!({"max_frames": 4}), Some(serde_json::json!({"strict": true})), &[0, 3, 6, 9])]
+    // The worker's rate is dropped: 8 frames, not floor(10 s * 0.2) = 2.
+    #[case(
+        serde_json::json!({"max_frames": 4, "fps": 0.2}),
+        Some(serde_json::json!({"num_frames": 8})),
+        &[0, 1, 2, 3, 5, 6, 7, 9]
+    )]
+    #[case(serde_json::json!({"max_frames": 4, "fps": 0.2}), None, &[0, 9])]
+    // `max_frames` and `num_frames` name one bound: the lower one holds.
+    #[case(serde_json::json!({"max_frames": 4, "num_frames": 3}), None, &[0, 4, 9])]
+    fn test_request_options_merge_into_the_workers_as_in_vllm(
+        #[case] deployment: serde_json::Value,
+        #[case] request: Option<serde_json::Value>,
+        #[case] frames_indices: &[u64],
+    ) {
+        let (encoded_data, ..) = load_test_video("240p_10.mp4");
+        let deployment: VideoDecoder = serde_json::from_value(deployment).unwrap();
+        let request: Option<VideoDecoder> =
+            request.map(|request| serde_json::from_value(request).unwrap());
+
+        let decoded = deployment
+            .with_runtime(request.as_ref())
+            .decode(encoded_data)
+            .unwrap();
+
+        assert_eq!(video_metadata(decoded).frames_indices, frames_indices);
+    }
+
+    /// The metadata of a sampled decode, exactly: what vLLM's loader reports
+    /// (`VideoLoader.create_hf_metadata`) for a 10 s clip of 10 frames of
+    /// which it keeps five.
     #[test]
     fn test_sampled_decode_reports_exact_metadata() {
         let (encoded_data, ..) = load_test_video("240p_10.mp4");
@@ -653,14 +594,16 @@ mod tests {
         let metadata = video_metadata(decoded);
         assert_eq!(metadata.source_fps, 1.0);
         assert_eq!(metadata.source_duration, 10.0);
-        assert_eq!(metadata.sampled_timestamps, vec![0.0, 3.0, 5.0, 7.0, 9.0]);
+        assert_eq!(metadata.frames_indices, vec![0, 2, 4, 6, 9]);
+        assert_eq!(metadata.total_num_frames, 10);
+        assert_eq!(metadata.sampled_timestamps, vec![0.0, 2.0, 4.0, 6.0, 9.0]);
     }
 
-    /// One frame is the frame in the middle of the clip, not the first one:
-    /// the first frame at or after half of (3 s - one frame - 1 ms).
+    /// One frame is the first frame of the clip: `np.linspace(0, total - 1,
+    /// 1, dtype=int)` is `[0]`.
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_decode_video_single_frame_is_mid_clip() {
+    fn test_decode_video_single_frame_is_the_first_frame() {
         let decoder = VideoDecoder {
             num_frames: Some(1),
             ..Default::default()
@@ -674,41 +617,72 @@ mod tests {
 
         assert_eq!(decoded.tensor_info.shape, vec![1, 224, 224, 3]);
         let metadata = video_metadata(decoded);
-        assert_eq!(metadata.source_fps, 2.0);
-        assert_eq!(metadata.source_duration, 3.0);
-        assert_eq!(metadata.sampled_timestamps, vec![1.5]);
+        assert_eq!(metadata.frames_indices, vec![0]);
+        assert_eq!(metadata.sampled_timestamps, vec![0.0]);
     }
 
-    #[test]
-    fn test_sample_error_respects_strict_mode() {
-        // Two 16x16 frames followed by two 32x32 frames: the last two are not
-        // the size the container declares, so they fail to decode.
-        let path = format!(
-            "{}/../llm/tests/data/media/dynamic_resolution_4.mp4",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let bytes = std::fs::read(path).unwrap();
-        let decoder = |strict| VideoDecoder {
-            num_frames: Some(4),
-            strict,
-            ..Default::default()
-        };
-
-        let decoded = decoder(false)
-            .decode(EncodedMediaData::from_bytes(bytes.clone()))
+    /// A worker that predates `frames_indices` rebuilds the indices and the
+    /// frame count from the legacy fields (`_normalize_frontend_metadata` in
+    /// `components/src/dynamo/common/multimodal/video_loader.py` up to
+    /// v1.8): `round(timestamp * fps)` for each frame, and the largest of
+    /// the frames sent, `round(duration * fps)` and the last index plus one.
+    /// It must get what the frontend sends a newer worker.
+    #[rstest]
+    #[case("240p_100.mp4", serde_json::json!({}))]
+    #[case("240p_100.mp4", serde_json::json!({"num_frames": 7}))]
+    #[case("240p_100.mp4", serde_json::json!({"fps": 0.13, "num_frames": 0}))]
+    #[case("240p_10.mp4", serde_json::json!({"num_frames": 1}))]
+    #[case("triangle_240p_10.mp4", serde_json::json!({"num_frames": 3}))]
+    #[case("triangle_240p_10.mp4", serde_json::json!({}))]
+    #[case("webm_nonzero_start_6.webm", serde_json::json!({"num_frames": 4}))]
+    #[case("vp9_gop4_faststart_8.mp4", serde_json::json!({"num_frames": 5}))]
+    fn test_legacy_fields_give_an_older_worker_the_same_indices(
+        #[case] filename: &str,
+        #[case] options: serde_json::Value,
+    ) {
+        let decoder: VideoDecoder = serde_json::from_value(options).unwrap();
+        let decoded = decoder
+            .decode(EncodedMediaData::from_bytes(read_media(filename)))
             .unwrap();
-        assert_eq!(decoded.tensor_info.shape, vec![2, 16, 16, 3]);
-        let Some(DecodedMediaMetadata::Video(metadata)) = decoded.tensor_info.metadata else {
-            panic!("missing video metadata");
-        };
-        assert_eq!(metadata.sampled_timestamps, vec![0.0, 0.5]);
+        let frame_count = decoded.tensor_info.shape[0] as u64;
+        let metadata = video_metadata(decoded);
+        assert!(metadata.source_fps > 0.0 && metadata.source_duration > 0.0);
+        assert_eq!(metadata.sampled_timestamps.len() as u64, frame_count);
 
-        let error = decoder(true)
-            .decode(EncodedMediaData::from_bytes(bytes))
-            .unwrap_err();
-        assert_client_error(&error);
-        let error = format!("{error:#}");
-        assert!(error.contains("failed to decode the video"), "{error}");
+        let rebuilt: Vec<u64> = metadata
+            .sampled_timestamps
+            .iter()
+            .map(|timestamp| (timestamp * metadata.source_fps).round_ties_even() as u64)
+            .collect();
+        assert_eq!(rebuilt, metadata.frames_indices);
+        let total = frame_count
+            .max((metadata.source_duration * metadata.source_fps).round_ties_even() as u64)
+            .max(rebuilt.last().unwrap() + 1);
+        assert_eq!(total, metadata.total_num_frames);
+    }
+
+    /// Two 16x16 frames followed by two 32x32 frames. A frame of another
+    /// size than the container declares is not a frame that fails to decode:
+    /// no engine loader returns fewer frames for it. vLLM v0.35.0's loader on
+    /// OpenCV returns four 16x16 frames (the larger ones scaled) and
+    /// torchcodec fails. The crate does not scale, so the decode fails,
+    /// strict or not, as the client's fault.
+    #[test]
+    fn test_resolution_change_fails_the_decode() {
+        let bytes = read_media("dynamic_resolution_4.mp4");
+        for strict in [false, true] {
+            let decoder = VideoDecoder {
+                num_frames: Some(4),
+                strict,
+                ..Default::default()
+            };
+            let error = decoder
+                .decode(EncodedMediaData::from_bytes(bytes.clone()))
+                .unwrap_err();
+            assert_client_error(&error);
+            let error = format!("{error:#}");
+            assert!(error.contains("failed to decode the video"), "{error}");
+        }
     }
 
     #[rstest]
@@ -727,10 +701,8 @@ mod tests {
 
         let decoder = VideoDecoder {
             limits: VideoDecoderLimits { max_alloc },
-            fps: None,
-            max_frames: None,
             num_frames: Some(num_frames),
-            strict: false,
+            ..Default::default()
         };
 
         let result = decoder.decode(encoded_data);
@@ -747,110 +719,6 @@ mod tests {
         } else {
             assert!(result.is_err(), "Should fail for case: {}", test_case);
         }
-    }
-
-    #[test]
-    fn test_conflicting_fps_and_num_frames() {
-        let (encoded_data, ..) = load_test_video("240p_10.mp4");
-
-        let decoder = VideoDecoder {
-            limits: VideoDecoderLimits::default(),
-            fps: Some(2.0f64),
-            max_frames: None,
-            num_frames: Some(5u64),
-            strict: false,
-        };
-
-        let result = decoder.decode(encoded_data);
-        assert!(
-            result.is_err(),
-            "Should fail when both fps and num_frames are specified"
-        );
-        let error_msg = result.unwrap_err().to_string();
-        assert!(error_msg.contains("cannot be specified at the same time"));
-    }
-
-    // Unit tests for get_target_times
-
-    #[test]
-    fn test_get_target_times() {
-        // 10 frames at 1fps over 10s duration
-        let times = get_target_times(10u64, 10.0f64, 1.0f64).unwrap();
-        assert_eq!(times.len(), 10);
-
-        assert_eq!(times[0].as_secs(), 0.0);
-
-        // Last frame should be less than 9s (10 - 1/1fps - 0.001)
-        let last_time = times[9].as_secs();
-        assert!(
-            last_time < 9.0,
-            "Last time should be < 9s, got {}",
-            last_time
-        );
-        assert!(
-            last_time > 8.0,
-            "Last time should be > 8s, got {}",
-            last_time
-        );
-    }
-
-    /// The targets keep the microsecond grid `video-rs` held them on: a
-    /// third of a second is 333333 microseconds, below the nearest `f32`.
-    #[test]
-    fn test_target_times_keep_the_microsecond_grid() {
-        let third = Time::from_secs(1.0 / 3.0);
-        assert_eq!(third, Time(333_333));
-        assert!(third.as_secs() < 1.0 / 3.0);
-        // Half of (3 s - one frame at 2 fps - 1 ms).
-        let middle = get_target_times(1, 3.0, 2.0).unwrap();
-        assert_eq!(middle, vec![Time(1_249_500)]);
-        assert_eq!(middle[0].as_secs(), 1.2495);
-    }
-
-    /// For each target in turn, the first frame at or after it, in times
-    /// from the first frame; a frame serves one target only.
-    #[test]
-    fn test_select_frames_takes_the_first_frame_at_or_after_each_target() {
-        // Six frames at 2 fps, the first shown at 5 s: 3 s of video.
-        let frame_times = [5.0, 5.5, 6.0, 6.5, 7.0, 7.5];
-        let select = |requested| {
-            let targets = get_target_times(requested, 3.0, 2.0).unwrap();
-            select_frames(&frame_times, 5.0, &targets)
-        };
-        // Targets 0, 1.2495 and 2.499 s.
-        assert_eq!(select(3), [0, 3, 5]);
-        assert_eq!(select(1), [3]);
-        assert_eq!(select(6), [0, 1, 2, 3, 4, 5]);
-
-        // Targets past the last frame select nothing: the frames run out.
-        let late = [Time::from_secs(0.0), Time::from_secs(4.0)];
-        assert_eq!(select_frames(&frame_times, 5.0, &late), [0]);
-        // Two targets before the same frame take that frame and the next.
-        let close = [Time::from_secs(0.1), Time::from_secs(0.2)];
-        assert_eq!(select_frames(&frame_times, 5.0, &close), [1, 2]);
-    }
-
-    /// Times are rounded to `f32` from the crate's `f64` seconds: the nearest
-    /// `f32`. The FFmpeg decoder multiplied integer ticks by an `f32` time
-    /// base, which can land one `f32` step away. 10 ms in a Matroska file
-    /// (1 ms ticks) is such a time.
-    #[test]
-    fn test_sample_timestamp_is_the_nearest_f32() {
-        let now = sample_timestamp(0.010, 0.0);
-        assert_eq!(now, f64::from(0.010_f32));
-        let before = f64::from(10.0_f32 * (1.0_f32 / 1000.0_f32));
-        assert_eq!(
-            (before as f32).to_bits() - (now as f32).to_bits(),
-            1,
-            "{before} vs {now}"
-        );
-
-        // Both times are rounded before the subtraction, as before.
-        assert_eq!(sample_timestamp(5.5, 5.0), 0.5);
-        assert_eq!(
-            sample_timestamp(5.1, 5.0),
-            f64::from(5.1_f32) - f64::from(5.0_f32)
-        );
     }
 
     #[test]
@@ -882,6 +750,8 @@ mod tests {
 
         // Check that other fields are overridden
         assert_eq!(merged.fps, Some(60.0));
+        // The worker's own options stay at hand for the engine's merge.
+        assert_eq!(merged.deployment.unwrap().fps, Some(1.0));
     }
 
     /// Only the crate's `Internal` is a host fault (HTTP 500). The other
@@ -899,7 +769,7 @@ mod tests {
             "limit_exceeded" => MmError::limit_exceeded("the cause"),
             _ => MmError::invalid_input("the cause"),
         };
-        for classified in [video_open_error(error()), video_decode_error(error(), true)] {
+        for classified in [video_open_error(error()), video_decode_error(error(), None)] {
             let dynamo_error = classified.downcast_ref::<DynamoError>();
             assert_eq!(dynamo_error.is_some(), host_fault, "{kind}: {classified:#}");
             if let Some(dynamo_error) = dynamo_error {
@@ -918,14 +788,18 @@ mod tests {
     #[test]
     fn test_missing_libvpx_is_a_host_fault() {
         let missing = || MmError::unsupported("CPU decoding is not available");
-        let error = video_decode_error(missing(), false);
+        let reason = || Some("libvpx is not installed".to_string());
+        let error = video_decode_error(missing(), reason());
         let dynamo_error = error.downcast_ref::<DynamoError>().expect("host fault");
         assert_eq!(dynamo_error.error_type(), ErrorType::Internal);
-        assert_client_error(&video_decode_error(missing(), true));
+        assert!(format!("{error:#}").contains("libvpx is not installed"));
+        assert_client_error(&video_decode_error(missing(), None));
         assert_client_error(&video_decode_error(
             MmError::invalid_input("malformed"),
-            false,
+            reason(),
         ));
+        // The tests decode, so this host has the decoder.
+        assert_eq!(cpu_decoder_unavailable(), None);
     }
 
     /// Bytes that are no video are the client's fault, strict or not.
@@ -961,20 +835,36 @@ mod tests {
         }
     }
 
-    /// Frames are the bytes FFmpeg's swscale gives. Each value is the XXH3-64
-    /// of every frame of the clip as the `ffmpeg` command of FFmpeg 6.1.1
-    /// (Ubuntu 24.04, x86-64) writes them:
-    /// `ffmpeg -i <clip> -vf scale=flags=area -pix_fmt rgb24 -f rawvideo`,
-    /// hashed with python-xxhash. `flags=area` is the scaler flag the FFmpeg
-    /// decoder used.
+    /// Frames are the bytes vLLM's default video loader returns. Each value
+    /// is the XXH3-64 (python-xxhash 4.1.0) of every frame of the clip, read
+    /// as vLLM v0.35.0's `OpenCVVideoBackendMixin` reads frames, with
+    /// opencv-python-headless 5.1.0.95 (its own FFmpeg: libavcodec 63.1,
+    /// swscale 10.1) on x86-64: `cv2.VideoCapture(io.BytesIO(data),
+    /// cv2.CAP_FFMPEG, [])`, `grab`, `retrieve`, then
+    /// `cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)`.
+    ///
+    /// The first five values are also what the `ffmpeg` command of FFmpeg
+    /// 6.1.1 writes (`ffmpeg -i <clip> -vf scale=flags=area -pix_fmt rgb24
+    /// -f rawvideo`), so two FFmpeg majors and two scaler flags agree.
     #[rstest]
     #[case("240p_10.mp4", 0x69e1_7f4c_04ac_cbb8)]
     #[case("triangle_240p_10.mp4", 0x63b8_39e9_e027_4d6f)]
     #[case("webm_nonzero_start_6.webm", 0xf001_4d5c_5130_5a00)]
     #[case("vp9_gop4_faststart_8.mp4", 0x8709_b81d_9e42_e4ec)]
     #[case("2p_10.mp4", 0xdc5a_611f_74d2_9e9e)]
-    fn test_pixels_are_those_of_ffmpeg_swscale(#[case] filename: &str, #[case] hash: u64) {
-        let decoded = decode_all(read_media(filename), true).unwrap();
+    #[case("webm_audio_outlasts_video_6.webm", 0x8f4f_0e38_8d9e_5e06)]
+    #[case("240p_100.mp4", 0x5a72_e6ce_2be9_27a4)]
+    fn test_pixels_are_those_of_the_vllm_loader(#[case] filename: &str, #[case] hash: u64) {
+        // No bound, so that every frame is decoded.
+        let decoder = VideoDecoder {
+            limits: VideoDecoderLimits { max_alloc: None },
+            num_frames: Some(0),
+            strict: true,
+            ..Default::default()
+        };
+        let decoded = decoder
+            .decode(EncodedMediaData::from_bytes(read_media(filename)))
+            .unwrap();
         assert_eq!(
             xxhash_rust::xxh3::xxh3_64(&rgb(&decoded)),
             hash,
@@ -983,7 +873,10 @@ mod tests {
     }
 
     /// A video of odd height decodes, with the crate's default conversion:
-    /// the swscale conversion refuses it. Fixture (FFmpeg 6.1.1):
+    /// the swscale conversion refuses it. These frames are not the bytes of
+    /// vLLM's loader: read as in `test_pixels_are_those_of_the_vllm_loader`,
+    /// 73% of this clip's bytes differ, by up to 48 levels. Fixture (FFmpeg
+    /// 6.1.1):
     /// `ffmpeg -f lavfi -i testsrc2=size=32x32:rate=2 -vf scale=16:17
     /// -frames:v 2 -c:v libvpx-vp9 -g 1 -pix_fmt yuv420p -an -fflags +bitexact
     /// -strict -2 vp9_odd_height_2.mp4`.
@@ -1034,10 +927,11 @@ mod tests {
     }
 
     /// Not strict, a packet that fails to decode drops the frames from it up
-    /// to the next key frame, and decoding goes on there. Each frame kept is
-    /// the frame the sound video gives. The FFmpeg decoder dropped one frame
-    /// for each failure and decoded the rest of the group from stale
-    /// references. Strict, the decode fails as the client's fault.
+    /// to the next key frame, and decoding goes on there, as vLLM v0.35.0's
+    /// default loader skips a frame it cannot read and returns the others
+    /// with their indices (`_read_frames_no_recovery`). Each frame kept is
+    /// the frame the sound video gives. Strict, the decode fails as the
+    /// client's fault.
     #[test]
     fn test_lenient_decode_drops_frames_up_to_the_next_key_frame() {
         let sound = read_media(GOP_VIDEO);
@@ -1085,7 +979,10 @@ mod tests {
             let metadata = video_metadata(decoded);
             let kept_times: Vec<f64> = kept.iter().map(|&frame| whole_times[frame]).collect();
             assert_eq!(metadata.sampled_timestamps, kept_times, "{why}");
+            let kept_indices: Vec<u64> = kept.iter().map(|&frame| frame as u64).collect();
+            assert_eq!(metadata.frames_indices, kept_indices, "{why}");
             // The source is described whole, whatever was kept.
+            assert_eq!(metadata.total_num_frames, 8);
             assert_eq!((metadata.source_fps, metadata.source_duration), (2.0, 4.0));
 
             let error = decode_all(damaged, true).expect_err("strict");
@@ -1093,10 +990,12 @@ mod tests {
         }
     }
 
-    /// Not strict, an MP4 whose media data is cut short gives the frames
-    /// before the cut when its index comes first. Strict, or cut inside the
-    /// index, or with the index after the media data, it is refused as the
-    /// client's fault.
+    /// Not strict, an MP4 whose media data is cut short is the frames that
+    /// arrived whole, when its index comes first: the video is described as
+    /// those six frames, as vLLM v0.35.0's loader on OpenCV lowers its frame
+    /// count to the frames it can read. Strict, or cut inside the index, or
+    /// with the index after the media data, it is refused as the client's
+    /// fault.
     #[test]
     fn test_truncated_mp4_keeps_the_frames_before_the_cut_unless_strict() {
         let sound = read_media(GOP_VIDEO);
@@ -1110,7 +1009,9 @@ mod tests {
             metadata.sampled_timestamps,
             vec![0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
         );
-        assert_eq!((metadata.source_fps, metadata.source_duration), (2.0, 4.0));
+        assert_eq!(metadata.frames_indices, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(metadata.total_num_frames, 6);
+        assert_eq!((metadata.source_fps, metadata.source_duration), (2.0, 3.0));
         assert_client_error(&decode_all(cut, true).expect_err("strict"));
 
         // Cut inside the `moov` box.
@@ -1170,13 +1071,13 @@ mod tests {
         }
     }
 
-    /// The frame rate is the one the container declares, rounded to `f32`.
-    /// For WebM it is one frame per `DefaultDuration`, as written: FFmpeg
-    /// reduced that to a fraction of small integers, so the FFmpeg decoder
-    /// reported 60.0 for a `DefaultDuration` of 16,666,666 ns.
+    /// The frame rate of a WebM is the one OpenCV reports, which is FFmpeg's:
+    /// one frame per `DefaultDuration`, as the nearest fraction with terms
+    /// up to 30000 (FFmpeg's `matroska_parse_tracks`). A `DefaultDuration`
+    /// of 16,666,666 ns is 60 fps, not 60.0000024.
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_webm_frame_rate_is_the_declared_one() {
+    fn test_webm_frame_rate_is_the_one_ffmpeg_reports() {
         let mut bytes = read_media("webm_nonzero_start_6.webm");
         // The video track's DefaultDuration: 500,000,000 ns.
         assert_eq!(
@@ -1192,29 +1093,188 @@ mod tests {
         let decoded = decoder.decode(EncodedMediaData::from_bytes(bytes)).unwrap();
 
         let metadata = video_metadata(decoded);
-        assert_eq!(
-            metadata.source_fps,
-            f64::from((1e9_f64 / 16_666_666.0) as f32)
-        );
-        assert_ne!(metadata.source_fps, 60.0);
+        assert_eq!(metadata.source_fps, 60.0);
+        assert_eq!(metadata.source_duration, 6.0 / 60.0);
     }
 
-    /// Timestamps of a 10 fps MP4 (10240 ticks a second) are the nearest
-    /// `f32` to each frame's time. The FFmpeg decoder multiplied the tick
-    /// count by an `f32` time base, which is one `f32` step above for frame 9.
+    fn sglang_decoder(options: serde_json::Value) -> VideoDecoder {
+        VideoDecoder {
+            loader: VideoLoader::Sglang,
+            ..serde_json::from_value(options).unwrap()
+        }
+    }
+
+    /// SGLang's loader hands the model's processor the whole clip
+    /// (`load_video` in `srt/multimodal/media_io.py` returns the decoder,
+    /// v1.0.0),
+    /// so a clip within the worker's bound is sent whole, described as
+    /// torchcodec reports it: 6 frames, 2 fps and 3 s for the WebM fixture
+    /// (recorded with torchcodec 0.17.0 in `dynamo-multimodal`,
+    /// `tests/fixtures/video_decode/loader_facts.txt`).
+    #[cfg(target_os = "linux")]
     #[test]
-    fn test_mp4_timestamps_are_the_nearest_f32() {
+    fn test_sglang_gets_the_whole_clip_as_torchcodec_reports_it() {
+        let decoded = sglang_decoder(serde_json::json!({"max_frames": 32}))
+            .decode(EncodedMediaData::from_bytes(read_media(
+                "webm_nonzero_start_6.webm",
+            )))
+            .unwrap();
+        assert_eq!(decoded.tensor_info.shape, vec![6, 224, 224, 3]);
+        let metadata = video_metadata(decoded);
+        assert_eq!(metadata.frames_indices, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(metadata.total_num_frames, 6);
+        assert_eq!((metadata.source_fps, metadata.source_duration), (2.0, 3.0));
+
+        // No bound at all is also the whole clip.
+        let (encoded_data, ..) = load_test_video("240p_100.mp4");
+        let decoded = sglang_decoder(serde_json::json!({}))
+            .decode(encoded_data)
+            .unwrap();
+        let metadata = video_metadata(decoded);
+        assert_eq!(metadata.frames_indices, (0..100).collect::<Vec<u64>>());
+        assert_eq!(metadata.total_num_frames, 100);
+    }
+
+    /// When an option bounds what the frontend sends an SGLang worker, the
+    /// frames are spread over the clip by index, with the arithmetic of
+    /// SGLang's `sample_video_frames(video, desired_fps, max_frames)`
+    /// (`srt/multimodal/media_io.py`, v1.0.0): `min(max_frames, total,
+    /// floor(total / fps * min(desired_fps, fps)))` frames, at least one, at
+    /// `np.linspace(0, total - 1, n, dtype=int)`. The clip has 100 frames at
+    /// 1 fps. The metadata still describes the whole clip.
+    #[rstest]
+    #[case(serde_json::json!({"max_frames": 32}), 32)]
+    #[case(serde_json::json!({"num_frames": 5}), 5)]
+    #[case(serde_json::json!({"fps": 0.5, "max_frames": 32}), 32)]
+    #[case(serde_json::json!({"fps": 0.1, "max_frames": 32}), 10)]
+    #[case(serde_json::json!({"fps": 0.1}), 10)]
+    // A rate above the clip's own keeps the clip's.
+    #[case(serde_json::json!({"fps": 30.0, "max_frames": 200}), 100)]
+    fn test_sglang_bounds_spread_frames_by_index(
+        #[case] options: serde_json::Value,
+        #[case] kept: usize,
+    ) {
+        let (encoded_data, ..) = load_test_video("240p_100.mp4");
+        let decoded = sglang_decoder(options).decode(encoded_data).unwrap();
+        assert_eq!(decoded.tensor_info.shape, vec![kept, 240, 320, 3]);
+        let metadata = video_metadata(decoded);
+        // numpy's linspace: start + i * step, truncated.
+        let step = 99.0 / (kept as f64 - 1.0);
+        let linspace: Vec<u64> = (0..kept)
+            .map(|i| {
+                if i + 1 == kept {
+                    99
+                } else {
+                    (i as f64 * step) as u64
+                }
+            })
+            .collect();
+        assert_eq!(metadata.frames_indices, linspace);
+        assert_eq!(metadata.total_num_frames, 100);
+        assert_eq!(
+            (metadata.source_fps, metadata.source_duration),
+            (1.0, 100.0)
+        );
+    }
+
+    /// SGLang's loader has no partial result: a file its library cannot read
+    /// whole fails the request, whatever `strict` says. The same damaged
+    /// files give frames for vLLM's loader when not strict (the lenient and
+    /// the truncated MP4 tests).
+    #[test]
+    fn test_sglang_decode_is_always_strict() {
+        let sound = read_media(GOP_VIDEO);
+        let mut damaged = sound.clone();
+        damaged[GOP_PACKETS[1].0] = 0;
+        let mut cut = sound;
+        cut.truncate(GOP_PACKETS[6].0 + 4);
+        for bytes in [damaged, cut] {
+            for strict in [false, true] {
+                let decoder = VideoDecoder {
+                    limits: VideoDecoderLimits { max_alloc: None },
+                    strict,
+                    loader: VideoLoader::Sglang,
+                    ..Default::default()
+                };
+                let error = decoder
+                    .decode(EncodedMediaData::from_bytes(bytes.clone()))
+                    .expect_err("no partial result");
+                assert_client_error(&error);
+            }
+        }
+    }
+
+    /// For SGLang a request's options take the place of the worker's, as
+    /// `media_io_kwargs` always did in the frontend: SGLang has no merge
+    /// rule to follow. The loader stays the worker's.
+    #[test]
+    fn test_sglang_request_options_replace_the_workers() {
+        let deployment = sglang_decoder(serde_json::json!({"max_frames": 4}));
+        let indices = |request: Option<serde_json::Value>| {
+            let request: Option<VideoDecoder> =
+                request.map(|request| serde_json::from_value(request).unwrap());
+            let merged = deployment.with_runtime(request.as_ref());
+            assert_eq!(merged.loader, VideoLoader::Sglang);
+            let (encoded_data, ..) = load_test_video("240p_10.mp4");
+            video_metadata(merged.decode(encoded_data).unwrap()).frames_indices
+        };
+        assert_eq!(indices(None), [0, 3, 6, 9]);
+        assert_eq!(indices(Some(serde_json::json!({"num_frames": 2}))), [0, 9]);
+        // No bound in the request: the whole clip.
+        assert_eq!(
+            indices(Some(serde_json::json!({}))),
+            (0..10).collect::<Vec<u64>>()
+        );
+    }
+
+    /// The worker names the engine loader in its runtime data. A worker
+    /// that predates the key gets vLLM's. A name this frontend does not know
+    /// turns video decoding off, and leaves image decoding on.
+    #[test]
+    fn test_the_worker_names_its_video_loader() {
+        use dynamo_model_card::local_model::runtime_config::{
+            FRONTEND_VIDEO_LOADER_RUNTIME_KEY, ModelRuntimeConfig,
+        };
+        use dynamo_model_card::media_config::MediaDecoder;
+
+        let configured = |name: Option<&str>| {
+            let mut runtime_config = ModelRuntimeConfig::default();
+            if let Some(name) = name {
+                runtime_config
+                    .set_engine_specific(FRONTEND_VIDEO_LOADER_RUNTIME_KEY, name)
+                    .unwrap();
+            }
+            let mut media_decoder: MediaDecoder = serde_json::from_value(
+                serde_json::json!({"image": {}, "video": {"max_frames": 32}}),
+            )
+            .unwrap();
+            crate::media::set_video_loader(&mut media_decoder, &runtime_config);
+            assert!(media_decoder.image.is_some());
+            media_decoder.video.map(|video| video.loader)
+        };
+        assert_eq!(configured(None), Some(VideoLoader::Vllm));
+        assert_eq!(configured(Some("vllm")), Some(VideoLoader::Vllm));
+        assert_eq!(configured(Some("sglang")), Some(VideoLoader::Sglang));
+        assert_eq!(configured(Some("another-engine")), None);
+
+        // Without a video decoder there is nothing to configure.
+        let mut images_only = MediaDecoder::default();
+        crate::media::set_video_loader(&mut images_only, &ModelRuntimeConfig::default());
+        assert!(images_only.video.is_none());
+    }
+
+    /// Every frame of a 10 fps MP4: the rate and the duration as OpenCV
+    /// reports them, without a detour through `f32`, and each legacy
+    /// timestamp the frame's index over the rate.
+    #[test]
+    fn test_whole_clip_metadata_is_exact() {
         let decoded = decode_all(read_media("triangle_240p_10.mp4"), true).unwrap();
         assert_eq!(decoded.tensor_info.shape, vec![10, 240, 320, 3]);
         let metadata = video_metadata(decoded);
         assert_eq!((metadata.source_fps, metadata.source_duration), (10.0, 1.0));
-        let nearest: Vec<f64> = (0..10)
-            .map(|frame| f64::from((f64::from(frame) / 10.0) as f32))
-            .collect();
-        assert_eq!(metadata.sampled_timestamps, nearest);
-
-        let before = 9216.0_f32 * (1.0_f32 / 10240.0_f32);
-        assert_eq!(metadata.sampled_timestamps[9], f64::from(0.9_f32));
-        assert_eq!(before.to_bits() - 0.9_f32.to_bits(), 1, "{before}");
+        assert_eq!(metadata.frames_indices, (0..10).collect::<Vec<u64>>());
+        assert_eq!(metadata.total_num_frames, 10);
+        let times: Vec<f64> = (0..10).map(|frame| f64::from(frame) / 10.0).collect();
+        assert_eq!(metadata.sampled_timestamps, times);
     }
 }
