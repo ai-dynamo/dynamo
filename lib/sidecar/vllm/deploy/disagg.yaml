@@ -79,6 +79,9 @@ spec:
           env:
           - name: VLLM_USE_RUST_FRONTEND
             value: '1'
+          # vLLM reads telemetry after each NIXL transfer. The operator disables it by default.
+          - name: NIXL_TELEMETRY_ENABLE
+            value: "y"
           - name: VLLM_NIXL_SIDE_CHANNEL_HOST
             valueFrom:
               fieldRef:
@@ -172,6 +175,9 @@ spec:
           env:
           - name: VLLM_USE_RUST_FRONTEND
             value: '1'
+          # vLLM reads telemetry after each NIXL transfer. The operator disables it by default.
+          - name: NIXL_TELEMETRY_ENABLE
+            value: "y"
           - name: VLLM_NIXL_SIDE_CHANNEL_HOST
             valueFrom:
               fieldRef:
