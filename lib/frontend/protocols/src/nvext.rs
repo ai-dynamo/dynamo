@@ -79,11 +79,13 @@ where
     match Option::<serde_json::Value>::deserialize(deserializer)? {
         None | Some(serde_json::Value::Bool(false)) => Ok(None),
         Some(serde_json::Value::Bool(true)) => Ok(Some(DisableCaching::NewBlocks)),
-        Some(value) => serde_json::from_value(value).map(Some).map_err(|_| {
-            serde::de::Error::custom(
-                "invalid disable_caching: expected true, false, \"decode-only\", or \"new-blocks\"",
-            )
-        }),
+        Some(value) => DisableCaching::from_json_string(value)
+            .map(Some)
+            .ok_or_else(|| {
+                serde::de::Error::custom(
+                    "invalid disable_caching: expected true, false, \"decode-only\", or \"new-blocks\"",
+                )
+            }),
     }
 }
 
@@ -1623,6 +1625,9 @@ mod tests {
             serde_json::json!("Decode-Only"),
             serde_json::json!(1),
             serde_json::json!({}),
+            // Serde also reads a unit variant from its object form; the body does not.
+            serde_json::json!({"new-blocks": null}),
+            serde_json::json!({"decode-only": null}),
         ] {
             let err = parse_nvext(Some(serde_json::json!({ "disable_caching": raw }))).unwrap_err();
             assert!(

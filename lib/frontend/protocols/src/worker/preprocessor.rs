@@ -192,7 +192,7 @@ pub struct RouterParams {
 /// caches) can ignore it. `NewBlocks` disables a superset of `DecodeOnly`. A consumer
 /// that cannot honor the requested mode can use a weaker one
 /// (`NewBlocks` -> `DecodeOnly` -> none), but never a stronger one. A stronger mode
-/// discards prompt blocks that the client wants to keep.
+/// discards prompt blocks that the client wants to keep. [`Self::at_most`] applies this rule.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum DisableCaching {
@@ -218,6 +218,34 @@ impl DisableCaching {
         }
     }
 
+    /// This mode, weakened to `limit` when `limit` is weaker. `None` disables nothing, so
+    /// it is weaker than every mode.
+    pub fn at_most(self, limit: Option<Self>) -> Option<Self> {
+        let limit = limit?;
+        Some(if self.strength() <= limit.strength() {
+            self
+        } else {
+            limit
+        })
+    }
+
+    fn strength(self) -> u8 {
+        match self {
+            Self::DecodeOnly => 1,
+            Self::NewBlocks => 2,
+        }
+    }
+
+    /// The mode a JSON string names, or `None` for any other value. The wire and the
+    /// request body use only the string form; serde alone would also read a unit
+    /// variant's object form, `{"new-blocks": null}`.
+    pub(crate) fn from_json_string(value: serde_json::Value) -> Option<Self> {
+        match value {
+            serde_json::Value::String(_) => serde_json::from_value(value).ok(),
+            _ => None,
+        }
+    }
+
     /// Worker-side reader for `PreprocessedRequest.disable_caching`.
     ///
     /// A value this reader does not know is dropped rather than failing the request:
@@ -228,7 +256,7 @@ impl DisableCaching {
         D: serde::Deserializer<'de>,
     {
         let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-        Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+        Ok(value.and_then(Self::from_json_string))
     }
 }
 
@@ -1548,6 +1576,8 @@ mod tests {
             serde_json::json!("future-mode"),
             serde_json::json!(true),
             serde_json::json!(null),
+            // The wire form is a string; serde's object form of a unit variant is not.
+            serde_json::json!({"new-blocks": null}),
         ] {
             let mut json = json.clone();
             json["disable_caching"] = raw.clone();
