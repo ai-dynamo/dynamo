@@ -184,6 +184,11 @@ impl<'a> VideoRoutingInput<'a> {
     }
 }
 
+/// What routing keeps of one decoded video until it builds the request's
+/// routing tokens.
+pub(crate) type VideoRoutingItem = VideoRoutingReplacement;
+
+#[derive(Debug, Clone)]
 pub(crate) struct VideoRoutingReplacement {
     pub placeholder_token_id: TokenIdType,
     /// Token ID passed to the worker KV-event normalizer for video runs.
@@ -239,10 +244,9 @@ impl VideoRoutingProcessor {
         Ok(Some(Self { model }))
     }
 
-    pub(crate) fn build_replacement(
-        &self,
-        input: &VideoRoutingInput<'_>,
-    ) -> Result<VideoRoutingReplacement> {
+    /// What routing keeps of one decoded video. Fails for a video that the
+    /// model's processor refuses; the request then gets no exact routing.
+    pub(crate) fn video_item(&self, input: &VideoRoutingInput<'_>) -> Result<VideoRoutingItem> {
         match &self.model {
             SupportedVideoModel::Qwen3(spec) => spec.build_replacement(input),
             SupportedVideoModel::Nemotron(spec) => spec.build_replacement(input),

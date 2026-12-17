@@ -302,7 +302,7 @@ async fn video_boundary_matches_the_decoded_store() {
     let mut requests = Vec::new();
     for label in [123_u64, 123, 456] {
         let video = processor
-            .build_replacement(&VideoRoutingInput {
+            .video_item(&VideoRoutingInput {
                 frame_count: 2,
                 width: 320,
                 height: 240,
@@ -318,10 +318,7 @@ async fn video_boundary_matches_the_decoded_store() {
         let mut prepared = frontend.preprocess_request(&input, None).await.unwrap().0;
         let entries = [MmRoutingEntry::Video {
             mm_hash: label,
-            placeholder_token_id: video.placeholder_token_id,
-            event_video_token_id: video.event_video_token_id,
-            target_tokens: video.target_tokens,
-            replacement_tokens: video.replacement_tokens,
+            video,
         }];
         prepared.mm_routing_info =
             frontend.build_mm_exact_routing_info(&entries, &prepared.token_ids);
