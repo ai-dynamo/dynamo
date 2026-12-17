@@ -2351,7 +2351,8 @@ class _SenderCacheRenderer(SimpleNamespace):
     """
 
     queue_mm_cache_invalidations = BaseRenderer.queue_mm_cache_invalidations
-    drain_mm_cache_invalidations = BaseRenderer._drain_mm_cache_invalidations
+    _drain_mm_cache_invalidations = BaseRenderer._drain_mm_cache_invalidations
+    drain_mm_cache_invalidations = _drain_mm_cache_invalidations
 
     def update_mm_cache_stats(self) -> None:
         pass
