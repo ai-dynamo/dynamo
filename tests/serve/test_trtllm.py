@@ -23,6 +23,7 @@ from tests.serve.conftest import (
 )
 from tests.utils.constants import DefaultPort
 from tests.utils.engine_process import EngineConfig
+from tests.utils.gpu_args import map_cuda_visible_devices
 from tests.utils.multimodal import make_image_payload_cached_tokens
 from tests.utils.payload_builder import (
     TEXT_PROMPT,
@@ -494,6 +495,7 @@ trtllm_configs = {
         ],
         env={
             "ENCODE_CUDA_VISIBLE_DEVICES": "0",
+            "PD_CUDA_VISIBLE_DEVICES": "0",
         },
     ),
     # LLaVA raw-embeddings E/PD test
@@ -771,6 +773,17 @@ def test_deployment(
         frontend_port=dynamo_dynamic_ports.frontend_port,
         env=dict(trtllm_config_test.env or {}),
     )
+    inherited = os.environ.get("CUDA_VISIBLE_DEVICES")
+    for key in (
+        "ENCODE_CUDA_VISIBLE_DEVICES",
+        "PREFILL_CUDA_VISIBLE_DEVICES",
+        "DECODE_CUDA_VISIBLE_DEVICES",
+        "PD_CUDA_VISIBLE_DEVICES",
+    ):
+        if key in config.env:
+            config.env[key] = map_cuda_visible_devices(
+                [int(index) for index in config.env[key].split(",")], inherited
+            )
     # Non-port env stays here; ports are wired by run_serve_deployment(ports=...).
     config.env.update(
         {

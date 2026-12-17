@@ -27,12 +27,25 @@ The following scripts use entries from an inherited `CUDA_VISIBLE_DEVICES` assig
 | `launch/disagg.sh` | Decode uses the first entry; prefill uses the second. |
 | `launch/disagg_flexkv.sh`, `launch/disagg_tracing.sh` | Decode uses the first entry; prefill uses the second. |
 | `launch/disagg_router.sh` | Decode uses the first two entries; prefill uses the next two. |
+| `launch/disagg_multimodal_e_pd.sh` | Encode uses the first entry; PD uses the second. |
+| `launch/disagg_multimodal_p_d.sh` | Prefill uses the first entry; decode uses the second. |
+| `launch/disagg_multimodal_epd.sh` | Encode, prefill, and decode use successive entries. With `--two-gpu`, encode and prefill share the first entry and decode uses the second. |
 | `launch/agg_multimodal_router.sh`, `launch/agg_multimodal_router_chat_processor.sh` | Workers use successive entries; single-GPU mode uses the first entry for every worker. |
 
 When `CUDA_VISIBLE_DEVICES` is unset, these scripts use the same order with GPU IDs starting at 0.
 Single-GPU mode requires an inherited assignment, as described in the multimodal examples below.
 Set enough nonempty entries for the selected topology. An empty or incomplete assignment fails
-before any worker starts.
+before any worker starts. Set the script's `DYN_*_WORKER_GPU` variables to override individual
+multimodal workers.
+
+The native sidecar launchers under
+[`lib/sidecar/vllm/launch`](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/vllm/launch)
+also select from the inherited assignment. `agg_kv_router.sh` uses the first two entries for its
+workers. `disagg.sh` and `disagg_lora.sh` use them for decode and prefill; `disagg_kv_router.sh` uses
+the first two for decode and the next two for prefill. `disagg_multimodal_e_pd.sh` uses the first
+two for encode and PD; `disagg_multimodal_epd.sh` uses the first three for encode, prefill, and
+decode. The scripts use the same order with GPU IDs starting at 0 when the assignment is unset.
+Set their `VLLM_*_GPU` variables to override individual workers.
 
 ## Aggregated
 

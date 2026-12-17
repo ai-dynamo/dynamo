@@ -32,10 +32,13 @@ def test_cuda_assignment_maps_only_the_visible_prefix(assignment, indices, expec
     assert map_cuda_visible_devices(indices, assignment) == expected
 
 
-@pytest.mark.parametrize("assignment", ["", "-1", "2,-1,3", "2,,3", "2,invalid,3"])
-def test_cuda_assignment_rejects_hidden_devices(assignment):
+@pytest.mark.parametrize(
+    "assignment,index",
+    [("", 0), ("-1", 0), ("2,-1,3", 1), ("2,,3", 1), ("2,invalid,3", 1)],
+)
+def test_cuda_assignment_rejects_hidden_devices(assignment, index):
     with pytest.raises(ValueError):
-        map_cuda_visible_devices([1], assignment)
+        map_cuda_visible_devices([index], assignment)
 
 
 @pytest.mark.vllm

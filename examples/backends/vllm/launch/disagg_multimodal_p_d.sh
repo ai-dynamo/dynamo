@@ -81,8 +81,8 @@ if [[ "$SINGLE_GPU" == "true" ]]; then
     DYN_PREFILL_WORKER_GPU=${DYN_PREFILL_WORKER_GPU:-$(inherited_gpu_id)}
     DYN_DECODE_WORKER_GPU=${DYN_DECODE_WORKER_GPU:-$(inherited_gpu_id)}
 else
-    DYN_PREFILL_WORKER_GPU=${DYN_PREFILL_WORKER_GPU:-0}
-    DYN_DECODE_WORKER_GPU=${DYN_DECODE_WORKER_GPU:-1}
+    DYN_PREFILL_WORKER_GPU=${DYN_PREFILL_WORKER_GPU:-$(assigned_gpu_id 0)}
+    DYN_DECODE_WORKER_GPU=${DYN_DECODE_WORKER_GPU:-$(assigned_gpu_id 1)}
 fi
 
 # GPU memory utilization
