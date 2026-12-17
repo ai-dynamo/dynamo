@@ -376,6 +376,80 @@ mod tests {
         }
     }
 
+    /// One case of `exif_sources.json`: an image whose orientation is in a place where
+    /// image loaders disagree about reading it. `make_exif_sources_fixture.py`, beside that
+    /// file, wrote the cases with Pillow 13.0.0 and checked them against the image loader of
+    /// vLLM 0.35.0.
+    #[derive(Deserialize)]
+    struct ExifSourcesCase {
+        name: String,
+        /// The encoded image, as base64.
+        file: String,
+        sets: ExifSourcesImages,
+    }
+
+    /// The stored image of a case, turned by the orientation that a set of EXIF data reads.
+    #[derive(Deserialize)]
+    struct ExifSourcesImages {
+        vllm_rs: RecordedRgb,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct RecordedRgb {
+        width: usize,
+        height: usize,
+        /// The pixels, as base64.
+        rgb: String,
+    }
+
+    fn exif_sources_cases() -> Vec<ExifSourcesCase> {
+        #[derive(Deserialize)]
+        struct Fixture {
+            cases: Vec<ExifSourcesCase>,
+        }
+        let fixture: Fixture = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../llm/tests/data/media/exif_sources.json"
+        )))
+        .unwrap();
+        assert_eq!(fixture.cases.len(), 13);
+        fixture.cases
+    }
+
+    /// Decodes the file of `case` and compares the result with `expected`.
+    fn assert_decodes_to(decoder: &ImageDecoder, case: &ExifSourcesCase, expected: &RecordedRgb) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use dynamo_memory::actions::Slice as _;
+
+        let file = STANDARD.decode(&case.file).unwrap();
+        let decoded = decoder.decode(create_encoded_media_data(file)).unwrap();
+        let name = &case.name;
+        assert_eq!(
+            decoded.tensor_info.shape,
+            vec![expected.height, expected.width, 3],
+            "{name}"
+        );
+        // SAFETY: nothing else holds the storage.
+        let pixels = unsafe { decoded.data.as_slice() }.unwrap();
+        assert_eq!(pixels, STANDARD.decode(&expected.rgb).unwrap(), "{name}");
+    }
+
+    /// The EXIF turn reads the orientation from the EXIF data that vllm-rs reads. Where that
+    /// differs from what Pillow reads, the image is the one recorded for vllm-rs: a PNG
+    /// `eXIf` chunk after the pixel data, a legacy PNG text profile, a PNG or WebP block with
+    /// the prefix of a JPEG segment and an XMP packet turn nothing, and of two JPEG EXIF
+    /// segments the last decides.
+    #[test]
+    fn test_exif_turn_reads_the_exif_data_of_vllm_rs() {
+        let decoder = ImageDecoder {
+            apply_exif_orientation: true,
+            ..Default::default()
+        };
+        for case in &exif_sources_cases() {
+            assert_decodes_to(&decoder, case, &case.sets.vllm_rs);
+        }
+    }
+
     #[rstest]
     #[case(3, ImageFormat::Png, 10, 10, 3, ColorType::Rgb8, "RGB PNG")]
     #[case(4, ImageFormat::Png, 25, 30, 4, ColorType::Rgba8, "RGBA PNG")]
