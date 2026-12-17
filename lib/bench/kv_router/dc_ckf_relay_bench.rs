@@ -360,6 +360,8 @@ struct ActorSnapshot {
     physical_state: FinalPhysicalState,
 }
 
+// Events dominate this timed queue; avoid a box allocation per admission.
+#[allow(clippy::large_enum_variant)]
 enum ActorCommand {
     Event(RouterEvent),
     Barrier(std::sync::mpsc::Sender<ActorSnapshot>),

@@ -43,6 +43,7 @@
 //!   `dropped_book_selection_during_routing_record_frees_booking_and_claim`).
 
 use super::hint::{BookingHint, booking_hint};
+use dynamo_kv_indexer::max_reusable_blocks;
 use dynamo_session_affinity::{SessionAffinityMode, validate_dispatch_target};
 
 /// `try_acquire` then `join_initializing` attempts before a commit that finds
@@ -198,6 +199,7 @@ impl SelectionCore {
             shared_cache_hits: _,
             booking: _,
             backend_priority: _,
+            policy_class: _,
         } = selected;
         let booked = sequence_hashes.is_some();
         let potential_decode_blocks = response.potential_decode_blocks as u64;
@@ -476,6 +478,7 @@ impl SelectionCore {
                         Some(advisory.selected_worker_load),
                         None,
                         None,
+                        None,
                     )
                 })
         } else {
@@ -489,10 +492,16 @@ impl SelectionCore {
                 .instrument(tracing::info_span!("kv_router.schedule"))
                 .await
                 .map(|(admitted, booking)| {
-                    (admitted.response, None, booking, admitted.backend_priority)
+                    (
+                        admitted.response,
+                        None,
+                        booking,
+                        admitted.backend_priority,
+                        admitted.policy_class,
+                    )
                 })
         };
-        let (response, advisory_load, booking, backend_priority) = match scheduled {
+        let (response, advisory_load, booking, backend_priority, policy_class) = match scheduled {
             Ok(scheduled) => scheduled,
             Err(KvSchedulerError::QueueRejected(rejection)) => {
                 return Ok(SelectionOutcome::QueueRejected { rejection });
@@ -618,6 +627,7 @@ impl SelectionCore {
             shared_cache_hits: host_shared_cache_hits,
             booking,
             backend_priority,
+            policy_class,
         }))
     }
 
@@ -773,7 +783,7 @@ impl SelectionCore {
     ) -> Result<PreparedSelectionInputs, SelectionError> {
         let normalized = prompt.normalize_for_selection(
             entry.block_size,
-            entry.is_eagle,
+            entry.lookahead_tokens,
             tracking_assume_kv_reuse.map(|assume_kv_reuse| TrackingHashInput {
                 context: &self.tracking_hash,
                 scope: tracking_scope(entry),
@@ -787,11 +797,12 @@ impl SelectionCore {
             } else {
                 entry
                     .indexer
-                    .find_tiered_matches_ref_with_options(
+                    .find_tiered_matches_ref_with_limit(
                         &normalized.block_hashes,
                         LowerTierQueryOptions {
                             retain_kv_transfer_chain,
                         },
+                        Some(max_reusable_blocks(normalized.isl_tokens, entry.block_size)),
                     )
                     .instrument(tracing::info_span!("kv_router.find_matches"))
                     .await

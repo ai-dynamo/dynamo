@@ -6,6 +6,7 @@ import base64
 import binascii
 import functools
 import importlib
+import inspect
 import logging
 import math
 import os
@@ -65,6 +66,7 @@ from dynamo.common.multimodal.embedding_transfer import (
     NixlReadEmbeddingReceiver,
     NixlWriteEmbeddingReceiver,
 )
+from dynamo.common.output_token_limit import cap_output_tokens
 from dynamo.common.rl import (
     RLAdminValidationError,
     RLRouteRegistry,
@@ -121,6 +123,7 @@ from .dp_topology import get_dp_range_for_worker
 from .engine_generate import (
     adapt_engine_generate_request,
     default_max_tokens,
+    explicit_generation_max_tokens,
     publish_engine_generate_capability,
     publish_json_multimodal_capability,
     response_mm_placeholders,
@@ -142,6 +145,7 @@ from .multimodal_utils.request_processor import (
     IMAGE_URL_KEY,
     URL_VARIANT_KEY,
     MissingMultimodalHandoffError,
+    MmUuids,
     MultimodalTransferError,
     VllmMultimodalRequestProcessor,
 )
@@ -150,6 +154,21 @@ from .state_agent import state_agent_settings
 configure_dynamo_logging()
 logger = logging.getLogger(__name__)
 _FULL_VOCAB_LOGPROBS_SENTINEL = 2**32 - 1
+
+
+_BUILD_TOK_PARAMS_ACCEPTS_DEFAULT: dict[type[Any], bool] = {}
+
+
+def _build_tok_params_accepts_default(cls: type[Any]) -> bool:
+    """Return whether ``cls.build_tok_params`` accepts ``default_tok_params`` (vLLM 0.35+)."""
+    accepted = _BUILD_TOK_PARAMS_ACCEPTS_DEFAULT.get(cls)
+    if accepted is None:
+        accepted = (
+            "default_tok_params"
+            in inspect.signature(getattr(cls, "build_tok_params")).parameters
+        )
+        _BUILD_TOK_PARAMS_ACCEPTS_DEFAULT[cls] = accepted
+    return accepted
 
 
 # Marker set by the Rust conditional-disagg bypass path. When present on a
@@ -627,6 +646,7 @@ def build_sampling_params(
     default_sampling_params: Dict[str, Any],
     model_max_len: int | None = None,
     enable_rl: bool = False,
+    max_output_tokens: int | None = None,
 ) -> SamplingParams:
     """
     Build SamplingParams from a PreprocessedRequest (internal protocol format).
@@ -769,9 +789,11 @@ def build_sampling_params(
         sampling_params.prompt_logprobs = prompt_logprobs
         explicit_cache_setting = sampling_options.get(
             "skip_reading_prefix_cache",
-            extra_args.get("skip_reading_prefix_cache")
-            if isinstance(extra_args, dict)
-            else None,
+            (
+                extra_args.get("skip_reading_prefix_cache")
+                if isinstance(extra_args, dict)
+                else None
+            ),
         )
         sampling_params.skip_reading_prefix_cache = (
             True if explicit_cache_setting is None else explicit_cache_setting
@@ -785,6 +807,9 @@ def build_sampling_params(
     # Legacy completions use SamplingParams defaults; chat and Responses use
     # the remaining context when the model has no generation limit.
     provided_max_tokens = request.get("stop_conditions", {}).get("max_tokens", None)
+    if provided_max_tokens is not None:
+        # Clamp before validation so an oversized budget is capped, not rejected.
+        provided_max_tokens = cap_output_tokens(provided_max_tokens, max_output_tokens)
     token_ids = request.get("token_ids", [])
     input_length = len(token_ids)
     if model_max_len is not None:
@@ -802,13 +827,21 @@ def build_sampling_params(
         max_tokens = (
             sampling_params.max_tokens if use_sampling_default else provided_max_tokens
         )
-        if not use_sampling_default or max_tokens is not None:
+        if (
+            not use_sampling_default
+            or max_tokens is not None
+            or max_output_tokens is not None
+        ):
             sampling_params.max_tokens = get_max_tokens(
                 max_model_len=model_max_len,
                 max_tokens=max_tokens,
                 input_length=input_length,
                 default_sampling_params=default_sampling_params,
+                override_max_tokens=max_output_tokens,
             )
+    sampling_params.max_tokens = cap_output_tokens(
+        sampling_params.max_tokens, max_output_tokens, sampling_params.min_tokens
+    )
 
     # Dynamo's internal token path consumes disjoint token deltas. This mirrors
     # the SGLang integration and lets vLLM's stream_interval gate reduce backend
@@ -1093,6 +1126,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
     """
 
     _benchmark_results: Optional[dict] = None
+    max_output_tokens: int | None = None
     _scale_ep_in_progress: bool = False
     # get_ep_capacity single-flight state; see the comment at its call site.
     # run_in_executor hands back an asyncio Future, not a concurrent.futures one.
@@ -1147,6 +1181,15 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         self.temp_dirs: list[tempfile.TemporaryDirectory] = []
         self.model_max_len = model_max_len
         self.model_config = model_config
+        self.max_output_tokens = config.max_output_tokens
+        if model_config is not None:
+            generation_limit = explicit_generation_max_tokens(
+                model_config, default_sampling_params
+            )
+            if generation_limit is not None:
+                self.max_output_tokens = cap_output_tokens(
+                    self.max_output_tokens, generation_limit
+                )
         # Default names used by base _resolve_lora_request(); specialized
         # handlers can override these fields after super().__init__.
         self._served_model_name = config.served_model_name or config.model
@@ -1292,7 +1335,19 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         self.runtime.shutdown()
         os._exit(1)
 
-    def _shutdown_on_engine_dead(self, e: EngineDeadError) -> NoReturn:
+    def _shutdown_on_engine_dead(
+        self, e: EngineDeadError, request_id: Optional[str] = None
+    ) -> NoReturn:
+        # Planned shutdown stops the engine on purpose: fail the in-flight request
+        # and let graceful shutdown exit the process, not an exit with code 1.
+        if self.shutdown_event is not None and self.shutdown_event.is_set():
+            logger.warning(
+                "vLLM EngineDeadError for request %s while worker shutdown is in "
+                "progress: %s",
+                request_id,
+                e,
+            )
+            raise EngineShutdown("Engine was shut down during generation.") from e
         logger.error(f"vLLM EngineDeadError: {e}")
         self._shutdown_worker()
 
@@ -1521,49 +1576,8 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             self._scale_ep_in_progress = True
 
         try:
-            # TODO(upstream-vllm): remove this patch once vLLM fixes
-            # add_dp_placement_groups in vllm/v1/engine/utils.py to use ray.nodes()
-            # instead of ray.util.state.list_nodes().
-            #
-            # Patch ray.util.state.list_nodes to use the GCS API instead of the
-            # dashboard HTTP API (127.0.0.1:8265/api/v0/nodes). The dynamo image
-            # installs ray core only (not ray[default]), so the dashboard HTTP server
-            # starts in --minimal mode with the HTTP server disabled. vLLM's
-            # add_dp_placement_groups calls list_nodes() which requires that HTTP
-            # endpoint, causing scale_elastic_ep to fail with "Failed to connect to
-            # API server".
-            #
-            # ray.nodes() uses the GCS gRPC channel directly (no dashboard process
-            # needed) and returns the same information. Imported lazily so ray is not
-            # required at module load time (absent in non-elastic-EP deployments).
-            #
-            # Format mapping:
-            #   list_nodes() -> objects with .node_ip and .node_id
-            #   ray.nodes()  -> dicts with "NodeManagerAddress" and "NodeID"
-            import ray
-            import ray.util.state as _ray_util_state
-
-            class _NodeInfo:
-                __slots__ = ("node_id", "node_ip")
-
-                def __init__(self, d: dict) -> None:
-                    self.node_ip: str = d["NodeManagerAddress"]
-                    self.node_id: str = d["NodeID"]
-
-            async def _scale_engine(size: int) -> None:
-                # add_dp_placement_groups calls ray.util.state.list_nodes();
-                # patch it to the GCS API for the duration of the reconfigure.
-                original_list_nodes = _ray_util_state.list_nodes
-                try:
-                    _ray_util_state.list_nodes = lambda **kw: [
-                        _NodeInfo(n) for n in ray.nodes() if n.get("Alive", False)
-                    ]
-                    await self.engine_client.scale_elastic_ep(size)
-                finally:
-                    _ray_util_state.list_nodes = original_list_nodes
-
             try:
-                await _scale_engine(new_dp_size)
+                await self.engine_client.scale_elastic_ep(new_dp_size)
             except EngineDeadError as dead_err:
                 # Engine died mid-grow. Restart it the same way every other engine
                 # path here does, so it comes back clean and re-registers.
@@ -3260,6 +3274,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         log_prefix: str = "",
         mm_processor_kwargs: Dict[str, Any] | None = None,
         custom_data: Dict[str, Any] | None = None,
+        mm_uuids: MmUuids | None = None,
     ) -> TokensPrompt | EmbedsPrompt:
         """
         Build a prompt from request, handling both prompt_embeds and token_ids.
@@ -3311,16 +3326,12 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 raise
         # Text-only PD + encoder-worker path.
         # Normal path: use token IDs.
-        # Prefer frontend-forwarded mm_hashes for hash consistency with the
-        # routing layer. Fall back to computing from loaded image data when
-        # not in EPD mode — in EPD mode multi_modal_data carries pre-computed
-        # embeddings from the encode worker, not raw images, and raw-image
-        # identity lives upstream at the Router / URL-keyed encoder cache.
         prompt = self._multimodal_request_processor.build_tokens_prompt(
             request,
             multi_modal_data,
             mm_processor_kwargs,
             custom_data=custom_data,
+            mm_uuids=mm_uuids,
         )
         return prompt
 
@@ -3421,6 +3432,13 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             logger.info(formatted_message)
         else:
             logger.debug(formatted_message)
+
+    def _cap_sampling_params(self, sampling_params: SamplingParams) -> None:
+        sampling_params.max_tokens = cap_output_tokens(
+            sampling_params.max_tokens,
+            self.max_output_tokens,
+            sampling_params.min_tokens,
+        )
 
     async def generate_tokens(
         self,
@@ -3684,10 +3702,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     yield out
 
         except EngineDeadError as e:
-            logger.error(f"vLLM EngineDeadError: {e}")
-            logger.warning("Initiating Dynamo Runtime shutdown.")
-            self.runtime.shutdown()
-            os._exit(1)
+            self._shutdown_on_engine_dead(e, request_id)
 
 
 class DecodeWorkerHandler(BaseWorkerHandler):
@@ -3741,9 +3756,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         first_token = True
         first_token_output_seen = False
         nvtx_stages = _nvtx.handler_stages(
-            "decode"
-            if self.config.disaggregation_mode == DisaggregationMode.DECODE
-            else "aggregated",
+            (
+                "decode"
+                if self.config.disaggregation_mode == DisaggregationMode.DECODE
+                else "aggregated"
+            ),
             request_id,
         )
         try:
@@ -3972,6 +3989,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 allow_multimodal_features=mode == DisaggregationMode.AGGREGATED,
                 vllm_config=self.engine_client.vllm_config,
                 default_sampling_params=self.default_sampling_params,
+                max_output_tokens=self.max_output_tokens,
             )
 
         if has_external_encoder_result:
@@ -4004,6 +4022,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             mm_processor_kwargs = None
             pre_rendered = None
             custom_data = None
+            mm_uuids = None
         else:
             try:
                 prepared_input = await self._multimodal_request_processor.prepare_input(
@@ -4026,6 +4045,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             mm_processor_kwargs = prepared_input.mm_processor_kwargs
             pre_rendered = prepared_input.pre_rendered_prompt
             custom_data = prepared_input.custom_data
+            mm_uuids = prepared_input.mm_uuids
 
         # Build prompt from request. `prompt` is either a pre-rendered
         # MultiModalInput dict (fast path) or a TokensPrompt/EmbedsPrompt from
@@ -4051,6 +4071,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     multi_modal_data,
                     mm_processor_kwargs=mm_processor_kwargs,
                     custom_data=custom_data,
+                    mm_uuids=mm_uuids,
                 )
 
         _apply_nvext_cache_salt(request, prompt)
@@ -4064,6 +4085,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 self.default_sampling_params,
                 self.model_max_len,
                 enable_rl=self.config.enable_rl,
+                max_output_tokens=self.max_output_tokens,
             )
         )
         self._validate_structural_tag_backend(sampling_params)
@@ -4208,36 +4230,41 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             engine_generate_input is not None
             and engine_generate_input.max_tokens_after_render
         )
-        # Keep this the only render call site, so every rendered prompt gets the
-        # same checks before it reaches the engine.
-        newly_sent_mm_hashes: list[str] = []
+        newly_sent_mm_hashes = _newly_sent_mm_hashes(prompt)
         mm_data = prompt.get("multi_modal_data")
         if (return_token_ids or resolve_max_tokens) and mm_data:
-            # Expand the images for their token positions and the default
-            # max_tokens. LoRA admission can still reject or delay the request,
-            # so skip the sender cache: it must not mark images as sent before
-            # the engine has them. The rendered prompt carries the image data.
-            # Only the sender cache can resolve a UUID-only image, so a request
-            # with one renders through it, and the images this render sent are
-            # invalidated if the engine never runs it.
             mm_items = {
                 modality: items if isinstance(items, list) else [items]
                 for modality, items in mm_data.items()
             }
-            uuid_only = any(
+            uses_sender_cache = any(
                 item is None for items in mm_items.values() for item in items
+            ) or any(
+                uuid is not None
+                for uuids in (request.get("multi_modal_uuids") or {}).values()
+                for uuid in uuids
             )
-            (prompt,) = await self.engine_client.renderer.render_cmpl_async(
-                [prompt], skip_mm_cache=not uuid_only
+            # Client UUIDs must seed the same cache that UUID-only requests read.
+            render = self.engine_client.renderer.render_cmpl_async(
+                [prompt], skip_mm_cache=not uses_sender_cache
             )
-            if uuid_only:
-                # Sender-cache hits come back without data; keep those entries.
-                newly_sent_mm_hashes = [
-                    mm_hash
-                    for modality, hashes in prompt["mm_hashes"].items()
-                    for mm_hash, kwargs in zip(hashes, prompt["mm_kwargs"][modality])
-                    if kwargs is not None
-                ]
+            if uses_sender_cache:
+                render_task = asyncio.create_task(render)
+                try:
+                    (prompt,) = await asyncio.shield(render_task)
+                except asyncio.CancelledError as cancellation:
+                    # Executor writes must finish before rejection cleanup.
+                    try:
+                        (rendered,) = await asyncio.shield(render_task)
+                    except Exception:
+                        raise cancellation
+                    self.engine_client.renderer.queue_mm_cache_invalidations(
+                        _newly_sent_mm_hashes(rendered)
+                    )
+                    raise
+                newly_sent_mm_hashes = _newly_sent_mm_hashes(prompt)
+            else:
+                (prompt,) = await render
         engine_output_seen = False
 
         with (
@@ -4271,6 +4298,12 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             vllm_config,
                             self.default_sampling_params,
                             extract_prompt_len(vllm_config.model_config, prompt),
+                            self.max_output_tokens,
+                        )
+                        sampling_params.max_tokens = cap_output_tokens(
+                            sampling_params.max_tokens,
+                            self.max_output_tokens,
+                            sampling_params.min_tokens,
                         )
                     async for tok in self.generate_tokens(
                         prompt,
@@ -4328,10 +4361,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             response_placeholders = None
                         yield tok
                 except EngineDeadError as e:
-                    logger.error(f"vLLM EngineDeadError: {e}")
-                    logger.warning("Initiating Dynamo Runtime shutdown.")
-                    self.runtime.shutdown()
-                    os._exit(1)
+                    self._shutdown_on_engine_dead(e, request_id)
                 finally:
                     if newly_sent_mm_hashes and not engine_output_seen:
                         # The engine may lack these images; resend them next time.
@@ -4362,6 +4392,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         sampling_params = build_sampling_params_openai(
             request, self.default_sampling_params
         )
+        self._cap_sampling_params(sampling_params)
 
         routing = request.get("routing") or {}
         dp_rank = self._to_local_dp_rank(routing.get("dp_rank"))
@@ -4447,10 +4478,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         previous_text_per_choice[output_idx] = output.text
 
             except EngineDeadError as e:
-                logger.error(f"vLLM EngineDeadError: {e}")
-                logger.warning("Initiating Dynamo Runtime shutdown.")
-                self.runtime.shutdown()
-                os._exit(1)
+                self._shutdown_on_engine_dead(e, request_id)
 
 
 class PrefillWorkerHandler(BaseWorkerHandler):
@@ -4583,6 +4611,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             multi_modal_data,
             log_prefix="Prefill ",
             mm_processor_kwargs=mm_processor_kwargs,
+            mm_uuids=prepared_input.mm_uuids,
         )
 
         _apply_nvext_cache_salt(request, prompt)
@@ -4599,6 +4628,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             self.default_sampling_params,
             self.model_max_len,
             enable_rl=self.config.enable_rl,
+            max_output_tokens=self.max_output_tokens,
         )
         self._validate_structural_tag_backend(sampling_params)
 
@@ -4652,52 +4682,49 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                 gen = self._generate_with_lora_admission_lock(
                     lora_request, create_engine_generator
                 )
+
+                async for res in gen:
+                    if nvtx_stages.first_output_pending:
+                        nvtx_stages.first_output()
+                    logger.debug(f"kv transfer params: {res.kv_transfer_params}")
+
+                    token_ids = res.outputs[0].token_ids if res.outputs else []
+
+                    output: Dict[str, Any] = {
+                        "token_ids": list(token_ids),
+                        "disaggregated_params": self._prefill_disaggregated_params(
+                            kv_protocol,
+                            res,
+                            multi_modal_data,
+                            mm_processor_kwargs,
+                        ),
+                        "completion_usage": BaseWorkerHandler._build_completion_usage(
+                            request_output=res,
+                        ),
+                    }
+                    # Parallel samples make the count unreliable; see generate_tokens.
+                    kv_cache_hit = (
+                        BaseWorkerHandler._kv_cache_hit_engine_data(res)
+                        if sampling_params.n == 1
+                        else {}
+                    )
+                    if kv_cache_hit:
+                        output["engine_data"] = {"kv_cache_hit": kv_cache_hit}
+
+                    # Log prefill completion with LoRA info
+                    self._log_with_lora_context(
+                        "Prefill completed for request {request_id}{lora_info}: "
+                        "generated {token_count} token(s), has_kv_params={has_kv_params}",
+                        request_id,
+                        lora_request,
+                        level="info" if lora_request else "debug",
+                        token_count=len(token_ids),
+                        has_kv_params=res.kv_transfer_params is not None,
+                    )
+
+                    yield output
             except EngineDeadError as e:
-                logger.error(f"vLLM EngineDeadError: {e}")
-                logger.warning("Initiating Dynamo Runtime shutdown.")
-                self.runtime.shutdown()
-                os._exit(1)
-
-            async for res in gen:
-                if nvtx_stages.first_output_pending:
-                    nvtx_stages.first_output()
-                logger.debug(f"kv transfer params: {res.kv_transfer_params}")
-
-                token_ids = res.outputs[0].token_ids if res.outputs else []
-
-                output: Dict[str, Any] = {
-                    "token_ids": list(token_ids),
-                    "disaggregated_params": self._prefill_disaggregated_params(
-                        kv_protocol,
-                        res,
-                        multi_modal_data,
-                        mm_processor_kwargs,
-                    ),
-                    "completion_usage": BaseWorkerHandler._build_completion_usage(
-                        request_output=res,
-                    ),
-                }
-                # Parallel samples make the count unreliable; see generate_tokens.
-                kv_cache_hit = (
-                    BaseWorkerHandler._kv_cache_hit_engine_data(res)
-                    if sampling_params.n == 1
-                    else {}
-                )
-                if kv_cache_hit:
-                    output["engine_data"] = {"kv_cache_hit": kv_cache_hit}
-
-                # Log prefill completion with LoRA info
-                self._log_with_lora_context(
-                    "Prefill completed for request {request_id}{lora_info}: "
-                    "generated {token_count} token(s), has_kv_params={has_kv_params}",
-                    request_id,
-                    lora_request,
-                    level="info" if lora_request else "debug",
-                    token_count=len(token_ids),
-                    has_kv_params=res.kv_transfer_params is not None,
-                )
-
-                yield output
+                self._shutdown_on_engine_dead(e, request_id)
 
     def _build_disaggregated_params(
         self, kv_transfer_params, embedding_params=None, expanded_prompt_token_ids=None
@@ -4713,6 +4740,34 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             ] = expanded_prompt_token_ids
 
         return disaggregated_params if disaggregated_params else None
+
+
+def _newly_sent_mm_hashes(prompt: Any) -> list[str]:
+    if not isinstance(prompt, dict):
+        return []
+    return [
+        mm_hash
+        for modality, hashes in prompt.get("mm_hashes", {}).items()
+        for mm_hash, kwargs in zip(
+            hashes, prompt.get("mm_kwargs", {}).get(modality, [])
+        )
+        if kwargs is not None and mm_hash is not None
+    ]
+
+
+def _chat_embedding_uses_sender_cache(request: dict) -> bool:
+    messages = request["messages"]
+    conversations = (
+        messages if messages and isinstance(messages[0], list) else [messages]
+    )
+    return any(
+        part.get("uuid") is not None
+        for conversation in conversations
+        for message in conversation
+        if isinstance(message, dict) and isinstance(message.get("content"), list)
+        for part in message["content"]
+        if isinstance(part, dict)
+    )
 
 
 class EmbeddingWorkerHandler:
@@ -4893,11 +4948,39 @@ class EmbeddingWorkerHandler:
             conversations = (
                 list(chat_request.messages) if batched else [chat_request.messages]
             )
-            _, engine_prompts = await renderer.render_chat_async(
+            # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) omit default_tok_params;
+            # remove the 1-arg branch once they ship 0.35.
+            if _build_tok_params_accepts_default(type(chat_request)):
+                tok_params = chat_request.build_tok_params(
+                    model_config, renderer.default_chat_tok_params
+                )
+            else:
+                tok_params = chat_request.build_tok_params(model_config)
+            use_sender_cache = _chat_embedding_uses_sender_cache(request)
+            render = renderer.render_chat_async(
                 conversations,
                 chat_params,
-                chat_request.build_tok_params(model_config),
+                tok_params,
+                skip_mm_cache=not use_sender_cache,
             )
+            if use_sender_cache:
+                # Retain executor work until its cache writes finish, so a
+                # stopped render cannot add entries after cleanup.
+                render_task = asyncio.create_task(render)
+                try:
+                    _, engine_prompts = await asyncio.shield(render_task)
+                except asyncio.CancelledError:
+                    _, discarded_prompts = await render_task
+                    hashes = [
+                        mm_hash
+                        for prompt in discarded_prompts
+                        for mm_hash in _newly_sent_mm_hashes(prompt)
+                    ]
+                    if hashes:
+                        renderer.queue_mm_cache_invalidations(hashes)
+                    raise
+            else:
+                _, engine_prompts = await render
         except VLLMClientError as e:
             raise vllm_client_error_to_http_error(e) from e
         # The other errors vLLM's server answers with 400 (pydantic's
@@ -4916,7 +4999,9 @@ class EmbeddingWorkerHandler:
         raced against the request stopping and the worker shutting down; when
         either wins, the render is canceled and nothing is encoded. Media
         already handed to vLLM's decode thread pool finishes decoding in the
-        background. Raises Cancelled if the request stopped (an empty stream
+        background. A render using client UUIDs is drained before its new
+        sender-cache entries are invalidated. Raises Cancelled if the request
+        stopped (an empty stream
         would aggregate to a successful response with no embeddings), and
         EngineShutdown on shutdown.
         """
@@ -4939,6 +5024,18 @@ class EmbeddingWorkerHandler:
             # doesn't log it as never retrieved.
             await asyncio.gather(*waiters, return_exceptions=True)
 
+        stopping = (
+            shutdown_task is not None and shutdown_task in done
+        ) or stopped in done
+        if stopping and not render_task.cancelled() and render_task.exception() is None:
+            if _chat_embedding_uses_sender_cache(request):
+                hashes = [
+                    mm_hash
+                    for prompt in render_task.result()
+                    for mm_hash in _newly_sent_mm_hashes(prompt)
+                ]
+                if hashes:
+                    self.engine_client.renderer.queue_mm_cache_invalidations(hashes)
         if shutdown_task is not None and shutdown_task in done:
             raise EngineShutdown("Engine was shut down during embedding.")
         if stopped in done:
@@ -5101,10 +5198,22 @@ class EmbeddingWorkerHandler:
 
                 # Input vLLM rejects here (e.g. a conversation that renders
                 # to an empty prompt) is a client error, as with ``vllm serve``.
-                async for out in _translate_vllm_client_errors(
-                    self.engine_client.encode(**encode_kwargs), request, request_id
-                ):
-                    final_output = out
+                try:
+                    async for out in _translate_vllm_client_errors(
+                        self.engine_client.encode(**encode_kwargs), request, request_id
+                    ):
+                        final_output = out
+                finally:
+                    if (
+                        final_output is None
+                        and messages is not None
+                        and _chat_embedding_uses_sender_cache(request)
+                    ):
+                        hashes = _newly_sent_mm_hashes(encode_arg)
+                        if hashes:
+                            self.engine_client.renderer.queue_mm_cache_invalidations(
+                                hashes
+                            )
             if final_output is None:
                 raise RuntimeError(
                     f"vLLM engine.encode produced no output for input index {idx}"

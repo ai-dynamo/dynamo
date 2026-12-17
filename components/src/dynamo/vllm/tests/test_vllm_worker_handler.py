@@ -21,6 +21,7 @@ import pytest
 import torch
 from vllm.logprobs import Logprob
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.v1.engine.exceptions import EngineDeadError
 
 import dynamo.vllm.handlers as mod
 from dynamo.common.memory.multimodal_embedding_cache_manager import (
@@ -146,6 +147,7 @@ def _make_handler(
         use_unified_vision_chunk=False,
     )
     handler._weight_version = mod._WEIGHT_VERSION_UNDECLARED
+    handler.shutdown_event = None
     return handler
 
 
@@ -872,6 +874,7 @@ def _make_decode_handler(
     # Real BaseWorkerHandler.__init__ (patched out above) sets this; the
     # aggregated branch in _generate_token_mode reads it, so mirror the default.
     handler._custom_encoder = None
+    handler.shutdown_event = None
     return handler
 
 
@@ -949,9 +952,65 @@ async def test_engine_data_uses_effective_engine_prompt(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("uuid_only", [False, True])
+@pytest.mark.parametrize(
+    "shutting_down", [True, False], ids=["planned-shutdown", "engine-crash"]
+)
+async def test_engine_dead_exits_worker_only_outside_planned_shutdown(
+    monkeypatch, shutting_down
+):
+    # A health-check canary can reach a dead engine while a SIGTERM shutdown is
+    # tearing it down; that must not exit the worker with code 1 (DYN-6108).
+    handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
+    handler.runtime = MagicMock()
+    handler.shutdown_event = asyncio.Event()
+    if shutting_down:
+        handler.shutdown_event.set()
+    request = {
+        "token_ids": [1, 2],
+        "sampling_options": {},
+        "stop_conditions": {"max_tokens": 2},
+    }
+    handler._multimodal_request_processor.prepare_input = AsyncMock(
+        return_value=PreparedMultimodalInput(
+            request=request, multi_modal_data=None, mm_processor_kwargs=None
+        )
+    )
+    handler._build_prompt_from_request = MagicMock(
+        return_value=PatchedTokensPrompt(prompt_token_ids=[1, 2])
+    )
+    handler._resolve_lora_request = MagicMock(return_value=None)
+    handler._abort_monitor = MagicMock(return_value=nullcontext())
+
+    async def dead_generate(*args, **kwargs):
+        raise EngineDeadError("engine dead")
+        yield
+
+    handler.engine_client = SimpleNamespace(generate=dead_generate, tokenizer=None)
+    exit_mock = MagicMock(side_effect=SystemExit(1))
+    monkeypatch.setattr(mod.os, "_exit", exit_mock)
+
+    expected = mod.EngineShutdown if shutting_down else SystemExit
+    with pytest.raises(expected):
+        async for _ in handler._generate_token_mode(
+            request, MagicMock(), "req-engine-dead"
+        ):
+            pass
+
+    if shutting_down:
+        handler.runtime.shutdown.assert_not_called()
+        exit_mock.assert_not_called()
+    else:
+        handler.runtime.shutdown.assert_called_once_with()
+        exit_mock.assert_called_once_with(1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("image_kind", ["anonymous", "seed", "reuse"])
 @pytest.mark.parametrize("rejected", [False, True])
-async def test_tito_images_take_the_multimodal_path(rejected, uuid_only):
+async def test_tito_images_take_the_multimodal_path(rejected, image_kind):
+    uuid_only = image_kind == "reuse"
+    uses_sender_cache = image_kind != "anonymous"
+
     from vllm.multimodal.inputs import PlaceholderRange
 
     handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
@@ -962,6 +1021,8 @@ async def test_tito_images_take_the_multimodal_path(rejected, uuid_only):
         "multi_modal_data": {"image_url": [{"Url": "data:image/png;base64,AAAA"}]},
         "extra_args": {"vllm_tito": tito},
     }
+    if image_kind == "seed":
+        request["multi_modal_uuids"] = {"image_url": ["client-image"]}
     # A UUID-only slot has no data; vLLM resolves it from its sender cache.
     # The second image is also a sender-cache hit, the third is new.
     images = [None, "cached-image", "new-image"] if uuid_only else ["new-image"]
@@ -1023,9 +1084,9 @@ async def test_tito_images_take_the_multimodal_path(rejected, uuid_only):
     # With one, only the image this render sent is invalidated, so cached
     # images stay reusable by UUID.
     renderer.render_cmpl_async.assert_awaited_once_with(
-        [prompt], skip_mm_cache=not uuid_only
+        [prompt], skip_mm_cache=not uses_sender_cache
     )
-    if rejected and uuid_only:
+    if rejected and uses_sender_cache:
         renderer.queue_mm_cache_invalidations.assert_called_once_with(["image-hash"])
     else:
         renderer.queue_mm_cache_invalidations.assert_not_called()
@@ -1037,6 +1098,174 @@ async def test_tito_images_take_the_multimodal_path(rejected, uuid_only):
     expected = {"image": [{"offset": 1, "length": 3}]}
     assert chunks[0]["engine_data"]["mm_placeholders"] == expected
     assert "engine_data" not in chunks[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+async def test_transferred_image_rejection_then_reuse(monkeypatch):
+    import threading
+
+    from vllm.multimodal.cache import LruKeyReplicatedSenderCache
+    from vllm.multimodal.inputs import (
+        MultiModalBatchedField,
+        MultiModalFieldElem,
+        MultiModalKwargsItem,
+    )
+    from vllm.renderers.base import BaseRenderer
+    from vllm.v1.engine.input_processor import InputProcessor
+
+    import dynamo.vllm.multimodal_utils.request_processor as processor_mod
+
+    class Renderer(SimpleNamespace):
+        queue_mm_cache_invalidations = BaseRenderer.queue_mm_cache_invalidations
+        _drain_mm_cache_invalidations = BaseRenderer._drain_mm_cache_invalidations
+
+    class Processor(SimpleNamespace):
+        inject_into_mm_cache = InputProcessor.inject_into_mm_cache
+
+    cache = LruKeyReplicatedSenderCache(
+        SimpleNamespace(
+            get_multimodal_config=lambda: SimpleNamespace(mm_processor_cache_gb=1)
+        )
+    )
+    renderer = Renderer(
+        mm_processor_cache=cache,
+        _mm_cache_invalidation_lock=threading.Lock(),
+        _pending_mm_cache_invalidations=set(),
+        update_mm_cache_stats=MagicMock(),
+    )
+    handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
+    handler.engine_client = SimpleNamespace(renderer=renderer)
+    processor = handler._multimodal_request_processor
+    processor.engine_client = SimpleNamespace(
+        renderer=renderer, input_processor=Processor(renderer=renderer)
+    )
+
+    def decode_item(_payload):
+        return MultiModalKwargsItem(
+            {
+                "pixel_values": MultiModalFieldElem(
+                    data=torch.ones(2), field=MultiModalBatchedField()
+                )
+            }
+        )
+
+    monkeypatch.setattr(processor_mod, "decode_mm_kwargs_item", decode_item)
+    receiver = SimpleNamespace(
+        receive=AsyncMock(return_value={"__pickled_kwargs_item__": [b"payload"]})
+    )
+    request = {"token_ids": [10, 11, 12], "stop_conditions": {"max_tokens": 2}}
+    handler._resolve_lora_request = MagicMock(return_value=None)
+    handler._abort_monitor = MagicMock(return_value=nullcontext())
+    rejected = True
+
+    async def generate_tokens(prompt, *_args, **_kwargs):
+        if rejected:
+            raise InvalidArgument("LoRA admission paused")
+        assert prompt["mm_kwargs"]["image"][0] is not None
+        yield {"token_ids": [11], "finish_reason": "stop"}
+
+    handler.generate_tokens = generate_tokens
+    for attempt in range(2):
+        prompt = await processor._receive_mm_kwargs(
+            {"mm_placeholders": [[1, 2]], "expanded_token_ids": [10, 11, 12]},
+            "shm",
+            receiver,
+            SimpleNamespace(modality="image", mm_hashes=["image-hash"]),
+        )
+        processor.prepare_input = AsyncMock(
+            return_value=PreparedMultimodalInput(request, None, None, prompt)
+        )
+        gen = handler._generate_token_mode(request, MagicMock(), f"transfer-{attempt}")
+        if rejected:
+            with pytest.raises(InvalidArgument, match="LoRA admission paused"):
+                [chunk async for chunk in gen]
+            assert "image-hash" in renderer._pending_mm_cache_invalidations
+            rejected = False
+        else:
+            chunks = [chunk async for chunk in gen]
+            assert chunks[-1]["finish_reason"] == "stop"
+            assert not renderer._pending_mm_cache_invalidations
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize("return_token_ids", [False, True])
+async def test_tito_client_uuid_seeds_later_uuid_only_request(return_token_ids):
+    handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
+    sender = set()
+    receiver = set()
+    pending = set()
+
+    async def render(prompts, *, skip_mm_cache):
+        assert not skip_mm_cache
+        sender.difference_update(pending)
+        pending.clear()
+        prompt = prompts[0]
+        image = prompt["multi_modal_data"]["image"][0]
+        if image is None:
+            assert "client-image" in sender
+        kwargs = None if "client-image" in sender else "image-data"
+        sender.add("client-image")
+        return [
+            {
+                "type": "multimodal",
+                "prompt_token_ids": [1, 7, 7, 2],
+                "mm_hashes": {"image": ["client-image"]},
+                "mm_kwargs": {"image": [kwargs]},
+                "mm_placeholders": {},
+            }
+        ]
+
+    handler.engine_client = SimpleNamespace(
+        renderer=SimpleNamespace(
+            render_cmpl_async=render, queue_mm_cache_invalidations=pending.update
+        ),
+        vllm_config=SimpleNamespace(
+            scheduler_config=SimpleNamespace(max_num_seqs=1),
+            model_config=SimpleNamespace(
+                max_model_len=16,
+                is_encoder_decoder=False,
+                generation_config="vllm",
+                override_generation_config={},
+            ),
+        ),
+    )
+    handler._resolve_lora_request = MagicMock(return_value=None)
+    handler._abort_monitor = MagicMock(return_value=nullcontext())
+
+    async def generate_tokens(prompt, *_args, **_kwargs):
+        if prompt["mm_kwargs"]["image"][0] is None:
+            assert "client-image" in receiver
+        receiver.add("client-image")
+        yield {"token_ids": [11], "finish_reason": "stop"}
+
+    handler.generate_tokens = generate_tokens
+    for image in ["image-data", None]:
+        request = {
+            "token_ids": [1, 99, 2],
+            "multi_modal_data": {"image_url": [{"Url": "data:image/png;base64,AAAA"}]},
+            "multi_modal_uuids": {"image_url": ["client-image"]},
+            "extra_args": {
+                "vllm_tito": {
+                    "sampling_params": {"max_tokens": 2} if return_token_ids else {},
+                    "return_token_ids": return_token_ids,
+                }
+            },
+        }
+        prompt = {"multi_modal_data": {"image": [image]}}
+        handler._multimodal_request_processor.prepare_input = AsyncMock(
+            return_value=PreparedMultimodalInput(request, None, None, prompt)
+        )
+        chunks = [
+            chunk
+            async for chunk in handler._generate_token_mode(
+                request, MagicMock(), "uuid-reuse"
+            )
+        ]
+        assert chunks[-1]["finish_reason"] == "stop"
+    assert receiver == sender == {"client-image"}
+    assert not pending
 
 
 @pytest.mark.asyncio
@@ -1770,6 +1999,35 @@ class TestDecodeWorkerMultimodalBranching:
         # Should reach _build_prompt_from_request (not error at decode guard)
         handler._build_prompt_from_request.assert_called_once()
 
+    async def test_decode_passes_resolved_uuids_to_prompt_builder(self):
+        handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
+        request = {
+            "token_ids": [1, 2, 3],
+            "multi_modal_data": {"image_url": [{"Url": "http://img.png"}]},
+            "sampling_options": {},
+            "stop_conditions": {},
+            "output_options": {},
+        }
+        mm_uuids = {"image": ["a" * 64]}
+        handler._multimodal_request_processor.prepare_input = AsyncMock(
+            return_value=PreparedMultimodalInput(
+                request=request,
+                multi_modal_data={"image": object()},
+                mm_processor_kwargs=None,
+                mm_uuids=mm_uuids,
+            )
+        )
+        handler._build_prompt_from_request = MagicMock(
+            side_effect=RuntimeError("test stop")
+        )
+
+        with pytest.raises(RuntimeError, match="test stop"):
+            async for _ in handler._generate_token_mode(request, MagicMock(), "req-1"):
+                pass
+
+        call = handler._build_prompt_from_request.call_args
+        assert call.kwargs["mm_uuids"] is mm_uuids
+
     async def test_aggregated_mode_calls_extract_multimodal_data(self):
         """Aggregated mode delegates media loading to the shared processor."""
         handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
@@ -2151,12 +2409,14 @@ async def test_prefill_delegates_mode_policy_to_shared_processor():
     prepared_request = {"token_ids": [9, 10]}
     multi_modal_data = {"image": object()}
     mm_processor_kwargs = {"max_pixels": 4096}
+    mm_uuids = {"image": ["a" * 64]}
     processor = SimpleNamespace(
         prepare_input=AsyncMock(
             return_value=PreparedMultimodalInput(
                 request=prepared_request,
                 multi_modal_data=multi_modal_data,
                 mm_processor_kwargs=mm_processor_kwargs,
+                mm_uuids=mm_uuids,
             )
         )
     )
@@ -2183,6 +2443,7 @@ async def test_prefill_delegates_mode_policy_to_shared_processor():
         multi_modal_data,
         log_prefix="Prefill ",
         mm_processor_kwargs=mm_processor_kwargs,
+        mm_uuids=mm_uuids,
     )
 
 
@@ -2312,6 +2573,46 @@ async def test_prefill_emits_attempt_cache_reuse(monkeypatch, cached_tokens, n):
             "prompt_tokens": 3,
             "reused_tokens": cached_tokens,
         }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "shutting_down", [True, False], ids=["planned-shutdown", "engine-crash"]
+)
+async def test_prefill_engine_dead_during_iteration_exits_only_outside_shutdown(
+    monkeypatch, shutting_down, prefill_probe_handler
+):
+    # The engine call starts when the prefill generator is first iterated, so
+    # the error must be caught around the loop, not only around its creation.
+    handler = prefill_probe_handler
+    request = {"token_ids": [1, 2, 3]}
+
+    async def dead_responses(*args, **kwargs):
+        raise EngineDeadError("engine dead")
+        yield
+
+    handler.engine_client.generate.side_effect = dead_responses
+    handler.runtime = MagicMock()
+    handler.shutdown_event = asyncio.Event()
+    if shutting_down:
+        handler.shutdown_event.set()
+    monkeypatch.setattr(mod, "make_kv_connector_protocol", lambda _: MagicMock())
+    exit_mock = MagicMock(side_effect=SystemExit(1))
+    monkeypatch.setattr(mod.os, "_exit", exit_mock)
+
+    expected = mod.EngineShutdown if shutting_down else SystemExit
+    with pytest.raises(expected):
+        async for _ in handler._generate_token_mode(
+            request, MagicMock(), "prefill-engine-dead"
+        ):
+            pass
+
+    if shutting_down:
+        handler.runtime.shutdown.assert_not_called()
+        exit_mock.assert_not_called()
+    else:
+        handler.runtime.shutdown.assert_called_once_with()
+        exit_mock.assert_called_once_with(1)
 
 
 @pytest.mark.asyncio
@@ -3176,7 +3477,9 @@ class TestEmbeddingWorkerHandlerChatInput:
     @pytest.mark.timeout(5)
     async def test_conversation_is_rendered_and_encoded(self):
         handler, encoded = self._make_handler()
-        render = AsyncMock(side_effect=lambda convs, *_: self._rendered(convs))
+        render = AsyncMock(
+            side_effect=lambda convs, *_, **_kwargs: self._rendered(convs)
+        )
         handler.engine_client.renderer.render_chat_async = render
 
         responses, tok_params = await self._generate(
@@ -3193,6 +3496,7 @@ class TestEmbeddingWorkerHandlerChatInput:
         assert conversations[0][0]["role"] == "document"
         assert chat_params.chat_template is None  # the model's own template
         assert passed_tok_params is tok_params
+        assert render.await_args.kwargs == {"skip_mm_cache": True}
         # The rendered prompt reaches the engine unchanged, as an embed task.
         assert [prompt for prompt, _ in encoded] == [
             {"index": 0, "prompt_token_ids": list(range(10))}
@@ -3212,7 +3516,9 @@ class TestEmbeddingWorkerHandlerChatInput:
     @pytest.mark.timeout(5)
     async def test_batch_keeps_conversation_order(self):
         handler, encoded = self._make_handler()
-        render = AsyncMock(side_effect=lambda convs, *_: self._rendered(convs))
+        render = AsyncMock(
+            side_effect=lambda convs, *_, **_kwargs: self._rendered(convs)
+        )
         handler.engine_client.renderer.render_chat_async = render
 
         responses, _ = await self._generate(
@@ -3237,7 +3543,9 @@ class TestEmbeddingWorkerHandlerChatInput:
         template = tmp_path / "embed.jinja"
         template.write_text("{{ messages[0]['content'] }}")
         handler, _ = self._make_handler(custom_jinja_template=str(template))
-        render = AsyncMock(side_effect=lambda convs, *_: self._rendered(convs))
+        render = AsyncMock(
+            side_effect=lambda convs, *_, **_kwargs: self._rendered(convs)
+        )
         handler.engine_client.renderer.render_chat_async = render
 
         await self._generate(
@@ -3323,7 +3631,7 @@ class TestEmbeddingWorkerHandlerChatInput:
         )
         handler, _ = self._make_handler()
         handler.engine_client.renderer.render_chat_async = AsyncMock(
-            side_effect=lambda convs, *_: self._rendered(convs)
+            side_effect=lambda convs, *_, **_kwargs: self._rendered(convs)
         )
 
         async def rejecting_encode(**_kwargs):
@@ -3357,7 +3665,10 @@ class TestEmbeddingWorkerHandlerChatInput:
         render_started = asyncio.Event()
         render_cancelled = asyncio.Event()
 
-        async def blocked_render(*_):
+        async def blocked_render(conversations, *_, **kwargs):
+            assert kwargs["skip_mm_cache"] is True
+            if render_started.is_set():
+                return self._rendered(conversations)
             render_started.set()
             try:
                 await asyncio.Event().wait()
@@ -3387,6 +3698,106 @@ class TestEmbeddingWorkerHandlerChatInput:
                 await generate
         assert render_cancelled.is_set()
         assert encoded == []
+        handler.shutdown_event.clear()
+        await self._generate(
+            handler,
+            {"model": "test-model", "messages": self.IMAGE_CONVERSATION},
+        )
+        assert len(encoded) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(5)
+    @pytest.mark.parametrize("seed_outcome", ["success", "cancelled", "rejected"])
+    async def test_client_uuid_reuse_after_render(self, seed_outcome):
+        handler, encoded = self._make_handler()
+        sender = set()
+        receiver = set()
+        pending_invalidations = set()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        stopped = asyncio.get_running_loop().create_future()
+        calls = 0
+
+        def invalidate(hashes):
+            pending_invalidations.update(hashes)
+
+        handler.engine_client.renderer.queue_mm_cache_invalidations = invalidate
+
+        async def render(conversations, *_args, skip_mm_cache):
+            nonlocal calls
+            assert skip_mm_cache is False
+            sender.difference_update(pending_invalidations)
+            pending_invalidations.clear()
+            part = conversations[0][0]["content"][0]
+            image_hash = part["uuid"]
+            has_data = part.get("image_url") is not None
+            if image_hash not in sender and not has_data:
+                raise ValueError("UUID is missing from the sender cache")
+            kwargs = None if image_hash in sender else "image-data"
+            sender.add(image_hash)
+            calls += 1
+            if seed_outcome == "cancelled" and calls == 1:
+                started.set()
+                await release.wait()
+            return conversations, [
+                {
+                    "index": 0,
+                    "prompt_token_ids": [1, 2],
+                    "mm_hashes": {"image": [image_hash]},
+                    "mm_kwargs": {"image": [kwargs]},
+                }
+            ]
+
+        async def encode(prompt, pooling_params, request_id):
+            if seed_outcome == "rejected" and calls == 1:
+                raise mod.InvalidArgument("rejected before the engine")
+            image_hash = prompt["mm_hashes"]["image"][0]
+            if prompt["mm_kwargs"]["image"][0] is None:
+                assert image_hash in receiver
+            receiver.add(image_hash)
+            encoded.append(prompt)
+            output = MagicMock()
+            output.outputs.data = torch.tensor([0.0, 0.5])
+            output.prompt_token_ids = prompt["prompt_token_ids"]
+            yield output
+
+        handler.engine_client.renderer.render_chat_async = render
+        handler.engine_client.encode = encode
+        image = {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,AAAA"},
+            "uuid": "image-a",
+        }
+        request = {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": [image]}],
+        }
+        if seed_outcome == "cancelled":
+            generation = asyncio.create_task(
+                self._generate(handler, request, self._make_context(stopped))
+            )
+            await started.wait()
+            stopped.set_result(True)
+            asyncio.get_running_loop().call_soon(release.set)
+            with pytest.raises(mod.Cancelled):
+                await generation
+            assert encoded == []
+            assert pending_invalidations == {"image-a"}
+        elif seed_outcome == "rejected":
+            with pytest.raises(mod.InvalidArgument):
+                await self._generate(handler, request)
+            assert encoded == []
+            assert pending_invalidations == {"image-a"}
+
+        # A successful request sends the data, even after a canceled seed.
+        await self._generate(handler, request)
+        image.pop("image_url")
+        await self._generate(handler, request)
+        assert len(encoded) == 2
+        assert encoded[0]["mm_kwargs"]["image"] == ["image-data"]
+        assert encoded[1]["mm_kwargs"]["image"] == [None]
+        assert receiver == {"image-a"}
+        assert pending_invalidations == set()
 
 
 class TestRLAdminRouteHardening:

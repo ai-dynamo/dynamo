@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib.metadata
 import json
 import logging
 import logging.config
@@ -215,10 +216,31 @@ def python_log_level_mapping(filters: str) -> int:
     return min(levels, default=logging.INFO)
 
 
+def sglang_logging_config_is_broken() -> bool:
+    """Return whether SGLang crashes when SGLANG_LOGGING_CONFIG_PATH is set.
+
+    SGLang 1.0.0 calls logging.config.dictConfig without importing
+    logging.config, so spawned subprocesses such as the detokenizer fail at
+    startup. Fixed on SGLang main by sgl-project/sglang#50803. Remove this check
+    once Dynamo pins an SGLang release that includes that fix.
+    """
+    try:
+        version = importlib.metadata.version("sglang")
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    return version.split("+", 1)[0] == "1.0.0"
+
+
 def configure_sglang_logging(dyn_level: int) -> None:
     """
     SGLang allows us to create a custom logging config file
     """
+
+    if sglang_logging_config_is_broken():
+        # An inherited value would still crash SGLang's subprocesses, so drop it;
+        # SGLang then uses its default log format.
+        os.environ.pop("SGLANG_LOGGING_CONFIG_PATH", None)
+        return
 
     sglang_level = logging.getLevelName(dyn_level)
 

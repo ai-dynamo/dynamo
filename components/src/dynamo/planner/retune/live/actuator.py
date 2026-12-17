@@ -10,7 +10,7 @@ namespace, latch each router's initial configuration, check it against the
 parsed startup maps (P14), write what the target needs and report whether
 every router has converged.
 
-Wire format (``lib/frontend/llm/src/http/service/router_policy.rs``)::
+Wire format (``lib/frontend/llm/src/frontend_input/router_policy.rs``)::
 
     GET   /router_policy -> {"routers": [{router_id, model, namespace,
                               component, endpoint, worker_type,
@@ -108,7 +108,7 @@ _ABS_TOL = 1e-12
 # Statuses after which the pod is re-read once and the write retried.
 _RETRY_AFTER_REGET = frozenset({404, 409, 503})
 # The frontend bounds each router's control call by CONTROL_TIMEOUT
-# (lib/frontend/llm/src/http/service/router_policy.rs): GET then answers 200 without
+# (lib/frontend/llm/src/frontend_input/router_policy.rs): GET then answers 200 without
 # the routers that timed out, and PATCH answers 503. The client's total
 # timeout must exceed it, or the client gives up first and turns those
 # answers into status 0 (a whole pod lost for one stuck router).

@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
     from vllm.sampling_params import SamplingParams
 
+from dynamo.common.output_token_limit import cap_output_tokens
 from dynamo.common.utils.guided_json import reject_nonprogressing_guided_json_ref_cycles
 from dynamo.llm import HttpError, ModelInput, ModelRuntimeConfig, ModelType, WorkerType
 
@@ -89,7 +90,7 @@ def response_mm_placeholders(prompt: Any) -> dict[str, list[dict]] | None:
     if placeholders is None:
         return None
     return {
-        modality: [r.model_dump() for r in ranges]
+        modality: [r.model_dump(exclude_none=True) for r in ranges]
         for modality, ranges in placeholders.items()
     }
 
@@ -204,28 +205,35 @@ def _image_features(
 
 
 def default_max_tokens(
-    vllm_config: Any, default_sampling_params: dict[str, Any], input_length: int
+    vllm_config: Any,
+    default_sampling_params: dict[str, Any],
+    input_length: int,
+    max_output_tokens: int | None = None,
 ) -> int:
     """vLLM Generate's max_tokens when the client omits it."""
     from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 
     model_config = vllm_config.model_config
-    generation_config = getattr(model_config, "generation_config", "vllm")
-    override_generation_config = (
-        getattr(model_config, "override_generation_config", {}) or {}
-    )
-    override_max_tokens = (
-        default_sampling_params.get("max_tokens")
-        if generation_config not in ("auto", "vllm")
-        else override_generation_config.get("max_new_tokens")
-    )
     return get_max_tokens(
         max_model_len=model_config.max_model_len,
         max_tokens=None,
         input_length=input_length,
         default_sampling_params=default_sampling_params,
-        override_max_tokens=override_max_tokens,
+        override_max_tokens=cap_output_tokens(
+            explicit_generation_max_tokens(model_config, default_sampling_params),
+            max_output_tokens,
+        ),
     )
+
+
+def explicit_generation_max_tokens(
+    model_config: Any, default_sampling_params: dict[str, Any]
+) -> int | None:
+    """vLLM's server ceiling: explicit generation configs, not automatic HF defaults."""
+    if getattr(model_config, "generation_config", "vllm") not in ("auto", "vllm"):
+        return default_sampling_params.get("max_tokens")
+    overrides = getattr(model_config, "override_generation_config", {}) or {}
+    return overrides.get("max_new_tokens")
 
 
 def adapt_engine_generate_request(
@@ -236,6 +244,7 @@ def adapt_engine_generate_request(
     vllm_config: Any,
     default_sampling_params: dict[str, Any],
     allow_multimodal_features: bool = True,
+    max_output_tokens: int | None = None,
 ) -> EngineGenerateInput | None:
     """Adapt one Rust-frontend TITO envelope at the Python engine boundary."""
     import msgspec
@@ -318,10 +327,13 @@ def adapt_engine_generate_request(
         # still has to expand into image tokens, which the handler renders.
         if request.get("multi_modal_data") is None:
             sampling_params.max_tokens = default_max_tokens(
-                vllm_config, default_sampling_params, len(token_ids)
+                vllm_config, default_sampling_params, len(token_ids), max_output_tokens
             )
         else:
             max_tokens_after_render = True
+    sampling_params.max_tokens = cap_output_tokens(
+        sampling_params.max_tokens, max_output_tokens, sampling_params.min_tokens
+    )
     sampling_params.output_kind = RequestOutputKind.DELTA
 
     cache_salt = envelope.get("cache_salt")
