@@ -3,7 +3,7 @@
 
 This component performs media download, base64 decoding, media decoding and NIXL registration. Today, this is used in the OpenAI preprocessor, to transform multimodal inputs (image_url, video_url, audio_url) into fully decoded data (pixel values, ...) accessible to the backends via NIXL.
 
-Media that cannot be fetched or decoded (an unreachable URL, a timeout, bad base64, an empty `data:` URL, or bytes that are not a valid image or video) is rejected with HTTP 400 and a short reason. The full cause is logged at debug level. A NIXL registration failure is a server fault and returns 500. So are local file-descriptor or memory exhaustion failures from the HTTP client, and host faults during decoding: failing to create the in-memory file the video decoder reads from, FFmpeg running out of memory or file descriptors or reporting an internal bug, and failing to reserve memory for a decoded JPEG within the configured limits. FFmpeg's `EIO` alone does not identify a host fault because the Matroska demuxer also uses it for truncated WebM input.
+Media that cannot be fetched or decoded (an unreachable URL, a timeout, bad base64, an empty `data:` URL, or bytes that are not a valid image or video) is rejected with HTTP 400 and a short reason. The full cause is logged at debug level. A NIXL registration failure is a server fault and returns 500. So are local file-descriptor or memory exhaustion failures from the HTTP client, and host faults during decoding: failing to create the in-memory file the video decoder reads from, FFmpeg running out of memory or file descriptors or reporting an internal bug, and failing to reserve memory for a decoded JPEG or WebP image within the configured limits. FFmpeg's `EIO` alone does not identify a host fault because the Matroska demuxer also uses it for truncated WebM input.
 
 ## URL policy
 
@@ -61,7 +61,7 @@ register_model(
 ## Known Limitations
 
 > [!WARNING]
-> **Incompatible with `Dockerfile.frontend`**: Frontend media decoding, including libjpeg-turbo image decoding, is not supported when using `Dockerfile.frontend`. The standalone frontend image does not include the required NIXL/UCX dependencies or `libturbojpeg` runtime library.
+> **Incompatible with `Dockerfile.frontend`**: Frontend media decoding is not supported when using `Dockerfile.frontend`. The standalone frontend image does not include the required NIXL/UCX dependencies.
 
 > [!WARNING]
 > **Requires GPU node**: The frontend must run on a node with GPU access. During media processing, decoded tensors are written to GPU memory via NIXL, which requires `libcuda.so.1` to be available. Running the frontend on a CPU-only node will fail with something like: `add UCX backend to media-loader NIXL agent: No UCX plugin found`.
@@ -77,14 +77,19 @@ register_model(
 
 ## Image decoding options
 
-### JPEG decoding
-- The frontend uses libjpeg-turbo's TurboJPEG API for JPEG inputs by default. Set `DYN_MM_ENABLE_LIBJPEG=0` on the frontend process to use `image::ImageReader` instead.
-- Dynamo backend runtime images include `libturbojpeg`; custom images must provide `libturbojpeg.so.0` or Dynamo logs a one-time warning and falls back to `image::ImageReader`. The standalone frontend image is excluded as described above. Non-JPEG inputs and JPEGs that TurboJPEG cannot decode also fall back to `image::ImageReader`.
+### Decoders
+- Images decode with `decode_channels` of the [`dynamo-multimodal`](https://github.com/ai-dynamo/frontend-crates/tree/main/multimodal) crate, to the image that Pillow's `Image.open` loads. That is where the image loader of an engine starts, so the worker applies the rest of its loader (the conversion to RGB, the paste of transparency on a background color) to the same image. Workers receive 8-bit pixels as gray, gray with alpha, RGB or RGBA, by the mode that Pillow opens the file in: a palette is RGB; a transparent color (a PNG `tRNS` chunk, the transparent index of a GIF) becomes an alpha channel; a 16-bit gray PNG with alpha is RGBA; a GIF or an 8-bit BMP whose palette is the gray ramp is gray. Where Pillow reads a file otherwise than the file is written, the worker gets Pillow's reading: the last `tRNS` chunk of a palette PNG gives its alpha, before or after the pixel data, and a GIF frame whose own color table is the gray ramp takes the colors of the file's global color table.
+- JPEG decodes with libjpeg-turbo and WebP with libwebp. Both are compiled into the frontend, so the host needs no `libturbojpeg` package. There is no second JPEG decoder: a JPEG that libjpeg-turbo refuses or warns about (a truncated file, for example), or one with more than 500 scans, is rejected with HTTP 400.
+- GIF decodes to the first frame on the canvas that Pillow uses. PNG, BMP, TIFF, ICO, PNM and QOI decode with the `image` crate. A TIFF is turned by its Orientation tag, with or without `apply_exif_orientation`, as Pillow turns it. Every other format is rejected with HTTP 400, including DDS, Radiance HDR, OpenEXR and farbfeld.
+- Three forms that Pillow reads otherwise than they are written, in a way that the crate does not follow, are rejected with HTTP 400, because a worker that loads such a file itself gets an error or other pixels than the file holds: a PNG with a text chunk named `interlace` before its pixel data; a BMP with four bits per pixel whose palette is the gray ramp; and a palette PNG whose last `tRNS` chunk has more entries than the palette and follows the pixel data or another `tRNS` chunk.
+- `DYN_MM_ENABLE_LIBJPEG` no longer selects a JPEG decoder. The frontend accepts the variable, ignores its value, and logs one warning when it is set. Remove it from the frontend's environment.
 
 ### Limits (not overridable at runtime via `media_io_kwargs`)
 - **limits.max_image_width** (uint32, > 0): If the image width exceeds this value, abort the decoding.
 - **limits.max_image_height** (uint32, > 0): If the image height exceeds this value, abort the decoding.
-- **limits.max_alloc** (uint64, > 0): Maximum allowed total allocation (RAM) of the decoder in bytes
+- **limits.max_alloc** (uint64, > 0): Maximum allowed total allocation (RAM) of the decoder in bytes. It bounds the decoded buffer (`width * height * channels`) and the pixel memory of the decode. An animated WebP counts three RGBA canvases (`width * height * 12`), and a CMYK JPEG counts four bytes per pixel.
+
+When the model card sets `apply_exif_orientation`, the width and height limits apply to the image after the turn.
 
 ## Video decoding options
 ### Sampling
