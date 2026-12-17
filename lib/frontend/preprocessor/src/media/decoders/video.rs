@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::{Once, OnceLock};
+use std::sync::Once;
 
 use anyhow::Result;
 use dynamo_multimodal::MmError;
 use dynamo_multimodal::video_decode::{
     RgbConversion, Video, VideoBackend, VideoCodec, VideoCodecs, VideoDecodeLimits,
+    cpu_decoder_unavailable,
 };
 use dynamo_runtime::error::{DynamoError, ErrorType};
 use ndarray::Array4;
@@ -29,14 +30,15 @@ const ACCEPTED_CODECS: VideoCodecs = VideoCodecs::only(&[VideoCodec::Vp8, VideoC
 /// levels per channel (measured against FFmpeg 6.1 on x86-64).
 const RGB_CONVERSION: RgbConversion = RgbConversion::Float;
 
-/// The names `dynamo_multimodal::video_decode` loads libvpx by.
-const LIBVPX_NAMES: [&str; 4] = ["libvpx.so.9", "libvpx.so.8", "libvpx.so.7", "libvpx.so"];
-
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub(crate) struct VideoMetadata {
     pub(crate) source_fps: f64,
     pub(crate) source_duration: f64,
     pub(crate) sampled_timestamps: Vec<f64>,
+    /// The source frame of each sampled frame, in display order from 0, as
+    /// the decoder picked them. For exact routing; not sent to the worker.
+    #[serde(skip)]
+    pub(crate) frame_indices: Vec<u64>,
 }
 
 /// A time in microseconds, as `video-rs` held the sampling targets
@@ -178,29 +180,16 @@ fn decode_limits(max_alloc: u64) -> VideoDecodeLimits {
     limits
 }
 
-/// Whether libvpx can be loaded. The crate loads it at run time and reports
-/// its absence as an unsupported video, which is the host's fault, not the
-/// client's; this tells the two apart. Checked once per process.
-fn libvpx_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        LIBVPX_NAMES.iter().any(|name| {
-            // SAFETY: libvpx runs no code that depends on this process when
-            // it is loaded, and the crate loads the same library to decode.
-            unsafe { libloading::Library::new(name) }.is_ok()
-        })
-    })
-}
-
 /// Warn once, when a model that takes video is loaded, if no video can be
-/// decoded on this host.
+/// decoded on this host: the crate loads its CPU decoder (libvpx) at run time.
 pub(crate) fn warn_if_libvpx_unavailable() {
     static WARNING: Once = Once::new();
-    if !libvpx_available() {
+    if let Some(reason) = cpu_decoder_unavailable() {
         WARNING.call_once(|| {
             tracing::warn!(
-                "frontend video decoding is enabled, but libvpx could not be loaded \
-                 (tried {LIBVPX_NAMES:?}); video requests will fail"
+                %reason,
+                "frontend video decoding is enabled, but the CPU video decoder is \
+                 unavailable; video requests will fail"
             );
         });
     }
@@ -234,15 +223,19 @@ fn video_open_error(error: MmError) -> anyhow::Error {
 }
 
 /// The error for a video that opened and did not decode; see
-/// [`video_open_error`]. A missing libvpx is also a host fault.
-fn video_decode_error(error: MmError, libvpx_available: bool) -> anyhow::Error {
-    match error {
-        MmError::Internal { .. } => host_fault(format!("failed to decode the video: {error}")),
-        MmError::Unsupported { .. } if !libvpx_available => host_fault(format!(
-            "failed to decode the video: libvpx could not be loaded \
-             (tried {LIBVPX_NAMES:?}): {error}"
+/// [`video_open_error`]. The crate reports a host without its CPU decoder as
+/// an unsupported video; `cpu_decoder_unavailable` is its answer to whether
+/// this host is one (`dynamo_multimodal::video_decode::cpu_decoder_unavailable`),
+/// and that is a host fault too.
+fn video_decode_error(error: MmError, cpu_decoder_unavailable: Option<String>) -> anyhow::Error {
+    match (error, cpu_decoder_unavailable) {
+        (error @ MmError::Internal { .. }, _) => {
+            host_fault(format!("failed to decode the video: {error}"))
+        }
+        (error @ MmError::Unsupported { .. }, Some(reason)) => host_fault(format!(
+            "failed to decode the video: the CPU video decoder is unavailable ({reason}): {error}"
         )),
-        error => anyhow::Error::new(error).context("failed to decode the video"),
+        (error, _) => anyhow::Error::new(error).context("failed to decode the video"),
     }
 }
 
@@ -297,14 +290,14 @@ fn decode_video(config: &VideoDecoder, bytes: Vec<u8>) -> Result<DecodedMediaDat
     let (frames, indices) = if config.strict {
         let frames = video
             .decode_with(&indices, None, &limits, RGB_CONVERSION)
-            .map_err(|error| video_decode_error(error, libvpx_available()))?;
+            .map_err(|error| video_decode_error(error, cpu_decoder_unavailable()))?;
         (frames, indices)
     } else {
         // Keeps the frames that decoded. A frame that fails takes the
         // requested frames after it with it, up to the next key frame.
         let kept = video
             .decode_lenient(&indices, None, &limits, RGB_CONVERSION)
-            .map_err(|error| video_decode_error(error, libvpx_available()))?;
+            .map_err(|error| video_decode_error(error, cpu_decoder_unavailable()))?;
         if let Some(error) = &kept.first_failure {
             tracing::debug!(
                 %error,
@@ -329,6 +322,7 @@ fn decode_video(config: &VideoDecoder, bytes: Vec<u8>) -> Result<DecodedMediaDat
         .iter()
         .map(|&index| sample_timestamp(frame_times[index as usize], info.start_time))
         .collect();
+    let frame_indices = indices;
 
     let shape = (num_frames_decoded, frames.height(), frames.width(), 3);
     let array = Array4::from_shape_vec(shape, frames.into_rgb())?;
@@ -337,6 +331,7 @@ fn decode_video(config: &VideoDecoder, bytes: Vec<u8>) -> Result<DecodedMediaDat
         source_fps,
         source_duration,
         sampled_timestamps,
+        frame_indices,
     }));
     Ok(decoded)
 }
@@ -670,36 +665,28 @@ mod tests {
         assert_eq!(metadata.sampled_timestamps, vec![1.5]);
     }
 
+    /// Two 16x16 frames followed by two 32x32 frames. A frame of another
+    /// size than the container declares is not a frame that fails to decode:
+    /// no engine loader returns fewer frames for it. vLLM v0.35.0's loader on
+    /// OpenCV returns four 16x16 frames (the larger ones scaled) and
+    /// torchcodec fails. The crate does not scale, so the decode fails,
+    /// strict or not, as the client's fault.
     #[test]
-    fn test_sample_error_respects_strict_mode() {
-        // Two 16x16 frames followed by two 32x32 frames: the last two are not
-        // the size the container declares, so they fail to decode.
-        let path = format!(
-            "{}/../llm/tests/data/media/dynamic_resolution_4.mp4",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let bytes = std::fs::read(path).unwrap();
-        let decoder = |strict| VideoDecoder {
-            num_frames: Some(4),
-            strict,
-            ..Default::default()
-        };
-
-        let decoded = decoder(false)
-            .decode(EncodedMediaData::from_bytes(bytes.clone()))
-            .unwrap();
-        assert_eq!(decoded.tensor_info.shape, vec![2, 16, 16, 3]);
-        let Some(DecodedMediaMetadata::Video(metadata)) = decoded.tensor_info.metadata else {
-            panic!("missing video metadata");
-        };
-        assert_eq!(metadata.sampled_timestamps, vec![0.0, 0.5]);
-
-        let error = decoder(true)
-            .decode(EncodedMediaData::from_bytes(bytes))
-            .unwrap_err();
-        assert_client_error(&error);
-        let error = format!("{error:#}");
-        assert!(error.contains("failed to decode the video"), "{error}");
+    fn test_resolution_change_fails_the_decode() {
+        let bytes = read_media("dynamic_resolution_4.mp4");
+        for strict in [false, true] {
+            let decoder = VideoDecoder {
+                num_frames: Some(4),
+                strict,
+                ..Default::default()
+            };
+            let error = decoder
+                .decode(EncodedMediaData::from_bytes(bytes.clone()))
+                .unwrap_err();
+            assert_client_error(&error);
+            let error = format!("{error:#}");
+            assert!(error.contains("failed to decode the video"), "{error}");
+        }
     }
 
     #[rstest]
@@ -890,7 +877,7 @@ mod tests {
             "limit_exceeded" => MmError::limit_exceeded("the cause"),
             _ => MmError::invalid_input("the cause"),
         };
-        for classified in [video_open_error(error()), video_decode_error(error(), true)] {
+        for classified in [video_open_error(error()), video_decode_error(error(), None)] {
             let dynamo_error = classified.downcast_ref::<DynamoError>();
             assert_eq!(dynamo_error.is_some(), host_fault, "{kind}: {classified:#}");
             if let Some(dynamo_error) = dynamo_error {
@@ -909,14 +896,18 @@ mod tests {
     #[test]
     fn test_missing_libvpx_is_a_host_fault() {
         let missing = || MmError::unsupported("CPU decoding is not available");
-        let error = video_decode_error(missing(), false);
+        let reason = || Some("libvpx is not installed".to_string());
+        let error = video_decode_error(missing(), reason());
         let dynamo_error = error.downcast_ref::<DynamoError>().expect("host fault");
         assert_eq!(dynamo_error.error_type(), ErrorType::Internal);
-        assert_client_error(&video_decode_error(missing(), true));
+        assert!(format!("{error:#}").contains("libvpx is not installed"));
+        assert_client_error(&video_decode_error(missing(), None));
         assert_client_error(&video_decode_error(
             MmError::invalid_input("malformed"),
-            false,
+            reason(),
         ));
+        // The tests decode, so this host has the decoder.
+        assert_eq!(cpu_decoder_unavailable(), None);
     }
 
     /// Bytes that are no video are the client's fault, strict or not.
@@ -1048,10 +1039,12 @@ mod tests {
         }
     }
 
-    /// Not strict, an MP4 whose media data is cut short gives the frames
-    /// before the cut when its index comes first. Strict, or cut inside the
-    /// index, or with the index after the media data, it is refused as the
-    /// client's fault.
+    /// Not strict, an MP4 whose media data is cut short is the frames that
+    /// arrived whole, when its index comes first: the video is described as
+    /// those six frames, as vLLM v0.35.0's loader on OpenCV lowers its frame
+    /// count to the frames it can read. Strict, or cut inside the index, or
+    /// with the index after the media data, it is refused as the client's
+    /// fault.
     #[test]
     fn test_truncated_mp4_keeps_the_frames_before_the_cut_unless_strict() {
         let sound = read_media(GOP_VIDEO);
@@ -1065,7 +1058,8 @@ mod tests {
             metadata.sampled_timestamps,
             vec![0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
         );
-        assert_eq!((metadata.source_fps, metadata.source_duration), (2.0, 4.0));
+        assert_eq!(metadata.frame_indices, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!((metadata.source_fps, metadata.source_duration), (2.0, 3.0));
         assert_client_error(&decode_all(cut, true).expect_err("strict"));
 
         // Cut inside the `moov` box.

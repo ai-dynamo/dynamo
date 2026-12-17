@@ -173,6 +173,7 @@ impl TryFrom<RdmaMediaDataDescriptor> for DecodedMediaDescriptor {
                 source_fps,
                 source_duration,
                 sampled_timestamps,
+                frame_indices: _,
             })) => Some(WireMediaMetadata::Video(DecodedVideoMetadata {
                 source_fps,
                 source_duration,
@@ -561,6 +562,7 @@ mod tests {
                     source_fps: 23.976,
                     source_duration: 10.5,
                     sampled_timestamps: vec![0.0, 0.1, 5.25],
+                    frame_indices: vec![0, 2, 126],
                 },
             )),
             Some("fedcba9876543210"),
@@ -638,6 +640,7 @@ mod video_tests {
                 source_fps: 24.0,
                 source_duration: 10.0,
                 sampled_timestamps,
+                frame_indices: Vec::new(),
             })),
         }
     }
