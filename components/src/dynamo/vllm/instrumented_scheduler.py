@@ -711,6 +711,10 @@ def recurrent_shadow_range(
 # ---------------------------------------------------------------------------
 
 
+class _BenchPointScheduleMismatch(Exception):
+    """Every attention DP rank must skip the current prefill point."""
+
+
 class _BenchPowerUnavailable(Exception):
     """A power window cannot be measured; ``reason`` goes into the artifact."""
 
@@ -1040,6 +1044,10 @@ class BenchmarkPoint:
     # its rows from an inequality on every request and no shape parameter can
     # reproduce them.
     rows: list[list[int]] | None = None
+
+    @property
+    def can_skip_schedule_mismatch(self) -> bool:
+        return self.point_type == "prefill" and "explicit" not in self.sample_reasons
 
 
 def benchmark_content_point_key(point: dict) -> str:
@@ -1588,7 +1596,7 @@ class _BenchmarkSynchronizer:
             "validation_error": validation_error,
         }
         if self.dp_rank == 0:
-            return self._coordinate(ready)
+            return self._coordinate(ready, allow_skip=point.can_skip_schedule_mismatch)
 
         deadline = time.monotonic() + self.timeout_seconds
         self._socket.send_json(ready)
@@ -2087,6 +2095,12 @@ class _BenchmarkSynchronizer:
                 "attention-DP benchmark synchronization failed: "
                 f"{reply.get('error', reply)}"
             )
+        if (
+            reply.get("type") == "skip"
+            and expected_type == "prepare"
+            and reply.get("benchmark_id") == benchmark_id
+        ):
+            raise _BenchPointScheduleMismatch(reply["reason"])
         if reply.get("type") != expected_type:
             raise RuntimeError(
                 "attention-DP benchmark protocol mismatch: "
@@ -2099,12 +2113,13 @@ class _BenchmarkSynchronizer:
             )
         return reply
 
-    def _coordinate(self, local_ready: dict) -> str:
+    def _coordinate(self, local_ready: dict, *, allow_skip: bool) -> str:
         expected_id = local_ready["benchmark_id"]
         expected_digest = local_ready["point_digest"]
         expected_summary = local_ready["output_summary"]
         identities: dict[int, bytes] = {}
         validation_errors = []
+        protocol_errors = []
         if local_ready.get("validation_error"):
             validation_errors.append(f"rank 0: {local_ready['validation_error']}")
         deadline = time.monotonic() + self.timeout_seconds
@@ -2148,13 +2163,13 @@ class _BenchmarkSynchronizer:
                         f"attention-DP benchmark identity mismatch for rank {rank}"
                     )
                 if message.get("benchmark_id") != expected_id:
-                    validation_errors.append(
+                    protocol_errors.append(
                         "attention-DP benchmark id mismatch: "
                         f"rank0={expected_id} rank{rank}="
                         f"{message.get('benchmark_id')}"
                     )
                 if message.get("point_digest") != expected_digest:
-                    validation_errors.append(
+                    protocol_errors.append(
                         "attention-DP benchmark point mismatch for "
                         f"benchmark_id={expected_id} on rank {rank}"
                     )
@@ -2172,10 +2187,20 @@ class _BenchmarkSynchronizer:
             self._notify_error(self._all_follower_identities(), str(error))
             raise
 
-        if validation_errors:
-            validation_message = "; ".join(validation_errors)
-            self._notify_error(identities.values(), validation_message)
-            raise RuntimeError(validation_message)
+        if protocol_errors or validation_errors:
+            reason = "; ".join(protocol_errors + validation_errors)
+            if protocol_errors or not allow_skip:
+                self._notify_error(identities.values(), reason)
+                raise RuntimeError(reason)
+            try:
+                self._send_to_all(
+                    identities,
+                    {"type": "skip", "benchmark_id": expected_id, "reason": reason},
+                )
+            except Exception as error:
+                self._notify_error(self._all_follower_identities(), str(error))
+                raise
+            raise _BenchPointScheduleMismatch(reason)
 
         assert self._run_id is not None
         try:
@@ -3215,9 +3240,13 @@ class InstrumentedScheduler(AsyncScheduler):
         self, scheduled: ScheduledRequestMetrics
     ) -> bool:
         point = getattr(self, "_bench_current_point", None)
-        if point is None or self._bench_power_window is not None:
-            # Power-window iterations are never FPM samples: they stay out of
-            # the point's latency and of measured_iteration_seconds.
+        if (
+            point is None
+            or self._bench_power_window is not None
+            or self._bench_prefill_schedule_mismatch
+        ):
+            # Power repeats and rejected schedules stay out of the point's
+            # latency and measured_iteration_seconds.
             return False
         if point.point_type == "prefill":
             return scheduled.num_prefill_requests > 0
@@ -4398,15 +4427,36 @@ class InstrumentedScheduler(AsyncScheduler):
                 )
                 for prompt_len in seed_prompt_lengths
             )
-            required_blocks = max(required_blocks, seed_required_blocks)
+            # Admitting one request can evict another request's seed. Keep
+            # space for the seeds, new blocks, and per-request allocator overhead.
+            new_blocks = sum(
+                self._bench_prefill_blocks_per_req(
+                    prompt_len, kv_read_tokens, count_new_blocks=True
+                )
+                for prompt_len, kv_read_tokens in zip(
+                    prompt_lengths, kv_read_lengths, strict=True
+                )
+            )
+            coordinator = getattr(
+                getattr(self, "kv_cache_manager", None), "coordinator", None
+            )
+            group_count = len(getattr(coordinator, "single_type_managers", ())) or 1
+            # Allow one extra block per group and one for the request's tail.
+            reserve = batch_size * (group_count + 1)
+            required_blocks = max(
+                required_blocks, seed_required_blocks + new_blocks + reserve
+            )
         return required_blocks <= self._bench_grid_usable_blocks(batch_size)
 
-    def _bench_prefill_blocks_per_req(self, isl: int, kv_read_tokens: int) -> int:
+    def _bench_prefill_blocks_per_req(
+        self, isl: int, kv_read_tokens: int, *, count_new_blocks: bool = False
+    ) -> int:
         tokens_with_lookahead = isl + getattr(self, "num_lookahead_tokens", 0)
         return self._bench_blocks_per_req(
             tokens_with_lookahead,
             has_cache_hit=kv_read_tokens > 0,
             apply_admission_cap=True,
+            cached_tokens=kv_read_tokens if count_new_blocks else 0,
         )
 
     def _bench_blocks_per_req(
@@ -4416,8 +4466,13 @@ class InstrumentedScheduler(AsyncScheduler):
         has_cache_hit: bool = False,
         apply_admission_cap: bool = False,
         resident_chain: bool = False,
+        cached_tokens: int = 0,
     ) -> int:
         """Predict the shared-pool block footprint of one request.
+
+        When ``cached_tokens`` is set, count the blocks added beyond the hit.
+        Only whole cached blocks are shared. Keep the bound for windowed caches
+        and recurrent state.
 
         ``resident_chain``: a prefilled kvwarm chain that stays resident and keeps
         growing across stages holds TWO Mamba 'align' state blocks per group (current +
@@ -4455,6 +4510,8 @@ class InstrumentedScheduler(AsyncScheduler):
                 # and expose their peak per-request reservation through this
                 # same cap used by vLLM's full-sequence admission check.
                 blocks = min(blocks, admission_cap)
+            elif cached_tokens:
+                blocks = max(0, blocks - cached_tokens // block_size)
 
             mamba_cache_mode = _kv_manager_mamba_cache_mode(manager)
             speculative_blocks = getattr(manager, "num_speculative_blocks", 0)
@@ -4480,7 +4537,10 @@ class InstrumentedScheduler(AsyncScheduler):
             # Hybrid layouts allocate independently from one shared physical
             # block pool for every KV-cache group.
             return sum(manager_blocks)
-        return math.ceil(num_tokens / self.block_size)
+        return max(
+            0,
+            math.ceil(num_tokens / self.block_size) - cached_tokens // self.block_size,
+        )
 
     def _bench_available_blocks(self) -> int:
         kv_cache_manager = getattr(self, "kv_cache_manager", None)
@@ -5505,14 +5565,22 @@ class InstrumentedScheduler(AsyncScheduler):
                 )
                 window.failure = "window_shape_mismatch"
             return
-        if self._bench_synchronizer is not None:
-            self._bench_run_id = self._bench_synchronizer.synchronize(
-                point,
-                output_summary,
-                validation_error,
-            )
-        elif validation_error is not None:
-            raise RuntimeError(validation_error)
+        try:
+            if self._bench_synchronizer is not None:
+                self._bench_run_id = self._bench_synchronizer.synchronize(
+                    point, output_summary, validation_error
+                )
+            elif validation_error is not None:
+                if not point.can_skip_schedule_mismatch:
+                    raise RuntimeError(validation_error)
+                raise _BenchPointScheduleMismatch(validation_error)
+        except _BenchPointScheduleMismatch as error:
+            # Return the output vLLM already scheduled. The next scheduler
+            # pass aborts its requests and waits for deferred block frees.
+            logger.warning("Skipping benchmark prefill point: %s", error)
+            self._bench_sync_pending = False
+            self._bench_prefill_schedule_mismatch = True
+            return
         self._bench_sync_pending = False
         self._bench_point_deadline = (
             time.monotonic() + self._bench_point_result_timeout_seconds
@@ -6058,6 +6126,19 @@ class InstrumentedScheduler(AsyncScheduler):
         return True
 
     def _bench_step_prefill(self) -> SchedulerOutput | None:
+        if self._bench_prefill_schedule_mismatch:
+            point = self._bench_current_point
+            if point is not None:
+                self._bench_skip_point(point, "prefill_schedule_mismatch")
+                self._bench_current_point = None
+                self._bench_point_deadline = 0.0
+                self._bench_cleanup_requests()
+                self._bench_drain_pending = True
+                return None
+            if self._bench_frees_pending():
+                return None
+            self._bench_prefill_schedule_mismatch = False
+
         if self._bench_drain_if_pending():
             pass  # fall through to inject next point
 
@@ -6263,6 +6344,7 @@ class InstrumentedScheduler(AsyncScheduler):
     _bench_realseed_stage: str = "warm"
     _bench_realseed_staged: bool = False
     _bench_realseed_retried: bool = False
+    _bench_prefill_schedule_mismatch: bool = False
 
     def _kvwarm_flag_on(self) -> bool:
         """KV warm-up master switch (``DYN_BENCH_KV_WARMUP``, default on)."""
