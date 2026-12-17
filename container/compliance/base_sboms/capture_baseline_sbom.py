@@ -30,7 +30,7 @@ Steps performed:
      baseline_image's full layer list. If not, fail loudly — the engineer
      said "this is built on X" but the bytes say otherwise.
   4. syft scan the baseline only. Apply slim filter
-      (drop properties/hashes/dependencies; keep evidence). Hard cap 5 MB.
+      (drop properties/hashes/dependencies; keep evidence). Hard cap 10 MB.
      Write to base_sboms/<short>@<digest8>.cdx.json if not already
      present at the recorded digest.
   5. syft scan the from_image (in memory; not persisted). Compute
@@ -98,8 +98,10 @@ _CORPUS_DIR = Path(__file__).resolve().parent
 _MANIFEST_PATH = _CORPUS_DIR / "manifest.json"
 _POLICY_PATH = _CORPUS_DIR.parent / "policy" / "licenses.toml"
 _SIZE_CAP_BYTES = (
-    5 * 1024 * 1024
-)  # 5 MB cap for large XPU baselines; keep aligned with CI artifact constraints
+    10 * 1024 * 1024
+)  # 10 MB cap for large XPU baselines; keep aligned with CI artifact constraints.
+# Was 5 MB; lmsysorg/sglang:v1.0.0-xpu slims to 7.97 MB (15,653 Boost headers and
+# 5,807 icon files the v0.5.23-xpu image did not have).
 _DEFAULT_FROM_SBOM_CACHE_DIR = (
     Path(os.environ.get("TMPDIR", "/tmp")) / "dynamo-compliance-syft-cache"
 )
@@ -817,9 +819,10 @@ def capture(
     size = len(payload_bytes)
     if size > _SIZE_CAP_BYTES:
         logger.error(
-            "Slim SBOM exceeds 5 MB cap (%.2f MB). "
+            "Slim SBOM exceeds %d MB cap (%.2f MB). "
             "Per-ecosystem split is supported by the schema but not yet "
             "implemented in this tool -- file a follow-up.",
+            _SIZE_CAP_BYTES // (1024 * 1024),
             size / (1024 * 1024),
         )
         return 1
