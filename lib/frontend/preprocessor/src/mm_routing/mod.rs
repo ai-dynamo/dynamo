@@ -48,6 +48,23 @@ pub(crate) enum QwenVideoRunlessBoundaryHash {
     TokensOnly,
 }
 
+/// Which frontend-decoded clips a vLLM worker lets the Transformers video
+/// processor sample (`do_sample_frames` in the metadata that the worker hands
+/// vLLM with the frames).
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum QwenVideoFrameSampling {
+    /// None: the processor takes the frames that the frontend kept. A worker
+    /// that does not name a rule does this.
+    #[default]
+    Never,
+    /// A clip of which the frontend kept every frame, as vLLM's own video
+    /// loader sets the flag (`len(frames_indices) == total_num_frames` in
+    /// `VideoLoader.create_hf_metadata`). The processor keeps the frames of
+    /// its own rule; of any other clip it takes the frames as they are.
+    CompleteClips,
+}
+
 /// Engine-independent Qwen video prompt-expansion behavior used internally.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct QwenVideoProcessorContract {
@@ -55,6 +72,7 @@ pub(crate) struct QwenVideoProcessorContract {
     pub resize_mode: QwenVideoResizeMode,
     pub runless_boundary_hash: QwenVideoRunlessBoundaryHash,
     pub sglang_preprocess: Option<SglangQwenVideoPreprocessContract>,
+    pub frame_sampling: QwenVideoFrameSampling,
 }
 
 /// Qwen video contract accepted only under the vLLM runtime key.
@@ -66,6 +84,10 @@ pub(crate) struct VllmQwenVideoProcessorContract {
     runless_boundary_hash: Option<QwenVideoRunlessBoundaryHash>,
     #[serde(default)]
     sglang_preprocess: Option<SglangQwenVideoPreprocessContract>,
+    /// A worker that predates the field does not hold it, and never lets the
+    /// processor sample.
+    #[serde(default)]
+    frame_sampling: QwenVideoFrameSampling,
 }
 
 impl TryFrom<VllmQwenVideoProcessorContract> for QwenVideoProcessorContract {
@@ -88,6 +110,7 @@ impl TryFrom<VllmQwenVideoProcessorContract> for QwenVideoProcessorContract {
             resize_mode: contract.resize_mode,
             runless_boundary_hash: QwenVideoRunlessBoundaryHash::MmMetadata,
             sglang_preprocess: None,
+            frame_sampling: contract.frame_sampling,
         })
     }
 }
@@ -114,6 +137,8 @@ impl TryFrom<SglangQwenVideoProcessorContract> for QwenVideoProcessorContract {
             resize_mode: contract.resize_mode,
             runless_boundary_hash: contract.runless_boundary_hash,
             sglang_preprocess: Some(contract.sglang_preprocess),
+            // SGLang's sampling of the frames is `sglang_preprocess`.
+            frame_sampling: QwenVideoFrameSampling::Never,
         })
     }
 }
@@ -163,6 +188,9 @@ pub(crate) struct VideoRoutingInput<'a> {
     /// The source frame of each sampled frame, in display order from 0, as
     /// the decoder picked them and as the worker is told.
     pub frame_indices: &'a [u64],
+    /// How many frames the clip has, as the worker is told. It equals
+    /// `frame_count` when the decoder kept every frame.
+    pub total_frames: u64,
 }
 
 impl<'a> VideoRoutingInput<'a> {
@@ -355,6 +383,7 @@ mod tests {
             height: 32,
             source_fps: 2.0,
             frame_indices,
+            total_frames: 10,
         };
         assert_eq!(
             input(&[0, 3, 3, 9], 4).frame_indices().unwrap(),
@@ -403,8 +432,35 @@ mod tests {
                     min_frames: 4,
                     max_frames: 768,
                 }),
+                frame_sampling: QwenVideoFrameSampling::Never,
             }
         );
+    }
+
+    /// A vLLM worker names its frame sampling in the contract. One that
+    /// predates the field never lets the processor sample.
+    #[test]
+    fn parses_frame_sampling_of_vllm_qwen_contract() {
+        let contract = |json: &str| {
+            serde_json::from_str::<VllmQwenVideoProcessorContract>(json)
+                .map_err(anyhow::Error::from)
+                .and_then(QwenVideoProcessorContract::try_from)
+        };
+        let older =
+            r#"{"placeholder_target": "bare_video_token", "resize_mode": "round_ties_even"}"#;
+        assert_eq!(
+            contract(older).unwrap().frame_sampling,
+            QwenVideoFrameSampling::Never
+        );
+        let named = older.replace('}', r#", "frame_sampling": "complete_clips"}"#);
+        assert_eq!(
+            contract(&named).unwrap().frame_sampling,
+            QwenVideoFrameSampling::CompleteClips
+        );
+        // A rule that this frontend does not know is no contract: exact video
+        // routing stays off for that worker.
+        let unknown = older.replace('}', r#", "frame_sampling": "every_clip"}"#);
+        assert!(contract(&unknown).is_err());
     }
 
     #[test]
