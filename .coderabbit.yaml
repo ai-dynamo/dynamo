@@ -51,5 +51,7 @@ knowledge_base:
         applyTo: "**/*.{rs,py,go}, docs/fern/pages/reference/observability/*.mdx"
       - files: ".ai/metrics-review.md"
         applyTo: "**/*.{rs,py,go}, docs/fern/pages/reference/observability/*.mdx"
+      - files: ".github/review-prompts/ci-workflows.md"
+        applyTo: ".github/workflows/**"
 chat:
   auto_reply: true

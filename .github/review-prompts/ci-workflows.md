@@ -25,6 +25,8 @@ This checklist is an advisory pilot. Apply a concern only where the change makes
    `!cancelled() && !failure()` or a bare `always()`, because `skipped` is neither a failure nor a
    cancellation. If the job uses upstream outputs, it then runs with empty inputs. Check that
    such jobs test `needs.<job>.result == 'success'` where they depend on the upstream result.
+   Flag a change that removes an existing `result == 'success'` gate and keeps only
+   `!cancelled() && !failure()`.
 
 3. A `skipped` check run counts as passing for a required status check with the same name. Flag
    a new trigger or workflow that emits a skipped run sharing a required check's name, because
@@ -40,8 +42,8 @@ This checklist is an advisory pilot. Apply a concern only where the change makes
 5. Flag duplicate runs: a new trigger that starts the same jobs a second time for one event, such
    as `push` together with `pull_request` on the same branch, or a `create:` trigger beside an
    existing one. Flag a new workflow, or a newly expensive one, without a `concurrency:` group
-   that cancels superseded runs, and a job whose bare `always()` keeps it running after its run
-   is cancelled.
+   that cancels superseded runs, and a job other than a required-status aggregator whose bare
+   `always()` keeps it running after its run is cancelled.
 
 ## Reporting findings
 

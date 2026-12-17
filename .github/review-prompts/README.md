@@ -69,11 +69,11 @@ author can answer, such as a metric's reader, separate from defects.
 ## CI workflow review prompt
 
 The [CI workflow](ci-workflows.md) prompt is an advisory pilot for changes under
-`.github/workflows/`. The CodeRabbit `path_instructions` in `.coderabbit.yaml` load it
-only for files matching `.github/workflows/**`; it is not in the `knowledge_base`
-patterns, so other pull requests do not load it. The external review bot's routing is
-configured outside this repository. The concerns come from merged CI fixes rather than
-from review comments: a `skipped` check run passing a required check
+`.github/workflows/`. In `.coderabbit.yaml`, a `path_instructions` entry and a
+`knowledge_base` entry with `applyTo` load it only for files matching
+`.github/workflows/**`, so other pull requests do not load it. The external review bot's
+routing is configured outside this repository. The concerns come from merged CI fixes
+rather than from review comments: a `skipped` check run passing a required check
 ([#20368](https://github.com/ai-dynamo/dynamo/pull/20368)), deploy jobs running after a
 skipped upstream job ([#15394](https://github.com/ai-dynamo/dynamo/pull/15394)), and
 superseded docs runs that a missing `concurrency:` group let finish
