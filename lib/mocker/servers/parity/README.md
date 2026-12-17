@@ -20,6 +20,7 @@ results:
 | Abort, overlong prompt, recovery | Error type, and that the next request succeeds |
 | KV events (vLLM, SGLang) | A stored prompt reaches a router index |
 | Prefill handoff (vLLM, TensorRT-LLM) | Handoff fields and their types |
+| Prompt over `max_num_tokens` (TensorRT-LLM) | Error type, for aggregated and context-only requests |
 
 Token values, logprob values and timing are not compared.
 
