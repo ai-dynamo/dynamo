@@ -221,30 +221,6 @@ pub fn is_policy_rejection(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Restore policy classification when reqwest hides a redirect cause.
-#[cfg(feature = "mm-routing")]
-pub(crate) fn map_fetch_error(error: anyhow::Error) -> anyhow::Error {
-    if is_policy_rejection(&error) {
-        return error;
-    }
-
-    let is_redirect_failure = error.chain().any(|cause| {
-        cause
-            .downcast_ref::<reqwest::Error>()
-            .is_some_and(reqwest::Error::is_redirect)
-    });
-    if is_redirect_failure {
-        // reqwest also uses this category for malformed redirects, so do
-        // not claim that policy validation was necessarily the cause.
-        return policy_rejection(format!(
-            "Media URL redirect was not followed (blocked destination, \
-             redirect limit, or invalid redirect): {error}"
-        ))
-        .into();
-    }
-    error
-}
-
 const REMOTE_URLS_DISABLED: &str = "Remote media URLs are disabled (DYN_MM_ALLOW_REMOTE_URLS=0); \
      send the media inline as a data: URL instead";
 
@@ -384,6 +360,36 @@ impl MediaFetchClient {
         check_remote_urls(self.allow_remote_urls, url)?;
         self.fetcher
             .fetch(url.as_str().to_owned())
+            .await
+            .map_err(fetch_error)
+    }
+
+    /// Fetch at most the first `len` bytes of the `http(s)` resource at
+    /// `url`, with a `Range: bytes=0-{len - 1}` request under the same policy
+    /// as [`fetch`](Self::fetch).
+    ///
+    /// `partial` in the result tells whether the server honored the range
+    /// (HTTP 206). If it did not, or sent more than the range, `bytes` still
+    /// holds no more than `len` bytes and the rest is not downloaded.
+    ///
+    /// `timeout` replaces the configured timeout for this call, DNS lookup
+    /// included. `None` keeps the configured one.
+    ///
+    /// # Errors
+    ///
+    /// As [`fetch`](Self::fetch). Also the crate's error for a `data:` URL,
+    /// for a `len` of 0, and for a 206 whose `Content-Range` does not start
+    /// at byte 0.
+    #[cfg(feature = "mm-routing")]
+    pub(crate) async fn fetch_prefix(
+        &self,
+        url: &url::Url,
+        len: usize,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<dynamo_multimodal::fetch::FetchedPrefix> {
+        check_remote_urls(self.allow_remote_urls, url)?;
+        self.fetcher
+            .fetch_prefix(url.as_str(), len, timeout)
             .await
             .map_err(fetch_error)
     }
