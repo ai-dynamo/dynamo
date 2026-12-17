@@ -431,7 +431,7 @@ RUN --mount=type=bind,from=wheel_builder,source=/usr/local/,target=/tmp/usr/loca
 # Copy the LGPL ffmpeg from wheel_builder: versioned shared libs (libav*.so*,
 # libsw*.so*) + the LGPL CLI binary that imageio/diffusers target via
 # IMAGEIO_FFMPEG_EXE, plus the LGPL ffprobe that `vllm-rs` video decode needs (the
-# codec purge removed the distro one). This is not gated by enable_media_ffmpeg:
+# codec purge removed the distro one). This is not gated by enable_media_video:
 # that flag only selects the frontend's video decoder, which links none of
 # these libraries, and the omni video-export path needs the CLI in every build.
 # The FFmpeg headers and pkg-config files are not copied: only the frontend's

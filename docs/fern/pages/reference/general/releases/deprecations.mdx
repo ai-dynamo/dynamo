@@ -65,6 +65,10 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
   > **Migrate:** If a deployment needs the exact pixels of the engine's loader for a video of odd height, re-encode it to an even height, for example with the FFmpeg filter `scale=iw:trunc(ih/2)*2`, or send it to a worker that does not use frontend decoding. Do not set `strict` for videos whose container counts more frames than the video has.
 
+<span className="dynref-badge dynref-badge--amber">Deprecated</span> **The Cargo feature `media-ffmpeg` is renamed `media-video`.** The feature builds frontend video decoding into `dynamo-preprocessor`, `dynamo-llm`, and the Python bindings. The frontend decodes video with the `dynamo-multimodal` crate and libvpx, so the feature links no FFmpeg. `media-ffmpeg` still works as an alias that builds the same code; Cargo cannot warn about a feature name, so no warning is printed. The container build argument `ENABLE_MEDIA_FFMPEG` and the `enable_media_ffmpeg` key of `container/context.yaml` are renamed `ENABLE_MEDIA_VIDEO` and `enable_media_video`; the old build argument still takes effect when a build passes it, and the old key is not read. The runtime images no longer install the `libturbojpeg` package or ship the FFmpeg headers and pkg-config files. They still ship the in-tree FFmpeg CLI for video output.
+
+  > **Migrate:** Build with `--features media-video`, and pass `ENABLE_MEDIA_VIDEO` to image builds. A build with this feature needs no FFmpeg development libraries. A custom image that decodes video in the frontend must provide `libvpx.so.9` at run time; without it, video requests fail with HTTP 500.
+
 <a id="v180"></a>
 
 ## v1.8.0 - Upcoming

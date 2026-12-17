@@ -31,7 +31,7 @@ ENV CARGO_TARGET_DIR=/opt/dynamo/target
 # media-video) links no video library: the dynamo-multimodal crate loads
 # libvpx.so.9 (or .8, .7) at run time to decode VP8 and VP9, and without it
 # every video request fails with HTTP 500. The wheel of this image has the
-# feature only when ENABLE_MEDIA_FFMPEG=true, but the image also rebuilds and
+# feature only when ENABLE_MEDIA_VIDEO=true, but the image also rebuilds and
 # tests the Rust crates, where the feature can be on.
 # No FFmpeg file is copied: this image has no ffmpeg CLI, and the headers,
 # libraries and pkg-config files that used to be copied here served only the
