@@ -205,9 +205,13 @@ Use these endpoints with a Python TensorRT-LLM LLM worker
 mode. Diffusion workers and the experimental Rust sidecar have no runtime
 profiling endpoints.
 
-Set `DYN_SYSTEM_PORT=9090` when launching the worker. For a TensorRT-LLM
-`1.4.0rc5` IPC proxy worker, also set `TRTLLM_PROXY_BATCH_REQUESTS=1` at launch.
-Use `POST` to start and stop profiling on the system port.
+Set `DYN_SYSTEM_PORT=9090` when launching the worker, and leave
+`TLLM_PROFILE_START_STOP` unset (static and runtime profiling schedules are
+mutually exclusive). For classic TensorRT-LLM IPC proxy workers, also set
+`TRTLLM_PROXY_BATCH_REQUESTS=1` at launch unless a single-owner request sender
+or the dedicated proto admin channel is configured. Use `POST` to start and
+stop profiling on the system port. On `1.4.0rc5`, omit `num_steps` and stop
+profiling manually with `/engine/control/stop_profile`.
 
 TensorRT-LLM `1.4.0rc5` creates `output_dir` only on the leader rank. If ranks
 run on multiple nodes or in separate working directories, use a shared path

@@ -14,12 +14,14 @@
 # limitations under the License.
 
 import asyncio
+import contextvars
 import dataclasses
 import functools
 import inspect
 import logging
 import os
 import re
+import threading
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
@@ -75,7 +77,7 @@ from dynamo.trtllm.conversation_affinity import (
     conversation_params_for,
     engine_conversation_affinity_enabled,
 )
-from dynamo.trtllm.engine import TensorRTLLMEngine
+from dynamo.trtllm.engine import STATIC_PROFILE_SCHEDULE_ENV, TensorRTLLMEngine
 from dynamo.trtllm.engine_monitor import exit_worker_on_fatal_error
 from dynamo.trtllm.errors import (
     guided_decoding_error_to_invalid_argument,
@@ -125,18 +127,47 @@ _PROFILE_PARAMETERS = frozenset(
     }
 )
 _PROFILE_ACTIVITIES = frozenset({"CPU", "GPU", "CUDA", "MEM", "CUDA_PROFILER"})
+_MAX_PROFILE_TRACE_BASENAME_BYTES = 240
+_PROFILE_TRACE_BASENAME_TEMPLATE = (
+    "{prefix}-trtllm-trace-0000000000-00000000-rank-2147483647.json"
+)
 
 
 class _ProfileUnavailable(RuntimeError):
     """The worker cannot safely run the requested profiling control."""
 
 
-def _check_profile_executor_support(llm, method_name: str) -> None:
+class _ProfileConflict(RuntimeError):
+    """The requested profiling control conflicts with current worker state."""
+
+
+def _is_ipc_proxy_executor(executor) -> bool:
+    return getattr(executor, "request_queue", None) is not None
+
+
+def _uses_proto_admin_channel(executor) -> bool:
+    return getattr(executor, "_proto_admin_client", None) is not None
+
+
+def _resolve_static_profile_schedule(engine) -> bool:
+    engine_flag = getattr(engine, "static_profile_schedule_configured", None)
+    if isinstance(engine_flag, bool):
+        return engine_flag
+    return bool(os.environ.get(STATIC_PROFILE_SCHEDULE_ENV))
+
+
+def _check_profile_executor_support(
+    llm, method_name: str, *, static_profile_schedule: bool
+) -> None:
+    if static_profile_schedule:
+        raise _ProfileConflict(
+            f"Runtime profiling controls are disabled when {STATIC_PROFILE_SCHEDULE_ENV} "
+            "is set; static and runtime profiling schedules are mutually exclusive."
+        )
     executor = getattr(llm, "_executor", None)
-    if executor is None:
-        return
     if (
-        GenerationExecutor is not None
+        executor is not None
+        and GenerationExecutor is not None
         and isinstance(executor, GenerationExecutor)
         and getattr(type(executor), method_name, None)
         is getattr(GenerationExecutor, method_name, None)
@@ -145,12 +176,18 @@ def _check_profile_executor_support(llm, method_name: str) -> None:
             f"Runtime profiling is not supported on {type(executor).__name__} "
             "in the installed TensorRT-LLM version"
         )
-    if getattr(executor, "request_queue", None) is not None:
-        if getattr(executor, "_profile_control_executor", None) is None:
+    if executor is not None and _is_ipc_proxy_executor(executor):
+        if (
+            getattr(executor, "_profile_control_executor", None) is None
+            or getattr(executor, "_frontend_id", 0) != 0
+        ):
             raise _ProfileUnavailable(
                 "Runtime profiling is unavailable on this attached TensorRT-LLM IPC proxy."
             )
-        if getattr(executor, "_request_sender", None) is None:
+        if (
+            not _uses_proto_admin_channel(executor)
+            and getattr(executor, "_request_sender", None) is None
+        ):
             raise _ProfileUnavailable(
                 "Runtime profiling on the TensorRT-LLM IPC proxy requires a single-owner "
                 "request sender. Launch the worker with TRTLLM_PROXY_BATCH_REQUESTS=1 "
@@ -161,6 +198,20 @@ def _check_profile_executor_support(llm, method_name: str) -> None:
 def _backend_confirms_stop_completion() -> bool:
     # Older builds do not expose this marker for all-rank flush confirmation.
     return hasattr(trtllm_request, "PROFILE_STOP_TIMEOUT")
+
+
+def _backend_supports_bounded_captures() -> bool:
+    # Builds with PROFILE_STOP_TIMEOUT retire stale num_steps stop markers on
+    # early stop and guard pending-start claims against deferred stop echoes.
+    return _backend_confirms_stop_completion()
+
+
+def _backend_confirms_start_ack(llm) -> bool:
+    executor = getattr(llm, "_executor", None)
+    if not _is_ipc_proxy_executor(executor) or _uses_proto_admin_channel(executor):
+        return True
+    # Older IPC proxy builds log a warning and return normally on start ack timeout.
+    return hasattr(trtllm_request, "PROFILE_START_TIMEOUT")
 
 
 def _profile_error(http_status: int, message: str) -> tuple[int, dict]:
@@ -179,15 +230,25 @@ def _profile_backend_error(exc: Exception, *, stopping: bool) -> tuple[int, dict
     if RPCError is not None and isinstance(exc, RPCError) and exc.cause is not None:
         error = exc.cause
     message = str(error)
-    if stopping:
-        timeout_message = getattr(trtllm_request, "PROFILE_STOP_TIMEOUT", None)
-        if (
-            isinstance(error, TimeoutError)
-            or (RPCTimeout is not None and isinstance(error, RPCTimeout))
-            or message == timeout_message
-        ):
-            return _profile_error(504, message)
-    else:
+    timeout_message = getattr(
+        trtllm_request,
+        "PROFILE_STOP_TIMEOUT" if stopping else "PROFILE_START_TIMEOUT",
+        None,
+    )
+    if (
+        isinstance(error, TimeoutError)
+        or (RPCTimeout is not None and isinstance(error, RPCTimeout))
+        or (
+            isinstance(error, RuntimeError)
+            and isinstance(timeout_message, str)
+            and bool(timeout_message)
+            and message.startswith(timeout_message)
+        )
+    ):
+        return _profile_error(504, message)
+    if isinstance(error, NotImplementedError):
+        return _profile_error(503, message)
+    if not stopping:
         if isinstance(error, RuntimeError) and message.startswith(
             ("Profiling is already in progress", "Profiling already in progress")
         ):
@@ -237,16 +298,26 @@ def _validate_profile_parameters(kwargs: dict) -> None:
             raise ValueError(f"{name} must be a boolean")
 
     prefix = kwargs.get("profile_prefix")
-    if prefix is not None and (
-        not isinstance(prefix, str)
-        or not prefix
-        or any(fragment in prefix for fragment in ("/", "\\", "..", "\0"))
-        or len(prefix.encode("utf-8")) > 200
-    ):
-        raise ValueError(
-            "profile_prefix must be a non-empty string of at most 200 UTF-8 bytes "
-            "without '/', '\\', '..', or NUL"
-        )
+    if prefix is not None:
+        backend_validator = getattr(trtllm_request, "validate_profile_prefix", None)
+        if callable(backend_validator):
+            backend_validator(prefix)
+        elif (
+            not isinstance(prefix, str)
+            or not prefix
+            or any(fragment in prefix for fragment in ("/", "\\", "..", "\0"))
+        ):
+            raise ValueError(
+                "profile_prefix must be a non-empty string without '/', '\\', '..', or NUL"
+            )
+        elif (
+            len(_PROFILE_TRACE_BASENAME_TEMPLATE.format(prefix=prefix).encode("utf-8"))
+            > _MAX_PROFILE_TRACE_BASENAME_BYTES
+        ):
+            raise ValueError(
+                f"profile_prefix must keep the trace basename within "
+                f"{_MAX_PROFILE_TRACE_BASENAME_BYTES} UTF-8 bytes"
+            )
 
 
 @functools.lru_cache(maxsize=1)
@@ -522,6 +593,8 @@ class HandlerBase(BaseGenerativeHandler):
         self._pause_controller = TRTLLMEnginePauseController(config.engine)
         self._reject_new_requests = False
         self._engine_death_shutdown: Optional[asyncio.Task] = None
+        # Runtime profiling control state
+        self._init_profile_control_state()
 
     def check_error(self, result: dict) -> bool:
         """
@@ -655,6 +728,74 @@ class HandlerBase(BaseGenerativeHandler):
                 logger.error("resume_memory_occupation failed: %s", exc)
                 return {"status": "error", "message": str(exc)}
 
+    def _init_profile_control_state(self) -> None:
+        self._profile_control_state_lock = threading.Lock()
+        self._profile_control_in_flight = False
+        self._profile_unbounded_active = False
+        self._static_profile_schedule_configured = _resolve_static_profile_schedule(
+            self.engine
+        )
+
+    def _has_static_profile_schedule(self) -> bool:
+        engine_flag = getattr(self.engine, "static_profile_schedule_configured", None)
+        if isinstance(engine_flag, bool):
+            return engine_flag
+        return self._static_profile_schedule_configured
+
+    async def _run_profile_control(self, fn):
+        """Run a synchronous profiling control call off the event loop.
+
+        Rejects overlapping control calls on the same worker with 409 and keeps
+        the in-flight guard active until the synchronous backend call finishes,
+        even if the HTTP caller disconnects, the outer executor cancels a queued
+        future before execution, or outer thread-pool submission fails after
+        queuing the work item.
+        """
+        with self._profile_control_state_lock:
+            if self._profile_control_in_flight:
+                raise _ProfileConflict(
+                    "Another profiling control operation is already in progress"
+                )
+            self._profile_control_in_flight = True
+
+        call_state = {"status": "queued"}
+
+        def _abort_if_queued() -> None:
+            with self._profile_control_state_lock:
+                if call_state["status"] == "queued":
+                    call_state["status"] = "aborted"
+                    self._profile_control_in_flight = False
+
+        def _run_and_release():
+            with self._profile_control_state_lock:
+                if call_state["status"] != "queued":
+                    return None
+                call_state["status"] = "running"
+            try:
+                return fn()
+            finally:
+                with self._profile_control_state_lock:
+                    call_state["status"] = "done"
+                    self._profile_control_in_flight = False
+
+        loop = asyncio.get_running_loop()
+        ctx = contextvars.copy_context()
+        try:
+            fut = loop.run_in_executor(None, ctx.run, _run_and_release)
+        except BaseException:
+            _abort_if_queued()
+            raise
+
+        # Release the guard if the executor cancels/fails a still-queued future,
+        # and avoid "Future exception was never retrieved" on caller disconnect.
+        def _on_future_done(done_fut: asyncio.Future) -> None:
+            if not done_fut.cancelled():
+                done_fut.exception()
+            _abort_if_queued()
+
+        fut.add_done_callback(_on_future_done)
+        return await asyncio.shield(fut)
+
     def _profile_method(self, name: str):
         engine = self.engine
         if engine is None:
@@ -667,13 +808,17 @@ class HandlerBase(BaseGenerativeHandler):
             raise
         if llm is None:
             raise _ProfileUnavailable("Engine not initialized")
-        _check_profile_executor_support(llm, name)
         method = getattr(llm, name, None)
         if not callable(method):
             raise _ProfileUnavailable(
                 f"{name} is unavailable in the installed TensorRT-LLM version"
             )
-        return method
+        _check_profile_executor_support(
+            llm,
+            name,
+            static_profile_schedule=self._has_static_profile_schedule(),
+        )
+        return llm, method
 
     async def start_profile(self, body: Any) -> dict:
         """Start runtime profiling with the supplied TensorRT-LLM options."""
@@ -696,7 +841,7 @@ class HandlerBase(BaseGenerativeHandler):
             return _profile_error(400, str(exc))
 
         try:
-            start_fn = self._profile_method("start_profile")
+            llm, start_fn = self._profile_method("start_profile")
 
             try:
                 parameters = inspect.signature(start_fn).parameters
@@ -733,11 +878,39 @@ class HandlerBase(BaseGenerativeHandler):
                         f"TensorRT-LLM version: {', '.join(sorted(unsupported))}",
                     )
 
+            bounded = kwargs.get("num_steps") is not None
+            confirms_start_ack = _backend_confirms_start_ack(llm)
+            supports_bounded = _backend_supports_bounded_captures()
+
+            if bounded and not supports_bounded:
+                return _profile_error(
+                    400,
+                    "Bounded num_steps profiling is not supported in the installed "
+                    "TensorRT-LLM version; omit num_steps and call stop_profile "
+                    "manually.",
+                )
+
+            def _do_start() -> None:
+                if not supports_bounded and self._profile_unbounded_active:
+                    raise _ProfileConflict(
+                        "Profiling is already in progress; call stop_profile first "
+                        "before starting a new window."
+                    )
+                start_fn(**kwargs)
+                self._profile_unbounded_active = not supports_bounded
+
             # The synchronous profiler can block on executor acknowledgments.
-            await asyncio.to_thread(start_fn, **kwargs)
-            return 200, {"status": "ok", "message": "Profiling started"}
+            await self._run_profile_control(_do_start)
+            message = (
+                "Profiling started"
+                if confirms_start_ack
+                else "Profiling start requested"
+            )
+            return 200, {"status": "ok", "message": message}
         except _ProfileUnavailable as exc:
             return _profile_error(503, str(exc))
+        except _ProfileConflict as exc:
+            return _profile_error(409, str(exc))
         except Exception as exc:
             logger.error("Failed to start profiling: %s", exc)
             return _profile_backend_error(exc, stopping=False)
@@ -754,10 +927,17 @@ class HandlerBase(BaseGenerativeHandler):
             return _unsupported_profile_parameters(body)
 
         try:
-            stop_fn = self._profile_method("stop_profile")
-            await asyncio.to_thread(stop_fn)
+            _, stop_fn = self._profile_method("stop_profile")
+
+            def _do_stop() -> None:
+                stop_fn()
+                self._profile_unbounded_active = False
+
+            await self._run_profile_control(_do_stop)
         except _ProfileUnavailable as exc:
             return _profile_error(503, str(exc))
+        except _ProfileConflict as exc:
+            return _profile_error(409, str(exc))
         except Exception as exc:
             logger.error("Failed to stop profiling: %s", exc)
             return _profile_backend_error(exc, stopping=True)
