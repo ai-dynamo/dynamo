@@ -141,9 +141,8 @@ def test_dynamo_pins_matching_aisimulate_release_source() -> None:
     ]
     assert publication["registry"] == "aisim"
     assert publication["git-rev"] == patch["rev"]
-    assert re.fullmatch(
-        rf"={re.escape(str(cargo_version))}-rc\.\d+", publication["version"]
-    )
+    # Release branches stage against the final AISim crate, not an RC.
+    assert publication["version"] == f"={cargo_version}"
 
 
 def test_container_builds_the_pinned_aisimulate_wheel() -> None:

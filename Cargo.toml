@@ -312,8 +312,8 @@ strip = false
 [patch.crates-io]
 aisim-core = { git = "https://github.com/ai-dynamo/aisim.git", rev = "2eb0868a65e145d853132cdef86daf26354c1add" }
 
-# Private crate staging uses the Artifactory RC built from the same source.
+# Private crate staging uses the final AISim 0.15.0 crate built from the same source.
 [workspace.metadata.artifactory.dependencies.aisim-core]
-version = "=0.15.0-rc.6"
+version = "=0.15.0"
 registry = "aisim"
 git-rev = "2eb0868a65e145d853132cdef86daf26354c1add"
