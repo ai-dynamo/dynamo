@@ -16,7 +16,6 @@ from typing import Any, Dict, Generator, Optional
 import yaml
 from sglang.srt.server_args import ServerArgs
 
-from dynamo.common.chat_protocol import declares_ergo
 from dynamo.common.config_dump import register_encoder
 from dynamo.common.configuration.groups import DynamoRuntimeConfig
 from dynamo.common.configuration.groups.router_args import (
@@ -27,6 +26,7 @@ from dynamo.common.configuration.groups.router_args import (
 from dynamo.common.configuration.groups.runtime_args import DynamoRuntimeArgGroup
 from dynamo.common.configuration.utils import split_served_model_names
 from dynamo.common.constants import DisaggregationMode
+from dynamo.common.ergo import declares_ergo
 from dynamo.common.model_fetch import fetch_model, needs_local_model_path
 from dynamo.common.snapshot.lifecycle import (
     configure_snapshot_capture_env,

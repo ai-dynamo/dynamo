@@ -25,6 +25,12 @@ The `continue-assistant-thinking` and `continue-assistant-thinking-explicit`
 cases intentionally have identical prompt IDs: thinking is enabled by default,
 so explicitly setting it to `true` produces the same continuation prompt.
 
+Worker `require_reasoning` expectations follow the
+[native assistant-continuation gate](https://github.com/sgl-project/sglang/blob/2bff9ed8637509a02f473cfd6aa2c591823b0819/python/sglang/srt/entrypoints/openai/serving_chat.py#L3867-L3874),
+recorded separately in `worker_gate_source_revision`. A final-assistant
+continuation starts in the response phase even when thinking is enabled.
+The prompt and encoder oracles above have not been regenerated.
+
 The `native_history_cases` array contains 31 cases: 17 typed Chat inputs and 14
 `formatter_only` inputs. Accepted cases also include IDs from this synthetic
 vocabulary, not production model-token counts. The Rust preprocessor replays the

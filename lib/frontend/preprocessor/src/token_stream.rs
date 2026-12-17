@@ -1235,7 +1235,7 @@ mod tests {
     }
 
     #[test]
-    fn native_continuation_worker_flag_and_parser_state_are_independent() {
+    fn native_continuation_worker_flag_matches_parser_state() {
         for args in [
             json!({}),
             json!({"thinking":true}),
@@ -1247,7 +1247,7 @@ mod tests {
                     json!({"messages":[{"role":"assistant", "content":"history"}], "chat_template_kwargs":args, "continue_final_message":continuation, "add_generation_prompt":!continuation}),
                     &[],
                 );
-                assert_eq!(worker.require_reasoning, thinking);
+                assert_eq!(worker.require_reasoning, thinking && !continuation);
                 let (events, _) = process(&config, &ids("prefix"), 1);
                 assert_eq!(
                     reasoning(&events),

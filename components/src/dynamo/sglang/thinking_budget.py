@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from functools import lru_cache
 from typing import Any
 
 from dynamo.llm.exceptions import InvalidArgument
@@ -93,8 +94,11 @@ def _validate_server_config(server_args: Any, engine: Any | None) -> None:
     )
 
 
-def _token_filter_is_active(reasoning_parser: str, tokenizer: Any | None) -> bool:
-    """Return whether the parser's excluded tokens activate its token filter."""
+@lru_cache(maxsize=None)
+def _reasoning_filter_setup(
+    reasoning_parser: str,
+) -> bool | Callable[[Any], list[int]]:
+    """Cache validation metadata, independently of a worker's tokenizer."""
     try:
         parser = _create_reasoning_parser(reasoning_parser)
     except (TypeError, ValueError) as exc:
@@ -103,10 +107,17 @@ def _token_filter_is_active(reasoning_parser: str, tokenizer: Any | None) -> boo
         ) from exc
     excluded_id_getter = getattr(parser.detector, "get_think_excluded_token_ids", None)
     if excluded_id_getter is not None:
-        # Native detectors obtain exclusions from the loaded tokenizer, so the
-        # answer can differ between workers using the same parser name.
-        return tokenizer is not None and bool(excluded_id_getter(tokenizer))
+        # Retain only this validation getter; the detector never parses output.
+        return excluded_id_getter
     return bool(parser.detector.think_excluded_tokens)
+
+
+def _token_filter_is_active(reasoning_parser: str, tokenizer: Any | None) -> bool:
+    """Evaluate native exclusions against the current worker's tokenizer."""
+    setup = _reasoning_filter_setup(reasoning_parser)
+    if isinstance(setup, bool):
+        return setup
+    return tokenizer is not None and bool(setup(tokenizer))
 
 
 def apply_thinking_budget(

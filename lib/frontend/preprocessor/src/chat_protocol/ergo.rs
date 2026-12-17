@@ -201,9 +201,13 @@ impl ErgoRequest {
         }
         let thinking =
             dynamo_renderer::ergo::thinking_enabled(request.chat_template_args.as_ref())?;
-        // Native Chat keeps this worker flag true on thinking continuations,
-        // even though its output parser starts in the response channel.
-        common.require_reasoning = thinking;
+        let starts_in_reasoning = thinking
+            && !(request.common.continue_final_message == Some(true)
+                && matches!(
+                    request.inner.messages.last(),
+                    Some(ChatCompletionRequestMessage::Assistant(_))
+                ));
+        common.require_reasoning = starts_in_reasoning;
         if !common.stop_conditions.ignore_eos.unwrap_or(false) {
             let hidden = common
                 .stop_conditions
@@ -220,12 +224,7 @@ impl ErgoRequest {
         }
         Ok(Self {
             ids: protocol,
-            starts_in_reasoning: thinking
-                && !(request.common.continue_final_message == Some(true)
-                    && matches!(
-                        request.inner.messages.last(),
-                        Some(ChatCompletionRequestMessage::Assistant(_))
-                    )),
+            starts_in_reasoning,
             parse_tools: OpenAIPreprocessor::tool_call_parsing_enabled(request),
         })
     }

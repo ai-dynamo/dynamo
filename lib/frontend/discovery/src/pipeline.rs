@@ -302,6 +302,14 @@ fn pipeline_migration(
     let limit = if card.chat_capabilities().supports_migration {
         configured_limit
     } else {
+        if configured_limit > 0 {
+            tracing::warn!(
+                model = %card.display_name,
+                configured_limit,
+                effective_limit = 0,
+                "Request migration disabled by model capability"
+            );
+        }
         0
     };
     if requires_continuation {
@@ -514,6 +522,52 @@ mod tests {
                 None,
             ),
             encoder_router: EncoderRouter::disabled(),
+        }
+    }
+
+    #[test]
+    fn pipeline_migration_warns_only_when_a_positive_limit_is_disabled() {
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let directory = tempfile::tempdir().unwrap();
+        let log_path = directory.path().join("migration.jsonl");
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(Arc::new(std::fs::File::create(&log_path).unwrap()))
+            .finish();
+        let metrics = Arc::new(Metrics::new());
+        tracing::subscriber::with_default(subscriber, || {
+            for requires_continuation in [false, true] {
+                for supports_migration in [false, true] {
+                    let mut card = ModelDeploymentCard::with_name_only("migration-warning-fixture");
+                    if !supports_migration {
+                        card.runtime_config.tool_call_parser = Some(ERGO_UNIFIED_FAMILY.to_owned());
+                    }
+                    for configured_limit in [0, 3] {
+                        pipeline_migration(
+                            &card,
+                            configured_limit,
+                            None,
+                            metrics.clone(),
+                            requires_continuation,
+                        );
+                    }
+                }
+            }
+        });
+        let events: Vec<serde_json::Value> = std::fs::read_to_string(log_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 2, "one warning for each pipeline constructor");
+        for event in events {
+            assert_eq!(event["level"], "WARN");
+            assert_eq!(event["fields"]["model"], "migration-warning-fixture");
+            assert_eq!(event["fields"]["configured_limit"], 3);
+            assert_eq!(event["fields"]["effective_limit"], 0);
         }
     }
 

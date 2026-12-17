@@ -756,30 +756,12 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     "bootstrap_info is required for disaggregated decode but was not provided"
                 )
 
-        # Migration updates canonical budgets while the opaque native body
-        # keeps the original request. Rebase only those budgets and preserve
-        # native sampling/grammar fields, including any tighter native ceiling.
-        sampling_overrides: dict[str, Any] = {}
-        native_sampling = native_payload.get("sampling_params")
-        if native_sampling is None or isinstance(native_sampling, Mapping):
-            stop_conditions = request.get("stop_conditions") or {}
-            max_tokens = stop_conditions.get("max_tokens")
-            if max_tokens is not None:
-                native_max = (native_sampling or {}).get("max_new_tokens")
-                sampling_overrides["max_new_tokens"] = (
-                    max_tokens if native_max is None else min(max_tokens, native_max)
-                )
-            min_tokens = stop_conditions.get("min_tokens")
-            if min_tokens is not None:
-                sampling_overrides["min_new_tokens"] = min_tokens
-
         routing = request.get("routing") or {}
         native_request = build_native_generate_request(
             native_payload,
             input_ids=input_ids,
             request_id=sglang_request_id,
             priority=self._priority_kwargs(priority).get("priority"),
-            sampling_overrides=sampling_overrides,
             bootstrap_host=bootstrap_info.get("bootstrap_host"),
             bootstrap_port=bootstrap_info.get("bootstrap_port"),
             bootstrap_room=bootstrap_info.get("bootstrap_room"),

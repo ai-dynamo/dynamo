@@ -9841,6 +9841,7 @@ mod ergo_integration_tests {
 
     struct TokenReplayBackend {
         token_ids: Vec<u32>,
+        expected_require_reasoning: Option<bool>,
     }
 
     #[async_trait::async_trait]
@@ -9852,6 +9853,9 @@ mod ergo_integration_tests {
             request: SingleIn<PreprocessedRequest>,
         ) -> Result<ManyOut<Annotated<BackendOutput>>, Error> {
             assert!(request.token_id_parsing);
+            if let Some(expected) = self.expected_require_reasoning {
+                assert_eq!(request.require_reasoning, expected);
+            }
             let (_, context) = request.into_parts();
             let chunks = self
                 .token_ids
@@ -9871,6 +9875,77 @@ mod ergo_integration_tests {
                 Box::pin(stream::iter(chunks)),
                 context.context(),
             ))
+        }
+    }
+
+    #[tokio::test]
+    async fn ergo_assistant_continuation_aligns_worker_gate_with_output_channel() {
+        let (preprocessor, _dir) = preprocessor(false);
+        let protocol = protocol_ids(&preprocessor);
+        for (role, continues, thinking, expected_reasoning) in [
+            ("assistant", true, None, false),
+            ("assistant", true, Some(json!(true)), false),
+            ("assistant", true, Some(json!(false)), false),
+            ("assistant", true, Some(Value::Null), false),
+            ("user", true, None, true),
+            ("user", false, None, true),
+        ] {
+            let mut value = json!({
+                "model":"ergo-fixture",
+                "messages":[{"role":"user", "content":"go"}],
+                "continue_final_message":continues,
+                "add_generation_prompt":!continues,
+                "max_tokens":256
+            });
+            if role == "assistant" {
+                value["messages"].as_array_mut().unwrap().push(json!({
+                    "role":"assistant", "content":"Prefix", "reasoning_content":"Done"
+                }));
+            }
+            if let Some(thinking) = thinking {
+                value["chat_template_kwargs"] = json!({"thinking":thinking});
+            }
+            let request: NvCreateChatCompletionRequest = serde_json::from_value(value).unwrap();
+            let mut token_ids = Vec::new();
+            if expected_reasoning {
+                token_ids.push(protocol.reasoning_close);
+            }
+            token_ids.extend_from_slice(
+                preprocessor
+                    .tokenizer
+                    .encode("continued")
+                    .unwrap()
+                    .token_ids(),
+            );
+            token_ids.push(protocol.interaction_close);
+            let output = Operator::generate(
+                preprocessor.as_ref(),
+                Context::new(request),
+                Arc::new(TokenReplayBackend {
+                    token_ids,
+                    expected_require_reasoning: Some(expected_reasoning),
+                }),
+            )
+            .await
+            .unwrap();
+            let response = DeltaAggregator::apply(
+                output,
+                ParsingOptions::new(Some("ergo".into()), Some("ergo".into())),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                response.inner.choices[0].message.content,
+                Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
+                    "continued".into()
+                ))
+            );
+            assert!(
+                response.inner.choices[0]
+                    .message
+                    .reasoning_content
+                    .is_none()
+            );
         }
     }
 
@@ -9968,7 +10043,10 @@ mod ergo_integration_tests {
                     let output = Operator::generate(
                         preprocessor.as_ref(),
                         request,
-                        Arc::new(TokenReplayBackend { token_ids }),
+                        Arc::new(TokenReplayBackend {
+                            token_ids,
+                            expected_require_reasoning: None,
+                        }),
                     )
                     .await
                     .unwrap();
@@ -10085,6 +10163,7 @@ mod ergo_integration_tests {
                     Context::new(request),
                     Arc::new(TokenReplayBackend {
                         token_ids: token_ids.clone(),
+                        expected_require_reasoning: None,
                     }),
                 )
                 .await

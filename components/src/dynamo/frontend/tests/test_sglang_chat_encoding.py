@@ -21,7 +21,7 @@ from test_sglang_processor_metrics_unit import (
 )
 from test_sglang_processor_metrics_unit import module_stubs as _module_stubs
 
-from dynamo.frontend import sglang_ergo as native
+from dynamo.frontend import sglang_chat_encoding as native
 from dynamo.frontend.responses_history import responses_tools_request
 
 module_stubs = _module_stubs

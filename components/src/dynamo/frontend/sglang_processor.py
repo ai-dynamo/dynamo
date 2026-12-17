@@ -40,8 +40,7 @@ from dynamo.llm.exceptions import (
 
 from .perf_instrumentation import enter_generator, exit_generator
 from .responses_history import responses_tools_request
-from .sglang_deepseek import create_recipe_output_parser
-from .sglang_ergo import (
+from .sglang_chat_encoding import (
     NATIVE_PAYLOAD_KEY,
     AdapterStreamingPostProcessor,
     BridgePreprocessResult,
@@ -50,6 +49,7 @@ from .sglang_ergo import (
     SglangChatEncodingBridge,
     resolve_bridge_config,
 )
+from .sglang_deepseek import create_recipe_output_parser
 from .sglang_prepost import (
     JsonArrayParser,
     ReasoningParser,

@@ -110,6 +110,8 @@ Request migration is **not supported** for requests that use guided decoding (st
 
 Ergo models receive zero retries, even when `--migration-limit` is greater than 0. This applies with `--dyn-chat-processor dynamo` and `--dyn-chat-processor sglang` (see the [Ergo recipe](../../recipes/model-recipes/ergo.mdx)), to plain single-choice requests, and to failures both before the first token and mid-stream.
 
+When a positive migration limit is disabled by a model's capability, the frontend logs a warning when it builds that model's pipeline. The warning includes the model name, configured limit and effective limit of `0`.
+
 Frontend parser and decoder state survives retries. SGLang serves Ergo with strict thinking, and a replacement worker restarts its reasoning filter from the beginning. Migration also does not carry over thinking-budget counters. In GB200 tests, a retry after reasoning had finished repeated the answer.
 
 ## Benefits

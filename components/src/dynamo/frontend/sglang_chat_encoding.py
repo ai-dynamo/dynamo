@@ -1,11 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Native SGLang chat conversion and token-ID output for Ergo.
+"""Bridge SGLang's native chat conversion and token-ID output adapters.
 
-Other model families retain Dynamo's existing renderer and parser paths.
-SGLang's serving modules are loaded when the bridge is selected. Ergo requires
-the native adapter; other families can use older supported SGLang builds.
+The existing processor coordinates rendering and separate text parsers. This
+bridge uses OpenAIServingChat request conversion and the native output adapter,
+retaining Dynamo routing and accounting. Selection currently requires Ergo,
+whose CONTROL boundaries disappear during text decoding. Other families keep
+their existing paths, including support for older SGLang builds.
+
 Configuration is explicit and picklable so the pool and inline paths agree.
 """
 
@@ -27,7 +30,7 @@ from uuid import uuid4
 
 import msgspec
 
-from dynamo.common.chat_protocol import declares_ergo
+from dynamo.common.ergo import declares_ergo
 
 from .thinking import apply_default_thinking_mode_to_template_kwargs
 
@@ -290,6 +293,8 @@ class SglangChatEncodingBridge:
 
     Each model owns its SGLang config. Native calls activate it only for their
     synchronous work, so discovering another model cannot replace its settings.
+    A public SGLang conversion API could replace the private request methods;
+    Dynamo would still adapt routing, worker payloads and output events.
     """
 
     def __init__(self, config: ChatEncodingBridgeConfig, tokenizer: Any = None):

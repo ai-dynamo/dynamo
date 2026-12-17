@@ -1179,8 +1179,9 @@ pub struct ModelDeploymentCard {
     /// Passed to the engine, KV router, and trace replay hash path.
     pub kv_cache_block_size: u32,
 
-    /// How many times a request can be migrated to another worker if the HTTP server lost
-    /// connection to the current worker.
+    /// Deprecated and ignored. Retry limits come from the frontend's `--migration-limit`,
+    /// subject to [`ChatCapabilities::supports_migration`]. Retained on the discovery wire
+    /// until every frontend in the supported N-2 window accepts cards that omit this field.
     pub migration_limit: u32,
 
     /// Specifies whether the model is a chat, completions, etc model.

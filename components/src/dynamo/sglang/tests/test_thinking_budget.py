@@ -4,7 +4,7 @@
 import importlib
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -24,6 +24,13 @@ pytestmark = [
     pytest.mark.profiled_vram_gib(0),
     pytest.mark.pre_merge,
 ]
+
+
+@pytest.fixture(autouse=True)
+def _clear_reasoning_filter_setup_cache():
+    thinking_budget._reasoning_filter_setup.cache_clear()
+    yield
+    thinking_budget._reasoning_filter_setup.cache_clear()
 
 
 def _server_args(**overrides):
@@ -350,6 +357,10 @@ def test_apply_thinking_budget_matches_global_token_filter_activation(
 
 
 def test_global_token_filter_activation_is_not_cached(monkeypatch):
+    create_parser = Mock(
+        return_value=SimpleNamespace(detector=SimpleNamespace(think_excluded_tokens=[]))
+    )
+    monkeypatch.setattr(thinking_budget, "_create_reasoning_parser", create_parser)
     request = {
         "stop_conditions": {"max_thinking_tokens": 16},
         "require_reasoning": True,
@@ -362,6 +373,37 @@ def test_global_token_filter_activation_is_not_cached(monkeypatch):
     assert apply_thinking_budget(request, {}, args) == {
         "custom_params": {"thinking_budget": 16}
     }
+    create_parser.assert_called_once_with("deepseek-r1")
+
+
+@pytest.mark.parametrize("token_native", [False, True], ids=["text", "token-ids"])
+def test_thinking_budget_reuses_filter_setup(monkeypatch, token_native):
+    monkeypatch.setenv("SGLANG_MAX_THINK_TOKENS", "-1")
+    excluded_id_getter = Mock(side_effect=lambda tokenizer: tokenizer.excluded_ids)
+    detector = SimpleNamespace(think_excluded_tokens=["<tool>"])
+    if token_native:
+        detector.get_think_excluded_token_ids = excluded_id_getter
+    create_parser = Mock(return_value=SimpleNamespace(detector=detector))
+    monkeypatch.setattr(thinking_budget, "_create_reasoning_parser", create_parser)
+    tokenizers = [SimpleNamespace(excluded_ids=[1]), SimpleNamespace(excluded_ids=[2])]
+    request = {
+        "stop_conditions": {"max_thinking_tokens": 16},
+        "require_reasoning": True,
+    }
+
+    for tokenizer in tokenizers:
+        engine = SimpleNamespace(tokenizer_manager=SimpleNamespace(tokenizer=tokenizer))
+        assert apply_thinking_budget(request, {}, _server_args(), engine=engine) == {
+            "custom_params": {"thinking_budget": 16}
+        }
+
+    create_parser.assert_called_once_with("qwen3")
+    if token_native:
+        assert excluded_id_getter.call_args_list == [
+            call(tokenizer) for tokenizer in tokenizers
+        ]
+    else:
+        excluded_id_getter.assert_not_called()
 
 
 @pytest.mark.parametrize("excluded_ids", [[1, 248], []], ids=["active", "inactive"])
