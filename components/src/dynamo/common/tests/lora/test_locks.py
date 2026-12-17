@@ -5,6 +5,7 @@
 
 import asyncio
 import gc
+import weakref
 
 import pytest
 
@@ -47,9 +48,14 @@ async def test_queued_waiter_keeps_lock_alive():
     registry = NamedLockRegistry()
     order: list[str] = []
     release_first = asyncio.Event()
+    release_second = asyncio.Event()
+    # Weak, so the test itself does not keep a lock alive.
+    held_locks: dict[str, weakref.ref[asyncio.Lock]] = {}
 
     async def op(label: str, gate: asyncio.Event | None = None):
-        async with registry.get("a"):
+        lock = registry.get("a")
+        async with lock:
+            held_locks[label] = weakref.ref(lock)
             order.append(f"{label}-enter")
             if gate is not None:
                 await gate.wait()
@@ -58,7 +64,7 @@ async def test_queued_waiter_keeps_lock_alive():
 
     first = asyncio.create_task(op("first", release_first))
     await asyncio.sleep(0)
-    second = asyncio.create_task(op("second"))
+    second = asyncio.create_task(op("second", release_second))
     await asyncio.sleep(0)
 
     # Only the holder and the queued task reference the lock now.
@@ -69,10 +75,21 @@ async def test_queued_waiter_keeps_lock_alive():
     del held
 
     release_first.set()
-    await first
-    # The queued task holds the lock; a new operation must still find it.
+    await asyncio.wait_for(first, timeout=1)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert "second-enter" in order
+
+    # The task that was queued holds the lock now; a new operation must find it.
+    gc.collect()
+    assert registry.get("a") is held_locks["second"]()
     third = asyncio.create_task(op("third"))
-    await asyncio.gather(second, third)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert "third-enter" not in order
+
+    release_second.set()
+    await asyncio.wait_for(asyncio.gather(second, third), timeout=1)
 
     assert order == [
         "first-enter",

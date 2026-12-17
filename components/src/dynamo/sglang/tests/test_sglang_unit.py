@@ -13,7 +13,7 @@ import sys
 import tomllib
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 import torch
@@ -73,7 +73,8 @@ from dynamo.sglang.publisher import (
     finish_worker_teardown,
     set_forward_pass_metrics_worker_id,
 )
-from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
+from dynamo.sglang.request_handlers import handler_base
+from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler, LoraMixin
 from dynamo.sglang.request_handlers.llm.decode_handler import DecodeWorkerHandler
 from dynamo.sglang.tests.conftest import make_cli_args_fixture
 
@@ -3089,19 +3090,18 @@ async def test_lora_registration_model_type_gate(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(10)
 @pytest.mark.parametrize("first_op", ["failed_load", "unload"])
-async def test_lora_lock_survives_first_op_with_queued_waiter(monkeypatch, first_op):
+async def test_lora_lock_survives_first_op_with_queued_waiter(
+    monkeypatch, tmp_path, first_op
+):
     """A failed load or an unload must not drop the adapter lock while another
     operation is queued on it, or a later operation would run concurrently with
     the queued one."""
-    from unittest.mock import MagicMock
-
-    from dynamo.sglang.request_handlers import handler_base
-    from dynamo.sglang.request_handlers.handler_base import LoraMixin
-
+    lora_path = str(tmp_path / "fake_lora")
     fake_lora_manager = MagicMock()
     fake_lora_manager.download_lora = AsyncMock(
-        return_value={"status": "success", "local_path": "/tmp/fake_lora"}
+        return_value={"status": "success", "local_path": lora_path}
     )
     monkeypatch.setattr(handler_base, "get_lora_manager", lambda: fake_lora_manager)
 
@@ -3144,10 +3144,16 @@ async def test_lora_lock_survives_first_op_with_queued_waiter(monkeypatch, first
     load_request = {"lora_name": name, "source": {"uri": "s3://x/y"}}
     if first_op == "unload":
         handler.lora_id_for_name[name] = 1
-        handler.lora_name_to_path[name] = "/tmp/fake_lora"
+        handler.lora_name_to_path[name] = lora_path
 
     async def drain(gen):
         return [chunk async for chunk in gen]
+
+    async def join(task, label):
+        try:
+            return await asyncio.wait_for(task, timeout=2)
+        except asyncio.TimeoutError:
+            raise AssertionError(f"operation {label} did not finish") from None
 
     async def until(predicate):
         for _ in range(100):
@@ -3173,7 +3179,7 @@ async def test_lora_lock_survives_first_op_with_queued_waiter(monkeypatch, first
 
     # A finishes without leaving the adapter loaded; B takes the lock.
     gates[0].set()
-    a_results = await op_a
+    a_results = await join(op_a, "A")
     expected_a = "error" if first_op == "failed_load" else "success"
     assert a_results[-1]["status"] == expected_a, a_results
     await until(lambda: len(gates) == 2)
@@ -3186,9 +3192,9 @@ async def test_lora_lock_survives_first_op_with_queued_waiter(monkeypatch, first
     assert len(gates) == 2
 
     gates[1].set()
-    b_results = await op_b
+    b_results = await join(op_b, "B")
     assert b_results[-1]["status"] == "success", b_results
-    c_results = await op_c
+    c_results = await join(op_c, "C")
     assert c_results[-1]["status"] == "success", c_results
     assert "already loaded" in c_results[-1]["message"]
     assert len(gates) == 2
