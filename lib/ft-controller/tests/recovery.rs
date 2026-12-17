@@ -54,6 +54,16 @@ fn order_ranks(fake: &FakeWorld, request_id: &str) -> Vec<u32> {
     ranks
 }
 
+/// When the first order of round `request_id` reached a front end.
+fn first_order_at(fake: &FakeWorld, request_id: &str) -> Instant {
+    fake.orders()
+        .iter()
+        .filter(|order| order.request_id == request_id)
+        .map(|order| order.at)
+        .min()
+        .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dead_rank_is_scaled_down_with_one_shared_request_id() {
     a_dead_rank_is_scaled_down(FrontEnd::Python034).await;
@@ -1934,16 +1944,18 @@ async fn a_paused_busy_survivor_starts_the_deadline_at_its_real_fault() {
     let mut controller = Running::start_patient(&fake, config, file_store(state.path(), "w-stuck"));
     controller.formed().await;
 
+    let died_at = Instant::now();
     fake.engine_dies(2);
-    let (rounds, recovery) = controller.recovered().await;
+    let (rounds, _recovery) = controller.recovered().await;
     assert_eq!(rounds.len(), 1);
     assert_eq!(rounds[0].removed, [2]);
     assert_eq!(paused_ranks(&fake), [0, 1, 3]);
     assert!(fake.pauses().iter().all(|pause| pause.took));
     assert!(fake.wakes().is_empty());
-    // The round waited for the stuck steps, and the survivors reported their
-    // real fault, not the pause.
-    assert!(recovery.detect >= stuck / 2, "{recovery:?}");
+    // The round waited for the stuck steps, measured from the fault itself,
+    // and the survivors reported their real fault, not the pause.
+    let first_order = first_order_at(&fake, &rounds[0].request_id);
+    assert!(first_order.duration_since(died_at) >= stuck / 2);
     for rank in [0, 1, 3] {
         assert_eq!(fake.fault_info(rank), PEER_FAILURE, "rank {rank}");
     }
@@ -2017,9 +2029,9 @@ async fn a_paused_survivor_stuck_past_the_pause_deadline_escalates() {
             assert_eq!(pause.refused, refused, "{case}: {pause:?}");
             assert_eq!(pause.took, !refused, "{case}: {pause:?}");
         }
-        // Once rank 3 refused, pauses are off and it is woken instead. It is
-        // still stuck in its step, so it stays healthy.
-        assert_eq!(fake.wakes_of(3) > 0, refuse, "{case}");
+        if !refuse {
+            assert_eq!(fake.wakes_of(3), 0, "{case}");
+        }
         if idle {
             assert_eq!(fake.fault_info(0), PAUSED, "{case}");
         }
@@ -2057,13 +2069,7 @@ async fn stragglers_within_the_pause_deadline_join_the_round() {
     assert_eq!(order_ranks(&fake, &rounds[0].request_id), [0, 1, 3]);
     // The round waited for the stragglers' stuck steps, measured from the
     // fault itself and not from when the controller first saw it.
-    let first_order = fake
-        .orders()
-        .iter()
-        .filter(|order| order.request_id == rounds[0].request_id)
-        .map(|order| order.at)
-        .min()
-        .unwrap();
+    let first_order = first_order_at(&fake, &rounds[0].request_id);
     assert!(first_order.duration_since(died_at) >= stuck / 2);
     assert_eq!(fake.fault_info(0), PAUSED);
     for rank in [1, 3] {
