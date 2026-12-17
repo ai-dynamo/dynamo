@@ -29,7 +29,7 @@ pub use structural_tag::structural_tag_parser_names;
 pub mod tool_choice;
 
 #[cfg(test)]
-#[path = "../../../runtime/src/test_utils.rs"]
+#[path = "../../../transports/src/test_utils.rs"]
 mod test_utils;
 
 use anyhow::Context;
@@ -138,16 +138,6 @@ use dynamo_frontend_protocols::worker::llm_backend::{
     BackendOutput, EmbeddingsEngineOutput, PreprocessedRequest,
 };
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
-
-/// Takes the encoder's token buffer rather than copying it. The tokenizer cache and fastokens
-/// return `Encoding::Sp` with an exactly sized buffer, so a copy only adds a prompt-sized
-/// allocation per request; the Hugging Face encoding still needs one.
-fn into_token_ids(encoding: Encoding) -> Vec<TokenIdType> {
-    match encoding {
-        Encoding::Sp(token_ids) => token_ids,
-        encoding => encoding.token_ids().to_vec(),
-    }
-}
 
 #[derive(Debug, thiserror::Error)]
 #[error("prompt has {tokens} tokens but the remaining System One prompt limit is {limit}")]
@@ -613,36 +603,6 @@ pub fn decode_base64_to_floats(encoded: &str) -> Result<Vec<f32>, String> {
         .chunks_exact(std::mem::size_of::<f32>())
         .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
         .collect())
-}
-
-#[cfg(test)]
-mod into_token_ids_tests {
-    use super::{Encoding, into_token_ids};
-
-    #[test]
-    fn takes_the_encoder_buffer_without_copying() {
-        let token_ids = vec![1, 2, 3];
-        let buffer = token_ids.as_ptr();
-        let taken = into_token_ids(Encoding::Sp(token_ids));
-        assert_eq!(taken, vec![1, 2, 3]);
-        assert_eq!(taken.as_ptr(), buffer);
-    }
-
-    #[test]
-    fn copies_hugging_face_ids() {
-        let encoding = Encoding::Hf(Box::new(tokenizers::tokenizer::Encoding::new(
-            vec![7, 8],
-            vec![0, 0],
-            vec!["a".to_string(), "b".to_string()],
-            vec![None, None],
-            vec![(0, 1), (1, 2)],
-            vec![0, 0],
-            vec![1, 1],
-            vec![],
-            Default::default(),
-        )));
-        assert_eq!(into_token_ids(encoding), vec![7, 8]);
-    }
 }
 
 #[cfg(test)]
@@ -2708,6 +2668,15 @@ impl OpenAIPreprocessor {
         })
     }
 
+    /// Whether the request constrains the answer to one JSON document: a JSON
+    /// `response_format` or a top-level `guided_json`.
+    pub(crate) fn has_json_answer(
+        request: &NvCreateChatCompletionRequest,
+        structured_response: bool,
+    ) -> bool {
+        structured_response || request.common.guided_json.is_some()
+    }
+
     /// Match the rendered prompt's reasoning mode before selecting SGLang NativeGrammar.
     fn sglang_effective_reasoning_enabled(
         reasoning_parser: Option<&str>,
@@ -3125,11 +3094,8 @@ impl OpenAIPreprocessor {
         let model_dir_for_routing: Option<std::path::PathBuf> = mdc_model_dir(&mdc);
         #[cfg(feature = "mm-routing")]
         let fastokens_active = runtime_config.effective_tokenizer_backend().is_fastokens();
-        // TODO(mm-routing): fastokens lacks a special-token mutator, so it
-        // can't merge tokenizer_config.json specials and would BPE-shatter
-        // placeholders (e.g. Qwen2-VL `<|image_pad|>`). Disable MM-routing
-        // token resolution here, but keep image-token counting enabled.
-        // Remove this split once fastokens upstream exposes the mutator.
+        // Keep image-token counting enabled. The fastokens encoder and HF decoder
+        // can use different flags for the same added token.
         #[cfg(feature = "mm-routing")]
         if fastokens_active && model_dir_for_routing.is_some() {
             tracing::warn!(
@@ -3501,7 +3467,7 @@ impl OpenAIPreprocessor {
             }
             .into());
         }
-        let prompt_ids = self.tokenize_rendered_prompt(&prompt)?.token_ids().to_vec();
+        let prompt_ids = self.tokenize_rendered_prompt(&prompt)?.into_token_ids();
         if prompt_ids.len() > max_prompt_tokens {
             return Err(SystemOnePromptTooLong {
                 tokens: prompt_ids.len(),
@@ -3509,7 +3475,7 @@ impl OpenAIPreprocessor {
             }
             .into());
         }
-        let flat_prompt_ids = self.tokenize(prompt.as_str())?.token_ids().to_vec();
+        let flat_prompt_ids = self.tokenize(prompt.as_str())?.into_token_ids();
         if flat_prompt_ids != prompt_ids {
             return Err(invalid_argument_error(
                 "/v1/systemone requires a chat prompt whose rendered text round-trips to the same token IDs",
@@ -3519,7 +3485,7 @@ impl OpenAIPreprocessor {
         let mut label_ids = Vec::with_capacity(labels.len());
         for label in labels {
             let with_label = format!("{}{label}", prompt.as_str());
-            let encoded = self.tokenize(&with_label)?.token_ids().to_vec();
+            let encoded = self.tokenize(&with_label)?.into_token_ids();
             if encoded.len() != prompt_ids.len() + 1
                 || encoded[..prompt_ids.len()] != prompt_ids
                 || label_ids.contains(&encoded[prompt_ids.len()])
@@ -5483,7 +5449,7 @@ impl OpenAIPreprocessor {
                                         tracker,
                                     )
                                     .await?;
-                                (into_token_ids(encoding), false)
+                                (encoding.into_token_ids(), false)
                             } else {
                                 let encoding = self
                                     .encode_prompt_with_timing(
@@ -5492,7 +5458,7 @@ impl OpenAIPreprocessor {
                                         tracker,
                                     )
                                     .await?;
-                                (into_token_ids(encoding), false)
+                                (encoding.into_token_ids(), false)
                             };
 
                             if request.has_annotation(ANNOTATION_TOKEN_IDS)
@@ -5509,7 +5475,7 @@ impl OpenAIPreprocessor {
                         TextInput::Batch(texts) => {
                             if texts.len() == 1 {
                                 let encoding = self.encode_with_timing(&texts[0], tracker).await?;
-                                tokens_out = into_token_ids(encoding);
+                                tokens_out = encoding.into_token_ids();
                             } else {
                                 bail!(
                                     "Batch text input not supported for more than one text in requests (got {})",
@@ -5675,7 +5641,7 @@ impl OpenAIPreprocessor {
                     encode_request_input(owned.len(), || tokenizer.encode(&owned))
                 })
                 .await??;
-                vec![encoding.token_ids().to_vec()]
+                vec![encoding.into_token_ids()]
             }
             dynamo_protocols::types::EmbeddingInput::StringArray(arr) => {
                 let tokenizer = embedding_tokenizers.tokenizer(effective_add_special_tokens)?;
@@ -5694,7 +5660,7 @@ impl OpenAIPreprocessor {
                 .await??;
                 encodings
                     .into_iter()
-                    .map(|encoding| encoding.token_ids().to_vec())
+                    .map(Encoding::into_token_ids)
                     .collect()
             }
             // Token input skips the tokenizer, so bound its ids here.
@@ -6058,7 +6024,8 @@ impl OpenAIPreprocessor {
             // migrate equivalent batch/stream branches together while preserving legacy/v2 behavior.
             let policy = unified_parser::UnifiedRequestPolicy {
                 reasoning_disabled,
-                structured_response: Self::has_structured_response_format(request),
+                structured_response: is_structured_response,
+                json_answer: Self::has_json_answer(request, is_structured_response),
                 multiple_choices: request.inner.n.unwrap_or(1) > 1,
             };
             let prefill = policy.resolve_stream_prefill(
@@ -8991,6 +8958,8 @@ impl
                         self.runtime_config.reasoning_parser.clone(),
                     );
                     options.structured_response = Self::has_structured_response_format(&request);
+                    options.json_answer =
+                        Self::has_json_answer(&request, options.structured_response);
                     options.tool_choice = request.inner.tool_choice.clone();
                     options.guided_tool_constraint = guided_tool_constraint.clone();
                     options.parallel_tool_calls = request.inner.parallel_tool_calls;
@@ -18927,6 +18896,99 @@ mod tests {
             object.insert(key.clone(), value.clone());
         }
         body
+    }
+
+    #[tokio::test]
+    async fn test_minimax_m3_json_answer_keeps_think_markers_inside_its_strings() {
+        // The parser version is process-global; run with the default (no DYN_PARSER_VERSION).
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::test_minimax_m3_json_answer_keeps_think_markers_inside_its_strings"
+            ),
+            &[],
+        ) {
+            return;
+        }
+        let forms = [
+            (
+                "guided_json",
+                serde_json::json!({"guided_json": {"type": "object"}}),
+            ),
+            (
+                "response_format",
+                serde_json::json!({"response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "s", "schema": {"type": "object"}}
+                }}),
+            ),
+        ];
+        let closer = r#"{"city":"Zürich 🙂","note":"</mm:think>"}"#;
+        let ordinary = r#"{"city":"Zürich 🙂","note":"ordinary"}"#;
+        let opener = r#"{"note":"<mm:think>x"}"#;
+        let nested = r#"{"a":{"note":"x\"</mm:think>"},"b":["</mm:think>"]}"#;
+        // (thinking_mode, backend output, content, reasoning_content). With
+        // `enabled` the prompt opens the thought, so the output starts inside it.
+        let rows = [
+            ("adaptive", closer.to_string(), closer, ""),
+            ("adaptive", ordinary.to_string(), ordinary, ""),
+            ("disabled", closer.to_string(), closer, ""),
+            ("adaptive", opener.to_string(), opener, ""),
+            ("adaptive", nested.to_string(), nested, ""),
+            (
+                "adaptive",
+                format!("<mm:think>Plan.</mm:think>{closer}"),
+                closer,
+                "Plan.",
+            ),
+            (
+                "adaptive",
+                format!("<mm:think>Plan.</mm:think>{nested}"),
+                nested,
+                "Plan.",
+            ),
+            (
+                "enabled",
+                format!("Plan.</mm:think>{closer}"),
+                closer,
+                "Plan.",
+            ),
+        ];
+        let mut mismatched = Vec::new();
+        for (form, form_body) in &forms {
+            for (thinking_mode, model_output, content, reasoning) in &rows {
+                let body = minimax_m3_merge_body(
+                    form_body.clone(),
+                    &serde_json::json!({"chat_template_kwargs": {"thinking_mode": thinking_mode}}),
+                );
+                let expected = (content.to_string(), reasoning.to_string());
+                let characters = model_output
+                    .char_indices()
+                    .map(|(at, character)| &model_output[at..at + character.len_utf8()])
+                    .collect();
+                for (chunking, chunks) in [
+                    ("whole", vec![model_output.as_str()]),
+                    ("per character", characters),
+                ] {
+                    let trip =
+                        minimax_m3_round_trip(body.clone(), &chunks, MiniMaxM3StreamEnd::Stop)
+                            .await;
+                    let streamed = minimax_m3_streamed_text(&trip.chunks);
+                    if streamed != expected || trip.message != expected {
+                        mismatched.push((
+                            format!("{form} + thinking_mode={thinking_mode}: {model_output} [{chunking}]"),
+                            streamed,
+                            trip.message,
+                        ));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            mismatched,
+            Vec::<(String, (String, String), (String, String))>::new(),
+            "rows whose (content, reasoning_content) was wrong: (row, streamed, aggregated)"
+        );
     }
 
     #[tokio::test]

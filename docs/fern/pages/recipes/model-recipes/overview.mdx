@@ -151,13 +151,13 @@ Start with the model, runtime, and hardware you need to run. Model cards follow 
     <div className="dynamo-model-tags"><span>vLLM</span><span>4x B200 / 8x H200</span><span>Chat + agentic</span></div>
   <a className="dynamo-card-link" href="kimi-k2-6.mdx" aria-label="Open the Kimi-K2.6 recipe">Open recipe</a>
   </div>
-  <div className="dynamo-model-card" data-recipe-card data-provider="deepseek" data-runtime="vllm sglang" data-hardware="b200 gb200 h200" data-technique="aggregated disaggregated kv-routing spec-decoding expert-parallel" data-workload="agentic long-context-reuse" data-targets="vllm-agg-gb200 vllm-disagg-gb200 vllm-agg-b200 vllm-disagg-b200 vllm-agg-h200 vllm-disagg-h200 sglang-agg-gb200 sglang-disagg-gb200">
+  <div className="dynamo-model-card" data-recipe-card data-provider="deepseek" data-runtime="vllm sglang" data-hardware="b200 gb200 gb300 h200" data-technique="aggregated disaggregated kv-routing spec-decoding expert-parallel" data-workload="agentic long-context-reuse" data-targets="vllm-agg-gb200 vllm-disagg-gb200 vllm-agg-b200 vllm-disagg-b200 vllm-agg-h200 vllm-disagg-h200 vllm-disagg-gb300-sidecar sglang-agg-gb200 sglang-disagg-gb200 sglang-disagg-gb300-sidecar">
     <div className="dynamo-model-card-top">
       <img className="dynamo-model-logo" src="../../../assets/img/recipes/providers/deepseek-ai.webp" alt="" />
       <div><h3>DeepSeek-V4.1-Flash</h3><p>DeepSeek</p></div>
     </div>
-    <p className="dynamo-model-summary">vLLM aggregated and 1P1D disaggregated recipes on B200, GB200, and H200, with DSpark and KV-aware routing. B200 and GB200 use sparse-indexer logits; H200 uses CUTLASS MoE. SGLang recipes are available on GB200.</p>
-    <div className="dynamo-model-tags"><span>vLLM · SGLang</span><span>8x B200/GB200 · H200: 16x agg, 8x disagg</span><span>Agentic · up to 1M context</span></div>
+    <p className="dynamo-model-summary">vLLM aggregated and 1P1D disaggregated recipes on B200, GB200, and H200, with DSpark and KV-aware routing. B200 and GB200 use sparse-indexer logits; H200 uses CUTLASS MoE. 30-GPU GB300 recipes run vLLM or SGLang beside the Dynamo sidecar (7 DEP2 prefill + DEP16 decode). SGLang recipes are also available on GB200.</p>
+    <div className="dynamo-model-tags"><span>vLLM · SGLang</span><span>8x B200/GB200 · H200: 16x agg, 8x disagg · 30x GB300</span><span>Agentic · up to 1M context</span></div>
   <a className="dynamo-card-link" href="deepseek-v4-1-flash.mdx" aria-label="Open the DeepSeek-V4.1-Flash recipe">Open recipe</a>
   </div>
   <div className="dynamo-model-card" data-recipe-card data-provider="deepseek" data-runtime="vllm" data-hardware="h200 b200 gb300" data-technique="aggregated disaggregated kv-routing session-affinity spec-decoding expert-parallel" data-workload="agentic-coding long-context-reuse" data-targets="agg-h200-agentx disagg-h200-agentx agg-b200-agentx disagg-b200-agentx agg-gb300-agentx disagg-gb300-agentx">
