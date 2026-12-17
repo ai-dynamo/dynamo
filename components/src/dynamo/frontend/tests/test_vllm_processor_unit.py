@@ -29,10 +29,20 @@ from huggingface_hub import constants as hf_constants
 from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer
 from vllm.config import DeviceConfig
-from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionToolsParam
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionRequest,
+    ChatCompletionToolsParam,
+)
 from vllm.reasoning import ReasoningParserManager
-from vllm.sampling_params import SamplingParams, StructuredOutputsParams
+from vllm.sampling_params import (
+    RequestOutputKind,
+    SamplingParams,
+    StructuredOutputsParams,
+)
 from vllm.tool_parsers import ToolParser, ToolParserManager
+from vllm.tool_parsers.qwen3_engine_tool_parser import Qwen3EngineToolParser
+from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
+from vllm.v1.engine.output_processor import OutputProcessor
 
 from dynamo._core import _raise_routed_http_error
 from dynamo.common.constants import IMAGE_FETCH_ERROR_MESSAGES
@@ -2043,7 +2053,10 @@ async def test_include_reasoning_false_keeps_response_parser_active(
         model_config=None,
     )
     processor = vllm_processor_module.VllmProcessor(
-        tokenizer=SimpleNamespace(eos_token_id=2, all_special_tokens=[]),
+        tokenizer=_PieceTokenizer(
+            SimpleNamespace(eos_token_id=2, all_special_tokens=[]),
+            [(2, "<think>hidden reasoning"), (3, "</think>visible answer")],
+        ),
         input_processor=input_processor,
         output_processor=object(),
         tool_parser_class=None,
@@ -4457,7 +4470,12 @@ def test_hermes_split_tool_opener_at_reasoning_end(
         reasoning_parser_class=_AccountingReasoningParser,
         chat_template_kwargs={},
     )
-    post.reasoning_parser.is_reasoning_end_streaming = Mock(return_value=True)
+    # Reasoning ends on the end token, as with a real parser: a multi-token
+    # chunk reaches this parser one token at a time.
+    end_id = tokenizer.convert_tokens_to_ids("</think>")
+    post.reasoning_parser.is_reasoning_end_streaming = Mock(
+        side_effect=lambda current_token_ids, delta_token_ids: end_id in delta_token_ids
+    )
 
     chunks = ["Think</think>I can help. <tool", *suffix_chunks]
     choices = []
@@ -7163,6 +7181,28 @@ class TestResponseFormatReasoningStart:
         assert guided == {"json": _JSON_SCHEMA}
 
 
+class _PieceTokenizer:
+    """Decode fixed token ids to the given texts, as vLLM's slow detokenizer does."""
+
+    is_fast = True
+
+    def __init__(self, tokenizer, pieces):
+        self._tokenizer = tokenizer
+        self._texts = dict(pieces)
+
+    def __len__(self):
+        return max(self._texts) + 1
+
+    def convert_ids_to_tokens(self, token_ids, skip_special_tokens=False):
+        return [self._texts.get(token_id, "") for token_id in token_ids]
+
+    def convert_tokens_to_string(self, tokens):
+        return "".join(tokens)
+
+    def __getattr__(self, name):
+        return getattr(self._tokenizer, name)
+
+
 class TestBufferedToolPathReasoningSplit:
     """Unary requests with a tool parser split reasoning like streaming does.
 
@@ -7188,9 +7228,6 @@ class TestBufferedToolPathReasoningSplit:
     def test_only_the_end_token_ends_reasoning(
         self, tokenizer, stream_response, chunk_size
     ):
-        from vllm.reasoning import ReasoningParserManager
-        from vllm.tool_parsers.qwen3_engine_tool_parser import Qwen3EngineToolParser
-
         request = SimpleNamespace(
             include_reasoning=True, tool_choice="auto", model_fields=frozenset()
         )
@@ -7208,7 +7245,7 @@ class TestBufferedToolPathReasoningSplit:
         )
         ids = self._ids(tokenizer)
         chunks = [ids[i : i + chunk_size] for i in range(0, len(ids), chunk_size)]
-        content, reasoning = "", ""
+        content, reasoning = [], []
         for n, chunk in enumerate(chunks):
             choice = post.process_output(
                 SimpleNamespace(
@@ -7220,11 +7257,11 @@ class TestBufferedToolPathReasoningSplit:
                 )
             )
             delta = (choice or {}).get("delta") or {}
-            content += delta.get("content") or ""
-            reasoning += delta.get("reasoning_content") or ""
+            content.append(delta.get("content") or "")
+            reasoning.append(delta.get("reasoning_content") or "")
 
-        assert content == '{"city":"Paris"}'
-        assert "</think> spelling. Still reasoning." in reasoning
+        assert "".join(content) == '{"city":"Paris"}'
+        assert "</think> spelling. Still reasoning." in "".join(reasoning)
 
     @pytest.mark.parametrize("single_token_chunks", [0, 5])
     def test_multi_token_chunk_with_one_token_parser(
@@ -7237,9 +7274,6 @@ class TestBufferedToolPathReasoningSplit:
         parser matches its own hardcoded token ids, so each id below is paired
         with the text it stands for.
         """
-        from vllm.reasoning import ReasoningParserManager
-        from vllm.tool_parsers.qwen3_engine_tool_parser import Qwen3EngineToolParser
-
         pieces = [
             (14023, "<"),
             (771, "think"),
@@ -7264,7 +7298,7 @@ class TestBufferedToolPathReasoningSplit:
             include_reasoning=True, tool_choice="auto", model_fields=frozenset()
         )
         post = StreamingPostProcessor(
-            tokenizer=tokenizer,
+            tokenizer=_PieceTokenizer(tokenizer, pieces),
             request_for_sampling=request,
             sampling_params=SamplingParams(),
             prompt_token_ids=tokenizer.encode(
@@ -7279,7 +7313,7 @@ class TestBufferedToolPathReasoningSplit:
         )
         chunks = [[piece] for piece in pieces[:single_token_chunks]]
         chunks.append(pieces[single_token_chunks:])
-        content, reasoning = "", ""
+        content, reasoning = [], []
         for n, chunk in enumerate(chunks):
             choice = post.process_output(
                 SimpleNamespace(
@@ -7291,11 +7325,342 @@ class TestBufferedToolPathReasoningSplit:
                 )
             )
             delta = (choice or {}).get("delta") or {}
-            content += delta.get("content") or ""
-            reasoning += delta.get("reasoning_content") or ""
+            content.append(delta.get("content") or "")
+            reasoning.append(delta.get("reasoning_content") or "")
 
-        assert content == '{"city":"Paris"}'
-        assert reasoning == "Reasoning here."
+        assert "".join(content) == '{"city":"Paris"}'
+        assert "".join(reasoning) == "Reasoning here."
+
+
+class TestOneTokenReasoningParserStreaming:
+    """A multi-token chunk reaches a one-token reasoning parser token by token.
+
+    vLLM's hunyuan_a13b streaming split asserts one token per call. The parser
+    matches its own hardcoded token ids, so the tokenizer below decodes each of
+    those ids to the text it stands for.
+    """
+
+    PIECES = [
+        (14023, "<"),
+        (771, "think"),
+        (397, ">\n"),
+        (1000, "Reasoning"),
+        (1001, " here."),
+        (198, "\n"),
+        (524, "</"),
+        (27963, "think"),
+        (397, ">\n"),
+        (27, "<"),
+        (9399, "answer"),
+        (397, ">\n"),
+        (2000, '{"city":'),
+        (2001, '"Paris"}'),
+        (198, "\n"),
+        (524, "</"),
+        (9399, "answer"),
+        (29, ">"),
+    ]
+
+    def _post(self, tokenizer):
+        return StreamingPostProcessor(
+            tokenizer=_PieceTokenizer(tokenizer, self.PIECES),
+            request_for_sampling=SimpleNamespace(
+                include_reasoning=True, tool_choice="none", model_fields=frozenset()
+            ),
+            sampling_params=SamplingParams(),
+            prompt_token_ids=tokenizer.encode(
+                "<|im_start|>assistant\n", add_special_tokens=False
+            ),
+            tool_parser=None,
+            reasoning_parser_class=ReasoningParserManager.get_reasoning_parser(
+                "hunyuan_a13b"
+            ),
+            chat_template_kwargs={},
+            stream_response=True,
+        )
+
+    def _stream(self, tokenizer, chunk_size):
+        post = self._post(tokenizer)
+        pieces = self.PIECES
+        chunks = [pieces[i : i + chunk_size] for i in range(0, len(pieces), chunk_size)]
+        content, reasoning = [], []
+        for n, chunk in enumerate(chunks):
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text="".join(text for _, text in chunk),
+                    token_ids=[token_id for token_id, _ in chunk],
+                    finish_reason="stop" if n == len(chunks) - 1 else None,
+                    logprobs=None,
+                )
+            )
+            delta = (choice or {}).get("delta") or {}
+            content.append(delta.get("content") or "")
+            reasoning.append(delta.get("reasoning_content") or "")
+        return "".join(content), "".join(reasoning)
+
+    @pytest.mark.parametrize("chunk_size", [4, 64])
+    def test_multi_token_chunks_split_like_single_tokens(self, tokenizer, chunk_size):
+        single = self._stream(tokenizer, 1)
+        # Single-token chunks: the parser's own split. It leaves the closing
+        # tag in content because reasoning is done before it.
+        assert single == ('{"city":"Paris"}\n</answer>', "Reasoning here.")
+        assert self._stream(tokenizer, chunk_size) == single
+
+    @pytest.mark.parametrize("chunk_size", [2, 3, 8])
+    def test_deepseek_r1_multi_token_chunks(self, tokenizer, chunk_size):
+        """A real parser and tokenizer; the worker text comes from DecodeStream,
+        which holds back a character until its last token arrives."""
+        from tokenizers.decoders import DecodeStream
+
+        ids = tokenizer.encode(
+            "<think>Suy nghĩ 🤔 về câu hỏi.\nBước 2 ✅</think>Câu trả lời 😀",
+            add_special_tokens=False,
+        )
+        stream = DecodeStream(skip_special_tokens=True)
+        texts = [stream.step(tokenizer._tokenizer, i) or "" for i in ids]
+
+        def run(size):
+            post = StreamingPostProcessor(
+                tokenizer=tokenizer,
+                request_for_sampling=SimpleNamespace(
+                    include_reasoning=True, tool_choice="none", model_fields=frozenset()
+                ),
+                sampling_params=SamplingParams(),
+                prompt_token_ids=[],
+                tool_parser=None,
+                reasoning_parser_class=ReasoningParserManager.get_reasoning_parser(
+                    "deepseek_r1"
+                ),
+                chat_template_kwargs={},
+                stream_response=True,
+            )
+            content, reasoning = [], []
+            for start in range(0, len(ids), size):
+                choice = post.process_output(
+                    SimpleNamespace(
+                        index=0,
+                        text="".join(texts[start : start + size]),
+                        token_ids=ids[start : start + size],
+                        finish_reason="stop" if start + size >= len(ids) else None,
+                        logprobs=None,
+                    )
+                )
+                delta = (choice or {}).get("delta") or {}
+                content.append(delta.get("content") or "")
+                reasoning.append(delta.get("reasoning_content") or "")
+            return "".join(content), "".join(reasoning)
+
+        assert run(1) == ("Câu trả lời 😀", "Suy nghĩ 🤔 về câu hỏi.\nBước 2 ✅")
+        assert run(chunk_size) == run(1)
+
+    @staticmethod
+    def _run_output_processor(
+        tokenizer,
+        text,
+        *,
+        reasoning_parser,
+        tool_parser=None,
+        stop=None,
+        stream_interval=1,
+        step_tokens=1,
+        stream_response=True,
+        include_reasoning=True,
+        prompt="<|im_start|>assistant\n",
+    ):
+        request = ChatCompletionRequest.model_validate(
+            {
+                **TOOL_REQUEST,
+                "tool_choice": "auto" if tool_parser else "none",
+                "include_reasoning": include_reasoning,
+            }
+        )
+        prompt_token_ids = tokenizer.encode(prompt, add_special_tokens=False)
+        sampling_params = SamplingParams(
+            stop=stop,
+            skip_special_tokens=False,
+            output_kind=RequestOutputKind.DELTA,
+        )
+        # vLLM 0.33 and 0.34 call it log_stats; remove once every image ships 0.35.
+        stats_kwarg = (
+            "collect_stats"
+            if "collect_stats" in inspect.signature(OutputProcessor.__init__).parameters
+            else "log_stats"
+        )
+        output_processor = OutputProcessor(
+            tokenizer, stream_interval=stream_interval, **{stats_kwarg: False}
+        )
+        output_processor.add_request(
+            EngineCoreRequest(
+                request_id="r",
+                external_req_id="r",
+                prompt_token_ids=prompt_token_ids,
+                mm_features=None,
+                sampling_params=sampling_params,
+                pooling_params=None,
+                arrival_time=0.0,
+                lora_request=None,
+                cache_salt=None,
+                data_parallel_rank=None,
+            ),
+            None,
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=request,
+            sampling_params=sampling_params,
+            prompt_token_ids=prompt_token_ids,
+            tool_parser=(
+                ToolParserManager.get_tool_parser(tool_parser)(tokenizer, request.tools)
+                if tool_parser
+                else None
+            ),
+            reasoning_parser_class=ReasoningParserManager.get_reasoning_parser(
+                reasoning_parser
+            ),
+            chat_template_kwargs={},
+            stream_response=stream_response,
+        )
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        ids.append(tokenizer.eos_token_id)
+        content, reasoning, names, arguments = [], [], [], []
+        finish_reason = None
+        for start in range(0, len(ids), step_tokens):
+            last = start + step_tokens >= len(ids)
+            processed = output_processor.process_outputs(
+                [
+                    EngineCoreOutput(
+                        request_id="r",
+                        new_token_ids=ids[start : start + step_tokens],
+                        finish_reason=FinishReason.STOP if last else None,
+                    )
+                ]
+            )
+            for request_output in processed.request_outputs:
+                for output in request_output.outputs:
+                    choice = post.process_output(output)
+                    if choice is None:
+                        continue
+                    delta = choice["delta"]
+                    content.append(delta.get("content") or "")
+                    reasoning.append(delta.get("reasoning_content") or "")
+                    for call in delta.get("tool_calls") or []:
+                        function = call.get("function") or {}
+                        names.append(function.get("name") or "")
+                        arguments.append(function.get("arguments") or "")
+                    finish_reason = choice["finish_reason"] or finish_reason
+        return {
+            "content": "".join(content),
+            "reasoning": "".join(reasoning),
+            "names": [name for name in names if name],
+            "arguments": "".join(arguments),
+            "finish_reason": finish_reason,
+        }
+
+    @pytest.mark.parametrize("stop", [None, ["\nObservation:"]])
+    @pytest.mark.parametrize("stream_interval", [1, 2, 3, 5, 20])
+    @pytest.mark.parametrize("reasoning_parser", ["granite", "hunyuan_a13b"])
+    def test_content_without_reasoning_keeps_its_text(
+        self, tokenizer, reasoning_parser, stream_interval, stop
+    ):
+        """Text held back by a stop string, or by a character split across
+        chunks, is not reasoning when the parser returns content."""
+        text = "Tốt 🤔 ok 😀 xong ✅ rồi 🎉 nhé, cảm ơn bạn."
+        result = self._run_output_processor(
+            tokenizer,
+            text,
+            reasoning_parser=reasoning_parser,
+            stop=stop,
+            stream_interval=stream_interval,
+        )
+
+        assert result["content"] == text
+        assert result["reasoning"] == ""
+
+    @pytest.mark.parametrize("include_reasoning", [True, False])
+    @pytest.mark.parametrize("stream_interval", [1, 3, 8, 20])
+    def test_held_back_reasoning_stays_out_of_content(
+        self, tokenizer, stream_interval, include_reasoning
+    ):
+        """A parser that is not engine-based ends reasoning on the token id."""
+        result = self._run_output_processor(
+            tokenizer,
+            "Simple question.</think>The capital is Paris.",
+            reasoning_parser="deepseek_r1",
+            stop=["\nObservation:"],
+            stream_interval=stream_interval,
+            include_reasoning=include_reasoning,
+            prompt="<|im_start|>assistant\n<think>",
+        )
+
+        assert result["content"] == "The capital is Paris."
+        assert result["reasoning"] == ("Simple question." if include_reasoning else "")
+
+    @pytest.mark.parametrize("stream_interval", [1, 3, 20])
+    def test_last_chunk_with_only_a_trimmed_stop_string(
+        self, tokenizer, stream_interval
+    ):
+        """The last chunk then has no token left for the parser to read."""
+        result = self._run_output_processor(
+            tokenizer,
+            "The answer is 4! ignored",
+            reasoning_parser="hunyuan_a13b",
+            stop=["!"],
+            stream_interval=stream_interval,
+        )
+
+        assert result["content"] == "The answer is 4"
+        assert result["finish_reason"] == "stop"
+
+    @pytest.mark.parametrize("stop", [None, ["\nObservation:"]])
+    @pytest.mark.parametrize("stream_interval", [1, 3, 20])
+    def test_every_one_token_parser_ignores_chunk_boundaries(
+        self, tokenizer, stream_interval, stop
+    ):
+        """Every one-token parser vLLM registers splits the output the
+        same way, whatever the chunks and whether or not text is held back."""
+        text = "<think>\nCần 🤔 xem.\n</think>\n\nTrả lời 😀 nhé, cảm ơn bạn."
+        checked, different = [], {}
+        for name in ReasoningParserManager.list_registered():
+            try:
+                parser_class = ReasoningParserManager.get_reasoning_parser(name)
+                parser_class(tokenizer)
+            except Exception:
+                continue  # Needs an optional package or another tokenizer.
+            if parser_class.engine_based_streaming:
+                continue
+            single = self._run_output_processor(tokenizer, text, reasoning_parser=name)
+            if not single["content"] and not single["reasoning"]:
+                continue  # Not a parser for this format.
+            result = self._run_output_processor(
+                tokenizer,
+                text,
+                reasoning_parser=name,
+                stop=stop,
+                stream_interval=stream_interval,
+            )
+            checked.append(name)
+            if result != single:
+                different[name] = (result, single)
+
+        assert "deepseek_r1" in checked
+        assert different == {}
+
+    @pytest.mark.parametrize("stream_interval", [1, 3, 20])
+    def test_literal_replacement_character_keeps_the_split(
+        self, tokenizer, stream_interval
+    ):
+        """A literal U+FFFD looks like an incomplete character to the worker."""
+        result = self._run_output_processor(
+            tokenizer,
+            "x\ufffdY</think>Answer",
+            reasoning_parser="deepseek_r1",
+            stream_interval=stream_interval,
+            prompt="<|im_start|>assistant\n<think>",
+        )
+
+        assert result["content"] == "Answer"
+        assert result["reasoning"] == "x\ufffdY"
 
     @pytest.mark.parametrize("single_token_chunks", [0, 5])
     def test_json_fallback_after_deferred_grammar_with_one_token_parser(
@@ -7335,7 +7700,7 @@ class TestBufferedToolPathReasoningSplit:
             model_fields=frozenset(),
         )
         post = StreamingPostProcessor(
-            tokenizer=tokenizer,
+            tokenizer=_PieceTokenizer(tokenizer, pieces),
             request_for_sampling=request,
             sampling_params=SamplingParams(),
             prompt_token_ids=tokenizer.encode(
@@ -7740,3 +8105,58 @@ async def test_kimi_k3_sparse_result_native_renderer(
         model_config=model_config,
     )
     assert reversed_result.prompt_token_ids == canonical_result.prompt_token_ids
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2, 3, 5, 64])
+def test_tool_parser_keeps_its_text_at_reasoning_end(tokenizer, chunk_size):
+    """minimax_m2_append_think returns reasoning as content, with its own prefix.
+
+    The tool parser reads that content before and after the end of reasoning, so
+    its text must not restart there: hermes then skipped the text after it.
+    """
+    request, _, _, _, _ = _prepare_request(
+        {**TOOL_REQUEST, "tool_choice": "auto"},
+        tokenizer=tokenizer,
+        tool_parser_class=None,
+    )
+    post = StreamingPostProcessor(
+        tokenizer=tokenizer,
+        request_for_sampling=request,
+        sampling_params=SamplingParams(),
+        prompt_token_ids=[],
+        tool_parser=ToolParserManager.get_tool_parser("hermes")(
+            tokenizer, request.tools
+        ),
+        reasoning_parser_class=ReasoningParserManager.get_reasoning_parser(
+            "minimax_m2_append_think"
+        ),
+        chat_template_kwargs={},
+    )
+    text = "I need the weather.</think>Let me check the weather in Paris for you. "
+    ids = tokenizer.encode(
+        text + '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n'
+        "</tool_call>",
+        add_special_tokens=False,
+    )
+    content, calls = [], []
+    for start in range(0, len(ids), chunk_size):
+        chunk = ids[start : start + chunk_size]
+        choice = post.process_output(
+            SimpleNamespace(
+                index=0,
+                text=tokenizer.decode(chunk),
+                token_ids=chunk,
+                finish_reason="stop" if start + chunk_size >= len(ids) else None,
+                logprobs=None,
+            )
+        )
+        if choice is not None:
+            content.append(choice["delta"].get("content") or "")
+            calls.extend(choice["delta"].get("tool_calls") or [])
+
+    assert "".join(content) == "<think>" + text
+    assert [c["function"]["name"] for c in calls if c["function"].get("name")] == [
+        "get_weather"
+    ]
+    arguments = "".join(c["function"].get("arguments") or "" for c in calls)
+    assert json.loads(arguments) == {"city": "Paris"}
