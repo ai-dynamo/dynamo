@@ -258,21 +258,17 @@ impl Incident {
 
     /// Pauses went to `ranks`, and their answers were in by `now`. A dry run
     /// records the pauses it would have sent, so its log is bounded the same
-    /// way. `missed` lists the
-    /// ranks among them that their pause certainly did not reach: every rank
-    /// in a dry run, and each rank whose front end declined it (HTTP 4xx).
-    /// Their `diagnosing` stays their own fault report and starts the
-    /// recovery deadline as usual. A pause that got no answer may have
-    /// arrived, so it counts as one that did.
+    /// way. `missed` lists the ranks among them that this pause certainly did
+    /// not reach: every rank in a dry run, and each rank whose front end
+    /// declined it (HTTP 4xx). A pause that got no answer may have arrived,
+    /// so it counts as one that did. A declined pause leaves the rank as it
+    /// was: an earlier pause of this incident may still have stopped it (a
+    /// front end can decline a second pause because the first one took).
+    /// Only a `healthy` answer ends that (see [`Incident::paused`]).
     pub fn record_pauses(&mut self, ranks: &[u32], missed: &[u32], now: Instant) {
         record_sends(&mut self.pauses, ranks, now);
-        for &rank in ranks {
-            if missed.contains(&rank) {
-                self.maybe_paused.remove(&rank);
-            } else {
-                self.maybe_paused.insert(rank);
-            }
-        }
+        self.maybe_paused
+            .extend(ranks.iter().copied().filter(|rank| !missed.contains(rank)));
     }
 
     /// A round was sent to `survivors`.
@@ -304,20 +300,21 @@ impl Incident {
         }
     }
 
-    /// Whether a pause may have stopped `rank` in this incident. Its last
-    /// pause went out (a dry run sends none), its front end did not decline
-    /// it (HTTP 4xx), and the rank has not answered `healthy` on a status
-    /// poll sent `wake_after` or more after that pause, which would show
-    /// that the pause missed it. Such a rank's `diagnosing` can come from the
-    /// pause, so it starts no recovery deadline.
+    /// Whether a pause may have stopped `rank` in this incident: a pause went
+    /// out to it (a dry run sends none) that its front end did not decline
+    /// (HTTP 4xx), and the rank has not since answered `healthy` on a status
+    /// poll sent `wake_after` or more after its last pause's answer, which
+    /// would show that the pauses missed it. Such a rank's `diagnosing` can
+    /// come from the pause, so it starts no recovery deadline.
     pub fn paused(&self, rank: u32) -> bool {
         self.maybe_paused.contains(&rank)
     }
 
     /// Survivor `rank` answers `healthy` on a poll sent after `polled_after`.
-    /// A poll sent `wake_after` or more after its last pause shows that the
-    /// pause missed it (see [`PAUSES_PER_RANK`]), whatever its front end
-    /// answered: from then on its `diagnosing` is its own fault report again.
+    /// A poll sent `wake_after` or more after its last pause's answer shows
+    /// that its pauses missed it (see [`PAUSES_PER_RANK`]), whatever its
+    /// front end answered them: from then on its `diagnosing` is its own
+    /// fault report again.
     /// An earlier poll shows nothing: the front end answers `healthy` until
     /// its engine tells it about the pause, a moment after the 202.
     fn answered_healthy(&mut self, rank: u32, policy: &Policy, polled_after: Option<Instant>) {
@@ -2041,6 +2038,39 @@ mod tests {
         let wait = decide(&stopping, &state, &mut incident, &p, t0 + S);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
         assert_eq!(incident.faulted_at(), Some(t0 + S));
+    }
+
+    #[test]
+    fn a_declined_second_pause_leaves_the_first_one_in_force() {
+        let t0 = Instant::now();
+        let p = pausing();
+        let state = store(3);
+        let mut incident = Incident::new(t0);
+        let idle = world(vec![healthy(), dead(), healthy()]);
+        assert_eq!(
+            decide(&idle, &state, &mut incident, &p, t0),
+            Decision::Pause(vec![0, 2])
+        );
+        // Both front ends accept their pause (HTTP 202).
+        incident.record_pauses(&[0, 2], &[], t0);
+        // Rank 0's front end still answers `healthy`, on polls sent too soon
+        // to show the pause, so rank 0 gets a second pause. Its front end
+        // declines that one (HTTP 4xx, such as a 429 from a gateway).
+        let stale = world(vec![healthy(), dead(), diagnosing()]);
+        let wait = decide(&stale, &state, &mut incident, &p, t0 + 3 * S / 2);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        assert_eq!(
+            decide(&stale, &state, &mut incident, &p, t0 + 2 * S),
+            Decision::Pause(vec![0])
+        );
+        incident.record_pauses(&[0], &[0], t0 + 2 * S);
+        assert!(incident.paused(0));
+        // The first pause took. Rank 0's `diagnosing` comes from it, so it
+        // starts no deadline.
+        let stopping = world(vec![diagnosing(), dead(), diagnosing()]);
+        let wait = decide(&stopping, &state, &mut incident, &p, t0 + 5 * S / 2);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        assert_eq!(incident.faulted_at(), None);
     }
 
     #[test]

@@ -323,9 +323,10 @@ on GPUs: only the fake front end of the tests drives it.
   handles a pause, and records nothing about it, so the controller learns
   only from status polls whether a pause took.
 - **Again, then a wake.** vLLM shows an accepted pause a moment after its
-  202. A rank still `healthy` `--wake-after` after a pause gets another
-  one, at most 3 per incident; after the third, it is woken as usual. With
-  the defaults that is pauses at 0 s, 2 s and 4 s, then wakes from 6 s.
+  202. A rank still `healthy` `--wake-after` after a pause's answer gets
+  another one on the next poll, at most 3 per incident; after the third, it
+  is woken as usual. With the defaults (a poll every 500 ms) that is pauses
+  at about 0 s, 2.5 s and 5 s, then wakes from about 7.5 s.
 - **A refusal turns pauses off.** A front end without #65200 answers 400
   `Invalid instruction: 'pause'.`. After the first HTTP 400 answer to a
   pause, whatever its body, the controller sends no pause to any rank for
@@ -340,11 +341,12 @@ on GPUs: only the fake front end of the tests drives it.
   step starts no deadline by itself. A survivor counts as paused once this
   controller process sent it a pause in this incident that its front end
   did not decline with an HTTP 4xx; a pause that got no answer may have
-  arrived, so it counts. A dry run sends no pause, so no survivor counts as
-  paused. A survivor that answers `healthy` on a status poll sent
-  `--wake-after` or more after its last pause did not get it, and no longer
-  counts. An earlier poll proves nothing: the front end answers `healthy`
-  until its engine tells it about the pause. Any other fault report,
+  arrived, so it counts, and a later pause that is declined does not undo
+  an earlier one. A dry run sends no pause, so no survivor counts as
+  paused. A survivor that answers `healthy` on a status poll the controller
+  sent `--wake-after` or more after its last pause's answer did not get its
+  pauses, and no longer counts. An earlier poll proves nothing: the front
+  end answers `healthy` until its engine tells it about the pause. Any other fault report,
   such as the `unhealthy` of an idle survivor whose pause took, still
   starts the deadline, which can then run out while a paused survivor is
   still `diagnosing`. While no survivor's report has started
