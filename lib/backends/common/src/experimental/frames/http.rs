@@ -4,7 +4,6 @@
 //! Optional HTTP setup for in-process frame engines. Each call exchanges one
 //! pair of heads. The router and the payload stream keep their original types.
 
-pub use dynamo_model_card::local_model::runtime_config::HTTP_FRAME_CAPABILITY;
 use dynamo_runtime::pipeline::{BidirectionalStreamingEngine, ManyIn, ManyOut};
 use tokio::sync::oneshot;
 

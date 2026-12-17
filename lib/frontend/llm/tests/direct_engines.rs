@@ -787,8 +787,10 @@ async fn a_frame_replica_only_serves_its_advertised_model_types() {
     })
     .await
     .expect("the speech replica must register");
-    // A generic frame router cannot service the typed transcription handler.
-    assert_eq!(manager.served_model_types(), ModelType::Realtime);
+    assert_eq!(
+        manager.served_model_types(),
+        ModelType::Transcriptions | ModelType::Realtime
+    );
     assert_eq!(manager.list_realtime_models(), ["policy"]);
     assert!(manager.has_models_of_type(ModelType::Chat | ModelType::Realtime));
     assert!(!manager.has_models_of_type(ModelType::Actions));
@@ -797,13 +799,15 @@ async fn a_frame_replica_only_serves_its_advertised_model_types() {
     assert!(model.has_frame_engine(ModelType::Transcriptions));
     assert!(model.has_frame_engine(ModelType::Realtime));
     assert!(!model.has_frame_engine(ModelType::Actions));
+    for name in [Some("policy"), None] {
+        let (model, _) = manager
+            .select_frame_engine(name, ModelType::Transcriptions)
+            .unwrap();
+        assert_eq!(model, "policy");
+    }
     assert!(matches!(
-        manager.select_http_frame_engine(Some("policy"), ModelType::Transcriptions),
+        manager.select_frame_engine(Some("policy"), ModelType::Chat),
         Err(ModelManagerError::ModelNotFound(_))
-    ));
-    assert!(matches!(
-        manager.select_http_frame_engine(None, ModelType::Transcriptions),
-        Err(ModelManagerError::NoModelRegistered)
     ));
     assert!(matches!(
         manager.select_action_engine(None),

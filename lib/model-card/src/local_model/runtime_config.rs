@@ -136,10 +136,6 @@ pub const VLLM_GENERATE_CONTENT_PARTS_CAPABILITY: &str = "vllm_generate_content_
 /// `ModelInput::Frames` to the model card instead.
 pub const FRAME_CAPABILITY: &str = "dynamo.frames.v1";
 
-/// A direct frame replica accepts an HTTP request head and returns a reply head.
-/// Plain frame sessions, including legacy Actions, have no HTTP setup.
-pub const HTTP_FRAME_CAPABILITY: &str = "dynamo.frames.http.v1";
-
 /// An opted-in worker can consume opaque JSON through `multi_modal_data`.
 /// Absence means unsupported, including workers predating this transport.
 pub const JSON_MULTIMODAL_CAPABILITY: &str = "custom_json_v1";

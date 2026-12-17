@@ -1446,8 +1446,8 @@ impl ModelManager {
         model.get_frame_engine(ModelType::Actions)
     }
 
-    /// Select a named model or the only primary model offering HTTP setup for this route.
-    pub fn select_http_frame_engine(
+    /// Select a named model or the only primary frame model serving this type.
+    pub fn select_frame_engine(
         &self,
         name: Option<&str>,
         model_type: ModelType,
@@ -1459,7 +1459,7 @@ impl ModelManager {
                 .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_owned()))?
         } else {
             let mut candidates = catalog.models.iter().filter(|(name, model)| {
-                model.has_http_frame_engine(model_type) && !catalog.aliases.contains_key(*name)
+                model.has_frame_engine(model_type) && !catalog.aliases.contains_key(*name)
             });
             let (_, model) = candidates
                 .next()
@@ -1469,10 +1469,7 @@ impl ModelManager {
             }
             model
         };
-        Ok((
-            model.name().to_owned(),
-            model.get_http_frame_engine(model_type)?,
-        ))
+        Ok((model.name().to_owned(), model.get_frame_engine(model_type)?))
     }
 
     pub fn get_realtime_engine(

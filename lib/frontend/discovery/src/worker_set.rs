@@ -226,7 +226,6 @@ pub struct WorkerSet {
     pub(crate) frame_engine: Option<FrameStreamEngine>,
     // Resolve the experimental capability at discovery, once per worker set.
     pub(super) uses_frame_input: bool,
-    http_frame_types: ModelType,
     pub(crate) generate_engine: Option<GenerateStreamingEngine>,
     pub(crate) canonical_decision_engine: Option<DecisionWorkerStreamingEngine>,
 
@@ -281,27 +280,12 @@ impl WorkerSet {
         let excludes_images = card_excludes_images(&card);
         let max_logprobs = Arc::new(AtomicU8::new(published_max_logprobs(&card)));
         let decision_profile = card.decision_profile();
-        let uses_frame_input = card.uses_frame_input();
-        let http_frame_types = if uses_frame_input
-            && card.runtime_config.supports_runtime_capability(
-                dynamo_model_card::local_model::runtime_config::HTTP_FRAME_CAPABILITY,
-            ) {
-            card.model_type
-                & (ModelType::Chat
-                    | ModelType::Completions
-                    | ModelType::Audios
-                    | ModelType::Transcriptions
-                    | ModelType::Realtime)
-        } else {
-            ModelType::empty()
-        };
         Self {
             namespace,
             endpoint_id: None,
             topology_target: None,
             mdcsum,
-            uses_frame_input,
-            http_frame_types,
+            uses_frame_input: card.uses_frame_input(),
             card,
             native_parser_overrides: Default::default(),
             excludes_images,
@@ -446,23 +430,6 @@ impl WorkerSet {
 
     pub fn has_frame_engine(&self) -> bool {
         self.frame_engine.is_some()
-    }
-
-    pub(super) fn http_frame_types(&self) -> ModelType {
-        if self.has_frame_engine() {
-            self.http_frame_types
-        } else {
-            ModelType::empty()
-        }
-    }
-
-    pub(super) fn http_frame_engine_for(
-        &self,
-        model_type: ModelType,
-    ) -> Option<&FrameStreamEngine> {
-        self.frame_engine
-            .as_ref()
-            .filter(|_| !model_type.is_empty() && self.http_frame_types.contains(model_type))
     }
 
     pub(crate) fn frame_engine_for(&self, model_type: ModelType) -> Option<&FrameStreamEngine> {
@@ -816,7 +783,6 @@ impl WorkerSet {
             topology_target: self.topology_target.clone(),
             mdcsum: self.mdcsum.clone(),
             uses_frame_input: false,
-            http_frame_types: ModelType::empty(),
             card,
             native_parser_overrides: Default::default(),
             excludes_images: self.excludes_images,
@@ -1166,29 +1132,6 @@ mod tests {
         assert!(ws.frame_engine_for(ModelType::Prefill).is_none());
         assert!(ws.frame_engine_for(ModelType::empty()).is_none());
         assert!(!ws.has_transcriptions_engine());
-    }
-
-    #[test]
-    fn http_setup_only_enables_advertised_relay_routes() {
-        use dynamo_model_card::local_model::runtime_config::{
-            FRAME_CAPABILITY, HTTP_FRAME_CAPABILITY,
-        };
-        let mut card = ModelDeploymentCard::with_name_only("speech");
-        card.model_type = ModelType::Transcriptions | ModelType::Prefill | ModelType::Embedding;
-        for key in [FRAME_CAPABILITY, HTTP_FRAME_CAPABILITY] {
-            card.runtime_config
-                .runtime_data
-                .insert(key.into(), true.into());
-        }
-        let mut ws = WorkerSet::new("ns".into(), card.mdcsum().into(), card);
-        assert!(ws.http_frame_types().is_empty());
-        ws.frame_engine = Some(Arc::new(StubFrameEngine));
-        assert_eq!(ws.http_frame_types(), ModelType::Transcriptions);
-        assert!(
-            ws.http_frame_engine_for(ModelType::Transcriptions)
-                .is_some()
-        );
-        assert!(ws.http_frame_engine_for(ModelType::Realtime).is_none());
     }
 
     #[test]

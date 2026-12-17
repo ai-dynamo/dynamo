@@ -19,7 +19,9 @@ use crate::error::DynamoError;
 /// upstream protocol and must signal setup failure before returning a stream.
 #[async_trait]
 pub trait FrameEngine: Send + Sync + 'static {
-    /// Model types this replica advertises for discovery and route activation.
+    /// Advertise only model types whose frontend protocol this plugin handles.
+    /// For example, the OpenAI relay uses [`http::Handshake`] for both HTTP
+    /// requests and WebSocket upgrades. Actions use plain frames.
     fn model_type(&self) -> ModelType;
 
     /// Start the engine, or check that it serves, and return what it serves. See
