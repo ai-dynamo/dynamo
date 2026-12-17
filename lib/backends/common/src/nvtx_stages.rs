@@ -12,7 +12,7 @@
 //! - `worker.handler.prepare:<role>` runs from the adapter's entry to the point where the
 //!   request is handed to the engine.
 //! - `worker.engine.first_output:<role>` runs from that point to the first chunk that carries
-//!   tokens, or to the end of the stream if none does. When the engine knows the request
+//!   tokens, or to the terminal chunk or error if none does, or to the end of the stream. When the engine knows the request
 //!   under its own id, an identity mark `dynamo.request rid=<rid> engine_rid=<id>` precedes
 //!   it, so the engine's own events can be joined to Dynamo's.
 //!
@@ -22,8 +22,10 @@
 //! [`EngineAdapter`](crate::adapter) drives the lifecycle, so every engine gets both ranges
 //! without changes. An engine that does work after `generate` starts and before it submits
 //! (conversion, admission) can call [`HandlerStages::engine_start`] just before the submit,
-//! so that work counts as prepare. An engine whose stream submits lazily can name its own
-//! request id early with [`HandlerStages::end_prepare`].
+//! so that work counts as prepare. An engine whose stream submits lazily, on its first poll,
+//! calls [`HandlerStages::end_prepare`] instead, naming its own request id if it has one; the
+//! adapter then opens first_output at that first poll, so the time the ingress spends between
+//! `generate` returning and the first poll counts in neither range.
 //!
 //! A Python engine served through the PyO3 `LLMEngine` bridge also runs under the adapter, so
 //! it gets these ranges already and must not call `handler_stages` too, or every stage is
@@ -119,11 +121,12 @@ impl HandlerStages {
         }))))
     }
 
-    /// End prepare: the request is ready to hand to the engine.
+    /// End prepare: the request is ready to hand to the engine, and the stream `generate`
+    /// returns submits it on its first poll. The adapter opens first_output at that poll.
     ///
     /// `engine_rid` is the id the engine knows the request by, when it differs from Dynamo's.
-    /// It is remembered and recorded when first_output opens, for engines whose stream submits
-    /// lazily, after `generate` has returned. Once first_output has opened it is ignored.
+    /// It is remembered and recorded when first_output opens. Once first_output has opened it
+    /// is ignored.
     pub fn end_prepare(&self, engine_rid: Option<&str>) {
         let Some(state) = &self.0 else { return };
         state.lock().end_prepare(engine_rid);
@@ -131,9 +134,9 @@ impl HandlerStages {
 
     /// The engine is about to receive the request: end prepare and open first_output.
     ///
-    /// Call it just before the submit. The adapter calls it when `generate` returns, so an
-    /// engine that does not call it still gets both ranges; a second call does nothing.
-    /// `engine_rid` is as for [`Self::end_prepare`].
+    /// Call it just before the submit. An engine that calls neither this nor
+    /// [`Self::end_prepare`] still gets both ranges: the adapter calls it when `generate`
+    /// returns. A second call does nothing. `engine_rid` is as for [`Self::end_prepare`].
     pub fn engine_start(&self, engine_rid: Option<&str>) {
         let Some(state) = &self.0 else { return };
         let mut state = state.lock();
@@ -157,6 +160,17 @@ impl HandlerStages {
             None => dynamo_runtime::dynamo_nvtx_request_range!(stage, &state.rid),
         };
         state.first_output = Some(range);
+    }
+
+    /// `generate` returned: open first_output now, unless the engine ended prepare itself,
+    /// which marks a stream that submits on its first poll. The adapter calls
+    /// [`Self::engine_start`] at that poll.
+    pub(crate) fn generate_returned(&self) {
+        let Some(state) = &self.0 else { return };
+        let prepare_open = state.lock().prepare.is_some();
+        if prepare_open {
+            self.engine_start(None);
+        }
     }
 
     /// End whatever is still open: the engine produced its first output, or the request is
@@ -274,6 +288,7 @@ mod tests {
         let stages = HandlerStages::default();
         stages.end_prepare(Some("engine"));
         stages.engine_start(None);
+        stages.generate_returned();
         stages.finish();
         assert_eq!(stages.snapshot(), None);
     }
@@ -318,6 +333,23 @@ mod tests {
         assert_eq!(
             stages.snapshot(),
             Some((false, true, Some("rid-1f".to_owned())))
+        );
+    }
+
+    #[test]
+    fn generate_returned_opens_first_output_only_while_prepare_is_open() {
+        // The engine marked nothing: open now.
+        let stages = forced(DisaggregationMode::Aggregated, "rid");
+        stages.generate_returned();
+        assert_eq!(stages.snapshot(), Some((false, true, None)));
+
+        // The engine ended prepare for a stream that submits on its first poll: wait for it.
+        let stages = forced(DisaggregationMode::Prefill, "rid");
+        stages.end_prepare(Some("rid-1f"));
+        stages.generate_returned();
+        assert_eq!(
+            stages.snapshot(),
+            Some((false, false, Some("rid-1f".to_owned())))
         );
     }
 

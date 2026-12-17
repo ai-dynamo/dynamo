@@ -640,8 +640,8 @@ impl LLMEngine for SglangEngine {
                     "native SGLang Generate is unavailable because no ready incremental HTTP endpoint was discovered",
                 )
             })?;
-            // The stream submits lazily; name SGLang's rid for first_output, which the
-            // framework opens when this returns.
+            // The stream submits on its first poll; name SGLang's rid for first_output, which
+            // the framework opens at that poll.
             ctx.nvtx_stages().end_prepare(Some(dispatched.rid()));
             let stream = native_http.generate(native_request, ctx, self.cancel.child_token());
             return Ok(dispatched.attach(stream));
