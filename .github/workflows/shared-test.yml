@@ -489,7 +489,7 @@ jobs:
         if: ${{ always() && steps.gpu-parallel-tests.outcome != 'skipped' }}
         with:
           name: allure-results-${{ inputs.framework }}-pre_merge_gpu_parallel-${{ matrix.platform }}-${{ github.run_id }}-${{ job.check_run_id }}
-          path: test-results/allure-results/
+          path: ${{ inputs.framework == 'sglang' && 'test-results/allure-gpu-parallel/' || 'test-results/allure-results/' }}
           retention-days: 7
           if-no-files-found: ignore
       - name: Run GPU tests (sequential)

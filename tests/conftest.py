@@ -370,6 +370,11 @@ def pytest_runtestloop(session: pytest.Session) -> bool | None:
     if config.getoption("skip_service_restart", default=None):
         extra_args.append("--skip-service-restart")
 
+    if os.environ.get("DYNAMO_GPU_PARALLEL_JUNIT"):
+        allure_dir = config.getoption("--alluredir", default=None)
+        if allure_dir:
+            extra_args.append(f"--alluredir={allure_dir}")
+
     # Forward pytest-cov flags so orchestrator children record coverage.
     # Without this, profiled GPU tests run under run_gpu_parallel_tests=true
     # bypass --cov entirely and contribute no .coverage data to the nightly

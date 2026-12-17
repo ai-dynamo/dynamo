@@ -11,10 +11,13 @@ the VRAM-aware ordering beats the legacy timeout-sorted first-fit. No GPU or
 
 from __future__ import annotations
 
+import xml.etree.ElementTree as ET
+
 import pytest
 
 from tests.utils import vram_utils
 from tests.utils.pytest_parallel_gpu import (
+    _aggregate_junit_xml,
     _GpuState,
     _priority_key,
     _select_launches,
@@ -23,6 +26,26 @@ from tests.utils.pytest_parallel_gpu import (
 from tests.utils.vram_utils import VRAM_MULTI_PROC_MARGIN
 
 pytestmark = [pytest.mark.unit, pytest.mark.pre_merge, pytest.mark.gpu_0]
+
+
+def test_worker_junit_can_be_published(tmp_path):
+    workers = tmp_path / "workers"
+    workers.mkdir()
+    (workers / "worker.xml").write_text(
+        '<testsuites><testsuite tests="2" skipped="1">'
+        '<testcase name="passed"/><testcase name="skipped"><skipped/></testcase>'
+        "</testsuite></testsuites>"
+    )
+    report = tmp_path / "pytest_test_report_workers.xml"
+
+    assert _aggregate_junit_xml(str(workers), str(report)) == str(report)
+    suite = ET.parse(report).getroot()
+    assert suite.attrib["tests"] == "2"
+    assert suite.attrib["skipped"] == "1"
+    assert [case.attrib["name"] for case in suite.findall("testcase")] == [
+        "passed",
+        "skipped",
+    ]
 
 
 # --------------------------------------------------------------------------- #

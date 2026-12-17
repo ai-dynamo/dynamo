@@ -165,7 +165,7 @@ def _parse_junit_skipped(junit_path: str) -> str | None:
     return None
 
 
-def _aggregate_junit_xml(junit_dir: str) -> str | None:
+def _aggregate_junit_xml(junit_dir: str, out: str = _JUNIT_COMBINED) -> str | None:
     """Merge per-test JUnit XML files into one combined testsuite."""
     import xml.etree.ElementTree as ET
 
@@ -174,7 +174,7 @@ def _aggregate_junit_xml(junit_dir: str) -> str | None:
     if not xmls:
         return None
 
-    total_tests = total_errors = total_failures = 0
+    total_tests = total_errors = total_failures = total_skips = 0
     total_time = 0.0
     testcases = []
 
@@ -190,6 +190,7 @@ def _aggregate_junit_xml(junit_dir: str) -> str | None:
         total_tests += int(suite.get("tests", 0))
         total_errors += int(suite.get("errors", 0))
         total_failures += int(suite.get("failures", 0))
+        total_skips += int(suite.get("skipped", 0))
         total_time += float(suite.get("time", 0))
         testcases.extend(suite.findall("testcase"))
 
@@ -200,13 +201,13 @@ def _aggregate_junit_xml(junit_dir: str) -> str | None:
             "tests": str(total_tests),
             "errors": str(total_errors),
             "failures": str(total_failures),
+            "skipped": str(total_skips),
             "time": f"{total_time:.3f}",
         },
     )
     for tc in testcases:
         combined.append(tc)
 
-    out = _JUNIT_COMBINED
     ET.ElementTree(combined).write(out, encoding="unicode", xml_declaration=True)
     return out
 
@@ -1027,7 +1028,9 @@ def run_parallel(
     pad = max(0, (78 - len(summary) - 2) // 2)
     _print(f"{'=' * pad} {summary} {'=' * pad}")
 
-    combined = _aggregate_junit_xml(_JUNIT_DIR)
+    combined = _aggregate_junit_xml(
+        _JUNIT_DIR, os.environ.get("DYNAMO_GPU_PARALLEL_JUNIT", _JUNIT_COMBINED)
+    )
     if combined:
         _print(f"JUnit XML: {combined}")
 

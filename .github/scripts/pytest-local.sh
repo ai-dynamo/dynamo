@@ -156,12 +156,18 @@ else
 fi
 
 JUNIT_FILE="${TEST_RESULTS_DIR}/pytest_test_report.xml"
+JUNIT_NAME="pytest_test_report_${TEST_SUITE_NAME}_${TEST_TYPE}_${PLATFORM_ARCH}_${GITHUB_RUN_ID}_${JOB_CHECK_RUN_ID}.xml"
+ALLURE_DIR="${TEST_RESULTS_DIR}/allure-results"
+if [[ "${DYNAMO_TEST_FRAMEWORK:-}" == sglang && "${TEST_TYPE}" == pre_merge_gpu_parallel ]]; then
+  export DYNAMO_GPU_PARALLEL_JUNIT="${TEST_RESULTS_DIR}/${JUNIT_NAME%.xml}_workers.xml"
+  ALLURE_DIR="${TEST_RESULTS_DIR}/allure-gpu-parallel"
+fi
 pytest_args+=(
   --continue-on-collection-errors -v --tb=short
   "--basetemp=${WORK_DIR}/pytest_temp"
   -o "cache_dir=${WORK_DIR}/.pytest_cache"
   "--junitxml=${JUNIT_FILE}"
-  "--alluredir=${TEST_RESULTS_DIR}/allure-results"
+  "--alluredir=${ALLURE_DIR}"
   --durations=10
 )
 
@@ -189,7 +195,6 @@ echo "🧪 Tests completed with exit code: ${TEST_EXIT_CODE}"
 # Unique per-stage name so several stages can share one test-results/
 # directory and one upload.
 if [[ -f "${JUNIT_FILE}" ]]; then
-  JUNIT_NAME="pytest_test_report_${TEST_SUITE_NAME}_${TEST_TYPE}_${PLATFORM_ARCH}_${GITHUB_RUN_ID}_${JOB_CHECK_RUN_ID}.xml"
   mv "${JUNIT_FILE}" "${TEST_RESULTS_DIR}/${JUNIT_NAME}"
   echo "📝 Renamed JUnit XML to: ${JUNIT_NAME}"
 else
