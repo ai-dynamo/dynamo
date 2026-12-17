@@ -2654,8 +2654,6 @@ mod tests {
         each_second(&never, &state, &mut incident, &p, t0, 1..=300);
         assert_eq!(incident.faulted_at(), None);
 
-        // No survivor ever shows its pause: three pauses, then wakes, and
-        // no escalation.
         let mut incident = Incident::new(t0);
         let (pauses, wakes) = each_second(&idle, &state, &mut incident, &p, t0, 0..=300);
         assert_eq!(pauses, [0, 2, 4]);

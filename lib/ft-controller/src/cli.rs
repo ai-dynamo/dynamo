@@ -634,7 +634,6 @@ mod tests {
         let tiny = parse(&[&rank[..], &["--pause-deadline", "1s"]].concat()).unwrap();
         assert!(tiny.members().is_ok());
 
-        // Scaled values pass: 3 s is longer than 520 ms and shorter than 5 s.
         let scaled = parse(&[
             "--rank",
             "0=http://a:1",
