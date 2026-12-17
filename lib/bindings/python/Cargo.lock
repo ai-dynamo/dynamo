@@ -35,7 +35,8 @@ dependencies = [
 [[package]]
 name = "aisim-core"
 version = "0.15.0"
-source = "git+https://github.com/ai-dynamo/aisim.git?rev=2eb0868a65e145d853132cdef86daf26354c1add#2eb0868a65e145d853132cdef86daf26354c1add"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0dbb371c57601af1b0c9b8834247fe8b445b4111a414e706ba8fcd01fde38e60"
 dependencies = [
  "anyhow",
  "arrow-array",

@@ -178,7 +178,3 @@ tikv-jemalloc-ctl = { version = "0.6", default-features = false }
 inherits = "release"
 debug = true
 strip = false
-
-# Release-only AISim source pin for Dynamo 1.8.0.
-[patch.crates-io]
-aisim-core = { git = "https://github.com/ai-dynamo/aisim.git", rev = "2eb0868a65e145d853132cdef86daf26354c1add" }

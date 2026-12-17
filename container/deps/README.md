@@ -8,7 +8,7 @@ so each image only installs what it needs.
 | File | Purpose |
 |------|---------|
 | `requirements.common.txt` | Core deps shared by all containers |
-| `requirements.aisimulate.txt` | AISim package version for the wheel built from the pinned release source |
+| `requirements.aisimulate.txt` | AISim version that Dynamo images install from PyPI |
 | `requirements.planner.txt` | Planner, profiler, and global_planner deps |
 | `requirements.frontend.txt` | Frontend deps |
 | `requirements.benchmark.txt` | Benchmark and profiling tools |

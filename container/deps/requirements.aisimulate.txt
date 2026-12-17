@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Published AISimulate wheel staged into planner and framework runtime wheelhouses.
-# Release CI builds this wheel from the Cargo source pin.
+# Stage the published AISim wheel for Dynamo images.
 # Keep in sync with the aisim-core pins in Cargo.toml and lib/bindings/python/Cargo.toml.
 aisim==0.15.0
