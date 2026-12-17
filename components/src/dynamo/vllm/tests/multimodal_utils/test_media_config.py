@@ -106,6 +106,16 @@ def test_media_decoder_names_the_exif_data_of_the_turn():
     assert decoder.exif_sources == "pillow"
 
 
+def test_frontend_media_config_reads_the_exif_data_that_pillow_reads():
+    media_config = pytest.importorskip("dynamo.vllm.multimodal_utils.media_config")
+
+    # vLLM's Python image loader turns an image with Pillow, so the frontend
+    # must read the orientation where Pillow reads it.
+    media_decoder, _ = media_config.create_frontend_media_config(True)
+    assert media_decoder.apply_exif_orientation is True
+    assert media_decoder.exif_sources == "pillow"
+
+
 @pytest.mark.parametrize("model_type", ["inkling2", "inkling2_loop"])
 def test_frontend_media_config_leaves_exif_orientation_off_for_inkling2(model_type):
     media_config = pytest.importorskip("dynamo.vllm.multimodal_utils.media_config")
