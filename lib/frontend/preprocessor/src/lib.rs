@@ -68,8 +68,6 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use tracing::{self, Instrument};
 
-#[cfg(feature = "mm-routing")]
-use crate::media::MediaFetcherPolicy;
 use crate::media::{MediaLoader, max_data_url_bytes};
 #[cfg(feature = "mm-routing")]
 use crate::mm_routing::dmm::ExpandedImages;
@@ -1788,11 +1786,12 @@ fn mdc_model_dir(mdc: &ModelDeploymentCard) -> Option<std::path::PathBuf> {
     cf.path()?.parent().map(std::path::PathBuf::from)
 }
 
-/// Shared SSRF-aware `MediaFetcher` + `reqwest::Client` for the dim-fetch
-/// path used by MM-aware routing and image-token metrics. Inherits the same
-/// policy contract as the frontend-decode path (`MediaLoader`): blocklist DNS
-/// resolver, redirect revalidation, hostname/IP blocklist,
-/// `DYN_MM_ALLOW_INTERNAL` opt-in.
+/// Shared protected fetcher for the dim-fetch path used by MM-aware routing
+/// and image-token metrics. It is the fetcher of the frontend-decode path
+/// (`MediaLoader`) under the environment's settings, so it has the same
+/// policy contract: URL policy, blocked names and addresses, DNS filter,
+/// redirect revalidation, and the `DYN_MM_ALLOW_INTERNAL` and
+/// `DYN_MM_ALLOW_REMOTE_URLS` switches.
 ///
 /// **Lifecycle:** `LazyLock` so the closure runs on first access. For MM-
 /// countable or routable preprocessors, `OpenAIPreprocessor::new_with_parts` calls
@@ -1801,14 +1800,10 @@ fn mdc_model_dir(mdc: &ModelDeploymentCard) -> Option<std::path::PathBuf> {
 /// request 20 minutes in. Text-only deployments skip the force, leaving
 /// the LazyLock dormant.
 #[cfg(feature = "mm-routing")]
-static DIM_FETCH_MEDIA_FETCHER: std::sync::LazyLock<dynamo_model_card::media_config::MediaFetcher> =
-    std::sync::LazyLock::new(dynamo_model_card::media_config::MediaFetcher::from_env);
-
-#[cfg(feature = "mm-routing")]
-static DIM_FETCH_HTTP_CLIENT: std::sync::LazyLock<reqwest::Client> =
+static DIM_FETCH_CLIENT: std::sync::LazyLock<crate::media::MediaFetchClient> =
     std::sync::LazyLock::new(|| {
-        DIM_FETCH_MEDIA_FETCHER
-            .build_http_client()
+        let settings = dynamo_model_card::media_config::MediaFetcher::from_env();
+        crate::media::MediaFetchClient::new(&settings)
             .expect("dim-fetch http client construction failed")
     });
 
@@ -3272,8 +3267,7 @@ impl OpenAIPreprocessor {
         // building a client they'll never use.
         #[cfg(feature = "mm-routing")]
         if image_token_counter.is_some() || routing_image_token_id.is_some() {
-            std::sync::LazyLock::force(&DIM_FETCH_MEDIA_FETCHER);
-            std::sync::LazyLock::force(&DIM_FETCH_HTTP_CLIENT);
+            std::sync::LazyLock::force(&DIM_FETCH_CLIENT);
         }
 
         // Resolve the routing-side BOS prepend for models with
@@ -5152,12 +5146,33 @@ impl OpenAIPreprocessor {
         url: &str,
         dimension_policy: RoutingImageDimensionPolicy,
     ) -> Result<(u32, u32)> {
+        // `DIM_FETCH_CLIENT` is a module-scope `LazyLock` forced at startup
+        // in `new_with_parts` for MM-routable preprocessors — see its
+        // definition for the lifecycle and policy contract.
+        Self::fetch_image_dims_with(&DIM_FETCH_CLIENT, url, dimension_policy).await
+    }
+
+    /// [`Self::fetch_image_dims_uncached`] with the fetcher to use.
+    ///
+    /// # Errors
+    ///
+    /// A policy refusal ([`crate::media::is_policy_rejection`]) is terminal
+    /// for the request. Every other error means only that this image has no
+    /// dimensions: a scheme that is not `http(s)` or `data:`, a server that
+    /// does not answer the range request with 206, a failed fetch, or a
+    /// header that does not parse.
+    #[cfg(feature = "mm-routing")]
+    async fn fetch_image_dims_with(
+        client: &crate::media::MediaFetchClient,
+        url: &str,
+        dimension_policy: RoutingImageDimensionPolicy,
+    ) -> Result<(u32, u32)> {
         // Most JPEG SOF markers and PNG/WebP headers fit in the first 4 KB.
         // Start small and only escalate to 64 KB if the parser fails on the
         // truncated header.
-        const SMALL_RANGE: usize = 4 * 1024 - 1;
-        const LARGE_RANGE: usize = 64 * 1024 - 1;
-        // Per-Range tighter bound than MediaFetcher's 30 s default — dim
+        const SMALL_PREFIX: usize = 4 * 1024;
+        const LARGE_PREFIX: usize = 64 * 1024;
+        // Per-attempt tighter bound than MediaFetcher's 30 s default — dim
         // fetch is best-effort; on a slow remote we'd rather skip MM
         // routing for this image than starve the request.
         const DIM_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -5166,52 +5181,36 @@ impl OpenAIPreprocessor {
             return Self::data_url_image_dims(rest, dimension_policy);
         }
 
+        // Object-store and file URLs belong to the backend. Decline them
+        // here: the fetcher would refuse them as a policy violation, which
+        // is terminal.
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             anyhow::bail!("unsupported url scheme for dim fetch: {}", url);
         }
-
-        // `DIM_FETCH_MEDIA_FETCHER` and `DIM_FETCH_HTTP_CLIENT` are
-        // module-scope `LazyLock`s forced at startup in `new_with_parts`
-        // for MM-routable preprocessors — see their definitions for the
-        // lifecycle and policy contract.
-
-        // Pre-flight SSRF check on the original URL. Redirect targets are
-        // revalidated by the Client's redirect policy, and DNS-resolved
-        // IPs are filtered by the resolver — so a URL that passes here
-        // can't escape the contract on the wire either.
         let parsed = url::Url::parse(url)?;
-        DIM_FETCH_MEDIA_FETCHER
-            .check_if_url_allowed_with_dns(&parsed)
-            .await?;
 
-        let mut range_end = SMALL_RANGE;
+        let mut prefix_len = SMALL_PREFIX;
         loop {
-            let resp = DIM_FETCH_HTTP_CLIENT
-                .get(url)
-                .header("Range", format!("bytes=0-{}", range_end))
-                .timeout(DIM_FETCH_TIMEOUT)
-                .send()
-                .await
-                .map_err(|error| crate::media::map_fetch_error(error.into()))?;
-            let status = resp.status();
-            // Require 206 Partial Content — if the origin ignored the
-            // Range header and answered 200 OK, `.bytes()` would buffer
-            // the full image into memory. Bail in that case rather than
-            // download an unbounded payload just to peek at dimensions.
-            // The caller treats Err as "MM routing entry unavailable for
-            // this image", which falls back to text-prefix routing.
-            if status != reqwest::StatusCode::PARTIAL_CONTENT {
+            // Each attempt checks the URL, its DNS answers and every redirect
+            // target against the policy, and never keeps more than
+            // `prefix_len` bytes.
+            let prefix = client
+                .fetch_prefix(&parsed, prefix_len, Some(DIM_FETCH_TIMEOUT))
+                .await?;
+            // Require 206 Partial Content. An origin that ignores the Range
+            // header would make every probe start a download of the whole
+            // image. The caller treats Err as "MM routing entry unavailable
+            // for this image", which falls back to text-prefix routing.
+            if !prefix.partial {
                 anyhow::bail!(
-                    "image dim fetch expected 206 Partial Content, got HTTP {}",
-                    status
+                    "image dim fetch expected 206 Partial Content, but the server ignored the Range header"
                 );
             }
-            let bytes = resp.bytes().await?;
-            let last_attempt = range_end == LARGE_RANGE;
-            match Self::dimensions_from_image_bytes(&bytes, dimension_policy, last_attempt) {
+            let last_attempt = prefix_len == LARGE_PREFIX;
+            match Self::dimensions_from_image_bytes(&prefix.bytes, dimension_policy, last_attempt) {
                 Ok((w, h)) => return Ok((w, h)),
-                Err(_) if range_end < LARGE_RANGE => {
-                    range_end = LARGE_RANGE;
+                Err(_) if !last_attempt => {
+                    prefix_len = LARGE_PREFIX;
                     continue;
                 }
                 Err(e) => anyhow::bail!("image header parse failed after 64KB: {}", e),
@@ -21005,6 +21004,321 @@ mod tests {
                 "{url} must be a skippable dim-fetch failure, not a terminal 4xx: {error:#}"
             );
         }
+    }
+
+    /// A probe fetcher that may reach the loopback mock servers.
+    #[cfg(feature = "mm-routing")]
+    fn loopback_dim_fetch_client(
+        settings: dynamo_model_card::media_config::MediaFetcher,
+    ) -> crate::media::MediaFetchClient {
+        crate::media::MediaFetchClient::new(&dynamo_model_card::media_config::MediaFetcher {
+            allow_direct_ip: true,
+            allow_direct_port: true,
+            allow_private_ips: true,
+            ..settings
+        })
+        .unwrap()
+    }
+
+    /// A 2x1 WebP of about 40 KiB whose EXIF block says "rotate 90°". Its
+    /// first 4 KiB hold the stored size and cut the EXIF block off.
+    #[cfg(feature = "mm-routing")]
+    fn webp_with_large_exif() -> Vec<u8> {
+        use image::{ExtendedColorType, ImageEncoder, codecs::webp::WebPEncoder};
+
+        let mut exif = vec![
+            b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0,
+            0,
+        ];
+        exif.resize(40 * 1024, 0);
+        let mut webp = Vec::new();
+        let mut encoder = WebPEncoder::new_lossless(&mut webp);
+        encoder.set_exif_metadata(exif).unwrap();
+        encoder
+            .write_image(&[0; 6], 2, 1, ExtendedColorType::Rgb8)
+            .unwrap();
+        assert!(webp.len() > 4 * 1024 && webp.len() < 64 * 1024);
+        webp
+    }
+
+    /// The probe asks for the first 4 KiB and, only when the header does not
+    /// parse from them, for the first 64 KiB.
+    #[cfg(feature = "mm-routing")]
+    #[tokio::test]
+    async fn dim_probe_asks_for_4_kib_then_64_kib() {
+        let webp = webp_with_large_exif();
+        let mut server = mockito::Server::new_async().await;
+        let small = server
+            .mock("GET", "/image.webp")
+            .match_header("range", "bytes=0-4095")
+            .with_status(206)
+            .with_header("content-range", &format!("bytes 0-4095/{}", webp.len()))
+            .with_body(&webp[..4096])
+            .expect(2)
+            .create_async()
+            .await;
+        let large = server
+            .mock("GET", "/image.webp")
+            .match_header("range", "bytes=0-65535")
+            .with_status(206)
+            .with_header(
+                "content-range",
+                &format!("bytes 0-{}/{}", webp.len() - 1, webp.len()),
+            )
+            .with_body(&webp)
+            .expect(1)
+            .create_async()
+            .await;
+        let client = loopback_dim_fetch_client(Default::default());
+        let url = format!("{}/image.webp", server.url());
+
+        // The stored size is in the first 4 KiB.
+        let stored = OpenAIPreprocessor::fetch_image_dims_with(
+            &client,
+            &url,
+            RoutingImageDimensionPolicy::Encoded,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored, (2, 1));
+        // The orientation is not, so the probe fetches again.
+        let transposed = OpenAIPreprocessor::fetch_image_dims_with(
+            &client,
+            &url,
+            RoutingImageDimensionPolicy::ExifTransposed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(transposed, (1, 2));
+
+        small.assert_async().await;
+        large.assert_async().await;
+    }
+
+    /// A redirect is followed, and its target gets the `Range` header too.
+    #[cfg(feature = "mm-routing")]
+    #[tokio::test]
+    async fn dim_probe_follows_a_redirect_with_the_range() {
+        let webp = webp_with_large_exif();
+        let mut server = mockito::Server::new_async().await;
+        let source = server
+            .mock("GET", "/moved.webp")
+            .with_status(302)
+            .with_header("location", "/image.webp")
+            .expect(1)
+            .create_async()
+            .await;
+        let target = server
+            .mock("GET", "/image.webp")
+            .match_header("range", "bytes=0-4095")
+            .with_status(206)
+            .with_body(&webp[..4096])
+            .expect(1)
+            .create_async()
+            .await;
+
+        let dims = OpenAIPreprocessor::fetch_image_dims_with(
+            &loopback_dim_fetch_client(Default::default()),
+            &format!("{}/moved.webp", server.url()),
+            RoutingImageDimensionPolicy::Encoded,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dims, (2, 1));
+        source.assert_async().await;
+        target.assert_async().await;
+    }
+
+    /// A server that answers the range request with the whole image and 200
+    /// gives no dimensions. The probe does not ask again.
+    #[cfg(feature = "mm-routing")]
+    #[tokio::test]
+    async fn dim_probe_requires_partial_content() {
+        let webp = webp_with_large_exif();
+        let mut server = mockito::Server::new_async().await;
+        let whole = server
+            .mock("GET", "/image.webp")
+            .with_status(200)
+            .with_body(&webp)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let error = OpenAIPreprocessor::fetch_image_dims_with(
+            &loopback_dim_fetch_client(Default::default()),
+            &format!("{}/image.webp", server.url()),
+            RoutingImageDimensionPolicy::Encoded,
+        )
+        .await
+        .expect_err("a 200 is not a partial response");
+        assert!(!crate::media::is_policy_rejection(&error), "{error:#}");
+        assert!(
+            error.to_string().contains("206 Partial Content"),
+            "{error:#}"
+        );
+        whole.assert_async().await;
+    }
+
+    /// A 206 that carries more than the range is cut at the range, and its
+    /// first bytes still give the dimensions.
+    #[cfg(feature = "mm-routing")]
+    #[tokio::test]
+    async fn dim_probe_keeps_only_the_range_of_an_oversized_206() {
+        let webp = webp_with_large_exif();
+        let mut server = mockito::Server::new_async().await;
+        let oversized = server
+            .mock("GET", "/image.webp")
+            .match_header("range", "bytes=0-4095")
+            .with_status(206)
+            .with_header("content-range", &format!("bytes 0-4095/{}", webp.len()))
+            .with_body(&webp)
+            .expect(1)
+            .create_async()
+            .await;
+        let client = loopback_dim_fetch_client(Default::default());
+        let url = url::Url::parse(&format!("{}/image.webp", server.url())).unwrap();
+
+        let prefix = client.fetch_prefix(&url, 4096, None).await.unwrap();
+        assert!(prefix.partial);
+        assert_eq!(prefix.bytes, &webp[..4096]);
+        assert_eq!(
+            OpenAIPreprocessor::dimensions_from_image_bytes(
+                &prefix.bytes,
+                RoutingImageDimensionPolicy::Encoded,
+                false,
+            )
+            .unwrap(),
+            (2, 1)
+        );
+        oversized.assert_async().await;
+    }
+
+    /// A failed probe leaves the image without dimensions and the request
+    /// alive: a status that is not 2xx, a range that does not start at byte
+    /// 0, a refused connection, and a URL over 16 KiB.
+    #[cfg(feature = "mm-routing")]
+    #[tokio::test]
+    async fn dim_probe_fetch_failures_are_recoverable() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/missing.webp")
+            .with_status(404)
+            .create_async()
+            .await;
+        server
+            .mock("GET", "/broken.webp")
+            .with_status(500)
+            .create_async()
+            .await;
+        server
+            .mock("GET", "/middle.webp")
+            .with_status(206)
+            .with_header("content-range", "bytes 100-4195/50000")
+            .with_body([0u8; 4096])
+            .create_async()
+            .await;
+        let closed_port = {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let client = loopback_dim_fetch_client(Default::default());
+
+        for url in [
+            format!("{}/missing.webp", server.url()),
+            format!("{}/broken.webp", server.url()),
+            format!("{}/middle.webp", server.url()),
+            format!("http://127.0.0.1:{closed_port}/image.webp"),
+            format!("{}/image.webp?q={}", server.url(), "a".repeat(16 * 1024)),
+        ] {
+            let error = OpenAIPreprocessor::fetch_image_dims_with(
+                &client,
+                &url,
+                RoutingImageDimensionPolicy::Encoded,
+            )
+            .await
+            .expect_err("the probe cannot succeed");
+            assert!(
+                !crate::media::is_policy_rejection(&error),
+                "{:.80} must be a skippable dim-fetch failure: {error:#}",
+                url
+            );
+        }
+    }
+
+    /// A URL, or a redirect target, that the policy refuses fails the
+    /// request, and is not fetched.
+    #[cfg(feature = "mm-routing")]
+    #[tokio::test]
+    async fn dim_probe_policy_refusals_are_terminal() {
+        use dynamo_model_card::media_config::MediaFetcher;
+
+        let mut server = mockito::Server::new_async().await;
+        let image = server
+            .mock("GET", "/image.webp")
+            .with_status(206)
+            .with_body(webp_with_large_exif())
+            .expect(0)
+            .create_async()
+            .await;
+        let redirect = server
+            .mock("GET", "/moved.webp")
+            .with_status(302)
+            .with_header("location", "http://localhost:9/image.webp")
+            .expect(1)
+            .create_async()
+            .await;
+        let host = server.url();
+        let with_credentials = host.replacen("http://", "http://user:secret@", 1);
+        let loopback_only = MediaFetcher {
+            allowed_media_domains: Some(["127.0.0.1".to_string()].into()),
+            ..Default::default()
+        };
+
+        let cases = [
+            // The default policy refuses a loopback address.
+            (
+                crate::media::MediaFetchClient::new(&MediaFetcher::default()).unwrap(),
+                format!("{host}/image.webp"),
+                "Direct IP access is not allowed",
+            ),
+            (
+                loopback_dim_fetch_client(MediaFetcher {
+                    allow_remote_urls: false,
+                    ..Default::default()
+                }),
+                format!("{host}/image.webp"),
+                "DYN_MM_ALLOW_REMOTE_URLS=0",
+            ),
+            (
+                loopback_dim_fetch_client(Default::default()),
+                format!("{with_credentials}/image.webp"),
+                "credentials",
+            ),
+            (
+                loopback_dim_fetch_client(loopback_only),
+                format!("{host}/moved.webp"),
+                "allowed_media_domains",
+            ),
+        ];
+        for (client, url, reason) in cases {
+            let error = OpenAIPreprocessor::fetch_image_dims_with(
+                &client,
+                &url,
+                RoutingImageDimensionPolicy::Encoded,
+            )
+            .await
+            .expect_err("the policy refuses the URL");
+            assert!(
+                crate::media::is_policy_rejection(&error),
+                "{url}: {error:#}"
+            );
+            assert!(error.to_string().contains(reason), "{url}: {error:#}");
+            // The cache keeps the refusal terminal for concurrent callers.
+            let shared = ImageDimFetchFailure::from_error(error).to_error();
+            assert!(crate::media::is_policy_rejection(&shared), "{url}");
+        }
+        image.assert_async().await;
+        redirect.assert_async().await;
     }
 
     #[cfg(feature = "mm-routing")]

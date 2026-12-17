@@ -3,8 +3,9 @@
 
 //! Media decoder and fetcher configuration a model deployment card carries.
 //!
-//! These are settings only: decoding, URL policy enforcement, and the HTTP client
-//! live with the frontend media loader, which takes these values as input.
+//! These are settings only. Decoding lives with the frontend media loader. URL
+//! policy enforcement and the HTTP client live in `dynamo-multimodal`
+//! (`fetch::MediaFetcher`), which the loader builds from these values.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -158,17 +159,16 @@ pub struct MediaFetcher {
     pub allow_direct_ip: bool,
     pub allow_direct_port: bool,
     /// When `false` (default), reject URLs that target blocked locations:
-    /// an IP literal in the RFC-range blocklist (`BLOCKED_IP_NETWORKS`),
-    /// a hostname in the literal blocklist (`BLOCKED_HOSTS`, e.g.
-    /// `localhost` / `metadata.google.internal`), or — in
-    /// `check_if_url_allowed_with_dns` — a hostname that DNS-resolves
-    /// to a blocked IP. The name reads "IP" but semantically this is a
-    /// single "allow internal / on-prem targets" switch that covers
-    /// both IP and hostname blocklists together: real on-prem
-    /// deployments need both at once (private CIDRs *and* internal
-    /// service names), and splitting them would give no useful config
-    /// while doubling the footgun surface. **Never** set on anything
-    /// public-facing.
+    /// an IP literal in a blocked range, a blocked hostname or name suffix
+    /// (e.g. `localhost` / `metadata.google.internal` / `.internal`), or a
+    /// hostname that DNS-resolves to a blocked IP. The lists are in
+    /// `dynamo-multimodal` (`fetch`). The name reads "IP" but
+    /// semantically this is a single "allow internal / on-prem targets"
+    /// switch that covers both IP and hostname blocklists together: real
+    /// on-prem deployments need both at once (private CIDRs *and*
+    /// internal service names), and splitting them would give no useful
+    /// config while doubling the footgun surface. **Never** set on
+    /// anything public-facing.
     pub allow_private_ips: bool,
     pub allowed_media_domains: Option<HashSet<String>>,
     pub timeout: Option<Duration>,

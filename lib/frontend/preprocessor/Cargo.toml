@@ -73,12 +73,10 @@ async-stream = { workspace = true }
 async-trait = { workspace = true }
 either = { workspace = true }
 futures = { workspace = true }
-ipnet = { workspace = true }
 libc = { workspace = true }
 lru = { workspace = true }
 moka = { workspace = true, features = ["sync"] }
 parking_lot = { workspace = true }
-reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -118,12 +116,13 @@ ndarray = { version = "0.16" }
 # Shared multimodal code: the image and video planners of mm_routing, and
 # helpers that the media path uses with or without the mm-routing feature.
 # Default features stay off: nothing here needs parallel pixel processing.
+# `fetch` is the protected media fetcher (URL policy, DNS filter, HTTP client).
 # The crate builds libjpeg-turbo (turbojpeg-sys, through cmake) and libwebp
 # (libwebp-sys) from source, so every build of this crate needs cmake and a C
 # compiler.
 # Pinned exactly: token counts can change between releases, so re-check a bump
 # against the engines.
-dynamo-multimodal = { version = "=0.2.51", default-features = false }
+dynamo-multimodal = { version = "=0.2.51", default-features = false, features = ["fetch"] }
 
 [dev-dependencies]
 dynamo-admission = { workspace = true }
@@ -141,6 +140,8 @@ insta = { version = "1.41", features = [
   "redactions",
   "filters",
 ] }
+# CIDR parsing for the test that reads the Python workers' blocklists.
+ipnet = { workspace = true }
 mockito = "1.7.0"
 rayon = "1"
 rmp-serde = { workspace = true }
