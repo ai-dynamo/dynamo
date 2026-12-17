@@ -816,19 +816,19 @@ impl Model {
             .ok_or_else(|| self.engine_error(self.has_tensor_engine()))
     }
 
-    pub fn has_frame_engine(&self, operation: ModelType) -> bool {
+    pub fn has_frame_engine(&self, model_type: ModelType) -> bool {
         self.worker_sets
             .load()
             .values()
-            .any(|ws| ws.frame_engine_for(operation).is_some())
+            .any(|ws| ws.frame_engine_for(model_type).is_some())
     }
 
     pub(crate) fn get_frame_engine(
         &self,
-        operation: ModelType,
+        model_type: ModelType,
     ) -> Result<FrameStreamEngine, ModelManagerError> {
-        self.select_worker_set_with(|ws| ws.frame_engine_for(operation).cloned())
-            .ok_or_else(|| self.engine_error(self.has_frame_engine(operation)))
+        self.select_worker_set_with(|ws| ws.frame_engine_for(model_type).cloned())
+            .ok_or_else(|| self.engine_error(self.has_frame_engine(model_type)))
     }
 
     pub fn get_realtime_engine(&self) -> Result<RealtimeBidirectionalEngine, ModelManagerError> {

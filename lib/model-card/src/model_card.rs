@@ -1586,7 +1586,7 @@ impl ModelDeploymentCard {
                     append_contract_checksum(&mut bytes_to_hash, crate::decision::DECISION_WORKER_V1, &normalized);
                 }
 
-                // A frame router can only serve replicas with the same operations.
+                // Replicas sharing a frame router must advertise the same model types.
                 // Keep the checksum of existing worker cards unchanged.
                 if self.uses_frame_input() {
                     bytes_to_hash.extend_from_slice(b"\0frames_v1\0");

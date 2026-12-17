@@ -1241,7 +1241,7 @@ impl ModelWatcher {
                 worker_set.realtime_engine = Some(Arc::new(realtime_router));
             }
 
-            // Legacy Text cards can combine Actions with typed operations.
+            // Python registers Actions as Text. Only Actions uses frames on an unmarked card.
             if card.model_type.supports_actions() {
                 worker_set.frame_engine =
                     Some(build_frame_router(client, router_config.router_mode).await?);
@@ -4541,7 +4541,7 @@ request_classifier:
     }
 
     #[test]
-    fn actions_accept_legacy_text_or_direct_frames() {
+    fn actions_accept_text_cards_with_or_without_the_frame_capability() {
         let mut card = ModelDeploymentCard::with_name_only("robot");
         for (input, other_type) in [
             (ModelInput::Tokens, ModelType::Chat),
@@ -4574,7 +4574,7 @@ request_classifier:
     }
 
     #[tokio::test]
-    async fn legacy_policy_only_routes_actions_over_frames() {
+    async fn unmarked_mixed_card_only_routes_actions_over_frames() {
         let runtime = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
             .await

@@ -17,7 +17,7 @@ use crate::error::DynamoError;
 /// upstream protocol and must signal setup failure before returning a stream.
 #[async_trait]
 pub trait FrameEngine: Send + Sync + 'static {
-    /// Operations served by this replica, used for discovery and route activation.
+    /// Model types this replica advertises for discovery and route activation.
     fn model_type(&self) -> ModelType;
 
     /// Start the engine, or check that it serves, and return what it serves. See
