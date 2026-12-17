@@ -7773,6 +7773,7 @@ class TestBufferedToolPathReasoningSplit:
             parallel_tool_calls=None,
             tools=None,
             model_fields=frozenset(),
+            response_format=None,
         )
         post = StreamingPostProcessor(
             tokenizer=tokenizer,
