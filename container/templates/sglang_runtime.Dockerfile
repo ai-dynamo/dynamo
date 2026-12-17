@@ -35,14 +35,13 @@ COPY --from=dynamo_base /usr/local/bin/etcd/ /usr/local/bin/etcd/
 ENV PATH=/usr/local/bin/etcd:$PATH
 
 {% if device == "cuda" %}
-# Install the TurboJPEG runtime used by frontend JPEG decoding and bring
-# base-image OS packages up to the current patch releases. --only-upgrade skips
-# anything not already installed while keeping both operations in one layer.
+# Install libjemalloc2 and bring base-image OS packages up to the current patch
+# releases. --only-upgrade skips anything not already installed while keeping
+# both operations in one layer.
 # libjemalloc2 lets CPython and C code opt into jemalloc via
 # LD_PRELOAD; it is not preloaded by default.
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        libturbojpeg \
         libjemalloc2 && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --only-upgrade \
         apt \
@@ -84,19 +83,15 @@ RUN apt-get update && \
         zlib1g \
         zlib1g-dev && \
     rm -rf /var/lib/apt/lists/* && \
-    ldconfig && \
-    ldconfig -p | grep -q 'libturbojpeg.so.0'
+    ldconfig
 {% else %}
-# Install the TurboJPEG runtime used by frontend JPEG decoding.
 # libjemalloc2 lets CPython and C code opt into jemalloc via
 # LD_PRELOAD; it is not preloaded by default.
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        libturbojpeg \
         libjemalloc2 && \
     rm -rf /var/lib/apt/lists/* && \
-    ldconfig && \
-    ldconfig -p | grep -q 'libturbojpeg.so.0'
+    ldconfig
 {% endif %}
 
 # Create dynamo user with group 0 for OpenShift compatibility
