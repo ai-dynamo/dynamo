@@ -51,10 +51,14 @@ impl Decoder for ImageDecoder {
         }
     }
 
-    /// Decodes with `dynamo-multimodal`: 8-bit samples in the channels the file stores, rows
-    /// from the top (HWC). The error of a host fault is a [`DynamoError`] of type `Internal`.
-    /// Every other error is about the input and carries no class, so that the media loader
-    /// answers it as a bad request.
+    /// Decodes with `dynamo-multimodal` to the image that Pillow's `Image.open` loads, which is
+    /// where the image loader of a worker's engine starts: 8-bit samples, rows from the top
+    /// (HWC), as gray, gray with alpha, RGB or RGBA. The channels follow the mode that Pillow
+    /// opens the file in, which is not always what the file stores: a palette is RGB, and a
+    /// transparent color is an alpha channel. `decode_channels` has the rule of each mode.
+    /// The error of a host fault is a [`DynamoError`] of type `Internal`. Every other error
+    /// is about the input and carries no class, so that the media loader answers it as a bad
+    /// request.
     fn decode(&self, data: EncodedMediaData) -> Result<DecodedMediaData> {
         let bytes = data.into_bytes()?;
         let image = decode_channels(&bytes, &decode_options(self)).map_err(decode_error)?;
@@ -74,14 +78,16 @@ fn decode_options(decoder: &ImageDecoder) -> DecodeOptions {
     // pixel for a CMYK JPEG.
     options.max_output_bytes = limits.max_alloc;
     options.decode_budget = limits.max_alloc;
-    // Every format that the `image` crate reads, not only JPEG, PNG, WebP, GIF and BMP. The
-    // `image-extra-formats` feature of the crate builds their decoders.
+    // TIFF, ICO, PNM and QOI as well as JPEG, PNG, WebP, GIF and BMP: the formats that Pillow
+    // opens and the crate decodes. The `image-extra-formats` feature of the crate builds
+    // their decoders. The crate refuses every other format.
     options.other_formats = true;
     // `options.jpeg_scan_limit` keeps its default, the 500 scans of libjpeg-turbo.
     if decoder.apply_exif_orientation {
         let mut exif = ExifOptions::default();
-        // What the `image` crate reads, which is what vllm-rs reads.
-        exif.sources = ExifSources::ImageCrate;
+        // What vllm-rs reads, as the model card documents the option. The card has no field
+        // to ask for `ExifSources::Pillow`, which is what vLLM's Python loader reads.
+        exif.sources = ExifSources::VllmRs;
         // EXIF that cannot be read turns nothing.
         exif.ignore_unreadable = true;
         options.exif = Some(exif);
@@ -129,10 +135,6 @@ fn image_format(source: SourceFormat) -> Option<ImageFormat> {
         SourceFormat::Ico => ImageFormat::Ico,
         SourceFormat::Pnm => ImageFormat::Pnm,
         SourceFormat::Qoi => ImageFormat::Qoi,
-        SourceFormat::Dds => ImageFormat::Dds,
-        SourceFormat::Hdr => ImageFormat::Hdr,
-        SourceFormat::OpenExr => ImageFormat::OpenExr,
-        SourceFormat::Farbfeld => ImageFormat::Farbfeld,
         // `SourceFormat` is non-exhaustive. A format that a later crate release adds has no
         // name here until this match gets it; the pixels still go to the worker.
         _ => return None,
@@ -153,7 +155,7 @@ fn color_type(pixel_format: PixelFormat) -> ColorType {
 /// data can't be read, as when `bytes` are a prefix that ends inside it.
 ///
 /// Only the routing code reads this. The decode asks `dynamo-multimodal`, which reads the same
-/// EXIF data (`ExifSources::ImageCrate`).
+/// EXIF data (`ExifSources::VllmRs`).
 #[cfg(feature = "mm-routing")]
 pub(crate) fn exif_orientation(
     bytes: &[u8],
@@ -403,7 +405,10 @@ mod tests {
         assert!(is_limit_exceeded(&error), "{error:#}");
     }
 
-    /// A TIFF turns by its Orientation tag, which the `image` crate reads as EXIF.
+    /// A TIFF turns by its Orientation tag with or without `apply_exif_orientation`, because
+    /// Pillow's TIFF reader turns the image as it loads it: Pillow 12.3.0 `Image.open(tiff)`
+    /// is 1 wide and 2 tall after `load()`. The decoder that this crate had before turned a
+    /// TIFF only with the option.
     #[test]
     fn test_tiff_orientation_tag_turns_the_image() {
         use dynamo_memory::actions::Slice as _;
@@ -433,14 +438,14 @@ mod tests {
         }
         tiff.extend([0, 0, 0, 0, 10, 20]);
 
-        for (apply_exif_orientation, shape) in [(false, vec![1, 2, 1]), (true, vec![2, 1, 1])] {
+        for apply_exif_orientation in [false, true] {
             let decoded = ImageDecoder {
                 apply_exif_orientation,
                 ..Default::default()
             }
             .decode(create_encoded_media_data(tiff.clone()))
             .unwrap();
-            assert_eq!(decoded.tensor_info.shape, shape);
+            assert_eq!(decoded.tensor_info.shape, vec![2, 1, 1]);
             assert_eq!(image_metadata(&decoded).format, Some(ImageFormat::Tiff));
             // SAFETY: nothing else holds the storage.
             let pixels = unsafe { decoded.data.as_slice() }.unwrap();
@@ -839,17 +844,18 @@ mod tests {
         assert!(is_limit_exceeded(&error), "{error:#}");
     }
 
-    /// A GIF takes Pillow's canvas. The expected pixels are Pillow 10.2.0
-    /// `Image.open(gif).convert("RGBA")`. The `image` crate's GIF reader, which decoded GIFs
-    /// here before, kept the screen size and filled it with transparent black.
+    /// A GIF takes Pillow's canvas and Pillow's mode. The expected pixels are Pillow 12.3.0
+    /// `Image.open(gif)`: mode `P`, so `convert("RGB")` without a transparent index and
+    /// `convert("RGBA")` with one. The `image` crate's GIF reader, which decoded GIFs here
+    /// before, gave RGBA always, kept the screen size and filled it with transparent black.
     #[test]
     fn test_gif_canvas_follows_pillow() {
         use dynamo_memory::actions::Slice as _;
 
-        const FILL: [u8; 4] = [200, 100, 50, 255];
-        const FRAME: [u8; 4] = [10, 20, 30, 255];
+        const FILL: [u8; 3] = [200, 100, 50];
+        const FRAME: [u8; 3] = [10, 20, 30];
 
-        // A 2x2 frame at (1, 1) of a 4x4 screen: palette index 0, opaque, around the frame.
+        // A 2x2 frame at (1, 1) of a 4x4 screen: palette index 0 around the frame.
         let decoded = ImageDecoder::default()
             .decode(create_encoded_media_data(gif(
                 (4, 4),
@@ -858,10 +864,10 @@ mod tests {
                 &[1, 1, 1, 1],
             )))
             .unwrap();
-        assert_eq!(decoded.tensor_info.shape, vec![4, 4, 4]);
+        assert_eq!(decoded.tensor_info.shape, vec![4, 4, 3]);
         let metadata = image_metadata(&decoded);
         assert_eq!(metadata.format, Some(ImageFormat::Gif));
-        assert_eq!(metadata.color_type, ColorType::Rgba8);
+        assert_eq!(metadata.color_type, ColorType::Rgb8);
         // SAFETY: nothing else holds the storage.
         let pixels = unsafe { decoded.data.as_slice() }.unwrap();
         let expected: Vec<u8> = (0..16)
@@ -881,7 +887,7 @@ mod tests {
                 &[1, 0, 0, 1],
             )))
             .unwrap();
-        assert_eq!(decoded.tensor_info.shape, vec![2, 2, 4]);
+        assert_eq!(decoded.tensor_info.shape, vec![2, 2, 3]);
         // SAFETY: nothing else holds the storage.
         let pixels = unsafe { decoded.data.as_slice() }.unwrap();
         assert_eq!(pixels, [FRAME, FILL, FILL, FRAME].concat());
@@ -901,13 +907,12 @@ mod tests {
         assert!(is_invalid_input(&error), "{error:#}");
     }
 
-    /// The formats past JPEG, PNG, WebP, GIF and BMP that the `image` crate reads still decode.
+    /// The formats past JPEG, PNG, WebP, GIF and BMP that Pillow opens and the `image` crate
+    /// reads still decode.
     #[rstest]
     #[case(ImageFormat::Tiff, 3, ColorType::Rgb8)]
     #[case(ImageFormat::Pnm, 3, ColorType::Rgb8)]
     #[case(ImageFormat::Qoi, 3, ColorType::Rgb8)]
-    // farbfeld stores 16-bit RGBA, which narrows to the high byte.
-    #[case(ImageFormat::Farbfeld, 4, ColorType::Rgba8)]
     fn test_other_formats_decode(
         #[case] format: ImageFormat,
         #[case] channels: usize,
@@ -915,14 +920,7 @@ mod tests {
     ) {
         use dynamo_memory::actions::Slice as _;
 
-        let bytes = if format == ImageFormat::Farbfeld {
-            // The magic, the width and the height, then 20 pixels of four big-endian samples.
-            let mut bytes = b"farbfeld\0\0\0\x05\0\0\0\x04".to_vec();
-            bytes.extend([128, 7].repeat(4 * 20));
-            bytes
-        } else {
-            create_test_image(5, 4, 3, format)
-        };
+        let bytes = create_test_image(5, 4, 3, format);
         let decoded = ImageDecoder::default()
             .decode(create_encoded_media_data(bytes))
             .unwrap();
@@ -933,6 +931,39 @@ mod tests {
         // SAFETY: nothing else holds the storage.
         let pixels = unsafe { decoded.data.as_slice() }.unwrap();
         assert!(pixels.iter().all(|&sample| sample == 128));
+    }
+
+    /// A format with no Pillow reference is refused. Pillow 12.3.0 `Image.open` raises
+    /// `UnidentifiedImageError` for farbfeld, Radiance HDR and OpenEXR, so a worker that
+    /// loads the file itself refuses it too. `dynamo-multimodal` does not decode DDS, because
+    /// the `image` crate's DDS decoder gives other pixels than Pillow's. The decoder that
+    /// this crate had before decoded all four.
+    #[rstest]
+    // The magic, the width and the height, then 20 pixels of four big-endian samples.
+    #[case::farbfeld(
+        [
+            b"farbfeld\0\0\0\x05\0\0\0\x04".as_slice(),
+            [128, 7].repeat(4 * 20).as_slice()
+        ]
+        .concat()
+    )]
+    // One row of two pixels.
+    #[case::radiance_hdr(
+        b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n\x80\x40\x20\x81\x0a\xc8\x5a\x80".to_vec()
+    )]
+    #[case::openexr(b"\x76\x2f\x31\x01\x02\0\0\0\0\0\0\0\0\0\0\0".to_vec())]
+    #[case::dds([b"DDS ".as_slice(), [0; 124].as_slice()].concat())]
+    fn test_formats_without_a_pillow_reference_are_refused(#[case] bytes: Vec<u8>) {
+        let error = ImageDecoder::default()
+            .decode(create_encoded_media_data(bytes))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<MmError>(),
+                Some(MmError::Unsupported { .. })
+            ),
+            "{error:#}"
+        );
     }
 
     /// The descriptor names the container and the channels by the `image` crate's variant
@@ -949,10 +980,6 @@ mod tests {
             SourceFormat::Ico,
             SourceFormat::Pnm,
             SourceFormat::Qoi,
-            SourceFormat::Dds,
-            SourceFormat::Hdr,
-            SourceFormat::OpenExr,
-            SourceFormat::Farbfeld,
         ] {
             let format = image_format(source).unwrap();
             assert_eq!(format!("{format:?}"), format!("{source:?}"));
@@ -1003,6 +1030,8 @@ mod tests {
 
     /// Encoded 16-bit PNGs decode to the pixels that Pillow's `convert("RGB")` gives. The PNGs
     /// come from pypng; the expected bytes from Pillow 11.3.0 `Image.open(png).convert("RGB")`.
+    /// The channel count is that of the mode that Pillow opens the PNG in: gray with alpha is
+    /// `RGBA` at 16 bits, so four channels, where the `image` crate gives two.
     #[rstest]
     #[case::grey(
         "iVBORw0KGgoAAAANSUhEUgAAAAUAAAABEAAAAABjBedsAAAAE0lEQVR4nGNgYGD4z8hQavD/PwAMawOk1Qn3MgAAAABJRU5ErkJggg==",
@@ -1016,7 +1045,7 @@ mod tests {
     )]
     #[case::grey_alpha(
         "iVBORw0KGgoAAAANSUhEUgAAAAMAAAABEAQAAADheQB8AAAAFUlEQVR4nGMoNWBgYDjx/z8jQwMDABkKA+2nh8FBAAAAAElFTkSuQmCC",
-        2,
+        4,
         &[117, 117, 117, 0, 0, 0, 1, 1, 1]
     )]
     #[case::rgb(

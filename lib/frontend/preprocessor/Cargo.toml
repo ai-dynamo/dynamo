@@ -116,8 +116,8 @@ ndarray = { version = "0.16" }
 # decoder of the media path, and helpers that the media path uses with or
 # without the mm-routing feature.
 # Default features stay off: nothing here needs parallel pixel processing.
-# image-extra-formats builds the `image` decoders of the formats past JPEG,
-# PNG, WebP, GIF and BMP, which the frontend has always decoded.
+# image-extra-formats builds the `image` decoders of TIFF, ICO, PNM and QOI,
+# the formats past JPEG, PNG, WebP, GIF and BMP that the crate decodes.
 # Pinned exactly: token counts and decoded pixels can change between releases,
 # so re-check a bump against the engines.
 dynamo-multimodal = { version = "=0.2.51", default-features = false, features = [
