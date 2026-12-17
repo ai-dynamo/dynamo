@@ -18,14 +18,13 @@ const CONCURRENT_DECODE_LEVELS: [usize; 3] = [1, 8, 32];
 const CI_VIDEO: &[u8] = include_bytes!("../../llm/tests/data/media/240p_100.mp4");
 
 fn bench_video_decode(c: &mut Criterion) {
-    ffmpeg_next::util::log::set_level(ffmpeg_next::util::log::Level::Error);
     let num_frames = DEFAULT_NUM_FRAMES;
     let decoder_config = video_decoder(num_frames);
     let decoder = decoder_config.video.as_ref().unwrap();
     let mut group = c.benchmark_group("video_decode_vp9_320x240_100_to_30");
     group.throughput(Throughput::Elements(num_frames));
 
-    group.bench_function("ffmpeg_next", |b| {
+    group.bench_function("dynamo_multimodal", |b| {
         b.iter_batched(
             || EncodedMediaData::from_bytes(CI_VIDEO.to_vec()),
             |data| black_box(decoder.decode(data).unwrap()),
@@ -42,7 +41,6 @@ fn bench_video_concurrent_decode(c: &mut Criterion) {
         );
         return;
     }
-    ffmpeg_next::util::log::set_level(ffmpeg_next::util::log::Level::Error);
 
     let video = match std::env::var_os(BENCH_INPUT_ENV) {
         Some(path) => std::fs::read(&path)
@@ -69,7 +67,7 @@ fn bench_video_concurrent_decode(c: &mut Criterion) {
             .unwrap();
         group.throughput(Throughput::Elements(concurrency as u64));
         group.bench_with_input(
-            BenchmarkId::new("ffmpeg_next", format!("c{concurrency}")),
+            BenchmarkId::new("dynamo_multimodal", format!("c{concurrency}")),
             &concurrency,
             |b, &concurrency| {
                 b.iter_batched(
