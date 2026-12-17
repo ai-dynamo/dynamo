@@ -13,7 +13,6 @@ use dynamo_multimodal::models::kimi_k3::KimiK3Processor;
 use dynamo_multimodal::models::kimi_k25::KimiK25Processor;
 use dynamo_multimodal::models::nemotron_vl::{
     NemotronVlBudget, NemotronVlProcessor, NemotronVlSpec, NemotronVlTileRule, NemotronVlVideo,
-    VIDEO_SLOT_MARKER,
 };
 use dynamo_multimodal::models::qwen_vl::{QwenVlMedia, QwenVlProcessor};
 use dynamo_multimodal::processor::{
@@ -448,8 +447,8 @@ impl DmmQwenVideo {
 pub(super) struct DmmNemotronVideo {
     processor: Box<NemotronVlProcessor>,
     image_token_id: TokenIdType,
+    /// The chat template's `<video>` and the newline after it.
     target_tokens: Vec<TokenIdType>,
-    trailing_tokens: Vec<TokenIdType>,
     tokenizer: Arc<dyn Tokenizer>,
 }
 
@@ -488,13 +487,11 @@ impl DmmNemotronVideo {
         // followed by a newline. `<video>` is not an atomic Nemotron token, so
         // that boundary changes its final token ID and is part of the target.
         let target_tokens = encode(&format!("{}\n", video.placeholder))?;
-        let trailing_tokens = encode("\n")?;
         Ok(Self {
             image_token_id: TokenIdType::try_from(token_ids.image)
                 .context("mm-routing: Nemotron image token id is negative")?,
             processor: Box::new(NemotronVlProcessor::new(spec)?),
             target_tokens,
-            trailing_tokens,
             tokenizer,
         })
     }
@@ -503,18 +500,29 @@ impl DmmNemotronVideo {
         &self,
         input: &VideoRoutingInput<'_>,
     ) -> Result<VideoRoutingReplacement> {
-        let layout = self.processor.video_layout(
-            &[VIDEO_SLOT_MARKER],
-            &[NemotronVlVideo {
-                width: input.width,
-                height: input.height,
-                frame_indices: input.frame_indices()?,
-                fps: input.source_fps,
-            }],
-            &TokenizerText(self.tokenizer.as_ref()),
-        )?;
-        let mut replacement_tokens = layout_tokens(VIDEO_SLOT_MARKER, &layout)?;
-        replacement_tokens.extend_from_slice(&self.trailing_tokens);
+        let video = [NemotronVlVideo {
+            width: input.width,
+            height: input.height,
+            frame_indices: input.frame_indices()?,
+            fps: input.source_fps,
+        }];
+        let text = TokenizerText(self.tokenizer.as_ref());
+        // vLLM writes the video's replacement text into the prompt and encodes
+        // the prompt again, so the newline after `<video>` takes the ids it has
+        // next to that text. `rewrite_video_prompt` gives those ids, with a
+        // marker where the video goes.
+        let target = (self.target_tokens.iter())
+            .map(|&id| i32::try_from(id))
+            .collect::<Result<Vec<_>, _>>()
+            .context("mm-routing: Nemotron video target token id exceeds i32")?;
+        let prompt = self
+            .processor
+            .rewrite_video_prompt(&target, &video, &text)?;
+        let layout = self.processor.video_layout(&prompt, &video, &text)?;
+        let replacement_tokens = (apply_token_layout(&prompt, &layout)?.input_ids.into_iter())
+            .map(TokenIdType::try_from)
+            .collect::<Result<_, _>>()
+            .context("mm-routing: video layout token id is negative")?;
         Ok(VideoRoutingReplacement {
             placeholder_token_id: self.image_token_id,
             // vLLM expands both Nemotron images and videos with <image>. Keep
@@ -544,6 +552,26 @@ struct TokenizerText<'a>(&'a dyn Tokenizer);
 impl TextEncoder for TokenizerText<'_> {
     fn encode(&self, text: &str) -> dynamo_multimodal::Result<Vec<i32>> {
         text_ids(self.0.encode(text), text)
+    }
+
+    /// The text of `ids`, special tokens kept, which a prompt rewrite splits
+    /// at the video placeholder.
+    fn decode(&self, ids: &[i32]) -> dynamo_multimodal::Result<String> {
+        use dynamo_tokenizers::traits::DecodeResult;
+
+        let ids = (ids.iter())
+            .map(|&id| TokenIdType::try_from(id))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| MmError::invalid_input("mm-routing: cannot decode a negative token id"))?;
+        match self.0.decode(&ids, false) {
+            Ok(DecodeResult::Complete(text)) => Ok(text),
+            Ok(DecodeResult::Partial(_)) => Err(MmError::invalid_input(
+                "mm-routing: the prompt tokens end inside a character",
+            )),
+            Err(error) => Err(MmError::invalid_input(format!(
+                "mm-routing: failed to decode prompt tokens: {error}"
+            ))),
+        }
     }
 }
 
@@ -2018,6 +2046,91 @@ pub(crate) mod tests {
                 assert_eq!(find(&ids(prompt)), None, "{prompt:?}");
             }
         }
+    }
+
+    /// `NemotronVideoTokenizer` with a marker that takes the white space next
+    /// to it, as an added token with `rstrip` or `lstrip` does.
+    enum StrippingTokenizer {
+        /// Encoding drops a newline after `</img>`.
+        NewlineAfterImage,
+        /// Decoding drops the space before `<img>`.
+        SpaceBeforeImage,
+    }
+
+    impl dynamo_tokenizers::traits::Encoder for StrippingTokenizer {
+        fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
+            match self {
+                Self::NewlineAfterImage => {
+                    NemotronVideoTokenizer.encode(&input.replace("</img>\n", "</img>"))
+                }
+                Self::SpaceBeforeImage => NemotronVideoTokenizer.encode(input),
+            }
+        }
+
+        fn encode_batch(&self, inputs: &[&str]) -> anyhow::Result<Vec<Encoding>> {
+            inputs.iter().map(|input| self.encode(input)).collect()
+        }
+    }
+
+    impl dynamo_tokenizers::traits::Decoder for StrippingTokenizer {
+        fn decode(
+            &self,
+            token_ids: &[TokenIdType],
+            skip_special_tokens: bool,
+        ) -> anyhow::Result<DecodeResult> {
+            let decoded = NemotronVideoTokenizer.decode(token_ids, skip_special_tokens)?;
+            Ok(match self {
+                Self::NewlineAfterImage => decoded,
+                Self::SpaceBeforeImage => {
+                    DecodeResult::Complete(decoded.as_str().replace(" <img>", "<img>"))
+                }
+            })
+        }
+    }
+
+    impl Tokenizer for StrippingTokenizer {}
+
+    /// The two inputs whose replacement differs from the one that routing
+    /// built before it called `rewrite_video_prompt`. That one was the
+    /// video's expansion and then the ids of a newline encoded alone, with
+    /// any tokenizer. Now the tokenizer encodes that newline after the
+    /// video's replacement text, as vLLM does, and must give the
+    /// replacement's ids back.
+    #[test]
+    fn video_replacement_follows_the_tokenizer_next_to_the_video() {
+        let dir = tempfile::tempdir().unwrap();
+        write_nemotron_omni_configs(dir.path());
+        let input = VideoRoutingInput {
+            frame_count: 2,
+            width: 512,
+            height: 512,
+            source_fps: 30.0,
+            frame_indices: &[0, 1],
+        };
+        let replacement = |tokenizer: Arc<dyn Tokenizer>| {
+            DmmNemotronVideo::try_new(dir.path(), tokenizer, 0.0)
+                .unwrap()
+                .build_replacement(&input)
+                .map(|replacement| replacement.replacement_tokens)
+        };
+
+        let mut expansion = vec![100, 19];
+        expansion.extend([18; 256]);
+        expansion.push(20);
+        // The tokenizer of the other tests: the newline is 102 in both places.
+        assert_eq!(
+            replacement(Arc::new(NemotronVideoTokenizer)).unwrap(),
+            [expansion.as_slice(), &[102]].concat()
+        );
+        // `</img>` takes the newline: no id for it. It was 102 before.
+        assert_eq!(
+            replacement(Arc::new(StrippingTokenizer::NewlineAfterImage)).unwrap(),
+            expansion
+        );
+        // The decoded replacement does not encode to its ids again: no
+        // replacement, so the request gets text-prefix routing. Before, the
+        // replacement was the expansion and 102.
+        assert!(replacement(Arc::new(StrippingTokenizer::SpaceBeforeImage)).is_err());
     }
 
     #[test]
