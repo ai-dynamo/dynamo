@@ -9,6 +9,8 @@
 pub mod backend;
 pub mod chat_processor_output;
 mod edit;
+#[cfg(all(test, feature = "mm-routing"))]
+mod exif_routing_parity_tests;
 pub mod media;
 pub(crate) mod mistral_grammar;
 #[cfg(feature = "mm-routing")]
