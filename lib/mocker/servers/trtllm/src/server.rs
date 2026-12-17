@@ -269,6 +269,12 @@ impl TrtllmMockerService {
         let max_num_tokens = (!engine_args.enable_chunked_prefill
             && engine_args.max_num_batched_tokens != usize::MAX)
             .then_some(engine_args.max_num_batched_tokens);
+        // `max_num_tokens` is a per-rank budget, and each context-parallel rank
+        // takes its share of a prompt, so one step can schedule `cp` times it.
+        let mut engine_args = engine_args;
+        engine_args.max_num_batched_tokens = engine_args
+            .max_num_batched_tokens
+            .saturating_mul(config.context_parallel_size as usize);
         let received = config
             .is_request_recording_enabled
             .then(|| Arc::new(Mutex::new(VecDeque::new())));

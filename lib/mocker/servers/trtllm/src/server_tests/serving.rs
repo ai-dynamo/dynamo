@@ -175,27 +175,28 @@ async fn max_num_tokens_limits_a_prompt_only_without_chunked_prefill() {
         .await
         .expect("chunked prefill lifts the max_num_tokens limit");
 
-    // Admission only: the Mocker scheduler does not split a prompt across
-    // context-parallel ranks.
-    let context_parallel = MockerServerConfig {
-        context_length: 2_048,
-        context_parallel_size: 2,
-        ..config()
-    };
-    PreparedRequest::new(
-        prompt("req-cp-at-limit", 1_024),
-        &context_parallel,
-        Some(512),
+    let context_parallel = TrtllmMockerService::new(
+        MockerServerConfig {
+            context_length: 2_048,
+            context_parallel_size: 2,
+            ..config()
+        },
+        args(false),
     )
     .unwrap();
-    let error = PreparedRequest::new(
-        prompt("req-cp-over-limit", 1_025),
-        &context_parallel,
-        Some(512),
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        drain(&context_parallel, prompt("req-cp-at-limit", 1_024)),
     )
-    .unwrap_err();
+    .await
+    .expect("a prompt within max_num_tokens per context-parallel rank completes")
+    .expect("a prompt within max_num_tokens per context-parallel rank is served");
+    let error = generate_error(&context_parallel, prompt("req-cp-over-limit", 1_025)).await;
     assert_eq!(error.code(), Code::Internal);
-    assert!(error.message().contains("(512.5)"), "{error}");
+    assert_eq!(
+        error.message(),
+        "The prompt length (512.5) should not exceed max_num_tokens (512)"
+    );
 }
 
 /// The sidecar fails the whole request if a single `TokenInfo` is missing its

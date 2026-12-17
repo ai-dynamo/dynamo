@@ -90,7 +90,9 @@ two legs' token accounting matches a real engine's.
   `--context-parallel-size` fails with `INTERNAL`, as TensorRT-LLM's
   `max_num_tokens` check does. A decode request that carries a KV session is
   exempt. Chunked prefill is on by default, so the default configuration has
-  no such limit.
+  no such limit. The mocker scheduler's per-step token budget is
+  `engine.max_num_batched_tokens` times `--context-parallel-size`, so an
+  admitted prompt always fits one step.
 
 ## `--context-length` interacts with capacity
 
