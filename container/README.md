@@ -34,10 +34,10 @@ Below is a summary of the general file structure for the framework Dockerfile st
 |  /usr/local/cargo/ | Installed via rustup-init (→ wheel_builder, dev) |
 |  /usr/local/cuda/ | Inherited from BASE_IMAGE (→ wheel_builder, runtime) |
 | **STAGE: wheel_builder** | **FROM quay.io/pypa/manylinux_2_28_${ARCH_ALT}** |
-|  /usr/local/ucx/ | Built from source (→ runtime)
-|  /opt/nvidia/nvda_nixl/ | Built from source (→ runtime)
-|  /opt/nvidia/nvda_nixl/lib64/ | Built from source (→ runtime)
 |  /opt/dynamo/dist/*.whl | Built wheels (→ runtime)
+| **STAGE: nixl_builder** (XPU and CPU only) | **FROM wheel_builder_base** |
+|  /usr/local/ucx/ | Built from source (→ runtime)
+|  /opt/intel/intel_nixl/ (XPU), /opt/nvidia/nvda_nixl/ (CPU) | Built from source (→ runtime)
 |  /opt/dynamo/dist/nixl/ | Built nixl wheels (→ runtime)
 | **STAGE: runtime** | **FROM ${RUNTIME_IMAGE} (multi-arch upstream runtime image)** |
 |  /usr/bin/nats-server | COPY from dynamo_base |
@@ -67,6 +67,7 @@ Below is a summary of the general file structure for the framework Dockerfile st
 - Common to all three frameworks: `tests`, `examples`, `dev`, `components/src/dynamo/{common,frontend,<framework>}`
 - vLLM and TRT-LLM additionally copy `lib`; SGLang and TRT-LLM additionally copy `deploy` and `components/src/dynamo/mocker`; SGLang additionally copies `recipes`.
 - See each framework's `templates/<framework>_runtime.Dockerfile` for the exact list.
+- The root `.dockerignore` keeps uncompiled folders out of images built from the root context. These are `lib/runtime/examples`, `deploy/global-discovery-mcs`, `deploy/helm/charts/platform/tests/upgrade-preflight/helm-upgrade`, and the `go.mod` and `go.sum` files under `deploy`. The `dev` and `local-dev` images inherit this workspace. If you need these folders in a container, use `--mount-workspace`.
 </details>
 
 ### Why Containerization?
@@ -99,7 +100,11 @@ The `run.sh` script and rendering scripts are conveniences that simplify common 
 | **Cargo Target** | None | `/workspace/target` | `/workspace/target` |
 | **Python Env** | system site-packages for vllm/sglang; venv (`/opt/dynamo/venv` with `--system-site-packages`) for trtllm | venv (`/opt/dynamo/venv`) for all frameworks (with --system-site-packages where the runtime image uses system Python) | venv (`/opt/dynamo/venv`) for all frameworks (with --system-site-packages where the runtime image uses system Python) |
 
-**Note (vLLM/TRT-LLM/SGLang)**: All three runtime images inherit upstream Python solves. vLLM and SGLang install Dynamo wheels into the upstream system site-packages with `--system --no-deps`; the TRT-LLM runtime creates `/opt/dynamo/venv` with `--system-site-packages` and installs Dynamo wheels into that venv with `uv pip install --no-deps`, so upstream packages stay importable but Dynamo's wheels live in their own namespace. The `dev`/`local-dev` images also create `/opt/dynamo/venv` (with `--system-site-packages` where the runtime image uses system Python) so build tooling like `maturin` and `uv` is available without re-solving the framework Python stack.
+All three runtime images inherit the upstream Python environment. vLLM and SGLang install Dynamo wheels in the system site-packages. TRT-LLM uses `/opt/dynamo/venv` with `--system-site-packages` so upstream packages stay importable. The initial wheel installs use `--no-deps`.
+
+SGLang and TRT-LLM then install the staged AISim wheel and resolve its dependencies together with Dynamo's. The installer pins the installed backend, GPU, and shared model packages and fails the build if a dependency conflicts with a pin. The vLLM runtime does not stage or install AISim.
+
+The `dev` and `local-dev` images create `/opt/dynamo/venv` for tools such as `maturin` and `uv`. They use `--system-site-packages` where the runtime image uses system Python.
 
 ## Usage Guidelines
 
