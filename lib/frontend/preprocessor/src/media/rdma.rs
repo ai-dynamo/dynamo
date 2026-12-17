@@ -173,10 +173,14 @@ impl TryFrom<RdmaMediaDataDescriptor> for DecodedMediaDescriptor {
                 source_fps,
                 source_duration,
                 sampled_timestamps,
+                frames_indices,
+                total_num_frames,
             })) => Some(WireMediaMetadata::Video(DecodedVideoMetadata {
                 source_fps,
                 source_duration,
                 sampled_timestamps,
+                frames_indices,
+                total_num_frames: Some(total_num_frames),
             })),
             None => None,
         };
@@ -571,6 +575,8 @@ mod tests {
                     source_fps: 23.976,
                     source_duration: 10.5,
                     sampled_timestamps: vec![0.0, 0.1, 5.25],
+                    frames_indices: vec![0, 2, 126],
+                    total_num_frames: 252,
                 },
             )),
             Some("fedcba9876543210"),
@@ -640,7 +646,13 @@ mod video_tests {
     use super::*;
     use crate::media::decoders::VideoMetadata;
 
+    /// The metadata of a 10 s clip at 24 fps of which the frames at
+    /// `sampled_timestamps` were kept.
     fn video_info(sampled_timestamps: Vec<f64>) -> MediaTensorInfo {
+        let frames_indices = sampled_timestamps
+            .iter()
+            .map(|timestamp| (timestamp * 24.0).round() as u64)
+            .collect();
         MediaTensorInfo {
             shape: vec![2, 1, 2, 3],
             dtype: DataType::UINT8,
@@ -648,6 +660,8 @@ mod video_tests {
                 source_fps: 24.0,
                 source_duration: 10.0,
                 sampled_timestamps,
+                frames_indices,
+                total_num_frames: 240,
             })),
         }
     }

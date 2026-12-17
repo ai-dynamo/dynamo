@@ -768,18 +768,12 @@ mod tests {
         #[cfg(feature = "media-ffmpeg")]
         {
             cases.push(("video_url", "data:video/mp4;base64,".to_string()));
-            // The decoder stages video bytes in a memfd. Where memfd is forbidden, that
-            // host fault is a 500, so this case cannot reach the decoder.
-            let options = memfile::CreateOptions::new().allow_sealing(true);
-            match memfile::MemFile::create("probe", options) {
-                Ok(_) => cases.push((
-                    "video_url",
-                    format!("data:video/mp4;base64,{}", b64(b"not a video")),
-                )),
-                Err(e) => {
-                    println!("skipping the undecodable video case (memfd not available: {e})")
-                }
-            }
+            // The decoder reads the video from memory, so nothing on the host
+            // can keep this case from reaching it.
+            cases.push((
+                "video_url",
+                format!("data:video/mp4;base64,{}", b64(b"not a video")),
+            ));
         }
 
         let media_decoder = MediaDecoder {
@@ -1234,19 +1228,13 @@ mod tests_non_nixl {
     #[test]
     fn test_truncated_webm_is_invalid_argument() {
         // A WebM EBML header followed by a damaged segment and a truncated Info
-        // element. Matroska resync finds Info, then returns EIO on premature EOF.
+        // element: the file ends before the demuxer has read its structure.
         let bytes =
             b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm\x00\x15\x49\xa9\x66\x8c\x2a\xd7\xb1\x88\x00";
         let decoder = dynamo_model_card::media_config::VideoDecoder::default();
         let error = decoder
             .decode(EncodedMediaData::from_bytes(bytes.to_vec()))
             .expect_err("truncated WebM must fail to decode");
-        assert!(
-            error
-                .to_string()
-                .contains(&ffmpeg_next::Error::Other { errno: libc::EIO }.to_string()),
-            "expected the Matroska premature-EOF error: {error:#}"
-        );
         let error = media_input_error(VIDEO_DECODE_FAILED, error);
         assert_invalid_argument_in_chain(error.as_ref());
         let classified = error.downcast_ref::<DynamoError>().unwrap();

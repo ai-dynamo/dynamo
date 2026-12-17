@@ -70,6 +70,32 @@ impl Default for VideoDecoderLimits {
     }
 }
 
+/// The engine whose own video loader the frontend stands in for when it
+/// decodes a video. A worker names it under
+/// [`FRONTEND_VIDEO_LOADER_RUNTIME_KEY`](crate::local_model::runtime_config::FRONTEND_VIDEO_LOADER_RUNTIME_KEY).
+#[cfg(feature = "media-ffmpeg")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoLoader {
+    /// vLLM's default video loader, on OpenCV.
+    #[default]
+    Vllm,
+    /// SGLang's video loader, on torchcodec. It hands the whole clip to the
+    /// model's processor and has no partial result.
+    Sglang,
+}
+
+/// Frontend video decoding options: a worker's on its model card, or a
+/// request's in `media_io_kwargs["video"]`.
+///
+/// The frontend keeps the frames that the worker's engine would keep with its
+/// own video loader ([`VideoLoader`]). For vLLM, `fps` and `num_frames` are
+/// the keys of vLLM's `media_io_kwargs["video"]` and are read as its default
+/// loader reads them: both are upper bounds, both may be set, `num_frames` is
+/// 32 when nobody sets it, and a request's options merge into the worker's as
+/// vLLM merges them. SGLang's loader takes no options: the frontend sends the
+/// whole clip unless an option bounds it, and a request's options replace the
+/// worker's.
 #[cfg(feature = "media-ffmpeg")]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -77,18 +103,36 @@ pub struct VideoDecoder {
     #[serde(default)]
     pub limits: VideoDecoderLimits,
 
-    /// sample N frames per second
+    /// Keep at most this many frames per second of video.
     #[serde(default)]
     pub fps: Option<f64>,
-    /// sample at most N frames
+    /// Keep at most this many frames. Deprecated: Dynamo's older name for
+    /// `num_frames`, which no engine loader reads. With both set, the lower
+    /// one holds.
     #[serde(default)]
     pub max_frames: Option<u64>,
-    /// sample N frames in total (linspace)
+    /// Keep at most this many frames, spread evenly over the clip. `0` keeps
+    /// every frame.
     #[serde(default)]
     pub num_frames: Option<u64>,
-    /// fail if some frames fail to decode
+    /// Fail when a frame fails to decode. Off, the frames that decoded are
+    /// kept, as vLLM's default loader keeps the frames it could read. No
+    /// effect for SGLang, whose loader always fails.
     #[serde(default)]
     pub strict: bool,
+
+    /// The engine loader to stand in for. Set by the frontend from the
+    /// worker's runtime data; never part of a card or a request.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub loader: VideoLoader,
+
+    /// The worker's own options, when a request's options took their place
+    /// in this struct: the engine's loader merges the two maps itself. Set by
+    /// the frontend's media loader; never part of a card or a request.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub deployment: Option<Box<VideoDecoder>>,
 }
 
 /// Media decoder configuration.
