@@ -435,10 +435,14 @@ pub struct PreprocessedRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_embeds: Option<String>,
 
-    // Multimodal data
-    #[builder(default)]
+    /// Multimodal data, shared by every clone of the request.
+    ///
+    /// Inline media can be megabytes per request. Migration keeps the request for replay and
+    /// hands each attempt a clone, so the media sits behind `Arc`, like `token_ids`; a path
+    /// that changes it uses `Arc::make_mut`.
+    #[builder(default, setter(custom))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub multi_modal_data: Option<MultimodalDataMap>,
+    pub multi_modal_data: Option<Arc<MultimodalDataMap>>,
 
     /// User-provided backend cache identities aligned with `multi_modal_data`.
     #[builder(default)]
@@ -761,10 +765,13 @@ impl std::fmt::Debug for PreprocessedRequest {
 }
 
 impl PreprocessedRequestBuilder {
-    /// Removes the media set on the builder. `build()` clones every field, so a caller that
-    /// owns the builder takes the media out first and moves it into the built request.
-    pub fn take_multi_modal_data(&mut self) -> Option<MultimodalDataMap> {
-        self.multi_modal_data.take().flatten()
+    /// Takes the map a caller just built, or one that is already shared.
+    pub fn multi_modal_data(
+        &mut self,
+        media: Option<impl Into<Arc<MultimodalDataMap>>>,
+    ) -> &mut Self {
+        self.multi_modal_data = Some(media.map(Into::into));
+        self
     }
 }
 
@@ -1218,6 +1225,30 @@ mod tests {
 
         let decoded: PreprocessedRequest = serde_json::from_str(&json).expect("deserializes");
         assert_eq!(decoded.token_ids.as_slice(), &[11, 22, 33]);
+    }
+
+    #[test]
+    fn shared_media_preserves_json_wire_format() {
+        let mut request = request_with_tokens(vec![1]);
+        request.multi_modal_data = Some(Arc::new(MultimodalDataMap::from([(
+            "image_url".to_string(),
+            vec![MultimodalData::Url(
+                "https://example.com/a.png".parse().unwrap(),
+            )],
+        )])));
+        let json = serde_json::to_string(&request).expect("serializes");
+        assert!(
+            json.contains(
+                r#""multi_modal_data":{"image_url":[{"Url":"https://example.com/a.png"}]}"#
+            ),
+            "{json}"
+        );
+
+        let decoded: PreprocessedRequest = serde_json::from_str(&json).expect("deserializes");
+        let items = &decoded.multi_modal_data.expect("media")["image_url"];
+        assert!(
+            matches!(items.as_slice(), [MultimodalData::Url(url)] if url.as_str() == "https://example.com/a.png")
+        );
     }
 
     #[test]

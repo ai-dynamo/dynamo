@@ -852,7 +852,7 @@ fn build_media(
     request: &mut PreprocessedRequest,
     forwarded_uuids: Option<&[String]>,
 ) -> Result<Vec<pb::MediaItem>, DynamoError> {
-    let Some(media_by_modality) = request.multi_modal_data.take() else {
+    let Some(media_by_modality) = request.multi_modal_data.take().map(Arc::unwrap_or_clone) else {
         if request
             .multi_modal_uuids
             .as_ref()
