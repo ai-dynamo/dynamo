@@ -242,6 +242,7 @@ pub struct ModelWatcher {
     /// Worker capabilities accepted by the frontend's engine-native Generate routes.
     /// Keep raw pipelines out of default-off and backend-mismatched paths.
     generate_engine_capabilities: Vec<&'static str>,
+    supported_frame_types: ModelType,
     systemone_enabled: bool,
     plugins: RouterPluginBuilder,
 }
@@ -357,6 +358,7 @@ impl ModelWatcher {
             tokenizer_fallback_enabled: None,
             native_parser_overrides: NativeParserOverrides::default(),
             generate_engine_capabilities: Vec::new(),
+            supported_frame_types: ModelType::empty(),
             systemone_enabled: false,
             plugins,
         }
@@ -388,6 +390,11 @@ impl ModelWatcher {
 
     pub fn set_generate_engine_capabilities(&mut self, capabilities: Vec<&'static str>) {
         self.generate_engine_capabilities = capabilities;
+    }
+
+    /// Only admit frame workers whose advertised types all have frontend routes.
+    pub fn set_supported_frame_types(&mut self, types: ModelType) {
+        self.supported_frame_types = types;
     }
 
     pub fn set_systemone_enabled(&mut self, enabled: bool) {
@@ -1403,6 +1410,12 @@ impl ControllerHost for ModelWatcher {
         self.apply_tokenizer_overrides(&mut card);
         validate_card_shape(&card)?;
         let uses_frame_input = card.uses_frame_input();
+        anyhow::ensure!(
+            !uses_frame_input || self.supported_frame_types.contains(card.model_type),
+            "model '{}': frontend has no frame route for {}",
+            card.name(),
+            card.model_type.difference(self.supported_frame_types)
+        );
         // Actions can also travel over the request plane. HTTP setup
         // requires the direct host's in-process request context.
         if uses_frame_input && card.model_type != ModelType::Actions {
@@ -4564,12 +4577,36 @@ request_classifier:
             .await
             .unwrap();
         let manager = Arc::new(ModelManager::new());
-        let (events, task) = watch_test_cards(drt, manager.clone(), RouterConfig::default());
+        let mut watcher = ModelWatcher::new(
+            drt,
+            manager.clone(),
+            RouterConfig::default(),
+            0,
+            None,
+            None,
+            None,
+            Arc::new(Metrics::new()),
+        );
         let mut card = ModelDeploymentCard::with_name_only("robot");
         card.model_input = ModelInput::Text;
         card.model_type = ModelType::Actions;
         card.worker_type = Some(WorkerType::Aggregated);
         card.enable_frame_input();
+
+        let check = |watcher: &ModelWatcher, card: &ModelDeploymentCard| {
+            let DiscoveryEvent::Added(instance) = discovered_card("policies", 1, card) else {
+                unreachable!()
+            };
+            watcher.normalize(instance, &NamespaceFilter::Global)
+        };
+        assert!(check(&watcher, &card).is_err());
+        watcher.set_supported_frame_types(ModelType::Actions);
+        let mut mixed = card.clone();
+        mixed.model_type |= ModelType::Embedding;
+        let error = check(&watcher, &mixed).unwrap_err().to_string();
+        assert!(error.contains("no frame route for embedding"), "{error}");
+
+        let (events, task) = watch_test_watcher(watcher);
         apply_discovery_event(&events, discovered_card("policies", 1, &card)).await;
         let model = wait_for_model(&manager, card.name(), Model::has_action_engine).await;
         assert_eq!(model.engine_model_types(), ModelType::Actions);
@@ -4590,7 +4627,7 @@ request_classifier:
             RouterMode::LeastLoaded,
             RouterMode::KV,
         ] {
-            let watcher = ModelWatcher::new(
+            let mut watcher = ModelWatcher::new(
                 drt.clone(),
                 Arc::new(ModelManager::new()),
                 RouterConfig {
@@ -4603,6 +4640,7 @@ request_classifier:
                 None,
                 Arc::new(Metrics::new()),
             );
+            watcher.set_supported_frame_types(ModelType::Actions);
             for (worker_mode, supported) in [
                 (None, frontend_mode != RouterMode::KV),
                 (Some(RouterMode::RoundRobin), true),

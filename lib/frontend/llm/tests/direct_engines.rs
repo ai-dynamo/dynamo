@@ -734,7 +734,7 @@ async fn watch_frame_engines_in(
         .await
         .unwrap();
 
-    let watcher = Arc::new(ModelWatcher::new(
+    let mut watcher = ModelWatcher::new(
         drt.clone(),
         manager,
         router_config,
@@ -743,14 +743,17 @@ async fn watch_frame_engines_in(
         None,
         None,
         Arc::new(Metrics::new()),
-    ));
+    );
+    watcher.set_supported_frame_types(
+        ModelType::Actions | ModelType::Transcriptions | ModelType::Realtime,
+    );
     let filter = NamespaceFilter::Exact(namespace.to_string());
     let models = drt
         .discovery()
         .list_and_watch(filter.model_query(), Some(drt.primary_token()))
         .await
         .unwrap();
-    tokio::spawn(watcher.clone().watch(models, filter));
+    tokio::spawn(Arc::new(watcher).watch(models, filter));
     drt
 }
 
