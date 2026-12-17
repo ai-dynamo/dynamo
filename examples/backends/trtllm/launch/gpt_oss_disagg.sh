@@ -27,22 +27,7 @@ export SERVED_MODEL_NAME=${SERVED_MODEL_NAME:-"openai/gpt-oss-120b"}
 export PREFILL_ENGINE_ARGS=${PREFILL_ENGINE_ARGS:-"$DYNAMO_HOME/examples/backends/trtllm/engine_configs/gpt-oss-120b/prefill.yaml"}
 export DECODE_ENGINE_ARGS=${DECODE_ENGINE_ARGS:-"$DYNAMO_HOME/examples/backends/trtllm/engine_configs/gpt-oss-120b/decode.yaml"}
 
-for role in PREFILL DECODE; do
-    gpu_var="${role}_CUDA_VISIBLE_DEVICES"
-    if [[ -z "${!gpu_var:-}" ]]; then
-        gpu_offset=0
-        if [[ "$role" == DECODE ]]; then
-            gpu_offset=4
-        fi
-        gpu_mask=""
-        for ((slot = 0; slot < 4; slot++)); do
-            gpu=$(assigned_gpu_id "$((gpu_offset + slot))")
-            gpu_mask="${gpu_mask:+$gpu_mask,}$gpu"
-        done
-        printf -v "$gpu_var" '%s' "$gpu_mask"
-    fi
-    export "$gpu_var"
-done
+set_disagg_gpu_masks 4
 
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
 print_launch_banner "Launching Disaggregated Serving (8 GPUs)" "$SERVED_MODEL_NAME" "$HTTP_PORT"

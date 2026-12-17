@@ -22,8 +22,8 @@ SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 export DYNAMO_HOME=${DYNAMO_HOME:-"/workspace"}
-source "${DYNAMO_HOME}/examples/common/gpu_utils.sh"
-source "${DYNAMO_HOME}/examples/common/launch_utils.sh"
+source "$SCRIPT_DIR/../../../examples/common/gpu_utils.sh"
+source "$SCRIPT_DIR/../../../examples/common/launch_utils.sh"
 export MODEL_PATH=${MODEL_PATH:-"llava-hf/llava-v1.6-mistral-7b-hf"}
 export SERVED_MODEL_NAME=${SERVED_MODEL_NAME:-"llava-hf/llava-v1.6-mistral-7b-hf"}
 export MODEL_REVISION=${MODEL_REVISION:-"52320fb52229"}

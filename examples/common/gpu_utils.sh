@@ -9,7 +9,7 @@
 #   # or with SCRIPT_DIR already set:
 #   source "$SCRIPT_DIR/../common/gpu_utils.sh"
 #
-# Functions (all return via stdout):
+# Functions:
 #
 #   build_vllm_gpu_mem_args
 #       vLLM:   _PROFILE_OVERRIDE_VLLM_KV_CACHE_BYTES → --kv-cache-memory-bytes N --gpu-memory-utilization 0.01
@@ -21,6 +21,7 @@
 #
 #   inherited_gpu_id  → first inherited CUDA_VISIBLE_DEVICES entry; fails if missing
 #   assigned_gpu_id INDEX → inherited entry at INDEX, or INDEX for standalone runs
+#   set_disagg_gpu_masks TP_SIZE → export prefill/decode masks, preserving overrides
 #
 # Usage:
 #   GPU_MEM_ARGS=$(build_sglang_gpu_mem_args)
@@ -89,6 +90,28 @@ assigned_gpu_id() {
         fi
     done
     printf '%s\n' "$device"
+}
+
+
+set_disagg_gpu_masks() {
+    local tp_size="$1"
+    local role gpu_var gpu_offset gpu_mask slot gpu
+    for role in PREFILL DECODE; do
+        gpu_var="${role}_CUDA_VISIBLE_DEVICES"
+        if [[ -z "${!gpu_var:-}" ]]; then
+            gpu_offset=0
+            if [[ "$role" == DECODE ]]; then
+                gpu_offset="$tp_size"
+            fi
+            gpu_mask=""
+            for ((slot = 0; slot < tp_size; slot++)); do
+                gpu=$(assigned_gpu_id "$((gpu_offset + slot))") || return
+                gpu_mask="${gpu_mask:+$gpu_mask,}$gpu"
+            done
+            printf -v "$gpu_var" '%s' "$gpu_mask"
+        fi
+        export "$gpu_var"
+    done
 }
 
 

@@ -16,22 +16,7 @@ export SERVED_MODEL_NAME=${SERVED_MODEL_NAME:-"meta-llama/Llama-4-Scout-17B-16E-
 export PREFILL_ENGINE_ARGS=${PREFILL_ENGINE_ARGS:-"$DYNAMO_HOME/examples/backends/trtllm/engine_configs/llama4/multimodal/llama4-Scout/prefill.yaml"}
 export DECODE_ENGINE_ARGS=${DECODE_ENGINE_ARGS:-"$DYNAMO_HOME/examples/backends/trtllm/engine_configs/llama4/multimodal/llama4-Scout/decode.yaml"}
 export ENCODE_ENGINE_ARGS=${ENCODE_ENGINE_ARGS:-"$DYNAMO_HOME/examples/backends/trtllm/engine_configs/llama4/multimodal/llama4-Scout/encode.yaml"}
-for role in PREFILL DECODE; do
-    gpu_var="${role}_CUDA_VISIBLE_DEVICES"
-    if [[ -z "${!gpu_var:-}" ]]; then
-        gpu_offset=0
-        if [[ "$role" == DECODE ]]; then
-            gpu_offset=4
-        fi
-        gpu_mask=""
-        for ((slot = 0; slot < 4; slot++)); do
-            gpu=$(assigned_gpu_id "$((gpu_offset + slot))")
-            gpu_mask="${gpu_mask:+$gpu_mask,}$gpu"
-        done
-        printf -v "$gpu_var" '%s' "$gpu_mask"
-    fi
-    export "$gpu_var"
-done
+set_disagg_gpu_masks 4
 if [[ -z "${ENCODE_CUDA_VISIBLE_DEVICES:-}" ]]; then
     ENCODE_CUDA_VISIBLE_DEVICES=$(assigned_gpu_id 0)
 fi

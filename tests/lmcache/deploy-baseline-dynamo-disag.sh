@@ -20,8 +20,8 @@ if [ -z "$MODEL_URL" ]; then
     exit 1
 fi
 
-export DYNAMO_HOME=${DYNAMO_HOME:-"/workspace"}
-source "$DYNAMO_HOME/examples/common/gpu_utils.sh"
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+source "$SCRIPT_DIR/../../examples/common/gpu_utils.sh"
 GPU_0=$(assigned_gpu_id 0)
 GPU_1=$(assigned_gpu_id 1)
 
