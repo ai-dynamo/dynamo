@@ -4866,8 +4866,7 @@ fn not_found_routes_are_not_overload_when_status_collides() {
         extract_error_type_from_response(&unknown_model),
         ErrorType::NotFound
     );
-    let unmatched =
-        unmatched_route_response(&Method::GET, &Uri::from_static("/v1/nonexistent"));
+    let unmatched = unmatched_route_response(&Method::GET, &Uri::from_static("/v1/nonexistent"));
     assert_eq!(unmatched.1.error_type, "Not Found");
     let disabled = disabled_endpoint_response(&Uri::from_static("/v1/chat/completions"));
     assert_eq!(disabled.1.error_type, "Not Found");
