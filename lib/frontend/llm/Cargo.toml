@@ -19,7 +19,9 @@ nvtx = ["dynamo-runtime/nvtx"]
 integration = ["dynamo-runtime/integration"]
 # Frontend video decoding, which lives in dynamo-preprocessor; that crate turns on the
 # matching feature of the model card.
-media-ffmpeg = ["dynamo-preprocessor/media-ffmpeg"]
+media-video = ["dynamo-preprocessor/media-video"]
+# Deprecated name of media-video. It turns on the same code. Use media-video.
+media-ffmpeg = ["media-video"]
 bench = ["dynamo-kv-router/bench"]
 kv-router-stress = ["dep:clap", "dep:indicatif", "dep:minijinja", "bench"]
 # Multimodal-aware KV routing info, which the preprocessor in dynamo-preprocessor builds.

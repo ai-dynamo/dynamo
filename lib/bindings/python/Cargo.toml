@@ -35,7 +35,10 @@ custom-policy = ["dep:dynamo-worker-selection-policy-catalog"]
 # frontend can dial an engine type a private image adds. As with `custom-policy`, an image
 # replaces only the catalog dependency, and its engine types are added alongside the shipped ones.
 custom-engine = ["dep:dynamo-engine-catalog"]
-media-ffmpeg = ["dynamo-llm/media-ffmpeg"]
+# Frontend video decoding (MediaDecoder.enable_video). Needs libvpx at run time.
+media-video = ["dynamo-llm/media-video"]
+# Deprecated name of media-video. It turns on the same code. Use media-video.
+media-ffmpeg = ["media-video"]
 kv-indexer = ["dep:clap", "dep:tracing-subscriber", "dynamo-kv-router/http", "dynamo-kv-router/ingest-zmq", "dynamo-kv-router/peer-recovery"]
 kv-indexer-metrics = ["kv-indexer", "dynamo-kv-router/metrics"]
 # Exposes the optional Relay stats/snapshot methods to Python diagnostic builds.

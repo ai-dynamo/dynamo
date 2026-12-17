@@ -13,14 +13,19 @@ repository.workspace = true
 
 [features]
 # Frontend video decoding through dynamo-multimodal's `video_decode`: VP8 and
-# VP9 on the CPU through libvpx, which is loaded at run time. Nothing links
-# FFmpeg; the feature keeps its name so the builds that enable it still work.
-# dynamo-llm forwards its own media-ffmpeg feature here; the model card gets
+# VP9 on the CPU through libvpx. Nothing is linked for it: libvpx.so.9 (or .8,
+# .7) is loaded at run time, and video requests fail without it. A build
+# without this feature refuses every video request.
+# dynamo-llm forwards its own media-video feature here; the model card gets
 # its matching feature.
-media-ffmpeg = [
+media-video = [
     "dynamo-multimodal/video-decode",
-    "dynamo-model-card/media-ffmpeg",
+    "dynamo-model-card/media-video",
 ]
+# Deprecated name of media-video, from when the frontend decoded video with
+# FFmpeg. It turns on the same code, so builds that still pass it keep working.
+# Use media-video.
+media-ffmpeg = ["media-video"]
 # Per-image token counts for multimodal-aware KV routing. dynamo-llm forwards its own
 # mm-routing feature here. The feature compiles the routing code only: the crate
 # always links dynamo-multimodal. So does every binary that depends on this crate,
@@ -47,7 +52,7 @@ harness = false
 [[bench]]
 name = "video_decode"
 harness = false
-required-features = ["media-ffmpeg"]
+required-features = ["media-video"]
 
 [dependencies]
 # repo
@@ -110,7 +115,7 @@ ndarray = { version = "0.16" }
 
 # Shared multimodal code: the image and video planners of mm_routing, the image
 # decoder of the media path, helpers that the media path uses with or without
-# the mm-routing feature, and (with media-ffmpeg) the video decoder.
+# the mm-routing feature, and (with media-video) the video decoder.
 # Default features stay off: nothing here needs parallel pixel processing.
 # `fetch` is the protected media fetcher (URL policy, DNS filter, HTTP client).
 # image-extra-formats builds the `image` decoders of TIFF, ICO, PNM and QOI,

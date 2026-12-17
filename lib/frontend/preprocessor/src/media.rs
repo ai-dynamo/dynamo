@@ -29,7 +29,7 @@ pub use rdma::DecodedMediaData;
 /// publishes none, and gets vLLM's. A name this frontend does not know turns
 /// video decoding off for the model: its video requests are refused, where
 /// frames picked by another engine's rule would be accepted and wrong.
-#[cfg(feature = "media-ffmpeg")]
+#[cfg(feature = "media-video")]
 pub(crate) fn set_video_loader(
     media_decoder: &mut dynamo_model_card::media_config::MediaDecoder,
     runtime_config: &dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,

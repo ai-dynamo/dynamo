@@ -402,7 +402,7 @@ RUN rm -rf \
     [ -z "$(find /usr/local /opt -xdev -type d -name efa_metrics 2>/dev/null)" ]
 
 {% if device in ("cuda", "xpu") %}
-# libvpx, for two users. The Rust frontend (cargo feature media-ffmpeg) links no
+# libvpx, for two users. The Rust frontend (cargo feature media-video) links no
 # video library: the dynamo-multimodal crate loads libvpx.so.9 (or .8, .7) at
 # run time to decode VP8 and VP9, and without it every video request fails with
 # HTTP 500. The VP9 encoder of the in-tree ffmpeg copied below links the same

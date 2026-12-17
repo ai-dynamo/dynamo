@@ -18,7 +18,7 @@ use std::sync::{Arc, LazyLock};
 
 use super::decoders::image::ImageLayout;
 use super::decoders::{DecodedMediaMetadata, ImageMetadata};
-#[cfg(feature = "media-ffmpeg")]
+#[cfg(feature = "media-video")]
 use dynamo_frontend_protocols::worker::decoded_media::DecodedVideoMetadata;
 use dynamo_frontend_protocols::worker::decoded_media::{
     DecodedImageLayout, DecodedImageMetadata, DecodedMediaDataType, DecodedMediaDescriptor,
@@ -74,7 +74,7 @@ pub(crate) struct RdmaMediaDataDescriptor {
 }
 
 impl RdmaMediaDataDescriptor {
-    #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+    #[cfg(all(feature = "mm-routing", feature = "media-video"))]
     fn local_payload(&self) -> Option<&[u8]> {
         use dynamo_memory::actions::Slice;
         let registered = self.source_storage.as_ref()?;
@@ -102,14 +102,14 @@ impl RdmaMediaDataDescriptor {
     /// Metadata is serialized from the typed loader metadata, so a new model-visible
     /// field joins the identity. The conversion to the wire form destructures the same
     /// struct, so that field cannot be left off the wire unnoticed.
-    #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+    #[cfg(all(feature = "mm-routing", feature = "media-video"))]
     pub(crate) fn video_content_hash(&self) -> Result<u64> {
         self.video_metadata()?;
         self.content_hash()
             .context("decoded video content hash is missing")
     }
 
-    #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+    #[cfg(all(feature = "mm-routing", feature = "media-video"))]
     pub(crate) fn video_metadata(&self) -> Result<&super::decoders::VideoMetadata> {
         match self.tensor_info.metadata.as_ref() {
             Some(DecodedMediaMetadata::Video(metadata)) => Ok(metadata),
@@ -120,7 +120,7 @@ impl RdmaMediaDataDescriptor {
 
     /// Validate the contiguous `[T, H, W, 3]` payload and return its video
     /// dimensions without copying or preprocessing pixels.
-    #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+    #[cfg(all(feature = "mm-routing", feature = "media-video"))]
     pub(crate) fn video_dimensions(&self) -> Result<(usize, u32, u32)> {
         let bytes = self
             .local_payload()
@@ -168,7 +168,7 @@ impl TryFrom<RdmaMediaDataDescriptor> for DecodedMediaDescriptor {
                     ImageLayout::HWC => DecodedImageLayout::HWC,
                 },
             })),
-            #[cfg(feature = "media-ffmpeg")]
+            #[cfg(feature = "media-video")]
             Some(DecodedMediaMetadata::Video(super::decoders::VideoMetadata {
                 source_fps,
                 source_duration,
@@ -215,7 +215,7 @@ impl TryFrom<RdmaMediaDataDescriptor> for DecodedMediaDescriptor {
 /// The identity of a decoded video: `dynamo-multimodal`'s canonical video
 /// hash over the shape, the dtype, the JSON of the video metadata and the
 /// frame bytes.
-#[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+#[cfg(all(feature = "mm-routing", feature = "media-video"))]
 fn hash_video_content(tensor_info: &MediaTensorInfo, bytes: &[u8]) -> Result<u64> {
     anyhow::ensure!(!bytes.is_empty(), "decoded video payload is empty");
     let metadata = tensor_info
@@ -238,7 +238,7 @@ fn hash_video_content(tensor_info: &MediaTensorInfo, bytes: &[u8]) -> Result<u64
     ))
 }
 
-#[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+#[cfg(all(feature = "mm-routing", feature = "media-video"))]
 fn video_dimensions_from_parts(
     tensor_info: &MediaTensorInfo,
     bytes: &[u8],
@@ -308,7 +308,7 @@ fn content_hash_for_storage(
             tensor_info.dtype,
             bytes,
         )),
-        #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+        #[cfg(all(feature = "mm-routing", feature = "media-video"))]
         Some(DecodedMediaMetadata::Video(_)) if _hash_video => {
             match hash_video_content(tensor_info, bytes) {
                 Ok(hash) => Some(hash),
@@ -318,9 +318,9 @@ fn content_hash_for_storage(
                 }
             }
         }
-        #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+        #[cfg(all(feature = "mm-routing", feature = "media-video"))]
         Some(DecodedMediaMetadata::Video(_)) => None,
-        #[cfg(all(not(feature = "mm-routing"), feature = "media-ffmpeg"))]
+        #[cfg(all(not(feature = "mm-routing"), feature = "media-video"))]
         Some(DecodedMediaMetadata::Video(_)) => None,
         None => None,
     }
@@ -557,7 +557,7 @@ mod tests {
                 None,
             ));
         }
-        #[cfg(feature = "media-ffmpeg")]
+        #[cfg(feature = "media-video")]
         cases.push(descriptor(
             MemType::Dram,
             Some(DecodedMediaMetadata::Video(
@@ -631,7 +631,7 @@ mod tests {
         }
     }
 }
-#[cfg(all(test, feature = "mm-routing", feature = "media-ffmpeg"))]
+#[cfg(all(test, feature = "mm-routing", feature = "media-video"))]
 mod video_tests {
     use super::*;
     use crate::media::decoders::VideoMetadata;

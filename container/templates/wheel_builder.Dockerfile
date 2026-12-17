@@ -300,7 +300,7 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     cd /tmp && \
     # libvpx: BSD-licensed VP8/VP9 codec, with two users. FFmpeg's VP9 encoder
     # links it for the WebM output path. The Rust frontend loads libvpx.so.9 at
-    # run time to decode video (cargo feature media-ffmpeg; the decoder is
+    # run time to decode video (cargo feature media-video; the decoder is
     # dynamo-multimodal's and links no FFmpeg). The runtime templates copy
     # libvpx.so* for both. Built from source so we don't need to track distro
     # package names (libvpx-dev on Debian vs libvpx-devel via EPEL on
@@ -455,7 +455,7 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
         esac && \
     MANYLINUX_POLICY=manylinux_{{ "2_35" if device == "cpu" else "2_28" }}_${ARCH_ALT} && \
 {% endif %}
-        maturin build --release --features "media-ffmpeg,kv-indexer,slot-tracker,select-service,mm-routing,ais-forward-pass,request-trace-s3,nvtx" --auditwheel skip --out target/wheels && \
+        maturin build --release --features "media-video,kv-indexer,slot-tracker,select-service,mm-routing,ais-forward-pass,request-trace-s3,nvtx" --auditwheel skip --out target/wheels && \
         auditwheel repair \
             --plat ${MANYLINUX_POLICY} \
             --wheel-dir /opt/dynamo/dist \

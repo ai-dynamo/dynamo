@@ -26,9 +26,9 @@ use std::hash::{Hash, Hasher};
 const IMAGE_FETCH_FAILED: &str = "Failed to fetch the image_url media";
 const IMAGE_DECODE_FAILED: &str =
     "Failed to decode the image_url data: it is not a valid or supported image";
-#[cfg(feature = "media-ffmpeg")]
+#[cfg(feature = "media-video")]
 const VIDEO_FETCH_FAILED: &str = "Failed to fetch the video_url media";
-#[cfg(feature = "media-ffmpeg")]
+#[cfg(feature = "media-video")]
 const VIDEO_DECODE_FAILED: &str =
     "Failed to decode the video_url data: it is not a valid or supported video";
 // Modality refusals; the cause, e.g. a missing build feature, stays in the internal message.
@@ -554,15 +554,15 @@ impl MediaLoader {
             }
             #[allow(unused_variables)]
             ChatCompletionRequestUserMessageContentPart::VideoUrl(video_part) => {
-                #[cfg(not(feature = "media-ffmpeg"))]
+                #[cfg(not(feature = "media-video"))]
                 return Err(media_input_error(
                     VIDEO_UNSUPPORTED,
                     anyhow::anyhow!(
-                        "Video decoding requires the 'media-ffmpeg' feature to be enabled"
+                        "Video decoding requires the 'media-video' feature to be enabled"
                     ),
                 ));
 
-                #[cfg(feature = "media-ffmpeg")]
+                #[cfg(feature = "media-video")]
                 {
                     let mdc_decoder = self.media_decoder.video.as_ref().ok_or_else(|| {
                         media_input_error(
@@ -653,7 +653,7 @@ mod tests {
 
         let media_decoder = MediaDecoder {
             image: Some(ImageDecoder::default()),
-            #[cfg(feature = "media-ffmpeg")]
+            #[cfg(feature = "media-video")]
             video: None,
             ..Default::default()
         };
@@ -765,7 +765,7 @@ mod tests {
             ),
             ("image_url", format!("http://127.0.0.1:{closed_port}/x.png")),
         ];
-        #[cfg(feature = "media-ffmpeg")]
+        #[cfg(feature = "media-video")]
         {
             cases.push(("video_url", "data:video/mp4;base64,".to_string()));
             // The decoder reads the video from memory, so nothing on the host
@@ -778,7 +778,7 @@ mod tests {
 
         let media_decoder = MediaDecoder {
             image: Some(ImageDecoder::default()),
-            #[cfg(feature = "media-ffmpeg")]
+            #[cfg(feature = "media-video")]
             video: Some(Default::default()),
             ..Default::default()
         };
@@ -851,7 +851,7 @@ mod tests {
 
         let media_decoder = MediaDecoder {
             image: Some(ImageDecoder::default()),
-            #[cfg(feature = "media-ffmpeg")]
+            #[cfg(feature = "media-video")]
             video: None,
             ..Default::default()
         };
@@ -962,7 +962,7 @@ mod tests {
 
         let media_decoder = MediaDecoder {
             image: Some(ImageDecoder::default()),
-            #[cfg(feature = "media-ffmpeg")]
+            #[cfg(feature = "media-video")]
             video: None,
             ..Default::default()
         };
@@ -1224,7 +1224,7 @@ mod tests_non_nixl {
         }
     }
 
-    #[cfg(feature = "media-ffmpeg")]
+    #[cfg(feature = "media-video")]
     #[test]
     fn test_truncated_webm_is_invalid_argument() {
         // A WebM EBML header followed by a damaged segment and a truncated Info
@@ -2280,11 +2280,11 @@ mod tests_non_nixl {
     /// (HTTP 400) with a fixed public message, not an unclassified 500.
     #[tokio::test]
     async fn test_unsupported_media_is_invalid_argument() {
-        // No decoders at all. Without `media-ffmpeg` the video case hits the
+        // No decoders at all. Without `media-video` the video case hits the
         // missing-feature arm; with it, the missing-video-decoder arm.
         let media_decoder = MediaDecoder {
             image: None,
-            #[cfg(feature = "media-ffmpeg")]
+            #[cfg(feature = "media-video")]
             video: None,
             ..Default::default()
         };
