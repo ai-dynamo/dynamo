@@ -252,6 +252,7 @@ impl TrtllmEngine {
             return Ok(Box::pin(futures::stream::once(async move { Ok(output) })));
         };
 
+        let max_message_size = self.transport.max_message_size_bytes.get();
         Ok(Box::pin(async_stream::stream! {
             let mut is_transfer_settled = false;
             loop {
@@ -290,6 +291,7 @@ impl TrtllmEngine {
                                 break;
                             }
                             Err(status) => {
+                                let status = dynamo_backend_common::transport::v14::response_status(status, max_message_size);
                                 yield Err(client::stream_status_to_dynamo("Generate", status));
                                 break;
                             }
