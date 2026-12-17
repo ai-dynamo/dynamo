@@ -176,11 +176,11 @@ COMMON_ENV=(
 )
 
 WORKER_GPU_IDS=()
-for ((i = 0; i < NUM_WORKERS; i++)); do
+for i in $(seq 1 "${NUM_WORKERS}"); do
     if [[ "${SINGLE_GPU}" == "true" ]]; then
-        WORKER_GPU_IDS[i]=$(inherited_gpu_id)
+        WORKER_GPU_IDS[i - 1]=$(inherited_gpu_id)
     else
-        WORKER_GPU_IDS[i]=$(assigned_gpu_id "$i")
+        WORKER_GPU_IDS[i - 1]=$(assigned_gpu_id "$((i - 1))")
     fi
 done
 

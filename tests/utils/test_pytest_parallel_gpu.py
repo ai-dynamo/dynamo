@@ -16,6 +16,7 @@ import pytest
 from tests.utils import vram_utils
 from tests.utils.pytest_parallel_gpu import (
     _GpuState,
+    _parse_cuda_visible,
     _priority_key,
     _select_launches,
     _TestEntry,
@@ -23,6 +24,15 @@ from tests.utils.pytest_parallel_gpu import (
 from tests.utils.vram_utils import VRAM_MULTI_PROC_MARGIN
 
 pytestmark = [pytest.mark.unit, pytest.mark.pre_merge, pytest.mark.gpu_0]
+
+
+@pytest.mark.parametrize(
+    ("mask", "expected"),
+    [(None, [0, 2]), ("0,2", [0, 2]), ("0,,2", [0]), (",2", []), ("0, ,2", [0])],
+)
+def test_scheduler_stops_at_an_empty_gpu_entry(mask, expected):
+    available = [{"index": 0}, {"index": 2}]
+    assert _parse_cuda_visible(mask, available) == expected
 
 
 # --------------------------------------------------------------------------- #

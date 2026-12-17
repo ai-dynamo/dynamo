@@ -32,6 +32,9 @@ LAUNCHER = (
         ),
         (["--", "--tensor-parallel-size=2"], None, ["0,1", "2,3"]),
         (["--tp-size", "2"], "0,1", []),
+        (["--encoders", "2"], "0,-1,2", []),
+        ([], "-1,2,3,4", []),
+        (["--encoders", "2"], "0,,2", []),
     ],
 )
 def test_epd_gpu_placement(tmp_path, options, devices, groups):
@@ -75,7 +78,7 @@ sleep 0.3
         assert result.returncode == 0, result.stderr
     else:
         assert result.returncode == 2
-        assert "Need 4 visible GPUs" in result.stderr
+        assert "visible GPUs for this placement" in result.stderr
     launches = [file.read_text().strip() for file in sorted(tmp_path.glob("[0-9]*"))]
     assert launches == [f"{group} {len(group.split(','))}" for group in groups]
 

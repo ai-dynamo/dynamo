@@ -86,20 +86,17 @@ frontend_py="${DYNAMO_PYTHON:-python3}"
 sidecar=()
 resolve_sidecar sglang sidecar
 export DYN_DISCOVERY_BACKEND="${DYN_DISCOVERY_BACKEND:-file}"
-if [[ -v CUDA_VISIBLE_DEVICES && -z "$CUDA_VISIBLE_DEVICES" ]]; then
-    echo "CUDA_VISIBLE_DEVICES is empty. This launcher requires at least one visible GPU." >&2
-    exit 2
-fi
-IFS=',' read -r -a devices <<< "${CUDA_VISIBLE_DEVICES:-}"
 roles=$(( encoders + 1 ))
 needed_gpus=$((roles * tp))
 if $single_gpu; then needed_gpus=1; fi
-if (( ${#devices[@]} == 0 )); then
-    for ((i=0; i<needed_gpus; i++)); do devices+=("$i"); done
-elif (( ${#devices[@]} < needed_gpus )); then
-    echo "Need $needed_gpus visible GPUs for this placement, got ${#devices[@]}." >&2
-    exit 2
-fi
+devices=()
+for ((i=0; i<needed_gpus; i++)); do
+    if ! device=$(assigned_gpu_id "$i"); then
+        echo "Need $needed_gpus visible GPUs for this placement; cannot resolve slot $i." >&2
+        exit 2
+    fi
+    devices+=("$device")
+done
 
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-4096}"
 GPU_MEM_ARGS="$(build_sglang_gpu_mem_args)"
