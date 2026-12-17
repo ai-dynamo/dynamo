@@ -13,10 +13,10 @@ use prometheus::{Encoder, Registry};
 /// metrics created via `metrics().create*()` anywhere in the process are
 /// automatically included in the `/metrics` response.
 ///
-/// [`MetricsRegistry`]: dynamo_runtime::metrics::MetricsRegistry
+/// [`MetricsRegistry`]: dynamo_metrics::MetricsRegistry
 struct MetricsHandlerState {
     registry: Registry,
-    drt_metrics: Option<dynamo_runtime::metrics::MetricsRegistry>,
+    drt_metrics: Option<dynamo_metrics::MetricsRegistry>,
 }
 
 /// Build the route that serves `registry` in the Prometheus text format, and return it
@@ -28,7 +28,7 @@ struct MetricsHandlerState {
 pub fn scrape_router(
     registry: Registry,
     path: Option<String>,
-    drt_metrics: Option<dynamo_runtime::metrics::MetricsRegistry>,
+    drt_metrics: Option<dynamo_metrics::MetricsRegistry>,
 ) -> (String, Router) {
     let path = path.unwrap_or_else(|| "/metrics".to_string());
 
@@ -75,7 +75,7 @@ async fn handler_metrics(State(state): State<Arc<MetricsHandlerState>>) -> impl 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_runtime::metrics::{AttachedPrometheusRegistry, MetricsRegistry};
+    use dynamo_metrics::{AttachedPrometheusRegistry, MetricsRegistry};
 
     fn declared(text: &str) -> Vec<&str> {
         text.lines()
