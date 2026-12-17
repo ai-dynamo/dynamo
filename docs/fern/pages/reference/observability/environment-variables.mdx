@@ -96,7 +96,7 @@ Every Dynamo process reads its own environment at startup, so set these on each 
   For a walkthrough with a DGD snippet, see [Exposing Custom Component Metrics](../../developer-guide/knowledge-base/modular-components/backends/observability.mdx#exposing-custom-component-metrics).
 </ParamField>
 
-<ParamField path="NIXL_TELEMETRY_ENABLE" type="string" default="n">
+<ParamField path="NIXL_TELEMETRY_ENABLE" type="string">
   Enables [NIXL](https://github.com/ai-dynamo/nixl) telemetry. NIXL metrics track KV cache and embedding data transfers and are populated only during disaggregated serving or multimodal embedding transfers.
 
   In vLLM model workers with the `ai-dynamo` wheel installed, the `dynamo_nixl_telemetry` plugin unsets a false `NIXL_TELEMETRY_ENABLE`, sets `NIXL_TELEMETRY_EXPORTER` to `NOP`, and unsets `NIXL_TELEMETRY_DIR`. NIXL collects transfer statistics in-process without exporting them. An unset or true enable value is left unchanged, but the plugin can change the exporter; see `NIXL_TELEMETRY_EXPORTER`.
@@ -111,7 +111,7 @@ Every Dynamo process reads its own environment at startup, so set these on each 
 
   For SGLang operator port declarations, use `y` (case-insensitive). Other literal truthy values retain their existing port declarations to avoid rolling unchanged workloads on operator upgrade. Changing the custom resource value to `y` opts in to the additional rank ports and rolls the workload. Runtime telemetry still accepts all the truthy values listed above.
 
-  **Operator preset:** `n` on worker, prefill, and decode pods.
+  For workloads created by operator 1.9.0 or later, the operator leaves this variable unset so the engine can request transfer statistics. Workers with an earlier or unknown operator origin retain `n` unless explicitly overridden. These worker defaults apply when the engine and runtime share a container.
 </ParamField>
 
 <ParamField path="NIXL_TELEMETRY_EXPORTER" type="string">
@@ -123,7 +123,7 @@ Every Dynamo process reads its own environment at startup, so set these on each 
 
   When `NIXL_TELEMETRY_ENABLE` is true or unset, the plugin replaces `prometheus` with `prometheus_mp`, NIXL's multi-process exporter (NIXL 1.5.0 or later). Each vLLM rank builds its own NIXL agent. With `prometheus`, every rank tries to bind `NIXL_TELEMETRY_PROMETHEUS_PORT`, and NIXL runs each rank that loses the bind without telemetry, so vLLM fails every KV transfer on that rank. With `prometheus_mp`, one rank on each node binds the port and serves the metrics of every rank on that node, and each series carries a `pid` label for the process that wrote it. The ranks on a node share a directory; see `NIXL_TELEMETRY_MULTIPROC_DIR`. With an older NIXL, or when `NIXL_TELEMETRY_HISTOGRAM_BUCKETS_US` lists more than 32 bounds (the most a `prometheus_mp` store holds), the plugin leaves `prometheus` unchanged.
 
-  **Operator preset:** `prometheus` on worker, prefill, and decode pods.
+  **Operator preset:** `prometheus` on worker, prefill, and decode pods where the engine and runtime share a container.
 </ParamField>
 
 <ParamField path="NIXL_TELEMETRY_PROMETHEUS_PORT" type="integer" default="9090 (NIXL fallback)">
@@ -137,7 +137,7 @@ Every Dynamo process reads its own environment at startup, so set these on each 
 
   Set a literal port between 1 and 65535, in decimal or hexadecimal (for example, `0x4a92` for `19090`). When reserving SGLang Prometheus rank ports, the operator rejects a value taken from `valueFrom`: it cannot resolve that value to declare the range as container ports.
 
-  **Operator preset:** `19090` on worker, prefill, and decode pods.
+  **Operator preset:** `19090` on worker, prefill, and decode pods where the engine and runtime share a container.
 </ParamField>
 
 <ParamField path="NIXL_TELEMETRY_MULTIPROC_DIR" type="string">

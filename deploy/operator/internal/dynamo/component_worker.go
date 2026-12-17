@@ -11,6 +11,7 @@ import (
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
 	runtimefeatures "github.com/ai-dynamo/dynamo/deploy/operator/internal/features/runtime"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -98,10 +99,15 @@ func (w *WorkerDefaults) GetBaseContainer(context ComponentContext) (corev1.Cont
 			Name:  "DYN_HEALTH_CHECK_ENABLED",
 			Value: strconv.FormatBool(canaryHealthChecksEnabled),
 		},
-		{
-			Name:  "NIXL_TELEMETRY_ENABLE",
-			Value: "n",
-		},
+	}...)
+
+	// Let engines request transfer statistics unless the workload predates this default.
+	if !compatibility.EngineNIXLTelemetry.Enabled(context.Annotations) {
+		container.Env = append(container.Env, corev1.EnvVar{Name: "NIXL_TELEMETRY_ENABLE", Value: "n"})
+	}
+
+	// Keep the exporter and port defaults independent of the engine's capture decision.
+	container.Env = append(container.Env, []corev1.EnvVar{
 		{
 			Name:  "NIXL_TELEMETRY_EXPORTER",
 			Value: "prometheus",

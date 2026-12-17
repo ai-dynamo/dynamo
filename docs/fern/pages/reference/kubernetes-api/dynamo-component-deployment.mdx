@@ -64,6 +64,10 @@ The DCD spec contains `backendFramework`, general environment defaults in `env`,
   immutable object origin; graph-owned DCDs use inherited PodTemplate origins, including role
   templates. If any role uses semantic ordering, this root-list check applies. Older origins
   retain their previous validation behavior. The root list's OpenAPI merge semantics are unchanged.
+  When the engine and runtime share a container, operator 1.9.0 and later leave
+  `NIXL_TELEMETRY_ENABLE` unset on new workers. Earlier or unknown operator origins
+  retain the `n` default. An explicit value overrides either default.
+
   See [Environment Variable Order](../../kubernetes/model-deployment/deploy-with-dgd.md#environment-variable-order).
 
   <a href="https://pkg.go.dev/k8s.io/api/core/v1#EnvVar" target="_blank">core/v1.EnvVar</a>
