@@ -51,9 +51,10 @@ controller polls once per `--call-timeout`.
    from the first survivor that reports anything but `healthy`. vLLM's own
    recovery clock (`engine_recovery_timeout_sec`, 120 s by default) starts
    a little later, when that survivor reports `unhealthy`. A survivor that
-   `--pause-survivors` paused starts the deadline only when it reports
-   `unhealthy`, not when it reports `diagnosing`: that `diagnosing` comes
-   from the pause and can last a whole stuck step (see Pause).
+   a `--pause-survivors` pause may have stopped starts the deadline only
+   when it reports `unhealthy`, not when it reports `diagnosing`: that
+   `diagnosing` can come from the pause and last a whole stuck step (see
+   Pause).
    An unreachable rank never starts the deadline, and neither does a rank
    that reports `dead`, even if it reported `diagnosing` or `unhealthy` on
    its way: it is no survivor. While no survivor reports a fault,
@@ -321,8 +322,8 @@ on GPUs: only the fake front end of the tests drives it.
   sent twice and pauses use up no round numbers. vLLM answers 202 before it
   handles a pause, and records nothing about it, so the controller learns
   only from status polls whether a pause took.
-- **Again, then a wake.** vLLM shows an accepted pause within one status
-  poll. A rank still `healthy` `--wake-after` after a pause gets another
+- **Again, then a wake.** vLLM shows an accepted pause a moment after its
+  202. A rank still `healthy` `--wake-after` after a pause gets another
   one, at most 3 per incident; after the third, it is woken as usual. With
   the defaults that is pauses at 0 s, 2 s and 4 s, then wakes from 6 s.
 - **A refusal turns pauses off.** A front end without #65200 answers 400
@@ -331,14 +332,19 @@ on GPUs: only the fake front end of the tests drives it.
   the rest of its run, and wakes survivors instead. A round waits for every
   survivor, so pausing only some of them gains nothing, while their
   recovery clocks would start early. Any other answer, such as a 408 or
-  429 from a gateway in front of the rank, or no answer at all, counts as
-  a pause that may not have arrived.
+  429 from a gateway in front of the rank, or no answer at all, leaves
+  pauses on.
 - **Recovery deadline.** A paused survivor's `diagnosing` comes from the
   pause, so it does not start `--recovery-deadline`; its `unhealthy` does,
   which is also when vLLM's own clock starts. So a busy survivor's stuck
   step starts no deadline by itself. A survivor counts as paused once this
-  controller process sent it a pause in this incident (in a dry run, once
-  it would have), even one its front end refused. Any other fault report,
+  controller process sent it a pause in this incident that its front end
+  did not decline with an HTTP 4xx; a pause that got no answer may have
+  arrived, so it counts. A dry run sends no pause, so no survivor counts as
+  paused. A survivor that answers `healthy` on a status poll sent
+  `--wake-after` or more after its last pause did not get it, and no longer
+  counts. An earlier poll proves nothing: the front end answers `healthy`
+  until its engine tells it about the pause. Any other fault report,
   such as the `unhealthy` of an idle survivor whose pause took, still
   starts the deadline, which can then run out while a paused survivor is
   still `diagnosing`. While no survivor's report has started
@@ -348,12 +354,16 @@ on GPUs: only the fake front end of the tests drives it.
   the paused survivors still `diagnosing`.
 - **No pause while no round can follow.** A restarted controller that has
   not confirmed the last round that removed ranks wakes survivors instead
-  (see Restarts).
+  (see Restarts). When the round would need a new store port and none is
+  left below 65536 (see Round rules), the controller escalates before it
+  pauses anyone.
 - **Small costs.** The controller waits for each batch of pauses, up to
   `--call-timeout` while a front end hangs, so a poll can start that much
-  late; each rank is in at most 3 batches per incident. A pause that loses
-  a race (the engine stopped being `healthy` after the poll) makes vLLM log
-  an ERROR such as `cannot pause: status is ...`. It does no harm.
+  late; each rank is in at most 3 batches per incident. A pause that
+  reaches an engine no longer `healthy`, although the poll showed it
+  `healthy`, makes vLLM log an ERROR such as `cannot pause: status is ...`,
+  after its front end answered 202. The controller still counts that survivor as paused, so
+  its own `diagnosing` starts no deadline; its `unhealthy` does.
 - **What vLLM's own tests cover.** A pause of idle survivors before a
   `scale_down` of rank 0, whose data-parallel coordinator they kill along
   with its worker; and a pause followed by `retry` with no dead rank. No

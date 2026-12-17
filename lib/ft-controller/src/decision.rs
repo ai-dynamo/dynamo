@@ -49,9 +49,10 @@ pub struct Policy {
     /// recovery clock (`engine_recovery_timeout_sec`, 120 s by default)
     /// starts when a survivor reports `unhealthy`, so keep this under it.
     /// The time starts a little earlier, at the survivor's first report that
-    /// is not `healthy`. A survivor paused in this incident is the exception:
-    /// its `diagnosing` comes from the pause and can last a whole stuck step,
-    /// so it counts only from its `unhealthy`. If the fault clears (every
+    /// is not `healthy`. A survivor a pause may have stopped in this incident
+    /// is the exception (see [`Incident::paused`]): its `diagnosing` can come
+    /// from the pause and last a whole stuck step, so it counts only from its
+    /// `unhealthy`. If the fault clears (every
     /// survivor that reported it answers `healthy` again) before any round
     /// is sent and while no rank reported `dead`, the time stops; the next
     /// fault starts it again.
@@ -128,9 +129,10 @@ pub enum Decision {
     Wake(Vec<u32>),
     /// Send vLLM's `pause` order to each of these healthy survivors, so it
     /// stops and reports `unhealthy` now instead of after a collective
-    /// timeout. A pause is no round. The host then calls
-    /// [`Incident::record_pauses`], also when it sends nothing, as a dry run
-    /// does.
+    /// timeout. A pause is no round. Once the pauses' answers are in, the
+    /// host calls [`Incident::record_pauses`] with that instant and the
+    /// ranks they certainly missed; a dry run calls it too, with every rank
+    /// missed.
     Pause(Vec<u32>),
     /// Every rank is healthy again and no round was sent: the fault cleared
     /// by itself, for example a rank the controller could not reach answers
@@ -162,8 +164,8 @@ pub enum DeadCause {
 pub struct Incident {
     started: Instant,
     /// When each survivor first reported a fault (anything but `healthy`) in
-    /// the current fault. A survivor paused in this incident counts only
-    /// from its `unhealthy`: its `diagnosing` comes from the pause and can
+    /// the current fault. A survivor a pause may have stopped counts only
+    /// from its `unhealthy`: its `diagnosing` can come from the pause and
     /// last a whole stuck step. A rank that reports `dead` leaves it. The
     /// fault has cleared only once each of them answers `healthy` again; one
     /// that only went silent has not.
@@ -177,7 +179,13 @@ pub struct Incident {
     sent_to: BTreeSet<u32>,
     wakes: BTreeMap<u32, SendLog>,
     /// Pauses are no rounds: they stay out of `rounds_sent` and `sent_to`.
+    /// This log bounds the pauses per rank, dry runs included.
     pauses: BTreeMap<u32, SendLog>,
+    /// Survivors a pause may have stopped (see [`Incident::paused`]).
+    maybe_paused: BTreeSet<u32>,
+    /// When [`decide`] last ran. The host polls between two calls, so the
+    /// poll that `decide` judges was sent after this.
+    decided_at: Option<Instant>,
 }
 
 /// The wakes, or the pauses, that went to one rank in this incident.
@@ -187,10 +195,10 @@ struct SendLog {
     last: Instant,
 }
 
-/// Pauses per survivor and incident. vLLM shows an accepted pause within one
-/// status poll (it reports `diagnosing` before the engine even stops), so a
-/// rank still healthy `wake_after` after a pause did not get it. After the
-/// last one the rank is woken instead.
+/// Pauses per survivor and incident. vLLM shows an accepted pause a moment
+/// after its 202 (it reports `diagnosing` before the engine even stops), so
+/// a rank still healthy `wake_after` after a pause most likely did not get
+/// it. After the last one the rank is woken instead.
 const PAUSES_PER_RANK: u32 = 3;
 
 /// What one healthy survivor gets on this poll.
@@ -210,6 +218,8 @@ impl Incident {
             sent_to: BTreeSet::new(),
             wakes: BTreeMap::new(),
             pauses: BTreeMap::new(),
+            maybe_paused: BTreeSet::new(),
+            decided_at: None,
         }
     }
 
@@ -222,9 +232,9 @@ impl Incident {
     /// fault. The recovery deadline runs from here, a little before vLLM's
     /// own recovery clock, which starts at the survivor's `unhealthy`. A rank
     /// that reports `dead` is no survivor, even if it reported a fault first
-    /// (vLLM's dying rank can report `diagnosing` on the way). A survivor
-    /// paused in this incident counts only from its `unhealthy`: its
-    /// `diagnosing` comes from the pause and can last a whole stuck step.
+    /// (vLLM's dying rank can report `diagnosing` on the way). A survivor a
+    /// pause may have stopped counts only from its `unhealthy`: its
+    /// `diagnosing` can come from the pause and last a whole stuck step.
     /// `None` until then, and `None` again once that fault clears
     /// (every survivor that reported it answers `healthy` again) before any
     /// round is sent while no rank reported `dead`; the next survivor fault
@@ -246,10 +256,23 @@ impl Incident {
         record_sends(&mut self.wakes, ranks, now);
     }
 
-    /// Pauses were sent to `ranks` at `now`. A dry run records the pauses it
-    /// would have sent, so its log is bounded the same way.
-    pub fn record_pauses(&mut self, ranks: &[u32], now: Instant) {
+    /// Pauses went to `ranks`, and their answers were in by `now`. A dry run
+    /// records the pauses it would have sent, so its log is bounded the same
+    /// way. `missed` lists the
+    /// ranks among them that their pause certainly did not reach: every rank
+    /// in a dry run, and each rank whose front end declined it (HTTP 4xx).
+    /// Their `diagnosing` stays their own fault report and starts the
+    /// recovery deadline as usual. A pause that got no answer may have
+    /// arrived, so it counts as one that did.
+    pub fn record_pauses(&mut self, ranks: &[u32], missed: &[u32], now: Instant) {
         record_sends(&mut self.pauses, ranks, now);
+        for &rank in ranks {
+            if missed.contains(&rank) {
+                self.maybe_paused.remove(&rank);
+            } else {
+                self.maybe_paused.insert(rank);
+            }
+        }
     }
 
     /// A round was sent to `survivors`.
@@ -281,10 +304,33 @@ impl Incident {
         }
     }
 
-    /// Whether `rank` got a pause in this incident (or, in a dry run, would
-    /// have got one).
+    /// Whether a pause may have stopped `rank` in this incident. Its last
+    /// pause went out (a dry run sends none), its front end did not decline
+    /// it (HTTP 4xx), and the rank has not answered `healthy` on a status
+    /// poll sent `wake_after` or more after that pause, which would show
+    /// that the pause missed it. Such a rank's `diagnosing` can come from the
+    /// pause, so it starts no recovery deadline.
     pub fn paused(&self, rank: u32) -> bool {
-        self.pauses.contains_key(&rank)
+        self.maybe_paused.contains(&rank)
+    }
+
+    /// Survivor `rank` answers `healthy` on a poll sent after `polled_after`.
+    /// A poll sent `wake_after` or more after its last pause shows that the
+    /// pause missed it (see [`PAUSES_PER_RANK`]), whatever its front end
+    /// answered: from then on its `diagnosing` is its own fault report again.
+    /// An earlier poll shows nothing: the front end answers `healthy` until
+    /// its engine tells it about the pause, a moment after the 202.
+    fn answered_healthy(&mut self, rank: u32, policy: &Policy, polled_after: Option<Instant>) {
+        let missed = self
+            .pauses
+            .get(&rank)
+            .zip(polled_after)
+            .is_some_and(|(log, sent)| {
+                sent.saturating_duration_since(log.last) >= policy.wake_after
+            });
+        if missed {
+            self.maybe_paused.remove(&rank);
+        }
     }
 
     /// What healthy survivor `rank` gets on this poll. While `pausing`: a
@@ -392,8 +438,13 @@ fn classify(observation: &Observation) -> Class {
 /// survivor answers its status polls, and none works on a recovery. The
 /// first pause goes out at once. A rank still healthy `wake_after` after a
 /// pause gets another one, up to 3 per incident, and is then woken. Every
-/// escalation still comes before any pause. A paused survivor starts the
-/// recovery deadline only when it reports `unhealthy`.
+/// escalation still comes before any pause, a round that could not get a
+/// store address included. A survivor a pause may have stopped starts the
+/// recovery deadline only when it reports `unhealthy` (see
+/// [`Incident::paused`]).
+///
+/// Call it once per status poll, after the poll: the previous call's `now`
+/// stands for when the poll was sent.
 pub fn decide(
     observations: &BTreeMap<u32, Observation>,
     store: &StoreState,
@@ -401,6 +452,7 @@ pub fn decide(
     policy: &Policy,
     now: Instant,
 ) -> Decision {
+    let polled_after = incident.decided_at.replace(now);
     let mut survivors = Vec::new();
     let mut healthy = Vec::new();
     let mut recovering = Vec::new();
@@ -437,7 +489,10 @@ pub fn decide(
         }
         survivors.push(rank);
         match class {
-            Class::Healthy => healthy.push(rank),
+            Class::Healthy => {
+                incident.answered_healthy(rank, policy, polled_after);
+                healthy.push(rank);
+            }
             Class::Unhealthy => {
                 faulted = true;
                 reported = true;
@@ -579,6 +634,13 @@ pub fn decide(
         }
     }
 
+    // The round that would go out now removes exactly the ranks that
+    // reported `dead`, and the lowest member hosts the store. Planning only
+    // reads `store`: the host uses up a port only for a round it sends.
+    let removed: Vec<u32> = incident.dead.keys().copied().collect();
+    let host_rank = observations.keys().next().copied();
+    let round_store = plan_store(&removed, &survivors, host_rank, store);
+
     if recovering.is_empty() {
         // The pause trigger. On suspicion alone (lost contact, an unknown
         // status) a pause could turn a healthy world into an escalation, so
@@ -596,6 +658,12 @@ pub fn decide(
             }
         }
         if !pause.is_empty() {
+            // A pause takes a survivor out of service until a round. A round
+            // that cannot get a store address now cannot follow, so escalate
+            // before pausing anyone, as that round would.
+            if let Err(why) = &round_store {
+                return Decision::Escalate(why.clone());
+            }
             return Decision::Pause(pause);
         }
         if !wake.is_empty() {
@@ -606,10 +674,7 @@ pub fn decide(
         return Decision::Wait(why);
     }
 
-    let removed: Vec<u32> = incident.dead.keys().copied().collect();
-    // The lowest member hosts the store.
-    let host_rank = observations.keys().next().copied();
-    let store = match plan_store(&removed, &survivors, host_rank, store) {
+    let store = match round_store {
         Ok(store) => store,
         Err(why) => return Decision::Escalate(why),
     };
@@ -1779,7 +1844,7 @@ mod tests {
             decide(&first, &state, &mut incident, &pausing(), t0),
             Decision::Pause(vec![1, 2])
         );
-        incident.record_pauses(&[1, 2], t0);
+        incident.record_pauses(&[1, 2], &[2], t0);
         // Rank 1 took its pause. Rank 2's front end refused it (HTTP 400), so
         // the host turns pauses off for the rest of its run. Rank 2 gets the
         // usual wakes, the first `wake_after` after the incident started, and
@@ -1825,7 +1890,7 @@ mod tests {
             match decide(&obs, &state, &mut incident, &p, now) {
                 Decision::Pause(ranks) => {
                     assert_eq!(ranks, [1]);
-                    incident.record_pauses(&ranks, now);
+                    incident.record_pauses(&ranks, &[], now);
                     pauses.push(half);
                 }
                 Decision::Wake(ranks) => {
@@ -1856,7 +1921,7 @@ mod tests {
             decide(&idle, &state, &mut incident, &p, t0),
             Decision::Pause(vec![0, 1])
         );
-        incident.record_pauses(&[0, 1], t0);
+        incident.record_pauses(&[0, 1], &[], t0);
         // The pauses show at once as `diagnosing`. That is no fault yet:
         // vLLM's own clock starts only after the rank reports `unhealthy`,
         // and so does the recovery deadline.
@@ -1894,7 +1959,7 @@ mod tests {
         // A paused rank that then reports dead is scaled down with the
         // others: a pause is no round, so this is no death after a round.
         let mut incident = Incident::new(t0);
-        incident.record_pauses(&[0, 1], t0);
+        incident.record_pauses(&[0, 1], &[], t0);
         let died = world(vec![unhealthy(), dead(), dead()]);
         assert_eq!(
             decide(&died, &state, &mut incident, &p, t0 + S),
@@ -1918,7 +1983,7 @@ mod tests {
             decide(&idle, &state, &mut incident, &p, t0),
             Decision::Pause(vec![0, 2])
         );
-        incident.record_pauses(&[0, 2], t0);
+        incident.record_pauses(&[0, 2], &[], t0);
         // Both are busy: the pause cannot end the step that hangs on the dead
         // peer, so they report `diagnosing` until it ends. Then rank 2's
         // front end stops answering. Rank 0's `diagnosing` is still vLLM's
@@ -1939,6 +2004,127 @@ mod tests {
         // The lost-rank rule ended the wait, not the deadline: the paused
         // survivor's `diagnosing` started none.
         assert_eq!(incident.faulted_at(), None);
+    }
+
+    #[test]
+    fn only_a_pause_that_may_have_stopped_a_survivor_delays_its_deadline() {
+        let t0 = Instant::now();
+        let p = pausing();
+        let state = store(4);
+        let idle = world(vec![healthy(), healthy(), dead(), healthy()]);
+        let stopping = world(vec![diagnosing(), diagnosing(), dead(), diagnosing()]);
+        let mut incident = Incident::new(t0);
+        assert_eq!(
+            decide(&idle, &state, &mut incident, &p, t0),
+            Decision::Pause(vec![0, 1, 3])
+        );
+        // Rank 0's front end accepted its pause, and rank 3's pause got no
+        // answer: either pause may have stopped its rank. Rank 1's front end
+        // declined its pause (HTTP 4xx).
+        incident.record_pauses(&[0, 1, 3], &[1], t0);
+        assert!(incident.paused(0) && !incident.paused(1) && incident.paused(3));
+        // All three report `diagnosing`. Only rank 1's is surely its own
+        // fault report, and it starts the deadline.
+        let wait = decide(&stopping, &state, &mut incident, &p, t0 + S);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        assert_eq!(incident.faulted_at(), Some(t0 + S));
+
+        // A dry run sends no pause, so every `diagnosing` is the survivor's
+        // own fault report.
+        let mut incident = Incident::new(t0);
+        assert_eq!(
+            decide(&idle, &state, &mut incident, &p, t0),
+            Decision::Pause(vec![0, 1, 3])
+        );
+        incident.record_pauses(&[0, 1, 3], &[0, 1, 3], t0);
+        assert!([0, 1, 3].iter().all(|&rank| !incident.paused(rank)));
+        let wait = decide(&stopping, &state, &mut incident, &p, t0 + S);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        assert_eq!(incident.faulted_at(), Some(t0 + S));
+    }
+
+    #[test]
+    fn a_pause_counts_as_missed_only_from_a_poll_sent_wake_after_later() {
+        let t0 = Instant::now();
+        let p = pausing();
+        let state = store(4);
+        let idle = world(vec![healthy(), healthy(), dead(), healthy()]);
+        let mut incident = Incident::new(t0);
+        assert_eq!(
+            decide(&idle, &state, &mut incident, &p, t0),
+            Decision::Pause(vec![0, 1, 3])
+        );
+        incident.record_pauses(&[0, 1, 3], &[], t0);
+        // The next poll ends late: rank 3's front end stopped answering, and
+        // its status call timed out. Rank 0 answered at once, before its
+        // engine told its front end about the pause, so its `healthy` shows
+        // nothing, although the poll ended `wake_after` (2 s) after the
+        // pause. With a rank unreachable, rank 0 gets a wake, not a pause.
+        let late = world(vec![
+            healthy(),
+            diagnosing(),
+            dead(),
+            unreachable(t0 + S / 2),
+        ]);
+        let at = t0 + 5 * S / 2;
+        assert_eq!(
+            decide(&late, &state, &mut incident, &p, at),
+            Decision::Wake(vec![0])
+        );
+        incident.record_wakes(&[0], at);
+        assert!(incident.paused(0));
+
+        // The pause took: the next poll shows it, and it starts no deadline.
+        let mut took = incident.clone();
+        let stopping = world(vec![
+            diagnosing(),
+            diagnosing(),
+            dead(),
+            unreachable(t0 + S / 2),
+        ]);
+        let wait = decide(&stopping, &state, &mut took, &p, at + S);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        assert_eq!(took.faulted_at(), None);
+
+        // The pause missed: the next poll, sent `wake_after` after the pause,
+        // still finds rank 0 healthy. From then on its `diagnosing` is its
+        // own fault report and starts the deadline.
+        let wait = decide(&late, &state, &mut incident, &p, at + S);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        assert!(!incident.paused(0));
+        let wait = decide(&stopping, &state, &mut incident, &p, at + 2 * S);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        assert_eq!(incident.faulted_at(), Some(at + 2 * S));
+    }
+
+    #[test]
+    fn the_round_after_pauses_carries_the_store_address_planned_for_them() {
+        let t0 = Instant::now();
+        let p = pausing();
+        // After a store round every round carries the store on a new port.
+        let mut state = store(4);
+        state.rebuilt = true;
+        state.next_port = 29652;
+        let idle = world(vec![healthy(), healthy(), dead(), healthy()]);
+        let mut incident = Incident::new(t0);
+        // The pauses' poll planned this round too: had no port been left,
+        // it would have escalated instead (see below).
+        assert_eq!(
+            decide(&idle, &state, &mut incident, &p, t0),
+            Decision::Pause(vec![0, 1, 3])
+        );
+        incident.record_pauses(&[0, 1, 3], &[], t0);
+        let paused = world(vec![unhealthy(), unhealthy(), dead(), unhealthy()]);
+        assert_eq!(
+            decide(&paused, &state, &mut incident, &p, t0 + S),
+            Decision::ScaleDown {
+                removed: vec![2],
+                store: Some(StoreAddr {
+                    host: "10.0.0.0".to_string(),
+                    port: 29652,
+                }),
+            }
+        );
     }
 
     #[test]
@@ -2009,6 +2195,22 @@ mod tests {
             decide(&back, &state, &mut incident, &p, t0 + S),
             "conflicting evidence",
         );
+
+        // The round would need a new store port, and none is left: after an
+        // earlier store round every round needs one, and so does a round
+        // that removes the store's host, rank 0. No round can follow, so no
+        // survivor is paused for one.
+        let mut used_up = store(3);
+        used_up.next_port = u32::from(u16::MAX) + 1;
+        let mut incident = Incident::new(t0);
+        let host_died = world(vec![dead(), healthy(), unhealthy()]);
+        escalates(
+            decide(&host_died, &used_up, &mut incident, &p, t0),
+            "port range",
+        );
+        used_up.rebuilt = true;
+        let mut incident = Incident::new(t0);
+        escalates(decide(&died, &used_up, &mut incident, &p, t0), "port range");
 
         // A recovery in flight is waited for, never paused.
         let busy = after_round(ID, EngineStatus::Unhealthy, Some(FtState::Recovering));

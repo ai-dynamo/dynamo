@@ -1416,8 +1416,10 @@ async fn dry_run_sends_nothing_writes_nothing_and_keeps_watching() {
         // Busy survivors make the controller decide a round; an idle one
         // makes it decide a wake, or a pause with --pause-survivors. Either
         // way nothing goes out, and where it would escalate it says so and
-        // goes on.
-        fake.engine_dies(3);
+        // goes on. The rank dies between two rounds of status polls: a round
+        // that saw a busy survivor still healthy next to the dead rank would
+        // pause that survivor too.
+        fake.engine_dies_between_polls(3).await;
         let (reason, paused) = controller.would_escalate().await;
         assert!(reason.contains("deadline"), "{case}: {reason}");
         check_pauses(&paused);
@@ -1425,7 +1427,7 @@ async fn dry_run_sends_nothing_writes_nothing_and_keeps_watching() {
         // The supervisor restarts the world; the dry run watches it again.
         fake.restart_world();
         controller.cleared().await;
-        fake.engine_dies(2);
+        fake.engine_dies_between_polls(2).await;
         let (again, paused) = controller.would_escalate().await;
         assert!(again.contains("deadline"), "{case}: {again}");
         check_pauses(&paused);
@@ -1472,9 +1474,11 @@ async fn request_ids_never_repeat(pause: bool) {
         file_store(state.path(), "w-ids"),
     );
     first.formed().await;
-    fake.engine_dies(3);
+    // Each fault starts between two rounds of status polls, so only idle
+    // rank 1 is ever paused (see `FakeWorld::between_polls`).
+    fake.engine_dies_between_polls(3).await;
     ids.push(first.recovered().await.1.request_id);
-    fake.transient_fault();
+    fake.transient_fault_between_polls().await;
     ids.push(first.recovered().await.1.request_id);
     assert_eq!(first.stop().await, Outcome::Stopped);
 
@@ -1485,7 +1489,7 @@ async fn request_ids_never_repeat(pause: bool) {
         file_store(state.path(), "w-ids"),
     );
     second.formed().await;
-    fake.transient_fault();
+    fake.transient_fault_between_polls().await;
     ids.push(second.recovered().await.1.request_id);
     second.stop().await;
 

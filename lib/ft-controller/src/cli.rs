@@ -104,9 +104,9 @@ pub struct Cli {
     /// survivor fault: a survivor's first report that is not healthy, a
     /// little before vLLM's own recovery clock starts at its unhealthy. A
     /// rank that reports dead is no survivor, even if it reported a fault
-    /// first. A survivor that --pause-survivors paused counts only from its
-    /// unhealthy: its diagnosing comes from the pause and can last a whole
-    /// stuck step. Keep it under vLLM's engine_recovery_timeout_sec (120 s by
+    /// first. A survivor that --pause-survivors may have paused counts only
+    /// from its unhealthy: its diagnosing can come from the pause and last a
+    /// whole stuck step. Keep it under vLLM's engine_recovery_timeout_sec (120 s by
     /// default). A fault that clears before any round, with no rank that
     /// reported dead, stops it; the next fault starts it again.
     #[arg(long, value_parser = humantime::parse_duration, default_value = "110s")]

@@ -520,7 +520,17 @@ impl FakeWorld {
 
     /// The rank's engine dies; its front end reports `dead`.
     pub fn engine_dies(&self, rank: u32) {
-        let mut world = self.lock();
+        self.dies(self.lock(), rank);
+    }
+
+    /// [`FakeWorld::engine_dies`] between two rounds of status polls (see
+    /// [`FakeWorld::between_polls`]).
+    pub async fn engine_dies_between_polls(&self, rank: u32) {
+        let world = self.between_polls().await;
+        self.dies(world, rank);
+    }
+
+    fn dies(&self, mut world: MutexGuard<'_, World>, rank: u32) {
         world.engines.get_mut(&rank).unwrap().push(Status::Dead);
         world.faulted = true;
         self.busy_engines_notice(world);
@@ -528,9 +538,55 @@ impl FakeWorld {
 
     /// A fault every engine sees while nobody dies.
     pub fn transient_fault(&self) {
-        let mut world = self.lock();
+        self.fault(self.lock());
+    }
+
+    /// [`FakeWorld::transient_fault`] between two rounds of status polls
+    /// (see [`FakeWorld::between_polls`]).
+    pub async fn transient_fault_between_polls(&self) {
+        let world = self.between_polls().await;
+        self.fault(world);
+    }
+
+    fn fault(&self, mut world: MutexGuard<'_, World>) {
         world.faulted = true;
         self.busy_engines_notice(world);
+    }
+
+    /// The world's lock, taken when every reachable member has answered the
+    /// same number of status polls: no round of polls is half answered. The
+    /// controller polls the members with one HTTP call each, so a fault made
+    /// in between can show in some answers of a round and not in others,
+    /// such as a busy survivor still `healthy` next to a peer already `dead`,
+    /// which gets that survivor a pause too. A fault made under this lock
+    /// shows in every answer of a round or in none. This holds while the
+    /// controller polls every member and every reachable member has answered
+    /// every poll, so not while a round is in flight (it polls only the
+    /// round's survivors) nor after a member was unreachable.
+    async fn between_polls(&self) -> MutexGuard<'_, World> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            {
+                let world = self.lock();
+                let settled = {
+                    let mut polls = world
+                        .members
+                        .iter()
+                        .filter(|rank| !world.engines[rank].unreachable)
+                        .map(|rank| world.engines[rank].polls);
+                    let first = polls.next();
+                    polls.all(|count| Some(count) == first)
+                };
+                if settled {
+                    return world;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no moment between two rounds of status polls within 5 s"
+            );
+            tokio::time::sleep(ms(1)).await;
+        }
     }
 
     /// The supervisor restarts the whole world: every rank is back, healthy,

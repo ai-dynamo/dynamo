@@ -482,7 +482,7 @@ impl Episode {
     /// no survivor reports a fault (none has yet, or a survivor fault
     /// cleared before any round): the controller lost contact with ranks, or
     /// the survivors never notice a dead peer. Or the only survivors that do
-    /// are `stopping`: survivors paused in this incident that still report
+    /// are `stopping`: survivors a pause may have stopped that still report
     /// `diagnosing`, as their current step has not ended. Before `grace` this
     /// is the normal start of most incidents (vLLM survivors usually notice
     /// a dead peer only when a wait on it times out), so it is not an error.
@@ -748,7 +748,7 @@ impl Runner {
             })
             .map(|(&rank, _)| rank)
             .collect();
-        // Survivors paused in this incident that still report `diagnosing`:
+        // Survivors a pause may have stopped that still report `diagnosing`:
         // their current step has not ended, so they start no deadline yet.
         let stopping: Vec<u32> = self
             .observations
@@ -778,10 +778,14 @@ impl Runner {
             }
             Decision::Pause(ranks) => {
                 episode.alarm_if_stalled(now, stall_grace, &unreachable, &stopping);
+                let missed = self.pause(&ranks, &episode, now).await;
                 // A dry run records the pauses it would send too, so it logs
-                // at most 3 per rank and incident, then the wakes.
-                episode.incident.record_pauses(&ranks, now);
-                self.pause(&ranks, &episode, now).await;
+                // at most 3 per rank and incident, then the wakes. The pauses
+                // count from when their answers were in: a front end shows an
+                // accepted pause only a moment after its 202.
+                episode
+                    .incident
+                    .record_pauses(&ranks, &missed, Instant::now());
                 ControlFlow::Continue(Phase::Deciding(episode))
             }
             Decision::Cleared => {
@@ -857,12 +861,18 @@ impl Runner {
     /// survivor answering); otherwise it is woken. An HTTP 400 means that
     /// the front end does not know `pause`: then no rank gets a pause for
     /// the rest of the run. Any other answer, such as a 408 or 429 from
-    /// something in between, counts as no answer. A dry run sends nothing.
-    async fn pause(&mut self, ranks: &[u32], episode: &Episode, now: Instant) {
+    /// something in between, or none, leaves pausing on. A dry run sends
+    /// nothing.
+    ///
+    /// Returns the ranks this pause certainly missed: every rank in a dry
+    /// run, and each rank whose front end, or something in between, declined
+    /// it (any HTTP 4xx, the 400 included). Their `diagnosing` stays their
+    /// own fault report.
+    async fn pause(&mut self, ranks: &[u32], episode: &Episode, now: Instant) -> Vec<u32> {
         if self.settings.dry_run {
             info!(phase = "pause", ranks = ?ranks, elapsed = %episode.elapsed(now), "dry run: would pause healthy survivors");
             self.emit(Event::WouldPause(ranks.to_vec()));
-            return;
+            return ranks.to_vec();
         }
         self.pauses += 1;
         let order = pause_order(pause_id(&self.settings.world, self.epoch, self.pauses));
@@ -880,7 +890,11 @@ impl Runner {
             Some(async move { (rank, engine.apply(order).await) })
         });
         let mut refused = false;
+        let mut missed = Vec::new();
         for (rank, answer) in join_all(sends).await {
+            if matches!(answer, Err(ApplyError::Refused { .. })) {
+                missed.push(rank);
+            }
             match answer {
                 Ok(()) => debug!(rank, %request_id, "pause accepted"),
                 Err(error @ ApplyError::Refused { status: 400, .. }) => {
@@ -902,6 +916,7 @@ impl Runner {
         }
         self.pause_refused |= refused;
         self.emit(Event::Paused(ranks.to_vec()));
+        missed
     }
 
     async fn start_round(
@@ -1380,7 +1395,7 @@ mod tests {
         let mut paused = Episode::new(t0, 30 * S);
         let first = decision::decide(&observations, &store, &mut paused.incident, &pausing, t0);
         assert_eq!(first, Decision::Pause(vec![0, 2]));
-        paused.incident.record_pauses(&[0, 2], t0);
+        paused.incident.record_pauses(&[0, 2], &[], t0);
         let diagnosing =
             || Observation::Report(EngineReport::with_status(EngineStatus::Diagnosing));
         let stopping: BTreeMap<u32, Observation> = [
