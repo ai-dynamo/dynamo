@@ -83,13 +83,15 @@ pub(crate) struct PrefillDispatch<M> {
     /// Early release for the prefill's scheduler booking, held by `stream`
     /// until prefill finishes. `None` when the routing policy books nothing.
     pub(crate) booking: Option<RequestAttemptRelease>,
+    pub(crate) backend_priority: Option<i32>,
+    pub(crate) policy_class: Option<String>,
 }
 
 pub(crate) fn is_cancelled(error: &Error) -> bool {
     match_error_chain(error.as_ref(), &[ErrorType::Cancelled], &[])
 }
 
-fn classification_failure(error: &Error) -> Option<&KvSchedulerError> {
+pub(crate) fn classification_failure(error: &Error) -> Option<&KvSchedulerError> {
     error.chain().find_map(|cause| {
         let error = cause.downcast_ref::<KvSchedulerError>()?;
         matches!(
@@ -102,7 +104,7 @@ fn classification_failure(error: &Error) -> Option<&KvSchedulerError> {
     })
 }
 
-fn classifier_abort_error(error: &KvSchedulerError) -> Arc<AbortCause> {
+pub(crate) fn classifier_abort_error(error: &KvSchedulerError) -> Arc<AbortCause> {
     match error {
         KvSchedulerError::RequestClassifierFailed(source) => Arc::clone(source),
         _ => owned_abort_error(error),
@@ -113,7 +115,7 @@ fn classifier_abort_error(error: &KvSchedulerError) -> Arc<AbortCause> {
 /// returned by the plugin is an intentional, client-visible decision (flow
 /// control) and passes through with its status; everything else is sanitized
 /// to hide classifier internals from the client and logged for the operator.
-fn classifier_failure_response(request_id: &str, error: &KvSchedulerError) -> Error {
+pub(crate) fn classifier_failure_response(request_id: &str, error: &KvSchedulerError) -> Error {
     if let KvSchedulerError::RequestClassifierFailed(source) = error {
         let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(source.as_ref());
         while let Some(current) = cause {
@@ -743,6 +745,8 @@ impl RoutingHost {
                     metadata,
                     stream,
                     booking: None,
+                    backend_priority: None,
+                    policy_class: None,
                 })
             }
         }
@@ -844,7 +848,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
     }
 }
 
-enum ResponseItemOutcome {
+pub(crate) enum ResponseItemOutcome {
     /// The stream is healthy and must keep running.
     Healthy,
     /// Terminal by finish reason only; withheld while the stream drains for a trailing error.
@@ -853,7 +857,7 @@ enum ResponseItemOutcome {
     Failed,
 }
 
-fn classify_response_item(item: &Annotated<LLMEngineOutput>) -> ResponseItemOutcome {
+pub(crate) fn classify_response_item(item: &Annotated<LLMEngineOutput>) -> ResponseItemOutcome {
     if item.error.is_some() || item.event.as_deref() == Some("error") {
         return ResponseItemOutcome::Failed;
     }

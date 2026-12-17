@@ -99,9 +99,10 @@ fn worker(worker_id: WorkerId) -> WorkerRequest {
         data_parallel_size: None,
         max_num_batched_tokens: Some(1024),
         total_kv_blocks: None,
+        max_num_seqs: None,
         cache_owner_capacity_blocks: None,
         stable_routing_id: None,
-        is_eagle: None,
+        lookahead_tokens: None,
         taints: HashSet::new(),
         topology_domains: HashMap::new(),
         kv_transfer_domain: None,
@@ -181,7 +182,7 @@ fn prompt() -> PromptRequest {
         isl_tokens: None,
         lora_name: None,
         cache_namespace: None,
-        is_eagle: None,
+        lookahead_tokens: None,
     }
 }
 

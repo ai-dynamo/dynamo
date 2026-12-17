@@ -35,7 +35,6 @@ use crate::pipeline::network::StreamProvider;
 use crate::pipeline::network::StreamReceiver;
 use crate::pipeline::network::StreamSender;
 use crate::pipeline::network::TwoPartCodec;
-use crate::pipeline::network::codec::TwoPartMessage;
 use crate::pipeline::network::quic_response;
 use crate::pipeline::network::tcp;
 use crate::pipeline::{ManyIn, ManyOut, PipelineError, ResponseStream, SingleIn};
@@ -449,34 +448,19 @@ where
     };
 
     let ctrl = serialize_control_message(&control_message)?;
-    let data: Option<Vec<u8>> = match request {
-        Some(req) => Some(payload_codec.encode(req)?),
-        None => None,
-    };
-
-    let msg = match data {
-        Some(d) => {
-            tracing::trace!(
-                request_id,
-                "packaging two-part message; ctrl: {} bytes, data: {} bytes",
-                ctrl.len(),
-                d.len(),
-            );
-            TwoPartMessage::from_parts(ctrl.into(), d.into())
+    let frame = TwoPartCodec::encode_unbounded_with_body(&ctrl, |frame| {
+        if let Some(request) = request {
+            payload_codec.encode_into(request, frame)?;
         }
-        None => {
-            tracing::trace!(
-                request_id,
-                "packaging bidirectional header-only envelope; ctrl: {} bytes",
-                ctrl.len(),
-            );
-            TwoPartMessage::from_header(ctrl.into())
-        }
-    };
-
-    let codec = TwoPartCodec::default();
-    let buffer = codec.encode_message(msg)?;
-    Ok(buffer)
+        Ok::<_, Error>(())
+    })?;
+    tracing::trace!(
+        request_id,
+        control_bytes = ctrl.len(),
+        frame_bytes = frame.len(),
+        "packaged request envelope",
+    );
+    Ok(frame)
 }
 
 fn payload_codec_for_worker(instance: Option<&Instance>) -> RequestPlanePayloadCodec {
@@ -1697,6 +1681,51 @@ mod tests {
             serde_json::from_slice::<TestRequest>(&message.data).unwrap(),
             request
         );
+    }
+
+    #[test]
+    fn request_envelope_matches_two_part_wire_bytes() {
+        let context = Context::new(());
+        let payload = "x".repeat(1024 * 1024);
+        let conn = || ConnectionInfo {
+            transport: "tcp".to_string(),
+            info: "{}".to_string(),
+        };
+        for codec in [
+            RequestPlanePayloadCodec::Json,
+            RequestPlanePayloadCodec::Msgpack,
+        ] {
+            for request in [Some(&payload), None] {
+                let many_in = request.is_none();
+                let frame =
+                    build_request_envelope(&context, conn(), many_in.then(conn), request, codec)
+                        .unwrap();
+                let mut control = base_control_message(context.metadata().clone());
+                control.id = context.id().to_string();
+                control.connection_info = conn();
+                control.payload_codec = codec;
+                if many_in {
+                    control.request_type = RequestType::ManyIn;
+                    control.request_stream_connection_info = Some(conn());
+                }
+                let header = serialize_control_message(&control).unwrap();
+                let body = request
+                    .map(|r| codec.encode(r).unwrap())
+                    .unwrap_or_default();
+                // Both encoders share the prefix writer, so check the wire layout independently.
+                assert_eq!(&frame[..8], &(header.len() as u64).to_be_bytes());
+                assert_eq!(&frame[8..16], &(body.len() as u64).to_be_bytes());
+                let (wire_header, wire_body) = frame[24..].split_at(header.len());
+                assert_eq!(wire_header, header.as_slice());
+                assert_eq!(wire_body, body.as_slice());
+                let checksum = if cfg!(debug_assertions) {
+                    xxhash_rust::xxh3::xxh3_64(&frame[24..])
+                } else {
+                    0
+                };
+                assert_eq!(&frame[16..24], &checksum.to_be_bytes());
+            }
+        }
     }
 
     #[test]
