@@ -5275,52 +5275,39 @@ impl OpenAIPreprocessor {
     }
 
     /// `bytes` may be a prefix of the image. `dynamo-multimodal` reads the
-    /// stored size from the header, as Pillow's `Image.open(...).size` does.
-    /// An EXIF block that the prefix cuts off is an error, so the caller can
-    /// fetch more, unless `last_attempt`; then the stored size is used.
+    /// stored size from the header, as Pillow's `Image.open(...).size` does,
+    /// and under `ExifTransposed` the orientation from the EXIF data that
+    /// Pillow reads, or from the XMP packet when that data holds none: the
+    /// worker that this policy stands for loads the image with Pillow. An
+    /// EXIF block that the prefix cuts off, or that cannot be read, is an
+    /// error, so the caller can fetch more, unless `last_attempt`; then the
+    /// stored size is used. A PNG whose XMP packet is in a compressed text
+    /// chunk is an error on every attempt: the crate does not inflate it.
     #[cfg(feature = "mm-routing")]
     fn dimensions_from_image_bytes(
         bytes: &[u8],
         dimension_policy: RoutingImageDimensionPolicy,
         last_attempt: bool,
     ) -> Result<(u32, u32)> {
-        use image::{ImageDecoder, ImageFormat, ImageReader, metadata::Orientation};
-        use std::io::Cursor;
-
-        let (height, width) = dynamo_multimodal::image::decode::dimensions(bytes)?;
-        let (width, height) = (u32::try_from(width)?, u32::try_from(height)?);
-        if dimension_policy == RoutingImageDimensionPolicy::Encoded {
-            return Ok((width, height));
-        }
-
-        // The EXIF orientation still comes from the `image` crate's decoder.
-        // A header that this decoder refuses has no size under this policy.
-        let format = image::guess_format(bytes)?;
-        let exif = if format == ImageFormat::WebP {
-            media::exif_orientation(bytes, ImageFormat::WebP)
-        } else {
-            ImageReader::with_format(Cursor::new(bytes), format)
-                .into_decoder()?
-                .orientation()
-                .map_err(Into::into)
+        use dynamo_multimodal::image::decode::{
+            ExifOptions, ExifSources, dimensions, dimensions_exif_transposed_with,
         };
-        let orientation = match exif {
-            Ok(orientation) => orientation,
-            Err(_) if last_attempt => Orientation::NoTransforms,
-            Err(error) => return Err(error),
+
+        let (height, width) = match dimension_policy {
+            RoutingImageDimensionPolicy::Encoded => dimensions(bytes)?,
+            RoutingImageDimensionPolicy::ExifTransposed => {
+                let mut options = ExifOptions::default();
+                options.sources = ExifSources::Pillow;
+                options.ignore_unreadable = last_attempt;
+                let size = dimensions_exif_transposed_with(bytes, &options)?;
+                anyhow::ensure!(
+                    last_attempt || !size.exif_cut_off,
+                    "image ends inside its EXIF data"
+                );
+                (size.height, size.width)
+            }
         };
-        let swaps_axes = matches!(
-            orientation,
-            Orientation::Rotate90
-                | Orientation::Rotate270
-                | Orientation::Rotate90FlipH
-                | Orientation::Rotate270FlipH
-        );
-        Ok(if swaps_axes {
-            (height, width)
-        } else {
-            (width, height)
-        })
+        Ok((u32::try_from(width)?, u32::try_from(height)?))
     }
 
     /// Tokenize the request and return the token ids alongside any annotations

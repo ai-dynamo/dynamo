@@ -13,7 +13,8 @@
 //! - `as_vllm_rs`: the crate call under `ExifSources::VllmRs`, which is the
 //!   EXIF data of the `image` crate's decoders.
 //!
-//! `in_house` is the routing path.
+//! `with_the_crate` is the routing path. `in_house` was the routing path
+//! before it, and is kept here as the reference.
 //!
 //! The tests run them over generated files and over prefixes of them, as the
 //! ranged fetches of the dimension probe see them, and compare what the
@@ -45,12 +46,89 @@ const LARGE_FETCH: usize = 64 * 1024;
 type Read = fn(&[u8], bool) -> Result<(u32, u32)>;
 
 /// The routing path.
-fn in_house(bytes: &[u8], last_attempt: bool) -> Result<(u32, u32)> {
+fn with_the_crate(bytes: &[u8], last_attempt: bool) -> Result<(u32, u32)> {
     OpenAIPreprocessor::dimensions_from_image_bytes(
         bytes,
         RoutingImageDimensionPolicy::ExifTransposed,
         last_attempt,
     )
+}
+
+/// The routing path before it took the orientation from `dynamo-multimodal`:
+/// the stored size from `dynamo-multimodal`, the orientation from the `image`
+/// crate's decoder, which had to accept the header. An orientation that
+/// cannot be read is an error until the last attempt.
+fn in_house(bytes: &[u8], last_attempt: bool) -> Result<(u32, u32)> {
+    use image::{ImageDecoder, ImageReader, metadata::Orientation};
+
+    let (height, width) = dimensions(bytes)?;
+    let (width, height) = (u32::try_from(width)?, u32::try_from(height)?);
+    let format = image::guess_format(bytes)?;
+    let exif = if format == ImageFormat::WebP {
+        webp_orientation(bytes)
+    } else {
+        ImageReader::with_format(Cursor::new(bytes), format)
+            .into_decoder()?
+            .orientation()
+            .map_err(Into::into)
+    };
+    let orientation = match exif {
+        Ok(orientation) => orientation,
+        Err(_) if last_attempt => Orientation::NoTransforms,
+        Err(error) => return Err(error),
+    };
+    let swaps_axes = matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    );
+    Ok(if swaps_axes {
+        (height, width)
+    } else {
+        (width, height)
+    })
+}
+
+/// The orientation of the `EXIF` chunk that image-webp records, as the
+/// in-house reader read it: in place, among the chunks after `VP8X` up to
+/// the end of that chunk plus the RIFF size minus 12. Errs when `bytes` end
+/// inside the chunk.
+pub(crate) fn webp_orientation(bytes: &[u8]) -> Result<image::metadata::Orientation> {
+    use anyhow::Context as _;
+    use image::metadata::Orientation;
+
+    let le32 = |at: usize| {
+        let b = bytes.get(at..at + 4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    };
+    let exif = || -> Result<Option<&[u8]>> {
+        if bytes.get(12..16) != Some(b"VP8X".as_slice()) {
+            return Ok(None);
+        }
+        let (Some(vp8x_size), Some(riff_size)) = (le32(16), le32(4)) else {
+            return Ok(None);
+        };
+        let mut offset = 20 + vp8x_size.next_multiple_of(2);
+        let end = offset + riff_size.saturating_sub(12);
+        while offset < end {
+            let Some(size) = le32(offset + 4) else {
+                return Ok(None);
+            };
+            if bytes.get(offset..offset + 4) == Some(b"EXIF".as_slice()) {
+                return bytes
+                    .get(offset + 8..offset + 8 + size)
+                    .map(Some)
+                    .context("image ends inside its WebP EXIF chunk");
+            }
+            offset += 8 + size.next_multiple_of(2);
+        }
+        Ok(None)
+    };
+    Ok(exif()?
+        .and_then(Orientation::from_exif_chunk)
+        .unwrap_or(Orientation::NoTransforms))
 }
 
 /// The crate call under `sources`, as the routing path uses it: EXIF that
@@ -66,11 +144,6 @@ fn crate_read(bytes: &[u8], last_attempt: bool, sources: ExifSources) -> Result<
         "image ends inside its EXIF data"
     );
     Ok((u32::try_from(size.width)?, u32::try_from(size.height)?))
-}
-
-/// The crate call with the EXIF data that Pillow reads.
-fn with_the_crate(bytes: &[u8], last_attempt: bool) -> Result<(u32, u32)> {
-    crate_read(bytes, last_attempt, ExifSources::Pillow)
 }
 
 /// The crate call with the EXIF data of the `image` crate's decoders.

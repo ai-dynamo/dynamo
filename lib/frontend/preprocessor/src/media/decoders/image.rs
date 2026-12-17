@@ -151,63 +151,6 @@ fn color_type(pixel_format: PixelFormat) -> ColorType {
     }
 }
 
-/// The orientation that `bytes` declare in EXIF, `NoTransforms` without one. Errs when the EXIF
-/// data can't be read, as when `bytes` are a prefix that ends inside it.
-///
-/// Only the routing code reads this. The decode asks `dynamo-multimodal`, which reads the same
-/// EXIF data (`ExifSources::VllmRs`).
-#[cfg(feature = "mm-routing")]
-pub(crate) fn exif_orientation(
-    bytes: &[u8],
-    format: ImageFormat,
-) -> Result<image::metadata::Orientation> {
-    use image::ImageDecoder as _;
-    use image::metadata::Orientation;
-
-    Ok(match format {
-        ImageFormat::WebP => webp_exif(bytes)?
-            .and_then(Orientation::from_exif_chunk)
-            .unwrap_or(Orientation::NoTransforms),
-        format => image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
-            .into_decoder()?
-            .orientation()?,
-    })
-}
-
-// The EXIF chunk that image-webp records, read without its allocation of the declared size (up to
-// 4 GiB). The scan bound is image-webp's: the end of the VP8X chunk plus the RIFF size minus 12.
-// Errs when `bytes` end inside that chunk.
-#[cfg(any(feature = "mm-routing", test))]
-fn webp_exif(bytes: &[u8]) -> Result<Option<&[u8]>> {
-    use anyhow::Context as _;
-
-    let le32 = |at: usize| {
-        let b = bytes.get(at..at + 4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
-    };
-    if bytes.get(12..16) != Some(b"VP8X".as_slice()) {
-        return Ok(None);
-    }
-    let (Some(vp8x_size), Some(riff_size)) = (le32(16), le32(4)) else {
-        return Ok(None);
-    };
-    let mut offset = 20 + vp8x_size.next_multiple_of(2);
-    let end = offset + riff_size.saturating_sub(12);
-    while offset < end {
-        let Some(size) = le32(offset + 4) else {
-            return Ok(None);
-        };
-        if bytes.get(offset..offset + 4) == Some(b"EXIF".as_slice()) {
-            return bytes
-                .get(offset + 8..offset + 8 + size)
-                .map(Some)
-                .context("image ends inside its WebP EXIF chunk");
-        }
-        offset += 8 + size.next_multiple_of(2);
-    }
-    Ok(None)
-}
-
 /// Logs one warning for the life of the process when `DYN_MM_ENABLE_LIBJPEG` is set, to any
 /// value: the variable no longer selects a JPEG decoder.
 pub(crate) fn warn_if_libjpeg_setting_is_ignored() {
@@ -337,26 +280,6 @@ mod tests {
             let pixels = unsafe { decoded.data.as_slice() }.unwrap();
             assert_eq!(&pixels[..6], &first_pixels);
         }
-    }
-
-    #[test]
-    fn test_webp_exif_is_read_where_image_webp_reads_it() {
-        let mut stored = Vec::new();
-        let source = image::RgbImage::new(3, 2);
-        encode_with_exif(
-            image::codecs::webp::WebPEncoder::new_lossless(&mut stored),
-            &source,
-        );
-        let exif = stored.windows(4).position(|w| w == b"EXIF").unwrap();
-        // The RIFF size ends image-webp's scan just before the EXIF chunk; VP8X no longer flags EXIF.
-        let mut past_riff = stored.clone();
-        past_riff[4..8].copy_from_slice(&(exif as u32 - 18).to_le_bytes());
-        past_riff[20] &= !0x08;
-        let mut oversized = stored.clone();
-        oversized[exif + 4..exif + 8].copy_from_slice(&(1u32 << 30).to_le_bytes());
-        assert_eq!(webp_exif(&stored).unwrap(), Some(EXIF_ROTATE_90));
-        assert_eq!(webp_exif(&past_riff).unwrap(), None);
-        assert!(webp_exif(&oversized).is_err());
     }
 
     #[test]
