@@ -100,7 +100,9 @@ python3 run_example.py --base-url http://localhost:8000 \
 
 Use a new output directory for each collection attempt. Recovery sends only GET requests. It does not upload input, submit another job, cancel work, or retry failed inference. The service must still retain the job and its files. The example uses the development credentials described above.
 
-The collector saves the job status and any available output and error files. The directory is private to your user, and the files have owner-only permissions. Keep the directory private because model outputs and diagnostics can contain input data. Without `--wait`, collection takes one status snapshot. With `--wait`, it polls until the job reaches a terminal state or the timeout expires. HTTP timeouts bound socket waits, so a response that keeps sending data can take longer than the polling timeout. Inspect the saved status even when collection fails.
+The collector saves the job status and any available output and error files. It streams result files in 1 MiB chunks to private temporary files and renames them after each download completes. It checks the advertised content length when present and rejects HTTP framing errors. Failed downloads leave no final result file, and the collector still attempts the other file within the remaining timeout. Downloads without a content length or chunked framing end at connection close, which cannot distinguish a complete result from an interrupted one.
+
+The directory is private to your user, and the files have owner-only permissions. Keep the directory private because model outputs and diagnostics can contain input data. Without `--wait`, collection takes one status snapshot. With `--wait`, it polls until the job reaches a terminal state or the timeout expires. HTTP timeouts bound socket waits, so a response that keeps sending data can take longer than the polling timeout. Inspect the saved status even when collection fails.
 
 | Exit code | Meaning |
 | --- | --- |
