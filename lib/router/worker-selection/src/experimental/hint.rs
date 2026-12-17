@@ -118,7 +118,7 @@ impl<'a> BookedWorkerHintContext<'a> {
     }
 
     /// The booked worker's KV copy: a peer or cache owner that holds a longer prefix of the
-    /// request than the booked worker. When a scorer or rule reads [`WorkerInputs::KV_COPY`],
+    /// request than the booked worker. When a scorer reads [`WorkerInputs::KV_COPY`],
     /// this is the copy the selection scored for the booked worker. Otherwise the router finds it
     /// for the booked worker after the pick, when an attached hint declares `KV_COPY` in
     /// [`SelectionHint::INPUTS`].
