@@ -6,13 +6,14 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use common::{
     FakeWorld, FrontEnd, RETIRED, Running, SCALING, STORE_PORT_BASE, Status, Timing, file_store,
-    ms, settings, store_host, wait_until,
+    ms, recovery_timing, settings, store_host, wait_until,
 };
 use dynamo_ft_controller::controller::{ConfigError, Event, Outcome};
 use dynamo_ft_controller::decision::StoreAddr;
@@ -47,7 +48,7 @@ async fn rust_front_end_a_dead_rank_is_scaled_down() {
 }
 
 async fn a_dead_rank_is_scaled_down(front_end: FrontEnd) {
-    let fake = FakeWorld::start_as(front_end, 4, Timing::default()).await;
+    let fake = FakeWorld::start_as(front_end, 4, recovery_timing()).await;
     let state = tempfile::tempdir().unwrap();
     let mut controller = Running::start(
         &fake,
@@ -129,7 +130,7 @@ async fn rust_front_end_losing_the_store_host_moves_the_store() {
 }
 
 async fn losing_the_store_host_moves_the_store(front_end: FrontEnd) {
-    let fake = FakeWorld::start_as(front_end, 4, Timing::default()).await;
+    let fake = FakeWorld::start_as(front_end, 4, recovery_timing()).await;
     let state = tempfile::tempdir().unwrap();
     let mut controller = Running::start(
         &fake,
@@ -170,7 +171,7 @@ async fn losing_the_store_host_moves_the_store(front_end: FrontEnd) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_survivors_are_woken_before_the_round() {
-    let fake = FakeWorld::start(4, Timing::default()).await;
+    let fake = FakeWorld::start(4, recovery_timing()).await;
     fake.set_idle(1, true);
     fake.set_idle(3, true);
     let state = tempfile::tempdir().unwrap();
@@ -213,7 +214,7 @@ async fn rust_front_end_all_alive_but_unhealthy_is_retried() {
 }
 
 async fn all_alive_but_unhealthy_is_retried(front_end: FrontEnd) {
-    let fake = FakeWorld::start_as(front_end, 4, Timing::default()).await;
+    let fake = FakeWorld::start_as(front_end, 4, recovery_timing()).await;
     let state = tempfile::tempdir().unwrap();
     let mut controller = Running::start(
         &fake,
@@ -242,7 +243,7 @@ async fn a_poll_between_the_202_and_the_mark_is_not_a_lost_order() {
     // Behind a `BaseHTTPMiddleware` a status poll can land in between and
     // still show the rank as it was before the order. The controller waits
     // on: an order a survivor does not show yet may still start.
-    let fake = FakeWorld::start_as(FrontEnd::Python034, 4, Timing::default()).await;
+    let fake = FakeWorld::start_as(FrontEnd::Python034, 4, recovery_timing()).await;
     fake.late_marks();
     let state = tempfile::tempdir().unwrap();
     let mut controller = Running::start(
@@ -418,7 +419,7 @@ async fn a_new_round_waits_until_a_late_order_has_failed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_store_round_rebuilds_the_store_on_a_new_port() {
-    let fake = FakeWorld::start(4, Timing::default()).await;
+    let fake = FakeWorld::start(4, recovery_timing()).await;
     fake.refuse_store_port(STORE_PORT_BASE);
     let state = tempfile::tempdir().unwrap();
     let mut controller = Running::start(
@@ -519,6 +520,13 @@ async fn a_round_that_cannot_be_recorded_is_never_sent() {
 struct SlowDisk {
     delay: Duration,
     records: MemoryRoundStore,
+    write_times: Mutex<RoundWriteTimes>,
+}
+
+#[derive(Default)]
+struct RoundWriteTimes {
+    initial_finished: Option<Instant>,
+    confirmation_started: Option<Instant>,
 }
 
 impl SlowDisk {
@@ -526,6 +534,7 @@ impl SlowDisk {
         Self {
             delay,
             records: MemoryRoundStore::default(),
+            write_times: Mutex::default(),
         }
     }
 }
@@ -536,10 +545,18 @@ impl RoundStore for SlowDisk {
     }
 
     fn save(&self, record: &RoundRecord) -> Result<()> {
-        if !record.escalated && !record.recovered {
-            std::thread::sleep(self.delay);
+        if record.recovered {
+            self.write_times.lock().unwrap().confirmation_started = Some(Instant::now());
+            return self.records.save(record);
         }
-        self.records.save(record)
+        if record.escalated {
+            return self.records.save(record);
+        }
+
+        std::thread::sleep(self.delay);
+        self.records.save(record)?;
+        self.write_times.lock().unwrap().initial_finished = Some(Instant::now());
+        Ok(())
     }
 
     fn last(&self) -> Result<Option<RoundRecord>> {
@@ -573,9 +590,10 @@ async fn a_round_whose_time_runs_out_while_it_is_recorded_is_never_sent() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_round_is_timed_from_when_it_is_sent() {
-    let fake = FakeWorld::start(4, Timing::default()).await;
+    let fake = FakeWorld::start(4, recovery_timing()).await;
     let save = ms(500);
-    let mut controller = Running::start(&fake, settings("w-timed"), Arc::new(SlowDisk::new(save)));
+    let disk = Arc::new(SlowDisk::new(save));
+    let mut controller = Running::start(&fake, settings("w-timed"), disk.clone());
     controller.formed().await;
 
     fake.engine_dies(2);
@@ -583,7 +601,14 @@ async fn a_round_is_timed_from_when_it_is_sent() {
     assert_eq!(rounds.len(), 1);
     // The slow save counts before the round is sent, not in the round.
     assert!(recovery.detect >= save, "{recovery:?}");
-    assert!(recovery.round < save, "{recovery:?}");
+    let round_window = {
+        let times = disk.write_times.lock().unwrap();
+        times.confirmation_started.unwrap() - times.initial_finished.unwrap()
+    };
+    assert!(
+        recovery.round <= round_window,
+        "{recovery:?}, {round_window:?}"
+    );
     assert_clean(&fake);
     assert_eq!(controller.stop().await, Outcome::Stopped);
 }
@@ -752,7 +777,7 @@ async fn a_resize_that_answers_503_on_every_rank_is_ridden_out() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_status_blip_within_the_grace_still_retries() {
-    let fake = FakeWorld::start(4, Timing::default()).await;
+    let fake = FakeWorld::start(4, recovery_timing()).await;
     let state = tempfile::tempdir().unwrap();
     let mut controller = Running::start(
         &fake,
@@ -782,7 +807,7 @@ async fn a_status_blip_within_the_grace_still_retries() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_store_host_that_reported_dead_then_became_unreachable_is_scaled_down() {
-    let fake = FakeWorld::start(4, Timing::default()).await;
+    let fake = FakeWorld::start(4, recovery_timing()).await;
     for rank in [1, 2, 3] {
         fake.set_idle(rank, true);
     }
@@ -932,7 +957,7 @@ async fn each_front_end_refuses_malformed_orders_in_its_own_words() {
 async fn a_dead_answer_in_the_poll_that_completes_formation_is_not_lost() {
     // Rank 2 is dead before the controller starts. Its front end answers
     // `dead` to the poll that completes formation, then exits.
-    let fake = FakeWorld::start(4, Timing::default()).await;
+    let fake = FakeWorld::start(4, recovery_timing()).await;
     fake.front_end_exits_after_dead(2);
     fake.engine_dies(2);
     let state = tempfile::tempdir().unwrap();
@@ -1171,7 +1196,7 @@ async fn a_restart_after_an_unconfirmed_removal_escalates_instead_of_sending_a_r
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_after_a_recovered_removal_sends_rounds_as_usual() {
-    let fake = FakeWorld::start(4, Timing::default()).await;
+    let fake = FakeWorld::start(4, recovery_timing()).await;
     let state = tempfile::tempdir().unwrap();
     let mut first = Running::start(
         &fake,
@@ -1209,9 +1234,132 @@ async fn a_restart_after_a_recovered_removal_sends_rounds_as_usual() {
     assert_eq!(second.stop().await, Outcome::Stopped);
 }
 
+#[derive(Default)]
+struct FlakyConfirmationStore {
+    records: MemoryRoundStore,
+    fail_read: AtomicBool,
+    block_confirmation: AtomicBool,
+    visible_after_error: bool,
+    confirmation_write_failed: AtomicBool,
+    confirmation_saved: AtomicBool,
+}
+
+impl FlakyConfirmationStore {
+    fn blocked(visible_after_error: bool) -> Self {
+        Self {
+            block_confirmation: AtomicBool::new(true),
+            visible_after_error,
+            ..Self::default()
+        }
+    }
+}
+
+impl RoundStore for FlakyConfirmationStore {
+    fn begin_epoch(&self) -> Result<u64> {
+        let epoch = self.records.begin_epoch()?;
+        if self.records.last()?.is_some() {
+            self.fail_read.store(true, Ordering::Relaxed);
+        }
+        Ok(epoch)
+    }
+
+    fn save(&self, record: &RoundRecord) -> Result<()> {
+        if record.recovered && self.block_confirmation.load(Ordering::Relaxed) {
+            if self.visible_after_error {
+                // Model a rename that succeeded before the directory sync failed.
+                self.records.save(record)?;
+            }
+            self.confirmation_write_failed
+                .store(true, Ordering::Relaxed);
+            return Err(anyhow!("temporary round write failure"));
+        }
+        self.records.save(record)?;
+        if record.recovered {
+            self.confirmation_saved.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn last(&self) -> Result<Option<RoundRecord>> {
+        if self.fail_read.swap(false, Ordering::Relaxed) {
+            return Err(anyhow!("temporary round read failure"));
+        }
+        self.records.last()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_controller_retries_failed_round_confirmation() {
+    let fake = FakeWorld::start(2, Timing::default()).await;
+    let record = removed_rank_2("w-confirm-retry");
+    let store = Arc::new(FlakyConfirmationStore::blocked(true));
+    store.save(&record).unwrap();
+    let controller = Running::start(&fake, settings(&record.world), store.clone());
+
+    wait_until(|| store.confirmation_write_failed.load(Ordering::Relaxed)).await;
+    assert!(store.records.last().unwrap().unwrap().recovered);
+    store.block_confirmation.store(false, Ordering::Relaxed);
+    wait_until(|| store.confirmation_saved.load(Ordering::Relaxed)).await;
+
+    assert_eq!(controller.stop().await, Outcome::Stopped);
+    assert_eq!(
+        store.last().unwrap(),
+        Some(RoundRecord {
+            recovered: true,
+            ..record
+        })
+    );
+    assert!(fake.orders().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_controller_retries_failed_round_confirmation() {
+    let fake = FakeWorld::start(3, recovery_timing()).await;
+    let store = Arc::new(FlakyConfirmationStore::blocked(false));
+    let mut controller = Running::start(&fake, settings("w-live-confirm"), store.clone());
+    controller.formed().await;
+
+    fake.engine_dies(2);
+    let (rounds, recovery) = controller.recovered().await;
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(recovery.instruction, Instruction::ScaleDown);
+    assert!(!store.records.last().unwrap().unwrap().recovered);
+
+    store.block_confirmation.store(false, Ordering::Relaxed);
+    wait_until(|| store.confirmation_saved.load(Ordering::Relaxed)).await;
+
+    assert_eq!(controller.stop().await, Outcome::Stopped);
+    assert_eq!(
+        store.last().unwrap(),
+        Some(RoundRecord {
+            recovered: true,
+            ..rounds.into_iter().next().unwrap()
+        })
+    );
+    assert_clean(&fake);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_live_controller_can_recover_while_confirmation_storage_is_blocked() {
+    let fake = FakeWorld::start(2, recovery_timing()).await;
+    let record = removed_rank_2("w-blocked-confirm");
+    let store = Arc::new(FlakyConfirmationStore::blocked(false));
+    store.save(&record).unwrap();
+    let mut controller = Running::start(&fake, settings(&record.world), store.clone());
+    wait_until(|| store.confirmation_write_failed.load(Ordering::Relaxed)).await;
+
+    fake.transient_fault();
+    let (rounds, recovery) = controller.recovered().await;
+
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(recovery.instruction, Instruction::Retry);
+    assert_eq!(controller.stop().await, Outcome::Stopped);
+    assert_clean(&fake);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removal_a_restarted_controller_confirms_is_recorded() {
-    let fake = FakeWorld::start(3, Timing::default()).await;
+    let fake = FakeWorld::start(3, recovery_timing()).await;
     let state = tempfile::tempdir().unwrap();
     let rounds = FileRoundStore::new(state.path(), "w-mark");
     let mut first = Running::start(
@@ -1318,7 +1466,7 @@ async fn dry_run_sends_nothing_writes_nothing_and_keeps_watching() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn request_ids_never_repeat_across_incidents_and_restarts() {
-    let fake = FakeWorld::start(4, Timing::default()).await;
+    let fake = FakeWorld::start(4, recovery_timing()).await;
     let state = tempfile::tempdir().unwrap();
     let mut ids = Vec::new();
 
