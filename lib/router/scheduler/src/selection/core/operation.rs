@@ -149,4 +149,6 @@ pub struct Selected {
     pub booking: Option<BookingHandle>,
     /// Set by the request classifier for the engine's own admission order.
     pub backend_priority: Option<i32>,
+    /// The policy class the request classifier set, when it overrode the request's.
+    pub policy_class: Option<String>,
 }

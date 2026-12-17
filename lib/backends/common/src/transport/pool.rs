@@ -86,6 +86,26 @@ fn reject_self_connect(stream: &TcpStream) -> io::Result<()> {
     ))
 }
 
+/// A channel that connects on first use and again after its connection fails, for a caller
+/// that probes an engine that may be down. `configure` sets the timeouts and keepalive of
+/// the tonic endpoint.
+///
+/// A TCP endpoint is dialed through the pool's connector, so a loopback connect made before
+/// the engine listens cannot connect to itself. Tonic dials a Unix socket itself, as in
+/// [`GrpcChannelPool::connect`]: it gives a custom connector a placeholder URI, not the path.
+pub fn lazy_channel(
+    endpoint: &GrpcEndpoint,
+    configure: impl FnOnce(Endpoint) -> Endpoint,
+) -> Result<Channel, DynamoError> {
+    let tonic_endpoint = Endpoint::from_shared(endpoint.to_string())
+        .map_err(|error| invalid_argument(format!("invalid gRPC endpoint {endpoint}: {error}")))?;
+    if endpoint.is_unix_socket() {
+        let tonic_endpoint = tonic_endpoint.origin(Uri::from_static(UNIX_SOCKET_ORIGIN));
+        return Ok(configure(tonic_endpoint).connect_lazy());
+    }
+    Ok(configure(tonic_endpoint).connect_with_connector_lazy(RejectSelfConnect::new()))
+}
+
 /// Connected channels distributed in round-robin order.
 pub struct GrpcChannelPool {
     channels: Vec<Channel>,

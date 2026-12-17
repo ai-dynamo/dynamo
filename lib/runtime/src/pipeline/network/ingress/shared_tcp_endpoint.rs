@@ -14,7 +14,7 @@ use crate::metrics::work_handler_pool::{
 };
 use crate::pipeline::network::PushWorkHandler;
 use crate::{protocols::EndpointId, transports::tcp::instance_path};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
@@ -22,14 +22,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 type BoxRead = Box<dyn AsyncRead + Unpin + Send>;
 type BoxWrite = Box<dyn AsyncWrite + Unpin + Send>;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
-use tokio_util::bytes::BytesMut;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
@@ -529,8 +528,6 @@ impl SharedTcpServer {
         engine_sem: Arc<Semaphore>,
         queue_capacity: usize,
     ) -> Result<()> {
-        use crate::pipeline::network::codec::{TcpRequestMessage, TcpResponseMessage};
-
         // Channel for sending responses to the write task (zero-copy Bytes)
         let (response_tx, response_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
 
@@ -1144,6 +1141,8 @@ mod tests {
     async fn test_worker_pool_bounds_concurrency() {
         crate::logging::init();
 
+        let permit_observations_before = WORK_HANDLER_PERMIT_WAIT_SECONDS.get_sample_count();
+
         // Use a small pool size for testing
         let pool_size = 3;
         let total_requests = 10;
@@ -1214,6 +1213,11 @@ mod tests {
             0,
             "All requests should have completed"
         );
+        assert!(
+            WORK_HANDLER_PERMIT_WAIT_SECONDS.get_sample_count()
+                >= permit_observations_before + total_requests as u64,
+            "permit_wait histogram should record at least one sample per dispatched work item"
+        );
 
         tracing::info!(
             "Test passed: max concurrent {} <= pool size {}",
@@ -1222,66 +1226,6 @@ mod tests {
         );
 
         // Cleanup
-        cancellation_token.cancel();
-    }
-
-    #[tokio::test]
-    async fn test_worker_pool_metrics_are_observed() {
-        crate::logging::init();
-
-        // Monotonic histogram counters: safe to assert even with parallel tests
-        // moving the gauges.
-        let permit_observations_before = WORK_HANDLER_PERMIT_WAIT_SECONDS.get_sample_count();
-
-        let pool_size = 2;
-        let total_requests = 4;
-        let (work_tx, work_rx) = tokio::sync::mpsc::channel::<WorkItem>(total_requests);
-        let cancellation_token = CancellationToken::new();
-        SharedTcpServer::start_worker_pool(
-            Arc::new(Semaphore::new(pool_size)),
-            work_rx,
-            cancellation_token.clone(),
-        );
-
-        let handler = Arc::new(ConcurrencyTrackingHandler::new(Duration::from_millis(25)));
-        let inflight = Arc::new(AtomicU64::new(0));
-        let notify = Arc::new(Notify::new());
-
-        for i in 0..total_requests {
-            inflight.fetch_add(1, Ordering::SeqCst);
-            // Mirror the production read_loop's inc so handle_work_item's dec has a pair.
-            WORK_HANDLER_QUEUE_DEPTH.inc();
-            let work_item = WorkItem {
-                service_handler: handler.clone() as Arc<dyn PushWorkHandler>,
-                payload: Bytes::from(format!("request {}", i)),
-                headers: std::collections::HashMap::new(),
-                inflight: inflight.clone(),
-                notify: notify.clone(),
-                instance_id: 1,
-                namespace: "test".to_string(),
-                component_name: "test".to_string(),
-                endpoint_name: "test".to_string(),
-            };
-            work_tx.send(work_item).await.expect("send should succeed");
-        }
-
-        // Wait for all work to drain
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while inflight.load(Ordering::SeqCst) > 0 {
-                notify.notified().await;
-            }
-        })
-        .await
-        .expect("all requests should complete");
-
-        // permit_wait histogram is monotonic and records one sample per dispatched
-        // work item — reliable across parallel test threads.
-        assert!(
-            WORK_HANDLER_PERMIT_WAIT_SECONDS.get_sample_count()
-                >= permit_observations_before + total_requests as u64,
-            "permit_wait histogram should record at least one sample per dispatched work item"
-        );
-
         cancellation_token.cancel();
     }
 

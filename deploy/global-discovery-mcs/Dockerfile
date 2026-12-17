@@ -7,7 +7,7 @@
 
 ARG DOCKER_PROXY
 ARG BASE_IMAGE="library/golang"
-ARG BASE_IMAGE_TAG="1.27.4"
+ARG BASE_IMAGE_TAG="1.27.5"
 FROM ${DOCKER_PROXY}${BASE_IMAGE}:${BASE_IMAGE_TAG} AS base
 
 # Docker buildx automatically provides these
@@ -53,7 +53,7 @@ RUN for cmd in mcs-registry mcs-controller mcs-admin; do \
                 -o /out/${cmd} ./cmd/${cmd} || exit 1; \
     done
 
-FROM nvcr.io/nvidia/distroless/go:v4.2.1
+FROM nvcr.io/nvidia/distroless/go:v4.2.5
 WORKDIR /
 COPY --from=builder /out/mcs-registry /out/mcs-controller /out/mcs-admin /
 COPY config/crd/bases /opt/global-discovery-mcs/crds/

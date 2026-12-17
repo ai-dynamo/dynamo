@@ -48,7 +48,7 @@ struct PrefillAdvertisement {
     /// declared nothing, so the decode set's settings apply;
     /// `role_routing::prefill_routing` combines the two.
     router_config: Option<RouterConfig>,
-    is_eagle: bool,
+    lookahead_tokens: u32,
     encoder_result_requires_prefill: bool,
     /// The prefill workers' own block size, which is what their KV events are
     /// keyed on. The decode set's value would index this pool at the wrong
@@ -84,7 +84,7 @@ fn resolve_advertisement_from_cards(
 
     let advertisement = PrefillAdvertisement {
         router_config: first.router_config.clone(),
-        is_eagle: first.runtime_config.enable_eagle,
+        lookahead_tokens: first.runtime_config.hash_lookahead_tokens(),
         encoder_result_requires_prefill: cards.iter().any(requires_encoder_result),
         kv_cache_block_size: first.kv_cache_block_size,
     };
@@ -176,6 +176,11 @@ impl PrefillRouter {
             target_tx: None,
             decode_routing_host: std::sync::OnceLock::new(),
             selection_policy: None,
+            plugins: None,
+            admission_configured: false,
+            queueing_configured: false,
+            classifier_runtime: Arc::new(std::sync::OnceLock::new()),
+            classifier_workers: Arc::new(parking_lot::RwLock::new(None)),
             provider,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             decode_router_mode,
@@ -213,6 +218,84 @@ impl PrefillRouter {
         parent_token: tokio_util::sync::CancellationToken,
         task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
     ) -> Arc<Self> {
+        Self::new_inner(
+            activation_rx,
+            provider,
+            decode_router_mode,
+            decode_supports_prefill_cancellation,
+            kv_cache_block_size,
+            kv_router_config,
+            selection_policy,
+            None,
+            prefill_load_estimator,
+            session_affinity_ttl_secs,
+            session_affinity_mode,
+            model_name,
+            namespace,
+            load_thresholds,
+            parent_token,
+            task_guard,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn new_with_plugins(
+        activation_rx: Option<oneshot::Receiver<Endpoint>>,
+        provider: Arc<dyn PrefillEndpointProvider>,
+        decode_router_mode: RouterMode,
+        decode_supports_prefill_cancellation: bool,
+        kv_cache_block_size: u32,
+        kv_router_config: Option<KvRouterConfig>,
+        plugins: crate::plugins::RouterPluginBuilder,
+        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+        session_affinity_ttl_secs: Option<u64>,
+        session_affinity_mode: SessionAffinityMode,
+        model_name: String,
+        namespace: String,
+        load_thresholds: LoadThresholdHandle,
+        parent_token: tokio_util::sync::CancellationToken,
+        task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
+    ) -> Arc<Self> {
+        let selection_policy = plugins.selection_policy();
+        Self::new_inner(
+            activation_rx,
+            provider,
+            decode_router_mode,
+            decode_supports_prefill_cancellation,
+            kv_cache_block_size,
+            kv_router_config,
+            selection_policy,
+            Some(plugins),
+            prefill_load_estimator,
+            session_affinity_ttl_secs,
+            session_affinity_mode,
+            model_name,
+            namespace,
+            load_thresholds,
+            parent_token,
+            task_guard,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn new_inner(
+        activation_rx: Option<oneshot::Receiver<Endpoint>>,
+        provider: Arc<dyn PrefillEndpointProvider>,
+        decode_router_mode: RouterMode,
+        decode_supports_prefill_cancellation: bool,
+        kv_cache_block_size: u32,
+        kv_router_config: Option<KvRouterConfig>,
+        selection_policy: SelectionPolicySource,
+        plugins: Option<crate::plugins::RouterPluginBuilder>,
+        prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
+        session_affinity_ttl_secs: Option<u64>,
+        session_affinity_mode: SessionAffinityMode,
+        model_name: String,
+        namespace: String,
+        load_thresholds: LoadThresholdHandle,
+        parent_token: tokio_util::sync::CancellationToken,
+        task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
+    ) -> Arc<Self> {
         let cancel_token = parent_token.child_token();
         let (target_tx, target_rx) = watch::channel(None);
         let conditional_disagg_policy = make_conditional_disagg_policy(
@@ -228,6 +311,11 @@ impl PrefillRouter {
         let conditional_disagg_decode_busy_threshold = kv_router_config
             .as_ref()
             .and_then(|c| c.conditional_disagg_decode_busy_threshold);
+        let queueing_configured = enables_queueing(kv_router_config.as_ref(), &model_name);
+        let admission_configured = queueing_configured
+            || plugins
+                .as_ref()
+                .is_some_and(crate::plugins::RouterPluginBuilder::has_request_classifier);
 
         let router = Arc::new(Self {
             binding: arc_swap::ArcSwapOption::empty(),
@@ -236,6 +324,11 @@ impl PrefillRouter {
             target_tx: Some(target_tx),
             decode_routing_host: std::sync::OnceLock::new(),
             selection_policy: Some(selection_policy),
+            plugins,
+            admission_configured,
+            queueing_configured,
+            classifier_runtime: Arc::new(std::sync::OnceLock::new()),
+            classifier_workers: Arc::new(parking_lot::RwLock::new(None)),
             provider: provider.clone(),
             cancel_token: cancel_token.clone(),
             decode_router_mode,
@@ -253,6 +346,16 @@ impl PrefillRouter {
             #[cfg(test)]
             activation_task_state: Arc::new(()),
         });
+
+        if router.admission_configured {
+            tracing::info!(
+                model_name = %router.model_name,
+                namespace = %router.namespace,
+                "Admission for this decode set runs on its prefill hop: a KV-routed prefill \
+                 target classifies requests and queues them as its own router configuration \
+                 says; in every other state requests are neither classified nor queued"
+            );
+        }
 
         let router_weak = Arc::downgrade(&router);
         let drive_cancel_token = cancel_token.clone();
@@ -358,14 +461,15 @@ impl PrefillRouter {
 
         // Logged once per activation, and deliberately the *resolved* values
         // rather than what the card asked for. An advertisement replaces the
-        // decode set's configuration rather than merging with it, so a worker
-        // that names a mode without restating tuning silently gets defaults --
-        // this line is what makes that answerable without a rebuild.
+        // decode set's configuration rather than merging with it, its policy
+        // file aside, so a worker that names a mode without restating tuning
+        // silently gets defaults -- this line is what makes that answerable
+        // without a rebuild.
         tracing::info!(
             ?prefill_router_mode,
             decode_router_mode = ?context.decode_router_mode,
             advertised = routing.is_advertised,
-            is_eagle = advertisement.is_eagle,
+            lookahead_tokens = advertisement.lookahead_tokens,
             block_size = prefill_block_size,
             session_affinity_ttl = ?routing.session_affinity_ttl,
             session_affinity_mode = ?routing.session_affinity_mode,
@@ -373,7 +477,41 @@ impl PrefillRouter {
             "Activating prefill router"
         );
 
+        let mut owns_request_classifier = false;
+        let mut pending_classifier_commit = None;
         let router = if prefill_router_mode.is_kv_routing() {
+            if let (Some(plugins), Some(config)) =
+                (&context.plugins, routing.kv_router_config.as_ref())
+            {
+                plugins.validate_config(config)?;
+            }
+            if drops_frontend_queueing(
+                context.queueing_configured,
+                routing.kv_router_config.as_ref(),
+                &context.model_name,
+            ) {
+                tracing::warn!(
+                    %endpoint_id,
+                    "Request queueing is configured on the frontend, but this prefill target \
+                     advertises its own router configuration, which replaces the frontend's \
+                     and enables no queueing: the frontend's queue thresholds do not apply \
+                     to requests through this prefill target"
+                );
+            }
+            if routing.is_advertised
+                && let Some(config) = routing.kv_router_config.as_ref()
+                && config
+                    .policy_profile(Some(&context.model_name))
+                    .is_ok_and(|profile| profile.has_decode_busy_threshold())
+            {
+                tracing::warn!(
+                    model = %context.model_name,
+                    %endpoint_id,
+                    "`decode_busy_threshold_frac` is set in the prefill router policy but \
+                     is not enforced in disaggregated serving: the prefill router tracks no \
+                     decode load"
+                );
+            }
             // Create KV chooser using the endpoint (this is a prefill router)
             let kv_chooser = context
                 .provider
@@ -386,11 +524,49 @@ impl PrefillRouter {
                     worker_role: Some(dynamo_router_protocol::worker_type::WorkerType::Prefill),
                     metric_worker_type: WORKER_TYPE_PREFILL,
                     model_name: Some(context.model_name.clone()),
-                    is_eagle: advertisement.is_eagle,
+                    lookahead_tokens: advertisement.lookahead_tokens,
                     scheduler_load: load_context.scheduler_load_sender(),
                     cancellation_token: load_context.cancellation_token(),
                 })
                 .await?;
+            if let Some(plugins) = &context.plugins
+                && plugins.has_request_classifier()
+            {
+                let block_size = kv_chooser.block_size();
+                let (block_size_cell, runtime) = {
+                    if let Some((cell, runtime)) = context.classifier_runtime.get() {
+                        (Arc::clone(cell), Arc::clone(runtime))
+                    } else {
+                        let cell = Arc::new(std::sync::atomic::AtomicU32::new(block_size));
+                        let workers_slot = Arc::clone(&context.classifier_workers);
+                        let classifier_ctx = dynamo_admission::host::request_classifier_context(
+                            Arc::clone(&cell),
+                            move || {
+                                let guard = workers_slot.read();
+                                let Some(watch) = guard.as_ref() else {
+                                    return Vec::new();
+                                };
+                                crate::KvRouter::worker_infos_from_configs(&watch.borrow())
+                            },
+                        );
+                        let runtime = plugins
+                            .build_request_classifier_runtime(
+                                classifier_ctx,
+                                context.router_token.child_token(),
+                            )
+                            .expect("has_request_classifier guarantees factory");
+                        (cell, runtime)
+                    }
+                };
+                kv_chooser.install_request_classifier_runtime(Arc::clone(&runtime))?;
+                pending_classifier_commit = Some((
+                    block_size,
+                    block_size_cell,
+                    runtime,
+                    kv_chooser.workers_with_configs.clone(),
+                ));
+                owns_request_classifier = true;
+            }
 
             let affinity = create_affinity_coordinator(
                 routing.session_affinity_ttl,
@@ -413,6 +589,15 @@ impl PrefillRouter {
                 &routing.kv_router_config.unwrap_or_default(),
                 &[dynamo_router_protocol::worker_type::WorkerType::Prefill],
             )?;
+            if context.admission_configured {
+                tracing::warn!(
+                    ?prefill_router_mode,
+                    %endpoint_id,
+                    "A request classifier or request queueing is configured, but both run \
+                     only on a KV-routed prefill hop: requests through this prefill target \
+                     are neither classified nor queued"
+                );
+            }
             let affinity = create_affinity_coordinator(
                 routing.session_affinity_ttl,
                 routing.session_affinity_mode,
@@ -431,12 +616,20 @@ impl PrefillRouter {
             )
         };
 
+        if let Some((block_size, block_size_cell, runtime, workers)) = pending_classifier_commit {
+            block_size_cell.store(block_size, Ordering::Release);
+            *context.classifier_workers.write() = Some(workers);
+            // One task builds a router's bindings, so the first commit sets the runtime and
+            // every later one finds its own.
+            let _ = context.classifier_runtime.set((block_size_cell, runtime));
+        }
         Ok(PrefillBinding {
             target_id,
             endpoint_id,
             router,
             prefill_router_mode,
             encoder_result_requires_prefill: advertisement.encoder_result_requires_prefill,
+            owns_request_classifier,
         })
     }
 
@@ -535,12 +728,18 @@ impl PrefillRouter {
                     .selection_policy
                     .clone()
                     .expect("enabled prefill router has a selection policy"),
+                plugins: router_ref.plugins.clone(),
+                admission_configured: router_ref.admission_configured,
+                queueing_configured: router_ref.queueing_configured,
+                classifier_runtime: router_ref.classifier_runtime.clone(),
+                classifier_workers: router_ref.classifier_workers.clone(),
                 prefill_load_estimator: router_ref.prefill_load_estimator.clone(),
                 session_affinity_ttl: router_ref.session_affinity_ttl,
                 session_affinity_mode: router_ref.session_affinity_mode,
                 model_name: router_ref.model_name.clone(),
                 load_thresholds: load_thresholds.clone(),
                 parent_token: cancel_token.child_token(),
+                router_token: cancel_token.clone(),
                 task_guard: router_ref.task_guard.clone(),
             };
             drop(router_ref);
@@ -574,6 +773,27 @@ impl PrefillRouter {
                     router_ref
                         .handoff_needs_prefill
                         .store(binding.encoder_result_requires_prefill, Ordering::Release);
+                    if router_ref.conditional_disagg_policy.is_enabled()
+                        && router_ref.queueing_configured
+                        && router_ref
+                            .conditional_disagg_decode_busy_threshold
+                            .is_none()
+                    {
+                        // With the decode busy threshold set, a bypass goes only to a decode
+                        // worker under it, and a request for a busier one takes the remote
+                        // prefill path and its queue.
+                        tracing::warn!(
+                            model_name = %router_ref.model_name,
+                            namespace = %router_ref.namespace,
+                            %endpoint_id,
+                            "Conditional disaggregation is enabled with request queueing and no \
+                             decode busy threshold: a request that bypasses remote prefill is \
+                             not queued, because it skips the prefill hop's queue and the decode \
+                             set's queue is a pass-through. Set `decode_busy_threshold` in \
+                             `--router-conditional-disagg-config` to keep such requests off busy \
+                             decode workers"
+                        );
+                    }
                     router_ref.binding.store(Some(Arc::new(binding)));
                     router_ref
                         .lifecycle
@@ -627,6 +847,15 @@ impl PrefillRouter {
                 .store(requires_encoder_result(&target.card), Ordering::Release);
         }
         *current = target_id.clone();
+        if target.is_none() && self.admission_configured {
+            tracing::warn!(
+                model_name = %self.model_name,
+                namespace = %self.namespace,
+                "Prefill target removed while a request classifier or request queueing is \
+                 configured: requests pass through to decode, which neither classifies nor \
+                 queues them, until a prefill target is set"
+            );
+        }
         let reuses_binding = target_id.is_some()
             && self
                 .binding
@@ -730,6 +959,24 @@ impl PrefillRouter {
     }
 }
 
+/// Whether `config` holds requests for `model_name` in a queue. An invalid policy file reads
+/// as no queueing: the KV router build fails on it and reports it.
+fn enables_queueing(config: Option<&KvRouterConfig>, model_name: &str) -> bool {
+    config.is_some_and(|config| config.queueing_enabled(Some(model_name)).unwrap_or(false))
+}
+
+/// Whether a KV-routed prefill target leaves the frontend's request queueing unapplied.
+/// `resolved` is the configuration its router runs with: a card that advertises a
+/// `router_config` replaces the frontend's router settings, a queue threshold among them, and
+/// keeps only the policy file (`role_routing::prefill_routing`).
+fn drops_frontend_queueing(
+    frontend_queueing: bool,
+    resolved: Option<&KvRouterConfig>,
+    model_name: &str,
+) -> bool {
+    frontend_queueing && !enables_queueing(resolved, model_name)
+}
+
 #[cfg(test)]
 mod tests {
     use dynamo_runtime::protocols::maybe_error::MaybeError;
@@ -739,8 +986,13 @@ mod tests {
     use super::*;
     use crate::prefill_router::{PrefillRouterLifecycle, provider::TestEndpointProvider};
     use crate::worker_set_target::CommittedWorkerSetTarget;
-    use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
+    use dynamo_frontend_protocols::worker::llm_backend::{
+        FinishReason, LLMEngineOutput, PreprocessedRequest,
+    };
     use dynamo_kv_router::config::KvRouterConfig;
+    use dynamo_model_card::local_model::runtime_config::{
+        DisaggregatedEndpoint, ModelRuntimeConfig,
+    };
     use dynamo_model_card::router_config::RouterConfig;
     use dynamo_runtime::protocols::annotated::Annotated;
     use dynamo_runtime::{
@@ -841,6 +1093,21 @@ mod tests {
         }
     }
 
+    struct PassThroughClassifier;
+
+    impl dynamo_kv_router::plugins::request_classifier::RequestClassifier for PassThroughClassifier {
+        fn classify(
+            &mut self,
+            request: dynamo_kv_router::plugins::request_classifier::ClassifyRequest,
+            _workers: dynamo_kv_router::plugins::worker_selection::WorkerCandidates<'_>,
+        ) -> Result<
+            dynamo_kv_router::plugins::request_classifier::ClassifyRequest,
+            Box<dynamo_kv_router::plugins::request_classifier::RequestClassifierError>,
+        > {
+            Ok(request)
+        }
+    }
+
     fn request() -> PreprocessedRequest {
         PreprocessedRequest::builder()
             .model("test-model".into())
@@ -891,6 +1158,99 @@ mod tests {
         })
         .await
         .expect("committed prefill target must activate");
+    }
+
+    #[tokio::test]
+    async fn admission_is_configured_by_request_queueing_or_a_request_classifier() {
+        // What decides whether the router logs the states in which nothing admits requests.
+        let router = |kv_config, plugins: Option<crate::plugins::RouterPluginBuilder>| {
+            let args = (
+                Arc::new(TestEndpointProvider::default()),
+                LoadThresholdHandle::new(Default::default()),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            match plugins {
+                Some(plugins) => PrefillRouter::new_with_plugins(
+                    None,
+                    args.0,
+                    RouterMode::KV,
+                    false,
+                    16,
+                    kv_config,
+                    plugins,
+                    None,
+                    None,
+                    SessionAffinityMode::Hard,
+                    "test-model".into(),
+                    "test-admission-configured".into(),
+                    args.1,
+                    args.2,
+                    None,
+                ),
+                None => PrefillRouter::new_with_selection_policy(
+                    None,
+                    args.0,
+                    RouterMode::KV,
+                    false,
+                    16,
+                    kv_config,
+                    SelectionPolicySource::Registry,
+                    None,
+                    None,
+                    SessionAffinityMode::Hard,
+                    "test-model".into(),
+                    "test-admission-configured".into(),
+                    args.1,
+                    args.2,
+                    None,
+                ),
+            }
+        };
+        assert!(!router(None, None).admission_configured);
+        assert!(!router(Some(KvRouterConfig::default()), None).admission_configured);
+        let queueing = KvRouterConfig {
+            router_queue_threshold: Some(0.5),
+            ..Default::default()
+        };
+        assert!(router(Some(queueing), None).admission_configured);
+        let classifier = crate::plugins::RouterPluginBuilder::new(
+            dynamo_kv_router::plugins::host::RouterPlugins::default()
+                .with_request_classifier(Arc::new(|_context| Box::new(PassThroughClassifier))),
+        );
+        assert!(router(None, Some(classifier)).admission_configured);
+    }
+
+    #[test]
+    fn advertised_prefill_config_without_thresholds_drops_the_frontends_queueing() {
+        let frontend = KvRouterConfig {
+            router_queue_threshold: Some(0.5),
+            ..Default::default()
+        };
+        // The configuration a KV-routed prefill binding runs with, as `build_binding`
+        // resolves it from what the prefill card advertises.
+        let resolved = |advertised: Option<KvRouterConfig>| {
+            crate::role_routing::prefill_routing(
+                advertised.map(|config| RouterConfig::new(RouterMode::KV, config)),
+                crate::role_routing::DecodeRouting {
+                    router_mode: RouterMode::KV,
+                    kv_router_config: Some(frontend.clone()),
+                    session_affinity_ttl: None,
+                    session_affinity_mode: SessionAffinityMode::Hard,
+                },
+            )
+            .unwrap()
+            .kv_router_config
+        };
+        let drops = |frontend_queueing, advertised| {
+            drops_frontend_queueing(frontend_queueing, resolved(advertised).as_ref(), "model")
+        };
+        // A card that advertises nothing inherits the frontend's thresholds.
+        assert!(!drops(true, None));
+        // An advertised configuration replaces them, unless it restates them.
+        assert!(drops(true, Some(KvRouterConfig::default())));
+        assert!(!drops(true, Some(frontend.clone())));
+        // Nothing to lose when the frontend configures no queueing.
+        assert!(!drops(false, Some(KvRouterConfig::default())));
     }
 
     #[tokio::test]
@@ -1018,14 +1378,37 @@ mod tests {
                 excludes_images: false,
             })
         };
-        let router = PrefillRouter::new_with_selection_policy(
+        // The frontend's plugin bundle carries a request classifier, as `ModelWatcher` hands
+        // it to the prefill router of a decode set.
+        let classifiers_built = Arc::new(AtomicUsize::new(0));
+        let classifier_context = Arc::new(parking_lot::Mutex::new(None));
+        let plugins = crate::plugins::RouterPluginBuilder::new(
+            dynamo_kv_router::plugins::host::RouterPlugins::default().with_request_classifier(
+                Arc::new({
+                    let classifiers_built = classifiers_built.clone();
+                    let classifier_context = classifier_context.clone();
+                    move |context| {
+                        classifiers_built.fetch_add(1, Ordering::Relaxed);
+                        *classifier_context.lock() = Some(context);
+                        Box::new(PassThroughClassifier)
+                    }
+                }),
+            ),
+        );
+        let classifier_block_size = || {
+            classifier_context
+                .lock()
+                .as_ref()
+                .map(|context| context.block_size())
+        };
+        let router = PrefillRouter::new_with_plugins(
             None,
             Arc::new(TestEndpointProvider::default()),
             RouterMode::RoundRobin,
             false,
             16,
             None,
-            SelectionPolicySource::Registry,
+            plugins,
             None,
             None,
             SessionAffinityMode::Hard,
@@ -1038,6 +1421,16 @@ mod tests {
         let (admissions, admitted_ids) = watch::channel(vec![ids[0]]);
         router.set_target(Some(target(1, 64, admitted_ids)));
         await_activation(&router, 0).await;
+        let classifier_runtime = |binding: &PrefillBinding| {
+            assert!(binding.owns_request_classifier);
+            binding
+                .router
+                .kv_router_if_enabled()
+                .and_then(|chooser| chooser.request_classifier_runtime())
+                .expect("a KV prefill binding installs the configured classifier")
+        };
+        let retired_classifier = classifier_runtime(&router.binding().unwrap());
+        assert_eq!(classifier_block_size(), Some(64));
         assert_eq!(
             router.available_worker_ids_for(&group_id, &endpoint.id()),
             Some(HashSet::from([ids[0]]))
@@ -1149,6 +1542,15 @@ mod tests {
             router.available_worker_ids_for(&group_id, &endpoint.id()),
             Some(HashSet::from([ids[2]]))
         );
+        // The rebuilt binding serves the classifier the retired one did, so the classifier
+        // keeps its state across the rebuild.
+        assert!(Arc::ptr_eq(
+            &classifier_runtime(&router.binding().unwrap()),
+            &retired_classifier
+        ));
+        assert_eq!(classifiers_built.load(Ordering::Relaxed), 1);
+        // The one classifier reads the block size of the binding that serves now.
+        assert_eq!(classifier_block_size(), Some(32));
         assert_eq!(
             router
                 .binding()
@@ -1545,9 +1947,14 @@ mod tests {
     }
 
     /// Remote prefill followed by decode, as the pipeline below `Migration`.
+    /// Records each attempt's dispatch error.
     struct PrefillThenDecode {
         router: Arc<PrefillRouter>,
-        decode: Arc<UnreachableDecodeHost>,
+        decode: dynamo_runtime::pipeline::ServerStreamingEngine<
+            PreprocessedRequest,
+            Annotated<LLMEngineOutput>,
+        >,
+        errors: std::sync::Mutex<Vec<String>>,
     }
 
     #[async_trait::async_trait]
@@ -1562,12 +1969,19 @@ mod tests {
             &self,
             request: SingleIn<PreprocessedRequest>,
         ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
-            self.router.generate(request, self.decode.clone()).await
+            let result = self.router.generate(request, self.decode.clone()).await;
+            if let Err(error) = &result {
+                self.errors.lock().unwrap().push(format!("{error:#}"));
+            }
+            result
         }
     }
 
     /// Run one request through `Migration` with up to one retry, returning its
-    /// first decode tokens or the error the client would see.
+    /// first decode tokens or the error the client would see. The error carries
+    /// each attempt's dispatch error as context: when a retry cannot dispatch,
+    /// Migration returns the earlier attempt's error, so only that context shows
+    /// why the retry failed.
     async fn migrate(
         router: &Arc<PrefillRouter>,
         id: &str,
@@ -1579,24 +1993,30 @@ mod tests {
             "test-model".into(),
             Arc::new(dynamo_metrics::request::Metrics::new()),
         );
+        let pipeline = Arc::new(PrefillThenDecode {
+            router: router.clone(),
+            decode: Arc::new(decode),
+            errors: Default::default(),
+        });
         let next: dynamo_runtime::pipeline::ServerStreamingEngine<
             PreprocessedRequest,
             Annotated<LLMEngineOutput>,
-        > = Arc::new(PrefillThenDecode {
-            router: router.clone(),
-            decode: Arc::new(decode),
-        });
+        > = pipeline.clone();
         let request = dynamo_runtime::pipeline::Context::with_id_and_metadata(
             request(),
             id.to_string(),
             Default::default(),
         );
-        let mut response = migration.generate(request, next).await?;
-        let item = response.next().await.expect("decode must respond");
-        if let Some(error) = item.err() {
-            return Err(error.into());
+        let result: Result<Vec<u32>> = async {
+            let mut response = migration.generate(request, next).await?;
+            let item = response.next().await.expect("decode must respond");
+            if let Some(error) = item.err() {
+                return Err(error.into());
+            }
+            Ok(item.data.map(|data| data.token_ids).unwrap_or_default())
         }
-        Ok(item.data.map(|data| data.token_ids).unwrap_or_default())
+        .await;
+        result.with_context(|| format!("dispatch errors: {:?}", pipeline.errors.lock().unwrap()))
     }
 
     #[tokio::test]
@@ -1785,6 +2205,513 @@ mod tests {
         worker.shutdown().await.unwrap();
         frontend_runtime.shutdown();
         worker_runtime.shutdown();
+    }
+
+    fn token(id: u32) -> Annotated<LLMEngineOutput> {
+        Annotated::from_data(LLMEngineOutput {
+            token_ids: vec![id],
+            ..Default::default()
+        })
+    }
+
+    /// Prefill worker. Every request first sends bootstrap details, as SGLang's
+    /// prefill worker does. The first request across the workers sharing `calls`
+    /// then waits for `fail` and fails with a migratable error, as when the
+    /// worker is lost mid-transfer. Later requests finish.
+    struct FailingPrefillWorker {
+        calls: Arc<std::sync::atomic::AtomicU32>,
+        fail: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl
+        AsyncEngine<
+            SingleIn<PreprocessedRequest>,
+            ManyOut<Annotated<LLMEngineOutput>>,
+            anyhow::Error,
+        > for FailingPrefillWorker
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
+            let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+            let context = request.context();
+            let fail = self.fail.clone();
+            let response = async_stream::stream! {
+                yield Annotated::from_data(LLMEngineOutput {
+                    disaggregated_params: Some(Box::new(serde_json::json!({
+                        "bootstrap_host": "127.0.0.1", "bootstrap_port": 1, "bootstrap_room": 7,
+                    }))),
+                    ..Default::default()
+                });
+                if first {
+                    fail.notified().await;
+                    yield Annotated::from_err(
+                        dynamo_runtime::error::DynamoError::builder()
+                            .error_type(ErrorType::Backend(
+                                dynamo_runtime::error::BackendError::Disconnected,
+                            ))
+                            .message("prefill worker lost mid-transfer")
+                            .build(),
+                    );
+                }
+            };
+            Ok(ResponseStream::new(Box::pin(response), context))
+        }
+    }
+
+    /// Decode worker. The first request across the workers sharing `calls`
+    /// streams `first_tokens` and then waits for KV that never arrives, until
+    /// stopped or released. Later requests stream token 7 and finish.
+    struct WaitingDecodeWorker {
+        calls: Arc<std::sync::atomic::AtomicU32>,
+        first_tokens: &'static [u32],
+        held: tokio_util::sync::CancellationToken,
+    }
+
+    #[async_trait::async_trait]
+    impl
+        AsyncEngine<
+            SingleIn<PreprocessedRequest>,
+            ManyOut<Annotated<LLMEngineOutput>>,
+            anyhow::Error,
+        > for WaitingDecodeWorker
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
+            let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+            let first_tokens = self.first_tokens;
+            let context = request.context();
+            let worker_context = context.clone();
+            let held = self.held.clone();
+            let response = async_stream::stream! {
+                if !first {
+                    yield Annotated::from_data(LLMEngineOutput {
+                        token_ids: vec![7],
+                        finish_reason: Some(FinishReason::Stop),
+                        ..Default::default()
+                    });
+                    return;
+                }
+                for &id in first_tokens {
+                    yield token(id);
+                }
+                tokio::select! {
+                    _ = worker_context.stopped() => {}
+                    _ = held.cancelled() => {}
+                }
+            };
+            Ok(ResponseStream::new(Box::pin(response), context))
+        }
+    }
+
+    use dynamo_kv_router::plugins::request_classifier::{
+        ClassifyEvent, ClassifyRequest, RequestClassifier, RequestClassifierError,
+    };
+
+    /// Records what decode's classifier sees, in order: each `classify` call
+    /// and each lifecycle event.
+    struct RecordingClassifier(tokio::sync::mpsc::UnboundedSender<&'static str>);
+
+    #[async_trait::async_trait]
+    impl RequestClassifier for RecordingClassifier {
+        fn classify(
+            &mut self,
+            request: ClassifyRequest,
+            _workers: dynamo_kv_router::plugins::worker_selection::WorkerCandidates<'_>,
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+            let _ = self.0.send("classify");
+            Ok(request)
+        }
+
+        async fn on_event(&mut self, event: ClassifyEvent) {
+            let _ = self.0.send(match event {
+                ClassifyEvent::Sent { .. } => "sent",
+                ClassifyEvent::Responding { .. } => "responding",
+                ClassifyEvent::Completed { .. } => "completed",
+                ClassifyEvent::Aborted { .. } => "aborted",
+                _ => "other",
+            });
+        }
+    }
+
+    /// The hop whose router classifies requests in the bootstrap test.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum ClassifierOn {
+        Neither,
+        /// Decode's own `KvRouter` has the classifier and owns the lifecycle.
+        Decode,
+        /// The prefill router installs the classifier on its KV-routed binding and owns the
+        /// lifecycle, as discovery wires a decode set.
+        Prefill,
+    }
+
+    /// On the bootstrap path decode runs while prefill finishes. Prefill fails
+    /// with a migratable error after decode streamed `decode_tokens`, and
+    /// Migration retries under the same request ID: the retry must book decode
+    /// again and stream from it. With a classifier on either hop, the retry must
+    /// continue the failed attempt's classifier lifecycle, as after a decode
+    /// failure: one classification, no abort.
+    async fn bootstrap_prefill_failure_rebooks_decode(
+        decode_tokens: &'static [u32],
+        classifier: ClassifierOn,
+    ) {
+        let runtime = Runtime::from_current().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let config = || DistributedConfig {
+            discovery_backend: DiscoveryBackend::KvStore(kv::Selector::File(store.path().into())),
+            nats_config: None,
+            request_plane: RequestPlaneMode::Tcp,
+            response_plane: None,
+            event_transport_kind: EventTransportKind::Zmq,
+        };
+        let namespace = format!("prefill-failure-{}", uuid::Uuid::new_v4());
+        let fail_prefill = Arc::new(tokio::sync::Notify::new());
+        let held = tokio_util::sync::CancellationToken::new();
+        let kv_config = KvRouterConfig {
+            use_kv_events: false,
+            router_track_active_blocks: false,
+            ..Default::default()
+        };
+        // The card publishes a bootstrap endpoint, so the router dispatches
+        // decode right after it dispatches prefill.
+        let mut advertised = card(Some(RouterConfig::new(RouterMode::KV, kv_config)));
+        advertised.kv_cache_block_size = 64;
+        advertised.runtime_config.disaggregated_endpoint = Some(DisaggregatedEndpoint {
+            bootstrap_host: Some("127.0.0.1".to_string()),
+            bootstrap_port: Some(1),
+        });
+        // Each worker gets its own runtime, so its own instance ID, as separate
+        // processes do. Migration excludes the failed prefill worker, so the
+        // retry needs a second one.
+        let prefill_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut prefill_workers = Vec::new();
+        for _ in 0..2 {
+            let worker_runtime = DistributedRuntime::new(runtime.clone(), config())
+                .await
+                .unwrap();
+            let worker = worker_runtime
+                .namespace(namespace.clone())
+                .unwrap()
+                .component("workers")
+                .unwrap()
+                .endpoint("prefill")
+                .endpoint_builder()
+                .handler(
+                    Ingress::for_engine(Arc::new(FailingPrefillWorker {
+                        calls: prefill_calls.clone(),
+                        fail: fail_prefill.clone(),
+                    }))
+                    .unwrap(),
+                )
+                .start_with_registration()
+                .await
+                .unwrap();
+            worker_runtime
+                .discovery()
+                .register(
+                    DiscoverySpec::from_model(
+                        namespace.clone(),
+                        "workers".into(),
+                        "prefill".into(),
+                        &advertised,
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            prefill_workers.push((worker_runtime, worker));
+        }
+        // Two decode workers, so the retry may pick another one.
+        let decode_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut decode_workers = Vec::new();
+        for _ in 0..2 {
+            let worker_runtime = DistributedRuntime::new(runtime.clone(), config())
+                .await
+                .unwrap();
+            let worker = worker_runtime
+                .namespace(namespace.clone())
+                .unwrap()
+                .component("workers")
+                .unwrap()
+                .endpoint("decode")
+                .endpoint_builder()
+                .handler(
+                    Ingress::for_engine(Arc::new(WaitingDecodeWorker {
+                        calls: decode_calls.clone(),
+                        first_tokens: decode_tokens,
+                        held: held.clone(),
+                    }))
+                    .unwrap(),
+                )
+                .start_with_registration()
+                .await
+                .unwrap();
+            decode_workers.push((worker_runtime, worker));
+        }
+        let frontend_runtime = DistributedRuntime::new(runtime, config()).await.unwrap();
+        let frontend_workers = frontend_runtime
+            .namespace(namespace.clone())
+            .unwrap()
+            .component("workers")
+            .unwrap();
+        let prefill_endpoint = frontend_workers.endpoint("prefill");
+        let (classifier_events, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let router = if classifier == ClassifierOn::Prefill {
+            let events = classifier_events.clone();
+            PrefillRouter::new_with_plugins(
+                None,
+                Arc::new(TestEndpointProvider::default()),
+                RouterMode::KV,
+                false,
+                64,
+                None,
+                crate::plugins::RouterPluginBuilder::new(
+                    dynamo_kv_router::plugins::host::RouterPlugins::default()
+                        .with_request_classifier(Arc::new(move |_context| {
+                            Box::new(RecordingClassifier(events.clone()))
+                        })),
+                ),
+                None,
+                None,
+                SessionAffinityMode::Hard,
+                "test-model".into(),
+                namespace,
+                LoadThresholdHandle::new(Default::default()),
+                frontend_runtime.child_token(),
+                None,
+            )
+        } else {
+            PrefillRouter::new_with_selection_policy(
+                None,
+                Arc::new(TestEndpointProvider::default()),
+                RouterMode::KV,
+                false,
+                64,
+                None,
+                SelectionPolicySource::Registry,
+                None,
+                None,
+                SessionAffinityMode::Hard,
+                "test-model".into(),
+                namespace,
+                LoadThresholdHandle::new(Default::default()),
+                frontend_runtime.child_token(),
+                None,
+            )
+        };
+        let (_admissions, admitted_ids) = watch::channel(
+            prefill_workers
+                .iter()
+                .map(|(_, worker)| worker.instance().id())
+                .collect(),
+        );
+        router.set_target(Some(WorkerSetTarget::Committed(CommittedWorkerSetTarget {
+            group: prefill_endpoint.id().to_string(),
+            endpoint: prefill_endpoint,
+            generation: 1,
+            card: Arc::new(advertised),
+            admitted_ids,
+            excludes_images: false,
+        })));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while router.lifecycle_state() != PrefillLifecycleState::Active {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("prefill target must activate");
+
+        // Decode is KV-routed, so each attempt books its request ID in the
+        // decode scheduler, whichever of the two decode workers it picks.
+        let decode_endpoint = frontend_workers.endpoint("decode");
+        let decode_client = decode_endpoint.client().await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            decode_client
+                .instance_avail_watcher()
+                .wait_for(|ids| ids.len() == decode_workers.len()),
+        )
+        .await
+        .expect("every decode worker must be discovered")
+        .unwrap();
+        let (_decode_configs, decode_configs) = watch::channel(
+            decode_workers
+                .iter()
+                .map(|(_, worker)| (worker.instance().id(), ModelRuntimeConfig::default()))
+                .collect(),
+        );
+        let mut decode_router = crate::KvRouter::new(
+            decode_endpoint,
+            decode_client.clone(),
+            decode_configs,
+            None,
+            64,
+            SelectionPolicySource::Registry,
+            // Default block tracking. KV events would need a source-membership
+            // watch, and selection here does not depend on cached blocks.
+            Some(KvRouterConfig {
+                skip_initial_worker_wait: true,
+                use_kv_events: false,
+                ..Default::default()
+            }),
+            None,
+            "decode",
+            Some("test-model".into()),
+            0,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        if classifier == ClassifierOn::Decode {
+            decode_router = decode_router
+                .with_request_classifier(RecordingClassifier(classifier_events))
+                .unwrap();
+        }
+        let decode = Arc::new(
+            RoutingHost::builder(decode_client, RouterMode::KV)
+                .kv_router(Arc::new(decode_router))
+                .build()
+                .await
+                .unwrap(),
+        );
+        let pipeline = Arc::new(PrefillThenDecode {
+            router: router.clone(),
+            decode,
+            errors: Default::default(),
+        });
+        let migration = crate::migration::Migration::new(
+            1,
+            None,
+            "test-model".into(),
+            Arc::new(dynamo_metrics::request::Metrics::new()),
+        );
+        let next: dynamo_runtime::pipeline::ServerStreamingEngine<
+            PreprocessedRequest,
+            Annotated<LLMEngineOutput>,
+        > = pipeline.clone();
+        let request = dynamo_runtime::pipeline::Context::with_id_and_metadata(
+            request(),
+            uuid::Uuid::new_v4().to_string(),
+            Default::default(),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            // Returns once decode's dispatch returns, while prefill still runs.
+            let mut response = migration.generate(request, next).await?;
+            let mut tokens = Vec::new();
+            let mut failed = false;
+            loop {
+                // Fail prefill once decode's tokens reach the client.
+                if !failed && tokens.len() == decode_tokens.len() {
+                    fail_prefill.notify_one();
+                    failed = true;
+                }
+                // Read to the end, so the retry's decode completes its lifecycle.
+                let Some(item) = response.next().await else {
+                    return Ok(tokens);
+                };
+                if let Some(error) = item.err() {
+                    return Err(anyhow::Error::from(error));
+                }
+                tokens.extend(item.data.map(|data| data.token_ids).unwrap_or_default());
+            }
+        })
+        .await
+        .expect("migration must not hang");
+        let report = format!(
+            "decode tokens before the failure: {decode_tokens:?}, classifier: {classifier:?}\n\
+             retry dispatch errors: {:#?}\nprefill dispatches: {}, decode dispatches: {}",
+            pipeline.errors.lock().unwrap(),
+            prefill_calls.load(Ordering::SeqCst),
+            decode_calls.load(Ordering::SeqCst),
+        );
+        match result {
+            Ok(tokens) => assert_eq!(tokens, [decode_tokens, &[7]].concat(), "{report}"),
+            Err(error) => panic!(
+                "the migration retry must book decode under the same request ID again; client \
+                 got: {error:#}\n{report}"
+            ),
+        }
+        if classifier != ClassifierOn::Neither {
+            let mut expected = vec!["classify", "sent"];
+            if !decode_tokens.is_empty() {
+                expected.push("responding");
+            }
+            expected.extend(["sent", "responding", "completed"]);
+            let events = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut events = Vec::new();
+                while let Some(event) = seen.recv().await {
+                    events.push(event);
+                    if matches!(event, "completed" | "aborted") {
+                        break;
+                    }
+                }
+                events
+            })
+            .await
+            .expect("the classifier must see the request end");
+            assert_eq!(events, expected, "{report}");
+        }
+        held.cancel();
+        drop(pipeline);
+        drop(router);
+        for (worker_runtime, worker) in decode_workers.into_iter().chain(prefill_workers) {
+            worker.shutdown().await.unwrap();
+            worker_runtime.shutdown();
+        }
+        frontend_runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn migration_rebooks_decode_after_bootstrap_prefill_failure() {
+        // Isolate the process-global TCP request server, as in the routing-hop test above.
+        const TEST: &str = concat!(
+            module_path!(),
+            "::migration_rebooks_decode_after_bootstrap_prefill_failure"
+        );
+        let test_name = TEST.split_once("::").unwrap().1;
+        if std::env::var("DYNAMO_ROUTING_HOP_TEST").as_deref() != Ok(test_name) {
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", test_name, "--nocapture"])
+                .env("DYNAMO_ROUTING_HOP_TEST", test_name)
+                .env("RUST_MIN_STACK", (4 * 1024 * 1024).to_string())
+                .env("DYN_TCP_RPC_HOST", "127.0.0.1")
+                .env("DYN_TCP_RPC_PORT", "0")
+                .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
+                .env("DYN_TCP_RESPONSE_STREAM_PORT", "0")
+                .kill_on_drop(true);
+            // Longer than the five scenarios' timed waits (up to 25 s each), so a
+            // hang in one of them fails inside the child, whose output shows where
+            // it stopped.
+            let output = tokio::time::timeout(Duration::from_secs(150), child.output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        // Decode has streamed a token when prefill fails.
+        bootstrap_prefill_failure_rebooks_decode(&[5], ClassifierOn::Neither).await;
+        // Decode routing classifies requests, so the failed attempt's decode
+        // also holds a classifier lifecycle under the request ID, before and
+        // after decode's first token.
+        bootstrap_prefill_failure_rebooks_decode(&[], ClassifierOn::Decode).await;
+        bootstrap_prefill_failure_rebooks_decode(&[5], ClassifierOn::Decode).await;
+        // The prefill router classifies and owns the lifecycle: the failure reaches it as
+        // an item of decode's response, and it parks the lifecycle for the retry.
+        bootstrap_prefill_failure_rebooks_decode(&[], ClassifierOn::Prefill).await;
+        bootstrap_prefill_failure_rebooks_decode(&[5], ClassifierOn::Prefill).await;
     }
 
     #[tokio::test]

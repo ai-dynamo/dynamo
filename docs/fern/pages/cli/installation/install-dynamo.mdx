@@ -1,12 +1,15 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Local Installation
-sidebar-title: Local Installation
+title: Install Dynamo Locally
+sidebar-title: Install Dynamo Locally
 description: Install Dynamo on a local machine or VM with containers or PyPI
 ---
 
 import { InstallSelector } from "@/components/InstallSelector";
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
 
 This guide walks through installing Dynamo on a local machine or VM with one or more GPUs.
 

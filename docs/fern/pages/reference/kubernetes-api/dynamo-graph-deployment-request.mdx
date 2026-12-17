@@ -141,6 +141,18 @@ set other transfer fields, or delete the transfer model with `null`.
   or `kubectl apply --server-side`.
 </Note>
 
+### v1beta2 Hugging Face Credentials
+
+New Run Jobs give the AISimulate container an optional `HF_TOKEN` environment
+variable from the `HF_TOKEN` key of `hf-token-secret` in the Run namespace by
+default. [`spec.aisim.huggingFaceToken`](#hugging-face-token-and-data-cache-v1beta2)
+selects a required Secret key for that container. Candidate preparation replaces
+conventional whole-Secret imports in generated containers with the same optional
+key binding after applying DGD overrides. An explicit `HF_TOKEN` binding or
+container `envFrom` override takes precedence. Existing Runs and published Candidates
+retain their original configuration. See
+[Hugging Face credentials](../../developer-guide/security/secure-deployment-guidelines.md#hugging-face-credentials).
+
 ### v1beta2 DGD Overrides
 
 DGDR v1beta2 is available without a feature gate and is not feature complete.
@@ -1668,6 +1680,25 @@ kubectl get pvc request-traces -n "$NAMESPACE" -o json \
   | jq '.metadata.finalizers |= map(select(startswith("nvidia.com/dgdr-run-") | not))' \
   | kubectl replace -f -
 ```
+
+## Hugging Face token and data cache (v1beta2)
+
+Two optional `spec.aisim` fields configure the Run Job's environment and mounts.
+AISimulate input stays independent of these fields. A new Run that omits both
+uses the optional `HF_TOKEN` reference and has no persistent AISimulate data cache.
+
+| Field | Run Job effect |
+|---|---|
+| `huggingFaceToken.name`, `huggingFaceToken.key` | The AISimulate container gets `HF_TOKEN` from this Secret key in the Request namespace. The publisher container does not. The Secret key must exist; until it does, the container waits with `CreateContainerConfigError`, and the Run stays in phase `Running` with condition reason `ContainerWaiting` and `CreateContainerConfigError` in its message. |
+| `dataCache.persistentVolumeClaim.claimName` | The whole claim is mounted at `/var/cache/aisim` into the AISimulate container only, and `AISIM_DATA_CACHE` is set to that path. UID 1000 must be able to read the claim, and write it unless `readOnly` is set; the pod sets no `fsGroup`. |
+| `dataCache.persistentVolumeClaim.readOnly` | The claim is mounted read-only and `AISIM_DATA_OFFLINE=1` is set, so AISimulate downloads no operation data and fails when the cache lacks it. Defaults to `false`. |
+
+The operator does not create, seed, or protect the cache claim. When the claim does not exist or
+cannot be mounted, the Run's pod stays `Pending` and the Run does not finish; the pod's events say
+why. The Run Job validates both fields like its other immutable bindings: a Job whose token,
+cache volume, or cache mount differs from the Run is rejected. See
+[Run a Search in a Restricted Network](../../kubernetes/auto-deployment/dgdr-v1beta2.md#run-a-search-in-a-restricted-network)
+for what the cache holds and how to seed it.
 
 ## Known issues
 

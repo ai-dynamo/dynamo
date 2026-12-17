@@ -5,6 +5,10 @@ title: Amazon Elastic Kubernetes Service (EKS)
 subtitle: Deploys the Dynamo platform on Amazon EKS, including cluster creation, GPU node groups, and add-ons.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 This guide demonstrates the Dynamo platform on Amazon Elastic Kubernetes Service (EKS).
 
 <Steps toc={true}>

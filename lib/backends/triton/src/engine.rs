@@ -41,9 +41,7 @@ impl TritonEngineOptions {
     pub fn validate(&self) -> Result<(), DynamoError> {
         self.transport.validate()?;
         if self.grpc_endpoint.is_none() && self.http_endpoint.is_none() {
-            return Err(invalid_argument(
-                "at least one of `grpc_endpoint` and `http_endpoint` is required (`--grpc` and `--http` on the sidecar)",
-            ));
+            return Err(no_endpoint());
         }
         if let Some(model) = self
             .classify_models
@@ -71,6 +69,12 @@ impl TritonEngineOptions {
     pub(crate) fn text_models(&self) -> impl Iterator<Item = &String> {
         self.classify_models.iter().chain(&self.embeddings_models)
     }
+}
+
+pub(crate) fn no_endpoint() -> DynamoError {
+    invalid_argument(
+        "at least one of `grpc_endpoint` and `http_endpoint` is required (`--grpc` and `--http` on the sidecar)",
+    )
 }
 
 /// Endpoint a Triton model is served through.

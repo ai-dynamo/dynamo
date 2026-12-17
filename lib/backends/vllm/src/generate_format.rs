@@ -5,9 +5,11 @@
 //!
 //! The request stays opaque in `extra_args.vllm_tito` apart from the routing
 //! controls Dynamo projects, including multimodal KV routing hashes, and its
-//! `content_parts`, which become the worker's regular multimodal input. The
-//! unary response is assembled from the worker's typed outputs. Streaming and
-//! migration are not supported yet.
+//! `content_parts`, which become the worker's regular multimodal input. Inline
+//! images in `content_parts` are routed with the chat preprocessor's exact
+//! image routing when the frontend provides it. The unary response is
+//! assembled from the worker's typed outputs. Streaming and migration are not
+//! supported yet.
 
 use axum::http::StatusCode;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
@@ -23,7 +25,8 @@ use dynamo_frontend_protocols::worker::preprocessor::{
     MmRoutingInfo, MultimodalData, MultimodalDataMap, MultimodalItemRef, MultimodalUuidMap,
 };
 use dynamo_generate_format::{
-    Bound, ClientError, ClientRequest, GenerateExchange, GenerateFormat, Opened, Worker,
+    Bound, ClientError, ClientRequest, GenerateExchange, GenerateFormat, ImageRoutingProjection,
+    Opened, Worker,
 };
 use dynamo_model_card::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY;
 
@@ -359,9 +362,10 @@ impl ContentMedia {
         let mut uuids = MultimodalUuidMap::new();
         let mut order = Vec::with_capacity(parts.len());
         for part in parts {
-            let uuid = part
-                .uuid
-                .or_else(|| part.url.as_deref().and_then(data_url_identity));
+            let uuid = part.uuid.or_else(|| {
+                let url = part.url.as_deref()?;
+                data_url_identity(url)
+            });
             let slots = data.entry(part.kind.clone()).or_default();
             order.push(MultimodalItemRef {
                 modality: part.kind.clone(),
@@ -383,10 +387,42 @@ impl ContentMedia {
     }
 }
 
-/// Content-addressed identity of an inline `data:` URL. Identical payloads
-/// share vLLM's processor, encoder, and prefix caches across turns, and the
-/// worker skips hashing decoded pixels. A remote URL can change content, so
-/// vLLM keeps hashing those.
+/// Exact KV routing for `content_parts` that are all inline images without a
+/// client uuid, the requests the chat path routes exactly too. The worker
+/// publishes a remote URL's or a client uuid's identity in a form its KV
+/// events cannot carry, so those requests keep token-only routing.
+fn content_parts_image_routing(
+    token_ids: &[u32],
+    parts: &[GenerateContentPart],
+    worker: &Worker<'_>,
+) -> Option<ImageRoutingProjection> {
+    let image_routing = worker.image_routing?;
+    if parts.is_empty() || worker.kv_cache_block_size == 0 {
+        return None;
+    }
+    let mut data_urls = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part.url.as_deref() {
+            Some(url)
+                if part.kind == "image_url" && part.uuid.is_none() && url.starts_with("data:") =>
+            {
+                data_urls.push(url)
+            }
+            _ => {
+                tracing::debug!(
+                    target: "mm_routing",
+                    kind = part.kind,
+                    "content_parts other than inline images without a uuid use token-only routing"
+                );
+                return None;
+            }
+        }
+    }
+    image_routing.project(token_ids, &data_urls)
+}
+
+/// Content-addressed identity for inline media. Remote URLs may change,
+/// so the worker hashes their decoded content.
 fn data_url_identity(url: &str) -> Option<String> {
     url.starts_with("data:").then(|| {
         format!(
@@ -440,7 +476,19 @@ fn preprocessed_from_generate(
     if !content_parts.is_empty() && !worker.supports_content_parts {
         anyhow::bail!("this model's workers do not support content_parts; upgrade them");
     }
-    let media = ContentMedia::new(content_parts)?;
+    // `features` and `content_parts` are mutually exclusive, so at most one
+    // projects.
+    let content_routing = if mm_routing.is_none() && worker.lora_name.is_none() {
+        content_parts_image_routing(&token_ids, &content_parts, worker)
+    } else {
+        None
+    };
+    let mut media = ContentMedia::new(content_parts)?;
+    if content_routing.is_some() {
+        // The worker prefers `multi_modal_uuids` to `extra_args.mm_hashes`,
+        // and its KV events cannot carry the uuid it derives from them.
+        media.uuids = None;
+    }
     request.request_id = Some(request_id.to_string());
     if request.model.is_some() {
         request.model = Some(model.to_string());
@@ -469,7 +517,19 @@ fn preprocessed_from_generate(
             serde_json::to_value(&projection.marked_image_hashes)?,
         );
     }
-    let mm_routing_info = mm_routing.map(|projection| projection.info);
+    if let Some(projection) = &content_routing {
+        extra_args.insert(
+            "mm_hashes".to_string(),
+            projection
+                .mm_hashes
+                .iter()
+                .map(|hash| Value::String(format!("{hash:016x}")))
+                .collect(),
+        );
+    }
+    let mm_routing_info = mm_routing
+        .map(|projection| projection.info)
+        .or(content_routing.map(|projection| projection.info));
     let cache_salt = request.cache_salt;
 
     PreprocessedRequest::builder()

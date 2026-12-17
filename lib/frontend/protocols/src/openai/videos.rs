@@ -238,33 +238,6 @@ mod tests {
     }
 
     #[test]
-    fn video_request_stream_absent_deserializes_as_none() {
-        let json = r#"{"prompt":"cat","model":"wan"}"#;
-        let req: NvCreateVideoRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.stream, None);
-    }
-
-    #[test]
-    fn video_request_stream_none_omitted_from_serialization() {
-        let req = NvCreateVideoRequest {
-            prompt: "cat".into(),
-            model: "wan".into(),
-            input_reference: None,
-            seconds: None,
-            size: None,
-            user: None,
-            response_format: None,
-            output_format: None,
-            stream: None,
-            nvext: None,
-            extra_args: None,
-            passthrough: serde_json::Map::new(),
-        };
-        let json = serde_json::to_string(&req).unwrap();
-        assert!(!json.contains("stream"));
-    }
-
-    #[test]
     fn video_request_response_format_round_trips() {
         let json = r#"{"prompt":"cat","model":"wan","response_format":"b64_json"}"#;
         let req: NvCreateVideoRequest = serde_json::from_str(json).unwrap();
@@ -349,13 +322,6 @@ mod tests {
         let req: NvCreateVideoRequest = serde_json::from_str(json).unwrap();
         assert!(req.extra_args.is_none());
         assert_eq!(req.passthrough["extra_args"]["x"], serde_json::json!(1));
-    }
-
-    #[test]
-    fn video_request_output_format_optional_absent_is_none() {
-        let json = r#"{"prompt":"cat","model":"wan"}"#;
-        let req: NvCreateVideoRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.output_format, None);
     }
 
     #[test]

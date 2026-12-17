@@ -167,6 +167,9 @@ replace the local catalog with the first snapshot after reconnecting.
 - `DYNAMO_STANDARD_V1` uses `kv_block_size` token windows.
 - `DYNAMO_EAGLE_V1` uses `kv_block_size + 1` token windows with a `kv_block_size` stride.
 
+A card whose KV hash lookahead covers more than one token after each block has no query format.
+Pool Relay rejects its query semantics, as it does for a zero block size.
+
 Each format also fixes token and multimodal encoding, request-wide LoRA/cache-namespace salting,
 local block hashing, and rolling sequence hashing. Compute hashes separately for each pool using
 its declared semantics; Prefill and Decode formats can differ. Unknown or unspecified formats
@@ -218,7 +221,7 @@ Entry key: `(namespace, canonical_model_id)`.
 | `present_roles[]` / `missing_roles[]` | Live vs missing typed roles across the namespace. Cleared when `state = UNKNOWN`. |
 | `members[]` | One per participating endpoint: `{endpoint, declared roles, optional pool_id}`. `pool_id` is the **stable** pool link, present only while the pool is materialized; the current generation is resolved through the catalog. |
 | `duplicate_role_endpoints[]` | Typed roles declared by more than one endpoint under this key. Only `PREFILL`/`DECODE` are valid values. An observable fact; any "disaggregation degraded" interpretation is version-dependent consumer policy. |
-| `legacy_fallback_active` | True when any card without a `worker_type` disabled strict gating (readiness = any live worker). |
+| `legacy_fallback_active` | Always false. Kept for wire compatibility: a card without a `worker_type` no longer bypasses readiness gating; it makes the entry `UNAVAILABLE`. |
 | `adapters[]` | Per-LoRA readiness: `{canonical_model_id, state, missing_roles}`. Adapters never appear as top-level entries. |
 
 Validation: at least one member; member roles non-empty; entry/member

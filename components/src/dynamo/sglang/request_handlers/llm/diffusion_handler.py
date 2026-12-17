@@ -109,7 +109,10 @@ class DiffusionWorkerHandler(DecodeWorkerHandler):
             # Process stream output (token-based or text-based)
             if not self.use_sglang_tokenizer:
                 async for out in self._process_token_stream(
-                    async_gen, context, nvtx_stages=nvtx_stages
+                    async_gen,
+                    context,
+                    nvtx_stages=nvtx_stages,
+                    num_choices=sampling_params.get("n") or 1,
                 ):
                     yield out
             else:

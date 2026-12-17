@@ -6,6 +6,10 @@ sidebar-title: Gateway API Inference Extension
 subtitle: Install Gateway API, the Inference Extension, and a compatible Gateway implementation for Dynamo EPP routing.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 <Note>
 Complete this installation only if you plan to use the Gateway API routing topology. The default
 Dynamo Frontend topology works without Gateway API, the Gateway API Inference Extension (GAIE), or

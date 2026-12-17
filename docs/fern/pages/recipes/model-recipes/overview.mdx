@@ -43,6 +43,7 @@ Start with the model, runtime, and hardware you need to run. Model cards follow 
 <input className="dynamo-filter-input" type="radio" id="hardware-h200" name="hardware" />
 <input className="dynamo-filter-input" type="radio" id="hardware-gb200" name="hardware" />
 <input className="dynamo-filter-input" type="radio" id="hardware-gb300" name="hardware" />
+<input className="dynamo-filter-input" type="radio" id="hardware-rtx6000-pro" name="hardware" />
 <input className="dynamo-filter-input" type="radio" id="hardware-b200" name="hardware" />
 <input className="dynamo-filter-input" type="radio" id="hardware-b300" name="hardware" />
 
@@ -90,7 +91,8 @@ Start with the model, runtime, and hardware you need to run. Model cards follow 
 <label className="dynamo-recipe-chip" htmlFor="hardware-b200">B200</label>
 <label className="dynamo-recipe-chip" htmlFor="hardware-b300">B300</label>
 <label className="dynamo-recipe-chip" htmlFor="hardware-gb200">GB200</label>
-<label className="dynamo-recipe-chip" htmlFor="hardware-gb300">GB300</label></div></div>
+<label className="dynamo-recipe-chip" htmlFor="hardware-gb300">GB300</label>
+<label className="dynamo-recipe-chip" htmlFor="hardware-rtx6000-pro">RTX PRO 6000</label></div></div>
 </div>
 
 <div className="dynamo-model-grid" data-recipe-card-grid>
@@ -149,14 +151,23 @@ Start with the model, runtime, and hardware you need to run. Model cards follow 
     <div className="dynamo-model-tags"><span>vLLM</span><span>4x B200 / 8x H200</span><span>Chat + agentic</span></div>
   <a className="dynamo-card-link" href="kimi-k2-6.mdx" aria-label="Open the Kimi-K2.6 recipe">Open recipe</a>
   </div>
-  <div className="dynamo-model-card" data-recipe-card data-provider="deepseek" data-runtime="vllm sglang" data-hardware="b200 gb200 h200" data-technique="aggregated disaggregated kv-routing spec-decoding expert-parallel" data-workload="agentic long-context-reuse" data-targets="vllm-agg-gb200 vllm-disagg-gb200 vllm-agg-b200 vllm-disagg-b200 vllm-agg-h200 vllm-disagg-h200 sglang-agg-gb200 sglang-disagg-gb200">
+  <div className="dynamo-model-card" data-recipe-card data-provider="deepseek" data-runtime="vllm sglang" data-hardware="b200 gb200 gb300 h200" data-technique="aggregated disaggregated kv-routing spec-decoding expert-parallel" data-workload="agentic long-context-reuse" data-targets="vllm-agg-gb200 vllm-disagg-gb200 vllm-agg-b200 vllm-disagg-b200 vllm-agg-h200 vllm-disagg-h200 vllm-disagg-gb300-sidecar sglang-agg-gb200 sglang-disagg-gb200 sglang-disagg-gb300-sidecar">
     <div className="dynamo-model-card-top">
       <img className="dynamo-model-logo" src="../../../assets/img/recipes/providers/deepseek-ai.webp" alt="" />
       <div><h3>DeepSeek-V4.1-Flash</h3><p>DeepSeek</p></div>
     </div>
-    <p className="dynamo-model-summary">vLLM aggregated and 1P1D disaggregated recipes on B200, GB200, and H200, with DSpark and KV-aware routing. B200 and GB200 use sparse-indexer logits; H200 uses CUTLASS MoE. SGLang recipes are available on GB200.</p>
-    <div className="dynamo-model-tags"><span>vLLM · SGLang</span><span>8x B200/GB200 · H200: 16x agg, 8x disagg</span><span>Agentic · up to 1M context</span></div>
+    <p className="dynamo-model-summary">vLLM aggregated and 1P1D disaggregated recipes on B200, GB200, and H200, with DSpark and KV-aware routing. B200 and GB200 use sparse-indexer logits; H200 uses CUTLASS MoE. 30-GPU GB300 recipes run vLLM or SGLang beside the Dynamo sidecar (7 DEP2 prefill + DEP16 decode). SGLang recipes are also available on GB200.</p>
+    <div className="dynamo-model-tags"><span>vLLM · SGLang</span><span>8x B200/GB200 · H200: 16x agg, 8x disagg · 30x GB300</span><span>Agentic · up to 1M context</span></div>
   <a className="dynamo-card-link" href="deepseek-v4-1-flash.mdx" aria-label="Open the DeepSeek-V4.1-Flash recipe">Open recipe</a>
+  </div>
+  <div className="dynamo-model-card" data-recipe-card data-provider="deepseek" data-runtime="vllm" data-hardware="h200 b200 gb300" data-technique="aggregated disaggregated kv-routing session-affinity spec-decoding expert-parallel" data-workload="agentic-coding long-context-reuse" data-targets="agg-h200-agentx disagg-h200-agentx agg-b200-agentx disagg-b200-agentx agg-gb300-agentx disagg-gb300-agentx">
+    <div className="dynamo-model-card-top">
+      <img className="dynamo-model-logo" src="../../../assets/img/recipes/providers/deepseek-ai.webp" alt="" />
+      <div><h3>DeepSeek-V4.1-Flash-1017</h3><p>DeepSeek</p></div>
+    </div>
+    <p className="dynamo-model-summary">vLLM recipes tuned on the AgentX coding-agent trace for H200, B200, and GB300, aggregated or disaggregated, with DSpark speculation, KV-aware routing with session affinity, and 1M context.</p>
+    <div className="dynamo-model-tags"><span>vLLM</span><span>4–28x H200 / B200 / GB300</span><span>Agentic · 1M ctx</span></div>
+  <a className="dynamo-card-link" href="deepseek-v4-1-flash-1017.mdx" aria-label="Open the DeepSeek-V4.1-Flash-1017 recipe">Open recipe</a>
   </div>
   <div className="dynamo-model-card" data-recipe-card data-provider="deepseek" data-runtime="vllm" data-hardware="h200 b200" data-technique="aggregated disaggregated kv-routing expert-parallel mtp" data-workload="agentic" data-targets="disagg-b200-agentic agg-b200-agentic agg-h200-agentic disagg-h200-agentic">
     <div className="dynamo-model-card-top">
@@ -257,13 +268,22 @@ Start with the model, runtime, and hardware you need to run. Model cards follow 
     <div className="dynamo-model-tags"><span>TRT-LLM</span><span>2-8x GPU</span><span>Static ISL-OSL</span></div>
   <a className="dynamo-card-link" href="qwen3-32b-fp8.mdx" aria-label="Open the Qwen3-32B FP8 recipe">Open recipe</a>
   </div>
+  <div className="dynamo-model-card" data-recipe-card data-provider="nvidia" data-runtime="vllm" data-hardware="gb300 rtx6000-pro h100" data-technique="aggregated" data-workload="decision" data-targets="vllm-agg-gb300-nvfp4 vllm-agg-rtx6000-pro-nvfp4 vllm-agg-h100-bf16">
+    <div className="dynamo-model-card-top">
+      <img className="dynamo-model-logo" src="../../../assets/img/recipes/providers/nvidia.webp" alt="" />
+      <div><h3>Nemotron 3.5 Decision 8B</h3><p>NVIDIA</p></div>
+    </div>
+    <p className="dynamo-model-summary">Single-GPU vLLM decision serving with per-request packing: NVFP4 on GB300 or RTX PRO 6000, and BF16 on H100.</p>
+    <div className="dynamo-model-tags"><span>vLLM</span><span>GB300 · RTX PRO 6000 · H100</span><span>Decision scoring</span></div>
+    <a className="dynamo-card-link" href="nemotron-3-5-decision.mdx" aria-label="Open the Nemotron 3.5 Decision 8B recipe">Open recipe</a>
+  </div>
   <div className="dynamo-model-card" data-recipe-card data-provider="nvidia" data-runtime="vllm trtllm" data-hardware="h100 h200 b200 b300 gb200 gb300 vr200" data-technique="aggregated disaggregated kv-routing spec-decoding" data-workload="agentic-coding long-context-reuse" data-targets="vllm-agg-h100 vllm-disagg-h100 vllm-agg-h200 vllm-disagg-h200 vllm-agg-b200 vllm-disagg-b200 vllm-agg-b200-certified vllm-disagg-b200-certified vllm-agg-gb200 vllm-disagg-gb200 vllm-agg-b300 vllm-disagg-b300 vllm-agg-gb300 vllm-disagg-gb300 vllm-agg-vr200 vllm-disagg-vr200 trtllm-agg-b200 trtllm-disagg-b200">
     <div className="dynamo-model-card-top">
       <img className="dynamo-model-logo" src="../../../assets/img/recipes/providers/nvidia.webp" alt="" />
       <div><h3>Nemotron 3.5 Super VL</h3><p>NVIDIA</p></div>
     </div>
     <p className="dynamo-model-summary">1M context, MTP, KV offloading and session affinity on Hopper, Blackwell, and Rubin.</p>
-    <div className="dynamo-model-tags"><span>vLLM + TensorRT-LLM</span><span>Hopper + Blackwell + Rubin</span><span>Experimental</span></div>
+    <div className="dynamo-model-tags"><span>vLLM + TensorRT-LLM</span><span>Hopper + Blackwell + Rubin</span></div>
     <a className="dynamo-card-link" href="nemotron-3-5-super-vl-120b-a12b.mdx" aria-label="Open the Nemotron 3.5 Super VL recipe">Open recipe</a>
   </div>
   <div className="dynamo-model-card" data-recipe-card data-provider="nvidia" data-runtime="trtllm vllm" data-hardware="h100 h200 b200 gb200" data-technique="aggregated disaggregated kv-routing spec-decoding" data-workload="agentic-coding long-context-reuse" data-targets="vllm-agg-h100-dspark vllm-agg-h100-dspark-kv-router vllm-agg-h100-dflash vllm-agg-h100-mtp vllm-agg-h200-dspark vllm-agg-h200-dspark-kv-router vllm-agg-h200-dflash vllm-agg-h200-mtp vllm-disagg-h100-dflash vllm-disagg-h100-dspark vllm-disagg-h200-dflash vllm-disagg-h200-dspark trtllm-agg-h100-mtp trtllm-agg-h200-mtp vllm-agg-b200-dspark-bf16 vllm-agg-b200-dspark-kv-router-bf16 vllm-agg-b200-mtp-bf16 vllm-agg-gb200-dspark-bf16 vllm-agg-gb200-mtp-bf16 vllm-disagg-b200-dspark-bf16 vllm-disagg-gb200-dflash-bf16 vllm-disagg-gb200-dspark-bf16 trtllm-agg-b200-bf16 trtllm-agg-b200-mtp-bf16 trtllm-agg-gb200-bf16 trtllm-agg-gb200-mtp-bf16">

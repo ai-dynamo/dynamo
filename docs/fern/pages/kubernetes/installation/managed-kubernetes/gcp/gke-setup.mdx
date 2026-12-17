@@ -4,6 +4,10 @@
 title: Google Kubernetes Engine (GKE)
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 ## Pre-requisites
 
 <Steps toc={true}>

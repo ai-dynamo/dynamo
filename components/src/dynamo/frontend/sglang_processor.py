@@ -24,6 +24,8 @@ except ImportError:  # Optional: only `--tokenizer fastokens` needs it.
     fastokens = None
 
 from dynamo._internal import ModelDeploymentCard
+from dynamo.common.constants import SGLANG_EBNF_FULL_ASSISTANT_CAPABILITY
+from dynamo.common.http.url_validator import max_data_url_bytes
 from dynamo.common.multimodal.cache_uuid import reject_unsupported_multimodal_uuids
 from dynamo.common.utils.input_params import resolve_thinking_token_budget
 from dynamo.frontend.frontend_args import FrontendConfig
@@ -53,6 +55,7 @@ from .sglang_prepost import (
     create_parsers,
     detect_force_reasoning_from_template,
     preprocess_chat_request,
+    resolve_responses_template,
     resolve_skip_special_tokens,
 )
 from .sglang_prompt_renderer import (
@@ -129,6 +132,44 @@ def _request_logprobs_count(request: dict[str, Any]) -> int | None:
     if isinstance(logprobs, int) and not isinstance(logprobs, bool):
         return logprobs
     return None
+
+
+def _normalize_inline_audio(request: dict[str, Any]) -> dict[str, Any]:
+    """Give the SGLang template renderer and media extractor the same audio URL."""
+    messages = request.get("messages", [])
+    normalized = None
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        parts = None
+        for position, part in enumerate(content):
+            if not isinstance(part, dict) or part.get("type") != "input_audio":
+                continue
+            audio = part.get("input_audio")
+            if not isinstance(audio, dict) or audio.get("format") not in ("wav", "mp3"):
+                raise InvalidArgument("input_audio requires wav or mp3 format")
+            data = audio.get("data")
+            if not isinstance(data, str) or not data or not data.isascii():
+                raise InvalidArgument("input_audio requires nonempty base64 data")
+            mime = "audio/wav" if audio["format"] == "wav" else "audio/mpeg"
+            prefix = f"data:{mime};base64,"
+            if len(prefix) + len(data) > max_data_url_bytes():
+                raise InvalidArgument("input_audio exceeds DYN_MM_MAX_DATA_URL_MB")
+            if parts is None:
+                parts = content.copy()
+            converted = part.copy()
+            del converted["input_audio"]
+            converted["type"] = "audio_url"
+            converted["audio_url"] = {"url": prefix + data}
+            parts[position] = converted
+        if parts is not None:
+            if normalized is None:
+                normalized = messages.copy()
+            normalized[index] = {**message, "content": parts}
+    return request if normalized is None else {**request, "messages": normalized}
 
 
 def _normalize_eos_token_ids(value: Any) -> list[int]:
@@ -354,6 +395,7 @@ _w_default_thinking_mode: str | None = None
 _w_structural_tag_mode: str = "off"
 _w_structural_tag_scope: str = "auto"
 _w_structural_tag_schema: str = "auto"
+_w_full_assistant_ebnf_supported: bool = False
 _w_prompt_renderer: PromptRenderer | None = None
 
 
@@ -407,11 +449,13 @@ def _init_worker(
     structural_tag_mode: str = "off",
     structural_tag_scope: str = "auto",
     structural_tag_schema: str = "auto",
+    full_assistant_ebnf_supported: bool = False,
     isolate_tool_call_markers: bool = False,
     tokenizer_backend: str = "huggingface",
     tokenizer_fallback: bool = True,
 ) -> None:
     """Initialize a worker process with its own tokenizer."""
+    global _w_full_assistant_ebnf_supported
     global _w_tokenizer, _w_tool_call_parser_name, _w_reasoning_parser_name
     global _w_exclude_tools_when_tool_choice_none, _w_template_force_reasoning
     global _w_default_thinking_mode, _w_structural_tag_mode
@@ -429,6 +473,7 @@ def _init_worker(
     _w_structural_tag_mode = structural_tag_mode
     _w_structural_tag_scope = structural_tag_scope
     _w_structural_tag_schema = structural_tag_schema
+    _w_full_assistant_ebnf_supported = full_assistant_ebnf_supported
     _w_prompt_renderer = build_prompt_renderer(
         _w_tokenizer,
         model_path=model_path,
@@ -457,6 +502,7 @@ def _preprocess_worker(
         structural_tag_scope=_w_structural_tag_scope,
         structural_tag_schema=_w_structural_tag_schema,
         prompt_renderer=_w_prompt_renderer,
+        full_assistant_ebnf_supported=_w_full_assistant_ebnf_supported,
     )
 
     n = request.get("n", 1)
@@ -514,7 +560,9 @@ def _build_dynamo_preproc(
     """
     thinking_token_budget = resolve_thinking_token_budget(request)
     require_reasoning = require_reasoning or (
-        thinking_token_budget is not None and force_reasoning
+        thinking_token_budget is not None
+        and force_reasoning
+        and not (guided_decoding or {}).get("ebnf_full_assistant", False)
     )
     max_tokens = request.get("max_completion_tokens") or request.get("max_tokens")
 
@@ -618,6 +666,7 @@ class SglangProcessor:
         structural_tag_scope: str = "auto",
         structural_tag_schema: str = "auto",
         prompt_renderer: PromptRenderer | None = None,
+        full_assistant_ebnf_supported: bool = False,
     ):
         self.tokenizer = tokenizer
         # Detect force_reasoning once from the chat template, matching
@@ -645,6 +694,7 @@ class SglangProcessor:
         self.structural_tag_mode = structural_tag_mode
         self.structural_tag_scope = structural_tag_scope
         self.structural_tag_schema = structural_tag_schema
+        self.full_assistant_ebnf_supported = full_assistant_ebnf_supported
         self.prompt_renderer = prompt_renderer
         self.deepseek_spec = (
             prompt_renderer.recipe_spec
@@ -663,6 +713,7 @@ class SglangProcessor:
         self, request: dict[str, Any], context: Any | None = None
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Main entry point: preprocess, route, post-process a chat request."""
+        request = _normalize_inline_audio(request)
         if request.get("responses_native_tools") and not (
             self.exclude_tools_when_tool_choice_none
             and request.get("tool_choice") == "none"
@@ -670,11 +721,7 @@ class SglangProcessor:
             # Inline and pool postprocessing must use the same tool identities
             # as the prompt, including when parsers are recreated in the parent.
             request = responses_tools_request(
-                request,
-                self.tokenizer.get_chat_template(
-                    chat_template=request.get("chat_template"),
-                    tools=request.get("tools"),
-                ),
+                request, resolve_responses_template(self.tokenizer, request)
             )
         if self.debug_perf:
             active = enter_generator()
@@ -757,6 +804,12 @@ class SglangProcessor:
             skip_special_tokens=request.get("skip_special_tokens"),
             stop_token_ids=set(_request_stop_token_ids(request)),
             recipe_parser=recipe_parser,
+            native_glm_stream=(
+                request.get("stream", False)
+                if self.tool_call_parser_name == "glm47"
+                and self.reasoning_parser_name in (None, "glm45")
+                else None
+            ),
         )
 
     async def _generator_inner(
@@ -781,6 +834,7 @@ class SglangProcessor:
                 structural_tag_scope=self.structural_tag_scope,
                 structural_tag_schema=self.structural_tag_schema,
                 prompt_renderer=self.prompt_renderer,
+                full_assistant_ebnf_supported=self.full_assistant_ebnf_supported,
             )
 
             if self.debug_perf:
@@ -950,7 +1004,7 @@ class SglangProcessor:
                 stop_reason: Any | None,
                 stop_terminated: bool,
                 aborted: bool = False,
-            ) -> dict[str, Any]:
+            ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
                 nonlocal pending_token_ids
                 nonlocal pending_log_probs
                 nonlocal pending_top_logprobs
@@ -977,7 +1031,23 @@ class SglangProcessor:
                 if self.debug_perf:
                     t_pp0 = time.monotonic()
 
-                choice = post.process_output(mapped_response)
+                output = post.process_output(mapped_response)
+                prefixes = []
+                if isinstance(output, list):
+                    # The last step accounts for the whole batch. Earlier
+                    # steps carry only the ordered deltas from that batch.
+                    for earlier in output[:-1]:
+                        prefix: dict[str, Any] = {
+                            "_dynamo_parsed": True,
+                            "index": 0,
+                            "delta": earlier["delta"],
+                        }
+                        if include_completion_ids:
+                            prefix["completion_token_ids"] = []
+                        prefixes.append(prefix)
+                    choice = output[-1] if output else None
+                else:
+                    choice = output
                 # Tokens after a stop the processor matched are not reported. The
                 # token that completes the stop is.
                 dropped = post.post_stop_token_count() if post.locally_finished else 0
@@ -1058,7 +1128,7 @@ class SglangProcessor:
                 pending_top_logprobs = None
                 engine_report = {}
                 first_chunk = False
-                return step
+                return prefixes, step
 
             async for dynamo_response in dynamo_stream:
                 if dynamo_response.is_error():
@@ -1142,12 +1212,14 @@ class SglangProcessor:
                         top_logprobs is not None,
                     )
                     if pending_logprob_shape != chunk_logprob_shape:
-                        step = flush_pending(
+                        prefixes, step = flush_pending(
                             finish_reason=None,
                             raw_finish_reason=None,
                             stop_reason=None,
                             stop_terminated=False,
                         )
+                        for prefix in prefixes:
+                            yield prefix
                         if post.locally_finished:
                             # This frame's tokens follow the stop and are dropped,
                             # so its report goes on the choice's last step.
@@ -1184,13 +1256,15 @@ class SglangProcessor:
                     1 if first_chunk or post.has_pending_stop_text else stream_interval
                 )
                 if finish_reason or len(pending_token_ids) >= flush_threshold:
-                    step = flush_pending(
+                    prefixes, step = flush_pending(
                         finish_reason=finish_reason,
                         raw_finish_reason=raw_finish_reason,
                         stop_reason=stop_reason,
                         stop_terminated=stop_terminated,
                         aborted=aborted,
                     )
+                    for prefix in prefixes:
+                        yield prefix
                     if (
                         post.locally_finished
                         and prompt_logprobs.needs_payload
@@ -1305,12 +1379,18 @@ class SglangEngineFactory:
             self.reasoning_parser_name
             or _runtime_config_parser_name(mdc, "reasoning_parser")
         )
-        default_thinking_mode = runtime_default_thinking_mode(mdc.runtime_config())
+        runtime_config = mdc.runtime_config()
+        default_thinking_mode = runtime_default_thinking_mode(runtime_config)
         (
             structural_tag_mode,
             structural_tag_scope,
             structural_tag_schema,
-        ) = runtime_structural_tag_options(mdc.runtime_config())
+        ) = runtime_structural_tag_options(runtime_config)
+        runtime_data = runtime_config.get("runtime_data")
+        full_assistant_ebnf_supported = (
+            isinstance(runtime_data, dict)
+            and runtime_data.get(SGLANG_EBNF_FULL_ASSISTANT_CAPABILITY) is True
+        )
 
         if tool_call_parser_name:
             logger.info("SGLang tool call parser: %s", tool_call_parser_name)
@@ -1351,6 +1431,7 @@ class SglangEngineFactory:
                     structural_tag_mode,
                     structural_tag_scope,
                     structural_tag_schema,
+                    full_assistant_ebnf_supported,
                     self.config.isolate_tool_call_markers,
                     # The main process's result, so workers skip a failed backend.
                     tokenizer_backend,
@@ -1395,6 +1476,7 @@ class SglangEngineFactory:
             structural_tag_scope=structural_tag_scope,
             structural_tag_schema=structural_tag_schema,
             prompt_renderer=prompt_renderer,
+            full_assistant_ebnf_supported=full_assistant_ebnf_supported,
         )
         gen.exclude_tools_when_tool_choice_none = (
             self.config.exclude_tools_when_tool_choice_none

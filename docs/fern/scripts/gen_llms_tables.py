@@ -864,14 +864,23 @@ def render_model_ea_builds(data: dict) -> str:
     return "\n\n".join(parts)
 
 
+def enterprise_version(tag: str) -> tuple[int, int, int]:
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)", tag)
+    if not match:
+        raise TSParseError(f"Invalid enterprise release tag: {tag}")
+    return int(match[1]), int(match[2]), int(match[3])
+
+
 def render_enterprise_artifacts(data: dict) -> str:
     """Mirror of <EnterpriseArtifacts />: the newest release with an enterprise date."""
     release = next(r for r in data["RELEASES"] if r.get("enterprise"))
     tag = release["version"].removeprefix("v")
+    version = enterprise_version(tag)
     line = ".".join(tag.split(".")[:2])
     rows = [
         [a["component"], f"`{a['ref'].replace('{tag}', tag)}`"]
         for a in data["ENTERPRISE_ARTIFACTS"]
+        if "since" not in a or version >= enterprise_version(a["since"])
     ]
     return "\n\n".join(
         [

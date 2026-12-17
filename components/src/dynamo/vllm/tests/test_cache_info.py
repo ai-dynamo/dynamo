@@ -115,6 +115,15 @@ def test_unsupported_cache_geometry_fails_before_publication(field, value):
         recurrent_kv_layout(config, enabled=True)
 
 
+def test_recurrent_kv_layout_accepts_vllm_035_without_mamba_cache_mode():
+    config = _config()
+    delattr(config.cache_config, "mamba_cache_mode")
+    assert recurrent_kv_layout(config, enabled=True).recurrent_groups == [0, 1]
+    config.cache_config.enable_prefix_caching = False
+    with pytest.raises(ValueError, match="Recurrent KV events"):
+        recurrent_kv_layout(config, enabled=True)
+
+
 @pytest.mark.parametrize(
     "field", ["decode_context_parallel_size", "prefill_context_parallel_size"]
 )

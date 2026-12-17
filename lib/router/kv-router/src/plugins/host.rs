@@ -47,7 +47,7 @@ pub use crate::plugins::worker_selection::config::{
 };
 
 // Running a resolved worker-selection policy.
-pub use dynamo_worker_selection::host::WorkerSelectionPolicyHostExt;
+pub use dynamo_worker_selection::host::{SoftmaxPickerHostExt, WorkerSelectionPolicyHostExt};
 pub use dynamo_worker_selection::{
     HostedSelectionRequest, HostedWorkerPicker, SelectionFailure, SelectionTraceSpec,
 };

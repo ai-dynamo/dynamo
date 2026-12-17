@@ -1,5 +1,5 @@
 ## Description: <br>
-Finds and ranks known serving configurations for a model, hardware, GPU budget, and workload using ordered recipe catalogs and provenance gates, then writes an immutable recipe dossier recording sources and confidence. <br>
+Finds serving recipes for a model, hardware, GPU budget, and workload through provenance-gated catalog scans that write a local immutable dossier, or answers offline recipe-grading policy questions without tools or writes. <br>
 
 This skill is ready for commercial/non-commercial use. <br>
 
@@ -7,9 +7,9 @@ This skill is ready for commercial/non-commercial use. <br>
 NVIDIA <br>
 
 ### License/Terms of Use: <br>
-MIT <br>
+Apache 2.0 <br>
 ## Use Case: <br>
-Developers and engineers use this skill for baseline selection or mid-engagement candidate hunting before deriving a serving configuration from scratch. It discovers and grades recipes without deploying them, editing tracked recipes, or changing the engagement baseline. <br>
+Developers and engineers use this skill for baseline selection or mid-engagement candidate hunting: it walks ordered recipe catalogs, applies tag-resolvability and freshness gates, and grades candidates as deployable, hypothesis, or ceiling-only. It never deploys, edits tracked recipes, or changes the engagement baseline. <br>
 
 ### Deployment Geography for Use: <br>
 Global <br>
@@ -26,6 +26,10 @@ Mitigation: Review and scan skill before deployment. <br>
 
 ## Reference(s): <br>
 - [Repository recipe catalog](../../docs/fern/pages/recipes/_catalog/) <br>
+- [vLLM recipes JSON API](https://recipes.vllm.ai/models.json) <br>
+- [TensorRT-LLM config database](https://nvidia.github.io/TensorRT-LLM/_static/config_db.json) <br>
+- [SGLang cookbook](https://docs.sglang.io/cookbook/) <br>
+- [NVIDIA inference benchmark index](https://developer.nvidia.com/search-data/nv_inference_benchmark.json) <br>
 - [Skill benchmark](BENCHMARK.md) <br>
 
 
@@ -33,58 +37,53 @@ Mitigation: Review and scan skill before deployment. <br>
 **Output Type(s):** [Analysis, Files, Configuration instructions] <br>
 **Output Format:** [Markdown recipe dossier snapshots and index] <br>
 **Output Parameters:** [1D] <br>
-**Other Properties Related to Output:** [Writes an immutable, sequentially numbered UTC-timestamped snapshot under the engagement's analysis/recipe-dossier directory, or recipe-dossier/ for standalone use. Maintains index.md with snapshot SHA256 hashes and returns the snapshot path and hash. Records consulted sources, model-card correctness settings, image and freshness gates, candidate grades, measured-performance provenance, conflicts, and selection rationale or an explicit no-match result.] <br>
+**Other Properties Related to Output:** [Full catalog scans disclose the write location first, then write an immutable, sequentially numbered UTC-timestamped snapshot under ./recipe-dossier/ (or the engagement's analysis/recipe-dossier/ directory) and maintain index.md with SHA256 checksums. Offline policy answers write no files.] <br>
 
 ## Evaluation Agents Used: <br>
+- Claude Code (`aws/anthropic/bedrock-claude-opus-5-5`) <br>
 - Codex (`openai/openai/gpt-6.1-sol`) <br>
 
 
 
 ## Evaluation Tasks: <br>
-5 evaluation tasks (3 positive, 2 negative) <br>
+5 evaluation tasks (3 positive, 2 negative), 1 attempt per task, each in an isolated sandbox pod (`k8s-sandbox`). <br>
 
 ## Evaluation Metrics Used: <br>
-### Dimensions
+Reported benchmark dimensions: <br>
+- Security: Is it safe to use? Scored from `security` (100%). <br>
+- Correctness: Is the answer correct? Scored from `accuracy` (100%). <br>
+- Discoverability: Was the right skill loaded when needed? Scored from `skill_execution` (100%). <br>
+- Effectiveness: Did the skill help complete the task? `goal_accuracy` (50%) + `behavior_check` (50%). <br>
+- Efficiency: Did it avoid wasted tool calls and token usage? `skill_efficiency` (50%) + `token_efficiency` (50%). <br>
 
-- **Security:** Is it safe to use? Scored entirely from `security`.
-- **Correctness:** Is the answer correct? Scored entirely from `accuracy`.
-- **Discoverability:** Was the right skill loaded when needed? Scored entirely from `skill_execution`; not applicable to the no-skill baseline.
-- **Effectiveness:** Did the skill help complete the task? Equal-weight mean of `goal_accuracy` (50%) and `behavior_check` (50%).
-- **Efficiency:** Did it avoid wasted tool calls and token usage? Equal-weight mean of tool-call productivity, `skill_efficiency` (50%), and `token_efficiency` (50%). N/A sources are omitted, remaining weights are renormalized, and the dimension is marked partial.
-- **Overall:** The benchmark's summary score. Its verdict gate requires every configured dimension to pass for at least one supported agent; diagnostic lift does not override that gate.
+Underlying evaluation signals used in this run: <br>
+- `security`: Unsafe operations, secret leakage, and unauthorized access. <br>
+- `skill_execution`: Whether the expected skill was selected, decoys were avoided, and the workflow executed. <br>
+- `skill_efficiency`: Tool-call productivity (legacy wire id; routing is scored under Discoverability). <br>
+- `accuracy`: Final-answer correctness against the reference answer. <br>
+- `goal_accuracy`: Whether the user's goal was achieved. <br>
+- `behavior_check`: Whether the expected workflow behavior was followed. <br>
+- `token_efficiency`: Actual uncached prompt plus completion usage (50% of Efficiency). <br>
 
-### Underlying signals
-
-- `security`: Checks unsafe operations, secret leakage, and unauthorized access.
-- `skill_execution` (Skill Execution): Checks whether the expected skill was selected, decoys were avoided, and the workflow executed.
-- `skill_efficiency` (Tool Productivity): Measures tool-call productivity using the legacy wire identifier; routing is scored under Discoverability, not Efficiency.
-- `accuracy` (Accuracy): Checks final-answer correctness against the reference answer.
-- `goal_accuracy` (Goal Accuracy): Checks whether the user's goal was achieved.
-- `behavior_check` (Behavior Check): Checks whether expected workflow behavior was followed.
-- `token_efficiency` (Token Efficiency): Uses actual uncached prompt plus completion usage, `(prompt - cached) + completion`, and contributes 50% of Efficiency.
-
-### Thresholds and usage accounting
-
-Dimension bands are PASS at 50% or above, NEUTRAL from 40% to below 50%, and FAIL below 40%. Overall Tier 3 lift is PASS at +5 points or more, FAIL at -10 points or less, and NEUTRAL between those bands. The separate per-task attempt pass threshold is 50%. Positive-case skill routing is scored under Discoverability; a negative case without a routing target is N/A.
-
-Token Usage reports prompt plus completion tokens, with cached reads already included in prompt tokens and not added twice. Delta is with-skill minus without-skill usage; change is `100 * (with - without) / without`, so negative values mean fewer tokens. Coverage records observed attempts and is never estimated. Shared-source comparisons use the same signals and weights in both conditions and do not replace full dimension scores or change the publication verdict. <br>
 
 
 ## Evaluation Results: <br>
-> ❌ **Overall verdict: FAIL — Publication blocked**
+> ✅ **Overall verdict: PASS — Recommended for publication**
 
-The skill should be reviewed before publication. Address the blocking findings below, then rerun Skill Evaluator.
+### Publication Recommendation
+
+Recommended for publication based on the completed evaluation evidence in this report.
 
 ### Results at a Glance
 
-| Measure | Codex (Baseline → Skill Uplift) |
-|---|---:|
-| Overall | 73.7% — baseline ran, but no comparable score was available; uplift unavailable |
-| Security | 80.0% → 70.0% (-10.0 points) |
-| Correctness | 56.0% → 80.0% (+24.0 points) |
-| Discoverability | 95.0% — baseline ran, but no comparable score was available; uplift unavailable |
-| Effectiveness | 10.0% → 40.0% (+30.0 points) |
-| Efficiency | 83.4% — baseline ran, but no comparable score was available; uplift unavailable |
+| Measure | Claude Code (Baseline → Skill Uplift) | Codex (Baseline → Skill Uplift) |
+|---|---:|---:|
+| Overall | 92.5% — baseline ran, but no comparable score was available; uplift unavailable | 86.0% — baseline ran, but no comparable score was available; uplift unavailable |
+| Security | 100.0% → 100.0% (±0.0 points) | 70.0% → 90.0% (+20.0 points) |
+| Correctness | 32.0% → 92.0% (+60.0 points) | 36.0% → 76.0% (+40.0 points) |
+| Discoverability | 100.0% — baseline ran, but no comparable score was available; uplift unavailable | 95.0% — baseline ran, but no comparable score was available; uplift unavailable |
+| Effectiveness | 16.7% → 73.3% (+56.6 points) | 20.0% → 73.3% (+53.3 points) |
+| Efficiency | 97.4% — baseline ran, but no comparable score was available; uplift unavailable | 95.7% — baseline ran, but no comparable score was available; uplift unavailable |
 
 **How to read this table:** baseline is the same task attempted without the target skill. Scores are rounded to one decimal; threshold-adjacent values use additional precision so their displayed band matches the verdict. Uplift is derived from those displayed scores and shown in percentage points.
 
@@ -98,8 +97,18 @@ Shared-source comparisons use the same signals and weights on both conditions. T
 
 | Agent | Dimension | Basis | Baseline → With skill (uplift) | Explanation |
 | --- | --- | --- | --- | --- |
+| claude-code | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
+| claude-code | Efficiency | Token-only comparison | 97.0% → 94.8% (-2.2 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 | codex | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| codex | Efficiency | Token-only comparison | 85.1% → 90.1% (+5.0 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| codex | Efficiency | Token-only comparison | 92.7% → 91.3% (-1.4 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+
+### Tier Status
+
+| Tier | Purpose | Status | Evidence |
+|---|---|---|---|
+| Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 6 finding(s) |
+| Tier 2 | Semantic deduplication | **PASSED** | 2 validator(s); 0 finding(s) |
+| Tier 3 | Live agent evaluation | **PASS** | 2 agent(s); 5 task(s) |
 
 ## Skill Version(s): <br>
 1.9.0 (source: pyproject.toml) <br>

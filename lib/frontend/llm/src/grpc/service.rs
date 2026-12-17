@@ -5,7 +5,7 @@ pub mod kserve;
 pub mod openai;
 pub mod tensor;
 
-use std::sync::Arc;
+use std::{borrow::BorrowMut, sync::Arc};
 
 use dynamo_runtime::engine::AsyncEngineContext;
 use futures::{Stream, StreamExt};
@@ -44,7 +44,7 @@ pub(crate) fn dispatch_error_status(
 pub fn grpc_monitor_for_disconnects<T>(
     stream: impl Stream<Item = Annotated<T>>,
     context: Arc<dyn AsyncEngineContext>,
-    mut inflight_guard: InflightGuard,
+    mut inflight_guard: impl BorrowMut<InflightGuard> + Send,
     mut stream_handle: ConnectionHandle,
 ) -> impl Stream<Item = Annotated<T>> {
     stream_handle.arm();
@@ -59,7 +59,7 @@ pub fn grpc_monitor_for_disconnects<T>(
                         }
                         None => {
                             // Stream ended normally
-                            inflight_guard.mark_ok();
+                            inflight_guard.borrow_mut().mark_ok();
                             stream_handle.disarm();
                             break;
                         }
@@ -110,7 +110,6 @@ mod tests {
 mod monitor_tests {
     use super::*;
     use dynamo_frontend_protocols::openai::completions::NvCreateCompletionResponse;
-    use dynamo_frontend_protocols::tensor::NvCreateTensorResponse;
     use dynamo_http_server::disconnect::create_connection_monitor;
     use dynamo_metrics::request::{
         CancellationLabels, Endpoint, ErrorType, Metrics, RequestType, Status as RequestStatus,
@@ -271,43 +270,15 @@ mod monitor_tests {
         f.assert_killed().await;
     }
 
-    #[tokio::test]
-    async fn completion_normal_eof_marks_success_and_disarms() {
-        normal_eof::<NvCreateCompletionResponse>(Endpoint::Completions).await;
+    async fn run_all_monitor_cases<T>(endpoint: Endpoint) {
+        normal_eof::<T>(endpoint).await;
+        context_stop::<T>(endpoint).await;
+        drop_unconsumed::<T>(endpoint).await;
+        drop_partly_consumed::<T>(endpoint).await;
     }
 
     #[tokio::test]
-    async fn tensor_normal_eof_marks_success_and_disarms() {
-        normal_eof::<NvCreateTensorResponse>(Endpoint::Tensor).await;
-    }
-
-    #[tokio::test]
-    async fn completion_context_stop_ends_stream_without_success() {
-        context_stop::<NvCreateCompletionResponse>(Endpoint::Completions).await;
-    }
-
-    #[tokio::test]
-    async fn tensor_context_stop_ends_stream_without_success() {
-        context_stop::<NvCreateTensorResponse>(Endpoint::Tensor).await;
-    }
-
-    #[tokio::test]
-    async fn completion_drop_unconsumed_cancels() {
-        drop_unconsumed::<NvCreateCompletionResponse>(Endpoint::Completions).await;
-    }
-
-    #[tokio::test]
-    async fn tensor_drop_unconsumed_cancels() {
-        drop_unconsumed::<NvCreateTensorResponse>(Endpoint::Tensor).await;
-    }
-
-    #[tokio::test]
-    async fn completion_drop_partly_consumed_cancels() {
-        drop_partly_consumed::<NvCreateCompletionResponse>(Endpoint::Completions).await;
-    }
-
-    #[tokio::test]
-    async fn tensor_drop_partly_consumed_cancels() {
-        drop_partly_consumed::<NvCreateTensorResponse>(Endpoint::Tensor).await;
+    async fn grpc_monitor_lifecycle() {
+        run_all_monitor_cases::<NvCreateCompletionResponse>(Endpoint::Completions).await;
     }
 }

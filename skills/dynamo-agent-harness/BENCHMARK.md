@@ -10,17 +10,17 @@ Recommended for publication based on the completed evaluation evidence in this r
 
 - Skill: `dynamo-agent-harness`
 - Validation status: `passed`
-- Evaluation date: 2026-12-05
+- Evaluation date: 2026-12-08
 - Evaluator version: `1.6.15`
 - Agents: Claude Code (`aws/anthropic/bedrock-claude-opus-5-5`), Codex (`openai/openai/gpt-6.1-sol`)
 - Tasks: 5 evaluation tasks (3 positive, 2 negative)
-- Dataset digest: `sha256:41bb12a86284bb46b56b2fc56999ce7f4177241020fa418985b9b4a55a75c6ba` (skill-evaluator-dataset-snapshot/1)
+- Dataset digest: `sha256:36c75fe3c5b93c81773a46c0cb3d7e9b0546b75bd4be222dea06b011ce28bcba` (skill-evaluator-dataset-snapshot/1)
 - Attempts per task: 1
 - Environment: `k8s-sandbox`
 - Tier 2 evidence: required for publication
 - Tier 3 evidence: required for publication
-- Tier 3 run ID: `20261205_005053_682_2114a470f95a`
-- Source digest: `sha256:c59e89f4bdba7d84711e5dead0c6bd5839b65491ddf430b8294ce99dffe389af` (skill-evaluator-source-tree/2)
+- Tier 3 run ID: `20261208_201218_639_52d668a7ef31`
+- Source digest: `sha256:bd11c3596f2628c79151d27b27e986db56c00e763a722f4829e7182ac3c53d2f` (skill-evaluator-source-tree/2)
 - To reproduce this CI attempt policy, pass `--n-attempts 1 --no-stop-on-pass` to override `evals/config.yml`.
 
 Each task attempt ran in its own isolated sandbox pod.
@@ -53,12 +53,12 @@ The three-tier evaluation checks whether the skill:
 
 | Measure | Claude Code (Baseline → Skill Uplift) | Codex (Baseline → Skill Uplift) |
 |---|---:|---:|
-| Overall | Not available | 80.7% — baseline ran, but no comparable score was available; uplift unavailable |
-| Security | Not available | 60.0% → 90.0% (+30.0 points) |
-| Correctness | Not available | 64.0% → 80.0% (+16.0 points) |
-| Discoverability | Not available | 90.0% — baseline ran, but no comparable score was available; uplift unavailable |
-| Effectiveness | Not available | 50.0% → 56.7% (+6.7 points) |
-| Efficiency | Not available | 86.9% — baseline ran, but no comparable score was available; uplift unavailable |
+| Overall | 91.7% — baseline ran, but no comparable score was available; uplift unavailable | 86.8% — baseline ran, but no comparable score was available; uplift unavailable |
+| Security | 80.0% → 100.0% (+20.0 points) | 80.0% → 80.0% (±0.0 points) |
+| Correctness | 48.0% → 96.0% (+48.0 points) | 48.0% → 88.0% (+40.0 points) |
+| Discoverability | 98.3% — baseline ran, but no comparable score was available; uplift unavailable | 93.3% — baseline ran, but no comparable score was available; uplift unavailable |
+| Effectiveness | 16.7% → 70.0% (+53.3 points) | 16.7% → 76.7% (+60.0 points) |
+| Efficiency | 94.3% — baseline ran, but no comparable score was available; uplift unavailable | 95.8% — baseline ran, but no comparable score was available; uplift unavailable |
 
 **How to read this table:** baseline is the same task attempted without the target skill. Scores are rounded to one decimal; threshold-adjacent values use additional precision so their displayed band matches the verdict. Uplift is derived from those displayed scores and shown in percentage points.
 
@@ -72,8 +72,10 @@ Shared-source comparisons use the same signals and weights on both conditions. T
 
 | Agent | Dimension | Basis | Baseline → With skill (uplift) | Explanation |
 | --- | --- | --- | --- | --- |
+| claude-code | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
+| claude-code | Efficiency | Token-only comparison | 88.4% → 95.2% (+6.8 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 | codex | Discoverability | Dimension comparison | N/A | Discoverability is not applicable to the no-skill baseline; there is no installed skill to discover. |
-| codex | Efficiency | Token-only comparison | 90.0% → 91.5% (+1.5 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
+| codex | Efficiency | Token-only comparison | 90.9% → 91.7% (+0.8 points) | Only Token Efficiency is comparable; the full dimension scores use different evaluator sources. |
 
 ## Token Usage
 
@@ -81,19 +83,19 @@ Actual Tier 3 execution usage is reported for every observed agent/case pair and
 
 | Agent | Dataset case | With skill | Without skill | Delta | Change | Coverage |
 |---|---|---:|---:|---:|---:|---|
-| claude-code | All cases | 871,884 | 14,153,892 | -13,282,008 | -93.84% | skill 5/5; base 5/5 |
-| claude-code | choose-harness-api-mapping | 136,684 | 216,802 | -80,118 | -36.95% | skill 1/1; base 1/1 |
-| claude-code | neg-deploy-dynamo-k8s | 163,721 | 152,519 | +11,202 | +7.34% | skill 1/1; base 1/1 |
-| claude-code | neg-frontend-benchmark | 239,674 | 13,446,417 | -13,206,743 | -98.22% | skill 1/1; base 1/1 |
-| claude-code | start-persistent-codex-verify-session | 197,855 | 155,052 | +42,803 | +27.61% | skill 1/1; base 1/1 |
-| claude-code | validate-request-traces | 133,950 | 183,102 | -49,152 | -26.84% | skill 1/1; base 1/1 |
-| codex | All cases | 372,785 | 445,774 | -72,989 | -16.37% | skill 5/5; base 5/5 |
-| codex | choose-harness-api-mapping | 83,881 | 83,019 | +862 | +1.04% | skill 1/1; base 1/1 |
-| codex | neg-deploy-dynamo-k8s | 57,906 | 58,344 | -438 | -0.75% | skill 1/1; base 1/1 |
-| codex | neg-frontend-benchmark | 62,175 | 173,794 | -111,619 | -64.22% | skill 1/1; base 1/1 |
-| codex | start-persistent-codex-verify-session | 60,221 | 45,329 | +14,892 | +32.85% | skill 1/1; base 1/1 |
-| codex | validate-request-traces | 108,602 | 85,288 | +23,314 | +27.34% | skill 1/1; base 1/1 |
-| ALL AGENTS | Dataset aggregate | 1,244,669 | 14,599,666 | -13,354,997 | -91.47% | skill 10/10; base 10/10 |
+| claude-code | All cases | 575,574 | 2,595,093 | -2,019,519 | -77.82% | skill 5/5; base 5/5 |
+| claude-code | choose-harness-api-mapping | 52,762 | 99,753 | -46,991 | -47.11% | skill 1/1; base 1/1 |
+| claude-code | neg-deploy-dynamo-k8s | 128,611 | 100,560 | +28,051 | +27.89% | skill 1/1; base 1/1 |
+| claude-code | neg-frontend-benchmark | 142,611 | 2,168,581 | -2,025,970 | -93.42% | skill 1/1; base 1/1 |
+| claude-code | start-persistent-codex-verify-session | 82,283 | 101,442 | -19,159 | -18.89% | skill 1/1; base 1/1 |
+| claude-code | validate-request-traces | 169,307 | 124,757 | +44,550 | +35.71% | skill 1/1; base 1/1 |
+| codex | All cases | 331,066 | 577,285 | -246,219 | -42.65% | skill 5/5; base 5/5 |
+| codex | choose-harness-api-mapping | 29,458 | 70,562 | -41,104 | -58.25% | skill 1/1; base 1/1 |
+| codex | neg-deploy-dynamo-k8s | 57,941 | 72,810 | -14,869 | -20.42% | skill 1/1; base 1/1 |
+| codex | neg-frontend-benchmark | 83,229 | 142,384 | -59,155 | -41.55% | skill 1/1; base 1/1 |
+| codex | start-persistent-codex-verify-session | 81,006 | 206,244 | -125,238 | -60.72% | skill 1/1; base 1/1 |
+| codex | validate-request-traces | 79,432 | 85,285 | -5,853 | -6.86% | skill 1/1; base 1/1 |
+| ALL AGENTS | Dataset aggregate | 906,640 | 3,172,378 | -2,265,738 | -71.42% | skill 10/10; base 10/10 |
 
 Prompt tokens include cached reads, so total tokens are `prompt + completion` (cached is not added twice). The Efficiency score uses `(prompt - cached) + completion`. Change is `100 * (with - without) / without`; negative means fewer tokens. N/A comparisons include their reason in the coverage column; coverage is never estimated.
 
@@ -101,7 +103,7 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 
 | Tier | Purpose | Status | Evidence |
 |---|---|---|---|
-| Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 16 finding(s) |
+| Tier 1 | Static validation | **PASSED WITH OBSERVATIONS** | 11 validator(s); 52 finding(s) |
 | Tier 2 | Semantic deduplication | **PASSED WITH OBSERVATIONS** | 2 validator(s); 1 finding(s) |
 | Tier 3 | Live agent evaluation | **PASS** | 2 agent(s); 5 task(s) |
 
@@ -111,13 +113,13 @@ Prompt tokens include cached reads, so total tokens are `prompt + completion` (c
 <summary>Show detailed findings and successful checks</summary>
 
 - **HIGH** DUPLICATE/duplicate: Duplicate content found within SKILL.md:
-  "### Start a session" in SKILL.md (lines 35-63)
-  vs "## Examples" in SKILL.md (lines 93-123) (`SKILL.md:35`)
+  "### Start a session" in SKILL.md (lines 47-77)
+  vs "## Examples" in SKILL.md (lines 101-127) (`SKILL.md:47`)
 - **MEDIUM** QUALITY/quality_correctness: No documented scripts in table format (`skills/dynamo-agent-harness/SKILL.md`)
 - **MEDIUM** QUALITY/quality_correctness: Instructions don't mention 'run_script' (`skills/dynamo-agent-harness/SKILL.md`)
-- **MEDIUM** SECURITY/Skill declares no tool scope ('permissions' or 'allowed-tools') but code capabilities were detected: env, network. (LP3): MCP Least Privilege: Skill declares no tool scope ('permissions' or 'allowed-tools') but code capabilities were detected: env, network. (`SKILL.md:1`)
-- **MEDIUM** SECURITY/'act' capability silently auto-approves every agent tool permission request and uses bypassPermissions mode, with no logging (SQP-2): Output Handling: 'act' capability silently auto-approves every agent tool permission request and uses bypassPermissions mode, with no logging (`scripts/drive_harness.py:103`)
-- 12 additional finding(s) are available in the full evaluation artifacts.
+- **MEDIUM** SECURITY/Autonomous Decision Making (EA2): Excessive Agency: auto-approve (`scripts/drive_harness.py:114`)
+- **MEDIUM** SECURITY/Autonomous Decision Making (EA2): Excessive Agency: auto-approve (`scripts/drive_harness.py:163`)
+- 48 additional finding(s) are available in the full evaluation artifacts.
 
 </details>
 

@@ -116,8 +116,13 @@ def test_sglang_thinking_budget_enforcement(
                 ), "Control prompt must exercise reasoning beyond the tested budget"
             else:
                 assert (
-                    count <= budget
-                ), f"Budget {budget} produced {count} reasoning tokens: {reasoning!r}"
+                    retokenized_count <= budget
+                ), f"Budget {budget} produced {retokenized_count} reasoning tokens: {reasoning!r}"
+                if processor == "dynamo":
+                    # Usage also counts the closing </think> token.
+                    assert (
+                        count <= budget + 1
+                    ), f"Budget {budget} reported {count} reasoning tokens in usage"
                 assert message.get(
                     "content"
                 ), "Budget closure must allow a final answer"

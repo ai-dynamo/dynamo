@@ -432,7 +432,6 @@ fn unsupported_payload_stopping_and_priority_controls_are_rejected() {
         "prompt_embeds",
         "mm_processor_kwargs",
         "multi_modal_uuids",
-        "encoder_result",
     ] {
         let mut request = request();
         let message = match field {
@@ -455,10 +454,6 @@ fn unsupported_payload_stopping_and_priority_controls_are_rejected() {
                 )]));
                 "media uuids"
             }
-            "encoder_result" => {
-                request.encoder_result = Some(json!({}));
-                "encoder_result"
-            }
             _ => unreachable!(),
         };
         assert_invalid(
@@ -474,9 +469,16 @@ fn url(source: &str) -> MultimodalData {
 
 /// One request's media sources, in api.v1's flat list form.
 fn many(sources: &[&str]) -> Option<pb::MediaInput> {
+    items(sources, pb::media_item::Value::Source)
+}
+
+fn items(
+    sources: &[&str],
+    item: impl Fn(String) -> pb::media_item::Value,
+) -> Option<pb::MediaInput> {
     let items = sources.iter().map(|source| pb::OptionalMediaItem {
         item: Some(pb::MediaItem {
-            value: Some(pb::media_item::Value::Source(source.to_string())),
+            value: Some(item(source.to_string())),
         }),
     });
     Some(pb::MediaInput {
@@ -559,21 +561,127 @@ fn unsupported_media_is_refused() {
 }
 
 #[test]
-fn media_io_kwargs_are_refused_only_with_media() {
-    let mut text = request();
-    text.media_io_kwargs = Some(json!({"video": {"fps": 1}}));
-    assert!(build(&text, DisaggregationMode::Aggregated).is_ok());
+fn encode_moves_the_inline_image_buffer() {
+    let uri = String::from("data:image/png;base64,AAAA");
+    let buffer = uri.as_ptr();
+    let source = into_media_source(MultimodalData::RawUrl(uri)).unwrap();
+    assert_eq!(source.as_ptr(), buffer);
+}
 
-    let mut video = text;
-    video.multi_modal_data = Some(HashMap::from([(
-        "video_url".to_string(),
-        vec![url("https://example.com/v.mp4")],
-    )]));
-    let error = build(&video, DisaggregationMode::Aggregated).unwrap_err();
-    assert_eq!(
-        error.public_message(),
-        Some("media_io_kwargs are not supported by SGLang's native Generate RPC")
-    );
+const IMAGE: &str = "https://example.com/a.png";
+const VIDEOS: [&str; 2] = ["https://example.com/v1.mp4", "https://example.com/v2.mp4"];
+
+fn media_request(kwargs: Value) -> PreprocessedRequest {
+    let mut request = request();
+    request.multi_modal_data = Some(HashMap::from([
+        ("image_url".to_string(), vec![url(IMAGE)]),
+        ("video_url".to_string(), VIDEOS.map(url).to_vec()),
+    ]));
+    request.media_io_kwargs = Some(kwargs);
+    request
+}
+
+#[test]
+fn video_sampling_becomes_hints_on_each_video() {
+    for (kwargs, hints) in [
+        (
+            json!({"video": {
+                "fps": 0.5, "num_frames": 8, "min_frames": 4, "max_frames": 16, "max_tokens_per_frame": 64
+            }}),
+            pb::MediaRef {
+                fps: Some(0.5),
+                num_frames: Some(8),
+                min_frames: Some(4),
+                max_frames: Some(16),
+                max_tokens_per_frame: Some(64),
+                ..Default::default()
+            },
+        ),
+        // SGLang refuses these values; the sidecar passes them unchanged.
+        (
+            json!({"video": {"fps": -1, "num_frames": 0, "max_tokens_per_frame": 0}}),
+            pb::MediaRef {
+                fps: Some(-1.0),
+                num_frames: Some(0),
+                max_tokens_per_frame: Some(0),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let mapped = build(
+            &media_request(kwargs.clone()),
+            DisaggregationMode::Aggregated,
+        )
+        .unwrap();
+        let refs = items(&VIDEOS, |url| {
+            pb::media_item::Value::Ref(pb::MediaRef {
+                url,
+                ..hints.clone()
+            })
+        });
+        assert_eq!(mapped.video_data, refs, "{kwargs}");
+        assert_eq!(mapped.image_data, many(&[IMAGE]), "{kwargs}");
+    }
+}
+
+#[test]
+fn media_io_kwargs_without_video_sampling_keep_bare_sources() {
+    for kwargs in [
+        json!({"video": {}}),
+        json!({"image": {}, "audio": {}}),
+        json!({"video": {"fps": null}}),
+        json!({"image": null, "video": null}),
+    ] {
+        let mapped = build(
+            &media_request(kwargs.clone()),
+            DisaggregationMode::Aggregated,
+        )
+        .unwrap();
+        assert_eq!(mapped.video_data, many(&VIDEOS), "{kwargs}");
+        assert_eq!(mapped.image_data, many(&[IMAGE]), "{kwargs}");
+    }
+}
+
+#[test]
+fn video_sampling_leaves_text_and_image_requests_unchanged() {
+    let plain = build(&request(), DisaggregationMode::Aggregated).unwrap();
+    let mut text = request();
+    text.media_io_kwargs = Some(json!({"video": {"fps": "1"}, "vision": {}}));
+    assert_eq!(build(&text, DisaggregationMode::Aggregated).unwrap(), plain);
+
+    let mut image = request();
+    image.multi_modal_data = Some(HashMap::from([("image_url".to_string(), vec![url(IMAGE)])]));
+    image.media_io_kwargs = Some(json!({"video": {"fps": 1}}));
+    let mapped = build(&image, DisaggregationMode::Aggregated).unwrap();
+    assert_eq!(mapped.image_data, many(&[IMAGE]));
+    assert_eq!(mapped.video_data, None);
+}
+
+#[test]
+fn invalid_media_io_kwargs_are_refused_with_the_accepted_format() {
+    for kwargs in [
+        json!({"video": {"strict": true}}),
+        json!({"video": {"num_frames": "8"}}),
+        // Serde alone would read this array as the five fields, in order.
+        json!({"video": [0.5, 8, 4, 16, 64]}),
+        json!({"image": {"limits": 1}}),
+    ] {
+        let error = build(
+            &media_request(kwargs.clone()),
+            DisaggregationMode::Aggregated,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.public_message(),
+            Some(MEDIA_IO_KWARGS_FORMAT),
+            "{kwargs}"
+        );
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument),
+            "{kwargs}"
+        );
+    }
 }
 
 #[test]
@@ -1074,5 +1182,48 @@ fn the_prompt_codec_writes_the_message_prost_writes() {
     assert_eq!(
         encode_prompt_request::<TokenIdsPrompt>(batch.clone()),
         batch.encode_to_vec()
+    );
+}
+
+#[test]
+fn encoder_result_becomes_the_handoff_without_source_media() {
+    let mut req = request();
+    req.token_ids = vec![31, 151655, 32, 151655, 33].into();
+    req.multi_modal_data = Some(HashMap::from([(
+        "image_url".into(),
+        vec![
+            url("https://example.test/a.png"),
+            url("https://example.test/b.png"),
+        ],
+    )]));
+    req.extra_args = Some(json!({"mm_hashes": ["ff", "02"]}));
+    let parts = json!([{"modality": "image", "items": 2}]);
+    req.encoder_result = Some(json!({
+        "encoder_url": "http://e2:30000", "request_id": "public", "token": 0, "parts": parts
+    }));
+
+    let generated = build(&req, DisaggregationMode::Aggregated).unwrap();
+    // One placeholder per item: SGLang expands them from the encoder's layout.
+    assert_eq!(input_ids(&generated), [31, 151655, 32, 151655, 33]);
+    assert!(
+        generated.image_data.is_none()
+            && generated.video_data.is_none()
+            && generated.audio_data.is_none()
+    );
+    assert!(generated.mm_hashes.is_none());
+    // SGLang's handoff schema has no request ID: the rid carries it.
+    assert_eq!(
+        serde_json::from_str::<Value>(generated.encoder_handoff.as_deref().unwrap()).unwrap(),
+        json!({"encoder_url": "http://e2:30000", "parts": parts})
+    );
+
+    req.encoder_result = Some(json!({"encoder_url": "http://e2:30000"}));
+    assert!(build(&req, DisaggregationMode::Aggregated).is_err());
+    req.encoder_result = None;
+    assert!(
+        build(&req, DisaggregationMode::Aggregated)
+            .unwrap()
+            .encoder_handoff
+            .is_none()
     );
 }

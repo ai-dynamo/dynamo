@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import inspect
 import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from vllm.entrypoints.pooling.embed.protocol import EmbeddingCompletionRequest
+from vllm.renderers import TokenizeParams
 from vllm.tokenizers import get_tokenizer
 
 pytestmark = [
@@ -54,7 +56,17 @@ def test_vllm_embedding_tokens_match_dynamo_right_truncation_fixture(case):
         pooler_config=None,
         encoder_config={},
     )
-    tokenization_params = request.build_tok_params(model_config)
+    # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) omit default_tok_params;
+    # remove the 1-arg branch once they ship 0.35.
+    if "default_tok_params" in inspect.signature(request.build_tok_params).parameters:
+        default_tok_params = TokenizeParams(
+            max_total_tokens=case["max_model_len"],
+            do_lower_case=False,
+            add_special_tokens=True,
+        )
+        tokenization_params = request.build_tok_params(model_config, default_tok_params)
+    else:
+        tokenization_params = request.build_tok_params(model_config)
     prompt = tokenization_params.apply_pre_tokenization(
         tokenizer, {"prompt": request.input}
     )
