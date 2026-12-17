@@ -2149,7 +2149,10 @@ class TestGenerateLocally:
             async for _ in handler.generate_locally(request, self._make_context()):
                 pass
 
-        assert str(exc_info.value) == str(error)
+        public_message = str(exc_info.value)
+        assert public_message == "Invalid structured-output constraint"
+        for private in ("/project/", ".cc:", "Stack trace"):
+            assert private not in public_message
         assert exc_info.value.__cause__ is error
         handler._initiate_shutdown.assert_not_awaited()
 

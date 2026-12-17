@@ -88,6 +88,8 @@
 
 #![allow(dead_code)]
 
+pub mod shell_quote;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
