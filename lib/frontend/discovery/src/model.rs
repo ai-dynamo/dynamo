@@ -316,8 +316,14 @@ impl Model {
             .any(|worker_set| worker_set.is_prefill_set())
     }
 
-    /// HTTP routes require their typed engine. Realtime can also use native
-    /// WebSocket frames without implementing Dynamo's realtime event schema.
+    /// Loads the worker sets once and returns the union of the model types they serve.
+    /// The catalog uses this mapping from engines to [`ModelType`] flags for both
+    /// `has_models_of_type` and `served_model_types`.
+    ///
+    /// For HTTP routes, a worker set must pass the corresponding `has_*_engine`
+    /// check for the typed engine. Realtime uses `supports_realtime` because
+    /// native WebSocket frames can also serve the route without implementing
+    /// Dynamo's realtime event schema.
     pub(crate) fn engine_model_types(&self) -> ModelType {
         let mut types = ModelType::empty();
         for worker_set in self.worker_sets.load().values() {
