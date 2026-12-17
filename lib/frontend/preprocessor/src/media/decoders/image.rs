@@ -44,7 +44,6 @@ impl Decoder for ImageDecoder {
             Some(r) => {
                 let mut d = r.clone();
                 d.limits.clone_from(&self.limits);
-                d.enable_libjpeg = self.enable_libjpeg;
                 d.apply_exif_orientation = self.apply_exif_orientation;
                 d
             }
@@ -371,7 +370,6 @@ mod tests {
                 ..Default::default()
             },
             apply_exif_orientation: true,
-            ..Default::default()
         };
         let error = decoder
             .decode(create_encoded_media_data(bytes))
@@ -394,7 +392,6 @@ mod tests {
                 ..Default::default()
             },
             apply_exif_orientation,
-            ..Default::default()
         };
         // Stored 3 wide and 2 tall; turned 2 wide and 3 tall.
         let turned = decoder(2, true)
@@ -611,9 +608,7 @@ mod tests {
         let server_config = ImageDecoder {
             limits: server_limits.clone(),
             apply_exif_orientation: true,
-            ..Default::default()
-        }
-        .with_libjpeg_for_benchmark(false);
+        };
 
         // Runtime config tries to override limits (should be ignored)
         let runtime_limits = ImageDecoderLimits {
@@ -624,8 +619,7 @@ mod tests {
         let runtime_config = ImageDecoder {
             limits: runtime_limits,
             ..Default::default()
-        }
-        .with_libjpeg_for_benchmark(true);
+        };
 
         let merged = server_config.with_runtime(Some(&runtime_config));
 
@@ -633,7 +627,6 @@ mod tests {
         assert_eq!(merged.limits.max_image_width, Some(100));
         assert_eq!(merged.limits.max_image_height, Some(100));
         assert_eq!(merged.limits.max_alloc, Some(1024));
-        assert!(!merged.enable_libjpeg);
         assert!(merged.apply_exif_orientation);
     }
 
