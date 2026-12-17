@@ -180,6 +180,12 @@ impl Drop for PromptMembershipTrie {
 }
 
 impl PromptMembershipTrie {
+    #[cfg(test)]
+    pub(super) fn prepare_sweep(&mut self, first_hash: SequenceHash) -> SharedNode {
+        Arc::get_mut(&mut self.cleanup).unwrap().make_due();
+        self.root.read().children[&first_hash].clone()
+    }
+
     /// Run the stale-child sweep if the throttle interval has elapsed.
     ///
     /// Safe to call from any write path, including replica sync. The sweep is

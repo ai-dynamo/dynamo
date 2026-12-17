@@ -67,6 +67,11 @@ impl CleanupState {
         self.clock_origin.elapsed().as_millis() as u64
     }
 
+    #[cfg(test)]
+    pub(super) fn make_due(&mut self) {
+        self.clock_origin -= std::time::Duration::from_millis(CLEANUP_INTERVAL_MS);
+    }
+
     pub fn try_schedule(&self) -> bool {
         let now_ms = self.elapsed_ms();
         let last_ms = self.last_cleanup_elapsed_ms.load(Ordering::Relaxed);
