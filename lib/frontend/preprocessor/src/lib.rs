@@ -4108,6 +4108,13 @@ impl OpenAIPreprocessor {
                 })
                 .flatten()
         };
+        if self.normalize_tool_call_args {
+            let messages_json = serde_json::to_value(request.messages()).map_err(|error| {
+                invalid_argument_error(format!("Failed to serialize messages: {error}"))
+            })?;
+            crate::prompt::validate_object_only_tool_call_arguments(&messages_json)
+                .map_err(|error| invalid_argument_error(format!("{error:#}")))?;
+        }
         let formatted_prompt = if self.normalize_tool_call_args
             || emulate_continuation
             || rendering.is_some()
@@ -17997,6 +18004,116 @@ mod tests {
             "continue_final_message must not close the last assistant and start a new turn, got {:?}",
             continue_prompt.as_str()
         );
+    }
+
+    #[test]
+    fn apply_template_rejects_non_object_arguments_only_when_normalizing() {
+        use crate::extra_args_media_copy_tests::test_preprocessor;
+        use dynamo_error::http::{
+            ClientErrorAction, find_canonical_error_in_chain, http_action_for_error,
+        };
+
+        const OBJECT_TEMPLATE: &str = "{% for m in messages %}{% for call in m.tool_calls %}{% for k, v in call.function.arguments.items() %}{{ k }}={{ v }};{% endfor %}{% endfor %}{{ m.content }}{% endfor %}";
+        const RAW_TEMPLATE: &str = "{% for m in messages %}{% for call in m.tool_calls %}{{ call.function.arguments }}{% endfor %}{{ m.content }}{% endfor %}";
+
+        for (arguments, expected_object_render) in [
+            (r#"{"query":"hello"}"#, Some("weather?query=hello;checking")),
+            ("", Some("weather?checking")),
+            ("[1, 2, 3]", None),
+            ("42", None),
+            ("not-valid-json{", None),
+        ] {
+            let request: NvCreateChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model": "test-model",
+                    "messages": [
+                        {"role": "user", "content": "weather?"},
+                        {"role": "assistant", "content": "checking", "tool_calls": [{
+                            "id": "call_1", "type": "function",
+                            "function": {"name": "lookup", "arguments": arguments}
+                        }]}
+                    ]
+                }))
+                .unwrap();
+
+            let mut preprocessor = test_preprocessor();
+            preprocessor.formatter = test_prompt_formatter(OBJECT_TEMPLATE);
+            preprocessor.normalize_tool_call_args = true;
+            let result = preprocessor.apply_template(&request);
+            match expected_object_render {
+                Some(expected) => {
+                    let rendered = result.unwrap().unwrap();
+                    assert_eq!(rendered.as_str(), expected, "arguments {arguments:?}");
+                }
+                None => {
+                    let error = result.expect_err("non-object arguments must be rejected");
+                    let canonical = find_canonical_error_in_chain(error.as_ref()).unwrap();
+                    assert!(
+                        matches!(
+                            http_action_for_error(canonical),
+                            ClientErrorAction::Respond { status, .. } if status.as_u16() == 400
+                        ),
+                        "arguments {arguments:?}: {error:#}"
+                    );
+                }
+            }
+
+            if !arguments.starts_with('{') {
+                preprocessor.normalize_tool_call_args = false;
+                preprocessor.formatter = test_prompt_formatter(RAW_TEMPLATE);
+                let rendered = preprocessor
+                    .apply_template(&request)
+                    .unwrap_or_else(|error| {
+                        panic!("raw renderer must accept {arguments:?}: {error:#}")
+                    })
+                    .unwrap()
+                    .as_str()
+                    .to_string();
+                assert!(
+                    rendered.contains(arguments),
+                    "arguments {arguments:?}: {rendered}"
+                );
+            }
+        }
+
+        let whitespace_request: NvCreateChatCompletionRequest =
+            serde_json::from_value(serde_json::json!({
+                "model": "test-model",
+                "messages": [{"role": "assistant", "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "lookup", "arguments": "   "}
+                }]}]
+            }))
+            .unwrap();
+        let mut preprocessor = test_preprocessor();
+        preprocessor.formatter = test_prompt_formatter(RAW_TEMPLATE);
+        preprocessor.normalize_tool_call_args = false;
+        let rendered = preprocessor
+            .apply_template(&whitespace_request)
+            .unwrap()
+            .unwrap();
+        assert!(rendered.as_str().contains("   "));
+
+        let mut preprocessor = test_preprocessor();
+        preprocessor.formatter = test_prompt_formatter(OBJECT_TEMPLATE);
+        preprocessor.normalize_tool_call_args = true;
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "assistant", "content": "prefix", "tool_calls": [{
+                "id": "call_1", "type": "function",
+                "function": {"name": "lookup", "arguments": "{\"query\":\"hello\"}"}
+            }]}],
+            "add_generation_prompt": false,
+            "continue_final_message": true
+        }))
+        .unwrap();
+        let rendered = preprocessor
+            .apply_template(&request)
+            .unwrap()
+            .unwrap()
+            .as_str()
+            .to_string();
+        assert_eq!(rendered, "query=hello;prefix");
     }
 
     #[test]
