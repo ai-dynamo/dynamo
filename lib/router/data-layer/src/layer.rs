@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::snapshot::{MetricColumn, MetricId, ModelLoadRow, PoolSnapshot, WorkerLoadTotals};
+use crate::snapshot::{MetricColumn, MetricId, PoolSnapshot, WorkerLoadTotals};
 use crate::sync::{DataLayerDelta, DataLayerReplicaHandle};
 
 /// Current wall-clock timestamp in milliseconds since the Unix epoch.
@@ -108,27 +108,20 @@ struct MutableState {
     workers_dirty: bool,
     capacities_dirty: bool,
     loads_dirty: bool,
-    resident_dirty: bool,
     kv_used_dirty: bool,
     custom_list_dirty: bool,
 
     workers: Vec<WorkerWithDpRank>,
     capacities: Vec<WorkerCapacity>,
     loads: Option<Vec<WorkerLoadTotals>>,
-    resident_blocks: Option<Vec<Option<u64>>>,
-    cache_owner_blocks: Option<Vec<Option<u64>>>,
     kv_used_blocks: Option<Vec<Option<u64>>>,
     kv_used_ts: Vec<u64>,
     custom_columns: Vec<PendingMetricColumn>,
-    model_load: Option<ModelLoadRow>,
-    model_load_ts: u64,
 
     // Cached published Arcs so unchanged columns are zero-copy reused.
     pub_workers: Arc<[WorkerWithDpRank]>,
     pub_capacities: Arc<[WorkerCapacity]>,
     pub_loads: Option<Arc<[WorkerLoadTotals]>>,
-    pub_resident_blocks: Option<Arc<[Option<u64>]>>,
-    pub_cache_owner_blocks: Option<Arc<[Option<u64>]>>,
     pub_kv_used_blocks: Option<Arc<[Option<u64>]>>,
     pub_custom_metrics: Arc<[Arc<MetricColumn>]>,
 }
@@ -141,24 +134,17 @@ impl MutableState {
             workers_dirty: false,
             capacities_dirty: false,
             loads_dirty: false,
-            resident_dirty: false,
             kv_used_dirty: false,
             custom_list_dirty: false,
             workers: Vec::new(),
             capacities: Vec::new(),
             loads: None,
-            resident_blocks: None,
-            cache_owner_blocks: None,
             kv_used_blocks: None,
             kv_used_ts: Vec::new(),
             custom_columns: Vec::new(),
-            model_load: None,
-            model_load_ts: 0,
             pub_workers: Arc::from([]),
             pub_capacities: Arc::from([]),
             pub_loads: None,
-            pub_resident_blocks: None,
-            pub_cache_owner_blocks: None,
             pub_kv_used_blocks: None,
             pub_custom_metrics: Arc::from([]),
         }
@@ -207,26 +193,6 @@ impl MutableState {
             self.loads = Some(next);
             self.loads_dirty = true;
         }
-        if let Some(old_res) = self.resident_blocks.take() {
-            let mut next = vec![None; self.workers.len()];
-            for (new_idx, w) in self.workers.iter().enumerate() {
-                if let Ok(old_idx) = old_workers.binary_search(w) {
-                    next[new_idx] = old_res[old_idx];
-                }
-            }
-            self.resident_blocks = Some(next);
-            self.resident_dirty = true;
-        }
-        if let Some(old_co) = self.cache_owner_blocks.take() {
-            let mut next = vec![None; self.workers.len()];
-            for (new_idx, w) in self.workers.iter().enumerate() {
-                if let Ok(old_idx) = old_workers.binary_search(w) {
-                    next[new_idx] = old_co[old_idx];
-                }
-            }
-            self.cache_owner_blocks = Some(next);
-            self.resident_dirty = true;
-        }
         if let Some(old_kv) = self.kv_used_blocks.take() {
             let old_ts = std::mem::replace(&mut self.kv_used_ts, vec![0; self.workers.len()]);
             let mut next = vec![None; self.workers.len()];
@@ -270,11 +236,6 @@ impl MutableState {
             self.pub_loads = self.loads.as_deref().map(Arc::from);
             self.loads_dirty = false;
         }
-        if self.resident_dirty {
-            self.pub_resident_blocks = self.resident_blocks.as_deref().map(Arc::from);
-            self.pub_cache_owner_blocks = self.cache_owner_blocks.as_deref().map(Arc::from);
-            self.resident_dirty = false;
-        }
         if self.kv_used_dirty {
             self.pub_kv_used_blocks = self.kv_used_blocks.as_deref().map(Arc::from);
             self.kv_used_dirty = false;
@@ -313,11 +274,8 @@ impl MutableState {
             workers: Arc::clone(&self.pub_workers),
             capacities: Arc::clone(&self.pub_capacities),
             loads: self.pub_loads.clone(),
-            resident_blocks: self.pub_resident_blocks.clone(),
-            cache_owner_blocks: self.pub_cache_owner_blocks.clone(),
             kv_used_blocks: self.pub_kv_used_blocks.clone(),
             custom_metrics: Arc::clone(&self.pub_custom_metrics),
-            model_load: self.model_load,
         }))
     }
 }
@@ -441,34 +399,6 @@ impl DataLayerWriter {
         }
     }
 
-    /// Update per-rank resident block counts from `kv-indexer`.
-    pub fn update_resident_blocks(&self, updates: &[(WorkerWithDpRank, Option<u64>, Option<u64>)]) {
-        let mut st = self.core.state.lock();
-        let len = st.workers.len();
-        if len == 0 {
-            return;
-        }
-        let mut next_res = vec![None; len];
-        let mut next_co = vec![None; len];
-        let mut has_co = false;
-        for &(worker, res, co) in updates {
-            if let Ok(idx) = st.workers.binary_search(&worker) {
-                next_res[idx] = res;
-                next_co[idx] = co;
-                if co.is_some() {
-                    has_co = true;
-                }
-            }
-        }
-        let next_co_opt = has_co.then_some(next_co);
-        if st.resident_blocks.as_ref() != Some(&next_res) || st.cache_owner_blocks != next_co_opt {
-            st.resident_blocks = Some(next_res);
-            st.cache_owner_blocks = next_co_opt;
-            st.resident_dirty = true;
-            st.dirty = true;
-        }
-    }
-
     /// Record engine-reported `kv_used_blocks` for one worker rank (last-writer-wins by timestamp).
     pub fn set_kv_used_blocks(&self, worker: WorkerWithDpRank, blocks: u64, observed_at_ms: u64) {
         let ts = observed_at_ms.max(1);
@@ -525,8 +455,8 @@ impl DataLayerWriter {
         id
     }
 
-    /// Apply a normalized [`crate::ingest::WorkerMetricBatch`] from any transport
-    /// (Prometheus, HTTP JSON, gRPC streaming, or push channel), flushing once when `urgent`.
+    /// Apply a normalized [`crate::ingest::WorkerMetricBatch`] from any [`crate::ingest::WorkerMetricSource`],
+    /// flushing once when `urgent`.
     pub fn ingest_batch(&self, batch: &crate::ingest::WorkerMetricBatch) {
         let ts = batch.observed_at_ms.max(1);
         let mut any_applied = false;
@@ -557,18 +487,6 @@ impl DataLayerWriter {
         }
         if any_applied && batch.urgent {
             self.flush();
-        }
-    }
-
-    /// Update frontend-level model queue gauges.
-    pub fn set_model_load(&self, load: ModelLoadRow, observed_at_ms: u64) {
-        let ts = observed_at_ms.max(1);
-        let applied = self.apply_model_load_local(load, ts);
-        if applied {
-            self.broadcast_delta(&DataLayerDelta::ModelLoad {
-                load,
-                observed_at_ms: ts,
-            });
         }
     }
 
@@ -655,10 +573,6 @@ impl DataLayerWriter {
                 blocks,
                 observed_at_ms,
             } => self.apply_kv_used_blocks_local(worker, blocks, observed_at_ms.max(1)),
-            DataLayerDelta::ModelLoad {
-                load,
-                observed_at_ms,
-            } => self.apply_model_load_local(load, observed_at_ms.max(1)),
         };
         if changed {
             self.flush();
@@ -711,20 +625,6 @@ impl DataLayerWriter {
         col.values[idx] = value;
         col.observed_at_ms[idx] = observed_at_ms;
         col.dirty = true;
-        st.dirty = true;
-        true
-    }
-
-    fn apply_model_load_local(&self, load: ModelLoadRow, observed_at_ms: u64) -> bool {
-        let mut st = self.core.state.lock();
-        if observed_at_ms < st.model_load_ts {
-            return false;
-        }
-        st.model_load_ts = observed_at_ms;
-        if st.model_load == Some(load) {
-            return false;
-        }
-        st.model_load = Some(load);
         st.dirty = true;
         true
     }

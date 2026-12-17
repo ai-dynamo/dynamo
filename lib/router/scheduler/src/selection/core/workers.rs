@@ -378,7 +378,6 @@ impl SelectionCore {
                 });
                 let resident_blocks = track_resident_blocks(&key, inputs, &indexer);
                 let sampler_slots = Arc::clone(&slots);
-                let sampler_resident_blocks = resident_blocks.clone();
                 let scheduler = LocalScheduler::new(
                     slots,
                     workers_rx,
@@ -415,7 +414,6 @@ impl SelectionCore {
                             tokio::time::interval(std::time::Duration::from_millis(100));
                         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         let mut load_buf = Vec::new();
-                        let mut res_buf = Vec::new();
                         loop {
                             tokio::select! {
                                 _ = sampler_cancel.cancelled() => return,
@@ -439,20 +437,6 @@ impl SelectionCore {
                                         }
                                         drop(reader);
                                         sampler_writer.update_loads(&load_buf);
-
-                                        if let Some(ref counts_handle) = sampler_resident_blocks {
-                                            res_buf.clear();
-                                            let counts = counts_handle.load();
-                                            let co = counts.cache_owner_block_counts();
-                                            for &w in snap.workers.iter() {
-                                                res_buf.push((
-                                                    w,
-                                                    counts.get(w),
-                                                    co.as_ref().and_then(|c| c.get(w)),
-                                                ));
-                                            }
-                                            sampler_writer.update_resident_blocks(&res_buf);
-                                        }
                                     }
                                     sampler_writer.flush();
                                 }

@@ -40,13 +40,6 @@ pub struct WorkerLoadTotals {
     pub active_decode_blocks: u64,
 }
 
-/// Frontend-level request queue gauges.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelLoadRow {
-    pub waiting_for_first_token: u64,
-    pub generating: u64,
-}
-
 /// Dense, cache-friendly column for one registered custom engine metric.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MetricColumn {
@@ -84,12 +77,9 @@ pub struct PoolSnapshot {
     pub workers: Arc<[WorkerWithDpRank]>,
     pub capacities: Arc<[WorkerCapacity]>,
     pub loads: Option<Arc<[WorkerLoadTotals]>>,
-    pub resident_blocks: Option<Arc<[Option<u64>]>>,
-    pub cache_owner_blocks: Option<Arc<[Option<u64>]>>,
     pub kv_used_blocks: Option<Arc<[Option<u64>]>>,
     /// Indexed by `MetricId::as_usize()`.
     pub custom_metrics: Arc<[Arc<MetricColumn>]>,
-    pub model_load: Option<ModelLoadRow>,
 }
 
 impl PoolSnapshot {
@@ -101,11 +91,8 @@ impl PoolSnapshot {
             workers: Arc::from([]),
             capacities: Arc::from([]),
             loads: None,
-            resident_blocks: None,
-            cache_owner_blocks: None,
             kv_used_blocks: None,
             custom_metrics: Arc::from([]),
-            model_load: None,
         }
     }
 
@@ -179,41 +166,6 @@ impl PoolSnapshot {
         let index = self.worker_index(worker)?;
         col.get(index)
     }
-
-    /// Convert to a serializable wire snapshot (e.g. for Redis mirroring or external controllers).
-    pub fn to_wire(&self) -> PoolSnapshotWire {
-        PoolSnapshotWire {
-            sequence: self.sequence,
-            captured_at_ms: self.captured_at_ms,
-            workers: self.workers.to_vec(),
-            capacities: self
-                .capacities
-                .iter()
-                .map(|c| WorkerCapacityWire {
-                    max_num_batched_tokens: c.max_num_batched_tokens(),
-                    total_kv_blocks: c.total_kv_blocks(),
-                    max_num_seqs: c.max_num_seqs(),
-                })
-                .collect(),
-            loads: self.loads.as_deref().map(<[WorkerLoadTotals]>::to_vec),
-            resident_blocks: self.resident_blocks.as_deref().map(<[Option<u64>]>::to_vec),
-            cache_owner_blocks: self
-                .cache_owner_blocks
-                .as_deref()
-                .map(<[Option<u64>]>::to_vec),
-            kv_used_blocks: self.kv_used_blocks.as_deref().map(<[Option<u64>]>::to_vec),
-            custom_metrics: self
-                .custom_metrics
-                .iter()
-                .map(|c| MetricColumnWire {
-                    name: c.name.to_string(),
-                    values: c.values.clone(),
-                    observed_at_ms: c.observed_at_ms.clone(),
-                })
-                .collect(),
-            model_load: self.model_load,
-        }
-    }
 }
 
 /// Lightweight 16-byte borrowed view of one worker rank inside a [`PoolSnapshot`].
@@ -243,22 +195,6 @@ impl<'a> WorkerStateView<'a> {
     }
 
     #[inline]
-    pub fn resident_blocks(self) -> Option<u64> {
-        self.snapshot
-            .resident_blocks
-            .as_deref()
-            .and_then(|col| col.get(self.index).copied().flatten())
-    }
-
-    #[inline]
-    pub fn cache_owner_blocks(self) -> Option<u64> {
-        self.snapshot
-            .cache_owner_blocks
-            .as_deref()
-            .and_then(|col| col.get(self.index).copied().flatten())
-    }
-
-    #[inline]
     pub fn kv_used_blocks(self) -> Option<u64> {
         self.snapshot
             .kv_used_blocks
@@ -275,33 +211,4 @@ impl<'a> WorkerStateView<'a> {
     pub fn metric_by_name(self, name: &str) -> Option<MetricSample> {
         self.snapshot.metric_column_by_name(name)?.get(self.index)
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MetricColumnWire {
-    pub name: String,
-    pub values: Vec<f64>,
-    pub observed_at_ms: Vec<u64>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkerCapacityWire {
-    pub max_num_batched_tokens: Option<u64>,
-    pub total_kv_blocks: Option<u64>,
-    pub max_num_seqs: Option<u64>,
-}
-
-/// Process-portable serializable projection of [`PoolSnapshot`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PoolSnapshotWire {
-    pub sequence: u64,
-    pub captured_at_ms: u64,
-    pub workers: Vec<WorkerWithDpRank>,
-    pub capacities: Vec<WorkerCapacityWire>,
-    pub loads: Option<Vec<WorkerLoadTotals>>,
-    pub resident_blocks: Option<Vec<Option<u64>>>,
-    pub cache_owner_blocks: Option<Vec<Option<u64>>>,
-    pub kv_used_blocks: Option<Vec<Option<u64>>>,
-    pub custom_metrics: Vec<MetricColumnWire>,
-    pub model_load: Option<ModelLoadRow>,
 }

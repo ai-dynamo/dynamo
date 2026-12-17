@@ -5,8 +5,6 @@ use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_state_sync_core::StateSyncHandle;
 use serde::{Deserialize, Serialize};
 
-use crate::snapshot::ModelLoadRow;
-
 /// Wire delta replicated between router peers over `dynamo_state_sync_core::ReplicaBus`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DataLayerDelta {
@@ -19,10 +17,6 @@ pub enum DataLayerDelta {
     KvUsedBlocks {
         worker: WorkerWithDpRank,
         blocks: u64,
-        observed_at_ms: u64,
-    },
-    ModelLoad {
-        load: ModelLoadRow,
         observed_at_ms: u64,
     },
 }

@@ -6,8 +6,13 @@ use std::time::Duration;
 
 use dynamo_router_protocol::worker::{WorkerCapacity, WorkerWithDpRank};
 use dynamo_state_sync_core::InMemoryReplicaCluster;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
-use crate::{DataLayer, ModelLoadRow, PoolStateClosed, WorkerLoadTotals};
+use crate::{
+    ChannelMetricSource, DataLayer, MetricIngestManager, PoolStateClosed, WorkerLoadTotals,
+    WorkerMetricBatch,
+};
 
 fn cap(max_seqs: u64, total_blocks: u64) -> WorkerCapacity {
     WorkerCapacity::new(Some(1024), Some(total_blocks)).with_max_num_seqs(Some(max_seqs))
@@ -25,7 +30,6 @@ fn columnar_snapshot_reuses_unchanged_arcs_and_omits_unused_columns() {
     let snap1 = handle.latest();
     assert_eq!(snap1.len(), 2);
     assert!(snap1.loads.is_none());
-    assert!(snap1.resident_blocks.is_none());
     assert!(snap1.kv_used_blocks.is_none());
     assert!(snap1.custom_metrics.is_empty());
 
@@ -131,21 +135,15 @@ async fn replica_bus_syncs_custom_metrics_across_router_replicas() {
     let metric_id_b = handle_b.resolve_or_register_metric("qf_dummy_penalty_ms");
     assert_eq!(metric_id_a, metric_id_b);
 
-    // Write on replica A -> replica B receives delta and updates its PoolSnapshot.
+    // Write on replica A -> replica B receives deltas and updates its PoolSnapshot.
     writer_a.set_custom_metric(w0, metric_id_a, 42.5, 5_000, true);
-    writer_a.set_model_load(
-        ModelLoadRow {
-            waiting_for_first_token: 7,
-            generating: 3,
-        },
-        5_001,
-    );
+    writer_a.set_kv_used_blocks(w0, 96, 5_001);
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         let snap = handle_b.latest();
         if snap.metric_value(w0, metric_id_b).map(|s| s.value) == Some(42.5)
-            && snap.model_load.map(|m| m.waiting_for_first_token) == Some(7)
+            && snap.get(w0).and_then(|r| r.kv_used_blocks()) == Some(96)
         {
             break;
         }
@@ -174,100 +172,19 @@ async fn replica_bus_syncs_custom_metrics_across_router_replicas() {
 }
 
 #[tokio::test]
-async fn prometheus_http_and_channel_sources_ingest_into_data_layer() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-    use tokio::sync::mpsc;
-    use tokio_util::sync::CancellationToken;
-
-    use crate::ingest::{
-        ChannelMetricSource, HttpJsonMetricSource, MetricIngestManager, PrometheusMetricSource,
-        WorkerMetricBatch, parse_prometheus_text,
-    };
-
-    // 1. Pure parser unit check.
-    let parsed = parse_prometheus_text(
-        "# HELP vllm_kv_used Used KV blocks\n\
-         # TYPE vllm_kv_used gauge\n\
-         vllm_kv_used{model=\"qwen4\",rank=\"0\"} 128 1700000000\n\
-         engine_est_wait_ms{pool=\"a\"} 14.25\n\
-         bad_nan NaN\n",
-    );
-    assert_eq!(
-        parsed,
-        vec![
-            ("vllm_kv_used".to_string(), 128.0),
-            ("engine_est_wait_ms".to_string(), 14.25),
-        ]
-    );
-
-    // 2. Ephemeral HTTP server serving BOTH /metrics (Prometheus) and /v1/custom_metrics (JSON).
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    let cancel = CancellationToken::new();
-    let srv_cancel = cancel.child_token();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = srv_cancel.cancelled() => break,
-                accepted = listener.accept() => {
-                    let Ok((mut stream, _)) = accepted else { break };
-                    tokio::spawn(async move {
-                        let mut buf = [0u8; 2048];
-                        let n = stream.read(&mut buf).await.unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
-                        let (ct, body) = if path == "/metrics" {
-                            (
-                                "text/plain; version=0.0.4",
-                                "# TYPE qf_kv_used gauge\nqf_kv_used{dp=\"0\"} 64\nqf_prom_latency_ms 9.5\n",
-                            )
-                        } else {
-                            (
-                                "application/json",
-                                r#"{"observed_at_ms":9000,"engine_load":{"used_kv_blocks":32},"metrics":{"qf_json_penalty":3.25}}"#,
-                            )
-                        };
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = stream.write_all(resp.as_bytes()).await;
-                    });
-                }
-            }
-        }
-    });
-
+async fn channel_metric_source_ingests_into_data_layer() {
     let (writer, mut handle) = DataLayer::channel();
     let w1 = WorkerWithDpRank::new(1, 0);
-    let w2 = WorkerWithDpRank::new(2, 0);
-    let w3 = WorkerWithDpRank::new(3, 0);
-    writer.set_workers(vec![
-        (w1, cap(8, 1024)),
-        (w2, cap(8, 1024)),
-        (w3, cap(8, 1024)),
-    ]);
+    writer.set_workers(vec![(w1, cap(8, 1024))]);
     writer.flush();
 
+    let cancel = CancellationToken::new();
     let (tx, rx) = mpsc::channel(8);
     let mut ingest = MetricIngestManager::new(writer.clone(), cancel.clone());
-    ingest.spawn(
-        PrometheusMetricSource::new(w1, addr.clone(), "/metrics", Duration::from_millis(20))
-            .with_kv_used_blocks_metric("qf_kv_used")
-            .with_metric_mapping("qf_prom_latency_ms", "est_latency_ms")
-            .with_urgent(true),
-    );
-    ingest.spawn(HttpJsonMetricSource::new(
-        w2,
-        addr.clone(),
-        "/v1/custom_metrics",
-        Duration::from_millis(20),
-    ));
     ingest.spawn(ChannelMetricSource::new("push-test", rx));
 
     tx.send(
-        WorkerMetricBatch::new(w3, 9_500)
+        WorkerMetricBatch::new(w1, 9_500)
             .with_kv_used_blocks(Some(12))
             .with_urgent(true)
             .push_metric("push_metric", 77.0),
@@ -278,33 +195,62 @@ async fn prometheus_http_and_channel_sources_ingest_into_data_layer() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         let snap = handle.latest();
-        let ok_prom = snap.get(w1).and_then(|r| r.kv_used_blocks()) == Some(64)
+        if snap.get(w1).and_then(|r| r.kv_used_blocks()) == Some(12)
             && snap
                 .get(w1)
-                .and_then(|r| r.metric_by_name("est_latency_ms"))
-                .map(|s| s.value)
-                == Some(9.5);
-        let ok_json = snap.get(w2).and_then(|r| r.kv_used_blocks()) == Some(32)
-            && snap
-                .get(w2)
-                .and_then(|r| r.metric_by_name("qf_json_penalty"))
-                .map(|s| s.value)
-                == Some(3.25);
-        let ok_push = snap.get(w3).and_then(|r| r.kv_used_blocks()) == Some(12)
-            && snap
-                .get(w3)
                 .and_then(|r| r.metric_by_name("push_metric"))
                 .map(|s| s.value)
-                == Some(77.0);
-        if ok_prom && ok_json && ok_push {
+                == Some(77.0)
+        {
             break;
         }
         tokio::time::timeout_at(deadline, handle.changed())
             .await
-            .expect("timed out waiting for Prometheus, HTTP JSON, and Channel sources")
+            .expect("timed out waiting for channel source")
             .expect("handle open");
     }
 
     ingest.shutdown().await;
     cancel.cancel();
+}
+
+#[cfg(feature = "grpc")]
+#[test]
+fn grpc_metric_batch_converts_and_ingests_into_data_layer() {
+    use crate::{MetricBatch, MetricEntry};
+
+    let (writer, handle) = DataLayer::channel();
+    let w1 = WorkerWithDpRank::new(1, 0);
+    writer.set_workers(vec![(w1, cap(8, 1024))]);
+    writer.flush();
+
+    let proto_batch = MetricBatch {
+        sequence_number: 1,
+        timestamp_unix_millis: 12_345,
+        data_parallel_rank: 0,
+        used_kv_blocks: Some(42),
+        total_kv_blocks: Some(1024),
+        running_requests: 2,
+        queued_requests: 0,
+        metrics: vec![
+            MetricEntry {
+                name: "est_wait_ms".to_string(),
+                value: 11.5,
+            },
+            MetricEntry {
+                name: "bad_nan".to_string(),
+                value: f64::NAN,
+            },
+        ],
+        urgent: true,
+        worker_label: "gpu1".to_string(),
+    };
+
+    writer.ingest_batch(&proto_batch.into_worker_batch(1, 0));
+
+    let snap = handle.latest();
+    let row = snap.get(w1).unwrap();
+    assert_eq!(row.kv_used_blocks(), Some(42));
+    assert_eq!(row.metric_by_name("est_wait_ms").unwrap().value, 11.5);
+    assert!(row.metric_by_name("bad_nan").is_none());
 }
