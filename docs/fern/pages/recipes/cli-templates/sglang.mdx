@@ -16,6 +16,29 @@ cd dynamo/examples/backends/sglang
 Review the selected script and confirm its model, GPU, and environment requirements before running
 the command. Pass supported flags after the script name to override its defaults.
 
+## GPU Assignment
+
+The following scripts use entries from an inherited `CUDA_VISIBLE_DEVICES` assignment:
+
+| Script | Default worker order |
+| --- | --- |
+| `launch/agg_router.sh` | First and second entries. |
+| `launch/disagg.sh` | Prefill uses the first entry; decode uses the second. |
+| `launch/disagg_router.sh` | Prefill uses the first two entries; decode uses the fourth and third, respectively. |
+
+When `CUDA_VISIBLE_DEVICES` is unset, these scripts use the same order with GPU IDs 0 through 3.
+Set enough nonempty entries for the selected topology. An empty or incomplete assignment fails
+before any worker starts. The configuration tables show the standalone defaults.
+
+The native sidecar scripts under
+[`lib/sidecar/sglang/launch`](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/sglang/launch)
+also use assigned entries. `agg_kv_router.sh` assigns the first two entries to worker 1 and worker 2;
+`disagg.sh` assigns them to prefill and decode. `disagg_kv_router.sh` assigns the first two entries
+to prefill and the next two to decode. Set `SGLANG_WORKER1_GPU` or `SGLANG_WORKER2_GPU`,
+`SGLANG_PREFILL_GPU` or `SGLANG_DECODE_GPU`, or the numbered `SGLANG_PREFILL1_GPU`,
+`SGLANG_PREFILL2_GPU`, `SGLANG_DECODE1_GPU`, and `SGLANG_DECODE2_GPU` values to override
+individual workers. Explicit values take precedence over inherited defaults.
+
 ## Aggregated
 
 <AccordionGroup>

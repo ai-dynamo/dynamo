@@ -3,7 +3,11 @@
 # SPDX-License-Identifier: Apache-2.0
 set -e
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+source "$SCRIPT_DIR/../../../common/gpu_utils.sh"
 source "$SCRIPT_DIR/../../../common/launch_utils.sh"
+
+GPU_ID_0=$(assigned_gpu_id 0)
+GPU_ID_1=$(assigned_gpu_id 1)
 trap dynamo_exit_trap EXIT
 
 # Common configuration
@@ -58,7 +62,7 @@ python -m dynamo.frontend &
 # --enforce-eager is added for quick deployment. for production use, need to remove this flag
 export OTEL_SERVICE_NAME=dynamo-worker-decode
 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT1:-8081} \
-CUDA_VISIBLE_DEVICES=0 python3 -m dynamo.vllm \
+CUDA_VISIBLE_DEVICES="$GPU_ID_0" python3 -m dynamo.vllm \
     --model "$MODEL" \
     --enforce-eager \
     --otlp-traces-endpoint="$OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" \
@@ -68,7 +72,7 @@ CUDA_VISIBLE_DEVICES=0 python3 -m dynamo.vllm \
 export OTEL_SERVICE_NAME=dynamo-worker-prefill
 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT2:-8082} \
 VLLM_NIXL_SIDE_CHANNEL_PORT=20097 \
-CUDA_VISIBLE_DEVICES=1 python3 -m dynamo.vllm \
+CUDA_VISIBLE_DEVICES="$GPU_ID_1" python3 -m dynamo.vllm \
     --model "$MODEL" \
     --enforce-eager \
     --otlp-traces-endpoint="$OTEL_EXPORTER_OTLP_TRACES_ENDPOINT" \

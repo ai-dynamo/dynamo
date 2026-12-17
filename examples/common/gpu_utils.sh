@@ -68,17 +68,26 @@ inherited_gpu_id() {
 # Map a logical GPU index through the assignment without selecting an unassigned card.
 assigned_gpu_id() {
     local index="$1"
+    if [[ ! "$index" =~ ^[0-9]+$ ]]; then
+        echo "GPU index must be non-negative: $index" >&2
+        return 1
+    fi
     if [[ ! -v CUDA_VISIBLE_DEVICES ]]; then
         printf '%s\n' "$index"
         return 0
     fi
     local -a devices
     IFS=',' read -r -a devices <<< "$CUDA_VISIBLE_DEVICES"
-    local device="${devices[index]:-}"
-    if [[ -z "$device" ]]; then
-        echo "CUDA_VISIBLE_DEVICES must name a GPU at index $index" >&2
-        return 1
-    fi
+    local device position
+    for ((position = 0; position <= index; position++)); do
+        device="${devices[position]:-}"
+        device="${device#"${device%%[![:space:]]*}"}"
+        device="${device%"${device##*[![:space:]]}"}"
+        if [[ ! "$device" =~ ^[0-9]+$ && ! "$device" == GPU-?* && ! "$device" == MIG-?* ]]; then
+            echo "CUDA_VISIBLE_DEVICES must name a visible GPU at index $index" >&2
+            return 1
+        fi
+    done
     printf '%s\n' "$device"
 }
 

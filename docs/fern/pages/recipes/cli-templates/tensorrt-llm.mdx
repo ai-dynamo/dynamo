@@ -16,6 +16,17 @@ cd dynamo/examples/backends/trtllm
 Review the selected script and confirm its model, GPU, and environment requirements before running
 the command. Set the environment variables defined at the top of a script to override its defaults.
 
+## GPU Assignment
+
+`launch/disagg.sh` defaults to the first `CUDA_VISIBLE_DEVICES` entry for prefill and the second
+for decode. When `CUDA_VISIBLE_DEVICES` is unset, these defaults are GPU IDs 0 and 1.
+Set at least two nonempty entries when both workers need defaults. An empty or incomplete
+assignment fails before any worker starts.
+
+Set `PREFILL_CUDA_VISIBLE_DEVICES` or `DECODE_CUDA_VISIBLE_DEVICES` to override an individual
+worker. Each explicit value takes precedence over the inherited default. The configuration table
+shows the standalone defaults.
+
 ## Aggregated
 
 <AccordionGroup>

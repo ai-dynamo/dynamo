@@ -151,7 +151,6 @@ WORKER_COMMON_ARGS=(
   --log-requests-level 1
 )
 
-# Worker 1
 OTEL_SERVICE_NAME=dynamo-worker-1 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT_WORKER1:-8081} \
 CUDA_VISIBLE_DEVICES="${GPU_0}" python3 -m dynamo.sglang \
   "${WORKER_COMMON_ARGS[@]}" \
@@ -160,7 +159,6 @@ CUDA_VISIBLE_DEVICES="${GPU_0}" python3 -m dynamo.sglang \
   "${TRACE_ARGS[@]}" \
   "${EXTRA_ARGS[@]}" &
 
-# Worker 2
 OTEL_SERVICE_NAME=dynamo-worker-2 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT_WORKER2:-8082} \
 CUDA_VISIBLE_DEVICES="${GPU_1}" python3 -m dynamo.sglang \
   "${WORKER_COMMON_ARGS[@]}" \
