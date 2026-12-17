@@ -45,6 +45,14 @@ pub mod systemone;
 mod unified_replay_tests;
 mod websocket;
 
+struct StopGeneration(dynamo_runtime::engine::Context);
+
+impl Drop for StopGeneration {
+    fn drop(&mut self) {
+        self.0.stop_generating();
+    }
+}
+
 pub use crate::frontend_input::route_doc::{OpenApiRouteKind, RouteDoc};
 pub use axum;
 pub use frontend_extension::{

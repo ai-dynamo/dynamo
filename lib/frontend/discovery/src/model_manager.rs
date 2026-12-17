@@ -1095,7 +1095,7 @@ impl ModelManager {
             .load()
             .models
             .iter()
-            .filter(|(_, model)| model.has_chat_engine())
+            .filter(|(_, model)| model.engine_model_types().supports_chat())
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -1105,7 +1105,7 @@ impl ModelManager {
             .load()
             .models
             .iter()
-            .filter(|(_, model)| model.has_completions_engine())
+            .filter(|(_, model)| model.engine_model_types().supports_completions())
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -1175,7 +1175,7 @@ impl ModelManager {
             .load()
             .models
             .iter()
-            .filter(|(_, model)| model.has_audios_engine())
+            .filter(|(_, model)| model.engine_model_types().supports_audios())
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -1185,7 +1185,7 @@ impl ModelManager {
             .load()
             .models
             .iter()
-            .filter(|(_, model)| model.has_transcriptions_engine())
+            .filter(|(_, model)| model.engine_model_types().supports_transcriptions())
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -1444,6 +1444,35 @@ impl ModelManager {
             },
         };
         model.get_frame_engine(ModelType::Actions)
+    }
+
+    /// Select a named model or the only primary model offering HTTP setup for this route.
+    pub fn select_http_frame_engine(
+        &self,
+        name: Option<&str>,
+        model_type: ModelType,
+    ) -> Result<(String, FrameStreamEngine), ModelManagerError> {
+        let catalog = self.catalog.load();
+        let model = if let Some(name) = name {
+            catalog
+                .get_model(name)
+                .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_owned()))?
+        } else {
+            let mut candidates = catalog.models.iter().filter(|(name, model)| {
+                model.has_http_frame_engine(model_type) && !catalog.aliases.contains_key(*name)
+            });
+            let (_, model) = candidates
+                .next()
+                .ok_or(ModelManagerError::NoModelRegistered)?;
+            if candidates.next().is_some() {
+                return Err(ModelManagerError::ModelNameRequired);
+            }
+            model
+        };
+        Ok((
+            model.name().to_owned(),
+            model.get_http_frame_engine(model_type)?,
+        ))
     }
 
     pub fn get_realtime_engine(

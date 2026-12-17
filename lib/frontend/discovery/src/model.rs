@@ -320,13 +320,13 @@ impl Model {
     /// The catalog uses this mapping from engines to [`ModelType`] flags for both
     /// `has_models_of_type` and `served_model_types`.
     ///
-    /// For HTTP routes, a worker set must pass the corresponding `has_*_engine`
-    /// check for the typed engine. Realtime uses `supports_realtime` because
-    /// native WebSocket frames can also serve the route without implementing
-    /// Dynamo's realtime event schema.
-    pub(crate) fn engine_model_types(&self) -> ModelType {
+    /// A frame worker with HTTP setup serves the model types it advertises.
+    /// Plain frame sessions can serve Realtime and Actions. All other routes
+    /// require the corresponding typed engine.
+    pub fn engine_model_types(&self) -> ModelType {
         let mut types = ModelType::empty();
         for worker_set in self.worker_sets.load().values() {
+            types |= worker_set.http_frame_types();
             for (has_engine, model_type) in [
                 (worker_set.has_chat_engine(), ModelType::Chat),
                 (worker_set.has_completions_engine(), ModelType::Completions),
@@ -835,6 +835,21 @@ impl Model {
     ) -> Result<FrameStreamEngine, ModelManagerError> {
         self.select_worker_set_with(|ws| ws.frame_engine_for(model_type).cloned())
             .ok_or_else(|| self.engine_error(self.has_frame_engine(model_type)))
+    }
+
+    pub(crate) fn has_http_frame_engine(&self, model_type: ModelType) -> bool {
+        self.worker_sets
+            .load()
+            .values()
+            .any(|ws| ws.http_frame_engine_for(model_type).is_some())
+    }
+
+    pub(crate) fn get_http_frame_engine(
+        &self,
+        model_type: ModelType,
+    ) -> Result<FrameStreamEngine, ModelManagerError> {
+        self.select_worker_set_with(|ws| ws.http_frame_engine_for(model_type).cloned())
+            .ok_or_else(|| self.engine_error(self.has_http_frame_engine(model_type)))
     }
 
     pub fn get_realtime_engine(&self) -> Result<RealtimeBidirectionalEngine, ModelManagerError> {

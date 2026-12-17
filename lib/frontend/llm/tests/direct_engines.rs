@@ -798,6 +798,14 @@ async fn a_frame_replica_only_serves_its_advertised_model_types() {
     assert!(model.has_frame_engine(ModelType::Realtime));
     assert!(!model.has_frame_engine(ModelType::Actions));
     assert!(matches!(
+        manager.select_http_frame_engine(Some("policy"), ModelType::Transcriptions),
+        Err(ModelManagerError::ModelNotFound(_))
+    ));
+    assert!(matches!(
+        manager.select_http_frame_engine(None, ModelType::Transcriptions),
+        Err(ModelManagerError::NoModelRegistered)
+    ));
+    assert!(matches!(
         manager.select_action_engine(None),
         Err(ModelManagerError::NoModelRegistered)
     ));

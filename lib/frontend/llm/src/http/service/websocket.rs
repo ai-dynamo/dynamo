@@ -106,13 +106,7 @@ pub(super) fn close_message(code: u16, reason: &str) -> Message {
     }))
 }
 
-pub(super) struct StopGeneration(pub(super) dynamo_runtime::engine::Context);
-
-impl Drop for StopGeneration {
-    fn drop(&mut self) {
-        self.0.stop_generating();
-    }
-}
+pub(super) use super::StopGeneration;
 
 #[cfg(test)]
 mod tests {

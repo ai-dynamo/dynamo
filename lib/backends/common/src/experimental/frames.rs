@@ -3,6 +3,8 @@
 
 //! A direct engine that owns its application protocol.
 
+pub mod http;
+
 use async_trait::async_trait;
 pub use dynamo_model_card::model_type::ModelType;
 use dynamo_runtime::pipeline::{ManyIn, ManyOut};
