@@ -1190,19 +1190,37 @@ class TestMiniMaxM3DisabledThinking:
         assert metadata.engine_reasoning_ended is True
 
     @pytest.mark.parametrize("whitespace", ["", " \n" * 100])
+    @pytest.mark.parametrize("stream_response", [True, False])
+    @pytest.mark.parametrize("kwargs", _M3_DISABLED_KWARGS)
     def test_explicit_guidance_after_open_think_keeps_the_parser(
-        self, m3_tokenizer, whitespace
+        self, m3_tokenizer, whitespace, stream_response, kwargs
     ):
         """#18017: explicit guidance follows the reasoning the prompt opened."""
         metadata = self._metadata(
             m3_tokenizer,
             self._request(m3_tokenizer, guided_json={"type": "object"}),
             _M3_THINK_OPEN_PROMPT + whitespace,
-            {"enable_thinking": False},
+            kwargs,
         )
 
         assert metadata.response_reasoning_ended is False
         assert metadata.engine_reasoning_ended is False
+        assert metadata.parser_kwargs == {
+            "chat_template_kwargs": {**kwargs, "thinking_mode": "enabled"}
+        }
+        post, reasoning, content = self._stream(
+            m3_tokenizer,
+            _M3_THINK_OPEN_PROMPT + whitespace,
+            kwargs,
+            'plan</mm:think>{"a":1}',
+            stream_response=stream_response,
+            guided_json={"type": "object"},
+        )
+
+        assert reasoning == "plan"
+        assert content == '{"a":1}'
+        assert post.reasoning_parser is not None
+        assert post._should_buffer_for_non_streaming_tool_parse() is not stream_response
 
     def test_response_format_after_open_think_skips_the_parser(self, m3_tokenizer):
         """Only explicit guided_*/structured_outputs earn the #18017 exception."""
@@ -1228,15 +1246,17 @@ class TestMiniMaxM3DisabledThinking:
         assert metadata.response_reasoning_ended is True
         assert metadata.engine_reasoning_ended is True
 
-    def _stream(self, tokenizer, prompt, kwargs, text, *, stream_response=True):
+    def _stream(
+        self, tokenizer, prompt, kwargs, text, *, stream_response=True, **overrides
+    ):
         # A non-streaming response with a tool parser buffers the whole output and
         # splits reasoning from it in one extract_reasoning() call.
         tool_parser = None
         if stream_response:
-            request = self._request(tokenizer)
+            request = self._request(tokenizer, **overrides)
         else:
             request = self._request(
-                tokenizer, tools=TOOL_REQUEST["tools"], tool_choice="auto"
+                tokenizer, tools=TOOL_REQUEST["tools"], tool_choice="auto", **overrides
             )
             tool_parser = ToolParserManager.get_tool_parser("hermes")(
                 tokenizer, tools=request.tools
@@ -1249,7 +1269,7 @@ class TestMiniMaxM3DisabledThinking:
             prompt_token_ids=tokenizer.encode(prompt, add_special_tokens=False),
             tool_parser=tool_parser,
             reasoning_parser_class=_minimax_m3_parser_class(),
-            chat_template_kwargs=kwargs,
+            chat_template_kwargs=metadata.parser_kwargs["chat_template_kwargs"],
             response_reasoning_ended=metadata.response_reasoning_ended,
             stream_response=stream_response,
         )

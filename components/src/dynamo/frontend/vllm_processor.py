@@ -730,8 +730,15 @@ def _build_reasoning_parser_metadata(
             model_config,
         ):
             return _ReasoningParserMetadata(True, True, parser_kwargs)
-        # The prompt left reasoning to the model: run the parser from a
-        # not-in-reasoning start so generated <mm:think>...</mm:think> is split.
+        if _prompt_tail_ends_with(prompt_token_ids, "<mm:think>", tokenizer=tokenizer):
+            # vLLM initializes M3 inside reasoning only for thinking_mode=enabled.
+            # Change parser options after rendering, leaving the request intact.
+            parser_kwargs = {
+                "chat_template_kwargs": {
+                    **chat_template_kwargs,
+                    "thinking_mode": "enabled",
+                }
+            }
         return _ReasoningParserMetadata(
             not getattr(request_for_sampling, "include_reasoning", True),
             False,
