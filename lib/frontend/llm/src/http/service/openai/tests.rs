@@ -4840,6 +4840,39 @@ fn typed_validation_is_not_overload_when_status_collides() {
     assert!(!response.1.message.contains("private"));
 }
 
+#[test]
+fn not_found_routes_are_not_overload_when_status_collides() {
+    const CHILD: &str = "DYNAMO_TEST_NOT_FOUND_404_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "http::service::openai::tests::not_found_routes_are_not_overload_when_status_collides", "--nocapture"])
+            .env(CHILD, "1")
+            .env("DYN_HTTP_OVERLOAD_STATUS_CODE", "404")
+            .output().unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    assert_eq!(overload_status_code().as_u16(), 404);
+    let unknown_model = ErrorMessage::model_not_found();
+    assert_eq!(unknown_model.1.error_type, "Not Found");
+    assert_eq!(
+        extract_error_type_from_response(&unknown_model),
+        ErrorType::NotFound
+    );
+    let unmatched =
+        unmatched_route_response(&Method::GET, &Uri::from_static("/v1/nonexistent"));
+    assert_eq!(unmatched.1.error_type, "Not Found");
+    let disabled = disabled_endpoint_response(&Uri::from_static("/v1/chat/completions"));
+    assert_eq!(disabled.1.error_type, "Not Found");
+}
+
 #[tokio::test]
 async fn test_check_for_backend_error_replays_leading_annotation_frames() {
     use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;

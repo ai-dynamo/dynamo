@@ -408,10 +408,11 @@ impl SelectionCore {
             } => ScheduleMode::TrackedWithLifecycle {
                 request_id: selection_id.clone(),
             },
-            SelectionAdmission::Query { request_id } => ScheduleMode::QueryOnly {
+            SelectionAdmission::Query { request_id }
+            | SelectionAdmission::Advisory { request_id } => ScheduleMode::QueryOnly {
                 request_id: request_id.clone(),
             },
-            SelectionAdmission::Advisory { request_id } => ScheduleMode::QueryOnly {
+            SelectionAdmission::Preview { request_id } => ScheduleMode::Preview {
                 request_id: request_id.clone(),
             },
         };
@@ -466,7 +467,10 @@ impl SelectionCore {
         };
         // `booking` guards the booking until it is installed below: any early
         // return or drop before then frees it.
-        let scheduled = if matches!(admission, SelectionAdmission::Advisory { .. }) {
+        let scheduled = if matches!(
+            admission,
+            SelectionAdmission::Advisory { .. } | SelectionAdmission::Preview { .. }
+        ) {
             entry
                 .scheduler
                 .select_without_admission_with_refresh(schedule_request, eligibility_refresh)
