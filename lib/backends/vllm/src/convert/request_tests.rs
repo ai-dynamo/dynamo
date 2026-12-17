@@ -766,22 +766,23 @@ fn decode_without_handoff_prefills_locally() {
     .unwrap();
     assert!(wire.kv.and_then(|kv| kv.kv_transfer_params).is_none());
 
-    // Caller-supplied transfer parameters pass through with the port normalized.
-    let mut request = minimal_request();
-    request.extra_args = Some(json!({
-        "kv_transfer_params": {"remote_host": "127.0.0.1", "remote_port": 5600}
-    }));
-    let wire =
-        build_generate_request(request, "local-kv".into(), DisaggregationMode::Decode).unwrap();
-    assert_eq!(
-        struct_to_json_v14(
-            wire.kv.unwrap().kv_transfer_params.unwrap(),
-            PEER,
-            KV_TRANSFER_PARAMS
-        )
-        .unwrap(),
-        json!({"remote_host": "127.0.0.1", "remote_port": "5600"}),
-    );
+    for mode in [DisaggregationMode::Aggregated, DisaggregationMode::Decode] {
+        let mut request = minimal_request();
+        request.extra_args = Some(json!({
+            "kv_transfer_params": {"remote_host": "127.0.0.1", "remote_port": 5600}
+        }));
+        let wire = build_generate_request(request, "local-kv".into(), mode).unwrap();
+        assert_eq!(
+            struct_to_json_v14(
+                wire.kv.unwrap().kv_transfer_params.unwrap(),
+                PEER,
+                KV_TRANSFER_PARAMS
+            )
+            .unwrap(),
+            json!({"remote_host": "127.0.0.1", "remote_port": "5600"}),
+            "{mode:?}",
+        );
+    }
 }
 
 #[test]

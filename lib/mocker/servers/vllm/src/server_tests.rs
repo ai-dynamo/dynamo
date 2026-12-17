@@ -382,6 +382,26 @@ fn role_validation_rejects_missing_ambiguous_or_malformed_handoffs() {
     };
     let error = PreparedRequest::new(malformed, &decode_config, 4, None).unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
+
+    let mut prefill_role = request("prefill-role");
+    prefill_role.kv = Some(pb::KvCacheParameters {
+        kv_transfer_params: Some(Struct {
+            fields: BTreeMap::from([("do_remote_decode".to_string(), bool_value(true))]),
+        }),
+        ..Default::default()
+    });
+    let error = PreparedRequest::new(prefill_role, &decode_config, 4, None).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+}
+
+#[test]
+fn decode_without_handoff_prefills_locally() {
+    let decode_config = MockerServerConfig {
+        mode: ServerMode::Decode,
+        ..Default::default()
+    };
+    let prepared = PreparedRequest::new(request("local"), &decode_config, 4, None).unwrap();
+    assert!(!prepared.has_decode_handoff);
 }
 
 #[test]

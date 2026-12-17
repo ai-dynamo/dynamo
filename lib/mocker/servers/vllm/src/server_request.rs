@@ -154,9 +154,10 @@ impl PreparedRequest {
                 )
                 .into());
             }
-            (ServerMode::Decode, role) if role != KvTransferRole::Decode => {
+            // Without a handoff (conditional disaggregation), decode prefills locally.
+            (ServerMode::Decode, KvTransferRole::Prefill) => {
                 return Err(Status::failed_precondition(
-                    "decode mock server requires a prefill KV transfer payload",
+                    "decode mock server received do_remote_decode=true",
                 )
                 .into());
             }
