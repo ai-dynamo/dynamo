@@ -5,17 +5,19 @@ title: Restart a DGD
 subtitle: Trigger a graph-level restart of an existing DynamoGraphDeployment and monitor it to completion
 ---
 
-In NVIDIA Dynamo, a DGD restart replaces the pods of every component in an existing `DynamoGraphDeployment` (DGD) without applying a new spec. Set a new `spec.restart.id` and the operator coordinates the component restarts and reports progress in `status.restart`. Use a restart to reload files or model state that a running process reads only at startup, or to recover a backend after a transient failure. A restart does not change replicas, images, or other spec fields. For those changes, use the DGD update workflow in [Deploy with DGD](../model-deployment/deploy-with-dgd.md) and [Roll Out a Change](../../developer-guide/knowledge-base/modular-components/orchestration/roll-out-a-change.mdx).
+In NVIDIA Dynamo, a DGD restart replaces the pods of every component in an existing `DynamoGraphDeployment` (DGD) without changing the component configuration. Set a new `spec.restart.id` and the operator coordinates the component restarts and reports progress in `status.restart`. Use a restart to reload files or model state that a running process reads only at startup, or to recover a backend after a transient failure. A restart changes only `spec.restart`; it does not change replicas, images, or other workload settings. For those changes, use the DGD update workflow in [Deploy with DGD](../model-deployment/deploy-with-dgd.md) and [Roll Out a Change](../../developer-guide/knowledge-base/modular-components/orchestration/roll-out-a-change.mdx).
 
 ## Before You Restart
 
 Start from an existing DGD that is already serving traffic. The DGD must have been created without `spec.restart`; admission rejects `spec.restart` on creation. Every later restart needs a new, nonempty `restart.id`.
 
-Check that the operator has observed the current generation, the `Ready` condition is `True`, and no previous restart or operator-managed rolling update is active:
+Check that the operator has observed the current generation, the `Ready` condition is `True`, and no previous restart or spec-change rolling update is active.
+
+Replace `default` and `my-dgd` with the namespace and DGD name to inspect, then run:
 
 ```bash
-export NAMESPACE=<namespace>
-export DGD_NAME=<dgd-name>
+export NAMESPACE=default
+export DGD_NAME=my-dgd
 
 kubectl get dgd "$DGD_NAME" -n "$NAMESPACE" \
   -o jsonpath='generation={.metadata.generation} observed={.status.observedGeneration}{"\n"}'
@@ -32,11 +34,11 @@ Wait until:
 - `.status.observedGeneration` equals `.metadata.generation`.
 - The `Ready` condition is `True`.
 - `.status.restart.phase` is empty, `Completed`, or `Superseded`. If it is `Restarting`, wait for the current restart to finish or be superseded.
-- `.status.rollingUpdate.phase` is not `Pending` or `InProgress`.
+- `.status.rollingUpdate.phase` is not `Pending` or `InProgress`. This field reports a spec-change rolling update, not the restart.
 
 `status.restart.inProgress` is a list of component names. A non-empty list means a restart is still in progress.
 
-On the Grove path, check Grove rollout progress separately. `status.rollingUpdate` is populated by the operator's own rolling update on the single-node, non-Grove component path.
+On the Grove path, check Grove rollout progress separately. The `status.rollingUpdate` check applies to the operator's spec-change rolling update on the single-node, non-Grove component path.
 
 ## Restart Strategies
 
@@ -54,14 +56,17 @@ On the Grove path, check Grove rollout progress separately. `status.rollingUpdat
 
 ### Component and Pod Rollout
 
-The restart strategy coordinates components, not individual pods. After the operator starts a component restart, the component's workload provider replaces its pods.
+The restart strategy coordinates components, not individual pods. After the operator starts a component restart, the component's workload provider controls pod replacement.
 
-- On the single-node component path without Grove, the component is Deployment-backed and the operator performs the rolling update. Progress is reported in `status.rollingUpdate`.
-- On the Grove path, Grove replaces pods using the DGD's Grove update strategy. For those strategies and their availability caveats, see [Roll Out a Change](../../developer-guide/knowledge-base/modular-components/orchestration/roll-out-a-change.mdx).
+- On the single-node component path without Grove, the component is Deployment-backed. The restart changes the component pod template, so the Deployment performs the pod rollout. Watch `status.restart` for the restart phase and the Deployment and DynamoComponentDeployment (DCD) readiness for pod-level progress. A pure restart does not update `status.rollingUpdate`; that field can remain absent or show an earlier spec-change rollout.
+- On the Grove path, Grove uses the DGD's Grove update strategy. For those strategies and their availability caveats, see [Roll Out a Change](../../developer-guide/knowledge-base/modular-components/orchestration/roll-out-a-change.mdx).
 
 Other workload providers use their own pod rollout behavior.
 
-`Sequential` serializes components; it does not limit a component to one pod at a time. A multinode component is replaced as a worker group. `Parallel` starts all components but does not guarantee that every pod terminates at the same time, and it does not ensure that enough capacity remains available. On the single-node component path, the operator creates the new generation next to the old one. On the Grove path, Grove has no surge and removes old capacity before new pods are ready. In both cases, availability depends on replica count, available node capacity, startup time, and graceful shutdown behavior.
+> [!WARNING]
+> With the Grove `OnDelete` update strategy, Grove updates pod templates but does not delete running pods. The restart stays in `Restarting` until you delete the old pods for the components being restarted. To avoid manual deletion, switch to an automatic Grove update strategy before the restart. For a sequential restart, the next component receives its restart annotation only after the current component completes; delete the current component's old pods before the restart advances. See [Roll Out a Change](../../developer-guide/knowledge-base/modular-components/orchestration/roll-out-a-change.mdx) for the Grove update strategies.
+
+`Sequential` serializes components; it does not limit a component to one pod at a time. A multinode component is replaced as a worker group. `Parallel` starts all components but does not guarantee that every pod terminates at the same time, and it does not ensure that enough capacity remains available. On the single-node component path, the Deployment's rollout strategy controls pod replacement. For the automatic Grove strategies, Grove has no surge and removes old capacity before new pods are ready. With `OnDelete`, old pods remain until you delete them. Availability depends on replica count, available node capacity, startup time, and graceful shutdown behavior.
 
 The default order is alphabetical, not a dependency order. It may restart `Frontend` before or after workers. If the order matters for your service, list the exact names in `strategy.order`. A single-replica frontend is unavailable while its pod is replaced. Add replicas or use a maintenance window if traffic cannot be interrupted.
 
@@ -70,6 +75,9 @@ Before relying on graceful shutdown or request migration to protect in-flight re
 ## Restart the DGD
 
 Use a new ID for each restart. The ID is an arbitrary nonempty string; a UTC timestamp or UUID is fine. An ID that the status already records does not start another restart.
+
+> [!NOTE]
+> If the DGD uses the Grove `OnDelete` update strategy, delete the old pods for the components being restarted as the restart advances. See [Component and Pod Rollout](#component-and-pod-rollout) for the full caveat.
 
 Generate an ID and inspect the component names:
 
@@ -115,7 +123,7 @@ kubectl patch dgd "$DGD_NAME" -n "$NAMESPACE" --type=merge -p "$PATCH_JSON"
 ```
 
 > [!WARNING]
-> A restart rolls existing components. If you change a component template in the same request, the operator starts a managed rolling update. If that update becomes active before the restart finishes, the restart becomes `Superseded`. Apply spec changes and restarts separately if you need both.
+> A restart rolls existing components. If you change a component template in the same request, the operator starts a spec-change managed rolling update. If that update becomes active before the restart finishes, the restart becomes `Superseded`. Apply spec changes and restarts separately if you need both.
 
 ## Monitor the Restart
 
@@ -132,19 +140,19 @@ When `status.restart.observedID` matches `spec.restart.id`, the operator has obs
 
 | Phase | Meaning | Action |
 | --- | --- | --- |
-| `Restarting` | The restart is in progress. | Wait. If a component stays in progress, inspect its pods and logs. |
+| `Restarting` | The restart is in progress. | Wait. With Grove `OnDelete`, delete the old pods for the components listed in `status.restart.inProgress`. If a component stays in progress, inspect its pods, Deployment or DCD status, and logs. |
 | `Completed` | All components finished the restart. | Verify the DGD and traffic as described in [Verify the Deployment](#verify-the-deployment). |
-| `Superseded` | A managed rolling update became active while the restart was in flight. The rolling update takes precedence. | Wait for the rolling update. For another restart later, use a new ID. |
+| `Superseded` | A spec-change managed rolling update became active while the restart was in flight. The rolling update takes precedence. | Wait for the rolling update. For another restart later, use a new ID. |
 | `Pending` | Declared by the API; current reconciliation does not produce it. | Do not wait for this phase. |
 | `Failed` | Declared by the API; current reconciliation does not produce it. | Do not wait for this phase. |
 
-There is no restart timeout, no durable failure reason, and no automatic transition to `Failed`. A component that never becomes ready can leave the restart in `Restarting` indefinitely. The API declares `Pending` and `Failed`, but the controller currently writes only `Restarting`, `Completed`, and `Superseded`.
+There is no restart timeout, no durable failure reason, and no automatic transition to `Failed`. A component that never becomes ready, or a Grove `OnDelete` restart whose old pods are not deleted, can leave the restart in `Restarting` indefinitely. The API declares `Pending` and `Failed`, but the controller currently writes only `Restarting`, `Completed`, and `Superseded`.
 
 ### Admission and Rolling Updates
 
-The API server rejects a new `restart.id` while an operator-managed rolling update is `Pending` or `InProgress` in `status.rollingUpdate`. The error is reported on `spec.restart.id`. Operator-managed rolling updates are used on the single-node, non-Grove component path; on the Grove path, a rolling update is not reflected in `.status.rollingUpdate`.
+The API server rejects a new `restart.id` while a spec-change operator-managed rolling update is `Pending` or `InProgress` in `status.rollingUpdate`. The error is reported on `spec.restart.id`. This field reports the operator's rolling update for spec changes on the single-node, non-Grove component path; a pure restart does not update it. On the Grove path, a spec-change rollout is not reflected in `.status.rollingUpdate`.
 
-If a managed rolling update becomes active while a restart is in flight, the controller sets `status.restart.phase` to `Superseded` and emits a `Warning` event with reason `RestartSuperseded`. The rolling update takes precedence. A new ID is admissible only after `.status.rollingUpdate.phase` leaves `Pending` and `InProgress`. For predictable behavior, wait for the current restart to reach `Completed` or `Superseded` before requesting another restart.
+If a spec-change managed rolling update becomes active while a restart is in flight, the controller sets `status.restart.phase` to `Superseded` and emits a `Warning` event with reason `RestartSuperseded`. The rolling update takes precedence. A new ID is admissible only after `.status.rollingUpdate.phase` leaves `Pending` and `InProgress`. For predictable behavior, wait for the current restart to reach `Completed` or `Superseded` before requesting another restart.
 
 Inspect the DGD, events, and component logs when the status does not move as expected:
 
@@ -180,13 +188,14 @@ kubectl port-forward -n "$NAMESPACE" "svc/${DGD_NAME}-frontend" 8000:8000
 In another terminal, check the model endpoint and send an inference request:
 
 ```bash
+MODEL_NAME=my-model
 curl -s http://127.0.0.1:8000/v1/models
 curl -s http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"<model-name>","messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":8}'
+  -d "{\"model\":\"${MODEL_NAME}\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with OK.\"}],\"max_tokens\":8}"
 ```
 
-Use a model name returned by `/v1/models`. A responding `/v1/models` and a successful completion show that the graph is serving. If the deployment uses a different frontend service, see [Expose the Frontend](../model-deployment/expose-the-frontend.md).
+Replace `my-model` with a model name returned by `/v1/models`. A responding `/v1/models` and a successful completion show that the graph is serving. If the deployment uses a different frontend service, see [Expose the Frontend](../model-deployment/expose-the-frontend.md).
 
 ## If a restart does not complete
 
@@ -196,11 +205,13 @@ If `status.restart.phase` stays `Restarting`, inspect the components listed in `
 kubectl get dgd "$DGD_NAME" -n "$NAMESPACE" \
   -o jsonpath='{.status.restart.phase}{" "}{.status.restart.inProgress}{"\n"}'
 kubectl get pods -n "$NAMESPACE" -l nvidia.com/dynamo-graph-deployment-name="$DGD_NAME"
-kubectl describe pod <pod-name> -n "$NAMESPACE"
-kubectl logs <pod-name> -n "$NAMESPACE" --all-containers=true --tail=200
+kubectl describe pods -n "$NAMESPACE" -l nvidia.com/dynamo-graph-deployment-name="$DGD_NAME"
+kubectl logs -n "$NAMESPACE" \
+  -l nvidia.com/dynamo-graph-deployment-name="$DGD_NAME" \
+  --all-containers=true --tail=200
 ```
 
-A component that never becomes ready keeps the restart in `Restarting`: the controller has no restart timeout and does not produce `Failed`. Fix the underlying component, such as an image pull, scheduling, resource, or backend startup failure. The restart can complete when the component becomes ready. If the spec itself must change, use the update and rollback workflow; an operator-managed rolling update can supersede the in-flight restart.
+A component that never becomes ready keeps the restart in `Restarting`: the controller has no restart timeout and does not produce `Failed`. On the single-node component path, inspect the Deployment and DCD status. On the Grove path, inspect the Grove resource. If the DGD uses Grove `OnDelete`, delete the old pods for the components in `status.restart.inProgress` so the restart can advance. Fix the underlying component, such as an image pull, scheduling, resource, or backend startup failure. The restart can complete when the component becomes ready. If the spec itself must change, use the update and rollback workflow; a spec-change rolling update can supersede the in-flight restart.
 
 ## Related Topics
 
