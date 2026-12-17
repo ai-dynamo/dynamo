@@ -51,9 +51,9 @@ pub enum PluginConfigError {
         action_type: &'static str,
     },
     #[error(
-        "the worker-selection policy for {role} attaches a hint whose payload declares worker inputs other than KV_COPY; a hint payload can read only KV_COPY"
+        "the worker-selection policy for {role} attaches a hint whose payload declares {inputs}; a hint payload can read only KV_COPY"
     )]
-    UnreadableHintInputs { role: &'static str },
+    UnreadableHintInputs { role: &'static str, inputs: String },
     #[error(
         "the worker-selection policy for {role} reads worker devices, which the KV path does not supply; select it with its --router-mode, such as --router-mode device-aware-weighted, instead of naming it in worker_selection.{role}"
     )]
@@ -88,8 +88,12 @@ pub(crate) fn resolve_role(
         return Err(PluginConfigError::CopyOffersUnavailable { role: role_label });
     }
     let hint_inputs = selection.hint_inputs();
-    if hint_inputs.without(WorkerInputs::KV_COPY) != WorkerInputs::NONE {
-        return Err(PluginConfigError::UnreadableHintInputs { role: role_label });
+    let unreadable = hint_inputs.without(WorkerInputs::KV_COPY);
+    if unreadable != WorkerInputs::NONE {
+        return Err(PluginConfigError::UnreadableHintInputs {
+            role: role_label,
+            inputs: input_names(unreadable),
+        });
     }
     let hint_types = selection.hint_types();
     for (index, action_type) in hint_types.iter().enumerate() {
@@ -120,4 +124,21 @@ pub fn check_role(
 ) -> Result<WorkerInputs, PluginConfigError> {
     resolve_role(role, selection, kv_chain_retention)
         .map(|responsibilities| responsibilities.prepare_inputs())
+}
+
+fn input_names(inputs: WorkerInputs) -> String {
+    [
+        (WorkerInputs::CACHE, "CACHE"),
+        (WorkerInputs::LOAD, "LOAD"),
+        (WorkerInputs::PREFERRED_TAINT, "PREFERRED_TAINT"),
+        (WorkerInputs::RESIDENT_BLOCKS, "RESIDENT_BLOCKS"),
+        (WorkerInputs::DECODE_PROGRESS, "DECODE_PROGRESS"),
+        (WorkerInputs::ACTIVE_REQUESTS, "ACTIVE_REQUESTS"),
+        (WorkerInputs::DEVICE, "DEVICE"),
+    ]
+    .into_iter()
+    .filter(|(input, _)| inputs.contains(*input))
+    .map(|(_, name)| format!("WorkerInputs::{name}"))
+    .collect::<Vec<_>>()
+    .join(" | ")
 }

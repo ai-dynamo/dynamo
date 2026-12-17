@@ -5167,7 +5167,9 @@ mod attached_hints {
             record
                 .not_schedulable_reasons
                 .iter()
-                .any(|reason| reason.contains("a hint payload can read only KV_COPY")),
+                .any(|reason| reason.contains(
+                    "attaches a hint whose payload declares WorkerInputs::LOAD; a hint payload can read only KV_COPY"
+                )),
             "{record:?}"
         );
     }
