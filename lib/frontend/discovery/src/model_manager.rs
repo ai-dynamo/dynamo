@@ -1443,7 +1443,7 @@ impl ModelManager {
                 _ => return Err(ModelManagerError::ModelNameRequired),
             },
         };
-        model.get_action_engine()
+        model.get_frame_engine(ModelType::Actions)
     }
 
     pub fn get_realtime_engine(
@@ -5220,7 +5220,7 @@ mod tests {
         card.aliases = aliases.iter().map(|name| name.to_string()).collect();
         let mut workers =
             WorkerSet::new("deployment".into(), card.mdcsum().to_string(), card.clone());
-        workers.action_engine = Some(Arc::new(UncalledEngine));
+        workers.frame_engine = Some(Arc::new(UncalledEngine));
         configure(&mut workers);
         manager
             .commit_discovery_group(name, name, workers, vec![(name.to_string(), card)], vec![])
