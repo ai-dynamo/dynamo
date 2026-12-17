@@ -96,7 +96,7 @@ worker_selection:
       max_idle_secs: 600
 ```
 
-This policy ignores cache overlap. It drops a binding only after `max_idle_secs` without a request, so a finished trajectory counts toward its worker until then. The default of `14400` seconds suits interactive agents; set it just above the longest pause between turns plus the longest request. Requests without a session ID take the worker with the fewest active requests. Use this policy instead of `--router-session-affinity-ttl-secs`, not with it; the two keep separate session tables. Each router replica keeps its own counts. See [Tune a Policy](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md#tune-a-policy).
+This policy ignores cache overlap. It drops a binding only after `max_idle_secs` without a request, so a finished trajectory counts toward its worker until then. The default of `14400` seconds suits interactive agents; set it just above the longest pause between turns plus the longest request. Requests without a session ID take the worker with the fewest active requests. Use this policy instead of `--router-session-affinity-ttl-secs`, not with it; the two keep separate session tables. Each router replica keeps its own counts. See [Two-tier and sticky parameters](../../reference/components/frontend-configuration.mdx#two-tier-and-sticky-parameters).
 
 Add router queueing only after measuring dispatch and engine queue pressure. Compare first-come, first-served (`fcfs`) for tail behavior with weighted shortest processing time (`wspt`) for mixed prompt lengths. Use bounded service classes; never encode rollout IDs, users, or policy versions as queue classes or Prometheus labels.
 
