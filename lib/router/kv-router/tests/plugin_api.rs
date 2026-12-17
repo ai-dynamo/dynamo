@@ -94,13 +94,19 @@ impl RequestClassifier for ContractClassifier {
         let _: f64 = info.priority_jump();
         let _: u32 = info.strict_priority();
         let _: Option<&[u64]> = request.sequence_hashes();
-        let _: &RequestProgress = request.progress();
+        let progress: &RequestProgress = request.progress();
+        let _: Option<&[u32]> = progress.prompt_tokens();
+        let _: Vec<u32> = progress.output_tokens();
         let _: Option<tokio::time::Instant> = request.due_at();
         Ok(request)
     }
 
     fn required_request_inputs(&self) -> RequestInputs {
-        RequestInputs::OUTPUT_HASHES
+        let inputs =
+            RequestInputs::NONE | RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS;
+        assert!(inputs.contains(RequestInputs::PROMPT_TOKENS));
+        assert!(inputs.contains(RequestInputs::OUTPUT_TOKENS));
+        RequestInputs::NONE
     }
 
     fn dispatch_gate(&self) -> Option<Arc<dyn DispatchGate>> {
@@ -131,13 +137,6 @@ impl RequestClassifier for ContractClassifier {
         }
         Some(Arc::new(Open))
     }
-}
-
-fn _assert_request_inputs_reexported(progress: &RequestProgress) {
-    let inputs: RequestInputs = RequestInputs::NONE | RequestInputs::OUTPUT_HASHES;
-    assert!(inputs.contains(RequestInputs::OUTPUT_HASHES));
-    let _: Option<&[u64]> = progress.prompt_sequence_hashes();
-    let _: Vec<u64> = progress.output_sequence_hashes();
 }
 
 fn contract_provider(
