@@ -2045,7 +2045,7 @@ mod tests {
 
         assert!(match_error_chain(
             err.as_ref(),
-            &[ErrorType::InvalidArgument],
+            &[ErrorType::PayloadTooLarge],
             &[]
         ));
         assert!(!match_error_chain(
