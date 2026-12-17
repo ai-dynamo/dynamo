@@ -5,7 +5,8 @@
 //! (the trait `Ingress::for_engine` consumes).
 //!
 //! Decode-mode disagg defers `engine.abort()` until the first chunk to
-//! avoid orphaning the prefill peer's NIXL KV transfer.
+//! avoid orphaning the prefill peer's NIXL KV transfer. A decode-first
+//! request no peer has staged KV for aborts at once.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -145,6 +146,7 @@ impl<T> Drop for CancelMonitorGuard<T> {
 pub(crate) struct EngineAdapter {
     engine: Arc<dyn LLMEngine>,
     mode: DisaggregationMode,
+    decode_first: bool,
     first_token_source: Option<FirstTokenSource>,
     engine_cleanup: CancellationToken,
 }
@@ -154,9 +156,16 @@ impl EngineAdapter {
         Self {
             engine,
             mode,
+            decode_first: false,
             first_token_source: None,
             engine_cleanup: CancellationToken::new(),
         }
+    }
+
+    /// The engine registered `LlmRegistration::decode_first`.
+    pub(crate) fn with_decode_first(mut self, decode_first: bool) -> Self {
+        self.decode_first = decode_first;
+        self
     }
 
     pub(crate) fn with_first_token_source(mut self, source: FirstTokenSource) -> Self {
@@ -351,8 +360,11 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         };
 
         let is_encoder_control = self.mode.is_encode() && (request.is_probe || is_release);
-        // Decode must receive staged KV before it can be aborted.
-        let (ft_tx, mut ft_rx) = if self.mode.is_decode() {
+        // Decode must receive KV a peer has staged before it can be aborted. A
+        // decode-first admission has no such peer: the prefill pushes into
+        // blocks this engine owns, and `abort()` must fence those writes.
+        let peer_holds_kv = request.prefill_result.is_some() || request.bootstrap_info.is_some();
+        let (ft_tx, mut ft_rx) = if self.mode.is_decode() && (peer_holds_kv || !self.decode_first) {
             let (tx, rx) = watch::channel(false);
             (Some(tx), Some(rx))
         } else {
@@ -1498,6 +1510,101 @@ mod tests {
             0,
             "stream drop before first-token must not fire engine.abort"
         );
+    }
+
+    /// Decode-first engine: admits with a token-less chunk carrying
+    /// `disaggregated_params`, then waits for KV that never arrives.
+    struct AdmittingEngine {
+        abort_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl LLMEngine for AdmittingEngine {
+        async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+            Ok(EngineConfig::default())
+        }
+        async fn generate(
+            &self,
+            _request: PreprocessedRequest,
+            _ctx: GenerateContext,
+        ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
+            Ok(Box::pin(async_stream::stream! {
+                yield Ok(LLMEngineOutput {
+                    disaggregated_params: Some(Box::new(serde_json::json!({"blocks": [1]}))),
+                    ..Default::default()
+                });
+                futures::future::pending::<()>().await;
+            }))
+        }
+        async fn abort(&self, _ctx: Arc<dyn AsyncEngineContext>) {
+            self.abort_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        async fn cleanup(&self) -> Result<(), DynamoError> {
+            Ok(())
+        }
+    }
+
+    /// A decode-first request no peer has staged KV for aborts on stop,
+    /// before or after its admission.
+    #[tokio::test(start_paused = true)]
+    async fn decode_first_aborts_before_kv() {
+        for admitted in [false, true] {
+            let (engine, abort_calls): (Arc<dyn LLMEngine>, _) = if admitted {
+                let abort_calls = Arc::new(AtomicUsize::new(0));
+                let engine = AdmittingEngine {
+                    abort_calls: abort_calls.clone(),
+                };
+                (Arc::new(engine), abort_calls)
+            } else {
+                let (engine, _release, abort_calls) = ParkedEngine::new();
+                (engine, abort_calls)
+            };
+            let adapter =
+                EngineAdapter::new(engine, DisaggregationMode::Decode).with_decode_first(true);
+            let input = Context::new(make_request(vec![1]));
+            let ctrl = input.context();
+            let mut stream = adapter.generate(input).await.unwrap();
+            if admitted {
+                assert!(stream.next().await.is_some());
+            }
+
+            ctrl.stop_generating();
+            tokio::time::advance(Duration::from_millis(100)).await;
+            assert_eq!(
+                abort_calls.load(Ordering::SeqCst),
+                1,
+                "admitted: {admitted}"
+            );
+        }
+    }
+
+    /// A decode-first worker still defers abort for a request whose KV a peer
+    /// has staged.
+    #[tokio::test(start_paused = true)]
+    async fn decode_first_worker_still_defers_for_peer_staged_kv() {
+        use dynamo_frontend_protocols::worker::preprocessor::{BootstrapInfo, PrefillResult};
+
+        for staged in ["prefill_result", "bootstrap_info"] {
+            let (engine, _release, abort_calls) = ParkedEngine::new();
+            let adapter =
+                EngineAdapter::new(engine, DisaggregationMode::Decode).with_decode_first(true);
+            let mut request = make_request(vec![1]);
+            if staged == "prefill_result" {
+                request.prefill_result = Some(PrefillResult {
+                    disaggregated_params: serde_json::json!({}),
+                    prompt_tokens_details: None,
+                });
+            } else {
+                request.bootstrap_info = Some(BootstrapInfo::default());
+            }
+            let input = Context::new(request);
+            let ctrl = input.context();
+            let _stream = adapter.generate(input).await.unwrap();
+
+            ctrl.stop_generating();
+            tokio::time::advance(Duration::from_millis(100)).await;
+            assert_eq!(abort_calls.load(Ordering::SeqCst), 0, "{staged}");
+        }
     }
 
     /// Stream drop before terminal marks the span `cancelled=true` with

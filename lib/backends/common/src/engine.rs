@@ -164,6 +164,9 @@ pub struct LlmRegistration {
     /// The engine admits each request before its prefill can run: its first
     /// output carries the prefill's `disaggregated_params`. Published as
     /// `ModelRuntimeConfig::decode_first`; for decode workers.
+    ///
+    /// `abort()` may arrive before the pushed KV: the engine must fence or
+    /// drain in-flight inbound writes before reusing the request's blocks.
     pub decode_first: bool,
 }
 

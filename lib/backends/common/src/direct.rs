@@ -423,11 +423,14 @@ impl DirectEngineHost {
         config: &WorkerConfig,
     ) -> Result<HostedEngine, ProbeError> {
         validate_direct_engine(&engine, config).map_err(ProbeError::NotRegistered)?;
+        let mut decode_first = false;
         let records = match engine.start(self.instance_id).await {
-            Ok(engine_config) => self
-                .discovery_records(&engine, config, &engine_config)
-                .await
-                .map_err(ProbeError::NotRegistered),
+            Ok(engine_config) => {
+                decode_first = crate::worker::registers_decode_first(&engine_config);
+                self.discovery_records(&engine, config, &engine_config)
+                    .await
+                    .map_err(ProbeError::NotRegistered)
+            }
             Err(start_error) => Err(ProbeError::NotServing(start_error)),
         };
         let (endpoint, model) = match records {
@@ -443,6 +446,7 @@ impl DirectEngineHost {
             EngineKind::Llm(llm) => {
                 let adapter = Arc::new(
                     EngineAdapter::new(llm.clone(), config.disaggregation_mode)
+                        .with_decode_first(decode_first)
                         .with_engine_cleanup(engine_cleanup.clone()),
                 );
                 self.dispatch

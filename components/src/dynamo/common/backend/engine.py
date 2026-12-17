@@ -140,7 +140,9 @@ class LlmRegistration:
     max_gpu_lora_count: Optional[int] = None
     # A decode engine that admits each request before its prefill can run:
     # its first output carries the prefill's ``disaggregated_params``, which
-    # the frontend sends the prefill as ``decode_admission``.
+    # the frontend sends the prefill as ``decode_admission``. ``abort()`` may
+    # arrive before the pushed KV: the engine must fence or drain in-flight
+    # inbound writes before reusing the request's blocks.
     decode_first: bool = False
 
 
