@@ -20,6 +20,7 @@ pub(crate) fn append_dump_events(
             block_hash,
             tokens_hash,
             mm_extra_info: None,
+            plain_tokens_hash: None,
         })
         .collect::<Vec<_>>();
 
@@ -302,6 +303,7 @@ mod tests {
             tokens_hash: LocalBlockHash(hash),
             block_hash: ExternalSequenceBlockHash(hash),
             mm_extra_info: None,
+            plain_tokens_hash: None,
         }
     }
 

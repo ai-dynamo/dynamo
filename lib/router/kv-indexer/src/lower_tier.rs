@@ -1178,6 +1178,7 @@ impl LowerTierIndexer {
                                 block_hash: *block_hash,
                                 tokens_hash: key.local_hash,
                                 mm_extra_info: None,
+                                plain_tokens_hash: None,
                             }],
                         }),
                         dp_rank,

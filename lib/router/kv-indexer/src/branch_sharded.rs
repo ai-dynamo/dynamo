@@ -519,6 +519,7 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
                 tokens_hash,
                 block_hash,
                 mm_extra_info: None,
+                plain_tokens_hash: None,
             };
 
             for worker in &live_workers {

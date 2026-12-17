@@ -442,6 +442,55 @@ fn store_with_a_different_lookahead_than_registered_is_filtered() {
     );
 }
 
+/// Frontends older than 1.8 hash a request's blocks with no lookahead wider than
+/// one token. A store hashed with a wider lookahead also carries the plain hash,
+/// which an older frontend reads from `tokens_hash` on the wire.
+#[test]
+fn wide_lookahead_store_carries_the_plain_hash_for_older_frontends() {
+    let blocks = |lookahead: serde_json::Value| {
+        let placement = convert_event(
+            vllm_store(serde_json::json!({ "lookahead_token_ids": lookahead })),
+            42,
+            2,
+            WorkerWithDpRank::new(7, 0),
+            &Arc::new(AtomicU32::new(0)),
+            None,
+            None,
+        )
+        .unwrap();
+        let KvCacheEventData::Stored(stored) = placement.event.data else {
+            panic!("expected BlockStored");
+        };
+        stored.blocks
+    };
+    let request_hashes = |tokens: &[u32], lookahead_tokens| {
+        compute_block_hash_for_seq(
+            tokens,
+            2,
+            BlockHashOptions {
+                lookahead_tokens,
+                ..Default::default()
+            },
+        )
+    };
+    let plain = request_hashes(&[10, 11, 12, 13], None);
+
+    let wide = blocks(serde_json::json!([[12, 13], [14, 15]])); // L = 2
+    let exact = request_hashes(&[10, 11, 12, 13, 14, 15], Some(2));
+    for (i, block) in wide.iter().enumerate() {
+        assert_eq!(block.tokens_hash, exact[i]);
+        assert_eq!(block.plain_tokens_hash, Some(plain[i]));
+        let on_wire = serde_json::to_value(block).unwrap();
+        assert_eq!(on_wire["tokens_hash"], plain[i].0);
+        assert_eq!(on_wire["lookahead_tokens_hash"], exact[i].0);
+    }
+
+    // A frontend at 1.6 or later already hashes a one-token lookahead.
+    for block in blocks(serde_json::json!([[12], [14]])) {
+        assert_eq!(block.plain_tokens_hash, None);
+    }
+}
+
 /// vLLM's CPU offload tier stores come in two shapes. Its placeholder
 /// names a hash with no tokens, so it has no lookahead to compare and
 /// passes. A copy with tokens but no lookahead (LMCache, the simple CPU

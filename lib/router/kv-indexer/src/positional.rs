@@ -571,6 +571,7 @@ impl PositionalIndexer {
                                 block_hash: seq_hash,
                                 tokens_hash: local_hash,
                                 mm_extra_info: None,
+                                plain_tokens_hash: None,
                             }],
                         }),
                         dp_rank: worker.dp_rank,

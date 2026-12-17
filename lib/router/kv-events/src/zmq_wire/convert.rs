@@ -250,6 +250,7 @@ pub(super) fn convert_recurrent_event(
                             // Presence consumers never use tokens_hash or enter the radix tree.
                             tokens_hash: dynamo_kv_hashing::LocalBlockHash(0),
                             mm_extra_info: None,
+                            plain_tokens_hash: None,
                         })
                         .collect(),
                 }),
@@ -489,16 +490,20 @@ fn create_stored_block_from_parts_with_video_context(
     } else {
         None
     };
-    let tokens_hash = compute_block_hash_for_seq(
-        normalized_tokens.as_deref().unwrap_or(token_ids),
-        kv_block_size,
-        BlockHashOptions {
-            block_mm_infos: fallback_mm_infos.as_deref(),
-            lora_name,
-            cache_namespace,
-            lookahead_tokens,
-        },
-    )[0];
+    let hash = |lookahead_tokens| {
+        compute_block_hash_for_seq(
+            normalized_tokens.as_deref().unwrap_or(token_ids),
+            kv_block_size,
+            BlockHashOptions {
+                block_mm_infos: fallback_mm_infos.as_deref(),
+                lora_name,
+                cache_namespace,
+                lookahead_tokens,
+            },
+        )[0]
+    };
+    let tokens_hash = hash(lookahead_tokens);
+    let plain_tokens_hash = lookahead_tokens.is_some_and(|l| l > 1).then(|| hash(None));
 
     tracing::trace!(
         "Creating stored block: external_block_hash={}, tokens_hash={}, token_ids={:?}, kv_block_size={}, mm_extra_info={:?}",
@@ -512,6 +517,7 @@ fn create_stored_block_from_parts_with_video_context(
         block_hash: ExternalSequenceBlockHash::from(block_hash),
         tokens_hash,
         mm_extra_info,
+        plain_tokens_hash,
     }
 }
 

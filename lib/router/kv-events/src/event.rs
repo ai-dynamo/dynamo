@@ -89,7 +89,12 @@ pub struct KvCacheStoreData {
 }
 
 /// Represents data for a stored block.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+///
+/// On the wire, a block whose `tokens_hash` covers more than one lookahead token
+/// carries [`Self::plain_tokens_hash`] in `tokens_hash`, and `tokens_hash` in an
+/// extra `lookahead_tokens_hash` key. Frontends older than 1.8 know no lookahead
+/// wider than one token and match the plain hash; decoding swaps the two back.
+#[derive(Debug, Clone, PartialEq)]
 pub struct KvCacheStoredBlockData {
     /// The hash of the block.
     pub block_hash: ExternalSequenceBlockHash,
@@ -99,6 +104,55 @@ pub struct KvCacheStoredBlockData {
     /// Note: Do NOT use skip_serializing_if with bincode - it breaks deserialization
     /// because bincode is positional and expects all fields to be present.
     pub mm_extra_info: Option<BlockExtraInfo>,
+    /// The hash of the block's tokens without the lookahead tokens, set only when
+    /// `tokens_hash` covers more than one lookahead token.
+    pub plain_tokens_hash: Option<LocalBlockHash>,
+}
+
+#[derive(Serialize)]
+struct StoredBlockWireRef<'a> {
+    block_hash: ExternalSequenceBlockHash,
+    tokens_hash: LocalBlockHash,
+    mm_extra_info: &'a Option<BlockExtraInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lookahead_tokens_hash: Option<LocalBlockHash>,
+}
+
+#[derive(Deserialize)]
+struct StoredBlockWire {
+    block_hash: ExternalSequenceBlockHash,
+    tokens_hash: LocalBlockHash,
+    mm_extra_info: Option<BlockExtraInfo>,
+    #[serde(default)]
+    lookahead_tokens_hash: Option<LocalBlockHash>,
+}
+
+impl Serialize for KvCacheStoredBlockData {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        StoredBlockWireRef {
+            block_hash: self.block_hash,
+            tokens_hash: self.plain_tokens_hash.unwrap_or(self.tokens_hash),
+            mm_extra_info: &self.mm_extra_info,
+            lookahead_tokens_hash: self.plain_tokens_hash.map(|_| self.tokens_hash),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for KvCacheStoredBlockData {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = StoredBlockWire::deserialize(deserializer)?;
+        let (tokens_hash, plain_tokens_hash) = match wire.lookahead_tokens_hash {
+            Some(lookahead) => (lookahead, Some(wire.tokens_hash)),
+            None => (wire.tokens_hash, None),
+        };
+        Ok(Self {
+            block_hash: wire.block_hash,
+            tokens_hash,
+            mm_extra_info: wire.mm_extra_info,
+            plain_tokens_hash,
+        })
+    }
 }
 
 /// Represents the data associated with a removed cache event.
@@ -648,6 +702,7 @@ mod tests {
                     block_hash: ExternalSequenceBlockHash(0),
                     mm_extra_info: None,
                     tokens_hash: LocalBlockHash(13226331709069118873),
+                    plain_tokens_hash: None,
                 }],
             }),
             dp_rank: 0,
@@ -666,5 +721,43 @@ mod tests {
         } else {
             panic!("Expected KvCacheEventData::Stored");
         }
+    }
+
+    /// `KvCacheStoredBlockData` as Dynamo 1.6 and 1.7 frontends define it.
+    #[derive(Serialize, Deserialize, Debug, PartialEq)]
+    struct StoredBlockBefore18 {
+        block_hash: ExternalSequenceBlockHash,
+        tokens_hash: LocalBlockHash,
+        mm_extra_info: Option<BlockExtraInfo>,
+    }
+
+    #[test]
+    fn stored_block_wire_shape_across_versions() {
+        let exact = LocalBlockHash(2);
+        let plain = LocalBlockHash(1);
+        let block = |plain_tokens_hash| KvCacheStoredBlockData {
+            block_hash: ExternalSequenceBlockHash(9),
+            tokens_hash: exact,
+            mm_extra_info: None,
+            plain_tokens_hash,
+        };
+        let before = StoredBlockBefore18 {
+            block_hash: ExternalSequenceBlockHash(9),
+            tokens_hash: exact,
+            mm_extra_info: None,
+        };
+
+        // Lookahead of at most one token: the bytes are the ones a 1.7 worker sends.
+        let bytes = rmp_serde::to_vec_named(&block(None)).unwrap();
+        assert_eq!(bytes, rmp_serde::to_vec_named(&before).unwrap());
+        let decoded: KvCacheStoredBlockData = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, block(None));
+
+        // Wider lookahead: an older frontend reads the plain hash, a current one the exact hash.
+        let bytes = rmp_serde::to_vec_named(&block(Some(plain))).unwrap();
+        let older: StoredBlockBefore18 = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(older.tokens_hash, plain);
+        let decoded: KvCacheStoredBlockData = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, block(Some(plain)));
     }
 }
