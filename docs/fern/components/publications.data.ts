@@ -74,6 +74,14 @@ export interface Publication {
 
 export const PUBLICATIONS: Publication[] = [
   {
+    title: "NVIDIA Dynamo v1.7 Guide: Global Router, Planner & Sidecar",
+    url: "https://www.spheron.network/blog/nvidia-dynamo-v1-7-global-router-planner-guide/",
+    partner: "Spheron",
+    date: "Dec 17, 2026",
+    iso: "2026-12-17",
+    tags: ["Routing", "Autoscaling", "Disaggregated serving", "Deployment guide"],
+  },
+  {
     title: "MinIO AIStor + NVIDIA ModelExpress: 41x Faster Model Loading with GPUDirect",
     url: "https://www.min.io/blog/from-object-bucket-to-gpu-41x-faster-minio-aistor-with-nvidia-modelexpress",
     partner: "MinIO",
