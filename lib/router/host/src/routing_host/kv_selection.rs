@@ -47,6 +47,8 @@ pub(super) struct WorkerSelection {
     pub(super) request_lifecycle: Option<Box<RequestLifecycle>>,
     /// Set by the request classifier; replaces the request's `priority` on dispatch.
     pub(super) backend_priority: Option<i32>,
+    /// Policy class resolved by the request classifier, when overridden.
+    pub(super) policy_class: Option<String>,
 }
 
 // Transient return value; `Routed` is moved into `WorkerSelection` right away.
@@ -88,7 +90,6 @@ pub(super) struct SelectionOptions {
     pub(super) policy_class: Option<String>,
     pub(super) session_context: Option<dynamo_router_protocol::session::SessionContext>,
     pub(super) admission: FindBestMatchAdmission,
-    pub(super) normalized: Option<Box<dynamo_scheduler::host::NormalizedPrompt>>,
 }
 
 struct BestMatchArgs<'a> {
@@ -111,7 +112,6 @@ struct BestMatchArgs<'a> {
     allowed_worker_ids: Option<HashSet<WorkerId>>,
     routing_constraints: RoutingConstraints,
     admission: FindBestMatchAdmission,
-    normalized: Option<Box<dynamo_scheduler::host::NormalizedPrompt>>,
 }
 
 impl RoutingHost {
@@ -173,7 +173,6 @@ impl RoutingHost {
                 args.admission,
                 Some(args.lora_policy),
                 args.needs_uncached_prefill,
-                args.normalized,
             )
             .await?;
         match admitted.outcome {
@@ -201,6 +200,7 @@ impl RoutingHost {
                 kv_hint,
                 request_lifecycle: None,
                 backend_priority: admitted.backend_priority,
+                policy_class: admitted.policy_class,
             })),
             FindBestMatchOutcome::QueueRejected { rejection } => {
                 Ok(SelectionOutcome::QueueRejected(rejection))
@@ -289,7 +289,6 @@ impl RoutingHost {
             policy_class,
             session_context,
             admission,
-            normalized,
         } = options;
         let worker_only_affinity = pinned_target.filter(|target| target.dp_rank.is_none());
         if let Some(target) = worker_only_affinity {
@@ -371,7 +370,6 @@ impl RoutingHost {
                     allowed_worker_ids,
                     routing_constraints: routing_constraints.clone(),
                     admission,
-                    normalized,
                 })
                 .await?;
 
@@ -441,7 +439,6 @@ impl RoutingHost {
             allowed_worker_ids,
             routing_constraints,
             admission,
-            normalized,
         })
         .await
     }
