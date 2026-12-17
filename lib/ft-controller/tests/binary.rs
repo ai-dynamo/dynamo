@@ -107,7 +107,7 @@ async fn recovers_then_escalates_with_exit_code_3() {
         "3s".to_string(),
         "--escalate-cmd".to_string(),
         format!(
-            "printf '%s|%s' {{world}} {{reason}} > '{}'",
+            "printf '%s|%s' {{world}} \"$FT_CONTROLLER_REASON\" > '{}'",
             marker.display()
         ),
     ]);
@@ -254,6 +254,10 @@ fn bad_arguments_exit_with_code_2() {
         (
             &["--recovery-deadline", "1000000000y"][..],
             "--recovery-deadline",
+        ),
+        (
+            &["--escalate-cmd", "notify {reason}"][..],
+            "FT_CONTROLLER_REASON",
         ),
     ] {
         let output = std::process::Command::new(BINARY)
