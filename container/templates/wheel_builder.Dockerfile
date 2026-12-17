@@ -477,6 +477,7 @@ COPY deploy/inference-gateway/ext-proc/ /opt/dynamo/deploy/inference-gateway/ext
 COPY deploy/inference-gateway/sidecar/ /opt/dynamo/deploy/inference-gateway/sidecar/
 
 # Build the release candidate wheel from the same AISim commit as the Rust bindings.
+# SGLang and TRT-LLM resolve its dependencies against their installed packages.
 COPY container/deps/build_aisimulate.py /opt/dynamo/container/deps/build_aisimulate.py
 RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token \
     --mount=type=secret,id=aws-role-arn,env=AWS_ROLE_ARN \
