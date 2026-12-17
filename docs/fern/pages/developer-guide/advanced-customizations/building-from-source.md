@@ -82,13 +82,15 @@ cd lib/bindings/python
 # Minimal build
 maturin develop --uv
 
-# Build with the release wheel features, except media-ffmpeg
+# Build with the release wheel features, except media-video
 maturin develop --uv --features kv-indexer,slot-tracker,select-service,mm-routing,ais-forward-pass,request-trace-s3,nvtx
 ```
 
 The minimal build leaves out the [release wheel](https://github.com/ai-dynamo/dynamo/blob/main/container/templates/wheel_builder.Dockerfile) features: the standalone KV indexer, slot tracker and select service (some router tests start these), multimodal KV routing, the AISimulate perf model, S3 request traces, and the NVTX ranges for Nsight Systems profiles. The NVTX ranges stay off until you set `DYN_NVTX`; see [NVTX Profiling](../../reference/observability/nvtx-profiling.md).
 
-The main Linux release wheel also enables `media-ffmpeg`. The command above leaves it out because it needs the FFmpeg development libraries; add it to the feature list if you have them installed.
+The main Linux release wheel also enables `media-video`, which lets the frontend decode VP8 and VP9 video (see [Frontend Media Decoding](../../use-cases/image-understanding/vlm-performance-optimization/frontend-media-decoding.md)). The command above leaves it out; add it to the feature list to build it. It needs no extra build dependency: the frontend links no video library and no FFmpeg. At run time the frontend loads libvpx (`libvpx.so.9`; the `libvpx9` package on Ubuntu 24.04), and video requests fail with HTTP 500 without it. Video decoding works on 64-bit Linux only.
+
+`media-ffmpeg` is the deprecated name of `media-video`. It still works and builds the same code.
 
 ## 6. Install GPU Memory Service
 
