@@ -1956,3 +1956,28 @@ async fn input_tokens_path_normalizes_a_trailing_slash_parent() {
     )
     .await;
 }
+
+/// AIPerf multimodal `/v1/responses` payloads without and with `type: "message"` (#9468).
+#[tokio::test]
+#[serial]
+async fn aiperf_multimodal_easy_and_explicit_message_payloads_succeed() {
+    temp_env::async_with_vars(ENV, async {
+        let svc =
+            HarnessService::start(vec![load_agent_fixture("text.sse").await.unwrap(); 2]).await;
+        let img = json!({"type": "input_image", "image_url": "data:image/png;base64,abc"});
+        let easy = json!([
+            {"role": "user", "content": [{"type": "input_text", "text": "Hi"}, img.clone()]},
+            {"role": "user", "content": [{"type": "input_text", "text": "And another?"}]},
+        ]);
+        for input in [
+            easy,
+            json!([{"type": "message", "role": "user", "content": [img]}]),
+        ] {
+            let resp = post_responses(&svc, &json!({"model": MODEL, "input": input})).await;
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        }
+        assert_eq!(svc.engine.take_requests().await.len(), 2);
+        svc.shutdown().await;
+    })
+    .await;
+}

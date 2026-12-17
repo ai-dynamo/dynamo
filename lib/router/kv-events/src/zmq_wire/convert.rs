@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -14,14 +13,30 @@ use dynamo_kv_hashing::ExternalSequenceBlockHash;
 use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
+use rustc_hash::FxHashSet;
 
 use super::types::{BlockHashValue, Locality, RawKvEvent};
+
+/// Stores up to this many hashes are checked for a repeat in place.
+const PAIRWISE_DUPLICATE_CHECK_MAX: usize = 8;
 
 pub(super) fn has_duplicate_block_hashes(
     block_hashes: &[BlockHashValue],
     parent_block_hash: Option<BlockHashValue>,
 ) -> bool {
-    let mut seen = HashSet::with_capacity(block_hashes.len() + 1);
+    // Most stores carry a few hashes: a decode step stores one. Compare
+    // those with each other and allocate nothing.
+    if block_hashes.len() <= PAIRWISE_DUPLICATE_CHECK_MAX {
+        let parent = parent_block_hash.map(BlockHashValue::into_u64);
+        return block_hashes.iter().enumerate().any(|(index, hash)| {
+            let hash = hash.into_u64();
+            parent == Some(hash)
+                || block_hashes[..index]
+                    .iter()
+                    .any(|earlier| earlier.into_u64() == hash)
+        });
+    }
+    let mut seen = FxHashSet::with_capacity_and_hasher(block_hashes.len() + 1, Default::default());
     if let Some(parent) = parent_block_hash {
         seen.insert(parent.into_u64());
     }
@@ -89,9 +104,10 @@ pub fn convert_event(
             block_size,
             lora_name,
             cache_namespace,
+            request_cache_salt,
             block_mm_infos,
             medium: _,
-            is_eagle,
+            lookahead_tokens,
             group_idx: _,
             kv_cache_spec_kind: _,
             kv_cache_spec_sliding_window: _,
@@ -99,6 +115,7 @@ pub fn convert_event(
             ownership: _,
             session_id,
         } => {
+            let cache_namespace = request_cache_salt.unwrap_or(cache_namespace);
             // Reject self-referencing blocks: all block hashes (including parent) must be unique.
             if has_duplicate_block_hashes(&block_hashes, parent_block_hash) {
                 tracing::warn!(
@@ -141,7 +158,7 @@ pub fn convert_event(
                         cache_namespace.as_deref(),
                         warning_count,
                         block_mm_infos.as_deref(),
-                        is_eagle,
+                        lookahead_tokens,
                         image_token_id,
                         video_token_id,
                     ),
@@ -183,6 +200,84 @@ pub fn convert_event(
         Placement::local_worker(worker.worker_id, worker.dp_rank, storage_tier),
         event,
     ))
+}
+
+/// Recurrent events carry checkpoint identities, not token ranges.
+pub(super) fn convert_recurrent_event(
+    raw: RawKvEvent,
+    event_id: u64,
+    worker: WorkerWithDpRank,
+) -> Option<PlacementEvent> {
+    if matches!(raw.locality(), Some(Locality::Remote | Locality::Unknown)) {
+        return None;
+    }
+    let tier = match raw.medium() {
+        Some(medium) => StorageTier::from_kv_medium(medium)?,
+        None => StorageTier::Device,
+    };
+    let (data, session_id) = match raw {
+        RawKvEvent::BlockStored {
+            block_hashes,
+            block_size,
+            session_id,
+            ..
+        } => {
+            // The normalizer filters a store that repeats a hash, has no
+            // block geometry, or completes no checkpoint, so none of them
+            // reaches this point through it and a repeat is not checked
+            // again. A caller that converts a store with nothing to name
+            // gets a no-op that keeps its event id.
+            if block_size == 0 || block_hashes.is_empty() {
+                return Some(PlacementEvent::new(
+                    Placement::local_worker(worker.worker_id, worker.dp_rank, tier),
+                    KvCacheEvent {
+                        event_id,
+                        dp_rank: worker.dp_rank,
+                        data: KvCacheEventData::Removed(KvCacheRemoveData {
+                            block_hashes: Vec::new(),
+                        }),
+                    },
+                ));
+            }
+            (
+                KvCacheEventData::Stored(KvCacheStoreData {
+                    parent_hash: None,
+                    start_position: None,
+                    blocks: block_hashes
+                        .into_iter()
+                        .map(|hash| KvCacheStoredBlockData {
+                            block_hash: ExternalSequenceBlockHash(hash.into_u64()),
+                            // Presence consumers never use tokens_hash or enter the radix tree.
+                            tokens_hash: dynamo_kv_hashing::LocalBlockHash(0),
+                            mm_extra_info: None,
+                        })
+                        .collect(),
+                }),
+                session_id,
+            )
+        }
+        RawKvEvent::BlockRemoved { block_hashes, .. } => (
+            KvCacheEventData::Removed(KvCacheRemoveData {
+                block_hashes: block_hashes
+                    .into_iter()
+                    .map(|hash| ExternalSequenceBlockHash(hash.into_u64()))
+                    .collect(),
+            }),
+            None,
+        ),
+        RawKvEvent::AllBlocksCleared { .. } => (KvCacheEventData::Cleared, None),
+        RawKvEvent::Ignored => return None,
+    };
+    let mut event = PlacementEvent::new(
+        Placement::local_worker(worker.worker_id, worker.dp_rank, tier),
+        KvCacheEvent {
+            event_id,
+            data,
+            dp_rank: worker.dp_rank,
+        },
+    );
+    event.session_id = session_id;
+    Some(event)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,7 +411,7 @@ pub struct StoredBlockOptions<'a> {
     pub lora_name: Option<&'a str>,
     pub cache_namespace: Option<&'a str>,
     pub mm_extra_info: Option<BlockExtraInfo>,
-    pub is_eagle: Option<bool>,
+    pub lookahead_tokens: Option<u32>,
     pub image_token_id: Option<u32>,
     pub video_token_id: Option<u32>,
 }
@@ -348,7 +443,7 @@ fn create_stored_block_from_parts_with_video_context(
         lora_name,
         cache_namespace,
         mm_extra_info,
-        is_eagle,
+        lookahead_tokens,
         image_token_id,
         video_token_id,
     } = options;
@@ -401,7 +496,7 @@ fn create_stored_block_from_parts_with_video_context(
             block_mm_infos: fallback_mm_infos.as_deref(),
             lora_name,
             cache_namespace,
-            is_eagle,
+            lookahead_tokens,
         },
     )[0];
 
@@ -430,14 +525,14 @@ pub fn create_stored_blocks(
     cache_namespace: Option<&str>,
     warning_count: &Arc<AtomicU32>,
     block_mm_infos: Option<&[Option<BlockExtraInfo>]>,
-    is_eagle: Option<bool>,
+    lookahead_tokens: Option<u32>,
     image_token_id: Option<u32>,
     video_token_id: Option<u32>,
 ) -> Vec<KvCacheStoredBlockData> {
     let mut blocks: Vec<KvCacheStoredBlockData> = Vec::new();
 
     let mut token_offset: usize = 0;
-    let append = is_eagle.unwrap_or(false) as usize;
+    let append = lookahead_tokens.unwrap_or(0) as usize;
     let requires_exact_mm_mapping = video_token_id.is_some();
 
     for (block_idx, (num_tokens_it, block_hash_it)) in
@@ -479,7 +574,7 @@ pub fn create_stored_blocks(
                 lora_name,
                 cache_namespace,
                 mm_extra_info,
-                is_eagle,
+                lookahead_tokens,
                 image_token_id,
                 video_token_id,
             },
@@ -496,6 +591,45 @@ mod normalize_tests {
     use super::*;
     use dynamo_kv_hashing::multimodal::BlockMmObjectInfo;
     use dynamo_kv_hashing::multimodal::pad_value_for_mm_hash;
+
+    /// The in-place check for short stores and the set for long ones agree:
+    /// a repeat is found wherever it is, and so is a hash equal to the parent.
+    #[test]
+    fn duplicate_block_hashes_are_found_on_both_sides_of_the_pairwise_limit() {
+        for len in [
+            0usize,
+            1,
+            2,
+            PAIRWISE_DUPLICATE_CHECK_MAX,
+            PAIRWISE_DUPLICATE_CHECK_MAX + 1,
+            40,
+        ] {
+            let unique: Vec<_> = (1..=len as u64).map(BlockHashValue::Unsigned).collect();
+            assert!(!has_duplicate_block_hashes(&unique, None), "{len}");
+            assert!(
+                !has_duplicate_block_hashes(&unique, Some(BlockHashValue::Unsigned(0))),
+                "{len}"
+            );
+            if len == 0 {
+                continue;
+            }
+            assert!(
+                has_duplicate_block_hashes(&unique, Some(BlockHashValue::Unsigned(len as u64))),
+                "{len}: the parent repeats the last hash"
+            );
+            if len < 2 {
+                continue;
+            }
+            for (from, to) in [(0, len - 1), (len - 1, 0), (0, 1)] {
+                let mut repeated = unique.clone();
+                repeated[to] = repeated[from];
+                assert!(
+                    has_duplicate_block_hashes(&repeated, None),
+                    "{len}: {from} repeated at {to}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn image_only_normalization_preserves_worker_order_and_clamping() {

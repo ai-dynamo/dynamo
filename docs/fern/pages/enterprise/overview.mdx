@@ -17,7 +17,7 @@ Dynamo Enterprise Support covers a defined set of container images and the platf
 
 | In scope | Out of scope |
 | --- | --- |
-| Commercial support for the six artifacts listed under [Supported Artifacts](../reference/general/enterprise-supported-artifacts.mdx), under an active NVAIE subscription | Every other Dynamo container, wheel, chart, or crate, and model deployment recipes (see [Recipes and Validated Configurations](scope-boundaries.mdx#recipes-and-validated-configurations)) |
+| Commercial support for the artifacts listed under [Supported Artifacts](../reference/general/enterprise-supported-artifacts.mdx), under an active NVAIE subscription | Every other Dynamo container, wheel, chart, or crate, and model deployment recipes (see [Recipes and Validated Configurations](scope-boundaries.mdx#recipes-and-validated-configurations)) |
 | Fix-forward defect resolution on the supported release line | Backports to earlier releases and on-demand off-cycle releases |
 | The hardware, operating systems, and architectures listed in the published [Compatibility](../reference/general/compatibility.mdx) matrix | Individual models, and platforms outside the Compatibility matrix |
 
@@ -33,7 +33,7 @@ Dynamo Enterprise Support artifacts are published on NGC as public images. Downl
 
 ## Relationship to Open-Source Artifacts
 
-For the same release version, a Dynamo Enterprise Support artifact contains the same release binaries as its corresponding open-source artifact, with one exception. Starting with v1.7.0, `vllm-runtime-enterprise` is built on the certified NVIDIA NIM vLLM base image, so it is a separate build from the open-source `vllm-runtime` image. For every other artifact, the `-enterprise` suffix identifies the curated publication channel and the commercial support boundary; it does not identify a separately compiled or forked build.
+For the same release version, a Dynamo Enterprise Support artifact contains the same release binaries as its corresponding open-source artifact, except for runtimes built on certified NVIDIA NIM base images. `vllm-runtime-enterprise` uses the certified NIM vLLM base image starting in v1.7.0. `sglang-runtime-enterprise` uses the certified NIM SGLang base image starting in v1.8.0. The certified SGLang runtime does not extend [Dynamo Sidecar support](scope-boundaries.mdx#dynamo-sidecar) to SGLang. For every other artifact, the `-enterprise` suffix identifies the curated publication channel and the commercial support boundary; it does not identify a separately compiled or forked build.
 
 The open-source repositories can carry additional container tags for special-purpose builds, such as dated snapshots and nightly builds. Only the tags designated for commercial support are in the enterprise support scope.
 

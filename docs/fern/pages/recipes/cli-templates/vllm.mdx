@@ -764,28 +764,6 @@ The default model is `Qwen/Qwen3-0.6B`.
 
 [View the launch script.](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/launch/agg_flexkv_router.sh)
 </Accordion>
-<Accordion title="LMCache Offloading for One Worker">
-
-Connects one vLLM worker to LMCache through the in-process connector. Use it as the baseline LMCache
-deployment.
-
-The default model is `Qwen/Qwen3-0.6B`.
-
-**Configuration**
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `MAX_MODEL_LEN` | `4096` | Maximum model context length. |
-| `MAX_CONCURRENT_SEQS` | `2` | Maximum number of sequences scheduled concurrently. |
-| `DYN_HTTP_PORT` | `8000` | HTTP port exposed by the Dynamo frontend. |
-| `DYN_SYSTEM_PORT` | `8081` | System and metrics port for the worker. |
-
-```bash
-./launch/agg_lmcache.sh
-```
-
-[View the launch script.](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/launch/agg_lmcache.sh)
-</Accordion>
 <Accordion title="Out-of-Process LMCache Server">
 
 Starts an LMCache server as a separate process and connects the vLLM worker through the multiprocess
@@ -811,29 +789,6 @@ The default model is `Qwen/Qwen3-0.6B`.
 
 [View the launch script.](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/launch/agg_lmcache_mp.sh)
 </Accordion>
-<Accordion title="LMCache with Multiprocess Metrics">
-
-Runs the in-process LMCache connector while configuring a Prometheus multiprocess directory. Use it
-to validate metric collection in a multi-process-style environment.
-
-The default model is `Qwen/Qwen3-0.6B`.
-
-**Configuration**
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `PROMETHEUS_MULTIPROC_DIR` | `/tmp/prometheus_multiproc_$$_$RANDOM` | Directory used by Prometheus multiprocess metrics. |
-| `MAX_MODEL_LEN` | `4096` | Maximum model context length. |
-| `MAX_CONCURRENT_SEQS` | `2` | Maximum number of sequences scheduled concurrently. |
-| `DYN_HTTP_PORT` | `8000` | HTTP port exposed by the Dynamo frontend. |
-| `DYN_SYSTEM_PORT` | `8081` | System and metrics port for the worker. |
-
-```bash
-./launch/agg_lmcache_multiproc.sh
-```
-
-[View the launch script.](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/launch/agg_lmcache_multiproc.sh)
-</Accordion>
 </AccordionGroup>
 
 ### Disaggregated
@@ -857,25 +812,6 @@ The default model is `Qwen/Qwen3-0.6B`.
 ```
 
 [View the launch script.](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/launch/disagg_flexkv.sh)
-</Accordion>
-<Accordion title="LMCache on the Prefill Worker">
-
-Runs separate prefill and decode workers and enables LMCache on prefill. Use it to test
-LMCache-backed prompt-cache offloading in a disaggregated topology.
-
-The default model is `Qwen/Qwen3-0.6B`.
-
-**Configuration**
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `DYN_HTTP_PORT` | `8000` | HTTP port exposed by the Dynamo frontend. |
-
-```bash
-./launch/disagg_lmcache.sh
-```
-
-[View the launch script.](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/launch/disagg_lmcache.sh)
 </Accordion>
 </AccordionGroup>
 

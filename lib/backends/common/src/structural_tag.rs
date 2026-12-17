@@ -34,8 +34,14 @@ pub fn parse_structural_tag(value: &str) -> Result<StructuralTagFlag, String> {
     if let Some(enabled) = parse_bool_opt(value) {
         return Ok(StructuralTagFlag(enabled.then(always_on)));
     }
-    let mut config: serde_json::Value =
-        serde_json::from_str(value).map_err(|error| error.to_string())?;
+    let config = serde_json::from_str(value).map_err(|error| error.to_string())?;
+    flag_from_json(config)
+}
+
+fn flag_from_json(mut config: serde_json::Value) -> Result<StructuralTagFlag, String> {
+    if let Some(enabled) = config.as_bool() {
+        return Ok(StructuralTagFlag(enabled.then(always_on)));
+    }
     let Some(fields) = config.as_object_mut() else {
         return Err("expected true, false, or a JSON object".to_string());
     };
@@ -44,6 +50,16 @@ pub fn parse_structural_tag(value: &str) -> Result<StructuralTagFlag, String> {
     StructuralTagConfig::from_value_strict(config)
         .map(|config| StructuralTagFlag(Some(config)))
         .map_err(|error| error.to_string())
+}
+
+/// As an engine plugin's parameter, the flag takes what `--dyn-structural-tag` takes, by the
+/// same rules: `true`, `false`, or an object whose unknown key is an error and whose missing
+/// scope is `always`.
+impl<'de> serde::Deserialize<'de> for StructuralTagFlag {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        flag_from_json(value).map_err(serde::de::Error::custom)
+    }
 }
 
 #[cfg(test)]
@@ -84,5 +100,24 @@ mod tests {
             Ok(StructuralTagFlag(Some(always_on())))
         );
         assert_eq!(parse_structural_tag("false"), Ok(StructuralTagFlag(None)));
+    }
+
+    #[test]
+    fn an_engine_parameter_parses_by_the_flag_rules() {
+        let parameter = |json: &str| serde_json::from_str::<StructuralTagFlag>(json).ok();
+        // A missing scope is `always`, as on the command line, not the wire type's `auto`.
+        assert_eq!(parameter("{}"), Some(StructuralTagFlag(Some(always_on()))));
+        assert_eq!(
+            parameter("true"),
+            Some(StructuralTagFlag(Some(always_on())))
+        );
+        assert_eq!(parameter("false"), Some(StructuralTagFlag(None)));
+        assert_eq!(
+            parameter(r#"{"scope": "auto"}"#),
+            Some(StructuralTagFlag(Some(StructuralTagConfig::default())))
+        );
+        // Strict: the wire type would ignore the mistyped key.
+        assert_eq!(parameter(r#"{"scopes": "always"}"#), None);
+        assert_eq!(parameter("7"), None);
     }
 }

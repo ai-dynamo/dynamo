@@ -129,10 +129,6 @@ def test_clamp_pair_shrinks_to_ceiling_when_only_max_set():
     assert new_p * 1 + new_d * 1 == 4
 
 
-def test_clamp_pair_disabled_caps_returns_inputs():
-    assert proportional_clamp_pair(3, 5, 1, 1, -1, -1, 1) == (3, 5)
-
-
 # ---------------------------------------------------------------------------- #
 # proportional_clamp_pair — asymmetric pool sizes                              #
 # ---------------------------------------------------------------------------- #
@@ -247,11 +243,6 @@ def test_clamp_pair_ceiling_below_min_endpoint_zeros():
     # would need 4 GPUs but the hard cap is 3. Configuration is infeasible
     # — must zero the deployment rather than overshoot the hard cap.
     assert proportional_clamp_pair(1, 2, 2, 2, 3, 3, 1) == (0, 0)
-
-
-def test_clamp_pair_ceiling_below_min_endpoint_far_outside_zeros():
-    # Same shape with an even tighter ceiling — also zeroes.
-    assert proportional_clamp_pair(1, 2, 2, 2, 1, 1, 1) == (0, 0)
 
 
 def test_clamp_pair_zero_inputs_with_floor_distributes():

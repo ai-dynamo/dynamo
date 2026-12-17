@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context as TaskContext, Poll};
 
 use futures::Stream;
+use tracing::Instrument;
 
 use crate::engine::{AsyncEngineContext, AsyncEngineContextProvider, AsyncEngineStream, Data};
 use crate::error::{BackendError, DynamoError, ErrorType};
@@ -147,6 +148,29 @@ pub fn record_route_error(span: &tracing::Span, err: &(dyn StdError + 'static)) 
     } else {
         finish_error(span, error_type);
     }
+}
+
+/// A bidirectional caller can disconnect while the selected worker is still opening its
+/// stream. At that point there is no response-stream guard to record the cancelled attempt.
+pub(super) async fn instrument_bidirectional_setup<F: Future>(
+    span: &tracing::Span,
+    setup: F,
+) -> F::Output {
+    struct PendingSetup<'a>(Option<&'a tracing::Span>);
+
+    impl Drop for PendingSetup<'_> {
+        fn drop(&mut self) {
+            if let Some(span) = self.0 {
+                let _guard = span.enter();
+                finish_cancelled(span, "stream_drop");
+            }
+        }
+    }
+
+    let mut pending = PendingSetup((!span.is_disabled()).then_some(span));
+    let output = setup.instrument(span.clone()).await;
+    pending.0 = None;
+    output
 }
 
 /// Keep the client-side route span alive until the response stream reaches a
@@ -333,8 +357,19 @@ impl<U: Data> RouteSpanStream<U> {
         }
     }
 
+    fn finish_client_disconnect(&mut self) -> bool {
+        if self.context.is_client_disconnected() {
+            self.finish_with(|span| finish_cancelled(span, "client_disconnect"));
+            true
+        } else {
+            false
+        }
+    }
+
     fn finish_from_context(&mut self) -> bool {
-        if self.context.is_killed() {
+        if self.finish_client_disconnect() {
+            true
+        } else if self.context.is_killed() {
             self.finish_with(|span| finish_cancelled(span, "kill"));
             true
         } else if self.context.is_stopped() {
@@ -357,7 +392,9 @@ where
 
         match &poll {
             Poll::Ready(Some(item)) => {
-                if let Some(error) = item.err() {
+                if let Some(error) = item.err()
+                    && !self.finish_client_disconnect()
+                {
                     let error_type = error.error_type();
                     if is_cancelled(error_type) {
                         self.finish_with(|span| finish_cancelled(span, "context"));
@@ -554,6 +591,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn abandoned_bidirectional_setup_finishes_the_route_span_as_cancelled() {
+        let captured = Arc::new(Captured::default());
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(CaptureLayer(captured.clone())),
+        );
+        let span = test_span();
+        instrument_bidirectional_setup(&span, std::future::ready(())).await;
+        assert_eq!(field(&captured, "request.outcome"), None);
+        let mut pending = Box::pin(instrument_bidirectional_setup(
+            &span,
+            std::future::pending::<()>(),
+        ));
+        assert!(futures::poll!(&mut pending).is_pending());
+        drop(pending);
+        assert_eq!(
+            field(&captured, "request.outcome").as_deref(),
+            Some("cancelled")
+        );
+        assert_eq!(
+            field(&captured, "cancellation.signal").as_deref(),
+            Some("stream_drop")
+        );
+    }
+
+    #[tokio::test]
     async fn route_span_covers_attempt_lifecycle_and_retry_metadata() {
         let captured = Arc::new(Captured::default());
         // Do not install a global LogTracer: other tests initialize logging.
@@ -597,6 +660,22 @@ mod tests {
         assert_eq!(
             field(&captured, "migration.tokens_completed").as_deref(),
             Some("42")
+        );
+
+        reset(&captured);
+        let context = Context::new(()).context();
+        let inner = ResponseStream::new(Box::pin(stream::empty::<TestItem>()), context.clone());
+        let mut closed_by_client = wrap_route_span(inner, test_span());
+        context.mark_client_disconnected();
+        assert!(!context.is_stopped() && !context.is_killed());
+        assert!(closed_by_client.next().await.is_none());
+        assert_eq!(
+            field(&captured, "request.outcome").as_deref(),
+            Some("cancelled")
+        );
+        assert_eq!(
+            field(&captured, "cancellation.signal").as_deref(),
+            Some("client_disconnect")
         );
 
         reset(&captured);

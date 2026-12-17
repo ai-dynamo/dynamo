@@ -21,6 +21,7 @@ import contextlib
 import json
 import re
 import time
+from http import HTTPStatus
 from pathlib import Path
 from typing import AsyncGenerator, Dict
 
@@ -31,7 +32,6 @@ import pytest_asyncio
 from aiohttp import web
 
 from dynamo._core import Context, _raise_routed_http_error
-from dynamo.frontend.utils import PromptLogprobsAccumulator
 from dynamo.llm import HttpAsyncEngine, HttpError, HttpService
 from dynamo.runtime import DistributedRuntime
 
@@ -53,6 +53,7 @@ MSG_CONTAINS_UNPROCESSABLE_STATUS = "This message contains a 422 status error."
 MSG_CONTAINS_INVALID_ARGUMENT = "This message contains an invalid argument."
 MSG_CONTAINS_INTERNAL_ERROR = "This message contains an internal server error."
 MSG_CONTAINS_ROUTED_ERROR = "This message contains a routed worker's error."
+MSG_CONTAINS_ENGINE_BUSY = "This message finds the engine busy."
 MSG_SETS_RESPONSE_HEADER = "This message sets a response header."
 RUNTIME_ERROR_PREFIX = "runtime-http-error:"
 
@@ -138,6 +139,15 @@ class _StatusLikeError(Exception):
         self.message = message
 
 
+class _EngineBusyError(Exception):
+    """Mimics vLLM's GracefulHTTPError (QueueOverflowError): .http_status + .message."""
+
+    def __init__(self):
+        self.message = "The engine is currently busy and cannot accept new requests."
+        super().__init__(self.message)
+        self.http_status = HTTPStatus.SERVICE_UNAVAILABLE
+
+
 pytestmark = [
     pytest.mark.gpu_0,
     pytest.mark.pre_merge,
@@ -190,6 +200,8 @@ class MockHttpEngine:
             # A worker's HttpError(503) as a routed engine raises it; escaping
             # the engine keeps the worker's status.
             _raise_routed_http_error(503, MSG_CONTAINS_ROUTED_ERROR)
+        elif MSG_CONTAINS_ENGINE_BUSY.lower() in user_message.lower():
+            raise _EngineBusyError()
         elif user_message.startswith(RUNTIME_ERROR_PREFIX):
             _, status, message = user_message.split(":", 2)
             raise HttpError(int(status), message)
@@ -197,17 +209,6 @@ class MockHttpEngine:
         # Stream a mock response
         created = int(time.time())
         response_text = "This is a mock response."
-        prompt_logprobs = PromptLogprobsAccumulator(request)
-        prompt_logprobs.update(
-            {
-                "engine_data": {
-                    "prompt_logprobs": [
-                        None,
-                        {"17": {"logprob": -0.25, "rank": 1}},
-                    ]
-                }
-            }
-        )
         for i, char in enumerate(response_text):
             finish_reason = "stop" if i == len(response_text) - 1 else None
             chunk = {
@@ -223,7 +224,6 @@ class MockHttpEngine:
                     }
                 ],
             }
-            prompt_logprobs.attach(chunk)
             yield {"_dynamo_annotated": True, "data": chunk}
             await asyncio.sleep(0.01)
 
@@ -426,6 +426,12 @@ HTTP_ERROR_CASES = (
     ),
     (
         MSG_CONTAINS_ROUTED_ERROR,
+        503,
+        "Service temporarily unavailable",
+        "Service Unavailable",
+    ),
+    (
+        MSG_CONTAINS_ENGINE_BUSY,
         503,
         "Service temporarily unavailable",
         "Service Unavailable",

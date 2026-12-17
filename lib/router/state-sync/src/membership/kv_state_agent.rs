@@ -92,6 +92,48 @@ pub struct KvStateHostAdvertisement {
     pub max_slots: usize,
 }
 
+/// A hint endpoint may require source-native IDs. Such endpoints use a separate
+/// optional wire field so even an older state agent forwarding an intent omits them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouterHintAdvertisement {
+    #[serde(
+        rename = "router_hint_source",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    legacy: Option<RouterHintSourceMetadata>,
+    #[serde(
+        rename = "router_hint_native_ids_source",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    native_ids: Option<RouterHintSourceMetadata>,
+}
+
+impl RouterHintAdvertisement {
+    pub fn new(source: Option<RouterHintSourceMetadata>, requires_native_ids: bool) -> Self {
+        if requires_native_ids {
+            Self {
+                native_ids: source,
+                legacy: None,
+            }
+        } else {
+            Self {
+                legacy: source,
+                native_ids: None,
+            }
+        }
+    }
+
+    pub fn metadata(&self) -> Option<&RouterHintSourceMetadata> {
+        self.native_ids.as_ref().or(self.legacy.as_ref())
+    }
+
+    pub fn requires_native_ids(&self) -> bool {
+        self.native_ids.is_some()
+    }
+}
+
 /// Lease-owned request to attach one producer-owned raw stream to a host slot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KvStateAttachmentIntent {
@@ -113,11 +155,13 @@ pub struct KvStateAttachmentIntent {
     /// The raw source uses SGLang's wide multimodal pad format.
     #[serde(default)]
     pub engine_owned_mm_identity: bool,
+    #[serde(default)]
+    pub mm_request_cache_scope: bool,
     /// The cache owner's inventory lives in the engine process and dies with it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub process_local_inventory: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub router_hint_source: Option<RouterHintSourceMetadata>,
+    #[serde(flatten)]
+    pub router_hint_source: RouterHintAdvertisement,
 }
 
 impl KvStateAttachmentIntent {
@@ -172,8 +216,8 @@ pub struct KvStateSourceAdvertisement {
     pub protocol_version: KvStateProtocolVersion,
     pub event_topic: String,
     pub recovery_control_target: Instance,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub router_hint_source: Option<RouterHintSourceMetadata>,
+    #[serde(flatten)]
+    pub router_hint_source: RouterHintAdvertisement,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -368,6 +412,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cache_owner_transfer_advertisement_is_safe_to_forward_across_versions() {
+        #[derive(Deserialize, Serialize)]
+        struct ReleasedSource {
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            router_hint_source: Option<RouterHintSourceMetadata>,
+        }
+
+        let endpoint = RouterHintSourceMetadata {
+            source_control_endpoint: "tcp://owner:5600".into(),
+            worker_type: "decode".into(),
+            topology_domains: Default::default(),
+        };
+        for canonical in [false, true] {
+            let ad = RouterHintAdvertisement::new(Some(endpoint.clone()), canonical);
+            let wire = serde_json::to_value(&ad).unwrap();
+            let reader: RouterHintAdvertisement = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(reader.metadata(), Some(&endpoint));
+            assert_eq!(reader.requires_native_ids(), canonical);
+            // A released state agent forwards only the fields it recognizes.
+            let old: ReleasedSource = serde_json::from_value(wire).unwrap();
+            assert_eq!(old.router_hint_source.is_some(), !canonical);
+            let forwarded: RouterHintAdvertisement =
+                serde_json::from_value(serde_json::to_value(old).unwrap()).unwrap();
+            assert_eq!(forwarded.metadata(), (!canonical).then_some(&endpoint));
+        }
+    }
+
+    #[test]
     fn attachment_record_identity_fences_generations_from_state_publisher() {
         let first = attachment_record_id(41, 1);
         let replacement = attachment_record_id(41, 2);
@@ -421,7 +493,7 @@ mod tests {
             protocol_version: KvStateProtocolVersion::V2,
             event_topic: KV_STATE_EVENT_TOPIC_V2.to_string(),
             recovery_control_target: endpoint(),
-            router_hint_source: None,
+            router_hint_source: Default::default(),
         };
         let attachment = KvStateAttachmentAdvertisement {
             cache_owner_id,

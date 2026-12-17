@@ -494,8 +494,8 @@ pub async fn health_check(client: &mut Client, deadline: Instant) -> Result<bool
 }
 
 const SERVING_POLL_INTERVAL: Duration = Duration::from_secs(1);
-const SERVING_POLL_TIMEOUT: Duration = Duration::from_secs(5);
-const SERVING_POLL_FAILURES: u32 = 3;
+pub(crate) const SERVING_POLL_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const SERVING_POLL_FAILURES: u32 = 3;
 
 /// api.v1 has no engine-state stream, so this polls GetModelInfo and returns
 /// why once a poll cannot reach SGLang (UNAVAILABLE), or once

@@ -5,14 +5,16 @@
 //!
 //! Hosts [`dynamo_vllm::VllmEngine`] in a Dynamo worker beside an
 //! out-of-process vLLM engine: it parses the sidecar's command line into
-//! [`dynamo_vllm::VllmEngineOptions`] and connects the engine once the shared
+//! [`dynamo_vllm::VllmEngineOptions`], and builds the engine with the `vllm`
+//! plugin's factory, with those settings as its parameters, once the shared
 //! sidecar runner has started probes and connected the runtime.
 
 use std::future::Future;
 
+use dynamo_backend_common::plugins::EngineBuild;
 use dynamo_backend_common::{DynamoError, RuntimeConfig};
-use dynamo_sidecar_common::{EngineBootstrapResult, SidecarStartupError};
-use dynamo_vllm::VllmEngine;
+use dynamo_sidecar_common::SidecarStartupError;
+use dynamo_vllm::plugin::{self, VllmParameters};
 
 use args::Args;
 
@@ -23,7 +25,7 @@ pub mod args;
 pub fn from_cli() -> Result<
     (
         RuntimeConfig,
-        impl Future<Output = EngineBootstrapResult<VllmEngine>>,
+        impl Future<Output = Result<EngineBuild, DynamoError>>,
     ),
     DynamoError,
 > {
@@ -40,7 +42,7 @@ pub fn try_from_args_async(
 ) -> Result<
     (
         RuntimeConfig,
-        impl Future<Output = EngineBootstrapResult<VllmEngine>>,
+        impl Future<Output = Result<EngineBuild, DynamoError>>,
     ),
     SidecarStartupError,
 > {
@@ -53,13 +55,18 @@ fn bootstrap(
 ) -> Result<
     (
         RuntimeConfig,
-        impl Future<Output = EngineBootstrapResult<VllmEngine>>,
+        impl Future<Output = Result<EngineBuild, DynamoError>>,
     ),
     DynamoError,
 > {
     let options = args.engine_options();
     options.validate()?;
-    Ok((options.worker.runtime.clone(), VllmEngine::connect(options)))
+    let factory = plugin::engine_factory(VllmParameters::from_options(&options));
+    Ok(dynamo_sidecar_common::engine_bootstrap(
+        factory,
+        options.endpoint.as_str(),
+        options.worker,
+    ))
 }
 
 #[cfg(test)]

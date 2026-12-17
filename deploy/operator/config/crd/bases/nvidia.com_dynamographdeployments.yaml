@@ -21316,9 +21316,7 @@ spec:
                           type: string
                         type: array
                       gpuPowerLimitWatts:
-                        description: |-
-                          GPUPowerLimitWatts is the effective per-GPU power limit propagated to the
-                          component's Pods. Omission means no power limit is configured.
+                        description: GPUPowerLimitWatts is the per-GPU power limit from workload template annotations, when present.
                         format: int64
                         minimum: 1
                         type: integer
@@ -21983,6 +21981,17 @@ spec:
                                   semantically identical, and consumers must dereference with `false`.
                                   Immutable after creation.
                                 type: boolean
+                            type: object
+                          power:
+                            description: power configures the runtime GPU power limit for a worker in a DynamoGraphDeployment.
+                            properties:
+                              limitWattsPerGPU:
+                                description: limitWattsPerGPU is the requested power limit in watts per GPU.
+                                format: int32
+                                minimum: 1
+                                type: integer
+                            required:
+                              - limitWattsPerGPU
                             type: object
                         type: object
                       frontendSidecar:
@@ -39827,9 +39836,7 @@ spec:
                           type: string
                         type: array
                       gpuPowerLimitWatts:
-                        description: |-
-                          gpuPowerLimitWatts is the effective per-GPU power limit propagated to the
-                          component's Pods. Omission means no power limit is configured.
+                        description: gpuPowerLimitWatts is the per-GPU power limit from workload template annotations, when present.
                         format: int64
                         minimum: 1
                         type: integer

@@ -38,14 +38,11 @@ The [protocol module](../protocol.rs) exports:
 | `KvEventRelayClient` | Generated tonic client for Relay RPCs. |
 | `KvEventRelay`, `KvEventRelayServer` | Generated service trait and server wrapper. |
 | `ProducerKey::try_from(&identity)` | Validate and compare the explicit v1 wire producer key, excluding descriptor metadata. |
-| `validate_protocol_envelope`, `validate_*` | Validate envelopes, identities, descriptors, query semantics, topology entries, and serving-load windows and entries. |
-| `WireIdentityError::is_unsupported()` | Distinguish unsupported semantics from malformed known data. |
-| `relay_error_reason(&status)` | Decode the machine-readable gRPC error trailer; return `None` when absent, unknown, or unspecified. |
-| `FILE_DESCRIPTOR_SET` | Compiled descriptors used by gRPC reflection. |
+| `validate_protocol_envelope`, `validate_*` | Validate envelopes, descriptors, topology entries, and serving-load windows and entries. |
+| `WireIdentityError` | Error returned by the validators; its message says what the v1 contract rejects. |
 
-[`wire::images`](wire/images.rs) re-exports `encode_snapshot_chunks`, `encode_delta`, `decode`,
-and `SnapshotAssembly` from the universal publisher. The package supplies validation and codec
-primitives, not a consumer state machine or routing policy.
+The package supplies validation, not a consumer state machine or routing policy. CBI1 encoding
+and assembly stay internal to the Relay.
 
 ## CBI1 Payload
 

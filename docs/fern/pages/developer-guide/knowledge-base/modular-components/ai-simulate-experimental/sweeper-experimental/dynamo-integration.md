@@ -5,10 +5,6 @@ title: Dynamo Sweeper Integration
 subtitle: Install and compose Planner, Router, and Dynamo Replay with AISimulate
 ---
 
-> [!WARNING]
-> **Experimental.** The AISimulate CLI, adapter ABI, and replay contracts may change without a
-> standard deprecation period.
-
 AISimulate's Sweeper core does not depend on Dynamo. Dynamo owns its optional Planner and Router
 sweep configuration providers and `DynamoReplayRunnerFactory`.
 
@@ -113,11 +109,6 @@ planner:
 ```
 
 The legacy `SmartSearchConfig.adapters` mapping remains available only through the Python SDK.
-
-> [!WARNING]
-> The legacy flat Planner preset lists remain accepted for backward compatibility but emit a
-> `FutureWarning`. They will be removed after the 1.5 release. Nest each list under its sub-item's
-> `preset` field.
 
 Each Planner preset sub-item owns a complete knob set:
 

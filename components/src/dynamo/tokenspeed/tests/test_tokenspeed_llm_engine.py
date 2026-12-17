@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import logging
 
 import pytest
 
@@ -238,15 +239,40 @@ def test_convert_output_raises_engine_initiated_abort(message, err_type):
 
 
 @pytest.mark.parametrize("cancelled", [False, True])
-def test_convert_output_raises_client_error_refusal(cancelled):
+@pytest.mark.parametrize(
+    "message,public_message",
+    [
+        (
+            "stop strings are not supported on the msgpack wire",
+            "TokenSpeed rejected the request: stop strings are not supported on the msgpack wire",
+        ),
+        (
+            "Failed to compile json grammar: [04:33:48] "
+            "/source tree/compiler.cc:123: Unsupported type",
+            "Invalid structured-output constraint",
+        ),
+    ],
+)
+def test_convert_output_raises_client_error_refusal(
+    cancelled, message, public_message, caplog
+):
+    caplog.set_level(logging.WARNING)
     details = {
         "type": "abort",
-        "message": "stop strings are not supported on the msgpack wire",
+        "message": message,
         "err_type": 522,
         "status_code": 400,
     }
-    with pytest.raises(InvalidArgument, match="stop strings"):
-        convert_output_to_chunk(wire_output([], "abort", details), cancelled=cancelled)
+    with pytest.raises(InvalidArgument) as error:
+        convert_output_to_chunk(
+            wire_output([], "abort", details),
+            cancelled=cancelled,
+            request_id="request-id",
+        )
+    assert str(error.value) == public_message
+    if public_message == "Invalid structured-output constraint":
+        assert "Request request-id:" in caplog.text
+        assert message in caplog.text
 
 
 def test_validate_single_choice_sampling_rejects_n_greater_than_one():

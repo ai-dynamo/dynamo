@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::NvCreateRerankResponse;
+use crate::DataStream;
 use crate::{
     Annotated,
     codec::{Message, SseCodecError},
     convert_sse_stream,
     openai::stream_aggregator::{StreamAggregable, aggregate_stream},
 };
-use dynamo_runtime::{engine::DataStream, error::DynamoError};
+use dynamo_error::DynamoError;
 use futures::Stream;
 
 impl StreamAggregable for NvCreateRerankResponse {
