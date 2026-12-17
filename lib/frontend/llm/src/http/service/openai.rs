@@ -350,6 +350,18 @@ fn internal_error_type() -> String {
         .to_string()
 }
 
+/// `error_type` for a genuine 404 (unknown model, unmatched or disabled route)
+/// that is not a load-shed rejection. Same reasoning as `unavailable_error_type`:
+/// `map_error_code_to_error_type` checks `code == overload_status_code()`
+/// first, and an operator can configure `DYN_HTTP_OVERLOAD_STATUS_CODE=404`,
+/// which would otherwise relabel every one of these 404s as "Overloaded".
+fn not_found_error_type() -> String {
+    StatusCode::NOT_FOUND
+        .canonical_reason()
+        .expect("404 is IANA-registered")
+        .to_string()
+}
+
 /// Classify an untyped error response for legacy request metrics by status code.
 fn classify_error_for_metrics(code: StatusCode) -> ErrorType {
     // Same reason as `map_error_code_to_error_type`: the configured overload
@@ -638,7 +650,7 @@ impl ErrorMessage {
     pub fn model_not_found() -> ErrorResponse {
         let code = StatusCode::NOT_FOUND;
         record_local_failure(ErrorClass::NotFound);
-        let error_type = map_error_code_to_error_type(code);
+        let error_type = not_found_error_type();
         (
             code,
             Json(ErrorMessage {
@@ -647,7 +659,7 @@ impl ErrorMessage {
                 code: code.as_u16(),
                 details: None,
                 context_length: None,
-                metric_error_type: None,
+                metric_error_type: Some(ErrorType::NotFound),
             }),
         )
     }
@@ -6170,22 +6182,39 @@ pub(crate) fn check_ready(state: &Arc<service_v2::State>) -> Result<(), ErrorRes
     Ok(())
 }
 
-/// Returns an OpenAI-compatible JSON `404` error response for an
-/// unmatched route.
-pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> ErrorResponse {
+/// Builds an OpenAI-compatible JSON `404` error response and records the
+/// not-found failure.
+fn not_found_response(message: String) -> ErrorResponse {
     let code = StatusCode::NOT_FOUND;
     record_local_failure(ErrorClass::NotFound);
     (
         code,
         Json(ErrorMessage {
-            message: format!("Route not found: {} {}", method, uri.path()),
-            error_type: map_error_code_to_error_type(code),
+            message,
+            error_type: not_found_error_type(),
             code: code.as_u16(),
             details: None,
             context_length: None,
             metric_error_type: None,
         }),
     )
+}
+
+/// Returns an OpenAI-compatible JSON `404` error response for an
+/// unmatched route.
+pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> ErrorResponse {
+    not_found_response(format!("Route not found: {} {}", method, uri.path()))
+}
+
+/// Returns an OpenAI-compatible JSON `404` error response for a mounted
+/// inference route whose endpoint type is switched off.
+pub(crate) fn disabled_endpoint_response(uri: &Uri) -> ErrorResponse {
+    not_found_response(format!(
+        "The `{}` endpoint is disabled on this frontend. \
+         If no registered model serves it, \
+         its workers may be stopped or still starting.",
+        uri.path()
+    ))
 }
 
 /// Canonical, customer-facing message for "model is registered but not yet
@@ -12437,6 +12466,39 @@ mod tests {
             ErrorType::Overload
         );
         assert!(!response.1.message.contains("private"));
+    }
+
+    #[test]
+    fn not_found_routes_are_not_overload_when_status_collides() {
+        const CHILD: &str = "DYNAMO_TEST_NOT_FOUND_404_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "http::service::openai::tests::not_found_routes_are_not_overload_when_status_collides", "--nocapture"])
+                .env(CHILD, "1")
+                .env("DYN_HTTP_OVERLOAD_STATUS_CODE", "404")
+                .output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        assert_eq!(overload_status_code().as_u16(), 404);
+        let unknown_model = ErrorMessage::model_not_found();
+        assert_eq!(unknown_model.1.error_type, "Not Found");
+        assert_eq!(
+            extract_error_type_from_response(&unknown_model),
+            ErrorType::NotFound
+        );
+        let unmatched =
+            unmatched_route_response(&Method::GET, &Uri::from_static("/v1/nonexistent"));
+        assert_eq!(unmatched.1.error_type, "Not Found");
+        let disabled = disabled_endpoint_response(&Uri::from_static("/v1/chat/completions"));
+        assert_eq!(disabled.1.error_type, "Not Found");
     }
 
     #[tokio::test]
