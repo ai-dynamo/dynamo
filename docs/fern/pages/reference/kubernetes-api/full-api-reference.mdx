@@ -1601,6 +1601,11 @@ See [GPUMemoryServiceMode](#gpumemoryservicemode).
 NumShadows is the number of shadow (standby) engine pods per rank. Total engine pods per rank = NumShadows + 1 (1 primary + NumShadows shadows). NumShadows is only meaningful for mode=interPod; intraPod uses a fixed 1 primary + 1 shadow sidecar layout and any value other than 1 is rejected at admission time.
 **Validation:** Minimum: 1  Optional: \&#123;\&#125;
 </ParamField>
+
+<ParamField path="weightServerContainer" type="string">
+WeightServerContainer names a user-declared container that serves the model weights to the engines of a rank, in place of gpuMemoryService. See the v1beta1 field of the same name.
+**Validation:** MaxLength: 63  Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`  Optional: \&#123;\&#125;
+</ParamField>
 </Accordion>
 
 <Accordion id="frontendsidecarspec" title="FrontendSidecarSpec">
@@ -3048,7 +3053,7 @@ globalDynamoNamespace places the component in the global Dynamo namespace rather
 </ParamField>
 
 <ParamField path="podTemplate" type="PodTemplateSpec">
-PodTemplate supplies the Pod configuration shared by this component's roles. It is mutually exclusive with roles[].podTemplate. New components using this template must include podTemplate.spec.containers[name=main] with a non-empty image. Existing components without a podTemplate may retain that omission on update. By default, the operator merges Dynamo defaults into podTemplate.spec.containers[name=main]. Declaring podTemplate.spec.initContainers[name=runtime] enables Dynamo sidecar mode. The main container runs the inference engine, and the runtime init container receives Dynamo environment, identity, system port, and probe defaults. The operator does not create the runtime init container. Its declaration must include a non-empty image and restartPolicy: Always. Sidecar mode supports worker, prefill, and decode components. Multinode sidecars support backendFramework: sglang, vllm, and trtllm. Multinode sidecars require complete leader and worker roles[].podTemplate definitions instead of this shared template. The leader must declare a runtime init container. The worker may omit it. Each role's template supplies the engine command and topology arguments. Declared runtime init containers still receive Dynamo defaults. Checkpoint, GPU memory service, and failover cannot be enabled in sidecar mode. Graph-level env applies to podTemplate.spec.containers[name=main] and any declared podTemplate.spec.initContainers[name=runtime]. Compilation cache and shared memory apply to the main container. Other containers require their own configuration, including an image. See runtimeVersionOverride for runtime image version requirements.
+PodTemplate supplies the Pod configuration shared by this component's roles. It is mutually exclusive with roles[].podTemplate. New components using this template must include podTemplate.spec.containers[name=main] with a non-empty image. Existing components without a podTemplate may retain that omission on update. By default, the operator merges Dynamo defaults into podTemplate.spec.containers[name=main]. Declaring podTemplate.spec.initContainers[name=runtime] enables Dynamo sidecar mode. The main container runs the inference engine, and the runtime init container receives Dynamo environment, identity, system port, and probe defaults. The operator does not create the runtime init container. Its declaration must include a non-empty image and restartPolicy: Always. Sidecar mode supports worker, prefill, and decode components. Multinode sidecars support backendFramework: sglang, vllm, and trtllm. Multinode sidecars require complete leader and worker roles[].podTemplate definitions instead of this shared template. The leader must declare a runtime init container. The worker may omit it. Each role's template supplies the engine command and topology arguments. Declared runtime init containers still receive Dynamo defaults. Checkpoint and GPU memory service cannot be enabled in sidecar mode. Failover in sidecar mode requires failover.weightServerContainer. Graph-level env applies to podTemplate.spec.containers[name=main] and any declared podTemplate.spec.initContainers[name=runtime]. Compilation cache and shared memory apply to the main container. Other containers require their own configuration, including an image. See runtimeVersionOverride for runtime image version requirements.
 See [PodTemplateSpec](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#podtemplatespec-v1-core).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
@@ -3175,7 +3180,7 @@ globalDynamoNamespace places the component in the global Dynamo namespace rather
 </ParamField>
 
 <ParamField path="podTemplate" type="PodTemplateSpec">
-PodTemplate supplies the Pod configuration shared by this component's roles. It is mutually exclusive with roles[].podTemplate. New components using this template must include podTemplate.spec.containers[name=main] with a non-empty image. Existing components without a podTemplate may retain that omission on update. By default, the operator merges Dynamo defaults into podTemplate.spec.containers[name=main]. Declaring podTemplate.spec.initContainers[name=runtime] enables Dynamo sidecar mode. The main container runs the inference engine, and the runtime init container receives Dynamo environment, identity, system port, and probe defaults. The operator does not create the runtime init container. Its declaration must include a non-empty image and restartPolicy: Always. Sidecar mode supports worker, prefill, and decode components. Multinode sidecars support backendFramework: sglang, vllm, and trtllm. Multinode sidecars require complete leader and worker roles[].podTemplate definitions instead of this shared template. The leader must declare a runtime init container. The worker may omit it. Each role's template supplies the engine command and topology arguments. Declared runtime init containers still receive Dynamo defaults. Checkpoint, GPU memory service, and failover cannot be enabled in sidecar mode. Graph-level env applies to podTemplate.spec.containers[name=main] and any declared podTemplate.spec.initContainers[name=runtime]. Compilation cache and shared memory apply to the main container. Other containers require their own configuration, including an image. See runtimeVersionOverride for runtime image version requirements.
+PodTemplate supplies the Pod configuration shared by this component's roles. It is mutually exclusive with roles[].podTemplate. New components using this template must include podTemplate.spec.containers[name=main] with a non-empty image. Existing components without a podTemplate may retain that omission on update. By default, the operator merges Dynamo defaults into podTemplate.spec.containers[name=main]. Declaring podTemplate.spec.initContainers[name=runtime] enables Dynamo sidecar mode. The main container runs the inference engine, and the runtime init container receives Dynamo environment, identity, system port, and probe defaults. The operator does not create the runtime init container. Its declaration must include a non-empty image and restartPolicy: Always. Sidecar mode supports worker, prefill, and decode components. Multinode sidecars support backendFramework: sglang, vllm, and trtllm. Multinode sidecars require complete leader and worker roles[].podTemplate definitions instead of this shared template. The leader must declare a runtime init container. The worker may omit it. Each role's template supplies the engine command and topology arguments. Declared runtime init containers still receive Dynamo defaults. Checkpoint and GPU memory service cannot be enabled in sidecar mode. Failover in sidecar mode requires failover.weightServerContainer. Graph-level env applies to podTemplate.spec.containers[name=main] and any declared podTemplate.spec.initContainers[name=runtime]. Compilation cache and shared memory apply to the main container. Other containers require their own configuration, including an image. See runtimeVersionOverride for runtime image version requirements.
 See [PodTemplateSpec](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#podtemplatespec-v1-core).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
@@ -3917,8 +3922,9 @@ See [PowerSpec](#powerspec).
 FailoverSpec configures active-passive failover for a worker component.
 The main container is cloned into two engine containers (active + standby)
 sharing GPUs via DRA, and the standby acquires the flock when the active
-engine fails. Failover requires that gpuMemoryService is also set, and that
-failover.mode matches gpuMemoryService.mode. Also requires the
+engine fails. Failover requires a weight server that shares the model weights
+between the engines of a rank: either gpuMemoryService, with failover.mode
+matching gpuMemoryService.mode, or weightServerContainer. Also requires the
 `nvidia.com/dynamo-kube-discovery-mode: container` annotation on the DGD.
 See ExperimentalSpec for the stability caveat.
 
@@ -3927,7 +3933,7 @@ See ExperimentalSpec for the stability caveat.
 **Appears in:** [ExperimentalSpec](#experimentalspec)
 
 <ParamField path="mode" type="GPUMemoryServiceMode" default="IntraPod">
-mode selects the failover deployment topology. Must match `spec.experimental.gpuMemoryService.mode` (or `spec.components[*].experimental.gpuMemoryService.mode` inside a DynamoGraphDeployment).
+mode selects the failover deployment topology. With gpuMemoryService it must match `spec.experimental.gpuMemoryService.mode` (or `spec.components[*].experimental.gpuMemoryService.mode` inside a DynamoGraphDeployment).
 See [GPUMemoryServiceMode](#v1beta1-gpumemoryservicemode).
 **Validation:** Enum: [IntraPod InterPod]  Optional: \&#123;\&#125;
 </ParamField>
@@ -3935,6 +3941,11 @@ See [GPUMemoryServiceMode](#v1beta1-gpumemoryservicemode).
 <ParamField path="numShadows" type="integer" default="1">
 numShadows is the number of shadow (standby) engine containers per rank. Reserved for future use; the operator currently creates exactly one shadow.
 **Validation:** Maximum: 1  Minimum: 1  Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="weightServerContainer" type="string">
+weightServerContainer names a container in the component's podTemplate, or in every role podTemplate when roles carry them, that serves the model weights to the engines of a rank. Use it for an engine with its own weight server, for example SGLang's weight cache daemon. It takes the place of gpuMemoryService, which must then be unset, and requires `mode: InterPod`. It is the only failover layout that Dynamo sidecar mode supports. The operator runs the container alone in one weight server Pod per rank and removes it from the engine Pods. The weight server Pod and the rank's engine Pods share the rank's GPUs through one DRA claim. They also share one directory, whose path the weight server container, the main container and a declared runtime init container read from `DYN_WEIGHT_SERVER_DIR`. Engine Pods start after the weight server Pod is ready, so give the container a probe that passes once it serves the weights.
+**Validation:** MaxLength: 63  Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`  Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
 

@@ -388,13 +388,14 @@ type GMSClientPodSpec struct {
 // FailoverSpec configures active-passive failover for a worker component.
 // The main container is cloned into two engine containers (active + standby)
 // sharing GPUs via DRA, and the standby acquires the flock when the active
-// engine fails. Failover requires that gpuMemoryService is also set, and that
-// failover.mode matches gpuMemoryService.mode. Also requires the
+// engine fails. Failover requires a weight server that shares the model weights
+// between the engines of a rank: either gpuMemoryService, with failover.mode
+// matching gpuMemoryService.mode, or weightServerContainer. Also requires the
 // `nvidia.com/dynamo-kube-discovery-mode: container` annotation on the DGD.
 // See ExperimentalSpec for the stability caveat.
 type FailoverSpec struct {
-	// mode selects the failover deployment topology. Must match
-	// `spec.experimental.gpuMemoryService.mode` (or
+	// mode selects the failover deployment topology. With gpuMemoryService it
+	// must match `spec.experimental.gpuMemoryService.mode` (or
 	// `spec.components[*].experimental.gpuMemoryService.mode` inside a
 	// DynamoGraphDeployment).
 	// +optional
@@ -409,6 +410,24 @@ type FailoverSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=1
 	NumShadows int32 `json:"numShadows,omitempty"`
+	// weightServerContainer names a container in the component's podTemplate,
+	// or in every role podTemplate when roles carry them, that serves the model
+	// weights to the engines of a rank. Use it for an engine with its own weight
+	// server, for example SGLang's weight cache daemon. It takes the place of
+	// gpuMemoryService, which must then be unset, and requires `mode: InterPod`.
+	// It is the only failover layout that Dynamo sidecar mode supports.
+	//
+	// The operator runs the container alone in one weight server Pod per rank
+	// and removes it from the engine Pods. The weight server Pod and the rank's
+	// engine Pods share the rank's GPUs through one DRA claim. They also share
+	// one directory, whose path the weight server container, the main container
+	// and a declared runtime init container read from `DYN_WEIGHT_SERVER_DIR`.
+	// Engine Pods start after the weight server Pod is ready, so give the
+	// container a probe that passes once it serves the weights.
+	// +optional
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	WeightServerContainer string `json:"weightServerContainer,omitempty"`
 }
 
 // Deprecated: use checkpoint.enabled instead.

@@ -509,7 +509,7 @@ func (v *sharedValidation) validateSharedExperimentalSpec(
 			"cannot be combined with role PodTemplates because this layout requires operator-managed launch wiring",
 		))
 	}
-	if rolePodTemplates && spec.Experimental.Failover != nil {
+	if rolePodTemplates && spec.Experimental.Failover != nil && spec.Experimental.Failover.WeightServerContainer == "" {
 		allErrs = append(allErrs, field.Forbidden(
 			experimentalPath.Child("failover"),
 			"cannot be combined with role PodTemplates because this layout requires operator-managed launch wiring",
@@ -524,6 +524,7 @@ func (v *sharedValidation) validateSharedExperimentalSpec(
 			componentType:    spec.ComponentType,
 			resources:        dynamo.GetMainContainerResources(spec),
 			containers:       podTemplateContainers(spec.PodTemplate),
+			podTemplates:     dynamo.ComponentPodTemplates(spec),
 			grovePathway:     grovePathway,
 			rolePodTemplates: rolePodTemplates,
 		},
@@ -981,6 +982,7 @@ type experimentalSpecValidationOptions struct {
 	componentType    nvidiacomv1beta1.ComponentType
 	resources        corev1.ResourceRequirements
 	containers       []corev1.Container
+	podTemplates     []*corev1.PodTemplateSpec
 	grovePathway     bool
 	rolePodTemplates bool
 }
@@ -1014,6 +1016,15 @@ func (v *sharedValidation) validateExperimentalSpec(
 			options.componentType,
 			resources,
 		)...)
+		if experimental.Failover.WeightServerContainer != "" {
+			allErrs = append(allErrs, v.validateFailoverWeightServerContainer(
+				experimental.Failover,
+				options.failoverPath,
+				experimental.GPUMemoryService,
+				options.podTemplates,
+				options.grovePathway,
+			)...)
+		}
 	}
 	if experimental.Grove != nil {
 		allErrs = append(allErrs, v.validateGroveSpec(
@@ -1122,10 +1133,13 @@ func (v *sharedValidation) validateFailoverSpec(
 	allErrs := field.ErrorList{}
 	failoverMode := effectiveGMSMode(failover.Mode)
 	if gms == nil {
-		allErrs = append(allErrs, field.Forbidden(
-			fldPath,
-			fmt.Sprintf("gpuMemoryService is required when failover mode is %q", failoverMode),
-		))
+		// A user-declared weight server takes the place of GMS.
+		if failover.WeightServerContainer == "" {
+			allErrs = append(allErrs, field.Forbidden(
+				fldPath,
+				fmt.Sprintf("gpuMemoryService is required when failover mode is %q", failoverMode),
+			))
+		}
 	} else if effectiveGMSMode(gms.Mode) != failoverMode {
 		allErrs = append(allErrs, field.Invalid(
 			fldPath.Child("mode"),
@@ -1166,6 +1180,54 @@ func (v *sharedValidation) validateFailoverSpec(
 				fldPath,
 				fmt.Sprintf("GMS failover is not supported for component type %q", componentType),
 			))
+		}
+	}
+	return allErrs
+}
+
+// validateFailoverWeightServerContainer validates a user-declared weight server.
+// failover and fldPath must not be nil, and weightServerContainer must be set.
+// gms may be nil. podTemplates lists every authored template of the component.
+// grovePathway is supplied by the owning resource.
+func (v *sharedValidation) validateFailoverWeightServerContainer(
+	failover *nvidiacomv1beta1.FailoverSpec,
+	fldPath *field.Path,
+	gms *nvidiacomv1beta1.GPUMemoryServiceSpec,
+	podTemplates []*corev1.PodTemplateSpec,
+	grovePathway bool,
+) field.ErrorList {
+	allErrs := field.ErrorList{}
+	containerPath := fldPath.Child("weightServerContainer")
+	name := failover.WeightServerContainer
+
+	// One weight server per rank: either GMS or the engine's own.
+	if gms != nil {
+		allErrs = append(allErrs, field.Forbidden(containerPath, "cannot be combined with gpuMemoryService"))
+	}
+
+	// Only the inter-pod layout has a weight server Pod, and only Grove renders it.
+	if effectiveGMSMode(failover.Mode) != nvidiacomv1beta1.GMSModeInterPod {
+		allErrs = append(allErrs, field.Forbidden(containerPath, `requires failover.mode="InterPod"`))
+	}
+	if !grovePathway {
+		allErrs = append(allErrs, field.Forbidden(
+			containerPath,
+			"is currently supported only for Grove-backed DynamoGraphDeployment components",
+		))
+	}
+
+	// Every rank renders its weight server Pod from its own template.
+	if name == consts.MainContainerName {
+		allErrs = append(allErrs, field.Invalid(containerPath, name, "must not name the main container"))
+	}
+	for _, podTemplate := range podTemplates {
+		if !hasContainerNamed(podTemplate.Spec.Containers, name) {
+			allErrs = append(allErrs, field.Invalid(
+				containerPath,
+				name,
+				"does not name a container in every podTemplate.spec.containers",
+			))
+			break
 		}
 	}
 	return allErrs

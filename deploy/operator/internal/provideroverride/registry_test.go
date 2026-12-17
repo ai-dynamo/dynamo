@@ -73,7 +73,7 @@ func TestExpectedTarget(t *testing.T) {
 		{name: "component provider unsupported", provider: consts.WorkloadProviderComponent, version: GroveAPIVersion, scope: ScopeRoot, wantErr: "does not support provider overrides"},
 		{name: "version unsupported", provider: consts.WorkloadProviderGrove, version: "grove.io/v2", scope: ScopeRoot, wantErr: "unsupported Grove apiVersion"},
 		{name: "role requires multinode", provider: consts.WorkloadProviderGrove, version: GroveAPIVersion, scope: ScopeRoleLeader, component: singleNode, wantErr: "requires a multinode component"},
-		{name: "GMS roles unsupported", provider: consts.WorkloadProviderGrove, version: GroveAPIVersion, scope: ScopeRoleWorker, component: interPodGMS, wantErr: "not supported for inter-pod GMS"},
+		{name: "GMS roles unsupported", provider: consts.WorkloadProviderGrove, version: GroveAPIVersion, scope: ScopeRoleWorker, component: interPodGMS, wantErr: "not supported for components with weight server Pods"},
 	}
 
 	for _, tt := range tests {

@@ -201,7 +201,8 @@ type DynamoComponentDeploymentSharedSpec struct {
 	// The leader must declare a runtime init container. The worker may omit it.
 	// Each role's template supplies the engine command and topology arguments.
 	// Declared runtime init containers still receive Dynamo defaults.
-	// Checkpoint, GPU memory service, and failover cannot be enabled in sidecar mode.
+	// Checkpoint and GPU memory service cannot be enabled in sidecar mode.
+	// Failover in sidecar mode requires failover.weightServerContainer.
 	//
 	// Graph-level env applies to podTemplate.spec.containers[name=main] and any
 	// declared podTemplate.spec.initContainers[name=runtime]. Compilation cache
@@ -456,14 +457,30 @@ func (s *DynamoComponentDeploymentSharedSpec) IsGroveScalingGroupForced() bool {
 // UsesPCSG reports whether Grove renders this component as a
 // PodCliqueScalingGroup rather than a standalone PodClique.
 func (s *DynamoComponentDeploymentSharedSpec) UsesPCSG() bool {
-	return s.GetNumberOfNodes() > 1 || s.IsInterPodGMSEnabled() || s.IsGroveScalingGroupForced()
+	return s.GetNumberOfNodes() > 1 || s.UsesInterPodWeightServer() || s.IsGroveScalingGroupForced()
 }
 
-// IsInterPodFailoverEnabled reports whether inter-pod GMS failover is configured.
+// IsInterPodFailoverEnabled reports whether inter-pod failover is configured.
 func (s *DynamoComponentDeploymentSharedSpec) IsInterPodFailoverEnabled() bool {
 	return s.Experimental != nil &&
 		s.Experimental.Failover != nil &&
 		s.Experimental.Failover.Mode == GMSModeInterPod
+}
+
+// FailoverWeightServerContainer returns the user-declared weight server
+// container of inter-pod failover, or "" when failover is off or uses GMS.
+func (s *DynamoComponentDeploymentSharedSpec) FailoverWeightServerContainer() string {
+	if !s.IsInterPodFailoverEnabled() {
+		return ""
+	}
+	return s.Experimental.Failover.WeightServerContainer
+}
+
+// UsesInterPodWeightServer reports whether each rank runs a weight server Pod
+// that shares its GPUs with the rank's engine Pods. The inter-pod GMS layout
+// and inter-pod failover with a user-declared weight server container both do.
+func (s *DynamoComponentDeploymentSharedSpec) UsesInterPodWeightServer() bool {
+	return s.IsInterPodGMSEnabled() || s.FailoverWeightServerContainer() != ""
 }
 
 // GetNumShadows returns the configured number of inter-pod failover shadow engines.
