@@ -174,7 +174,8 @@ session. The prefill workers of the draft model stand for the draft prefill serv
    at most `sessions` open requests. This count can be ahead of the draft decoder, which
    releases a session some time after the stop of a request. The adapter has the exact
    count: the adapter request of step 4 waits in the adapter until the draft decoder has a
-   free session. A request with `nvext.cache_salt` uses only an adapter whose card block has
+   free session, and the adapter tries the open step again when the draft decoder refuses a
+   session. The session order thus sends the adapter request one time. A request with `nvext.cache_salt` uses only an adapter whose card block has
    `"cache_salt": true`: its draft side keeps the prefix caches of two salts apart. When no
    adapter has this key, the request fails with a client error.
 3. Select a prefill worker of the draft model (`reserve_prefill_worker`, no request) and read
@@ -200,22 +201,35 @@ this key only with `LPU_FAST_PREPARED_DIGEST=1` in its environment, thus each de
 the target model must have this setting.
 
 The first frame of the adapter has a time limit of 30 s. The limit includes the wait in the
-adapter for a free session and each new try. When the adapter reports that the draft decoder
-has no free session, or that the open step of the session failed, the session order sends
-the adapter request again after 10 ms. A different failure of the adapter request fails the
-client request and stops the other legs. Only KV routing applies `allowed_worker_ids`, thus
+adapter for a free session and each new try of the open step there. A failure of the adapter
+request fails the client request. The session order reads the class of the failure, not its
+text: the refusal of a full draft decoder stays a capacity error, thus the client gets the
+overload status, and each other failure is `Unavailable`. Only KV routing applies `allowed_worker_ids`, thus
 the session order needs the KV router mode. For a different router mode, the frontend refuses
 the model when it configures the worker set.
 
-The adapter request can fail after the prefill leg completed its transfer. Only a decoder
-releases the blocks of a completed transfer: it receives them. The decode request of the
-client must not start, because it has no draft session. A release request goes out in its
-place: a decode request with `max_tokens` 1, a stopped context and
-`extra_args.disagg_spec_decode = {"version": 1, "release_only": true}`. It goes only to a
-decoder of the pair whose card has `"release_only": true` in its `disagg_spec_decode` block.
-Such a decoder receives the blocks and starts no draft session for the request. When no
-decoder of the pair has this key, no request goes out and the blocks stay until the time limit
-of the prefill worker.
+The adapter request can fail while the prefill leg is in progress, or after the prefill leg
+completed its transfer. Only a decoder releases the blocks of a completed transfer: it
+receives them. The session order thus waits for the end of the prefill leg before it fails
+the client request. It stops the prefill leg only where the stock path does that for a client
+that stops: the prefill worker has the capability `disagg_prefill_cancel_anytime_v1`, the
+decode side supports that capability, and the handoff is not one that the decoder must
+consume. A prefill leg that stops without this capability can leave the blocks of a transfer
+that completed at the same time.
+
+The decode request of the client must not start, because it has no draft session. For a
+completed transfer, a release request goes out in its place: a decode request with
+`max_tokens` 1, a stopped context and
+`extra_args.disagg_spec_decode = {"version": 1, "release_only": true}`. It goes to a target
+decoder whose card has `"release_only": true` in its `disagg_spec_decode` block. The pairing
+does not apply to it, because a release needs no draft session. When the request has
+`allowed_worker_ids`, only a decoder of that set gets the release request. Such a decoder
+receives the blocks and starts no draft session for the request. When no permitted decoder
+has this key, no request goes out and the blocks stay until the time limit of the prefill
+worker.
+
+The same release request goes out when the transfer is complete and the decode request of
+step 5 cannot start: no permitted decoder has the pairing of the adapter at that time.
 
 ## What selection reads from a request
 

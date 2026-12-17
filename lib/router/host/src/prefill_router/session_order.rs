@@ -15,15 +15,19 @@
 //!    adapter that keeps the caches of two salts apart. The count of this step can be ahead
 //!    of the draft decoder, which releases a session some time after the stop of a request.
 //!    The adapter has the exact count: the adapter request of step 4 waits in the adapter
-//!    until the draft decoder has a free session.
+//!    until the draft decoder has a free session, and the adapter tries again when the draft
+//!    decoder refuses a session. The session order thus sends the adapter request one time.
 //! 3. Select the draft prefill server and read its `url`. No request goes to it. The cache
 //!    salt is the namespace of the selection, as on the standard prefill path.
 //! 4. Run the stock prefill leg and the adapter request at the same time. If the adapter
-//!    request fails after the prefill leg completed its transfer, send a release request to a
-//!    target decoder: the blocks of the transfer then return to the pool.
+//!    request fails, the client request fails. The prefill leg can still complete its
+//!    transfer, and only a decoder frees the blocks of a completed transfer. The session
+//!    order thus waits for the end of the prefill leg and sends a release request to a target
+//!    decoder for a completed transfer: the blocks then return to the pool.
 //! 5. Send the decode request with the descriptor of the adapter, only to a target decoder
 //!    that has the pairing tag of the adapter. A restriction of the request to some decoders
-//!    stays: the request goes only to a decoder that is in the two sets.
+//!    stays: the request goes only to a decoder that is in the two sets. If there is no such
+//!    decoder at this time, the request fails, and a release request goes out as in step 4.
 //! 6. Stop the adapter request when the decode stream ends.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -69,37 +73,9 @@ const RELEASE_ONLY: &str = "release_only";
 /// Key of an adapter card. With it, the draft decoder and its draft prefill servers keep the
 /// prefix caches of two cache salts apart.
 const CACHE_SALT: &str = "cache_salt";
-/// Time limit for the first frame of the adapter.
+/// Time limit for the first frame of the adapter. The wait for a free session in the adapter
+/// and the open step of the session are in this time.
 const FIRST_FRAME_LIMIT: Duration = Duration::from_secs(30);
-/// Time between two tries when the adapter has no free session.
-const FULL_RETRY: Duration = Duration::from_millis(10);
-/// Text of the adapter error for a draft decoder that has no free session.
-const FULL_TEXT: &str = "no free session";
-/// Text of the adapter error for a connection that failed at the open step. A full draft
-/// decoder closes the connection before it reads the full request. The connection reset that
-/// follows can remove the refusal text before the adapter reads it.
-const OPEN_FAILED_TEXT: &str = "draft session connection failed";
-
-/// Return true when the adapter refused the request because the draft decoder is full, or
-/// when the connection to the draft decoder failed at the open step. The adapter opens no
-/// session for such a request. The refusal is the error of the call or the error of the first
-/// frame; look at each cause.
-pub(super) fn is_full(error: &(dyn std::error::Error + 'static)) -> bool {
-    let mut current = Some(error);
-    while let Some(cause) = current {
-        if cause
-            .downcast_ref::<DynamoError>()
-            .is_some_and(|error| error.class() == ErrorClass::CapacityExhausted)
-            || [FULL_TEXT, OPEN_FAILED_TEXT]
-                .iter()
-                .any(|text| cause.to_string().contains(text))
-        {
-            return true;
-        }
-        current = cause.source();
-    }
-    false
-}
 
 type LlmStream = ManyOut<Annotated<LLMEngineOutput>>;
 
@@ -155,6 +131,21 @@ fn draft_error(message: String) -> DynamoError {
     DynamoError::builder()
         .class(ErrorClass::Unavailable)
         .message(message)
+        .build()
+}
+
+/// The error of an adapter that refused the session. The refusal of a full draft decoder
+/// stays a capacity error: the client then gets the overload status, and the request is not
+/// sent again to a different worker. Each other refusal is `Unavailable`.
+fn refusal(adapter_id: WorkerId, error: &DynamoError) -> DynamoError {
+    let class = if error.class() == ErrorClass::CapacityExhausted {
+        ErrorClass::ResourceExhausted
+    } else {
+        ErrorClass::Unavailable
+    };
+    DynamoError::builder()
+        .class(class)
+        .message(format!("adapter {adapter_id} refused the session: {error}"))
         .build()
 }
 
@@ -400,7 +391,7 @@ impl SessionOrder {
             adapters,
             decoders: self.decoders.clone(),
             context: None,
-            request: adapter_request,
+            request: Some(adapter_request),
             request_id: source.id().to_string(),
             metadata: source.metadata().clone(),
             stream: None,
@@ -484,8 +475,9 @@ pub(super) struct Session {
     decoders: RuntimeConfigWatch,
     /// Context of the adapter request. A stop of this context ends the draft session.
     context: Option<Arc<dyn AsyncEngineContext>>,
-    /// The adapter request, with the ID and the metadata of the client request.
-    request: PreprocessedRequest,
+    /// The adapter request, until [`Session::first_frame`] sends it with the ID and the
+    /// metadata of the client request.
+    request: Option<PreprocessedRequest>,
     request_id: String,
     metadata: BTreeMap<String, String>,
     stream: Option<LlmStream>,
@@ -496,58 +488,37 @@ pub(super) struct Session {
 impl Session {
     /// Send the adapter request and read its first frame. Return the descriptor. The first
     /// frame does not go to the client.
+    ///
+    /// The request goes out one time. The adapter keeps it until its draft decoder has a
+    /// free session, and the adapter tries the open step again when the draft decoder
+    /// refuses a session. An error of the adapter is thus final for the client request.
     pub(super) async fn first_frame(&mut self) -> Result<Value> {
         let adapter_id = self.adapter_id;
-        let mut waited = false;
-        let frame = tokio::time::timeout(FIRST_FRAME_LIMIT, async {
-            loop {
-                let request = Context::with_id_and_metadata(
-                    self.request.clone(),
-                    self.request_id.clone(),
-                    self.metadata.clone(),
-                );
-                self.context = Some(request.context());
-                // The session count becomes free when the stream of the adapter request
-                // ends. The draft decoder can release the session later than that. The
-                // adapter has the exact count and keeps a new request until a session is
-                // free, thus a refusal is not usual. It can still come, as the error of the
-                // call or as the error of the first frame: for example, a new adapter
-                // process does not know the sessions of the process before it. Try again.
-                let frame = match self.adapters.router.direct(request, adapter_id).await {
-                    Ok(stream) => self.stream.insert(stream).next().await,
-                    Err(error) if is_full(error.as_ref()) => None,
-                    Err(error) => {
-                        return Err(draft_error(format!(
-                            "the request to adapter {adapter_id} failed: {error:#}"
-                        )));
-                    }
-                };
-                let refused = match &frame {
-                    Some(frame) => frame.err().is_some_and(|error| is_full(&error)),
-                    None => self.stream.is_none(),
-                };
-                if !refused {
-                    return Ok::<_, DynamoError>(frame);
-                }
-                self.stream = None;
-                if !waited {
-                    waited = true;
-                    tracing::debug!(
-                        request_id = %self.request_id,
-                        adapter_id,
-                        "Session order waits for a free session of the draft decoder"
-                    );
-                }
-                tokio::time::sleep(FULL_RETRY).await;
-            }
-        })
-        .await
-        .map_err(|_| {
-            draft_error(format!(
-                "adapter {adapter_id} sent no first frame in {} s",
-                FIRST_FRAME_LIMIT.as_secs()
+        let Some(request) = self.request.take() else {
+            return Err(draft_error(format!(
+                "the request to adapter {adapter_id} is sent already"
             ))
-        })??;
+            .into());
+        };
+        let request =
+            Context::with_id_and_metadata(request, self.request_id.clone(), self.metadata.clone());
+        self.context = Some(request.context());
+        let first = async {
+            match self.adapters.router.direct(request, adapter_id).await {
+                Ok(stream) => Ok(self.stream.insert(stream).next().await),
+                Err(error) => Err(draft_error(format!(
+                    "the request to adapter {adapter_id} failed: {error:#}"
+                ))),
+            }
+        };
+        let frame = tokio::time::timeout(FIRST_FRAME_LIMIT, first)
+            .await
+            .map_err(|_| {
+                draft_error(format!(
+                    "adapter {adapter_id} sent no first frame in {} s",
+                    FIRST_FRAME_LIMIT.as_secs()
+                ))
+            })??;
         let Some(frame) = frame else {
             return Err(draft_error(format!(
                 "adapter {adapter_id} closed the request before the first frame"
@@ -555,9 +526,7 @@ impl Session {
             .into());
         };
         if let Some(error) = frame.err() {
-            return Err(
-                draft_error(format!("adapter {adapter_id} refused the session: {error}")).into(),
-            );
+            return Err(refusal(adapter_id, &error).into());
         }
         frame
             .data
@@ -571,17 +540,24 @@ impl Session {
             })
     }
 
-    /// The target decoders that have the pairing tag of the adapter. With `release`, only
-    /// those that can do a release.
-    fn paired_decoders(&self, release: bool) -> HashSet<WorkerId> {
+    /// The target decoders that have the pairing tag of the adapter.
+    fn paired_decoders(&self) -> HashSet<WorkerId> {
+        self.decoders
+            .borrow()
+            .iter()
+            .filter(|(_, config)| pairing(config) == Some(self.pairing.as_str()))
+            .map(|(decoder_id, _)| *decoder_id)
+            .collect()
+    }
+
+    /// The target decoders that can do a release. A release has no draft session, thus the
+    /// pairing tag does not apply: each decoder of the model can receive the blocks.
+    fn release_decoders(&self) -> HashSet<WorkerId> {
         self.decoders
             .borrow()
             .iter()
             .filter(|(_, config)| {
-                pairing(config) == Some(self.pairing.as_str())
-                    && (!release
-                        || block(config).and_then(|block| block.get(RELEASE_ONLY)?.as_bool())
-                            == Some(true))
+                block(config).and_then(|block| block.get(RELEASE_ONLY)?.as_bool()) == Some(true)
             })
             .map(|(decoder_id, _)| *decoder_id)
             .collect()
@@ -599,7 +575,7 @@ impl Session {
             request,
             json!({"version": VERSION, "descriptor": descriptor}),
         );
-        if permit_only(request, self.paired_decoders(false)) {
+        if permit_only(request, self.paired_decoders()) {
             return Ok(());
         }
         Err(draft_error(format!(
@@ -608,11 +584,11 @@ impl Session {
         )))
     }
 
-    /// Make the decode request a release request. Permit only the target decoders of the
-    /// pair that can do a release. Return false when the request permits no such decoder.
+    /// Make the decode request a release request. Permit only the target decoders that can
+    /// do a release. Return false when the request permits no such decoder.
     pub(super) fn prepare_release(&self, request: &mut PreprocessedRequest) -> bool {
         set_block(request, json!({"version": VERSION, RELEASE_ONLY: true}));
-        permit_only(request, self.paired_decoders(true))
+        permit_only(request, self.release_decoders())
     }
 
     /// Wait until the adapter request fails. The adapter keeps the request open, thus an end

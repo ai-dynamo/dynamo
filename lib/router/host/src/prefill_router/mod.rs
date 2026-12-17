@@ -856,42 +856,70 @@ impl PrefillRouter {
             Some(session_order) => Some(session_order.open(self, &req, &context).await?),
             None => None,
         };
+        // True when the prefill leg can stop at any time: the stock rule for a client that
+        // stops. Only the dispatch knows the prefill worker, thus the value comes from there.
+        let prefill_can_stop = AtomicBool::new(false);
         let prefill = async {
             let dispatched = self
                 .dispatch_prefill(prefill_context, &binding, handoff, engine_ctx.clone())
                 .await?;
+            prefill_can_stop.store(
+                handoff != EncoderHandoff::MustConsume
+                    && dispatched.metadata.supports_cancel_anytime
+                    && self.decode_supports_prefill_cancellation,
+                Ordering::Relaxed,
+            );
             self.finish_prefill_dispatch(&req, dispatched, prefill_phase_barrier)
                 .await
                 .inspect_err(log_prefill_failure)
         };
         let joined = match session.as_mut() {
             // The session order runs the prefill leg and the adapter request at the same
-            // time. A failure of one leg stops the other leg.
+            // time.
             Some(session) => {
                 let first_frame = session.first_frame();
                 tokio::pin!(prefill, first_frame);
                 let mut prefilled = None;
                 let mut descriptor = None;
+                let mut session_error = None;
                 loop {
                     tokio::select! {
                         // The prefill leg is first: a prefill result that is ready is not
                         // lost when the adapter request fails at the same time.
                         biased;
-                        result = &mut prefill, if prefilled.is_none() => {
-                            prefilled = Some(result?);
-                        }
-                        result = &mut first_frame, if descriptor.is_none() => match result {
+                        result = &mut prefill, if prefilled.is_none() => match result {
+                            Ok(result) => prefilled = Some(result),
+                            // The error of the adapter request came first: it is the
+                            // error of the client request.
+                            Err(error) => break Err((session_error.unwrap_or(error), None)),
+                        },
+                        result = &mut first_frame,
+                            if descriptor.is_none() && session_error.is_none() => match result
+                        {
                             Ok(value) => descriptor = Some(value),
                             Err(error) => {
-                                // The stop does not undo a transfer that completed. Keep
-                                // the prefill result: a completed transfer needs a release.
-                                prefill_engine_ctx.stop_generating();
-                                break Err((error, prefilled));
+                                // The client request has no draft session, thus it fails.
+                                // The prefill leg can still complete its transfer, and a
+                                // completed transfer needs a release. Wait for the end of
+                                // the prefill leg: only its result shows if the transfer
+                                // completed. Stop the leg only when the workers permit a
+                                // stop at any time. A stop of a different prefill worker
+                                // can leave the blocks of a transfer that completed at
+                                // the same time, with no result to show it.
+                                if prefill_can_stop.load(Ordering::Relaxed) {
+                                    prefill_engine_ctx.stop_generating();
+                                }
+                                session_error = Some(error);
                             }
                         },
                     }
-                    if prefilled.is_some() && descriptor.is_some() {
-                        break Ok((prefilled.take(), descriptor.take()));
+                    if prefilled.is_some() {
+                        if let Some(error) = session_error.take() {
+                            break Err((error, prefilled));
+                        }
+                        if descriptor.is_some() {
+                            break Ok((prefilled.take(), descriptor.take()));
+                        }
                     }
                 }
             }
@@ -938,6 +966,7 @@ impl PrefillRouter {
         {
             let _decode_permit = tracker.set_phase(RequestPhase::Decode).await;
         }
+        let transfer_completed = matches!(outcome, PrefillOutcome::Completed { .. });
         let mut decode_req = into_decode_request(req, outcome);
         if let Some(topology_constraints) = topology_constraints {
             merge_decode_topology_constraints(&mut decode_req, topology_constraints);
@@ -948,8 +977,15 @@ impl PrefillRouter {
             existing_override,
             self.conditional_disagg_policy.is_enabled() || session.is_some(),
         ));
-        if let (Some(session), Some(descriptor)) = (&session, descriptor) {
-            session.prepare_decode(&mut decode_req, descriptor)?;
+        if let (Some(session), Some(descriptor)) = (&session, descriptor)
+            && let Err(error) = session.prepare_decode(&mut decode_req, descriptor)
+        {
+            // No decoder of the pair is left for the request. The transfer of the prefill
+            // leg completed, thus its blocks need a release.
+            if transfer_completed {
+                self.send_release(decode_req, session, &context, next);
+            }
+            return Err(error.into());
         }
         let annotated = |name| decode_req.annotations.iter().any(|a| a == name);
         let output = match (
@@ -984,14 +1020,12 @@ impl PrefillRouter {
     ///
     /// Only a decoder frees the blocks of a completed transfer: it receives them. The client
     /// request has no draft session, thus its decode request must not start. A release
-    /// request goes out in its place: a decode request of one token with a stopped context
-    /// and without a descriptor, only to a decoder of the pair that can do a release. The
-    /// decode backend ends such a request when the transfer completed. Without such a
-    /// decoder, the blocks stay until the time limit of the prefill worker.
+    /// request goes out in its place: see [`Self::send_release`].
     async fn release_staged_transfer(
         &self,
         req: PreprocessedRequest,
         prefilled: RemotePrefill,
+        // Not a shared reference: the session is not `Sync`, and this future must be `Send`.
         session: &mut session_order::Session,
         source: &Context<()>,
         next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
@@ -1004,16 +1038,37 @@ impl PrefillRouter {
         if !matches!(outcome, PrefillOutcome::Completed { .. }) {
             return;
         }
-        let request_id = source.id().to_string();
         let tracker = req.tracker.clone();
         let mut release = into_decode_request(req, outcome);
         if let Some(topology_constraints) = topology_constraints {
             merge_decode_topology_constraints(&mut release, topology_constraints);
         }
-        release.stop_conditions.max_tokens = Some(1);
         let existing_override = release.router_config_override.take();
         release.router_config_override =
             Some(build_decode_router_override(existing_override, true));
+        if let Some(tracker) = tracker {
+            let _decode_permit = tracker.set_phase(RequestPhase::Decode).await;
+        }
+        self.send_release(release, session, source, next);
+    }
+
+    /// Send a release request in the place of the decode request `release`, which has the
+    /// result of a completed prefill transfer.
+    ///
+    /// The release request is a decode request of one token with a stopped context and
+    /// without a descriptor. It goes only to a target decoder that can do a release and that
+    /// the request permits. The decode backend ends such a request when the transfer
+    /// completed. Without such a decoder, the blocks stay until the time limit of the
+    /// prefill worker.
+    fn send_release(
+        &self,
+        mut release: PreprocessedRequest,
+        session: &session_order::Session,
+        source: &Context<()>,
+        next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
+    ) {
+        let request_id = source.id().to_string();
+        release.stop_conditions.max_tokens = Some(1);
         if !session.prepare_release(&mut release) {
             tracing::warn!(
                 request_id,
@@ -1022,9 +1077,6 @@ impl PrefillRouter {
                  until the time limit of the prefill worker."
             );
             return;
-        }
-        if let Some(tracker) = tracker {
-            let _decode_permit = tracker.set_phase(RequestPhase::Decode).await;
         }
         // The release does not depend on the client. Its context is stopped from the start:
         // routing still delivers a decode request that has staged blocks.

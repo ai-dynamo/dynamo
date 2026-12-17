@@ -30,8 +30,6 @@ struct MockWorker {
     stays_open: bool,
     gate: Arc<tokio::sync::Notify>,
     requests: Mutex<Vec<Recorded>>,
-    /// The number of requests that get the refusal of a full draft decoder as their first frame.
-    refusals: std::sync::atomic::AtomicUsize,
     /// When set, the frame after the gate is this error and not `frame`.
     failure: Mutex<Option<DynamoError>>,
 }
@@ -46,7 +44,6 @@ impl MockWorker {
             stays_open,
             gate: Arc::new(tokio::sync::Notify::new()),
             requests: Mutex::new(Vec::new()),
-            refusals: std::sync::atomic::AtomicUsize::new(0),
             failure: Mutex::new(None),
         })
     }
@@ -69,30 +66,7 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Mock
         let (frame, stays_open, gate) = (self.frame.clone(), self.stays_open, self.gate.clone());
         let failure = self.failure.lock().clone();
         let request_context = context.clone();
-        let refuse = self
-            .refusals
-            .fetch_update(
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-                |count| count.checked_sub(1),
-            )
-            .is_ok();
         let stream = async_stream::stream! {
-            if refuse {
-                yield Annotated {
-                    data: None,
-                    id: None,
-                    event: Some("error".to_string()),
-                    comment: None,
-                    error: Some(
-                        DynamoError::builder()
-                            .class(ErrorClass::CapacityExhausted)
-                            .message("the draft decoder is full")
-                            .build(),
-                    ),
-                };
-                return;
-            }
             gate.notified().await;
             if let Some(failure) = failure {
                 yield Annotated::from_err(failure);
@@ -381,10 +355,6 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
 async fn session_order_sends_decode_after_prefill_result_and_adapter_first_frame() {
     let rig = Rig::new(Cards::default()).await;
     let (prefill_worker, adapter, decode) = (&rig.prefill_worker, &rig.adapter, &rig.decode);
-    // The draft decoder is full for the first try: the first frame is a refusal.
-    adapter
-        .refusals
-        .store(1, std::sync::atomic::Ordering::SeqCst);
     let mut task = rig.send(inference_request());
 
     rig.legs_are_open().await;
@@ -399,9 +369,8 @@ async fn session_order_sends_decode_after_prefill_result_and_adapter_first_frame
     adapter.gate.notify_one();
     let mut response = within(task).await.unwrap().unwrap();
 
-    // The adapter refused the first try. The session order sent the request again.
-    assert_eq!(adapter.requests.lock().len(), 2);
-    let (adapter_request, adapter_instance, adapter_context) = adapter.requests.lock()[1].clone();
+    assert_eq!(adapter.requests.lock().len(), 1);
+    let (adapter_request, adapter_instance, adapter_context) = adapter.requests.lock()[0].clone();
     assert_eq!(adapter_instance, Some(rig.adapter_id));
     assert_eq!(
         adapter_request.extra_args,
@@ -513,6 +482,127 @@ async fn adapter_failure_after_prefill_sends_nothing_to_a_decoder_that_cannot_re
     refuse_after_prefill(&rig).await;
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(rig.decode.requests.lock().is_empty());
+}
+
+/// Wait for the one release request and return it.
+async fn release_request(rig: &Rig) -> PreprocessedRequest {
+    within(async {
+        while rig.decode.requests.lock().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(rig.decode.requests.lock().len(), 1);
+    let release = rig.decode.requests.lock()[0].clone();
+    assert_eq!(
+        release.extra_args,
+        Some(json!({"disagg_spec_decode": {"version": 1, "release_only": true}}))
+    );
+    assert_eq!(release.stop_conditions.max_tokens, Some(1));
+    assert_eq!(*rig.decode.stopped.lock(), vec![true]);
+    release
+}
+
+/// Give the decoder of the different pair the release capability.
+fn other_pair_can_release(rig: &Rig) {
+    rig.decoder_cards.send_modify(|cards| {
+        let block =
+            json!({"version": 1, "order": "session", "pairing": "pair-b", "release_only": true});
+        cards.insert(UNPAIRED_DECODER, card_block(block));
+    });
+}
+
+/// A release has no draft session, thus a decoder of a different pair can do it.
+#[tokio::test]
+async fn release_request_goes_to_a_decoder_of_a_different_pair() {
+    let rig = Rig::new(Cards::default()).await;
+    other_pair_can_release(&rig);
+    refuse_after_prefill(&rig).await;
+    let release = release_request(&rig).await;
+    assert_eq!(
+        release.routing.unwrap().allowed_worker_ids,
+        Some(HashSet::from([UNPAIRED_DECODER]))
+    );
+}
+
+/// The adapter refuses the session while the prefill leg is in progress. The prefill worker
+/// does not permit a stop at any time, thus the prefill leg completes, and its transfer gets
+/// a release request.
+#[tokio::test]
+async fn adapter_failure_during_prefill_waits_for_the_prefill_leg_and_sends_a_release() {
+    let rig = Rig::new(Cards {
+        paired_decoder: json!({
+            "version": 1, "order": "session", "pairing": "pair-a", "release_only": true,
+        }),
+        ..Cards::default()
+    })
+    .await;
+    *rig.adapter.failure.lock() = Some(
+        DynamoError::builder()
+            .class(ErrorClass::InvalidArgument)
+            .message("the draft decoder refused the session")
+            .build(),
+    );
+    let mut task = rig.send(inference_request());
+    rig.legs_are_open().await;
+    let (_, _, prefill_context) = rig.prefill_worker.requests.lock()[0].clone();
+    rig.adapter.gate.notify_one();
+    // The request does not fail before the prefill leg ends, and the prefill leg has no stop.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut task)
+            .await
+            .is_err()
+    );
+    assert!(!prefill_context.is_stopped());
+    assert!(rig.decode.requests.lock().is_empty());
+
+    rig.prefill_worker.gate.notify_one();
+    let error = match within(task).await.unwrap() {
+        Ok(_) => panic!("the request must fail"),
+        Err(error) => error,
+    };
+    // The error of the client request is the error of the adapter.
+    assert!(
+        format!("{error:#}").contains("refused the session"),
+        "{error:#}"
+    );
+    let release = release_request(&rig).await;
+    assert_eq!(
+        release.prefill_result.unwrap().disaggregated_params,
+        rig.prefill_params
+    );
+}
+
+/// The adapter has no free session and says so with the class of a full worker. The session
+/// order sends the adapter request one time: the adapter does each new try.
+#[tokio::test]
+async fn refusal_of_a_full_adapter_fails_the_request_after_one_try() {
+    let rig = Rig::new(Cards::default()).await;
+    *rig.adapter.failure.lock() = Some(
+        DynamoError::builder()
+            .class(ErrorClass::CapacityExhausted)
+            .message("the draft decoder has no free session")
+            .build(),
+    );
+    let task = rig.send(inference_request());
+    rig.legs_are_open().await;
+    rig.adapter.gate.notify_one();
+    rig.prefill_worker.gate.notify_one();
+    let error = match within(task).await.unwrap() {
+        Ok(_) => panic!("the request must fail"),
+        Err(error) => error,
+    };
+    assert!(
+        format!("{error:#}").contains("no free session"),
+        "{error:#}"
+    );
+    assert_eq!(rig.adapter.requests.lock().len(), 1);
+    // The client gets the overload status: the class comes from the adapter, not from text.
+    assert!(
+        dynamo_runtime::error::request_was_rejected(error.as_ref()),
+        "{error:#}"
+    );
 }
 
 #[tokio::test]
@@ -631,6 +721,38 @@ async fn decode_request_fails_when_no_permitted_decoder_is_in_the_pair() {
         "{error:#}"
     );
     assert!(rig.decode.requests.lock().is_empty());
+}
+
+/// The pair of the adapter has no decoder when the two legs are complete. The decode request
+/// cannot start, and the completed transfer gets a release request.
+#[tokio::test]
+async fn decode_request_without_a_decoder_of_the_pair_releases_the_transfer() {
+    let rig = Rig::new(Cards::default()).await;
+    let task = rig.send(inference_request());
+    rig.legs_are_open().await;
+    other_pair_can_release(&rig);
+    rig.decoder_cards.send_modify(|cards| {
+        cards.remove(&PAIRED_DECODER);
+    });
+    rig.prefill_worker.gate.notify_one();
+    rig.adapter.gate.notify_one();
+    let error = match within(task).await.unwrap() {
+        Ok(_) => panic!("the request must fail"),
+        Err(error) => error,
+    };
+    assert!(
+        format!("{error:#}").contains("permits no target decoder"),
+        "{error:#}"
+    );
+    let release = release_request(&rig).await;
+    assert_eq!(
+        release.routing.unwrap().allowed_worker_ids,
+        Some(HashSet::from([UNPAIRED_DECODER]))
+    );
+    assert_eq!(
+        release.prefill_result.unwrap().disaggregated_params,
+        rig.prefill_params
+    );
 }
 
 #[test]
@@ -783,23 +905,4 @@ async fn draft_prefill_choice_keeps_two_cache_salts_apart() {
     assert_eq!(hits(second, None).await, 0);
     // The record of the first salt did not change.
     assert_eq!(hits(first, Some("tenant-a")).await, 4);
-}
-
-#[test]
-fn is_full_finds_the_refusal_of_a_full_draft_decoder() {
-    use crate::prefill_router::session_order::is_full;
-    let class = DynamoError::builder()
-        .class(ErrorClass::CapacityExhausted)
-        .message("busy")
-        .build();
-    assert!(is_full(&class));
-    for text in [
-        "the draft decoder has no free session: draft session capacity is occupied",
-        "the draft session connection failed: Connection reset by peer (os error 104)",
-    ] {
-        assert!(is_full(&DynamoError::msg(text)));
-    }
-    assert!(!is_full(&DynamoError::msg(
-        "the draft decoder refused the session: bad request"
-    )));
 }
