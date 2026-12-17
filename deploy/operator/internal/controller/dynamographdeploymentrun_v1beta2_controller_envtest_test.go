@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	nvidiacomv1beta2 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta2"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -35,6 +36,92 @@ func TestDGDRRunControllerStartsWithoutPublisherImage(t *testing.T) {
 			PlannerImage:  "example.com/dynamo-planner:1.2.3",
 		})
 	})
+}
+
+func TestDGDRRunStartConfigMapUsesExistingJobPermissions(t *testing.T) {
+	ctx := t.Context()
+	const managerName = "dgdr-job-start-manager"
+
+	t.Log("Start an API server with owner-reference permission enforcement enabled")
+	env := &envtest.Environment{UseExistingCluster: new(false)}
+	env.ControlPlane.GetAPIServer().Configure().Append("enable-admission-plugins", "OwnerReferencesPermissionEnforcement")
+	config, err := env.Start()
+	if err != nil {
+		t.Fatalf("start envtest: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := env.Stop(); err != nil {
+			t.Errorf("stop envtest: %v", err)
+		}
+	})
+	admin, err := client.New(config, client.Options{})
+	if err != nil {
+		t.Fatalf("create admin client: %v", err)
+	}
+	namespace := &corev1.Namespace{Name: "dgdr-job-start"}
+	if err := admin.Create(ctx, namespace); err != nil {
+		t.Fatalf("create test namespace: %v", err)
+	}
+
+	t.Log("Create a Job and grant a restricted manager ConfigMap access and delete access to Jobs")
+	run := dgdrRunForTest(t, map[string]any{})
+	run.Namespace = namespace.Name
+	job := &batchv1.Job{
+		Name: dgdrRunResourceName(run.Name), Namespace: run.Namespace,
+		Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyNever,
+			Containers:    []corev1.Container{{Name: "worker", Image: "example.com/worker"}},
+			Volumes:       []corev1.Volume{dgdrRunPublisherKubeAPIVolume(run)},
+		}}},
+	}
+	if err := admin.Create(ctx, job); err != nil {
+		t.Fatalf("create Job: %v", err)
+	}
+	role := &rbacv1.Role{Name: managerName, Namespace: run.Namespace, Rules: []rbacv1.PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{"get", "create"}},
+		{APIGroups: []string{batchv1.GroupName}, Resources: []string{"jobs"}, Verbs: []string{"delete"}},
+	}}
+	if err := admin.Create(ctx, role); err != nil {
+		t.Fatalf("create manager Role: %v", err)
+	}
+	binding := &rbacv1.RoleBinding{
+		Name: managerName, Namespace: run.Namespace,
+		RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: role.Name},
+		Subjects: []rbacv1.Subject{{APIGroup: rbacv1.GroupName, Kind: rbacv1.UserKind, Name: managerName}},
+	}
+	if err := admin.Create(ctx, binding); err != nil {
+		t.Fatalf("create manager RoleBinding: %v", err)
+	}
+	user, err := env.AddUser(envtest.User{Name: managerName, Groups: []string{"system:authenticated"}}, nil)
+	if err != nil {
+		t.Fatalf("create restricted manager identity: %v", err)
+	}
+	manager, err := client.New(user.Config(), client.Options{})
+	if err != nil {
+		t.Fatalf("create restricted manager client: %v", err)
+	}
+
+	t.Log("Admission rejects a blocking Job owner reference with these permissions")
+	blocking := &corev1.ConfigMap{
+		Name: "blocking-owner-reference", Namespace: run.Namespace,
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(job, batchv1.SchemeGroupVersion.WithKind("Job"))},
+	}
+	if err := manager.Create(ctx, blocking); !apierrors.IsForbidden(err) {
+		t.Fatalf("create blocking ConfigMap error = %v, want Forbidden", err)
+	}
+
+	t.Log("The restricted manager releases startup with a non-blocking Job owner reference")
+	reconciler := &DynamoGraphDeploymentRunV1beta2Reconciler{Client: manager}
+	if err := reconciler.releaseRunJobStart(ctx, run, job); err != nil {
+		t.Fatalf("release Job startup: %v", err)
+	}
+	gate := &corev1.ConfigMap{}
+	if err := admin.Get(ctx, client.ObjectKey{Namespace: run.Namespace, Name: dgdrRunStartConfigMapName(run)}, gate); err != nil {
+		t.Fatalf("get start ConfigMap: %v", err)
+	}
+	if owner := metav1.GetControllerOf(gate); owner == nil || owner.UID != job.UID || owner.BlockOwnerDeletion == nil || *owner.BlockOwnerDeletion {
+		t.Fatalf("start ConfigMap owner = %+v, want the non-blocking Job owner reference", owner)
+	}
 }
 
 func TestDGDRRunPublisherRoleDoesNotEscalateManagerPermissions(t *testing.T) {

@@ -2146,85 +2146,53 @@ async def test_forward_pass_metrics_enabled_from_env(monkeypatch, mock_sglang_cl
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("explicit", [False, True])
-@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize(
     ("cp_args", "effective_cp_size"),
     [
         (["--attn-cp-size", "4"], 4),
-        (["--enable-prefill-cp", "--cp-strategy", "zigzag", "--tp-size", "1"], 1),
         (["--enable-prefill-cp", "--cp-strategy", "zigzag", "--tp-size", "4"], 1),
         (["--enable-prefill-cp", "--cp-strategy", "interleave", "--tp-size", "4"], 4),
         ([], 1),
     ],
 )
 async def test_forward_pass_metrics_with_attention_cp(
-    monkeypatch,
-    mock_sglang_cli,
-    caplog,
-    tmp_path,
-    cp_args,
-    effective_cp_size,
-    explicit,
-    legacy,
+    monkeypatch, caplog, tmp_path, cp_args, effective_cp_size, explicit
 ):
     """Use the resolved CP width, including changes from the prefill CP flag."""
+    monkeypatch.delenv(SNAPSHOT_CONTROL_DIR_ENV, raising=False)
+    main_mod = _import_sglang_main_without_reconfiguring_logging(monkeypatch)
+    monkeypatch.setattr(main_mod, "load_plugins", Mock())
     if explicit:
         monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
         cp_args = [*cp_args, "--enable-forward-pass-metrics"]
     else:
         monkeypatch.setenv("DYN_FORWARDPASS_METRIC_PORT", "0")
-    effective_args = SimpleNamespace()
-    raw_args = SimpleNamespace()
 
-    def from_cli_args(parsed_args):
-        raw_args.__dict__.update(
-            disaggregation_mode="null",
-            dllm_algorithm=None,
-            attn_cp_size=parsed_args.attn_cp_size,
-            enable_forward_pass_metrics=parsed_args.enable_forward_pass_metrics,
-            kv_events_config=None,
-        )
-        effective_args.__dict__.update(raw_args.__dict__)
-        if legacy:
-            raw_args.attn_cp_size = effective_cp_size
-        else:
-            raw_args.resolve_once = lambda: setattr(
-                effective_args, "attn_cp_size", effective_cp_size
+    def resolve_once(server_args):
+        if server_args.enable_prefill_cp:
+            override_server_args(
+                server_args, "test.prefill_cp", attn_cp_size=effective_cp_size
             )
-        return raw_args
 
-    def declare(server_args, source, **fields):
-        assert server_args is raw_args
-        assert source == "dynamo.fpm_attention_cp"
-        effective_args.__dict__.update(fields)
-
-    monkeypatch.setattr(sglang_args.ServerArgs, "from_cli_args", from_cli_args)
-    monkeypatch.setattr(
-        sglang_compat,
-        "sglang_resolved_view",
-        None if legacy else lambda _: effective_args,
-    )
-    monkeypatch.setattr(
-        sglang_compat, "declare_resolution", None if legacy else declare
-    )
-    mock_sglang_cli("--model", str(tmp_path), *cp_args)
+    monkeypatch.setattr(sglang_args.ServerArgs, "resolve_once", resolve_once)
+    config = await parse_args(["--model", str(tmp_path), *cp_args])
+    raw_args = config.server_args
 
     if explicit and effective_cp_size > 1:
         with pytest.raises(ValueError, match="attention context-parallel rank"):
-            await parse_args(sys.argv[1:])
+            main_mod._resolve_server_args_for_fpm(config)
         return
     with caplog.at_level(logging.WARNING):
-        config = await parse_args(sys.argv[1:])
+        main_mod._resolve_server_args_for_fpm(config)
     final_args = resolved_server_args(raw_args)
     assert final_args.attn_cp_size == effective_cp_size
     assert final_args.enable_forward_pass_metrics is (effective_cp_size == 1)
-    if not legacy:
-        assert raw_args.enable_forward_pass_metrics is True
+    assert raw_args.enable_forward_pass_metrics is True
     assert ("Disabled forward_pass_metrics" in caplog.text) is (effective_cp_size > 1)
     if effective_cp_size > 1:
         validate_gateway_mode(raw_args, config.dynamo_args, 2)
         set_forward_pass_metrics_worker_id(raw_args, None)
-        assert not hasattr(final_args, "forward_pass_metrics_ipc_name")
+        assert resolved_server_args(raw_args).forward_pass_metrics_ipc_name is None
 
 
 @pytest.mark.asyncio
@@ -3883,6 +3851,81 @@ def _import_sglang_main_without_reconfiguring_logging(monkeypatch):
 
     sglang_main.configure_dynamo_logging = configure_dynamo_logging
     return sglang_main
+
+
+@pytest.mark.asyncio
+async def test_fpm_validates_dcp_after_quantization_resolution(monkeypatch, tmp_path):
+    monkeypatch.delenv(SNAPSHOT_CONTROL_DIR_ENV, raising=False)
+    main_mod = _import_sglang_main_without_reconfiguring_logging(monkeypatch)
+    monkeypatch.setattr(main_mod, "load_plugins", Mock())
+
+    def resolve_once(server_args):
+        assert server_args.quantization == "unquant"
+        override_server_args(server_args, "test.unquant", quantization=None)
+
+    def uses_mla(server_args):
+        assert resolved_server_args(server_args).quantization is None
+        return False
+
+    monkeypatch.setattr(sglang_args.ServerArgs, "resolve_once", resolve_once)
+    monkeypatch.setattr(sglang_args, "sglang_uses_mla_backend", uses_mla)
+    config = await parse_args(
+        [
+            "--model",
+            str(tmp_path),
+            "--tp-size=2",
+            "--dcp-size=2",
+            "--quantization=unquant",
+            "--attention-backend=fa3",
+            "--enable-forward-pass-metrics",
+        ]
+    )
+    with pytest.raises(ValueError, match="decode attention backend 'fa3'"):
+        main_mod._resolve_server_args_for_fpm(config)
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_fpm_resolution_runs_after_dump_plugins_and_gms(monkeypatch):
+    monkeypatch.delenv(SNAPSHOT_CONTROL_DIR_ENV, raising=False)
+    main_mod = _import_sglang_main_without_reconfiguring_logging(monkeypatch)
+    monkeypatch.delenv("DYN_GMS_USE_V1", raising=False)
+    monkeypatch.setenv("DYN_FORWARDPASS_METRIC_PORT", "0")
+    monkeypatch.setattr(main_mod, "dump_config", Mock())
+    monkeypatch.setattr(main_mod, "load_plugins", Mock())
+    monkeypatch.setattr(main_mod, "install_scheduler_process_wrapper", Mock())
+    monkeypatch.setattr(main_mod, "keep_dynamo_root_logging", Mock())
+
+    def setup_gms(server_args):
+        override_server_args(server_args, "dynamo.gms", enable_memory_saver=True)
+        return "test_loader"
+
+    monkeypatch.setitem(
+        sys.modules,
+        "gpu_memory_service.integrations.sglang",
+        SimpleNamespace(setup_gms=setup_gms),
+    )
+
+    def resolve_once(server_args):
+        main_mod.dump_config.assert_called_once()
+        main_mod.load_plugins.assert_called_once()
+        assert resolved_server_args(server_args).enable_memory_saver
+        # SGLang infers a loader from the object storage URI during resolution.
+        override_server_args(
+            server_args, "test.storage", load_format="runai_streamer", attn_cp_size=4
+        )
+
+    def check_gateway(server_args, dynamo_args, count):
+        assert resolved_server_args(server_args).load_format == "test_loader"
+        validate_gateway_mode(server_args, dynamo_args, count)
+        raise RuntimeError("stop after gateway validation")
+
+    monkeypatch.setattr(sglang_args.ServerArgs, "resolve_once", resolve_once)
+    monkeypatch.setattr(main_mod, "validate_gateway_mode", check_gateway)
+    with pytest.raises(RuntimeError, match="stop after gateway validation"):
+        await main_mod.worker(
+            ["--model", "s3://bucket/model", "--load-format=gms", "--gateway-workers=2"]
+        )
 
 
 @pytest.mark.timeout(5)

@@ -10,6 +10,18 @@ SPDX-License-Identifier: Apache-2.0
 
 Check the versions in your deployment.
 
+## Message size
+
+The default limit is 64 MiB per serialized engine request or response, including each streamed message and Triton HTTP bodies. Set `DYN_MAX_REQUEST_SIZE_MB` on the frontend and workers to change the shared HTTP, TCP and sidecar limit. To override only the sidecar, set `DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES` or pass `--grpc-max-message-size-bytes`. The flag takes precedence. Engine server limits and `DYN_MM_MAX_DATA_URL_MB` apply independently.
+
+See the [vLLM](vllm/deploy/agg_multimodal.yaml) and [SGLang](sglang/deploy/agg_multimodal.yaml) examples for matching 128 MiB limits on the frontend, sidecar and engine.
+
+With the frontend on localhost port 8000, run [the image example](../../examples/common/large_multimodal_request.py) from the repository root. Six inline images total about 74 MiB. Each URL stays below 16 MiB.
+
+```bash
+uv run examples/common/large_multimodal_request.py
+```
+
 ## vLLM
 
 The standard generation path requires one completion per request (`n=1`). It accepts image, video, and audio input. It does not accept prompt embeddings or per-request `mm_processor_kwargs`. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend.

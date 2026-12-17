@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use dynamo_backend_common::DynamoError;
 use dynamo_backend_common::transport::{
-    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig,
-    protocol_error, status_to_dynamo,
+    GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig, protocol_error, response_status,
+    status_to_dynamo,
 };
 use dynamo_llm::grpc::service::kserve::inference;
 
@@ -41,8 +41,12 @@ impl GrpcClient {
         inference::grpc_inference_service_client::GrpcInferenceServiceClient::new(
             self.pool.next_channel(),
         )
-        .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-        .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
+        .max_decoding_message_size(self.pool.max_message_size())
+        .max_encoding_message_size(self.pool.max_message_size())
+    }
+
+    fn rpc_error(&self, rpc: &str, status: tonic::Status) -> DynamoError {
+        status_to_dynamo(rpc, response_status(status, self.pool.max_message_size()))
     }
 
     async fn wait_until_ready(&self, transport: GrpcTransportConfig) -> Result<(), DynamoError> {
@@ -64,7 +68,7 @@ impl GrpcClient {
             })
             .await
             .map(|response| response.into_inner().ready)
-            .map_err(|status| status_to_dynamo("ModelReady", status))
+            .map_err(|status| self.rpc_error("ModelReady", status))
     }
 
     /// Names of the models Triton reports as READY, sorted and de-duplicated.
@@ -76,7 +80,7 @@ impl GrpcClient {
                 ready: true,
             })
             .await
-            .map_err(|status| status_to_dynamo("RepositoryIndex", status))?
+            .map_err(|status| self.rpc_error("RepositoryIndex", status))?
             .into_inner();
         Ok(response
             .models
@@ -98,7 +102,7 @@ impl GrpcClient {
                 version: String::new(),
             })
             .await
-            .map_err(|status| status_to_dynamo("ModelConfig", status))?
+            .map_err(|status| self.rpc_error("ModelConfig", status))?
             .into_inner()
             .config
             .ok_or_else(|| {
@@ -110,10 +114,11 @@ impl GrpcClient {
         &self,
         request: inference::ModelInferRequest,
     ) -> Result<inference::ModelInferResponse, DynamoError> {
+        self.pool.check_request_size(&request)?;
         self.grpc()
             .model_infer(request)
             .await
             .map(|response| response.into_inner())
-            .map_err(|status| status_to_dynamo("ModelInfer", status))
+            .map_err(|status| self.rpc_error("ModelInfer", status))
     }
 }

@@ -948,6 +948,7 @@ impl LLMEngine for VllmEngine {
             return Ok(Box::pin(futures::stream::once(async move { Ok(output) })));
         };
 
+        let max_message_size = self.transport.max_message_size_bytes.get();
         Ok(Box::pin(async_stream::stream! {
             let mut request_cancelled = false;
             let mut first_token_observed = false;
@@ -1040,6 +1041,7 @@ impl LLMEngine for VllmEngine {
                         break;
                     }
                     Err(status) => {
+                        let status = dynamo_backend_common::transport::v14::response_status(status, max_message_size);
                         yield Err(generate_stream_error(
                             status,
                             has_remote_prefill && !first_token_observed,
