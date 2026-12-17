@@ -49,6 +49,18 @@
 //! until "released" comes, until its connection ends, or until the release
 //! limit has passed.
 //!
+//! The count can be wrong for a short time: for example, the draft decoder
+//! holds the sessions of an adapter process that stopped. The draft decoder
+//! then refuses the session, or it closes the connection before it reads the
+//! request. No session is open after that, thus the adapter tries the open
+//! step again until the session limit has passed. The frontend thus gets no
+//! refusal that it must try again.
+//!
+//! A session can fail while its request is open. The adapter sends the fault
+//! to the frontend first and closes the session after that. The close can
+//! wait for "released" until the release limit, and the frontend must stop
+//! the decode request of the client without that wait.
+//!
 //! The adapter can publish a larger number than the draft decoder has
 //! sessions. The frontend then has more requests open than the draft decoder
 //! has sessions, and the requests above that number wait in the adapter. The
@@ -92,7 +104,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use dynamo_backend_common::error::{backend_error, connection_timeout, invalid_argument};
 use dynamo_backend_common::{
-    AsyncEngineContext, BackendError, DisaggregationMode, DynamoError, EngineConfig,
+    AsyncEngineContext, BackendError, DisaggregationMode, DynamoError, EngineConfig, ErrorType,
     GenerateContext, LLMEngine, LLMEngineOutput, LlmRegistration, PreprocessedRequest,
     WorkerConfig,
 };
@@ -100,11 +112,11 @@ use dynamo_runtime::metrics::prometheus_names::labels;
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
-use tokio::time::{Instant, sleep_until, timeout, timeout_at};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
-use crate::prefilled_relay::{PrefilledRelay, RelayedSession};
+use crate::prefilled_relay::{self, PrefilledRelay, RelayedSession};
 use crate::quasar::{Prompt, Quasar, Session};
 
 /// The key of the speculative decoding block in a model card, in the
@@ -118,7 +130,33 @@ const CACHE_SALT_KEY: &str = "cache_salt";
 // Must match DYNAMO_CACHE_SALT_PREFIX in lib/router/kv-events/src/zmq_wire/extra_keys.rs.
 const DYNAMO_CACHE_SALT_PREFIX: &str = "dynamo-cache-salt:";
 
+/// The relay serves this number of clients for each session request that the
+/// adapter accepts. A target decoder uses one connection for a session.
+const RELAY_CLIENTS_PER_SESSION_REQUEST: usize = 4;
+/// The time between two tries of the open step when the draft decoder had no
+/// free session.
+const OPEN_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
 type Frame = Result<LLMEngineOutput, DynamoError>;
+
+/// How a session ended without an error that the frontend must still get.
+enum End {
+    /// The request stopped, or the frontend dropped its stream.
+    Stopped,
+    /// The session failed, and its fault went to the frontend as the last
+    /// frame of the request.
+    Faulted,
+}
+
+/// True when the open step failed because the draft decoder had no free
+/// session: it refused the session, or it closed the connection before the
+/// admission reply, as a full draft decoder does. No session is open then.
+fn no_session_was_free(error: &DynamoError) -> bool {
+    matches!(
+        error.error_type(),
+        ErrorType::Backend(BackendError::WorkerOverloaded | BackendError::Disconnected)
+    )
+}
 
 /// What [`DraftSessionEngine::connect`] needs to serve the sessions of one
 /// draft decoder.
@@ -229,9 +267,14 @@ impl DraftSessionEngine {
                 invalid_argument(format!("could not configure the HTTP client: {error}"))
             })?;
         let cancel = CancellationToken::new();
-        let relay =
-            PrefilledRelay::bind(pod_address, options.prefilled_relay_port, cancel.clone()).await?;
-        let draft_api = format!("{pod_address}:{}", options.draft_api_port);
+        let relay = PrefilledRelay::bind(
+            pod_address,
+            options.prefilled_relay_port,
+            RELAY_CLIENTS_PER_SESSION_REQUEST * options.session_requests as usize,
+            cancel.clone(),
+        )
+        .await?;
+        let draft_api = prefilled_relay::endpoint(pod_address, options.draft_api_port);
         let quasar = Quasar::new(
             options.quasar_host,
             options.session_port,
@@ -368,7 +411,9 @@ impl Sessions {
         output: mpsc::Sender<Frame>,
     ) {
         let terminal = match self.session(&request, &*ctx, &output).await {
-            Ok(()) => Ok(LLMEngineOutput::cancelled()),
+            Ok(End::Stopped) => Ok(LLMEngineOutput::cancelled()),
+            // The fault was the last frame.
+            Ok(End::Faulted) => return,
             Err(error) => {
                 tracing::warn!(request_id = ctx.id(), %error, "Draft session failed");
                 Err(error)
@@ -383,7 +428,7 @@ impl Sessions {
         request: &PreprocessedRequest,
         ctx: &dyn AsyncEngineContext,
         output: &mpsc::Sender<Frame>,
-    ) -> Result<(), DynamoError> {
+    ) -> Result<End, DynamoError> {
         let prompt = Prompt::of(request)?;
         let draft_prefill_url = draft_prefill_url(request);
         let cache_salt = request
@@ -410,16 +455,25 @@ impl Sessions {
                 request_id = ctx.id(),
                 "The request stopped before a draft session was free"
             );
-            return Ok(());
+            return Ok(End::Stopped);
         };
 
-        let open = async {
-            let socket = self.quasar.connect().await?;
-            Session::open(socket, &prompt, draft_prefill_url, cache_salt.as_deref()).await
+        let opened = self
+            .open(
+                &prompt,
+                draft_prefill_url,
+                cache_salt.as_deref(),
+                ctx,
+                output,
+            )
+            .await?;
+        let Some(mut session) = opened else {
+            tracing::debug!(
+                request_id = ctx.id(),
+                "The request stopped before the draft decoder had a free session"
+            );
+            return Ok(End::Stopped);
         };
-        let mut session = timeout(self.timeout, open).await.map_err(|_| {
-            connection_timeout("the draft decoder did not open the session in time")
-        })??;
         tracing::debug!(
             request_id = ctx.id(),
             session = session.request_id,
@@ -449,11 +503,82 @@ impl Sessions {
         // The request is at its end. A target decoder that waits for
         // "prefilled" gets a closed connection.
         drop(relayed);
+        // The fault goes to the frontend before the close. The close waits
+        // for "released", up to the release limit, and the frontend must
+        // stop the decode leg of the request now. The fault is the last
+        // frame of the request.
+        let faulted = fault.is_some();
+        if let Some(error) = fault {
+            tracing::warn!(request_id = ctx.id(), %error, "Draft session failed");
+            let _ = output.send(Err(error)).await;
+        }
         let closed = self.close(session, draft_prefill_url, permit).await;
         tracing::debug!(request_id = ctx.id(), "Draft session is closed");
-        match fault {
-            Some(error) => Err(error),
-            None => closed,
+        if !faulted {
+            return closed.map(|()| End::Stopped);
+        }
+        if let Err(error) = closed {
+            tracing::warn!(
+                request_id = ctx.id(),
+                %error,
+                "The close of a failed draft session failed"
+            );
+        }
+        Ok(End::Faulted)
+    }
+
+    /// Opens a session on the draft decoder.
+    ///
+    /// A draft decoder that is full refuses the session, or it closes the
+    /// connection before it reads the request. The adapter has the count of
+    /// the free sessions, thus this is not usual. It can still occur: for
+    /// example, the draft decoder holds the sessions of an adapter process
+    /// that stopped. No session is open after such a failure, thus the
+    /// adapter tries again until the session limit has passed. The error is
+    /// then the last refusal.
+    ///
+    /// Returns `None` when the request stops between two tries. A try that
+    /// is in progress completes first: the draft decoder can have the
+    /// session then, and only the close step releases its mirror.
+    async fn open(
+        &self,
+        prompt: &Prompt,
+        draft_prefill_url: Option<&str>,
+        cache_salt: Option<&str>,
+        ctx: &dyn AsyncEngineContext,
+        output: &mpsc::Sender<Frame>,
+    ) -> Result<Option<Session>, DynamoError> {
+        let mut refusal = None;
+        let open = async {
+            loop {
+                let socket = self.quasar.connect().await?;
+                match Session::open(socket, prompt, draft_prefill_url, cache_salt).await {
+                    Err(error) if no_session_was_free(&error) => {
+                        if refusal.is_none() {
+                            tracing::debug!(
+                                request_id = ctx.id(),
+                                %error,
+                                "The draft decoder had no free session. The adapter tries again."
+                            );
+                        }
+                        refusal = Some(error);
+                        tokio::select! {
+                            biased;
+                            _ = self.ended(ctx, output) => return Ok(None),
+                            _ = sleep(OPEN_RETRY_INTERVAL) => {}
+                        }
+                    }
+                    result => return result.map(Some),
+                }
+            }
+        };
+        let opened = timeout(self.timeout, open).await;
+        match (opened, refusal) {
+            (Ok(result), _) => result,
+            (Err(_), Some(refusal)) => Err(refusal),
+            (Err(_), None) => Err(connection_timeout(
+                "the draft decoder did not open the session in time",
+            )),
         }
     }
 
@@ -473,13 +598,20 @@ impl Sessions {
         }
         tokio::select! {
             biased;
-            _ = ctx.stopped() => None,
-            _ = ctx.killed() => None,
-            // The frontend dropped the stream and sent no stop.
-            _ = output.closed() => None,
-            _ = self.cancel.cancelled() => None,
+            _ = self.ended(ctx, output) => None,
             // The semaphore is never closed.
             permit = self.free.acquire() => permit.ok(),
+        }
+    }
+
+    /// Completes when the request is at its end: the request stopped, the
+    /// frontend dropped the stream and sent no stop, or the adapter stops.
+    async fn ended(&self, ctx: &dyn AsyncEngineContext, output: &mpsc::Sender<Frame>) {
+        tokio::select! {
+            _ = ctx.stopped() => {}
+            _ = ctx.killed() => {}
+            _ = output.closed() => {}
+            _ = self.cancel.cancelled() => {}
         }
     }
 
@@ -507,11 +639,7 @@ impl Sessions {
         };
         tokio::select! {
             biased;
-            _ = ctx.stopped() => None,
-            _ = ctx.killed() => None,
-            // The frontend dropped the stream and sent no stop.
-            _ = output.closed() => None,
-            _ = self.cancel.cancelled() => None,
+            _ = self.ended(ctx, output) => None,
             error = fault => Some(error),
         }
     }
@@ -762,8 +890,7 @@ mod tests {
             .expect("request")
     }
 
-    /// One session from the registration to the release of the mirror, then
-    /// the refusal of a session by a draft decoder that is full.
+    /// One session from the registration to the release of the mirror.
     #[tokio::test]
     async fn session_runs_from_open_to_mirror_release() {
         let quasar = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -878,25 +1005,117 @@ mod tests {
         let last = stream.next().await.unwrap().unwrap();
         assert_eq!(last.finish_reason, Some(FinishReason::Cancelled));
         assert!(stream.next().await.is_none());
+    }
 
-        // A draft decoder that is full refuses the session.
+    /// A new adapter on a fake draft decoder, and one session request to it.
+    /// Returns the listener of the fake draft decoder and the stream of the
+    /// request.
+    async fn request_to_new_adapter(
+        session_limit: Duration,
+    ) -> (TcpListener, BoxStream<'static, Frame>) {
+        let quasar = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (status_port, _status) = http_server("ready\n").await;
+        let options = DraftSessionOptions {
+            timeout: session_limit,
+            ..options(quasar.local_addr().unwrap().port(), status_port)
+        };
+        let (engine, _worker) = DraftSessionEngine::connect(options).await.unwrap();
         let ctx = dynamo_backend_common::testing::mock_context();
-        let mut stream = engine
-            .generate(request(&draft_prefill_url), GenerateContext::new(ctx, None))
+        let stream = engine
+            .generate(
+                request("http://127.0.0.1:9"),
+                GenerateContext::new(ctx, None),
+            )
             .await
             .unwrap();
-        let (_replies, mut session, _open) = accept_session(&quasar).await;
-        session
-            .write_all(b"{\"error\":\"draft session capacity is occupied\"}\n")
-            .await
-            .unwrap();
+        (quasar, stream)
+    }
+
+    const FULL_REFUSAL: &[u8] = b"{\"error\":\"draft session capacity is occupied\"}\n";
+
+    /// The draft decoder has no free session for the first two tries: it
+    /// refuses one, and it closes the connection of the other with no reply.
+    /// The adapter tries again, and the frontend gets no refusal.
+    #[tokio::test]
+    async fn open_step_is_tried_again_while_the_draft_decoder_has_no_free_session() {
+        let (quasar, mut stream) = request_to_new_adapter(Duration::from_secs(5)).await;
+
+        let (_replies, mut session, first_open) = accept_session(&quasar).await;
+        session.write_all(FULL_REFUSAL).await.unwrap();
+        drop(session);
+        let (replies, session, _open) = accept_session(&quasar).await;
+        drop((replies, session));
+        let (_replies, mut session, third_open) = accept_session(&quasar).await;
+        // Each try sends the same request.
+        assert_eq!(third_open, first_open);
+        session.write_all(b"{\"ready\":41}\n").await.unwrap();
+
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(
+            first.disaggregated_params.unwrap()[BLOCK_KEY]["descriptor"]["request_id"],
+            41
+        );
+    }
+
+    /// The draft decoder refuses each try until the session limit has passed.
+    /// The error of the request is then the refusal, with the class of a
+    /// worker that is full.
+    #[tokio::test]
+    async fn open_step_fails_with_the_refusal_at_the_session_limit() {
+        let (quasar, mut stream) = request_to_new_adapter(Duration::from_millis(300)).await;
+        tokio::spawn(async move {
+            loop {
+                let (_replies, mut session, _open) = accept_session(&quasar).await;
+                let _ = session.write_all(FULL_REFUSAL).await;
+            }
+        });
         let refusal = stream.next().await.unwrap().unwrap_err();
         assert_eq!(
             refusal.error_type(),
             ErrorType::Backend(BackendError::WorkerOverloaded),
             "{refusal}"
         );
+        // The class goes through the wire format: the frontend reads it, and no text.
+        let wire = serde_json::to_string(&refusal).unwrap();
+        let received: DynamoError = serde_json::from_str(&wire).unwrap();
+        assert_eq!(
+            received.class(),
+            dynamo_runtime::error::ErrorClass::CapacityExhausted,
+            "{wire}"
+        );
         assert!(stream.next().await.is_none());
+    }
+
+    /// A session fails while its request is open, and the draft decoder
+    /// answers the close late. The frontend gets the fault before the close
+    /// completes, and no frame after the fault.
+    #[tokio::test]
+    async fn session_fault_goes_to_the_frontend_before_the_close() {
+        let (mut stream, _ctx, mut replies, mut session, mut releases) =
+            open_session(Duration::from_secs(5), Duration::from_secs(30)).await;
+        session.write_all(b"{\"prefilled\":41}\n").await.unwrap();
+        // Between "prefilled" and the close, each line of the draft decoder is a fault.
+        session.write_all(b"{\"prefilled\":41}\n").await.unwrap();
+
+        let fault = timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("the fault must not wait for the close")
+            .unwrap()
+            .unwrap_err();
+        assert!(fault.to_string().contains("not expected"), "{fault}");
+
+        // The close continues: half-close, "released", then the release of the mirror.
+        let mut rest = String::new();
+        replies.read_to_string(&mut rest).await.unwrap();
+        assert_eq!(rest, "", "the adapter must half-close the session");
+        assert!(
+            releases.try_recv().is_err(),
+            "the mirror must wait for \"released\""
+        );
+        session.write_all(b"{\"released\":41}\n").await.unwrap();
+        let release = releases.recv().await.unwrap();
+        assert!(release.ends_with("{\"request_id\":4097}"), "{release}");
+        assert!(stream.next().await.is_none(), "the fault is the last frame");
     }
 
     /// Opens one session with the mirror 4097 on a new adapter. Returns the

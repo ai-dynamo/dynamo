@@ -20,8 +20,15 @@
 //! The relay answers immediately when "prefilled" came first. When it does
 //! not know the session, or the session ends before "prefilled", it closes
 //! the connection and sends no line.
+//!
+//! The relay has no authentication: each peer that reaches it and names an
+//! open session learns when that session is "prefilled". It thus listens only
+//! on the address of the Pod, and it serves a limited number of clients at
+//! one time. A deployment that needs more must limit the peers of the port,
+//! for example with a NetworkPolicy.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,7 +37,7 @@ use dynamo_backend_common::error::invalid_argument;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -42,6 +49,14 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// For each open session, the receiver that shows if "prefilled" came.
 type Sessions = Arc<Mutex<HashMap<u64, watch::Receiver<bool>>>>;
 
+/// `<host>:<port>`, with brackets around an IPv6 address.
+pub(crate) fn endpoint(host: &str, port: u16) -> String {
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V6(address)) => format!("[{address}]:{port}"),
+        _ => format!("{host}:{port}"),
+    }
+}
+
 pub(crate) struct PrefilledRelay {
     /// `<host>:<port>` at which a target decoder reaches the relay.
     endpoint: String,
@@ -49,14 +64,23 @@ pub(crate) struct PrefilledRelay {
 }
 
 impl PrefilledRelay {
-    /// Listens on `port` of all addresses of this host. With port 0 the
-    /// system selects a free port. The relay stops when `stop` is cancelled.
+    /// Listens on `port` of the address `host`: the address of the Pod, at
+    /// which the target decoders reach the relay. The relay is then not
+    /// reachable at a different address of the host. When `host` is a name
+    /// and not an address, the relay listens on all IPv4 addresses. With
+    /// port 0 the system selects a free port.
+    ///
+    /// The relay serves no more than `clients` connections at one time and
+    /// closes each connection above that number immediately. The relay stops
+    /// when `stop` is cancelled.
     pub(crate) async fn bind(
         host: &str,
         port: u16,
+        clients: usize,
         stop: CancellationToken,
     ) -> Result<Self, DynamoError> {
-        let listener = TcpListener::bind(("0.0.0.0", port))
+        let address = host.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let listener = TcpListener::bind((address, port))
             .await
             .and_then(|listener| Ok((listener.local_addr()?.port(), listener)));
         let (port, listener) = listener.map_err(|error| {
@@ -65,10 +89,11 @@ impl PrefilledRelay {
             ))
         })?;
         let relay = Self {
-            endpoint: format!("{host}:{port}"),
+            endpoint: endpoint(host, port),
             sessions: Sessions::default(),
         };
-        tokio::spawn(accept(listener, Arc::clone(&relay.sessions), stop));
+        let clients = Arc::new(Semaphore::new(clients));
+        tokio::spawn(accept(listener, Arc::clone(&relay.sessions), clients, stop));
         tracing::info!(
             endpoint = relay.endpoint,
             "The relay of \"prefilled\" listens"
@@ -120,15 +145,24 @@ impl Drop for RelayedSession {
     }
 }
 
-async fn accept(listener: TcpListener, sessions: Sessions, stop: CancellationToken) {
+async fn accept(
+    listener: TcpListener,
+    sessions: Sessions,
+    clients: Arc<Semaphore>,
+    stop: CancellationToken,
+) {
     loop {
         let accepted = tokio::select! {
             _ = stop.cancelled() => return,
             accepted = listener.accept() => accepted,
         };
         match accepted {
+            // The relay is at its client limit: the drop of the socket closes
+            // the connection.
             Ok((socket, _)) => {
-                tokio::spawn(answer(socket, Arc::clone(&sessions)));
+                if let Ok(client) = Arc::clone(&clients).try_acquire_owned() {
+                    tokio::spawn(answer(socket, Arc::clone(&sessions), client));
+                }
             }
             Err(error) => {
                 tracing::warn!(%error, "The relay of \"prefilled\" could not accept a connection");
@@ -138,8 +172,9 @@ async fn accept(listener: TcpListener, sessions: Sessions, stop: CancellationTok
     }
 }
 
-/// Serves one client: one request line, then at most one reply line.
-async fn answer(socket: TcpStream, sessions: Sessions) {
+/// Serves one client: one request line, then at most one reply line. `_client`
+/// is the count of the client in the client limit of the relay.
+async fn answer(socket: TcpStream, sessions: Sessions, _client: OwnedSemaphorePermit) {
     let (reader, mut writer) = socket.into_split();
     let mut line = String::new();
     let mut reader = BufReader::new(reader).take(REQUEST_LIMIT);
@@ -166,5 +201,44 @@ async fn answer(socket: TcpStream, sessions: Sessions) {
     if receiver.wait_for(|prefilled| *prefilled).await.is_ok() {
         let reply = format!("{{\"prefilled\":{request_id}}}\n");
         let _ = writer.write_all(reply.as_bytes()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_has_brackets_around_an_ipv6_address() {
+        assert_eq!(endpoint("192.0.2.7", 9000), "192.0.2.7:9000");
+        assert_eq!(endpoint("2001:db8::7", 9000), "[2001:db8::7]:9000");
+        assert_eq!(endpoint("adapter.example", 9000), "adapter.example:9000");
+    }
+
+    /// The relay serves one client. A second client at the same time gets a
+    /// closed connection, and the first client still gets its reply.
+    #[tokio::test]
+    async fn relay_closes_a_connection_above_its_client_limit() {
+        let stop = CancellationToken::new();
+        let relay = PrefilledRelay::bind("127.0.0.1", 0, 1, stop.clone())
+            .await
+            .unwrap();
+        let session = relay.session(41);
+
+        let mut first = BufReader::new(TcpStream::connect(relay.endpoint()).await.unwrap());
+        first.write_all(b"{\"request_id\":41}\n").await.unwrap();
+        // The relay has the first client when it closes the second one.
+        let mut second = TcpStream::connect(relay.endpoint()).await.unwrap();
+        let _ = second.write_all(b"{\"request_id\":41}\n").await;
+        let mut reply = String::new();
+        let closed = timeout(Duration::from_secs(5), second.read_to_string(&mut reply)).await;
+        assert!(closed.is_ok(), "the relay must close the second client");
+        assert_eq!(reply, "");
+
+        session.prefilled();
+        let mut reply = String::new();
+        first.read_to_string(&mut reply).await.unwrap();
+        assert_eq!(reply, "{\"prefilled\":41}\n");
+        stop.cancel();
     }
 }
