@@ -17,11 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::super::common::EncodedMediaData;
 use super::super::rdma::DecodedMediaData;
 use super::{DecodedMediaMetadata, Decoder};
-use dynamo_model_card::media_config::{ImageDecoder, ImageDecoderLimits};
-
-// The decode no longer uses the in-house backends. The next commit removes them.
-#[allow(dead_code)]
-mod backends;
+use dynamo_model_card::media_config::ImageDecoder;
 
 /// Chose the JPEG decoder while the frontend had two: the system's libturbojpeg (the
 /// default) or the `image` crate (`0`). Every JPEG now decodes with the libjpeg-turbo that
@@ -230,7 +226,9 @@ pub(crate) fn warn_if_libjpeg_setting_is_ignored() {
 mod tests {
     use super::super::super::rdma::DataType;
     use super::*;
-    use dynamo_model_card::media_config::DEFAULT_IMAGE_MAX_ALLOC as DEFAULT_MAX_ALLOC;
+    use dynamo_model_card::media_config::{
+        DEFAULT_IMAGE_MAX_ALLOC as DEFAULT_MAX_ALLOC, ImageDecoderLimits,
+    };
     use image::{DynamicImage, ImageBuffer};
     use rstest::rstest;
     use std::io::Cursor;
