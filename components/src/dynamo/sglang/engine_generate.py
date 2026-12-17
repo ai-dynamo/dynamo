@@ -29,12 +29,14 @@ def raise_if_sglang_kv_transfer_error(
     finish_reason: Mapping[str, Any], *, is_disaggregated_decode: bool
 ) -> None:
     message = finish_reason.get("message")
+    # SGLang uses the same prefix for decode-local cache restore failures.
     if (
         is_disaggregated_decode
         and finish_reason.get("type") == "abort"
         and finish_reason.get("status_code") == 500
         and isinstance(message, str)
         and message.startswith("Decode transfer failed for request ")
+        and not message.endswith(" (HiCache local restore failed on this rank)")
     ):
         raise KvTransferFailed(message[:8192])
 

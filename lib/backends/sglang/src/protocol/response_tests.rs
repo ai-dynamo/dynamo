@@ -625,6 +625,12 @@ fn transfer_abort_migrates_only_disaggregated_decode() {
             "Decode transfer failed for request rank=0 rid=req",
             false,
         ),
+        (
+            true,
+            500,
+            "Decode transfer failed for request rank=0 rid=req (HiCache local restore failed on this rank)",
+            false,
+        ),
         (true, 500, "Grammar compiler failed internally", false),
     ] {
         let abort = meta_with_finish(FinishKind::Abort(Box::new(pb::FinishAbort {

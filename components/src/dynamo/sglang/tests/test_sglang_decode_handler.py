@@ -477,6 +477,13 @@ def _abort_chunk(finish_reason):
         (
             DisaggregationMode.DECODE,
             500,
+            "Decode transfer failed for request rank=0 rid=request-id "
+            "(HiCache local restore failed on this rank)",
+            HttpError,
+        ),
+        (
+            DisaggregationMode.DECODE,
+            500,
             "Grammar compiler failed internally",
             HttpError,
         ),

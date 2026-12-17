@@ -1007,15 +1007,18 @@ pub(crate) fn kv_transfer_error_from_code(
     code: u32,
     is_decode: bool,
 ) -> Option<DynamoError> {
-    (is_decode && code == 500 && message.starts_with("Decode transfer failed for request ")).then(
-        || {
-            DynamoError::builder()
-                .error_type(ErrorType::Backend(BackendError::Disconnected))
-                .message(message)
-                .retry_hint(RetryHint::KvTransferFailed)
-                .build()
-        },
-    )
+    // SGLang uses the same prefix for decode-local cache restore failures.
+    (is_decode
+        && code == 500
+        && message.starts_with("Decode transfer failed for request ")
+        && !message.ends_with(" (HiCache local restore failed on this rank)"))
+    .then(|| {
+        DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::Disconnected))
+            .message(message)
+            .retry_hint(RetryHint::KvTransferFailed)
+            .build()
+    })
 }
 
 /// A matched user stop token is reported; system and hidden stop tokens are not.
