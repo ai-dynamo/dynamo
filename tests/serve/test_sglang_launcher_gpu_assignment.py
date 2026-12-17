@@ -54,7 +54,7 @@ def test_sglang_launchers_keep_assigned_gpus(
     recorder.write_text(
         """#!/bin/bash
 if [[ "$*" == *dynamo.sglang* ]]; then
-    record="$RECORDS/worker-$DYN_SYSTEM_PORT"
+    record="$RECORDS/worker-${DYN_SYSTEM_PORT:-$DYN_SYSTEM_PORT3}"
     printf '%s\\n' "$CUDA_VISIBLE_DEVICES" > "$record.tmp"
     mv "$record.tmp" "$record"
 fi
