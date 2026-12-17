@@ -186,7 +186,7 @@ impl ControllerAdmission {
         endpoint: &Endpoint,
         engine: EngineKind,
         observations: EngineServingStates,
-        mutation: Arc<tokio::sync::Mutex<()>>,
+        mutation: Arc<tokio::sync::Mutex<crate::worker::Withdrawal>>,
         shutdown: CancellationToken,
     ) {
         for operation in ["status", "admit", "withdraw"] {
@@ -434,7 +434,7 @@ mod tests {
         });
         let mut state = observation();
         let (tx, rx) = watch::channel(Some(state.clone()));
-        let mutation = Arc::new(tokio::sync::Mutex::new(()));
+        let mutation = Arc::new(tokio::sync::Mutex::default());
         let shutdown = CancellationToken::new();
         gate.register_routes(
             &endpoint,
@@ -573,7 +573,7 @@ mod tests {
             &endpoint,
             EngineKind::Llm(engine.clone()),
             rx,
-            Arc::new(tokio::sync::Mutex::new(())),
+            Arc::new(tokio::sync::Mutex::default()),
             shutdown.clone(),
         );
         let routes = drt.engine_routes();

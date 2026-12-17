@@ -81,7 +81,7 @@ pub(crate) async fn bounded_discovery<T>(
 pub(crate) async fn follow_engine_state(
     membership: EndpointMembership,
     mut states: EngineServingStates,
-    mutation: Arc<Mutex<()>>,
+    mutation: Arc<Mutex<crate::worker::Withdrawal>>,
     shutdown: CancellationToken,
     readiness_hold: ReadinessHold,
     admission: Option<Arc<crate::admission::ControllerAdmission>>,
@@ -175,7 +175,7 @@ async fn reconcile(
     }
 
     // Also withdraw on initial/unknown state and after an ambiguous register
-    // failure. Idempotence is provided by the deferred-endpoint runtime primitive.
+    // failure. Discovery tolerates removal of a missing endpoint.
     readiness_hold.get_or_insert_with(|| {
         ReadinessHold::take(endpoint.drt().system_health(), endpoint.name())
     });
@@ -301,7 +301,7 @@ mod tests {
                     observation_epoch: 1,
                     weight_version: Some("1".into()),
                 }));
-                let mutation = Arc::new(Mutex::new(()));
+                let mutation = Arc::new(Mutex::default());
                 let shutdown = CancellationToken::new();
                 let task = tokio::spawn(follow_engine_state(
                     membership,
@@ -394,7 +394,7 @@ mod tests {
         let task = tokio::spawn(follow_engine_state(
             EndpointMembership::new(endpoint.clone(), started.instance(), Duration::from_secs(1)),
             rx,
-            Arc::new(Mutex::new(())),
+            Arc::new(Mutex::default()),
             shutdown.clone(),
             ReadinessHold::take(endpoint.drt().system_health(), endpoint.name()),
             None,
