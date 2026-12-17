@@ -2049,12 +2049,22 @@ async fn stragglers_within_the_pause_deadline_join_the_round() {
     );
     controller.formed().await;
 
+    let died_at = Instant::now();
     fake.engine_dies(2);
-    let (rounds, recovery) = controller.recovered().await;
+    let (rounds, _recovery) = controller.recovered().await;
     assert_eq!(rounds.len(), 1);
     assert_eq!(rounds[0].removed, [2]);
     assert_eq!(order_ranks(&fake, &rounds[0].request_id), [0, 1, 3]);
-    assert!(recovery.detect >= stuck / 2, "{recovery:?}");
+    // The round waited for the stragglers' stuck steps, measured from the
+    // fault itself and not from when the controller first saw it.
+    let first_order = fake
+        .orders()
+        .iter()
+        .filter(|order| order.request_id == rounds[0].request_id)
+        .map(|order| order.at)
+        .min()
+        .unwrap();
+    assert!(first_order.duration_since(died_at) >= stuck / 2);
     assert_eq!(fake.fault_info(0), PAUSED);
     for rank in [1, 3] {
         assert_eq!(fake.fault_info(rank), PEER_FAILURE, "rank {rank}");

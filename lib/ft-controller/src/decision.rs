@@ -383,7 +383,6 @@ impl Incident {
         if missed {
             self.maybe_paused.remove(&rank);
         } else if let Some(mark) = self.maybe_paused.get_mut(&rank) {
-            // Not stuck now: only a later `diagnosing` holds it again.
             mark.showed = false;
         }
     }
