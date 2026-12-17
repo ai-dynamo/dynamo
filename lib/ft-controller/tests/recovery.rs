@@ -1396,7 +1396,7 @@ async fn dry_run_sends_nothing_writes_nothing_and_keeps_watching() {
         let mut config = pause_settings("w-dry", pause);
         config.dry_run = true;
         config.policy.recovery_deadline = ms(600);
-        let mut controller = Running::start(&fake, config, file_store(&state, "w-dry"));
+        let mut controller = Running::start_patient(&fake, config, file_store(&state, "w-dry"));
         controller.formed().await;
         let escalator = controller.escalator.clone();
         // A dry run records the pauses it would send, so it reports at most

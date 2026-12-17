@@ -575,18 +575,18 @@ struct Runner {
 impl Runner {
     async fn step(&mut self) -> Result<ControlFlow<Outcome>, ConfigError> {
         self.reap_wakes();
-        self.poll().await?;
+        let polled_at = self.poll().await?;
         let now = Instant::now();
         let phase = std::mem::replace(&mut self.phase, Phase::Forming);
         let next = match phase {
             Phase::Forming => match self.forming(now) {
                 // Decide on the poll that completed formation before the next
                 // poll replaces it, so a `dead` answer in it is not lost.
-                Phase::Watching => self.watching(now).await,
+                Phase::Watching => self.watching(polled_at, now).await,
                 phase => ControlFlow::Continue(phase),
             },
-            Phase::Watching => self.watching(now).await,
-            Phase::Deciding(episode) => self.deciding(episode, now).await,
+            Phase::Watching => self.watching(polled_at, now).await,
+            Phase::Deciding(episode) => self.deciding(episode, polled_at, now).await,
             Phase::InRound(episode, round) => self.in_round(episode, *round, now).await,
             Phase::Parked => ControlFlow::Continue(self.parked()),
         };
@@ -599,10 +599,10 @@ impl Runner {
         })
     }
 
-    /// Polls every member, or only the survivors while a round is in flight.
-    /// A front end that serves another rank's engine is a configuration
-    /// error.
-    async fn poll(&mut self) -> Result<(), ConfigError> {
+    /// Polls every member, or only the survivors while a round is in flight,
+    /// and returns when the poll was sent. A front end that serves another
+    /// rank's engine is a configuration error.
+    async fn poll(&mut self) -> Result<Instant, ConfigError> {
         let targets: Vec<u32> = match &self.phase {
             Phase::InRound(_, round) => round.survivors.iter().copied().collect(),
             _ => self.members.keys().copied().collect(),
@@ -643,7 +643,7 @@ impl Runner {
             }
             self.observations.insert(rank, observation);
         }
-        Ok(())
+        Ok(started)
     }
 
     fn forming(&mut self, now: Instant) -> Phase {
@@ -675,7 +675,7 @@ impl Runner {
         Phase::Forming
     }
 
-    async fn watching(&mut self, now: Instant) -> ControlFlow<Outcome, Phase> {
+    async fn watching(&mut self, polled_at: Instant, now: Instant) -> ControlFlow<Outcome, Phase> {
         if decision::all_healthy(self.observations.values()) {
             self.confirm_last_round();
             return ControlFlow::Continue(Phase::Watching);
@@ -698,12 +698,13 @@ impl Runner {
             })
             .fold(now, Instant::min);
         let episode = Episode::new(started, self.settings.remind_every);
-        self.deciding(episode, now).await
+        self.deciding(episode, polled_at, now).await
     }
 
     async fn deciding(
         &mut self,
         mut episode: Episode,
+        polled_at: Instant,
         now: Instant,
     ) -> ControlFlow<Outcome, Phase> {
         let dead_before = episode.incident.dead().clone();
@@ -722,6 +723,7 @@ impl Runner {
             &self.store,
             &mut episode.incident,
             &policy,
+            polled_at,
             now,
         );
         // The engines may still count the ranks of an unconfirmed removal as
@@ -1371,7 +1373,14 @@ mod tests {
         // No rank is dead or unreachable yet: nothing to alarm about.
         assert!(!episode.alarm_if_stalled(t0 + 200 * S, grace, &[], &[]));
 
-        decision::decide(&observations, &store, &mut episode.incident, &policy, t0);
+        decision::decide(
+            &observations,
+            &store,
+            &mut episode.incident,
+            &policy,
+            t0,
+            t0,
+        );
         assert_eq!(
             episode.incident.dead().keys().copied().collect::<Vec<_>>(),
             [1]
@@ -1393,7 +1402,14 @@ mod tests {
             ..policy.clone()
         };
         let mut paused = Episode::new(t0, 30 * S);
-        let first = decision::decide(&observations, &store, &mut paused.incident, &pausing, t0);
+        let first = decision::decide(
+            &observations,
+            &store,
+            &mut paused.incident,
+            &pausing,
+            t0,
+            t0,
+        );
         assert_eq!(first, Decision::Pause(vec![0, 2]));
         paused.incident.record_pauses(&[0, 2], &[], t0);
         let diagnosing =
@@ -1408,7 +1424,14 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        decision::decide(&stopping, &store, &mut paused.incident, &pausing, t0 + S);
+        decision::decide(
+            &stopping,
+            &store,
+            &mut paused.incident,
+            &pausing,
+            t0 + S,
+            t0 + S,
+        );
         assert_eq!(paused.incident.faulted_at(), None);
         assert!(!paused.alarm_if_stalled(t0 + 60 * S, grace, &[], &[0, 2]));
         assert!(paused.alarm_if_stalled(t0 + grace, grace, &[], &[0, 2]));
@@ -1447,6 +1470,7 @@ mod tests {
             &mut recovered.incident,
             &policy,
             t0 + 5 * S,
+            t0 + 5 * S,
         );
         assert!(!recovered.alarm_if_stalled(t0 + grace, grace, &[2], &[]));
         decision::decide(
@@ -1454,6 +1478,7 @@ mod tests {
             &store,
             &mut recovered.incident,
             &policy,
+            t0 + 20 * S,
             t0 + 20 * S,
         );
         assert_eq!(recovered.incident.faulted_at(), None);
