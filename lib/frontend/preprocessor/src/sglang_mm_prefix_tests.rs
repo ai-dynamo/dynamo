@@ -308,6 +308,7 @@ async fn video_boundary_matches_the_decoded_store() {
                 height: 240,
                 source_fps: 1.0,
                 frame_indices: &[0, 1],
+                total_frames: 2,
             })
             .unwrap();
         let input: NvCreateChatCompletionRequest = serde_json::from_value(json!({

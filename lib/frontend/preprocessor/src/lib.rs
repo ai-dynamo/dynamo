@@ -4723,6 +4723,7 @@ impl OpenAIPreprocessor {
                                 height,
                                 source_fps: metadata.source_fps,
                                 frame_indices: &metadata.frames_indices,
+                                total_frames: metadata.total_num_frames,
                             })?;
                             tracing::debug!(
                                 target: "mm_routing",
