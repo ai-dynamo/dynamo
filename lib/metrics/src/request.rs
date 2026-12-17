@@ -2248,7 +2248,7 @@ impl Drop for InflightGuard {
                             finish_reason = finish_reason.as_deref(),
                             elapsed_ms = %elapsed_ms,
                             "request completed"
-                        );
+                        )
                     };
                 }
                 match level {
@@ -4250,7 +4250,13 @@ mod tests {
         assert_eq!(
             metrics
                 .request_counter
-                .with_label_values(&["model", "completions", "unary", "success", "none",])
+                .with_label_values(&[
+                    "model",
+                    "completions",
+                    "unary",
+                    "success",
+                    ErrorType::None.as_str()
+                ])
                 .get(),
             1
         );
