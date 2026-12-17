@@ -73,12 +73,10 @@ async-stream = { workspace = true }
 async-trait = { workspace = true }
 either = { workspace = true }
 futures = { workspace = true }
-ipnet = { workspace = true }
 libc = { workspace = true }
 lru = { workspace = true }
 moka = { workspace = true, features = ["sync"] }
 parking_lot = { workspace = true }
-reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -142,6 +140,8 @@ insta = { version = "1.41", features = [
   "redactions",
   "filters",
 ] }
+# CIDR parsing for the test that reads the Python workers' blocklists.
+ipnet = { workspace = true }
 mockito = "1.7.0"
 rayon = "1"
 rmp-serde = { workspace = true }
