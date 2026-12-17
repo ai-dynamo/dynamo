@@ -113,9 +113,8 @@ impl PreparedRequest {
 
         let stopping = request.stopping.unwrap_or_default();
         let max_output_tokens = max_output_tokens(&stopping, config.mode)?;
-        // TensorRT-LLM checks a prompt against max_num_tokens unless the
-        // request is generation-only, which on the wire means it carries a
-        // KV session. Context-only requests are checked.
+        // Only a generation-only request, one carrying a KV session, is exempt
+        // from TensorRT-LLM's max_num_tokens check.
         if kv.session.is_none()
             && let Some(max_num_tokens) = max_num_tokens
             && prompt_tokens.len()
