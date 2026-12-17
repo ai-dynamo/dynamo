@@ -878,6 +878,8 @@ fn test_preprocessed_context_from_headers_attaches_agent_context_to_request() {
         .get::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY)
         .expect("context agent_context");
     assert_eq!(in_context.session_id, on_request.session_id);
+    assert_eq!(on_request.input_trigger, Some(InputTrigger::Other));
+    assert_eq!(in_context.input_trigger, on_request.input_trigger);
     assert!(
         Arc::ptr_eq(&in_context.agent_headers, &on_request.agent_headers),
         "headers are parsed once and the captured map is shared"
@@ -901,7 +903,7 @@ fn test_context_from_headers_classifies_only_agent_requests() {
     let calls = std::cell::Cell::new(0);
     let classify = |_: &()| {
         calls.set(calls.get() + 1);
-        Some(InputTrigger::Other)
+        InputTrigger::ToolResult
     };
 
     context_from_headers_with_input_trigger(
@@ -921,6 +923,16 @@ fn test_context_from_headers_classifies_only_agent_requests() {
     assert_eq!(calls.get(), 1);
     assert_eq!(
         source
+            .get::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY)
+            .unwrap()
+            .input_trigger,
+        Some(InputTrigger::ToolResult)
+    );
+
+    // Routes without a classifier still send a trigger.
+    let unclassified = context_from_headers((), "request-3".to_string(), &headers).unwrap();
+    assert_eq!(
+        unclassified
             .get::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY)
             .unwrap()
             .input_trigger,
