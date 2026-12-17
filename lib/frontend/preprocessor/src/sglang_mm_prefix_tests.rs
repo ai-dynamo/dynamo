@@ -237,7 +237,7 @@ async fn image_boundary_matches_the_decoded_store() {
 async fn video_boundary_matches_the_decoded_store() {
     const VIDEO: u32 = 151656;
     const START: u32 = 151652;
-    let (frontend, model) = preprocessor();
+    let (mut frontend, model) = preprocessor();
     // Start at the decoded-frame boundary so CPU CI needs neither the video
     // decoder nor NIXL. The Qwen planner still samples frames, resizes, and emits timestamps.
     std::fs::write(
@@ -293,6 +293,10 @@ async fn video_boundary_matches_the_decoded_store() {
     )
     .unwrap()
     .unwrap();
+    // The builder takes the KV-event identity of the preprocessor's video
+    // processor, which the request path sets with frontend video decoding.
+    Arc::get_mut(&mut frontend).unwrap().video_routing_processor = Some(processor);
+    let processor = frontend.video_routing_processor.as_ref().unwrap();
     let mut original_tokens = vec![42; BLOCK];
     original_tokens.extend([VIDEO, 43]);
     let mut requests = Vec::new();

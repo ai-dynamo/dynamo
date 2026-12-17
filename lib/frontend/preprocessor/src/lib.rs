@@ -2192,8 +2192,9 @@ pub struct OpenAIPreprocessor {
     #[cfg(feature = "mm-routing")]
     image_token_counter: Option<mm_routing::image::ImageRoutingProcessor>,
     /// Lightweight model-visible video expansion. Unlike the image counter,
-    /// this does not resize or normalize pixels in the frontend.
-    #[cfg(all(feature = "mm-routing", feature = "media-video"))]
+    /// this does not resize or normalize pixels in the frontend. `None`
+    /// without frontend video decoding (`media-video`).
+    #[cfg(feature = "mm-routing")]
     video_routing_processor: Option<mm_routing::VideoRoutingProcessor>,
     /// Image-placeholder token id the routing-side sequence fills per image.
     /// Resolved from the image counter's planner. This is the id the backend's
@@ -3257,6 +3258,8 @@ impl OpenAIPreprocessor {
                 }
             }
         };
+        #[cfg(all(feature = "mm-routing", not(feature = "media-video")))]
+        let video_routing_processor = None;
         #[cfg(all(feature = "mm-routing", feature = "media-video"))]
         if video_routing_processor.is_some()
             && let Some((model_id, model_type, _)) = image_token_inputs.as_ref()
@@ -3345,7 +3348,7 @@ impl OpenAIPreprocessor {
             ),
             #[cfg(feature = "mm-routing")]
             image_token_counter,
-            #[cfg(all(feature = "mm-routing", feature = "media-video"))]
+            #[cfg(feature = "mm-routing")]
             video_routing_processor,
             #[cfg(feature = "mm-routing")]
             routing_image_token_id,
@@ -5007,15 +5010,12 @@ impl OpenAIPreprocessor {
             // the frontend-tokenized prompt.
             let routing_bos =
                 routing_bos_to_prepend(self.routing_prepend_bos, image_counter_required);
-            #[cfg(feature = "media-video")]
             let kv_event_mm_identity = self
                 .video_routing_processor
                 .as_ref()
                 .map_or(mm_routing::KvEventMmIdentity::MmMetadata, |processor| {
                     processor.kv_event_mm_identity()
                 });
-            #[cfg(not(feature = "media-video"))]
-            let kv_event_mm_identity = mm_routing::KvEventMmIdentity::MmMetadata;
             match apply_tracked_mm_replacements(
                 routing_bos,
                 &replacements,
