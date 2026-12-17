@@ -22,6 +22,12 @@ fn provider_for(model_name: &str) -> MxModelProvider {
     }
 }
 
+/// The local directory of a model already in the Hugging Face or NGC cache with
+/// its config and tokenizer, without touching the network.
+pub fn cached_model_dir_for(model_name: &str) -> Option<PathBuf> {
+    get_cached_model_path(model_name, provider_for(model_name), true)
+}
+
 /// Check if a model is already cached locally with the files needed to serve it.
 /// Returns the path to the cached model directory if found, None otherwise.
 ///

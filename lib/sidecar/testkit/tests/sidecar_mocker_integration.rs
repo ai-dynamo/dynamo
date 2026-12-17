@@ -1854,6 +1854,49 @@ async fn sglang_visible_stop_tokens_preserve_tool_delimiters() {
     .await;
 }
 
+/// SGLang's OpenAI layer fills omitted sampling fields from the model's
+/// `generation_config.json`, but its native Generate RPC does not, so the
+/// engine fills them. A field the request sets wins.
+#[tokio::test]
+async fn sglang_fills_omitted_sampling_fields_from_generation_config() {
+    bounded("generation config sampling defaults", async {
+        use dynamo_sglang::proto as pb;
+        let model = tempfile::tempdir().unwrap();
+        std::fs::write(
+            model.path().join("generation_config.json"),
+            r#"{"eos_token_id": 2, "temperature": 0.6, "top_p": 0.95, "top_k": 20}"#,
+        )
+        .unwrap();
+        let control = Controller::<sglang_fixture::Adapter>::default();
+        let config = FixtureConfig {
+            model: model.path().to_str().unwrap().into(),
+            ..Default::default()
+        };
+        let mut fixture = sglang_fixture::Fixture::start(control.clone(), config).await;
+        let engine = fixture.engine().await;
+        engine.start(0).await.unwrap();
+        let ctx = mock_context();
+        let handle = control.request(ctx.id(), RequestPlan::default());
+        let mut req = request("mocker-model", vec![11, 22, 33], 1);
+        req.sampling_options.temperature = Some(0.0);
+        let outputs = collect(&engine, req, GenerateContext::new(ctx, None)).await;
+        terminal(outputs, &handle.tokens(), 3, FinishReason::Length);
+        let wire = handle.native_request().unwrap();
+        let Some(pb::sampling_params_or_list::Value::One(sampling)) =
+            wire.sampling_params.and_then(|params| params.value)
+        else {
+            panic!("expected one set of sampling params");
+        };
+        assert_eq!(sampling.temperature, Some(0.0));
+        assert_eq!(sampling.top_p, Some(f64::from(0.95_f32)));
+        assert_eq!(sampling.top_k, Some(20));
+        assert_eq!(sampling.min_p, None);
+        assert_eq!(sampling.repetition_penalty, None);
+        finish(&mut fixture, &engine).await;
+    })
+    .await;
+}
+
 /// SGLang's Rust server has no state stream, so the sidecar polls
 /// GetModelInfo: `healthy=false` does not resolve `engine_lost`, but a server
 /// that stops answering does.
