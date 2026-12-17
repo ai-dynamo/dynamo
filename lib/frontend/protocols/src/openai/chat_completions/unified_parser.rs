@@ -5163,7 +5163,9 @@ where
                     let probe_decision = if guided_native_reasoning {
                         Some(UnifiedParserStartingState::Reasoning)
                     } else if original.finish_reason.is_some()
-                        && policy.bare_json_answer(family, &guided_tool_constraint)
+                        && (policy.bare_json_answer(family, &guided_tool_constraint)
+                            || policy.structured_response
+                                && StructuredJsonDocument::spans(family, &probe.text))
                         && matches!(StructuredJsonDocument::default().scan(&probe.text), JsonDocumentScan::Open)
                     {
                         Some(UnifiedParserStartingState::Response)
