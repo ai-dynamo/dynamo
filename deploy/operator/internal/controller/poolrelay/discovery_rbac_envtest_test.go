@@ -18,7 +18,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
@@ -42,7 +41,7 @@ func TestRelayServiceAccountCanReplaceDiscoverySnapshot(t *testing.T) {
 	require.NoError(t, err)
 
 	t.Log("Install exactly the discovery identity and permissions rendered for a Relay")
-	relay := &v1alpha1.DynamoPoolRelay{ObjectMeta: metav1.ObjectMeta{Name: "green", Namespace: "default", UID: "relay-uid"}, Spec: relaySpec("east")}
+	relay := &v1alpha1.DynamoPoolRelay{Name: "green", Namespace: "default", UID: "relay-uid", Spec: relaySpec("east")}
 	objects, deployment, err := render(relay, []string{"worker-runtime"})
 	require.NoError(t, err)
 	for _, object := range objects {
@@ -55,7 +54,7 @@ func TestRelayServiceAccountCanReplaceDiscoverySnapshot(t *testing.T) {
 	identity.Impersonate = rest.ImpersonationConfig{UserName: "system:serviceaccount:default:" + deployment.Spec.Template.Spec.ServiceAccountName, Groups: []string{"system:serviceaccounts", "system:serviceaccounts:default", "system:authenticated"}}
 	relayClient, err := client.New(identity, client.Options{Scheme: scheme})
 	require.NoError(t, err)
-	snapshot := &unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": "nvidia.com/v1alpha1", "kind": "DynamoWorkerMetadata", "metadata": map[string]interface{}{"name": "relay-discovery", "namespace": relay.Namespace}, "spec": map[string]interface{}{"data": map[string]interface{}{"revision": int64(1)}}}}
+	snapshot := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "nvidia.com/v1alpha1", "kind": "DynamoWorkerMetadata", "metadata": map[string]any{"name": "relay-discovery", "namespace": relay.Namespace}, "spec": map[string]any{"data": map[string]any{"revision": int64(1)}}}}
 
 	t.Log("Create the initial discovery snapshot as the Relay service account")
 	require.Eventually(t, func() bool {
@@ -80,7 +79,7 @@ func TestRelayServiceAccountCanReplaceDiscoverySnapshot(t *testing.T) {
 	require.Equal(t, int64(2), revision)
 
 	t.Log("Keep discovery writes restricted to the Relay's Kubernetes namespace")
-	other := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "other"}}
+	other := &corev1.Namespace{Name: "other"}
 	require.NoError(t, admin.Create(t.Context(), other))
 	outside := snapshot.DeepCopy()
 	outside.SetNamespace(other.Name)
