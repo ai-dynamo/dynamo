@@ -28,11 +28,9 @@ _HF_PROCESSOR_WRAPPER_PREFIX = "Failed to apply "
 
 PROCESSOR_REJECTED_INPUT_MESSAGE = "The model's processor rejected the multimodal input"
 
-# Public 500 text for vLLM's bare finish_reason="error". Clients see it only
-# while it matches PUBLIC_HTTP_MESSAGES in lib/bindings/python/rust/errors.rs.
 ENGINE_ERROR_FINISH_MESSAGE = (
-    "The engine ended the request with an internal error. For a structured-output "
-    "request, this usually means the grammar rejected a generated token."
+    "The engine ended the request with an internal error. "
+    "Check the vLLM engine log for details."
 )
 
 ResponseT = TypeVar("ResponseT")

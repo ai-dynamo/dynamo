@@ -59,8 +59,8 @@ RUNTIME_ERROR_PREFIX = "runtime-http-error:"
 # Mirrors ENGINE_ERROR_FINISH_MESSAGE in components/src/dynamo/vllm/errors.py;
 # test_public_message_matches_binding_allowlist checks both copies.
 ENGINE_ERROR_FINISH_MESSAGE = (
-    "The engine ended the request with an internal error. For a structured-output "
-    "request, this usually means the grammar rejected a generated token."
+    "The engine ended the request with an internal error. "
+    "Check the vLLM engine log for details."
 )
 
 

@@ -1089,35 +1089,12 @@ def _translate_vllm_client_errors(
     return translate(generator, request, request_id)
 
 
-def engine_error_finish(
-    request_id: str, structured_output: Optional[bool]
-) -> HttpError:
-    """Log vLLM's bare finish_reason="error" and return its public 500.
-
-    vLLM gives no reason and logs the cause only in its engine log, so log the
-    likely cause with the request ID. Pass None when the caller cannot tell
-    whether the request used structured output.
-    """
-    if structured_output is None:
-        cause = (
-            "if the request used structured output, its grammar most likely "
-            "rejected a generated token"
-        )
-    elif structured_output:
-        cause = (
-            "the request used structured output, so its grammar most likely "
-            "rejected a generated token"
-        )
-    else:
-        cause = (
-            "possible causes are a failed KV cache load, an encoder cache "
-            "mismatch, or an encoder input the EC connector could no longer get"
-        )
+def engine_error_finish(request_id: str) -> HttpError:
+    """Log vLLM's bare finish_reason="error" and return its public 500."""
     logger.error(
-        "vLLM ended request %s with finish_reason=error and gave no reason; %s. "
-        "The vLLM engine log has the cause for this request.",
+        "vLLM ended request %s with finish_reason=error and gave no reason. "
+        "Check the vLLM engine log for details.",
         request_id,
-        cause,
     )
     # Keep exception imports lazy for optional-SDK module discovery.
     from .errors import ENGINE_ERROR_FINISH_MESSAGE
@@ -3608,9 +3585,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                         else None
                     )
                     if normalized_finish_reason == "error":
-                        raise engine_error_finish(
-                            request_id, sampling_params.structured_outputs is not None
-                        )
+                        raise engine_error_finish(request_id)
                     failed_artifact_terminal = (
                         normalized_finish_reason == "cancelled"
                         or (normalized_finish_reason or "").startswith("error:")
@@ -4425,10 +4400,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
                     for output in res.outputs:
                         if output.finish_reason == "error":
-                            raise engine_error_finish(
-                                request_id,
-                                sampling_params.structured_outputs is not None,
-                            )
+                            raise engine_error_finish(request_id)
                         if not first_token_output_seen and getattr(
                             output, "token_ids", None
                         ):
@@ -4677,9 +4649,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                         nvtx_stages.first_output()
                     logger.debug(f"kv transfer params: {res.kv_transfer_params}")
                     if any(output.finish_reason == "error" for output in res.outputs):
-                        raise engine_error_finish(
-                            request_id, sampling_params.structured_outputs is not None
-                        )
+                        raise engine_error_finish(request_id)
 
                     token_ids = res.outputs[0].token_ids if res.outputs else []
 

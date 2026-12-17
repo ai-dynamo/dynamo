@@ -225,8 +225,7 @@ class TextFormatter:
 
         output = request_output.outputs[0]
         if output.finish_reason == "error":
-            # The formatter does not see the sampling params.
-            raise engine_error_finish(request_id, None)
+            raise engine_error_finish(request_id)
         delta_text = output.text[len(previous_text) :]
 
         chunk: Dict[str, Any] = {

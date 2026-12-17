@@ -131,8 +131,6 @@ async def test_generate_tokens_reports_repetition_finish_as_stop():
 async def test_generate_tokens_raises_public_error_for_bare_error_finish(
     structured_output, caplog
 ):
-    # vLLM ends a request with a bare "error" (for example when the grammar
-    # rejects a token) and gives no reason.
     sampling_params = SamplingParams(
         structured_outputs=(
             StructuredOutputsParams(json={"type": "object"})
@@ -148,7 +146,10 @@ async def test_generate_tokens_raises_public_error_for_bare_error_finish(
     assert exc_info.value.code == 500
     assert exc_info.value.message == ENGINE_ERROR_FINISH_MESSAGE
     assert "req-1" in caplog.text
-    assert ("grammar" in caplog.text) == structured_output
+    assert "finish_reason=error" in caplog.text
+    assert "vLLM engine log" in caplog.text
+    assert "grammar" not in caplog.text
+    assert "grammar" not in exc_info.value.message
 
 
 def test_build_sampling_params_forces_delta_token_mode():

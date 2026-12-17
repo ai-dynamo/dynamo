@@ -407,7 +407,7 @@ const PUBLIC_HTTP_MESSAGES: &[&str] = &[
     IMAGE_FETCH_NOT_FOUND_MESSAGE,
     "Image exceeds the decoded pixel limit",
     // vLLM's bare finish_reason="error"; producer in components/src/dynamo/vllm/errors.py.
-    "The engine ended the request with an internal error. For a structured-output request, this usually means the grammar rejected a generated token.",
+    "The engine ended the request with an internal error. Check the vLLM engine log for details.",
 ];
 
 fn build_http_like_error(code: u16, message: String) -> DynamoError {
