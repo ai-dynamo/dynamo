@@ -106,21 +106,22 @@ async fn handle_http(
     guard.mark_error(ErrorType::Cancelled);
     let mut response = handle_request(state.clone(), request_id.clone(), request).await;
     attach_request_ids(&mut response, &request_id);
-    match response.status().as_u16() {
+    let status = response.status().as_u16();
+    match status {
         _ if response
             .extensions()
             .get::<super::DecisionCapacityRejection>()
             .is_some() =>
         {
             state.metrics_clone().inc_rejection(&metric_model, endpoint);
-            guard.mark_error(ErrorType::Overload);
+            guard.mark_error_with_status(ErrorType::Overload, status);
         }
         200..=299 => guard.mark_ok(),
-        400 | 413 | 415 | 422 => guard.mark_error(ErrorType::Validation),
-        404 => guard.mark_error(ErrorType::NotFound),
-        499 => guard.mark_error(ErrorType::Cancelled),
-        503 | 504 => guard.mark_error(ErrorType::Unavailable),
-        _ => guard.mark_error(ErrorType::Internal),
+        400 | 413 | 415 | 422 => guard.mark_error_with_status(ErrorType::Validation, status),
+        404 => guard.mark_error_with_status(ErrorType::NotFound, status),
+        499 => guard.mark_error_with_status(ErrorType::Cancelled, status),
+        503 | 504 => guard.mark_error_with_status(ErrorType::Unavailable, status),
+        _ => guard.mark_error_with_status(ErrorType::Internal, status),
     }
     response
 }

@@ -438,7 +438,7 @@ async fn prefill_task(
     if cancel.is_cancelled() {
         return Ok(());
     }
-    tracing::info!(num_tokens, "Speculative prefill: sending next-turn prefix");
+    tracing::debug!(num_tokens, "Speculative prefill: sending next-turn prefix");
     // Publish before generate, which can block while waiting for a worker.
     *context_slot.lock() = Some(context.context());
 

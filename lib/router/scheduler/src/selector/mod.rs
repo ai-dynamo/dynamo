@@ -785,7 +785,7 @@ pub(crate) fn log_selection(request_id: Option<&str>, response: &SchedulingRespo
     };
 
     if worker_type == "decode" {
-        tracing::info!(
+        tracing::debug!(
             router_mode = "kv",
             request_id,
             worker_id = worker.worker_id,
@@ -798,7 +798,7 @@ pub(crate) fn log_selection(request_id: Option<&str>, response: &SchedulingRespo
             "Selected worker"
         );
     } else {
-        tracing::info!(
+        tracing::debug!(
             router_mode = "kv",
             request_id,
             worker_id = worker.worker_id,

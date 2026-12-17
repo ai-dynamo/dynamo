@@ -9,6 +9,7 @@ use dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStre
 use dynamo_error::http::HttpError;
 use dynamo_frontend_protocols::{
     Annotated,
+    annotations::LLMMetricAnnotation,
     codec::SseLineCodec,
     convert_sse_stream,
     nvext::NvExt,
@@ -1066,6 +1067,620 @@ async fn test_http_service() {
 }
 
 // === HTTP Client Tests ===
+
+/// Captures `dynamo_*` log events together with the fields their `http-request` span
+/// carries when each event fires.
+mod request_log {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use tracing::field::{Field, Visit};
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+    use tracing_subscriber::registry::LookupSpan;
+
+    #[derive(Debug)]
+    pub struct Event {
+        pub level: tracing::Level,
+        pub target: String,
+        pub fields: HashMap<String, String>,
+        /// Fields of the enclosing `http-request` span when the event fired.
+        pub span_fields: HashMap<String, String>,
+    }
+
+    impl Event {
+        pub fn is_request_completed(&self) -> bool {
+            self.fields.get("message").map(String::as_str) == Some("request completed")
+        }
+    }
+
+    struct FieldRecorder<'a>(&'a mut HashMap<String, String>);
+
+    impl Visit for FieldRecorder<'_> {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_i64(&mut self, field: &Field, value: i64) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_bool(&mut self, field: &Field, value: bool) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .insert(field.name().to_string(), format!("{value:?}"));
+        }
+    }
+
+    #[derive(Default)]
+    pub struct Captured {
+        pub events: Mutex<Vec<Event>>,
+        spans: Mutex<HashMap<u64, HashMap<String, String>>>,
+    }
+
+    impl Captured {
+        /// A streaming completion line fires when the server-side stream drops, which can
+        /// trail the client reading the last byte.
+        pub async fn wait_for_completed(&self, count: usize) {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let completed = self
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|event| event.is_request_completed())
+                    .count();
+                if completed >= count || tokio::time::Instant::now() >= deadline {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    struct CaptureLayer(Arc<Captured>);
+
+    impl<S> Layer<S> for CaptureLayer
+    where
+        S: tracing::Subscriber + for<'lookup> LookupSpan<'lookup>,
+    {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            id: &tracing::span::Id,
+            _ctx: Context<'_, S>,
+        ) {
+            if attrs.metadata().name() == "http-request" {
+                let mut fields = HashMap::new();
+                attrs.record(&mut FieldRecorder(&mut fields));
+                self.0.spans.lock().unwrap().insert(id.into_u64(), fields);
+            }
+        }
+
+        fn on_record(
+            &self,
+            id: &tracing::span::Id,
+            values: &tracing::span::Record<'_>,
+            _ctx: Context<'_, S>,
+        ) {
+            if let Some(fields) = self.0.spans.lock().unwrap().get_mut(&id.into_u64()) {
+                values.record(&mut FieldRecorder(fields));
+            }
+        }
+
+        fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
+            let metadata = event.metadata();
+            if !metadata.target().starts_with("dynamo_") {
+                return;
+            }
+            let mut fields = HashMap::new();
+            event.record(&mut FieldRecorder(&mut fields));
+            let span_fields = ctx
+                .event_scope(event)
+                .and_then(|mut scope| scope.find(|span| span.name() == "http-request"))
+                .and_then(|span| {
+                    self.0
+                        .spans
+                        .lock()
+                        .unwrap()
+                        .get(&span.id().into_u64())
+                        .cloned()
+                })
+                .unwrap_or_default();
+            self.0.events.lock().unwrap().push(Event {
+                level: *metadata.level(),
+                target: metadata.target().to_string(),
+                fields,
+                span_fields,
+            });
+        }
+    }
+
+    /// Capture only around the requests so startup logging is excluded. The service runs
+    /// on the test's current-thread runtime, so a thread-local default subscriber sees
+    /// every event the request path emits.
+    pub fn capture() -> (Arc<Captured>, tracing::subscriber::DefaultGuard) {
+        // With at most one live dispatcher, tracing-core registers a new callsite without
+        // its dispatcher lock, so another test's thread can store a stale `never` interest
+        // after the rebuild below. Two dispatchers that live for the whole process keep
+        // every registration on the locked path.
+        static KEEP_LOCKED_REGISTRATION: std::sync::OnceLock<[tracing::Dispatch; 2]> =
+            std::sync::OnceLock::new();
+        KEEP_LOCKED_REGISTRATION.get_or_init(|| {
+            [
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+                tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+            ]
+        });
+        let captured = Arc::new(Captured::default());
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(CaptureLayer(captured.clone())),
+        );
+        // Callsite interest is process-global. A callsite first hit on another test's
+        // thread while this subscriber was being registered can keep the interest
+        // computed without it, which disables the span or event here.
+        tracing::callsite::rebuild_interest_cache();
+        (captured, guard)
+    }
+}
+
+#[tokio::test]
+async fn test_frontend_emits_one_info_line_per_request() {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .enable_chat_endpoints(true)
+        .port(port)
+        .build()
+        .unwrap();
+    let state = service.state_clone();
+    let manager = state.manager();
+
+    let token = CancellationToken::new();
+    let cancel_token = token.clone();
+    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
+    wait_for_service_ready(port).await;
+
+    let card = ModelDeploymentCard::with_name_only("one-line");
+    manager
+        .add_chat_completions_model("one-line", card.mdcsum(), Arc::new(CounterEngine {}))
+        .unwrap();
+
+    let (captured, guard) = request_log::capture();
+
+    let client = reqwest::Client::new();
+    for stream in [true, false] {
+        let request_json = serde_json::json!({
+            "model": "one-line",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": stream,
+            "max_tokens": 5,
+        });
+        let response = client
+            .post(format!("http://localhost:{}/v1/chat/completions", port))
+            .header("x-dynamo-session-id", "session-one-line")
+            .header("x-dynamo-parent-session-id", "parent-one-line")
+            .json(&request_json)
+            .send()
+            .await
+            .expect("request should succeed");
+        assert!(response.status().is_success(), "{response:?}");
+        let _ = response.bytes().await.unwrap();
+    }
+
+    captured.wait_for_completed(2).await;
+    drop(guard);
+
+    // Scope the guard so it is released before the shutdown await below.
+    {
+        let events = captured.events.lock().unwrap();
+        let events: Vec<_> = events
+            .iter()
+            .filter(|event| event.level == tracing::Level::INFO)
+            .collect();
+        assert_eq!(
+            events.len(),
+            2,
+            "expected exactly one INFO line per request, got {events:#?}"
+        );
+        let request_types: std::collections::HashSet<&str> = events
+            .iter()
+            .filter_map(|event| event.fields.get("request_type").map(String::as_str))
+            .collect();
+        assert_eq!(
+            request_types,
+            [
+                frontend_service::request_type::STREAM,
+                frontend_service::request_type::UNARY,
+            ]
+            .into_iter()
+            .collect(),
+            "{events:#?}"
+        );
+        for event in events.iter() {
+            assert!(
+                event.target.starts_with("dynamo_metrics::request"),
+                "{event:?}"
+            );
+            assert!(event.is_request_completed(), "{event:?}");
+            assert_eq!(
+                event.fields.get("status").map(String::as_str),
+                Some("success")
+            );
+            for key in ["start_time", "end_time", "elapsed_ms"] {
+                assert!(event.fields.contains_key(key), "missing {key}: {event:?}");
+            }
+            // Exporters that read only the event, such as OTLP logs, need the identity;
+            // the readable formatter drops the copy the span already shows.
+            assert_eq!(
+                event.fields.get("model").map(String::as_str),
+                Some("one-line"),
+                "{event:?}"
+            );
+            assert_eq!(
+                event.fields.get("request_id"),
+                event.span_fields.get("request_id"),
+                "{event:?}"
+            );
+
+            // The readable formatter merges these span fields into the line, so
+            // they must already be recorded when the event fires.
+            let span = &event.span_fields;
+            let expect = [
+                ("http_status", "200"),
+                ("model", "one-line"),
+                ("request.outcome", "success"),
+                ("session_id", "session-one-line"),
+                ("agent_session_id", "session-one-line"),
+                ("parent_session_id", "parent-one-line"),
+            ];
+            for (key, value) in expect {
+                assert_eq!(
+                    span.get(key).map(String::as_str),
+                    Some(value),
+                    "{key}: {event:?}"
+                );
+            }
+            assert!(span.contains_key("request_id"), "{event:?}");
+        }
+    }
+
+    cancel_token.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// Rerank and classify, like embeddings and pooling, record the request's model, status,
+/// and session on the `http-request` span, including a 400 returned before generation.
+#[tokio::test]
+async fn test_pooling_family_completion_line_carries_request_fields() {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder().port(port).build().unwrap();
+    for endpoint in [EndpointType::Classify, EndpointType::Rerank] {
+        service.enable_model_endpoint(endpoint, true).unwrap();
+    }
+    let state = service.state_clone();
+
+    let token = CancellationToken::new();
+    let cancel_token = token.clone();
+    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
+    wait_for_service_ready(port).await;
+
+    let card = ModelDeploymentCard::with_name_only("foo");
+    let engine = Arc::new(UncalledPoolingFamilyEngine {});
+    state
+        .manager()
+        .add_classify_model("foo", card.mdcsum(), engine.clone())
+        .unwrap();
+    state
+        .manager()
+        .add_rerank_model("foo", card.mdcsum(), engine)
+        .unwrap();
+
+    let (captured, guard) = request_log::capture();
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("http://localhost:{port}/v1/rerank"))
+        .header("x-dynamo-session-id", "session-rerank")
+        .header("x-dynamo-parent-session-id", "parent-rerank")
+        .json(&serde_json::json!({
+            "model": "foo",
+            "query": "query",
+            "documents": ["first", "second"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = client
+        .post(format!("http://localhost:{port}/v1/classify"))
+        .json(&serde_json::json!({"model": "foo", "input": "hi", "cache_salt": ""}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    captured.wait_for_completed(2).await;
+    drop(guard);
+
+    {
+        let events = captured.events.lock().unwrap();
+        let completed = |endpoint: &str| {
+            let matching: Vec<_> = events
+                .iter()
+                .filter(|event| {
+                    event.is_request_completed()
+                        && event.fields.get("endpoint").map(String::as_str) == Some(endpoint)
+                })
+                .collect();
+            assert_eq!(matching.len(), 1, "{endpoint}: {events:#?}");
+            matching[0]
+        };
+        let expectations = [
+            (
+                completed("rerank"),
+                vec![
+                    ("model", "foo"),
+                    ("http_status", "200"),
+                    ("request.outcome", "success"),
+                    ("session_id", "session-rerank"),
+                    ("agent_session_id", "session-rerank"),
+                    ("parent_session_id", "parent-rerank"),
+                ],
+            ),
+            (
+                completed("classify"),
+                vec![
+                    ("model", "foo"),
+                    ("http_status", "400"),
+                    ("request.outcome", "error"),
+                ],
+            ),
+        ];
+        for (event, expect) in expectations {
+            for (key, value) in expect {
+                assert_eq!(
+                    event.span_fields.get(key).map(String::as_str),
+                    Some(value),
+                    "{key}: {event:?}"
+                );
+            }
+        }
+    }
+
+    cancel_token.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// The capture enables every level, so the `responses` handler's debug span, which has
+/// no `model` or `http_status` field, is current when the guard is created.
+#[tokio::test]
+async fn test_completion_line_keeps_model_under_handler_span() {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .enable_chat_endpoints(true)
+        .port(port)
+        .build()
+        .unwrap();
+    let state = service.state_clone();
+
+    let token = CancellationToken::new();
+    let cancel_token = token.clone();
+    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
+    wait_for_service_ready(port).await;
+
+    let card = ModelDeploymentCard::with_name_only("spanned");
+    state
+        .manager()
+        .add_chat_completions_model("spanned", card.mdcsum(), Arc::new(CounterEngine {}))
+        .unwrap();
+
+    let (captured, guard) = request_log::capture();
+    let response = reqwest::Client::new()
+        .post(format!("http://localhost:{port}/v1/responses"))
+        .json(&serde_json::json!({"model": "spanned", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.bytes().await.unwrap();
+    captured.wait_for_completed(1).await;
+    drop(guard);
+
+    {
+        let events = captured.events.lock().unwrap();
+        let completed: Vec<_> = events
+            .iter()
+            .filter(|event| event.is_request_completed())
+            .collect();
+        assert_eq!(completed.len(), 1, "{events:#?}");
+        let event = completed[0];
+        for (key, value) in [("model", "spanned"), ("http_status", "200")] {
+            assert_eq!(
+                event.span_fields.get(key).map(String::as_str),
+                Some(value),
+                "{key}: {event:?}"
+            );
+        }
+    }
+
+    cancel_token.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// Completions engine whose stream ends with the router timing a worker reports.
+struct TimedCompletionEngine {}
+
+#[async_trait]
+impl
+    AsyncEngine<
+        SingleIn<NvCreateCompletionRequest>,
+        ManyOut<Annotated<NvCreateCompletionResponse>>,
+        Error,
+    > for TimedCompletionEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateCompletionRequest>,
+    ) -> Result<ManyOut<Annotated<NvCreateCompletionResponse>>, Error> {
+        let (request, context) = request.transfer(());
+        let ctx = context.context();
+        let generator = request.response_generator(ctx.id().to_string());
+        let choice = generator.create_choice(
+            0,
+            Some("done".to_string()),
+            Some(dynamo_protocols::types::CompletionFinishReason::Stop),
+            None,
+        );
+        let metrics = LLMMetricAnnotation {
+            output_tokens: 1,
+            cached_tokens: Some(3),
+            decode_worker_id: Some(7),
+            decode_dp_rank: Some(2),
+            timing: Some(serde_json::from_value(serde_json::json!({
+                "request_received_ms": 0,
+                "prefill_time_ms": 12.5,
+            }))?),
+            ..Default::default()
+        }
+        .to_annotation::<NvCreateCompletionResponse>()?;
+        let stream = stream! {
+            yield Annotated::from_data(choice);
+            yield metrics;
+        };
+        Ok(ResponseStream::new(Box::pin(stream), ctx))
+    }
+}
+
+/// A batch routes each prompt on its own, so no one prompt's router timing, cache count, or
+/// worker is reported as the request's.
+#[tokio::test]
+async fn test_batch_completion_line_omits_prompt_timing() {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .port(port)
+        .enable_cmpl_endpoints(true)
+        .build()
+        .unwrap();
+    let state = service.state_clone();
+
+    let token = CancellationToken::new();
+    let cancel_token = token.clone();
+    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
+    wait_for_service_ready(port).await;
+
+    let card = ModelDeploymentCard::with_name_only("timed");
+    state
+        .manager()
+        .add_completions_model("timed", card.mdcsum(), Arc::new(TimedCompletionEngine {}))
+        .unwrap();
+
+    let (captured, guard) = request_log::capture();
+    let client = reqwest::Client::new();
+    for prompt in [serde_json::json!("a"), serde_json::json!(["a", "b"])] {
+        let response = client
+            .post(format!("http://localhost:{port}/v1/completions"))
+            .json(&serde_json::json!({"model": "timed", "prompt": prompt, "max_tokens": 1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response.bytes().await.unwrap();
+    }
+    captured.wait_for_completed(2).await;
+    drop(guard);
+
+    {
+        let events = captured.events.lock().unwrap();
+        let completed: Vec<_> = events
+            .iter()
+            .filter(|event| event.is_request_completed())
+            .collect();
+        assert_eq!(completed.len(), 2, "{events:#?}");
+        let (single, batch) = (&completed[0].span_fields, &completed[1].span_fields);
+        for span in [single, batch] {
+            assert_eq!(span.get("model").map(String::as_str), Some("timed"));
+            assert_eq!(span.get("http_status").map(String::as_str), Some("200"));
+        }
+        for (key, value) in [
+            ("prefill_ms", "12.50"),
+            ("cached_tokens", "3"),
+            ("decode_worker_id", "7"),
+            ("decode_dp_rank", "2"),
+        ] {
+            assert_eq!(
+                single.get(key).map(String::as_str),
+                Some(value),
+                "{key}: {single:?}"
+            );
+            assert!(!batch.contains_key(key), "{key}: {batch:?}");
+        }
+    }
+
+    cancel_token.cancel();
+    task.await.unwrap().unwrap();
+}
+
+/// `/generate` creates the guard inside its own `generate` span, which has no
+/// `http_status` field; a rejection still records the status on the request span.
+#[tokio::test]
+async fn test_generate_rejection_records_http_status() {
+    dynamo_generate_format::test_formats::install();
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .port(port)
+        .enable_engine_apis(true)
+        .build()
+        .unwrap();
+
+    let token = CancellationToken::new();
+    let cancel_token = token.clone();
+    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
+    wait_for_service_ready(port).await;
+
+    let (captured, guard) = request_log::capture();
+    let response = reqwest::Client::new()
+        .post(format!("http://localhost:{port}/generate"))
+        .json(&serde_json::json!({
+            "input_ids": [1, 2],
+            "sampling_params": {"max_new_tokens": 1},
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let _ = response.bytes().await.unwrap();
+    captured.wait_for_completed(1).await;
+    drop(guard);
+
+    {
+        let events = captured.events.lock().unwrap();
+        let completed: Vec<_> = events
+            .iter()
+            .filter(|event| event.is_request_completed())
+            .collect();
+        assert_eq!(completed.len(), 1, "{events:#?}");
+        let event = completed[0];
+        assert_eq!(
+            event.span_fields.get("http_status").map(String::as_str),
+            Some("404"),
+            "{event:?}"
+        );
+        assert_eq!(
+            event.fields.get("error_type").map(String::as_str),
+            Some("not_found"),
+            "{event:?}"
+        );
+    }
+
+    cancel_token.cancel();
+    task.await.unwrap().unwrap();
+}
 
 /// Wait for the HTTP service to be ready by checking its health endpoint
 async fn wait_for_service_ready(port: u16) {
@@ -2655,6 +3270,75 @@ async fn test_anthropic_unary_disconnect_is_metered_as_cancelled() {
         1,
     )
     .await;
+
+    cancel_token.cancel();
+    task.await.unwrap();
+}
+
+/// Sends one token and then fails, so a non-streaming request passes the first-event
+/// check and fails while its response is aggregated.
+struct FailAfterFirstTokenEngine {}
+
+#[async_trait]
+impl
+    AsyncEngine<
+        SingleIn<NvCreateChatCompletionRequest>,
+        ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>,
+        Error,
+    > for FailAfterFirstTokenEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateChatCompletionRequest>,
+    ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
+        let (request, context) = request.transfer(());
+        let ctx = context.context();
+        let mut generator = request.response_generator(ctx.id().to_string());
+        let stream = stream! {
+            let output = generator.create_choice(0, Some("choice 0".to_string()), None, None);
+            yield Annotated::from_data(output);
+            yield invalid_argument_error_frame();
+        };
+        Ok(ResponseStream::new(Box::pin(stream), ctx))
+    }
+}
+
+/// The completion line of a non-streaming request that fails during aggregation carries
+/// the status the client received.
+#[tokio::test]
+async fn test_anthropic_unary_aggregation_error_records_http_status() {
+    let (port, _metrics, cancel_token, task) =
+        start_anthropic_first_event_service(Arc::new(FailAfterFirstTokenEngine {})).await;
+
+    let mut body = anthropic_stream_body();
+    body["stream"] = serde_json::json!(false);
+    let (captured, guard) = request_log::capture();
+    let response = reqwest::Client::new()
+        .post(format!("http://localhost:{port}/v1/messages"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    captured.wait_for_completed(1).await;
+    drop(guard);
+
+    {
+        let events = captured.events.lock().unwrap();
+        let completed: Vec<_> = events
+            .iter()
+            .filter(|event| event.is_request_completed())
+            .collect();
+        assert_eq!(completed.len(), 1, "{events:#?}");
+        assert_eq!(
+            completed[0]
+                .span_fields
+                .get("http_status")
+                .map(String::as_str),
+            Some("400"),
+            "{events:#?}"
+        );
+    }
 
     cancel_token.cancel();
     task.await.unwrap();

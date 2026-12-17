@@ -8,7 +8,7 @@ use dynamo_frontend_protocols::{
     annotations::{ANNOTATION_LLM_METRICS, LLMMetricAnnotation},
     openai::chat_completions::NvCreateChatCompletionStreamResponse,
 };
-use dynamo_metrics::request::{HttpQueueGuard, ResponseMetricCollector};
+use dynamo_metrics::request::{HttpQueueGuard, ResponseMetricCollector, RouterPhaseTiming};
 use dynamo_model_card::reasoning_field::{ReasoningField, RoutedReasoning};
 
 pub use crate::frontend_input::metrics_reg::{
@@ -142,6 +142,14 @@ fn observe_llm_metrics(
         metrics.decode_dp_rank,
         metrics.decode_worker_type.as_deref(),
     );
+    if let Some(timing) = metrics.timing.as_ref() {
+        response_collector.observe_timing(RouterPhaseTiming {
+            prefill_wait_ms: timing.prefill_wait_time_ms,
+            prefill_ms: timing.prefill_time_ms,
+            kv_hit_rate: timing.kv_hit_rate,
+            router_queue_depth: timing.router_queue_depth,
+        });
+    }
 
     if response_collector.is_first_token()
         && metrics.chunk_tokens > 0

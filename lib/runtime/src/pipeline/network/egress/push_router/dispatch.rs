@@ -77,7 +77,7 @@ where
         F: FnOnce(&mut T, &Instance) -> anyhow::Result<M>,
     {
         let selected = self.select_by(mode, Some(request.content()))?;
-        tracing::info!(
+        tracing::debug!(
             router_mode = mode.telemetry_label(),
             worker_id = selected.instance_id,
             candidate_count = selected.candidate_count,
@@ -94,7 +94,7 @@ where
         request: SingleIn<T>,
         instance_id: u64,
     ) -> anyhow::Result<ManyOut<U>> {
-        tracing::info!(
+        tracing::debug!(
             router_mode = "direct",
             worker_id = instance_id,
             "Selected worker"
@@ -161,7 +161,7 @@ where
                 },
             )
             .await?;
-        tracing::info!(
+        tracing::debug!(
             router_mode = self.router_mode.telemetry_label(),
             worker_id = resolved_instance_id,
             "Selected worker"

@@ -49,7 +49,7 @@ use dynamo_frontend_protocols::anthropic::types::{
 use dynamo_frontend_protocols::nvext::{
     AGENT_CONTEXT_CONTEXT_KEY, SESSION_AFFINITY_CONTEXT_KEY, agent_context_from_headers,
     apply_cache_salt_header_override, apply_header_routing_overrides,
-    has_non_cache_salt_routing_headers, session_affinity_from_headers,
+    has_non_cache_salt_routing_headers, record_session_span_fields, session_affinity_from_headers,
 };
 use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionResponse,
@@ -64,7 +64,7 @@ use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model
 // Re-use helpers from the openai module (sibling under service/)
 use super::error::invalid_argument;
 use super::metadata::{attach_x_request_id, extract_metadata_from_http};
-use super::openai::{get_or_create_request_id, warn_nvext_disabled};
+use super::openai::{MarkErrorResponse, get_or_create_request_id, warn_nvext_disabled};
 use dynamo_error::http::{
     ClientErrorAction, SanitizedError, find_canonical_error_in_chain, http_action_for_error,
 };
@@ -354,7 +354,7 @@ impl AnthropicHandlerError {
             message,
             metric_error_type,
         } = self;
-        inflight_guard.mark_error(metric_error_type.clone());
+        inflight_guard.mark_error_with_status(metric_error_type.clone(), status.as_u16());
         anthropic_error(class, status, anthropic_error_type, &message)
     }
 }
@@ -465,8 +465,10 @@ async fn handler_anthropic_messages(
         &request_id,
     );
     if request.has_thread() {
-        inflight_guard.mark_error(ErrorType::NotImplemented);
-        return Err(thread_unsupported_response());
+        let response = thread_unsupported_response();
+        inflight_guard
+            .mark_error_with_status(ErrorType::NotImplemented, response.status().as_u16());
+        return Err(response);
     }
     if state.media_rejection().enabled() {
         let content_type = request.media_content_type(&headers).map_err(|error| {
@@ -536,11 +538,16 @@ async fn handler_anthropic_messages(
     })?;
     let mut request = Context::with_id_and_metadata(request, request_id, metadata);
     attach_x_request_id(&mut request, &headers);
-    if let Some(mut agent_context) = agent_context_from_headers(&headers) {
+    let agent_context = agent_context_from_headers(&headers).map(|mut agent_context| {
         agent_context.input_trigger = Some(classify_anthropic_request(request.content()));
+        agent_context
+    });
+    let session_affinity = session_affinity_from_headers(&headers);
+    record_session_span_fields(agent_context.as_ref(), session_affinity.as_ref());
+    if let Some(agent_context) = agent_context {
         request.insert(AGENT_CONTEXT_CONTEXT_KEY, agent_context);
     }
-    if let Some(session_affinity) = session_affinity_from_headers(&headers) {
+    if let Some(session_affinity) = session_affinity {
         request.insert(SESSION_AFFINITY_CONTEXT_KEY, session_affinity);
     }
     super::openai::attach_upstream_elapsed(&mut request, &headers, state.nvext_enabled());
@@ -791,7 +798,10 @@ async fn anthropic_messages(
         // rejection accounting.
         if let Some(error) = dynamo_error::queue_deadline_error(e.as_ref()) {
             dynamo_metrics::request::record_failure(error);
-            inflight_guard.mark_error(dynamo_metrics::request::ErrorType::Cancelled);
+            inflight_guard.mark_error_with_status(
+                dynamo_metrics::request::ErrorType::Cancelled,
+                StatusCode::TOO_MANY_REQUESTS.as_u16(),
+            );
             return anthropic_error_unrecorded(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
@@ -820,7 +830,10 @@ async fn anthropic_messages(
         if let Some(error) = find_canonical_error_in_chain(e.as_ref())
             && let Some(response) = anthropic_semantic_error(error)
         {
-            inflight_guard.mark_error(super::openai::metric_error_type_for_class(error.class()));
+            inflight_guard.mark_error_with_status(
+                super::openai::metric_error_type_for_class(error.class()),
+                response.status().as_u16(),
+            );
             return response;
         }
         if dynamo_error::request_was_unavailable(e.as_ref()) {
@@ -882,9 +895,7 @@ async fn anthropic_messages(
             // response carries rather than letting `into_marked_response`
             // re-derive it from the status.
             super::openai::log_pre_commit_error(&request_id, &error_response);
-            inflight_guard.mark_error(super::openai::extract_error_type_from_response(
-                &error_response,
-            ));
+            inflight_guard.mark_error_response(&error_response);
             anthropic_backend_error_response(error_response)
         })?;
 
@@ -1024,9 +1035,7 @@ async fn anthropic_messages(
         let stream_with_check = super::openai::check_for_backend_error(engine_stream, check)
             .await
             .map_err(|error_response| {
-                inflight_guard.mark_error(super::openai::extract_error_type_from_response(
-                    &error_response,
-                ));
+                inflight_guard.mark_error_response(&error_response);
                 anthropic_backend_error_response(error_response)
             })?;
 
@@ -1058,8 +1067,9 @@ async fn anthropic_messages(
                     } else {
                         super::openai::metric_error_type_for_class(error.class())
                     };
-                    inflight_guard.mark_error(error_type);
-                    anthropic_non_streaming_aggregation_error(error)
+                    let response = anthropic_non_streaming_aggregation_error(error);
+                    inflight_guard.mark_error_with_status(error_type, response.status().as_u16());
+                    response
                 })?;
 
         let response = chat_completion_to_anthropic_response(

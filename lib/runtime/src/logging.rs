@@ -670,6 +670,18 @@ pub fn make_inference_request_span<B>(req: &Request<B>) -> Span {
         avg_itl_ms = tracing::field::Empty,
         prefill_worker_id = tracing::field::Empty,
         decode_worker_id = tracing::field::Empty,
+        prefill_dp_rank = tracing::field::Empty,
+        decode_dp_rank = tracing::field::Empty,
+        cached_tokens = tracing::field::Empty,
+        prefill_wait_ms = tracing::field::Empty,
+        prefill_ms = tracing::field::Empty,
+        decode_ms = tracing::field::Empty,
+        kv_hit_rate = tracing::field::Empty,
+        router_queue_depth = tracing::field::Empty,
+        http_status = tracing::field::Empty,
+        session_id = tracing::field::Empty,
+        agent_session_id = tracing::field::Empty,
+        parent_session_id = tracing::field::Empty,
     );
 
     if let Some(context) = otel_context {
@@ -984,6 +996,19 @@ pub fn make_client_request_span(
     }
 }
 
+/// Span fields the trace-context layer reads. Everything else is skipped so the
+/// per-span cost stays flat as request spans gain fields.
+const TRACE_CONTEXT_FIELDS: [&str; 8] = [
+    "trace_id",
+    "span_id",
+    "parent_id",
+    "trace_flags",
+    "tracestate",
+    "x_request_id",
+    "request_id",
+    "x_dynamo_request_id",
+];
+
 #[derive(Debug, Default)]
 pub struct FieldVisitor {
     pub fields: HashMap<String, String>,
@@ -991,13 +1016,17 @@ pub struct FieldVisitor {
 
 impl Visit for FieldVisitor {
     fn record_str(&mut self, field: &Field, value: &str) {
-        self.fields
-            .insert(field.name().to_string(), value.to_string());
+        if TRACE_CONTEXT_FIELDS.contains(&field.name()) {
+            self.fields
+                .insert(field.name().to_string(), value.to_string());
+        }
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.fields
-            .insert(field.name().to_string(), format!("{:?}", value).to_string());
+        if TRACE_CONTEXT_FIELDS.contains(&field.name()) {
+            self.fields
+                .insert(field.name().to_string(), format!("{value:?}"));
+        }
     }
 }
 
@@ -1516,6 +1545,7 @@ where
     fmt::layer()
         .with_ansi(format == ConsoleLogFormat::Readable && !disable_ansi_logging())
         .with_span_events(span_events)
+        .fmt_fields(ConsoleFields)
         .event_format(ConsoleEventFormatter::new(format))
         .with_writer(std::io::stderr)
         .with_filter(filter_layer)
@@ -1555,11 +1585,120 @@ where
     ) -> std::fmt::Result {
         match self {
             Self::Readable(formatter) => {
-                tracing_subscriber::fmt::FormatEvent::format_event(formatter, ctx, writer, event)
+                // The readable line prints every span's fields after the event's, so an
+                // event field a span in scope already shows would print twice. Events keep
+                // these fields for exporters that read only the event, such as OTLP logs.
+                let mut skip = 0u8;
+                if let Some(scope) = ctx.event_scope() {
+                    for span in scope {
+                        if let Some(fields) = span.extensions().get::<FormattedFields<N>>() {
+                            for (bit, name) in DEDUPED_EVENT_FIELDS.iter().enumerate() {
+                                if formatted_has_field(fields, name) {
+                                    skip |= 1 << bit;
+                                }
+                            }
+                        }
+                    }
+                }
+                SKIPPED_EVENT_FIELDS.set(skip);
+                let result = tracing_subscriber::fmt::FormatEvent::format_event(
+                    formatter, ctx, writer, event,
+                );
+                SKIPPED_EVENT_FIELDS.set(0);
+                result
             }
             Self::Jsonl(formatter) => {
                 tracing_subscriber::fmt::FormatEvent::format_event(formatter, ctx, writer, event)
             }
+        }
+    }
+}
+
+/// Event fields the readable console line omits when a span in scope shows them.
+const DEDUPED_EVENT_FIELDS: [&str; 2] = ["request_id", "model"];
+
+thread_local! {
+    /// Bit `i` set: omit `DEDUPED_EVENT_FIELDS[i]` from the event being formatted.
+    static SKIPPED_EVENT_FIELDS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+fn formatted_has_field(fields: &str, name: &str) -> bool {
+    fields.split(' ').any(|entry| {
+        entry
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with('='))
+            // With ANSI on, the name is italic: `ESC[3m<name>ESC[0m`.
+            || entry
+                .strip_prefix("\x1b[3m")
+                .and_then(|rest| rest.strip_prefix(name))
+                .is_some_and(|rest| rest.starts_with("\x1b[0m"))
+    })
+}
+
+/// Default field formatting, minus the event fields `SKIPPED_EVENT_FIELDS` names.
+/// Span fields are formatted outside an event, when no field is skipped.
+struct ConsoleFields;
+
+impl<'writer> FormatFields<'writer> for ConsoleFields {
+    fn format_fields<R: tracing_subscriber::field::RecordFields>(
+        &self,
+        writer: Writer<'writer>,
+        fields: R,
+    ) -> std::fmt::Result {
+        use tracing_subscriber::field::VisitOutput;
+        let mut visitor = SkipFieldsVisitor {
+            inner: tracing_subscriber::fmt::format::DefaultVisitor::new(writer, true),
+            skip: SKIPPED_EVENT_FIELDS.get(),
+        };
+        fields.record(&mut visitor);
+        visitor.inner.finish()
+    }
+}
+
+struct SkipFieldsVisitor<'a> {
+    inner: tracing_subscriber::fmt::format::DefaultVisitor<'a>,
+    skip: u8,
+}
+
+impl SkipFieldsVisitor<'_> {
+    fn keep(&self, field: &Field) -> bool {
+        self.skip == 0
+            || !DEDUPED_EVENT_FIELDS
+                .iter()
+                .enumerate()
+                .any(|(bit, name)| self.skip & (1 << bit) != 0 && field.name() == *name)
+    }
+}
+
+impl tracing::field::Visit for SkipFieldsVisitor<'_> {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if self.keep(field) {
+            self.inner.record_debug(field, value);
+        }
+    }
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if self.keep(field) {
+            self.inner.record_str(field, value);
+        }
+    }
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        if self.keep(field) {
+            self.inner.record_i64(field, value);
+        }
+    }
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        if self.keep(field) {
+            self.inner.record_u64(field, value);
+        }
+    }
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        if self.keep(field) {
+            self.inner.record_bool(field, value);
+        }
+    }
+    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
+        if self.keep(field) {
+            self.inner.record_error(field, value);
         }
     }
 }
@@ -3715,5 +3854,68 @@ pub mod tests {
         }
 
         Ok(())
+    }
+
+    fn render_readable(emit: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::registry().with(
+            fmt::layer()
+                .with_ansi(false)
+                .fmt_fields(ConsoleFields)
+                .event_format(ConsoleEventFormatter::new(ConsoleLogFormat::Readable))
+                .with_writer(move || writer.clone()),
+        );
+        tracing::subscriber::with_default(subscriber, emit);
+        String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn readable_line_prints_request_id_and_model_once() {
+        let line = render_readable(|| {
+            let span = tracing::info_span!(
+                "http-request",
+                request_id = "req-1",
+                model = tracing::field::Empty,
+            );
+            span.record("model", "m-1");
+            span.in_scope(|| {
+                tracing::info!(
+                    request_id = "req-1",
+                    model = "m-1",
+                    status = "success",
+                    "done"
+                )
+            });
+        });
+        assert_eq!(line.matches("request_id=").count(), 1, "{line}");
+        assert_eq!(line.matches("model=").count(), 1, "{line}");
+        assert!(line.contains("status=\"success\""), "{line}");
+    }
+
+    #[test]
+    fn readable_line_keeps_event_fields_no_span_shows() {
+        let line = render_readable(|| {
+            let span = tracing::info_span!("grpc", model = tracing::field::Empty);
+            span.in_scope(|| tracing::info!(request_id = "req-2", model = "m-2", "done"));
+            tracing::info!(request_id = "req-3", model = "m-3", "done");
+        });
+        let lines: Vec<_> = line.lines().collect();
+        assert_eq!(lines.len(), 2, "{line}");
+        for (line, id) in lines.iter().zip(["req-2", "req-3"]) {
+            assert!(line.contains(&format!("request_id=\"{id}\"")), "{line}");
+            assert_eq!(line.matches("model=").count(), 1, "{line}");
+        }
     }
 }

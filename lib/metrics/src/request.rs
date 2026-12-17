@@ -531,6 +531,8 @@ pub struct InflightGuard {
     status: Status,
     error_type: ErrorType,
     timer: Instant,
+    started_at: std::time::SystemTime,
+    http_status: Option<u16>,
     request_id: String,
     span: tracing::Span,
 }
@@ -868,6 +870,16 @@ pub fn set_first_token_hook(hook: FirstTokenHook) {
     let _ = FIRST_TOKEN_HOOK.set(hook);
 }
 
+/// Router-side phase timing from the request tracker, surfaced on the per-request
+/// completion log.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RouterPhaseTiming {
+    pub prefill_wait_ms: Option<f64>,
+    pub prefill_ms: Option<f64>,
+    pub kv_hit_rate: Option<f64>,
+    pub router_queue_depth: Option<usize>,
+}
+
 /// Track response-specific metrics
 pub struct ResponseMetricCollector {
     metrics: Arc<Metrics>,
@@ -907,8 +919,6 @@ pub struct ResponseMetricCollector {
     ttft_ms: Option<f64>,
     itl_sum_secs: f64,
     itl_count: u64,
-    // we track if cached_tokens has been observed to ensure we only increment once per request
-    cached_tokens_observed: bool,
     // we track if tokenize latency has been observed to ensure we only increment once per request
     tokenize_latency_observed: bool,
     // latest accumulated detokenize latency and sample count reported by tracker
@@ -924,6 +934,12 @@ pub struct ResponseMetricCollector {
     decode_dp_rank: Option<u32>,
     // Decode worker type for Prometheus labeling - stored at routing time to avoid MDC lookup
     decode_worker_type: Option<String>,
+    // Latest router-side timing and cached-token count, recorded on the span in `Drop`.
+    timing: Option<RouterPhaseTiming>,
+    batch: bool,
+    cached_tokens_val: Option<usize>,
+    // The request span the summary is recorded on; the guard's span when built by it.
+    span: tracing::Span,
     // Cached per-worker ITL gauge handle. The decode-worker labels are latched once at
     // routing time (`set_worker_info` only sets when unset), so this GaugeVec handle is
     // resolved a single time and reused — the per-token observe path then does no label
@@ -1863,6 +1879,34 @@ impl Metrics {
             endpoint,
             request_type,
             request_id.to_string(),
+            tracing::Span::current(),
+        )
+    }
+
+    /// [`Self::create_inflight_guard`], recording on `span` instead of the current span.
+    /// Pass the HTTP request span when a handler span that does not declare the summary
+    /// fields is current.
+    pub fn create_inflight_guard_in(
+        self: Arc<Self>,
+        span: tracing::Span,
+        model: &str,
+        endpoint: Endpoint,
+        streaming: bool,
+        request_id: &str,
+    ) -> InflightGuard {
+        let request_type = if streaming {
+            RequestType::Stream
+        } else {
+            RequestType::Unary
+        };
+
+        InflightGuard::new(
+            self.clone(),
+            model.to_string(),
+            endpoint,
+            request_type,
+            request_id.to_string(),
+            span,
         )
     }
 
@@ -2002,15 +2046,17 @@ impl InflightGuard {
         endpoint: Endpoint,
         request_type: RequestType,
         request_id: String,
+        span: tracing::Span,
     ) -> Self {
         let timer = Instant::now();
+        let started_at = std::time::SystemTime::now();
         let request = Arc::new(RequestMetrics::new(&metrics, &model));
         metrics.inc_inflight_gauge(&model);
         metrics.inc_request_started_counter(&model, &endpoint, &request_type);
 
-        tracing::Span::current().record("model", model.as_str());
+        span.record("model", model.as_str());
 
-        tracing::info!(
+        tracing::debug!(
             request_id = %request_id,
             model = %model,
             endpoint = %endpoint,
@@ -2027,8 +2073,10 @@ impl InflightGuard {
             status: Status::Error,
             error_type: ErrorType::Internal,
             timer,
+            started_at,
+            http_status: None,
             request_id,
-            span: tracing::Span::current(),
+            span,
         }
     }
 
@@ -2065,12 +2113,19 @@ impl InflightGuard {
         if FIRST_TOKEN_HOOK.get().is_some() {
             collector.first_token_request_id = Some(Arc::from(self.request_id.as_str()));
         }
+        collector.span = self.span.clone();
         collector
     }
 
     pub fn mark_ok(&mut self) {
         self.status = Status::Success;
         self.error_type = ErrorType::None;
+        self.http_status = Some(200);
+    }
+
+    pub fn mark_error_with_status(&mut self, error_type: ErrorType, http_status: u16) {
+        self.http_status = Some(http_status);
+        self.mark_error(error_type);
     }
 
     pub fn mark_error(&mut self, error_type: ErrorType) {
@@ -2083,9 +2138,12 @@ impl InflightGuard {
     }
 }
 
+fn rfc3339_micros(time: std::time::SystemTime) -> String {
+    chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        let _enter = self.span.enter();
         let duration = self.timer.elapsed().as_secs_f64();
         self.metrics.dec_inflight_gauge(&self.model);
         self.metrics.inc_request_counter(
@@ -2101,9 +2159,19 @@ impl Drop for InflightGuard {
             .observe(duration);
 
         let completion = self.request_completion();
+        if let Some(http_status) = self.http_status {
+            self.span.record("http_status", http_status);
+        }
         self.request.finish();
         self.span.record("request.outcome", completion.as_str());
 
+        // An explicit parent: entering `self.span` does not make it current when it is
+        // already entered below a handler span. Without a span (gRPC), keep the context.
+        let parent = if self.span.is_disabled() {
+            tracing::Span::current()
+        } else {
+            self.span.clone()
+        };
         let elapsed_ms = (duration * 1000.0) as u64;
         let status_str = self.status.as_str();
         let finish_reason = self.request.finish_reason();
@@ -2125,10 +2193,13 @@ impl Drop for InflightGuard {
                     ErrorType::None | ErrorType::Cancelled => "unknown error",
                 };
                 tracing::error!(
+                    parent: &parent,
                     request_id = %self.request_id,
                     model = %self.model,
                     endpoint = %self.endpoint,
                     request_type = %self.request_type,
+                    start_time = %rfc3339_micros(self.started_at),
+                    end_time = %rfc3339_micros(std::time::SystemTime::now()),
                     status = %status_str,
                     error_type = %self.error_type,
                     error_detail = %detail,
@@ -2139,10 +2210,13 @@ impl Drop for InflightGuard {
             }
             RequestCompletion::Cancelled => {
                 tracing::info!(
+                    parent: &parent,
                     request_id = %self.request_id,
                     model = %self.model,
                     endpoint = %self.endpoint,
                     request_type = %self.request_type,
+                    start_time = %rfc3339_micros(self.started_at),
+                    end_time = %rfc3339_micros(std::time::SystemTime::now()),
                     status = %completion.as_str(),
                     error_type = %self.error_type,
                     error_detail = "cancelled before completion",
@@ -2153,10 +2227,13 @@ impl Drop for InflightGuard {
             }
             RequestCompletion::Success => {
                 tracing::info!(
+                    parent: &parent,
                     request_id = %self.request_id,
                     model = %self.model,
                     endpoint = %self.endpoint,
                     request_type = %self.request_type,
+                    start_time = %rfc3339_micros(self.started_at),
+                    end_time = %rfc3339_micros(std::time::SystemTime::now()),
                     status = %status_str,
                     finish_reason = finish_reason.as_deref(),
                     elapsed_ms = %elapsed_ms,
@@ -2298,7 +2375,6 @@ impl ResponseMetricCollector {
             ttft_ms: None,
             itl_sum_secs: 0.0,
             itl_count: 0,
-            cached_tokens_observed: false,
             tokenize_latency_observed: false,
             detokenize_latency_total: Duration::ZERO,
             detokenize_count_total: 0,
@@ -2308,7 +2384,11 @@ impl ResponseMetricCollector {
             decode_worker_id: None,
             decode_dp_rank: None,
             decode_worker_type: None,
+            timing: None,
+            batch: false,
+            cached_tokens_val: None,
             decode_itl_gauge: None,
+            span: tracing::Span::current(),
         }
     }
 
@@ -2404,11 +2484,26 @@ impl ResponseMetricCollector {
     #[inline]
     pub fn observe_cached_tokens(&mut self, cached_tokens: Option<usize>) {
         if let Some(tokens) = cached_tokens
-            && !self.cached_tokens_observed
+            && self.cached_tokens_val.is_none()
         {
-            self.cached_tokens_observed = true;
+            self.cached_tokens_val = Some(tokens);
             self.cached_tokens.observe(tokens as f64);
         }
+    }
+
+    /// Keep the latest router-side timing snapshot; later chunks carry more complete values.
+    pub fn observe_timing(&mut self, timing: RouterPhaseTiming) {
+        if !self.batch {
+            self.timing = Some(timing);
+        }
+    }
+
+    /// Mark a request that routes several prompts separately. No one prompt's timing,
+    /// cache count, or worker describes the whole request, so the summary omits them.
+    /// Prometheus observations are unchanged.
+    pub fn mark_batch(&mut self) {
+        self.batch = true;
+        self.timing = None;
     }
 
     /// Observe per-request multimodal content-part counts, latched to run
@@ -2609,30 +2704,75 @@ impl Drop for ResponseMetricCollector {
                 .observe(self.osl as f64);
         }
 
-        // Record request summary on the enclosing span.
-        // InflightGuard::Drop and on_response logs will inherit these.
-        let span = tracing::Span::current();
-        span.record("input_tokens", self.isl as u32);
-        span.record("output_tokens", self.osl as u32);
+        // Record the request summary on the request span, in display order: tokens, then
+        // phase timing, then routing. InflightGuard::Drop inherits these. A handler span
+        // that is current here and declares some of the fields (`/generate`) gets them too.
+        let current = tracing::Span::current();
+        let current = (current.id() != self.span.id()).then_some(&current);
+        let record = |name: &str, value: &dyn tracing::Value| {
+            self.span.record(name, value);
+            if let Some(current) = current {
+                current.record(name, value);
+            }
+        };
+        record("input_tokens", &(self.isl as u32));
+        record("output_tokens", &(self.osl as u32));
+        // A batch routes each prompt separately: no one prompt's cache count or
+        // worker describes the request.
+        if !self.batch
+            && let Some(cached) = self.cached_tokens_val
+        {
+            record("cached_tokens", &(cached as u64));
+        }
         // Only record once observed, so requests that never carried a metrics
         // annotation (e.g. errored before the first chunk) don't stamp a false zero.
         if self.multimodal_counts_observed {
-            span.record("image_count", self.image_count_val as u32);
-            span.record("video_count", self.video_count_val as u32);
-            span.record("audio_count", self.audio_count_val as u32);
+            record("image_count", &(self.image_count_val as u32));
+            record("video_count", &(self.video_count_val as u32));
+            record("audio_count", &(self.audio_count_val as u32));
+        }
+        if let Some(timing) = &self.timing {
+            if let Some(wait) = timing.prefill_wait_ms {
+                record("prefill_wait_ms", &format!("{wait:.2}").as_str());
+            }
+            if let Some(prefill) = timing.prefill_ms {
+                record("prefill_ms", &format!("{prefill:.2}").as_str());
+            }
         }
         if let Some(ttft_ms) = self.ttft_ms {
-            span.record("ttft_ms", format!("{:.2}", ttft_ms).as_str());
+            record("ttft_ms", &format!("{ttft_ms:.2}").as_str());
+            // Decode time is the stream duration after the first token, measured here.
+            let total_ms = self.start_time.elapsed().as_secs_f64() * 1000.0;
+            record(
+                "decode_ms",
+                &format!("{:.2}", (total_ms - ttft_ms).max(0.0)).as_str(),
+            );
         }
         if self.itl_count > 0 {
             let avg_ms = (self.itl_sum_secs / self.itl_count as f64) * 1000.0;
-            span.record("avg_itl_ms", format!("{:.2}", avg_ms).as_str());
+            record("avg_itl_ms", &format!("{avg_ms:.2}").as_str());
         }
-        if let Some(worker_id) = self.prefill_worker_id {
-            span.record("prefill_worker_id", worker_id);
+        if !self.batch {
+            if let Some(worker_id) = self.prefill_worker_id {
+                record("prefill_worker_id", &worker_id);
+            }
+            if let Some(dp_rank) = self.prefill_dp_rank {
+                record("prefill_dp_rank", &dp_rank);
+            }
+            if let Some(worker_id) = self.decode_worker_id {
+                record("decode_worker_id", &worker_id);
+            }
+            if let Some(dp_rank) = self.decode_dp_rank {
+                record("decode_dp_rank", &dp_rank);
+            }
         }
-        if let Some(worker_id) = self.decode_worker_id {
-            span.record("decode_worker_id", worker_id);
+        if let Some(timing) = &self.timing {
+            if let Some(hit_rate) = timing.kv_hit_rate {
+                record("kv_hit_rate", &format!("{hit_rate:.3}").as_str());
+            }
+            if let Some(depth) = timing.router_queue_depth {
+                record("router_queue_depth", &(depth as u64));
+            }
         }
     }
 }

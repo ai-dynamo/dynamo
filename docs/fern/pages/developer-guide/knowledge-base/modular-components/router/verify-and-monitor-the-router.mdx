@@ -47,7 +47,7 @@ for i in 1 2; do
 done
 ```
 
-Each KV routing decision logs one `Selected worker` line at the default `info` level. With two aggregated workers:
+Each KV routing decision logs one `Selected worker` line at `debug` level. Start the frontend with `DYN_LOG='info,dynamo_scheduler::selector=debug'` to see it. With two aggregated workers:
 
 ```text
 Selected worker router_mode="kv" ... worker_id=16081681843837032891 worker_type=decode dp_rank=0 logit=22.5625 host_pinned_blocks=0 disk_blocks=0 ...

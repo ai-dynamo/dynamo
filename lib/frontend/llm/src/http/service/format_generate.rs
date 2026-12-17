@@ -333,6 +333,9 @@ async fn handler(
         .unwrap_or(dynamo_discovery::UNKNOWN_METRIC_MODEL);
     let tracker = Arc::new(RequestTracker::new());
     tracker.record_isl(input_tokens, None);
+    // The guard records `http_status` and the summary on the HTTP request span, which
+    // the `generate` span below does not declare.
+    let request_span = tracing::Span::current();
     let dispatch_span = tracing::info_span!(
         target: "request_span", "generate", request_id = %request_id,
         x_request_id = %public_request_id, model = %metric_model,
@@ -341,7 +344,8 @@ async fn handler(
         prefill_worker_id = tracing::field::Empty, decode_worker_id = tracing::field::Empty,
     );
     let (mut inflight_guard, collector) = dispatch_span.in_scope(|| {
-        let inflight = state.metrics_clone().create_inflight_guard(
+        let inflight = state.metrics_clone().create_inflight_guard_in(
+            request_span,
             metric_model,
             dynamo_metrics::request::Endpoint::Generate,
             streaming,
@@ -358,7 +362,7 @@ async fn handler(
         (inflight, collector)
     });
     let mut reject = |response: Response| {
-        inflight_guard.mark_error(match response.status() {
+        let error_type = match response.status() {
             StatusCode::NOT_FOUND => ErrorType::NotFound,
             StatusCode::NOT_IMPLEMENTED => ErrorType::NotImplemented,
             StatusCode::TOO_MANY_REQUESTS => ErrorType::Overload,
@@ -367,7 +371,8 @@ async fn handler(
             status if status.as_u16() == 529 => ErrorType::Overload,
             status if status.is_client_error() => ErrorType::Validation,
             _ => ErrorType::Internal,
-        });
+        };
+        inflight_guard.mark_error_with_status(error_type, response.status().as_u16());
         response
     };
     if let Err(response) = check_ready(state) {
@@ -549,7 +554,7 @@ impl Dispatch {
             format,
         } = self;
         let cancelled = |inflight_guard: &mut dynamo_metrics::request::InflightGuard| {
-            inflight_guard.mark_error(ErrorType::Cancelled);
+            inflight_guard.mark_error_with_status(ErrorType::Cancelled, CANCELLED.as_u16());
             error_response(&format, CANCELLED, "request was cancelled")
         };
         let request_context = context.context();
@@ -584,7 +589,7 @@ impl Dispatch {
                 } else {
                     tracing::warn!(%request_id, error = %format!("{error:#}"), "generate request failed before streaming");
                 }
-                inflight_guard.mark_error(error_type);
+                inflight_guard.mark_error_with_status(error_type, status.as_u16());
                 return error_response(&format, status, &message);
             }
         };
@@ -625,7 +630,7 @@ impl Dispatch {
                     if error_type == ErrorType::Internal {
                         tracing::error!(%request_id, %error, "generate stream failed");
                     }
-                    inflight_guard.mark_error(error_type);
+                    inflight_guard.mark_error_with_status(error_type, status.as_u16());
                     error_response(&format, status, &message)
                 }
                 _ => cancelled(&mut inflight_guard),

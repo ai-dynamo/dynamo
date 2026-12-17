@@ -1958,6 +1958,7 @@ mod tests {
             tokenize_latency: None,
             detokenize_total_latency: None,
             detokenize_count: None,
+            timing: None,
         });
         chunk
     }
