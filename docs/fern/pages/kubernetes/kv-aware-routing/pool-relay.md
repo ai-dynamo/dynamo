@@ -570,14 +570,17 @@ exports of a relay that does not ask for export, it removes the relay's `Exporte
 
 To move off the setting:
 
-1. Set `export: ServiceExport` on each relay that is to stay exported:
+1. Upgrade the Helm release with the setting still in place, so that the `DynamoPoolRelay` CRD has
+   `spec.export`. Earlier CRDs have no such field.
+
+2. Set `export: ServiceExport` on each relay that is to stay exported:
 
    ```bash
    kubectl -n inference patch dynamopoolrelay green --type merge -p '{"spec":{"export":"ServiceExport"}}'
    ```
 
-2. Clear `dynamo-operator.dynamo.multiCluster.mcsImplementation` and upgrade the Helm release. The
-   operator restarts without the setting and withdraws the exports of the relays that leave
+3. Clear `dynamo-operator.dynamo.multiCluster.mcsImplementation` and upgrade the Helm release again.
+   The operator restarts without the setting and withdraws the exports of the relays that leave
    `export` unset.
 
 ## Optional mTLS Sidecar
