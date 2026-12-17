@@ -56,6 +56,7 @@ from dynamo.common.utils.structural_tag import (
 )
 from dynamo.llm.exceptions import InvalidArgument
 
+from .forced_tool_choice import unsatisfiable_forced_tool_choice_message
 from .prompt_token_ids import (
     apply_kimi_k3_tool_result_indices,
     truncate_prompt_token_ids,
@@ -247,13 +248,8 @@ def _should_build_tool_call_guidance(
     structural_tag_scope: str,
 ) -> bool:
     tool_choice = request.tool_choice or "auto"
-    # TODO: a forced tool_choice with no tools is unsatisfiable and should be a
-    # 400, not an unconstrained request. preprocessor/tool_choice.rs rejects it
-    # (ToolChoiceError::EmptyTools via get_json_schema_from_tools); here and in
-    # sglang_prepost.py it returns no constraint and the caller gets a plausible
-    # answer that can never contain the tool call they required. vLLM's own
-    # "when using tool_choice, tools must be set" validator does not run because
-    # the DYN_VLLM_SKIP_REQUEST_VALIDATION fast path uses model_construct.
+    # preprocess_chat_request already rejected a forced choice that these tools
+    # cannot satisfy. With nothing left to constrain, skip grammar construction.
     if not request.tools:
         return False
 
@@ -1088,6 +1084,14 @@ async def preprocess_chat_request(
 ) -> PreprocessResult:
     """Render a validated chat request and select its engine guidance and parsers."""
     validated_request = _validate_chat_completion_request(request)
+    # vLLM's "when using tool_choice, tools must be set" validator does not run
+    # on the DYN_VLLM_SKIP_REQUEST_VALIDATION fast path. Reject here, before
+    # render, with the same text as the Rust frontend's validate_tool_choice.
+    forced_tool_error = unsatisfiable_forced_tool_choice_message(
+        validated_request.tool_choice, validated_request.tools
+    )
+    if forced_tool_error is not None:
+        raise InvalidArgument(forced_tool_error)
     assistant_guided_decoding = _build_assistant_guided_decoding(validated_request)
     client_structured_guidance = deepcopy(
         _guided_decoding_from_structured_outputs(
