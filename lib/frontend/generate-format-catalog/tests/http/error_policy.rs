@@ -75,6 +75,12 @@ async fn unary_stream_503_logs_numeric_status() {
         ),
         (Backend::Cancelled, CANCELLED, "DEBUG", "Request cancelled"),
         (
+            Backend::DeadlineExceeded,
+            CANCELLED,
+            "DEBUG",
+            "request deadline exceeded",
+        ),
+        (
             Backend::Internal,
             StatusCode::INTERNAL_SERVER_ERROR,
             "ERROR",

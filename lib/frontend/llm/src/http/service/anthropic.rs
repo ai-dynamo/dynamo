@@ -340,7 +340,12 @@ impl AnthropicHandlerError {
     }
 
     fn with_source(mut self, source: &(dyn std::error::Error + 'static)) -> Self {
-        if let Some(error) = find_canonical_error_in_chain(source) {
+        let error = if self.class == ErrorClass::Cancelled {
+            dynamo_error::find_cancelled_error_in_chain(source)
+        } else {
+            find_canonical_error_in_chain(source)
+        };
+        if let Some(error) = error {
             self.failure = RequestFailure::from_error(error);
         }
         self

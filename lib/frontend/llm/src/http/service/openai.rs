@@ -270,7 +270,7 @@ pub(crate) struct ErrorMessage {
     #[serde(skip)]
     metric_error_type: Option<ErrorType>,
     #[serde(skip)]
-    failure: Option<RequestFailure>,
+    failure: Option<Box<RequestFailure>>,
 }
 
 impl ErrorMessage {
@@ -402,7 +402,7 @@ pub(super) fn local_request_failure(class: ErrorClass) -> RequestFailure {
 pub(super) fn mark_error_response(guard: &mut InflightGuard, response: &ErrorResponse) {
     let error_type = extract_error_type_from_response(response);
     if let Some(failure) = &response.1.failure {
-        guard.mark_failure(error_type, failure.clone());
+        guard.mark_failure(error_type, (**failure).clone());
     } else {
         guard.mark_error(error_type);
     }
@@ -488,7 +488,9 @@ fn reject_media(refusal: Option<MediaRefusal>) -> Result<(), ErrorResponse> {
             details: None,
             context_length: None,
             metric_error_type: Some(ErrorType::UnsupportedModality),
-            failure: Some(local_request_failure(ErrorClass::UnsupportedMedia)),
+            failure: Some(Box::new(local_request_failure(
+                ErrorClass::UnsupportedMedia,
+            ))),
         }),
     ))
 }
@@ -646,7 +648,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: None,
-                failure: Some(local_request_failure(ErrorClass::NotFound)),
+                failure: Some(Box::new(local_request_failure(ErrorClass::NotFound))),
             }),
         )
     }
@@ -693,7 +695,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::Unavailable),
-                failure: Some(local_request_failure(ErrorClass::Unavailable)),
+                failure: Some(Box::new(local_request_failure(ErrorClass::Unavailable))),
             }),
         )
     }
@@ -717,7 +719,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::Unavailable),
-                failure: Some(local_request_failure(ErrorClass::Unavailable)),
+                failure: Some(Box::new(local_request_failure(ErrorClass::Unavailable))),
             }),
         )
     }
@@ -741,7 +743,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::Cancelled),
-                failure: Some(local_request_failure(ErrorClass::Cancelled)),
+                failure: Some(Box::new(local_request_failure(ErrorClass::Cancelled))),
             }),
         )
     }
@@ -760,7 +762,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: None,
-                failure: Some(local_request_failure(ErrorClass::InvalidRequest)),
+                failure: Some(Box::new(local_request_failure(ErrorClass::InvalidRequest))),
             }),
         )
     }
@@ -786,7 +788,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::Internal),
-                failure: Some(local_request_failure(ErrorClass::Internal)),
+                failure: Some(Box::new(local_request_failure(ErrorClass::Internal))),
             }),
         )
     }
@@ -815,7 +817,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::Internal),
-                failure: Some(local_request_failure(ErrorClass::Internal)),
+                failure: Some(Box::new(local_request_failure(ErrorClass::Internal))),
             }),
         )
     }
@@ -869,7 +871,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type,
-                failure: Some(local_request_failure(sanitized_error_class(err))),
+                failure: Some(Box::new(local_request_failure(sanitized_error_class(err)))),
             }),
         )
     }
@@ -911,7 +913,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: None,
-                failure: Some(local_request_failure(ErrorClass::NotImplemented)),
+                failure: Some(Box::new(local_request_failure(ErrorClass::NotImplemented))),
             }),
         )
     }
@@ -935,7 +937,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::NotImplemented),
-                failure: Some(local_request_failure(ErrorClass::InvalidRequest)),
+                failure: Some(Box::new(local_request_failure(ErrorClass::InvalidRequest))),
             }),
         )
     }
@@ -953,7 +955,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: None,
-                failure: Some(local_request_failure(ErrorClass::PayloadTooLarge)),
+                failure: Some(Box::new(local_request_failure(ErrorClass::PayloadTooLarge))),
             }),
         )
     }
@@ -1017,7 +1019,7 @@ impl ErrorMessage {
                     .public_details()
                     .and_then(ContextLengthDetails::from_public_details),
                 metric_error_type: Some(semantic_error_metric(error)),
-                failure: Some(RequestFailure::from_error(error)),
+                failure: Some(Box::new(RequestFailure::from_error(error))),
             }),
         ))
     }
@@ -1047,7 +1049,9 @@ impl ErrorMessage {
                     details: serde_json::to_value(rejection).ok().map(Box::new),
                     context_length: None,
                     metric_error_type: None,
-                    failure: Some(local_request_failure(ErrorClass::CapacityExhausted)),
+                    failure: Some(Box::new(local_request_failure(
+                        ErrorClass::CapacityExhausted,
+                    ))),
                 }),
             );
         }
@@ -1064,7 +1068,7 @@ impl ErrorMessage {
                     details: None,
                     context_length: None,
                     metric_error_type: Some(ErrorType::Cancelled),
-                    failure: Some(RequestFailure::from_error(error)),
+                    failure: Some(Box::new(RequestFailure::from_error(error))),
                 }),
             );
         }
@@ -1072,8 +1076,8 @@ impl ErrorMessage {
         if dynamo_error::request_was_cancelled(err.as_ref()) {
             let mut response =
                 ErrorMessage::sanitized_with_details(SanitizedError::Cancelled, format!("{err:#}"));
-            if let Some(error) = find_canonical_error_in_chain(err.as_ref()) {
-                response.1.failure = Some(RequestFailure::from_error(error));
+            if let Some(error) = dynamo_error::find_cancelled_error_in_chain(err.as_ref()) {
+                response.1.failure = Some(Box::new(RequestFailure::from_error(error)));
             }
             return response;
         }
@@ -1148,7 +1152,7 @@ impl ErrorMessage {
                     details: None,
                     context_length: None,
                     metric_error_type: Some(metric_error_type_for_class(class)),
-                    failure: Some(local_request_failure(class)),
+                    failure: Some(Box::new(local_request_failure(class))),
                 }),
             ),
         }
@@ -1490,10 +1494,14 @@ fn engine_error_response(error: anyhow::Error, runtime_lora: bool, message: &str
         return ErrorMessage::from_anyhow(error, message);
     }
     if dynamo_error::request_was_cancelled(error.as_ref()) {
-        return ErrorMessage::sanitized_with_details(
+        let mut response = ErrorMessage::sanitized_with_details(
             SanitizedError::Cancelled,
             lora_errors::FAILURE_MESSAGE,
         );
+        if let Some(error) = dynamo_error::find_cancelled_error_in_chain(error.as_ref()) {
+            response.1.failure = Some(Box::new(RequestFailure::from_error(error)));
+        }
+        return response;
     }
     if let Some(error) = find_canonical_error_in_chain(error.as_ref()) {
         return ErrorMessage::from_anyhow(lora_errors::project_error(error).into(), message);
@@ -3982,7 +3990,7 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
         let mut response =
             ErrorMessage::sanitized_with_details_recording(variant, message, render_record_failure);
         if let Some(error) = &semantic {
-            response.1.failure = Some(RequestFailure::from_error(error));
+            response.1.failure = Some(Box::new(RequestFailure::from_error(error)));
         }
         return response;
     }
@@ -4019,7 +4027,7 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
                 message,
                 false,
             );
-            response.1.failure = Some(RequestFailure::from_error(error));
+            response.1.failure = Some(Box::new(RequestFailure::from_error(error)));
             return response;
         }
     }
@@ -4061,13 +4069,13 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
                     details: None,
                     context_length: None,
                     metric_error_type: Some(metric_error_type_for_class(class)),
-                    failure: Some(local_request_failure(class)),
+                    failure: Some(Box::new(local_request_failure(class))),
                 }),
             )
         }
     };
     if let Some(error) = &semantic {
-        response.1.failure = Some(RequestFailure::from_error(error));
+        response.1.failure = Some(Box::new(RequestFailure::from_error(error)));
     }
     if let Some(error_type) = metric_error_type {
         response.1.metric_error_type = Some(error_type);

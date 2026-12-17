@@ -157,10 +157,16 @@ fn stream_error(
     (error_type, format.error_body(status, &message).to_string())
 }
 
-fn classified_failure(error: &(dyn std::error::Error + 'static)) -> Option<RequestFailure> {
+fn classified_error<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+    error_type: &ErrorType,
+) -> Option<&'a DynamoError> {
+    if *error_type == ErrorType::Cancelled {
+        return dynamo_error::queue_deadline_error(error)
+            .or_else(|| dynamo_error::find_cancelled_error_in_chain(error));
+    }
     dynamo_error::http::find_canonical_error_in_chain(error)
         .filter(|error| error.reason().as_str() != "runtime.unclassified")
-        .map(RequestFailure::from_error)
 }
 
 fn mark_worker_failure(
@@ -168,8 +174,8 @@ fn mark_worker_failure(
     error_type: ErrorType,
     error: &(dyn std::error::Error + 'static),
 ) {
-    if let Some(failure) = classified_failure(error) {
-        guard.mark_failure(error_type, failure);
+    if let Some(failure) = classified_error(error, &error_type) {
+        guard.mark_failure(error_type, RequestFailure::from_error(failure));
     } else {
         guard.mark_error(error_type);
     }
@@ -606,7 +612,7 @@ impl Dispatch {
                         .metrics_clone()
                         .inc_rejection(&model, dynamo_metrics::request::Endpoint::Generate);
                 }
-                let level = classified_failure(error.as_ref()).map_or_else(
+                let level = classified_error(error.as_ref(), &error_type).map_or_else(
                     || error_log_level_for_metric(&error_type),
                     |failure| error_log_level(failure.class()),
                 );
@@ -653,7 +659,7 @@ impl Dispatch {
                             cancelled: request_context.is_killed() || engine_context.is_killed(),
                         },
                     );
-                    let level = classified_failure(&error).map_or_else(
+                    let level = classified_error(&error, &error_type).map_or_else(
                         || error_log_level_for_metric(&error_type),
                         |failure| error_log_level(failure.class()),
                     );
@@ -678,9 +684,7 @@ impl Dispatch {
             stream_handle,
             move |error| {
                 let (error_type, body) = stream_error(&format, error);
-                if let Some(semantic) = dynamo_error::http::find_canonical_error_in_chain(error)
-                    .filter(|error| error.reason().as_str() != "runtime.unclassified")
-                {
+                if let Some(semantic) = classified_error(error, &error_type) {
                     formatter_signal.set_semantic(error_type.clone(), semantic);
                 } else {
                     formatter_signal.set(error_type.clone());
