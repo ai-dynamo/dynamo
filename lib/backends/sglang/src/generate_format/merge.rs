@@ -70,7 +70,7 @@ use dynamo_generate_format::{
     Bound, ClientError, ClientRequest, GenerateExchange, GenerateFormat, Opened,
 };
 use dynamo_model_card::media_config::MediaFetcher;
-use dynamo_preprocessor::media::{MediaFetchClient, max_data_url_bytes};
+use dynamo_preprocessor::media::{check_media_url, max_data_url_bytes};
 
 /// Shared with the SGLang contract test.
 pub(super) const RULES_JSON: &str = include_str!("merge_rules.json");
@@ -81,12 +81,6 @@ static RULES: LazyLock<Arc<RuleSet>> =
     LazyLock::new(|| Arc::new(RuleSet::from_json(RULES_JSON).expect("valid merge_rules.json")));
 pub(super) static REQUEST_RULES: LazyLock<RequestRules> =
     LazyLock::new(|| RequestRules::from_json(RULES_JSON).expect("valid merge_rules.json"));
-/// The frontend's media URL policy under `DYN_MM_ALLOW_INTERNAL` and
-/// `DYN_MM_ALLOW_REMOTE_URLS`, which are read once. The policy comes with an
-/// HTTP client, so it is built once; this format only checks URLs with it.
-static MEDIA_URL_POLICY: LazyLock<Result<MediaFetchClient, String>> = LazyLock::new(|| {
-    MediaFetchClient::new(&MediaFetcher::from_env()).map_err(|error| format!("{error:#}"))
-});
 
 /// The response join table.
 pub fn rules() -> Arc<RuleSet> {
@@ -226,11 +220,8 @@ fn take_encoder_media(
             )));
         }
     }
-    let policy = MEDIA_URL_POLICY.as_ref().map_err(|error| ClientError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: format!("the media URL policy is unavailable: {error}"),
-        response: None,
-    })?;
+    // `DYN_MM_ALLOW_INTERNAL` and `DYN_MM_ALLOW_REMOTE_URLS`, read for each request.
+    let policy = MediaFetcher::from_env();
     let max_data_url = max_data_url_bytes();
     let mut media = MultimodalDataMap::new();
     for (field, key) in [
@@ -268,9 +259,7 @@ fn take_encoder_media(
                         "{field} exceeds DYN_MM_MAX_DATA_URL_MB"
                     )));
                 }
-                policy
-                    .check_url(&url)
-                    .map_err(|err| ClientError::new(err.to_string()))?;
+                check_media_url(&policy, &url).map_err(|err| ClientError::new(err.to_string()))?;
                 items.push(MultimodalData::Url(url));
             }
         }

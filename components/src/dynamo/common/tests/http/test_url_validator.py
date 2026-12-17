@@ -77,6 +77,23 @@ def _find_rust_media_loader_source() -> Path:
         "fe80::1",
         "fc00::1",
         "240.0.0.1",  # reserved
+        # The ranges added from the dynamo-multimodal crate's list.
+        "192.31.196.1",  # AS112
+        "192.52.193.1",  # AMT
+        "192.88.99.1",  # deprecated 6to4 relay anycast
+        "::7f00:1",  # IPv4-compatible 127.0.0.1
+        "::ffff:10.0.0.1",  # IPv4-mapped 10.0.0.1
+        "::ffff:0:7f00:1",  # IPv4-translated 127.0.0.1
+        "64:ff9b::a00:1",  # well-known NAT64 of 10.0.0.1
+        "64:ff9b::a9fe:a9fe",  # well-known NAT64 of 169.254.169.254
+        "64:ff9b:1::1",  # local-use NAT64
+        "100::1",  # discard
+        "2001::1",  # Teredo
+        "2001:10::1",  # deprecated ORCHID
+        "2001:db8::1",  # documentation
+        "2002:7f00:1::1",  # 6to4 127.0.0.1
+        "5f00::1",  # SRv6
+        "fec0::1",  # deprecated site-local
     ],
 )
 def test_is_blocked_ip_blocks_known_ranges(ip: str) -> None:
@@ -90,6 +107,7 @@ def test_is_blocked_ip_blocks_known_ranges(ip: str) -> None:
         "1.1.1.1",
         "93.184.216.34",  # example.com
         "2606:4700:4700::1111",  # Cloudflare
+        "64:ff9b::808:808",  # well-known NAT64 of 8.8.8.8
     ],
 )
 def test_is_blocked_ip_allows_public(ip: str) -> None:
@@ -244,11 +262,18 @@ async def test_validate_url_accepts_data_url_when_remote_disabled() -> None:
         "https://10.0.0.5/x.png",
         "https://192.168.1.1/x.png",
         "https://[::1]/x.png",
+        "https://192.88.99.1/x.png",
+        "https://[2002:7f00:1::1]/x.png",
+        "https://[64:ff9b::a00:1]/x.png",
     ],
 )
 async def test_validate_url_rejects_private_ip_literal(url: str) -> None:
     with pytest.raises(UrlValidationError, match="blocked range"):
         await validate_url(url, STRICT_HTTPS)
+
+
+async def test_validate_url_allows_nat64_of_a_public_address() -> None:
+    await validate_url("https://[64:ff9b::808:808]/x.png", STRICT_HTTPS)
 
 
 async def test_validate_url_allows_public_ip_literal() -> None:
@@ -273,11 +298,39 @@ async def test_validate_url_allows_private_ip_when_opted_in() -> None:
         "metadata.google.internal",
         "metadata",
         "kubernetes.default.svc",
+        # The names and suffixes added from the dynamo-multimodal crate's lists.
+        "broadcasthost",
+        "ip6-allnodes",
+        "ip6-allrouters",
+        "app.localhost",
+        "nas.localdomain",
+        "printer.local",
+        "db.internal",
+        # Letter case and a trailing dot do not matter.
+        "DB.Internal.",
+        "localhost.",
     ],
 )
 async def test_validate_url_rejects_blocked_hostname(host: str) -> None:
-    with pytest.raises(UrlValidationError, match="blocked"):
+    # No lookup: the name is refused before it is resolved.
+    with patch("dynamo.common.http.url_validator.socket.getaddrinfo") as resolver:
+        with pytest.raises(UrlValidationError, match="is blocked"):
+            await validate_url(f"https://{host}/path", STRICT_HTTPS)
+        resolver.assert_not_called()
+
+
+@pytest.mark.parametrize("host", ["mylocal", "internal.example.com", "local"])
+async def test_validate_url_matches_a_blocked_suffix_from_a_dot(host: str) -> None:
+    with patch(
+        "dynamo.common.http.url_validator.socket.getaddrinfo",
+        side_effect=_fake_getaddrinfo(["93.184.216.34"]),
+    ):
         await validate_url(f"https://{host}/path", STRICT_HTTPS)
+
+
+@pytest.mark.parametrize("host", ["localhost", "db.internal", "printer.local"])
+async def test_validate_url_allows_blocked_hostname_when_opted_in(host: str) -> None:
+    await validate_url(f"https://{host}/path", PERMISSIVE)
 
 
 # ---------------------------------------------------------------------------
@@ -298,6 +351,16 @@ async def test_validate_url_rejects_host_resolving_to_private_ip() -> None:
     with patch(
         "dynamo.common.http.url_validator.socket.getaddrinfo",
         side_effect=_fake_getaddrinfo(["10.0.0.5"]),
+    ):
+        with pytest.raises(UrlValidationError, match="blocked IP"):
+            await validate_url("https://attacker.example.com/x.png", STRICT_HTTPS)
+
+
+@pytest.mark.parametrize("addr", ["2002:a00:1::1", "64:ff9b::a9fe:a9fe"])
+async def test_validate_url_rejects_host_resolving_to_added_range(addr: str) -> None:
+    with patch(
+        "dynamo.common.http.url_validator.socket.getaddrinfo",
+        side_effect=_fake_getaddrinfo([addr]),
     ):
         with pytest.raises(UrlValidationError, match="blocked IP"):
             await validate_url("https://attacker.example.com/x.png", STRICT_HTTPS)

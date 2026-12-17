@@ -187,7 +187,7 @@ tikv-jemalloc-ctl = { version = "0.6", default-features = false }
 # DO NOT MERGE. Temporary: build against the local dynamo-multimodal integration
 # branch (DIS-3712). A pin bump replaces this once the crate release exists.
 [patch.crates-io]
-dynamo-multimodal = { path = "../../../../crates-integration/multimodal" }
+dynamo-multimodal = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "5b95259a50b401f48a30ad6ea8f78e86e5f301d3" }
 
 [profile.profiling]
 inherits = "release"

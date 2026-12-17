@@ -248,47 +248,89 @@ fn encoder_generate_rejects_invalid_sources_and_processor_overrides() {
 }
 
 /// The encoder handoff checks a media URL with the frontend's media URL
-/// policy, which is the one of `dynamo-multimodal`.
+/// policy, which is the one of `dynamo-multimodal`, under
+/// `DYN_MM_ALLOW_INTERNAL` and `DYN_MM_ALLOW_REMOTE_URLS`. It reads the two
+/// switches for each request.
 #[test]
 fn encoder_generate_checks_urls_with_the_media_url_policy() {
-    // The policy is built from the environment, once. Either switch changes
-    // which of these URLs pass.
-    if ["DYN_MM_ALLOW_INTERNAL", "DYN_MM_ALLOW_REMOTE_URLS"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some())
-    {
+    const CHILD: &str = "DYNAMO_SGLANG_MEDIA_URL_POLICY_TEST_CHILD";
+    const ALLOW_INTERNAL: &str = "DYN_MM_ALLOW_INTERNAL";
+    const ALLOW_REMOTE_URLS: &str = "DYN_MM_ALLOW_REMOTE_URLS";
+    if std::env::var_os(CHILD).is_none() {
+        // The test sets the switches, so it runs alone, in a child process
+        // that starts without them.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "generate_format::tests::encoder_generate_checks_urls_with_the_media_url_policy",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove(ALLOW_INTERNAL)
+            .env_remove(ALLOW_REMOTE_URLS)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
         return;
     }
 
-    let allowed = "https://example.com/image.png";
-    let bound = bind_native(&json!({"input_ids": [1], "image_data": allowed}), true).unwrap();
-    assert_eq!(
-        serde_json::to_value(bound.request.multi_modal_data.as_ref().unwrap()).unwrap(),
-        json!({"image_url": [{"Url": allowed}]})
-    );
-
-    for (url, reason) in [
-        (
-            "http://127.0.0.1/image.png",
-            "Direct IP access is not allowed",
-        ),
-        ("https://example.com:8443/image.png", "Direct port access"),
-        ("https://localhost/image.png", "blocked"),
-        // Refused since the policy is the crate's.
-        ("https://media.internal/image.png", "blocked"),
-        ("https://user:secret@example.com/image.png", "credentials"),
-    ] {
-        let Err(error) = bind_native(&json!({"input_ids": [1], "image_data": url}), true) else {
+    let bind = |url: &str| bind_native(&json!({"input_ids": [1], "image_data": url}), true);
+    // The HTTP 400 message of a refused URL.
+    let refusal = |url: &str| {
+        let Err(error) = bind(url) else {
             panic!("{url} was accepted");
         };
         assert_eq!(error.status, StatusCode::BAD_REQUEST, "{url}");
-        assert!(error.message.contains(reason), "{url}: {}", error.message);
         assert!(
             !error.message.contains("secret"),
             "{url}: {}",
             error.message
         );
+        error.message
+    };
+
+    let allowed = "https://example.com/image.png";
+    let internal = "http://127.0.0.1:8080/image.png";
+    let with_credentials = "https://user:secret@example.com/image.png";
+    let bound = bind(allowed).unwrap();
+    assert_eq!(
+        serde_json::to_value(bound.request.multi_modal_data.as_ref().unwrap()).unwrap(),
+        json!({"image_url": [{"Url": allowed}]})
+    );
+    for (url, reason) in [
+        (internal, "Direct IP access is not allowed"),
+        ("https://example.com:8443/image.png", "Direct port access"),
+        ("https://localhost/image.png", "blocked"),
+        // Refused since the policy is the crate's.
+        ("https://media.internal/image.png", "blocked"),
+        (with_credentials, "credentials"),
+    ] {
+        let message = refusal(url);
+        assert!(message.contains(reason), "{url}: {message}");
     }
+
+    // A switch that changes applies to the next request.
+    // SAFETY: this process runs only this test, so no other thread reads or
+    // writes the environment.
+    unsafe { std::env::set_var(ALLOW_INTERNAL, "1") };
+    for url in [internal, "https://media.internal/image.png"] {
+        assert!(bind(url).is_ok(), "{url}");
+    }
+    assert!(refusal(with_credentials).contains("credentials"));
+
+    // SAFETY: as above.
+    unsafe { std::env::set_var(ALLOW_REMOTE_URLS, "0") };
+    for url in [allowed, internal] {
+        let message = refusal(url);
+        assert!(message.contains("DYN_MM_ALLOW_REMOTE_URLS=0"), "{message}");
+    }
+    assert!(bind("data:image/png;base64,AQ==").is_ok());
 }
 
 #[test]

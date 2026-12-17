@@ -167,6 +167,48 @@ fn fetch_error(error: MmError) -> anyhow::Error {
     }
 }
 
+/// The `dynamo-multimodal` policy of `config`. [`MediaFetchClient::new`]
+/// describes the fields that `config` does not set.
+fn fetch_policy(config: &MediaFetcher) -> FetchPolicy {
+    let mut policy = FetchPolicy::default();
+    policy.user_agent = config.user_agent.clone();
+    policy.allow_direct_ip = config.allow_direct_ip;
+    policy.allow_direct_port = config.allow_direct_port;
+    policy.allow_private_ips = config.allow_private_ips;
+    policy.allowed_media_domains = config.allowed_media_domains.clone();
+    policy.timeout = config.timeout;
+    policy.max_bytes = u64::MAX;
+    policy.max_data_url_bytes = usize::MAX;
+    policy.env_proxy = true;
+    policy
+}
+
+/// Refuse an `http(s)` URL when remote URLs are switched off
+/// (`DYN_MM_ALLOW_REMOTE_URLS`), which the crate has no field for.
+fn check_remote_urls(allow_remote_urls: bool, url: &url::Url) -> Result<()> {
+    if !allow_remote_urls && matches!(url.scheme(), "http" | "https") {
+        return Err(policy_rejection(REMOTE_URLS_DISABLED).into());
+    }
+    Ok(())
+}
+
+/// Check `url` against the media URL policy of `config` without resolving its
+/// host: scheme, remote-URL switch, embedded credentials, IP literal, port,
+/// blocked names and addresses, and the domain allowlist. A `data:` URL
+/// passes. It builds no HTTP client: use it for a URL that another process
+/// fetches. A [`MediaFetchClient`] of `config` enforces the same policy.
+///
+/// # Errors
+///
+/// A policy refusal ([`is_policy_rejection`]), or the crate's error for an
+/// `http(s)` URL it does not read (one longer than 16 KiB).
+pub fn check_media_url(config: &MediaFetcher, url: &url::Url) -> Result<()> {
+    check_remote_urls(config.allow_remote_urls, url)?;
+    fetch_policy(config)
+        .check_url(url.as_str())
+        .map_err(fetch_error)
+}
+
 /// The frontend's protected media fetcher: the `dynamo-multimodal`
 /// [`MediaFetcher`](dynamo_multimodal::fetch::MediaFetcher) under the policy
 /// of a [`MediaFetcher`] configuration.
@@ -205,53 +247,22 @@ impl MediaFetchClient {
     ///
     /// The HTTP client could not be built.
     pub fn new(config: &MediaFetcher) -> Result<Self> {
-        let mut policy = FetchPolicy::default();
-        policy.user_agent = config.user_agent.clone();
-        policy.allow_direct_ip = config.allow_direct_ip;
-        policy.allow_direct_port = config.allow_direct_port;
-        policy.allow_private_ips = config.allow_private_ips;
-        policy.allowed_media_domains = config.allowed_media_domains.clone();
-        policy.timeout = config.timeout;
-        policy.max_bytes = u64::MAX;
-        policy.max_data_url_bytes = usize::MAX;
-        policy.env_proxy = true;
         Ok(Self {
-            fetcher: dynamo_multimodal::fetch::MediaFetcher::new(policy)?,
+            fetcher: dynamo_multimodal::fetch::MediaFetcher::new(fetch_policy(config))?,
             allow_remote_urls: config.allow_remote_urls,
         })
     }
 
-    /// Refuse an `http(s)` URL when remote URLs are switched off.
-    fn check_remote_urls(&self, url: &url::Url) -> Result<()> {
-        if !self.allow_remote_urls && matches!(url.scheme(), "http" | "https") {
-            return Err(policy_rejection(REMOTE_URLS_DISABLED).into());
-        }
-        Ok(())
-    }
-
-    /// Check `url` against the policy without resolving its host: scheme,
-    /// remote-URL switch, embedded credentials, IP literal, port, blocked
-    /// names and addresses, and the domain allowlist. A `data:` URL passes.
-    ///
-    /// # Errors
-    ///
-    /// A policy refusal ([`is_policy_rejection`]), or the crate's error for an
-    /// `http(s)` URL it does not read (one longer than 16 KiB).
-    pub fn check_url(&self, url: &url::Url) -> Result<()> {
-        self.check_remote_urls(url)?;
-        self.fetcher.check_url(url.as_str()).map_err(fetch_error)
-    }
-
-    /// [`check_url`](Self::check_url), then resolve a hostname and refuse it
+    /// [`check_media_url`], then resolve a hostname and refuse it
     /// if an address it resolves to is blocked. [`fetch`](Self::fetch) runs
     /// this check itself.
     ///
     /// # Errors
     ///
-    /// As [`check_url`](Self::check_url). A failed DNS lookup is not a policy
+    /// As [`check_media_url`]. A failed DNS lookup is not a policy
     /// refusal: it is the crate's error with the `std::io::Error` as source.
     pub async fn check_url_with_dns(&self, url: &url::Url) -> Result<()> {
-        self.check_remote_urls(url)?;
+        check_remote_urls(self.allow_remote_urls, url)?;
         self.fetcher
             .check_url_with_dns(url.as_str())
             .await
@@ -275,7 +286,7 @@ impl MediaFetchClient {
     ///   payload does not decode), a timeout, or a DNS or transport failure
     ///   with its `std::io::Error` in the source chain.
     pub async fn fetch(&self, url: &url::Url) -> Result<Vec<u8>> {
-        self.check_remote_urls(url)?;
+        check_remote_urls(self.allow_remote_urls, url)?;
         self.fetcher
             .fetch(url.as_str().to_owned())
             .await
@@ -305,7 +316,7 @@ impl MediaFetchClient {
         len: usize,
         timeout: Option<std::time::Duration>,
     ) -> Result<dynamo_multimodal::fetch::FetchedPrefix> {
-        self.check_remote_urls(url)?;
+        check_remote_urls(self.allow_remote_urls, url)?;
         self.fetcher
             .fetch_prefix(url.as_str(), len, timeout)
             .await
@@ -1110,14 +1121,19 @@ mod tests_non_nixl {
         MediaFetchClient::new(&config).unwrap()
     }
 
-    /// A fetcher that may reach the loopback test servers.
-    fn internal_client() -> MediaFetchClient {
-        client(MediaFetcher {
+    /// Settings that allow the loopback test servers.
+    fn internal() -> MediaFetcher {
+        MediaFetcher {
             allow_direct_ip: true,
             allow_direct_port: true,
             allow_private_ips: true,
             ..Default::default()
-        })
+        }
+    }
+
+    /// A fetcher that may reach the loopback test servers.
+    fn internal_client() -> MediaFetchClient {
+        client(internal())
     }
 
     fn parse(url: &str) -> url::Url {
@@ -1279,13 +1295,13 @@ mod tests_non_nixl {
 
     #[test]
     fn test_direct_ip_blocked() {
-        let fetcher = client(MediaFetcher {
+        let policy = MediaFetcher {
             allow_direct_ip: false,
             ..Default::default()
-        });
+        };
 
         let url = url::Url::parse("http://192.168.1.1/image.jpg").unwrap();
-        let error = fetcher.check_url(&url).unwrap_err();
+        let error = check_media_url(&policy, &url).unwrap_err();
         assert_invalid_argument_in_chain(error.as_ref());
         assert!(
             error
@@ -1296,37 +1312,37 @@ mod tests_non_nixl {
 
     #[test]
     fn test_remote_urls_blocked_when_disabled() {
-        let fetcher = client(MediaFetcher {
+        let policy = MediaFetcher {
             allow_direct_ip: true,
             allow_direct_port: true,
             allow_private_ips: true,
             allow_remote_urls: false,
             ..Default::default()
-        });
+        };
 
         for raw in [
             "https://example.com/image.jpg",
             "http://example.com/image.jpg",
         ] {
             let url = url::Url::parse(raw).unwrap();
-            let error = fetcher.check_url(&url).unwrap_err();
+            let error = check_media_url(&policy, &url).unwrap_err();
             assert_invalid_argument_in_chain(error.as_ref());
             assert!(error.to_string().contains("DYN_MM_ALLOW_REMOTE_URLS=0"));
         }
 
         let data_url = url::Url::parse("data:image/png;base64,dGVzdA==").unwrap();
-        assert!(fetcher.check_url(&data_url).is_ok());
+        assert!(check_media_url(&policy, &data_url).is_ok());
     }
 
     #[test]
     fn test_direct_port_blocked() {
-        let fetcher = client(MediaFetcher {
+        let policy = MediaFetcher {
             allow_direct_port: false,
             ..Default::default()
-        });
+        };
 
         let url = url::Url::parse("http://example.com:8080/image.jpg").unwrap();
-        let error = fetcher.check_url(&url).unwrap_err();
+        let error = check_media_url(&policy, &url).unwrap_err();
         assert_invalid_argument_in_chain(error.as_ref());
         assert!(
             error
@@ -1341,18 +1357,18 @@ mod tests_non_nixl {
         allowed_domains.insert("trusted.com".to_string());
         allowed_domains.insert("example.com".to_string());
 
-        let fetcher = client(MediaFetcher {
+        let policy = MediaFetcher {
             allowed_media_domains: Some(allowed_domains),
             ..Default::default()
-        });
+        };
 
         // Allowed domain should pass
         let url = url::Url::parse("https://trusted.com/image.jpg").unwrap();
-        assert!(fetcher.check_url(&url).is_ok());
+        assert!(check_media_url(&policy, &url).is_ok());
 
         // Disallowed domain should fail
         let url = url::Url::parse("https://untrusted.com/image.jpg").unwrap();
-        let error = fetcher.check_url(&url).unwrap_err();
+        let error = check_media_url(&policy, &url).unwrap_err();
         assert_invalid_argument_in_chain(error.as_ref());
         assert!(error.to_string().contains("allowed_media_domains"));
     }
@@ -1385,10 +1401,10 @@ mod tests_non_nixl {
 
     #[test]
     fn test_non_http_schemes_are_policy_rejections() {
-        let fetcher = client(MediaFetcher::default());
+        let policy = MediaFetcher::default();
         for scheme in ["file", "ftp"] {
             let url = url::Url::parse(&format!("{scheme}://example.com/x")).unwrap();
-            let error = fetcher.check_url(&url).unwrap_err();
+            let error = check_media_url(&policy, &url).unwrap_err();
             assert_invalid_argument_in_chain(error.as_ref());
         }
     }
@@ -1397,27 +1413,27 @@ mod tests_non_nixl {
     fn test_blocked_ip_literal_rejected_even_when_direct_ip_allowed() {
         // allow_direct_ip=true lets IP-literal URLs through the early check,
         // but the RFC-range blocklist must still reject cloud-metadata IPs.
-        let fetcher = client(MediaFetcher {
+        let policy = MediaFetcher {
             allow_direct_ip: true,
             ..Default::default()
-        });
+        };
 
         let url = url::Url::parse("http://169.254.169.254/latest/meta-data/").unwrap();
-        let error = fetcher.check_url(&url).unwrap_err();
+        let error = check_media_url(&policy, &url).unwrap_err();
         assert_invalid_argument_in_chain(error.as_ref());
         assert!(error.to_string().contains("is in a blocked range"));
     }
 
     #[test]
     fn test_blocked_hostname_rejected() {
-        let fetcher = client(MediaFetcher::default());
+        let policy = MediaFetcher::default();
         for host in [
             "localhost",
             "metadata.google.internal",
             "kubernetes.default.svc",
         ] {
             let url = url::Url::parse(&format!("https://{host}/x")).unwrap();
-            let error = fetcher.check_url(&url).unwrap_err();
+            let error = check_media_url(&policy, &url).unwrap_err();
             assert_invalid_argument_in_chain(error.as_ref());
             assert!(
                 error.to_string().contains("blocked"),
@@ -1429,31 +1445,23 @@ mod tests_non_nixl {
     #[test]
     fn test_allow_private_ips_bypasses_blocklist() {
         // allow_private_ips=true is the escape hatch for on-prem / dev envs.
-        let fetcher = client(MediaFetcher {
+        let policy = MediaFetcher {
             allow_direct_ip: true,
             allow_private_ips: true,
             ..Default::default()
-        });
+        };
 
         // Both an IP literal in a blocked range and a blocked hostname
         // should pass when the opt-in flag is set.
-        assert!(
-            fetcher
-                .check_url(&url::Url::parse("http://10.0.0.5/x").unwrap())
-                .is_ok()
-        );
-        assert!(
-            fetcher
-                .check_url(&url::Url::parse("https://localhost/x").unwrap())
-                .is_ok()
-        );
+        assert!(check_media_url(&policy, &url::Url::parse("http://10.0.0.5/x").unwrap()).is_ok());
+        assert!(check_media_url(&policy, &url::Url::parse("https://localhost/x").unwrap()).is_ok());
     }
 
     #[test]
     fn test_hostname_blocklist_case_insensitive() {
-        let fetcher = client(MediaFetcher::default());
+        let policy = MediaFetcher::default();
         let url = url::Url::parse("https://Metadata.Google.Internal/x").unwrap();
-        let error = fetcher.check_url(&url).unwrap_err();
+        let error = check_media_url(&policy, &url).unwrap_err();
         assert_invalid_argument_in_chain(error.as_ref());
     }
 
@@ -1462,9 +1470,9 @@ mod tests_non_nixl {
         // FQDN form with a trailing dot must still match the blocklist;
         // `metadata.google.internal.` resolves to the same host as
         // `metadata.google.internal` at the DNS layer.
-        let fetcher = client(MediaFetcher::default());
+        let policy = MediaFetcher::default();
         let url = url::Url::parse("https://metadata.google.internal./x").unwrap();
-        let error = fetcher.check_url(&url).unwrap_err();
+        let error = check_media_url(&policy, &url).unwrap_err();
         assert_invalid_argument_in_chain(error.as_ref());
     }
 
@@ -1726,6 +1734,11 @@ mod tests_non_nixl {
         assert!(policy.env_proxy);
         assert!(policy.proxy.is_none());
         assert!(!fetcher.allow_remote_urls);
+        // The check without a fetcher has the same policy.
+        assert_eq!(
+            format!("{:?}", fetch_policy(&config)),
+            format!("{policy:?}")
+        );
 
         let fetcher = client(MediaFetcher::default());
         let policy = fetcher.fetcher.policy();
@@ -1763,12 +1776,20 @@ mod tests_non_nixl {
         assert_eq!(fetcher.fetch(&data_url).await.unwrap(), b"test");
     }
 
-    /// The Python workers fetch the media that the frontend passes through, so
-    /// the frontend must refuse everything they refuse: every network and
-    /// name in the blocklists of `url_validator.py`.
+    /// The Python workers check the media URLs that the frontend passes on
+    /// (`components/src/dynamo/common/http/url_validator.py`). Their
+    /// blocklists copy the ones of `dynamo-multimodal`, so that the frontend
+    /// and the workers refuse the same destinations.
+    ///
+    /// The crate does not export its lists, so this compares verdicts, in
+    /// both directions: the crate must block a probe if and only if the
+    /// Python lists do. The probes are the Python entries and their near
+    /// misses, and the first address of every /16. A range or a name that
+    /// only the crate blocks is found only when a probe is in it.
     #[test]
-    fn test_python_worker_blocklists_are_refused() {
+    fn test_python_worker_blocklists_agree_with_the_crate() {
         use dynamo_multimodal::fetch::is_blocked_ip;
+        use std::net::{Ipv4Addr, Ipv6Addr};
 
         /// The string literals of the Python assignment to `name`.
         fn python_strings<'a>(source: &'a str, name: &str) -> Vec<&'a str> {
@@ -1782,27 +1803,75 @@ mod tests_non_nixl {
             strings
         }
 
+        /// The address before (`step` -1) or after (`step` 1) `ip`, if any.
+        fn next_to(ip: IpAddr, step: i8) -> Option<IpAddr> {
+            Some(match ip {
+                IpAddr::V4(ip) => {
+                    Ipv4Addr::from(u32::from(ip).checked_add_signed(step.into())?).into()
+                }
+                IpAddr::V6(ip) => {
+                    Ipv6Addr::from(u128::from(ip).checked_add_signed(step.into())?).into()
+                }
+            })
+        }
+
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../../components/src/dynamo/common/http/url_validator.py"
         );
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
 
-        for network in python_strings(&source, "_BLOCKED_IP_NETWORKS") {
-            let network: ipnet::IpNet = network.parse().expect(network);
-            // The crate's ranges are whole networks too, so the two ends
-            // stand for the addresses between them.
-            for ip in [network.network(), network.broadcast()] {
-                assert!(is_blocked_ip(&ip), "{ip} of {network} is not blocked");
-            }
+        let networks: Vec<ipnet::IpNet> = python_strings(&source, "_BLOCKED_IP_NETWORKS")
+            .into_iter()
+            .map(|network| network.parse().expect(network))
+            .collect();
+        let mut addresses = Vec::new();
+        for network in &networks {
+            // Both ends of the network, and the address on either side of it.
+            let (first, last) = (network.network(), network.broadcast());
+            addresses.extend([first, last]);
+            addresses.extend(next_to(first, -1));
+            addresses.extend(next_to(last, 1));
+        }
+        for high in 0..=u16::MAX {
+            addresses.push(Ipv4Addr::from(u32::from(high) << 16).into());
+            addresses.push(Ipv6Addr::from(u128::from(high) << 112).into());
+        }
+        for ip in addresses {
+            let python_blocks = networks.iter().any(|network| network.contains(&ip));
+            assert_eq!(is_blocked_ip(&ip), python_blocks, "{ip}");
         }
 
-        let fetcher = client(MediaFetcher::default());
-        for host in python_strings(&source, "_BLOCKED_HOSTS") {
-            let error = fetcher
-                .check_url(&parse(&format!("https://{host}/image.png")))
-                .expect_err(host);
-            assert!(is_policy_rejection(&error), "{host}: {error:#}");
+        let hosts = python_strings(&source, "_BLOCKED_HOSTS");
+        let suffixes = python_strings(&source, "_BLOCKED_HOST_SUFFIXES");
+        let mut names = Vec::new();
+        for host in &hosts {
+            names.extend([
+                host.to_string(),
+                format!("x{host}"),
+                format!("{host}x"),
+                format!("{host}.example.com"),
+            ]);
+        }
+        for suffix in &suffixes {
+            // `.local` gives `x.local`, `local`, `xlocal`, `local.example.com`.
+            let label = &suffix[1..];
+            names.extend([
+                format!("x{suffix}"),
+                label.to_string(),
+                format!("x{label}"),
+                format!("{label}.example.com"),
+            ]);
+        }
+        let policy = MediaFetcher::default();
+        for name in names {
+            let python_blocks = hosts.contains(&name.as_str())
+                || suffixes.iter().any(|suffix| name.ends_with(*suffix));
+            let refusal = check_media_url(&policy, &parse(&format!("https://{name}/image.png")));
+            if let Err(error) = &refusal {
+                assert!(is_policy_rejection(error), "{name}: {error:#}");
+            }
+            assert_eq!(refusal.is_err(), python_blocks, "{name}");
         }
     }
 
@@ -1810,10 +1879,10 @@ mod tests_non_nixl {
     /// in-house list did not.
     #[test]
     fn test_blocked_ranges_follow_the_crate() {
-        let fetcher = client(MediaFetcher {
+        let policy = MediaFetcher {
             allow_direct_ip: true,
             ..Default::default()
-        });
+        };
         for host in [
             "192.31.196.1",
             "192.52.193.1",
@@ -1830,8 +1899,7 @@ mod tests_non_nixl {
             "[5f00::1]",         // SRv6
             "[fec0::1]",         // site-local
         ] {
-            let error = fetcher
-                .check_url(&parse(&format!("http://{host}/image.png")))
+            let error = check_media_url(&policy, &parse(&format!("http://{host}/image.png")))
                 .expect_err(host);
             assert!(is_policy_rejection(&error), "{host}: {error:#}");
             assert!(
@@ -1840,16 +1908,14 @@ mod tests_non_nixl {
             );
         }
         // NAT64 of a public address is not blocked.
-        fetcher
-            .check_url(&parse("http://[64:ff9b::808:808]/image.png"))
-            .unwrap();
+        check_media_url(&policy, &parse("http://[64:ff9b::808:808]/image.png")).unwrap();
     }
 
     /// The names and name suffixes that `dynamo-multimodal` blocks and the
     /// former in-house list did not.
     #[test]
     fn test_blocked_names_follow_the_crate() {
-        let fetcher = client(MediaFetcher::default());
+        let policy = MediaFetcher::default();
         for host in [
             "broadcasthost",
             "ip6-allnodes",
@@ -1860,8 +1926,7 @@ mod tests_non_nixl {
             "db.internal",
             "DB.Internal.",
         ] {
-            let error = fetcher
-                .check_url(&parse(&format!("https://{host}/image.png")))
+            let error = check_media_url(&policy, &parse(&format!("https://{host}/image.png")))
                 .expect_err(host);
             assert!(is_policy_rejection(&error), "{host}: {error:#}");
             assert!(error.to_string().contains("blocked"), "{host}: {error:#}");
@@ -1871,27 +1936,25 @@ mod tests_non_nixl {
             "https://mylocal/image.png",
             "https://internal.example.com/image.png",
         ] {
-            fetcher.check_url(&parse(url)).expect(url);
+            check_media_url(&policy, &parse(url)).expect(url);
         }
 
-        let internal = client(MediaFetcher {
+        let internal = MediaFetcher {
             allow_private_ips: true,
             ..Default::default()
-        });
-        internal
-            .check_url(&parse("https://db.internal/image.png"))
-            .unwrap();
+        };
+        check_media_url(&internal, &parse("https://db.internal/image.png")).unwrap();
     }
 
     #[test]
     fn test_url_credentials_are_refused() {
         // The on-prem opt-in does not allow credentials either.
-        for fetcher in [client(MediaFetcher::default()), internal_client()] {
+        for policy in [MediaFetcher::default(), internal()] {
             for url in [
                 "https://user:secret@example.com/image.png",
                 "https://user@example.com/image.png",
             ] {
-                let error = fetcher.check_url(&parse(url)).expect_err(url);
+                let error = check_media_url(&policy, &parse(url)).expect_err(url);
                 assert!(is_policy_rejection(&error), "{url}: {error:#}");
                 assert!(error.to_string().contains("credentials"), "{error:#}");
                 assert!(!error.to_string().contains("secret"), "{error:#}");
@@ -1914,7 +1977,7 @@ mod tests_non_nixl {
 
         let too_long = parse(&format!("{base}{}", "a".repeat(16 * 1024 - base.len() + 1)));
         for error in [
-            fetcher.check_url(&too_long).unwrap_err(),
+            check_media_url(&internal(), &too_long).unwrap_err(),
             fetcher.fetch(&too_long).await.unwrap_err(),
         ] {
             assert!(!is_policy_rejection(&error), "{error:#}");
@@ -2045,23 +2108,22 @@ mod tests_non_nixl {
     /// The allowlist ignores letter case and a trailing dot, on both sides.
     #[test]
     fn test_domain_allowlist_ignores_case_and_trailing_dot() {
-        let fetcher = client(MediaFetcher {
+        let policy = MediaFetcher {
             allowed_media_domains: Some(HashSet::from([
                 "Trusted.COM".to_string(),
                 "cdn.example.com.".to_string(),
             ])),
             ..Default::default()
-        });
+        };
         for url in [
             "https://trusted.com/image.png",
             "https://TRUSTED.com./image.png",
             "https://cdn.example.com/image.png",
         ] {
-            fetcher.check_url(&parse(url)).expect(url);
+            check_media_url(&policy, &parse(url)).expect(url);
         }
-        let error = fetcher
-            .check_url(&parse("https://sub.trusted.com/image.png"))
-            .unwrap_err();
+        let error =
+            check_media_url(&policy, &parse("https://sub.trusted.com/image.png")).unwrap_err();
         assert!(error.to_string().contains("allowed_media_domains"));
     }
 
