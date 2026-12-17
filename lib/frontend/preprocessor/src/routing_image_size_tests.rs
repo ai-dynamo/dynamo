@@ -12,6 +12,14 @@
 //! ranged fetches of the dimension probe see them (4 KiB, then 64 KiB), under
 //! both dimension policies, and compare what the probe does next: use a size,
 //! fetch more, or give up.
+//!
+//! The routing path takes the stored size from `dynamo-multimodal`. For PNG,
+//! WebP, BMP, TIFF, ICO, PNM and QOI that is the same `image` crate reader,
+//! and the two reads agree on every file here. For JPEG it is libjpeg-turbo
+//! and for GIF the first frame, as Pillow reads them. The second half of this
+//! file names each kind of JPEG and GIF file with another outcome, next to
+//! what Pillow gives for the same file. Pillow is the image loader of the
+//! workers that get an image URL.
 
 use std::io::Cursor;
 
@@ -513,4 +521,408 @@ fn changed_header_bytes_give_the_same_outcome() {
 #[ignore = "takes about a minute"]
 fn every_changed_header_byte_gives_the_same_outcome() {
     println!("{} changed files", changed_bytes(all_values));
+}
+
+// JPEG and GIF: the files with another outcome than before.
+//
+// "Pillow" below is Pillow 12.3.0 on libjpeg-turbo 3.1.4.1: the size is
+// `Image.open(file).size`, and a file loads when `load()` decodes its pixels.
+
+/// A file of `lib/frontend/llm/tests/data/media`, which holds its bytes as base64.
+macro_rules! media_fixture {
+    ($name:literal) => {{
+        use base64::Engine as _;
+        const B64: &str = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../llm/tests/data/media/",
+            $name
+        ));
+        base64::engine::general_purpose::STANDARD
+            .decode(B64.trim())
+            .unwrap()
+    }};
+}
+
+fn size((width, height): (u32, u32)) -> Outcome {
+    Outcome::Size(width, height)
+}
+
+/// `bytes` with `patch` written at `at`.
+fn patched(bytes: &[u8], at: usize, patch: &[u8]) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    bytes[at..at + patch.len()].copy_from_slice(patch);
+    bytes
+}
+
+/// An 8x6 GIF of four colors: the screen descriptor, a global color table, a
+/// graphic control extension and one frame that covers the screen.
+const GIF: [u8; 59] = [
+    71, 73, 70, 56, 57, 97, 8, 0, 6, 0, 145, 0, 0, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0,
+    33, 249, 4, 8, 0, 0, 0, 0, 44, 0, 0, 0, 0, 8, 0, 6, 0, 0, 2, 12, 84, 48, 134, 168, 25, 221,
+    216, 113, 112, 74, 89, 0, 0, 59,
+];
+/// Offsets in `GIF`: the width and height of the screen, the flags of the
+/// screen, the first block after the color table, the image descriptor (its
+/// separator, then left, top, width, height and flags) and the LZW code size.
+const GIF_SCREEN: usize = 6;
+const GIF_FLAGS: usize = 10;
+const GIF_BLOCKS: usize = 25;
+const GIF_FRAME: usize = 33;
+const GIF_CODE_SIZE: usize = 43;
+
+/// `GIF` with a comment extension of `len` bytes before its first frame.
+fn gif_with_comment(len: usize) -> Vec<u8> {
+    let mut gif = GIF[..GIF_BLOCKS].to_vec();
+    gif.extend([0x21, 0xFE]);
+    for block in vec![b'c'; len].chunks(255) {
+        gif.push(block.len() as u8);
+        gif.extend(block);
+    }
+    gif.push(0);
+    gif.extend(&GIF[GIF_BLOCKS..]);
+    gif
+}
+
+/// GIF: the size is the canvas that Pillow opens, which is the logical
+/// screen, widened to hold the first frame. The `image` crate gave the
+/// screen. Pillow opens each file at the size that routing gives now.
+#[test]
+fn a_gif_has_the_size_of_its_first_frame_canvas() {
+    let frame = GIF_FRAME;
+    // (file, the size before, the size now)
+    type Case = (&'static str, Vec<u8>, (u32, u32), (u32, u32));
+    let cases: [Case; 6] = [
+        ("the file as it is", GIF.to_vec(), (8, 6), (8, 6)),
+        (
+            "a screen of 0x0",
+            patched(&GIF, GIF_SCREEN, &[0, 0, 0, 0]),
+            (0, 0),
+            (8, 6),
+        ),
+        (
+            "a screen of 4x3",
+            patched(&GIF, GIF_SCREEN, &[4, 0, 3, 0]),
+            (4, 3),
+            (8, 6),
+        ),
+        (
+            "a screen of 20x10",
+            patched(&GIF, GIF_SCREEN, &[20, 0, 10, 0]),
+            (20, 10),
+            (20, 10),
+        ),
+        (
+            "a frame at 3,2",
+            patched(&GIF, frame + 1, &[3, 0, 2, 0]),
+            (8, 6),
+            (11, 8),
+        ),
+        (
+            "a frame of 4x3",
+            patched(&GIF, frame + 5, &[4, 0, 3, 0]),
+            (8, 6),
+            (8, 6),
+        ),
+    ];
+    for (name, bytes, before, now) in cases {
+        for policy in [Encoded, ExifTransposed] {
+            assert_eq!(inline(image_crate, &bytes, policy), size(before), "{name}");
+            assert_eq!(inline(routed, &bytes, policy), size(now), "{name}");
+            assert_eq!(fetched(routed, &bytes, policy), (1, size(now)), "{name}");
+        }
+    }
+}
+
+/// GIF: a file whose first frame the GIF decoder does not read has no size.
+/// The `image` crate gave the screen, 8x6.
+#[test]
+fn a_gif_without_a_readable_first_frame_has_no_size() {
+    let frame = GIF_FRAME;
+    let no_color_table = [
+        &GIF[..GIF_FLAGS],
+        &[0],
+        &GIF[GIF_FLAGS + 1..13],
+        &GIF[GIF_BLOCKS..],
+    ]
+    .concat();
+    let cases: [(&str, Vec<u8>); 7] = [
+        // Pillow opens these at 8x6 and loads them. It skips a byte that
+        // starts no block.
+        ("no color table", no_color_table),
+        (
+            "a byte that starts no block",
+            patched(&GIF, GIF_BLOCKS, &[0]),
+        ),
+        (
+            "a color table that the screen does not declare",
+            patched(&GIF, GIF_FLAGS, &[0]),
+        ),
+        // Pillow opens these at 8x6 and does not load them.
+        ("a frame of 0x0", patched(&GIF, frame + 5, &[0, 0, 0, 0])),
+        ("a frame 0 wide", patched(&GIF, frame + 5, &[0, 0])),
+        ("a frame 0 high", patched(&GIF, frame + 7, &[0, 0])),
+        (
+            "an LZW code size of 12",
+            patched(&GIF, GIF_CODE_SIZE, &[12]),
+        ),
+    ];
+    for (name, bytes) in cases {
+        for policy in [Encoded, ExifTransposed] {
+            assert_eq!(inline(image_crate, &bytes, policy), size((8, 6)), "{name}");
+            assert_eq!(inline(routed, &bytes, policy), Outcome::NoSize, "{name}");
+            assert_eq!(
+                fetched(routed, &bytes, policy),
+                (2, Outcome::NoSize),
+                "{name}"
+            );
+        }
+    }
+}
+
+/// GIF: the size needs the image descriptor of the first frame and its local
+/// color table, up to 778 bytes past the point where the `image` crate had
+/// the screen. A fetch that ends in between costs one more fetch at 4 KiB
+/// and the size at 64 KiB. Pillow opens both files at 8x6 and loads them.
+#[test]
+fn a_gif_frame_at_a_fetch_boundary_costs_a_fetch_or_the_size() {
+    // The first prefix length with a size: two bytes into the descriptor
+    // before; the descriptor, the code size and the first block length now.
+    let first = |read: Read, gif: &[u8]| {
+        (0..=gif.len()).find(|&len| read(&gif[..len], Encoded, false).is_ok())
+    };
+    assert_eq!(first(image_crate, &GIF), Some(GIF_FRAME + 2));
+    assert_eq!(first(routed, &GIF), Some(GIF_FRAME + 12));
+
+    // The descriptor starts 6 bytes before the end of each fetch.
+    let (small, large) = (gif_with_comment(4038), gif_with_comment(65238));
+    let descriptor = |gif: &[u8]| gif.len() - (GIF.len() - GIF_FRAME);
+    assert_eq!(descriptor(&small), SMALL_FETCH - 6);
+    assert_eq!(descriptor(&large), LARGE_FETCH - 6);
+    for policy in [Encoded, ExifTransposed] {
+        assert_eq!(fetched(image_crate, &small, policy), (1, size((8, 6))));
+        assert_eq!(fetched(routed, &small, policy), (2, size((8, 6))));
+        assert_eq!(fetched(image_crate, &large, policy), (2, size((8, 6))));
+        assert_eq!(fetched(routed, &large, policy), (2, Outcome::NoSize));
+        assert_eq!(inline(routed, &large, policy), size((8, 6)));
+    }
+}
+
+/// JPEG: libjpeg-turbo reads frame headers that the `image` crate's decoder
+/// refuses, so these files had no size. The first four are the output of
+/// libjpeg-turbo's `cjpeg` (3.1.0) for one 16x8 image: `-arithmetic`,
+/// `-arithmetic -progressive`, `-lossless 1` and `-sample 3x1`. Pillow opens
+/// them at 16x8 and loads them, and the file with a DNL segment too. The
+/// last file is `cjpeg -precision 12`: Pillow refuses to open it.
+#[test]
+fn a_jpeg_kind_that_only_libjpeg_turbo_reads_has_a_size() {
+    let jpeg = encoded(16, 8, ImageFormat::Jpeg);
+    let with_dnl = [&jpeg[..2], &jpeg_segment(0xDC, &[0, 8]), &jpeg[2..]].concat();
+    let cases: [(&str, Vec<u8>); 6] = [
+        (
+            "arithmetic coding",
+            media_fixture!("arithmetic_16x8.jpg.b64"),
+        ),
+        (
+            "progressive arithmetic coding",
+            media_fixture!("arithmetic_progressive_16x8.jpg.b64"),
+        ),
+        ("lossless", media_fixture!("lossless_16x8.jpg.b64")),
+        ("3x1 sampling", media_fixture!("sampling_3x1_16x8.jpg.b64")),
+        ("a DNL segment", with_dnl),
+        ("12-bit samples", media_fixture!("twelve_bit_16x8.jpg.b64")),
+    ];
+    for (name, bytes) in cases {
+        assert_eq!(
+            fetched(image_crate, &bytes, Encoded),
+            (2, Outcome::NoSize),
+            "{name}"
+        );
+        assert_eq!(
+            fetched(routed, &bytes, Encoded),
+            (1, size((16, 8))),
+            "{name}"
+        );
+        assert_eq!(inline(routed, &bytes, Encoded), size((16, 8)), "{name}");
+        // The EXIF orientation still needs the `image` crate's decoder.
+        for read in [image_crate as Read, routed] {
+            assert_eq!(
+                fetched(read, &bytes, ExifTransposed),
+                (2, Outcome::NoSize),
+                "{name}"
+            );
+        }
+    }
+}
+
+/// JPEG: a header that libjpeg-turbo refuses or warns about has no size,
+/// where the `image` crate's decoder read one. Pillow opens each file at the
+/// size that the `image` crate gave.
+#[test]
+fn a_jpeg_header_that_libjpeg_turbo_does_not_take_has_no_size() {
+    let jpeg = encoded(16, 8, ImageFormat::Jpeg);
+    let cmyk = media_fixture!("cmyk_2x2.jpg.b64");
+    let (tables, frame) = (jpeg_marker(&jpeg, 0xC4), jpeg_marker(&jpeg, 0xC0));
+    // The JFIF version is at byte 11, and the Adobe transform code at byte 17.
+    assert_eq!(
+        (&jpeg[6..11], &cmyk[6..11]),
+        (&b"JFIF\0"[..], &b"Adobe"[..])
+    );
+    let cases: [(&str, Vec<u8>, (u32, u32)); 4] = [
+        // Pillow loads these three.
+        (
+            "bytes before a marker that belong to no segment",
+            [&jpeg[..tables], &[0, 0x11, 0x22], &jpeg[tables..]].concat(),
+            (16, 8),
+        ),
+        ("a JFIF version of 2", patched(&jpeg, 11, &[2]), (16, 8)),
+        (
+            "an Adobe transform code of 1 in a file of four components",
+            patched(&cmyk, 17, &[1]),
+            (2, 2),
+        ),
+        // libjpeg-turbo decodes up to 65500 pixels a side. Pillow opens this
+        // file and does not load it.
+        (
+            "a height of 65535",
+            patched(&jpeg, frame + 5, &[0xFF, 0xFF]),
+            (16, 65535),
+        ),
+    ];
+    for (name, bytes, before) in cases {
+        for policy in [Encoded, ExifTransposed] {
+            assert_eq!(inline(image_crate, &bytes, policy), size(before), "{name}");
+            assert_eq!(inline(routed, &bytes, policy), Outcome::NoSize, "{name}");
+            assert_eq!(
+                fetched(routed, &bytes, policy),
+                (2, Outcome::NoSize),
+                "{name}"
+            );
+        }
+    }
+}
+
+/// How the two reads differ over the changed files of one seed.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Differences {
+    /// No size before, a size now.
+    gained: usize,
+    /// A size before, no size now.
+    lost: usize,
+    /// A size before, a size that is not smaller on either side now.
+    widened: usize,
+}
+
+/// The end of the scan header of `jpeg`: the header that libjpeg-turbo reads.
+fn jpeg_header_len(jpeg: &[u8]) -> usize {
+    let mut at = 2;
+    loop {
+        let len = usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+        let marker = jpeg[at + 1];
+        at += 2 + len;
+        if marker == 0xDA {
+            return at;
+        }
+    }
+}
+
+/// Sets each byte of the header of each JPEG and GIF seed to each of
+/// `values`, and compares the two reads of the changed file. A difference is
+/// one of the three kinds of `Differences`:
+///
+/// - JPEG gains a size where only libjpeg-turbo reads the header, under the
+///   `Encoded` policy alone, and loses it where libjpeg-turbo refuses the
+///   header or warns. The two never read two sizes.
+/// - GIF loses the size where the first frame cannot be read, and the canvas
+///   is never smaller than the screen. It never gains a size.
+fn changed_jpeg_and_gif_bytes(values: fn(u8) -> Vec<u8>) -> Vec<(&'static str, Differences)> {
+    let jpeg = encoded(16, 8, ImageFormat::Jpeg);
+    let progressive = media_fixture!("progressive_16x12.jpg.b64");
+    let cmyk = media_fixture!("cmyk_2x2.jpg.b64");
+    let (jpeg_header, progressive_header, cmyk_header) = (
+        jpeg_header_len(&jpeg),
+        jpeg_header_len(&progressive),
+        jpeg_header_len(&cmyk),
+    );
+    // (name, file, header bytes to change, a GIF)
+    let seeds: [(&str, Vec<u8>, usize, bool); 5] = [
+        ("jpeg", jpeg, jpeg_header, false),
+        ("jpeg, progressive", progressive, progressive_header, false),
+        ("jpeg, four components", cmyk, cmyk_header, false),
+        ("gif", GIF.to_vec(), usize::MAX, true),
+        (
+            "gif, local color table",
+            encoded(8, 6, ImageFormat::Gif),
+            usize::MAX,
+            true,
+        ),
+    ];
+    let mut differences = Vec::new();
+    for (name, seed, header, gif) in seeds {
+        let mut count = Differences::default();
+        for position in 0..seed.len().min(header) {
+            for value in values(seed[position]) {
+                if value == seed[position] {
+                    continue;
+                }
+                let bytes = patched(&seed, position, &[value]);
+                let name = format!("{name}: byte {position} set to {value:#04x}");
+                for policy in [Encoded, ExifTransposed] {
+                    let before = inline(image_crate, &bytes, policy);
+                    let now = inline(routed, &bytes, policy);
+                    // The first of the two fetches ends as the whole file does.
+                    for (read, whole) in [(image_crate as Read, before), (routed as Read, now)] {
+                        let first = probe(read, &bytes, policy, false);
+                        let expected = match whole {
+                            Outcome::NoSize => Outcome::FetchMore,
+                            size => size,
+                        };
+                        assert_eq!(first, expected, "{name}, {policy:?}");
+                    }
+                    match (before, now) {
+                        (before, now) if before == now => {}
+                        (Outcome::NoSize, Outcome::Size(..)) => {
+                            assert!(!gif && policy == Encoded, "{name}, {policy:?}");
+                            count.gained += 1;
+                        }
+                        (Outcome::Size(..), Outcome::NoSize) => count.lost += 1,
+                        (Outcome::Size(w0, h0), Outcome::Size(w1, h1)) => {
+                            assert!(gif && w1 >= w0 && h1 >= h0, "{name}, {policy:?}");
+                            count.widened += 1;
+                        }
+                        _ => panic!("{name}, {policy:?}: {before:?} and {now:?}"),
+                    }
+                }
+            }
+        }
+        differences.push((name, count));
+    }
+    differences
+}
+
+/// The values of `some_values`, and for a JPEG frame header an
+/// arithmetic-coded frame and a precision of 12 bits.
+fn some_jpeg_and_gif_values(byte: u8) -> Vec<u8> {
+    let mut values = some_values(byte);
+    values.extend([0xC9, 12]);
+    values
+}
+
+/// JPEG and GIF headers with one byte changed differ in the named ways only.
+#[test]
+fn changed_jpeg_and_gif_header_bytes_differ_in_the_named_ways() {
+    for (name, count) in changed_jpeg_and_gif_bytes(some_jpeg_and_gif_values) {
+        let gif = name.starts_with("gif");
+        assert_eq!(count.gained > 0, !gif, "{name}: {count:?}");
+        assert!(count.lost > 0, "{name}: {count:?}");
+        assert_eq!(count.widened > 0, gif, "{name}: {count:?}");
+    }
+}
+
+/// The same with every value of every byte: about 370,000 files.
+#[test]
+#[ignore = "takes about a minute"]
+fn every_changed_jpeg_and_gif_header_byte_differs_in_the_named_ways() {
+    for (name, count) in changed_jpeg_and_gif_bytes(all_values) {
+        println!("{name}: {count:?}");
+    }
 }
