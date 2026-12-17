@@ -37,8 +37,8 @@ where
     pump(ws_rx, ws_tx, req_tx, stop, engine.generate(input)).await
 }
 
-/// OpenPI opens the worker after the client upgrade. A native WebSocket
-/// backend can complete its handshake first and pass an already open stream.
+/// The caller can open the upstream stream after the client WebSocket upgrade
+/// (e.g. OpenPI) or pass a stream it opened before the upgrade.
 pub(in crate::http::service) async fn pump<S, T>(
     ws_rx: &mut S,
     ws_tx: &mut T,
