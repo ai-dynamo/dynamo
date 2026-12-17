@@ -1767,47 +1767,65 @@ mod tests {
                 .parse()
                 .expect("boolean expect accepted flag");
 
-            let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
-                "model": "test-model",
-                "messages": [
-                    {"role": "user", "content": "weather?"},
-                    {
-                        "role": "assistant",
-                        "tool_calls": [{
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {
-                                "name": "get_weather",
-                                "arguments": "[1, 2, 3]"
-                            }
-                        }]
-                    },
-                    {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}
-                ],
-                "tools": [{
-                    "type": "function",
-                    "function": {
-                        "name": "get_weather",
-                        "parameters": {"type": "object", "properties": {}}
-                    }
-                }]
-            }))
-            .expect("deserialize request");
-
-            let result = ValidateRequest::validate(&request);
-            if expect_accepted {
-                assert!(
-                    result.is_ok(),
-                    "disabled strict preflight must accept non-object tool arguments: {result:?}"
-                );
+            let cases: &[&str] = if expect_accepted {
+                &["[1, 2, 3]"]
             } else {
-                let err = result
-                    .expect_err("strict preflight must reject non-object tool arguments")
-                    .to_string();
-                assert!(
-                    err.contains("`messages[1].tool_calls[0].function.arguments`"),
-                    "unexpected validation error: {err}"
-                );
+                &[
+                    "[1, 2, 3]",
+                    "{invalid json}",
+                    "[]",
+                    "null",
+                    "\"not an object\"",
+                ]
+            };
+
+            for arguments in cases {
+                let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+                    "model": "test-model",
+                    "messages": [
+                        {"role": "user", "content": "weather?"},
+                        {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "get_weather",
+                                    "arguments": arguments
+                                }
+                            }]
+                        },
+                        {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}
+                    ],
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "parameters": {"type": "object", "properties": {}}
+                        }
+                    }]
+                }))
+                .expect("deserialize request");
+
+                let result = ValidateRequest::validate(&request);
+                if expect_accepted {
+                    assert!(
+                        result.is_ok(),
+                        "disabled strict preflight must accept non-object tool arguments: {result:?}"
+                    );
+                } else {
+                    let err = result
+                        .expect_err("strict preflight must reject non-object tool arguments")
+                        .to_string();
+                    assert!(
+                        err.contains("`messages[1].tool_calls[0].function.arguments`"),
+                        "unexpected error for {arguments:?}: {err}"
+                    );
+                    assert!(
+                        err.contains("valid JSON object string"),
+                        "unexpected error for {arguments:?}: {err}"
+                    );
+                }
             }
             return;
         }
