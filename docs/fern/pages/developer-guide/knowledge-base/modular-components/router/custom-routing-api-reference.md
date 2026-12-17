@@ -71,6 +71,7 @@ The context describes the partition; each stage reads the request through `Worke
 | `tracks_prefill_tokens()` | Whether the request counts toward prefill load. |
 | `affinity_target()` | Optional advisory worker and rank from soft session affinity. |
 | `router_temperature_override()` | Optional per-request router temperature. |
+| `is_preview()` | Whether the selection only previews a worker without routing the request to it, as the prefill-load probe of conditional disaggregation does. A picker that keeps state between selections reads that state without changing it. |
 
 ### Session Context
 
