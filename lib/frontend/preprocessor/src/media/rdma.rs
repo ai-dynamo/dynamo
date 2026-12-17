@@ -285,23 +285,13 @@ fn update_len_prefixed(hasher: &mut xxhash_rust::xxh3::Xxh3, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
+/// The identity of a decoded image: XXH3-64 over the tensor rank, dimensions,
+/// dtype and bytes, as `dynamo-multimodal` defines it for routers and engines.
 fn canonical_content_hash(shape: &[usize], dtype: DataType, bytes: &[u8]) -> u64 {
-    use xxhash_rust::xxh3::Xxh3;
-
-    let mut hasher = Xxh3::new();
-    // Rank and dimensions are fixed-width so distinct shapes cannot alias
-    // after concatenation.
-    hasher.update(&(shape.len() as u64).to_le_bytes());
-    for &dim in shape {
-        hasher.update(&(dim as u64).to_le_bytes());
-    }
-    // Widen this discriminant if DataType gains another variant.
-    let dtype_byte: u8 = match dtype {
-        DataType::UINT8 => 0,
+    let dtype = match dtype {
+        DataType::UINT8 => dynamo_multimodal::MediaDtype::U8,
     };
-    hasher.update(&[dtype_byte]);
-    hasher.update(bytes);
-    hasher.digest()
+    dynamo_multimodal::content_hash_canonical_image(shape, dtype, bytes)
 }
 
 fn content_hash_for_storage(
@@ -615,6 +605,34 @@ mod tests {
 
         assert_eq!(hash, 0x7a9b_bcb1_1a89_8630);
         assert_eq!(format!("{hash:016x}"), "7a9bbcb11a898630");
+    }
+
+    /// The hash is a cross-process key, so it must stay the byte stream that
+    /// this crate hashed before it took the `dynamo-multimodal` function.
+    #[test]
+    fn canonical_content_hash_matches_the_xxh3_byte_stream() {
+        let bytes: Vec<u8> = (0..=255).cycle().take(4 * 6 * 3).collect();
+        for shape in [
+            &[4, 6, 3][..],
+            &[6, 4, 3],
+            &[1, 24, 3],
+            &[72],
+            &[2, 2, 6, 3],
+            &[0, 0, 3],
+        ] {
+            let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+            hasher.update(&(shape.len() as u64).to_le_bytes());
+            for &dim in shape {
+                hasher.update(&(dim as u64).to_le_bytes());
+            }
+            hasher.update(&[0]);
+            hasher.update(&bytes);
+            assert_eq!(
+                canonical_content_hash(shape, DataType::UINT8, &bytes),
+                hasher.digest(),
+                "{shape:?}"
+            );
+        }
     }
 }
 #[cfg(all(test, feature = "mm-routing", feature = "media-ffmpeg"))]

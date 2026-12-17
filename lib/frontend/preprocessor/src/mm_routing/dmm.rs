@@ -3,7 +3,7 @@
 
 //! Image routing counts from the `dynamo-multimodal` family planners.
 
-use std::{path::Path, sync::Arc};
+use std::{ops::Range, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use dynamo_multimodal::MmError;
@@ -12,13 +12,15 @@ use dynamo_multimodal::models::inkling2::Inkling2Processor;
 use dynamo_multimodal::models::kimi_k3::KimiK3Processor;
 use dynamo_multimodal::models::kimi_k25::KimiK25Processor;
 use dynamo_multimodal::models::nemotron_vl::{
-    NemotronVlProcessor, NemotronVlSpec, NemotronVlVideo, VLLM_VIDEO_MARKER,
+    NemotronVlBudget, NemotronVlProcessor, NemotronVlSpec, NemotronVlTileRule, NemotronVlVideo,
+    VIDEO_SLOT_MARKER,
 };
 use dynamo_multimodal::models::qwen_vl::{QwenVlMedia, QwenVlProcessor};
 use dynamo_multimodal::processor::{
     ExpansionPart, MediaMetadata, MmFamilyProcessor, Segment, TextEncoder, TokenLayout,
 };
-use dynamo_multimodal::registry::{ProcessorSpec, spec_from_model_dir};
+use dynamo_multimodal::registry::{MediaTokenIds, ProcessorSpec, spec_from_model_dir};
+use dynamo_multimodal::token_layout::{ExpandedPrompt, apply_layout};
 
 use dynamo_frontend_protocols::TokenIdType;
 use dynamo_tokenizers::{EncodeSegment, Encoding, traits::Tokenizer};
@@ -46,13 +48,33 @@ pub struct ImageRoutingProcessor {
     model_id: String,
 }
 
-/// One part of an image's expansion in the routing prompt.
+/// A prompt with each image placeholder replaced by the image's expansion, as
+/// `dynamo-multimodal` writes the family's token layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ImagePart {
-    /// Fixed ids, such as Nemotron's `<img>` and `</img>`.
-    Tokens(Vec<TokenIdType>),
-    /// The positions that take the image's features.
-    Features(usize),
+pub(crate) struct ExpandedImages {
+    /// The expanded prompt. Each feature position holds the family's feature id.
+    pub(crate) tokens: Vec<TokenIdType>,
+    /// The span of each image's expansion in `tokens`, in prompt order. Next
+    /// to the feature positions it can hold fixed ids, such as Nemotron's
+    /// `<img>` and `</img>`.
+    pub(crate) spans: Vec<Range<usize>>,
+    /// The runs of feature positions inside each image's span.
+    pub(crate) feature_ranges: Vec<Vec<Range<usize>>>,
+    /// Whether two placeholders in a row give one unbroken feature run: the
+    /// first image ends with features and the next one starts with them.
+    pub(crate) merges_feature_runs: bool,
+}
+
+impl ExpandedImages {
+    /// The expansion of image `index`, with `feature` at each feature position.
+    pub(crate) fn image_tokens(&self, index: usize, feature: TokenIdType) -> Vec<TokenIdType> {
+        let span = self.spans[index].clone();
+        let mut tokens = self.tokens[span.clone()].to_vec();
+        for range in &self.feature_ranges[index] {
+            tokens[range.start - span.start..range.end - span.start].fill(feature);
+        }
+        tokens
+    }
 }
 
 impl ImageRoutingProcessor {
@@ -72,10 +94,13 @@ impl ImageRoutingProcessor {
         let spec = spec_from_model_dir(model_dir).with_context(|| {
             format!("mm-routing: no dynamo-multimodal image planner for model_id={model_id:?}")
         })?;
-        let image_token_id = TokenIdType::try_from(spec.model_facts()?.token_ids.image)
+        let token_ids = spec.model_facts()?.token_ids;
+        let image_token_id = TokenIdType::try_from(token_ids.image)
             .context("mm-routing: image token id is negative")?;
         let markers = match &spec {
-            ProcessorSpec::NemotronVlVllm(spec) => nemotron_markers(spec).to_vec(),
+            ProcessorSpec::NemotronVl(spec) if is_nano_omni_vllm(spec) => {
+                nemotron_markers(&token_ids)?.to_vec()
+            }
             _ => Vec::new(),
         };
         let planner = match spec {
@@ -87,8 +112,8 @@ impl ImageRoutingProcessor {
             | ProcessorSpec::Glm5NextImage(Glm5NextImageSpec { planner: spec, .. }) => {
                 Planner::Family(Box::new(Glm5NextProcessor::new(spec)?))
             }
-            ProcessorSpec::NemotronVlVllm(spec) => {
-                Planner::NemotronVl(Box::new(NemotronVlProcessor::vllm(spec)?))
+            ProcessorSpec::NemotronVl(spec) if is_nano_omni_vllm(&spec) => {
+                Planner::NemotronVl(Box::new(NemotronVlProcessor::new(spec)?))
             }
             ProcessorSpec::Inkling2(spec) => {
                 Planner::Family(Box::new(Inkling2Processor::new(spec)?))
@@ -166,15 +191,15 @@ impl ImageRoutingProcessor {
         matches!(self.planner, Planner::NemotronVl(_))
     }
 
-    /// Each image's expansion, in prompt order, from the family's token
-    /// layout of `input_ids`. `tokenizer` encodes the text of an expansion.
-    pub(crate) fn image_parts(
+    /// `input_ids` with each image placeholder expanded, in prompt order, by
+    /// the family's token layout. `tokenizer` encodes the text of an expansion.
+    pub(crate) fn expand_images(
         &self,
         input_ids: &[TokenIdType],
         dimensions: &[(u32, u32)],
         max_model_len: usize,
         tokenizer: &dyn Tokenizer,
-    ) -> Result<Vec<Vec<ImagePart>>> {
+    ) -> Result<ExpandedImages> {
         let ids = input_ids
             .iter()
             .map(|&id| i32::try_from(id))
@@ -193,22 +218,47 @@ impl ImageRoutingProcessor {
                 processor.layout_with_context(&ids, &media, nemotron_context(max_model_len)?)?
             }
         };
-        let parts = layout
+        let images: Vec<_> = layout
             .segments
-            .into_iter()
+            .iter()
             .filter_map(|segment| match segment {
-                Segment::Media { expansion, .. } => Some(expansion),
+                Segment::Media { src, expansion, .. } => Some((src, expansion)),
                 Segment::Text(_) => None,
             })
-            .map(|expansion| expansion.into_iter().map(image_part).collect())
-            .collect::<Result<Vec<_>>>()?;
+            .collect();
         anyhow::ensure!(
-            parts.len() == dimensions.len(),
+            images.len() == dimensions.len(),
             "mm-routing: image layout holds {} images, expected {}",
-            parts.len(),
+            images.len(),
             dimensions.len()
         );
-        Ok(parts)
+        let is_features =
+            |part: Option<&ExpansionPart>| matches!(part, Some(ExpansionPart::Feature { .. }));
+        let merges_feature_runs = images.windows(2).any(|pair| {
+            let ((first_src, first), (next_src, next)) = (pair[0], pair[1]);
+            first_src.end == next_src.start
+                && is_features(first.last())
+                && is_features(next.first())
+        });
+        let expanded = apply_token_layout(&ids, &layout)?;
+        let tokens = (expanded.input_ids.iter())
+            .map(|&id| TokenIdType::try_from(id))
+            .collect::<Result<Vec<_>, _>>()
+            .context("mm-routing: image layout token id is negative")?;
+        Ok(ExpandedImages {
+            tokens,
+            spans: (expanded.offsets.iter())
+                .map(|&(start, end)| start as usize..end as usize + 1)
+                .collect(),
+            feature_ranges: (expanded.feature_ranges.iter())
+                .map(|ranges| {
+                    (ranges.iter())
+                        .map(|range| range.start as usize..range.end as usize)
+                        .collect()
+                })
+                .collect(),
+            merges_feature_runs,
+        })
     }
 
     /// Checks the marker ids, and lays out one image when the family's prompt
@@ -216,7 +266,7 @@ impl ImageRoutingProcessor {
     pub(crate) fn check_tokenizer(&self, tokenizer: &dyn Tokenizer) -> Result<()> {
         check_markers(&self.markers, tokenizer)?;
         if matches!(self.planner, Planner::KimiK3(_)) {
-            self.image_parts(&[self.image_token_id], &[(224, 224)], usize::MAX, tokenizer)?;
+            self.expand_images(&[self.image_token_id], &[(224, 224)], usize::MAX, tokenizer)?;
         }
         Ok(())
     }
@@ -246,14 +296,36 @@ fn nemotron_context(max_model_len: usize) -> Result<u32> {
     u32::try_from(max_model_len).context("Nemotron context length exceeds u32")
 }
 
+/// Whether `spec` is Nemotron 3 Nano Omni as vLLM serves it, the only Nemotron
+/// profile that routing plans. `dynamo-multimodal` resolves that checkpoint to
+/// the strict request budget. Nemotron 3.5 Super VL resolves to the same spec
+/// type with a per-image budget, and routing refuses it.
+///
+/// The spec does not name its checkpoint, so this reads two rule fields. That
+/// is exact at `dynamo-multimodal` 0.2.51, where `spec_from_model_dir` gives
+/// `closest_patch` with `strict` to Nano Omni only. It is not a contract of
+/// the crate: a release that resolves another checkpoint to this pair, or
+/// Nano Omni to another pair, changes what routing plans without a compile
+/// error. Read both Nemotron resolvers again at each crate bump. The tests
+/// fail if Nano Omni stops passing or Super VL starts to
+/// (`nemotron_super_vl_stays_refused`); no test can cover a checkpoint that a
+/// later release adds.
+fn is_nano_omni_vllm(spec: &NemotronVlSpec) -> bool {
+    spec.tile_rule == NemotronVlTileRule::ClosestPatch
+        && spec.request_budget == NemotronVlBudget::Strict
+}
+
 /// dynamo-multimodal reads these ids from tokenizer.json's added_tokens, but the
 /// tokenizers library keeps the vocab id when the two disagree.
-fn nemotron_markers(spec: &NemotronVlSpec) -> [(&'static str, i32); 3] {
-    [
-        ("<image>", spec.image_token_id),
-        ("<img>", spec.image_start_token_id),
-        ("</img>", spec.image_end_token_id),
-    ]
+fn nemotron_markers(token_ids: &MediaTokenIds) -> Result<[(&'static str, i32); 3]> {
+    let (Some(image_start), Some(image_end)) = (token_ids.image_start, token_ids.image_end) else {
+        bail!("mm-routing: dynamo-multimodal names no <img> and </img> ids for this checkpoint");
+    };
+    Ok([
+        ("<image>", token_ids.image),
+        ("<img>", image_start),
+        ("</img>", image_end),
+    ])
 }
 
 fn check_markers(markers: &[(&str, i32)], tokenizer: &dyn Tokenizer) -> Result<()> {
@@ -268,17 +340,38 @@ fn check_markers(markers: &[(&str, i32)], tokenizer: &dyn Tokenizer) -> Result<(
     Ok(())
 }
 
-fn image_part(part: ExpansionPart) -> Result<ImagePart> {
-    Ok(match part {
-        ExpansionPart::Feature { n, .. } => ImagePart::Features(n),
-        ExpansionPart::Literal(ids) => ImagePart::Tokens(
-            ids.into_iter()
-                .map(TokenIdType::try_from)
-                .collect::<Result<_, _>>()
-                .context("mm-routing: image layout token id is negative")?,
-        ),
-        _ => bail!("mm-routing: unknown image expansion part"),
-    })
+/// Writes `layout` over `ids` with `dynamo-multimodal`'s `apply_layout`. The
+/// layout itself gives each item's feature count, and no token limit is set.
+///
+/// Three inputs that the writer before `apply_layout` wrote out now give an
+/// error, and the request then gets text-prefix routing only:
+/// - A media item that expands to zero tokens. `apply_layout` refuses it; the
+///   old writer wrote nothing in its place.
+/// - A negative id in a video expansion. `layout_tokens` refuses it; the old
+///   writer wrapped it to a large `u32`.
+/// - An expanded prompt of more than `u32::MAX` tokens. `apply_layout` keeps
+///   positions in `u32`; the old writer counted in `usize`.
+///
+/// No routed family gives any of the three today. Each planner gives a valid
+/// image at least one token or wraps it in markers, the ids come from
+/// validated spec fields and from the tokenizer, and a prompt of that length
+/// is more than 16 GiB of token ids. Check the first two again when a family
+/// is added or a `dynamo-multimodal` bump changes a layout.
+fn apply_token_layout(ids: &[i32], layout: &TokenLayout) -> Result<ExpandedPrompt> {
+    let feature_counts: Vec<usize> = layout
+        .segments
+        .iter()
+        .filter_map(|segment| match segment {
+            Segment::Media { expansion, .. } => {
+                Some(expansion.iter().fold(0usize, |total, part| match part {
+                    ExpansionPart::Feature { n, .. } => total.saturating_add(*n),
+                    _ => total,
+                }))
+            }
+            Segment::Text(_) => None,
+        })
+        .collect();
+    Ok(apply_layout(ids, layout, &feature_counts, usize::MAX)?)
 }
 
 /// Kimi-K3's size header: each control token in it encodes to its id.
@@ -309,6 +402,10 @@ impl DmmQwenVideo {
         else {
             bail!("mm-routing: config.json does not resolve to a Qwen-VL processor");
         };
+        // The three ids come from the video spec, which is what the crate's
+        // own video expansion reads. The id table of `model_facts` documents
+        // `image_start` and `image_end` for images only, so it is not a
+        // contract for the wrappers of a video.
         let video = spec.video.as_ref().context(
             "mm-routing: dynamo-multimodal resolves no Qwen video processor for this checkpoint",
         )?;
@@ -343,7 +440,7 @@ impl DmmQwenVideo {
             }],
             &TokenizerText(tokenizer),
         )?;
-        layout_tokens(layout)
+        layout_tokens(self.video_token_id as i32, &layout)
     }
 }
 
@@ -363,12 +460,18 @@ impl DmmNemotronVideo {
         tokenizer: Arc<dyn Tokenizer>,
         pruning_rate: f64,
     ) -> Result<Self> {
-        let ProcessorSpec::NemotronVlVllm(mut spec) = spec_from_model_dir(model_dir)
-            .context("mm-routing: failed to resolve the Nemotron video processor configuration")?
-        else {
+        let spec = spec_from_model_dir(model_dir)
+            .context("mm-routing: failed to resolve the Nemotron video processor configuration")?;
+        let token_ids = spec.model_facts().map(|facts| facts.token_ids);
+        let ProcessorSpec::NemotronVl(mut spec) = spec else {
             bail!("mm-routing: config.json does not resolve to a Nemotron Nano Omni processor");
         };
-        check_markers(&nemotron_markers(&spec), tokenizer.as_ref())?;
+        anyhow::ensure!(
+            is_nano_omni_vllm(&spec),
+            "mm-routing: config.json does not resolve to a Nemotron Nano Omni processor"
+        );
+        let token_ids = token_ids?;
+        check_markers(&nemotron_markers(&token_ids)?, tokenizer.as_ref())?;
         let video = spec.video.as_mut().context(
             "mm-routing: dynamo-multimodal resolves no Nemotron video processor for this checkpoint",
         )?;
@@ -387,9 +490,9 @@ impl DmmNemotronVideo {
         let target_tokens = encode(&format!("{}\n", video.placeholder))?;
         let trailing_tokens = encode("\n")?;
         Ok(Self {
-            image_token_id: TokenIdType::try_from(spec.image_token_id)
+            image_token_id: TokenIdType::try_from(token_ids.image)
                 .context("mm-routing: Nemotron image token id is negative")?,
-            processor: Box::new(NemotronVlProcessor::vllm(spec)?),
+            processor: Box::new(NemotronVlProcessor::new(spec)?),
             target_tokens,
             trailing_tokens,
             tokenizer,
@@ -401,7 +504,7 @@ impl DmmNemotronVideo {
         input: &VideoRoutingInput<'_>,
     ) -> Result<VideoRoutingReplacement> {
         let layout = self.processor.video_layout(
-            &[VLLM_VIDEO_MARKER],
+            &[VIDEO_SLOT_MARKER],
             &[NemotronVlVideo {
                 width: input.width,
                 height: input.height,
@@ -410,7 +513,7 @@ impl DmmNemotronVideo {
             }],
             &TokenizerText(self.tokenizer.as_ref()),
         )?;
-        let mut replacement_tokens = layout_tokens(layout)?;
+        let mut replacement_tokens = layout_tokens(VIDEO_SLOT_MARKER, &layout)?;
         replacement_tokens.extend_from_slice(&self.trailing_tokens);
         Ok(VideoRoutingReplacement {
             placeholder_token_id: self.image_token_id,
@@ -423,26 +526,17 @@ impl DmmNemotronVideo {
     }
 }
 
-/// The tokens of a layout whose prompt is one video placeholder.
-fn layout_tokens(layout: TokenLayout) -> Result<Vec<TokenIdType>> {
-    let mut tokens = Vec::new();
-    for segment in layout.segments {
-        let Segment::Media { expansion, .. } = segment else {
-            bail!("mm-routing: video layout holds text outside the placeholder");
-        };
-        for part in expansion {
-            match part {
-                ExpansionPart::Feature { id, n } => {
-                    tokens.extend(std::iter::repeat_n(id as TokenIdType, n));
-                }
-                ExpansionPart::Literal(ids) => {
-                    tokens.extend(ids.into_iter().map(|id| id as TokenIdType));
-                }
-                _ => bail!("mm-routing: unknown video expansion part"),
-            }
-        }
-    }
-    Ok(tokens)
+/// The tokens of `layout`, whose prompt is the one video `placeholder`.
+fn layout_tokens(placeholder: i32, layout: &TokenLayout) -> Result<Vec<TokenIdType>> {
+    anyhow::ensure!(
+        (layout.segments.iter()).all(|segment| matches!(segment, Segment::Media { .. })),
+        "mm-routing: video layout holds text outside the placeholder"
+    );
+    let expanded = apply_token_layout(&[placeholder], layout)?;
+    (expanded.input_ids.into_iter())
+        .map(TokenIdType::try_from)
+        .collect::<Result<_, _>>()
+        .context("mm-routing: video layout token id is negative")
 }
 
 struct TokenizerText<'a>(&'a dyn Tokenizer);
@@ -471,7 +565,10 @@ fn text_ids(encoding: anyhow::Result<Encoding>, text: &str) -> dynamo_multimodal
 pub(crate) mod tests {
     use super::*;
     use crate::mm_routing::image::resolve_exact_routing_image_token_id;
-    use crate::{MmRoutingEntry, OpenAIPreprocessor};
+    use crate::{
+        ImageRoutingInputs, MmImageEntry, MmRoutingEntry, OpenAIPreprocessor,
+        RoutingImageDimensionPolicy,
+    };
     use dynamo_model_card::checked_file::CheckedFile;
     use dynamo_model_card::model_card::{ModelDeploymentCard, ModelInfoType};
     use dynamo_tokenizers::traits::DecodeResult;
@@ -633,6 +730,64 @@ pub(crate) mod tests {
                 {"id": 19, "content": "<img>"},
                 {"id": 20, "content": "</img>"}
             ]}),
+        );
+    }
+
+    /// Trimmed from nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16: the
+    /// checkpoint's `preprocessor_config.json`, and the parts of `config.json`
+    /// and `tokenizer.json` that `dynamo-multimodal` reads.
+    fn write_nemotron_super_vl_configs(dir: &Path) {
+        write_json(
+            dir,
+            "config.json",
+            &serde_json::json!({
+                "architectures": ["NemotronH_Omni_Reasoning_V3"],
+                "model_type": "nemotron_h_omni",
+                "downsample_ratio": 0.5,
+                "force_image_size": 512,
+                "img_context_token": "<image>",
+                "img_context_token_id": 18,
+                "norm_mean": [0.48145466, 0.4578275, 0.40821073],
+                "norm_std": [0.26862954, 0.26130258, 0.27577711],
+                "patch_size": 16,
+                "video_context_token": "<video>",
+                "vision_config": {
+                    "image_size": 224,
+                    "max_num_patches": 13312,
+                    "min_num_patches": 1024,
+                    "patch_size": 16,
+                    "video_temporal_patch_size": 2
+                }
+            }),
+        );
+        write_json(
+            dir,
+            "preprocessor_config.json",
+            &serde_json::json!({
+                "downsample_ratio": 0.5,
+                "image_processor_type": "NemotronH_Omni_Reasoning_V3ImageProcessor",
+                "max_model_len": 16384,
+                "max_num_patches": 13312,
+                "min_num_patches": 1024,
+                "norm_mean": [0.48145466, 0.4578275, 0.40821073],
+                "norm_std": [0.26862954, 0.26130258, 0.27577711],
+                "patch_size": 16,
+                "rescale_factor": 0.00392156862745098_f64,
+                "video_maintain_aspect_ratio": true,
+                "video_target_num_patches": 1024
+            }),
+        );
+        write_json(
+            dir,
+            "tokenizer.json",
+            &serde_json::json!({
+                "added_tokens": [
+                    {"id": 18, "content": "<image>"},
+                    {"id": 19, "content": "<img>"},
+                    {"id": 20, "content": "</img>"}
+                ],
+                "model": {"type": "BPE"}
+            }),
         );
     }
 
@@ -993,7 +1148,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn image_parts_follow_each_planner_layout() {
+    fn image_expansions_follow_each_planner_layout() {
         let nemotron = tempfile::tempdir().unwrap();
         write_nemotron_omni_configs(nemotron.path());
         let (qwen, kimi, glm) = (
@@ -1010,34 +1165,335 @@ pub(crate) mod tests {
         ] {
             let processor = counter(dir);
             for pair in sizes.windows(2) {
-                let parts = processor
-                    .image_parts(
+                let expansion = processor
+                    .expand_images(
                         &[7, placeholder, 8, placeholder, 9],
                         pair,
                         16384,
                         &RoutingTestTokenizer,
                     )
                     .unwrap();
-                let expected: Vec<_> = processor
-                    .count_tokens_for_images(pair, 16384)
-                    .unwrap()
-                    .into_iter()
-                    .map(|n| match wrappers {
-                        None => vec![ImagePart::Features(n)],
-                        Some((start, end)) => vec![
-                            ImagePart::Tokens(vec![start]),
-                            ImagePart::Features(n),
-                            ImagePart::Tokens(vec![end]),
-                        ],
-                    })
-                    .collect();
-                assert_eq!(parts, expected, "{} {pair:?}", dir.display());
+                // Each image is its feature run, inside the wrappers if the
+                // family has them.
+                let mut expected = ExpandedImages {
+                    tokens: vec![7],
+                    spans: Vec::new(),
+                    feature_ranges: Vec::new(),
+                    merges_feature_runs: false,
+                };
+                let counts = processor.count_tokens_for_images(pair, 16384).unwrap();
+                for (n, text) in counts.into_iter().zip([8, 9]) {
+                    let start = expected.tokens.len();
+                    expected.tokens.extend(wrappers.map(|(start, _)| start));
+                    let features = expected.tokens.len()..expected.tokens.len() + n;
+                    expected.tokens.extend(std::iter::repeat_n(placeholder, n));
+                    expected.tokens.extend(wrappers.map(|(_, end)| end));
+                    expected.spans.push(start..expected.tokens.len());
+                    expected.feature_ranges.push(vec![features]);
+                    expected.tokens.push(text);
+                }
+                assert_eq!(expansion, expected, "{} {pair:?}", dir.display());
             }
             assert!(
                 processor
-                    .image_parts(&[7, 8], &sizes[..1], 16384, &RoutingTestTokenizer)
+                    .expand_images(&[7, 8], &sizes[..1], 16384, &RoutingTestTokenizer)
                     .is_err()
             );
+        }
+    }
+
+    /// One number for a routing token sequence, so a test can pin it.
+    fn routing_digest(tokens: &[TokenIdType]) -> u64 {
+        let bytes: Vec<u8> = tokens.iter().flat_map(|id| id.to_le_bytes()).collect();
+        xxhash_rust::xxh3::xxh3_64(&bytes)
+    }
+
+    const PARITY_SIZES: [(u32, u32); 3] = [(1920, 1080), (448, 448), (13, 15)];
+
+    fn parity_images(count: usize) -> Vec<MmImageEntry> {
+        (0..count)
+            .map(|image| MmImageEntry {
+                mm_hash: 0x1234_5678_9abc_def0 + 0x1111 * image as u64,
+                width: PARITY_SIZES[image].0,
+                height: PARITY_SIZES[image].1,
+            })
+            .collect()
+    }
+
+    /// The routing tokens of an image-only request: their length and digest.
+    fn parity_expand(
+        counter: &ImageRoutingProcessor,
+        placeholder: TokenIdType,
+        prepend_bos: Option<TokenIdType>,
+        images: &[MmImageEntry],
+        prompt: &[TokenIdType],
+    ) -> Option<(usize, u64)> {
+        let (tokens, expanded_prompt_len) = ImageRoutingInputs {
+            tokenizer: &RoutingTestTokenizer,
+            counter,
+            image_token_id: placeholder,
+            prepend_bos,
+            context_length: 16384,
+            block_size: 16,
+            dimension_policy: RoutingImageDimensionPolicy::Encoded,
+        }
+        .expand(images, prompt)?;
+        assert_eq!(expanded_prompt_len, tokens.len());
+        Some((tokens.len(), routing_digest(&tokens)))
+    }
+
+    /// Pins the routing tokens that the image writer gives each routed family
+    /// for one, two and three images, with and without a BOS id. The values
+    /// were recorded from the writer that this crate had before it took
+    /// `dynamo-multimodal`'s `apply_layout`, so a change here changes routing.
+    #[test]
+    fn image_routing_tokens_are_pinned_for_each_family() {
+        let nemotron = tempfile::tempdir().unwrap();
+        write_nemotron_omni_configs(nemotron.path());
+        let (qwen, kimi_k25, kimi_k3, glm, inkling2) = (
+            qwen3_vl_model_dir(),
+            kimi_k25_model_dir(),
+            kimi_k3_model_dir("kimi_k3"),
+            glm5_next_model_dir(),
+            inkling2_model_dir("inkling2_loop", false),
+        );
+        type Pinned = [Option<(usize, u64)>; 8];
+        let cases: [(&str, &Path, TokenIdType, Pinned); 6] = [
+            (
+                "qwen3_vl",
+                qwen.path(),
+                151655,
+                [
+                    Some((2042, 0x1a89984c031cbd8e)),
+                    Some((2043, 0x557a136351df0d2c)),
+                    Some((2239, 0x6c8cafd75b8652dc)),
+                    Some((2240, 0x4d5d50aa2d7c73a0)),
+                    Some((2312, 0x1ec6cd18913a8559)),
+                    Some((2313, 0xb46bba68171dfadc)),
+                    None,
+                    None,
+                ],
+            ),
+            (
+                "kimi_k25",
+                kimi_k25.path(),
+                163605,
+                [
+                    Some((2693, 0xa45c3a7430e96f5)),
+                    Some((2694, 0x88bd4ae626d747cc)),
+                    Some((2950, 0xefbbd215abc54ea0)),
+                    Some((2951, 0xfc016488cc7b5b4)),
+                    Some((2952, 0x3c7eea2e56758c7b)),
+                    Some((2953, 0xc11f2fca1d47420)),
+                    None,
+                    None,
+                ],
+            ),
+            (
+                "kimi_k3",
+                kimi_k3.path(),
+                163605,
+                [
+                    Some((2711, 0x6515a7a47a44ebb3)),
+                    Some((2712, 0x290685484115c2ab)),
+                    Some((2984, 0xae46409e71b1c143)),
+                    Some((2985, 0xec1ce641734aeaeb)),
+                    Some((3000, 0x40390929aad64188)),
+                    Some((3001, 0xce3e3f840b8104a)),
+                    Some((2983, 0x48cf13a21d0be1b8)),
+                    Some((2984, 0x6cc59d6f6711a4ff)),
+                ],
+            ),
+            (
+                "glm5_next",
+                glm.path(),
+                154854,
+                [
+                    Some((2693, 0xa45c3a7430e96f5)),
+                    Some((2694, 0x88bd4ae626d747cc)),
+                    Some((2950, 0xefbbd215abc54ea0)),
+                    Some((2951, 0xfc016488cc7b5b4)),
+                    Some((2971, 0xa04c648464d4ae67)),
+                    Some((2972, 0x79770c178d94f07b)),
+                    None,
+                    None,
+                ],
+            ),
+            (
+                "nemotron_nano_omni",
+                nemotron.path(),
+                18,
+                [
+                    Some((2044, 0x19a5613ad211f68f)),
+                    Some((2045, 0x69167aed10b86b9)),
+                    Some((2303, 0x1fb267668308593e)),
+                    Some((2304, 0xb62cce7c8380c837)),
+                    Some((2562, 0x775f38b648ea56f5)),
+                    Some((2563, 0xb45c2df3472fd404)),
+                    Some((2302, 0x7007950c7717e0df)),
+                    Some((2303, 0x86d4ea288703fee)),
+                ],
+            ),
+            (
+                "inkling2",
+                inkling2.path(),
+                200054,
+                [
+                    Some((1298, 0x27571e0c73e1ce4)),
+                    Some((1299, 0xd63987e985ce89e7)),
+                    Some((1443, 0x821f2d47a8a72f2c)),
+                    Some((1444, 0x53f21f3e76dc5a65)),
+                    Some((1445, 0xec9bb756ca035ac3)),
+                    Some((1446, 0xc301749f42b6cd56)),
+                    None,
+                    None,
+                ],
+            ),
+        ];
+        for (name, dir, placeholder, pinned) in cases {
+            let counter = counter(dir);
+            let mut routed = Vec::new();
+            for count in 1..=3 {
+                // 7 <image> 8 <image> 9 <image> 10
+                let mut prompt = vec![7];
+                for image in 0..count {
+                    prompt.extend([placeholder, 8 + image as TokenIdType]);
+                }
+                for prepend_bos in [None, Some(1)] {
+                    routed.push(parity_expand(
+                        &counter,
+                        placeholder,
+                        prepend_bos,
+                        &parity_images(count),
+                        &prompt,
+                    ));
+                }
+            }
+            // Two placeholders in a row. A family whose images are bare feature
+            // runs is refused; one that wraps each image is routed.
+            for prepend_bos in [None, Some(1)] {
+                routed.push(parity_expand(
+                    &counter,
+                    placeholder,
+                    prepend_bos,
+                    &parity_images(2),
+                    &[7, placeholder, placeholder, 8],
+                ));
+            }
+            assert_eq!(routed, pinned, "{name}");
+        }
+    }
+
+    /// As `image_routing_tokens_are_pinned_for_each_family`, for a request that
+    /// also holds a video: each image is then a tracked replacement. Kimi-K3 is
+    /// the family here whose image holds fixed ids around its feature run (the
+    /// size header before it, `<|media_end|>` after it), so its replacement is
+    /// more than the features. Nemotron is absent: a request that mixes its
+    /// images with a video gets no exact routing.
+    #[test]
+    fn mixed_media_routing_tokens_are_pinned_for_each_family() {
+        let (qwen, kimi_k25, kimi_k3, glm, inkling2) = (
+            qwen3_vl_model_dir(),
+            kimi_k25_model_dir(),
+            kimi_k3_model_dir("kimi_k3"),
+            glm5_next_model_dir(),
+            inkling2_model_dir("inkling2_loop", false),
+        );
+        type Pinned = [Option<(usize, u64, usize)>; 2];
+        let cases: [(&str, &Path, TokenIdType, Pinned); 5] = [
+            (
+                "qwen3_vl",
+                qwen.path(),
+                151655,
+                [
+                    Some((2246, 0xcc2f64da3463664d, 0)),
+                    Some((2247, 0x4f4d5c92710832a2, 1)),
+                ],
+            ),
+            (
+                "kimi_k25",
+                kimi_k25.path(),
+                163605,
+                [
+                    Some((2957, 0x1168b92345684da6, 0)),
+                    Some((2958, 0xef2fbb35aa194be, 0)),
+                ],
+            ),
+            (
+                "kimi_k3",
+                kimi_k3.path(),
+                163605,
+                [
+                    Some((2991, 0xeedadb6b51e19723, 2)),
+                    Some((2992, 0x5cbe17e1ac51e3a5, 2)),
+                ],
+            ),
+            (
+                "glm5_next",
+                glm.path(),
+                154854,
+                [
+                    Some((2957, 0x1168b92345684da6, 0)),
+                    Some((2958, 0xef2fbb35aa194be, 0)),
+                ],
+            ),
+            (
+                "inkling2",
+                inkling2.path(),
+                200054,
+                [
+                    Some((1450, 0xeb5f91ea4fc6685c, 0)),
+                    Some((1451, 0xb32da20fe96b668e, 0)),
+                ],
+            ),
+        ];
+        // A video placeholder that no family above reads as its own.
+        const VIDEO: TokenIdType = 900_001;
+        for (name, dir, placeholder, pinned) in cases {
+            let mdc = ModelDeploymentCard::load_from_disk(
+                "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+                None,
+            )
+            .unwrap();
+            let mut preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
+            let preprocessor = Arc::get_mut(&mut preprocessor).unwrap();
+            preprocessor.image_token_counter = Some(counter(dir));
+            preprocessor.routing_image_token_id = Some(placeholder);
+            preprocessor.kv_cache_block_size = 16;
+            // Kimi-K3 encodes its size header with the host tokenizer. The
+            // other families do not read it.
+            preprocessor.tokenizer = Arc::new(RoutingTestTokenizer);
+            let images = parity_images(2);
+            let image = |image: &MmImageEntry| MmRoutingEntry::Image {
+                mm_hash: image.mm_hash,
+                width: image.width,
+                height: image.height,
+            };
+            let entries = [
+                image(&images[0]),
+                MmRoutingEntry::Video {
+                    mm_hash: 0x0fed_cba9_8765_4321,
+                    placeholder_token_id: VIDEO,
+                    event_video_token_id: Some(VIDEO),
+                    target_tokens: vec![VIDEO],
+                    replacement_tokens: vec![11, 12, VIDEO, VIDEO, VIDEO, 13],
+                },
+                image(&images[1]),
+            ];
+            let prompt = [7, placeholder, 8, VIDEO, 9, placeholder, 10];
+            let mut routed = Vec::new();
+            for prepend_bos in [None, Some(1)] {
+                preprocessor.routing_prepend_bos = prepend_bos;
+                let info = preprocessor.build_mm_exact_routing_info(&entries, &prompt);
+                routed.push(info.map(|info| {
+                    (
+                        info.expanded_prompt_len,
+                        routing_digest(&info.routing_token_ids),
+                        info.block_mm_infos.iter().flatten().count(),
+                    )
+                }));
+            }
+            assert_eq!(routed, pinned, "{name}");
         }
     }
 
@@ -1047,7 +1503,7 @@ pub(crate) mod tests {
         let processor = counter(dir.path());
         let image = [(448, 448)];
         processor
-            .image_parts(
+            .expand_images(
                 &[7, 154830, 154854, 154831, 8],
                 &image,
                 4096,
@@ -1056,7 +1512,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(
             processor
-                .image_parts(&[154854, 154855], &image, 4096, &RoutingTestTokenizer)
+                .expand_images(&[154854, 154855], &image, 4096, &RoutingTestTokenizer)
                 .is_err()
         );
     }
@@ -1144,6 +1600,48 @@ pub(crate) mod tests {
                 .unwrap()
                 .to_string(),
             expected
+        );
+    }
+
+    #[test]
+    fn nemotron_super_vl_stays_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        write_nemotron_super_vl_configs(dir.path());
+        // dynamo-multimodal resolves the checkpoint, with a video processor,
+        // so the refusals below are routing's own.
+        let ProcessorSpec::NemotronVl(spec) = spec_from_model_dir(dir.path()).unwrap() else {
+            panic!("Super VL must resolve to a Nemotron VL spec");
+        };
+        assert!(spec.video.is_some());
+
+        let model_id = "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16";
+        assert_eq!(
+            ImageRoutingProcessor::try_new(model_id, dir.path())
+                .err()
+                .unwrap()
+                .to_string(),
+            format!(
+                "mm-routing: model_id={model_id:?} resolves to a dynamo-multimodal family that routing does not plan"
+            )
+        );
+        for runtime in [
+            ImageRoutingRuntime::BackendNeutral,
+            ImageRoutingRuntime::VllmNativeGenerate,
+        ] {
+            assert!(
+                ImageRoutingProcessor::try_new_for_runtime(model_id, dir.path(), runtime).is_err()
+            );
+        }
+        assert_eq!(
+            resolve_exact_routing_image_token_id(model_id, dir.path()),
+            None
+        );
+        assert_eq!(
+            DmmNemotronVideo::try_new(dir.path(), Arc::new(NemotronVideoTokenizer), 0.0)
+                .err()
+                .unwrap()
+                .to_string(),
+            "mm-routing: config.json does not resolve to a Nemotron Nano Omni processor"
         );
     }
 

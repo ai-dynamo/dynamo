@@ -72,7 +72,7 @@ use tracing::{self, Instrument};
 use crate::media::MediaFetcherPolicy;
 use crate::media::{MediaLoader, max_data_url_bytes};
 #[cfg(feature = "mm-routing")]
-use crate::mm_routing::dmm::ImagePart;
+use crate::mm_routing::dmm::ExpandedImages;
 use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
 use dynamo_frontend_protocols::worker::lora::RuntimeLoraHints;
 use dynamo_frontend_protocols::worker::preprocessor::{
@@ -1242,22 +1242,22 @@ fn routing_image_dimension_policy(
     }
 }
 
-/// Each image's routing expansion. A failure only skips MM routing; the
-/// request still runs.
+/// `token_ids` with each image's routing expansion in place. A failure only
+/// skips MM routing; the request still runs.
 #[cfg(feature = "mm-routing")]
-fn routing_image_parts(
+fn routing_image_expansion(
     tokenizer: &dyn Tokenizer,
     counter: &mm_routing::image::ImageRoutingProcessor,
     token_ids: &[TokenIdType],
     images: &[MmImageEntry],
     max_model_len: usize,
-) -> Option<Vec<Vec<ImagePart>>> {
+) -> Option<ExpandedImages> {
     let dimensions: Vec<_> = images
         .iter()
         .map(|image| (image.width, image.height))
         .collect();
     counter
-        .image_parts(token_ids, &dimensions, max_model_len, tokenizer)
+        .expand_images(token_ids, &dimensions, max_model_len, tokenizer)
         .inspect_err(|error| {
             tracing::warn!(
                 target: "mm_routing",
@@ -1267,16 +1267,6 @@ fn routing_image_parts(
             );
         })
         .ok()
-}
-
-#[cfg(feature = "mm-routing")]
-fn append_image_parts(expanded: &mut Vec<TokenIdType>, parts: &[ImagePart], fill: TokenIdType) {
-    for part in parts {
-        match part {
-            ImagePart::Tokens(ids) => expanded.extend_from_slice(ids),
-            ImagePart::Features(n) => expanded.extend(std::iter::repeat_n(fill, *n)),
-        }
-    }
 }
 
 /// Build the request-side hash representation that mirrors vLLM's event
@@ -1435,39 +1425,26 @@ fn apply_tracked_mm_replacements(
 
     Ok((routing_tokens, expanded_prompt_len, block_mm_infos))
 }
-/// Construct the unpadded routing sequence: each image placeholder becomes
-/// its parts, with the image's pad value in the feature positions.
+/// Construct the unpadded routing sequence: the BOS id, then the expanded
+/// prompt with each image's pad value written over its feature positions.
 #[cfg(feature = "mm-routing")]
 fn expand_mm_routing_tokens(
     routing_prepend_bos: Option<TokenIdType>,
-    placeholders: &[usize],
     mm_image_entries: &[MmImageEntry],
-    image_parts: &[Vec<ImagePart>],
-    token_ids: &[TokenIdType],
+    expansion: &ExpandedImages,
 ) -> Vec<TokenIdType> {
-    debug_assert_eq!(mm_image_entries.len(), image_parts.len());
-    let image_tokens: usize = image_parts
-        .iter()
-        .flatten()
-        .map(|part| match part {
-            ImagePart::Tokens(ids) => ids.len(),
-            ImagePart::Features(n) => *n,
-        })
-        .sum();
-    let mut expanded = Vec::with_capacity(
-        usize::from(routing_prepend_bos.is_some()) + token_ids.len() - placeholders.len()
-            + image_tokens,
-    );
+    debug_assert_eq!(mm_image_entries.len(), expansion.feature_ranges.len());
+    // The feature ranges index the expanded prompt, which the BOS id shifts.
+    let shift = usize::from(routing_prepend_bos.is_some());
+    let mut expanded = Vec::with_capacity(shift + expansion.tokens.len());
     expanded.extend(routing_prepend_bos);
-    let mut text_start = 0;
-    for ((&placeholder, image), parts) in placeholders.iter().zip(mm_image_entries).zip(image_parts)
-    {
-        expanded.extend_from_slice(&token_ids[text_start..placeholder]);
+    expanded.extend_from_slice(&expansion.tokens);
+    for (image, ranges) in mm_image_entries.iter().zip(&expansion.feature_ranges) {
         let fill = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(image.mm_hash);
-        append_image_parts(&mut expanded, parts, fill);
-        text_start = placeholder + 1;
+        for range in ranges {
+            expanded[shift + range.start..shift + range.end].fill(fill);
+        }
     }
-    expanded.extend_from_slice(&token_ids[text_start..]);
     expanded
 }
 
@@ -1490,16 +1467,14 @@ impl ImageRoutingInputs<'_> {
         token_ids: &[TokenIdType],
     ) -> Option<(Vec<TokenIdType>, usize)> {
         let image_token_id = self.image_token_id;
-        let placeholders: Vec<usize> = token_ids
+        let placeholder_count = token_ids
             .iter()
-            .enumerate()
-            .filter(|&(_, &token_id)| token_id == image_token_id)
-            .map(|(index, _)| index)
-            .collect();
-        if placeholders.len() != images.len() {
+            .filter(|&&token_id| token_id == image_token_id)
+            .count();
+        if placeholder_count != images.len() {
             tracing::warn!(
                 target: "mm_routing",
-                placeholder_count = placeholders.len(),
+                placeholder_count,
                 image_count = images.len(),
                 routing_image_token_id = image_token_id,
                 "placeholder token count in tokenized prompt does not match image count; \
@@ -1507,7 +1482,7 @@ impl ImageRoutingInputs<'_> {
             );
             return None;
         }
-        let image_parts = routing_image_parts(
+        let expansion = routing_image_expansion(
             self.tokenizer,
             self.counter,
             token_ids,
@@ -1515,24 +1490,10 @@ impl ImageRoutingInputs<'_> {
             self.context_length,
         )?;
         // Adjacent feature runs form one image run in vLLM's KV events.
-        if placeholders
-            .windows(2)
-            .zip(image_parts.windows(2))
-            .any(|(at, parts)| {
-                at[1] == at[0] + 1
-                    && matches!(parts[0].last(), Some(ImagePart::Features(_)))
-                    && matches!(parts[1].first(), Some(ImagePart::Features(_)))
-            })
-        {
+        if expansion.merges_feature_runs {
             return None;
         }
-        let expanded = expand_mm_routing_tokens(
-            self.prepend_bos,
-            &placeholders,
-            images,
-            &image_parts,
-            token_ids,
-        );
+        let expanded = expand_mm_routing_tokens(self.prepend_bos, images, &expansion);
         let expanded_prompt_len = expanded.len();
         Some((expanded, expanded_prompt_len))
     }
@@ -4981,29 +4942,28 @@ impl OpenAIPreprocessor {
             }
             // The image layout plans no video placeholder, so the images are
             // laid out on their own placeholders.
-            let mut image_parts = if images.is_empty() {
-                Vec::new()
+            let image_expansion = if images.is_empty() {
+                None
             } else {
-                routing_image_parts(
+                Some(routing_image_expansion(
                     self.tokenizer.as_ref(),
                     self.image_token_counter.as_ref()?,
                     &vec![image_token_id?; images.len()],
                     &images,
                     self.context_length as usize,
-                )?
-            }
-            .into_iter();
+                )?)
+            };
+            let mut next_image = 0;
             for entry in entries {
                 let replacement = match entry {
                     MmRoutingEntry::Image { mm_hash, .. } => {
-                        let parts = image_parts.next().expect("one layout per image");
+                        let expansion = image_expansion.as_ref().expect("one layout per image");
                         let image_token_id =
                             image_token_id.expect("image token requirement checked above");
                         let fill = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(*mm_hash);
-                        let mut routing_tokens = Vec::new();
-                        append_image_parts(&mut routing_tokens, &parts, fill);
-                        let mut worker_tokens = Vec::new();
-                        append_image_parts(&mut worker_tokens, &parts, image_token_id);
+                        let routing_tokens = expansion.image_tokens(next_image, fill);
+                        let worker_tokens = expansion.image_tokens(next_image, image_token_id);
+                        next_image += 1;
                         TrackedMmRoutingReplacement {
                             mm_hash: *mm_hash,
                             target_tokens: vec![image_token_id],
@@ -14510,7 +14470,7 @@ mod tests {
 
     #[cfg(feature = "mm-routing")]
     #[test]
-    fn kimi_k3_routing_parts_include_dimensions_and_structural_tokens() {
+    fn kimi_k3_routing_expansion_includes_dimensions_and_structural_tokens() {
         let model_dir = mm_routing::dmm::tests::kimi_k3_model_dir("kimi_k3");
         let counter = mm_routing::image::ImageRoutingProcessor::try_new(
             "/models/internal-checkpoint",
@@ -14521,8 +14481,8 @@ mod tests {
         header.extend("image 320x240".bytes().map(|byte| 1000 + u32::from(byte)));
         header.push(163603);
 
-        let parts = counter
-            .image_parts(
+        let expansion = counter
+            .expand_images(
                 &[7, 163605, 8],
                 &[(320, 240)],
                 4096,
@@ -14530,19 +14490,30 @@ mod tests {
             )
             .unwrap();
 
+        // The header, 108 feature positions, then <|media_end|>.
+        let features = 1 + header.len()..1 + header.len() + 108;
+        let span = 1..features.end + 1;
+        let mut tokens = vec![7];
+        tokens.extend(header);
+        tokens.extend(std::iter::repeat_n(163605, 108));
+        tokens.extend([163604, 8]);
         assert_eq!(
-            parts,
-            [vec![
-                ImagePart::Tokens(header),
-                ImagePart::Features(108),
-                ImagePart::Tokens(vec![163604]),
-            ]]
+            expansion,
+            ExpandedImages {
+                spans: vec![span],
+                feature_ranges: vec![vec![features]],
+                merges_feature_runs: false,
+                tokens,
+            }
         );
     }
 
+    /// `expand_mm_routing_tokens` only fills: `dynamo-multimodal` has already
+    /// placed each image's expansion. It writes each image's pad value over
+    /// that image's feature ranges, which the BOS id shifts by one.
     #[cfg(feature = "mm-routing")]
     #[test]
-    fn image_expansion_applies_placeholders_in_request_order() {
+    fn routing_tokens_fill_each_image_feature_range_after_the_bos() {
         let images = [
             MmImageEntry {
                 mm_hash: 0x1234,
@@ -14558,13 +14529,14 @@ mod tests {
         let first_fill = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(images[0].mm_hash);
         let second_fill = dynamo_kv_hashing::multimodal::pad_value_for_mm_hash(images[1].mm_hash);
 
-        let expanded = expand_mm_routing_tokens(
-            Some(1),
-            &[1, 3],
-            &images,
-            &[vec![ImagePart::Features(2)], vec![ImagePart::Features(3)]],
-            &[7, 10, 8, 10, 9],
-        );
+        // [7, 10, 8, 10, 9] with the placeholder 10 expanded to 2 and 3 features.
+        let expansion = ExpandedImages {
+            tokens: vec![7, 10, 10, 8, 10, 10, 10, 9],
+            spans: vec![1..3, 4..7],
+            feature_ranges: vec![vec![1..3], vec![4..7]],
+            merges_feature_runs: false,
+        };
+        let expanded = expand_mm_routing_tokens(Some(1), &images, &expansion);
 
         assert_eq!(
             expanded,
