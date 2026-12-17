@@ -70,7 +70,7 @@ use dynamo_generate_format::{
     Bound, ClientError, ClientRequest, GenerateExchange, GenerateFormat, Opened,
 };
 use dynamo_model_card::media_config::MediaFetcher;
-use dynamo_preprocessor::media::{MediaFetcherPolicy, max_data_url_bytes};
+use dynamo_preprocessor::media::{check_media_url, max_data_url_bytes};
 
 /// Shared with the SGLang contract test.
 pub(super) const RULES_JSON: &str = include_str!("merge_rules.json");
@@ -220,6 +220,7 @@ fn take_encoder_media(
             )));
         }
     }
+    // `DYN_MM_ALLOW_INTERNAL` and `DYN_MM_ALLOW_REMOTE_URLS`, read for each request.
     let policy = MediaFetcher::from_env();
     let max_data_url = max_data_url_bytes();
     let mut media = MultimodalDataMap::new();
@@ -258,9 +259,7 @@ fn take_encoder_media(
                         "{field} exceeds DYN_MM_MAX_DATA_URL_MB"
                     )));
                 }
-                policy
-                    .check_if_url_allowed(&url)
-                    .map_err(|err| ClientError::new(err.to_string()))?;
+                check_media_url(&policy, &url).map_err(|err| ClientError::new(err.to_string()))?;
                 items.push(MultimodalData::Url(url));
             }
         }
