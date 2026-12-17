@@ -70,7 +70,6 @@ const (
 	reasonWithdrawn          = "Withdrawn"
 	reasonServiceNotOwned    = "ServiceNotOwned"
 	reasonInvalidServiceName = "InvalidServiceName"
-	reasonServiceNameTooLong = "ServiceNameTooLong"
 	reasonNoFrontend         = "NoFrontend"
 	reasonClusterIDMismatch  = "ClusterIDMismatch"
 	reasonExportFailed       = "ExportFailed"
@@ -303,11 +302,11 @@ func (r *reconciler) setExported(
 	return nil
 }
 
-// unexportedService is a pool Service that the operator does not export.
+// unexportedService is a pool Service that the operator does not export, since
+// no Service can have its name.
 type unexportedService struct {
-	name    string
-	problem multicluster.NameProblem
-	detail  string
+	name   string
+	detail string
 }
 
 // convergeExports exports each Service of the pool whose name the operator
@@ -332,8 +331,8 @@ func (r *reconciler) convergeExports(
 	var notControlled []string
 	keep := map[string]bool{}
 	for _, name := range multicluster.ServiceNames(dgd) {
-		if problem, detail := multicluster.CheckServiceName(name); problem != multicluster.NameExportable {
-			unexported = append(unexported, unexportedService{name: name, problem: problem, detail: detail})
+		if err := multicluster.CheckServiceName(name); err != nil {
+			unexported = append(unexported, unexportedService{name: name, detail: err.Error()})
 			continue
 		}
 		found, exportable, err := r.resolvePoolService(ctx, relay, dgd, name)
@@ -567,13 +566,9 @@ func (r *reconciler) exportProblems(
 		problems = append(problems, exportProblem{reason: reasonServiceNotOwned, message: fmt.Sprintf(
 			"The Relay does not control %s, so it is not exported", serviceList(notControlled))})
 	}
-	if names, detail := unexportedNames(unexported, multicluster.NameInvalid); len(names) > 0 {
+	if len(unexported) > 0 {
 		problems = append(problems, exportProblem{reason: reasonInvalidServiceName, related: dgd, message: fmt.Sprintf(
-			"No Service can be named %s, so it is not exported: %s", strings.Join(names, ", "), detail)})
-	}
-	if names, detail := unexportedNames(unexported, multicluster.NameTooLong); len(names) > 0 {
-		problems = append(problems, exportProblem{reason: reasonServiceNameTooLong, related: dgd, message: fmt.Sprintf(
-			"%s, so %s is not exported; shorten the DGD or component name", detail, strings.Join(names, ", "))})
+			"No Service can be named %s, so it is not exported: %s", unexportedNames(unexported), unexported[0].detail)})
 	}
 	if len(multicluster.FrontendServiceNames(dgd)) == 0 {
 		problems = append(problems, exportProblem{reason: reasonNoFrontend, related: dgd, message: fmt.Sprintf(
@@ -625,21 +620,13 @@ func truncate(s string, limit int) string {
 	return s[:end]
 }
 
-// unexportedNames returns the names of the services with problem, and the first
-// one's detail.
-func unexportedNames(services []unexportedService, problem multicluster.NameProblem) ([]string, string) {
-	var names []string
-	detail := ""
+// unexportedNames lists the names of services, separated by commas.
+func unexportedNames(services []unexportedService) string {
+	names := make([]string, 0, len(services))
 	for _, service := range services {
-		if service.problem != problem {
-			continue
-		}
-		if len(names) == 0 {
-			detail = service.detail
-		}
 		names = append(names, service.name)
 	}
-	return names, detail
+	return strings.Join(names, ", ")
 }
 
 // mapServiceExportToRelays requeues the Relay that controls the export, and each

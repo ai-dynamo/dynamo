@@ -215,8 +215,7 @@ struct Args {
         required_if_eq_any = MCS_VALUES
     )]
     router_namespace: Option<String>,
-    /// The Global Router Service, exported through MCS. At most 55
-    /// characters, so that every MCS implementation can import it.
+    /// The Global Router Service, exported through MCS.
     #[arg(
         long,
         value_parser = NonEmptyStringValueParser::new(),
@@ -485,16 +484,6 @@ where
             format!("--cluster-region gives cluster {repeated} twice"),
         ));
     }
-    // Not every MCS implementation imports a Service with a longer name, and
-    // a router list without replicas leaves PoolRelays nowhere to connect.
-    if parsed.pool_discovery.is_mcs()
-        && let Some(Err(error)) = router_service(&parsed).map(|router| router.check())
-    {
-        return Err(command.error(
-            ErrorKind::ValueValidation,
-            format!("check --router-service: {error}"),
-        ));
-    }
     // A Service name must not match both suffixes.
     if parsed.pool_discovery.is_mcs()
         && let Err(error) = frontend_service(&parsed).check(&parsed.pool_service_suffix)
@@ -686,7 +675,7 @@ async fn mcs_backend(args: &Args) -> Result<PoolDiscoveryBackend> {
         regions,
     )
     .context("check --frontend-service-suffix and --pool-service-suffix")?;
-    let routers = McsReplicaDirectory::new(client, &router).context("check --router-service")?;
+    let routers = McsReplicaDirectory::new(client, &router);
     Ok(PoolDiscoveryBackend {
         pools: Arc::new(pools),
         routers: Arc::new(routers),
@@ -738,8 +727,6 @@ fn cancel_on_signal(shutdown: CancellationToken) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use dynamo_global_discovery_service::backends::kubernetes::MAX_SERVICE_NAME;
-
     use super::*;
 
     #[test]
@@ -1153,30 +1140,6 @@ mod tests {
             args[at + 1] = "";
             let error = parse_args(args).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidValue, "{flag}: {error}");
-        }
-    }
-
-    #[test]
-    fn a_router_service_that_not_every_implementation_imports_is_refused() {
-        let longest = "r".repeat(MAX_SERVICE_NAME);
-        let longer = "r".repeat(MAX_SERVICE_NAME + 1);
-        for mode in ["mcs", "karmada"] {
-            let parsed = |name: &str| {
-                let mut args = mcs(&[]);
-                let at = args.iter().position(|arg| *arg == "mcs").unwrap();
-                args[at] = mode;
-                let at = args
-                    .iter()
-                    .position(|arg| *arg == "--router-service")
-                    .unwrap();
-                args[at + 1] = name;
-                parse_args(args)
-            };
-            assert!(parsed(&longest).is_ok(), "{mode}");
-            let error = parsed(&longer).unwrap_err();
-            assert_eq!(error.kind(), ErrorKind::ValueValidation, "{mode}: {error}");
-            let reason = format!("check --router-service: the Service name {longer:?} has 56");
-            assert!(error.to_string().contains(&reason), "{mode}: {error}");
         }
     }
 

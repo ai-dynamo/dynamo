@@ -10,6 +10,7 @@ package multicluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -54,12 +55,6 @@ const (
 	// poolRelayServiceSuffix names a pool's PoolRelay Service, as the Global
 	// Discovery Service expects by default.
 	poolRelayServiceSuffix = "-pool-relay"
-
-	// maxServiceNameLength is the longest Service name that the operator exports.
-	// Some MCS implementations import a Service under derived-<name>, which must
-	// fit in a 63-character label value, so the limit holds for every
-	// implementation.
-	maxServiceNameLength = 55
 )
 
 // PoolRelayServiceName returns the name of the PoolRelay Service of the DGD named
@@ -100,29 +95,15 @@ func ServiceNames(dgd *v1beta1.DynamoGraphDeployment) []string {
 	return names
 }
 
-// NameProblem is why a Service name cannot be exported.
-type NameProblem int
-
-const (
-	// NameExportable means that the operator exports a Service of the name.
-	NameExportable NameProblem = iota
-	// NameInvalid means that no Service can have the name.
-	NameInvalid
-	// NameTooLong means that the name is longer than some MCS implementations import.
-	NameTooLong
-)
-
-// CheckServiceName returns whether the operator exports a Service named name, and
-// describes the problem when it does not.
-func CheckServiceName(name string) (NameProblem, string) {
+// CheckServiceName returns an error that says why no Service can be named name,
+// or nil when one can, and the operator then exports it. The operator applies no
+// MCS implementation's own limit: such limits are documented with the
+// implementation.
+func CheckServiceName(name string) error {
 	if problems := validation.IsDNS1035Label(name); len(problems) > 0 {
-		return NameInvalid, strings.Join(problems, "; ")
+		return errors.New(strings.Join(problems, "; "))
 	}
-	if len(name) > maxServiceNameLength {
-		return NameTooLong, fmt.Sprintf("Some MCS implementations import no Service name longer than %d characters",
-			maxServiceNameLength)
-	}
-	return NameExportable, ""
+	return nil
 }
 
 // NewServiceExport returns an empty ServiceExport at version, to watch exports or

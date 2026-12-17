@@ -26,7 +26,7 @@ use url::Url;
 use super::cache::{
     Change, SliceDirectory, SliceIndex, SliceKey, http_url, ready_endpoints, tcp_port,
 };
-use super::mcs::{self, ClusterlessImports, Import, MAX_SERVICE_NAME};
+use super::mcs::{self, ClusterlessImports, Import};
 
 /// A Service exported through MCS, such as the Global Router's. It need not
 /// be headless: imported slices list every pod, and readers use slices, not
@@ -38,22 +38,6 @@ pub struct ExportedService {
     /// The named port its replicas are reached on, for example the router's
     /// state stream.
     pub port_name: String,
-}
-
-impl ExportedService {
-    /// Every MCS implementation can import the Service: its name has at most
-    /// [`MAX_SERVICE_NAME`] characters.
-    pub fn check(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.name.len() <= MAX_SERVICE_NAME,
-            "the Service name {:?} has {} characters, and a Service exported through MCS may have \
-             at most {MAX_SERVICE_NAME}: some implementations import it as derived-<name>, which \
-             must fit in 63",
-            self.name,
-            self.name.len(),
-        );
-        Ok(())
-    }
 }
 
 /// Ready replicas of a Service, named `<cluster>/<pod>`, or
@@ -72,9 +56,7 @@ impl McsReplicaDirectory {
     /// The Service's own slices and its imported slices in the cluster that
     /// `client` reaches. The client's connect and read timeouts should add up
     /// to under 90 s, so a server that stops answering shows up as failures.
-    /// Fails for a Service that not every MCS implementation can import.
-    pub fn new(client: Client, service: &ExportedService) -> anyhow::Result<Self> {
-        service.check()?;
+    pub fn new(client: Client, service: &ExportedService) -> Self {
         let slices = Api::namespaced(client, &service.namespace);
         let wanted = format!("router Service {}/{}", service.namespace, service.name);
         let naming = |source| ReplicaNaming {
@@ -82,7 +64,7 @@ impl McsReplicaDirectory {
             port_name: service.port_name.clone(),
             source,
         };
-        Ok(Self {
+        Self {
             imported: SliceDirectory::new(
                 slices.clone(),
                 mcs::imported_selector(),
@@ -96,7 +78,7 @@ impl McsReplicaDirectory {
                 naming(SliceSource::Local),
             ),
             cluster: Arc::default(),
-        })
+        }
     }
 }
 
@@ -626,7 +608,7 @@ mod tests {
         // The fake API answers only the directory's two selectors, with the
         // slices that each matches, as the API server would.
         let (client, requests) = fake_api::serve_selected(&slices, selectors()).await;
-        let routers = McsReplicaDirectory::new(client, &router_service(ROUTER.to_owned())).unwrap();
+        let routers = McsReplicaDirectory::new(client, &router_service(ROUTER.to_owned()));
         let expected = [
             (
                 "ohio/global-router-0".to_owned(),
@@ -701,7 +683,7 @@ mod tests {
             ),
         ];
         let (client, _) = fake_api::serve_selected(&slices, selectors()).await;
-        let routers = McsReplicaDirectory::new(client, &router_service(ROUTER.to_owned())).unwrap();
+        let routers = McsReplicaDirectory::new(client, &router_service(ROUTER.to_owned()));
         // The replacement is listed, under the name of this cluster's import of
         // global-router-0, and the replaced router is not.
         let expected = [
@@ -916,18 +898,6 @@ mod tests {
         // Either list ending ends the merged one.
         drop(local_events);
         assert!(matches!(watch.next().now_or_never(), Some(None)));
-    }
-
-    #[tokio::test]
-    async fn a_router_service_that_not_every_implementation_imports_is_refused() {
-        // Never asked: the directory lists nothing until first used.
-        let client =
-            Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap())).unwrap();
-        let longest = router_service("r".repeat(MAX_SERVICE_NAME));
-        assert!(McsReplicaDirectory::new(client.clone(), &longest).is_ok());
-        let longer = router_service("r".repeat(MAX_SERVICE_NAME + 1));
-        let error = McsReplicaDirectory::new(client, &longer).unwrap_err();
-        assert!(error.to_string().contains("at most 55"), "{error}");
     }
 
     /// A Karmada-imported slice of the router Service from `cluster`, with

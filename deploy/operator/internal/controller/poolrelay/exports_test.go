@@ -234,10 +234,8 @@ func countReasons(recorded []string, reason string) int {
 }
 
 func TestReconcileExports(t *testing.T) {
-	// <name>-pool-relay is 56 characters, one more than some MCS implementations
-	// import; <name>-frontend is 54. <limit>-pool-relay is 55.
-	longName := strings.Repeat("a", 45)
-	limit := strings.Repeat("a", 44)
+	// <longest>-pool-relay is 63 characters, as long as a Service name gets.
+	longest := strings.Repeat("a", 52)
 
 	for _, tc := range []struct {
 		name        string
@@ -315,26 +313,11 @@ func TestReconcileExports(t *testing.T) {
 			wantCondition:  reasonExported,
 		},
 		{
-			name:    "a Service name longer than some MCS implementations import is not exported",
-			dgdName: longName, frontends: []string{"Frontend"},
-			wantOwned:     []string{longName + "-frontend"},
-			wantReasons:   []string{"CreateServiceExport", reasonServiceNameTooLong},
-			wantCondition: reasonServiceNameTooLong,
-		},
-		{
-			name:    "a Service name of 55 characters is exported",
-			dgdName: limit, frontends: []string{"Frontend"},
-			wantOwned:     []string{limit + "-pool-relay", limit + "-frontend"},
+			name:    "a Service name of 63 characters is exported",
+			dgdName: longest, frontends: []string{"Frontend"},
+			wantOwned:     []string{longest + "-pool-relay", longest + "-frontend"},
 			wantReasons:   []string{"CreateServiceExport", "CreateServiceExport"},
 			wantCondition: reasonExported,
-		},
-		{
-			name:    "the Relay withdraws its export of a Service name longer than some MCS implementations import",
-			dgdName: longName, frontends: []string{"Frontend"},
-			ownedBefore:   []string{longName + "-pool-relay", longName + "-frontend"},
-			wantOwned:     []string{longName + "-frontend"},
-			wantReasons:   []string{"DeleteServiceExport", reasonServiceNameTooLong},
-			wantCondition: reasonServiceNameTooLong,
 		},
 		{
 			name:    "a PoolRelay Service that the Relay does not control is not exported",
@@ -1934,10 +1917,4 @@ func TestPoolExportEventsNameTheirObjects(t *testing.T) {
 		"NoFrontend DynamoGraphDeployment/green",
 		"ClusterIDMismatch ClusterProperty/"+multicluster.ClusterIDProperty,
 	))
-
-	t.Log("A Service name longer than some MCS implementations import names the DGD too")
-	recorder.recorded = nil
-	long := newExportTestDGD(strings.Repeat("a", 45), "Frontend")
-	g.Expect(r.reconcileExports(ctx, relay, long)).To(gomega.Succeed())
-	g.Expect(recorder.recorded).To(gomega.ContainElement("ServiceNameTooLong DynamoGraphDeployment/" + long.Name))
 }

@@ -241,8 +241,9 @@ Multi-Cluster Services (MCS) implementation, and `None` exports nothing. The ope
 still exports each relay that leaves `spec.export` unset, and the operator logs a deprecation
 message when it starts. Both values now behave the same:
 
-- The operator exports no Service whose name is longer than 55 characters. With `mcs`, earlier
-  operators exported names of up to 63 characters.
+- The operator exports Service names of up to 63 characters. With `karmada`, earlier operators
+  exported none longer than 55 characters, which Karmada cannot import, and reported
+  `ServiceNameTooLong` instead.
 - The operator checks each relay's `clusterId` against the cluster's ID in its ClusterSet wherever
   the cluster serves the About API. Earlier operators checked it only with `mcs`.
 - The operator writes ServiceExports at `v1beta1` where the cluster serves that version, and
@@ -254,32 +255,24 @@ maintained, until the relays were deleted.
 
 **Affected:**
 
-- With `mcs`, a pool Service whose name has 56 to 63 characters: `<dgd>-pool-relay` for a DGD name
-  of 45 to 52 characters, or a frontend component's `<dgd>-<component name>`. The operator
-  withdraws its export, and the relay's `Exported` condition reports `ServiceNameTooLong`.
+- With `karmada`, a pool Service whose name has 56 to 63 characters: `<dgd>-pool-relay` for a DGD
+  name of 45 to 52 characters, or a frontend component's `<dgd>-<component name>`. The operator
+  now exports it, and the relay's `Exported` condition no longer reports `ServiceNameTooLong`.
+  Karmada still does not import it, and reports that only on its control plane, as
+  [A Pool Is Missing with Karmada](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/kubernetes/kv-aware-routing/pool-relay.md#a-pool-is-missing-with-karmada)
+  describes.
 - With `karmada`, in a cluster that serves the About API, a relay whose `clusterId` differs from the
   cluster's ID in its ClusterSet. Its `Exported` condition reports `ClusterIDMismatch`, and a
   Warning event says so; its exports stay.
 - Exports that an earlier operator left in place after the setting was cleared, of relays that
   leave `spec.export` unset. The operator withdraws them when it starts.
 
-**Action:** Before upgrading, list the exports of Service names longer than 55 characters:
-
-```bash
-kubectl get serviceexports.multicluster.x-k8s.io -A --no-headers \
-  -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name | awk 'length($2) > 55'
-```
-
-To keep such a Service exported, give its DGD or frontend component a shorter name. A DGD cannot be
-renamed, and renaming a component replaces its Pods. To keep the pool available, create a DGD under
-the shorter name, with its relay, and move traffic to it before you delete the old DGD.
-
-With `karmada`, keep `clusterId` the member cluster's name, under which the Global Discovery Service
-lists the pool. There, `ClusterIDMismatch` stops no routing. It matters where another MCS
-implementation also imports the pool: the Global Discovery Service then lists the pool a second
-time, under the cluster's ID, and that listing gets no requests. To clear the condition, give the
-member the cluster's ID as its name and as `clusterId`. Karmada cannot rename a member, so remove the
-cluster from Karmada and join it again under that name.
+**Action:** With `karmada`, keep `clusterId` the member cluster's name, under which the Global
+Discovery Service lists the pool. There, `ClusterIDMismatch` stops no routing. It matters where
+another MCS implementation also imports the pool: the Global Discovery Service then lists the pool a
+second time, under the cluster's ID, and that listing gets no requests. To clear the condition, give
+the member the cluster's ID as its name and as `clusterId`. Karmada cannot rename a member, so
+remove the cluster from Karmada and join it again under that name.
 
 To keep the exports that an earlier operator left in place after the setting was cleared, set
 `mcsImplementation` again before upgrading. Earlier CRDs have no `spec.export`, so set that field

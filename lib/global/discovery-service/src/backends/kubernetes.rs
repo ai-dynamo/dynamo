@@ -17,5 +17,4 @@ mod regions;
 
 pub use endpoints::{ExportedService, McsReplicaDirectory};
 pub use hub::{FrontendService, McsPoolDirectory};
-pub use mcs::MAX_SERVICE_NAME;
 pub use regions::ClusterRegions;

@@ -65,11 +65,6 @@ pub fn local_selector(service: &str) -> Selector {
     ])
 }
 
-/// The longest Service name that every MCS implementation can import. Some
-/// import a Service as `derived-<name>`, which must fit a 63-character label
-/// value.
-pub const MAX_SERVICE_NAME: usize = 55;
-
 /// The Service an imported slice belongs to, and the cluster it came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Import<'a> {
@@ -155,7 +150,7 @@ pub mod karmada {
 
     use k8s_openapi::api::discovery::v1::EndpointSlice;
 
-    use super::{Import, KUBERNETES_SERVICE_NAME_LABEL, MANAGED_BY_LABEL, MAX_SERVICE_NAME};
+    use super::{Import, KUBERNETES_SERVICE_NAME_LABEL, MANAGED_BY_LABEL};
 
     /// The `endpointslice.kubernetes.io/managed-by` value on the slices that
     /// Karmada imports.
@@ -167,9 +162,6 @@ pub mod karmada {
 
     /// Each imported slice is named `imported-<cluster>-<source slice>`.
     pub const IMPORTED_PREFIX: &str = "imported-";
-
-    // `derived-<service>` is a Service name and a label value.
-    const _: () = assert!(DERIVED_PREFIX.len() + MAX_SERVICE_NAME <= 63);
 
     /// A slice that Karmada manages, of a `derived-` Service.
     pub(super) fn import<'a>(

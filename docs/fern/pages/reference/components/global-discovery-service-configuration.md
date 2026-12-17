@@ -44,7 +44,7 @@ its default is never refused.
 | `--frontend-service-suffix <suffix>` | `-frontend` | Each frontend Service is named `<DGD name><suffix>`. Must not be empty or overlap the Pool Relay suffix. |
 | `--frontend-port-name <name>` | `http` | The frontend Service's named port for HTTP. Must not be empty. |
 | `--router-namespace <ns>` | Required | Namespace of the Global Router Service. |
-| `--router-service <name>` | Required | The Global Router Service, exported through MCS. At most 55 characters, the longest name that every MCS implementation imports. |
+| `--router-service <name>` | Required | The Global Router Service, exported through MCS. With Karmada, at most 55 characters: see [How This Mode Lists Pools](#how-this-mode-lists-pools). |
 | `--router-port-name <name>` | Required | The router Service's named port for state streams. |
 | `--cluster-region <cluster>=<region>` | None | A pool cluster's region, by the cluster's name in MCS, for a cluster whose imported slices give no region. The region has the format of a Kubernetes label value: 1 to 63 letters, digits, `-`, `_` or `.`, starting and ending with a letter or digit. Repeat for each cluster; each cluster once. |
 
@@ -129,9 +129,14 @@ two do, as while moving from one implementation to another, the service reads bo
 they name differently has its pools and router replicas listed twice, once under each name. The
 router replicas in the service's own cluster are the exception: it lists them once, under the name
 that sorts first of those their imports have.
-Some implementations, such as Karmada, import a Service as `derived-<name>`, which must fit a
-63-character label value, so an exported Service name has at most 55 characters: DGD names up to 44
-with the default `-pool-relay` suffix.
+Karmada imports a Service as `derived-<name>`, which must fit a 63-character label value, so it
+imports no Service whose name is longer than 55 characters: with the default `-pool-relay` suffix,
+DGD names up to 44, and a `--router-service` of up to 55. The operator and this service apply no
+implementation's own limit, so a longer name is exported and accepted, and Karmada does not import
+it. The service then lists no such pool, and for the router Service it logs that the EndpointSlices
+list nothing.
+[A Pool Is Missing with Karmada](../../kubernetes/kv-aware-routing/pool-relay.md#a-pool-is-missing-with-karmada)
+shows where Karmada reports the error.
 
 The service sees only what MCS imports into the cluster it reads. With Karmada, reading a member
 cluster, each pool's Pool Relay and frontend Services and the router Service need a `ServiceImport`
@@ -206,8 +211,7 @@ The `--dynamodb-*` flags and `--lease-skew-secs` apply only with `--registration
 
 Upgrade as [the next section](#upgrade-from-a-version-whose-registrations-named-a-model) describes.
 Its step 2 gives `--cluster-region` for each member cluster, since Karmada labels no slice with a
-region. Add the flag in the same change as the new image: Dynamo 1.8.0 does not take it. With `mcs`,
-the service now refuses a `--router-service` longer than 55 characters, as it did with `karmada`.
+region. Add the flag in the same change as the new image: Dynamo 1.8.0 does not take it.
 
 To roll back to Dynamo 1.8.0, follow the reverse order at the end of the next section. For the Global
 Discovery Service, set `--pool-discovery karmada` again before you change the image: 1.8.0's `mcs`
@@ -226,9 +230,6 @@ deployment.
 2. Upgrade the Global Discovery Service. The steps for `mcs` apply to the deprecated `karmada` too.
    - With `mcs`, first remove every flag listed above under the `registrations` and
      `dynamodb` headings: these now stop the service at startup.
-   - With `mcs`, `--router-service` may have at most 55 characters, as with `karmada` before: a longer
-     name now stops the service at startup. Give such a router Service a shorter name and export it
-     first.
    - With `mcs`, the service now reads both naming schemes: the slices that Karmada imports, and
      those with the standard labels. 1.8.0 read only the standard ones with `mcs`, and only Karmada's
      with `karmada`. Where Karmada and another implementation import the same Services into the

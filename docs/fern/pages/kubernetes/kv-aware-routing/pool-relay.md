@@ -511,10 +511,12 @@ exported once it does. It finds a frontend's Service by its name alone, whicheve
 created it, so it also exports a Service of that name that someone else created in the DGD's
 namespace. It exports the PoolRelay Service only while the relay controls it.
 
-The operator exports no Service whose name is longer than 55 characters, with any implementation.
-Some implementations import a Service under the name `derived-<name>`, which must fit in a
-63-character label value. To export the PoolRelay Service, `<dgd>-pool-relay`, keep the DGD's name
-to 44 characters or fewer.
+The operator applies no implementation's own limit on Service names. Karmada imports a Service under
+the name `derived-<name>`, which must fit in a 63-character label value, so it imports no Service
+whose name is longer than 55 characters. With Karmada, keep the DGD's name to 44 characters or
+fewer, so that `<dgd>-pool-relay` fits, and each frontend Service's name to 55 characters or fewer.
+The operator still exports a longer name, but Karmada does not import it, and the relay's `Exported`
+condition cannot show that: see [A Pool Is Missing with Karmada](#a-pool-is-missing-with-karmada).
 
 The `DynamoPoolRelay` owns these exports, so deleting it deletes them. They follow the relay's own
 Service: the operator withdraws them whenever it withdraws that Service, for example when the DGD is
@@ -555,7 +557,6 @@ exports of a relay that does not ask for export, it removes the relay's `Exporte
 | `ServiceExportUnavailable` | The relay asks for export, but the cluster did not serve the `multicluster.x-k8s.io` `ServiceExport` API when the operator started. Install an MCS implementation, then restart the operator. |
 | `ServiceNotOwned` | A Service named `<dgd>-pool-relay` exists, but the relay does not control it, so it is not exported. |
 | `InvalidServiceName` | No Service can have a name that the pool needs, so that Service is not exported. For example, a frontend component's Service name, `<dgd>-<component name>`, is longer than 63 characters. |
-| `ServiceNameTooLong` | A Service name is longer than 55 characters, which some MCS implementations cannot import, so that Service is not exported. |
 | `NoFrontend` | The DGD has no frontend component, so the Global Router has nowhere to send the pool's requests. |
 | `ClusterIDMismatch` | The relay's `clusterId` differs from the cluster's ID in its ClusterSet. Where the MCS implementation lists the pool under that ID, Global Routers cannot match the relay's state stream to the pool, so the pool gets no requests. The operator watches the property, so creating, changing or deleting it checks every pool again. It skips the check when the cluster has no such property, or did not serve the About API when the operator started. |
 | `ExportFailed` | Listing, creating, repairing or deleting an export, reading one of the pool's Services, or reading the cluster's ID in its ClusterSet failed. The operator retries with backoff. |
@@ -624,6 +625,43 @@ tunnel, not the externally exposed mTLS path.
 | Listener unavailable | Check bind errors, pod logs, Service selectors, network connectivity, and whether a sidecar requires TLS. |
 | Client reports an oversized message | Raise client/proxy receive limits to match the Relay message limit. |
 | Resource exhaustion | Inspect the machine-readable error reason; distinguish admission limits from lag or snapshot progress timeout. |
+
+### A Pool Is Missing with Karmada
+
+With Karmada, a relay's `Exported` condition can be `True` while the Global Discovery Service does
+not list the pool in `GET /pools`. Karmada writes no status on `ServiceExport`s, so the operator
+cannot see whether Karmada imported them. Karmada reports its import errors on its control plane:
+its own API server and controllers, which run in the `karmada-system` namespace of the cluster that
+hosts Karmada. You reach that API server with Karmada's own kubeconfig, which `karmadactl init`
+writes to `/etc/karmada/karmada-apiserver.config`. Someone with access only to member clusters needs
+the Karmada administrator to run the checks below.
+
+**A Service name longer than 55 characters.** Karmada names the imported Service `derived-<name>`,
+which does not fit in 63 characters. Each time Karmada tries to create it, it records a
+`SyncDerivedServiceFailed` Warning event on the Service's `ServiceImport`, with a message that the
+name must be no more than 63 characters:
+
+```bash
+kubectl --kubeconfig /etc/karmada/karmada-apiserver.config -n <namespace> \
+  describe serviceimport <service>
+```
+
+A Service without a `ServiceImport`, as when the Global Discovery Service reads the control plane,
+gets no event, but Karmada's controller manager logs the error. Run this in the cluster that hosts
+Karmada:
+
+```bash
+kubectl -n karmada-system logs deploy/karmada-controller-manager | grep 'derived-<service>'
+```
+
+Give the Service a name of 55 characters or fewer. A DGD cannot be renamed, so create a DGD under a
+shorter name, with its relay, move traffic to it, then delete the old DGD. The router Service that
+`--router-service` names has the same limit; when Karmada cannot import it, the Global Discovery
+Service logs that the EndpointSlices list nothing for the router Service.
+
+**No `ServiceImport` in the cluster that the Global Discovery Service reads.** Karmada imports a
+Service only into the clusters that its `ServiceImport` is propagated to. See
+[How This Mode Lists Pools](../../reference/components/global-discovery-service-configuration.md#how-this-mode-lists-pools).
 
 ## Clean Up
 

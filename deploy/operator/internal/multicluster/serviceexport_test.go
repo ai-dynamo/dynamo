@@ -105,23 +105,24 @@ func TestCheckServiceName(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		service string
-		want    NameProblem
-		// wantDetail is part of the detail of a name that is not exported.
-		wantDetail string
+		// wantErr is part of the error for a name that no Service can have, and
+		// empty for a name that the operator exports.
+		wantErr string
 	}{
-		{name: "a Service name", service: "qwen-pool-relay", want: NameExportable},
-		{name: "a dot", service: "qwen3-0.6b-pool-relay", want: NameInvalid, wantDetail: "DNS-1035"},
-		{name: "a leading digit", service: "3b-frontend", want: NameInvalid, wantDetail: "DNS-1035"},
-		{name: "as long as every implementation imports", service: strings.Repeat("a", 55), want: NameExportable},
-		{name: "one character longer", service: strings.Repeat("a", 56), want: NameTooLong, wantDetail: "longer than 55 characters"},
-		{name: "as long as a Service name gets", service: strings.Repeat("a", 63), want: NameTooLong, wantDetail: "longer than 55 characters"},
-		{name: "longer than any Service name", service: strings.Repeat("a", 64), want: NameInvalid, wantDetail: "no more than 63"},
+		{name: "a Service name", service: "qwen-pool-relay"},
+		{name: "a dot", service: "qwen3-0.6b-pool-relay", wantErr: "DNS-1035"},
+		{name: "a leading digit", service: "3b-frontend", wantErr: "DNS-1035"},
+		{name: "as long as a Service name gets", service: strings.Repeat("a", 63)},
+		{name: "longer than any Service name", service: strings.Repeat("a", 64), wantErr: "no more than 63"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Log("Check whether the operator exports a Service of the name, whichever MCS implementation imports it")
-			got, detail := CheckServiceName(tc.service)
-			if got != tc.want || (got == NameExportable) != (detail == "") || !strings.Contains(detail, tc.wantDetail) {
-				t.Errorf("CheckServiceName(%q) = %v, %q, want %v with %q", tc.service, got, detail, tc.want, tc.wantDetail)
+			err := CheckServiceName(tc.service)
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Errorf("CheckServiceName(%q) = %v, want nil", tc.service, err)
+			case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Errorf("CheckServiceName(%q) = %v, want an error with %q", tc.service, err, tc.wantErr)
 			}
 		})
 	}
