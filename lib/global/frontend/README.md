@@ -36,10 +36,10 @@ answering 503 or the overload status, goes to another pool (see
 answers 503 if that pool could not be reached. A model whose pools are known
 but none is ready to take requests gets 503 with `Retry-After: 1` for as long
 as a Relay reports it not ready. While a pool that needs a Relay view has had
-none for less than 10 s, as when a replica has just started and its Relays have
+none for less than 60 s, as when a replica has just started and its Relays have
 not reported yet, the Global Frontend cannot tell an unknown model from one
 that pool serves, so any model without a routable pool also gets 503 with
-`Retry-After: 1` instead of 404. After 10 s without a view, the pool no longer
+`Retry-After: 1` instead of 404. After 60 s without a view, the pool no longer
 holds any model, its own included. `/v1/models`
 lists the configured models, `/health` is healthy while some pool has a
 frontend, and `/live` always answers.

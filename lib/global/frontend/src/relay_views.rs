@@ -21,9 +21,12 @@ type Views = PoolViews<RelaySourceKey, PoolId, ReceivedView>;
 /// How long a pool that needs a Relay view but has none, because it was just
 /// discovered or lost its last view, keeps every model without a routable
 /// pool unready (503) rather than unserved (404). Relays look for new
-/// replicas every 5 s, so this allows two of their refreshes; a pool whose
-/// Relay never connects stops holding unknown models after it.
-const AWAIT_REPORT: Duration = Duration::from_secs(10);
+/// replicas every 5 s, but with MCS router discovery a new replica's address
+/// must first be copied to the Global Discovery service's cluster, which can
+/// take longer. A healthy deployment leaves the wait at its first report, so
+/// the length only matters for a slow or missing Relay; a pool whose Relay
+/// never connects stops holding any model after it.
+const AWAIT_REPORT: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 struct ReceivedView {
