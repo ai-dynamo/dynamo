@@ -184,6 +184,12 @@ tracing-subscriber = { version = "0.3", features = ["registry"] }
 [target.'cfg(all(not(target_env = "msvc"), not(target_env = "musl")))'.dev-dependencies]
 tikv-jemalloc-ctl = { version = "0.6", default-features = false }
 
+# DO NOT MERGE. Temporary: build against the unreleased dynamo-multimodal
+# changes of ai-dynamo/frontend-crates#848, #849 and #850. The pin bump
+# replaces this patch once the crate release exists.
+[patch.crates-io]
+dynamo-multimodal = { git = "https://github.com/ai-dynamo/frontend-crates.git", rev = "30b1698959547d3c79af7ece5f9d4b4fa445d928" }
+
 [profile.profiling]
 inherits = "release"
 debug = true
