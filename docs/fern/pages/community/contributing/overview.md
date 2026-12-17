@@ -15,13 +15,15 @@ documentation, bug reports, design proposals, reviews, and community support.
 | --- | --- |
 | Make your first code change | [Getting Started](getting-started.mdx) |
 | Understand when to open an issue and how to submit a pull request | [Contribution Flow](contribution-flow.mdx) |
+| Link a tracking issue to a PR against `main` | [Contribution Flow](contribution-flow.mdx) |
+| Backport a fix after it merges to `main` | [Cherry-Pick Requests](contribution-flow.mdx#cherry-pick-requests) |
 | Prepare code, tests, and commit messages | [Code Quality](code-quality.md) |
 | Sign commits or fix a DCO check | [DCO and Licensing](dco-and-licensing.md) |
 | Improve the documentation | [Documentation Style Guide](documentation/documentation-style-guide.md) |
 | Build or preview the documentation site | [Building and Publishing](documentation/building-and-publishing.md) |
 
-Small fixes, such as typo corrections and focused documentation improvements, can usually go
-straight to a pull request. For new features, broad refactors, or architectural changes, start a
+For small fixes, use an existing tracking issue or open one before submitting the PR.
+For new features, broad refactors, or architectural changes, start a
 conversation with the maintainers before investing in implementation.
 
 ## Ways to Contribute
@@ -35,7 +37,7 @@ conversation with the maintainers before investing in implementation.
 - Improve explanations, examples, tutorials, and API documentation.
 - Review pull requests or answer questions in the community channels.
 - For changes to public APIs or architecture, start a
-  [Dynamo Enhancement Proposal (DEP)](https://github.com/ai-dynamo/enhancements).
+  [Dynamo Enhancement Proposal (DEP)](https://github.com/ai-dynamo/dynamo/issues/new?template=dep.yml).
 
 ## Contribution Guides
 
@@ -56,7 +58,9 @@ The contributor guides separate the end-to-end process from reference material:
 - [Discord](https://discord.gg/D92uqZRjCZ)
 - [GitHub Discussions](https://github.com/ai-dynamo/dynamo/discussions)
 - [Office Hours](https://www.youtube.com/playlist?list=PL5B692fm6--tgryKu94h2Zb7jTFM3Go4X)
-- [Community Meetings](https://docs.google.com/document/d/1uR8xD_hlYGwV6QspvSc36k1H-wo1BUcVmFbHH9xlXd8/view)
+- [Contributor Hub](https://ai-dynamo.org/contributing.html)
+- [Community and SIG calendar](https://ai-dynamo.org/)
+- [ai-dynamo Community Drive / SIGs](https://drive.google.com/drive/folders/1uPTmlnieH__y1g-00hbzdXOH2qyI55_d)
 - [Dynamo Day Recordings](https://nvevents.nvidia.com/dynamoday)
 
 ## Community Standards

@@ -24,6 +24,7 @@ try:
         HttpConnectionError,
     )
     from dynamo.common.http.url_validator import UrlValidationError, UrlValidationPolicy
+    from dynamo.common.protocols import MEDIA_PASSTHROUGH_KEY
     from dynamo.common.protocols.audio_protocol import (
         AudioNvExt,
         NvCreateAudioSpeechRequest,
@@ -60,7 +61,7 @@ pytestmark = [
 ]
 
 
-def _make_audio_handler(**config_overrides):
+def _make_audio_handler(engine_client=None, **config_overrides):
     """Create an AudioGenerationHandler with mocked dependencies."""
     config = MagicMock()
     config.model = "test-tts-model"
@@ -73,8 +74,9 @@ def _make_audio_handler(**config_overrides):
     for k, v in config_overrides.items():
         setattr(config, k, v)
 
-    engine_client = MagicMock()
-    engine_client.model_config.hf_config = MagicMock(spec=[])
+    if engine_client is None:
+        engine_client = MagicMock()
+        engine_client.model_config.hf_config = MagicMock(spec=[])
 
     handler = AudioGenerationHandler(
         config=config,
@@ -359,6 +361,71 @@ def test_tts_prompt_len_propagates_estimator_errors(monkeypatch):
 
     with pytest.raises(RuntimeError, match="estimator failed"):
         handler._estimate_tts_prompt_len({})
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    audio_handler_module.Qwen3TTSPromptEmbedsBuilder is None,
+    reason="vLLM-Omni build has no Qwen3-TTS prompt estimator",
+)
+@pytest.mark.parametrize("has_codec_config", [True, False])
+async def test_base_ref_audio_sets_ref_code_length(tmp_path, has_codec_config):
+    """Base cloning runs vLLM-Omni's real estimator, which needs the ref code length."""
+    if has_codec_config:
+        (tmp_path / "speech_tokenizer").mkdir()
+        (tmp_path / "speech_tokenizer" / "config.json").write_text(
+            '{"output_sample_rate": 24000, "encode_downsample_rate": 1920}'
+        )
+    stage = MagicMock()
+    stage.model_stage = "qwen3_tts"
+    engine_client = MagicMock()
+    engine_client.stage_list = [stage]
+    engine_client.model_config.model = str(tmp_path)
+    engine_client.model_config.revision = None
+    engine_client.model_config.hf_config = SimpleNamespace(tts_model_type="base")
+    # The handler reads the codec frame rate when it is built.
+    handler = _make_audio_handler(engine_client=engine_client)
+    handler._tts_tokenizer = MagicMock(return_value={"input_ids": list(range(8))})
+
+    async def build(samples, extra_args=None, rate=24000):
+        wav = TestResolveRefAudio._wav_bytes(samples=samples, rate=rate)
+        req = NvCreateAudioSpeechRequest(
+            input="A new sentence rendered from the reference voice.",
+            task_type="Base",
+            ref_audio=TestResolveRefAudio._data_uri(wav),
+            ref_text="This recording supplies a reference voice.",
+            language="English",
+            extra_args=extra_args,
+        )
+        return (await handler.build_engine_inputs(req)).prompt
+
+    client_override = {MEDIA_PASSTHROUGH_KEY: {"ref_code_length": 1}}
+    for samples in (0, 768, 23999):
+        with pytest.raises(ValueError, match="at least 1 second"):
+            await build(samples, client_override)
+
+    for samples, rate in ((1000, 1000), (1023, 1000), (1024, 999), (384000, 384000)):
+        with pytest.raises(ValueError, match="sample rate or sample count"):
+            await build(samples, client_override, rate=rate)
+
+    if not has_codec_config:
+        # An unknown frame rate is still a client error, never a made-up length.
+        with pytest.raises(ValueError, match="requires either .voice_clone_prompt"):
+            await build(103680, client_override)
+        return
+
+    # 12.5 Hz codec: 4.32 s is ceil(4.32 * 12.5) = 54 frames; the client's 1 loses.
+    long_prompt = await build(103680, client_override)
+    short_prompt = await build(24000)
+    assert long_prompt["additional_information"]["ref_code_length"] == [54]
+    assert short_prompt["additional_information"]["ref_code_length"] == [13]
+    assert (
+        len(long_prompt["prompt_token_ids"]) - len(short_prompt["prompt_token_ids"])
+        == 41
+    )
+    for samples, rate in ((1024, 1000), (200000, 200000)):
+        prompt = await build(samples, rate=rate)
+        assert prompt["additional_information"]["ref_code_length"] == [13]
 
 
 class TestEngineInputsFromAudio:
