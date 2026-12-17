@@ -158,7 +158,7 @@ fn stream_error(
 }
 
 fn classified_failure(error: &(dyn std::error::Error + 'static)) -> Option<RequestFailure> {
-    dynamo_error::find_canonical_error_in_chain(error)
+    dynamo_error::http::find_canonical_error_in_chain(error)
         .filter(|error| error.reason().as_str() != "runtime.unclassified")
         .map(RequestFailure::from_error)
 }
@@ -492,7 +492,7 @@ async fn handler(
     {
         Ok(response) => response,
         Err(error) => {
-            tracing::error!(%error, "generate dispatch task panicked");
+            tracing::debug!(%error, "generate dispatch task panicked");
             let status = StatusCode::INTERNAL_SERVER_ERROR;
             error_response(format, status, "internal server error")
         }
@@ -678,7 +678,7 @@ impl Dispatch {
             stream_handle,
             move |error| {
                 let (error_type, body) = stream_error(&format, error);
-                if let Some(semantic) = dynamo_error::find_canonical_error_in_chain(error)
+                if let Some(semantic) = dynamo_error::http::find_canonical_error_in_chain(error)
                     .filter(|error| error.reason().as_str() != "runtime.unclassified")
                 {
                     formatter_signal.set_semantic(error_type.clone(), semantic);

@@ -694,7 +694,7 @@ async fn anthropic_messages(
 
     // Convert Anthropic request -> UnifiedRequest -> Chat Completion request
     let unified_request: UnifiedRequest = orig_request.try_into().map_err(|e: anyhow::Error| {
-        tracing::error!(
+        tracing::debug!(
             request_id,
             error = %e,
             "Failed to convert AnthropicCreateMessageRequest to UnifiedRequest",

@@ -2461,7 +2461,7 @@ async fn embeddings(
                             dynamo_protocols::types::EmbeddingVector::Float(floats);
                     }
                     Err(e) => {
-                        tracing::error!(
+                        tracing::debug!(
                             "Failed to decode base64 embedding for request {}: {:?}",
                             request_id,
                             e
@@ -5760,7 +5760,7 @@ async fn responses(
     let (orig_request, context) = request.into_parts();
 
     let unified_request: UnifiedRequest = orig_request.try_into().map_err(|e: anyhow::Error| {
-        tracing::error!(
+        tracing::debug!(
             request_id,
             error = %e,
             "Failed to convert NvCreateResponse to UnifiedRequest",
@@ -6086,7 +6086,7 @@ async fn responses(
         let response: NvResponse =
             chat_completion_to_response(response, &response_params, responses_ctx.as_ref())
                 .map_err(|e| {
-                    tracing::error!(
+                    tracing::debug!(
                         request_id,
                         "Failed to convert NvCreateChatCompletionResponse to NvResponse: {:?}",
                         e
@@ -9804,11 +9804,11 @@ mod tests {
         let overloaded = line("request completed request_id=overloaded-request");
         assert!(overloaded.trim_start().starts_with("WARN"), "{overloaded}");
         assert!(
-            overloaded.contains("class=CapacityExhausted"),
+            overloaded.contains("class=\"CapacityExhausted\""),
             "{overloaded}"
         );
         assert!(
-            overloaded.contains("reason=capacity.worker_overloaded"),
+            overloaded.contains("reason=\"capacity.worker_overloaded\""),
             "{overloaded}"
         );
         let faulted = line("request completed request_id=faulted-request");
