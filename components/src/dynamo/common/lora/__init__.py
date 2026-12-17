@@ -5,7 +5,7 @@
 LoRA management infrastructure
 """
 
-from .locks import AdapterLockRegistry
+from .locks import NamedLockRegistry
 from .manager import LoRAInfo, LoRAManager, LoRASourceProtocol, get_lora_manager
 from .once import OnceLock
 from .runtime import (
@@ -16,7 +16,7 @@ from .runtime import (
 )
 
 __all__ = [
-    "AdapterLockRegistry",
+    "NamedLockRegistry",
     "LoRAInfo",
     "LoRAManager",
     "LoRASourceProtocol",

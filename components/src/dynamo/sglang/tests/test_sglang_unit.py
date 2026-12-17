@@ -3094,7 +3094,7 @@ async def test_lora_lock_survives_first_op_with_queued_waiter(monkeypatch, first
     """A failed load or an unload must not drop the adapter lock while another
     operation is queued on it, or a later operation would run concurrently with
     the queued one."""
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import MagicMock
 
     from dynamo.sglang.request_handlers import handler_base
     from dynamo.sglang.request_handlers.handler_base import LoraMixin

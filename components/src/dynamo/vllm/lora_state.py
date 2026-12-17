@@ -5,7 +5,7 @@ import asyncio
 
 from vllm.lora.request import LoRARequest
 
-from dynamo.common.lora.locks import AdapterLockRegistry
+from dynamo.common.lora.locks import NamedLockRegistry
 from dynamo.common.lora.manager import LoRAInfo
 from dynamo.llm.exceptions import InvalidArgument
 
@@ -17,7 +17,7 @@ class LoRAState:
         # name -> LoRAInfo(id, path)
         self.loaded_loras: dict[str, LoRAInfo] = {}
         # Per-LoRA lock to serialize concurrent load/unload operations.
-        self.lora_load_locks = AdapterLockRegistry()
+        self.lora_load_locks = NamedLockRegistry()
         self.active_requests: dict[str, int] = {}
         self.request_drained: dict[str, asyncio.Event] = {}
         # Drain events of running requests whose adapter path was replaced in place.

@@ -8,7 +8,7 @@ import gc
 
 import pytest
 
-from dynamo.common.lora.locks import AdapterLockRegistry
+from dynamo.common.lora.locks import NamedLockRegistry
 
 pytestmark = [
     pytest.mark.unit,
@@ -18,14 +18,14 @@ pytestmark = [
 
 
 def test_same_name_returns_same_lock():
-    registry = AdapterLockRegistry()
+    registry = NamedLockRegistry()
     lock = registry.get("a")
     assert registry.get("a") is lock
     assert len(registry) == 1
 
 
 async def test_different_names_are_independent():
-    registry = AdapterLockRegistry()
+    registry = NamedLockRegistry()
     lock_a = registry.get("a")
     lock_b = registry.get("b")
     assert lock_a is not lock_b
@@ -36,7 +36,7 @@ async def test_different_names_are_independent():
 
 
 def test_transient_names_are_reclaimed():
-    registry = AdapterLockRegistry()
+    registry = NamedLockRegistry()
     for i in range(200):
         registry.get(f"adapter-{i}")
     gc.collect()
@@ -44,7 +44,7 @@ def test_transient_names_are_reclaimed():
 
 
 async def test_queued_waiter_keeps_lock_alive():
-    registry = AdapterLockRegistry()
+    registry = NamedLockRegistry()
     order: list[str] = []
     release_first = asyncio.Event()
 

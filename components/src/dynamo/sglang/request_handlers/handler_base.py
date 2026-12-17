@@ -16,7 +16,7 @@ from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 from dynamo._core import Context
 from dynamo.common.constants import DisaggregationMode
-from dynamo.common.lora.locks import AdapterLockRegistry
+from dynamo.common.lora.locks import NamedLockRegistry
 from dynamo.common.lora.manager import get_lora_manager
 from dynamo.common.model_taints import MODEL_TAINT_ROUTE, register_model_taint_route
 from dynamo.common.utils.endpoint_types import parse_endpoint_types
@@ -130,7 +130,7 @@ class LoraMixin:
         self.lora_id_for_name: dict[str, int] = {}
         self.lora_name_to_path: dict[str, str] = {}
         # Per-LoRA locks to prevent concurrent load/unload for the same adapter.
-        self._lora_load_locks = AdapterLockRegistry()
+        self._lora_load_locks = NamedLockRegistry()
 
     def _get_lora_lock(self, lora_name: str) -> asyncio.Lock:
         """Get or create the per-LoRA lock."""
