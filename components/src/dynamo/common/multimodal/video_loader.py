@@ -396,6 +396,13 @@ class VideoLoader:
                 )
             frame_indices = [int(index) for index in frame_indices]
             total_num_frames = int(total_num_frames)
+            # vLLM's own video loader lets the model's processor sample a clip
+            # of which it kept every frame (`VideoLoader.create_hf_metadata`
+            # in `vllm/multimodal/video.py`). The frontend keeps the frames
+            # that loader keeps, so the same rule gives the model the input it
+            # gets without frontend decoding. A worker that publishes exact
+            # video routing tells the frontend that it follows this rule.
+            do_sample_frames = len(frame_indices) == total_num_frames
         else:
             frame_indices = [
                 max(0, round(float(timestamp) * source_fps))
@@ -407,13 +414,16 @@ class VideoLoader:
                 round(source_duration * source_fps),
                 max(frame_indices, default=-1) + 1,
             )
+            # The frames of an older frontend are not the engine loader's, and
+            # that frontend predicts the prompt for frames taken as they are.
+            do_sample_frames = False
         return {
             "fps": source_fps,
             "duration": source_duration,
             "frames_indices": frame_indices,
             "total_num_frames": total_num_frames,
             "video_backend": "dynamo_frontend",
-            "do_sample_frames": False,
+            "do_sample_frames": do_sample_frames,
         }
 
     async def load_video_batch(
