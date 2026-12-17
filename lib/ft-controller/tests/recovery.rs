@@ -46,6 +46,16 @@ fn patient_pause_settings(world: &str, pause: bool) -> Settings {
     config
 }
 
+/// [`Timing`] for tests that run under `start_patient`: the fake's check-in
+/// timeout outlasts its 5 s calls, so a handler delayed after another
+/// survivor checked in cannot fail a correct recovery.
+fn patient_timing() -> Timing {
+    Timing {
+        checkin_timeout: Duration::from_secs(6),
+        ..Timing::default()
+    }
+}
+
 /// The ranks that got a pause, in order.
 fn paused_ranks(fake: &FakeWorld) -> Vec<u32> {
     let mut ranks: Vec<u32> = fake.pauses().iter().map(|pause| pause.rank).collect();
@@ -1487,7 +1497,7 @@ async fn request_ids_never_repeat(pause: bool) {
     } else {
         FrontEnd::Python034
     };
-    let fake = FakeWorld::start_as(front_end, 4, Timing::default()).await;
+    let fake = FakeWorld::start_as(front_end, 4, patient_timing()).await;
     if pause {
         fake.expect_pauses();
         fake.set_idle(1, true);
@@ -1556,7 +1566,7 @@ async fn an_idle_world_is_paused_and_recovers_without_the_backend_timeout() {
     // once and is ready for a round.
     let timing = Timing {
         wake_hang: Duration::from_secs(2),
-        ..Timing::default()
+        ..patient_timing()
     };
     for pause in [true, false] {
         let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, timing).await;
@@ -1637,7 +1647,7 @@ async fn front_ends_that_refuse_pause_get_wakes_instead() {
         (FrontEnd::RustPr69913, [0, 1, 3].as_slice()),
         (FrontEnd::PythonPr65200, [3].as_slice()),
     ] {
-        let fake = FakeWorld::start_as(front_end, 4, Timing::default()).await;
+        let fake = FakeWorld::start_as(front_end, 4, patient_timing()).await;
         fake.expect_pauses();
         fake.refuse_pause(3);
         for rank in [0, 1, 3] {
@@ -1703,7 +1713,7 @@ async fn a_pause_that_does_not_take_is_sent_again_then_the_rank_is_woken() {
     // pauses, and vLLM records nothing that would tell. A rank still healthy
     // `wake_after` after a pause gets another one, up to 3, and is then
     // woken.
-    let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, Timing::default()).await;
+    let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, patient_timing()).await;
     fake.expect_pauses();
     for rank in [0, 1, 3] {
         fake.set_idle(rank, true);
@@ -1762,7 +1772,7 @@ async fn a_pause_answered_with_429_is_sent_again_and_pauses_stay_on() {
     // not know `pause`; any other answer counts as a pause that may not
     // have arrived. So rank 3 gets another pause `wake_after` later and no
     // wake, and the next incident is paused too.
-    let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, Timing::default()).await;
+    let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, patient_timing()).await;
     fake.expect_pauses();
     for rank in [0, 1, 3] {
         fake.set_idle(rank, true);
@@ -1816,7 +1826,7 @@ async fn a_pause_answered_with_503_is_not_sent_again_and_the_rank_is_woken() {
     // pause may still be on its way and arrive after the round, and vLLM
     // would then stop the recovered engine; a second pause could only add
     // to that. So rank 3 gets wakes, not another pause.
-    let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, Timing::default()).await;
+    let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, patient_timing()).await;
     fake.expect_pauses();
     for rank in [0, 1, 3] {
         fake.set_idle(rank, true);
@@ -1856,7 +1866,7 @@ async fn a_pause_that_shows_only_after_a_poll_is_not_sent_again() {
     // pause, and every order, reaches its engine only after one more status
     // poll. The controller must not take that poll for a pause that did not
     // arrive: no second pause, no wake, and then the usual round.
-    let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, Timing::default()).await;
+    let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, patient_timing()).await;
     fake.expect_pauses();
     fake.late_marks();
     for rank in [0, 1, 3] {
@@ -1897,7 +1907,7 @@ async fn a_restarted_controller_rounds_survivors_a_pause_left_unhealthy() {
     // sees two `unhealthy` survivors, as after any fault, and rank 3 still
     // healthy.
     for pause in [true, false] {
-        let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, Timing::default()).await;
+        let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, patient_timing()).await;
         fake.expect_pauses();
         for rank in [0, 1, 3] {
             fake.set_idle(rank, true);
@@ -1983,7 +1993,7 @@ async fn a_paused_busy_survivor_starts_the_deadline_at_its_real_fault() {
     let stuck = Duration::from_secs(1);
     let timing = Timing {
         stuck_step: stuck,
-        ..Timing::default()
+        ..patient_timing()
     };
     let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, timing).await;
     fake.expect_pauses();
@@ -2106,8 +2116,7 @@ async fn stragglers_within_the_pause_deadline_join_the_round() {
     let stuck = Duration::from_secs(1);
     let timing = Timing {
         stuck_step: stuck,
-        checkin_timeout: Duration::from_secs(6),
-        ..Timing::default()
+        ..patient_timing()
     };
     let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, timing).await;
     fake.expect_pauses();

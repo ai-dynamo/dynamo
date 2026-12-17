@@ -2611,7 +2611,6 @@ mod tests {
             "{why}"
         );
         assert!(incident.pause_deadline_holds(0));
-        // Held, so the pause deadline escalates it without another report.
         let late = decide_now(&silent, &state, &mut incident, &p, t0 + 75 * S);
         assert!(
             matches!(late, Decision::Escalate(ref why) if why.contains("paused survivors [0]")),
