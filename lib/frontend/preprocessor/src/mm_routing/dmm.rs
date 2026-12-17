@@ -397,29 +397,25 @@ pub(super) struct DmmQwenVideo {
 
 impl DmmQwenVideo {
     pub(super) fn try_new(model_dir: &Path) -> Result<Self> {
-        let spec = spec_from_model_dir(model_dir)
-            .context("mm-routing: failed to resolve the Qwen video processor configuration")?;
-        let token_ids = spec.model_facts().map(|facts| facts.token_ids);
-        let ProcessorSpec::QwenVl(spec) = spec else {
+        let ProcessorSpec::QwenVl(spec) = spec_from_model_dir(model_dir)
+            .context("mm-routing: failed to resolve the Qwen video processor configuration")?
+        else {
             bail!("mm-routing: config.json does not resolve to a Qwen-VL processor");
         };
-        let token_ids = token_ids?;
-        // The facts name a video id only when the spec holds a video processor.
-        let video_token_id = token_ids.video.context(
+        // The three ids come from the video spec, which is what the crate's
+        // own video expansion reads. The id table of `model_facts` documents
+        // `image_start` and `image_end` for images only, so it is not a
+        // contract for the wrappers of a video.
+        let video = spec.video.as_ref().context(
             "mm-routing: dynamo-multimodal resolves no Qwen video processor for this checkpoint",
         )?;
-        // A spec with a video processor always names both wrappers: the two
-        // read the same `config.json` keys.
-        let wrapper = |id: Option<i32>| {
-            id.context("mm-routing: dynamo-multimodal names no Qwen vision wrapper token id")
-        };
         let token_id = |id: i32| {
             TokenIdType::try_from(id).context("mm-routing: Qwen video token id is negative")
         };
         Ok(Self {
-            video_token_id: token_id(video_token_id)?,
-            vision_start_token_id: token_id(wrapper(token_ids.image_start)?)?,
-            vision_end_token_id: token_id(wrapper(token_ids.image_end)?)?,
+            video_token_id: token_id(video.video_token_id)?,
+            vision_start_token_id: token_id(video.vision_start_token_id)?,
+            vision_end_token_id: token_id(video.vision_end_token_id)?,
             processor: Box::new(QwenVlProcessor::new(spec)?),
         })
     }
