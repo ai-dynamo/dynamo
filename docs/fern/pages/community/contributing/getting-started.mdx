@@ -6,8 +6,8 @@ sidebar-title: Getting Started
 subtitle: Set up a fork and create a signed, validated change
 ---
 
-Use this tutorial to prepare a local checkout and create your first contribution. For the policy
-that determines whether you should open an issue first, see [Contribution Flow](contribution-flow.mdx).
+Use this tutorial to prepare a local checkout and create your first contribution. Every pull request
+targeting `main` must link a tracking issue, including typo corrections and other small fixes.
 
 <Steps toc={true}>
   <Step title="Choose a contribution">
@@ -15,9 +15,8 @@ that determines whether you should open an issue first, see [Contribution Flow](
     [help wanted issues](https://github.com/ai-dynamo/dynamo/labels/help-wanted), or the complete
     [issue list](https://github.com/ai-dynamo/dynamo/issues).
 
-    You can submit typo corrections and other focused fixes directly. Before beginning a feature,
-    broad refactor, or architectural change, follow the issue-first guidance in
-    [Contribution Flow](contribution-flow.mdx#decide-whether-to-open-an-issue).
+    If no issue tracks your change, open one. For features, broad refactors, and architectural
+    changes, see [Contribution Flow](contribution-flow.mdx#start-from-an-issue) before you begin.
   </Step>
 
   <Step title="Fork and clone the repository">
@@ -105,7 +104,7 @@ that determines whether you should open an issue first, see [Contribution Flow](
   </Step>
 
   <Step title="Continue to the pull request flow">
-    Follow [Contribution Flow](contribution-flow.mdx) to decide whether an issue is required, push
-    your branch, open the pull request, and work through CI and review.
+    Follow [Contribution Flow](contribution-flow.mdx) to open your pull request, link the tracking issue, and
+    work through CI and review.
   </Step>
 </Steps>

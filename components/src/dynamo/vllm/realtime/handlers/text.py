@@ -33,6 +33,7 @@ from ..events import (
 from ..factories import (
     ChatCompletionFactory,
     HeldTextRequest,
+    TextPrefillCommit,
     TextPrefillFactory,
     build_realtime_text_factories,
     has_tool_parsing,
@@ -271,17 +272,22 @@ class _TextPrefill:
     ) -> None:
         self.text = ""
         self._text_bytes = 0
-        self._committed = False
+        self._committed = TextPrefillCommit()
         self._updated = asyncio.Event()
         self.task: asyncio.Task[HeldTextRequest | None] = asyncio.create_task(
-            factory(messages, self.updates(), tool_options or {})
+            factory(
+                messages,
+                self.updates(),
+                tool_options or {},
+                self._committed,
+            )
         )
 
     async def updates(self) -> AsyncGenerator[str, None]:
         while True:
             await self._updated.wait()
             self._updated.clear()
-            if self._committed:
+            if self._committed.is_set():
                 return
             yield self.text
 
@@ -296,7 +302,7 @@ class _TextPrefill:
 
     def commit(self) -> None:
         """End the updates, so the prefill returns the request holding its prefix."""
-        self._committed = True
+        self._committed.set()
         self._updated.set()
 
     async def held(self) -> HeldTextRequest | None:
@@ -347,6 +353,7 @@ class RealtimeTextHandler:
         tool_parser: str | None = None,
         reasoning_parser: str | None = None,
         default_chat_template_kwargs: dict[str, Any] | None = None,
+        output_token_limit: int | None = None,
     ) -> "RealtimeTextHandler":
         validate_vllm_parsers(tool_parser, reasoning_parser)
         chat_completion, text_prefill = build_realtime_text_factories(
@@ -357,6 +364,7 @@ class RealtimeTextHandler:
             tool_parser=tool_parser,
             reasoning_parser=reasoning_parser,
             default_chat_template_kwargs=default_chat_template_kwargs,
+            output_token_limit=output_token_limit,
         )
         return cls(
             model_name=model_name,

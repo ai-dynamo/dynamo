@@ -26,7 +26,6 @@ use futures::Future;
 use once_cell::sync::OnceCell;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 use tokio::{signal, task::JoinHandle};
 
 /// The one Tokio runtime for this process.
@@ -67,7 +66,6 @@ pub const DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT_RELEASE: u64 = 30;
 #[derive(Debug, Clone)]
 pub struct Worker {
     runtime: Runtime,
-    config: RuntimeConfig,
 }
 
 impl Worker {
@@ -79,7 +77,6 @@ impl Worker {
 
     /// Create a new [`Worker`] instance from a provided [`RuntimeConfig`]
     pub fn from_config(config: RuntimeConfig) -> anyhow::Result<Worker> {
-        RuntimeConfig::validate_parser_environment()?;
         // if the runtime is already initialized, return an error
         if RT.get().is_some() {
             return Err(anyhow::anyhow!("Worker already initialized"));
@@ -93,7 +90,7 @@ impl Worker {
         })?;
 
         let runtime = Runtime::from_handle(rt.handle().clone())?;
-        Ok(Worker { runtime, config })
+        Ok(Worker { runtime })
     }
 
     /// Share the process-wide runtime, creating it on first use.
@@ -124,7 +121,6 @@ impl Worker {
     /// Exists because the pyo3 bridge needs a `&'static tokio::runtime::Runtime`, which
     /// [`Worker::from_config`] cannot provide — it errors when a runtime already exists.
     pub fn ensure_process_runtime() -> anyhow::Result<&'static tokio::runtime::Runtime> {
-        RuntimeConfig::validate_parser_environment()?;
         // Fast path — `get_or_try_init` below would also return it, just less cheaply.
         if let Some(rt) = RT.get() {
             return Ok(rt);
@@ -271,8 +267,7 @@ impl Worker {
             return Err(anyhow::anyhow!("Worker already initialized"));
         }
         let runtime = Runtime::from_current()?;
-        let config = RuntimeConfig::from_settings()?;
-        Ok(Worker { runtime, config })
+        Ok(Worker { runtime })
     }
 }
 

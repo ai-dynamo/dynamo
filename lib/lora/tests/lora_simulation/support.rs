@@ -270,6 +270,21 @@ fn record_routing_metrics(
     );
     metrics.per_tick_solve_ms.push(solve_ms);
     metrics.per_tick_overflow_count.push(overflow_count);
+    let mut placements: Vec<_> = configs
+        .into_iter()
+        .map(|(lora_name, config)| {
+            let mut workers = config.replica_set;
+            workers.sort_unstable_by_key(|worker| (worker.worker_id, worker.dp_rank));
+            PlacementSnapshot {
+                lora_name,
+                replica_factor: config.replica_factor,
+                is_active: config.is_active,
+                workers,
+            }
+        })
+        .collect();
+    placements.sort_unstable_by(|a, b| a.lora_name.cmp(&b.lora_name));
+    metrics.per_tick_placements.push(placements);
 }
 
 /// Compute churn between two allocation snapshots
@@ -914,6 +929,8 @@ fn print_per_tick_churn(
 
 #[path = "csv_export.rs"]
 mod csv_export;
+#[path = "multi_frontend_tests.rs"]
+mod multi_frontend_tests;
 #[path = "scenario_tests.rs"]
 mod scenario_tests;
 #[path = "topology_tests.rs"]
