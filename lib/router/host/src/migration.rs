@@ -775,9 +775,8 @@ where
             if let Some(link) = self.last_worker_link.as_ref() {
                 self.request.migration_link = Some(link.clone());
             }
-            // An attempt shares the retained media. The final one takes it, so nothing pins it
-            // for the rest of the stream: inline media can be megabytes per request, and
-            // nothing replays it once no attempt remains.
+            // Attempts share the retained media. The final one takes it: inline media can be
+            // megabytes per request, and nothing replays it once no attempt remains.
             let final_media = self.take_media_if_final();
             let mut attempt_request =
                 replay_request(&self.request, (attempt > 0).then_some(self.prompt_len));

@@ -435,11 +435,9 @@ pub struct PreprocessedRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_embeds: Option<String>,
 
-    /// Multimodal data, shared by every clone of the request.
-    ///
-    /// Inline media can be megabytes per request. Migration keeps the request for replay and
-    /// hands each attempt a clone, so the media sits behind `Arc`, like `token_ids`; a path
-    /// that changes it uses `Arc::make_mut`.
+    /// Multimodal data. Behind `Arc`, like `token_ids`, so a clone of the request (each
+    /// migration attempt gets one) shares inline media that can be megabytes; a path that
+    /// changes it uses `Arc::make_mut`.
     #[builder(default, setter(custom))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi_modal_data: Option<Arc<MultimodalDataMap>>,
@@ -765,12 +763,8 @@ impl std::fmt::Debug for PreprocessedRequest {
 }
 
 impl PreprocessedRequestBuilder {
-    /// Takes the map a caller just built, or one that is already shared.
-    pub fn multi_modal_data(
-        &mut self,
-        media: Option<impl Into<Arc<MultimodalDataMap>>>,
-    ) -> &mut Self {
-        self.multi_modal_data = Some(media.map(Into::into));
+    pub fn multi_modal_data(&mut self, media: Option<MultimodalDataMap>) -> &mut Self {
+        self.multi_modal_data = Some(media.map(Arc::new));
         self
     }
 }
@@ -1228,27 +1222,36 @@ mod tests {
     }
 
     #[test]
-    fn shared_media_preserves_json_wire_format() {
-        let mut request = request_with_tokens(vec![1]);
-        request.multi_modal_data = Some(Arc::new(MultimodalDataMap::from([(
-            "image_url".to_string(),
-            vec![MultimodalData::Url(
-                "https://example.com/a.png".parse().unwrap(),
-            )],
-        )])));
-        let json = serde_json::to_string(&request).expect("serializes");
-        assert!(
-            json.contains(
-                r#""multi_modal_data":{"image_url":[{"Url":"https://example.com/a.png"}]}"#
-            ),
-            "{json}"
-        );
+    fn shared_media_is_compatible_with_legacy_readers_and_writers() {
+        // The request as a peer reads and writes it without the shared field.
+        #[derive(Serialize, Deserialize)]
+        struct Legacy {
+            token_ids: Vec<TokenIdType>,
+            multi_modal_data: Option<MultimodalDataMap>,
+        }
+        const INLINE: &str = "data:image/jpeg;base64,/9j/AA==";
+        let wire = serde_json::json!({"image_url": [{"Url": INLINE}]});
+        let legacy = Legacy {
+            token_ids: vec![1],
+            multi_modal_data: Some(MultimodalDataMap::from([(
+                "image_url".to_string(),
+                vec![MultimodalData::RawUrl(INLINE.to_string())],
+            )])),
+        };
 
-        let decoded: PreprocessedRequest = serde_json::from_str(&json).expect("deserializes");
-        let items = &decoded.multi_modal_data.expect("media")["image_url"];
-        assert!(
-            matches!(items.as_slice(), [MultimodalData::Url(url)] if url.as_str() == "https://example.com/a.png")
-        );
+        let json = serde_json::to_vec(&legacy).unwrap();
+        let current: PreprocessedRequest = serde_json::from_slice(&json).unwrap();
+        assert!(current.multi_modal_data.is_some());
+        let back: Legacy = serde_json::from_slice(&serde_json::to_vec(&current).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(&back.multi_modal_data).unwrap(), wire);
+
+        // Named MessagePack is the default request codec.
+        let packed = rmp_serde::to_vec_named(&legacy).unwrap();
+        let current: PreprocessedRequest = rmp_serde::from_slice(&packed).unwrap();
+        assert!(current.multi_modal_data.is_some());
+        let packed = rmp_serde::to_vec_named(&current).unwrap();
+        let back: Legacy = rmp_serde::from_slice(&packed).unwrap();
+        assert_eq!(serde_json::to_value(&back.multi_modal_data).unwrap(), wire);
     }
 
     #[test]
