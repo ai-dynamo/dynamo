@@ -68,15 +68,23 @@ dynamo:
   nixl_ref: v1.5.2
   # UCX for the XPU and CPU NIXL source builds.
   nixl_ucx_ref: v1.22.0
-  enable_media_ffmpeg: "false"
+  # Frontend video decoding in the Dynamo wheel (cargo feature media-video),
+  # set per framework. It does not decide whether the in-tree FFmpeg ships: the
+  # frontend links no FFmpeg, and the Python workers get the ffmpeg CLI either
+  # way. A framework that turns this on must ship libvpx.so.9 in its runtime
+  # image, because the decoder loads it at run time (see the libvpx steps in
+  # the runtime templates). ENABLE_MEDIA_FFMPEG is the deprecated name of the
+  # build argument; it still wins when a build passes it.
+  enable_media_video: "false"
   enable_gpu_memory_service: "true"
   # Built from source in wheel_builder with a narrow codec allowlist and
   # --build-suffix=_dynamo, so the SONAMEs cannot collide with the FFmpeg another
-  # wheel vendors. Keep in sync with native_packages.yaml's ffmpeg entry and with
-  # the ffmpeg-next/video-rs pins in lib/frontend/preprocessor/Cargo.toml, which track the FFmpeg
-  # major.
+  # wheel vendors. Keep in sync with native_packages.yaml's ffmpeg entry and
+  # codec_policy.yaml's floor; tests/dependencies/test_ffmpeg_version_consistency.py
+  # checks both. The Python workers use this build (the ffmpeg CLI and ffprobe).
+  # The Rust frontend does not link it, so no Cargo pin follows the FFmpeg major.
   ffmpeg_version: "9.1"
-  # ffmpeg build inputs (only consumed when ENABLE_MEDIA_FFMPEG=true).
+  # ffmpeg build inputs. wheel_builder builds FFmpeg for every framework.
   nv_codec_headers_ref: "n13.0.19.0"
   libvpx_ref: "v1.14.1"
   sccache_version: "v0.14.0"
@@ -132,7 +140,7 @@ vllm:
     nixl_ref: v1.5.2
     nixl_ucx_ref: v1.23.0-rc1
   vllm_omni_ref: "v0.34.0"
-  enable_media_ffmpeg: "true"
+  enable_media_video: "true"
   enable_gpu_memory_service: "true"
   enable_modelexpress: "true"
   modelexpress_version: "0.8.0"
@@ -151,8 +159,8 @@ sglang:
     # (framework, python stack, system libs) rather than hiding it. Per-arch stem;
     # the licenses stage appends -${TARGETARCH}.cdx.json. SGLang's codec-bearing
     # Python wheels are purged in sglang_runtime.Dockerfile; only the in-tree VP9
-    # ffmpeg is copied in. The CUDA and XPU Dynamo Rust wheels link against that
-    # same codec-limited build for frontend video decoding.
+    # ffmpeg is copied in. The CUDA and XPU Dynamo Rust wheels decode frontend
+    # video without it: they load the libvpx that is copied in beside it.
     baseline_sbom: cuda@0230b7f2
   # Opt-in runtime variants (render.py --variant <name>); see vllm.variants.
   variants:
@@ -174,7 +182,7 @@ sglang:
     # NIXL for the SGLang XPU source build. CUDA uses upstream's NIXL.
     nixl_ref: v1.5.2
     nixl_ucx_ref: v1.23.0-rc1
-  enable_media_ffmpeg: "true"
+  enable_media_video: "true"
   enable_gpu_memory_service: "true"
   enable_modelexpress: "true"
   modelexpress_version: "0.8.0"
@@ -188,7 +196,7 @@ trtllm:
     runtime_image_tag: 1.4.0rc5
     # Per-arch baseline stem (re-captured against tensorrt-llm/release, both arches).
     baseline_sbom: release@f3b53b04
-  enable_media_ffmpeg: "false"
+  enable_media_video: "false"
   enable_gpu_memory_service: "true"
 
 triton:
@@ -201,5 +209,5 @@ triton:
     runtime_image: nvcr.io/nvidia/tritonserver
     base_image_tag: 26.11-cuda13.5-devel-ubuntu24.04
     runtime_image_tag: 26.11-py3
-  enable_media_ffmpeg: "false"
+  enable_media_video: "false"
   enable_gpu_memory_service: "true"

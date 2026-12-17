@@ -133,7 +133,7 @@ mod tests {
     use super::*;
 
     /// The video variant is always part of the wire type, so a frontend built without
-    /// `media-ffmpeg` still reads and forwards what a video-decoding peer wrote.
+    /// `media-video` still reads and forwards what a video-decoding peer wrote.
     #[test]
     fn video_metadata_round_trips_without_the_decoder_feature() {
         let json = serde_json::json!({

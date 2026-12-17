@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import ctypes
 import os
 import subprocess
 from pathlib import Path
@@ -18,14 +19,34 @@ pytestmark = [
 ]
 
 
+# The names the frontend's video decoder loads libvpx by. The decoder is
+# dynamo-multimodal's (video_decode/vpx.rs in ai-dynamo/frontend-crates).
+LIBVPX_NAMES = ("libvpx.so.9", "libvpx.so.8", "libvpx.so.7", "libvpx.so")
+
+
+def _loads(library: str) -> bool:
+    try:
+        ctypes.CDLL(library)
+    except OSError:
+        return False
+    return True
+
+
 def test_vllm_runtime_includes_working_frontend_video_decoder(tmp_path: Path):
     decoder = MediaDecoder()
     assert hasattr(decoder, "enable_video")
     decoder.enable_video({"num_frames": 2, "strict": True})
 
-    # MediaDecoder is configuration-only. Importing it proves the Rust extension's
-    # external libav* dependencies resolve; decode with the same in-tree FFmpeg to
-    # prove its allowlist includes the VP9 codec used by frontend decoding.
+    # MediaDecoder is configuration-only, and the Rust extension links no video
+    # library: the frontend decodes VP8/VP9 with a libvpx that it loads at run
+    # time, and every video request fails without one. Load it the same way.
+    assert any(
+        _loads(name) for name in LIBVPX_NAMES
+    ), f"the image has none of {LIBVPX_NAMES}; frontend video decoding needs one"
+
+    # The in-tree FFmpeg is a separate user of VP9: video output encodes with
+    # it, and the vllm-rs sidecar decodes with it. Decode and encode a VP9
+    # fixture to prove that its allowlist still has both.
     fixture = (
         Path(__file__).resolve().parents[6]
         / "lib/frontend/llm/tests/data/media/2p_10.mp4"

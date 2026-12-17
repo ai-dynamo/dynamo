@@ -82,7 +82,7 @@ libvpx, which must be installed). The default benchmark uses the checked-in
 320x240 VP9 fixture and samples 30 of its 100 frames:
 
 ```bash
-cargo bench -p dynamo-preprocessor --features media-ffmpeg --bench video_decode -- \
+cargo bench -p dynamo-preprocessor --features media-video --bench video_decode -- \
   video_decode_vp9_320x240_100_to_30
 ```
 
@@ -98,7 +98,7 @@ ffmpeg -hide_banner -loglevel error -y \
 RUN_VIDEO_DECODE_SWEEP=1 \
 VIDEO_DECODE_BENCH_INPUT=/tmp/dynamo-video-720p24-10s.webm \
 VIDEO_DECODE_BENCH_NUM_FRAMES=30 \
-  cargo bench -p dynamo-preprocessor --features media-ffmpeg --bench video_decode -- \
+  cargo bench -p dynamo-preprocessor --features media-video --bench video_decode -- \
     video_decode_concurrent
 ```
 

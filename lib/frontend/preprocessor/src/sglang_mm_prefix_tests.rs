@@ -238,8 +238,8 @@ async fn video_boundary_matches_the_decoded_store() {
     const VIDEO: u32 = 151656;
     const START: u32 = 151652;
     let (frontend, model) = preprocessor();
-    // Start at the decoded-frame boundary so CPU CI needs neither FFmpeg nor
-    // NIXL. The Qwen planner still samples frames, resizes, and emits timestamps.
+    // Start at the decoded-frame boundary so CPU CI needs neither the video
+    // decoder nor NIXL. The Qwen planner still samples frames, resizes, and emits timestamps.
     std::fs::write(
         model.path().join("config.json"),
         json!({

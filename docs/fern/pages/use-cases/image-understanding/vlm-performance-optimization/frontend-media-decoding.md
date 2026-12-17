@@ -28,7 +28,7 @@ vision encoding.
 supported topologies for frontend decoding.
 
 SGLang frontend video decoding is available only on CUDA. SGLang XPU images do
-not include the in-tree FFmpeg decoder. Image frontend decoding is not subject
+not include the frontend video decoder. Image frontend decoding is not subject
 to that codec restriction.
 
 This matrix describes frontend media decoding, not the overall multimodal

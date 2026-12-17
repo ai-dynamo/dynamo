@@ -308,10 +308,8 @@ RUN set -eux; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         jq \
-        libturbojpeg \
         libjemalloc2; \
     ldconfig; \
-    ldconfig -p | grep -q 'libturbojpeg.so.0'; \
     rm -rf /var/lib/apt/lists/*
 
 {% if context.vllm[device_key].get("vllm_omni_ref", context.vllm.vllm_omni_ref) -%}
@@ -416,18 +414,30 @@ RUN --mount=type=bind,source=./container/deps/vllm/validate_torch_compile_smoke.
     python3 /tmp/validate_torch_compile_smoke.py
 {% endif %}
 
-# Copy the LGPL ffmpeg from wheel_builder: versioned shared libs (libav*.so*,
-# libsw*.so*) + libvpx + the LGPL CLI binary that imageio/diffusers target via
-# IMAGEIO_FFMPEG_EXE, plus the LGPL ffprobe that `vllm-rs` video decode needs (the
-# codec purge removed the distro one). This remains ungated by enable_media_ffmpeg so the
-# media-enabled runtime wheel and the omni video-export path always have their
-# required shared libraries and CLI available.
+# libvpx, for two users. The Rust frontend (cargo feature media-video) links no
+# video library: the dynamo-multimodal crate loads libvpx.so.9 (or .8, .7) at
+# run time to decode VP8 and VP9, and without it every video request fails with
+# HTTP 500. The VP9 encoder of the in-tree ffmpeg copied below links the same
+# library. This step is separate from the ffmpeg copy, and it fails the build
+# when the library is missing, so that a change to the ffmpeg copy cannot drop
+# libvpx. The check decides, not the copy: a base image that already has the
+# library is as good.
 RUN --mount=type=bind,from=wheel_builder,source=/usr/local/,target=/tmp/usr/local/ \
-    mkdir -p /usr/local/lib/pkgconfig && \
-    cp -rnL /tmp/usr/local/include/libav* /tmp/usr/local/include/libsw* /usr/local/include/ && \
+    { cp -nL /tmp/usr/local/lib/libvpx.so* /usr/local/lib/ || true; } && \
+    ldconfig && \
+    ldconfig -p | grep -E 'libvpx\.so\.(9|8|7) ' > /dev/null \
+      || { echo "ERROR: the dynamic loader finds no libvpx.so.9, .8 or .7; frontend video decoding needs one" >&2; exit 1; }
+
+# Copy the LGPL ffmpeg from wheel_builder: versioned shared libs (libav*.so*,
+# libsw*.so*) + the LGPL CLI binary that imageio/diffusers target via
+# IMAGEIO_FFMPEG_EXE, plus the LGPL ffprobe that `vllm-rs` video decode needs (the
+# codec purge removed the distro one). This is not gated by enable_media_video:
+# that flag only selects the frontend's video decoder, which links none of
+# these libraries, and the omni video-export path needs the CLI in every build.
+# The FFmpeg headers and pkg-config files are not copied: only the frontend's
+# old FFmpeg decoder was built against them.
+RUN --mount=type=bind,from=wheel_builder,source=/usr/local/,target=/tmp/usr/local/ \
     cp -nL /tmp/usr/local/lib/libav*.so* /tmp/usr/local/lib/libsw*.so* /usr/local/lib/ && \
-    cp -nL /tmp/usr/local/lib/lib*vpx*.so* /usr/local/lib/ 2>/dev/null || true && \
-    cp -nL /tmp/usr/local/lib/pkgconfig/libav*.pc /tmp/usr/local/lib/pkgconfig/libsw*.pc /usr/local/lib/pkgconfig/ && \
     cp -nL /tmp/usr/local/bin/ffmpeg /usr/local/bin/ffmpeg && \
     cp -nL /tmp/usr/local/bin/ffprobe /usr/local/bin/ffprobe && \
     cp -r /tmp/usr/local/src/ffmpeg /usr/local/src/ && \

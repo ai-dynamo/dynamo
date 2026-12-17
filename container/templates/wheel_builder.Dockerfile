@@ -248,7 +248,6 @@ ENV SCCACHE_BUCKET=${USE_SCCACHE:+${SCCACHE_BUCKET}} \
 # build is VP9-only (libvpx) — it contains no H.264, H.265, or AAC encoder in
 # any form — so SGLang's video-generation handler gets a VP9 encoder to write
 # with, matching vLLM/TRT-LLM.
-# Build FFmpeg so libs are available for Rust checks in CI.
 # We build the ffmpeg CLI with the libvpx_vp9 encoder so Python code can encode
 # video without the GPL-licensed binary shipped by imageio-ffmpeg.
 # Stays LGPL-only AND royalty-free: --disable-gpl --disable-nonfree are preserved,
@@ -261,14 +260,19 @@ ENV SCCACHE_BUCKET=${USE_SCCACHE:+${SCCACHE_BUCKET}} \
 # the media formats we actually build and use, not ffmpeg's full default decoder
 # set. A blanket --disable-decoders/--disable-demuxers/--disable-parsers plus a
 # narrow allowlist keeps the shipped libav*.so limited to that set. The allowlist
-# covers three paths: (1) the encode CLI ingesting rawvideo frames from
-# imageio over a pipe and encoding with libvpx_vp9, and (2) the Rust media-ffmpeg
-# VideoDecoder decoding VP8/VP9 in mp4/webm/mkv (test fixtures are VP9-in-mp4).
-# No H.264 parser/decoder/encoder is enabled — H.264 is not built at all. Image
-# decode does not use ffmpeg (it goes through the Rust `image` crate), so no
-# still-image decoders are enabled here.
-# (3) vLLM's `vllm-rs` video decode runs `ffprobe`, then image2pipe/ppm (or
-# rawvideo) output: uncompressed, no royalty-bearing codec. Do not add --disable-ffprobe.
+# covers two paths: (1) the encode CLI ingesting rawvideo frames from
+# imageio over a pipe and encoding with libvpx_vp9, and (2) vLLM's `vllm-rs`
+# video decode, which runs `ffprobe`, then image2pipe/ppm (or rawvideo) output:
+# uncompressed, no royalty-bearing codec. Do not add --disable-ffprobe.
+# No H.264 parser/decoder/encoder is enabled — H.264 is not built at all. No
+# still-image decoder is enabled either.
+# The Rust frontend does not use this build. It decodes video through the
+# dynamo-multimodal crate, which links no libav* library and loads the libvpx
+# built below at run time. This comment used to name the frontend's FFmpeg
+# decoder as a reason for the VP8/VP9 decoders and parsers and the
+# mov/matroska demuxers. They stay, because the CLI and ffprobe read VP8/VP9
+# input with them: path (2), and the `ffprobe -count_frames` check of generated
+# videos in tests/utils/payloads.py.
 # The `fd` protocol is enabled alongside `pipe`: `ffmpeg -i -` reads stdin via
 # the `fd:` protocol on ffmpeg 8.x and 9.x (not `pipe:`), so omitting it breaks
 # the imageio encode path with "Protocol not found. Did you mean file:fd:?".
@@ -294,9 +298,13 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     # headers are not needed. This keeps H.264 (incl. the h264_nvenc HW encoder)
     # out of the in-tree ffmpeg entirely.
     cd /tmp && \
-    # libvpx: BSD-licensed VP9 encoder needed for the WebM output path. Built from
-    # source so we don't need to track distro package names (libvpx-dev on Debian
-    # vs libvpx-devel via EPEL on RHEL/manylinux).
+    # libvpx: BSD-licensed VP8/VP9 codec, with two users. FFmpeg's VP9 encoder
+    # links it for the WebM output path. The Rust frontend loads libvpx.so.9 at
+    # run time to decode video (cargo feature media-video; the decoder is
+    # dynamo-multimodal's and links no FFmpeg). The runtime templates copy
+    # libvpx.so* for both. Built from source so we don't need to track distro
+    # package names (libvpx-dev on Debian vs libvpx-devel via EPEL on
+    # RHEL/manylinux).
     # Fall back to the GitHub mirror if googlesource is unavailable (transient 503s).
     git clone --depth 1 --branch ${LIBVPX_REF} https://chromium.googlesource.com/webm/libvpx.git || git clone --depth 1 --branch ${LIBVPX_REF} https://github.com/webmproject/libvpx.git && \
     cd libvpx && \
@@ -355,13 +363,6 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     # image: with the ffmpeg libraries missing from the cache the run fails with
     # "error while loading shared libraries" and the guard still passes.
     ldconfig && \
-    # --build-suffix renames the pkg-config files too, so `pkg-config libavformat`
-    # stops resolving and ffmpeg-sys-next's probe fails the Rust build outright.
-    # Canonical-name symlinks keep that working; each .pc still reports
-    # -lavformat_dynamo, so consumers link the suffixed library.
-    for pc in /usr/local/lib/pkgconfig/*_dynamo.pc; do \
-        ln -sf "$(basename "$pc")" "${pc%_dynamo.pc}.pc"; \
-    done && \
     # Positive check first: everything below is an absence test, and an absence
     # test over empty output proves nothing. VP9 is present here by construction.
     { /usr/local/bin/ffmpeg -hide_banner -encoders 2>/dev/null \
@@ -416,6 +417,7 @@ COPY components/ /opt/dynamo/components/
 # Build ai-dynamo (pure Python) and ai-dynamo-runtime (maturin) wheels
 ARG USE_SCCACHE
 ARG TARGETARCH
+ARG ENABLE_MEDIA_VIDEO
 ARG ENABLE_MEDIA_FFMPEG
 RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token \
     --mount=type=secret,id=aws-role-arn,env=AWS_ROLE_ARN \
@@ -433,16 +435,19 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     cd /opt/dynamo && \
     uv build --wheel --out-dir /opt/dynamo/dist && \
     cd /opt/dynamo/lib/bindings/python && \
-    if [ "$ENABLE_MEDIA_FFMPEG" = "true" ]; then \
-    # Skip maturin's built-in repair: it would graft the in-tree libav* into the
-    # wheel, which the codec gate rejects. Repair with those sonames excluded so
-    # they stay external and resolve to the image's /usr/local/lib copies. This
-    # media-enabled wheel is intentionally image-only and non-self-contained.
+    # ENABLE_MEDIA_FFMPEG is the deprecated name of ENABLE_MEDIA_VIDEO; a build
+    # that still passes it keeps its meaning.
+    if [ "${ENABLE_MEDIA_FFMPEG:-$ENABLE_MEDIA_VIDEO}" = "true" ]; then \
+    # The wheel with frontend video decoding. It links no video library: the
+    # decoder loads libvpx at run time, so the wheel needs a libvpx.so.9 (or .8,
+    # .7) on the host and fails video requests without one.
     #
-    # The exclusions name the _dynamo-suffixed sonames, because that is what the
-    # wheel's DT_NEEDED entries carry. auditwheel globs these against the soname
-    # and 'libavcodec.so.*' does not match 'libavcodec_dynamo.so.62', so leaving
-    # them unsuffixed silently re-enables the grafting this exists to prevent.
+    # This branch still skips maturin's built-in repair and runs auditwheel
+    # itself. That was needed while the wheel linked the in-tree libav*, which
+    # had to be excluded from the repair. The exclusions are gone with the
+    # linkage. The branch could now use the plain maturin command below; it does
+    # not yet, because that would change how the xpu and cpu wheels get their
+    # platform tag, which only this branch builds.
 {% if device == "xpu" %}        ARCH_ALT=x86_64 && \
     MANYLINUX_POLICY=manylinux_2_39_x86_64 && \
 {% else %}
@@ -453,15 +458,8 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
         esac && \
     MANYLINUX_POLICY=manylinux_{{ "2_35" if device == "cpu" else "2_28" }}_${ARCH_ALT} && \
 {% endif %}
-        maturin build --release --features "media-ffmpeg,kv-indexer,slot-tracker,select-service,mm-routing,ais-forward-pass,request-trace-s3,nvtx" --auditwheel skip --out target/wheels && \
+        maturin build --release --features "media-video,kv-indexer,slot-tracker,select-service,mm-routing,ais-forward-pass,request-trace-s3,nvtx" --auditwheel skip --out target/wheels && \
         auditwheel repair \
-            --exclude 'libavcodec_dynamo.so.*' \
-            --exclude 'libavdevice_dynamo.so.*' \
-            --exclude 'libavfilter_dynamo.so.*' \
-            --exclude 'libavformat_dynamo.so.*' \
-            --exclude 'libavutil_dynamo.so.*' \
-            --exclude 'libswresample_dynamo.so.*' \
-            --exclude 'libswscale_dynamo.so.*' \
             --plat ${MANYLINUX_POLICY} \
             --wheel-dir /opt/dynamo/dist \
             target/wheels/ai_dynamo_runtime-*.whl; \

@@ -103,6 +103,8 @@ packages:
   - name: libvpx
     # VP8/VP9 codec library — the in-tree ffmpeg's only video encoder now that
     # H.264/NVENC is removed. Shipped in every image that carries the ffmpeg libs.
+    # The Rust frontend also loads it at run time to decode video, so it must
+    # stay in an image even if that image stops shipping ffmpeg.
     version: v1.14.1
     license: BSD-3-Clause
     source: https://chromium.googlesource.com/webm/libvpx

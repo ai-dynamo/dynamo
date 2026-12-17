@@ -49,12 +49,12 @@ def _video_num_frames() -> int:
 
 
 def enable_frontend_video_decoding(media_decoder: Any) -> None:
-    """Enable video decoding when the Python binding includes FFmpeg support."""
+    """Enable video decoding when the Python binding was built with it."""
     enable_video = getattr(media_decoder, "enable_video", None)
     if enable_video is None:
         logger.warning(
             "Frontend video decoding is unavailable because this Dynamo Python "
-            "binding was built without the `media-ffmpeg` feature"
+            "binding was built without the `media-video` feature"
         )
         return
 
