@@ -1466,6 +1466,14 @@ impl ImageRoutingInputs<'_> {
         images: &[MmImageEntry],
         token_ids: &[TokenIdType],
     ) -> Option<(Vec<TokenIdType>, usize)> {
+        let expansion = self.layout(images, token_ids)?;
+        let expanded = expand_mm_routing_tokens(self.prepend_bos, images, &expansion);
+        let expanded_prompt_len = expanded.len();
+        Some((expanded, expanded_prompt_len))
+    }
+
+    /// The layout of the images of a request that exact routing can serve.
+    fn layout(&self, images: &[MmImageEntry], token_ids: &[TokenIdType]) -> Option<ExpandedImages> {
         let image_token_id = self.image_token_id;
         let placeholder_count = token_ids
             .iter()
@@ -1490,12 +1498,7 @@ impl ImageRoutingInputs<'_> {
             self.context_length,
         )?;
         // Adjacent feature runs form one image run in vLLM's KV events.
-        if expansion.merges_feature_runs {
-            return None;
-        }
-        let expanded = expand_mm_routing_tokens(self.prepend_bos, images, &expansion);
-        let expanded_prompt_len = expanded.len();
-        Some((expanded, expanded_prompt_len))
+        (!expansion.merges_feature_runs).then_some(expansion)
     }
 
     fn data_url_image_routing(
