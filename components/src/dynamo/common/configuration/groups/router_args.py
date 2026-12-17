@@ -327,6 +327,22 @@ class RouterArgGroup(ArgGroup):
                 dest="session_affinity_max_entries",
                 env=self.env,
             )
+            add_argument(
+                g,
+                flag_name="--router-decode-session-affinity-mode",
+                env_var="DYN_ROUTER_DECODE_SESSION_AFFINITY_MODE",
+                default=None,
+                help=(
+                    "Optional decode-role override for session affinity in disaggregated serving. "
+                    "When unset, decode inherits --router-session-affinity-mode. "
+                    "none disables session affinity on decode workers while preserving prefill "
+                    "session affinity; hard or soft overrides decode session binding mode "
+                    "(has no effect unless --router-session-affinity-ttl-secs is set)."
+                ),
+                choices=("none", "hard", "soft"),
+                dest="decode_session_affinity_mode",
+                env=self.env,
+            )
         add_argument(
             g,
             flag_name="--router-session-affinity-mode",
@@ -339,22 +355,6 @@ class RouterArgGroup(ArgGroup):
             ),
             choices=("hard", "soft"),
             dest="session_affinity_mode",
-            env=self.env,
-        )
-        add_argument(
-            g,
-            flag_name="--router-decode-session-affinity-mode",
-            env_var="DYN_ROUTER_DECODE_SESSION_AFFINITY_MODE",
-            default=None,
-            help=(
-                "Optional decode-role override for session affinity in disaggregated serving. "
-                "When unset, decode inherits --router-session-affinity-mode. "
-                "none disables session affinity on decode workers while preserving prefill "
-                "session affinity; hard or soft overrides decode session binding mode "
-                "(has no effect unless --router-session-affinity-ttl-secs is set)."
-            ),
-            choices=("none", "hard", "soft"),
-            dest="decode_session_affinity_mode",
             env=self.env,
         )
         add_argument(
@@ -454,6 +454,7 @@ class WorkerRouterConfig(RouterConfigBase, KvRouterConfigBase):
     min_initial_workers: int = 0
     enforce_disagg: bool = False
     session_affinity_max_entries: int = DEFAULT_SESSION_AFFINITY_MAX_ENTRIES
+    decode_session_affinity_mode: Optional[str] = None
 
 
 def add_worker_router_arguments(

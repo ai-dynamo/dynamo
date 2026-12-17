@@ -340,12 +340,10 @@ mod tests {
             serving_set_session_affinity(&effective, WorkerType::Decode),
             None
         );
-        // Aggregated workers keep the global session affinity.
         assert_eq!(
             serving_set_session_affinity(&effective, WorkerType::Aggregated),
             Some((14_400, SessionAffinityMode::Hard))
         );
-        // Prefill hop inherits the global Hard + 14400s TTL from router_config.
         let prefill = prefill_routing(
             None,
             DecodeRouting {
@@ -362,7 +360,6 @@ mod tests {
         );
         assert_eq!(prefill.session_affinity_mode, SessionAffinityMode::Hard);
 
-        // Soft override on Decode keeps the TTL with Soft mode.
         let mut soft_decode = effective.into_owned();
         soft_decode.decode_session_affinity_mode = Some(DecodeSessionAffinityMode::Soft);
         assert_eq!(
