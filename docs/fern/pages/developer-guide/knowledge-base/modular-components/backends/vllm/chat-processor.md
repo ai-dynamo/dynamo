@@ -129,6 +129,29 @@ python -m dynamo.frontend \
 
 The parser separates think tag content into the `reasoning_content` field and regular content into the `content` field.
 
+## Unified Parsers
+
+Some vLLM formats register a reasoning parser and a tool call parser whose names both stand for one unified vLLM parser, which reads reasoning, content, and tool calls together. vLLM's `hf` and `beam` parsers, which read the checkpoint's `response_template`, are examples. The frontend detects such a parser from either name and parses output with it as vLLM's own server does.
+
+Select the parser with `--reasoning-parser`, `--tool-call-parser`, or both under the same name. As in vLLM, tool calls are parsed only when `--tool-call-parser` names the parser:
+
+```bash
+# Frontend
+python -m dynamo.frontend \
+  --dyn-chat-processor vllm \
+  --reasoning-parser beam \
+  --tool-call-parser beam
+
+# Workers
+python -m dynamo.vllm --model "$MODEL" --reasoning-parser beam
+```
+
+- Pairing a unified parser name with a different parser fails when the model registers with the frontend, as it fails at vLLM's startup. vLLM also checks then that the tokenizer has what the parser needs; for `hf` and `beam`, that is a `response_template`.
+- Each choice gets its own parser, which reads every response, constrained or not. Tool calls are returned by vLLM's rules: for a required or named `tool_choice`, or for `"auto"` with `tools` in the request. As with separate parsers, `--enable-auto-tool-choice` is not needed. `include_reasoning: false` hides the reasoning and its logprobs.
+- The parser decides how to keep a request's constraints: a required or named `tool_choice`, strict tools, `parallel_tool_calls: false`, or a structured output, including the legacy `guided_*` fields. A parser with a grammar for the model's format, such as `beam`, writes them as that grammar, which the frontend sends to the worker in place of the guidance it builds for separate parsers. A parser without one, such as `hf`, rejects the constraints it cannot keep with HTTP 400. Without `--tool-call-parser`, a required or named `tool_choice` also returns HTTP 400. Parser settings that vLLM reads from environment variables apply in the frontend process.
+- With [structural tags](../../../../../use-cases/tool-calling-and-reasoning/structural-tag.md) enabled on the worker, the frontend also asks the parser to make tools strict as the scope and schema settings say. A parser that cannot constrain strict tools serves the request as the client sent it, as with separate parsers.
+- Start the worker with the same `--reasoning-parser`, so that the engine holds a grammar back until the reasoning ends. Without it, a grammar that the parser does not start at the reasoning applies from the first token, and the response can lose its reasoning. The frontend logs a warning when it sends such a grammar to a worker that does not hold it back.
+
 ## See Also
 
 - **[Tool Calling](../../../../../use-cases/tool-calling-and-reasoning/tool-call-parsing.mdx)**: General tool calling guide

@@ -13,11 +13,13 @@ import time
 from argparse import Namespace
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
-from typing import Any
+from functools import lru_cache
+from typing import Any, Protocol
 
 from msgspec.structs import replace as msgspec_replace
 from vllm.config import CacheConfig, LoadConfig, ModelConfig, VllmConfig
 from vllm.exceptions import VLLMClientError
+from vllm.parser import Parser
 from vllm.reasoning import ReasoningParser, ReasoningParserManager
 from vllm.renderers.chat_utils import load_chat_template
 from vllm.sampling_params import RequestOutputKind, SamplingParams
@@ -74,8 +76,31 @@ from .utils import (
     request_id_from_context,
     resolve_chat_template,
 )
+from .vllm_unified_parser import (
+    UnifiedParserPostProcessor,
+    adjust_unified_request,
+    new_unified_parser,
+    resolve_unified_parser,
+)
 
 logger = logging.getLogger(__name__)
+
+
+class _ChoicePostProcessor(Protocol):
+    """What the response loop reads from one choice's post-processor."""
+
+    tokenizer: Any
+
+    @property
+    def suppress_reasoning_output(self) -> bool:
+        ...
+
+    @property
+    def reasoning_token_total(self) -> int:
+        ...
+
+    def process_output(self, output: Any) -> dict[str, Any] | None:
+        ...
 
 
 _FINISH_REASON_MAP: dict[str, FinishReason] = {
@@ -339,7 +364,7 @@ def _apply_choice_logprobs(
     chunk can align again. Hidden reasoning drops both buffers. An emitted
     choice with nothing to attach sets ``logprobs`` to None.
     """
-    if top_count is None or post._suppress_reasoning_output:
+    if top_count is None or post.suppress_reasoning_output:
         pending.clear()
         emitted_ids.clear()
         if choice is not None:
@@ -374,7 +399,7 @@ def _apply_choice_logprobs(
 
 def _parsed_step(
     choice: dict[str, Any],
-    post: StreamingPostProcessor,
+    post: _ChoicePostProcessor,
     raw_finish_reason: Any,
     stop_reason: Any,
     *,
@@ -657,6 +682,35 @@ def _build_reasoning_parser_metadata(
     )
 
 
+def _unified_parser_reasoning_metadata(
+    parser: Parser,
+    request_for_sampling: Any,
+    prompt_token_ids: list[int],
+    chat_template_kwargs: dict[str, Any],
+) -> _ReasoningParserMetadata:
+    """The worker's reasoning controls for a unified parser, as vLLM's chat
+    serving sends them. Call after the parser adjusted the request."""
+    return _ReasoningParserMetadata(
+        request_for_sampling.resolve_reasoning_ended(parser, prompt_token_ids),
+        None,
+        (
+            {"chat_template_kwargs": chat_template_kwargs}
+            if parser.reasoning_parser is not None
+            else None
+        ),
+    )
+
+
+@lru_cache(maxsize=None)
+def _warn_grammar_without_reasoning_gate(parser_name: str) -> None:
+    logger.warning(
+        "%s constrains the output after its reasoning, but the worker does not "
+        "hold grammars back until reasoning ends, so constrained responses may "
+        "have no reasoning. Start the worker with the same --reasoning-parser.",
+        parser_name,
+    )
+
+
 def _inject_routing_metadata(
     dynamo_preproc: dict[str, Any],
     target: dict[str, Any],
@@ -767,8 +821,12 @@ class VllmProcessor:
         structural_tag_excludes_reasoning: bool = False,
         backend_defers_grammar: bool = False,
         structural_tag_backend: str | None = None,
+        unified_parser_class: type[Parser] | None = None,
     ):
         self.tokenizer = tokenizer
+        # Set when the configured parser names stand for one vLLM parser; the
+        # split parser classes are then None.
+        self.unified_parser_class = unified_parser_class
         self.input_processor = input_processor
         self.routed_engine = routed_engine
         self.output_processor = output_processor
@@ -1040,6 +1098,26 @@ class VllmProcessor:
         engine_prompt = pre.engine_prompt
         tokens = pre.prompt_token_ids
         guided_decoding = pre.guided_decoding
+        unified_parser: Parser | None = None
+        if self.unified_parser_class is not None:
+            unified_parser = new_unified_parser(
+                self.unified_parser_class,
+                self.tokenizer,
+                request_for_sampling,
+                chat_template_kwargs,
+                self.input_processor.model_config,
+            )
+            # Replaces the guidance preprocessing built for split parsers:
+            # the parser reads back only the grammar it writes itself.
+            request_for_sampling, guided_decoding = adjust_unified_request(
+                unified_parser,
+                request_for_sampling,
+                tokens,
+                structural_tag_mode=self.structural_tag_mode,
+                structural_tag_scope=self.structural_tag_scope,
+                structural_tag_schema=self.structural_tag_schema,
+                structural_tag_backend=self.structural_tag_backend,
+            )
 
         if request_for_sampling.max_completion_tokens is not None:
             max_tokens = request_for_sampling.max_completion_tokens
@@ -1119,16 +1197,28 @@ class VllmProcessor:
         # vLLM 0.17.0 removed EngineCoreRequest.eos_token_id. Dynamo now uses
         # tokenizer metadata for EOS ids when constructing the router payload.
 
-        reasoning_metadata = _build_reasoning_parser_metadata(
-            self.reasoning_parser_class,
-            self.tokenizer,
-            chat_template_kwargs,
-            request_for_sampling,
-            tokens,
-            self.input_processor.model_config,
-            guided_decoding=guided_decoding,
-            backend_defers_grammar=self.backend_defers_grammar,
-        )
+        if unified_parser is not None:
+            reasoning_metadata = _unified_parser_reasoning_metadata(
+                unified_parser, request_for_sampling, tokens, chat_template_kwargs
+            )
+            if (
+                guided_decoding is not None
+                and reasoning_metadata.engine_reasoning_ended is not True
+                and type(unified_parser).reasoning_parser_cls is not None
+                and not self.backend_defers_grammar
+            ):
+                _warn_grammar_without_reasoning_gate(type(unified_parser).__name__)
+        else:
+            reasoning_metadata = _build_reasoning_parser_metadata(
+                self.reasoning_parser_class,
+                self.tokenizer,
+                chat_template_kwargs,
+                request_for_sampling,
+                tokens,
+                self.input_processor.model_config,
+                guided_decoding=guided_decoding,
+                backend_defers_grammar=self.backend_defers_grammar,
+            )
 
         # The fields of a PreprocessedRequest that depend on vLLM's rendering,
         # tokenizer, parsers or sampling defaults. Every value vLLM resolved
@@ -1223,11 +1313,24 @@ class VllmProcessor:
                     tool["function"]["name"] for tool in catalog
                 )
 
-            def new_post_processor() -> StreamingPostProcessor:
+            def new_post_processor() -> _ChoicePostProcessor:
                 # vLLM tool parsers keep mutable streaming state. Give every
                 # n>1 choice its own parser instead of reusing the parser that
                 # adjusted the shared request during preprocessing.
                 """Create independent parser state for one response choice."""
+                if self.unified_parser_class is not None:
+                    return UnifiedParserPostProcessor(
+                        new_unified_parser(
+                            self.unified_parser_class,
+                            self.tokenizer,
+                            request_for_sampling,
+                            chat_template_kwargs,
+                            self.input_processor.model_config,
+                        ),
+                        self.tokenizer,
+                        request_for_sampling,
+                        tokens,
+                    )
                 choice_tool_parser = (
                     self.tool_parser_class(self.tokenizer, request_for_sampling.tools)
                     if tool_parser is not None and self.tool_parser_class is not None
@@ -1287,7 +1390,7 @@ class VllmProcessor:
         request: dict[str, Any],
         dynamo_preproc: dict[str, Any],
         vllm_preproc: EngineCoreRequest,
-        post_processors: dict[int, StreamingPostProcessor],
+        post_processors: dict[int, _ChoicePostProcessor],
         mm_routing_info: dict[str, Any] | None = None,
         context: Any | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
@@ -1776,14 +1879,26 @@ class EngineFactory:
         tool_parser_name = self.flags.tool_call_parser or mdc.runtime_config().get(
             "tool_call_parser"
         )
+        reasoning_parser_name = self.flags.reasoning_parser or mdc.runtime_config().get(
+            "reasoning_parser"
+        )
+        unified_parser_class = resolve_unified_parser(
+            tool_parser_name, reasoning_parser_name, tokenizer
+        )
+        if unified_parser_class is not None:
+            # The names stand for one parser, which implements neither of the
+            # split interfaces the rest of this factory checks.
+            logger.info(
+                "vLLM chat processor parses output with %s",
+                unified_parser_class.__name__,
+            )
+            tool_parser_name = reasoning_parser_name = None
+
         if tool_parser_name:
             tool_parser_class = ToolParserManager.get_tool_parser(tool_parser_name)
         else:
             tool_parser_class = None
 
-        reasoning_parser_name = self.flags.reasoning_parser or mdc.runtime_config().get(
-            "reasoning_parser"
-        )
         if reasoning_parser_name:
             reasoning_parser_class = ReasoningParserManager.get_reasoning_parser(
                 reasoning_parser_name
@@ -1846,6 +1961,7 @@ class EngineFactory:
             structural_tag_excludes_reasoning=structural_tag_excludes_reasoning,
             backend_defers_grammar=runtime_backend_defers_grammar(runtime_config),
             structural_tag_backend=runtime_structural_tag_backend(runtime_config),
+            unified_parser_class=unified_parser_class,
         )
         gen.exclude_tools_when_tool_choice_none = (
             self.config.exclude_tools_when_tool_choice_none
