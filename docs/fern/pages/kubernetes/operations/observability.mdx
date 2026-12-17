@@ -8,7 +8,8 @@ subtitle: View Dynamo metrics, configure structured logs and distributed traces,
 Dynamo provides four core signals for running deployments:
 
 - **Metrics** expose request, latency, routing, worker, cache, and operator measurements. Metrics are
-  enabled by default, and the operator creates the resources required for Prometheus discovery.
+  enabled by default: the platform Helm chart creates the `PodMonitor` resources and the operator
+  labels managed pods for Prometheus discovery.
 - **Logs** record component events on standard output. Enable structured JSONL output when you need
   reliable filtering and request correlation.
 - **Distributed traces** follow requests from the frontend through participating Dynamo components.
@@ -36,9 +37,10 @@ Once signals are flowing, these task pages help you use them: [Find the Metric f
 
 ## View Metrics and Dashboards
 
-Application metrics are enabled by default. The operator creates a `PodMonitor` and labels managed
-pods for discovery, so a normal DynamoGraphDeployment (DGD) requires no metrics configuration.
-Operator metrics use a separate `ServiceMonitor` created by the Helm chart.
+Application metrics are enabled by default. The platform Helm chart creates the `PodMonitor`
+resources and the operator labels managed pods for discovery, so a normal DynamoGraphDeployment
+(DGD) requires no metrics configuration. Operator metrics use a separate `ServiceMonitor` created
+by the Helm chart.
 
 <Steps toc={true}>
 <Step title="Verify Prometheus discovery" id="verify-prometheus-discovery">
@@ -127,6 +129,9 @@ information.
 </Step>
 </Steps>
 
+To disable the default application metrics for an entire deployment, set the
+`nvidia.com/enable-metrics: "false"` annotation on the DGD.
+
 ### Enable NIXL Telemetry
 
 NIXL transfer metrics are optional and are populated during disaggregated serving or multimodal
@@ -196,8 +201,92 @@ one target appears for such a pod, the remaining ranks are not being scraped.
 </Step>
 </Steps>
 
-To disable the default application metrics for an entire deployment, set the
-`nvidia.com/enable-metrics: "false"` annotation on the DGD.
+### Scrape Engine Metrics in Sidecar Mode
+
+In [sidecar mode](../model-deployment/migrate-to-sidecar-backends.md), the inference engine runs in
+its own container (`main`) while the Dynamo sidecar (`runtime`) serves only Dynamo's own metrics on
+port `system`. The sidecar does not proxy the engine's `/metrics` endpoint; Prometheus scrapes the
+engine container directly through the `engine-http` endpoint on the platform chart's
+`dynamo-worker` `PodMonitor`.
+
+<Steps toc={true}>
+<Step title="Expose the engine HTTP port" id="expose-the-engine-http-port">
+
+Bind the engine's HTTP server to `0.0.0.0` (the pod IP) and declare a container port named
+`engine-http` on `main`. This port exposes the engine's HTTP server on the pod IP, not only
+`/metrics`, so restrict access to Prometheus and trusted peers with a `NetworkPolicy`; see
+[Secure Deployment Guidelines](../../developer-guide/security/secure-deployment-guidelines.md).
+The port name is the contract the `dynamo-worker` `PodMonitor` selects on — do not reuse `http`,
+`system`, or `nixl`:
+
+```yaml
+spec:
+  services:
+    Worker:
+      extraPodSpec:
+        containers:
+          - name: main
+            ports:
+              - name: engine-http
+                containerPort: 30000
+```
+
+Engine flags and port numbers differ by backend (for example, SGLang needs `--host 0.0.0.0` and
+`--enable-metrics` on port `30000`; vLLM binds `0.0.0.0` on port `8000` by default; TensorRT-LLM
+does not yet serve an HTTP `/metrics` endpoint in gRPC mode). See
+[Engine Metrics](../model-deployment/migrate-to-sidecar-backends.md#engine-metrics) for the
+per-engine flags and multinode rules.
+
+</Step>
+<Step title="Check the endpoint in the platform chart" id="check-the-engine-metrics-endpoint">
+
+The `dynamo-worker` `PodMonitor` includes the `engine-http` endpoint by default
+(`dynamo-operator.dynamo.metrics.podMonitors.engineMetrics=true`), so no Helm change is needed
+unless you disabled it or use a non-default scrape path. Pods that do not declare a container port
+named `engine-http` produce no scrape target, so integrated-mode workers and pods without the port
+are unaffected.
+
+Set `engineMetricsPath` if the engine serves metrics outside `/metrics`, or set
+`engineMetrics=false` to remove the endpoint for the whole installation:
+
+```bash
+helm upgrade --install dynamo-platform <chart> -n dynamo-system \
+  --set dynamo-operator.dynamo.metrics.podMonitors.engineMetricsPath=/metrics
+```
+
+The endpoint sets `dynamo_namespace` (including the worker hash), `dynamo_component_type`, and
+`model` (filled from `model_name` when `model` is absent) to align engine series with Dynamo's
+worker series. See [Sidecar mode](../../reference/observability/metric-labels.mdx#sidecar-mode) for
+the full label set and
+[PodMonitors created by the Dynamo chart](../installation/observability.md#podmonitors-created-by-the-dynamo-chart)
+for the chart values.
+
+<Note>
+Engine metrics are available for direct Prometheus queries, but enabling this endpoint does not yet
+make the Planner's engine-metric queries compatible with sidecar mode. Those queries still select
+`dynamo_endpoint` and, when a component is specified, `dynamo_component`, which these engine series
+do not carry, so they return no data. Consumer compatibility is tracked in
+[DEP #16468](https://github.com/ai-dynamo/dynamo/issues/16468).
+</Note>
+
+</Step>
+<Step title="Verify the engine target" id="verify-the-engine-target">
+
+Port-forward Prometheus (`http://localhost:9090/targets`) and confirm a target appears under the
+`dynamo-worker` job on port `engine-http` with `container="main"` and state `UP`.
+
+Query an engine-native series with the relabeled Dynamo dimensions:
+
+```promql
+{__name__=~"vllm:num_requests_running|sglang:num_running_reqs", container="main", dynamo_namespace=~".+-[0-9a-f]{8}"}
+```
+
+If the target is `DOWN`, check that the engine's HTTP server binds `0.0.0.0` (not `127.0.0.1`),
+that the port number matches `containerPort`, and that metrics are enabled on the engine (for
+SGLang, `--enable-metrics`).
+
+</Step>
+</Steps>
 
 ## Configure Structured Logs
 
