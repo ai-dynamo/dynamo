@@ -46,8 +46,8 @@ impl MediaDecoder {
     }
 
     /// Rotate images by their EXIF orientation tag. Off by default; turn it on only for
-    /// backends whose own image loader applies EXIF. No XMP or PNG eXIf after IDAT;
-    /// files with multiple EXIF segments are not guaranteed to match Pillow.
+    /// backends whose own image loader applies EXIF, and name the EXIF data that the
+    /// loader reads in `exif_sources`.
     /// Restart frontends after all workers publish the new setting.
     #[getter]
     fn apply_exif_orientation(&self) -> bool {
@@ -57,6 +57,27 @@ impl MediaDecoder {
     #[setter]
     fn set_apply_exif_orientation(&mut self, enabled: bool) {
         self.inner.apply_exif_orientation = enabled;
+    }
+
+    /// The EXIF data that `apply_exif_orientation` reads: `"vllm_rs"` (the default), what
+    /// the Rust frontend that vLLM ships reads, or `"pillow"`, what Pillow's
+    /// `ImageOps.exif_transpose` reads, an orientation in an XMP packet included. With
+    /// `"pillow"`, a PNG whose XMP packet is compressed is rejected. A backend whose image
+    /// loader is Pillow sets `"pillow"`. Setting another name raises `ValueError`. A frontend that does not
+    /// know this setting reads `"vllm_rs"`.
+    #[getter]
+    fn exif_sources(&self) -> String {
+        self.inner.exif_sources.to_string()
+    }
+
+    #[setter]
+    fn set_exif_sources(&mut self, sources: &str) -> PyResult<()> {
+        self.inner.exif_sources = sources.parse().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "Unknown EXIF sources {sources:?}: expected \"vllm_rs\" or \"pillow\""
+            ))
+        })?;
+        Ok(())
     }
 }
 

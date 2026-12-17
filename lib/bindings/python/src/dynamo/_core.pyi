@@ -2526,6 +2526,8 @@ class MediaDecoder:
     """Media decoder for image and video preprocessing."""
 
     apply_exif_orientation: bool
+    # The EXIF data that `apply_exif_orientation` reads: "vllm_rs" (default) or "pillow".
+    exif_sources: str
 
     def __init__(self) -> None: ...
     def enable_image(self, decoder_options: Dict[str, Any]) -> None: ...

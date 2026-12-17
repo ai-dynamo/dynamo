@@ -31,11 +31,15 @@ def create_frontend_media_config(
     media_decoder = MediaDecoder()
     media_decoder.enable_image(build_frontend_image_decoder_options())
     # vLLM's own image loader applies EXIF orientation, and the worker receives
-    # decoded pixels with no metadata, so the frontend rotates supported EXIF
-    # tags (no XMP or PNG eXIf after IDAT; see MediaDecoder.apply_exif_orientation).
+    # decoded pixels with no metadata, so the frontend rotates by the EXIF
+    # orientation (see MediaDecoder.apply_exif_orientation).
     # Inkling 2 is the exception: its processor in vLLM decodes the encoded
     # bytes itself and does not turn the image, so the frontend must not either.
     media_decoder.apply_exif_orientation = model_type not in INKLING2_MODEL_TYPES
+    # That loader turns an image with Pillow (`ImageOps.exif_transpose`), so
+    # the frontend reads the orientation where Pillow reads it: more EXIF
+    # data than the default, and an XMP packet.
+    media_decoder.exif_sources = "pillow"
     enable_frontend_video_decoding(media_decoder)
 
     media_fetcher = MediaFetcher()

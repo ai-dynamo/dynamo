@@ -47,6 +47,56 @@ pub struct ImageDecoder {
     #[serde(skip)]
     #[schema(ignore)]
     pub apply_exif_orientation: bool,
+    /// Copied from [`MediaDecoder::exif_sources`] by the media loader.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub exif_sources: ExifSources,
+}
+
+/// The EXIF data that gives the orientation of an image when
+/// [`MediaDecoder::apply_exif_orientation`] is on. A worker names the set
+/// that the image loader of its engine reads, and the frontend reads the same
+/// set with `dynamo-multimodal`, whose `image::decode::ExifSources` says for
+/// each image format what a set holds. The name in a card and in the Python
+/// binding is the variant in snake case: `vllm_rs`, `pillow`.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ToSchema,
+    strum::Display,
+    strum::EnumString,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum ExifSources {
+    /// What vllm-rs reads, the Rust frontend that vLLM ships. It is also the
+    /// set of a card that names none, so a card written before this field
+    /// existed keeps the turn it had.
+    #[default]
+    VllmRs,
+    /// What Pillow's `ImageOps.exif_transpose` reads. vLLM's Python image
+    /// loader turns an image with it, so a Python vLLM worker names this set.
+    /// Beyond `VllmRs` it reads a PNG `eXIf` chunk after the pixel data, the
+    /// last of several `eXIf` chunks, the legacy PNG `Raw profile type exif`
+    /// text chunk, and a PNG or WebP EXIF block that starts with `Exif\0\0`;
+    /// of several JPEG EXIF segments, the first with a TIFF block decides,
+    /// not the last. When the EXIF data holds no orientation, it reads
+    /// `tiff:Orientation` of an XMP packet. A PNG whose XMP packet is
+    /// compressed is refused: Pillow reads the packet, and
+    /// `dynamo-multimodal` does not.
+    Pillow,
+}
+
+impl ExifSources {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[cfg(feature = "media-video")]
@@ -146,16 +196,25 @@ pub struct MediaDecoder {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<VideoDecoder>,
     // TODO: audio decoder
-    /// Rotate by the EXIF orientation tag as vllm-rs reads it: no XMP, no PNG eXIf after IDAT.
+    /// Rotate by the EXIF orientation tag, read from the EXIF data that `exif_sources` names.
     /// Not in `image`: older frontends reject unknown `image` fields but ignore them here.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub apply_exif_orientation: bool,
+    /// The EXIF data that `apply_exif_orientation` reads. No effect without it.
+    ///
+    /// Not in `image`, for the same reason. A card that does not hold the field means
+    /// [`ExifSources::VllmRs`], and the default is not written to a card. So a frontend reads
+    /// the card of a worker that predates the field as before, and a frontend that predates
+    /// the field ignores it and reads `VllmRs`, which is the only set it has.
+    #[serde(default, skip_serializing_if = "ExifSources::is_default")]
+    pub exif_sources: ExifSources,
 }
 
 impl MediaDecoder {
     pub fn configure_image_decoder(&mut self) {
         if let Some(image) = &mut self.image {
             image.apply_exif_orientation = self.apply_exif_orientation;
+            image.exif_sources = self.exif_sources;
         }
     }
 }
@@ -267,6 +326,19 @@ mod tests {
             card.configure_image_decoder();
             assert_eq!(card.image.as_ref().unwrap().apply_exif_orientation, apply);
         }
+        for (sources, other) in [
+            (ExifSources::VllmRs, ExifSources::Pillow),
+            (ExifSources::Pillow, ExifSources::VllmRs),
+        ] {
+            let mut card = MediaDecoder {
+                image: Some(ImageDecoder::default()),
+                exif_sources: sources,
+                ..Default::default()
+            };
+            card.image.as_mut().unwrap().exif_sources = other;
+            card.configure_image_decoder();
+            assert_eq!(card.image.as_ref().unwrap().exif_sources, sources);
+        }
 
         let mut card = MediaDecoder::default();
         card.configure_image_decoder();
@@ -293,6 +365,58 @@ mod tests {
                 .unwrap()
                 .apply_exif_orientation
         );
+    }
+
+    /// What keeps a frontend and a worker of different versions working as before.
+    #[test]
+    fn exif_sources_are_vllm_rs_unless_the_card_names_them() {
+        // The card of a worker that predates the field: the set that frontend always read.
+        let old_card: MediaDecoder = serde_json::from_value(
+            serde_json::json!({"image": {}, "apply_exif_orientation": true}),
+        )
+        .unwrap();
+        assert_eq!(old_card.exif_sources, ExifSources::VllmRs);
+        // The default is not written, so a worker that names no set writes the card it
+        // wrote before.
+        let written = serde_json::to_value(&old_card).unwrap();
+        assert!(written.get("exif_sources").is_none());
+
+        // A named set is a top-level field, where a frontend that predates it ignores it:
+        // `MediaDecoder` takes unknown fields, `image` does not.
+        let card = serde_json::to_value(MediaDecoder {
+            exif_sources: ExifSources::Pillow,
+            ..old_card
+        })
+        .unwrap();
+        assert_eq!(card["exif_sources"], "pillow");
+        assert!(card["image"].get("exif_sources").is_none());
+        assert_eq!(
+            serde_json::from_value::<MediaDecoder>(card)
+                .unwrap()
+                .exif_sources,
+            ExifSources::Pillow
+        );
+        let later_card = serde_json::json!({"image": {}, "a_field_of_a_later_release": 1});
+        assert!(serde_json::from_value::<MediaDecoder>(later_card).is_ok());
+        let in_image = serde_json::json!({"image": {"exif_sources": "pillow"}});
+        assert!(serde_json::from_value::<MediaDecoder>(in_image).is_err());
+
+        // A set that this frontend does not know is an error, not another set.
+        let unknown = serde_json::json!({"image": {}, "exif_sources": "exiftool"});
+        assert!(serde_json::from_value::<MediaDecoder>(unknown).is_err());
+    }
+
+    /// The Python binding takes and gives the name that a card holds.
+    #[test]
+    fn exif_sources_have_one_name_in_a_card_and_in_the_binding() {
+        for sources in [ExifSources::VllmRs, ExifSources::Pillow] {
+            let name = sources.to_string();
+            assert_eq!(serde_json::to_value(sources).unwrap(), name.as_str());
+            assert_eq!(name.parse::<ExifSources>().unwrap(), sources);
+        }
+        assert_eq!(ExifSources::VllmRs.to_string(), "vllm_rs");
+        assert_eq!(ExifSources::Pillow.to_string(), "pillow");
+        assert!("Pillow".parse::<ExifSources>().is_err());
     }
 
     #[test]
