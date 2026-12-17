@@ -5204,6 +5204,50 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
         assert captured["messages"][0]["role"] == "system"
         assert request["messages"] == original_messages
 
+    @pytest.mark.parametrize(
+        "arguments",
+        [
+            '{"query":  "hello"}',
+            '"hello"',
+            "hello",
+            "[1, 2, 3]",
+            "42",
+            "   ",
+        ],
+    )
+    def test_kimi_k3_preserves_raw_tool_call_arguments(self, monkeypatch, arguments):
+        request = {
+            "model": "moonshotai/Kimi-K3",
+            "messages": [
+                {"role": "user", "content": "weather?"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": arguments},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+            ],
+        }
+
+        _, captured = self._preprocess_with_kimi_k3_template_capture(
+            monkeypatch, request
+        )
+
+        rendered_args = captured["messages"][1]["tool_calls"][0]["function"][
+            "arguments"
+        ]
+        assert rendered_args == arguments
+        assert isinstance(rendered_args, str)
+        assert (
+            request["messages"][1]["tool_calls"][0]["function"]["arguments"]
+            == arguments
+        )
+
     def test_kimi_k3_does_not_forward_none_without_tools(self, monkeypatch):
         request = {
             "model": "moonshotai/Kimi-K3",
