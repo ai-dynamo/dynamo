@@ -9,6 +9,7 @@ GPU is needed.
 """
 
 import dataclasses
+import fcntl
 import functools
 import logging
 import multiprocessing
@@ -19,6 +20,7 @@ import signal
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from multiprocessing import resource_sharer
 from types import SimpleNamespace
@@ -31,6 +33,7 @@ from dynamo.trtllm.preprocess_pool import (
     InputProcessorSpec,
     PreprocessPool,
     _serialize_result,
+    _shared_copy,
     record_input_processor_calls,
 )
 
@@ -139,13 +142,18 @@ def test_failed_video_transfer_leaves_no_unclaimed_storage(local):
         pool.wait_until_ready()
         with (
             mock.patch.object(
-                os, "statvfs", return_value=SimpleNamespace(f_bavail=1, f_frsize=128)
+                os, "statvfs", return_value=SimpleNamespace(f_bavail=1, f_frsize=64)
             ),
             mock.patch.object(resource_sharer, "DupFd") as duplicate,
+            mock.patch.object(
+                torch.UntypedStorage,
+                "_new_using_fd_cpu",
+                wraps=torch.UntypedStorage._new_using_fd_cpu,
+            ) as allocate,
         ):
             with pytest.raises(RuntimeError, match="No space"):
                 pool(request, None)
-            assert first.is_shared() and not second.is_shared()
+            allocate.assert_called_once_with(first.untyped_storage().nbytes())
             duplicate.assert_not_called()
 
         # The next transfer works and preserves the views into the first clip.
@@ -158,6 +166,41 @@ def test_failed_video_transfer_leaves_no_unclaimed_storage(local):
 def _read_video(inputs, sampling_params):
     left, right = inputs["multi_modal_data"]["video"][0].frames
     return right.tolist(), left.untyped_storage() is right.untyped_storage()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses Linux /dev/shm")
+def test_result_rechecks_space_after_concurrent_video_allocation(monkeypatch):
+    import torch
+
+    # The mount can fit either export but not both. Pause the video allocation
+    # until the result exporter is competing for that same block.
+    free = SimpleNamespace(f_bavail=1, f_frsize=4096)
+    allocating, competing = threading.Event(), threading.Event()
+    allocate = torch.UntypedStorage._new_using_fd_cpu
+    flock = fcntl.flock
+
+    def reserve(size):
+        allocating.set()
+        assert competing.wait(timeout=5)
+        storage = allocate(size)
+        free.f_bavail = 0
+        return storage
+
+    def lock(fd, operation):
+        if allocating.is_set():
+            competing.set()
+        flock(fd, operation)
+
+    monkeypatch.setattr(os, "statvfs", lambda fd: free)
+    monkeypatch.setattr(fcntl, "flock", lock)
+    monkeypatch.setattr(torch.UntypedStorage, "_new_using_fd_cpu", reserve)
+    data = torch.ones(32).untyped_storage()
+    with ThreadPoolExecutor(1) as executor:
+        video = executor.submit(_shared_copy, data, named=False)
+        assert allocating.wait(timeout=5)
+        with pytest.raises(RuntimeError, match="No space"):
+            _shared_copy(data, named=True)
+        assert bytes(video.result()) == bytes(data)
 
 
 def test_failed_pool_result_serialization_releases_earlier_storage(monkeypatch):
@@ -174,10 +217,12 @@ def test_failed_pool_result_serialization_releases_earlier_storage(monkeypatch):
         return decref(storage)
 
     monkeypatch.setattr(torch.UntypedStorage, "_shared_decref", release)
-    pixels = torch.zeros(1)
+    pixels = torch.ones(1)
     with pytest.raises(TypeError, match="pickle"):
         _serialize_result((pixels, threading.Lock()))
-    assert released == [pixels.untyped_storage()]
+    (exported,) = released
+    assert exported.is_shared()
+    assert bytes(exported) == bytes(pixels.untyped_storage())
 
 
 @pytest.mark.timeout(60)
@@ -241,6 +286,44 @@ def test_requests_run_in_process_once_a_pool_process_dies(local, caplog):
         "A multimodal preprocessing process exited; processing multimodal "
         "requests in the worker process from now on"
     ) == 1
+
+
+def _build_crashing_video_processor():
+    import torch
+
+    torch.multiprocessing.set_sharing_strategy("file_system")
+
+    def process(inputs, sampling_params):
+        if inputs is None:
+            return torch.ones(1)
+        assert inputs["multi_modal_data"]["video"][0].frames[0].item() == 7
+        os._exit(1)
+
+    return process
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="uses Linux shared storage")
+@pytest.mark.timeout(60)
+def test_worker_death_with_borrowed_video_after_tensor_result(local):
+    import torch
+
+    frame = torch.tensor([7])
+    request = {"multi_modal_data": {"video": [SimpleNamespace(frames=[frame])]}}
+    pool = PreprocessPool(1, _build_crashing_video_processor, local)
+    try:
+        # Start torch_shm_manager before the worker exits with a live mapping.
+        assert pool(None, None).item() == 1
+        before = set(os.listdir("/dev/shm"))
+        assert pool(request, None) == "in-process"
+        local.assert_called_once_with(request, None)
+        assert frame.item() == 7
+        # No named storage from the interrupted import remains in /dev/shm.
+        assert not any(
+            name.startswith(f"torch_{os.getpid()}_")
+            for name in set(os.listdir("/dev/shm")) - before
+        )
+    finally:
+        pool.close()
 
 
 @pytest.mark.timeout(60)

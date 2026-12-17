@@ -42,8 +42,14 @@ class AudioLoader:
         self._max_bytes = max_bytes
         self._url_policy = url_policy
         self._prefetch = asyncio.Semaphore(4)
+        self._prefetch_changed = asyncio.Event()
         self._fetch_slots = asyncio.Semaphore(4)
         self._readers = asyncio.Semaphore(4)
+
+    def _wake_prefetchers(self) -> None:
+        # Wake current waiters to recheck both admission and available permits.
+        self._prefetch_changed.set()
+        self._prefetch_changed.clear()
 
     async def load_audio_batch(
         self, items: Sequence[Any], decode_gate: Optional[DecodeGate] = None
@@ -67,24 +73,31 @@ class AudioLoader:
             await decode_gate()
             decode_gate = None
 
-        admitted = asyncio.Event()
+        admitted = False
         admitting = asyncio.Lock()
 
         async def load_one(index: int, item: Any) -> tuple[Any, int]:
-            if decode_gate is not None and not admitted.is_set():
-                # Only the first clip can queue for a prefetch permit. Its
-                # siblings either claim one immediately or wait for admission.
-                if index == 0 or not self._prefetch.locked():
-                    async with self._prefetch:
-                        async with self._fetch_slots:
-                            content, source = await self._fetch_audio(item)
-                        async with admitting:
-                            if not admitted.is_set():
-                                await decode_gate()
-                                admitted.set()
-                        async with self._readers:
-                            return await self._decode_audio(content, source)
-                await admitted.wait()
+            nonlocal admitted
+            if decode_gate is not None:
+                # Queue one clip per request. Siblings can take a freed permit
+                # until admission, when they bypass the prefetch queue entirely.
+                while index and not admitted and self._prefetch.locked():
+                    await self._prefetch_changed.wait()
+                if not admitted:
+                    try:
+                        async with self._prefetch:
+                            async with self._fetch_slots:
+                                content, source = await self._fetch_audio(item)
+                            async with admitting:
+                                if not admitted:
+                                    await decode_gate()
+                                    admitted = True
+                                    if len(items) > 1:
+                                        self._wake_prefetchers()
+                            async with self._readers:
+                                return await self._decode_audio(content, source)
+                    finally:
+                        self._wake_prefetchers()
 
             async with self._fetch_slots:
                 content, source = await self._fetch_audio(item)

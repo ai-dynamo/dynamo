@@ -25,8 +25,8 @@ from dynamo.trtllm.preprocess_pool import (
     InProcessLock,
     PreprocessPool,
     ProcessorCall,
-    check_shm_space,
     record_input_processor_calls,
+    shm_allocation,
 )
 
 logger = logging.getLogger(__name__)
@@ -82,8 +82,12 @@ def _rollback_partial_exports() -> Iterator[None]:
                         # PyTorch's CPU reducer puts storage at index 1.
                         # Avoid calling deprecated TypedStorage methods.
                         storage = container.tensor_handle[1]
-                        check_shm_space(getattr(storage, "_untyped_storage", storage))
-                    handle = original(container)
+                        with shm_allocation(
+                            getattr(storage, "_untyped_storage", storage)
+                        ):
+                            handle = original(container)
+                    else:
+                        handle = original(container)
                     if owner is not None:
                         owner.callback(SharedTensorContainer.release_dict, handle)
                     return handle

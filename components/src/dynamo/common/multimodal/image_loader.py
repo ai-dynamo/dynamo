@@ -188,6 +188,7 @@ class _SharedLoad:
 
     def __init__(self) -> None:
         self.waiters = 0
+        self.gated = False
         self.fetched = asyncio.Event()
         self.may_decode = asyncio.Event()
 
@@ -623,28 +624,32 @@ class ImageLoader:
 
             task, shared = self._inflight[key]
             shared.waiters += 1
+            owns_permit = False
             try:
                 if decode_gate is not None and not shared.may_decode.is_set():
                     await shared.fetched.wait()
                     if not task.done():
                         await decode_gate()
-                        # The caller that admits the shared decode owns its
-                        # permit, even if the other subscribers all leave.
-                        shared.may_decode.set()
-                        return await drain_on_cancel(task)
+                        owns_permit = shared.gated = True
                 shared.may_decode.set()
                 return await asyncio.shield(task)
             finally:
                 shared.waiters -= 1
-                if (
-                    not shared.waiters
-                    and not shared.may_decode.is_set()
-                    and not task.done()
-                ):
-                    # Nobody acquired permission to decode. Detach immediately
-                    # so the next caller cannot join a cancelled fetch.
-                    del self._inflight[key]
-                    task.cancel()
+                if not task.done():
+                    if not shared.waiters and (
+                        shared.gated or not shared.may_decode.is_set()
+                    ):
+                        # A corrupt cache hit can send an admitted load back
+                        # to HTTP. Cancel abandoned I/O even after admission.
+                        del self._inflight[key]
+                        task.cancel()
+                    if owns_permit:
+                        # _open_image drains running Pillow work on cancellation.
+                        # Keep the permit until it finishes, including when a
+                        # surviving subscriber still needs the decode.
+                        await drain_on_cancel(
+                            asyncio.gather(task, return_exceptions=True)
+                        )
 
         if scheme == "data":
             # Inline images repeat across the turns of a conversation, so key

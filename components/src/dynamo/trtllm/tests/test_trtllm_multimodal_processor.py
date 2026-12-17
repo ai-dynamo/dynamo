@@ -298,24 +298,35 @@ async def test_load_audio_batch_waits_for_first_ready_clip_before_admission(
     started = [asyncio.Event() for _ in range(4)]
     ready = [asyncio.Event() for _ in range(4)]
     admitted = asyncio.Event()
+    release_earlier = asyncio.Event()
 
     async def fetch(index):
-        if index < 4:
+        if index is None:
+            await release_earlier.wait()
+        elif index < 4:
             started[index].set()
             await ready[index].wait()
         return index, "audio item"
 
     async def decode(content, source):
-        assert admitted.is_set()
+        assert content is None or admitted.is_set()
         return content, 16000
 
     gate = AsyncMock(side_effect=admitted.set)
     monkeypatch.setattr(loader, "_fetch_audio", fetch)
     monkeypatch.setattr(loader, "_decode_audio", decode)
+    # Three other requests hold permits when the batch starts. Its siblings
+    # must begin fetching as those permits return, before the first clip is ready.
+    earlier = [
+        asyncio.create_task(loader.load_audio_batch([None], decode_gate=AsyncMock()))
+        for _ in range(3)
+    ]
     batch = asyncio.create_task(
         loader.load_audio_batch(list(range(6)), decode_gate=gate)
     )
     try:
+        await asyncio.wait_for(started[0].wait(), timeout=5)
+        release_earlier.set()
         await asyncio.wait_for(asyncio.gather(*(e.wait() for e in started)), timeout=5)
         gate.assert_not_awaited()
         ready[2].set()
@@ -327,8 +338,9 @@ async def test_load_audio_batch_waits_for_first_ready_clip_before_admission(
         ]
         gate.assert_awaited_once()
     finally:
-        batch.cancel()
-        await asyncio.gather(batch, return_exceptions=True)
+        for task in [batch, *earlier]:
+            task.cancel()
+        await asyncio.gather(batch, *earlier, return_exceptions=True)
 
 
 @pytest.mark.asyncio

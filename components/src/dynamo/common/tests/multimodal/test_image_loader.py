@@ -1827,6 +1827,35 @@ async def test_shared_decode_runs_once_any_waiting_caller_passes_its_gate(
         assert (await asyncio.wait_for(first, timeout=10)).size == second.size
 
 
+async def test_last_waiter_cancels_origin_retry_after_bad_cache_hit(
+    loader: ImageLoader,
+) -> None:
+    loader._shared_image_cache = AsyncMock()
+    loader._shared_image_cache.get.return_value = b"invalid image"
+    retrying, release = asyncio.Event(), asyncio.Event()
+
+    async def retry(*args, **kwargs):
+        retrying.set()
+        await release.wait()
+        return PNG_BYTES
+
+    gate = AsyncMock()
+    with patch(_FETCH_BYTES_PATH, side_effect=retry):
+        task = asyncio.create_task(
+            loader.load_image("https://example.com/img.png", decode_gate=gate)
+        )
+        try:
+            await asyncio.wait_for(retrying.wait(), timeout=5)
+            gate.assert_awaited_once()
+            task.cancel()
+            done, _ = await asyncio.wait([task], timeout=5)
+            assert done and task.cancelled()
+            assert not loader._inflight
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+
 async def test_last_gated_waiter_cancels_shared_load(loader: ImageLoader) -> None:
     url = "https://example.com/img.png"
     entered = asyncio.Event()

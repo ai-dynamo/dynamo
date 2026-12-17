@@ -1652,6 +1652,35 @@ class TestGenerateLocally:
 
     @pytest.mark.asyncio
     @pytest.mark.multimodal
+    async def test_stopped_decode_submits_prefill_handoff_without_loading_media(self):
+        handler = self._make_image_handler()
+        handler.disaggregation_mode = DisaggregationMode.DECODE
+        submit = handler.engine.llm.generate_async
+        submit.return_value = self._make_mock_generation_result()
+        request = self._image_request()
+        request["prefill_result"] = {
+            "disaggregated_params": {
+                "request_type": "context_only",
+                "disagg_request_id": 7,
+                "_epd_metadata": {
+                    "_prefill_prompt": "describe image",
+                    "_prefill_prompt_token_ids": [1],
+                },
+            }
+        }
+        context = self._make_context()
+        context.is_stopped.return_value = True
+
+        await self._collect(handler.generate_locally(request, context))
+
+        handler.multimodal_processor.process_openai_request.assert_not_awaited()
+        submit.assert_called_once()
+        params = submit.call_args.kwargs["disaggregated_params"]
+        assert params.request_type == "generation_only"
+        assert params.disagg_request_id == 7
+
+    @pytest.mark.asyncio
+    @pytest.mark.multimodal
     async def test_request_stopped_before_its_media_loads_loads_none(self):
         handler, fetched, _ = self._make_gated_image_handler()
         handler.engine.preprocess_slots = asyncio.Semaphore(1)

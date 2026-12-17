@@ -11,6 +11,7 @@ imports only the standard library at module level.
 import concurrent.futures
 import contextlib
 import dataclasses
+import fcntl
 import functools
 import io
 import logging
@@ -159,6 +160,15 @@ def _init_process(
 ) -> None:
     # The worker process handles interrupts and stops the pool.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    # spawn passes inheritable pipes, including the write end of the process
+    # sentinel. If torch_shm_manager inherits it on exec, the executor cannot
+    # detect a worker that dies after returning its first tensor.
+    if sys.platform == "linux":
+        with os.scandir("/proc/self/fd") as descriptors:
+            for entry in descriptors:
+                fd = int(entry.name)
+                if fd > 2:
+                    os.set_inheritable(fd, False)
     _state.processor = build()
     _state.ready_barrier = ready_barrier
 
@@ -170,25 +180,62 @@ def _ready(timeout_s: float) -> int:
     return os.getpid()
 
 
-def check_shm_space(storage: Any) -> None:
-    # On Linux a failed PyTorch allocation can itself leave an open file.
-    # Catch an exhausted mount before opening it. This is a preflight only:
-    # other processes can still allocate between the check and the export.
-    if sys.platform == "linux" and not storage.is_shared():
-        stats = os.statvfs("/dev/shm")
+@contextlib.contextmanager
+def shm_allocation(storage: Any, *, named: bool = True) -> Iterator[None]:
+    """Keep concurrent preprocessing exports from spending the same free space."""
+    if sys.platform != "linux" or storage.is_shared():
+        yield
+        return
+
+    # PyTorch can leak an fd on ENOSPC. Lock through allocation, across both
+    # threads and processes. A fresh open per export makes flock independent
+    # for each caller and lets the kernel release it on abrupt worker exit.
+    fd = os.open("/dev/shm", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        stats = os.statvfs(fd)
         # Named storage includes a 64-byte reference count header.
-        if storage.nbytes() + 64 > stats.f_bavail * stats.f_frsize:
+        if storage.nbytes() + (64 if named else 0) > stats.f_bavail * stats.f_frsize:
             raise RuntimeError("No space left on device for preprocessing (/dev/shm)")
+        yield
+    finally:
+        os.close(fd)
 
 
-def _open_input_storage(manager: bytes, handle: bytes, size: int) -> Any:
+def _shared_copy(storage: Any, *, named: bool) -> Any:
+    """Reserve storage under the lock, then copy in parallel with other workers."""
     import torch
 
-    return torch.UntypedStorage._new_shared_filename_cpu(manager, handle, size)
+    if storage.is_shared():
+        return storage
+    allocate = (
+        torch.UntypedStorage._new_using_filename_cpu
+        if named
+        else torch.UntypedStorage._new_using_fd_cpu
+    )
+    with shm_allocation(storage, named=named):
+        shared = allocate(storage.nbytes())
+
+    # Tensor.copy_ releases the GIL during the copy. UntypedStorage.copy_
+    # serializes the preprocessing threads on large video inputs.
+    def as_bytes(data):
+        return torch.empty(0, dtype=torch.uint8, device="cpu").set_(data)
+
+    as_bytes(shared).copy_(as_bytes(storage))
+    return shared
 
 
-def _serialize_request(inputs: Any, sampling_params: Any) -> tuple[Any, Any] | bytes:
-    """Borrow the caller's video storage until the pool call completes.
+def _open_input_storage(path: str, size: int) -> Any:
+    import torch
+
+    return torch.UntypedStorage.from_file(path, shared=True, nbytes=size)
+
+
+@contextlib.contextmanager
+def _serialize_request(
+    inputs: Any, sampling_params: Any
+) -> Iterator[tuple[Any, Any] | bytes]:
+    """Keep anonymous video mappings alive until the pool call completes.
 
     The default queue reducer hands each fd to a resource sharer. If a later
     storage fails, no receiver will ever claim those fds. Here each side owns
@@ -207,17 +254,27 @@ def _serialize_request(inputs: Any, sampling_params: Any) -> tuple[Any, Any] | b
             for video in media.get("video", ())
         )
     ):
-        return request
+        yield request
+        return
+
+    mappings = []
 
     def borrow(storage):
-        check_shm_space(storage)
-        return _open_input_storage, storage._share_filename_cpu_()
+        # Open the parent's anonymous mapping directly. Unlike a named
+        # PyTorch reference, the child's mapping disappears even on SIGKILL.
+        shared = _shared_copy(storage, named=False)
+        mappings.append(shared)
+        fd, size = shared._share_fd_cpu_()
+        return _open_input_storage, (f"/proc/{os.getpid()}/fd/{fd}", size)
 
     buffer = io.BytesIO()
     pickler = ForkingPickler(buffer)
     pickler.dispatch_table[torch.UntypedStorage] = borrow
-    pickler.dump(request)
-    return buffer.getvalue()
+    try:
+        pickler.dump(request)
+        yield buffer.getvalue()
+    finally:
+        mappings.clear()
 
 
 def _serialize_result(result: Any) -> bytes:
@@ -235,9 +292,9 @@ def _serialize_result(result: Any) -> bytes:
             reduce_storage = pickler.dispatch_table[torch.UntypedStorage]
 
             def export(storage):
-                check_shm_space(storage)
-                reduced = reduce_storage(storage)
-                cleanup.callback(storage._shared_decref)
+                shared = _shared_copy(storage, named=True)
+                reduced = reduce_storage(shared)
+                cleanup.callback(shared._shared_decref)
                 return reduced
 
             pickler.dispatch_table[torch.UntypedStorage] = export
@@ -401,9 +458,9 @@ class PreprocessPool:
         if self._broken:
             return self._local(inputs, sampling_params)
         try:
-            with self._in_process.released():
-                # Keep inputs (and their mappings) alive until the child is done.
-                request = _serialize_request(inputs, sampling_params)
+            with self._in_process.released(), _serialize_request(
+                inputs, sampling_params
+            ) as request:
                 future = self._executor.submit(_process, request)
                 processed, changed, error = pickle.loads(future.result())
         except BrokenProcessPool:

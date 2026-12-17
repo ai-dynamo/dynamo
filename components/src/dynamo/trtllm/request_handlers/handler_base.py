@@ -929,6 +929,14 @@ class HandlerBase(BaseGenerativeHandler):
 
         return disaggregated_params, ep_disaggregated_params, epd_metadata
 
+    def _prefill_prompt(self, epd_metadata: dict) -> Optional[str]:
+        """A decode request with a prefill prompt can skip media loading."""
+        if self.disaggregation_mode == DisaggregationMode.DECODE and epd_metadata:
+            return epd_metadata.get("_prefill_prompt") or epd_metadata.get(
+                "_epd_processed_prompt"
+            )
+        return None
+
     async def _prepare_input_for_generation(
         self,
         request: dict,
@@ -957,19 +965,8 @@ class HandlerBase(BaseGenerativeHandler):
         """
         # DECODE mode: Use prefill metadata to skip re-processing multimodal content
         # Per TRT-LLM team: DECODE never needs to reload images - KV cache has the context
-        has_prefill_metadata = epd_metadata and (
-            epd_metadata.get("_prefill_prompt")
-            or epd_metadata.get("_epd_processed_prompt")
-        )
-
-        if (
-            self.disaggregation_mode == DisaggregationMode.DECODE
-            and has_prefill_metadata
-        ):
-            # Use prompt/token_ids from PREFILL, skip image re-processing
-            prefill_prompt = epd_metadata.get("_prefill_prompt") or epd_metadata.get(
-                "_epd_processed_prompt"
-            )
+        prefill_prompt = self._prefill_prompt(epd_metadata)
+        if prefill_prompt:
             prefill_token_ids = epd_metadata.get(
                 "_prefill_prompt_token_ids"
             ) or epd_metadata.get("_epd_prompt_token_ids")
@@ -1286,6 +1283,9 @@ class HandlerBase(BaseGenerativeHandler):
             if preprocess_slot is not None
             and self.multimodal_processor is not None
             and self._request_has_multimodal(request)
+            # Remote decode must submit even a stopped request so staged KV
+            # transfers complete before _DeferredAbort runs.
+            and not self._prefill_prompt(epd_metadata)
             else None
         )
         # A request stopped before it starts loads nothing.
