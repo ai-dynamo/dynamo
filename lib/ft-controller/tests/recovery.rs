@@ -1977,7 +1977,11 @@ async fn a_paused_busy_survivor_starts_the_deadline_at_its_real_fault() {
     };
     let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, timing).await;
     fake.expect_pauses();
-    let config = pause_settings("w-stuck", true);
+    let mut config = pause_settings("w-stuck", true);
+    // Three of `start_patient`'s 5 s call timeouts, so a slow poll cannot
+    // escalate a world that is recovering.
+    config.policy.pause_deadline = Duration::from_secs(16);
+    config.policy.recovery_deadline = Duration::from_secs(30);
     let deadline = config.policy.recovery_deadline;
     let state = tempfile::tempdir().unwrap();
     let mut controller = Running::start_patient(&fake, config, file_store(state.path(), "w-stuck"));

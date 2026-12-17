@@ -610,8 +610,6 @@ mod tests {
         let just = parse(&[&pausing[..], &["--pause-deadline", "6501ms"]].concat()).unwrap();
         assert!(just.members().is_ok());
 
-        // Positive and at most 1 day, as every duration, with or without
-        // --pause-survivors.
         for args in [&rank[..], &pausing[..]] {
             let zero = members_error(&[args, &["--pause-deadline", "0s"]].concat());
             assert!(zero.contains("--pause-deadline must be positive"), "{zero}");

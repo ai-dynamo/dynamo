@@ -2581,8 +2581,6 @@ mod tests {
     fn the_pause_deadline_ignores_pausing_turned_off() {
         let t0 = Instant::now();
         let state = store(3);
-        // Rank 0's own `diagnosing` starts the recovery deadline and the
-        // pauses.
         let first = world(vec![diagnosing(), healthy(), healthy()]);
         let mut incident = Incident::new(t0);
         assert_eq!(
