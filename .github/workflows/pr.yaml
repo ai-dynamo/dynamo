@@ -144,6 +144,7 @@ jobs:
       - sglang-build
       - sglang-dev-build
       - sglang-test
+      - sglang-cpu-test
       - sglang-multi-gpu-test
       - sglang-copy-to-acr
       - trtllm-build
@@ -903,6 +904,7 @@ jobs:
       cuda_version: '["13.0"]'
       platform: '["amd64", "arm64"]' # arm64 for CPU tests, single GPU tests are skipped
       run_cpu_only_tests: true
+      run_amd64_cpu_tests: false
       cpu_only_test_markers: pre_merge and sglang and gpu_0
       # Plain runtime images do not include sidecar binaries.
       gpu_test_markers: pre_merge and sglang and gpu_1 and not sidecar
@@ -913,6 +915,24 @@ jobs:
       # Larger GPUs get more slots from the same markers.
       run_gpu_parallel_tests: true
       gpu_parallel_max_vram_gib: '24'
+    secrets: inherit
+
+  sglang-cpu-test:
+    name: sglang-runtime
+    needs: [changed-files, sglang-build]
+    if: needs.changed-files.outputs.core == 'true' || needs.changed-files.outputs.sglang == 'true' || needs.changed-files.outputs.deploy == 'true'
+    uses: $/.github/workflows/shared-test.yml
+    with:
+      test_suite_name: sglang
+      framework: sglang
+      test_type: CPU Test
+      amd_runner: prod-tester-amd-v2
+      target_tag_plain: ${{ needs.sglang-build.outputs.target_tag_plain }}
+      cuda_version: '["13.0"]'
+      platform: '["amd64"]'
+      run_cpu_only_tests: true
+      cpu_only_test_markers: pre_merge and sglang and gpu_0
+      run_gpu_tests: false
     secrets: inherit
 
   sglang-multi-gpu-test:
@@ -1727,6 +1747,7 @@ jobs:
       - vllm-copy-to-acr
       - sglang-build
       - sglang-test
+      - sglang-cpu-test
       - sglang-multi-gpu-test
       - sglang-copy-to-acr
       - trtllm-build

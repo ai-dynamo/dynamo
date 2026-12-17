@@ -65,6 +65,11 @@ on:
         required: false
         type: boolean
         default: false
+      run_amd64_cpu_tests:
+        description: 'Whether to include AMD64 when run_cpu_only_tests is enabled'
+        required: false
+        type: boolean
+        default: true
       cpu_only_test_markers:
         description: 'CPU-only pytest markers'
         required: false
@@ -359,7 +364,7 @@ jobs:
           fi
 
       - name: Wait for MinIO before vLLM artifact tests
-        if: ${{ inputs.framework == 'vllm' && inputs.minio_service && inputs.run_cpu_only_tests && matrix.platform == 'amd64' }}
+        if: ${{ inputs.framework == 'vllm' && inputs.minio_service && inputs.run_cpu_only_tests && inputs.run_amd64_cpu_tests && matrix.platform == 'amd64' }}
         shell: bash
         run: |
           for ((attempt = 0; attempt < 30; attempt++)); do
@@ -380,7 +385,7 @@ jobs:
       # rejects a duplicate name with a non-retryable 409).
       - name: Run CPU-only tests (parallelized)
         id: cpu-only-tests
-        if: ${{ inputs.run_cpu_only_tests }}
+        if: ${{ inputs.run_cpu_only_tests && (matrix.platform != 'amd64' || inputs.run_amd64_cpu_tests) }}
         timeout-minutes: ${{ inputs.cpu_only_test_timeout_minutes }}
         shell: bash
         env:

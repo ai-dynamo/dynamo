@@ -3,7 +3,7 @@
 
 """Unit tests for the NVDEC-backed SGLang video decoder.
 
-PyNvVideoCodec is mocked throughout -- these never touch a GPU. The point is the
+PyNvVideoCodec is mocked throughout. The point is the
 *contract* SGLang's ``preprocess_video`` relies on: an ``isinstance`` check
 against ``VideoDecoderWrapper``, then ``len()``, ``avg_fps`` and
 ``get_frames_as_tensor(indices)``.
@@ -28,7 +28,6 @@ from dynamo.sglang.request_handlers.multimodal.nvdec_video_decoder import (
 pytestmark = [
     pytest.mark.unit,
     pytest.mark.sglang,
-    pytest.mark.gpu_0,
     pytest.mark.profiled_vram_gib(0),
     pytest.mark.pre_merge,
 ]
@@ -75,12 +74,14 @@ def decoder(fake_nvc):
     d.close()
 
 
+@pytest.mark.gpu_0
 def test_reports_true_source_length_and_fps(decoder) -> None:
     """SGLang derives its frame policy from these, so they must be the source values."""
     assert len(decoder) == _TOTAL
     assert decoder.avg_fps == _FPS
 
 
+@pytest.mark.gpu_0
 def test_get_frames_as_tensor_returns_nhwc_uint8_cpu(decoder) -> None:
     """preprocess_video does video.permute(0, 3, 1, 2), so NHWC is required."""
     out = decoder.get_frames_as_tensor([0, 10, 20])
@@ -90,12 +91,10 @@ def test_get_frames_as_tensor_returns_nhwc_uint8_cpu(decoder) -> None:
     assert out.device.type == "cpu"
 
 
+@pytest.mark.gpu_1
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="pinned host memory requires CUDA"
 )
-# The one test here that touches CUDA. It stays consistent with the file's
-# gpu_0 mark because gpu_0 means "no GPU required": on the CPU-only lane it
-# skips itself, and on the GPU job's gpu_0 stage it runs and guards pinning.
 def test_frames_are_pinned_on_cuda(decoder) -> None:
     """Pinned memory is the performance contract of this return type.
 
@@ -108,6 +107,7 @@ def test_frames_are_pinned_on_cuda(decoder) -> None:
     assert out.is_pinned(), "video frames must be returned in pinned host memory"
 
 
+@pytest.mark.gpu_0
 def test_get_frames_as_tensor_returns_exactly_the_requested_frames(decoder) -> None:
     """Frame selection belongs to SGLang: return its indices, not a resample."""
     indices = [1, 17, 33, 49]
@@ -118,11 +118,13 @@ def test_get_frames_as_tensor_returns_exactly_the_requested_frames(decoder) -> N
     assert [int(out[i, 0, 0, 0]) for i in range(len(indices))] == indices
 
 
+@pytest.mark.gpu_0
 def test_get_frames_as_tensor_rejects_empty_indices(decoder) -> None:
     with pytest.raises(ValueError):
         decoder.get_frames_as_tensor([])
 
 
+@pytest.mark.gpu_0
 def test_close_removes_the_backing_temp_file(fake_nvc) -> None:
     """SimpleDecoder needs a real path, so the temp file must be cleaned up."""
     d = NvdecVideoDecoder(b"fake-mp4-bytes")
@@ -133,6 +135,7 @@ def test_close_removes_the_backing_temp_file(fake_nvc) -> None:
     d.close()  # idempotent
 
 
+@pytest.mark.gpu_0
 def test_temp_file_not_leaked_when_construction_fails(fake_nvc, monkeypatch) -> None:
     """__del__ never runs for an object whose __init__ raised."""
     seen: dict = {}
@@ -148,6 +151,7 @@ def test_temp_file_not_leaked_when_construction_fails(fake_nvc, monkeypatch) -> 
     assert not os.path.exists(seen["path"])
 
 
+@pytest.mark.gpu_0
 def test_rejects_a_video_with_no_frames(fake_nvc) -> None:
     class _Empty(_FakeSimpleDecoder):
         def __len__(self) -> int:
@@ -158,6 +162,7 @@ def test_rejects_a_video_with_no_frames(fake_nvc) -> None:
         NvdecVideoDecoder(b"fake-mp4-bytes")
 
 
+@pytest.mark.gpu_0
 @pytest.mark.skipif(
     not mod.SGLANG_VIDEO_DECODER_AVAILABLE, reason="SGLang not installed"
 )
