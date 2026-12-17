@@ -66,6 +66,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 resolve_sidecar sglang SIDECAR_CMD
+sidecar_qwen3_parsers "$MODEL" sglang PARSER_ARGS "${EXTRA_ARGS[@]}"
 
 trap dynamo_exit_trap EXIT
 
@@ -107,6 +108,7 @@ CUDA_VISIBLE_DEVICES="$SGLANG_WORKER1_GPU" \
     --host "$SGLANG_HOST" \
     --port "$SGLANG_WORKER1_HTTP_PORT" \
     --grpc-port "$SGLANG_WORKER1_GRPC_PORT" \
+    "${PARSER_ARGS[@]}" \
     --incremental-streaming-output \
     --kv-events-config "$KV_EVENTS_CONFIG_1" \
     --page-size "$SGLANG_PAGE_SIZE" \
@@ -122,6 +124,7 @@ CUDA_VISIBLE_DEVICES="$SGLANG_WORKER2_GPU" \
     --host "$SGLANG_HOST" \
     --port "$SGLANG_WORKER2_HTTP_PORT" \
     --grpc-port "$SGLANG_WORKER2_GRPC_PORT" \
+    "${PARSER_ARGS[@]}" \
     --incremental-streaming-output \
     --kv-events-config "$KV_EVENTS_CONFIG_2" \
     --page-size "$SGLANG_PAGE_SIZE" \

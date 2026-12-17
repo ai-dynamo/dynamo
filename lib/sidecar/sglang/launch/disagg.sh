@@ -63,6 +63,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 resolve_sidecar sglang SIDECAR_CMD
+sidecar_qwen3_parsers "$MODEL" sglang PARSER_ARGS "${EXTRA_ARGS[@]}"
 
 trap dynamo_exit_trap EXIT
 
@@ -100,6 +101,7 @@ CUDA_VISIBLE_DEVICES="$SGLANG_PREFILL_GPU" \
     --host "$SGLANG_HOST" \
     --port "$SGLANG_PREFILL_HTTP_PORT" \
     --grpc-port "$SGLANG_PREFILL_GRPC_PORT" \
+    "${PARSER_ARGS[@]}" \
     --incremental-streaming-output \
     --disaggregation-mode prefill \
     --disaggregation-transfer-backend nixl \
@@ -115,6 +117,7 @@ CUDA_VISIBLE_DEVICES="$SGLANG_DECODE_GPU" \
     --host "$SGLANG_HOST" \
     --port "$SGLANG_DECODE_HTTP_PORT" \
     --grpc-port "$SGLANG_DECODE_GRPC_PORT" \
+    "${PARSER_ARGS[@]}" \
     --incremental-streaming-output \
     --disaggregation-mode decode \
     --disaggregation-transfer-backend nixl \

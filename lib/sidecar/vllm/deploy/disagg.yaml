@@ -37,6 +37,10 @@ spec:
           args:
           - --grpc-endpoint
           - 127.0.0.1:30001
+          - --dyn-reasoning-parser
+          - qwen3
+          - --dyn-tool-call-parser
+          - hermes
           - --disaggregation-mode
           - prefill
           restartPolicy: Always
@@ -107,7 +111,7 @@ spec:
           - --grpc-port
           - '30001'
           - --reasoning-parser
-          - none
+          - qwen3
           - --kv-transfer-config
           - '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
   - name: decode
@@ -126,6 +130,10 @@ spec:
           args:
           - --grpc-endpoint
           - 127.0.0.1:30001
+          - --dyn-reasoning-parser
+          - qwen3
+          - --dyn-tool-call-parser
+          - hermes
           - --disaggregation-mode
           - decode
           restartPolicy: Always
@@ -196,7 +204,7 @@ spec:
           - --grpc-port
           - '30001'
           - --reasoning-parser
-          - none
+          - qwen3
           - --kv-transfer-config
           - '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
   backendFramework: vllm

@@ -95,6 +95,7 @@ case "$ROLE" in
     *) echo "ROLE must be aggregated, prefill or decode" >&2; exit 1 ;;
 esac
 resolve_sidecar sglang SIDECAR_CMD
+sidecar_qwen3_parsers "$MODEL" sglang PARSER_ARGS "$@"
 
 print_launch_banner --no-curl "SGLang multinode KV sidecar ($ROLE, node $NODE_RANK)" "$MODEL" "$HTTP_PORT" \
     "Topology: NNODES=$NNODES, TP_SIZE=$TP_SIZE, DP_SIZE=$DP_SIZE (attention DP)" \
@@ -109,6 +110,7 @@ trap dynamo_exit_trap EXIT
 "$SGLANG_PYTHON" -m sglang.launch_server \
     --model-path "$MODEL" \
     --host "$SGLANG_HOST" --port "$SGLANG_HTTP_PORT" --grpc-port "$SGLANG_GRPC_PORT" \
+    "${PARSER_ARGS[@]}" \
     --incremental-streaming-output \
     --nnodes "$NNODES" --node-rank "$NODE_RANK" --dist-init-addr "$DIST_INIT_ADDR" \
     --tp-size "$TP_SIZE" --attn-dp-size "$DP_SIZE" \

@@ -64,6 +64,39 @@ resolve_sidecar() {
     fi
 }
 
+# Pair the stock Qwen3 sidecar examples with the engine's reasoning gate.
+# Keep custom models and explicit engine arguments under the caller's control.
+sidecar_qwen3_parsers() {
+    local model="$1" backend="$2"
+    local -n parser_args="$3"
+    shift 3
+    parser_args=()
+    local parser="" supplied=false
+    case "$model" in
+        Qwen/Qwen3-0.6B|Qwen/Qwen3-32B)
+            parser=qwen3
+            export DYN_TOOL_CALL_PARSER="${DYN_TOOL_CALL_PARSER-hermes}"
+            ;;
+    esac
+    if [[ "$backend" == vllm ]]; then
+        parser="${VLLM_REASONING_PARSER:-${parser:-none}}"
+    else
+        while (( $# )); do
+            case "$1" in
+                --reasoning-parser) parser="${2:-}"; supplied=true; break ;;
+                --reasoning-parser=*) parser="${1#*=}"; supplied=true; break ;;
+            esac
+            shift
+        done
+    fi
+    if [[ "$parser" == qwen3 ]]; then
+        export DYN_REASONING_PARSER="${DYN_REASONING_PARSER-qwen3}"
+    fi
+    if [[ -n "$parser" && "$supplied" == false ]]; then
+        parser_args=(--reasoning-parser "$parser")
+    fi
+}
+
 # Resolve an indexed managed port, retaining a standalone fallback.
 # Usage: dyn_port DYN_SYSTEM_PORT 1 8081
 dyn_port() {
