@@ -1612,11 +1612,39 @@ impl ImageRoutingInputs<'_> {
         &self,
         images: &[MmImageEntry],
         token_ids: &[TokenIdType],
-    ) -> Option<(
-        Vec<TokenIdType>,
-        usize,
-        Vec<Option<dynamo_kv_hashing::multimodal::BlockExtraInfo>>,
-    )> {
+    ) -> Option<TrackedMmBlocks> {
+        let expansion = self.layout(images, token_ids)?;
+        if self.track_fixed_tokens
+            && !fixed_tokens_share_feature_blocks(
+                self.prepend_bos.is_some(),
+                &expansion,
+                self.image_token_id,
+                self.block_size,
+            )
+        {
+            return expand_tracked_images(
+                self.prepend_bos,
+                images,
+                &expansion,
+                self.block_size,
+                self.image_token_id,
+            )
+            .inspect_err(|error| {
+                tracing::debug!(
+                    target: "mm_routing",
+                    %error,
+                    "image blocks differ from KV-event normalization; skipping MM routing info"
+                );
+            })
+            .ok();
+        }
+        let expanded = expand_mm_routing_tokens(self.prepend_bos, images, &expansion);
+        let expanded_prompt_len = expanded.len();
+        Some((expanded, expanded_prompt_len, Vec::new()))
+    }
+
+    /// The layout of the images of a request that exact routing can serve.
+    fn layout(&self, images: &[MmImageEntry], token_ids: &[TokenIdType]) -> Option<ExpandedImages> {
         let image_token_id = self.image_token_id;
         let placeholder_count = token_ids
             .iter()
@@ -1641,36 +1669,7 @@ impl ImageRoutingInputs<'_> {
             self.context_length,
         )?;
         // Adjacent feature runs form one image run in vLLM's KV events.
-        if expansion.merges_feature_runs {
-            return None;
-        }
-        if self.track_fixed_tokens
-            && !fixed_tokens_share_feature_blocks(
-                self.prepend_bos.is_some(),
-                &expansion,
-                image_token_id,
-                self.block_size,
-            )
-        {
-            return expand_tracked_images(
-                self.prepend_bos,
-                images,
-                &expansion,
-                self.block_size,
-                image_token_id,
-            )
-            .inspect_err(|error| {
-                tracing::debug!(
-                    target: "mm_routing",
-                    %error,
-                    "image blocks differ from KV-event normalization; skipping MM routing info"
-                );
-            })
-            .ok();
-        }
-        let expanded = expand_mm_routing_tokens(self.prepend_bos, images, &expansion);
-        let expanded_prompt_len = expanded.len();
-        Some((expanded, expanded_prompt_len, Vec::new()))
+        (!expansion.merges_feature_runs).then_some(expansion)
     }
 
     fn data_url_image_routing(
