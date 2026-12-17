@@ -150,9 +150,9 @@ pub const SGLANG_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY: &str =
     "sglang_qwen_video_processor_contract";
 
 /// The engine whose own video loader the frontend stands in for when it
-/// decodes a video for this worker: a [`VideoLoader`] name, `"vllm"` or
-/// `"sglang"`. The frontend then keeps the frames, and reports the clip, as
-/// that engine's loader would.
+/// decodes a video for this worker: a `media_config::VideoLoader` name,
+/// `"vllm"` or `"sglang"`. The frontend then keeps the frames, and reports
+/// the clip, as that engine's loader would.
 ///
 /// Absent on a worker that predates the key, of either engine: the frontend
 /// then takes vLLM's loader, whose output every such worker accepts. A name
@@ -161,8 +161,6 @@ pub const SGLANG_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY: &str =
 ///
 /// It is runtime data and not a field of the card's `media_decoder.video`
 /// map because an older frontend rejects an unknown field there.
-///
-/// [`VideoLoader`]: crate::media_config::VideoLoader
 pub const FRONTEND_VIDEO_LOADER_RUNTIME_KEY: &str = "frontend_video_loader";
 
 /// Worker-reported Nemotron Nano Omni video prompt-expansion contract used by
