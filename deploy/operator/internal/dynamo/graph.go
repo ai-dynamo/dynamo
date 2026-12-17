@@ -2878,8 +2878,7 @@ func buildCliqueFromTemplate(p cliqueParams, template corev1.PodTemplateSpec) (*
 		minAvailable = p.r.Replicas
 	}
 	replicas := p.r.Replicas
-	// Pending WaitForCheckpoint: seed at minAvailable (Grove needs minAvailable <= replicas);
-	// the scaler holds the live PodClique at zero. Grouped cliques, GMS included, keep their role count.
+	// Grove requires a positive template even when the scaler holds the live clique at zero.
 	if !p.usesPCSG && isWaitingForCheckpoint(p.checkpointInfo) {
 		replicas = minAvailable
 	}
@@ -2923,11 +2922,14 @@ func buildCliqueFromTemplate(p cliqueParams, template corev1.PodTemplateSpec) (*
 	if p.r.Role != RoleGMS && shouldApplyKvTransferPolicyToWorkerComponent(p.component, p.dynamoDeployment) {
 		applyKvTransferPolicyTopologyAnnotations(annotations, p.dynamoDeployment.Spec.Experimental.KvTransferPolicy)
 	}
-	if p.r.Role != RoleGMS {
-		if p.runtimeConfig.Gate.Enabled(features.Checkpoint) {
-			if err := checkpoint.ApplyRestoreCandidateMetadata(annotations, p.checkpointInfo); err != nil {
-				return nil, fmt.Errorf("failed to apply checkpoint candidate metadata for role %s: %w", p.r.Name, err)
-			}
+	if p.r.Role != RoleGMS && p.runtimeConfig.Gate.Enabled(features.Checkpoint) {
+		if err := checkpoint.ApplyRestoreCandidateMetadata(annotations, p.checkpointInfo); err != nil {
+			return nil, fmt.Errorf("failed to apply checkpoint candidate metadata for role %s: %w", p.r.Name, err)
+		}
+
+		// Grove can create Pods before the scaler runs, even before a restore source exists.
+		if isWaitingForCheckpoint(p.checkpointInfo) {
+			annotations[commonconsts.CheckpointStartupPolicyAnnotation] = string(p.checkpointInfo.StartupPolicy)
 		}
 	}
 	annotations = applyRestartAnnotation(annotations, p.componentName, p.restartState, p.existingRestartAnnotations)
@@ -3284,8 +3286,7 @@ func buildGroveScalingGroupConfig(
 ) grovev1alpha1.PodCliqueScalingGroupConfig {
 	replicas := component.Replicas
 	minAvailable := provideroverride.EffectiveGroveMinAvailable(component)
-	// Pending WaitForCheckpoint: seed at minAvailable (Grove rejects replicas <= 0);
-	// the scaler holds the live PodCliqueScalingGroup at zero.
+	// Grove validates the group seed against its minimum before the scaler can run.
 	if isWaitingForCheckpoint(checkpointInfo) {
 		replicas = new(minAvailable)
 	}

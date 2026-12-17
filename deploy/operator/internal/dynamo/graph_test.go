@@ -9914,6 +9914,8 @@ func TestGenerateGrovePodCliqueSet_WaitForCheckpointKeepsPositiveTemplateSeed(t 
 				if strings.Contains(clique.Name, "gms") {
 					continue
 				}
+				assert.Equal(t, string(v1alpha1.CheckpointStartupPolicyWaitForCheckpoint), clique.Annotations[commonconsts.CheckpointStartupPolicyAnnotation])
+				assert.NotContains(t, clique.Annotations, commonconsts.CheckpointRestoreCandidateAnnotation)
 				assert.EqualValues(t, tt.wantCliqueReplica, clique.Spec.Replicas, "clique %q template replicas", clique.Name)
 				require.NotNil(t, clique.Spec.MinAvailable)
 				assert.Positive(t, *clique.Spec.MinAvailable, "clique %q minAvailable", clique.Name)
