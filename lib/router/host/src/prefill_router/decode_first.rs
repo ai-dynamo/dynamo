@@ -74,6 +74,7 @@ impl PrefillRouter {
 
         let client_ctx = engine_ctx.clone();
         let prefill_migration_state = migration_state.clone();
+        let prefill_request_ctx = prefill_ctx.clone();
         handoff(
             decode,
             |disaggregated_params| async move {
@@ -129,6 +130,7 @@ impl PrefillRouter {
                 let task = watch_prefill(prefill, tracker, self.task_guard.clone());
                 Ok((task, prefill_context))
             },
+            prefill_request_ctx,
             engine_ctx,
             migration_state,
         )
@@ -194,10 +196,13 @@ fn prefill_attempt_context(
 }
 
 /// Forwards decode, once its prefill is dispatched if decode's first output
-/// asks for one. That output is the router's, not the client's.
+/// asks for one. That output is the router's, not the client's. Decode ending
+/// while the dispatch waits, as in a queue for prefill admission, stops the
+/// dispatch through `prefill_request_context`.
 async fn handoff<F, Fut>(
     mut decode: ManyOut<Annotated<LLMEngineOutput>>,
     dispatch_prefill: F,
+    prefill_request_context: Arc<dyn AsyncEngineContext>,
     request_context: Arc<dyn AsyncEngineContext>,
     migration_state: Option<MigrationState>,
 ) -> Result<ManyOut<Annotated<LLMEngineOutput>>>
@@ -220,14 +225,38 @@ where
         let decode = stream::once(async move { first }).chain(decode);
         return Ok(ResponseStream::new(Box::pin(decode), context));
     };
-    match dispatch_prefill(*params).await {
-        Ok((prefill, prefill_context)) => Ok(forward_decode_first(
-            decode,
-            prefill,
-            prefill_context,
-            request_context,
-            migration_state,
-        )),
+    let mut dispatch = std::pin::pin!(dispatch_prefill(*params));
+    // At most one ordinary output, as `PrefillTask::forward_decode` holds.
+    let mut held = None;
+    let dispatched = loop {
+        tokio::select! {
+            biased;
+            result = &mut dispatch => break result,
+            output = decode.next(), if held.is_none() => match output {
+                Some(output) if !ends_decode(&output) => held = Some(output),
+                ended => {
+                    // Every prefill routing stage honours a stopped request,
+                    // and a prefill dispatched anyway is stopped here.
+                    prefill_request_context.stop_generating();
+                    if let Ok((_, prefill_context)) = dispatch.await {
+                        prefill_context.stop_generating();
+                    }
+                    return Ok(ResponseStream::new(Box::pin(stream::iter(ended)), context));
+                }
+            },
+        }
+    };
+    match dispatched {
+        Ok((prefill, prefill_context)) => {
+            let decode = ResponseStream::new(Box::pin(stream::iter(held).chain(decode)), context);
+            Ok(forward_decode_first(
+                decode,
+                prefill,
+                prefill_context,
+                request_context,
+                migration_state,
+            ))
+        }
         Err(error) => {
             let migratable = crate::migration::is_migratable(error.as_ref());
             end_decode(
@@ -241,6 +270,18 @@ where
             Err(error)
         }
     }
+}
+
+/// An error, or an `Error` or `Cancelled` frame: decode ends with it.
+fn ends_decode(output: &Annotated<LLMEngineOutput>) -> bool {
+    output.err().is_some()
+        || matches!(
+            output
+                .data
+                .as_ref()
+                .and_then(|data| data.finish_reason.as_ref()),
+            Some(FinishReason::Error(_) | FinishReason::Cancelled)
+        )
 }
 
 /// Forwards decode as `PrefillTask::forward_decode` does for a request that
@@ -291,10 +332,7 @@ fn forward_decode_first(
                         }
                         return;
                     };
-                    if output.err().is_some() || matches!(
-                        output.data.as_ref().and_then(|data| data.finish_reason.as_ref()),
-                        Some(FinishReason::Error(_) | FinishReason::Cancelled)
-                    ) {
+                    if ends_decode(&output) {
                         // Decode isn't drained: a routed stream releases its
                         // booking before yielding an error, or an Error or
                         // Cancelled frame that ends it.
@@ -363,7 +401,7 @@ mod tests {
     use std::{
         sync::{
             Mutex,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
         time::Duration,
     };
@@ -473,6 +511,7 @@ mod tests {
         let output = handoff(
             decode,
             |_| async { Err::<Dispatched, _>(anyhow::anyhow!("dispatched a prefill")) },
+            Arc::new(Controller::default()),
             context.clone(),
             None,
         )
@@ -497,6 +536,7 @@ mod tests {
                     ))
                 }
             },
+            Arc::new(Controller::default()),
             context.clone(),
             None,
         )
@@ -516,6 +556,7 @@ mod tests {
         let Err(error) = handoff(
             decode,
             |_| async { Err::<Dispatched, _>(anyhow::anyhow!("no prefill workers")) },
+            Arc::new(Controller::default()),
             context.clone(),
             None,
         )
@@ -535,6 +576,7 @@ mod tests {
         let mut output = within(handoff(
             decode_until_stopped(&context, &ended),
             |_| async { Ok::<_, anyhow::Error>(prefill) },
+            Arc::new(Controller::default()),
             context.clone(),
             None,
         ))
@@ -567,6 +609,7 @@ mod tests {
             let mut output = within(handoff(
                 decode,
                 |_| async { Ok::<_, anyhow::Error>(prefill) },
+                Arc::new(Controller::default()),
                 context.clone(),
                 None,
             ))
@@ -582,6 +625,121 @@ mod tests {
         }
     }
 
+    /// A prefill dispatch queued for admission: it ends as cancelled once its
+    /// request is stopped, as the routing stages do.
+    async fn queued_dispatch(request: Arc<Controller>) -> Result<Dispatched> {
+        request.stopped().await;
+        Err(anyhow::anyhow!("prefill admission cancelled"))
+    }
+
+    #[tokio::test]
+    async fn a_decode_that_ends_during_prefill_admission_cancels_it() {
+        let endings: [fn() -> Option<Annotated<LLMEngineOutput>>; 4] = [
+            || Some(Annotated::from_error("decode failed")),
+            || {
+                Some(Annotated::from_data(LLMEngineOutput::error(
+                    "decode failed".to_string(),
+                )))
+            },
+            || Some(Annotated::from_data(LLMEngineOutput::cancelled())),
+            || None,
+        ];
+        for (case, ending) in endings.into_iter().enumerate() {
+            let context = Arc::new(Controller::default());
+            let decode = decode_of(
+                std::iter::once(admission()).chain(ending()).collect(),
+                &context,
+            );
+            let prefill_request = Arc::new(Controller::default());
+            let output = within(handoff(
+                decode,
+                |_| queued_dispatch(prefill_request.clone()),
+                prefill_request.clone(),
+                context.clone(),
+                None,
+            ))
+            .await
+            .unwrap();
+            assert!(prefill_request.is_stopped(), "case {case}");
+            let items = within(output.collect::<Vec<_>>()).await;
+            assert_eq!(items.len(), usize::from(ending().is_some()), "case {case}");
+            if let Some(item) = items.first() {
+                assert!(ends_decode(item), "case {case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prefill_admitted_as_decode_fails_is_stopped() {
+        let context = Arc::new(Controller::default());
+        let decode = decode_of(
+            vec![admission(), Annotated::from_error("decode failed")],
+            &context,
+        );
+        let prefill_request = Arc::new(Controller::default());
+        let (_tx, prefill) = pending_prefill();
+        let prefill_context = prefill.1.clone();
+        let stopped = prefill_request.clone();
+        let mut output = within(handoff(
+            decode,
+            |_| async move {
+                stopped.stopped().await;
+                Ok::<_, anyhow::Error>(prefill)
+            },
+            prefill_request.clone(),
+            context.clone(),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert!(prefill_context.is_stopped());
+        assert!(within(output.next()).await.unwrap().err().is_some());
+        assert!(within(output.next()).await.is_none());
+    }
+
+    /// An ordinary decode output while the prefill waits for admission is
+    /// held, and decode isn't polled again until the prefill is dispatched.
+    #[tokio::test]
+    async fn an_ordinary_output_during_prefill_admission_follows_the_dispatch() {
+        let context = Arc::new(Controller::default());
+        let polled = Arc::new(AtomicUsize::new(0));
+        let (admitted_tx, admitted_rx) = oneshot::channel::<()>();
+        let counter = polled.clone();
+        let decode = ResponseStream::new(
+            Box::pin(async_stream::stream! {
+                counter.fetch_add(1, Ordering::SeqCst);
+                yield admission();
+                counter.fetch_add(1, Ordering::SeqCst);
+                let _ = admitted_tx.send(());
+                yield tokens(vec![7]);
+                counter.fetch_add(1, Ordering::SeqCst);
+                yield tokens(vec![8]);
+            }),
+            context.clone(),
+        );
+        let polled_at_dispatch = Arc::new(AtomicUsize::new(0));
+        let (seen, at_dispatch) = (polled.clone(), polled_at_dispatch.clone());
+        let output = within(handoff(
+            decode,
+            |_| async move {
+                admitted_rx.await.unwrap();
+                tokio::task::yield_now().await;
+                at_dispatch.store(seen.load(Ordering::SeqCst), Ordering::SeqCst);
+                Ok::<Dispatched, anyhow::Error>((
+                    spawn(async { Ok(None) }),
+                    Arc::new(Controller::default()),
+                ))
+            },
+            Arc::new(Controller::default()),
+            context.clone(),
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(polled_at_dispatch.load(Ordering::SeqCst), 2);
+        assert_eq!(within(token_ids(output)).await, vec![vec![7], vec![8]]);
+    }
+
     #[tokio::test]
     async fn a_prefill_that_cannot_be_dispatched_ends_decode_before_its_error() {
         let context = Arc::new(Controller::default());
@@ -589,6 +747,7 @@ mod tests {
         let result = within(handoff(
             decode_until_stopped(&context, &ended),
             |_| async { Err::<Dispatched, _>(anyhow::anyhow!("no prefill workers")) },
+            Arc::new(Controller::default()),
             context.clone(),
             None,
         ))
@@ -669,6 +828,7 @@ mod tests {
                 let result = within(handoff(
                     decode_taking_retry_mark(&context, &state, &marked),
                     |_| failing_prefill(dispatched, retryable),
+                    Arc::new(Controller::default()),
                     context.clone(),
                     Some(state.clone()),
                 ))
@@ -708,6 +868,7 @@ mod tests {
             let result = handoff(
                 decode,
                 |_| failing_prefill(dispatched, true),
+                Arc::new(Controller::default()),
                 context.clone(),
                 Some(state.clone()),
             )
