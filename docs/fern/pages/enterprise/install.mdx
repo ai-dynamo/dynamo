@@ -5,7 +5,7 @@ title: Install
 subtitle: Pull the enterprise images and Helm chart, and reference them from your deployments.
 ---
 
-The Dynamo Enterprise Support install path parallels the open-source install path. It uses the same Kubernetes shape, the same values, and the same operational surface. The substantive differences are the container image references, the Helm chart name, and the base image of the vLLM runtime.
+The Dynamo Enterprise Support install path parallels the open-source install path. It uses the same Kubernetes shape, the same values, and the same operational surface. The substantive differences are the container image references, the Helm chart name, and the base images for some inference runtimes.
 
 <Note>
 The commands below pin one release. For the release currently in support, use the tags listed in [Supported Artifacts](../reference/general/enterprise-supported-artifacts.mdx).
@@ -96,6 +96,6 @@ For the full DGD walkthrough (choosing a model, sizing parallelism, applying and
 
 ## Differences from the Open-Source Install
 
-- **Image references.** Enterprise and open-source images both resolve under `nvcr.io/nvidia/ai-dynamo/`. The enterprise repository names carry an `-enterprise` suffix. Starting with v1.7.0, `vllm-runtime-enterprise` is also built on the certified NVIDIA NIM vLLM base image, so it is a separate build from the open-source `vllm-runtime` image. The other enterprise images match their open-source builds.
+- **Image references.** Enterprise and open-source images both resolve under `nvcr.io/nvidia/ai-dynamo/`. The enterprise repository names carry an `-enterprise` suffix. The vLLM runtime uses a certified NVIDIA NIM vLLM base image starting in v1.7.0. The SGLang runtime uses a certified NVIDIA NIM SGLang base image starting in v1.8.0. The other enterprise images match their open-source builds.
 - **Helm chart.** Enterprise chart: `dynamo-platform-enterprise`. Open-source chart: `dynamo-platform`. The values schema is the same. The enterprise install overrides the Operator repository to the supported `kubernetes-operator-enterprise` image.
-- **Support scope.** Only the images and chart listed above are eligible for enterprise support. The Python wheels, Rust crates, and non-listed component containers in the same release remain community-supported.
+- **Support scope.** Only the images and chart listed in [Supported Artifacts](../reference/general/enterprise-supported-artifacts.mdx) are eligible for enterprise support. The Python wheels, Rust crates, and non-listed component containers in the same release remain community-supported.

@@ -22,22 +22,9 @@ export interface DynamoEvent {
 }
 
 /** Generation date in Pacific, YYYY-MM-DD. The calendar grid treats this as "today". */
-export const GENERATED_ON = "2026-12-13";
+export const GENERATED_ON = "2026-12-17";
 
 export const UPCOMING_EVENTS: DynamoEvent[] = [
-  {
-    "title": "Dynamo SIG Deploy",
-    "start": "2026-12-15T16:00:00.000Z",
-    "month": "Dec",
-    "day": "15",
-    "year": "2026",
-    "dateLabel": "Tue, Dec 15, 2026",
-    "timeLabel": "8:00 AM",
-    "isPast": false,
-    "location": null,
-    "locationUrl": null,
-    "addUrl": "https://calendar.google.com/calendar/render?action=TEMPLATE&text=Dynamo+SIG+Deploy&dates=20261215T160000Z%2F20261215T170000Z&details=Join+with+Google+Meet%3A+https%3A%2F%2Fmeet.google.com%2Fmer-jrnu-mry%0AOr+dial%3A+%28DE%29+%2B49+40+8081618610+PIN%3A+612378808%23%0AMore+phone+numbers%3A+https%3A%2F%2Ftel.meet%2Fmer-jrnu-mry%3Fpin%3D2635519655187%26hs%3D7%0A%0ALearn+more+about+Meet+at%3A+https%3A%2F%2Fsupport.google.com%2Fa%2Fusers%2Fanswer%2F9282720"
-  },
   {
     "title": "SIG Router",
     "start": "2026-12-17T16:30:00.000Z",
@@ -128,10 +115,36 @@ export const UPCOMING_EVENTS: DynamoEvent[] = [
     "location": null,
     "locationUrl": null,
     "addUrl": "https://calendar.google.com/calendar/render?action=TEMPLATE&text=Dynamo+SIG+RL&dates=20270101T020000Z%2F20270101T023000Z&details=Join+with+Google+Meet%3A+https%3A%2F%2Fmeet.google.com%2Fzcd-qdkb-jvg%0AOr+dial%3A+%28US%29+%2B1+216-755-4682+PIN%3A+144011069%23%0AMore+phone+numbers%3A+https%3A%2F%2Ftel.meet%2Fzcd-qdkb-jvg%3Fpin%3D7388412058326%26hs%3D7%0A%0ALearn+more+about+Meet+at%3A+https%3A%2F%2Fsupport.google.com%2Fa%2Fusers%2Fanswer%2F9282720"
+  },
+  {
+    "title": "SIG Engines — Biweekly Sync",
+    "start": "2027-01-08T01:00:00.000Z",
+    "month": "Jan",
+    "day": "7",
+    "year": "2027",
+    "dateLabel": "Thu, Jan 7, 2027",
+    "timeLabel": "5:00 PM",
+    "isPast": false,
+    "location": null,
+    "locationUrl": null,
+    "addUrl": "https://calendar.google.com/calendar/render?action=TEMPLATE&text=SIG+Engines+%E2%80%94+Biweekly+Sync&dates=20270108T010000Z%2F20270108T020000Z&details=%3Ca+href%3D%22https%3A%2F%2Fdocs.google.com%2Fdocument%2Fd%2F1JNFnvxywFRuu6lMdF6T94Jqs-MAB9ndwfpQExakQySk%2Fedit%3Fusp%3Dsharing%22+class%3D%22pastedDriveLink-0%22%3Esig-engines+Meeting+Notes%3C%2Fa%3E%0A%0AJoin+with+Google+Meet%3A+https%3A%2F%2Fmeet.google.com%2Fhha-vzes-szx%0AOr+dial%3A+%28US%29+%2B1+724-505-2767+PIN%3A+501573420%23%0AMore+phone+numbers%3A+https%3A%2F%2Ftel.meet%2Fhha-vzes-szx%3Fpin%3D9222789232381%26hs%3D7%0A%0ALearn+more+about+Meet+at%3A+https%3A%2F%2Fsupport.google.com%2Fa%2Fusers%2Fanswer%2F9282720"
   }
 ];
 
 export const PAST_EVENTS: DynamoEvent[] = [
+  {
+    "title": "Dynamo SIG Deploy",
+    "start": "2026-12-15T16:00:00.000Z",
+    "month": "Dec",
+    "day": "15",
+    "year": "2026",
+    "dateLabel": "Tue, Dec 15, 2026",
+    "timeLabel": "8:00 AM",
+    "isPast": true,
+    "location": null,
+    "locationUrl": null,
+    "addUrl": "https://calendar.google.com/calendar/render?action=TEMPLATE&text=Dynamo+SIG+Deploy&dates=20261215T160000Z%2F20261215T170000Z&details=Join+with+Google+Meet%3A+https%3A%2F%2Fmeet.google.com%2Fmer-jrnu-mry%0AOr+dial%3A+%28DE%29+%2B49+40+8081618610+PIN%3A+612378808%23%0AMore+phone+numbers%3A+https%3A%2F%2Ftel.meet%2Fmer-jrnu-mry%3Fpin%3D2635519655187%26hs%3D7%0A%0ALearn+more+about+Meet+at%3A+https%3A%2F%2Fsupport.google.com%2Fa%2Fusers%2Fanswer%2F9282720"
+  },
   {
     "title": "SIG Engines — Biweekly Sync",
     "start": "2026-12-11T01:00:00.000Z",
@@ -196,18 +209,5 @@ export const PAST_EVENTS: DynamoEvent[] = [
     "location": null,
     "locationUrl": null,
     "addUrl": "https://calendar.google.com/calendar/render?action=TEMPLATE&text=Dynamo+SIG+Deploy&dates=20261201T160000Z%2F20261201T170000Z&details=Join+with+Google+Meet%3A+https%3A%2F%2Fmeet.google.com%2Fmer-jrnu-mry%0AOr+dial%3A+%28DE%29+%2B49+40+8081618610+PIN%3A+612378808%23%0AMore+phone+numbers%3A+https%3A%2F%2Ftel.meet%2Fmer-jrnu-mry%3Fpin%3D2635519655187%26hs%3D7%0A%0ALearn+more+about+Meet+at%3A+https%3A%2F%2Fsupport.google.com%2Fa%2Fusers%2Fanswer%2F9282720"
-  },
-  {
-    "title": "Dynamo SIG RL",
-    "start": "2026-11-20T02:00:00.000Z",
-    "month": "Nov",
-    "day": "19",
-    "year": "2026",
-    "dateLabel": "Thu, Nov 19, 2026",
-    "timeLabel": "6:00 PM",
-    "isPast": true,
-    "location": null,
-    "locationUrl": null,
-    "addUrl": "https://calendar.google.com/calendar/render?action=TEMPLATE&text=Dynamo+SIG+RL&dates=20261120T020000Z%2F20261120T023000Z&details=Join+with+Google+Meet%3A+https%3A%2F%2Fmeet.google.com%2Fzcd-qdkb-jvg%0AOr+dial%3A+%28US%29+%2B1+216-755-4682+PIN%3A+144011069%23%0AMore+phone+numbers%3A+https%3A%2F%2Ftel.meet%2Fzcd-qdkb-jvg%3Fpin%3D7388412058326%26hs%3D7%0A%0ALearn+more+about+Meet+at%3A+https%3A%2F%2Fsupport.google.com%2Fa%2Fusers%2Fanswer%2F9282720"
   }
 ];

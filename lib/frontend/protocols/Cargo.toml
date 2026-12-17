@@ -73,10 +73,5 @@ dynamo-error = { workspace = true, features = ["http"] }
 rstest = "0.18.2"
 temp-env = "0.3.6"
 tempfile = { workspace = true }
-tokenizers = { version = "0.23.2", default-features = false, features = [
-  "onig",
-  "esaxx_fast",
-  "rustls-tls",
-] }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }

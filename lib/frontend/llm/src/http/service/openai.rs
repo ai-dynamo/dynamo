@@ -1290,7 +1290,7 @@ pub(super) fn context_from_headers<T: Send + Sync + 'static>(
     request_id: String,
     headers: &HeaderMap,
 ) -> Result<Context<T>, ErrorResponse> {
-    context_from_headers_with_input_trigger(request, request_id, headers, |_| None)
+    context_from_headers_with_input_trigger(request, request_id, headers, |_| InputTrigger::Other)
 }
 
 fn context_from_headers_with_input_trigger<T, F>(
@@ -1301,7 +1301,7 @@ fn context_from_headers_with_input_trigger<T, F>(
 ) -> Result<Context<T>, ErrorResponse>
 where
     T: Send + Sync + 'static,
-    F: FnOnce(&T) -> Option<InputTrigger>,
+    F: FnOnce(&T) -> InputTrigger,
 {
     let agent_context = agent_context_from_headers(headers);
     context_from_headers_with_agent_context(
@@ -1322,7 +1322,7 @@ fn context_from_headers_with_agent_context<T, F>(
 ) -> Result<Context<T>, ErrorResponse>
 where
     T: Send + Sync + 'static,
-    F: FnOnce(&T) -> Option<InputTrigger>,
+    F: FnOnce(&T) -> InputTrigger,
 {
     let metadata = extract_metadata_from_http(headers)
         .map_err(|err| ErrorMessage::request_headers_too_large(&err.to_string()))?;
@@ -1333,7 +1333,7 @@ where
             SESSION_AFFINITY_CONTEXT_KEY,
             SessionAffinityId::new(agent_context.session_id.as_str()),
         );
-        agent_context.input_trigger = classify_input_trigger(request.content());
+        agent_context.input_trigger = Some(classify_input_trigger(request.content()));
         request.insert(AGENT_CONTEXT_CONTEXT_KEY, agent_context);
     }
     Ok(request)
@@ -1367,7 +1367,9 @@ pub(super) fn preprocessed_context_from_headers(
 > {
     let agent_context = agent_context_from_headers(headers);
     request.agent_context = agent_context.clone();
-    context_from_headers_with_agent_context(request, request_id, headers, agent_context, |_| None)
+    context_from_headers_with_agent_context(request, request_id, headers, agent_context, |_| {
+        InputTrigger::Other
+    })
 }
 
 fn copy_context_metadata<T: Send + Sync + 'static, U: Send + Sync + 'static>(
@@ -1547,6 +1549,9 @@ async fn handler_completions(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateCompletionRequest = parse_json_request("completions", &body)?;
+    // The handler stays alive until its response is ready, which for a unary request is the
+    // whole generation. Release the raw body now so inline media is not pinned for that long.
+    drop(body);
     if *FORCE_INCLUDE_USAGE && request.inner.stream.unwrap_or(false) {
         delta_common::force_include_usage(&mut request.inner.stream_options);
     }
@@ -1607,7 +1612,7 @@ async fn handler_completions(
     };
     let mut request =
         context_from_headers_with_input_trigger(request, request_id, &headers, |request| {
-            Some(classify_completion_request(request))
+            classify_completion_request(request)
         })?;
     if let Some(runtime_lora) = runtime_lora {
         request.insert(RUNTIME_LORA_CONTEXT_KEY, runtime_lora);
@@ -2309,6 +2314,8 @@ async fn embeddings(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateEmbeddingRequest = parse_json_request("embeddings", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service or model is not ready
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.inner.model)?;
@@ -2463,6 +2470,8 @@ async fn classify(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateClassifyRequest = parse_json_request("classify", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service or model is not ready
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.model)?;
@@ -2819,6 +2828,8 @@ async fn pooling(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreatePoolingRequest = parse_json_request("pooling", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service or model is not ready
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.model)?;
@@ -3015,6 +3026,9 @@ async fn handler_chat_completions(
             return Err(error);
         }
     };
+    // The handler stays alive until its response is ready, which for a unary request is the
+    // whole generation. Release the raw body now so inline media is not pinned for that long.
+    drop(body);
     if *FORCE_INCLUDE_USAGE && request.inner.stream.unwrap_or(false) {
         delta_common::force_include_usage(&mut request.inner.stream_options);
     }
@@ -3093,7 +3107,7 @@ async fn handler_chat_completions(
     };
     let mut request =
         match context_from_headers_with_input_trigger(request, request_id, &headers, |request| {
-            Some(classify_chat_request(request))
+            classify_chat_request(request)
         }) {
             Ok(request) => request,
             Err(error) => {
@@ -4151,6 +4165,7 @@ fn is_empty_completion_stream_response(resp: &NvCreateCompletionResponse) -> boo
                 index: _,
                 logprobs,
                 finish_reason,
+                ..
             } = c;
             text.is_empty() && finish_reason.is_none() && logprobs.is_none()
         })
@@ -5418,10 +5433,13 @@ fn responses_context_from_headers(
         session_affinity_header_value(headers).or(body_affinity)
     };
     let agent = session_id.map(|session_id| {
-        AgentContext::from(agent_context_header_values_for_session(headers, session_id))
+        AgentContext::from_header_values(
+            agent_context_header_values_for_session(headers, session_id),
+            InputTrigger::Other,
+        )
     });
     context_from_headers_with_agent_context(request, request_id, headers, agent, |request| {
-        Some(classify_response_request(request))
+        classify_response_request(request)
     })
 }
 
@@ -5448,6 +5466,9 @@ async fn handler_responses(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let (body_value, tool_indices) = normalize_responses_input("responses", &body)?;
+    // The handler stays alive until its response is ready, which for a unary request is the
+    // whole generation. Release the raw body now so inline media is not pinned for that long.
+    drop(body);
     let body_affinity =
         dynamo_frontend_protocols::openai::responses::request_compat::body_affinity(&body_value)
             .map(str::to_owned);
@@ -6654,6 +6675,8 @@ async fn images(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateImageRequest = parse_json_request("images", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     super::image_edits::prepare(&mut request)?;
     images_with_request(state, headers, request).await
 }
@@ -6840,6 +6863,8 @@ async fn videos(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateVideoRequest = parse_json_request("videos", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service or model is not ready
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.model)?;
@@ -6978,6 +7003,8 @@ async fn video_stream(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateVideoRequest = parse_json_request("video stream", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.model)?;
 
@@ -7184,6 +7211,8 @@ async fn handler_audio_speech(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateAudioSpeechRequest = parse_json_request("audio speech", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service is not ready
     // (per-model readiness check is deferred until after we resolve the
     // Option<String> model field; see below)
@@ -7199,15 +7228,6 @@ async fn handler_audio_speech(
         )
         && request.speed == 1.0;
     let request_id = get_or_create_request_id(&headers);
-    if streams_audio_chunks {
-        // Advertise that this frontend can concatenate incremental worker
-        // responses. Older frontends omit the signal, so new workers aggregate.
-        // TODO(v1.7): Remove when v1.4 falls outside the N-2 window.
-        request
-            .nvext
-            .get_or_insert_default()
-            .frontend_accepts_audio_chunks = Some(true);
-    }
     request.nest_passthrough();
     let mut request = context_from_headers(request, request_id, &headers)?;
 
@@ -8416,6 +8436,8 @@ mod tests {
             .get::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY)
             .expect("context agent_context");
         assert_eq!(in_context.session_id, on_request.session_id);
+        assert_eq!(on_request.input_trigger, Some(InputTrigger::Other));
+        assert_eq!(in_context.input_trigger, on_request.input_trigger);
         assert!(
             Arc::ptr_eq(&in_context.agent_headers, &on_request.agent_headers),
             "headers are parsed once and the captured map is shared"
@@ -8439,7 +8461,7 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let classify = |_: &()| {
             calls.set(calls.get() + 1);
-            Some(InputTrigger::Other)
+            InputTrigger::ToolResult
         };
 
         context_from_headers_with_input_trigger(
@@ -8463,6 +8485,16 @@ mod tests {
         assert_eq!(calls.get(), 1);
         assert_eq!(
             source
+                .get::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY)
+                .unwrap()
+                .input_trigger,
+            Some(InputTrigger::ToolResult)
+        );
+
+        // Routes without a classifier still send a trigger.
+        let unclassified = context_from_headers((), "request-3".to_string(), &headers).unwrap();
+        assert_eq!(
+            unclassified
                 .get::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY)
                 .unwrap()
                 .input_trigger,
@@ -13328,6 +13360,7 @@ mod tests {
     ) -> ChatChoiceStream {
         #[allow(deprecated)]
         ChatChoiceStream {
+            token_ids: None,
             index,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13381,6 +13414,7 @@ mod tests {
     ) -> ChatChoiceStream {
         #[allow(deprecated)]
         ChatChoiceStream {
+            token_ids: None,
             index,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13504,6 +13538,7 @@ mod tests {
         };
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13577,6 +13612,7 @@ mod tests {
         };
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13614,6 +13650,7 @@ mod tests {
         };
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -14405,6 +14442,7 @@ mod tests {
         use dynamo_protocols::types::ChatCompletionMessageContent;
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: content.map(|s| ChatCompletionMessageContent::Text(s.to_string())),
@@ -14862,6 +14900,8 @@ mod tests {
         usage: Option<dynamo_protocols::types::CompletionUsage>,
     ) -> NvCreateCompletionResponse {
         let choice = Choice {
+            prompt_token_ids: None,
+            token_ids: None,
             text: text.to_string(),
             index: 0,
             logprobs: None,
