@@ -146,8 +146,10 @@ backend, so their encoded reasoning is lost from the conversation.
 
 Without either request option, the serving deployment decides whether Dynamo
 returns raw reasoning. With no explicit policy, raw reasoning is returned when
-the worker's reasoning parser is `kimi_k3`, `glm47`, or `glm45`, or, when no
-reasoning parser is configured, when its tool parser is `kimi_k3` or `glm47`.
+the worker's reasoning parser selects the Kimi K3, GLM-4.7, DeepSeek V4, or
+DeepSeek V4.1 family (`kimi_k3`, `glm47`, `glm45`, `deepseek_v4` and its aliases,
+or `deepseek_v41`), or, when no reasoning parser is configured, when its tool
+parser selects one of those families.
 Other parsers don't return it by default. Explicit request options work
 regardless of this default.
 
