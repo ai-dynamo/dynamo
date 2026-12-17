@@ -118,12 +118,13 @@ ndarray = { version = "0.16" }
 # Shared multimodal code: the image and video planners of mm_routing, and
 # helpers that the media path uses with or without the mm-routing feature.
 # Default features stay off: nothing here needs parallel pixel processing.
+# `fetch` is the protected media fetcher (URL policy, DNS filter, HTTP client).
 # The crate builds libjpeg-turbo (turbojpeg-sys, through cmake) and libwebp
 # (libwebp-sys) from source, so every build of this crate needs cmake and a C
 # compiler.
 # Pinned exactly: token counts can change between releases, so re-check a bump
 # against the engines.
-dynamo-multimodal = { version = "=0.2.51", default-features = false }
+dynamo-multimodal = { version = "=0.2.51", default-features = false, features = ["fetch"] }
 
 [dev-dependencies]
 dynamo-admission = { workspace = true }

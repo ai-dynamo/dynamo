@@ -19,11 +19,12 @@ pub use common::EncodedMediaData;
 pub use decoders::Decoder;
 #[cfg(feature = "mm-routing")]
 pub(crate) use decoders::image::exif_orientation;
-pub use loader::MediaFetcherPolicy;
 pub(crate) use loader::MediaLoader;
-pub use loader::max_data_url_bytes;
 #[cfg(feature = "mm-routing")]
-pub(crate) use loader::{is_policy_rejection, map_fetch_error};
+pub(crate) use loader::map_fetch_error;
+pub use loader::{
+    MediaFetchClient, MediaFetcherPolicy, check_media_url, is_policy_rejection, max_data_url_bytes,
+};
 
 pub use rdma::DecodedMediaData;
 
