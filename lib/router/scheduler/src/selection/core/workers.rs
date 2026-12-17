@@ -290,12 +290,16 @@ impl SelectionCore {
             .get_or_try_init(|| -> Result<Arc<SelectionEntry>, SelectionError> {
                 // Fail before starting tasks or opening the indexer: a failed init reruns on every
                 // later upsert to this partition.
-                let selector =
-                    (self.worker_selection_policy_factory)(WorkerSelectionPolicyContext::new(
+                let (data_layer, pool_state) = dynamo_router_data_layer::DataLayer::channel();
+                let selector = (self.worker_selection_policy_factory)(
+                    WorkerSelectionPolicyContext::new(
                         &self.config.selection,
                         self.worker_type,
                         key.as_ref(),
-                    ));
+                    )
+                    .with_pool_state(&pool_state),
+                );
+                let policy_subscribed_pool_state = data_layer.subscriber_count() > 1;
                 // Checked per partition, since the factory may build a different policy for each.
                 let inputs =
                     WorkerSelector::<SelectionWorkerConfig>::required_worker_inputs(&selector);
@@ -373,6 +377,8 @@ impl SelectionCore {
                     ))
                 });
                 let resident_blocks = track_resident_blocks(&key, inputs, &indexer);
+                let sampler_slots = Arc::clone(&slots);
+                let sampler_resident_blocks = resident_blocks.clone();
                 let scheduler = LocalScheduler::new(
                     slots,
                     workers_rx,
@@ -395,6 +401,65 @@ impl SelectionCore {
                 if let Some(counts) = resident_blocks {
                     scheduler.set_resident_block_counts(counts);
                 }
+                let needs_worker_metrics = inputs.contains(WorkerInputs::WORKER_METRICS);
+                if needs_worker_metrics {
+                    scheduler.set_pool_state(pool_state.clone());
+                }
+                drop(pool_state);
+                if policy_subscribed_pool_state || needs_worker_metrics {
+                    let sampler_writer = data_layer.clone();
+                    let sampler_cancel = self.cancel_token.child_token();
+                    let sampler_handle = data_layer.subscribe();
+                    tokio::spawn(async move {
+                        let mut ticker =
+                            tokio::time::interval(std::time::Duration::from_millis(100));
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        let mut load_buf = Vec::new();
+                        let mut res_buf = Vec::new();
+                        loop {
+                            tokio::select! {
+                                _ = sampler_cancel.cancelled() => return,
+                                _ = ticker.tick() => {
+                                    let snap = sampler_handle.latest();
+                                    if !snap.workers.is_empty() {
+                                        load_buf.clear();
+                                        let reader = sampler_slots
+                                            .worker_load_reader(tokio::time::Instant::now());
+                                        for &w in snap.workers.iter() {
+                                            if let Some(proj) = reader.get(w) {
+                                                load_buf.push((
+                                                    w,
+                                                    dynamo_router_data_layer::WorkerLoadTotals {
+                                                        active_requests: proj.active_requests as u64,
+                                                        active_prefill_tokens: proj.active_prefill_tokens as u64,
+                                                        active_decode_blocks: proj.active_decode_blocks as u64,
+                                                    },
+                                                ));
+                                            }
+                                        }
+                                        drop(reader);
+                                        sampler_writer.update_loads(&load_buf);
+
+                                        if let Some(ref counts_handle) = sampler_resident_blocks {
+                                            res_buf.clear();
+                                            let counts = counts_handle.load();
+                                            let co = counts.cache_owner_block_counts();
+                                            for &w in snap.workers.iter() {
+                                                res_buf.push((
+                                                    w,
+                                                    counts.get(w),
+                                                    co.as_ref().and_then(|c| c.get(w)),
+                                                ));
+                                            }
+                                            sampler_writer.update_resident_blocks(&res_buf);
+                                        }
+                                    }
+                                    sampler_writer.flush();
+                                }
+                            }
+                        }
+                    });
+                }
                 Ok(Arc::new(SelectionEntry {
                     key: key.clone(),
                     block_size,
@@ -405,6 +470,7 @@ impl SelectionCore {
                     responsibilities,
                     copy_sources_warning: std::sync::Once::new(),
                     scheduler,
+                    data_layer,
                     replica_inbox,
                     affinity: OnceCell::new(),
                     replica_config: self.replica_config.clone(),
@@ -484,6 +550,22 @@ impl SelectionCore {
             }
         });
         if modified {
+            let mut data_layer_workers = Vec::new();
+            for (&worker_id, cfg) in entry.workers_tx.borrow().iter() {
+                let cap = dynamo_router_protocol::worker::WorkerCapacity::new(
+                    cfg.max_num_batched_tokens,
+                    cfg.total_kv_blocks,
+                )
+                .with_max_num_seqs(cfg.max_num_seqs)
+                .with_cache_owner_capacity_blocks(cfg.cache_owner_capacity_blocks);
+                for dp_rank in cfg.data_parallel_start_rank
+                    ..(cfg.data_parallel_start_rank + cfg.data_parallel_size)
+                {
+                    data_layer_workers.push((WorkerWithDpRank::new(worker_id, dp_rank), cap));
+                }
+            }
+            entry.data_layer.set_workers(data_layer_workers);
+            entry.data_layer.flush();
             entry.scheduler.apply_published_worker_configs();
             #[cfg(test)]
             self.publish_count.fetch_add(1, Ordering::SeqCst);

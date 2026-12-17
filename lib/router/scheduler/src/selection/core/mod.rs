@@ -113,6 +113,10 @@ impl SelectionPartition {
         &self.0.indexer
     }
 
+    pub fn data_layer(&self) -> &dynamo_router_data_layer::DataLayerWriter {
+        &self.0.data_layer
+    }
+
     /// Return this partition's affinity table, initialized with `config`.
     pub fn session_affinity(
         &self,
@@ -136,6 +140,7 @@ struct SelectionEntry {
     /// keep the block chain that copy sources need.
     copy_sources_warning: std::sync::Once,
     scheduler: SelectionScheduler,
+    data_layer: dynamo_router_data_layer::DataLayerWriter,
     replica_inbox: Option<ReplicaInbox>,
     affinity: OnceCell<SessionAffinity>,
     replica_config: Option<ReplicaSyncConfig>,
@@ -327,6 +332,13 @@ impl SelectionCore {
 
     pub fn partition(&self, key: &RoutingPartitionId) -> Option<SelectionPartition> {
         self.entry(key).map(SelectionPartition)
+    }
+
+    pub fn data_layer_writer(
+        &self,
+        key: &RoutingPartitionId,
+    ) -> Option<dynamo_router_data_layer::DataLayerWriter> {
+        self.entry(key).map(|entry| entry.data_layer.clone())
     }
 
     /// The kernel constructor: every input is a resolved slice or a hook the host owns.

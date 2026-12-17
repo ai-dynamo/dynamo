@@ -143,6 +143,30 @@ impl<'a> WorkerCandidate<'a> {
             .resident_blocks?
             .cache_owner_blocks(self.data.worker)
     }
+
+    pub(crate) fn worker_metric_sample(
+        self,
+        id: dynamo_router_data_layer::MetricId,
+    ) -> Option<dynamo_router_data_layer::MetricSample> {
+        if !self.inputs.contains(WorkerInputs::WORKER_METRICS) {
+            return None;
+        }
+        self.cache_snapshot
+            .pool_snapshot?
+            .metric_value(self.data.worker, id)
+    }
+
+    pub(crate) fn worker_metric_sample_by_name(
+        self,
+        name: &str,
+    ) -> Option<dynamo_router_data_layer::MetricSample> {
+        if !self.inputs.contains(WorkerInputs::WORKER_METRICS) {
+            return None;
+        }
+        self.cache_snapshot
+            .pool_snapshot?
+            .metric_value_by_name(self.data.worker, name)
+    }
 }
 
 /// Borrowed candidate batch restricted to one scorer's declared inputs.
@@ -242,6 +266,8 @@ pub struct CacheSnapshot<'a> {
     pub has_tier_matches: bool,
     /// Lent only when a component declared RESIDENT_BLOCKS and the host has counts.
     pub resident_blocks: Option<&'a dyn ResidentBlockSource>,
+    /// Lent only when a component declared WORKER_METRICS and the host has a DataLayer snapshot.
+    pub pool_snapshot: Option<&'a dynamo_router_data_layer::PoolSnapshot>,
 }
 
 /// Rows and request-wide cache facts owned by a reader outside worker selection.
@@ -295,6 +321,7 @@ impl WorkerInputRows {
             shared_hits: self.shared_hits.as_ref(),
             has_tier_matches: self.has_tier_matches,
             resident_blocks: None,
+            pool_snapshot: None,
         };
         let info = |row: usize| WorkerInfo::new(self.rows[row].worker, self.capacities[row]);
         read(WorkerCandidates::new(
@@ -440,6 +467,7 @@ pub struct WorkerInputView<'a> {
     // Set only on the KV path, for a picker that declared RESIDENT_BLOCKS.
     resident_blocks: Option<&'a dyn ResidentBlockSource>,
     decode_progress: Option<&'a crate::host::DecodeProgressSource<'a>>,
+    pool_snapshot: Option<&'a dynamo_router_data_layer::PoolSnapshot>,
 }
 
 /// Where a picker's rows come from.
@@ -666,6 +694,7 @@ impl<'a> WorkerInputView<'a> {
             load,
             resident_blocks,
             decode_progress: None,
+            pool_snapshot: None,
         }
     }
 
@@ -688,6 +717,7 @@ impl<'a> WorkerInputView<'a> {
             load: None,
             resident_blocks: None,
             decode_progress: None,
+            pool_snapshot: None,
         }
     }
 
@@ -696,6 +726,14 @@ impl<'a> WorkerInputView<'a> {
         progress: Option<&'a crate::host::DecodeProgressSource<'a>>,
     ) -> Self {
         self.decode_progress = progress;
+        self
+    }
+
+    pub(crate) fn with_pool_snapshot(
+        mut self,
+        snapshot: Option<&'a dynamo_router_data_layer::PoolSnapshot>,
+    ) -> Self {
+        self.pool_snapshot = snapshot;
         self
     }
 
@@ -839,5 +877,23 @@ impl<'a> WorkerInputView<'a> {
     pub(crate) fn cache_owner_block_count(self, row: usize) -> Option<u64> {
         let counts = self.resident_blocks?;
         counts.cache_owner_blocks(self.candidates().get(row)?.worker)
+    }
+
+    pub(crate) fn worker_metric_sample(
+        self,
+        row: usize,
+        id: dynamo_router_data_layer::MetricId,
+    ) -> Option<dynamo_router_data_layer::MetricSample> {
+        let snap = self.pool_snapshot?;
+        snap.metric_value(self.candidates().get(row)?.worker, id)
+    }
+
+    pub(crate) fn worker_metric_sample_by_name(
+        self,
+        row: usize,
+        name: &str,
+    ) -> Option<dynamo_router_data_layer::MetricSample> {
+        let snap = self.pool_snapshot?;
+        snap.metric_value_by_name(self.candidates().get(row)?.worker, name)
     }
 }

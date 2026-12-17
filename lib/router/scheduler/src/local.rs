@@ -594,6 +594,10 @@ where
         self.queue.set_resident_block_counts(counts)
     }
 
+    pub fn set_pool_state(&self, handle: dynamo_router_data_layer::PoolStateHandle) -> bool {
+        self.queue.set_pool_state(handle)
+    }
+
     pub async fn add_request(&self, req: SequenceRequest) -> Result<(), SequenceError> {
         self.slots.add_request(req, Instant::now())
     }

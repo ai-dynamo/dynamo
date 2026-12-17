@@ -133,6 +133,10 @@ impl<
                     .resident_blocks
                     .get()
                     .map(ResidentBlockCountsHandle::load);
+                let pool_snapshot = self
+                    .pool_state
+                    .get()
+                    .map(dynamo_router_data_layer::PoolStateHandle::latest);
                 self.selector
                     .select_worker_prepared(
                         WorkerSelectionInput::configured(
@@ -142,6 +146,7 @@ impl<
                             self.block_size,
                         )
                         .with_resident_blocks(resident_blocks.as_deref().map(|counts| &**counts))
+                        .with_pool_snapshot(pool_snapshot.as_deref())
                         .with_decode_progress(Some(&progress)),
                         prepared,
                         trace,

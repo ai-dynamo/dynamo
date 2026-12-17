@@ -142,6 +142,7 @@ pub struct WorkerSelectionPolicyContext<'a> {
     selection_config: &'a SelectionConfig,
     worker_type: WorkerType,
     partition: RoutingPartitionRef<'a>,
+    pool_state: Option<&'a dynamo_router_data_layer::PoolStateHandle>,
 }
 
 impl<'a> WorkerSelectionPolicyContext<'a> {
@@ -154,7 +155,24 @@ impl<'a> WorkerSelectionPolicyContext<'a> {
             selection_config,
             worker_type,
             partition,
+            pool_state: None,
         }
+    }
+
+    /// Attach a read-only [`PoolStateHandle`](dynamo_router_data_layer::PoolStateHandle)
+    /// for this partition.
+    pub fn with_pool_state(
+        mut self,
+        pool_state: &'a dynamo_router_data_layer::PoolStateHandle,
+    ) -> Self {
+        self.pool_state = Some(pool_state);
+        self
+    }
+
+    pub(crate) fn pool_state_handle(
+        &self,
+    ) -> Option<&'a dynamo_router_data_layer::PoolStateHandle> {
+        self.pool_state
     }
 
     /// The scoring and sampling settings of the model this partition serves. They can differ
@@ -784,12 +802,19 @@ impl ComposedPolicyState {
                 .then_some(cache_snapshot.resident_blocks)
                 .flatten(),
         );
-        let picker_input = picker_input.with_decode_progress(
-            picker_inputs
-                .contains(WorkerInputs::DECODE_PROGRESS)
-                .then_some(request.decode_progress)
-                .flatten(),
-        );
+        let picker_input = picker_input
+            .with_decode_progress(
+                picker_inputs
+                    .contains(WorkerInputs::DECODE_PROGRESS)
+                    .then_some(request.decode_progress)
+                    .flatten(),
+            )
+            .with_pool_snapshot(
+                picker_inputs
+                    .contains(WorkerInputs::WORKER_METRICS)
+                    .then_some(cache_snapshot.pool_snapshot)
+                    .flatten(),
+            );
         let row = picker.pick(request, picker_input)?;
         let Some(candidate) = candidates.get(row) else {
             return Err(WorkerSelectionPolicyError::InvalidPickerRow {

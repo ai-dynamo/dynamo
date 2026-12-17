@@ -100,6 +100,13 @@ pub trait WorkerSelectionRequestHostExt<'a>: sealed::Sealed + Sized {
     /// Lend a live worker lookup to pickers declaring the experimental decode-progress input.
     /// The lookup is called only when the picker reads a candidate's progress.
     fn with_decode_progress(self, progress: Option<&'a DecodeProgressSource<'a>>) -> Self;
+
+    /// Lend a DataLayer [`PoolSnapshot`](dynamo_router_data_layer::PoolSnapshot) to components
+    /// declaring `WorkerInputs::WORKER_METRICS`.
+    fn with_pool_snapshot(
+        self,
+        pool_snapshot: Option<&'a dynamo_router_data_layer::PoolSnapshot>,
+    ) -> Self;
 }
 
 /// How the kernel runs a [`WorkerSelectionPolicy`] a plugin built: selection over candidate
