@@ -16,8 +16,6 @@ use dynamo_protocols::types::ChatCompletionRequestMessageContentPartImage;
 
 pub use common::EncodedMediaData;
 pub use decoders::Decoder;
-#[cfg(feature = "mm-routing")]
-pub(crate) use decoders::image::exif_orientation;
 pub(crate) use loader::MediaLoader;
 pub use loader::{MediaFetchClient, check_media_url, is_policy_rejection, max_data_url_bytes};
 
