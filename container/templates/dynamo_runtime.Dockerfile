@@ -28,7 +28,7 @@ RUN userdel -r ubuntu > /dev/null 2>&1 || true \
 ENV CARGO_TARGET_DIR=/opt/dynamo/target
 
 # libvpx for frontend video decoding. The Rust frontend (cargo feature
-# media-ffmpeg) links no video library: the dynamo-multimodal crate loads
+# media-video) links no video library: the dynamo-multimodal crate loads
 # libvpx.so.9 (or .8, .7) at run time to decode VP8 and VP9, and without it
 # every video request fails with HTTP 500. The wheel of this image has the
 # feature only when ENABLE_MEDIA_FFMPEG=true, but the image also rebuilds and

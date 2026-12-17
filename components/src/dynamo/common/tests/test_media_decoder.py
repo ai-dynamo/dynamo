@@ -57,7 +57,7 @@ def test_enable_frontend_video_decoding_rejects_invalid_frame_count(
     assert DYN_MM_VIDEO_NUM_FRAMES in caplog.text
 
 
-def test_enable_frontend_video_decoding_warns_without_ffmpeg_binding(caplog):
+def test_enable_frontend_video_decoding_warns_without_video_binding(caplog):
     enable_frontend_video_decoding(object())
 
-    assert "media-ffmpeg" in caplog.text
+    assert "media-video" in caplog.text

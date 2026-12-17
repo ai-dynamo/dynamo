@@ -78,7 +78,7 @@ use dynamo_frontend_protocols::worker::preprocessor::{
     PreprocessedRequestBuilder,
 };
 use dynamo_lora::runtime::RuntimeLoraSelection;
-#[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+#[cfg(all(feature = "mm-routing", feature = "media-video"))]
 use dynamo_model_card::local_model::runtime_config::{
     ModelRuntimeConfig, SGLANG_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
     VLLM_NEMOTRON_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
@@ -1155,8 +1155,8 @@ enum MmRoutingEntry {
         height: u32,
     },
     #[cfg_attr(
-        not(feature = "media-ffmpeg"),
-        allow(dead_code, reason = "video entries require the FFmpeg media decoder")
+        not(feature = "media-video"),
+        allow(dead_code, reason = "video entries require the frontend video decoder")
     )]
     Video {
         mm_hash: u64,
@@ -1724,7 +1724,7 @@ fn exact_mm_routing_preconditions_met(
     !has_user_uuid && !has_processor_override && resolved_image_count == total_image_count
 }
 
-#[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+#[cfg(all(feature = "mm-routing", feature = "media-video"))]
 fn should_hash_decoded_video(
     exact_mm_routing_eligible: bool,
     has_user_uuid: bool,
@@ -1742,7 +1742,7 @@ fn exact_mm_routing_supports_modality(modality: &str, frontend_decoding: bool) -
     modality == "image_url" || (modality == "video_url" && frontend_decoding)
 }
 
-#[cfg(any(test, all(feature = "mm-routing", feature = "media-ffmpeg")))]
+#[cfg(any(test, all(feature = "mm-routing", feature = "media-video")))]
 fn log_video_routing_capability(model_id: &str, model_type: &str, frontend_video_decoding: bool) {
     tracing::info!(
         target: "mm_routing",
@@ -2189,7 +2189,7 @@ pub struct OpenAIPreprocessor {
     image_token_counter: Option<mm_routing::image::ImageRoutingProcessor>,
     /// Lightweight model-visible video expansion. Unlike the image counter,
     /// this does not resize or normalize pixels in the frontend.
-    #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+    #[cfg(all(feature = "mm-routing", feature = "media-video"))]
     video_routing_processor: Option<mm_routing::VideoRoutingProcessor>,
     /// Image-placeholder token id the routing-side sequence fills per image.
     /// Resolved from the image counter's planner. This is the id the backend's
@@ -2246,7 +2246,7 @@ fn ensure_token_ids_in_vocab(
     Ok(())
 }
 
-#[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+#[cfg(all(feature = "mm-routing", feature = "media-video"))]
 fn resolve_qwen_video_processor_contract(
     runtime_config: &ModelRuntimeConfig,
 ) -> Result<Option<mm_routing::QwenVideoProcessorContract>> {
@@ -3070,15 +3070,15 @@ impl OpenAIPreprocessor {
                 )
             });
 
-        #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+        #[cfg(all(feature = "mm-routing", feature = "media-video"))]
         let frontend_video_decoding = mdc
             .media_decoder
             .as_ref()
             .is_some_and(|decoder| decoder.video.is_some());
         let media_loader = match mdc.media_decoder {
-            #[cfg_attr(not(feature = "media-ffmpeg"), allow(unused_mut))]
+            #[cfg_attr(not(feature = "media-video"), allow(unused_mut))]
             Some(mut media_decoder) => {
-                #[cfg(feature = "media-ffmpeg")]
+                #[cfg(feature = "media-video")]
                 media::set_video_loader(&mut media_decoder, &runtime_config);
                 Some(MediaLoader::new(media_decoder, mdc.media_fetcher)?)
             }
@@ -3192,7 +3192,7 @@ impl OpenAIPreprocessor {
                 }
             };
 
-        #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+        #[cfg(all(feature = "mm-routing", feature = "media-video"))]
         let video_routing_processor = {
             let qwen_contract = match resolve_qwen_video_processor_contract(&runtime_config) {
                 Ok(contract) => contract,
@@ -3253,7 +3253,7 @@ impl OpenAIPreprocessor {
                 }
             }
         };
-        #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+        #[cfg(all(feature = "mm-routing", feature = "media-video"))]
         if video_routing_processor.is_some()
             && let Some((model_id, model_type, _)) = image_token_inputs.as_ref()
         {
@@ -3341,7 +3341,7 @@ impl OpenAIPreprocessor {
             ),
             #[cfg(feature = "mm-routing")]
             image_token_counter,
-            #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+            #[cfg(all(feature = "mm-routing", feature = "media-video"))]
             video_routing_processor,
             #[cfg(feature = "mm-routing")]
             routing_image_token_id,
@@ -4430,14 +4430,14 @@ impl OpenAIPreprocessor {
 
         #[cfg(feature = "mm-routing")]
         let has_processor_override = has_mm_processor_override(request.mm_processor_kwargs());
-        #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+        #[cfg(all(feature = "mm-routing", feature = "media-video"))]
         let hash_decoded_video = should_hash_decoded_video(
             exact_mm_routing_eligible,
             has_user_uuid,
             has_processor_override,
             self.video_routing_processor.is_some(),
         );
-        #[cfg(not(all(feature = "mm-routing", feature = "media-ffmpeg")))]
+        #[cfg(not(all(feature = "mm-routing", feature = "media-video")))]
         let hash_decoded_video = false;
 
         // Execute all fetch tasks
@@ -4528,7 +4528,7 @@ impl OpenAIPreprocessor {
                         });
                     }
                 } else if task.modality == "video_url" {
-                    #[cfg(feature = "media-ffmpeg")]
+                    #[cfg(feature = "media-video")]
                     {
                         let video_entry = (|| -> Result<MmRoutingEntry> {
                             let processor =
@@ -4580,7 +4580,7 @@ impl OpenAIPreprocessor {
                             }
                         }
                     }
-                    #[cfg(not(feature = "media-ffmpeg"))]
+                    #[cfg(not(feature = "media-video"))]
                     {
                         exact_mm_routing_eligible = false;
                     }
@@ -5003,14 +5003,14 @@ impl OpenAIPreprocessor {
             // the frontend-tokenized prompt.
             let routing_bos =
                 routing_bos_to_prepend(self.routing_prepend_bos, image_counter_required);
-            #[cfg(feature = "media-ffmpeg")]
+            #[cfg(feature = "media-video")]
             let kv_event_mm_identity = self
                 .video_routing_processor
                 .as_ref()
                 .map_or(mm_routing::KvEventMmIdentity::MmMetadata, |processor| {
                     processor.kv_event_mm_identity()
                 });
-            #[cfg(not(feature = "media-ffmpeg"))]
+            #[cfg(not(feature = "media-video"))]
             let kv_event_mm_identity = mm_routing::KvEventMmIdentity::MmMetadata;
             match apply_tracked_mm_replacements(
                 routing_bos,
@@ -14845,7 +14845,7 @@ mod tests {
         assert!(!exact_mm_routing_preconditions_met(false, 0, 1, false));
     }
 
-    #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+    #[cfg(all(feature = "mm-routing", feature = "media-video"))]
     #[test]
     fn decoded_video_hash_requires_exact_routing_eligibility() {
         assert!(should_hash_decoded_video(true, false, false, true));
@@ -14857,7 +14857,7 @@ mod tests {
 
     #[cfg(all(
         feature = "mm-routing",
-        feature = "media-ffmpeg",
+        feature = "media-video",
         feature = "testing-nixl"
     ))]
     #[tokio::test]
@@ -21361,7 +21361,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "mm-routing", feature = "media-ffmpeg"))]
+    #[cfg(all(feature = "mm-routing", feature = "media-video"))]
     #[test]
     fn dual_qwen_video_contracts_disable_exact_routing() {
         let mut runtime_config = ModelRuntimeConfig::default();

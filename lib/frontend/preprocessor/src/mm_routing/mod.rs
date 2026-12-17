@@ -3,10 +3,10 @@
 
 //! Lightweight model-visible media token expansion for MM-aware routing.
 
-// The video facade is instantiated only when FFmpeg-backed frontend decoding
-// is enabled. Image-only model helpers and unit tests remain available without
-// FFmpeg.
-#![cfg_attr(not(feature = "media-ffmpeg"), allow(dead_code))]
+// The video facade is instantiated only when frontend video decoding is
+// enabled (media-video). Image-only model helpers and unit tests remain
+// available without it.
+#![cfg_attr(not(feature = "media-video"), allow(dead_code))]
 
 pub(super) mod dmm;
 pub mod image;
