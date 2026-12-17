@@ -923,6 +923,7 @@ def test_benchmark_synchronizer_aligns_point_and_shares_run_id():
         rank0.close()
 
 
+@pytest.mark.timeout(10)
 @pytest.mark.parametrize(
     ("point_type", "sample_reasons", "expected_error"),
     [
@@ -3587,6 +3588,23 @@ def test_prefill_kv_read_ladder_is_total_block_aligned():
         )
         assert sum(per_request) == total
         assert max(per_request) - min(per_request) <= stub._bench_hash_block_size
+
+
+@pytest.mark.parametrize(
+    ("num_gpu_blocks", "max_model_len", "infeasible_kv"),
+    [(5, 32, 8), (6, 40, 24)],
+    ids=["below-full-hit", "above-full-hit"],
+)
+def test_prefill_kv_read_search_crosses_infeasible_partial_hit(
+    num_gpu_blocks, max_model_len, infeasible_kv
+):
+    stub = _prefill_grid_stub(block_size=16, num_gpu_blocks=num_gpu_blocks)
+    stub._bench_hash_block_size = 8
+    stub.max_model_len = max_model_len
+
+    assert not stub._bench_prefill_point_feasible(9, 1, infeasible_kv)
+    assert stub._bench_prefill_point_feasible(9, 1, 16)
+    assert stub._bench_max_prefill_kv_read_tokens(9, 1) == 16
 
 
 def test_prefill_kv_read_ladder_is_uniformly_limited_with_endpoints():
