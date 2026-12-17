@@ -536,8 +536,12 @@ pub mod llm {
         pub const HISTOGRAM_PREFIX: &str = DEPRECATED_HISTOGRAM_PREFIX;
     }
 
-    /// Event-plane publication of forward-pass metrics: `full` (default) or `on_change`.
+    /// Event-plane publication of forward-pass metrics: `on_change` (default) or `full`.
     pub const DYN_FPM_PUBLISH_MODE: &str = "DYN_FPM_PUBLISH_MODE";
+    /// Minimum time between on_change publications for one DP rank, in milliseconds.
+    pub const DYN_FPM_MIN_PUBLISH_INTERVAL_MS: &str = "DYN_FPM_MIN_PUBLISH_INTERVAL_MS";
+    /// Refresh stable on_change load on the next eligible frame or complete DP iteration.
+    pub const DYN_FPM_MAX_PUBLISH_INTERVAL_MS: &str = "DYN_FPM_MAX_PUBLISH_INTERVAL_MS";
 
     /// Forward-pass-metrics trace configuration.
     pub mod fpm_trace {
@@ -896,6 +900,21 @@ pub mod tcp_response_stream {
     /// enumeration error fails server startup.
     pub const DYN_TCP_RESPONSE_STREAM_HOST: &str = "DYN_TCP_RESPONSE_STREAM_HOST";
 
+    /// Idle seconds before the TCP response stream server sends the first
+    /// keepalive probe on an accepted call-home connection (default: 30).
+    /// Set to `0` to disable keepalive and the derived `TCP_USER_TIMEOUT`.
+    pub const DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS: &str =
+        "DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS";
+
+    /// Seconds between unanswered keepalive probes (default: 10).
+    pub const DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS: &str =
+        "DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS";
+
+    /// Unanswered keepalive probes before the connection is closed (default: 3).
+    /// On Linux, response streams also get `TCP_USER_TIMEOUT` = idle + interval * retries.
+    pub const DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES: &str =
+        "DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES";
+
     /// TCP request-plane TLS configuration
     pub mod tls {
         /// Path to the PEM certificate used by the TCP server.
@@ -1136,6 +1155,8 @@ mod tests {
             llm::DYN_LORA_ENABLED,
             llm::DYN_SERVING_LOAD_PUBLISH,
             llm::DYN_FPM_PUBLISH_MODE,
+            llm::DYN_FPM_MIN_PUBLISH_INTERVAL_MS,
+            llm::DYN_FPM_MAX_PUBLISH_INTERVAL_MS,
             llm::DYN_ENABLE_SYSTEMONE_API,
             llm::DYN_SYSTEMONE_MAX_INFLIGHT_BRANCHES,
             llm::DYN_SYSTEMONE_MAX_INPUT_TOKENS,
@@ -1235,6 +1256,9 @@ mod tests {
             tcp_response_stream::DYN_TCP_RESPONSE_STREAM_PORT,
             tcp_response_stream::DYN_TCP_LISTEN_BACKLOG,
             tcp_response_stream::DYN_TCP_RESPONSE_STREAM_HOST,
+            tcp_response_stream::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS,
+            tcp_response_stream::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS,
+            tcp_response_stream::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES,
             tcp_response_stream::tls::DYN_TCP_TLS_CERT_PATH,
             tcp_response_stream::tls::DYN_TCP_TLS_KEY_PATH,
             tcp_response_stream::tls::DYN_TCP_TLS_CA_CERT_PATH,

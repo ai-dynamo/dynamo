@@ -93,6 +93,7 @@ allow = [
   # Internal NVIDIA EULAs covering CUDA, cuDNN, NCCL, Nsight, mlnx-dpdk, etc.
   # These are our own product and licensed for our distribution paths.
   "LicenseRef-NVIDIA-Proprietary",
+  "LicenseRef-NvidiaProprietary",
   "LicenseRef-NVIDIA-SOFTWARE-LICENSE",
   "LicenseRef-NVIDIA-Software-License-Agreement",
 

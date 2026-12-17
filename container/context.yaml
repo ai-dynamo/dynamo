@@ -56,7 +56,7 @@ dynamo:
   # Every stage must use the same uv: stages share one BuildKit uv cache mount,
   # and uv rejects cache entries written by a newer version.
   uv_version: "0.13.5"
-  go_version: "1.27.4"
+  go_version: "1.27.5"
 
   nats_version: v2.14.9
   nats_commit: 9ece5884153a3e39a3904d53210b9b8b26dd7364
@@ -108,17 +108,9 @@ vllm:
     # the Dynamo build adds.
     enterprise:
       cuda13.2:
-        # The enterprise base still ships CUDA 13.0, so its build base stays on 13.0.
-        base_image_tag: 25.11-cuda13.0-devel-ubuntu24.04
         runtime_image: nvcr.io/nvidia/vllm-base-enterprise-nightly
-        runtime_image_tag: 20261110-90f0ff8
-        python_version: "3.12"
-        baseline_sbom: vllm-base-enterprise-nightly@6622ab1d
-        # vLLM 0.33 base: Omni v0.33.0rc1 caps Transformers below 5.20. Remove
-        # these three once the base ships 0.34.
-        vllm_omni_ref: "v0.33.0rc1"
-        transformers_version: "5.19.0"
-        tokenizers_version: "0.23.3"
+        runtime_image_tag: 20261214-cdba56a
+        baseline_sbom: vllm-base-enterprise-nightly@2f26a099
   xpu:
     base_image: vllm/vllm-openai-xpu
     runtime_image: vllm/vllm-openai-xpu
@@ -171,8 +163,8 @@ sglang:
     enterprise:
       cuda13.0:
         runtime_image: nvcr.io/nvidia/sglang-base-enterprise-nightly
-        runtime_image_tag: 20261207-c9de9fc
-        baseline_sbom: sglang-base-enterprise-nightly@05cefb68
+        runtime_image_tag: 20261215-3b9eaf9
+        baseline_sbom: sglang-base-enterprise-nightly@76c2a6b6
   xpu:
     base_image: lmsysorg/sglang
     base_image_tag: v0.5.23-xpu
