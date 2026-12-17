@@ -1365,17 +1365,22 @@ pub(crate) mod tests {
     }
 
     /// As `image_routing_tokens_are_pinned_for_each_family`, for a request that
-    /// also holds a video: each image is then a tracked replacement.
+    /// also holds a video: each image is then a tracked replacement. Kimi-K3 is
+    /// the family here whose image holds fixed ids around its feature run (the
+    /// size header before it, `<|media_end|>` after it), so its replacement is
+    /// more than the features. Nemotron is absent: a request that mixes its
+    /// images with a video gets no exact routing.
     #[test]
     fn mixed_media_routing_tokens_are_pinned_for_each_family() {
-        let (qwen, kimi_k25, glm, inkling2) = (
+        let (qwen, kimi_k25, kimi_k3, glm, inkling2) = (
             qwen3_vl_model_dir(),
             kimi_k25_model_dir(),
+            kimi_k3_model_dir("kimi_k3"),
             glm5_next_model_dir(),
             inkling2_model_dir("inkling2_loop", false),
         );
         type Pinned = [Option<(usize, u64, usize)>; 2];
-        let cases: [(&str, &Path, TokenIdType, Pinned); 4] = [
+        let cases: [(&str, &Path, TokenIdType, Pinned); 5] = [
             (
                 "qwen3_vl",
                 qwen.path(),
@@ -1392,6 +1397,15 @@ pub(crate) mod tests {
                 [
                     Some((2957, 0x1168b92345684da6, 0)),
                     Some((2958, 0xef2fbb35aa194be, 0)),
+                ],
+            ),
+            (
+                "kimi_k3",
+                kimi_k3.path(),
+                163605,
+                [
+                    Some((2991, 0xeedadb6b51e19723, 2)),
+                    Some((2992, 0x5cbe17e1ac51e3a5, 2)),
                 ],
             ),
             (
@@ -1426,6 +1440,9 @@ pub(crate) mod tests {
             preprocessor.image_token_counter = Some(counter(dir));
             preprocessor.routing_image_token_id = Some(placeholder);
             preprocessor.kv_cache_block_size = 16;
+            // Kimi-K3 encodes its size header with the host tokenizer. The
+            // other families do not read it.
+            preprocessor.tokenizer = Arc::new(RoutingTestTokenizer);
             let images = parity_images(2);
             let image = |image: &MmImageEntry| MmRoutingEntry::Image {
                 mm_hash: image.mm_hash,
