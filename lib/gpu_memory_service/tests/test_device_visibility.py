@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import re
 import sys
+from collections.abc import Iterator
 from types import SimpleNamespace
 
 import pytest
@@ -28,13 +30,13 @@ pytestmark = [
     pytest.mark.gpu_0,
 ]
 
-# NVML enumerates four GPUs; the handle of NVML device i is "nvml-i".
-_UUIDS = ["GPU-aaaa", "GPU-bbbb", "GPU-cccc", "GPU-dddd"]
+_GPU_UUIDS = ("GPU-aa11", "GPU-aa22", "GPU-cc33", "GPU-dd44")
+_MIG_UUID = "MIG-ee55"
 
 
 class FakeNvml:
-    def __init__(self) -> None:
-        self.lookups: list[tuple[str, object]] = []
+    class NVMLError(Exception):
+        pass
 
     def nvmlInit(self) -> None:
         pass
@@ -43,26 +45,25 @@ class FakeNvml:
         pass
 
     def nvmlDeviceGetCount(self) -> int:
-        return len(_UUIDS)
+        return len(_GPU_UUIDS)
 
     def nvmlDeviceGetHandleByIndex(self, index: int) -> str:
-        self.lookups.append(("index", index))
-        return f"nvml-{index}"
+        return _GPU_UUIDS[index]
 
     def nvmlDeviceGetHandleByUUID(self, uuid: str) -> str:
-        self.lookups.append(("uuid", uuid))
-        return f"nvml-{_UUIDS.index(uuid)}"
+        if uuid not in (*_GPU_UUIDS, _MIG_UUID):
+            raise self.NVMLError("Not Found")
+        return uuid
 
     def nvmlDeviceGetUUID(self, handle: str) -> str:
-        return _UUIDS[int(handle.removeprefix("nvml-"))]
+        return handle
 
     def nvmlDeviceGetMemoryInfo(self, handle: str) -> SimpleNamespace:
-        index = int(handle.removeprefix("nvml-"))
-        return SimpleNamespace(free=100 + index, total=1000)
+        return SimpleNamespace(free=100 + _GPU_UUIDS.index(handle), total=1000)
 
 
 @pytest.fixture
-def nvml(monkeypatch) -> FakeNvml:
+def nvml(monkeypatch) -> Iterator[FakeNvml]:
     fake = FakeNvml()
     monkeypatch.setitem(sys.modules, "pynvml", fake)
     monkeypatch.setattr(vmm, "get_vmm_device_type", lambda: VMMDeviceType.CUDA)
@@ -79,7 +80,7 @@ def test_ordinal_is_the_nvml_index_without_visible_devices(monkeypatch, nvml, vi
     else:
         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
 
-    assert utils.get_socket_path(2) == "/run/gms/gms_GPU-cccc_weights.sock"
+    assert utils.get_socket_path(2) == "/run/gms/gms_GPU-cc33_weights.sock"
     assert cuda_utils.cuda_device_memory_info(2) == (102, 1000)
     assert cuda_utils.list_cuda_devices() == [0, 1, 2, 3]
 
@@ -87,19 +88,20 @@ def test_ordinal_is_the_nvml_index_without_visible_devices(monkeypatch, nvml, vi
 def test_ordinal_maps_through_an_index_entry(monkeypatch, nvml):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,0")
 
-    assert utils.get_socket_path(0) == "/run/gms/gms_GPU-cccc_weights.sock"
-    assert utils.get_socket_path(1, "kv_cache") == "/run/gms/gms_GPU-aaaa_kv_cache.sock"
+    assert utils.get_socket_path(0) == "/run/gms/gms_GPU-cc33_weights.sock"
+    assert utils.get_socket_path(1, "kv_cache") == "/run/gms/gms_GPU-aa11_kv_cache.sock"
     assert cuda_utils.cuda_device_memory_info(0) == (102, 1000)
     assert cuda_utils.list_cuda_devices() == [0, 1]
-    assert nvml.lookups[:2] == [("index", 2), ("index", 0)]
 
 
-def test_ordinal_maps_through_a_uuid_entry(monkeypatch, nvml):
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-dddd")
+@pytest.mark.parametrize("entry", ["GPU-dd44", "GPU-d", _MIG_UUID])
+def test_ordinal_maps_through_a_uuid_or_unique_prefix(monkeypatch, nvml, entry):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", f"{entry},GPU-aa2")
 
-    assert utils.get_socket_path(0) == "/run/gms/gms_GPU-dddd_weights.sock"
-    assert nvml.lookups == [("uuid", "GPU-dddd")]
-    assert cuda_utils.list_cuda_devices() == [0]
+    expected = _MIG_UUID if entry == _MIG_UUID else "GPU-dd44"
+    assert utils.get_socket_path(0) == f"/run/gms/gms_{expected}_weights.sock"
+    assert utils.get_socket_path(1) == "/run/gms/gms_GPU-aa22_weights.sock"
+    assert cuda_utils.list_cuda_devices() == [0, 1]
 
 
 def test_ordinal_outside_the_visible_devices_is_refused(monkeypatch, nvml):
@@ -107,10 +109,32 @@ def test_ordinal_outside_the_visible_devices_is_refused(monkeypatch, nvml):
 
     with pytest.raises(ValueError, match="CUDA device 1 is not visible"):
         utils.get_socket_path(1)
-    assert nvml.lookups == []
 
 
-def test_entries_after_an_invalid_one_are_not_visible(monkeypatch, nvml):
+@pytest.mark.parametrize(
+    ("entry", "reason"),
+    [
+        ("GPU-aa", "'GPU-aa' is a prefix of 2 GPU UUIDs"),
+        ("GPU-ff", "'GPU-ff' matches no GPU or MIG UUID"),
+        ("99", "'99' is not one of the 4 NVML devices"),
+    ],
+)
+def test_entries_from_one_naming_no_device_are_not_visible(
+    monkeypatch, nvml, entry, reason
+):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", f"GPU-cc33,{entry},0")
+
+    assert utils.get_socket_path(0) == "/run/gms/gms_GPU-cc33_weights.sock"
+    assert cuda_utils.list_cuda_devices() == [0]
+    with pytest.raises(ValueError, match=re.escape(f"entry 1 ({reason})")):
+        utils.get_socket_path(2)
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", entry)
+    with pytest.raises(SystemExit, match="no nvidia devices found"):
+        cuda_utils.list_cuda_devices()
+
+
+def test_entries_after_an_empty_or_negative_one_are_not_visible(monkeypatch, nvml):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,-1,2")
     assert utils.visible_cuda_devices() == ["1"]
     assert cuda_utils.list_cuda_devices() == [0]

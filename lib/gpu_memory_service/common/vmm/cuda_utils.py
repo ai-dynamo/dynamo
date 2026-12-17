@@ -12,7 +12,7 @@ from gpu_memory_service.common.locks import GrantedLockType
 from gpu_memory_service.common.utils import (
     fail,
     nvml_device_handle,
-    visible_cuda_devices,
+    nvml_device_handles,
 )
 from gpu_memory_service.common.vmm.device import VMMDevice
 
@@ -48,20 +48,17 @@ _cuda_initialized_pid: int | None = None
 def list_cuda_devices() -> list[int]:
     """Return the CUDA device ordinals visible to this process.
 
-    With ``CUDA_VISIBLE_DEVICES`` set, these are its entries; otherwise every GPU
-    NVML enumerates.
+    With ``CUDA_VISIBLE_DEVICES`` set, these are its entries up to the first one that
+    names no device; otherwise every GPU NVML enumerates.
     """
-    entries = visible_cuda_devices()
-    if entries is not None:
-        count = len(entries)
-    else:
-        import pynvml
+    import pynvml
 
-        pynvml.nvmlInit()
-        try:
-            count = pynvml.nvmlDeviceGetCount()
-        finally:
-            pynvml.nvmlShutdown()
+    pynvml.nvmlInit()
+    try:
+        handles = nvml_device_handles(pynvml)
+        count = pynvml.nvmlDeviceGetCount() if handles is None else len(handles)
+    finally:
+        pynvml.nvmlShutdown()
     if count == 0:
         raise SystemExit("no nvidia devices found")
     return list(range(count))
