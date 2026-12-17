@@ -3768,7 +3768,6 @@ dependencies = [
  "insta",
  "ipnet",
  "libc",
- "libloading",
  "lru",
  "memfile",
  "minijinja",
