@@ -58,25 +58,23 @@ fn configured_default_resolves_for_every_role_and_uses_exclusive_affinity() {
 #[test]
 fn startup_policy_parameters_match_the_default_factory_for_every_role() {
     use dynamo_router_policies::startup_policy_parameters;
+    use dynamo_worker_selection::host::TwoTierThresholdsHostExt;
 
+    let tuned = TwoTierThresholds::default()
+        .with_cache_threshold(0.75)
+        .with_balance_abs_threshold(16.0)
+        .with_balance_rel_threshold(1.5);
     for conditional_disagg_enabled in [false, true] {
         for config in [
             KvRouterConfig::default(),
             KvRouterConfig {
-                overlap_score_credit: 1.5,
-                overlap_score_credit_decay: 0.3,
-                prefill_load_scale: 2.0,
-                decode_active_request_weight: 0.4,
-                host_cache_hit_weight: 0.5,
-                disk_cache_hit_weight: 0.2,
-                shared_cache_multiplier: Some(0.3),
-                router_temperature: 0.7,
+                two_tier: tuned,
                 ..Default::default()
             },
-            // Zero credit zeroes the inherited cache-tier weights.
+            // A load-only configuration reports the same thresholds.
             KvRouterConfig {
+                two_tier: tuned,
                 overlap_score_credit: 0.0,
-                shared_cache_multiplier: Some(0.5),
                 ..Default::default()
             },
         ] {
@@ -103,7 +101,11 @@ fn startup_policy_parameters_match_the_default_factory_for_every_role() {
                     "role={role:?} conditional_disagg={conditional_disagg_enabled}"
                 );
                 assert_eq!(startup.len(), 3);
-                assert!(startup.values().all(serde_json::Value::is_number));
+                if config.two_tier == tuned {
+                    assert_eq!(startup["cache_threshold"], 0.75);
+                    assert_eq!(startup["balance_abs_threshold"], 16.0);
+                    assert_eq!(startup["balance_rel_threshold"], 1.5);
+                }
             }
         }
     }
