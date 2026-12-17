@@ -90,3 +90,69 @@ def test_frontend_media_config_applies_exif_orientation():
     assert media_decoder.apply_exif_orientation is True
 
     assert media_config.create_frontend_media_config(False) == (None, None)
+
+
+@pytest.mark.parametrize("model_type", ["inkling2", "inkling2_loop"])
+def test_frontend_media_config_leaves_exif_orientation_off_for_inkling2(model_type):
+    media_config = pytest.importorskip("dynamo.vllm.multimodal_utils.media_config")
+
+    # Inkling 2's processor in vLLM decodes the encoded bytes itself and does
+    # not turn the image by its EXIF orientation, so the frontend must not.
+    media_decoder, _ = media_config.create_frontend_media_config(True, model_type)
+    assert media_decoder.apply_exif_orientation is False
+
+    # Every other model gets the turn, as vLLM's own image loader gives it.
+    for other in ("qwen3_vl", None):
+        media_decoder, _ = media_config.create_frontend_media_config(True, other)
+        assert media_decoder.apply_exif_orientation is True
+
+
+def test_inkling2_processor_in_vllm_does_not_turn_an_image_by_exif():
+    """The reason for the Inkling 2 exception, checked against vLLM's own code.
+
+    The recorded values are from vLLM 0.35.0 with Pillow 13.0.0: the stored
+    image is 60 wide and 40 high, one row of two 40-pixel patches. Turned by
+    its EXIF orientation 6 it would be 40 wide and 60 high, two rows of one.
+    """
+    processing = pytest.importorskip("vllm.models.inkling2.processing")
+    image_io = pytest.importorskip("vllm.multimodal.media.image")
+    np = pytest.importorskip("numpy")
+    from io import BytesIO
+
+    from PIL import Image, ImageOps
+
+    from dynamo.common.multimodal.image_loader import inkling2_rgb
+
+    stored = Image.new("RGB", (60, 40), color=(0, 0, 0))
+    stored.putpixel((0, 0), (255, 0, 0))
+    exif = Image.Exif()
+    exif[0x0112] = 6  # rotate 90 degrees clockwise to show the image upright
+    buffer = BytesIO()
+    stored.save(buffer, format="PNG", exif=exif)
+    encoded = buffer.getvalue()
+
+    # What `vllm serve` hands the processor: the loader's image with the
+    # encoded bytes beside it. The loader turned the image; the processor
+    # decodes the bytes again and does not.
+    served = image_io.ImageMediaIO(image_mode="RGB").load_bytes(encoded)
+    assert served.media.size == (40, 60)
+    processor = processing.Inkling2ImageProcessor()
+    alone = processor.preprocess([served])
+    assert processing.decode_image(served).shape == (40, 60, 3)
+    assert alone["vision_grid_thw"].tolist() == [[1, 1, 2]]
+
+    def worker(frontend_pixels):
+        # What the worker builds from the pixels of the frontend.
+        image = Image.fromarray(frontend_pixels)
+        return image if image.mode == "RGB" else inkling2_rgb(image)
+
+    # The frontend sends the image that Pillow loads. Without the EXIF turn
+    # the processor gets the input of vLLM alone.
+    loaded = Image.open(BytesIO(encoded))
+    unturned = processor.preprocess([worker(np.asarray(loaded))])
+    assert unturned["vision_grid_thw"].tolist() == [[1, 1, 2]]
+    assert unturned["vision_pixels"].equal(alone["vision_pixels"])
+
+    # With the turn it gets another image.
+    turned = processor.preprocess([worker(np.asarray(ImageOps.exif_transpose(loaded)))])
+    assert turned["vision_grid_thw"].tolist() == [[1, 2, 1]]

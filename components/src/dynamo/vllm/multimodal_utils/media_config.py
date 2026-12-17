@@ -6,6 +6,7 @@
 import os
 from typing import Optional
 
+from dynamo.common.multimodal.image_loader import INKLING2_MODEL_TYPES
 from dynamo.common.utils.media_decoder import (
     build_frontend_image_decoder_options,
     enable_frontend_video_decoding,
@@ -15,8 +16,15 @@ from dynamo.llm import MediaDecoder, MediaFetcher
 
 def create_frontend_media_config(
     enabled: bool,
+    model_type: Optional[str] = None,
 ) -> tuple[Optional[MediaDecoder], Optional[MediaFetcher]]:
-    """Build the legacy-compatible decoder and SSRF-aware fetch policy."""
+    """Build the legacy-compatible decoder and SSRF-aware fetch policy.
+
+    ``model_type`` is the ``model_type`` of the served model's Hugging Face
+    config. It decides whether the frontend turns an image by its EXIF
+    orientation, so that the worker gets the image that the model's own image
+    loading in vLLM gives.
+    """
     if not enabled:
         return None, None
 
@@ -25,7 +33,9 @@ def create_frontend_media_config(
     # vLLM's own image loader applies EXIF orientation, and the worker receives
     # decoded pixels with no metadata, so the frontend rotates supported EXIF
     # tags (no XMP or PNG eXIf after IDAT; see MediaDecoder.apply_exif_orientation).
-    media_decoder.apply_exif_orientation = True
+    # Inkling 2 is the exception: its processor in vLLM decodes the encoded
+    # bytes itself and does not turn the image, so the frontend must not either.
+    media_decoder.apply_exif_orientation = model_type not in INKLING2_MODEL_TYPES
     enable_frontend_video_decoding(media_decoder)
 
     media_fetcher = MediaFetcher()
