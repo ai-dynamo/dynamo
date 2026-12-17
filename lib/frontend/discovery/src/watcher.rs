@@ -1080,7 +1080,7 @@ impl ModelWatcher {
             worker_set.load_thresholds = Some(load_thresholds);
             worker_set.set_load_context(load_context);
 
-            if worker_set.uses_frame_input {
+            if card.uses_frame_input() {
                 worker_set.frame_engine =
                     Some(build_frame_router(client, router_config.router_mode).await?);
                 return Ok(PreparedWorkerSet::new(worker_set, card.clone()));
@@ -1239,12 +1239,6 @@ impl ModelWatcher {
                 )
                 .await?;
                 worker_set.realtime_engine = Some(Arc::new(realtime_router));
-            }
-
-            // Python registers Actions as Text. Only Actions uses frames on an unmarked card.
-            if card.model_type.supports_actions() {
-                worker_set.frame_engine =
-                    Some(build_frame_router(client, router_config.router_mode).await?);
             }
 
             if card.model_type.is_empty() {
@@ -1409,7 +1403,9 @@ impl ControllerHost for ModelWatcher {
         self.apply_tokenizer_overrides(&mut card);
         validate_card_shape(&card)?;
         let uses_frame_input = card.uses_frame_input();
-        if uses_frame_input {
+        // Actions can also travel over the request plane. HTTP setup
+        // requires the direct host's in-process request context.
+        if uses_frame_input && card.model_type != ModelType::Actions {
             anyhow::ensure!(
                 self.drt.discovery_is_process_local()
                     && self.drt.direct_dispatch::<Frame, FrameResponse>().is_some(),
@@ -1430,8 +1426,7 @@ impl ControllerHost for ModelWatcher {
             role_routing::serving_set_routing(card.router_config.as_ref(), &self.router_config)
                 .router_mode;
         anyhow::ensure!(
-            !(card.model_type.supports_actions() || uses_frame_input)
-                || router_mode.supports_bidirectional(),
+            !uses_frame_input || router_mode.supports_bidirectional(),
             "model '{}': frame engines require round-robin, random, or least-loaded routing; got {}",
             card.name(),
             router_mode.telemetry_label(),
@@ -1757,10 +1752,9 @@ fn validate_card_shape(card: &ModelDeploymentCard) -> anyhow::Result<()> {
         return Ok(());
     }
     anyhow::ensure!(
-        !card.model_type.supports_actions() || card.model_input == ModelInput::Text,
-        "model '{}': action policies require text input; got {}",
+        !card.model_type.supports_actions(),
+        "model '{}': action policies require frame input",
         card.name(),
-        card.model_input.as_str(),
     );
     if card.worker_type.is_none() && card.model_type.supports_prefill() {
         // Registered for serving readiness only; see `prepare_worker_set`.
@@ -4541,30 +4535,20 @@ request_classifier:
     }
 
     #[test]
-    fn actions_accept_text_cards_with_or_without_the_frame_capability() {
+    fn actions_require_frame_input() {
         let mut card = ModelDeploymentCard::with_name_only("robot");
-        for (input, other_type) in [
-            (ModelInput::Tokens, ModelType::Chat),
-            (ModelInput::Tensor, ModelType::TensorBased),
-        ] {
-            card.model_input = input;
-            card.model_type = ModelType::Actions | other_type;
+        card.model_input = ModelInput::Text;
+        card.worker_type = Some(WorkerType::Aggregated);
+        for types in [ModelType::Actions, ModelType::Actions | ModelType::Realtime] {
+            card.model_type = types;
             assert!(
                 validate_card_shape(&card)
                     .unwrap_err()
                     .to_string()
-                    .contains("require text input")
+                    .contains("require frame input")
             );
         }
-        card.model_input = ModelInput::Text;
-        card.model_type = ModelType::Actions | ModelType::Realtime;
-        validate_card_shape(&card).unwrap();
-
-        card.runtime_config.runtime_data.insert(
-            dynamo_model_card::local_model::runtime_config::FRAME_CAPABILITY.into(),
-            true.into(),
-        );
-        card.worker_type = Some(WorkerType::Aggregated);
+        card.enable_frame_input();
         validate_card_shape(&card).unwrap();
         card.model_input = ModelInput::Tokens;
         assert!(validate_card_shape(&card).is_err());
@@ -4574,23 +4558,22 @@ request_classifier:
     }
 
     #[tokio::test]
-    async fn unmarked_mixed_card_only_routes_actions_over_frames() {
+    async fn actions_use_frames_without_a_direct_host() {
         let runtime = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
             .await
             .unwrap();
         let manager = Arc::new(ModelManager::new());
         let (events, task) = watch_test_cards(drt, manager.clone(), RouterConfig::default());
-        let mut card = ModelDeploymentCard::with_name_only("mixed");
+        let mut card = ModelDeploymentCard::with_name_only("robot");
         card.model_input = ModelInput::Text;
-        card.model_type = ModelType::Actions | ModelType::Realtime;
+        card.model_type = ModelType::Actions;
         card.worker_type = Some(WorkerType::Aggregated);
+        card.enable_frame_input();
         apply_discovery_event(&events, discovered_card("policies", 1, &card)).await;
         let model = wait_for_model(&manager, card.name(), Model::has_action_engine).await;
-        assert!(model.has_realtime_engine());
-        assert!(model.has_frame_engine(ModelType::Actions));
+        assert_eq!(model.engine_model_types(), ModelType::Actions);
         assert!(!model.has_frame_engine(ModelType::Realtime));
-        assert!(!model.has_frame_engine(ModelType::empty()));
         drop(events);
         task.await.unwrap();
         runtime.shutdown();
@@ -4633,6 +4616,8 @@ request_classifier:
                 let mut card = ModelDeploymentCard::with_name_only("robot");
                 card.model_type = ModelType::Actions;
                 card.model_input = ModelInput::Text;
+                card.worker_type = Some(WorkerType::Aggregated);
+                card.enable_frame_input();
                 card.router_config = worker_mode.map(|router_mode| RouterConfig {
                     router_mode,
                     ..Default::default()

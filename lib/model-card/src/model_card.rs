@@ -2060,7 +2060,15 @@ impl ModelDeploymentCard {
         Self::from_local_path(config_path.as_ref(), custom_template_path)
     }
 
-    /// Whether this experimental direct replica serves all its model types over frames.
+    /// Mark every advertised model type as using the experimental frame protocol.
+    pub fn enable_frame_input(&mut self) {
+        self.runtime_config.runtime_data.insert(
+            crate::local_model::runtime_config::FRAME_CAPABILITY.into(),
+            true.into(),
+        );
+    }
+
+    /// Whether this worker serves all its model types over frames.
     pub fn uses_frame_input(&self) -> bool {
         self.runtime_config
             .supports_runtime_capability(crate::local_model::runtime_config::FRAME_CAPABILITY)
@@ -4133,15 +4141,10 @@ mod ownership_tests {
 
     #[test]
     fn frame_capability_separates_worker_sets_without_changing_text_input() {
-        use crate::local_model::runtime_config::FRAME_CAPABILITY;
-
         let mut typed = ModelDeploymentCard::with_name_only("model");
         typed.model_type = ModelType::Realtime;
         let mut frames = typed.clone();
-        frames
-            .runtime_config
-            .runtime_data
-            .insert(FRAME_CAPABILITY.into(), true.into());
+        frames.enable_frame_input();
         let mut mixed = frames.clone();
         mixed.model_type |= ModelType::Transcriptions;
 
