@@ -1184,9 +1184,11 @@ models:
         assert_eq!(WorkerCapacity::new(Some(64), None).prefill_budget(), 64);
         assert_eq!(WorkerCapacity::default().max_num_batched_tokens(), None);
         // Every reported value round-trips; there is no sentinel.
-        let max = WorkerCapacity::new(Some(u64::MAX), Some(u64::MAX));
+        let max =
+            WorkerCapacity::new(Some(u64::MAX), Some(u64::MAX)).with_max_num_seqs(Some(u64::MAX));
         assert_eq!(max.max_num_batched_tokens(), Some(u64::MAX));
         assert_eq!(max.total_kv_blocks(), Some(u64::MAX));
+        assert_eq!(max.max_num_seqs(), Some(u64::MAX));
     }
 
     #[test]
@@ -1221,9 +1223,10 @@ models:
 
     #[test]
     fn zero_capacity_is_unreported() {
-        let zero = WorkerCapacity::new(Some(0), Some(0));
+        let zero = WorkerCapacity::new(Some(0), Some(0)).with_max_num_seqs(Some(0));
         assert_eq!(zero.max_num_batched_tokens(), None);
         assert_eq!(zero.total_kv_blocks(), None);
+        assert_eq!(zero.max_num_seqs(), None);
         assert_eq!(zero, WorkerCapacity::default());
 
         // vLLM under the Ray data-parallel backend registers `total_kv_blocks = 0` as a

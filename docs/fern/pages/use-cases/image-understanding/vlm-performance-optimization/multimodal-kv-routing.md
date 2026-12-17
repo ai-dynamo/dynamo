@@ -63,7 +63,7 @@ URI string, while frontend decoding hashes the decoded bytes.
 
   </Tab>
   <Tab title="SGLang" language="sglang">
-    On legacy SGLang builds, the frontend hashes each image and converts that hash into the same `pad_value` token that SGLang RadixAttention uses for its prefix-cache key. On wide-token builds, experimental [routing-label support](../../../developer-guide/knowledge-base/modular-components/backends/sglang/multimodal.md#routing-labels) lets Dynamo translate KV events into its routing view while SGLang keeps its own cache identity.
+    On legacy SGLang builds, the frontend hashes each image and converts that hash into the same `pad_value` token that SGLang RadixAttention uses for its prefix-cache key. On wide-token builds, experimental [routing-label support](../../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx#routing-labels) lets Dynamo translate KV events into its routing view while SGLang keeps its own cache identity.
 
     Use an SGLang build that meets the linked routing-label and request-namespace prerequisites. Without the complete interface, wide-token builds exclude media blocks from predicted overlap, including with `--frontend-decoding`. On engines that scope the whole request by media, the leading text cannot match either. For video, see [Exact Video KV Routing](../../video-understanding/exact-video-kv-routing.md).
   </Tab>
@@ -95,7 +95,7 @@ URI string, while frontend decoding hashes the decoded bytes.
     bash examples/backends/vllm/launch/agg_multimodal_router_chat_processor.sh
     ```
 
-    See [vLLM Multimodal](../../../developer-guide/knowledge-base/modular-components/backends/vllm/multimodal.md#multimodal-kv-routing) for model support, hashing behavior, transfer modes, and configuration.
+    See [vLLM Multimodal](../../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx#multimodal-kv-routing) for model support, hashing behavior, transfer modes, and configuration.
   </Tab>
   <Tab title="SGLang" language="sglang">
     ```bash
@@ -105,7 +105,7 @@ URI string, while frontend decoding hashes the decoded bytes.
 
     The launcher enables `--frontend-decoding`, configures KV events, and sets matching frontend and worker block sizes.
 
-    See [SGLang Multimodal](../../../developer-guide/knowledge-base/modular-components/backends/sglang/multimodal.md#multimodal-kv-routing) for prerequisites, configuration, fallback behavior, and verification.
+    See [SGLang Multimodal](../../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx#multimodal-kv-routing) for prerequisites, configuration, fallback behavior, and verification.
   </Tab>
   <Tab title="TensorRT-LLM" language="trtllm">
     ```bash
@@ -115,7 +115,7 @@ URI string, while frontend decoding hashes the decoded bytes.
 
     The launcher enables multimodal serving, KV event publishing, block reuse, and KV-aware routing.
 
-    See [TensorRT-LLM Multimodal](../../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/multimodal.md#multimodal-kv-routing) for worker requirements, supported models, and limitations.
+    See [TensorRT-LLM Multimodal](../../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx#multimodal-kv-routing) for worker requirements, supported models, and limitations.
   </Tab>
 </Tabs>
 
@@ -152,9 +152,9 @@ request; the second request should report more overlap than the first.
 
 | Backend | Routing Path | Status | Notes |
 |---------|--------------|--------|-------|
-| [vLLM](../../../developer-guide/knowledge-base/modular-components/backends/vllm/multimodal.md#multimodal-kv-routing) | Rust frontend (default) | <Badge intent="success" minimal>Yes</Badge> | Exact image routing supports Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5, Qwen3.6, Qwen3-Omni, Kimi K2.5 and K2.6, Kimi K3 and K3.1, Nemotron 3 Nano Omni, and GLM-5.3-Flash. Exact video routing requires frontend decoding and supports Qwen3-VL, Qwen3.5, and Nemotron 3 Nano Omni. Other models and media layouts use text-prefix routing. |
-| [vLLM](../../../developer-guide/knowledge-base/modular-components/backends/vllm/multimodal.md#multimodal-kv-routing) | Python chat processor | <Badge intent="success" minimal>Yes</Badge> | Uses vLLM's multimodal processor to derive image and video feature hashes and positions for models supported by vLLM. |
-| [SGLang](../../../developer-guide/knowledge-base/modular-components/backends/sglang/multimodal.md#multimodal-kv-routing) | Rust frontend (default) | <Badge intent="note" minimal>Conditional</Badge> | Requires matching legacy routing tokens or the experimental [routing-label and request-namespace prerequisites](../../../developer-guide/knowledge-base/modular-components/backends/sglang/multimodal.md#routing-labels). Unsupported builds omit media overlap, and media-scoped engines also lose leading-text overlap. Exact video routing supports aggregated Qwen3-VL and Qwen3.5 workers on CUDA with frontend decoding. |
-| [TensorRT-LLM](../../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/multimodal.md#multimodal-kv-routing) | Rust frontend (default) | <Badge intent="success" minimal>Images</Badge> | Exact image routing supports Qwen2-VL, Qwen2.5-VL, Qwen3-VL, and Kimi K2.5/K2.6. Video requests and other models use text-prefix routing. |
+| [vLLM](../../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx#multimodal-kv-routing) | Rust frontend (default) | <Badge intent="success" minimal>Yes</Badge> | Exact image routing supports Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5, Qwen3.6, Qwen3-Omni, Kimi K2.5 and K2.6, Kimi K3 and K3.1, Nemotron 3 Nano Omni, and GLM-5.3-Flash. Exact video routing requires frontend decoding and supports Qwen3-VL, Qwen3.5, and Nemotron 3 Nano Omni. Other models and media layouts use text-prefix routing. |
+| [vLLM](../../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx#multimodal-kv-routing) | Python chat processor | <Badge intent="success" minimal>Yes</Badge> | Uses vLLM's multimodal processor to derive image and video feature hashes and positions for models supported by vLLM. |
+| [SGLang](../../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx#multimodal-kv-routing) | Rust frontend (default) | <Badge intent="note" minimal>Conditional</Badge> | Requires matching legacy routing tokens or the experimental [routing-label and request-namespace prerequisites](../../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx#routing-labels). Unsupported builds omit media overlap, and media-scoped engines also lose leading-text overlap. Exact video routing supports aggregated Qwen3-VL and Qwen3.5 workers on CUDA with frontend decoding. |
+| [TensorRT-LLM](../../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx#multimodal-kv-routing) | Rust frontend (default) | <Badge intent="success" minimal>Images</Badge> | Exact image routing supports Qwen2-VL, Qwen2.5-VL, Qwen3-VL, and Kimi K2.5/K2.6. Video requests and other models use text-prefix routing. |
 
 Nemotron 3 Nano Omni exact image and video routing currently requires the vLLM backend. Other backends fall back to text-prefix routing for this model.

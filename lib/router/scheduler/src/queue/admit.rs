@@ -312,6 +312,8 @@ impl<
                 response,
                 attempt: AdmissionAttempt::Untracked,
                 backend_priority: context.backend_priority,
+                // The caller that classified the request fills this in.
+                policy_class: None,
             })) {
                 Admission::Selected
             } else {
@@ -410,6 +412,8 @@ impl<
             response,
             attempt: AdmissionAttempt::Tracked(attempt_id),
             backend_priority,
+            // The caller that classified the request fills this in.
+            policy_class: None,
         })) {
             if let Some(selection) = non_max_overlap_selection
                 && let Some(observer) = self.non_max_overlap_selection_observer.get()
