@@ -20,9 +20,7 @@ pub use decoders::Decoder;
 #[cfg(feature = "mm-routing")]
 pub(crate) use decoders::image::exif_orientation;
 pub(crate) use loader::MediaLoader;
-pub use loader::{
-    MediaFetchClient, MediaFetcherPolicy, check_media_url, is_policy_rejection, max_data_url_bytes,
-};
+pub use loader::{MediaFetchClient, check_media_url, is_policy_rejection, max_data_url_bytes};
 
 pub use rdma::DecodedMediaData;
 
