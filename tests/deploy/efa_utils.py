@@ -35,6 +35,7 @@ from tests.deploy.dgd_utils import (
     TEST_PROMPT,
     DeploymentSpec,
     ManagedDeployment,
+    forward_base_url,
     validate_chat_response,
 )
 from tests.utils.client import send_request, wait_for_model_availability
@@ -576,7 +577,7 @@ async def run_efa_deployment_check(
         assert (
             port_forward is not None
         ), f"Failed to establish port forward to {frontend_pod.name}:{port}"
-        base_url = f"http://localhost:{port_forward.local_port}"
+        base_url = forward_base_url(port_forward)
         logger.info("Port forwarding established: %s", base_url)
 
         endpoint = deployment_spec.endpoint

@@ -5,15 +5,32 @@
 
 import asyncio
 import logging
+import os
 import time
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
 VCLUSTER_CONNECTION_RETRY_LIMIT = 12
 VCLUSTER_CONNECTION_RETRY_DELAY_SECONDS = 5
+SERVICE_ACCOUNT_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+TELEPORT_KUBECONFIG_PATH = "/teleport/kubeconfig.yaml"
 
 _Result = TypeVar("_Result")
 _RetryableErrors = tuple[type[Exception], ...]
+
+
+def in_cluster_runner() -> bool:
+    """Whether this runner runs in the cluster that hosts the vCluster.
+
+    Such a runner has a ServiceAccount token and no Teleport kubeconfig, and
+    reaches vCluster workloads by their in-cluster addresses. The same check
+    selects in-cluster mode in .github/actions/connect-vcluster.
+    """
+    return (
+        os.path.isfile(SERVICE_ACCOUNT_TOKEN_PATH)
+        and os.path.getsize(SERVICE_ACCOUNT_TOKEN_PATH) > 0
+        and not os.path.exists(TELEPORT_KUBECONFIG_PATH)
+    )
 
 
 def retry_vcluster_api(

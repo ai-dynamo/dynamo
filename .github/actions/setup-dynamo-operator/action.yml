@@ -180,7 +180,7 @@ runs:
         if kubectl get statefulset "${VCLUSTER_NAME}" -n "${NAMESPACE}" >/dev/null 2>&1 \
            || helm status "${VCLUSTER_NAME}" -n "${NAMESPACE}" >/dev/null 2>&1; then
           echo "Deleting existing vCluster: ${VCLUSTER_NAME}"
-          vcluster delete "${VCLUSTER_NAME}" --namespace "${NAMESPACE}" 2>&1 || \
+          vcluster delete "${VCLUSTER_NAME}" --namespace "${NAMESPACE}" --driver helm 2>&1 || \
             kubectl delete statefulset "${VCLUSTER_NAME}" -n "${NAMESPACE}" --ignore-not-found 2>&1 || true
           # A partial install leaves the release record behind with no StatefulSet,
           # which vcluster delete does not always clear.
@@ -301,8 +301,10 @@ runs:
                --namespace "${NAMESPACE}" \
                --connect=false \
                --upgrade \
+               --driver helm \
                --set controlPlane.distro.k8s.enabled=true \
                --set controlPlane.distro.k8s.version="${VCLUSTER_K8S_VERSION}" \
+               --set "controlPlane.proxy.extraSANs={${VCLUSTER_NAME}.${NAMESPACE}.svc}" \
                "${VCLUSTER_HELM_ARGS[@]}" 2>&1 | tee "${CREATE_LOG}"; then
             # A sibling can still commit the release between the check above and this
             # call. helm names that collision differently depending on whether its

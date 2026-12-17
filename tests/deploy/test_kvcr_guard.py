@@ -32,6 +32,7 @@ import yaml
 from tests.deploy.dgd_utils import (
     DeploymentSpec,
     ManagedDeployment,
+    forward_base_url,
     validate_chat_response,
 )
 from tests.utils.client import send_request, wait_for_model_availability
@@ -464,7 +465,7 @@ async def test_kvcr_memory_service_guard_serves_after_engine_restart(
         ][0]
         port_forward = deployment.port_forward(frontend, deployment_spec.port)
         assert port_forward is not None, "Could not port-forward the Dynamo frontend"
-        base_url = f"http://127.0.0.1:{port_forward.local_port}"
+        base_url = forward_base_url(port_forward)
         assert wait_for_model_availability(
             url=base_url,
             endpoint=deployment_spec.endpoint,

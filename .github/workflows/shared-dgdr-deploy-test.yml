@@ -6,6 +6,10 @@ name: Shared DGDR Deploy Test
 on:
   workflow_call:
     inputs:
+      runner:
+        description: 'Runner label for deploy test jobs'
+        type: string
+        default: 'prod-deploy-tester-v1'
       dd_env:
         description: 'Datadog env tag for test sessions (DD_ENV). Datadog Test Optimization settings (auto test retries, PR comments, etc.) are scoped per (service, env), so use a distinct value (e.g. "nightly", "post-merge") to configure those workflows independently of PR/pre-merge.'
         required: false
@@ -43,7 +47,7 @@ on:
 jobs:
   dgdr-v1beta2-smoke:
     name: CPU / v1beta2 smoke
-    runs-on: prod-deploy-tester-v1
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -107,7 +111,7 @@ jobs:
 
   ensure-vcluster:
     name: Ensure vCluster
-    runs-on: prod-deploy-tester-v1
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -140,7 +144,7 @@ jobs:
   dgdr-deploy-test:
     name: CPU / ${{ matrix.suite }}
     needs: ensure-vcluster
-    runs-on: prod-deploy-tester-v1
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 120
     strategy:
       fail-fast: false

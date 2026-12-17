@@ -10,6 +10,10 @@ on:
         description: 'Datadog API key for Test Optimization. Optional.'
         required: false
     inputs:
+      runner:
+        description: 'Runner label for deploy test jobs'
+        type: string
+        default: 'prod-deploy-tester-v1'
       dd_env:
         description: 'Datadog env tag for test sessions (DD_ENV). Datadog Test Optimization settings (auto test retries, PR comments, etc.) are scoped per (service, env), so use a distinct value (e.g. "nightly", "post-merge") to configure those workflows independently of PR/pre-merge.'
         required: false
@@ -46,7 +50,7 @@ on:
 
 jobs:
   deploy-test:
-    runs-on: prod-deploy-tester-v1
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 25
     permissions:
       contents: read
