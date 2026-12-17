@@ -24,11 +24,12 @@ func TestWorkerDefaultsLeaveNIXLTelemetryUnset(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			t.Log("Leave capture to the engine and keep the Prometheus settings")
+			t.Log("Leave telemetry and ports to the engine manifest")
 			env := envVarsToMap(container.Env)
 			require.NotContains(t, env, "NIXL_TELEMETRY_ENABLE")
-			require.Equal(t, "prometheus", env["NIXL_TELEMETRY_EXPORTER"])
-			require.Equal(t, "19090", env["NIXL_TELEMETRY_PROMETHEUS_PORT"])
+			require.NotContains(t, env, "NIXL_TELEMETRY_EXPORTER")
+			require.NotContains(t, env, "NIXL_TELEMETRY_PROMETHEUS_PORT")
+			require.Nil(t, findContainerPort(&container, commonconsts.DynamoNixlPortName))
 		})
 	}
 }

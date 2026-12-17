@@ -35,7 +35,7 @@ func TestTRTLLMTelemetryEnvironment(t *testing.T) {
 		{
 			name: "explicit opt out", origin: "1.9.0",
 			workerEnv:  []corev1.EnvVar{{Name: "NIXL_TELEMETRY_ENABLE", Value: "n"}},
-			wantEnable: "n", wantExporter: "prometheus",
+			wantEnable: "n",
 		},
 		{name: "missing origin", wantEnable: "n", wantExporter: "prometheus"},
 		{name: "graph file sink", origin: "1.9.0", graphEnv: fileSink, wantEnable: "y", wantFiles: true},
@@ -92,7 +92,11 @@ func TestTRTLLMTelemetryEnvironment(t *testing.T) {
 			require.Len(t, main.Env, len(env), "environment overrides must not leave duplicate entries")
 			require.Contains(t, env, "NIXL_TELEMETRY_ENABLE")
 			require.Equal(t, tc.wantEnable, env["NIXL_TELEMETRY_ENABLE"])
-			require.Contains(t, env, "NIXL_TELEMETRY_EXPORTER", "empty must not become absent")
+			if tc.wantExporter != "" || tc.wantFiles {
+				require.Contains(t, env, "NIXL_TELEMETRY_EXPORTER", "empty must not become absent")
+			} else {
+				require.NotContains(t, env, "NIXL_TELEMETRY_EXPORTER")
+			}
 			require.Equal(t, tc.wantExporter, env["NIXL_TELEMETRY_EXPORTER"])
 			if tc.wantFiles {
 				require.Equal(t, directory, env["NIXL_TELEMETRY_DIR"])

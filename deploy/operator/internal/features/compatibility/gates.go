@@ -83,8 +83,8 @@ var (
 		MinOriginVersion: *semver.MustParse("1.8.0"),
 	}
 
-	// EngineNIXLTelemetry preserves the old explicit opt-out on existing workloads
-	// so upgrading the operator alone does not change their pod templates.
+	// EngineNIXLTelemetry leaves telemetry and exporter ports to new workloads.
+	// Older origins retain their pod templates across operator upgrades.
 	EngineNIXLTelemetry = Gate{
 		Name:             "EngineNIXLTelemetry",
 		MinOriginVersion: *semver.MustParse("1.9.0"),
