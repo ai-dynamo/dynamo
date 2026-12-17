@@ -310,10 +310,10 @@ strip = false
 
 # Release-only AISim source pin for Dynamo 1.8.0.
 [patch.crates-io]
-aisim-core = { git = "https://github.com/ai-dynamo/aisim.git", rev = "ee9a551f5ca48834b814cc3c37eef3c0dfab4433" }
+aisim-core = { git = "https://github.com/ai-dynamo/aisim.git", rev = "2eb0868a65e145d853132cdef86daf26354c1add" }
 
 # Private crate staging uses the Artifactory RC built from the same source.
 [workspace.metadata.artifactory.dependencies.aisim-core]
-version = "=0.15.0-rc.5"
+version = "=0.15.0-rc.6"
 registry = "aisim"
-git-rev = "ee9a551f5ca48834b814cc3c37eef3c0dfab4433"
+git-rev = "2eb0868a65e145d853132cdef86daf26354c1add"
