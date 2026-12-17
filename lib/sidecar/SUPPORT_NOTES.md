@@ -16,6 +16,12 @@ The default limit is 64 MiB per serialized engine request or response, including
 
 See the [vLLM](vllm/deploy/agg_multimodal.yaml) and [SGLang](sglang/deploy/agg_multimodal.yaml) examples for matching 128 MiB limits on the frontend, sidecar and engine.
 
+With the frontend on localhost port 8000, run [the image example](../../examples/common/large_multimodal_request.py) from the repository root. Six inline images total about 74 MiB. Each URL stays below 16 MiB.
+
+```bash
+uv run examples/common/large_multimodal_request.py
+```
+
 ## vLLM
 
 The standard generation path requires one completion per request (`n=1`). It accepts image, video, and audio input. It does not accept prompt embeddings or per-request `mm_processor_kwargs`. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend.
