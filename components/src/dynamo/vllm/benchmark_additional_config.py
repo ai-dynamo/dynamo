@@ -1,22 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""vLLM ``additional_config`` that keeps the benchmark settings out of the
-compile cache key.
-
-vLLM hashes ``additional_config`` into the torch.compile cache key. The
-benchmark settings (mode, output path, sample counts, timeout) only drive the
-scheduler, so hashing them gave every benchmark run, and each role, a cold
-compile. vLLM hashes only ``compile_factors()`` of a config that provides it.
-"""
+"""Carry runtime benchmark settings alongside vLLM's additional config."""
 
 from typing import Any
 
-BENCHMARK_KEY = "benchmark"
+
+class BenchmarkAdditionalConfig(dict[str, Any]):
+    """Store benchmark settings outside the entries that vLLM hashes."""
+
+    def __init__(
+        self, additional_config: dict[str, Any], benchmark: dict[str, Any]
+    ) -> None:
+        super().__init__(additional_config)
+        self.pop("benchmark", None)
+        self.benchmark = benchmark
 
 
-class CompileNeutralAdditionalConfig(dict):
-    """A dict whose compile factors leave out the benchmark settings."""
-
-    def compile_factors(self) -> dict[str, Any]:
-        return {k: v for k, v in self.items() if k != BENCHMARK_KEY}
+def get_benchmark_config(additional_config: dict[str, Any]) -> Any:
+    if isinstance(additional_config, BenchmarkAdditionalConfig):
+        return additional_config.benchmark
+    return additional_config.get("benchmark")

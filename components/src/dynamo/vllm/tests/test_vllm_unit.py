@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import torch
-from vllm.config import KVTransferConfig
+from vllm.config import KVTransferConfig, VllmConfig
 from vllm.v1.engine.exceptions import EngineGenerateError
 
 import dynamo.llm as dynamo_llm
@@ -35,6 +35,10 @@ from dynamo.vllm.args import (
     get_host_ip,
     parse_args,
     update_engine_config_with_dynamo,
+)
+from dynamo.vllm.benchmark_additional_config import (
+    BenchmarkAdditionalConfig,
+    get_benchmark_config,
 )
 from dynamo.vllm.constants import DisaggregationMode
 from dynamo.vllm.handlers import _translate_vllm_client_errors
@@ -1424,7 +1428,9 @@ def test_setup_vllm_engine_validates_resolved_config_before_factory(
     else:
         _, _, default_sampling_params, _, _ = vllm_main.setup_vllm_engine(config)
 
-        assert ("benchmark" in vllm_config.additional_config) is benchmark_enabled
+        assert (
+            get_benchmark_config(vllm_config.additional_config) is not None
+        ) is benchmark_enabled
         assert default_sampling_params == {"temperature": 0.7}
         factory_name = "shared_engine_factory" if shared_embedding else "engine_factory"
         assert order == (
@@ -1432,6 +1438,18 @@ def test_setup_vllm_engine_validates_resolved_config_before_factory(
             if qualification == "disabled"
             else ["create_engine_config", "qualify", factory_name]
         )
+
+
+@pytest.mark.parametrize("additional_config", [{}, {"groups": [1, 2]}])
+def test_enabling_benchmark_preserves_vllm_compile_factors(additional_config):
+    config = VllmConfig(additional_config=additional_config)
+    disabled_factors = config.compile_factors()
+
+    config.additional_config = BenchmarkAdditionalConfig(
+        additional_config, {"mode": "prefill"}
+    )
+
+    assert config.compile_factors() == disabled_factors
 
 
 def test_setup_vllm_engine_gives_vllm_no_state_agent_section(monkeypatch, tmp_path):

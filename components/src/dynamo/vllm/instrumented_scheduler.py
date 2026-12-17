@@ -154,6 +154,7 @@ from dynamo.common.forward_pass_metrics import (
     encode,
 )
 from dynamo.runtime.logging import configure_dynamo_logging
+from dynamo.vllm.benchmark_additional_config import get_benchmark_config
 from dynamo.vllm.benchmark_points import (
     BENCHMARK_MODES,
     FPM_POWER_MIN_WINDOW_S,
@@ -3288,7 +3289,7 @@ class InstrumentedScheduler(AsyncScheduler):
 
     def _bench_init(self, vllm_config: "VllmConfig") -> None:
         """Parse benchmark config and initialise state machine."""
-        bench_cfg = vllm_config.additional_config.get("benchmark")
+        bench_cfg = get_benchmark_config(vllm_config.additional_config)
         if not bench_cfg:
             self._bench_active = False
             return

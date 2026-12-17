@@ -5,28 +5,40 @@ import pickle
 
 import pytest
 
-from dynamo.vllm.benchmark_additional_config import CompileNeutralAdditionalConfig
+from dynamo.vllm.benchmark_additional_config import (
+    BenchmarkAdditionalConfig,
+    get_benchmark_config,
+)
 
 pytestmark = [pytest.mark.unit, pytest.mark.pre_merge, pytest.mark.gpu_0]
 
 
-def test_benchmark_settings_leave_the_compile_factors():
-    prefill = CompileNeutralAdditionalConfig(
-        groups=[1, 2], benchmark={"mode": "prefill", "output_path": "/a.json"}
-    )
-    decode = CompileNeutralAdditionalConfig(
-        groups=[1, 2], benchmark={"mode": "decode", "output_path": "/b.json"}
-    )
-    assert prefill.compile_factors() == decode.compile_factors() == {"groups": [1, 2]}
-    assert prefill["benchmark"]["mode"] == "prefill"
+@pytest.mark.parametrize("additional_config", [{}, {"groups": [1, 2]}])
+def test_benchmark_settings_stay_out_of_additional_config_entries(additional_config):
+    benchmark = {"mode": "prefill"}
+    config = BenchmarkAdditionalConfig(additional_config, benchmark)
+
+    assert dict(config) == additional_config
+    assert bool(config) == bool(additional_config)
+    assert get_benchmark_config(config) == benchmark
+    assert get_benchmark_config(additional_config) is None
 
 
-def test_other_keys_stay_in_the_compile_factors():
-    assert CompileNeutralAdditionalConfig(a=1).compile_factors() != (
-        CompileNeutralAdditionalConfig(a=2).compile_factors()
-    )
+def test_explicit_benchmark_settings_override_existing_entry():
+    original = {"benchmark": {"mode": "prefill"}}
+    benchmark = {"mode": "decode"}
+    config = BenchmarkAdditionalConfig(original, benchmark)
+
+    assert not config
+    assert get_benchmark_config(config) == benchmark
+    assert get_benchmark_config(original) == {"mode": "prefill"}
 
 
 def test_survives_pickling():
-    config = pickle.loads(pickle.dumps(CompileNeutralAdditionalConfig(benchmark={})))
-    assert isinstance(config, CompileNeutralAdditionalConfig)
+    benchmark = {"mode": "decode"}
+    config = BenchmarkAdditionalConfig({"groups": [1, 2]}, benchmark)
+
+    restored = pickle.loads(pickle.dumps(config))
+
+    assert dict(restored) == {"groups": [1, 2]}
+    assert get_benchmark_config(restored) == benchmark
