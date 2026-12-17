@@ -253,9 +253,8 @@ impl LlmRegistration {
         enable_eagle: bool,
         max_gpu_lora_count: Option<u32>,
         hash_lookahead_tokens: Option<u32>,
-    ) -> PyResult<Self> {
-        let hash_lookahead_tokens = registered_lookahead(hash_lookahead_tokens, enable_eagle)?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             inner: RsLlmRegistration {
                 context_length,
                 kv_cache_block_size,
@@ -265,11 +264,12 @@ impl LlmRegistration {
                 max_gpu_lora_count,
                 data_parallel_size,
                 data_parallel_start_rank,
-                hash_lookahead_tokens,
+                // `enable_eagle` is the older way to write one lookahead token.
+                hash_lookahead_tokens: hash_lookahead_tokens.unwrap_or(u32::from(enable_eagle)),
                 bootstrap_host,
                 bootstrap_port,
             },
-        })
+        }
     }
 
     #[getter]
@@ -321,20 +321,6 @@ impl LlmRegistration {
     #[getter]
     fn hash_lookahead_tokens(&self) -> u32 {
         self.inner.hash_lookahead_tokens
-    }
-}
-
-/// `enable_eagle=True` means one lookahead token, so it must agree with
-/// `hash_lookahead_tokens` when both are set.
-fn registered_lookahead(hash_lookahead_tokens: Option<u32>, enable_eagle: bool) -> PyResult<u32> {
-    match hash_lookahead_tokens {
-        None => Ok(u32::from(enable_eagle)),
-        Some(tokens) if enable_eagle && tokens != 1 => {
-            Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "enable_eagle=True means hash_lookahead_tokens=1, but hash_lookahead_tokens={tokens}"
-            )))
-        }
-        Some(tokens) => Ok(tokens),
     }
 }
 
@@ -931,10 +917,9 @@ impl PyEngineCore {
                     max_gpu_lora_count: opt_attr::<u32>(&v, "max_gpu_lora_count")?,
                     data_parallel_size: opt_attr::<u32>(&v, "data_parallel_size")?,
                     data_parallel_start_rank: opt_attr::<u32>(&v, "data_parallel_start_rank")?,
-                    hash_lookahead_tokens: registered_lookahead(
-                        opt_attr::<u32>(&v, "hash_lookahead_tokens")?,
-                        opt_attr::<bool>(&v, "enable_eagle")?.unwrap_or(false),
-                    )?,
+                    hash_lookahead_tokens: opt_attr::<u32>(&v, "hash_lookahead_tokens")?.unwrap_or(
+                        u32::from(opt_attr::<bool>(&v, "enable_eagle")?.unwrap_or(false)),
+                    ),
                     bootstrap_host: opt_attr::<String>(&v, "bootstrap_host")?,
                     bootstrap_port: opt_attr::<u16>(&v, "bootstrap_port")?,
                 }),
