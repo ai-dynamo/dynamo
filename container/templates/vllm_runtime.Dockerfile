@@ -246,10 +246,8 @@ RUN set -eux; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         jq \
-        libturbojpeg \
         libjemalloc2; \
     ldconfig; \
-    ldconfig -p | grep -q 'libturbojpeg.so.0'; \
     rm -rf /var/lib/apt/lists/*
 {% endif %}
 
