@@ -156,6 +156,9 @@ fn least_loaded(
     }
     // The same expression gives the same cost on both passes, so exact equality is intentional.
     let chosen = fastrand::usize(0..ties);
+    if chosen == 0 {
+        return first;
+    }
     rows.map(costs)
         .filter(|&(_, cost)| cost == best_cost)
         .nth(chosen)
