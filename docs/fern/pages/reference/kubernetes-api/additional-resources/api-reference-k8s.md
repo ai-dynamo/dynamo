@@ -5114,7 +5114,7 @@ This filter follows the operator's namespace naming contract. A separate deploym
 | `DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS` | Endpoints whose health status is used for readiness | `["generate"]` | `string` (JSON array) |
 | `DYN_SYSTEM_PORT` | Port for the system HTTP server (health, metrics) | `9090` | `int` |
 | `DYN_HEALTH_CHECK_ENABLED` | Disables the legacy health check mechanism in favor of the system server | `false` | `string` (boolean) |
-| `NIXL_TELEMETRY_ENABLE` | Set to `y` to enable transfer telemetry. When unset, the engine decides whether to collect statistics. | Unset | `string` |
+| `NIXL_TELEMETRY_ENABLE` | Set to `y` to enable transfer telemetry. When unset, the engine decides whether to collect statistics. | Unset for workloads created by operator 1.9.0 or later. Earlier or unknown origins default to `n` where the engine and runtime share a container. | `string` |
 | `NIXL_TELEMETRY_EXPORTER` | Set to `prometheus` to expose transfer metrics. | Unset | `string` |
 | `NIXL_TELEMETRY_PROMETHEUS_PORT` | Set to `19090` to avoid a conflict between the NIXL fallback port and `DYN_SYSTEM_PORT` (both `9090`). | Unset | `int` |
 | `DYN_NAMESPACE_WORKER_SUFFIX` | Hash suffix appended to worker namespace for rolling updates | — | `string` | Only set during rolling update transitions |

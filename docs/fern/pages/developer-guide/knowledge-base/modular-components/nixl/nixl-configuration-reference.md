@@ -15,7 +15,7 @@ The NIXL variables that Dynamo sets or that you are likely to change in a Dynamo
 |---|---|---|
 | `NIXL_LOG_LEVEL` | `WARN` | Set `DEBUG` on both workers when you [troubleshoot a transfer](troubleshoot-nixl.mdx#collect-logs-first). |
 | `NIXL_PLUGIN_DIR` | The plugin directory of the installed NIXL | Change it only when two NIXL builds share an image; see [KV Cache Transfer](../../../additional-resources/tensorrt-llm-details/kv-cache-transfer.md#nixl-plugin-abi-mismatch-on-decode-multinode). |
-| `NIXL_TELEMETRY_ENABLE` | Unset | The engine decides whether to collect transfer statistics. |
+| `NIXL_TELEMETRY_ENABLE` | Unset | For workloads created by operator 1.9.0 or later, the operator leaves this unset so the engine can request transfer statistics. Earlier or unknown origins default to `n` where the engine and runtime share a container. |
 | `NIXL_TELEMETRY_EXPORTER` | Unset | Set to `prometheus` to expose metrics. |
 | `NIXL_TELEMETRY_PROMETHEUS_PORT` | `9090` | Set to `19090` to avoid the Dynamo system port. SGLang uses this as the base of a per-rank range. See [Monitor NIXL Transfers](monitor-nixl-transfers.mdx#turn-on-nixl-telemetry). |
 
