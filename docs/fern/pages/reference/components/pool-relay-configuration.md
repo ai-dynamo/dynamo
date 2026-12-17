@@ -120,12 +120,16 @@ itself:
 
 Set it on all of them. The Relay cannot see a frontend or router that does not publish, so when
 only some do, their load reads as the complete load. Without it anywhere, every serving-load view
-is `UNAVAILABLE`, and after 30 seconds the Relay logs a warning naming the variable.
+is `UNAVAILABLE`.
 
 Frontends publish in their explicitly configured namespace, falling back to their
 `DYN_NAMESPACE` and then `dynamo`. The Relay listens in its own `DYN_NAMESPACE` and the
-namespaces of catalog pools and served models. When the Relay has pools but no frontend
-publishers for 30 seconds, its `frontend_load` warning lists these namespaces.
+namespaces of catalog pools and served models.
+
+The Relay logs a `frontend_load` warning listing these namespaces once per silent period.
+For 30 consecutive seconds, the Relay must have at least one pool, no registered frontend
+publishers, and zero observed frontends for every model. A registered publisher suppresses
+the warning even if it sends no reports, so the absence of a warning does not confirm delivery.
 
 ## Producer Tuning
 
