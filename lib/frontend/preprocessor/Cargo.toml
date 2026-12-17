@@ -123,7 +123,7 @@ ndarray = { version = "0.16" }
 # compiler.
 # Pinned exactly: token counts can change between releases, so re-check a bump
 # against the engines.
-dynamo-multimodal = { version = "=0.2.51", default-features = false }
+dynamo-multimodal = { version = "=0.2.55", default-features = false }
 
 [dev-dependencies]
 dynamo-admission = { workspace = true }

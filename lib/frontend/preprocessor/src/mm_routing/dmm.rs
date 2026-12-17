@@ -313,7 +313,7 @@ fn nemotron_context(max_model_len: usize) -> Result<u32> {
 /// type with a per-image budget, and routing refuses it.
 ///
 /// The spec does not name its checkpoint, so this reads two rule fields. That
-/// is exact at `dynamo-multimodal` 0.2.51, where `spec_from_model_dir` gives
+/// is exact at `dynamo-multimodal` 0.2.55, where `spec_from_model_dir` gives
 /// `closest_patch` with `strict` to Nano Omni only. It is not a contract of
 /// the crate: a release that resolves another checkpoint to this pair, or
 /// Nano Omni to another pair, changes what routing plans without a compile
