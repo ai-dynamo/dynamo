@@ -21,6 +21,7 @@ func mergeLPXChildStatus(
 	ordinary ReconcileResult,
 ) ReconcileResult {
 	components := lpx.Components(source)
+	groups := lpx.ComponentGroups(source)
 	if ordinary.ComponentStatus == nil {
 		ordinary.ComponentStatus = make(map[string]v1beta1.ComponentReplicaStatus)
 	}
@@ -33,9 +34,10 @@ func mergeLPXChildStatus(
 				continue
 			}
 		}
-		kind := v1beta1.ComponentKindPodCliqueScalingGroup
-		if !lpx.ServesEndpoint(component) {
-			kind = v1beta1.ComponentKindPodClique
+		// A component that owns a workload scales as its group; a shared draft is one clique of its target.
+		kind := v1beta1.ComponentKindPodClique
+		if _, owns := groups[component.ComponentName]; owns {
+			kind = v1beta1.ComponentKindPodCliqueScalingGroup
 		}
 		ordinary.ComponentStatus[component.ComponentName] = v1beta1.ComponentReplicaStatus{ComponentKind: kind}
 	}

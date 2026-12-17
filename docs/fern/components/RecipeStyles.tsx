@@ -210,6 +210,7 @@ main.fern-main:not(:has(> .fern-layout-content-wrapper ~ aside)) .fern-layout-gu
 #provider-lg:checked ~ .dynamo-recipe-browser label[for="provider-lg"],
 #provider-skt:checked ~ .dynamo-recipe-browser label[for="provider-skt"],
 #provider-upstage:checked ~ .dynamo-recipe-browser label[for="provider-upstage"],
+#provider-amazon:checked ~ .dynamo-recipe-browser label[for="provider-amazon"],
 #provider-meta:checked ~ .dynamo-recipe-browser label[for="provider-meta"],
 #provider-minimax:checked ~ .dynamo-recipe-browser label[for="provider-minimax"],
 #provider-mistral:checked ~ .dynamo-recipe-browser label[for="provider-mistral"],
@@ -226,6 +227,7 @@ main.fern-main:not(:has(> .fern-layout-content-wrapper ~ aside)) .fern-layout-gu
 #hardware-h200:checked ~ .dynamo-recipe-browser label[for="hardware-h200"],
 #hardware-gb200:checked ~ .dynamo-recipe-browser label[for="hardware-gb200"],
 #hardware-gb300:checked ~ .dynamo-recipe-browser label[for="hardware-gb300"],
+#hardware-rtx6000-pro:checked ~ .dynamo-recipe-browser label[for="hardware-rtx6000-pro"],
 #hardware-b200:checked ~ .dynamo-recipe-browser label[for="hardware-b200"],
 #hardware-b300:checked ~ .dynamo-recipe-browser label[for="hardware-b300"],
 #technique-all:checked ~ .dynamo-recipe-browser label[for="technique-all"],
@@ -698,6 +700,7 @@ main.fern-main:not(:has(> .fern-layout-content-wrapper ~ aside)) .fern-layout-gu
 #provider-lg:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-provider~="lg"]),
 #provider-skt:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-provider~="skt"]),
 #provider-upstage:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-provider~="upstage"]),
+#provider-amazon:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-provider~="amazon"]),
 #provider-meta:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-provider~="meta"]),
 #provider-minimax:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-provider~="minimax"]),
 #provider-mistral:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-provider~="mistral"]),
@@ -712,6 +715,7 @@ main.fern-main:not(:has(> .fern-layout-content-wrapper ~ aside)) .fern-layout-gu
 #hardware-h200:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-hardware~="h200"]),
 #hardware-gb200:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-hardware~="gb200"]),
 #hardware-gb300:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-hardware~="gb300"]),
+#hardware-rtx6000-pro:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-hardware~="rtx6000-pro"]),
 #hardware-b200:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-hardware~="b200"]),
 #hardware-b300:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-hardware~="b300"]),
 #technique-aggregated:checked ~ .dynamo-model-grid [data-recipe-card]:not([data-technique~="aggregated"]),
@@ -2207,6 +2211,7 @@ body:has(input[name="recipe-sku"][value="h200"]:checked) [data-sku]:not([data-sk
 body:has(input[name="recipe-sku"][value="h100"]:checked) [data-sku]:not([data-sku~="h100"]),
 body:has(input[name="recipe-sku"][value="gb200"]:checked) [data-sku]:not([data-sku~="gb200"]),
 body:has(input[name="recipe-sku"][value="gb300"]:checked) [data-sku]:not([data-sku~="gb300"]),
+body:has(input[name="recipe-sku"][value="rtx6000-pro"]:checked) [data-sku]:not([data-sku~="rtx6000-pro"]),
 body:has(input[name="recipe-sku"][value="vr200"]:checked) [data-sku]:not([data-sku~="vr200"]),
 body:has(input[name="recipe-usecase"][value="chat"]:checked) [data-usecase]:not([data-usecase~="chat"]),
 body:has(input[name="recipe-usecase"][value="agentic"]:checked) [data-usecase]:not([data-usecase~="agentic"]) {
@@ -2218,7 +2223,8 @@ body:has(input[name="recipe-sku"][value="b200"]:checked) [data-highlight-sku~="b
 body:has(input[name="recipe-sku"][value="h200"]:checked) [data-highlight-sku~="h200"],
 body:has(input[name="recipe-sku"][value="h100"]:checked) [data-highlight-sku~="h100"],
 body:has(input[name="recipe-sku"][value="gb200"]:checked) [data-highlight-sku~="gb200"],
-body:has(input[name="recipe-sku"][value="gb300"]:checked) [data-highlight-sku~="gb300"] {
+body:has(input[name="recipe-sku"][value="gb300"]:checked) [data-highlight-sku~="gb300"],
+body:has(input[name="recipe-sku"][value="rtx6000-pro"]:checked) [data-highlight-sku~="rtx6000-pro"] {
     background: color-mix(in srgb, var(--nv-color-green) 18%, transparent);
     font-weight: 600;
 }
@@ -2265,7 +2271,6 @@ body:has(input[name="recipe-variant"][value="vllm-disagg"]:checked) [data-varian
 body:has(input[name="recipe-variant"][value="standard"]:checked) [data-variant]:not([data-variant~="standard"]),
 body:has(input[name="recipe-variant"][value="efa"]:checked) [data-variant]:not([data-variant~="efa"]),
 body:has(input[name="recipe-variant"][value="kv-router"]:checked) [data-variant]:not([data-variant~="kv-router"]),
-body:has(input[name="recipe-variant"][value="kvbm"]:checked) [data-variant]:not([data-variant~="kvbm"]),
 body:has(input[name="recipe-variant"][value="round-robin"]:checked) [data-variant]:not([data-variant~="round-robin"]),
 body:has(input[name="recipe-variant"][value="session-affinity"]:checked) [data-variant]:not([data-variant~="session-affinity"]) {
     display: none;
@@ -2285,8 +2290,7 @@ body:has(input[name="recipe-variant"][value="trtllm-disagg"]:checked) tr[data-va
 body:has(input[name="recipe-variant"][value="vllm-disagg"]:checked) tr[data-variant~="vllm-disagg"],
 body:has(input[name="recipe-variant"][value="standard"]:checked) tr[data-variant~="standard"],
 body:has(input[name="recipe-variant"][value="efa"]:checked) tr[data-variant~="efa"],
-body:has(input[name="recipe-variant"][value="kv-router"]:checked) tr[data-variant~="kv-router"],
-body:has(input[name="recipe-variant"][value="kvbm"]:checked) tr[data-variant~="kvbm"] {
+body:has(input[name="recipe-variant"][value="kv-router"]:checked) tr[data-variant~="kv-router"] {
     opacity: 1;
     font-weight: 600;
 }
