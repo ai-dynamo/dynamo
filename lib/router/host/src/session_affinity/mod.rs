@@ -6,6 +6,7 @@ mod replica_sync;
 
 use std::{env::VarError, num::NonZeroUsize, time::Duration};
 
+use dynamo_frontend_protocols::nvext::SessionAffinityId;
 use dynamo_runtime::{
     component::Client, config::environment_names::router::DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES,
     pipeline::Error,
@@ -41,6 +42,19 @@ fn max_entries_from(raw: Result<String, VarError>) -> Result<usize, Error> {
         Err(VarError::NotUnicode(_)) => {
             anyhow::bail!("{DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES} must be valid unicode")
         }
+    }
+}
+
+/// The id a decode or aggregated request without an explicit target binds under: the
+/// subagent group of its parent session when it has one, otherwise its own session.
+/// `RoutingHost::group_binding_id` applies the same rule at dispatch.
+pub fn serving_affinity_id(
+    session_id: &SessionAffinityId,
+    parent_session_id: Option<&str>,
+) -> SessionAffinityId {
+    match parent_session_id {
+        Some(parent) => SessionAffinityId::new(subagent_group_affinity_id(parent)),
+        None => session_id.clone(),
     }
 }
 
