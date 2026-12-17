@@ -945,7 +945,10 @@ fn content_parts_routing_matches_worker_events_and_preserves_execution_payload()
     ] {
         let mm_extra_info =
             dynamo_kv_events::zmq_wire::extra_keys_to_block_mm_infos(Some(vec![Some(vec![
-                dynamo_kv_events::zmq_wire::ExtraKeyItem::HashWithUnsignedOffset((identity.to_string(), 0)),
+                dynamo_kv_events::zmq_wire::ExtraKeyItem::HashWithUnsignedOffset((
+                    identity.to_string(),
+                    0,
+                )),
             ])]))
             .and_then(|infos| infos.into_iter().next().flatten());
         let event_block = dynamo_kv_events::zmq_wire::create_stored_block_from_parts(
