@@ -16,13 +16,12 @@ use std::time::{Duration, Instant};
 
 use super::{
     AnchorRef, AnchorTask, EventKind, EventWarningKind, KvIndexerMetrics, KvRouterError,
-    MatchDetails, PreBoundEventCounters, SyncIndexer, WorkerLookupStats, WorkerTask,
+    MatchDetails, MatchObserver, PreBoundEventCounters, SyncIndexer, WorkerLookupStats, WorkerTask,
 };
 use crate::prelude::*;
 
 mod block_lookup;
 mod children;
-mod edge_index;
 mod lane_lookup;
 mod node;
 mod state;
@@ -46,6 +45,7 @@ mod tests;
 
 /// Thread-safe radix tree (compressed trie) for concurrent KV cache lookups.
 pub struct ConcurrentRadixTreeCompressed {
+    pub(crate) native_block_ids: crate::native_block_ids::NativeBlockIds,
     /// The root of the radix tree. Has an empty edge and only contains children.
     root: SharedNode,
 
@@ -141,6 +141,7 @@ impl ConcurrentRadixTreeCompressed {
     pub fn new() -> Self {
         Self {
             root: Arc::new(Node::new()),
+            native_block_ids: crate::native_block_ids::NativeBlockIds::default(),
             anchor_nodes: DashMap::with_hasher(FxBuildHasher),
             sweep_schedule: SweepSchedule {
                 tick: Some(SWEEP_TICK),
@@ -338,6 +339,7 @@ impl ConcurrentRadixTreeCompressed {
         event: RouterEvent,
         counters: Option<&PreBoundEventCounters>,
     ) -> Result<(), KvCacheEventError> {
+        self.native_block_ids.observe(&event);
         let (worker_id, kv_event) = (event.worker_id, event.event);
         let (id, op) = (kv_event.event_id, kv_event.data);
         let worker = WorkerWithDpRank::new(worker_id, kv_event.dp_rank);

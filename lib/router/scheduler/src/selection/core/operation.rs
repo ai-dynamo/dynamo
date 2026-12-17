@@ -15,7 +15,7 @@ use crate::kv_hints::KvHint;
 use crate::protocols::RoutingConstraints;
 use crate::queue::BookingHandle;
 use crate::types::SessionContext;
-use crate::{AccountingAttribution, AdvisoryWorkerLoad, SchedulingResponse};
+use crate::{AdvisoryWorkerLoad, SchedulingResponse};
 use dynamo_admission::QueueRejection;
 use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
@@ -31,8 +31,6 @@ use super::super::input::PromptView;
 pub struct SelectionOperation<'a> {
     pub key: RoutingPartitionId,
     pub prompt: PromptView<'a>,
-    /// Attribute booking events independently of routing and cache identity.
-    pub accounting_attribution: AccountingAttribution,
     pub router_config_override: Option<RouterConfigOverride>,
     pub expected_output_tokens: Option<u32>,
     pub priority_jump: f64,
@@ -151,4 +149,6 @@ pub struct Selected {
     pub booking: Option<BookingHandle>,
     /// Set by the request classifier for the engine's own admission order.
     pub backend_priority: Option<i32>,
+    /// The policy class the request classifier set, when it overrode the request's.
+    pub policy_class: Option<String>,
 }

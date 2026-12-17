@@ -37,6 +37,7 @@ from dynamo.sglang._compat import (
     ConfigArgumentMerger,
     add_sglang_cli_compat,
     kv_events_config_with_dynamo_format,
+    override_server_args,
     resolved_server_args,
     sglang_default_mla_attention_backend,
     sglang_dsa_supports_decode_context_parallel,
@@ -176,6 +177,7 @@ def _diffusion_generator_kwargs(server_args: Any) -> dict[str, Any]:
 
 
 CUDA_COREDUMP_WAIT_ENV = "SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS"
+MAX_NEW_TOKENS_LIMIT_ENV = "SGLANG_MAX_NEW_TOKENS_LIMIT"
 
 
 def _default_cuda_coredump_wait(server_args: Any) -> None:
@@ -198,6 +200,19 @@ def _default_cuda_coredump_wait(server_args: Any) -> None:
         "CUDA user-triggered coredumps are disabled; setting %s=0",
         CUDA_COREDUMP_WAIT_ENV,
     )
+
+
+def _export_output_token_limit(limit: Optional[int]) -> None:
+    """Let SGLang's scheduler bound omitted budgets after tokenization."""
+    if limit is None:
+        return
+    try:
+        existing = int(os.environ.get(MAX_NEW_TOKENS_LIMIT_ENV, ""))
+    except ValueError:
+        existing = 0
+    if existing > 0:
+        limit = min(limit, existing)
+    os.environ[MAX_NEW_TOKENS_LIMIT_ENV] = str(limit)
 
 
 def _unsupported_fpm_trace_role(dynamo_config: DynamoConfig) -> Optional[str]:
@@ -854,11 +869,8 @@ async def parse_args(args: list[str]) -> Config:
         parsed_args.enable_memory_saver = True
 
     fpm_source = _forward_pass_metrics_source(dynamo_config)
-    if (
-        not snapshot_enabled
-        and fpm_source
-        and not getattr(parsed_args, "enable_forward_pass_metrics", False)
-    ):
+    fpm_explicit = getattr(parsed_args, "enable_forward_pass_metrics", False)
+    if not snapshot_enabled and fpm_source and not fpm_explicit:
         parsed_args.enable_forward_pass_metrics = True
         logging.info("Enabled forward_pass_metrics from %s", fpm_source)
 
@@ -922,6 +934,41 @@ async def parse_args(args: list[str]) -> Config:
         server_args = ServerArgs.from_cli_args(parsed_args)
         _default_cuda_coredump_wait(server_args)
 
+        if getattr(server_args, "enable_forward_pass_metrics", False):
+            # Newer SGLang defers model-specific CP defaults until engine startup.
+            resolve_once = getattr(server_args, "resolve_once", None)
+            if resolve_once is not None:
+                resolve_once()
+        effective_args = resolved_server_args(server_args)
+        # SGLang 0.5.23 and 1.0.0 bind one socket from every CP rank.
+        # Remove when supported SGLang versions include the CP-rank gate in sglang#29879.
+        if (
+            getattr(effective_args, "enable_forward_pass_metrics", False)
+            and (getattr(effective_args, "attn_cp_size", None) or 1) > 1
+        ):
+            reason = (
+                "the installed SGLang starts a forward-pass metrics publisher on "
+                "every attention context-parallel rank, and those ranks race to bind "
+                "the same socket (effective attention CP size > 1)"
+            )
+            if fpm_explicit:
+                raise ValueError(
+                    f"--enable-forward-pass-metrics is not supported here: {reason}. "
+                    "Remove --enable-forward-pass-metrics or run without attention "
+                    "context parallelism."
+                )
+            override_server_args(
+                server_args,
+                "dynamo.fpm_attention_cp",
+                enable_forward_pass_metrics=False,
+            )
+            logging.warning(
+                "Disabled forward_pass_metrics requested by %s: %s. The Planner will "
+                "not receive forward-pass metrics from this worker.",
+                fpm_source,
+                reason,
+            )
+
     if getattr(server_args, "schedule_low_priority_values_first", False):
         raise ValueError(
             "--schedule-low-priority-values-first is not supported in Dynamo's "
@@ -978,6 +1025,7 @@ async def parse_args(args: list[str]) -> Config:
     dynamo_config.use_kv_events = use_kv_events
 
     logging.debug(f"Dynamo configs: {dynamo_config}")
+    _export_output_token_limit(dynamo_config.max_output_tokens)
 
     return Config(
         server_args, dynamo_config, attention_backend_from_cli=backend_from_cli
