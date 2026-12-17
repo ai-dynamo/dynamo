@@ -258,7 +258,7 @@ fn is_cancelled(error_type: ErrorType) -> bool {
     )
 }
 
-pub(crate) fn error_outcome(error_type: ErrorType) -> &'static str {
+fn error_outcome(error_type: ErrorType) -> &'static str {
     match error_type {
         ErrorType::Disconnected
         | ErrorType::Backend(BackendError::Disconnected)

@@ -1414,7 +1414,7 @@ mod unary_tensor_metrics_tests {
             request: SingleIn<NvCreateTensorRequest>,
         ) -> anyhow::Result<ManyOut<Annotated<NvCreateTensorResponse>>> {
             let error = dynamo_error::DynamoError::builder()
-                .class(dynamo_error::ErrorClass::Unavailable)
+                .class(dynamo_error::ErrorClass::WorkerUnavailable)
                 .build();
             if !self.0 {
                 return Err(error.into());
@@ -1511,6 +1511,8 @@ mod unary_tensor_metrics_tests {
                 .unwrap();
             assert_eq!(completion["level"], "WARN");
             assert_eq!(completion["fields"]["error_type"], "unavailable");
+            assert_eq!(completion["fields"]["class"], "Unavailable");
+            assert_eq!(completion["fields"]["reason"], "backend.worker_unavailable");
         }
     }
 

@@ -111,7 +111,10 @@ use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor
 #[cfg(test)]
 use dynamo_lora::runtime::resolve_runtime_lora_model;
 use dynamo_lora::runtime::{RuntimeLoraConfig, RuntimeLoraError, RuntimeLoraSelection};
-use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType};
+use dynamo_metrics::request::{
+    CancellationLabels, Endpoint, ErrorType, InflightGuard, RequestFailure, error_log_level,
+    error_log_level_for_metric,
+};
 use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
 use dynamo_preprocessor::{
     PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
@@ -266,6 +269,8 @@ pub(crate) struct ErrorMessage {
     context_length: Option<ContextLengthDetails>,
     #[serde(skip)]
     metric_error_type: Option<ErrorType>,
+    #[serde(skip)]
+    failure: Option<RequestFailure>,
 }
 
 impl ErrorMessage {
@@ -278,11 +283,7 @@ impl ErrorMessage {
     }
 
     pub(crate) fn is_overload(&self) -> bool {
-        match self.metric_error_type {
-            Some(ErrorType::Overload) => true,
-            Some(_) => false,
-            None => self.error_type == OVERLOADED_ERROR_TYPE,
-        }
+        self.error_type == OVERLOADED_ERROR_TYPE
     }
 }
 
@@ -394,27 +395,20 @@ fn sanitized_error_class(error: SanitizedError) -> ErrorClass {
     }
 }
 
-pub(super) fn metric_error_type_for_class(class: dynamo_runtime::error::ErrorClass) -> ErrorType {
-    use dynamo_runtime::error::ErrorClass;
+pub(super) fn local_request_failure(class: ErrorClass) -> RequestFailure {
+    RequestFailure::from_error(&DynamoError::builder().class(class).build())
+}
 
-    match class.normalized() {
-        ErrorClass::InvalidRequest
-        | ErrorClass::Unauthenticated
-        | ErrorClass::PermissionDenied
-        | ErrorClass::Conflict
-        | ErrorClass::PayloadTooLarge
-        | ErrorClass::UnsupportedMedia => ErrorType::Validation,
-        ErrorClass::NotFound => ErrorType::NotFound,
-        ErrorClass::RateLimited | ErrorClass::CapacityExhausted => ErrorType::Overload,
-        ErrorClass::Unavailable => ErrorType::Unavailable,
-        ErrorClass::Cancelled => ErrorType::Cancelled,
-        ErrorClass::NotImplemented => ErrorType::NotImplemented,
-        ErrorClass::BackendProtocol | ErrorClass::DeadlineExceeded | ErrorClass::Internal => {
-            ErrorType::Internal
-        }
-        _ => ErrorType::Internal,
+pub(super) fn mark_error_response(guard: &mut InflightGuard, response: &ErrorResponse) {
+    let error_type = extract_error_type_from_response(response);
+    if let Some(failure) = &response.1.failure {
+        guard.mark_failure(error_type, failure.clone());
+    } else {
+        guard.mark_error(error_type);
     }
 }
+
+pub(super) use dynamo_metrics::request::metric_error_type_for_class;
 
 pub(super) fn semantic_error_metric(error: &DynamoError) -> ErrorType {
     if lora_errors::is_resolver_timeout(error) {
@@ -494,6 +488,7 @@ fn reject_media(refusal: Option<MediaRefusal>) -> Result<(), ErrorResponse> {
             details: None,
             context_length: None,
             metric_error_type: Some(ErrorType::UnsupportedModality),
+            failure: Some(local_request_failure(ErrorClass::UnsupportedMedia)),
         }),
     ))
 }
@@ -651,6 +646,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: None,
+                failure: Some(local_request_failure(ErrorClass::NotFound)),
             }),
         )
     }
@@ -697,6 +693,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::Unavailable),
+                failure: Some(local_request_failure(ErrorClass::Unavailable)),
             }),
         )
     }
@@ -720,6 +717,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::Unavailable),
+                failure: Some(local_request_failure(ErrorClass::Unavailable)),
             }),
         )
     }
@@ -743,6 +741,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::Cancelled),
+                failure: Some(local_request_failure(ErrorClass::Cancelled)),
             }),
         )
     }
@@ -761,6 +760,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: None,
+                failure: Some(local_request_failure(ErrorClass::InvalidRequest)),
             }),
         )
     }
@@ -774,7 +774,7 @@ impl ErrorMessage {
     /// configured to 500 — see [`internal_error_type`] for why
     /// `map_error_code_to_error_type` cannot be reused here.
     pub fn internal_server_error(msg: &str) -> ErrorResponse {
-        tracing::error!("Internal server error: {msg}");
+        tracing::debug!(error_message = %msg, "Internal server error");
         let code = StatusCode::INTERNAL_SERVER_ERROR;
         record_local_failure(ErrorClass::Internal);
         (
@@ -786,12 +786,13 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::Internal),
+                failure: Some(local_request_failure(ErrorClass::Internal)),
             }),
         )
     }
 
     /// Internal Server Error with sanitized client message.
-    /// Logs `details` at ERROR but returns only `public_msg` to the client.
+    /// Keeps `details` in a diagnostic log and returns only `public_msg` to the client.
     /// Use this whenever the detail could carry an anyhow chain, JoinError
     /// debug output, or anything else that may leak file paths, library
     /// versions, or other internal implementation details.
@@ -802,7 +803,7 @@ impl ErrorMessage {
         public_msg: &str,
         details: impl std::fmt::Display,
     ) -> ErrorResponse {
-        tracing::error!("Internal server error: {public_msg}: {details}");
+        tracing::debug!(error_message = %public_msg, details = %details, "Internal server error");
         let code = StatusCode::INTERNAL_SERVER_ERROR;
         record_local_failure(ErrorClass::Internal);
         (
@@ -814,6 +815,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::Internal),
+                failure: Some(local_request_failure(ErrorClass::Internal)),
             }),
         )
     }
@@ -839,12 +841,10 @@ impl ErrorMessage {
         if record_failure {
             record_local_failure(sanitized_error_class(err));
         }
-        if err.log_as_error() {
-            tracing::error!(status = %status.as_u16(), error = %err, details = %details, "Request failed");
-        } else if matches!(err, SanitizedError::Cancelled) {
-            tracing::debug!(status = %status.as_u16(), error = %err, details = %details, "Request failed");
-        } else {
+        if error_log_level(sanitized_error_class(err)) == tracing::Level::WARN {
             tracing::warn!(status = %status.as_u16(), error = %err, details = %details, "Request failed");
+        } else {
+            tracing::debug!(status = %status.as_u16(), error = %err, details = %details, "Request failed");
         }
         // SanitizedError::Unavailable/Internal and SanitizedError::Overloaded
         // can carry the same StatusCode once an operator points
@@ -869,6 +869,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type,
+                failure: Some(local_request_failure(sanitized_error_class(err))),
             }),
         )
     }
@@ -897,7 +898,7 @@ impl ErrorMessage {
     /// Return this error when the client requests a feature that is not yet implemented.
     /// This should be used for features that are planned but not available.
     pub fn not_implemented_error<T: Display>(msg: T) -> ErrorResponse {
-        tracing::error!("Not Implemented error: {msg}");
+        tracing::warn!(error_message = %msg, "Not Implemented error");
         let code = StatusCode::NOT_IMPLEMENTED;
         record_local_failure(ErrorClass::NotImplemented);
         let error_type = map_error_code_to_error_type(code);
@@ -910,6 +911,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: None,
+                failure: Some(local_request_failure(ErrorClass::NotImplemented)),
             }),
         )
     }
@@ -933,6 +935,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::NotImplemented),
+                failure: Some(local_request_failure(ErrorClass::InvalidRequest)),
             }),
         )
     }
@@ -950,6 +953,7 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: None,
+                failure: Some(local_request_failure(ErrorClass::PayloadTooLarge)),
             }),
         )
     }
@@ -974,19 +978,7 @@ impl ErrorMessage {
             dynamo_metrics::request::record_failure(error);
         }
 
-        if matches!(
-            error.class(),
-            dynamo_runtime::error::ErrorClass::Internal
-                | dynamo_runtime::error::ErrorClass::BackendProtocol
-        ) {
-            tracing::error!(
-                class = %error.class(),
-                reason = %error.reason(),
-                diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str),
-                status = %status.as_u16(),
-                "Semantic request failure"
-            );
-        } else if status.is_server_error() {
+        if error_log_level(error.class()) == tracing::Level::WARN {
             tracing::warn!(
                 class = %error.class(),
                 reason = %error.reason(),
@@ -1025,6 +1017,7 @@ impl ErrorMessage {
                     .public_details()
                     .and_then(ContextLengthDetails::from_public_details),
                 metric_error_type: Some(semantic_error_metric(error)),
+                failure: Some(RequestFailure::from_error(error)),
             }),
         ))
     }
@@ -1054,6 +1047,7 @@ impl ErrorMessage {
                     details: serde_json::to_value(rejection).ok().map(Box::new),
                     context_length: None,
                     metric_error_type: None,
+                    failure: Some(local_request_failure(ErrorClass::CapacityExhausted)),
                 }),
             );
         }
@@ -1070,15 +1064,18 @@ impl ErrorMessage {
                     details: None,
                     context_length: None,
                     metric_error_type: Some(ErrorType::Cancelled),
+                    failure: Some(RequestFailure::from_error(error)),
                 }),
             );
         }
 
         if dynamo_error::request_was_cancelled(err.as_ref()) {
-            return ErrorMessage::sanitized_with_details(
-                SanitizedError::Cancelled,
-                format!("{err:#}"),
-            );
+            let mut response =
+                ErrorMessage::sanitized_with_details(SanitizedError::Cancelled, format!("{err:#}"));
+            if let Some(error) = find_canonical_error_in_chain(err.as_ref()) {
+                response.1.failure = Some(RequestFailure::from_error(error));
+            }
+            return response;
         }
 
         let canonical_error = find_canonical_error_in_chain(err.as_ref());
@@ -1151,6 +1148,7 @@ impl ErrorMessage {
                     details: None,
                     context_length: None,
                     metric_error_type: Some(metric_error_type_for_class(class)),
+                    failure: Some(local_request_failure(class)),
                 }),
             ),
         }
@@ -1228,6 +1226,7 @@ impl From<HttpError> for ErrorMessage {
             details: None,
             context_length: None,
             metric_error_type: None,
+            failure: None,
         }
     }
 }
@@ -1262,6 +1261,7 @@ pub async fn smart_json_error_middleware(request: Request<Body>, next: Next) -> 
                 details: None,
                 context_length: None,
                 metric_error_type: None,
+                failure: None,
             }),
         )
             .into_response()
@@ -1703,7 +1703,7 @@ async fn completions(
             request.inner.stream.unwrap_or(false),
             request.id(),
         );
-        inflight_guard.mark_error(extract_error_type_from_response(response));
+        mark_error_response(&mut inflight_guard, response);
     })?;
 
     // Detect batch prompts
@@ -1789,7 +1789,7 @@ async fn completions_single(
     }
     .map_err(|e| {
         let err_response = model_engine_error_response(&e, runtime_lora.is_some());
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight_guard, &err_response);
         err_response
     })?;
     drop(nvtx_lookup);
@@ -1811,7 +1811,7 @@ async fn completions_single(
         }
         let err_response =
             engine_error_response(e, runtime_lora.is_some(), "Failed to generate completions");
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight_guard, &err_response);
         err_response
     })?;
     drop(nvtx_generate);
@@ -1836,7 +1836,7 @@ async fn completions_single(
                 .await
                 .inspect_err(|error_response| {
                     log_pre_commit_error(&request_id, error_response);
-                    inflight_guard.mark_error(extract_error_type_from_response(error_response));
+                    mark_error_response(&mut inflight_guard, error_response);
                 })?;
 
         // For streaming, we'll drop the http_queue_guard on the first token
@@ -1924,7 +1924,7 @@ async fn completions_single(
             .await
             .inspect_err(|error_response| {
                 log_pre_commit_error(&request_id, error_response);
-                inflight_guard.mark_error(extract_error_type_from_response(error_response));
+                mark_error_response(&mut inflight_guard, error_response);
             })?;
 
         // Spans the whole fold, so it includes worker time.
@@ -1937,7 +1937,7 @@ async fn completions_single(
                     e,
                     &format!("Failed to fold completions stream for {request_id}"),
                 );
-                inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+                mark_error_response(&mut inflight_guard, &err_response);
                 err_response
             })?;
 
@@ -2112,7 +2112,7 @@ async fn completions_batch(
     }
     .map_err(|e| {
         let err_response = model_engine_error_response(&e, runtime_lora.is_some());
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight_guard, &err_response);
         err_response
     })?;
     drop(nvtx_lookup);
@@ -2170,7 +2170,7 @@ async fn completions_batch(
             }
             let err_response =
                 engine_error_response(e, runtime_lora.is_some(), "Failed to generate completions");
-            inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+            mark_error_response(&mut inflight_guard, &err_response);
             err_response
         })?;
         drop(nvtx_generate);
@@ -2208,7 +2208,7 @@ async fn completions_batch(
     .await
     .inspect_err(|error_response| {
         log_pre_commit_error(&request_id, error_response);
-        inflight_guard.mark_error(extract_error_type_from_response(error_response));
+        mark_error_response(&mut inflight_guard, error_response);
         // One prompt's error abandons the whole batch, so stop the siblings
         // still running behind it instead of leaving them to generate for a
         // response that will never be sent.
@@ -2314,7 +2314,7 @@ async fn completions_batch(
                     e,
                     &format!("Failed to fold completions stream for {request_id}"),
                 );
-                inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+                mark_error_response(&mut inflight_guard, &err_response);
                 err_response
             })?;
 
@@ -2407,7 +2407,7 @@ async fn embeddings(
     // todo - error handling should be more robust
     let engine = state.manager().get_embeddings_engine(model).map_err(|e| {
         let err_response = ErrorMessage::from_model_error(&e);
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight, &err_response);
         err_response
     })?;
 
@@ -2424,7 +2424,7 @@ async fn embeddings(
                 .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Embeddings);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate embeddings");
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight, &err_response);
         err_response
     })?;
 
@@ -2446,7 +2446,7 @@ async fn embeddings(
         .map_err(|e| {
             let err_response =
                 non_streaming_aggregation_error_response(e, "Failed to fold embeddings stream");
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            mark_error_response(&mut inflight, &err_response);
             err_response
         })?;
 
@@ -2469,7 +2469,7 @@ async fn embeddings(
                         let err_response = ErrorMessage::internal_server_error(
                             "Failed to decode embedding payload",
                         );
-                        inflight.mark_error(extract_error_type_from_response(&err_response));
+                        mark_error_response(&mut inflight, &err_response);
                         return Err(err_response);
                     }
                 }
@@ -2553,7 +2553,7 @@ async fn classify(
 
     let engine = state.manager().get_classify_engine(model).map_err(|e| {
         let err_response = ErrorMessage::from_model_error(&e);
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight, &err_response);
         err_response
     })?;
 
@@ -2568,7 +2568,7 @@ async fn classify(
                 .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Classify);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate classification");
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight, &err_response);
         err_response
     })?;
 
@@ -2590,7 +2590,7 @@ async fn classify(
                 anyhow::Error::new(e),
                 "Failed to fold classification stream",
             );
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            mark_error_response(&mut inflight, &err_response);
             err_response
         })?;
 
@@ -2642,7 +2642,7 @@ async fn rerank(
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
     let engine = state.manager().get_rerank_engine(model).map_err(|error| {
         let response = ErrorMessage::from_model_error(&error);
-        inflight.mark_error(extract_error_type_from_response(&response));
+        mark_error_response(&mut inflight, &response);
         response
     })?;
     let mut response_collector = inflight.response_collector();
@@ -2654,7 +2654,7 @@ async fn rerank(
                 .inc_rejection(&model_name, Endpoint::Rerank);
         }
         let response = ErrorMessage::from_anyhow(error, "Failed to generate reranking");
-        inflight.mark_error(extract_error_type_from_response(&response));
+        mark_error_response(&mut inflight, &response);
         response
     })?;
 
@@ -2673,7 +2673,7 @@ async fn rerank(
                 anyhow::Error::new(error),
                 "Failed to fold rerank stream",
             );
-            inflight.mark_error(extract_error_type_from_response(&response));
+            mark_error_response(&mut inflight, &response);
             response
         })?;
 
@@ -2921,7 +2921,7 @@ async fn pooling(
 
     let engine = state.manager().get_pooling_engine(model).map_err(|e| {
         let err_response = ErrorMessage::from_model_error(&e);
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight, &err_response);
         err_response
     })?;
 
@@ -2936,7 +2936,7 @@ async fn pooling(
                 .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Pooling);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate pooling output");
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight, &err_response);
         err_response
     })?;
 
@@ -2956,7 +2956,7 @@ async fn pooling(
         .map_err(|e| {
             let err_response =
                 ErrorMessage::from_anyhow(anyhow::Error::new(e), "Failed to fold pooling stream");
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            mark_error_response(&mut inflight, &err_response);
             err_response
         })?;
 
@@ -2974,7 +2974,7 @@ async fn pooling(
             .map_err(|e| {
                 let err_response =
                     ErrorMessage::from_anyhow(e, "Failed to build pooling binary response");
-                inflight.mark_error(extract_error_type_from_response(&err_response));
+                mark_error_response(&mut inflight, &err_response);
                 err_response
             })?
         }
@@ -3913,12 +3913,11 @@ pub(super) async fn until_client_disconnects<T>(
 /// rather than backend faults, so they must not log at `error!` on a busy
 /// frontend.
 pub(super) fn log_pre_commit_error(request_id: &str, error_response: &ErrorResponse) {
-    if error_response.1.metric_error_type == Some(ErrorType::Cancelled) {
-        tracing::debug!(
-            request_id,
-            "Client disconnected before the first backend event"
-        );
-    } else if error_response.1.is_overload() {
+    let level = error_response.1.failure.as_ref().map_or_else(
+        || error_log_level_for_metric(&extract_error_type_from_response(error_response)),
+        |failure| error_log_level(failure.class()),
+    );
+    if level == tracing::Level::WARN {
         tracing::warn!(
             request_id,
             status = %error_response.0.as_u16(),
@@ -3927,7 +3926,7 @@ pub(super) fn log_pre_commit_error(request_id: &str, error_response: &ErrorRespo
             "Backend error detected"
         );
     } else {
-        tracing::error!(
+        tracing::debug!(
             request_id,
             status = %error_response.0.as_u16(),
             error_type = %error_response.1.error_type,
@@ -3980,11 +3979,12 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
             dynamo_metrics::request::record_failure(error);
             render_record_failure = false;
         }
-        return ErrorMessage::sanitized_with_details_recording(
-            variant,
-            message,
-            render_record_failure,
-        );
+        let mut response =
+            ErrorMessage::sanitized_with_details_recording(variant, message, render_record_failure);
+        if let Some(error) = &semantic {
+            response.1.failure = Some(RequestFailure::from_error(error));
+        }
+        return response;
     }
 
     if let Some(error) = &semantic {
@@ -4014,11 +4014,13 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
             return response;
         }
         if matches!(http_action_for_error(error), ClientErrorAction::NoDelivery) {
-            return ErrorMessage::sanitized_with_details_recording(
+            let mut response = ErrorMessage::sanitized_with_details_recording(
                 SanitizedError::Cancelled,
                 message,
                 false,
             );
+            response.1.failure = Some(RequestFailure::from_error(error));
+            return response;
         }
     }
 
@@ -4059,10 +4061,14 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
                     details: None,
                     context_length: None,
                     metric_error_type: Some(metric_error_type_for_class(class)),
+                    failure: Some(local_request_failure(class)),
                 }),
             )
         }
     };
+    if let Some(error) = &semantic {
+        response.1.failure = Some(RequestFailure::from_error(error));
+    }
     if let Some(error_type) = metric_error_type {
         response.1.metric_error_type = Some(error_type);
     }
@@ -4769,11 +4775,11 @@ async fn chat_completions(
                 .into(),
             "Invalid allowed_tools",
         );
-        inflight_guard.mark_error(extract_error_type_from_response(&response));
+        mark_error_response(&mut inflight_guard, &response);
         return Err(response);
     }
     if let Err(err_response) = normalize_chat_reasoning_template_args(&mut request) {
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight_guard, &err_response);
         return Err(err_response);
     }
 
@@ -4787,7 +4793,7 @@ async fn chat_completions(
                 invalid_argument(error.to_string()).into(),
                 "Invalid custom tools",
             );
-            inflight_guard.mark_error(extract_error_type_from_response(&response));
+            mark_error_response(&mut inflight_guard, &response);
             response
         })?;
 
@@ -4796,24 +4802,24 @@ async fn chat_completions(
     // then a field was used that is unsupported. We will log an error message
     // and early return a 501 NOT_IMPLEMENTED status code. Otherwise, proceeed.
     if let Err(err_response) = validate_chat_completion_unsupported_fields(&request) {
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight_guard, &err_response);
         return Err(err_response);
     }
 
     // Handle required fields like messages shouldn't be empty.
     if let Err(err_response) = validate_chat_completion_required_fields(&request) {
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight_guard, &err_response);
         return Err(err_response);
     }
 
     // Validate stream_options is only used when streaming (NVBug 5662680)
     if let Err(err_response) = validate_chat_completion_stream_options(&request) {
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight_guard, &err_response);
         return Err(err_response);
     }
 
     if let Err(err_response) = reject_media_if_configured(&state, &request) {
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight_guard, &err_response);
         return Err(err_response);
     }
 
@@ -4855,7 +4861,7 @@ async fn chat_completions(
         })
     })
     .inspect_err(|err_response| {
-        inflight_guard.mark_error(extract_error_type_from_response(err_response));
+        mark_error_response(&mut inflight_guard, err_response);
     })?;
     drop(nvtx_lookup);
     if runtime_lora.is_none() {
@@ -4884,7 +4890,7 @@ async fn chat_completions(
     // Handle Rest of Validation Errors
     let max_top_logprobs = request_max_logprobs(&state, &model, request.inner.top_logprobs);
     if let Err(err_response) = validate_chat_completion_fields_generic(&request, max_top_logprobs) {
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight_guard, &err_response);
         return Err(err_response);
     }
     drop(nvtx_validate);
@@ -4903,7 +4909,7 @@ async fn chat_completions(
     let parsing_options = apply_request_tool_call_parsing_options(parsing_options, &request)
         .map_err(|e| {
             let err_response = ErrorMessage::from_anyhow(e.into(), "Invalid tool_choice");
-            inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+            mark_error_response(&mut inflight_guard, &err_response);
             err_response
         })?;
 
@@ -4950,7 +4956,7 @@ async fn chat_completions(
         }
         let err_response =
             engine_error_response(e, runtime_lora.is_some(), "Failed to generate completions");
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight_guard, &err_response);
         err_response
     })?;
     drop(nvtx_generate);
@@ -5000,7 +5006,7 @@ async fn chat_completions(
         .await
         .inspect_err(|err_response| {
             log_pre_commit_error(&request_id, err_response);
-            inflight_guard.mark_error(extract_error_type_from_response(err_response));
+            mark_error_response(&mut inflight_guard, err_response);
         })?;
 
         let mut http_queue_guard = Some(http_queue_guard);
@@ -5205,7 +5211,7 @@ async fn chat_completions(
             .await
             .inspect_err(|error_response| {
                 log_pre_commit_error(&request_id, error_response);
-                inflight_guard.mark_error(extract_error_type_from_response(error_response));
+                mark_error_response(&mut inflight_guard, error_response);
             })?;
 
         // Spans the whole fold, so it includes worker time; the per-token frontend
@@ -5219,7 +5225,7 @@ async fn chat_completions(
                         e,
                         "Failed to parse chat completion response",
                     );
-                    inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+                    mark_error_response(&mut inflight_guard, &err_response);
                     err_response
                 })?;
 
@@ -5227,14 +5233,14 @@ async fn chat_completions(
             .project_response(&mut response)
             .map_err(|error| {
                 let response = ErrorMessage::from_anyhow(error, "Invalid custom tool output");
-                inflight_guard.mark_error(extract_error_type_from_response(&response));
+                mark_error_response(&mut inflight_guard, &response);
                 response
             })?;
 
         if let Some(allowlist) = allowed_tools {
             allowlist.validate_response(&response).map_err(|error| {
                 let response = ErrorMessage::from_anyhow(error, "Invalid tool call output");
-                inflight_guard.mark_error(extract_error_type_from_response(&response));
+                mark_error_response(&mut inflight_guard, &response);
                 response
             })?;
         }
@@ -5652,7 +5658,7 @@ async fn responses(
 
     // Validate sampling and output parameters
     if let Err(err_response) = validate_responses_fields(&request) {
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight_guard, &err_response);
         return Err(err_response);
     }
 
@@ -5668,7 +5674,7 @@ async fn responses(
     if let Err(err_response) = reject_media(media_refusal_for_content_type(&state, || {
         media_content_type
     })) {
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight_guard, &err_response);
         return Err(err_response);
     }
     // Image omission and conversion can turn multimodal input into text.
@@ -5699,7 +5705,7 @@ async fn responses(
         dynamo_frontend_protocols::openai::responses::effective_response_tools(&request)
             .map_err(|error| {
                 let response = responses_conversion_error_response(error);
-                inflight_guard.mark_error(extract_error_type_from_response(&response));
+                mark_error_response(&mut inflight_guard, &response);
                 response
             })?
             .into_iter()
@@ -5760,7 +5766,7 @@ async fn responses(
             "Failed to convert NvCreateResponse to UnifiedRequest",
         );
         let err_response = responses_conversion_error_response(e);
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight_guard, &err_response);
         err_response
     })?;
     // Extract the API context before consuming the UnifiedRequest — this
@@ -5773,7 +5779,7 @@ async fn responses(
     }
     super::apply_chat_template_defaults(state.chat_template_defaults(), &mut chat_request);
     if let Err(err_response) = normalize_chat_reasoning_template_args(&mut chat_request) {
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight_guard, &err_response);
         return Err(err_response);
     }
     if let Err(error) = chat_request.validate_with_max_top_logprobs(max_top_logprobs) {
@@ -5805,7 +5811,7 @@ async fn responses(
         },
     ) = engine_selection.map_err(|e| {
         let err_response = ErrorMessage::from_model_error(&e);
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight_guard, &err_response);
         err_response
     })?;
 
@@ -5844,7 +5850,7 @@ async fn responses(
     let parsing_options = apply_request_tool_call_parsing_options(parsing_options, &request)
         .map_err(|e| {
             let err_response = ErrorMessage::from_anyhow(e.into(), "Invalid tool_choice");
-            inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+            mark_error_response(&mut inflight_guard, &err_response);
             err_response
         })?;
 
@@ -5894,7 +5900,7 @@ async fn responses(
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::Responses);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate completions");
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight_guard, &err_response);
         err_response
     })?;
 
@@ -5916,7 +5922,7 @@ async fn responses(
         .await
         .inspect_err(|err_response| {
             log_pre_commit_error(&request_id, err_response);
-            inflight_guard.mark_error(extract_error_type_from_response(err_response));
+            mark_error_response(&mut inflight_guard, err_response);
         })?;
 
         // Streaming path: convert chat completion stream chunks to Responses API SSE events.
@@ -6061,7 +6067,7 @@ async fn responses(
             .await
             .inspect_err(|error_response| {
                 log_pre_commit_error(&request_id, error_response);
-                inflight_guard.mark_error(extract_error_type_from_response(error_response));
+                mark_error_response(&mut inflight_guard, error_response);
             })?;
 
         let response =
@@ -6072,7 +6078,7 @@ async fn responses(
                         e,
                         "Failed to fold responses stream",
                     );
-                    inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+                    mark_error_response(&mut inflight_guard, &err_response);
                     err_response
                 })?;
 
@@ -6087,7 +6093,7 @@ async fn responses(
                     );
                     let err_response =
                         ErrorMessage::internal_server_error("Failed to convert internal response");
-                    inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+                    mark_error_response(&mut inflight_guard, &err_response);
                     err_response
                 })?;
 
@@ -6211,6 +6217,7 @@ pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> ErrorRespo
             details: None,
             context_length: None,
             metric_error_type: None,
+            failure: None,
         }),
     )
 }
@@ -6797,7 +6804,7 @@ async fn images_with_request(
                 .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Images);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate images");
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight, &err_response);
         err_response
     })?;
 
@@ -6826,7 +6833,7 @@ async fn images_with_request(
             // expected 400s would show up at error level.
             let err_response =
                 ErrorMessage::from_anyhow(anyhow::Error::new(e), "Failed to generate images");
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            mark_error_response(&mut inflight, &err_response);
             err_response
         })?;
 
@@ -6942,7 +6949,7 @@ async fn videos(
                 .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Videos);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate videos");
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight, &err_response);
         err_response
     })?;
 
@@ -7013,7 +7020,7 @@ async fn videos(
             .map_err(|e| {
                 let err_response =
                     non_streaming_aggregation_error_response(e, "Failed to fold videos stream");
-                inflight.mark_error(extract_error_type_from_response(&err_response));
+                mark_error_response(&mut inflight, &err_response);
                 err_response
             })?;
 
@@ -7072,7 +7079,7 @@ async fn video_stream(
                 .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Videos);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to start video stream");
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight, &err_response);
         err_response
     })?;
 
@@ -7368,14 +7375,14 @@ async fn audio_speech(
                 .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Audios);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate audio");
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+        mark_error_response(&mut inflight, &err_response);
         err_response
     })?;
 
     let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
         .await
         .inspect_err(|error_response| {
-            inflight.mark_error(extract_error_type_from_response(error_response));
+            mark_error_response(&mut inflight, error_response);
         })?;
 
     let mut http_queue_guard = Some(http_queue_guard);
@@ -7394,7 +7401,7 @@ async fn audio_speech(
                 let err_response = ErrorMessage::internal_server_error(
                     "Audio stream ended without producing data",
                 );
-                inflight.mark_error(extract_error_type_from_response(&err_response));
+                mark_error_response(&mut inflight, &err_response);
                 return Err(err_response);
             };
             let annotated = annotated.ok().map_err(|e| {
@@ -7402,7 +7409,7 @@ async fn audio_speech(
                     "Audio stream failed before producing data",
                     e.to_string(),
                 );
-                inflight.mark_error(extract_error_type_from_response(&err_response));
+                mark_error_response(&mut inflight, &err_response);
                 err_response
             })?;
             let Some(response) = annotated.data else {
@@ -7427,13 +7434,13 @@ async fn audio_speech(
                 "Failed to decode audio stream",
                 e,
             );
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            mark_error_response(&mut inflight, &err_response);
             err_response
         })?;
         if first_chunks.is_empty() {
             let err_response =
                 ErrorMessage::internal_server_error("Audio response did not contain data");
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            mark_error_response(&mut inflight, &err_response);
             return Err(err_response);
         }
 
@@ -7514,7 +7521,7 @@ async fn audio_speech(
         .map_err(|e| {
             let err_response =
                 ErrorMessage::from_anyhow(anyhow::Error::new(e), "Failed to fold audio stream");
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            mark_error_response(&mut inflight, &err_response);
             err_response
         })?;
 
@@ -7537,13 +7544,13 @@ async fn audio_speech(
                 "Failed to decode audio response",
                 e,
             );
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            mark_error_response(&mut inflight, &err_response);
             err_response
         })?;
         if chunks.is_empty() {
             let err_response =
                 ErrorMessage::internal_server_error("Audio response did not contain data");
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            mark_error_response(&mut inflight, &err_response);
             return Err(err_response);
         }
 
@@ -7561,7 +7568,7 @@ async fn audio_speech(
                     "Failed to build audio response",
                     e.to_string(),
                 );
-                inflight.mark_error(extract_error_type_from_response(&err_response));
+                mark_error_response(&mut inflight, &err_response);
                 err_response
             })?;
         inflight.mark_ok();
@@ -8632,6 +8639,7 @@ mod tests {
             details: None,
             context_length: None,
             metric_error_type: None,
+            failure: None,
         })
         .unwrap();
 
@@ -9484,6 +9492,7 @@ mod tests {
         let _interest_guard = crate::test_utils::tracing_interest_guard();
         let mut output = tempfile::tempfile().unwrap();
         let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
             .without_time()
             .with_ansi(false)
             .with_writer(output.try_clone().unwrap())
@@ -9566,9 +9575,8 @@ mod tests {
         assert_eq!(record["fields"]["status"], "200");
     }
 
-    /// Every server-error response logs its cause at the default level:
-    /// capacity rejections at WARN, faults at ERROR, client errors below WARN.
-    /// Only faults log at ERROR, across the cause, access and request lines.
+    /// Capacity rejections log at WARN and cancellations below WARN.
+    /// The completion record owns ERROR for faults.
     #[test]
     fn server_error_responses_log_their_cause() {
         if crate::test_utils::run_isolated(
@@ -9698,19 +9706,20 @@ mod tests {
                 &tracing::Span::none(),
             );
             let metrics = Arc::new(dynamo_metrics::request::Metrics::new());
-            for (request_id, error_type) in [
-                ("overloaded-request", ErrorType::Overload),
-                ("faulted-request", ErrorType::Internal),
+            for (request_id, class) in [
+                ("overloaded-request", ErrorClass::WorkerOverloaded),
+                ("faulted-request", ErrorClass::Internal),
             ] {
-                metrics
-                    .clone()
-                    .create_inflight_guard(
-                        "model",
-                        dynamo_metrics::request::Endpoint::ChatCompletions,
-                        false,
-                        request_id,
-                    )
-                    .mark_error(error_type);
+                let response =
+                    ErrorMessage::from_semantic_error(&DynamoError::builder().class(class).build())
+                        .unwrap();
+                let mut guard = metrics.clone().create_inflight_guard(
+                    "model",
+                    dynamo_metrics::request::Endpoint::ChatCompletions,
+                    false,
+                    request_id,
+                );
+                mark_error_response(&mut guard, &response);
             }
             metrics
                 .clone()
@@ -9748,9 +9757,7 @@ mod tests {
             assert!(queued.contains(field), "{queued}");
         }
 
-        let fault = line("engine fault");
-        assert!(fault.trim_start().starts_with("ERROR"), "{fault}");
-        assert!(fault.contains("status=500"), "{fault}");
+        assert!(!logs.contains("engine fault"), "{logs}");
 
         assert!(!logs.contains("bad sampling parameter"), "{logs}");
 
@@ -9796,6 +9803,14 @@ mod tests {
 
         let overloaded = line("request completed request_id=overloaded-request");
         assert!(overloaded.trim_start().starts_with("WARN"), "{overloaded}");
+        assert!(
+            overloaded.contains("class=CapacityExhausted"),
+            "{overloaded}"
+        );
+        assert!(
+            overloaded.contains("reason=capacity.worker_overloaded"),
+            "{overloaded}"
+        );
         let faulted = line("request completed request_id=faulted-request");
         assert!(faulted.trim_start().starts_with("ERROR"), "{faulted}");
         let generate = line("request completed request_id=generate-pre-stream-overload");
@@ -9806,7 +9821,7 @@ mod tests {
             .lines()
             .filter(|line| line.trim_start().starts_with("ERROR"))
             .collect();
-        assert_eq!(errors, [fault, broken, faulted], "{logs}");
+        assert_eq!(errors, [broken, faulted], "{logs}");
 
         let mut output = tempfile::tempfile().unwrap();
         let subscriber = tracing_subscriber::fmt()
@@ -10177,6 +10192,7 @@ mod tests {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::Overload),
+                failure: None,
             }),
         );
 

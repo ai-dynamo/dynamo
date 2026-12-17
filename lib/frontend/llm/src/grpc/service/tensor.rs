@@ -15,8 +15,8 @@ use crate::grpc::service::{dispatch_error_status, log_fold_error};
 // Re-exported so the old per-module path keeps resolving for outside users.
 pub use crate::grpc::service::grpc_monitor_for_disconnects;
 use crate::http::service::metadata::extract_metadata_from_grpc;
-use crate::http::service::openai::metric_error_type_for_class;
 use dynamo_discovery::types::Annotated;
+use dynamo_metrics::request::{RequestFailure, metric_error_type_for_class};
 
 use super::kserve;
 
@@ -88,9 +88,11 @@ pub(super) async fn tensor_unary_response(
     )
     .await
     .map_err(|e| {
-        inflight_guard.mark_error(metric_error_type_for_class(
-            dynamo_error::DynamoError::from(e.as_ref()).class(),
-        ));
+        let error = dynamo_error::DynamoError::from(e.as_ref());
+        inflight_guard.mark_failure(
+            metric_error_type_for_class(error.class()),
+            RequestFailure::from_error(&error),
+        );
         log_fold_error(e.as_ref());
         dispatch_error_status(e.as_ref(), "Failed to fold completions stream")
     });
@@ -174,9 +176,11 @@ async fn tensor_response_parts(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        inflight_guard.mark_error(metric_error_type_for_class(
-            dynamo_error::DynamoError::from(e.as_ref()).class(),
-        ));
+        let error = dynamo_error::DynamoError::from(e.as_ref());
+        inflight_guard.mark_failure(
+            metric_error_type_for_class(error.class()),
+            RequestFailure::from_error(&error),
+        );
         // Deadline is checked before overload so a chain carrying both markers
         // keeps the deadline outcome. RESOURCE_EXHAUSTED mirrors the HTTP
         // surfaces' 429: the deadline elapsed waiting for capacity, so it is

@@ -57,7 +57,9 @@ use dynamo_frontend_protocols::openai::chat_completions::{
 };
 use dynamo_frontend_protocols::unified::UnifiedRequest;
 use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
-use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType, InflightGuard};
+use dynamo_metrics::request::{
+    CancellationLabels, Endpoint, ErrorType, InflightGuard, RequestFailure, error_log_level,
+};
 use dynamo_model_card::frontend_config::ChatTemplateDefaults;
 use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
 
@@ -255,6 +257,7 @@ struct AnthropicHandlerError {
     anthropic_error_type: &'static str,
     message: String,
     metric_error_type: ErrorType,
+    failure: RequestFailure,
 }
 
 impl AnthropicHandlerError {
@@ -271,6 +274,7 @@ impl AnthropicHandlerError {
             anthropic_error_type,
             message: message.into(),
             metric_error_type,
+            failure: super::openai::local_request_failure(class),
         }
     }
 
@@ -321,12 +325,10 @@ impl AnthropicHandlerError {
                 ErrorClass::Internal
             }
         };
-        if err.log_as_error() {
-            tracing::error!(status = %status.as_u16(), error = %err, details = %details, "Anthropic request failed");
-        } else if matches!(err, SanitizedError::Cancelled) {
-            tracing::debug!(status = %status.as_u16(), error = %err, details = %details, "Anthropic request failed");
-        } else {
+        if error_log_level(class) == tracing::Level::WARN {
             tracing::warn!(status = %status.as_u16(), error = %err, details = %details, "Anthropic request failed");
+        } else {
+            tracing::debug!(status = %status.as_u16(), error = %err, details = %details, "Anthropic request failed");
         }
         Self::new(
             class,
@@ -335,6 +337,13 @@ impl AnthropicHandlerError {
             err.to_string(),
             metric_error_type,
         )
+    }
+
+    fn with_source(mut self, source: &(dyn std::error::Error + 'static)) -> Self {
+        if let Some(error) = find_canonical_error_in_chain(source) {
+            self.failure = RequestFailure::from_error(error);
+        }
+        self
     }
 
     fn into_response(self) -> Response {
@@ -355,8 +364,9 @@ impl AnthropicHandlerError {
             anthropic_error_type,
             message,
             metric_error_type,
+            failure,
         } = self;
-        inflight_guard.mark_error(metric_error_type.clone());
+        inflight_guard.mark_failure(metric_error_type, failure);
         anthropic_error(class, status, anthropic_error_type, &message)
     }
 }
@@ -797,7 +807,10 @@ async fn anthropic_messages(
         // rejection accounting.
         if let Some(error) = dynamo_error::queue_deadline_error(e.as_ref()) {
             dynamo_metrics::request::record_failure(error);
-            inflight_guard.mark_error(dynamo_metrics::request::ErrorType::Cancelled);
+            inflight_guard.mark_failure(
+                dynamo_metrics::request::ErrorType::Cancelled,
+                RequestFailure::from_error(error),
+            );
             return anthropic_error_unrecorded(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
@@ -813,6 +826,7 @@ async fn anthropic_messages(
                 format!("{e:#}"),
                 ErrorType::Overload,
             )
+            .with_source(e.as_ref())
             .into_marked_response(&mut inflight_guard);
         }
         if dynamo_error::request_was_cancelled(e.as_ref()) {
@@ -821,12 +835,16 @@ async fn anthropic_messages(
                 format!("{e:#}"),
                 ErrorType::Cancelled,
             )
+            .with_source(e.as_ref())
             .into_marked_response(&mut inflight_guard);
         }
         if let Some(error) = find_canonical_error_in_chain(e.as_ref())
             && let Some(response) = anthropic_semantic_error(error)
         {
-            inflight_guard.mark_error(super::openai::metric_error_type_for_class(error.class()));
+            inflight_guard.mark_failure(
+                super::openai::metric_error_type_for_class(error.class()),
+                RequestFailure::from_error(error),
+            );
             return response;
         }
         if dynamo_error::request_was_unavailable(e.as_ref()) {
@@ -835,6 +853,7 @@ async fn anthropic_messages(
                 format!("{e:#}"),
                 ErrorType::Unavailable,
             )
+            .with_source(e.as_ref())
             .into_marked_response(&mut inflight_guard);
         }
         AnthropicHandlerError::sanitized(
@@ -842,6 +861,7 @@ async fn anthropic_messages(
             format!("Failed to generate Anthropic completions: {e}"),
             ErrorType::Internal,
         )
+        .with_source(e.as_ref())
         .into_marked_response(&mut inflight_guard)
     })?;
 
@@ -888,9 +908,7 @@ async fn anthropic_messages(
             // response carries rather than letting `into_marked_response`
             // re-derive it from the status.
             super::openai::log_pre_commit_error(&request_id, &error_response);
-            inflight_guard.mark_error(super::openai::extract_error_type_from_response(
-                &error_response,
-            ));
+            super::openai::mark_error_response(&mut inflight_guard, &error_response);
             anthropic_backend_error_response(error_response)
         })?;
 
@@ -1030,9 +1048,7 @@ async fn anthropic_messages(
         let stream_with_check = super::openai::check_for_backend_error(engine_stream, check)
             .await
             .map_err(|error_response| {
-                inflight_guard.mark_error(super::openai::extract_error_type_from_response(
-                    &error_response,
-                ));
+                super::openai::mark_error_response(&mut inflight_guard, &error_response);
                 anthropic_backend_error_response(error_response)
             })?;
 
@@ -1064,7 +1080,7 @@ async fn anthropic_messages(
                     } else {
                         super::openai::metric_error_type_for_class(error.class())
                     };
-                    inflight_guard.mark_error(error_type);
+                    inflight_guard.mark_failure(error_type, RequestFailure::from_error(&error));
                     anthropic_non_streaming_aggregation_error(error)
                 })?;
 
@@ -1440,12 +1456,16 @@ fn anthropic_sanitized_error_with_details_unrecorded(
     details: impl std::fmt::Display,
 ) -> Response {
     let status = err.status();
-    if err.log_as_error() {
-        tracing::error!(status = %status.as_u16(), error = %err, details = %details, "Anthropic request failed");
-    } else if matches!(err, SanitizedError::Cancelled) {
-        tracing::debug!(status = %status.as_u16(), error = %err, details = %details, "Anthropic request failed");
-    } else {
+    let class = match err {
+        SanitizedError::Cancelled => ErrorClass::Cancelled,
+        SanitizedError::Overloaded => ErrorClass::CapacityExhausted,
+        SanitizedError::Unavailable => ErrorClass::Unavailable,
+        SanitizedError::Internal | SanitizedError::PreserveServerError(_) => ErrorClass::Internal,
+    };
+    if error_log_level(class) == tracing::Level::WARN {
         tracing::warn!(status = %status.as_u16(), error = %err, details = %details, "Anthropic request failed");
+    } else {
+        tracing::debug!(status = %status.as_u16(), error = %err, details = %details, "Anthropic request failed");
     }
     (
         status,
@@ -1510,13 +1530,7 @@ fn anthropic_semantic_error(error: &dynamo_runtime::error::DynamoError) -> Optio
     };
 
     dynamo_metrics::request::record_failure(error);
-    if matches!(
-        error.class(),
-        dynamo_runtime::error::ErrorClass::Internal
-            | dynamo_runtime::error::ErrorClass::BackendProtocol
-    ) {
-        tracing::error!(class = %error.class(), reason = %error.reason(), diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str), status = %status.as_u16(), "Semantic request failure");
-    } else if status.is_server_error() {
+    if error_log_level(error.class()) == tracing::Level::WARN {
         tracing::warn!(class = %error.class(), reason = %error.reason(), diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str), status = %status.as_u16(), "Semantic request failure");
     } else {
         tracing::debug!(class = %error.class(), reason = %error.reason(), diagnostic = ?error.diagnostic().map(dynamo_runtime::error::Diagnostic::as_str), status = %status.as_u16(), "Semantic request failure");
@@ -1877,6 +1891,15 @@ mod tests {
                 super::super::openai::extract_error_type_from_response(&response),
                 metric
             );
+            if class == Some(ErrorClass::RateLimited) {
+                assert!(
+                    !response.1.is_overload(),
+                    "rate limit keeps its rendered type"
+                );
+            }
+            if class == Some(ErrorClass::CapacityExhausted) {
+                assert!(response.1.is_overload(), "capacity keeps its rendered type");
+            }
             let response = anthropic_backend_error_response(response);
             assert_eq!(response.status(), status);
             let body = axum::body::to_bytes(response.into_body(), get_body_limit())
