@@ -61,7 +61,11 @@ The migration system handles two distinct failure scenarios:
 
 **Scenario**: The connection is lost or an ongoing request ends with a migratable error.
 
-**Error Pattern**: A migratable stream error is reported before generation completes. For example, when a vLLM decode worker cannot load the KV cache from its prefill worker, it ends the request with a migratable error, so the request is retried. KV, round-robin, random, least-loaded, and device-aware routing exclude that prefill worker on the retry and keep the decode worker eligible. An explicit worker target remains authoritative.
+**Error Pattern**: A migratable stream error is reported before generation completes.
+
+When a decode worker reports a confirmed remote KV load failure, automatic routing excludes the prefill worker that staged the cache. The decode worker remains eligible, and an explicit decode target stays pinned. An explicit prefill target blocks the retry because that target cannot change. Hard session affinity continues to honor a prefill binding while that worker is discoverable.
+
+When vLLM reports an unclassified failure before emitting tokens for a remote-prefill request, Dynamo can retry within the migration budget. Both workers remain eligible because the engine did not identify which worker caused the failure.
 
 **Migration Process**:
 

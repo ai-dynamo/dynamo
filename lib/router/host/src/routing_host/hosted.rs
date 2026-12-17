@@ -14,8 +14,7 @@ pub(crate) fn hosted_request(request: &PreprocessedRequest) -> HostedSelectionRe
 use super::*;
 
 impl RoutingHost {
-    fn migration_allowed_workers(&self, request: &PreprocessedRequest) -> Option<HashSet<u64>> {
-        let excluded = request.migration_state.as_ref()?.excluded_worker_ids();
+    fn prefill_retry_candidates(&self, excluded: &[u64]) -> Option<HashSet<u64>> {
         if excluded.is_empty() {
             return None;
         }
@@ -34,18 +33,13 @@ impl RoutingHost {
         request: &SingleIn<PreprocessedRequest>,
         target_constraint: Option<AffinityTarget>,
         affinity_target: Option<AffinityTarget>,
+        allowed: Option<&HashSet<u64>>,
     ) -> Result<HostedSelection, Error> {
-        let allowed = if target_constraint.is_none() {
-            self.migration_allowed_workers(request.content())
-        } else {
-            None
-        };
+        let allowed = allowed.filter(|_| target_constraint.is_none());
         let preferred_worker = || match affinity_target {
             Some(target) => self.inner.with_selectable_worker_ids(|ids| {
                 (ids.binary_search(&target.worker_id).is_ok()
-                    && allowed
-                        .as_ref()
-                        .is_none_or(|ids| ids.contains(&target.worker_id)))
+                    && allowed.is_none_or(|ids| ids.contains(&target.worker_id)))
                 .then_some(target.worker_id)
             }),
             None => Ok(None),
@@ -75,7 +69,7 @@ impl RoutingHost {
                         &self.inner,
                         picker,
                         request.content(),
-                        allowed.as_ref(),
+                        allowed,
                         target_constraint
                             .map(|target| target.worker_id)
                             .or(preferred_worker),
@@ -98,7 +92,7 @@ impl RoutingHost {
                                 Ok(worker_id)
                             } else {
                                 let filtered;
-                                let ids = if let Some(allowed) = allowed.as_ref() {
+                                let ids = if let Some(allowed) = allowed {
                                     filtered = ids
                                         .iter()
                                         .copied()
@@ -158,18 +152,20 @@ impl RoutingHost {
         let budget = CleanupBudget::default();
         let staged_kv = StagedKv::for_request(request.content());
         check_candidate_policy(request.content(), self.lora.is_some())?;
-        let migration_allowed = explicit
-            .is_none()
-            .then(|| self.migration_allowed_workers(request.content()))
-            .flatten();
-        let eligible = |ids: Vec<u64>| {
-            ids.into_iter()
-                .filter(|id| {
-                    migration_allowed
-                        .as_ref()
-                        .is_none_or(|allowed| allowed.contains(id))
-                })
-                .collect::<Vec<_>>()
+        let excluded = if phase == RequestPhase::Prefill && explicit.is_none() {
+            request
+                .migration_state
+                .as_ref()
+                .map(|state| state.prefill_transfer_excluded_worker_ids())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let eligible = |mut ids: Vec<u64>| {
+            if !excluded.is_empty() {
+                ids.retain(|id| !excluded.contains(id));
+            }
+            ids
         };
         let candidate = self
             .lora
@@ -200,14 +196,6 @@ impl RoutingHost {
                 &|| eligible(self.inner.client.instance_ids_avail()),
             )?;
         }
-        let candidate_fallback = match (candidate_fallback, migration_allowed) {
-            (Some(mut candidates), Some(allowed)) => {
-                candidates.retain(|id| allowed.contains(id));
-                Some(candidates)
-            }
-            (candidates, None) => candidates,
-            (None, allowed) => allowed,
-        };
         let (selection, mut operation) = if let Some(target) = candidate_target {
             (
                 HostedSelection {
@@ -231,9 +219,27 @@ impl RoutingHost {
                     (None, SessionAffinityMode::Soft) => target,
                     _ => None,
                 };
-                ready(self.select_hosted_worker(&request, pinned_target, affinity_target))
+                let allowed = self.prefill_retry_candidates(&excluded);
+                ready(self.select_hosted_worker(
+                    &request,
+                    pinned_target,
+                    affinity_target,
+                    allowed.as_ref(),
+                ))
             })
             .await?
+        };
+        let candidate_fallback = match candidate_fallback {
+            Some(mut candidates) => {
+                if !excluded.is_empty() {
+                    candidates.retain(|id| !excluded.contains(id));
+                }
+                Some(candidates)
+            }
+            None if selection.target_constraint.is_none() => {
+                self.prefill_retry_candidates(&excluded)
+            }
+            None => None,
         };
         let HostedSelection {
             initial_worker,

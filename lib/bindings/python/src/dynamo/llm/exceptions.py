@@ -15,6 +15,7 @@ from dynamo._core import RoutedEngineError as RoutedEngineError
 from dynamo._core import RouterQueueLimitExceeded as RouterQueueLimitExceeded
 from dynamo._core import SelectionServiceError as SelectionServiceError
 from dynamo._core import StreamIncomplete as StreamIncomplete
+from dynamo._core import UnclassifiedDecodeFailure as UnclassifiedDecodeFailure
 from dynamo._core import Unknown as Unknown
 from dynamo._core import WorkerOverloaded as WorkerOverloaded
 from dynamo._core import WorkerUnavailable as WorkerUnavailable

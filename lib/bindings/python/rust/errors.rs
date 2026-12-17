@@ -194,14 +194,18 @@ pub(crate) fn worker_unavailable_to_dynamo(py: Python<'_>, err: &PyErr) -> Optio
     Some(error.build())
 }
 
-// A plain `Disconnected` on the wire, so older frontends still migrate; the retry
-// hint lets the frontend exclude the prefill worker instead of decode.
+// Decode failures stay `Disconnected` on the wire for older frontends.
 pyo3::create_exception!(dynamo._core, KvTransferFailed, Disconnected);
+pyo3::create_exception!(dynamo._core, UnclassifiedDecodeFailure, Disconnected);
 
-pub(crate) fn kv_transfer_failed_to_dynamo(py: Python<'_>, err: &PyErr) -> Option<DynamoError> {
-    if !err.is_instance_of::<KvTransferFailed>(py) {
+pub(crate) fn hinted_disconnect_to_dynamo(py: Python<'_>, err: &PyErr) -> Option<DynamoError> {
+    let hint = if err.is_instance_of::<KvTransferFailed>(py) {
+        RetryHint::KvTransferFailed
+    } else if err.is_instance_of::<UnclassifiedDecodeFailure>(py) {
+        RetryHint::UnclassifiedDecodeFailure
+    } else {
         return None;
-    }
+    };
     let message = err
         .value(py)
         .str()
@@ -211,7 +215,7 @@ pub(crate) fn kv_transfer_failed_to_dynamo(py: Python<'_>, err: &PyErr) -> Optio
         DynamoError::builder()
             .error_type(ErrorClass::Backend(BackendError::Disconnected))
             .message(message)
-            .retry_hint(RetryHint::KvTransferFailed)
+            .retry_hint(hint)
             .build(),
     )
 }
@@ -288,6 +292,10 @@ macro_rules! define_dynamo_exceptions {
             m.add("WorkerUnavailable", m.py().get_type::<WorkerUnavailable>())?;
             m.add("WorkerDraining", m.py().get_type::<WorkerDraining>())?;
             m.add("KvTransferFailed", m.py().get_type::<KvTransferFailed>())?;
+            m.add(
+                "UnclassifiedDecodeFailure",
+                m.py().get_type::<UnclassifiedDecodeFailure>(),
+            )?;
             m.add("RoutedEngineError", m.py().get_type::<RoutedEngineError>())?;
             $(
                 m.add(stringify!($name), m.py().get_type::<$name>())?;

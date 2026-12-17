@@ -1184,10 +1184,20 @@ async fn builtin_hard_affinity_ignores_overload_while_soft_affinity_falls_back()
     let request = Context::new(request());
 
     let hard = host
-        .select_hosted_worker(&request, Some(AffinityTarget::worker(worker_id)), None)
+        .select_hosted_worker(
+            &request,
+            Some(AffinityTarget::worker(worker_id)),
+            None,
+            None,
+        )
         .unwrap();
     let soft = host
-        .select_hosted_worker(&request, None, Some(AffinityTarget::worker(worker_id)))
+        .select_hosted_worker(
+            &request,
+            None,
+            Some(AffinityTarget::worker(worker_id)),
+            None,
+        )
         .unwrap();
 
     assert_eq!(hard.initial_worker, worker_id);
@@ -1986,10 +1996,19 @@ async fn kv_transfer_failure_excludes_the_handoff_prefill_worker() {
         .error_type(ErrorType::Backend(BackendError::Disconnected))
         .message("decode worker disconnected")
         .build();
+    let unclassified = DynamoError::builder()
+        .error_type(ErrorType::Backend(BackendError::Disconnected))
+        .retry_hint(RetryHint::UnclassifiedDecodeFailure)
+        .build();
 
-    for (error, expected_excluded) in [
-        (kv_transfer_failed, PREFILL_WORKER),
-        (disconnected, DECODE_WORKER),
+    for (error, expected_prefill, expected_excluded) in [
+        (
+            kv_transfer_failed,
+            vec![PREFILL_WORKER],
+            vec![PREFILL_WORKER],
+        ),
+        (disconnected, vec![], vec![DECODE_WORKER]),
+        (unclassified, vec![], vec![]),
     ] {
         let mut decode_input = request();
         decode_input.routing_mut().prefill_worker_id = Some(PREFILL_WORKER);
@@ -2029,9 +2048,10 @@ async fn kv_transfer_failure_excludes_the_handoff_prefill_worker() {
         let monitored = monitor_response_stream(source, decode_request.context().clone(), guard);
         tokio::pin!(monitored);
         assert!(monitored.next().await.unwrap().error.is_some());
+        assert_eq!(migration_state.excluded_worker_ids(), expected_excluded);
         assert_eq!(
-            migration_state.excluded_worker_ids(),
-            vec![expected_excluded]
+            migration_state.prefill_transfer_excluded_worker_ids(),
+            expected_prefill
         );
     }
 
@@ -2078,7 +2098,7 @@ async fn builtin_prefill_retry_skips_failed_workers() {
                 request_plane_codec: None,
             })
             .collect::<Vec<_>>();
-        let (_source_tx, source_rx) = watch::channel(instances);
+        let (source_tx, source_rx) = watch::channel(instances);
         client.instance_source = Arc::new(source_rx);
         client.override_discovered_instances(vec![101, 202]);
         client.override_instance_avail(vec![101, 202]);
@@ -2091,15 +2111,11 @@ async fn builtin_prefill_retry_skips_failed_workers() {
             .await
             .unwrap();
         let migration = MigrationState::default();
-        migration.record_failure(
-            101,
-            Some(
-                DynamoError::builder()
-                    .error_type(ErrorType::Backend(BackendError::Disconnected))
-                    .retry_hint(RetryHint::KvTransferFailed)
-                    .build(),
-            ),
-        );
+        let transfer_error = DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::Disconnected))
+            .retry_hint(RetryHint::KvTransferFailed)
+            .build();
+        migration.record_prefill_transfer_failure(101, transfer_error.clone());
         for _ in 0..4 {
             let mut input = request();
             input.migration_state = Some(migration.clone());
@@ -2117,6 +2133,35 @@ async fn builtin_prefill_retry_skips_failed_workers() {
         assert_eq!(dispatch.worker_ids.lock().unwrap().as_slice(), &[202; 4]);
         assert_eq!(host.inner.occupancy_for_test(202), 0);
         migration.record_failure(202, None);
+        let mut retry = request();
+        retry.migration_state = Some(migration.clone());
+        let PrefillDispatch {
+            metadata: target,
+            mut stream,
+            ..
+        } = host
+            .select_and_dispatch_prefill(Context::new(retry), |_, target| Ok(target))
+            .await
+            .unwrap();
+        assert_eq!(target.worker_id, 202, "ordinary disconnect preserves retry");
+        while stream.next().await.is_some() {}
+
+        if mode == RouterMode::RoundRobin {
+            let original = source_tx.borrow().clone();
+            source_tx.send_modify(|instances| instances.retain(|instance| instance.id() == 101));
+            let mut stale = request();
+            stale.migration_state = Some(migration.clone());
+            let dispatched_before = dispatch.worker_ids.lock().unwrap().len();
+            assert!(
+                host.select_and_dispatch_prefill(Context::new(stale), |_, target| Ok(target))
+                    .await
+                    .is_err(),
+                "a vanished transport must not fall back to the failed prefill worker"
+            );
+            assert_eq!(dispatch.worker_ids.lock().unwrap().len(), dispatched_before);
+            source_tx.send_replace(original);
+        }
+        migration.record_prefill_transfer_failure(202, transfer_error);
         let mut exhausted = request();
         exhausted.migration_state = Some(migration.clone());
         assert!(

@@ -42,7 +42,7 @@ use pythonize::{depythonize, pythonize};
 use crate::ModelInput;
 use crate::context::Context as PyContext;
 use crate::errors::{
-    http_like_error_to_dynamo, kv_transfer_failed_to_dynamo, py_exception_to_backend_error,
+    hinted_disconnect_to_dynamo, http_like_error_to_dynamo, py_exception_to_backend_error,
 };
 use crate::llm::kv::KvEventPublisher as PyKvEventPublisher;
 use crate::llm::preprocessor::{MediaDecoder, MediaFetcher};
@@ -1707,7 +1707,7 @@ where
 fn py_err_to_dynamo(err: PyErr) -> DynamoError {
     Python::attach(|py| {
         // Before the backend mapping, which would match its `Disconnected` base.
-        if let Some(error) = kv_transfer_failed_to_dynamo(py, &err) {
+        if let Some(error) = hinted_disconnect_to_dynamo(py, &err) {
             return error;
         }
         if let Some((backend, message)) = py_exception_to_backend_error(py, &err) {

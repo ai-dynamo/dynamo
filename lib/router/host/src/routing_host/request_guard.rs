@@ -850,19 +850,16 @@ impl RequestGuard {
         let Some(state) = self.migration_state.as_ref() else {
             return;
         };
-        // A failed KV load is the prefill worker's fault: exclude it so the retry
-        // is prefilled elsewhere, and keep this healthy decode worker eligible.
-        let worker_id = match self.handoff_prefill_worker_id {
-            Some(prefill_worker_id)
-                if error.as_ref().is_some_and(|error| {
-                    error.retry_hint() == Some(RetryHint::KvTransferFailed)
-                }) =>
+        match (self.handoff_prefill_worker_id, error) {
+            (Some(worker_id), Some(error))
+                if error.retry_hint() == Some(RetryHint::KvTransferFailed) =>
             {
-                prefill_worker_id
+                state.record_prefill_transfer_failure(worker_id, error);
             }
-            _ => self.cleanup.worker_id(),
-        };
-        state.record_failure(worker_id, error);
+            (_, Some(error))
+                if error.retry_hint() == Some(RetryHint::UnclassifiedDecodeFailure) => {}
+            (_, error) => state.record_failure(self.cleanup.worker_id(), error),
+        }
     }
 
     pub(super) fn request_metrics(&self) -> &RouterRequestMetrics {

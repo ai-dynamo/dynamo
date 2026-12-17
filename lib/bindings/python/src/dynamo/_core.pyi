@@ -3534,6 +3534,14 @@ class KvTransferFailed(Disconnected):
 
     ...
 
+class UnclassifiedDecodeFailure(Disconnected):
+    """Decode failed before output while loading remote KV was still possible.
+
+    Request migration keeps both workers eligible for the retry.
+    """
+
+    ...
+
 class ConnectionTimeout(DynamoException):
     """A connection or request timed out."""
 

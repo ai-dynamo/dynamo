@@ -64,15 +64,16 @@ fn cancelled(state: &ResponseState) -> LLMEngineOutput {
     ))
 }
 
-fn generate_stream_error(status: tonic::Status, has_prefill_handoff: bool) -> DynamoError {
-    if has_prefill_handoff
+fn generate_stream_error(status: tonic::Status, awaiting_remote_prefill: bool) -> DynamoError {
+    // vLLM uses this same status for KV-load and other internal finish errors.
+    if awaiting_remote_prefill
         && status.code() == tonic::Code::Internal
         && status.message() == "engine failed during generation"
     {
         return DynamoError::builder()
             .error_type(ErrorType::Backend(BackendError::Disconnected))
             .message("GenerateStream: engine failed during generation (Internal)")
-            .retry_hint(RetryHint::KvTransferFailed)
+            .retry_hint(RetryHint::UnclassifiedDecodeFailure)
             .build();
     }
     client::stream_status_to_dynamo("GenerateStream", status)
@@ -898,7 +899,14 @@ impl LLMEngine for VllmEngine {
         }
         let mut state = ResponseState::new(&request, self.mode);
         let data_parallel_rank = data_parallel_rank(&request, self.mode);
-        let has_prefill_handoff = self.mode.is_decode() && request.prefill_result.is_some();
+        let has_remote_prefill = self.mode.is_decode()
+            && request.prefill_result.as_ref().is_some_and(|prefill| {
+                prefill
+                    .disaggregated_params
+                    .get("do_remote_prefill")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            });
         let mut proto_request = build_generate_request(
             request,
             request_id,
@@ -1032,7 +1040,10 @@ impl LLMEngine for VllmEngine {
                         break;
                     }
                     Err(status) => {
-                        yield Err(generate_stream_error(status, has_prefill_handoff));
+                        yield Err(generate_stream_error(
+                            status,
+                            has_remote_prefill && !first_token_observed,
+                        ));
                         break;
                     }
                 }
@@ -1586,8 +1597,8 @@ mod tests {
     use dynamo_model_card::local_model::runtime_config::{StructuralTagConfig, StructuralTagScope};
 
     #[test]
-    fn engine_failure_migrates_only_with_a_prefill_handoff() {
-        for (has_prefill_handoff, code, message, migrates) in [
+    fn ambiguous_engine_failure_can_retry_without_assigning_blame() {
+        for (awaiting_remote_prefill, code, message, migrates) in [
             (
                 true,
                 tonic::Code::Internal,
@@ -1615,10 +1626,10 @@ mod tests {
         ] {
             let status = tonic::Status::new(code, message);
             let expected = client::stream_status_to_dynamo("GenerateStream", status.clone());
-            let error = generate_stream_error(status, has_prefill_handoff);
+            let error = generate_stream_error(status, awaiting_remote_prefill);
             assert_eq!(
                 error.retry_hint(),
-                migrates.then_some(RetryHint::KvTransferFailed)
+                migrates.then_some(RetryHint::UnclassifiedDecodeFailure)
             );
             if migrates {
                 assert_eq!(
