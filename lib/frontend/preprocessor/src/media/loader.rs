@@ -2036,6 +2036,105 @@ mod tests_non_nixl {
         assert_eq!(fetcher.fetch(&data_url).await.unwrap(), b"test");
     }
 
+    /// The Python workers check the media URLs that the frontend passes on
+    /// (`components/src/dynamo/common/http/url_validator.py`). Their
+    /// blocklists copy the ones of `dynamo-multimodal`, so that the frontend
+    /// and the workers refuse the same destinations.
+    ///
+    /// The crate does not export its lists, so this compares verdicts, in
+    /// both directions: the crate must block a probe if and only if the
+    /// Python lists do. The probes are the Python entries and their near
+    /// misses, and the first address of every /16. A range or a name that
+    /// only the crate blocks is found only when a probe is in it.
+    #[test]
+    fn test_python_worker_blocklists_agree_with_the_crate() {
+        use dynamo_multimodal::fetch::is_blocked_ip;
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        /// The string literals of the Python assignment to `name`.
+        fn python_strings<'a>(source: &'a str, name: &str) -> Vec<&'a str> {
+            let start = source
+                .find(&format!("\n{name}:"))
+                .unwrap_or_else(|| panic!("{name} is not assigned in url_validator.py"));
+            let block = &source[start..];
+            let block = &block[..block.find("\n)\n").expect("the assignment ends")];
+            let strings: Vec<&str> = block.split('"').skip(1).step_by(2).collect();
+            assert!(!strings.is_empty(), "{name} holds no string literal");
+            strings
+        }
+
+        /// The address before (`step` -1) or after (`step` 1) `ip`, if any.
+        fn next_to(ip: IpAddr, step: i8) -> Option<IpAddr> {
+            Some(match ip {
+                IpAddr::V4(ip) => {
+                    Ipv4Addr::from(u32::from(ip).checked_add_signed(step.into())?).into()
+                }
+                IpAddr::V6(ip) => {
+                    Ipv6Addr::from(u128::from(ip).checked_add_signed(step.into())?).into()
+                }
+            })
+        }
+
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../components/src/dynamo/common/http/url_validator.py"
+        );
+        let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+
+        let networks: Vec<ipnet::IpNet> = python_strings(&source, "_BLOCKED_IP_NETWORKS")
+            .into_iter()
+            .map(|network| network.parse().expect(network))
+            .collect();
+        let mut addresses = Vec::new();
+        for network in &networks {
+            // Both ends of the network, and the address on either side of it.
+            let (first, last) = (network.network(), network.broadcast());
+            addresses.extend([first, last]);
+            addresses.extend(next_to(first, -1));
+            addresses.extend(next_to(last, 1));
+        }
+        for high in 0..=u16::MAX {
+            addresses.push(Ipv4Addr::from(u32::from(high) << 16).into());
+            addresses.push(Ipv6Addr::from(u128::from(high) << 112).into());
+        }
+        for ip in addresses {
+            let python_blocks = networks.iter().any(|network| network.contains(&ip));
+            assert_eq!(is_blocked_ip(&ip), python_blocks, "{ip}");
+        }
+
+        let hosts = python_strings(&source, "_BLOCKED_HOSTS");
+        let suffixes = python_strings(&source, "_BLOCKED_HOST_SUFFIXES");
+        let mut names = Vec::new();
+        for host in &hosts {
+            names.extend([
+                host.to_string(),
+                format!("x{host}"),
+                format!("{host}x"),
+                format!("{host}.example.com"),
+            ]);
+        }
+        for suffix in &suffixes {
+            // `.local` gives `x.local`, `local`, `xlocal`, `local.example.com`.
+            let label = &suffix[1..];
+            names.extend([
+                format!("x{suffix}"),
+                label.to_string(),
+                format!("x{label}"),
+                format!("{label}.example.com"),
+            ]);
+        }
+        let policy = MediaFetcher::default();
+        for name in names {
+            let python_blocks = hosts.contains(&name.as_str())
+                || suffixes.iter().any(|suffix| name.ends_with(*suffix));
+            let refusal = check_media_url(&policy, &parse(&format!("https://{name}/image.png")));
+            if let Err(error) = &refusal {
+                assert!(is_policy_rejection(error), "{name}: {error:#}");
+            }
+            assert_eq!(refusal.is_err(), python_blocks, "{name}");
+        }
+    }
+
     /// The address ranges that `dynamo-multimodal` blocks and the former
     /// in-house list did not.
     #[test]
