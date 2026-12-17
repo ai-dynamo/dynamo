@@ -228,7 +228,7 @@ fn kv_router_config_from_lookup(
                     ""
                 };
                 tracing::warn!(
-                    "{key} is deprecated and will be removed in a future release. The default two-tier policy does not apply it{exception}; select dynamo-linear-cost-fn or kvcr and set {replacement} in DYN_ROUTER_POLICY_CONFIG."
+                    "{key} is deprecated and will be removed in a future release. The default two-tier policy does not apply it{exception}; select dynamo-linear-cost-fn and set {replacement} in DYN_ROUTER_POLICY_CONFIG."
                 );
             }
             Some((replacement, false)) => {
