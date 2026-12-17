@@ -435,15 +435,16 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     uv build --wheel --out-dir /opt/dynamo/dist && \
     cd /opt/dynamo/lib/bindings/python && \
     if [ "$ENABLE_MEDIA_FFMPEG" = "true" ]; then \
-    # Skip maturin's built-in repair: it would graft the in-tree libav* into the
-    # wheel, which the codec gate rejects. Repair with those sonames excluded so
-    # they stay external and resolve to the image's /usr/local/lib copies. This
-    # media-enabled wheel is intentionally image-only and non-self-contained.
+    # The wheel with frontend video decoding. It links no video library: the
+    # decoder loads libvpx at run time, so the wheel needs a libvpx.so.9 (or .8,
+    # .7) on the host and fails video requests without one.
     #
-    # The exclusions name the _dynamo-suffixed sonames, because that is what the
-    # wheel's DT_NEEDED entries carry. auditwheel globs these against the soname
-    # and 'libavcodec.so.*' does not match 'libavcodec_dynamo.so.62', so leaving
-    # them unsuffixed silently re-enables the grafting this exists to prevent.
+    # This branch still skips maturin's built-in repair and runs auditwheel
+    # itself. That was needed while the wheel linked the in-tree libav*, which
+    # had to be excluded from the repair. The exclusions are gone with the
+    # linkage. The branch could now use the plain maturin command below; it does
+    # not yet, because that would change how the xpu and cpu wheels get their
+    # platform tag, which only this branch builds.
 {% if device == "xpu" %}        ARCH_ALT=x86_64 && \
     MANYLINUX_POLICY=manylinux_2_39_x86_64 && \
 {% else %}
@@ -456,13 +457,6 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
 {% endif %}
         maturin build --release --features "media-ffmpeg,kv-indexer,slot-tracker,select-service,mm-routing,ais-forward-pass,request-trace-s3,nvtx" --auditwheel skip --out target/wheels && \
         auditwheel repair \
-            --exclude 'libavcodec_dynamo.so.*' \
-            --exclude 'libavdevice_dynamo.so.*' \
-            --exclude 'libavfilter_dynamo.so.*' \
-            --exclude 'libavformat_dynamo.so.*' \
-            --exclude 'libavutil_dynamo.so.*' \
-            --exclude 'libswresample_dynamo.so.*' \
-            --exclude 'libswscale_dynamo.so.*' \
             --plat ${MANYLINUX_POLICY} \
             --wheel-dir /opt/dynamo/dist \
             target/wheels/ai_dynamo_runtime-*.whl; \
