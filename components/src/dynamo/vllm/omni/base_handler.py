@@ -77,9 +77,7 @@ class BaseOmniHandler(BaseWorkerHandler[Dict[str, Any], Dict[str, Any]]):
         self._lora_state = LoRAState()
         self._paused = False
         self._pause_lock = asyncio.Lock()
-        # Properties loaded_loras, _lora_load_locks, _lora_load_locks_guard are now
-        # available through LoRAState. No direct assignment needed since properties
-        # are backed by _lora_state after initialization.
+        # loaded_loras and the per-adapter locks live on _lora_state.
         self._lora_capacity = self._resolve_lora_capacity(config)
         self._advertised_gpu_lora_capacity = self._resolve_advertised_gpu_lora_capacity(
             config
