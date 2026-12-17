@@ -82,8 +82,8 @@ pub(crate) fn build_request(request: PrefillRequest) -> Result<pb::GenerateReque
             seed: request.seed,
         }),
         decoding: Some(pb::DecodingParameters {
-            presence_penalty: request.presence_penalty.unwrap_or(0.0),
-            repetition_penalty: request.repetition_penalty.unwrap_or(1.0),
+            presence_penalty: Some(request.presence_penalty.unwrap_or(0.0)),
+            repetition_penalty: Some(request.repetition_penalty.unwrap_or(1.0)),
             ..Default::default()
         }),
         stopping: Some(pb::StoppingCriteria {
@@ -101,7 +101,11 @@ pub(crate) fn build_request(request: PrefillRequest) -> Result<pb::GenerateReque
                 .cache_salt
                 .map(|salt| format!("{DYNAMO_CACHE_SALT_PREFIX}{salt}"))
                 .unwrap_or_default(),
-            kv_transfer_params: Some(kv_transfer_params),
+            kv_transfer_params_encoding: Some(
+                pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(
+                    kv_transfer_params,
+                ),
+            ),
             ..Default::default()
         }),
         ..Default::default()
