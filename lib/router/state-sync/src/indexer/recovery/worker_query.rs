@@ -922,7 +922,7 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
         // NOTE: KV RECOVERY CONTRACT: The server selects the response. Events updates the
         // existing index; only a successful TreeDump replaces the rank. Do not move a reset
         // ahead of this decision. See retained_gap_replays_without_reset and
-        // expired_gap_uses_server_selected_snapshot.
+        // expired_gap_uses_server_selected_snapshot in worker_query/tests.rs.
         let applicable = matches!(
             result,
             Ok(WorkerKvQueryResponse::Events { .. }
