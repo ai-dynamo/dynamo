@@ -316,10 +316,8 @@ impl Model {
             .any(|worker_set| worker_set.is_prefill_set())
     }
 
-    /// The model types some WorkerSet has an engine for, from one load of the
-    /// WorkerSets. A type is set exactly when its `has_*_engine` check is true. This
-    /// is the one table from [`ModelType`] to engines: the catalog's per-type and
-    /// all-types questions both read it.
+    /// HTTP routes require their typed engine. Realtime can also use native
+    /// WebSocket frames without implementing Dynamo's realtime event schema.
     pub(crate) fn engine_model_types(&self) -> ModelType {
         let mut types = ModelType::empty();
         for worker_set in self.worker_sets.load().values() {
@@ -335,7 +333,7 @@ impl Model {
                 ),
                 (worker_set.has_videos_engine(), ModelType::Videos),
                 (worker_set.has_tensor_engine(), ModelType::TensorBased),
-                (worker_set.has_realtime_engine(), ModelType::Realtime),
+                (worker_set.supports_realtime(), ModelType::Realtime),
                 (worker_set.has_action_engine(), ModelType::Actions),
                 (worker_set.has_classify_engine(), ModelType::Classify),
                 (worker_set.has_pooling_engine(), ModelType::Pooling),
@@ -818,9 +816,19 @@ impl Model {
             .ok_or_else(|| self.engine_error(self.has_tensor_engine()))
     }
 
-    pub(crate) fn get_action_engine(&self) -> Result<FrameStreamEngine, ModelManagerError> {
-        self.select_worker_set_with(|ws| ws.action_engine.clone())
-            .ok_or_else(|| self.engine_error(self.has_action_engine()))
+    pub fn has_frame_engine(&self, operation: ModelType) -> bool {
+        self.worker_sets
+            .load()
+            .values()
+            .any(|ws| ws.frame_engine_for(operation).is_some())
+    }
+
+    pub(crate) fn get_frame_engine(
+        &self,
+        operation: ModelType,
+    ) -> Result<FrameStreamEngine, ModelManagerError> {
+        self.select_worker_set_with(|ws| ws.frame_engine_for(operation).cloned())
+            .ok_or_else(|| self.engine_error(self.has_frame_engine(operation)))
     }
 
     pub fn get_realtime_engine(&self) -> Result<RealtimeBidirectionalEngine, ModelManagerError> {

@@ -14,7 +14,7 @@ use dynamo_backend_common::direct::{
     DirectDispatch, DirectEngineFactory, DirectEngineOptions, DirectEngineSpec,
     instance_id_for_url, serve_direct_engines_with_shutdown_drain,
 };
-use dynamo_backend_common::experimental::frames::{Frame, FrameEngine, FrameResponse};
+use dynamo_backend_common::experimental::frames::{Frame, FrameEngine, FrameResponse, ModelType};
 use dynamo_backend_common::plugins::host::{self, EnginePluginRegistryHostExt};
 use dynamo_backend_common::plugins::{
     EngineBuild, EngineFactory, EngineHost, EngineParameters, EnginePluginRegistry, EngineTarget,
@@ -630,10 +630,14 @@ async fn kv_routing_scores_published_blocks_and_reaches_engines_without_publishe
     assert_eq!(frontend.states[B].cached_tokens.load(Ordering::SeqCst), 0);
 }
 
-struct EchoFrames;
+struct EchoFrames(ModelType);
 
 #[async_trait]
 impl FrameEngine for EchoFrames {
+    fn model_type(&self) -> ModelType {
+        self.0
+    }
+
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
         Ok(EngineConfig {
             model: "policy".to_string(),
@@ -663,6 +667,10 @@ struct RefusingPolicy {
 
 #[async_trait]
 impl FrameEngine for RefusingPolicy {
+    fn model_type(&self) -> ModelType {
+        ModelType::Actions
+    }
+
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
         Ok(EngineConfig {
             model: "policy".to_string(),
@@ -764,9 +772,45 @@ async fn open_policy_session(
 }
 
 #[tokio::test]
+async fn a_frame_replica_only_serves_its_advertised_operations() {
+    let (drt, manager) = watch_frame_engines("direct-speech", &[A], |_| {
+        Arc::new(EchoFrames(ModelType::Transcriptions | ModelType::Realtime))
+    })
+    .await;
+    let model = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(model) = manager.get_committed_model("policy") {
+                break model;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the speech replica must register");
+    // A generic frame router cannot service the typed transcription handler.
+    assert_eq!(manager.served_model_types(), ModelType::Realtime);
+    assert!(manager.has_models_of_type(ModelType::Chat | ModelType::Realtime));
+    assert!(!manager.has_models_of_type(ModelType::Actions));
+    assert!(!model.has_transcriptions_engine());
+    assert!(!model.has_realtime_engine());
+    assert!(model.has_frame_engine(ModelType::Transcriptions));
+    assert!(model.has_frame_engine(ModelType::Realtime));
+    assert!(!model.has_frame_engine(ModelType::Actions));
+    assert!(matches!(
+        manager.select_action_engine(None),
+        Err(ModelManagerError::NoModelRegistered)
+    ));
+    assert!(model.get_transcriptions_engine().is_err());
+    assert!(model.get_realtime_engine().is_err());
+    drt.shutdown();
+}
+
+#[tokio::test]
 async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
-    let (drt, manager) =
-        watch_frame_engines("direct-action-policy", &[A], |_| Arc::new(EchoFrames)).await;
+    let (drt, manager) = watch_frame_engines("direct-action-policy", &[A], |_| {
+        Arc::new(EchoFrames(ModelType::Actions))
+    })
+    .await;
 
     let frames = vec![Frame::binary(vec![0xc1, 0xff]), Frame::text("observation")];
     // The policy's card and its endpoint instance reach the catalog and the router
@@ -815,7 +859,7 @@ async fn an_openpi_client_reaches_a_hosted_policy_through_the_route() {
         "direct-openpi-route",
         &[A],
         RouterConfig::default(),
-        |_| Arc::new(EchoFrames),
+        |_| Arc::new(EchoFrames(ModelType::Actions)),
     )
     .await;
     let shutdown = CancellationToken::new();
@@ -868,7 +912,7 @@ async fn sessions_sent_to_a_refusing_policy(
                 sessions: counter.clone(),
             })
         } else {
-            Arc::new(EchoFrames)
+            Arc::new(EchoFrames(ModelType::Actions))
         }
     })
     .await;
@@ -965,6 +1009,10 @@ struct NamedEchoPolicy {
 
 #[async_trait]
 impl FrameEngine for NamedEchoPolicy {
+    fn model_type(&self) -> ModelType {
+        ModelType::Actions
+    }
+
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
         Ok(EngineConfig {
             model: "policy".to_string(),
