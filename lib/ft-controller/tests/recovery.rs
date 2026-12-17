@@ -1784,6 +1784,45 @@ async fn a_pause_answered_with_429_is_sent_again_and_pauses_stay_on() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pause_answered_with_503_is_not_sent_again_and_the_rank_is_woken() {
+    // Something in front of rank 3 answers its pause with HTTP 503. Such a
+    // pause may still be on its way and arrive after the round, and vLLM
+    // would then stop the recovered engine; a second pause could only add
+    // to that. So rank 3 gets wakes, not another pause.
+    let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, Timing::default()).await;
+    fake.expect_pauses();
+    for rank in [0, 1, 3] {
+        fake.set_idle(rank, true);
+    }
+    fake.answer_next_pause_with(3, 503);
+    let state = tempfile::tempdir().unwrap();
+    let mut controller = Running::start_patient(
+        &fake,
+        pause_settings("w-503", true),
+        file_store(state.path(), "w-503"),
+    );
+    controller.formed().await;
+
+    fake.engine_dies(2);
+    let (rounds, _) = controller.recovered().await;
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0].removed, [2]);
+    assert_eq!(order_ranks(&fake, &rounds[0].request_id), [0, 1, 3]);
+    let lost = fake.pauses_of(3);
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert!(!lost[0].took && !lost[0].refused, "{lost:?}");
+    assert!(fake.wakes_of(3) > 0, "rank 3 was not woken");
+    for rank in [0, 1] {
+        let pauses = fake.pauses_of(rank);
+        assert_eq!(pauses.len(), 1, "rank {rank}: {pauses:?}");
+        assert!(pauses[0].took, "rank {rank}: {pauses:?}");
+        assert_eq!(fake.wakes_of(rank), 0, "rank {rank} was woken");
+    }
+    assert_clean(&fake);
+    assert_eq!(controller.stop().await, Outcome::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pause_that_shows_only_after_a_poll_is_not_sent_again() {
     // vLLM main answers a pause with 202 before it handles it, so a status
     // poll can still show the rank `healthy` after that answer. Here every

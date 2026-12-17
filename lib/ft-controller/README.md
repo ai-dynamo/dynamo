@@ -326,7 +326,25 @@ on GPUs: only the fake front end of the tests drives it.
   202. A rank still `healthy` `--wake-after` after a pause's answer gets
   another one on the next poll, at most 3 per incident; after the third, it
   is woken as usual. With the defaults (a poll every 500 ms) that is pauses
-  at about 0 s, 2.5 s and 5 s, then wakes from about 7.5 s.
+  at about 0 s, 2.5 s and 5 s, then wakes from about 7.5 s. Only a pause
+  that got an answer (a 202, or a 4xx such as a gateway's 429) is followed
+  by another one. After a pause that got no answer (a timeout, a dropped
+  connection or a 5xx), the rank gets no further pause in this incident,
+  only wakes: see the next point.
+- **A late pause stops a recovered engine (a vLLM gap).** vLLM's `pause`
+  checks neither the request id nor whether the engine has recovered since
+  the pause was sent: a `healthy` engine takes any pause it gets
+  (`engine_core_sentinel.py`). A pause that got no answer may still be on
+  its way, for example held by a gateway in front of the rank. If it
+  arrives after the round has recovered the engine, the engine stops, and
+  by default aborts its requests: a new incident with nothing wrong. The
+  controller cannot call a pause back, so it limits its own share: it
+  never sends a second pause after one that got no answer, and it reaches
+  each rank directly, with no proxy and no redirects (see vLLM
+  prerequisites). It still needs nothing between it and a rank that holds
+  a request and sends it on later. The real fix belongs in vLLM: a pause
+  should carry a recovery epoch, and an engine should refuse a pause from
+  before its last recovery.
 - **A refusal turns pauses off.** A front end without #65200 answers 400
   `Invalid instruction: 'pause'.`. After the first HTTP 400 answer to a
   pause, whatever its body, the controller sends no pause to any rank for
