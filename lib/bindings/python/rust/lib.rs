@@ -548,20 +548,27 @@ pub(crate) fn router_plugins(config: &KvRouterConfig) -> anyhow::Result<RouterPl
 
     #[cfg(not(feature = "custom-policy"))]
     {
-        if config.request_classifier_config()?.is_some() {
-            anyhow::bail!(
-                "request_classifier is configured, but no router plugin catalog is installed; rebuild with --features custom-policy"
-            );
-        }
-        // Without the catalog the registry still links the default, the linear policy and the
-        // routing modes. It rejects any other configured policy and lists the linked ones.
-        Ok(dynamo_router_host::plugins::router_plugin_registry().resolve_plugins(config)?)
+        router_plugins_without_catalog(config)
     }
 }
 
+/// What a build without the policy catalog resolves. The registry every host links still holds
+/// the default, the linear policy and the routing modes. It rejects any other configured policy
+/// and lists the linked ones. Tests compile this in every build, so CI runs this branch.
+#[cfg(any(test, not(feature = "custom-policy")))]
+fn router_plugins_without_catalog(config: &KvRouterConfig) -> anyhow::Result<RouterPlugins> {
+    if config.request_classifier_config()?.is_some() {
+        anyhow::bail!(
+            "request_classifier is configured, but no router plugin catalog is installed; rebuild with --features custom-policy"
+        );
+    }
+    Ok(dynamo_router_host::plugins::router_plugin_registry().resolve_plugins(config)?)
+}
+
 /// A build without the policy catalog can still select the linear policy, and it rejects a
-/// policy that only the catalog links.
-#[cfg(all(test, not(feature = "custom-policy")))]
+/// policy that only the catalog links. No test installs the catalog, so the registry here is
+/// the one a catalog-free build resolves against.
+#[cfg(test)]
 #[test]
 fn build_without_the_catalog_selects_the_linear_policy() {
     let select = |policy: &str| {
@@ -578,7 +585,7 @@ fn build_without_the_catalog_selects_the_linear_policy() {
             router_policy_config: Some(path.display().to_string()),
             ..Default::default()
         };
-        let plugins = router_plugins(&config);
+        let plugins = router_plugins_without_catalog(&config);
         std::fs::remove_file(&path).unwrap();
         plugins
     };
