@@ -508,7 +508,7 @@ impl DmmNemotronVideo {
             &[NemotronVlVideo {
                 width: input.width,
                 height: input.height,
-                frame_indices: &input.frame_indices()?,
+                frame_indices: input.frame_indices()?,
                 fps: input.source_fps,
             }],
             &TokenizerText(self.tokenizer.as_ref()),
@@ -1652,13 +1652,13 @@ pub(crate) mod tests {
     }
 
     fn frames(frame_count: usize, width: u32, height: u32) -> Vec<TokenIdType> {
-        let timestamps: Vec<_> = (0..frame_count).map(|frame| frame as f64 / 30.0).collect();
+        let frame_indices: Vec<u64> = (0..frame_count as u64).collect();
         let input = VideoRoutingInput {
             frame_count,
             width,
             height,
             source_fps: 30.0,
-            sampled_timestamps: &timestamps,
+            frame_indices: &frame_indices,
         };
         video_spec(0.0)
             .unwrap()
@@ -1684,7 +1684,7 @@ pub(crate) mod tests {
             width: 512,
             height: 512,
             source_fps: 30.0,
-            sampled_timestamps: &[0.0, 1.0 / 30.0, 2.0 / 30.0],
+            frame_indices: &[0, 1, 2],
         };
         let replacement = video_spec(0.5).unwrap().build_replacement(&input).unwrap();
 
