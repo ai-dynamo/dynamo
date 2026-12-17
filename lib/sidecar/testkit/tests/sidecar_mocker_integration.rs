@@ -643,13 +643,11 @@ async fn message_size_limit<F: SidecarFixture>() {
         )
         .await;
         if max_message_size.is_some() {
-            // Tonic resets the stream when a request fails to encode, so the
-            // error reads as a broken stream rather than naming the cap.
-            let error = outputs
-                .last()
-                .expect("an output")
-                .as_ref()
-                .expect_err("a request over the cap must fail");
+            let error = failure(outputs, &[], BackendError::InvalidArgument);
+            assert!(
+                error.to_string().contains("exceeds the 4096-byte limit"),
+                "{error}"
+            );
             assert!(handle.native_request().is_none(), "{error}");
         } else {
             terminal(
@@ -805,7 +803,7 @@ async fn vllm_message_size_limit_applies_to_responses() {
             )
             .await;
             if max_message_size.is_some() {
-                let error = failure(outputs, &[], BackendError::InvalidArgument);
+                let error = failure(outputs, &[], BackendError::Unknown);
                 assert!(
                     error
                         .to_string()

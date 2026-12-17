@@ -143,9 +143,10 @@ Unless a field is marked environment-only, it has both a CLI flag and an environ
 </ParamField>
 
 <ParamField path="DYN_MAX_REQUEST_SIZE_MB" type="integer" default="64">
-  Common limit in MiB for HTTP request bodies, TCP request-plane frames and
-  sidecar engine messages. Set the same positive integer on every frontend and
-  worker. Invalid values fall back to 64 MiB. Each transport checks its own
+  Common limit in MiB for HTTP request bodies, TCP request-plane frames,
+  KServe gRPC messages and sidecar engine messages. KServe applies this limit
+  to each incoming and outgoing message, including streamed responses.
+  Set the same positive integer on every frontend and worker. Invalid values fall back to 64 MiB. Each transport checks its own
   serialized size. Larger requests can increase peak memory under concurrency.
   The separate inline media limit, `DYN_MM_MAX_DATA_URL_MB`, stays unchanged.
 
@@ -157,7 +158,18 @@ Unless a field is marked environment-only, it has both a CLI flag and an environ
 <ParamField path="DYN_TCP_MAX_MESSAGE_SIZE" type="integer" default="67108864">
   Maximum TCP request-plane frame size in bytes. Overrides `DYN_MAX_REQUEST_SIZE_MB`
   for TCP only. Set it consistently on the frontend and workers. The frontend
-  rejects an oversized serialized frame with HTTP 400 before writing it.
+  rejects a frame above its own limit with HTTP 400 before writing it.
+
+  <Warning>
+    When upgrading from the 32 MiB TCP default, upgrade all workers before
+    frontends. A newer frontend can otherwise send a frame that an older worker
+    rejects by closing the connection, leaving the request waiting for a response.
+
+    If you need to upgrade frontends first, set `DYN_TCP_MAX_MESSAGE_SIZE=33554432`
+    on every TCP sender before the rollout. Remove the override only after
+    all receiving workers accept 64 MiB. Restore the smaller sender limit before
+    rolling workers back.
+  </Warning>
 </ParamField>
 
 <ParamField path="DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES" type="integer" default="67108864">

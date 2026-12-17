@@ -655,8 +655,9 @@ pub fn protocol_error(message: impl Into<String>) -> DynamoError {
 
 pub fn status_to_dynamo(rpc: &str, status: tonic::Status) -> DynamoError {
     let kind = match status.code() {
-        tonic::Code::InvalidArgument | tonic::Code::NotFound | tonic::Code::OutOfRange => {
-            BackendError::InvalidArgument
+        tonic::Code::InvalidArgument | tonic::Code::NotFound => BackendError::InvalidArgument,
+        tonic::Code::OutOfRange => {
+            return dynamo_backend_common::transport::v14::status_to_dynamo(rpc, status);
         }
         tonic::Code::Unavailable => BackendError::CannotConnect,
         tonic::Code::Cancelled => BackendError::Cancelled,

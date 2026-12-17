@@ -809,7 +809,7 @@ pub mod request_plane {
     /// whose readers accept the packed form.
     pub const DYN_TOKEN_IDS_AS_BYTES: &str = "DYN_TOKEN_IDS_AS_BYTES";
 
-    /// Default HTTP body, TCP frame and sidecar engine message limit in MiB.
+    /// Default HTTP body, TCP frame, KServe gRPC and sidecar engine message limit in MiB.
     pub const DYN_MAX_REQUEST_SIZE_MB: &str = "DYN_MAX_REQUEST_SIZE_MB";
 
     /// Sidecar engine message limit in bytes, including Triton HTTP bodies.

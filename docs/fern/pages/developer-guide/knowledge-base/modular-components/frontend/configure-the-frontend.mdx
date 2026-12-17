@@ -97,7 +97,7 @@ These limits are environment variables only:
 
 | Variable | Default | What it limits |
 |---|---|---|
-| `DYN_MAX_REQUEST_SIZE_MB` | `64` | Shared limit in MiB for HTTP bodies, TCP frames and sidecar engine messages. Set on the frontend and workers. |
+| `DYN_MAX_REQUEST_SIZE_MB` | `64` | Shared limit in MiB for HTTP bodies, TCP frames, KServe gRPC messages and sidecar engine messages. Set on the frontend and workers. |
 | `DYN_HTTP_BODY_LIMIT_MB` | `64` | Overrides the shared limit for HTTP bodies in MiB. A larger body gets `413`. |
 | `DYN_HTTP_OVERLOAD_STATUS_CODE` | `529` | Status returned when admission control rejects a request. Use `503` only for clients that cannot handle `529`. |
 | `DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS` | `0` (off) | Interval of keep-alive comments on a quiet stream, for proxies that close idle connections. |

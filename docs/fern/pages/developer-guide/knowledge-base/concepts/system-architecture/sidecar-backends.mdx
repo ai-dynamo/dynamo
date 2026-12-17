@@ -144,13 +144,20 @@ API and streams responses back.
 
 ## Message size limits
 
-Dynamo defaults to 64 MiB per HTTP request body, TCP frame and sidecar engine
-message. To raise all three limits to 128 MiB, set the same environment
+Dynamo defaults to 64 MiB per HTTP request body, TCP frame, KServe gRPC message
+and sidecar engine message. To raise these limits to 128 MiB, set the same environment
 variable on the frontend and every worker or sidecar, including any global frontend.
 
 ```bash
 export DYN_MAX_REQUEST_SIZE_MB=128
 ```
+
+<Warning>
+  Upgrade workers before frontends when moving from the 32 MiB TCP default.
+  Otherwise, keep `DYN_TCP_MAX_MESSAGE_SIZE=33554432` on senders until all
+  workers accept the new limit. A larger frame can leave a request hanging
+  on an older worker.
+</Warning>
 
 A more specific setting wins even when it is smaller. For example, adding
 `DYN_HTTP_BODY_LIMIT_MB=32` limits HTTP uploads to 32 MiB while TCP and the
