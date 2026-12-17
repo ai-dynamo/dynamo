@@ -2,15 +2,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Metric Labels
-subtitle: Every label dimension attached to Dynamo metric series — where each one comes from and the values it can take.
+subtitle: The label dimensions attached to Dynamo metric series — where each one comes from and the values it can take.
 ---
 
 Labels are the **dimensions** attached to Dynamo metric series, not metrics in their own right. A single metric such as `dynamo_component_requests_total` becomes many Prometheus time series once it is split by `dynamo_namespace`, `dynamo_component`, `dynamo_endpoint`, and the labels the scraper adds. This page catalogs those dimensions; for the metrics themselves see the [Metrics Catalog](metrics-catalog.mdx).
 
 A label reaches a series through one of four origins:
 
-- **Auto-injected by the Dynamo runtime** — added to every metric registered through the namespace/component/endpoint hierarchy.
-- **Added at registration time by backend code** — passed by the worker when it registers an endpoint, so presence depends on the backend.
+- **Auto-injected by the Dynamo runtime** — added to every metric registered through the runtime's namespace/component/endpoint hierarchy, by the level the metric is registered at.
+- **Added at registration time by backend code** — passed by the process that serves the endpoint, so presence depends on the backend or process.
 - **Added by the metric itself** — specific to one metric family.
 - **Injected by Prometheus/Kubernetes** — attached by the scraper, not present in the exposition text the process emits.
 
@@ -23,7 +23,7 @@ Each label is tagged with the scope in which it appears:
 
 ## Runtime-injected labels
 
-Added by `create_metric()` in `lib/metrics/src/lib.rs` for every metric registered through the namespace/component/endpoint hierarchy.
+Added by `create_metric()` in `lib/metrics/src/lib.rs` at the level a metric is registered: `dynamo_namespace` on namespace, component, and endpoint metrics; `dynamo_component` on component and endpoint metrics; `dynamo_endpoint` on endpoint metrics; and `worker_id` on all of them, including metrics registered on the runtime itself. In these values, characters other than letters, digits, and `_` become `_`. Dynamo adds the same labels, plus `model` and `model_name`, to the engine metrics it passes through, except Triton's, without replacing characters, so their `dynamo_namespace` keeps any `-`; a label the engine already sets keeps the engine's value. The Engine State gauges of vLLM, SGLang, and TensorRT-LLM workers set `model` and `dynamo_component` themselves and carry no other runtime label.
 
 <ParamField path="dynamo_namespace" type="string">
   `[Shared]` The Dynamo runtime namespace — the logical scope shared by every component (router / prefill / decode / encode) in one deployment. **Not** the Kubernetes namespace. Example: `dynamo_cloud_vllm_v1_disagg_router_071de157`.
@@ -38,7 +38,7 @@ Added by `create_metric()` in `lib/metrics/src/lib.rs` for every metric register
 </ParamField>
 
 <ParamField path="worker_id" type="string">
-  `[Shared]` Lowercase hexadecimal discovery instance ID (without a `0x` prefix) of the endpoint, providing a stable per-worker identity that does not depend on Kubernetes. Injected only when the endpoint hierarchy has a connection ID. Example: `1a2b3c4d`.
+  `[Shared]` Lowercase hexadecimal discovery instance ID (without a `0x` prefix) of the Dynamo runtime that registered the metric (one per process, except the mocker with `--num-workers`), providing a stable identity that does not depend on Kubernetes. Added to every metric created with `create_metric()`, including runtime-level metrics such as `dynamo_component_uptime_seconds`; the `dynamo_work_handler_*` metrics carry no labels. On a backend worker it identifies the worker; on the `dynamo_component_router_*` metrics of a frontend or standalone router it identifies that router and equals `router_id`. Example: `1a2b3c4d`.
 
   On the per-worker frontend gauges (`dynamo_frontend_worker_*`), this label identifies the routed worker. A worker with `worker_id="1a2b3c4d"` on its own component metrics has the same label value on the frontend gauges.
 
@@ -47,31 +47,31 @@ Added by `create_metric()` in `lib/metrics/src/lib.rs` for every metric register
 
 ## Registration-time labels
 
-Passed via `metrics_labels=` when a worker or other process calls `serve_endpoint()`. Not auto-injected, so presence depends on the backend or process.
+Passed via `metrics_labels=` when a worker or other process calls `serve_endpoint()`, or set in the `WorkerConfig` of a Rust engine, as the LPX and Triton sidecars do. Not auto-injected, so presence depends on the backend or process.
 
 <ParamField path="model" type="string">
-  `[Shared]` The model being served (OpenAI-style label). Added on inference endpoints by vLLM workers, and by SGLang and TensorRT-LLM workers other than image and video diffusion workers; TensorRT-LLM workers add it only with `--publish-kv-events`, `--publish-metrics`, or forward-pass metrics. Internal endpoints, such as `worker_kv_query_source_*`, do not carry it. [Component Metrics](metrics-catalog.mdx#component-metrics) lists the labels each backend adds. Example: `Qwen/Qwen3-0.6B`.
+  `[Shared]` The model being served (OpenAI-style label). Added to the request metrics of the endpoints they serve by vLLM workers, SGLang workers other than image and video diffusion workers, the LPX sidecar, and the Triton sidecar; TensorRT-LLM workers other than image and video diffusion workers add it only with `--publish-kv-events`, `--publish-metrics`, or forward-pass metrics. The mocker, `python -m dynamo.triton`, other unified backend workers, and the vLLM, SGLang, TensorRT-LLM, and TileRT sidecars do not add it. Frontend, router, and EPP metrics carry a `model` label of their own; see the [Metrics Catalog](metrics-catalog.mdx). Internal endpoints, such as `worker_kv_query_source_*`, do not carry it. [Component Metrics](metrics-catalog.mdx#component-metrics) lists the labels each backend adds. Example: `Qwen/Qwen3-0.6B`.
 </ParamField>
 
 <ParamField path="model_name" type="string">
-  `[Shared]` Same model identifier under a second label name, retained for engine-native and dashboard back-compat. Added together with `model` by TensorRT-LLM workers, by SGLang multimodal encode workers, and by vLLM workers other than embedding, classify, and multimodal encode workers. Other SGLang workers add only `model`. Example: `Qwen/Qwen3-0.6B`.
+  `[Shared]` Same model identifier under a second label name, retained for engine-native and dashboard back-compat. Added together with `model` by TensorRT-LLM workers, by SGLang multimodal encode workers, by the LPX sidecar, and by vLLM workers other than embedding, classify, and multimodal encode workers. Other SGLang workers and the Triton sidecar add only `model`. Example: `Qwen/Qwen3-0.6B`.
 </ParamField>
 
 <ParamField path="service" type="string">
-  `[Shared]` The process that serves the endpoint, added by processes other than backend workers, which add `model` instead. The KV state agent adds it only on its `health` endpoint. Example: `router`.
+  `[Shared]` The process that serves the endpoint. Added by the standalone router, the Pool Relay, the Global Router, the ThunderAgent router, Squeeze-Evolve, and the KV state agent (only on its `health` endpoint). The planner and the Global Planner do not add it. Example: `router`.
 
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>router</Badge> <Badge intent="note" minimal>kv_state_agent</Badge> <Badge intent="note" minimal>pool_relay</Badge> <Badge intent="note" minimal>global_router</Badge> <Badge intent="note" minimal>thunderagent_router</Badge> <Badge intent="note" minimal>squeeze_evolve</Badge></span>
 </ParamField>
 
 <ParamField path="type" type="string">
-  `[Shared]` On the global router's endpoints, together with `service="global_router"` — the role of the endpoint.
+  `[Shared]` On the Global Router's endpoints, together with `service="global_router"` — the role of the endpoint.
 
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>prefill</Badge> <Badge intent="note" minimal>decode</Badge> <Badge intent="note" minimal>agg</Badge></span>
 </ParamField>
 
 ## Metric-specific labels
 
-Added by an individual metric family. Each entry below describes the label on the metrics it names. Other metrics reuse some of these names, such as `stage`, `state`, `reason`, `outcome`, `status`, and `error_type`, with values of their own; their [Metrics Catalog](metrics-catalog.mdx) rows describe those values.
+Added by an individual metric family. Each entry below describes the label on the metrics it names. Other metrics reuse some of these names, such as `stage`, `phase`, `state`, `reason`, `outcome`, `status`, `event_type`, and `error_type`, with values of their own; their [Metrics Catalog](metrics-catalog.mdx) rows describe those values.
 
 <ParamField path="error_type" type="string">
   `[Shared]` On `dynamo_component_errors_total` — the stage of request handling that failed. See [Component error types](#component-error-types) for the enumeration.
@@ -110,7 +110,7 @@ Added by an individual metric family. Each entry below describes the label on th
 </ParamField>
 
 <ParamField path="dp_rank" type="string">
-  `[Shared]` The data-parallel rank of the worker, in decimal. On `dynamo_frontend_worker_*`, `dynamo_component_router_worker_registered`, the [Engine State](metrics-catalog.mdx#engine-state) gauges, `dynamo_backend_admission_*`, the embedding cache metrics that the vLLM scheduler records, and the planner's per-engine gauges. `dynamo_backend_admission_*` uses `unspecified` for unranked requests, and the `dynamo_frontend_worker_*` timing gauges use `none` when the rank is unknown. Example: `0`.
+  `[Shared]` The data-parallel rank of the worker, in decimal. On `dynamo_frontend_worker_*`, `dynamo_component_router_worker_registered`, the KV cache gauges of [Engine State](metrics-catalog.mdx#engine-state), `dynamo_backend_admission_*`, the embedding cache metrics that the vLLM scheduler records, and the planner's per-engine gauges. `dynamo_backend_admission_*` uses `unspecified` for unranked requests, and the `dynamo_frontend_worker_last_*` gauges use `none` when the rank is unknown. Example: `0`.
 </ParamField>
 
 <ParamField path="request_phase" type="string">
@@ -120,15 +120,15 @@ Added by an individual metric family. Each entry below describes the label on th
 </ParamField>
 
 <ParamField path="policy_class" type="string">
-  `[Shared]` On `dynamo_frontend_router_queue_*` — the resolved policy class. A request that names no class is counted under the default class. A request whose class, after any request-classifier override, is unknown fails before it is queued, so these queue metrics do not count it.
+  `[Shared]` On `dynamo_frontend_router_queue_*` and `dynamo_frontend_router_admission_*` — the resolved policy class. A request that names no class is counted under the default class. A request whose class, after any request-classifier override, is unknown fails before it is queued, so these queue metrics do not count it.
 </ParamField>
 
 <ParamField path="reason" type="string">
-  `[Shared]` On `dynamo_frontend_router_queue_backpressure_total` — the configured queue limit that rejected the request. On `dynamo_frontend_router_admission_rejected_total` — why admission rejected the attempt: `due_time_passed`, `queue_size_exceeded`, or the reserved `predicted_miss`.
+  `[Shared]` On `dynamo_frontend_router_queue_backpressure_total` — the configured queue limit that rejected the request: `request_limit`, `raw_isl_token_limit`, or `cached_token_limit`. On `dynamo_frontend_router_admission_rejected_total` — why admission rejected the attempt: `due_time_passed`, `queue_size_exceeded`, or the reserved `predicted_miss`.
 </ParamField>
 
 <ParamField path="migration_type" type="string">
-  `[Shared]` On request migration counters and the duration histogram — the category of request migration triggered by worker unavailability.
+  `[Shared]` On `dynamo_frontend_model_migration_total` and `dynamo_frontend_model_migration_duration_seconds` — the category of request migration triggered by worker unavailability.
 
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>new_request</Badge> <Badge intent="note" minimal>ongoing_request</Badge></span>
 </ParamField>
@@ -146,7 +146,7 @@ Added by an individual metric family. Each entry below describes the label on th
 </ParamField>
 
 <ParamField path="status" type="string">
-  `[Shared]` On `dynamo_component_kv_cache_events_applied`, and on `dynamo_kvrouter_kv_cache_events_applied` from the standalone indexer — the outcome of applying a KV cache event to the radix-tree index. `unknown` is an error kind the indexer does not recognize, reported by a newer KV event library. The standalone indexer keeps `unsupported_residency_domain` at 0.
+  `[Shared]` On `dynamo_component_kv_cache_events_applied`, and on `dynamo_kvrouter_kv_cache_events_applied` from the standalone indexer — the outcome of applying a KV cache event to the radix-tree index. `unknown` stays at 0 in a Dynamo build; it is reserved for an error kind that a later version of the KV event library adds. The standalone indexer keeps `unsupported_residency_domain` at 0.
 
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>ok</Badge> <Badge intent="note" minimal>parent_block_not_found</Badge> <Badge intent="note" minimal>block_not_found</Badge> <Badge intent="note" minimal>invalid_block</Badge> <Badge intent="note" minimal>capacity_exhausted</Badge> <Badge intent="note" minimal>allocation_failed</Badge> <Badge intent="note" minimal>ownership_degree_overflow</Badge> <Badge intent="note" minimal>indexer_invariant_violation</Badge> <Badge intent="note" minimal>unsupported_residency_domain</Badge> <Badge intent="note" minimal>unknown</Badge></span>
 </ParamField>
@@ -159,7 +159,7 @@ Added by an individual metric family. Each entry below describes the label on th
 
 ## Scraper-injected labels (Kubernetes)
 
-Attached by the Prometheus scraper, not present in the exposition text the process emits. These appear only when Prometheus scrapes the pod in a Kubernetes deployment.
+Attached by the Prometheus scraper, not present in the exposition text the process emits. Prometheus adds `instance` and `job` to every scrape; the other labels come from the Kubernetes service discovery that the PodMonitors of the Dynamo platform Helm chart use.
 
 <ParamField path="instance" type="string">
   `[Kubernetes]` Scrape target as `<podIP>:<metricsPort>`. Example: `192.168.133.236:9090`.
@@ -178,20 +178,29 @@ Attached by the Prometheus scraper, not present in the exposition text the proce
 </ParamField>
 
 <ParamField path="job" type="string">
-  `[Kubernetes]` Prometheus scrape-job name, `<k8s-namespace>/<service-name>`. Example: `dynamo-cloud/dynamo-worker`.
+  `[Kubernetes]` Prometheus scrape-job name. With the Dynamo platform chart, `<podmonitor-namespace>/<podmonitor-name>`, where the name is `dynamo-frontend`, `dynamo-worker`, `dynamo-planner`, `dynamo-epp`, or `dynamo-router`. Example: `dynamo-cloud/dynamo-worker`.
 </ParamField>
 
 <ParamField path="endpoint" type="string">
-  `[Kubernetes]` Named port on the Kubernetes Service that Prometheus scraped. **Not** the same as `dynamo_endpoint`. Example: `system`.
+  `[Kubernetes]` Named container port that Prometheus scraped: `http` (frontend, and worker pods that run a frontend sidecar), `system`, `system-0`, or `system-1` (workers), `nixl` or `nixl-<N>` (with `dynamo.metrics.podMonitors.nixlTelemetry`), or `metrics` (planner and EPP). The router's PodMonitor names no port, so router series carry no `endpoint`. **Not** the same as `dynamo_endpoint`; see [Label collisions](#label-collisions) for the frontend's own `endpoint` label. Example: `system`.
+</ParamField>
+
+<ParamField path="dynamo_component_type" type="string">
+  `[Kubernetes]` Set by the chart's worker PodMonitor from the pod's `nvidia.com/dynamo-component-type` label. Example: `worker`, `decode`, `prefill`.
+</ParamField>
+
+<ParamField path="dynamo_graph_deployment" type="string">
+  `[Kubernetes]` Set by the chart's worker PodMonitor on the `system-0` and `system-1` ports from the pod's `nvidia.com/dynamo-graph-deployment-name` label: the DynamoGraphDeployment the pod belongs to.
 </ParamField>
 
 ## Label collisions
 
 <Warning>
-  Two pairs of labels share a name but mean different things depending on origin:
+  Some labels share or resemble a name but mean different things depending on origin:
 
-  - `dynamo_namespace` (Dynamo deployment scope, runtime-injected) vs. `namespace` (Kubernetes namespace, scraper-injected).
-  - `dynamo_endpoint` (Dynamo RPC, runtime-injected) vs. `endpoint` (Kubernetes Service port name, scraper-injected).
+  - `dynamo_namespace` (Dynamo deployment scope, runtime-injected) vs. `namespace` (Kubernetes namespace, scraper-injected). On frontend and router pods, and on worker pods that run a frontend sidecar, the chart's PodMonitors also set `dynamo_namespace` from the pod's `nvidia.com/dynamo-namespace` label on series that carry none, such as the `dynamo_frontend_*` metrics. That value keeps `-`, as do the engine metrics Dynamo passes through, while the runtime's own labels replace it with `_`, so the namespace can be spelled two ways in one deployment.
+  - `dynamo_endpoint` (Dynamo RPC, runtime-injected) vs. `endpoint` (scraped port name, scraper-injected). The frontend also sets its own `endpoint` label, the API that served the request (such as `chat_completions`), on `dynamo_frontend_requests_total`, `dynamo_frontend_requests_started_total`, `dynamo_frontend_model_cancellation_total`, and `dynamo_frontend_model_rejection_total`. The `dynamo_frontend_lora_*` gauges set it to the worker endpoint, as `namespace/component/endpoint`. The chart's frontend PodMonitor keeps scraped labels (`honorLabels: true`), so on these series `endpoint` is the frontend's value, not the port; a scrape that does not keep them renames it `exported_endpoint`.
+  - `pod` on `dynamo_planner_retune_trace_sink_missing` names a frontend pod. The planner's PodMonitor does not keep scraped labels, so the scraper renames it `exported_pod`.
 
   Always qualify with the `dynamo_` prefix when you mean the runtime dimension.
 </Warning>
@@ -200,19 +209,19 @@ Attached by the Prometheus scraper, not present in the exposition text the proce
 
 ### Component names
 
-Values you will see in the `dynamo_component` label on `dynamo_component_*` series. The HTTP frontend (`python -m dynamo.frontend`) has no component name of its own: its `dynamo_component_router_*` metrics carry the component of the workers it routes to.
+Values you will see in the `dynamo_component` label on `dynamo_component_*` series. The frontend (`python -m dynamo.frontend`) has no component name of its own. It and the standalone router register their `dynamo_component_router_*` metrics under the namespace and component of the first worker set they route to, so in disaggregated serving these carry `prefill` or `backend`, whichever set comes first.
 
 | Value | Meaning |
 |-------|---------|
-| `router` | The standalone KV router (`python -m dynamo.router`). |
+| `router` | The standalone KV router (`python -m dynamo.router`), on the metrics of its own endpoints. |
 | `Planner` | The planner component (`python -m dynamo.planner`). Note the capital `P`. |
 | `prefill` | The prefill worker in disaggregated serving (all backends). |
-| `backend` | The aggregated and decode workers of vLLM, SGLang, and TensorRT-LLM, embedding workers, and SGLang image and video diffusion workers. |
-| `encode` | The encode worker for vLLM, SGLang, and TRT-LLM. |
+| `backend` | The aggregated and decode workers of vLLM, SGLang, TensorRT-LLM, TokenSpeed, the mocker, and the sidecars, including vLLM classify, realtime, and transcription workers, embedding workers, and SGLang image and video diffusion workers. |
+| `encode` | The encode worker for vLLM, SGLang, and TensorRT-LLM. |
 | `rerank` | The SGLang rerank worker. |
-| `diffusion` | The diffusion worker for TRT-LLM. |
+| `diffusion` | The diffusion worker for TensorRT-LLM. |
 
-Other processes that serve endpoints use component names of their own. To override a worker's default, pass `--endpoint dyn://<ns>.<component>.<endpoint>` on its command line.
+Other processes that serve endpoints use component names of their own, such as `triton` (the default `--id`) for `python -m dynamo.triton`, and the stage name, `stage<N>` by default, for vLLM-Omni stage workers. To override the default of a vLLM, SGLang, TensorRT-LLM, or TokenSpeed worker, pass `--endpoint dyn://<ns>.<component>.<endpoint>` on its command line. The sidecars take `--component` (default `backend`) and `--endpoint`, but their prefill, decode, and encode workers always register as `prefill`, `backend`, and `encode`.
 
 <Note>
   The name `backend` for the decode worker is historical. The runtime has a TODO to introduce a `decode` constant and migrate to it (see `lib/metrics/src/prometheus_names.rs::component_names`).
@@ -228,7 +237,7 @@ Values you will see in the `dynamo_endpoint` label on backend workers.
 | `clear_kv_blocks` | Admin RPC that flushes the worker's KV cache. Served by vLLM and SGLang prefill, decode, and aggregated workers. |
 | `get_perf_metrics` | Returns the worker's self-benchmark results from `--benchmark-mode`. Served by vLLM prefill, decode, and aggregated workers. |
 | `load_lora`, `unload_lora`, `list_loras` | Load, unload, and list LoRA adapters. Served by SGLang prefill, decode, and aggregated workers, and by vLLM workers started with `--enable-lora`. |
-| `rl` | Reinforcement-learning admin requests, dispatched to the worker's RL routes. Served by vLLM prefill, decode, and aggregated workers started with `--enable-rl`. |
+| `rl` | Reinforcement-learning admin requests, dispatched to the worker's RL routes. Served by vLLM prefill, decode, and aggregated workers, and by the sidecars, started with `--enable-rl`. |
 | `worker_kv_query_source_{id}` | The router's queries to the worker's local KV indexer, used to recover the worker's KV index. One endpoint per KV event publisher; `{id}` is the publisher's event-plane ID in hex. Appears on workers that publish KV events. |
 
 ### Component error types
@@ -240,20 +249,20 @@ The `dynamo_component_errors_total` counter is labeled with `error_type`, identi
 | `deserialization` | Ingress | Could not parse the incoming request payload. |
 | `invalid_message` | Ingress | Wire-format violation in the incoming message. |
 | `response_stream` | Stream setup | Before calling `generate`, the worker could not open the response stream back to the frontend. Also counted when the input stream of a bidirectional streaming request cannot be opened and, on the `quic` and `velo` response planes, when the stream's first message cannot be sent after `generate` returns. |
-| `generate` | Engine | The worker's `generate()` returned an error: the engine failed, or the backend admission gate refused the request (see `dynamo_backend_admission_rejection_total` and `dynamo_backend_admission_cancellation_total`). |
+| `generate` | Engine | The engine's `generate()` call failed before it returned a response stream, or the backend admission gate refused the request (see `dynamo_backend_admission_rejection_total` and `dynamo_backend_admission_cancellation_total`). Also counted when an earlier request with the same ID is still inside the engine call. Errors the engine reports after its stream starts, including exceptions in a Python handler, reach the frontend as error responses and are not counted. |
 | `serialization` | Streaming | The worker could not encode a response chunk for the frontend. The stream ends without the final stream-complete marker. |
 | `publish_response` | Streaming | The engine produced response chunks but the worker could not push one back to the frontend. **Also fires on client cancellation** — the frontend disconnecting before the stream finishes — so this counter can be inflated by user-aborted requests. |
-| `publish_final` | Teardown | All response chunks were sent, but the worker could not deliver the final stream-complete marker. The connection died right at the end. |
+| `publish_final` | Teardown | All response chunks were sent, but the worker could not encode or deliver the final stream-complete marker. Not counted when the frontend had already asked the worker to stop. |
 
 ### Stage values
 
-`dynamo_frontend_stage_requests` decomposes the lifetime of an active frontend request into three sequential pipeline stages. A request is counted in exactly one stage at a time.
+`dynamo_frontend_stage_requests` counts active frontend requests in three sequential pipeline stages, up to the first response from the backend. In aggregated serving a request is in at most one stage at a time, and in none after the worker's first response. In disaggregated serving it passes through `route` and `dispatch` once with `phase="prefill"`, then once with `phase="decode"`; when the prefill worker publishes a bootstrap address (SGLang), the prefill `dispatch` overlaps the decode `route` and `dispatch`.
 
 | Stage | What it covers | Enters when | Exits when |
 |-------|----------------|-------------|------------|
-| `preprocess` | Tokenization and chat-template application | The frontend enters `preprocess_request` | Preprocessing returns |
-| `route` | Worker selection (including parking in the KV-router queue while waiting for a worker) | The router's `generate()` is called | A worker is selected or the request is queued for one |
-| `dispatch` | Serialization, transport to the chosen worker, and waiting for the backend's first response (includes backend prefill time) | `generate()` is called in `AddressedPushRouter` | The first response is received from the backend |
+| `preprocess` | Tokenization and chat-template application | The preprocessor starts on the request | Preprocessing returns |
+| `route` | Worker selection (including parking in the KV-router queue while waiting for a worker) | The router's `generate()` is called | A worker is selected, after any wait in the router queue, or selection fails |
+| `dispatch` | Serialization, transport to the chosen worker, and waiting for the backend's first response (includes backend prefill time) | The router has selected a worker and starts sending the request | The first response is received from the backend |
 
 ### Phase values
 
@@ -268,7 +277,7 @@ The `phase` label on `dynamo_frontend_stage_requests`.
 
 ### Planner load decision reasons
 
-The label of `dynamo_planner_load_scaling_decision`, set on every load tick. The gauge is `1` for the current reason and `0` for the others.
+The `dynamo_planner_load_scaling_decision` label of the gauge of the same name (a Prometheus enum), set on every load tick. The gauge is `1` for the current reason and `0` for the others.
 
 | Reason | Meaning |
 |--------|---------|
@@ -282,7 +291,7 @@ The label of `dynamo_planner_load_scaling_decision`, set on every load tick. The
 | `scale_up` | Load-based scaling raises a pool. |
 | `scale_down` | Load-based scaling lowers a pool. |
 | `scale_down_capped_by_throughput` | A scale-down was limited by the throughput lower bound. |
-| `scale_down_refused_consolidation` | A scale-down was refused because the remaining replicas could not take the load. |
+| `scale_down_refused_consolidation` | A scale-down was refused because the remaining replicas could not take the load. With `mode: agg` and `optimization_target: sla`, also reported until forward-pass metrics give a prefill estimate: the Planner holds the pool while TTFT is unknown. |
 | `override_by_user_plugin` | Reserved; the built-in scaling loops do not report it. |
 | `reconcile_clamped_to_floor` | Reserved; the built-in scaling loops do not report it. |
 | `reconcile_clamped_to_ceiling` | Reserved; the built-in scaling loops do not report it. |
@@ -290,7 +299,7 @@ The label of `dynamo_planner_load_scaling_decision`, set on every load tick. The
 | `rejected_by_plugin` | Reserved; the built-in scaling loops do not report it. |
 | `gpu_budget_guard_hold` | The GPU budget does not allow the change; the Planner holds the current count. |
 | `gpu_budget_reconcile` | The current allocation is outside the GPU budget; the Planner moves it back into the budget. |
-| `missing_engine_metadata` | The workers have not published the engine limits that the latency check needs. |
+| `missing_engine_metadata` | The workers have not published the engine limits the scaling check needs, such as `context_length`, `max_kv_tokens`, or `max_num_batched_tokens`. |
 | `scale_cooldown` | A change was held by `load_scale_cooldown_seconds`. |
 | `scale_down_pending_consecutive` | A scale-down is waiting for the consecutive ticks that `load_scale_down_hold_share_ticks` requires. |
 | `scale_down_refused_inflight_growing` | A scale-down was blocked by the in-flight veto (`load_scale_down_min_completion_ratio`). |
@@ -301,12 +310,12 @@ The last five reasons appear only when the matching [Planner configuration](../c
 
 ### Planner throughput decision reasons
 
-The label of `dynamo_planner_throughput_scaling_decision`, set on every throughput tick.
+The `dynamo_planner_throughput_scaling_decision` label of the gauge of the same name (a Prometheus enum), set on every throughput tick.
 
 | Reason | Meaning |
 |--------|---------|
 | `unset` | The tick set no reason. Also the value before the first throughput tick. |
-| `disabled` | A throughput tick ran while throughput-based scaling is off. |
+| `disabled` | Not reported by a running Planner: no throughput tick runs while throughput-based scaling is off, so the gauge stays at `unset`. |
 | `no_traffic_data` | The traffic metrics of the interval are missing or cover no time. |
 | `predict_failed` | The load predictor returned no forecast. |
 | `model_not_ready` | The performance model has no capacity estimate yet. |
@@ -351,7 +360,7 @@ The `task` label on `dynamo_epp_task_poll_seconds` and `dynamo_epp_task_schedule
 | Task | Does |
 |---|---|
 | `ext_proc_stream` | One ext_proc stream: reads the gateway's messages, picks a worker and relays the response |
-| `h2_connection` | One gateway connection: TLS and every HTTP/2 frame of every stream on it |
+| `h2_connection` | One gateway connection on the TLS listener (the default): TLS and every HTTP/2 frame of every stream on it. With `DYN_SECURE_SERVING=false`, gateway connections count as `other` |
 | `hyper` | A task hyper-util spawns: one per HTTP/2 request the EPP serves, which hands an ext_proc stream's responses to its connection, and the connection tasks of the EPP's own HTTP and gRPC clients |
 | `prefill_watcher` | The once-a-second scan for prefill workers |
 | `other` | Any other task |
