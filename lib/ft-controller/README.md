@@ -59,7 +59,9 @@ controller polls once per `--call-timeout`.
    that reports `dead`, even if it reported `diagnosing` or `unhealthy` on
    its way: it is no survivor. While no survivor reports a fault,
    for example because the controller lost contact with some ranks or with
-   all of them, nothing escalates: the controller keeps waking healthy
+   all of them, nothing escalates, except at `--pause-deadline` for a paused
+   survivor that still reports `diagnosing` or stopped answering after it
+   did (see Pause): the controller keeps waking healthy
    survivors and, once the incident has lasted `--recovery-deadline`
    (counted from its first evidence), logs an error every 30 s. (Survivors
    usually notice a dead peer only when a wait on it times out: in a CPU

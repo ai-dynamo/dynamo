@@ -1567,11 +1567,8 @@ async fn run_round(world: Shared, rank: u32, id: String, instruction: String, pa
     }
 }
 
-/// Controller settings scaled for tests: 20 ms polls, a 400 ms grace for a
-/// rank that is unreachable during a fault, and a 3 s pause deadline: longer
-/// than the 1 s stuck step of
-/// `a_paused_busy_survivor_starts_the_deadline_at_its_real_fault`, shorter
-/// than the 5 s recovery deadline.
+/// Controller settings scaled for tests: 20 ms polls and a 400 ms grace for a
+/// rank that is unreachable during a fault.
 pub fn settings(world: &str) -> Settings {
     Settings {
         world: world.to_string(),

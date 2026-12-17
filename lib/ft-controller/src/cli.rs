@@ -579,8 +579,6 @@ mod tests {
         assert!(on.members().is_ok());
         assert_eq!(on.settings().policy.pause_deadline, Duration::from_secs(75));
 
-        // A survivor whose pause took at once starts the recovery deadline at
-        // about the pause, so the pause deadline must end first.
         for long in ["110s", "2m"] {
             let error = members_error(&[&pausing[..], &["--pause-deadline", long]].concat());
             assert!(

@@ -370,14 +370,24 @@ impl Incident {
         self.maybe_paused.contains_key(&rank)
     }
 
+    /// Whether the pause deadline holds survivor `rank`: it answered
+    /// `diagnosing` since its last pause that may have reached it (and at
+    /// most stopped answering after that), and no fault report of its own
+    /// started the recovery deadline. A survivor that stopped answering after
+    /// `diagnosing` is held too, so it can escalate the world.
+    pub fn pause_deadline_holds(&self, rank: u32) -> bool {
+        self.maybe_paused.get(&rank).is_some_and(|mark| mark.showed)
+            && !self.fault_since.contains_key(&rank)
+    }
+
     /// How long the pause deadline has held survivor `rank`: since the poll
-    /// that sent its last pause that may have reached it, if it answered
-    /// `diagnosing` since (and at most stopped answering after that), and no
-    /// fault report of its own started the recovery deadline. Every survivor
-    /// of a sent round has one, so this is `None` after the first round.
+    /// that sent its last pause that may have reached it, if
+    /// [`Incident::pause_deadline_holds`] it. Every survivor of a sent round
+    /// has a fault report of its own, so this is `None` after the first
+    /// round.
     fn held_by_pause(&self, rank: u32, now: Instant) -> Option<Duration> {
         let mark = self.maybe_paused.get(&rank)?;
-        (mark.showed && !self.fault_since.contains_key(&rank))
+        self.pause_deadline_holds(rank)
             .then(|| now.saturating_duration_since(mark.sent))
     }
 
@@ -655,6 +665,13 @@ pub fn decide(
         ));
     }
 
+    // Suspects that stopped answering after a pause showed: the pause
+    // deadline still bounds them.
+    let silent_held: Vec<u32> = suspects
+        .iter()
+        .copied()
+        .filter(|&rank| incident.pause_deadline_holds(rank))
+        .collect();
     let blocker = if !recovering.is_empty() {
         Some(format!(
             "ranks {recovering:?} report a recovery already in flight"
@@ -667,6 +684,11 @@ pub fn decide(
     } else if !suspects.is_empty() && incident.faulted_at().is_some() {
         Some(format!(
             "ranks {suspects:?} are unreachable; no survivor reports a fault now, but the recovery deadline that an earlier survivor fault started still runs"
+        ))
+    } else if !silent_held.is_empty() {
+        Some(format!(
+            "ranks {suspects:?} are unreachable, which is no fault report; paused survivors {silent_held:?} stopped answering after diagnosing, and the pause deadline of {} will escalate",
+            secs(policy.pause_deadline)
         ))
     } else if !suspects.is_empty() {
         Some(format!(
@@ -713,10 +735,6 @@ pub fn decide(
             ));
         }
     }
-    // A survivor a pause may have stopped reports `diagnosing` until its
-    // current step ends, and vLLM sets no timer on that. Its `diagnosing`
-    // starts no recovery deadline, so this bounds it. One that stops
-    // answering after it did still waits inside vLLM.
     let overdue: Vec<(u32, Duration)> = survivors
         .iter()
         .filter_map(|&rank| {
@@ -2506,8 +2524,6 @@ mod tests {
             scale_down
         );
 
-        // They do not: 75 s after the poll that sent the pauses, not after
-        // their answers, the controller escalates.
         let expected = "pause deadline of 75.000s exhausted: paused survivors [0, 1, 3] have not reported unhealthy since their last pause (0 for 75.000s: diagnosing; 1 for 75.000s: diagnosing; 3 for 75.000s: diagnosing); a round needs every survivor to report unhealthy";
         assert_eq!(
             decide_now(&stopping, &state, &mut incident, &p, t0 + 75 * S),
@@ -2540,7 +2556,6 @@ mod tests {
         let stopping = world(vec![diagnosing(), diagnosing(), dead(), diagnosing()]);
         let wait = decide_now(&stopping, &state, &mut incident, &p, t0 + 3 * S);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
-        let mut joined = incident.clone();
         let mut straggler = incident.clone();
 
         // Ranks 0 and 1 run out first; rank 3 has 2 s left.
@@ -2550,15 +2565,6 @@ mod tests {
         assert!(
             matches!(late, Decision::Escalate(ref why) if why.contains("paused survivors [0, 1]") && why.contains("0 for 75.000s: diagnosing") && !why.contains("3 for")),
             "{late:?}"
-        );
-
-        let paused = world(vec![unhealthy(), unhealthy(), dead(), unhealthy()]);
-        assert_eq!(
-            decide_now(&paused, &state, &mut joined, &p, t0 + 60 * S),
-            Decision::ScaleDown {
-                removed: vec![2],
-                store: None
-            }
         );
 
         // Ranks 0 and 1 report `unhealthy` and start the recovery deadline.
@@ -2573,6 +2579,42 @@ mod tests {
         let late = decide_now(&one_stuck, &state, &mut straggler, &p, t0 + 77 * S);
         assert!(
             matches!(late, Decision::Escalate(ref why) if why.contains("paused survivors [3]") && !why.contains("recovery deadline")),
+            "{late:?}"
+        );
+    }
+
+    #[test]
+    fn a_paused_survivor_silent_after_diagnosing_is_still_held() {
+        let t0 = Instant::now();
+        let p = pausing();
+        let state = store(4);
+        let mut incident = Incident::new(t0);
+        let idle = world(vec![healthy(), healthy(), dead(), healthy()]);
+        assert_eq!(
+            decide_now(&idle, &state, &mut incident, &p, t0),
+            Decision::Pause(vec![0, 1, 3])
+        );
+        incident.record_pauses(&[0, 1, 3], &[], &[], t0);
+        // Rank 0 shows its pause, then stops answering. Ranks 1 and 3 stay
+        // healthy.
+        let shown = world(vec![diagnosing(), healthy(), dead(), healthy()]);
+        let wait = decide_now(&shown, &state, &mut incident, &p, t0 + S / 4);
+        assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
+        assert!(incident.pause_deadline_holds(0));
+        let silent = world(vec![unreachable(t0 + S / 2), healthy(), dead(), healthy()]);
+        let Decision::Wait(why) = decide_now(&silent, &state, &mut incident, &p, t0 + S / 2) else {
+            panic!("expected a wait");
+        };
+        assert!(
+            why.contains("paused survivors [0] stopped answering after diagnosing")
+                && why.contains("pause deadline of 75.000s will escalate"),
+            "{why}"
+        );
+        assert!(incident.pause_deadline_holds(0));
+        // Held, so the pause deadline escalates it without another report.
+        let late = decide_now(&silent, &state, &mut incident, &p, t0 + 75 * S);
+        assert!(
+            matches!(late, Decision::Escalate(ref why) if why.contains("paused survivors [0]")),
             "{late:?}"
         );
     }

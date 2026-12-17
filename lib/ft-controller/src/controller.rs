@@ -484,7 +484,7 @@ impl Episode {
     /// cleared before any round): the controller lost contact with ranks, or
     /// the survivors never notice a dead peer. Or the only survivors that do
     /// are `stopping`: survivors a pause may have stopped that still report
-    /// `diagnosing`, as their current step has not ended. Each such survivor
+    /// `diagnosing` (or stopped answering after they did), as their current step has not ended. Each such survivor
     /// escalates at the pause deadline (see [`Policy::pause_deadline`]), so
     /// this error comes only before that. Before `grace` this is the normal
     /// start of most incidents (vLLM survivors usually notice a dead peer
@@ -521,7 +521,7 @@ impl Episode {
                 unreachable = ?unreachable,
                 paused = ?stopping,
                 elapsed = %self.elapsed(now),
-                "ranks are dead or unreachable, and paused survivors still report diagnosing: their current step has not ended, so neither vLLM's recovery clock nor the recovery deadline has started; waiting for them to report unhealthy, and escalating if one still reports diagnosing the pause deadline after its last pause"
+                "ranks are dead or unreachable, and paused survivors still report diagnosing, or stopped answering after they did: their current step has not ended, so neither vLLM's recovery clock nor the recovery deadline has started; waiting for them to report unhealthy, and escalating if one still reports diagnosing, or is silent after it did, the pause deadline after its last pause"
             );
         }
         true
@@ -766,16 +766,20 @@ impl Runner {
             })
             .map(|(&rank, _)| rank)
             .collect();
-        // Survivors a pause may have stopped that still report `diagnosing`:
-        // their current step has not ended, so they start no deadline yet.
+        // Survivors a pause may have stopped that still report `diagnosing`,
+        // or stopped answering after they did: their current step has not
+        // ended, so they start no recovery deadline yet.
         let stopping: Vec<u32> = self
             .observations
             .iter()
-            .filter(|&(&rank, observation)| {
-                let Observation::Report(report) = observation else {
-                    return false;
-                };
-                report.status == EngineStatus::Diagnosing && episode.incident.paused(rank)
+            .filter(|&(&rank, observation)| match observation {
+                Observation::Report(report) => {
+                    report.status == EngineStatus::Diagnosing && episode.incident.paused(rank)
+                }
+                Observation::Unreachable { .. } => {
+                    !episode.incident.dead().contains_key(&rank)
+                        && episode.incident.pause_deadline_holds(rank)
+                }
             })
             .map(|(&rank, _)| rank)
             .collect();
