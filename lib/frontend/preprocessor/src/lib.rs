@@ -560,18 +560,18 @@ fn multimodal_content_parts(
     }
 }
 
-/// Frees the inline media payloads (`data:` URLs and `input_audio` data) of a parsed request
-/// once the preprocessed request carries them. HTTP(S) URLs, text and the message structure
-/// stay. Typed counterpart of `OpenAIPreprocessor::strip_inline_data_urls`.
+/// Frees the inline media (`data:` URLs, `input_audio` data) of a parsed request once the
+/// preprocessed request carries it. HTTP(S) URLs and the message structure stay.
 fn release_inline_media(messages: &mut [ChatCompletionRequestMessage]) {
-    fn release<M>(media: &mut Option<M>, url: impl FnOnce(&mut M) -> &mut url::Url) {
-        if let Some(media) = media {
-            let url = url(media);
-            if url.scheme() == "data"
-                && let Ok(empty) = url::Url::parse("data:,")
-            {
-                *url = empty;
-            }
+    use ChatCompletionRequestToolMessageContentPart as ToolPart;
+    use ChatCompletionRequestUserMessageContentPart as UserPart;
+
+    fn release(url: Option<&mut url::Url>) {
+        if let Some(url) = url
+            && url.scheme() == "data"
+            && let Ok(empty) = url::Url::parse("data:,")
+        {
+            *url = empty;
         }
     }
     for message in messages {
@@ -583,18 +583,10 @@ fn release_inline_media(messages: &mut [ChatCompletionRequestMessage]) {
                 };
                 for part in parts {
                     match part {
-                        ChatCompletionRequestUserMessageContentPart::ImageUrl(part) => {
-                            release(&mut part.image_url, |media| &mut media.url)
-                        }
-                        ChatCompletionRequestUserMessageContentPart::VideoUrl(part) => {
-                            release(&mut part.video_url, |media| &mut media.url)
-                        }
-                        ChatCompletionRequestUserMessageContentPart::AudioUrl(part) => {
-                            release(&mut part.audio_url, |media| &mut media.url)
-                        }
-                        ChatCompletionRequestUserMessageContentPart::InputAudio(part) => {
-                            part.input_audio.data = String::new();
-                        }
+                        UserPart::ImageUrl(p) => release(p.image_url.as_mut().map(|m| &mut m.url)),
+                        UserPart::VideoUrl(p) => release(p.video_url.as_mut().map(|m| &mut m.url)),
+                        UserPart::AudioUrl(p) => release(p.audio_url.as_mut().map(|m| &mut m.url)),
+                        UserPart::InputAudio(p) => p.input_audio.data = String::new(),
                         _ => {}
                     }
                 }
@@ -606,15 +598,9 @@ fn release_inline_media(messages: &mut [ChatCompletionRequestMessage]) {
                 };
                 for part in parts {
                     match part {
-                        ChatCompletionRequestToolMessageContentPart::ImageUrl(part) => {
-                            release(&mut part.image_url, |media| &mut media.url)
-                        }
-                        ChatCompletionRequestToolMessageContentPart::VideoUrl(part) => {
-                            release(&mut part.video_url, |media| &mut media.url)
-                        }
-                        ChatCompletionRequestToolMessageContentPart::AudioUrl(part) => {
-                            release(&mut part.audio_url, |media| &mut media.url)
-                        }
+                        ToolPart::ImageUrl(p) => release(p.image_url.as_mut().map(|m| &mut m.url)),
+                        ToolPart::VideoUrl(p) => release(p.video_url.as_mut().map(|m| &mut m.url)),
+                        ToolPart::AudioUrl(p) => release(p.audio_url.as_mut().map(|m| &mut m.url)),
                         _ => {}
                     }
                 }
@@ -9088,10 +9074,11 @@ impl
         let annotations_stream = stream::iter(annotations);
         drop(preprocessing);
 
-        // `common_request` owns the media now. The parsed request stays alive until the worker
-        // answers (through any router queue wait) and is only read for parser settings after
-        // that, unless speculative prefill renders its messages again.
-        if !speculative_prefill::requested(&request) {
+        // `common_request` owns the media now. Until the worker answers, the parsed request is
+        // only read for parser settings, unless a prefill warmup renders its messages again.
+        if common_request.multi_modal_data.is_some()
+            && !speculative_prefill::enabled(&request, runtime_lora.is_some())
+        {
             release_inline_media(&mut request.inner.messages);
         }
 
