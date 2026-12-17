@@ -259,7 +259,6 @@ operator:
   - 'pyproject.toml'
   - 'Cargo.toml'
   - 'lib/bindings/python/Cargo.toml'
-  - 'container/deps/build_aisimulate.py'
   - 'container/deps/requirements.aisimulate.txt'
   - 'docs/fern/pages/reference/kubernetes-api/additional-resources/api-reference-k8s.md'
   - 'deploy/helm/charts/platform/**'

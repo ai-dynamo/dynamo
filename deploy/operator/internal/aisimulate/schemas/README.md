@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # AISimulate input schemas
 
-Each JSON file is generated from the selected AISim release source's
+Each JSON file is generated from the release's exact pinned AISim distribution:
 `aisim.config.CoreRecommendationConfig.model_json_schema(mode="validation")`.
 The operator embeds only `latest.json`, which the generator refreshes together with
 the versioned snapshot and the `SchemaVersion` constant. Webhook setup compiles it
@@ -20,19 +20,17 @@ section extraction before core validation. These adapters own their detailed rul
 Python `model_validator` and `field_validator` rules absent from the JSON Schema
 remain runtime checks; do not recreate them in Go.
 
-After updating the AISim source pin, install the generator dependencies and regenerate from the repository root. Update the Python version pins when the package version changes.
+After updating the pins, install the published distribution and regenerate from the repository root. The PyPI stub fetches the prebuilt NVIDIA wheel. The generator verifies that the installed version matches the repository pins and records that published version in the snapshot filename and schema comment.
 
 ```bash
 python3 -m pip install pydantic==2.13.5 PyYAML
-source_dir="$(mktemp -d)/aisim"
-python3 container/deps/build_aisimulate.py --root . --source "$source_dir"
-export AISIMULATE_SOURCE_DIR="$source_dir"
+python3 -m pip install --no-deps -r container/deps/requirements.aisimulate.txt
 make -C deploy/operator generate-aisimulate-schema
 make -C deploy/operator check-aisimulate-schema
 ```
 
 The check compares a fresh export with `latest.json`, the versioned snapshot, and the
 version registration. Missing snapshots, changed upstream schemas, inconsistent pins,
-and a dirty or mismatched source checkout fail the check. Operator CI runs it for
+and an installed AISim version different from the pin fail the check. Operator CI runs it for
 pin-only changes too. `make check` verifies rather than regenerating these external artifacts,
 so dependency bumpers must review and commit the schema change explicitly.
