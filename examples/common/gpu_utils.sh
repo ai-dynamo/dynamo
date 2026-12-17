@@ -68,7 +68,7 @@ inherited_gpu_id() {
 # Map a logical GPU index through the assignment without selecting an unassigned card.
 assigned_gpu_id() {
     local index="$1"
-    if [[ -z "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+    if [[ ! -v CUDA_VISIBLE_DEVICES ]]; then
         printf '%s\n' "$index"
         return 0
     fi

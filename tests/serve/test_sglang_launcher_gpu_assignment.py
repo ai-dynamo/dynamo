@@ -35,6 +35,15 @@ pytestmark = [
         ("agg_multimodal_router.sh", [], None, ["0", "1"]),
         ("agg_multimodal_router.sh", ["--single-gpu"], "2,3", ["2", "2"]),
         ("agg_multimodal_router.sh", [], "2", None),
+        ("disagg.sh", [], "", None),
+        ("agg_router.sh", [], "", None),
+        ("disagg_router.sh", [], "", None),
+        ("_test_agg.sh", [], "2,3", ["2", "3"]),
+        ("_test_agg.sh", [], None, ["0", "1"]),
+        ("multimodal_epd.sh", [], "2,3", ["2", "3"]),
+        ("multimodal_epd.sh", [], None, ["0", "1"]),
+        ("multimodal_disagg.sh", [], "2,3,4", ["2", "3", "4"]),
+        ("multimodal_disagg.sh", [], None, ["0", "1", "2"]),
     ],
 )
 def test_sglang_launchers_keep_assigned_gpus(
@@ -45,7 +54,9 @@ def test_sglang_launchers_keep_assigned_gpus(
     recorder.write_text(
         """#!/bin/bash
 if [[ "$*" == *dynamo.sglang* ]]; then
-    printf '%s\\n' "$CUDA_VISIBLE_DEVICES" > "$RECORDS/worker-$DYN_SYSTEM_PORT"
+    record="$RECORDS/worker-$DYN_SYSTEM_PORT"
+    printf '%s\\n' "$CUDA_VISIBLE_DEVICES" > "$record.tmp"
+    mv "$record.tmp" "$record"
 fi
 exec tail -f "$RECORDS/keepalive"
 """
@@ -86,7 +97,11 @@ if [[ "$*" == *POST* ]]; then printf '200'; else printf '{"status":"ready"}'; fi
             timeout=20,
         )
         assert result.returncode != 0
-        assert "CUDA_VISIBLE_DEVICES must name a GPU at index 1" in result.stderr
+        missing_index = 0 if devices == "" else 1
+        assert (
+            f"CUDA_VISIBLE_DEVICES must name a GPU at index {missing_index}"
+            in result.stderr
+        )
         assert not list(tmp_path.glob("worker-*"))
     else:
         records = [tmp_path / f"worker-{port}" for port in ports[: len(expected)]]
