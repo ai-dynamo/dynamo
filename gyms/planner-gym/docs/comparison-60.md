@@ -157,7 +157,10 @@ Remove a key to run that planner with the adapter defaults in every case.
 ## KnowLine on a GPU cluster
 
 The model is `PelaAI/KnowLine-31B-Gen1` at revision
-`8f052a8130e599b53e5324c34f0f5ff90696e1c6`. The pinned serving stack is
+`7d21f7832d0db289f533cd0c22b2cc604cd925d5`. The saved results ran at
+`8f052a8130e599b53e5324c34f0f5ff90696e1c6`, which Hugging Face no longer serves:
+the publisher squashed the repository's history and states that the weights are
+unchanged. The pinned serving stack is
 PyTorch `2.13.0+cu126`, Transformers `5.12.1`, and Accelerate `1.15.0`.
 Use a separate serving environment so its GPU dependencies do not alter replay.
 
@@ -167,7 +170,7 @@ runs/benchmark/knowline/serve-env/bin/pip install torch==2.13.0+cu126 \
   --index-url https://download.pytorch.org/whl/cu126
 runs/benchmark/knowline/serve-env/bin/pip install transformers==5.12.1 accelerate==1.15.0 requests huggingface_hub
 runs/benchmark/knowline/serve-env/bin/python scripts/download_knowline.py \
-  runs/benchmark/knowline/models/KnowLine-31B-Gen1-8f052a8
+  runs/benchmark/knowline/models/KnowLine-31B-Gen1-7d21f78
 ```
 
 The download writes `model-manifest.json` with the checksums of the server's

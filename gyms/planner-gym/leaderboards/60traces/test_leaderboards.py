@@ -12,6 +12,7 @@ from pathlib import Path
 import build_leaderboards
 import pytest
 from build_leaderboards import (
+    KNOWLINE_SERVED_REVISION,
     SUPERSEDED_SIMULATOR,
     check_report,
     descending_ranks,
@@ -501,7 +502,8 @@ def knowline_inputs():
 
 
 @pytest.mark.parametrize(
-    "change", ["provider", "model", "revision", "errors", "calls", "label"]
+    "change",
+    ["provider", "model", "revision", "revision_label", "errors", "calls", "label"],
 )
 def test_knowline_requires_verified_independent_decision_model(knowline_inputs, change):
     record, case, job = knowline_inputs
@@ -511,7 +513,15 @@ def test_knowline_requires_verified_independent_decision_model(knowline_inputs, 
     elif change == "model":
         row["runtime"]["autoscaler_config"]["model"] = "another-model"
     elif change == "revision":
+        # A run of the revision Hugging Face serves now validates; other weights do not.
+        labels = record["report"]["match"]["labels"]
+        record["decision_model"]["revision"] = KNOWLINE_SERVED_REVISION
+        labels["model_revision"] = KNOWLINE_SERVED_REVISION
+        assert validate_record(record, case, job)["status"] == "completed"
         record["decision_model"]["revision"] = "different-weights"
+        labels["model_revision"] = "different-weights"
+    elif change == "revision_label":
+        record["report"]["match"]["labels"]["model_revision"] = KNOWLINE_SERVED_REVISION
     elif change == "errors":
         record["decision_summary"]["errors"] = 1
     elif change == "calls":

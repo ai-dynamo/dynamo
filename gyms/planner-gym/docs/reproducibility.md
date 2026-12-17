@@ -214,7 +214,9 @@ Follow [campaign execution](comparison-60.md) for CPU replay and the GPU
 campaign, which ran on two nodes. Both use `scripts/run_campaign.py`; server replacement, memory
 isolation and continuation are integrated into its scheduler. Completed cases
 are preserved. KnowLine uses `PelaAI/KnowLine-31B-Gen1` revision
-`8f052a8130e599b53e5324c34f0f5ff90696e1c6` and the documented serving stack.
+`8f052a8130e599b53e5324c34f0f5ff90696e1c6` and the documented serving stack;
+a new run downloads revision `7d21f7832d0db289f533cd0c22b2cc604cd925d5`, which
+the publisher states holds the same weights.
 
 The jobs of Dynamo-planner, KEDA, Reactive and Dynamo-MPC take their per-case
 settings from the policy (`dynamo_planner_config`, `keda_config`,

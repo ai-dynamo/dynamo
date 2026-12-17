@@ -98,7 +98,10 @@ see its previous action.
 The endpoint accepts `POST /v1/systemone` and returns the pinned model identity,
 choice distributions, selected choices and confidence. The model repository
 ships the server. The reported results used revision
-`8f052a8130e599b53e5324c34f0f5ff90696e1c6` on two 80 GiB GPUs:
+`8f052a8130e599b53e5324c34f0f5ff90696e1c6` on two 80 GiB GPUs. Hugging Face no
+longer serves that revision: the publisher squashed the repository's history and
+states that the weights are unchanged. Download revision
+`7d21f7832d0db289f533cd0c22b2cc604cd925d5` instead:
 
 ```bash
 export MODEL_DIR="$HOME/models/knowline-31b-gen1"  # any local directory
@@ -108,7 +111,7 @@ from huggingface_hub import snapshot_download
 
 snapshot_download(
     "PelaAI/KnowLine-31B-Gen1",
-    revision="8f052a8130e599b53e5324c34f0f5ff90696e1c6",
+    revision="7d21f7832d0db289f533cd0c22b2cc604cd925d5",
     local_dir=os.environ["MODEL_DIR"],
 )
 PY
