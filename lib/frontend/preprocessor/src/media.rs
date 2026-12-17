@@ -27,6 +27,37 @@ pub(crate) use loader::{is_policy_rejection, map_fetch_error};
 
 pub use rdma::DecodedMediaData;
 
+/// Tell the video decoder of a worker's card which engine's video loader to
+/// stand in for, from the name the worker published
+/// (`FRONTEND_VIDEO_LOADER_RUNTIME_KEY`). A worker that predates the key
+/// publishes none, and gets vLLM's. A name this frontend does not know turns
+/// video decoding off for the model: its video requests are refused, where
+/// frames picked by another engine's rule would be accepted and wrong.
+#[cfg(feature = "media-ffmpeg")]
+pub(crate) fn set_video_loader(
+    media_decoder: &mut dynamo_model_card::media_config::MediaDecoder,
+    runtime_config: &dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
+) {
+    use dynamo_model_card::local_model::runtime_config::FRONTEND_VIDEO_LOADER_RUNTIME_KEY;
+    use dynamo_model_card::media_config::VideoLoader;
+
+    let Some(video) = media_decoder.video.as_mut() else {
+        return;
+    };
+    match runtime_config.get_engine_specific::<VideoLoader>(FRONTEND_VIDEO_LOADER_RUNTIME_KEY) {
+        Ok(loader) => video.loader = loader.unwrap_or_default(),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                name = ?runtime_config.runtime_data.get(FRONTEND_VIDEO_LOADER_RUNTIME_KEY),
+                "the worker names a video loader this frontend does not know; \
+                 frontend video decoding is off for this model"
+            );
+            media_decoder.video = None;
+        }
+    }
+}
+
 #[doc(hidden)]
 pub fn libjpeg_turbo_available() -> bool {
     jpeg_turbo::available()

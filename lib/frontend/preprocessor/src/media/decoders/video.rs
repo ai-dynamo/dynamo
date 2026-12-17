@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use super::Decoder;
 use crate::media::{DecodedMediaData, EncodedMediaData, decoders::DecodedMediaMetadata};
-use dynamo_model_card::media_config::VideoDecoder;
+use dynamo_model_card::media_config::{VideoDecoder, VideoLoader};
 
 /// The codecs the frontend decodes: the royalty-free ones, on the CPU. H.264
 /// and H.265 are refused; the backends decode them in hardware.
@@ -62,16 +62,21 @@ pub(crate) struct VideoMetadata {
     pub(crate) total_num_frames: u64,
 }
 
-/// A decoder's sampling options as the `video` map of vLLM's
-/// `media_io_kwargs`. `max_frames` is Dynamo's older name for the bound that
-/// vLLM calls `num_frames`; with both set, the lower one holds.
-fn vllm_loader_options(decoder: &VideoDecoder) -> VllmLoaderOptions {
-    let num_frames = match (decoder.num_frames, decoder.max_frames) {
+/// The most frames a decoder's options keep. `max_frames` is Dynamo's older
+/// name for the bound that vLLM calls `num_frames`; with both set, the lower
+/// one holds.
+fn frame_bound(decoder: &VideoDecoder) -> Option<u64> {
+    match (decoder.num_frames, decoder.max_frames) {
         (Some(num_frames), Some(max_frames)) => Some(num_frames.min(max_frames)),
         (num_frames, max_frames) => num_frames.or(max_frames),
-    };
+    }
+}
+
+/// A decoder's sampling options as the `video` map of vLLM's
+/// `media_io_kwargs`.
+fn vllm_loader_options(decoder: &VideoDecoder) -> VllmLoaderOptions {
     VllmLoaderOptions {
-        num_frames: num_frames.map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+        num_frames: frame_bound(decoder).map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
         fps: decoder.fps,
     }
 }
@@ -82,19 +87,57 @@ fn vllm_loader_options(decoder: &VideoDecoder) -> VllmLoaderOptions {
 /// vLLM's default loader (`opencv`): the frame count, rate and duration that
 /// OpenCV reports, and `VideoBackend.compute_frames_index_to_sample` over
 /// the worker's and the request's options as `VideoMediaIO` merges them.
+///
+/// SGLang's loader (`load_video` in `srt/multimodal/media_io.py`, v1.0.0, on
+/// torchcodec) keeps no frames itself: it
+/// hands the model's processor the whole clip, and the processor picks. So
+/// the frontend sends the whole clip, as torchcodec reports it, and the
+/// processor then picks from it what it would pick in SGLang alone. SGLang
+/// has no options for this; the frontend's are bounds of its own on what it
+/// decodes and sends, with a request's in place of the worker's. When one
+/// binds, the frames are spread by index as SGLang's `sample_video_frames`
+/// spreads them (`srt/multimodal/media_io.py`, v1.0.0), and SGLang's
+/// processor then samples a second time, over frames that are no longer the
+/// source clip. That result is not SGLang's own; the media README says what
+/// differs and what would fix it.
 fn loader_plan(
     config: &VideoDecoder,
     info: &VideoInfo,
 ) -> dynamo_multimodal::Result<(LoaderFacts, Vec<u64>)> {
-    let options = vllm_loader_options(config);
-    let (deployment, request) = match &config.deployment {
-        Some(deployment) => (vllm_loader_options(deployment), options),
-        None => (options, VllmLoaderOptions::default()),
-    };
-    let facts = info.loader_facts(LoaderLibrary::OpenCv);
-    let rule = FrameRule::Linspace(LinspaceFrames::vllm(&deployment, &request)?);
-    let indices = plan_frames(&rule, facts.total_frames, facts.fps, Some(facts.duration))?;
-    Ok((facts, indices))
+    match config.loader {
+        VideoLoader::Vllm => {
+            let options = vllm_loader_options(config);
+            let (deployment, request) = match &config.deployment {
+                Some(deployment) => (vllm_loader_options(deployment), options),
+                None => (options, VllmLoaderOptions::default()),
+            };
+            let facts = info.loader_facts(LoaderLibrary::OpenCv);
+            let rule = FrameRule::Linspace(LinspaceFrames::vllm(&deployment, &request)?);
+            let indices = plan_frames(&rule, facts.total_frames, facts.fps, Some(facts.duration))?;
+            Ok((facts, indices))
+        }
+        VideoLoader::Sglang => {
+            let facts = info.loader_facts(LoaderLibrary::TorchCodec);
+            let num_frames = frame_bound(config).filter(|bound| *bound > 0);
+            let rule = match config.fps.filter(|fps| *fps > 0.0) {
+                Some(fps) => {
+                    LinspaceFrames::sglang(fps, num_frames.unwrap_or(u64::MAX), facts.fps)
+                }
+                None => LinspaceFrames {
+                    num_frames,
+                    fps: None,
+                },
+            };
+            // `sample_video_frames` takes the duration to be frames over rate.
+            let indices = plan_frames(
+                &FrameRule::Linspace(rule),
+                facts.total_frames,
+                facts.fps,
+                None,
+            )?;
+            Ok((facts, indices))
+        }
+    }
 }
 
 /// What the frontend lets the crate decode: VP8 and VP9, on the CPU, with at
@@ -172,8 +215,10 @@ fn decode_video(config: &VideoDecoder, bytes: Vec<u8>) -> Result<DecodedMediaDat
     let limits = decode_limits(config.limits.max_alloc.unwrap_or(u64::MAX));
     // Not strict is vLLM's default loader: an MP4 whose media data is cut
     // short is the frames that arrived, and a frame that cannot be read is
-    // left out.
-    let video = if config.strict {
+    // left out. SGLang's loader has no partial result (`load_video` fails,
+    // and torchcodec's `get_frames_at` raises), so it is always strict.
+    let strict = config.strict || config.loader == VideoLoader::Sglang;
+    let video = if strict {
         Video::open(&bytes, &limits)
     } else {
         Video::open_lenient(&bytes, &limits)
@@ -182,7 +227,7 @@ fn decode_video(config: &VideoDecoder, bytes: Vec<u8>) -> Result<DecodedMediaDat
     let (facts, indices) =
         loader_plan(config, &video.info()).map_err(|error| video_decode_error(error, None))?;
 
-    let (frames, frames_indices) = if config.strict {
+    let (frames, frames_indices) = if strict {
         let frames = video
             .decode_with(&indices, None, &limits, RGB_CONVERSION)
             .map_err(|error| video_decode_error(error, cpu_decoder_unavailable()))?;
@@ -225,6 +270,7 @@ impl Decoder for VideoDecoder {
             Some(r) => {
                 let mut d = r.clone();
                 d.limits.clone_from(&self.limits);
+                d.loader = self.loader;
                 // The engine's loader merges the two sets of options itself.
                 d.deployment = Some(Box::new(self.clone()));
                 d
@@ -977,6 +1023,162 @@ mod tests {
         let metadata = video_metadata(decoded);
         assert_eq!(metadata.source_fps, 60.0);
         assert_eq!(metadata.source_duration, 6.0 / 60.0);
+    }
+
+    fn sglang_decoder(options: serde_json::Value) -> VideoDecoder {
+        VideoDecoder {
+            loader: VideoLoader::Sglang,
+            ..serde_json::from_value(options).unwrap()
+        }
+    }
+
+    /// SGLang's loader hands the model's processor the whole clip
+    /// (`load_video` in `srt/multimodal/media_io.py` returns the decoder,
+    /// v1.0.0),
+    /// so a clip within the worker's bound is sent whole, described as
+    /// torchcodec reports it: 6 frames, 2 fps and 3 s for the WebM fixture
+    /// (recorded with torchcodec 0.17.0 in `dynamo-multimodal`,
+    /// `tests/fixtures/video_decode/loader_facts.txt`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_sglang_gets_the_whole_clip_as_torchcodec_reports_it() {
+        let decoded = sglang_decoder(serde_json::json!({"max_frames": 32}))
+            .decode(EncodedMediaData::from_bytes(read_media(
+                "webm_nonzero_start_6.webm",
+            )))
+            .unwrap();
+        assert_eq!(decoded.tensor_info.shape, vec![6, 224, 224, 3]);
+        let metadata = video_metadata(decoded);
+        assert_eq!(metadata.frames_indices, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(metadata.total_num_frames, 6);
+        assert_eq!((metadata.source_fps, metadata.source_duration), (2.0, 3.0));
+
+        // No bound at all is also the whole clip.
+        let (encoded_data, ..) = load_test_video("240p_100.mp4");
+        let decoded = sglang_decoder(serde_json::json!({}))
+            .decode(encoded_data)
+            .unwrap();
+        let metadata = video_metadata(decoded);
+        assert_eq!(metadata.frames_indices, (0..100).collect::<Vec<u64>>());
+        assert_eq!(metadata.total_num_frames, 100);
+    }
+
+    /// When an option bounds what the frontend sends an SGLang worker, the
+    /// frames are spread over the clip by index, with the arithmetic of
+    /// SGLang's `sample_video_frames(video, desired_fps, max_frames)`
+    /// (`srt/multimodal/media_io.py`, v1.0.0): `min(max_frames, total,
+    /// floor(total / fps * min(desired_fps, fps)))` frames, at least one, at
+    /// `np.linspace(0, total - 1, n, dtype=int)`. The clip has 100 frames at
+    /// 1 fps. The metadata still describes the whole clip.
+    #[rstest]
+    #[case(serde_json::json!({"max_frames": 32}), 32)]
+    #[case(serde_json::json!({"num_frames": 5}), 5)]
+    #[case(serde_json::json!({"fps": 0.5, "max_frames": 32}), 32)]
+    #[case(serde_json::json!({"fps": 0.1, "max_frames": 32}), 10)]
+    #[case(serde_json::json!({"fps": 0.1}), 10)]
+    // A rate above the clip's own keeps the clip's.
+    #[case(serde_json::json!({"fps": 30.0, "max_frames": 200}), 100)]
+    fn test_sglang_bounds_spread_frames_by_index(
+        #[case] options: serde_json::Value,
+        #[case] kept: usize,
+    ) {
+        let (encoded_data, ..) = load_test_video("240p_100.mp4");
+        let decoded = sglang_decoder(options).decode(encoded_data).unwrap();
+        assert_eq!(decoded.tensor_info.shape, vec![kept, 240, 320, 3]);
+        let metadata = video_metadata(decoded);
+        // numpy's linspace: start + i * step, truncated.
+        let step = 99.0 / (kept as f64 - 1.0);
+        let linspace: Vec<u64> = (0..kept)
+            .map(|i| if i + 1 == kept { 99 } else { (i as f64 * step) as u64 })
+            .collect();
+        assert_eq!(metadata.frames_indices, linspace);
+        assert_eq!(metadata.total_num_frames, 100);
+        assert_eq!((metadata.source_fps, metadata.source_duration), (1.0, 100.0));
+    }
+
+    /// SGLang's loader has no partial result: a file its library cannot read
+    /// whole fails the request, whatever `strict` says. The same damaged
+    /// files give frames for vLLM's loader when not strict (the lenient and
+    /// the truncated MP4 tests).
+    #[test]
+    fn test_sglang_decode_is_always_strict() {
+        let sound = read_media(GOP_VIDEO);
+        let mut damaged = sound.clone();
+        damaged[GOP_PACKETS[1].0] = 0;
+        let mut cut = sound;
+        cut.truncate(GOP_PACKETS[6].0 + 4);
+        for bytes in [damaged, cut] {
+            for strict in [false, true] {
+                let decoder = VideoDecoder {
+                    limits: VideoDecoderLimits { max_alloc: None },
+                    strict,
+                    loader: VideoLoader::Sglang,
+                    ..Default::default()
+                };
+                let error = decoder
+                    .decode(EncodedMediaData::from_bytes(bytes.clone()))
+                    .expect_err("no partial result");
+                assert_client_error(&error);
+            }
+        }
+    }
+
+    /// For SGLang a request's options take the place of the worker's, as
+    /// `media_io_kwargs` always did in the frontend: SGLang has no merge
+    /// rule to follow. The loader stays the worker's.
+    #[test]
+    fn test_sglang_request_options_replace_the_workers() {
+        let deployment = sglang_decoder(serde_json::json!({"max_frames": 4}));
+        let indices = |request: Option<serde_json::Value>| {
+            let request: Option<VideoDecoder> =
+                request.map(|request| serde_json::from_value(request).unwrap());
+            let merged = deployment.with_runtime(request.as_ref());
+            assert_eq!(merged.loader, VideoLoader::Sglang);
+            let (encoded_data, ..) = load_test_video("240p_10.mp4");
+            video_metadata(merged.decode(encoded_data).unwrap()).frames_indices
+        };
+        assert_eq!(indices(None), [0, 3, 6, 9]);
+        assert_eq!(indices(Some(serde_json::json!({"num_frames": 2}))), [0, 9]);
+        // No bound in the request: the whole clip.
+        assert_eq!(
+            indices(Some(serde_json::json!({}))),
+            (0..10).collect::<Vec<u64>>()
+        );
+    }
+
+    /// The worker names the engine loader in its runtime data. A worker
+    /// that predates the key gets vLLM's. A name this frontend does not know
+    /// turns video decoding off, and leaves image decoding on.
+    #[test]
+    fn test_the_worker_names_its_video_loader() {
+        use dynamo_model_card::local_model::runtime_config::{
+            FRONTEND_VIDEO_LOADER_RUNTIME_KEY, ModelRuntimeConfig,
+        };
+        use dynamo_model_card::media_config::MediaDecoder;
+
+        let configured = |name: Option<&str>| {
+            let mut runtime_config = ModelRuntimeConfig::default();
+            if let Some(name) = name {
+                runtime_config
+                    .set_engine_specific(FRONTEND_VIDEO_LOADER_RUNTIME_KEY, name)
+                    .unwrap();
+            }
+            let mut media_decoder: MediaDecoder =
+                serde_json::from_value(serde_json::json!({"image": {}, "video": {"max_frames": 32}}))
+                    .unwrap();
+            crate::media::set_video_loader(&mut media_decoder, &runtime_config);
+            assert!(media_decoder.image.is_some());
+            media_decoder.video.map(|video| video.loader)
+        };
+        assert_eq!(configured(None), Some(VideoLoader::Vllm));
+        assert_eq!(configured(Some("vllm")), Some(VideoLoader::Vllm));
+        assert_eq!(configured(Some("sglang")), Some(VideoLoader::Sglang));
+        assert_eq!(configured(Some("another-engine")), None);
+
+        // Without a video decoder there is nothing to configure.
+        let mut images_only = MediaDecoder::default();
+        crate::media::set_video_loader(&mut images_only, &ModelRuntimeConfig::default());
+        assert!(images_only.video.is_none());
     }
 
     /// Every frame of a 10 fps MP4: the rate and the duration as OpenCV
