@@ -589,7 +589,6 @@ async def test_worker_prompt_keys_vllm_cache_on_background():
     red = await vllm_hash({"image": _red_background()})
     assert await vllm_hash({"image": _white_background()}) == white
     assert red != white
-    # The server colour keys the cache as the same colour from a request does.
     assert await vllm_hash(None, red_server) == red
     assert await vllm_hash({"image": _white_background()}, red_server) == white
 
@@ -597,24 +596,30 @@ async def test_worker_prompt_keys_vllm_cache_on_background():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bare_url", [False, True], ids=["url_variant", "bare_url"])
 @pytest.mark.parametrize(
-    "colour_from", ["request", "server"], ids=["request_red", "server_red"]
+    "server_image_kwargs, request_image_kwargs",
+    [
+        (None, _red_background()),
+        (_red_background(), None),
+        (_red_background(), _white_background()),
+    ],
+    ids=["request_red", "server_red", "request_white_over_server_red"],
 )
 async def test_worker_loads_image_itself_when_request_sets_image_options(
-    bare_url, colour_from
+    bare_url, server_image_kwargs, request_image_kwargs
 ):
     """The encode worker gets no media_io_kwargs, so the worker loads such an image itself."""
     processor = _processor(
         real_image_loader=True,
-        server_media_io_kwargs={"image": _red_background()}
-        if colour_from == "server"
-        else None,
+        server_media_io_kwargs=None
+        if server_image_kwargs is None
+        else {"image": server_image_kwargs},
     )
     processor.embedding_loader = SimpleNamespace(
         load_multimodal_embeddings=AsyncMock(return_value={"image": object()})
     )
     request = _image_request(_rgba_ink_png())
-    if colour_from == "request":
-        request["media_io_kwargs"] = {"image": _red_background()}
+    if request_image_kwargs is not None:
+        request["media_io_kwargs"] = {"image": request_image_kwargs}
     if bare_url:
         # The encoder path also takes an image item as a bare URL string.
         items = request["multi_modal_data"]["image_url"]
@@ -623,7 +628,9 @@ async def test_worker_loads_image_itself_when_request_sets_image_options(
     result = await processor.extract_multimodal_data(request, "request-1", None)
 
     processor.embedding_loader.load_multimodal_embeddings.assert_not_awaited()
-    assert _pixels(result["image"]) == _vllm_pixels(_rgba_ink_png(), _red_background())
+    assert _pixels(result["image"]) == _vllm_pixels(
+        _rgba_ink_png(), request_image_kwargs, server_image_kwargs
+    )
 
 
 @pytest.mark.asyncio

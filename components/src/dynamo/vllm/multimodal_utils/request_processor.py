@@ -44,7 +44,7 @@ from dynamo.common.multimodal.mm_kwargs_transfer import (
     decode_mm_kwargs_item,
 )
 from dynamo.common.multimodal.video_loader import VideoLoader
-from dynamo.common.multimodal.vllm_image import vllm_rgb
+from dynamo.common.multimodal.vllm_image import vllm_image_background, vllm_rgb
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.llm.exceptions import InvalidArgument
 
@@ -170,21 +170,6 @@ def _media_io_kwargs(request: dict, modality: str) -> dict:
 
 
 _WHITE = (255, 255, 255)
-
-
-def _image_background(image_kwargs: dict) -> tuple[int, int, int]:
-    """The colour these image media_io_kwargs paste transparency on.
-
-    Checked as vLLM checks it, so it raises TypeError or ValueError for
-    options vLLM rejects. The worker supports no image_mode other than RGB,
-    so it rejects any other with ValueError.
-    """
-    image_io = ImageMediaIO(
-        **({"image_mode": "RGB"} | image_kwargs), decoded_budget=None
-    )
-    if image_io.image_mode != "RGB":
-        raise ValueError("image_mode must be 'RGB'")
-    return image_io.rgba_background_color
 
 
 def _build_user_mm_uuids(
@@ -437,7 +422,7 @@ class VllmMultimodalRequestProcessor:
             getattr(multimodal_config, "media_io_kwargs", None) or {}
         ).get("image", {})
         try:
-            self._server_background = _image_background(self._server_image_kwargs)
+            self._server_background = vllm_image_background(self._server_image_kwargs)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"--media-io-kwargs['image']: {exc}") from exc
         # The server colour is the loader's own conversion, so its image cache
@@ -495,7 +480,7 @@ class VllmMultimodalRequestProcessor:
             return self._server_background
         merged = ImageMediaIO.merge_kwargs(self._server_image_kwargs, request_kwargs)
         try:
-            return _image_background(merged)
+            return vllm_image_background(merged)
         except (TypeError, ValueError) as exc:
             raise InvalidArgument(f"media_io_kwargs['image']: {exc}") from exc
 
@@ -849,9 +834,10 @@ class VllmMultimodalRequestProcessor:
             # requests preserve all of their inputs.
             if self.embedding_loader is not None:
                 image_items_for_encoder: list[Any] = []
-                # The encode worker gets no media_io_kwargs, so it can only
-                # serve white, whether the server or the request sets the colour.
-                supported = background == _WHITE
+                # The encode worker gets no media_io_kwargs and uses the colour
+                # set on its own command line, so it serves only requests that
+                # leave both this worker's colour and their own at white.
+                supported = background == _WHITE == self._server_background
                 for item in image_items:
                     if isinstance(item, dict) and UUID_ONLY_VARIANT_KEY in item:
                         supported = False
