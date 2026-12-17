@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use common::shell_quote::shell_quote;
 use common::{FakeWorld, Timing, ms, wait_until};
 use dynamo_ft_controller::round::{FileRoundStore, RoundStore};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
@@ -39,11 +40,6 @@ fn base_args(world: &str, fake: &FakeWorld, ranks: &[u32]) -> Vec<String> {
         args.extend(["--store-host".to_string(), format!("{rank}=127.0.0.1")]);
     }
     args
-}
-
-/// `path` as one POSIX shell word, whatever characters it holds.
-fn shell_quote(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 
 /// Starts the binary with its log in `log`.

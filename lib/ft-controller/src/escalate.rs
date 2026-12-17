@@ -170,7 +170,12 @@ pub fn check_world_name(world: &str) -> Result<(), &'static str> {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/shell_quote.rs"]
+mod shell_quote;
+
+#[cfg(test)]
 mod tests {
+    use super::shell_quote::shell_quote;
     use super::*;
 
     #[test]
@@ -199,11 +204,6 @@ mod tests {
             render("notify {world}>log", "2").as_deref(),
             Ok("notify '2'>log")
         );
-    }
-
-    /// `path` as one POSIX shell word, whatever characters it holds.
-    fn shell_quote(path: &std::path::Path) -> String {
-        format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
     }
 
     #[test]
