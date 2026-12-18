@@ -1080,6 +1080,12 @@ class VllmProcessor:
             v = getattr(request_for_sampling, k, None)
             if v is not None:
                 setattr(sampling_params, k, v)
+        # SamplingParams.logit_bias is keyed by token id, so JSON's str keys must
+        # become int; the HTTP layer has already validated the keys and values.
+        if sampling_params.logit_bias:
+            sampling_params.logit_bias = {
+                int(k): float(v) for k, v in sampling_params.logit_bias.items()
+            }
         # Chat logprobs is a boolean. SamplingParams.logprobs is the integer
         # alternative count, so it stays out of the field copy above.
         sampling_params.logprobs = _sampling_logprobs_count(

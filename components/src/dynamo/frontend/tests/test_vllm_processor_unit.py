@@ -1479,6 +1479,33 @@ async def test_generator_preserves_cache_salt(cache_salt_processor, fields, expe
 
 
 @pytest.mark.asyncio
+@pytest.mark.core
+async def test_generator_converts_logit_bias_keys_to_token_ids(cache_salt_processor):
+    """JSON gives logit_bias str keys; SamplingParams expects int token ids."""
+    processor, _ = cache_salt_processor()
+    process_inputs = processor.input_processor.process_inputs
+    seen = []
+
+    def capture(request_id, engine_inputs, sampling_params, supported_tasks):
+        seen.append(sampling_params)
+        return process_inputs(
+            request_id, engine_inputs, sampling_params, supported_tasks
+        )
+
+    processor.input_processor.process_inputs = capture
+    request = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "max_completion_tokens": 1,
+        "logit_bias": {"1234": 5, "42": -100.0},
+    }
+    assert [chunk async for chunk in processor._generator_inner(request)] == []
+
+    assert len(seen) == 1
+    assert seen[0].logit_bias == {1234: 5.0, 42: -100.0}
+
+
+@pytest.mark.asyncio
 @pytest.mark.multimodal
 async def test_generator_cache_salt_survives_multimodal_metadata(
     cache_salt_processor, vllm_processor_module, monkeypatch
