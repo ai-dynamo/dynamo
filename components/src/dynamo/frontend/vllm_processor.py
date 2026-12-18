@@ -1209,6 +1209,10 @@ class VllmProcessor:
             if not all_transferred:
                 if mm_data:
                     dynamo_preproc["multi_modal_data"] = mm_data
+                    if request_for_sampling.media_io_kwargs is not None:
+                        dynamo_preproc[
+                            "media_io_kwargs"
+                        ] = request_for_sampling.media_io_kwargs
 
             # Forward mm_processor_kwargs (e.g. use_audio_in_video) to the backend.
             if request_for_sampling.mm_processor_kwargs is not None:

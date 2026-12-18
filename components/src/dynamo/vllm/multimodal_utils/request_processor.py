@@ -473,13 +473,28 @@ class VllmMultimodalRequestProcessor:
         self.image_loader = image_loader or ImageLoader(
             enable_frontend_decoding=enable_frontend_decoding, to_rgb=to_rgb
         )
+        video_backend = (
+            _model_video_backend(model_config)
+            if model_video_sampler and enable_multimodal and video_loader is None
+            else None
+        )
+        video_defaults = dict(
+            getattr(
+                getattr(model_config, "multimodal_config", None), "media_io_kwargs", {}
+            ).get("video", {})
+        )
+        if video_backend is not None:
+            try:
+                limits = MULTIMODAL_REGISTRY.get_processing_info(
+                    model_config
+                ).get_video_frame_limits()
+                video_defaults = {**limits, **video_defaults}
+            except (OSError, ValueError) as exc:
+                logger.warning("Could not read video frame limits: %s", exc)
         self.video_loader = video_loader or VideoLoader(
             enable_frontend_decoding=enable_frontend_decoding,
-            video_backend=(
-                _model_video_backend(model_config)
-                if model_video_sampler and enable_multimodal
-                else None
-            ),
+            video_backend=video_backend,
+            video_io_defaults=video_defaults,
             max_decoded_bytes=vllm_envs.VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES,
         )
         self.audio_loader = audio_loader or AudioLoader(

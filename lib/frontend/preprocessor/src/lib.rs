@@ -6732,7 +6732,11 @@ impl OpenAIPreprocessor {
                         let chunk_tokens = backend_output.token_ids.len();
                         self.cumulative_output_tokens += chunk_tokens;
 
-                        let isl = self.response_generator.get_isl().map(|isl| isl as usize);
+                        let isl = backend_output
+                            .completion_usage
+                            .as_ref()
+                            .map(|usage| usage.prompt_tokens as usize)
+                            .or_else(|| self.response_generator.get_isl().map(|isl| isl as usize));
 
                         dynamo_telemetry::request_trace::record_backend_finish_reason_metadata(
                             self.trace_finish_reason_metadata.as_ref(),

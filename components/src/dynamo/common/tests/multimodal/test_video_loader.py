@@ -429,6 +429,7 @@ async def test_data_url_decodes_with_model_sampler(monkeypatch):
         ("qwen3_vl", 600, 30.0, True, 40),
         # GLM-GA picks 3 frames of this clip; its load_bytes repeats the last.
         ("glmga", 38, 24.0, True, 4),
+        ("molmo2", 64, 30.0, True, 64),
         # EmbeddingGemma2 reworks frames in load_bytes: NVDEC stays uniform.
         ("embedding_gemma2", 600, 30.0, False, 32),
     ],
@@ -453,6 +454,8 @@ async def test_nvdec_follows_the_model_sampler(
         select_indices=None,
         pad_to_even=False,
         max_decoded_bytes=None,
+        prepare_source_fps=None,
+        charge_decoded_bytes=None,
     ):
         if select_indices is None:
             indices = list(range(num_frames))
@@ -484,6 +487,8 @@ async def test_nvdec_follows_the_model_sampler(
     [
         (None, None, {"num_frames": 4}, 4),
         (None, None, {"fps": 0.5}, 32),
+        (None, None, {"fps": -1}, 32),
+        (None, None, {"num_frames": -1}, 32),
         # An operator count stays uniform on NVDEC even when the operator
         # pins a model sampler for the software decoder.
         ("4", "qwen3_vl", None, 4),
@@ -528,6 +533,8 @@ async def test_fixed_frame_count_keeps_nvdec_uniform(
     assert frames.shape[0] == expected_num_frames
 
 
+@pytest.mark.vllm
+@pytest.mark.multimodal
 @pytest.mark.usefixtures("vllm_video")
 def test_nvdec_selector_ignores_software_decoder_options(monkeypatch):
     """``seek_mode`` belongs to torchcodec; NVDEC still follows the model."""
@@ -1058,3 +1065,59 @@ async def test_load_video_batch_failure_keeps_signed_url_out(caplog):
     for text in (str(exc_info.value), caplog.text):
         assert _SIGNATURE not in text
         assert "X-Amz-" not in text
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("vllm_video")
+async def test_video_batch_shares_budget_and_releases_failed_decode(monkeypatch):
+    monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    loader = VideoLoader(video_backend="qwen3_vl", max_decoded_bytes=100)
+    monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda data: "h264")
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda codec: True)
+    monkeypatch.setattr(
+        video_loader_module, "read_local_media_bytes", AsyncMock(return_value=b"video")
+    )
+    seen = []
+
+    def decode(content, **kwargs):
+        charge = kwargs["charge_decoded_bytes"]
+        seen.append(charge.__self__.request)
+        charge(60)
+        return np.zeros((1, 4, 5, 3), dtype=np.uint8), {}
+
+    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", decode)
+    with pytest.raises(HttpStatusError) as excinfo:
+        await loader.load_video_batch([{"Url": "data:video/mp4;base64,eA=="}] * 2)
+    assert excinfo.value.status == 413
+    assert seen[0] is seen[1]
+    assert seen[0].used == 60
+
+    media_io = loader._create_vllm_video_io()
+    budget = media_io.image_io.decoded_budget
+
+    def fails_after_charge(content, **kwargs):
+        kwargs["charge_decoded_bytes"](60)
+        raise RuntimeError("decoder failed")
+
+    def software(content):
+        budget.charge(80)
+        return np.zeros((1, 4, 5, 3), dtype=np.uint8), {}
+
+    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", fails_after_charge)
+    monkeypatch.setattr(media_io, "load_bytes", software)
+    await loader._decode_video_bytes(b"video", media_io)
+    assert budget.request.used == 80
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.usefixtures("vllm_video")
+def test_unknown_nvdec_fps_uses_model_preparation(monkeypatch):
+    monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    loader = VideoLoader(video_backend="qwen3_vl")
+    media_io = loader._create_vllm_video_io()
+    fps = loader._model_source_fps(media_io)(600, 0)
+    assert fps == 24
+    assert len(loader._model_frame_selector(media_io)(600, fps)) == 50

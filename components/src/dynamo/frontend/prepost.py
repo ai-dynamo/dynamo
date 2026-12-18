@@ -45,10 +45,12 @@ from vllm.v1.structured_output.backend_xgrammar import (
 )
 from xgrammar import StructuralTag
 
+from dynamo.common.multimodal.video_loader import has_explicit_video_sampling
 from dynamo.common.utils.guided_json import (
     admits_only_empty_object,
     reject_nonprogressing_guided_json_ref_cycles,
 )
+from dynamo.common.utils.media_decoder import configured_video_num_frames
 from dynamo.common.utils.structural_tag import (
     structural_tag_backend_compatible,
     structural_tag_backend_error,
@@ -1043,7 +1045,17 @@ def _prepare_request(
             model_config=model_config,
         ),
     )
+    media_io_kwargs = deepcopy(request_for_sampling.media_io_kwargs or {})
+    video_kwargs = media_io_kwargs.get("video", {})
+    fixed_frames = configured_video_num_frames()
+    if fixed_frames is not None:
+        video_kwargs = {"num_frames": fixed_frames, **video_kwargs}
+    if fixed_frames is not None or has_explicit_video_sampling(video_kwargs):
+        video_kwargs = {"video_backend": "opencv", **video_kwargs}
+    if video_kwargs:
+        media_io_kwargs["video"] = video_kwargs
     chat_params = ChatParams(
+        media_io_kwargs=media_io_kwargs or None,
         chat_template=chat_template,
         chat_template_content_format="auto",
         # Renderer-managed keys last so a nested duplicate can't raise TypeError.

@@ -33,6 +33,7 @@ from vllm.v1.engine.input_processor import InputProcessor
 
 import dynamo.common.multimodal.video_loader as video_loader_module
 from dynamo.common.constants import DisaggregationMode
+from dynamo.common.http import HttpStatusError
 from dynamo.common.multimodal.video_loader import VideoLoader
 from dynamo.common.utils.video_utils import encode_to_video_bytes
 from dynamo.llm.exceptions import InvalidArgument
@@ -719,6 +720,11 @@ class _ModelConfig:
 
 def _video_processor(monkeypatch, *, model_video_sampler=True, enabled=True):
     monkeypatch.setattr(mod, "ModelConfig", _ModelConfig)
+    monkeypatch.setattr(
+        mod.MULTIMODAL_REGISTRY,
+        "get_processing_info",
+        lambda config: SimpleNamespace(get_video_frame_limits=lambda: {}),
+    )
     return mod.VllmMultimodalRequestProcessor(
         model="Qwen/Qwen3-VL-2B-Instruct",
         engine_client=SimpleNamespace(
@@ -750,6 +756,10 @@ def test_video_loader_gets_the_model_video_sampler(
         monkeypatch.delenv("VLLM_VIDEO_LOADER_BACKEND", raising=False)
     else:
         monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", pinned_backend)
+    getattr_env = mod.vllm_envs.__getattr__
+    monkeypatch.setattr(
+        mod.vllm_envs, "__getattr__", getattr(getattr_env, "__wrapped__", getattr_env)
+    )
     monkeypatch.setenv("VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", "1234")
 
     processor = _video_processor(monkeypatch)
@@ -3503,3 +3513,64 @@ async def test_inkling2_image_loader_composites_transparency_on_checkerboard():
         (120 * 128 + 153 * 127 + 127) // 255,
         (230 * 128 + 153 * 127 + 127) // 255,
     )
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.asyncio
+async def test_model_sampled_software_video_obeys_decoded_budget(monkeypatch):
+    """The real VP9 software decoder rejects an oversized model sample."""
+    monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    frames = np.zeros((60, 32, 32, 3), dtype=np.uint8)
+    content = encode_to_video_bytes(frames, fps=30)
+    loader = VideoLoader(video_backend="qwen3_vl", max_decoded_bytes=1)
+    media_io = loader._create_vllm_video_io()
+
+    with pytest.raises(HttpStatusError) as excinfo:
+        await loader._decode_video_bytes(content, media_io)
+    assert excinfo.value.status == 413
+    assert media_io.image_io.decoded_budget.request.used == 0
+
+
+@pytest.mark.parametrize(
+    "request_kwargs,expected_fps",
+    [(None, 1), ({"fps": 0.5}, 0.5), ({"num_frames": 4}, -1)],
+)
+@pytest.mark.asyncio
+async def test_startup_video_options_and_request_override(
+    monkeypatch, request_kwargs, expected_fps
+):
+    monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    loader = VideoLoader(
+        video_backend="qwen3_vl", video_io_defaults={"fps": 1, "max_frames": 32}
+    )
+    media_io = loader._create_vllm_video_io(request_kwargs)
+    assert type(media_io.video_loader).__name__ == "VideoBackend"
+    assert media_io.kwargs.get("fps", -1) == expected_fps
+    assert media_io.kwargs["max_frames"] == 32
+
+
+def test_checkpoint_video_frame_limits_reach_loader(monkeypatch):
+    monkeypatch.setattr(mod, "ModelConfig", _ModelConfig)
+    monkeypatch.setattr(
+        mod, "get_video_processor_cls_name", lambda config: "Qwen3VLVideoProcessor"
+    )
+    monkeypatch.setattr(
+        mod.MULTIMODAL_REGISTRY,
+        "get_processing_info",
+        lambda config: SimpleNamespace(
+            get_video_frame_limits=lambda: {"max_frames": 32}
+        ),
+    )
+    monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    processor = mod.VllmMultimodalRequestProcessor(
+        model="Qwen/Qwen3-VL-2B-Instruct",
+        enable_multimodal=True,
+        engine_client=SimpleNamespace(
+            vllm_config=SimpleNamespace(model_config=_ModelConfig())
+        ),
+    )
+    loader = processor.video_loader
+    media_io = loader._create_vllm_video_io()
+    assert len(loader._model_frame_selector(media_io)(600, 30)) == 32
+    overridden = loader._create_vllm_video_io({"max_frames": 40})
+    assert len(loader._model_frame_selector(overridden)(600, 30)) == 40

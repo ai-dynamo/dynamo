@@ -36,6 +36,7 @@ import logging
 import math
 import os
 import tempfile
+import threading
 import warnings
 from collections.abc import Callable
 
@@ -185,8 +186,8 @@ def _frame_to_rgb_hwc(frame) -> np.ndarray:
     return arr
 
 
-def _source_fps(decoder) -> float:
-    """Source frame rate for the metadata dict. Never returns 0.
+def _source_fps(decoder, fallback: float = FALLBACK_FPS) -> float:
+    """Source frame rate, or ``fallback`` when the decoder cannot determine it.
 
     This value is not cosmetic. ``load_video`` hands ``(frames, metadata)``
     straight to vLLM as ``mm_data["video"]``, and Qwen3-VL turns sampled frame
@@ -222,12 +223,14 @@ def _source_fps(decoder) -> float:
         except Exception:  # noqa: BLE001 - metadata only, never fatal
             continue
 
+    if fallback == 0:
+        return 0.0
     logger.warning(
         "NVDEC could not determine source fps; falling back to %.1f. Frame "
         "timestamps handed to the model will be approximate.",
         FALLBACK_FPS,
     )
-    return FALLBACK_FPS
+    return fallback
 
 
 def _compute_num_frames(
@@ -248,6 +251,27 @@ class DecodedVideoTooLargeError(ValueError):
     """The sampled frames would exceed the decoded-bytes limit."""
 
 
+class DecodedVideoBudget:
+    """Share the retained RGB bytes across concurrent videos in one request."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.used = 0
+        self._lock = threading.Lock()
+
+    def charge(self, size: int) -> None:
+        with self._lock:
+            if self.used + size > self.limit:
+                raise DecodedVideoTooLargeError(
+                    f"Decoded videos need {self.used + size} bytes; the limit is {self.limit}"
+                )
+            self.used += size
+
+    def release(self, size: int) -> None:
+        with self._lock:
+            self.used -= size
+
+
 def decode_video_nvdec(
     data: bytes,
     num_frames: int,
@@ -256,6 +280,8 @@ def decode_video_nvdec(
     select_indices: Callable[[int, float], list[int]] | None = None,
     pad_to_even: bool = False,
     max_decoded_bytes: int | None = None,
+    charge_decoded_bytes: Callable[[int], None] | None = None,
+    prepare_source_fps: Callable[[int, float], float] | None = None,
 ) -> tuple[np.ndarray, dict]:
     """Decode H.264/H.265 (or any NVDEC-supported codec) bytes to sampled frames.
 
@@ -304,7 +330,11 @@ def decode_video_nvdec(
         total = len(decoder)
         if total <= 0:
             raise RuntimeError("NVDEC decode produced no frames")
-        source_fps = _source_fps(decoder)
+        source_fps = _source_fps(decoder, 0.0 if prepare_source_fps else FALLBACK_FPS)
+        if prepare_source_fps is not None:
+            source_fps = prepare_source_fps(total, source_fps)
+            if source_fps <= 0:
+                source_fps = FALLBACK_FPS
         indices: np.ndarray = np.empty(0, dtype=int)
         if select_indices is not None:
             try:
@@ -338,6 +368,8 @@ def decode_video_nvdec(
                 f"need {count * first.nbytes} bytes; the limit is "
                 f"{max_decoded_bytes}"
             )
+        if charge_decoded_bytes is not None:
+            charge_decoded_bytes(count * first.nbytes)
         frames = [first]
         frames.extend(_frame_to_rgb_hwc(decoder[int(i)]) for i in indices[1:])
         if pad:
