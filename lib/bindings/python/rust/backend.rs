@@ -545,6 +545,9 @@ impl WorkerConfig {
                 rl_metadata: None,
                 media_decoder: media_decoder.map(|decoder| decoder.inner),
                 media_fetcher: media_fetcher.map(|fetcher| fetcher.inner),
+                // A Python backend takes its failover lock itself, before it
+                // wakes its engine.
+                failover_lock: None,
             },
         })
     }
