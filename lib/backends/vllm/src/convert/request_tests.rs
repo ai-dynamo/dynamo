@@ -191,10 +191,7 @@ fn encode_requests_accept_image_and_video_media_only() {
     )];
     let audio_only = epd_request(vec![("audio_url", audio.clone())]);
     let mut image_audio = epd_image_request();
-    image_audio
-        .multi_modal_data
-        .as_mut()
-        .expect("image media")
+    Arc::make_mut(image_audio.multi_modal_data.as_mut().expect("image media"))
         .insert("audio_url".to_string(), audio);
     let preprocessed_audio = request_with_preprocessed_features(json!({
         "mm_hashes": {"audio": ["producer-audio-hash"]},
@@ -1327,12 +1324,12 @@ fn preprocessed_features_reject_routing_metadata_without_payload() {
 #[test]
 fn preprocessed_features_cannot_mix_with_raw_media() {
     let mut request = request_with_preprocessed_features(image_features(VALID_MM_KWARGS_BASE64));
-    request.multi_modal_data = Some(std::collections::HashMap::from([(
+    request.multi_modal_data = Some(Arc::new(std::collections::HashMap::from([(
         "image_url".to_string(),
         vec![MultimodalData::RawUrl(
             "data:image/png;base64,iVBORw0KGgo=".to_string(),
         )],
-    )]));
+    )])));
     let error = build_generate_request(
         request,
         "request-1".to_string(),

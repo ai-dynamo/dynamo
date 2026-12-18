@@ -775,7 +775,7 @@ where
             if let Some(link) = self.last_worker_link.as_ref() {
                 self.request.migration_link = Some(link.clone());
             }
-            // The final attempt takes the media instead of copying it. Inline media can be
+            // Attempts share the retained media. The final one takes it: inline media can be
             // megabytes per request, and nothing replays it once no attempt remains.
             let final_media = self.take_media_if_final();
             let mut attempt_request =
@@ -1068,7 +1068,7 @@ where
     /// state, like the prompt. Hand it to the caller so a multi-megabyte inline video is not
     /// pinned for the rest of the response stream. Frontend-decoded media stays: its
     /// descriptors own registered memory, and this change does not alter that lifetime.
-    fn take_media_if_final(&mut self) -> Option<MultimodalDataMap> {
+    fn take_media_if_final(&mut self) -> Option<Arc<MultimodalDataMap>> {
         if self.attempts.has_remaining() {
             return None;
         }

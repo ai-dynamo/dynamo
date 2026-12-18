@@ -1596,7 +1596,7 @@ async fn mixed_multimodal_media_is_forwarded_with_image_uuid_only() {
     aggregate.start(0).await.expect("start");
 
     let mut multimodal_request = request();
-    multimodal_request.multi_modal_data = Some(std::collections::HashMap::from([
+    multimodal_request.multi_modal_data = Some(Arc::new(std::collections::HashMap::from([
         (
             "image_url".to_string(),
             vec![MultimodalData::RawUrl(
@@ -1615,7 +1615,7 @@ async fn mixed_multimodal_media_is_forwarded_with_image_uuid_only() {
                 "data:audio/wav;base64,UklGRg==".to_string(),
             )],
         ),
-    ]));
+    ])));
     multimodal_request.output_options.prompt_logprobs = None;
     multimodal_request
         .extra_args
@@ -2981,12 +2981,12 @@ async fn unsupported_features_fail_before_rpc_submission() {
     requests.push(multimodal);
 
     let mut audio_uuid = request();
-    audio_uuid.multi_modal_data = Some(std::collections::HashMap::from([(
+    audio_uuid.multi_modal_data = Some(Arc::new(std::collections::HashMap::from([(
         "audio_url".to_string(),
         vec![MultimodalData::RawUrl(
             "https://example.com/sample.wav".to_string(),
         )],
-    )]));
+    )])));
     audio_uuid.multi_modal_uuids = Some(std::collections::HashMap::from([(
         "audio_url".to_string(),
         vec![Some("audio-cache-id".to_string())],

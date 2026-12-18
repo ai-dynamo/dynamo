@@ -1313,7 +1313,7 @@ const INLINE_VIDEO: &str = "data:video/mp4;base64,AAAAIGZ0eXBpc29t";
 
 struct MediaRecordingEngine {
     inner: MockEngine,
-    seen: Arc<std::sync::Mutex<Vec<Option<MultimodalDataMap>>>>,
+    seen: Arc<std::sync::Mutex<Vec<Option<Arc<MultimodalDataMap>>>>>,
 }
 
 #[async_trait]
@@ -1339,7 +1339,7 @@ fn inline_video_media() -> MultimodalDataMap {
     )])
 }
 
-fn assert_inline_video(media: &Option<MultimodalDataMap>, what: &str) {
+fn assert_inline_video(media: &Option<Arc<MultimodalDataMap>>, what: &str) {
     let items = media
         .as_ref()
         .and_then(|media| media.get("video_url"))
@@ -1356,11 +1356,11 @@ async fn build_with_media(
     media: MultimodalDataMap,
 ) -> (
     RetryManager<BackendOutput>,
-    Arc<std::sync::Mutex<Vec<Option<MultimodalDataMap>>>>,
+    Arc<std::sync::Mutex<Vec<Option<Arc<MultimodalDataMap>>>>>,
 ) {
     let context_id = uuid::Uuid::new_v4().to_string();
     let mut request = create_mock_request(10);
-    request.multi_modal_data = Some(media);
+    request.multi_modal_data = Some(Arc::new(media));
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let next_generate: ServerStreamingEngine<PreprocessedRequest, Annotated<BackendOutput>> =
         Arc::new(MediaRecordingEngine {
@@ -1417,6 +1417,12 @@ async fn test_retry_manager_keeps_media_while_retries_remain() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     assert_inline_video(&seen[0], "the first attempt");
+    // The attempt shares the retained media; a second copy would double a queued
+    // request's footprint.
+    assert!(Arc::ptr_eq(
+        retry_manager.request.multi_modal_data.as_ref().unwrap(),
+        seen[0].as_ref().unwrap(),
+    ));
 }
 
 #[tokio::test]
@@ -1459,7 +1465,7 @@ async fn test_retry_manager_keeps_decoded_media_after_final_dispatch() {
         vec![MultimodalData::Decoded(descriptor)],
     )]);
     let (retry_manager, seen) = build_with_media(MockBehavior::Success, 0, media).await;
-    let is_decoded = |media: &Option<MultimodalDataMap>| {
+    let is_decoded = |media: &Option<Arc<MultimodalDataMap>>| {
         media
             .as_ref()
             .and_then(|media| media.get("image_url"))
