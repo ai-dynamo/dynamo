@@ -51,7 +51,7 @@ from dynamo.common.multimodal.cache_uuid import reject_unsupported_multimodal_uu
 from dynamo.common.output_token_limit import cap_output_tokens
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.structural_tag import serialize_structural_tag
-from dynamo.common.utils.token_ids import token_ids_to_list
+from dynamo.common.utils.token_ids import token_ids_len, token_ids_to_list
 from dynamo.health_check import HEALTH_CHECK_KEY
 from dynamo.llm.exceptions import EngineShutdown, HttpError, InvalidArgument
 from dynamo.logits_processing.examples import HelloWorldLogitsProcessor
@@ -1123,7 +1123,7 @@ class HandlerBase(BaseGenerativeHandler):
             request["token_ids"] = request_token_ids
         logging.debug(
             "Request summary: token_ids=%s keys=%s has_embeddings=%s has_ep_disaggregated_params=%s",
-            len(request_token_ids) if isinstance(request_token_ids, list) else None,
+            token_ids_len(request_token_ids),
             len(request),
             embeddings is not None,
             ep_disaggregated_params is not None,
