@@ -1,0 +1,66 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+title: "KV Cache Runner"
+subtitle: "Cross-node KV-cache tier over RDMA for aggregated vLLM and SGLang workers."
+hide-toc: true
+---
+
+import { ExampleSelector } from "@/components/ExampleSelector";
+
+<Warning>
+**Experimental.** KVCR is an early-stage project. Each manifest places one worker on each of two GPU
+nodes with RDMA, and requires the Grove workload provider and a KVCR-capable runtime image.
+</Warning>
+
+<ExampleSelector
+  variants={[
+    {"id": "kubernetes-sglang-kvcr-sglang-agg-hicache-yaml", "target": "kubernetes:sglang", "label": "kvcr/sglang-agg-hicache.yaml", "description": "KVCR as the HiCache storage backend"},
+    {"id": "kubernetes-vllm-kvcr-agg-yaml", "target": "kubernetes:vllm", "label": "kvcr/agg.yaml", "description": "KVCR with process-local host memory"},
+    {"id": "kubernetes-vllm-kvcr-agg-memory-service-yaml", "target": "kubernetes:vllm", "label": "kvcr/agg-memory-service.yaml", "description": "KVCR memory service that survives an engine restart"}
+  ]}
+>
+
+<div className="dynamo-example-variant" data-example-variant="kubernetes-sglang-kvcr-sglang-agg-hicache-yaml">
+
+**Prerequisites:** [Deploy KVCR with SGLang](../../developer-guide/knowledge-base/kv-offload/kvcr-kubernetes-sglang.md)
+
+Needs an SGLang build with the KVCR HiCache backend, which is not in an SGLang release yet. The KV
+pool does not survive a worker restart.
+
+[Source: `sglang-agg-hicache.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/sglang/deploy/kvcr/sglang-agg-hicache.yaml)
+
+<Code src="../../../../../examples/backends/sglang/deploy/kvcr/sglang-agg-hicache.yaml" title="sglang-agg-hicache.yaml" language="yaml" maxLines={0} />
+
+</div>
+
+<div className="dynamo-example-variant" data-example-variant="kubernetes-vllm-kvcr-agg-yaml">
+
+**Prerequisites:** [Deploy KVCR](../../kubernetes/kv-cache-offloading/kvcr.md)
+
+Requires an operator-configured etcd endpoint. The KV pool does not survive a worker restart.
+
+[Source: `agg.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/deploy/kvcr/agg.yaml)
+
+<Code src="../../../../../examples/backends/vllm/deploy/kvcr/agg.yaml" title="agg.yaml" language="yaml" maxLines={0} />
+
+</div>
+
+<div className="dynamo-example-variant" data-example-variant="kubernetes-vllm-kvcr-agg-memory-service-yaml">
+
+**Prerequisites:** [Deploy KVCR](../../kubernetes/kv-cache-offloading/kvcr.md)
+
+Set `DYNAMO_KVCR_COMPATIBILITY_DIGEST` and change it whenever the model, dtype, block layout, or KVCR
+integration changes. The memory service needs Linux 6.5 or equivalent `SO_PEERPIDFD` support. Deploy
+it with `KVCR_MEMORY_SERVICE_ENABLED=true ./deploy.sh`: the script first applies the content-addressed
+`kvcr-startup` ConfigMap that both containers mount, names it in `KVCR_STARTUP_CONFIG_MAP`, and derives
+the memory settings from `KVCR_POOL_SIZE_GIB`. To apply rendered files yourself, apply the output of
+`./deploy.sh --render-configmap` first.
+
+[Source: `agg-memory-service.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/deploy/kvcr/agg-memory-service.yaml)
+
+<Code src="../../../../../examples/backends/vllm/deploy/kvcr/agg-memory-service.yaml" title="agg-memory-service.yaml" language="yaml" maxLines={0} />
+
+</div>
+
+</ExampleSelector>
