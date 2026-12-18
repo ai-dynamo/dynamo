@@ -54,9 +54,7 @@ than 16 kHz, run both components from an image with PyAV, as described in
 **Prerequisites:** [Speech Recognition on Kubernetes](../../use-cases/speech/voice-pipelines.md#speech-recognition-on-kubernetes)
 
 Streams transcription over the `/v1/realtime` WebSocket; deploy `agg_asr.yaml` for
-`/v1/chat/completions`. The worker resamples audio with `scipy`, which the vLLM runtime image does
-not include, so run it from an image with `scipy` installed, as described in
-[Image Requirements](../../use-cases/speech/voice-pipelines.md#image-requirements).
+`/v1/chat/completions`.
 
 [Source: `agg_asr_realtime.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/deploy/agg_asr_realtime.yaml)
 
