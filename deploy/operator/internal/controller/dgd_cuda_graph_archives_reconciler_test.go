@@ -49,21 +49,21 @@ func newTestCUDAGraphArchivesReconciler(t *testing.T) (*dgdCUDAGraphArchivesReco
 	return newDGDCUDAGraphArchivesReconciler(syncer, newTestDGDCheckpointsReconciler(reconciler)), kubeClient
 }
 
-func archivedVLLMGraph(image string) *v1beta1.DynamoGraphDeployment {
+func archivedVLLMGraph() *v1beta1.DynamoGraphDeployment {
 	return &v1beta1.DynamoGraphDeployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "graph", Namespace: "default", UID: "dgd-uid"},
+		Name: "graph", Namespace: "default", UID: "dgd-uid",
 		Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{{
 			ComponentName: "decode", ComponentType: v1beta1.ComponentTypeDecode,
 			Experimental: &v1beta1.ExperimentalSpec{
 				CUDAGraphArchive: &v1beta1.CUDAGraphArchiveSpec{ClaimName: "archives", SubPath: "graphs"},
 			},
 			PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
-				Name: commonconsts.MainContainerName, Image: image,
+				Name: commonconsts.MainContainerName, Image: "runtime:1.9.0",
 				Command: []string{"python3", "-m", "dynamo.vllm"},
 				Args:    []string{"--model", "Qwen/Qwen3-30B-A3B", "--tensor-parallel-size", "4"},
-				LivenessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+				LivenessProbe: &corev1.Probe{
 					HTTPGet: &corev1.HTTPGetAction{Path: "/live", Port: intstr.FromInt32(9090)},
-				}},
+				},
 			}}}},
 		}}},
 	}
@@ -78,7 +78,7 @@ func listCaptureJobs(t *testing.T, kubeClient client.Client) []batchv1.Job {
 
 func TestCUDAGraphArchiveCaptureJobRunsTheWorkerEngineInSaveMode(t *testing.T) {
 	reconciler, kubeClient := newTestCUDAGraphArchivesReconciler(t)
-	dgd := archivedVLLMGraph("runtime:1.9.0")
+	dgd := archivedVLLMGraph()
 
 	t.Log("Reconcile a graph whose vLLM decode worker has an archive store")
 	require.NoError(t, reconciler.Reconcile(t.Context(), dgd))
@@ -106,9 +106,9 @@ func TestCUDAGraphArchiveCaptureJobRunsTheWorkerEngineInSaveMode(t *testing.T) {
 	})
 	require.Contains(t, job.Spec.Template.Spec.Volumes, corev1.Volume{
 		Name: dynamo.CUDAGraphArchiveVolumeName,
-		VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+		PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
 			ClaimName: "archives",
-		}},
+		},
 	})
 
 	t.Log("The save run serves nothing, so it has no health probes")
@@ -125,7 +125,7 @@ func TestCUDAGraphArchiveCaptureJobRunsTheWorkerEngineInSaveMode(t *testing.T) {
 
 func TestCUDAGraphArchiveCaptureJobFollowsTheEngine(t *testing.T) {
 	reconciler, kubeClient := newTestCUDAGraphArchivesReconciler(t)
-	dgd := archivedVLLMGraph("runtime:1.9.0")
+	dgd := archivedVLLMGraph()
 	require.NoError(t, reconciler.Reconcile(t.Context(), dgd))
 	first := listCaptureJobs(t, kubeClient)[0].Name
 
@@ -144,17 +144,17 @@ func TestCUDAGraphArchiveCaptureJobKeepsOtherOwnersJobs(t *testing.T) {
 	reconciler, kubeClient := newTestCUDAGraphArchivesReconciler(t)
 
 	t.Log("Store a capture-labelled Job this DGD does not control")
-	foreign := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+	foreign := &batchv1.Job{
 		Name: "cuda-graph-archive-foreign", Namespace: "default",
 		Labels: map[string]string{
 			cudaGraphArchiveJobLabel:                        commonconsts.KubeLabelValueTrue,
 			commonconsts.KubeLabelDynamoGraphDeploymentName: "graph",
 		},
-	}}
+	}
 	require.NoError(t, kubeClient.Create(t.Context(), foreign))
 
 	t.Log("Reconcile the graph")
-	require.NoError(t, reconciler.Reconcile(t.Context(), archivedVLLMGraph("runtime:1.9.0")))
+	require.NoError(t, reconciler.Reconcile(t.Context(), archivedVLLMGraph()))
 
 	t.Log("The foreign Job survives next to the graph's own")
 	require.Len(t, listCaptureJobs(t, kubeClient), 2)
@@ -162,7 +162,7 @@ func TestCUDAGraphArchiveCaptureJobKeepsOtherOwnersJobs(t *testing.T) {
 
 func TestCUDAGraphArchiveRequiresAVLLMWorker(t *testing.T) {
 	reconciler, kubeClient := newTestCUDAGraphArchivesReconciler(t)
-	dgd := archivedVLLMGraph("runtime:1.9.0")
+	dgd := archivedVLLMGraph()
 
 	t.Log("Run the archived worker on SGLang")
 	dgd.Spec.Components[0].PodTemplate.Spec.Containers[0].Command = []string{"python3", "-m", "dynamo.sglang"}
@@ -178,7 +178,7 @@ func TestCUDAGraphArchiveRequiresAVLLMWorker(t *testing.T) {
 // find the archive it writes.
 func TestCUDAGraphArchiveCaptureStartsTheEngineLikeAWorker(t *testing.T) {
 	reconciler, kubeClient := newTestCUDAGraphArchivesReconciler(t)
-	dgd := archivedVLLMGraph("runtime:1.9.0")
+	dgd := archivedVLLMGraph()
 	dgd.Spec.Components[0].PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "VLLM_USE_BREAKABLE_CUDAGRAPH", Value: "1"}}
 	dgd.Spec.Components[0].PodTemplate.Spec.Containers[0].Resources = corev1.ResourceRequirements{
 		Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("4")},
@@ -224,7 +224,7 @@ func TestCUDAGraphArchiveCaptureLifecycle(t *testing.T) {
 	for _, shadow := range []bool{false, true} {
 		t.Run(map[bool]string{true: "enable failover", false: "remove archive"}[shadow], func(t *testing.T) {
 			reconciler, kubeClient := newTestCUDAGraphArchivesReconciler(t)
-			dgd := archivedVLLMGraph("runtime:1.9.0")
+			dgd := archivedVLLMGraph()
 			t.Log("Create a capture Job for the worker")
 			require.NoError(t, reconciler.Reconcile(t.Context(), dgd))
 			require.Len(t, listCaptureJobs(t, kubeClient), 1)

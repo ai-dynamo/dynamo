@@ -30,7 +30,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation/field"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -159,14 +158,12 @@ func (r *dgdCUDAGraphArchivesReconciler) desiredCaptureJob(
 	digest := sha256.Sum256(identity)
 
 	return &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "cuda-graph-archive-" + hex.EncodeToString(digest[:])[:16],
-			Namespace: dgd.Namespace,
-			Labels:    labels,
-		},
+		Name:      "cuda-graph-archive-" + hex.EncodeToString(digest[:])[:16],
+		Namespace: dgd.Namespace,
+		Labels:    labels,
 		Spec: batchv1.JobSpec{
-			BackoffLimit:          ptr.To(cudaGraphArchiveJobBackoffLimit),
-			ActiveDeadlineSeconds: ptr.To(cudaGraphArchiveJobDeadlineSeconds),
+			BackoffLimit:          new(cudaGraphArchiveJobBackoffLimit),
+			ActiveDeadlineSeconds: new(cudaGraphArchiveJobDeadlineSeconds),
 			Template:              template,
 		},
 	}, nil
