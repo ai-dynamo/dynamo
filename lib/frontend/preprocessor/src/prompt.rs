@@ -22,7 +22,9 @@ use dynamo_runtime::error::{DynamoError, ErrorType};
 use dynamo_renderer::model::{
     ChatTemplateFile, FormatterKind, FormatterSelection, load_hf_template,
 };
-use dynamo_renderer::{ContextMixins, PromptFormatter};
+use dynamo_renderer::{
+    ChatTemplateContentFormat, ContextMixins, MediaPlaceholders, PromptFormatter,
+};
 
 use dynamo_frontend_protocols::openai::{
     chat_completions::NvCreateChatCompletionRequest, completions::NvCreateCompletionRequest,
@@ -143,13 +145,25 @@ static REQUEST_CONTROL_TOKENS_AS_TEXT: LazyLock<bool> = LazyLock::new(|| {
         .unwrap_or(true)
 });
 
+/// Audio placeholder for models whose stock chat template renders `content`
+/// only as a string, keyed by `config.json` `model_type`. The value is what
+/// vLLM's `get_placeholder_str` returns for the model; `{n}` is the clip's
+/// 1-based index in the conversation. Without it, the template's `+` fails on
+/// an audio-plus-text content list.
+fn audio_placeholder_for(model_type: &str) -> Option<&'static str> {
+    match model_type {
+        "qwen2_audio" => Some("Audio {n}: <|audio_bos|><|AUDIO|><|audio_eos|>"),
+        _ => None,
+    }
+}
+
 /// Build a [`PromptFormatter`] from a [`ModelDeploymentCard`].
 ///
 /// Mistral checkpoints with a `tekken.json` tokenizer, and model families whose
 /// HF repos ship no Jinja `chat_template`, get a native Rust formatter;
 /// everything else loads the
 /// HF `tokenizer_config.json` template (and any separate chat-template file)
-/// and builds via [`PromptFormatter::from_parts`].
+/// and builds via [`PromptFormatter::from_parts_with_content_format`].
 pub fn prompt_formatter_from_mdc(mdc: &ModelDeploymentCard) -> Result<PromptFormatter> {
     prompt_formatter_from_mdc_with(mdc, *REQUEST_CONTROL_TOKENS_AS_TEXT)
 }
@@ -203,7 +217,7 @@ fn prompt_formatter_with_history_from_mdc_with(
             metadata.model_settings_builder(),
         ));
     }
-    let (formatter, kind) = selection.select(|| {
+    let load_hf = || {
         let artifact = mdc
             .prompt_formatter
             .as_ref()
@@ -249,7 +263,32 @@ fn prompt_formatter_with_history_from_mdc_with(
             .as_ref()
             .map_or_else(ContextMixins::default, |mixins| ContextMixins::new(mixins));
         Ok((template, context))
-    })?;
+    };
+    // Custom and standalone templates keep their own content handling.
+    let audio_placeholder = model_type
+        .as_deref()
+        .map(str::to_lowercase)
+        .as_deref()
+        .and_then(audio_placeholder_for);
+    let (formatter, kind) =
+        if let (None, Some(audio)) = (mdc.chat_template_file.as_ref(), audio_placeholder) {
+            let (template, context) = load_hf()?;
+            let content_format = ChatTemplateContentFormat::String(MediaPlaceholders {
+                audio: audio.to_string(),
+                ..Default::default()
+            });
+            (
+                PromptFormatter::from_parts_with_content_format(
+                    template,
+                    context,
+                    mdc.runtime_config.exclude_tools_when_tool_choice_none,
+                    content_format,
+                )?,
+                FormatterKind::HuggingFace,
+            )
+        } else {
+            selection.select(load_hf)?
+        };
     let history = if kind == FormatterKind::KimiK3 {
         PromptToolHistory::Positional
     } else {

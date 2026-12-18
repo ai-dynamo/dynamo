@@ -7,6 +7,7 @@ import copy
 import json
 import logging
 import re
+from pathlib import Path
 from typing import Any, Protocol
 
 from jinja2.exceptions import TemplateError
@@ -17,6 +18,10 @@ from sglang.srt.parser.jinja_template_utils import (
 
 from dynamo._core import _is_kimi_k3_prompt_hint
 
+from .prompt_token_ids import (
+    apply_kimi_k3_tool_result_indices as _apply_kimi_k3_tool_result_indices,
+)
+from .prompt_token_ids import truncate_prompt_token_ids as _truncate_prompt_token_ids
 from .sglang_deepseek import (
     RecipeRequestError,
     recipe_renderer,
@@ -29,7 +34,7 @@ from .sglang_tool_call_markers import (
     tool_call_marker_strings,
     tool_call_marker_token_ids,
 )
-from .utils import PreprocessError, extract_mm_urls
+from .utils import PreprocessError, extract_mm_urls, input_audio_data_url
 
 logger = logging.getLogger(__name__)
 
@@ -53,10 +58,12 @@ class JinjaPromptRenderer:
         *,
         tool_call_parser_name: str | None = None,
         isolate_tool_call_markers: bool = False,
+        audio_placeholder: str | None = None,
     ):
         self._tokenizer = tokenizer
         self._tool_call_parser_name = tool_call_parser_name
         self._isolate_tool_call_markers = isolate_tool_call_markers
+        self._audio_placeholder = audio_placeholder
 
     def render(
         self,
@@ -89,7 +96,9 @@ class JinjaPromptRenderer:
         if (reasoning_effort := request.get("reasoning_effort")) is not None:
             template_kwargs["reasoning_effort"] = reasoning_effort
 
-        template_messages = _normalize_messages_for_template(messages, self._tokenizer)
+        template_messages = _normalize_messages_for_template(
+            messages, self._tokenizer, audio_placeholder=self._audio_placeholder
+        )
 
         try:
             if self._isolate_tool_call_markers:
@@ -280,13 +289,35 @@ class KimiK3PromptRenderer:
         template_messages = _normalize_kimi_k3_messages(
             _normalize_messages_for_template(messages, self._tokenizer)
         )
+        result_indices = request.get("positional_tool_result_indices")
+        has_result_indices = (
+            bool(result_indices) and request.get("positional_tool_history") is not None
+        )
+        truncation = template_kwargs.get("truncation")
+        if has_result_indices:
+            # Validate the complete history before shortening the rendered prompt.
+            template_kwargs["truncation"] = False
         try:
             rendered = self._tokenizer.apply_chat_template(
                 template_messages, **template_kwargs
             )
         except (TemplateError, TypeError) as exc:
             raise PreprocessError(str(exc)) from exc
-        return RenderedPrompt(_normalize_prompt_token_ids(rendered))
+        token_ids = _normalize_prompt_token_ids(rendered)
+        if has_result_indices and result_indices:
+            token_ids = _apply_kimi_k3_tool_result_indices(
+                self._tokenizer,
+                token_ids,
+                result_indices,
+                result_count=sum(
+                    message.get("role") == "tool" for message in template_messages
+                ),
+            )
+            template_kwargs["truncation"] = truncation
+            token_ids = _truncate_prompt_token_ids(
+                self._tokenizer, token_ids, template_kwargs
+            )
+        return RenderedPrompt(token_ids)
 
 
 class DeepSeekPromptRenderer:
@@ -455,7 +486,25 @@ def build_prompt_renderer(
         tokenizer,
         tool_call_parser_name=tool_call_parser_name,
         isolate_tool_call_markers=isolate_tool_call_markers,
+        audio_placeholder=(
+            _audio_placeholder_for(model_path) if model_path is not None else None
+        ),
     )
+
+
+# Audio placeholder by ``model_type`` for stock templates that render ``content``
+# only as a string; ``{n}`` is the clip's 1-based index in the conversation.
+_AUDIO_PLACEHOLDERS = {
+    "qwen2_audio": "Audio {n}: <|audio_bos|><|AUDIO|><|audio_eos|>",
+}
+
+
+def _audio_placeholder_for(model_path: str) -> str | None:
+    config_path = Path(model_path) / "config.json"
+    if not config_path.is_file():
+        return None
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    return _AUDIO_PLACEHOLDERS.get(config.get("model_type"))
 
 
 def _normalize_deepseek_v4_hint(value: Any) -> str:
@@ -616,7 +665,10 @@ def _normalize_prompt_token_ids(prompt_token_ids: Any) -> list[int]:
 
 
 def _normalize_messages_for_template(
-    messages: list[dict[str, Any]], tokenizer: Any
+    messages: list[dict[str, Any]],
+    tokenizer: Any,
+    *,
+    audio_placeholder: str | None = None,
 ) -> list[dict[str, Any]]:
     """Normalize OpenAI media chunks (``image_url``/``video_url``/``audio_url``)
     to the simple ``image``/``video``/``audio`` types most VLM chat templates
@@ -625,9 +677,16 @@ def _normalize_messages_for_template(
     rendered prompt has no slot for the media bytes that
     ``extract_mm_urls()`` forwards in parallel. Mirrors the equivalent
     step in sglang's own OpenAI server and dynamo's Rust default path.
+
+    sglang drops ``input_audio`` parts, so a user ``input_audio`` part is
+    first rewritten to the ``audio_url`` part that ``extract_mm_urls()``
+    forwards for it. The caller's messages are not modified.
     """
     chat_template = getattr(tokenizer, "chat_template", None) or ""
     content_format = detect_jinja_template_content_format(chat_template)
+    messages = [_input_audio_as_audio_url(msg) for msg in messages]
+    if content_format == "string" and audio_placeholder is not None:
+        messages = _flatten_audio_messages(messages, audio_placeholder)
     # The media-data side outputs are discarded: dynamo's separate
     # ``extract_mm_urls()`` channel is the source of truth for the worker.
     image_sink: list = []
@@ -645,6 +704,99 @@ def _normalize_messages_for_template(
         )
         for msg in messages
     ]
+
+
+def _input_audio_as_audio_url(msg: dict[str, Any]) -> dict[str, Any]:
+    """Return ``msg`` with user ``input_audio`` parts as ``audio_url`` parts.
+
+    An invalid part is left as is; ``extract_mm_urls()`` rejects the request.
+    """
+    content = msg.get("content")
+    if msg.get("role") != "user" or not isinstance(content, list):
+        return msg
+    if not any(
+        isinstance(part, dict) and part.get("type") == "input_audio" for part in content
+    ):
+        return msg
+    new_content = []
+    for part in content:
+        if isinstance(part, dict) and part.get("type") == "input_audio":
+            url = input_audio_data_url(part)
+            if url is not None:
+                part = {"type": "audio_url", "audio_url": {"url": url}}
+        new_content.append(part)
+    return {**msg, "content": new_content}
+
+
+def _flatten_audio_messages(
+    messages: list[dict[str, Any]], audio_placeholder: str
+) -> list[dict[str, Any]]:
+    """Turn each message with ``audio_url`` parts into one string, as vLLM's
+    ``string`` content format does: one numbered placeholder per clip, then
+    the non-empty text parts, joined with ``\n``. A placeholder the text
+    already holds is not added again; a missing one goes next to its
+    neighbours, so the spans stay in clip order. A span for a clip number the
+    message does not carry, a repeated span, or spans out of clip order is an
+    invalid request. SGLang's own ``string`` branch keeps only the text, so
+    the prompt would have no slot for the audio that ``extract_mm_urls()``
+    forwards.
+    """
+    span_re = re.compile(re.escape(audio_placeholder).replace(r"\{n\}", r"(\d+)"))
+    count = 0
+    flattened = []
+    for msg in messages:
+        content = msg.get("content")
+        if not isinstance(content, list) or not any(
+            isinstance(part, dict) and part.get("type") == "audio_url"
+            for part in content
+        ):
+            flattened.append(msg)
+            continue
+        clips: list[int] = []
+        texts: list[str] = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "audio_url":
+                count += 1
+                clips.append(count)
+            elif part.get("type") in ("text", "input_text") and part.get("text"):
+                texts.append(part["text"])
+        text = "\n".join(texts)
+        spans = list(span_re.finditer(text))
+        present = [int(span.group(1)) for span in spans]
+        if any(n not in clips for n in present) or present != sorted(set(present)):
+            raise PreprocessError(
+                f"audio placeholders {present} in the message text do not match "
+                f"its audio items {clips}: each item may appear at most once, "
+                "in order"
+            )
+        if not spans:
+            lines = [_audio_span(audio_placeholder, n) for n in clips]
+            if text:
+                lines.append(text)
+            flattened.append({**msg, "content": "\n".join(lines)})
+            continue
+        # Insert each missing span before the first span with a higher clip
+        # number, or after the last span when there is none.
+        inserts: dict[int, list[str]] = {}
+        for n in clips:
+            if n in present:
+                continue
+            span = _audio_span(audio_placeholder, n)
+            later = [m for m in spans if int(m.group(1)) > n]
+            if later:
+                inserts.setdefault(later[0].start(), []).append(f"{span}\n")
+            else:
+                inserts.setdefault(spans[-1].end(), []).append(f"\n{span}")
+        for at in sorted(inserts, reverse=True):
+            text = text[:at] + "".join(inserts[at]) + text[at:]
+        flattened.append({**msg, "content": text})
+    return flattened
+
+
+def _audio_span(audio_placeholder: str, n: int) -> str:
+    return audio_placeholder.replace("{n}", str(n))
 
 
 # A content span is swapped for ``\ue100<index>\ue101`` while the template is
@@ -836,20 +988,3 @@ def _reject_unsupported_tokenizer_controls(template_kwargs: dict[str, Any]) -> N
             "that contains tool-call delimiters while --isolate-tool-call-markers "
             "is enabled"
         )
-
-
-def _truncate_prompt_token_ids(
-    tokenizer: Any, prompt_token_ids: list[int], template_kwargs: dict[str, Any]
-) -> list[int]:
-    """Apply ``truncation``/``max_length`` as ``tokenizer.__call__`` would."""
-    truncation = template_kwargs.get("truncation")
-    if truncation not in (True, "longest_first", "only_first"):
-        return prompt_token_ids
-    limit = template_kwargs.get("max_length") or getattr(
-        tokenizer, "model_max_length", None
-    )
-    if not limit or len(prompt_token_ids) <= limit:
-        return prompt_token_ids
-    if getattr(tokenizer, "truncation_side", "right") == "left":
-        return prompt_token_ids[-limit:]
-    return prompt_token_ids[:limit]

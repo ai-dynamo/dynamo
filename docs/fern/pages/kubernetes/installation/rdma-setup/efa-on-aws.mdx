@@ -283,7 +283,7 @@ kubectl exec <pod> -- bash -c 'grep "7d7749bc4" /proc/$(pgrep -f "dynamo|vllm|sg
 
 **4. NIXL transfers are happening, none failing** (via Prometheus metrics endpoint):
 
-NIXL telemetry is off by default. To enable it, set on each worker:
+To expose NIXL metrics to Prometheus, set these variables on each engine container.
 
 ```yaml
 env:

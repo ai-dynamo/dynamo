@@ -1052,3 +1052,151 @@ async fn kimi_k3_v1_jail_truncated_markup_does_not_leak_over_http_sse() {
     assert!(body.contains("\"finish_reason\":\"tool_calls\""));
     println!("Captured Kimi K3 v1 abandoned/retry Chat Completions SSE:\n{body}");
 }
+
+/// `(content, reasoning_content)` of a chat completion whose backend output is `native`,
+/// read from the unary response or summed over the SSE deltas.
+async fn replay_http_message(
+    family: &str,
+    native: String,
+    mut body: serde_json::Value,
+    stream: bool,
+) -> (String, String) {
+    let (port, cancel, join) =
+        start_unified_replay(family, native, "{}".into(), None, None, None, None).await;
+    body["model"] = "replay".into();
+    body["messages"] = serde_json::json!([{"role":"user","content":"answer in JSON"}]);
+    body["stream"] = stream.into();
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let body = response.text().await.unwrap();
+    cancel.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(5), join)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_string();
+    if !stream {
+        let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let message = &response["choices"][0]["message"];
+        return (
+            text(&message["content"]),
+            text(&message["reasoning_content"]),
+        );
+    }
+    let mut message = (String::new(), String::new());
+    for line in body.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        let delta = &chunk["choices"][0]["delta"];
+        message.0 += &text(&delta["content"]);
+        message.1 += &text(&delta["reasoning_content"]);
+    }
+    message
+}
+
+#[tokio::test]
+async fn json_answer_keeps_reasoning_markers_inside_its_strings_over_http() {
+    use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
+    if unified_parser::selected_family(Some("qwen3_coder"), Some("qwen3")).is_none() {
+        return;
+    }
+    let forms = [
+        (
+            "guided_json",
+            serde_json::json!({"guided_json": {"type": "object"}}),
+        ),
+        (
+            "response_format",
+            serde_json::json!({"response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "s", "schema": {"type": "object"}}
+            }}),
+        ),
+    ];
+    let harmony_thought =
+        "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant<|channel|>final<|message|>";
+    // (family, its reasoning closer, a thought it writes before the answer)
+    let families = [
+        ("minimax_m3", "</mm:think>", "<mm:think>Plan.</mm:think>"),
+        ("qwen3", "</think>", "<think>Plan.</think>"),
+        ("kimi_k2", "</think>", "<think>Plan.</think>"),
+        ("glm47", "</think>", "<think>Plan.</think>"),
+        ("deepseek_v4", "</think>", "<think>Plan.</think>"),
+        ("deepseek_v41", "</think>", "<think>Plan.</think>"),
+        ("hermes", "</think>", "<think>Plan.</think>"),
+        ("nemotron_v3", "</think>", "<think>Plan.</think>"),
+        ("kimi_k3", "<|close|>think<|sep|>", ""),
+        ("gemma4", "<channel|>", "<|channel>thought\nPlan.<channel|>"),
+        ("mistral_4", "[/THINK]", "[THINK]Plan.[/THINK]"),
+        ("muse_spark", "<|eom|>", ""),
+        (
+            "muse_glimmer",
+            "<|eom|>",
+            "<|start|>assistant to=self<|message|>Plan.<|eom|><|start|>assistant<|message|>",
+        ),
+        ("solar_open2", "<|think:end|>", ""),
+        ("gpt_oss", "<|end|>", harmony_thought),
+        ("beam", "<|end|>", harmony_thought),
+    ];
+    let mut mismatched = Vec::new();
+    for (family, closer, thought) in families {
+        let answer = format!(r#"{{"note":"{closer}"}}"#);
+        let cut_off = format!(r#"{{"note":"{closer} more"#);
+        let harmony = matches!(family, "gpt_oss" | "beam");
+        for (form, form_body) in &forms {
+            // GPT-OSS and Beam answer inside a channel unless `guided_json` owns the output.
+            let framed = harmony && *form == "response_format";
+            let mut outputs = Vec::new();
+            // Nemotron 3's prompt opens a thought. Only a `response_format` answer may
+            // start at the first byte.
+            if !framed && (family != "nemotron_v3" || *form == "response_format") {
+                outputs.push((answer.clone(), answer.clone(), ""));
+                if !harmony {
+                    outputs.push((cut_off.clone(), cut_off.clone(), ""));
+                }
+            }
+            if !thought.is_empty() && harmony == framed {
+                let end = if family == "gpt_oss" {
+                    "<|return|>"
+                } else {
+                    ""
+                };
+                outputs.push((format!("{thought}{answer}{end}"), answer.clone(), "Plan."));
+            }
+            for (native, content, reasoning) in outputs {
+                for stream in [false, true] {
+                    let mut body = form_body.clone();
+                    if family == "minimax_m3" {
+                        body["chat_template_kwargs"] =
+                            serde_json::json!({"thinking_mode": "adaptive"});
+                    }
+                    let message = replay_http_message(family, native.clone(), body, stream).await;
+                    if message != (content.clone(), reasoning.to_string()) {
+                        mismatched.push((
+                            format!("{family} {form} stream={stream}: {native}"),
+                            message,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        mismatched,
+        Vec::<(String, (String, String))>::new(),
+        "rows whose (content, reasoning_content) was wrong"
+    );
+}

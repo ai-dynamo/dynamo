@@ -22,6 +22,9 @@ fn executable_exposes_sglang_and_shared_sidecar_contracts() {
         "--response-plane",
         "--event-plane",
         "--grpc-endpoint",
+        "--encoder-model-path",
+        "--encoder-advertise-endpoint",
+        "--route-to-encoder",
         "DYN_SIDECAR_GRPC_ENDPOINT",
         "--grpc-connections",
         "DYN_SIDECAR_GRPC_CONNECTIONS",
@@ -61,7 +64,8 @@ fn invalid_arguments_fail_before_runtime_configuration() {
         .args([
             "--grpc-endpoint",
             "http://127.0.0.1:0",
-            "--route-to-encoder",
+            "--encoder-model-path",
+            "model",
         ])
         .env("ETCD_ENDPOINTS", "://invalid")
         .output()
@@ -69,7 +73,7 @@ fn invalid_arguments_fail_before_runtime_configuration() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("route-to-encoder is not supported"),
+        stderr.contains("require --disaggregation-mode encode"),
         "{stderr}"
     );
 }
