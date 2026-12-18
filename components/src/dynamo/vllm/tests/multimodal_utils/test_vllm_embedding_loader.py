@@ -5,6 +5,8 @@
 
 import gc
 import json
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -16,7 +18,10 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
     CachedEmbedding,
     MultimodalEmbeddingCacheManager,
 )
-from dynamo.common.multimodal.embedding_transfer import LocalEmbeddingReceiver
+from dynamo.common.multimodal.embedding_transfer import (
+    LocalEmbeddingReceiver,
+    LocalEmbeddingSender,
+)
 from dynamo.vllm.multimodal_utils import prefill_worker_utils as mod
 from dynamo.vllm.multimodal_utils.protocol import MultiModalGroup, MultiModalInput
 
@@ -394,11 +399,12 @@ class TestMultimodalEmbeddingLoader:
         assert torch.equal(mm_data["image"], expected)
 
 
-def _embedding_transfer_client(transfer_request, group_shapes):
+def _embedding_transfer_client(transfer_requests, group_shapes):
     async def _round_robin(payload, *, context=None):
         response = json.loads(payload)
         groups = response["multimodal_inputs"]
-        groups[0]["serialized_request"] = transfer_request
+        for i, transfer_request in enumerate(transfer_requests):
+            groups[i]["serialized_request"] = transfer_request
         for group, shape in zip(groups, group_shapes, strict=True):
             group["embeddings_shape"] = shape
         encoded = json.dumps(response)
@@ -411,8 +417,34 @@ def _embedding_transfer_client(transfer_request, group_shapes):
     client = Mock()
     client.instance_ids.return_value = ["encode-0"]
     client.round_robin = AsyncMock(side_effect=_round_robin)
-    items = ["https://example.com/image.png"] * len(group_shapes)
+    items = [f"https://example.com/{i}.png" for i in range(len(group_shapes))]
     return client, items
+
+
+@pytest.mark.asyncio
+async def test_loader_releases_all_local_image_transfers(tmp_path, monkeypatch):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    sender = LocalEmbeddingSender()
+    receiver = LocalEmbeddingReceiver()
+    images = [torch.full((1, 3, 4), i, dtype=DTYPE) for i in range(3)]
+    requests = []
+    for image in images:
+        request, finished = await sender.send_embeddings(image)
+        await finished
+        requests.append(request)
+    paths = [Path(request.serialized_request) for request in requests]
+    assert all(path.is_file() for path in paths)
+
+    client, items = _embedding_transfer_client(
+        [request.model_dump() for request in requests],
+        [list(image.shape) for image in images],
+    )
+    loader = mod.MultiModalEmbeddingLoader(client, receiver, session_scoped_cache=False)
+    result = await loader.load_multimodal_embeddings(items, "local-images", model=MODEL)
+
+    assert not any(path.exists() for path in paths)
+    assert receiver.received_tensors == {}
+    torch.testing.assert_close(result["image"], torch.cat(images))
 
 
 def _local_transfer_fixture(tmp_path, *, coalesced=False, invalid_shape=False):
@@ -426,11 +458,13 @@ def _local_transfer_fixture(tmp_path, *, coalesced=False, invalid_shape=False):
         else [list(expected.shape)]
     )
     client, items = _embedding_transfer_client(
-        {
-            "embeddings_shape": list(expected.shape),
-            "embedding_dtype_str": "float32",
-            "serialized_request": str(path),
-        },
+        [
+            {
+                "embeddings_shape": list(expected.shape),
+                "embedding_dtype_str": "float32",
+                "serialized_request": str(path),
+            }
+        ],
         group_shapes,
     )
     return client, receiver, items, path, expected
