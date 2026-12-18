@@ -115,14 +115,13 @@ pub fn get_tool_choice_guidance_from_tools(
             let tools = tools.ok_or(ToolChoiceError::MissingTools)?;
             let tool = find_tool(tools, &named.function.name)
                 .ok_or_else(|| ToolChoiceError::ToolNotFound(named.function.name.clone()))?;
-            let parameters = clone_parameters(&tool.function);
-            if admits_only_empty_object(&parameters) {
-                // JSON schemas allow whitespace between tokens. For the single-value `{}`
-                // schema, greedy decoding can therefore emit whitespace until max_tokens.
-                // Keep the named-tool constraint and make the only legal argument value exact.
-                return Ok(Some(ToolChoiceGuidance::Regex(r"\{\}".to_string())));
+            if let Some(parameters) = &tool.function.parameters
+                && !admits_only_empty_object(parameters)
+            {
+                return Ok(Some(ToolChoiceGuidance::Json(parameters.clone())));
             }
-            Ok(Some(ToolChoiceGuidance::Json(parameters)))
+            // Match the empty object exactly so whitespace cannot exhaust the token budget.
+            Ok(Some(ToolChoiceGuidance::Regex(r"\{\}".to_string())))
         }
         ChatCompletionToolChoiceOption::Required => {
             let tools = tools.ok_or(ToolChoiceError::MissingTools)?;
@@ -430,6 +429,25 @@ mod tests {
             guidance,
             Some(ToolChoiceGuidance::Regex(r"\{\}".to_string())),
             "a schema admitting only the empty object needs an exact constraint"
+        );
+    }
+
+    #[test]
+    fn named_choice_without_parameters_uses_exact_regex() {
+        let tools = serde_json::from_value::<Vec<ChatCompletionTool>>(json!([{
+            "type": "function",
+            "function": {"name": "ping_service"}
+        }]))
+        .expect("tool definition without parameters");
+        let guidance = get_tool_choice_guidance_from_tools(
+            Some(&named_choice("ping_service")),
+            Some(&tools),
+            None,
+        )
+        .expect("guidance");
+        assert_eq!(
+            guidance,
+            Some(ToolChoiceGuidance::Regex(r"\{\}".to_string()))
         );
     }
 
