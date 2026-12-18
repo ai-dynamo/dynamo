@@ -3,6 +3,7 @@
 
 """Unit tests for load_multimodal_embeddings in prefill_worker_utils."""
 
+import asyncio
 import gc
 import json
 import tempfile
@@ -421,12 +422,11 @@ def _embedding_transfer_client(transfer_requests, group_shapes):
     return client, items
 
 
-@pytest.mark.asyncio
-async def test_loader_releases_all_local_image_transfers(tmp_path, monkeypatch):
+async def _local_image_batch(tmp_path, monkeypatch, count):
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     sender = LocalEmbeddingSender()
     receiver = LocalEmbeddingReceiver()
-    images = [torch.full((1, 3, 4), i, dtype=DTYPE) for i in range(3)]
+    images = [torch.full((1, 3, 4), i, dtype=DTYPE) for i in range(count)]
     requests = []
     for image in images:
         request, finished = await sender.send_embeddings(image)
@@ -440,8 +440,64 @@ async def test_loader_releases_all_local_image_transfers(tmp_path, monkeypatch):
         [list(image.shape) for image in images],
     )
     loader = mod.MultiModalEmbeddingLoader(client, receiver, session_scoped_cache=False)
+    return loader, receiver, items, images, paths
+
+
+@pytest.mark.asyncio
+async def test_loader_releases_all_local_image_transfers(tmp_path, monkeypatch):
+    loader, receiver, items, images, paths = await _local_image_batch(
+        tmp_path, monkeypatch, 3
+    )
     result = await loader.load_multimodal_embeddings(items, "local-images", model=MODEL)
 
+    assert not any(path.exists() for path in paths)
+    assert receiver.received_tensors == {}
+    torch.testing.assert_close(result["image"], torch.cat(images))
+
+
+@pytest.mark.asyncio
+async def test_loader_releases_completed_sibling_on_receive_error(
+    tmp_path, monkeypatch
+):
+    loader, receiver, items, _, paths = await _local_image_batch(
+        tmp_path, monkeypatch, 2
+    )
+    paths[1].unlink()
+    first_loaded = asyncio.Event()
+    receive = receiver.receive_embeddings
+
+    async def receive_in_order(request):
+        if request.serialized_request == str(paths[1]):
+            await asyncio.wait_for(first_loaded.wait(), timeout=5)
+        result = await receive(request)
+        first_loaded.set()
+        return result
+
+    monkeypatch.setattr(receiver, "receive_embeddings", receive_in_order)
+    with pytest.raises(FileNotFoundError):
+        await loader.load_multimodal_embeddings(items, "missing-image", model=MODEL)
+
+    assert first_loaded.is_set()
+    assert not paths[0].exists()
+    assert receiver.received_tensors == {}
+
+
+@pytest.mark.asyncio
+async def test_loader_tolerates_already_removed_local_file(tmp_path, monkeypatch):
+    loader, receiver, items, images, paths = await _local_image_batch(
+        tmp_path, monkeypatch, 2
+    )
+    release = receiver.release_tensor
+
+    def remove_before_release(tensor_id):
+        if tensor_id == 0:
+            Path(receiver.received_tensors[tensor_id]).unlink()
+        release(tensor_id)
+
+    monkeypatch.setattr(receiver, "release_tensor", remove_before_release)
+    result = await loader.load_multimodal_embeddings(
+        items, "unlinked-image", model=MODEL
+    )
     assert not any(path.exists() for path in paths)
     assert receiver.received_tensors == {}
     torch.testing.assert_close(result["image"], torch.cat(images))

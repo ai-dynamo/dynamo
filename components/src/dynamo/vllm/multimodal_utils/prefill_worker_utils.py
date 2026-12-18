@@ -16,6 +16,7 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
 from dynamo.common.multimodal.embedding_transfer import (
     AbstractEmbeddingReceiver,
     LocalEmbeddingReceiver,
+    TransferRequest,
 )
 from dynamo.common.multimodal.image_loader import (
     DECODED_VARIANT_KEY,
@@ -328,6 +329,14 @@ async def _fetch_from_encode_workers(
                 if output.multimodal_inputs:
                     multimodal_groups.extend(output.multimodal_inputs)
 
+    async def receive_local(request: TransferRequest) -> tuple[int, torch.Tensor]:
+        result = await receiver.receive_embeddings(request)
+        # The tensor owns its mapping. Release each file even if a sibling fails.
+        receiver.release_tensor(result[0])
+        return result
+
+    is_local = isinstance(receiver, LocalEmbeddingReceiver)
+    receive = receive_local if is_local else receiver.receive_embeddings
     with time_and_log_code_section(
         f"[PREFILL] request: {request_id} receive embeddings"
     ):
@@ -338,7 +347,7 @@ async def _fetch_from_encode_workers(
         ]
         tasks = [
             asyncio.create_task(
-                receiver.receive_embeddings(
+                receive(
                     multimodal_groups[idx].serialized_request  # type: ignore[arg-type]
                 )
             )
@@ -346,7 +355,6 @@ async def _fetch_from_encode_workers(
         ]
         loaded = await asyncio.gather(*tasks)
 
-    is_local = isinstance(receiver, LocalEmbeddingReceiver)
     pending: _PendingRelease | None = None if is_local else _PendingRelease(receiver)
     try:
         _attach_received_embedding_transfers(
@@ -361,11 +369,6 @@ async def _fetch_from_encode_workers(
                 pending.track(tensor_id)
             pending.release_all()
         raise
-    finally:
-        if is_local:
-            # The loaded tensors and their views keep their storage after unlink.
-            for tensor_id, _ in loaded:
-                receiver.release_tensor(tensor_id)
 
     return multimodal_groups, pending
 
