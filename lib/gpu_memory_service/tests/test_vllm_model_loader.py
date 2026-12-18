@@ -41,20 +41,19 @@ def test_publication_keeps_initial_value_storage_alive(monkeypatch):
     """Readers materialize non-Parameters from their initial GMS storage."""
     storage = torch.ones(8).untyped_storage()
     alive = weakref.ref(storage)
-    monkeypatch.setattr(model_loader, "_last_imported_weights_bytes", storage.nbytes())
     monkeypatch.setattr(
         model_loader,
-        "_pending_gms_client",
-        SimpleNamespace(total_bytes=storage.nbytes()),
-    )
-    monkeypatch.setattr(
-        model_loader,
-        "_pending_retained_gms_tensors",
-        [
-            model_loader._RegisteredStorage(
-                storage, storage.data_ptr(), storage.nbytes()
-            )
-        ],
+        "_pending_write",
+        model_loader._PendingWrite(
+            SimpleNamespace(total_bytes=storage.nbytes()),
+            torch.nn.Module(),
+            [
+                model_loader._RegisteredStorage(
+                    storage, storage.data_ptr(), storage.nbytes()
+                )
+            ],
+            storage.nbytes(),
+        ),
     )
     monkeypatch.setattr(model_loader, "_published_gms_tensor_owners", [])
     monkeypatch.setattr(model_loader, "publish_gms_write", lambda manager: None)

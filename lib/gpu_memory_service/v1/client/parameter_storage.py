@@ -39,7 +39,7 @@ from __future__ import annotations
 import gc
 import math
 from bisect import bisect_right
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from typing import TYPE_CHECKING
 
 import torch
@@ -266,6 +266,7 @@ def copy_non_parameter_tensors_to_default_allocator(
     collect_garbage: bool = True,
     copied: list[tuple[int, tuple[torch.Tensor, ...]]] | None = None,
     known_tensors: Iterable[torch.Tensor] = (),
+    read_only_tensor_ids: Collection[int] = (),
     reject_cross_storage_aliases: bool = False,
 ) -> tuple[int, int]:
     """Copy live non-Parameters out of GMS and return span/copy byte counts.
@@ -274,6 +275,8 @@ def copy_non_parameter_tensors_to_default_allocator(
     that has just run one. ``copied`` receives ``(bytes, tensors)`` per copy.
     ``known_tensors`` are considered in addition to the heap scan, which
     cannot see objects frozen by ``gc.freeze()``.
+    ``read_only_tensor_ids`` identifies exported TensorImpls by ``_cdata``.
+    Other tensors sharing their storage still move.
     ``reject_cross_storage_aliases`` fails before rebinding if non-Parameter
     byte ranges overlap across independently wrapped storages.
     """
@@ -287,7 +290,8 @@ def copy_non_parameter_tensors_to_default_allocator(
         if _containing_mapping(tensor, mappings, mapping_bases) is None:
             continue
         if not is_parameter:
-            non_parameters.append(tensor)
+            if tensor._cdata not in read_only_tensor_ids:
+                non_parameters.append(tensor)
             continue
         if tensor.numel():
             storage_start = int(tensor.untyped_storage().data_ptr())

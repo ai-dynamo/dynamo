@@ -570,8 +570,7 @@ def test_vllm_writer_rejects_resized_storage_before_commit(running_gms, monkeypa
     """Even an owned StorageImpl can lose its allocation during profiling."""
     if _allocator_ext is None:
         pytest.skip("GMS allocator extension is not built")
-    monkeypatch.setattr(model_loader, "_pending_gms_client", None)
-    monkeypatch.setattr(model_loader, "_pending_retained_gms_tensors", [])
+    monkeypatch.setattr(model_loader, "_pending_write", None)
     monkeypatch.setattr(model_loader, "_last_imported_weights_bytes", 0)
     monkeypatch.setattr(model_loader, "_last_model_memory_usage_offset_bytes", 0)
     writer = gms_allocator.get_or_create_gms_client_memory_manager(
@@ -581,7 +580,7 @@ def test_vllm_writer_rejects_resized_storage_before_commit(running_gms, monkeypa
         with gms_allocator.gms_use_mem_pool("weights", torch.device(_DEVICE, 0)):
             model = torch.nn.Linear(8, 4, bias=False, device=_DEVICE)
         stats, copied, owners = model_loader._register_and_release_pool(writer, model)
-        model_loader._store_pending_gms_write(writer, stats, copied, owners)
+        model_loader._store_pending_gms_write(writer, stats, copied, owners, model)
         model.weight.untyped_storage().resize_(0)
         _synchronize()
         torch.accelerator.empty_cache()
