@@ -2066,6 +2066,46 @@ def _frontend_ids(tokenizer: Tokenizer, user_text: str, as_text: bool) -> list[i
     return ids + tokenizer.encode(_IM_END).ids
 
 
+class _MistralCommonLike:
+    """Shaped like mistral-common's tokenizer, which TRT-LLM's wrapper for
+    `--custom-tokenizer mistral_common` holds as `.tokenizer`: no added-token
+    mapping, and `encode` takes `bos` and `eos`."""
+
+    def encode(self, text: str, bos: bool, eos: bool) -> list[int]:
+        return [ord(ch) for ch in text]
+
+    def decode(self, ids: list[int]) -> str:
+        return "".join(chr(i) for i in ids)
+
+
+@pytest.mark.parametrize("engine_gets_text", [False, True], ids=["ids", "prompt"])
+def test_tokenizer_without_added_tokens_is_not_compared(engine_gets_text) -> None:
+    """A mistral-common tokenizer lists no added tokens to compare by, so
+    the comparison finds nothing instead of failing on the missing mapping."""
+    inner = _MistralCommonLike()
+    processor = MultimodalRequestProcessor(
+        model_type="multimodal",
+        model_dir="unused",
+        max_file_size_mb=1,
+        tokenizer=SimpleNamespace(tokenizer=inner),
+    )
+    token_ids = inner.encode("[INST]hi[/INST]", bos=False, eos=False)
+    processed_inputs = (
+        {"prompt": "[INST]hi[/INST]"}
+        if engine_gets_text
+        else {"prompt_token_ids": token_ids}
+    )
+
+    assert not processor.lists_added_tokens()
+    processor.reject_control_tokens_gained_by_engine(processed_inputs, token_ids)
+
+
+def test_hugging_face_tokenizer_lists_added_tokens() -> None:
+    processor, _ = _control_token_processor()
+
+    assert processor.lists_added_tokens()
+
+
 @pytest.mark.parametrize("engine_gets_text", [False, True], ids=["ids", "prompt"])
 def test_control_token_spelled_in_request_text_is_refused(engine_gets_text) -> None:
     """TRT-LLM tokenizing the prompt again would turn the spelling into the

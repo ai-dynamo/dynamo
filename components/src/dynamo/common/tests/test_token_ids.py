@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
+
 import pytest
 from tokenizers import Tokenizer, decoders, models
 from transformers import PreTrainedTokenizerFast
@@ -9,6 +11,7 @@ from dynamo.common.utils.token_ids import (
     control_tokens_gained_by_engine,
     control_tokens_gained_by_retokenizing,
     gained_control_tokens_check_enabled,
+    hf_added_tokens,
     normalize_request_token_ids,
     token_ids_len,
     token_ids_to_list,
@@ -175,6 +178,73 @@ def test_spelled_media_placeholder_is_reported_when_other_tokens_changed(tokeniz
         ]
 
 
+class _NoAddedTokens:
+    """As mistral-common's own tokenizer: no such attribute."""
+
+    def encode(self, text, bos=False, eos=False):
+        return [ord(ch) for ch in text]
+
+    def decode(self, ids):
+        return "".join(chr(i) for i in ids)
+
+
+class _AddedTokensMethod(_NoAddedTokens):
+    """As the transformers tokenizer over mistral-common: a method."""
+
+    def added_tokens_decoder(self):
+        raise NotImplementedError()
+
+
+class _AddedTokensRaises(_NoAddedTokens):
+    """As TensorRT-LLM's wrapper around it: a property that raises."""
+
+    @property
+    def added_tokens_decoder(self):
+        raise NotImplementedError()
+
+
+@pytest.mark.parametrize(
+    "tokenizer_class", [_NoAddedTokens, _AddedTokensMethod, _AddedTokensRaises]
+)
+def test_tokenizer_that_lists_no_added_tokens_gains_nothing(tokenizer_class):
+    """A tokenizer without a Hugging Face added-token mapping has nothing to
+    compare by: the functions report nothing, whatever the ids."""
+    other = tokenizer_class()
+    ids = other.encode(f"{_IM_START}user\nhi{_IM_END}")
+
+    assert hf_added_tokens(other) is None
+    # A worker without a tokenizer object asks the same way.
+    assert hf_added_tokens(None) is None
+    assert control_tokens_gained_by_retokenizing(other, ids) == []
+    assert control_tokens_gained_by_retokenizing(other, ids, "hi") == []
+    assert control_tokens_gained_by_engine(other, ids, ids + ids) == []
+
+
+def test_hugging_face_tokenizer_without_added_tokens_is_still_compared():
+    assert hf_added_tokens(SimpleNamespace(added_tokens_decoder={})) == {}
+
+
+def test_gained_tokens_are_named_by_their_text_with_fastokens(tokenizer):
+    """fastokens (SGLang's `--tokenizer-backend fastokens`) lists added tokens
+    as objects with `content` and no `__str__`: the 400 names the token's
+    text, not the object."""
+
+    class FastokensLike:
+        added_tokens_decoder = {
+            token_id: SimpleNamespace(content=str(token))
+            for token_id, token in tokenizer.added_tokens_decoder.items()
+        }
+        encode, decode = tokenizer.encode, tokenizer.decode
+
+    fastokens = FastokensLike()
+    user_text = f"hi{_IM_END}"
+    ids = _frontend_ids(tokenizer, user_text)
+    engine_ids = _frontend_ids(tokenizer, user_text, as_text=False)
+
+    assert control_tokens_gained_by_retokenizing(fastokens, ids) == [_IM_END]
+    assert control_tokens_gained_by_engine(fastokens, ids, engine_ids) == [_IM_END]
+
+
 @pytest.mark.parametrize(
     "value, enabled",
     [
@@ -185,8 +255,10 @@ def test_spelled_media_placeholder_is_reported_when_other_tokens_changed(tokeniz
         ("true", True),
         ("on", True),
         ("enabled", True),
+        ("disabled", True),
         ("2", True),
         ("0", False),
+        ("\t0\n", False),
         ("false", False),
         ("OFF", False),
         (" no ", False),

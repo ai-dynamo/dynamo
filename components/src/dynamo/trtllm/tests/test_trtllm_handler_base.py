@@ -802,7 +802,9 @@ class TestMultimodalGuard:
             await self._prepare(handler, {"token_ids": [1, 2]})
 
     @pytest.mark.asyncio
-    async def test_prompt_is_not_checked_when_the_variable_is_off(self, monkeypatch):
+    async def test_prompt_is_not_checked_when_the_variable_is_off(
+        self, monkeypatch, caplog
+    ):
         """DYN_REQUEST_CONTROL_TOKENS_AS_TEXT=0 on the worker: the prompt that
         would be refused goes to TRT-LLM unchecked."""
         monkeypatch.setenv("DYN_REQUEST_CONTROL_TOKENS_AS_TEXT", "0")
@@ -812,8 +814,31 @@ class TestMultimodalGuard:
         processor.reject_control_tokens_gained_by_engine.side_effect = InvalidArgument(
             "Request text spells control tokens of this model"
         )
-        handler = self._make_handler(multimodal_processor=processor)
+        # Nothing to warn about when the comparison is off anyway.
+        processor.lists_added_tokens.return_value = False
+        with caplog.at_level(logging.WARNING):
+            handler = self._make_handler(multimodal_processor=processor)
 
+        assert "lists no added tokens" not in caplog.text
+        assert await self._prepare(handler, {"token_ids": [1, 2]}) is mm_result
+        processor.reject_control_tokens_gained_by_engine.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_prompt_is_not_checked_without_added_tokens_to_compare(
+        self, monkeypatch, caplog
+    ):
+        """`--custom-tokenizer mistral_common`: the tokenizer lists no added
+        tokens, so the worker says so once at start and compares no prompt."""
+        monkeypatch.delenv("DYN_REQUEST_CONTROL_TOKENS_AS_TEXT", raising=False)
+        mm_result = {"prompt": "hi", "multi_modal_data": {"audio": [0]}}
+        processor = MagicMock()
+        processor.process_openai_request = mock.AsyncMock(return_value=mm_result)
+        processor.lists_added_tokens.return_value = False
+
+        with caplog.at_level(logging.WARNING):
+            handler = self._make_handler(multimodal_processor=processor)
+
+        assert "lists no added tokens" in caplog.text
         assert await self._prepare(handler, {"token_ids": [1, 2]}) is mm_result
         processor.reject_control_tokens_gained_by_engine.assert_not_called()
 

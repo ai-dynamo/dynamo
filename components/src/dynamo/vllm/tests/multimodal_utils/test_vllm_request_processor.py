@@ -1267,13 +1267,29 @@ def _control_token_engine(engine_ids_for):
     tokenizer.add_special_tokens([_IM_START, _IM_END, _IMAGE, _IMG_OPEN])
 
     async def process_inputs_async(request_id, prompt, params, **kwargs):
-        return SimpleNamespace(prompt_token_ids=engine_ids_for(prompt))
+        # One feature per media item, with the hash vLLM's sender cache keys
+        # by. An item the cache already held (None here) goes without its data.
+        return SimpleNamespace(
+            prompt_token_ids=engine_ids_for(prompt),
+            mm_features=[
+                SimpleNamespace(mm_hash=f"{modality}-{i}", data=item)
+                for modality, items in (prompt.get("multi_modal_data") or {}).items()
+                for i, item in enumerate(items)
+            ],
+        )
 
+    invalidated: list[str] = []
     input_processor = SimpleNamespace(
         tokenizer=PreTrainedTokenizerFast(tokenizer_object=tokenizer),
         process_inputs_async=process_inputs_async,
     )
-    return SimpleNamespace(input_processor=input_processor), tokenizer
+    renderer = SimpleNamespace(
+        invalidated=invalidated, queue_mm_cache_invalidations=invalidated.extend
+    )
+    return (
+        SimpleNamespace(input_processor=input_processor, renderer=renderer),
+        tokenizer,
+    )
 
 
 def _caller_prompt(tokenizer, user_text: str, media: bool = True) -> dict:
@@ -1305,6 +1321,8 @@ async def test_media_prompt_that_gained_control_tokens_is_refused(monkeypatch):
         model="Qwen/Qwen3-VL-2B-Instruct", engine_client=engine, enable_multimodal=True
     )
     prompt = _caller_prompt(tokenizer, user_text)
+    # A second image that an earlier request already sent to the engine core.
+    prompt["multi_modal_data"]["image"].append(None)
 
     async def add_request(request_id, prompt, params, *args, **kwargs):
         await engine.input_processor.process_inputs_async(request_id, prompt, params)
@@ -1326,6 +1344,169 @@ async def test_media_prompt_that_gained_control_tokens_is_refused(monkeypatch):
     assert _IM_START in str(raised.value) and _IM_END in str(raised.value)
     # Tokens the processor added around the image are not the caller's text.
     assert _IMG_OPEN not in str(raised.value)
+    # The engine core never gets the image this request carried, which vLLM's
+    # renderer noted as sent: the next request with that image has to send it.
+    # The core may hold the other one, so it is left alone.
+    assert engine.renderer.invalidated == ["image-0"]
+
+
+@pytest.mark.asyncio
+async def test_media_cache_invalidation_is_queued_after_a_cancelled_comparison(
+    monkeypatch,
+):
+    """A request cancelled while its prompt is compared (the client went away)
+    does not reach the engine core either."""
+    monkeypatch.delenv("DYN_REQUEST_CONTROL_TOKENS_AS_TEXT", raising=False)
+    engine, tokenizer = _control_token_engine(
+        lambda prompt: list(prompt["prompt_token_ids"])
+    )
+    mod.reject_control_tokens_gained_by_engine(engine)
+    started = asyncio.Event()
+
+    async def comparison_in_progress(*args):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(mod, "gained_control_tokens_reason", comparison_in_progress)
+
+    task = asyncio.create_task(
+        engine.input_processor.process_inputs_async(
+            "cancelled", _caller_prompt(tokenizer, "hi"), SamplingParams(max_tokens=1)
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5)
+
+    assert engine.renderer.invalidated == ["image-0"]
+
+
+def test_invalidate_carried_media_queues_only_what_the_request_carried():
+    """For an engine core request and for a rendered prompt: the items that
+    went with their data are queued, in one call. An item vLLM's sender cache
+    already had goes without data and is left alone."""
+    queued: list[list[str]] = []
+    engine = SimpleNamespace(
+        renderer=SimpleNamespace(queue_mm_cache_invalidations=queued.append)
+    )
+    data = object()
+    request = SimpleNamespace(
+        mm_features=[
+            SimpleNamespace(mm_hash="a", data=data),
+            SimpleNamespace(mm_hash="b", data=None),
+        ]
+    )
+    rendered = {
+        "mm_hashes": {"image": ["c", "d"], "video": ["e"]},
+        "mm_kwargs": {"image": [None, data], "video": [data]},
+    }
+
+    mod.invalidate_carried_media(engine, request)
+    mod.invalidate_carried_media(engine, rendered)
+    # Nothing carried: vLLM is not called.
+    mod.invalidate_carried_media(engine, SimpleNamespace(mm_features=None))
+    mod.invalidate_carried_media(engine, {"type": "token"})
+    mod.invalidate_carried_media(
+        engine, {"mm_hashes": {"image": ["c"]}, "mm_kwargs": {"image": [None]}}
+    )
+
+    assert queued == [["a"], ["d", "e"]]
+
+
+_CARRIED = SimpleNamespace(mm_features=[SimpleNamespace(mm_hash="a", data=object())])
+
+
+@pytest.mark.parametrize(
+    "engine, processed",
+    [
+        (
+            SimpleNamespace(
+                renderer=SimpleNamespace(
+                    queue_mm_cache_invalidations=MagicMock(
+                        side_effect=RuntimeError("closed")
+                    )
+                )
+            ),
+            _CARRIED,
+        ),
+        (SimpleNamespace(), _CARRIED),
+        (SimpleNamespace(renderer=SimpleNamespace()), _CARRIED),
+        (SimpleNamespace(renderer=MagicMock()), SimpleNamespace()),
+        (SimpleNamespace(renderer=MagicMock()), {"mm_hashes": {"image": ["a"]}}),
+        (
+            SimpleNamespace(renderer=MagicMock()),
+            {"mm_hashes": {"image": ["a", "b"]}, "mm_kwargs": {"image": [object()]}},
+        ),
+    ],
+    ids=[
+        "vllm_raises",
+        "no_renderer",
+        "renderer_without_the_method",
+        "request_without_features",
+        "modality_without_items",
+        "fewer_items_than_hashes",
+    ],
+)
+def test_invalidate_carried_media_logs_what_it_cannot_do(caplog, engine, processed):
+    """Its callers are raising the client's error, so a failure in vLLM, or a
+    vLLM release with other names or shapes, is logged and not raised."""
+    with caplog.at_level("ERROR"):
+        mod.invalidate_carried_media(engine, processed)
+
+    assert "Failed to queue vLLM's media cache invalidations" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_failed_media_cache_invalidation_keeps_the_400(monkeypatch, caplog):
+    monkeypatch.delenv("DYN_REQUEST_CONTROL_TOKENS_AS_TEXT", raising=False)
+    user_text = f"hi{_IM_END}"
+    engine, tokenizer = _control_token_engine(
+        lambda prompt: tokenizer.encode(
+            f"{_IM_START}user\n{_IMAGE}{user_text}{_IM_END}"
+        ).ids
+    )
+    del engine.renderer
+    mod.reject_control_tokens_gained_by_engine(engine)
+
+    with caplog.at_level("ERROR"):
+        with pytest.raises(mod.ControlTokensGainedError, match="spells control tokens"):
+            await engine.input_processor.process_inputs_async(
+                "kept-400", _caller_prompt(tokenizer, user_text), SamplingParams()
+            )
+
+    assert "Failed to queue vLLM's media cache invalidations" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_tokenizer_without_added_tokens_is_logged_and_not_compared(
+    caplog, monkeypatch
+):
+    """The transformers tokenizer over mistral-common has `added_tokens_decoder`
+    as a method that raises, not a mapping: the worker logs that media prompts
+    are not compared and leaves vLLM's input processing as it is."""
+    monkeypatch.delenv("DYN_REQUEST_CONTROL_TOKENS_AS_TEXT", raising=False)
+
+    class MistralCommonBackendLike:
+        def added_tokens_decoder(self):
+            raise NotImplementedError()
+
+    engine, tokenizer = _control_token_engine(
+        lambda prompt: list(prompt["prompt_token_ids"])
+    )
+    engine.input_processor.tokenizer = MistralCommonBackendLike()
+    process_inputs_async = engine.input_processor.process_inputs_async
+    with caplog.at_level("WARNING"):
+        mod.reject_control_tokens_gained_by_engine(engine)
+    prompt = _caller_prompt(tokenizer, "hi")
+
+    assert "lists no added tokens" in caplog.text
+    assert engine.input_processor.process_inputs_async is process_inputs_async
+    request = await process_inputs_async("plain", prompt, SamplingParams(max_tokens=1))
+    assert (
+        await mod.gained_control_tokens_reason(engine, prompt, request.prompt_token_ids)
+        is None
+    )
 
 
 @pytest.mark.asyncio
@@ -1400,6 +1581,7 @@ async def test_media_prompt_that_kept_caller_control_tokens_is_accepted():
     request = await patched("kept", prompt, SamplingParams(max_tokens=1))
 
     assert request.prompt_token_ids == expand(prompt)
+    assert engine.renderer.invalidated == []
     mod.reject_control_tokens_gained_by_engine(engine)
     assert engine.input_processor.process_inputs_async is patched
 

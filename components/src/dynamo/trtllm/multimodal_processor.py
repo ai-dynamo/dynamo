@@ -50,6 +50,7 @@ from dynamo.common.multimodal.video_loader import VideoLoader
 from dynamo.common.utils.token_ids import (
     control_tokens_gained_by_retokenizing,
     gained_control_tokens_message,
+    hf_added_tokens,
     token_ids_to_list,
 )
 from dynamo.llm.exceptions import InvalidArgument
@@ -945,18 +946,28 @@ class MultimodalRequestProcessor:
 
         return processed_inputs
 
+    def _inner_tokenizer(self) -> Any:
+        # TRT-LLM's tokenizer classes wrap the tokenizer that does the work:
+        # `tokenizer_factory` a Hugging Face one, `MistralTokenizer`
+        # mistral-common's.
+        return getattr(self.tokenizer, "tokenizer", self.tokenizer)
+
+    def lists_added_tokens(self) -> bool:
+        """Whether the tokenizer lists added tokens to compare a prompt with.
+
+        One loaded with `--custom-tokenizer mistral_common` does not.
+        """
+        return hf_added_tokens(self._inner_tokenizer()) is not None
+
     def reject_control_tokens_gained_by_engine(
         self, processed_inputs: Dict[str, Any], frontend_token_ids: Any
     ) -> None:
         """Refuse a prompt that would gain control tokens when TRT-LLM tokenizes it.
 
-        The frontend tokenizes a control token spelled in request text as
-        ordinary text, so it cannot open or close a chat turn. That only
-        holds while the prompt stays token ids. Call this when TRT-LLM will
-        tokenize text for the request instead: `processed_inputs` carries
-        `prompt`, or carries media for a model whose input processor decodes
-        `prompt_token_ids` back to text. Tokenized again, the spelling becomes
-        the control token.
+        Call this when TRT-LLM will tokenize text for the request instead of
+        running the frontend's ids (see `dynamo.common.utils.token_ids`):
+        `processed_inputs` carries `prompt`, or carries media for a model
+        whose input processor decodes `prompt_token_ids` back to text.
 
         Raises:
             InvalidArgument: the text TRT-LLM tokenizes holds more of some
@@ -966,10 +977,9 @@ class MultimodalRequestProcessor:
         if not expected_ids:
             return
         # Without `prompt`, TRT-LLM's input processor decodes the ids, which
-        # are the frontend's. `tokenizer_factory` wraps the Hugging Face
-        # tokenizer.
+        # are the frontend's.
         gained = control_tokens_gained_by_retokenizing(
-            getattr(self.tokenizer, "tokenizer", self.tokenizer),
+            self._inner_tokenizer(),
             expected_ids,
             processed_inputs.get("prompt"),
         )

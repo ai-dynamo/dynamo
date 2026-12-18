@@ -16,15 +16,12 @@ with media turns the spelling back into the control token; the
 ``control_tokens_gained_*`` functions let a worker find and refuse that.
 """
 
-import argparse
 import array
 import os
 import sys
 from collections import Counter
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from typing import Any, Optional, TypeVar, cast, overload
-
-from dynamo.common.configuration.utils import parse_bool
 
 _INT32 = "i" if array.array("i").itemsize == 4 else "l"
 _RequestT = TypeVar("_RequestT", bound=Mapping[str, Any])
@@ -84,10 +81,27 @@ def gained_control_tokens_check_enabled() -> bool:
     and unrecognized values stay on.
     """
     value = os.environ.get("DYN_REQUEST_CONTROL_TOKENS_AS_TEXT", "")
+    return value.strip().lower() not in ("0", "false", "off", "no")
+
+
+def hf_added_tokens(tokenizer: Any) -> Optional[Mapping]:
+    """The tokenizer's Hugging Face added tokens by id, or None without such a mapping.
+
+    A mistral-common tokenizer has none: depending on the wrapper around it,
+    ``added_tokens_decoder`` is missing, a method, or raises. The
+    ``control_tokens_gained_*`` functions report nothing for such a tokenizer,
+    so a worker asks here first and says once that it does not compare.
+    """
     try:
-        return not value.strip() or parse_bool(value)
-    except argparse.ArgumentTypeError:
-        return True
+        added_tokens = getattr(tokenizer, "added_tokens_decoder", None)
+    except NotImplementedError:
+        return None
+    return added_tokens if isinstance(added_tokens, Mapping) else None
+
+
+def _token_text(added_token: Any) -> str:
+    # fastokens' stand-in for tokenizers.AddedToken has no __str__.
+    return getattr(added_token, "content", None) or str(added_token)
 
 
 def _added_token_counts(token_ids: Iterable[int], added_tokens: Mapping) -> Counter:
@@ -104,13 +118,15 @@ def control_tokens_gained_by_retokenizing(
     Hugging Face ``tokenizer`` that the text yields more often than
     ``token_ids`` holds it.
     """
-    added_tokens = tokenizer.added_tokens_decoder
+    added_tokens = hf_added_tokens(tokenizer)
+    if added_tokens is None:
+        return []
     if text is None:
         text = tokenizer.decode(token_ids)
     gained = _added_token_counts(
         tokenizer.encode(text, add_special_tokens=False), added_tokens
     ) - _added_token_counts(token_ids, added_tokens)
-    return sorted(str(added_tokens[t]) for t in gained)
+    return sorted(_token_text(added_tokens[t]) for t in gained)
 
 
 def control_tokens_gained_by_engine(
@@ -130,8 +146,14 @@ def control_tokens_gained_by_engine(
     reported even when the engine kept the ids, because the placeholder's
     expansion and a placeholder made from text cannot be told apart by
     counting.
+
+    An engine that also shortens the prompt hides a gain the other way: a
+    control token it cut from the prompt's end cancels one of the same kind
+    made from text (SGLang with ``--allow-auto-truncate``).
     """
-    added_tokens = tokenizer.added_tokens_decoder
+    added_tokens = hf_added_tokens(tokenizer)
+    if added_tokens is None:
+        return []
     gained = _added_token_counts(engine_ids, added_tokens) - _added_token_counts(
         caller_ids, added_tokens
     )
@@ -143,7 +165,9 @@ def control_tokens_gained_by_engine(
     ]:
         return []
     from_text = control_tokens_gained_by_retokenizing(tokenizer, caller_ids)
-    return sorted({str(added_tokens[t]) for t in gained}.intersection(from_text))
+    return sorted(
+        {_token_text(added_tokens[t]) for t in gained}.intersection(from_text)
+    )
 
 
 def gained_control_tokens_message(engine: str, tokens: Sequence[str]) -> str:

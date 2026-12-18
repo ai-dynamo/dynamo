@@ -1266,7 +1266,9 @@ or `on`, case-insensitive.
   `DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS` is set to a positive value and the worker answers within
   that window; see [Streaming errors](#streaming-errors). Set
   `DYN_REQUEST_CONTROL_TOKENS_AS_TEXT` to `0`, `false`, `off`, or `no` on a worker to skip that
-  comparison. Setting it on the frontend does not set it on the workers.
+  comparison. Setting it on the frontend does not set it on the workers. A worker whose tokenizer
+  has no Hugging Face added-token list, such as a mistral-common tokenizer, does not compare and
+  logs a warning when it starts.
 </ParamField>
 
 ### Media refusal for text-only models

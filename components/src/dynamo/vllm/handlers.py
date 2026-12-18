@@ -146,6 +146,7 @@ from .multimodal_utils.request_processor import (
     MultimodalTransferError,
     VllmMultimodalRequestProcessor,
     gained_control_tokens_reason,
+    invalidate_carried_media,
 )
 from .state_agent import state_agent_settings
 
@@ -4243,11 +4244,17 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             (rendered,) = await self.engine_client.renderer.render_cmpl_async([prompt])
             # A rendered prompt skips the input processing where the worker
             # compares vLLM's ids with the caller's, so compare here.
-            reason = await gained_control_tokens_reason(
-                self.engine_client, prompt, rendered.get("prompt_token_ids")
-            )
-            if reason:
-                raise InvalidArgument(reason)
+            try:
+                reason = await gained_control_tokens_reason(
+                    self.engine_client, prompt, rendered.get("prompt_token_ids")
+                )
+                if reason:
+                    raise InvalidArgument(reason)
+            except BaseException:
+                # Also on cancellation: the engine core does not get this
+                # request or its media.
+                invalidate_carried_media(self.engine_client, rendered)
+                raise
             prompt = rendered
 
         with (

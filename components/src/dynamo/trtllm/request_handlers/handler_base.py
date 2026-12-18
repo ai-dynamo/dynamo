@@ -356,8 +356,20 @@ class HandlerBase(BaseGenerativeHandler):
         self._engine_orders_by_priority: Optional[bool] = None
         self.encode_client = config.encode_client
         self.multimodal_processor = config.multimodal_processor
-        # Off with DYN_REQUEST_CONTROL_TOKENS_AS_TEXT=0 in the worker's environment.
+        # Off with DYN_REQUEST_CONTROL_TOKENS_AS_TEXT=0 in the worker's environment,
+        # and for a tokenizer that lists no added tokens to compare by.
         self._checks_gained_control_tokens = gained_control_tokens_check_enabled()
+        if (
+            self._checks_gained_control_tokens
+            and self.multimodal_processor is not None
+            and not self.multimodal_processor.lists_added_tokens()
+        ):
+            logger.warning(
+                "Media prompts are not checked for control tokens gained from "
+                "request text: the worker's tokenizer lists no added tokens "
+                "(for example a mistral-common tokenizer)"
+            )
+            self._checks_gained_control_tokens = False
         self.first_generation = True
         self.connector = config.connector
         # Store runtime reference for graceful shutdown

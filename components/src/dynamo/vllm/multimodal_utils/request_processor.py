@@ -15,7 +15,7 @@ import asyncio
 import copy
 import functools
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -50,6 +50,7 @@ from dynamo.common.utils.token_ids import (
     control_tokens_gained_by_engine,
     gained_control_tokens_check_enabled,
     gained_control_tokens_message,
+    hf_added_tokens,
 )
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.vllm.errors import ControlTokensGainedError
@@ -410,19 +411,23 @@ def _advertised_mm_transfer(
 def reject_control_tokens_gained_by_engine(engine_client: Any) -> None:
     """Make vLLM refuse a media prompt that gained control tokens.
 
-    The frontend tokenizes a control token spelled in request text as ordinary
-    text, so it cannot open or close a chat turn. vLLM expands media
-    placeholders in the caller's ids, but when a placeholder does not match as
-    tokens it decodes the whole prompt and tokenizes it again, which turns the
-    spelling into the control token. Which models take that path is not known
-    before the call, so compare the ids vLLM built with the caller's, after
-    vLLM's input processing and before the request reaches the engine core.
+    vLLM expands media placeholders in the caller's ids, but when a
+    placeholder does not match as tokens it decodes the whole prompt and
+    tokenizes it again (see ``dynamo.common.utils.token_ids``). Which models
+    take that path is not known before the call, so compare the ids vLLM built
+    with the caller's, after vLLM's input processing and before the request
+    reaches the engine core.
 
     A prompt the worker renders itself does not pass through that input
     processing; its caller compares with `gained_control_tokens_reason`.
 
+    A request that fails the comparison does not reach the engine core, so
+    vLLM is told to send its media again (`invalidate_carried_media`).
+
     Does nothing when ``DYN_REQUEST_CONTROL_TOKENS_AS_TEXT`` is off for this
-    worker; `gained_control_tokens_reason` then finds nothing to compare with.
+    worker, and nothing but a warning when vLLM's tokenizer lists no added
+    tokens to compare by; `gained_control_tokens_reason` then finds nothing to
+    compare with.
     """
     if not gained_control_tokens_check_enabled():
         return
@@ -434,12 +439,12 @@ def reject_control_tokens_gained_by_engine(engine_client: Any) -> None:
     if (
         input_processor is None
         or process_inputs_async is None
-        or getattr(tokenizer, "added_tokens_decoder", None) is None
+        or hf_added_tokens(tokenizer) is None
     ):
         logger.warning(
             "Media prompts are not checked for control tokens gained from "
             "request text: vLLM's input processor has no process_inputs_async, "
-            "or its tokenizer lists no added tokens (not a Hugging Face one)"
+            "or its tokenizer lists no added tokens (for example a mistral-common one)"
         )
         return
 
@@ -447,16 +452,58 @@ def reject_control_tokens_gained_by_engine(engine_client: Any) -> None:
         request_id: str, prompt: Any, *args: Any, **kwargs: Any
     ) -> Any:
         request = await process_inputs_async(request_id, prompt, *args, **kwargs)
-        reason = await gained_control_tokens_reason(
-            engine_client, prompt, request.prompt_token_ids
-        )
-        if reason:
-            raise ControlTokensGainedError(reason)
+        try:
+            reason = await gained_control_tokens_reason(
+                engine_client, prompt, request.prompt_token_ids
+            )
+            if reason:
+                raise ControlTokensGainedError(reason)
+        except BaseException:
+            # Also on cancellation: the engine core does not get this request
+            # or its media.
+            invalidate_carried_media(engine_client, request)
+            raise
         return request
 
     input_processor.process_inputs_async = process_inputs_and_keep_caller_control_tokens
     # vLLM tokenizes on its own threads; do not share its tokenizer object.
     input_processor._dynamo_control_token_tokenizer = copy.deepcopy(tokenizer)
+
+
+def invalidate_carried_media(engine_client: Any, processed: Any) -> None:
+    """Have vLLM send the engine core this request's media again.
+
+    Processing a request's media makes vLLM's renderer note each new item as
+    held by the engine core, and later requests then carry the item's hash
+    without its data. Call this for a request that is dropped after that
+    processing: the core never stored the items it carried, so the next
+    request with the same media would fail there on a cache miss.
+
+    ``processed`` is what vLLM's processing returned: the engine core request,
+    or the prompt ``render_cmpl_async`` rendered. An item without data was
+    noted before this request, so the core may hold it and it is left alone.
+
+    Callers are already raising, so a failure here is logged, not raised.
+    """
+    try:
+        if isinstance(processed, Mapping):
+            mm_kwargs = processed.get("mm_kwargs") or {}
+            carried = [
+                mm_hash
+                for modality, hashes in (processed.get("mm_hashes") or {}).items()
+                for mm_hash, data in zip(hashes, mm_kwargs[modality], strict=True)
+                if data is not None
+            ]
+        else:
+            carried = [
+                feature.mm_hash
+                for feature in processed.mm_features or ()
+                if feature.data is not None
+            ]
+        if carried:
+            engine_client.renderer.queue_mm_cache_invalidations(carried)
+    except Exception:
+        logger.exception("Failed to queue vLLM's media cache invalidations")
 
 
 async def gained_control_tokens_reason(
