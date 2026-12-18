@@ -12,6 +12,7 @@ rattle_library(
         "//kv_indexer",
         "//slot_limits",
         "//worker_cost",
+        "//worker_pick",
         "@rattle//library/std",
     ],
 )

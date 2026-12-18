@@ -54,7 +54,23 @@ pub(crate) fn softmax_sample_index<T>(
 ) -> usize {
     assert!(!entries.is_empty(), "Empty entries for softmax sampling");
     debug_assert!(!is_greedy(temperature));
+    #[cfg(feature = "rattle")]
+    let row = rattle::sample_index(entries, cost, temperature, sample, weights);
+    #[cfg(not(feature = "rattle"))]
+    let row = rust_softmax_sample_index(entries, cost, temperature, sample, weights);
+    row
+}
 
+/// `softmax_sample_index` in Rust. With the `rattle` feature, the tests check the Rattle draw
+/// against it.
+#[cfg_attr(feature = "rattle", allow(dead_code))]
+fn rust_softmax_sample_index<T>(
+    entries: &[T],
+    cost: impl Fn(&T) -> f64,
+    temperature: f64,
+    sample: f64,
+    weights: &mut Vec<f64>,
+) -> usize {
     // Keep this scan free of an early return: one costs 4-6 ns per candidate on a sampled pick.
     let (min_cost, max_cost, all_finite) = entries.iter().map(&cost).fold(
         (f64::INFINITY, f64::NEG_INFINITY, true),
@@ -123,6 +139,61 @@ pub(crate) fn softmax_sample_index<T>(
         .iter()
         .rposition(|weight| *weight > 0.0)
         .unwrap_or(entries.len() - 1)
+}
+
+#[cfg(feature = "rattle")]
+mod rattle {
+    use std::cell::Cell;
+
+    unsafe extern "C" {
+        fn rattle_softmax_index(
+            costs: *const f64,
+            costs_len: usize,
+            temperature: f64,
+            draw: f64,
+            weights: *mut f64,
+            weights_len: usize,
+            weighed: &mut bool,
+        ) -> usize;
+    }
+
+    thread_local! {
+        static COSTS: Cell<Vec<f64>> = const { Cell::new(Vec::new()) };
+    }
+
+    /// `softmax_sample_index`, drawn by the Rattle picker. Like the Rust draw, it leaves `weights`
+    /// alone unless it weighs the rows, and then holds one weight per row.
+    pub(super) fn sample_index<T>(
+        entries: &[T],
+        cost: impl Fn(&T) -> f64,
+        temperature: f64,
+        draw: f64,
+        weights: &mut Vec<f64>,
+    ) -> usize {
+        let rows = entries.len();
+        let mut costs = COSTS.take();
+        costs.clear();
+        costs.extend(entries.iter().map(cost));
+        let kept = weights.len();
+        weights.resize(kept.max(rows), 0.0);
+        let mut weighed = false;
+        // SAFETY: `costs` and `weights` are live and disjoint for the call; the function reads
+        // `costs`, writes only `weights` and `weighed`, and keeps no pointer.
+        let row = unsafe {
+            rattle_softmax_index(
+                costs.as_ptr(),
+                costs.len(),
+                temperature,
+                draw,
+                weights.as_mut_ptr(),
+                weights.len(),
+                &mut weighed,
+            )
+        };
+        weights.truncate(if weighed { rows } else { kept });
+        COSTS.set(costs);
+        row
+    }
 }
 
 /// The `(row, cost)` pairs and softmax weights a sampled pick fills. Each pick clears them first,
@@ -352,6 +423,50 @@ mod tests {
             worker: WorkerWithDpRank::from_worker_id(worker_id),
             cost,
             preferred_taint_multiplier: None,
+        }
+    }
+
+    #[cfg(feature = "rattle")]
+    #[test]
+    fn rattle_draw_matches_the_rust_draw() {
+        let mut rng = fastrand::Rng::with_seed(7);
+        let fixed: [&[f64]; 8] = [
+            &[1.0],
+            &[2.0, 2.0, 2.0],
+            &[0.0, 1.0],
+            &[1.0, 1.0 + f64::EPSILON, 3.0],
+            &[f64::MIN_POSITIVE, 2.0 * f64::MIN_POSITIVE],
+            &[-f64::MAX, f64::MAX, 0.0],
+            &[1.0, f64::NAN, 0.5],
+            &[f64::INFINITY, 4.0, 4.0],
+        ];
+        let mut cases: Vec<Vec<f64>> = fixed.iter().map(|costs| costs.to_vec()).collect();
+        for _ in 0..200 {
+            let rows = rng.usize(1..40);
+            cases.push((0..rows).map(|_| rng.f64() * 100.0 - 20.0).collect());
+        }
+        let mut rust_weights = Vec::new();
+        let mut rattle_weights = Vec::new();
+        for costs in &cases {
+            for temperature in [1e-300, 1e-6, 0.1, 0.7, 1.0, 50.0, 1e300] {
+                for sample in [0.0, 0.25, 0.5, 0.999_999, 1.0, rng.f64()] {
+                    let rust = rust_softmax_sample_index(
+                        costs,
+                        |&c| c,
+                        temperature,
+                        sample,
+                        &mut rust_weights,
+                    );
+                    let rattle = rattle::sample_index(
+                        costs,
+                        |&c| c,
+                        temperature,
+                        sample,
+                        &mut rattle_weights,
+                    );
+                    assert_eq!(rattle, rust, "{costs:?} t={temperature} u={sample}");
+                }
+            }
         }
     }
 

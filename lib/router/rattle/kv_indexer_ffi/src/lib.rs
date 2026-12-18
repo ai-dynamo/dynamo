@@ -256,3 +256,18 @@ pub extern "C" fn rattle_has_room(limits: &Limits, load: &Load) -> bool {
 pub extern "C" fn rattle_active_prefill_tokens(prefill: &Prefill) -> u64 {
     slot_limits::active_prefill_tokens(prefill)
 }
+
+/// One row of `costs` drawn by the default picker's softmax. `weighed` says whether the draw
+/// wrote softmax weights into `weights`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_softmax_index(
+    costs: &[f64],
+    temperature: f64,
+    draw: f64,
+    weights: &mut [f64],
+    weighed: &mut bool,
+) -> usize {
+    let picked = worker_pick::sample_index(costs, temperature, draw, weights);
+    *weighed = picked.weighed;
+    picked.row
+}
