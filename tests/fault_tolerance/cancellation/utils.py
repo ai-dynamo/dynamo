@@ -79,6 +79,9 @@ class CancellableRequest:
         self._request_thread = None
         self._lock = threading.Lock()
         self._active_sockets = []
+        # Kept until cancel(): closing an unfinished line iterator makes urllib3
+        # close the connection, cancelling the request before the test does.
+        self._stream_lines = None
 
     def post(self, *args, **kwargs):
         """Start a POST request in a separate thread. Can only be called once."""
@@ -151,6 +154,7 @@ class CancellableRequest:
         for adapter in self.session.adapters.values():
             adapter.close()
         self.session.close()
+        self._stream_lines = None
 
     def raise_for_early_failure(self) -> None:
         """Raise when a request finishes with an error before reaching a worker."""
@@ -329,6 +333,9 @@ def read_streaming_responses(
         )
 
     response = cast(requests.Response, response_raw)  # Type narrowing after checks
+    if cancellable_req._stream_lines is None:
+        cancellable_req._stream_lines = response.iter_lines()
+    stream_lines = cancellable_req._stream_lines
     response_count = 0
     saw_finish_reason = False
     saw_done = False
@@ -360,7 +367,7 @@ def read_streaming_responses(
 
     try:
         try:
-            for line in response.iter_lines():
+            for line in stream_lines:
                 fail_if_deadline_expired()
                 if not line:
                     continue
@@ -730,10 +737,14 @@ def poll_for_pattern(
     while iteration < max_iterations:
         # Read the process log
         log_content = read_log_content(process.log_path)
-        new_content = log_content[current_offset:]
+        # Scan only complete lines; a half-written last line is read again
+        # once its newline arrives.
+        complete_end = max(current_offset, log_content.rfind("\n", current_offset) + 1)
+        line_end = current_offset
 
         # Look for the pattern
-        for line in new_content.split("\n"):
+        for line in log_content[current_offset:complete_end].split("\n")[:-1]:
+            line_end += len(line) + 1
             clean_line = strip_ansi_codes(line).strip()
 
             matched = False
@@ -754,12 +765,11 @@ def poll_for_pattern(
                 logger.info(f"Found pattern '{pattern}' at iteration {iteration}")
                 if match_type == "contains":
                     logger.info(f"Content after pattern: '{result}'")
-                # Update offset to current position
-                current_offset = len(log_content)
-                return result, current_offset
+                # Resume just past the matched line so later lines stay visible
+                return result, line_end
 
         # Update offset for next poll
-        current_offset = len(log_content)
+        current_offset = complete_end
 
         if cancellable_request is not None:
             cancellable_request.raise_for_early_failure()
