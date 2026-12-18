@@ -268,11 +268,14 @@ async def test_text_handler_delivers_schema_and_translates_native_rejection(
             disaggregation_mode=handlers.DisaggregationMode.AGGREGATED
         ),
         _to_local_dp_rank=lambda rank: None,
-        _deferred_aborts={},
+        _admin_aborts_before_first_output={},
+        shutdown_event=None,
         _shutdown_on_engine_dead=lambda exc: None,
         _abort_monitor=lambda *a, **kw: nullcontext(),
     )
-    context = SimpleNamespace(trace_headers=lambda: {})
+    context = SimpleNamespace(
+        trace_headers=lambda: {}, is_stopped=lambda: False, is_killed=lambda: False
+    )
     source = handlers.DecodeWorkerHandler._generate_text_mode(
         handler, _request(schema), context, "text-schema"
     )
