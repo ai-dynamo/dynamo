@@ -18,6 +18,7 @@ import (
 	v1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	controllerevents "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/events"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/multicluster"
@@ -193,7 +194,7 @@ func newExportTestReconciler(
 		scheme: c.Scheme(),
 		exports: &exportSettings{
 			cache:    c,
-			recorder: recorder,
+			recorder: controllerevents.NewRecorder(recorder),
 			config: &configv1alpha1.OperatorConfiguration{
 				MultiCluster: configv1alpha1.MultiClusterConfiguration{MCSImplementation: implementation},
 			},
@@ -1491,7 +1492,7 @@ func TestTruncateKeepsWholeCharacters(t *testing.T) {
 	g.Expect(truncate("short", 10)).To(gomega.Equal("short"))
 	g.Expect(truncate("ab€cd", 4)).To(gomega.Equal("ab"))
 	g.Expect(truncate("ab€cd", 5)).To(gomega.Equal("ab€"))
-	g.Expect(truncate(strings.Repeat("x", 2000), maxEventNote)).To(gomega.HaveLen(maxEventNote))
+	g.Expect(truncate(strings.Repeat("x", 40000), maxConditionMessage)).To(gomega.HaveLen(maxConditionMessage))
 }
 
 func TestMapServiceExportToRelays(t *testing.T) {
