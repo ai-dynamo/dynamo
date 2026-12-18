@@ -3518,17 +3518,33 @@ async def test_inkling2_image_loader_composites_transparency_on_checkerboard():
 @pytest.mark.timeout(60)
 @pytest.mark.asyncio
 async def test_model_sampled_software_video_obeys_decoded_budget(monkeypatch):
-    """The real VP9 software decoder rejects an oversized model sample."""
+    """Reject an oversized model sample before the software decoder reads frames."""
+    import cv2
+    from vllm.multimodal.video_decoders.opencv import OpenCVVideoBackendMixin
+
     monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
-    frames = np.zeros((60, 32, 32, 3), dtype=np.uint8)
-    content = encode_to_video_bytes(frames, fps=30)
+    monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda _: "vp9")
+    capture = MagicMock()
+    capture.get.side_effect = {
+        cv2.CAP_PROP_FRAME_WIDTH: 32,
+        cv2.CAP_PROP_FRAME_HEIGHT: 32,
+        cv2.CAP_PROP_FRAME_COUNT: 60,
+        cv2.CAP_PROP_FPS: 30,
+    }.__getitem__
+    capture.set.return_value = False
+    monkeypatch.setattr(
+        OpenCVVideoBackendMixin, "open_video_capture", lambda _: capture
+    )
     loader = VideoLoader(video_backend="qwen3_vl", max_decoded_bytes=1)
     media_io = loader._create_vllm_video_io()
 
     with pytest.raises(HttpStatusError) as excinfo:
-        await loader._decode_video_bytes(content, media_io)
+        await loader._decode_video_bytes(b"video", media_io)
     assert excinfo.value.status == 413
     assert media_io.image_io.decoded_budget.request.used == 0
+    capture.read.assert_not_called()
+    capture.grab.assert_not_called()
+    capture.retrieve.assert_not_called()
 
 
 @pytest.mark.parametrize(

@@ -58,10 +58,13 @@ from dynamo.common.http.media_reference import max_media_bytes  # isort: skip
 vllm_video: Any
 vllm_video_decoders: Any
 try:
-    from vllm.multimodal import video as vllm_video
-    from vllm.multimodal import video_decoders as vllm_video_decoders
+    from vllm.multimodal import video as _vllm_video
+    from vllm.multimodal import video_decoders as _vllm_video_decoders
 except ImportError:  # vLLM is optional in the other backend images.
     vllm_video = vllm_video_decoders = None
+else:
+    vllm_video = _vllm_video
+    vllm_video_decoders = _vllm_video_decoders
 
 logger = logging.getLogger(__name__)
 
