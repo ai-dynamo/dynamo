@@ -746,7 +746,7 @@ async fn watch_frame_engines_in(
         .await
         .unwrap();
 
-    let watcher = Arc::new(ModelWatcher::new(
+    let mut watcher = ModelWatcher::new(
         drt.clone(),
         manager,
         router_config,
@@ -755,14 +755,17 @@ async fn watch_frame_engines_in(
         None,
         None,
         Arc::new(Metrics::new()),
-    ));
+    );
+    watcher.set_supported_frame_types(
+        ModelType::Actions | ModelType::Transcriptions | ModelType::Realtime,
+    );
     let filter = NamespaceFilter::Exact(namespace.to_string());
     let models = drt
         .discovery()
         .list_and_watch(filter.model_query(), Some(drt.primary_token()))
         .await
         .unwrap();
-    tokio::spawn(watcher.clone().watch(models, filter));
+    tokio::spawn(Arc::new(watcher).watch(models, filter));
     drt
 }
 
@@ -795,14 +798,16 @@ async fn a_frame_replica_only_serves_its_advertised_model_types() {
     .await;
     let model = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(model) = manager.get_committed_model("policy") {
+            if let Some(model) = manager.get_committed_model("policy")
+                && model.is_ready_to_serve()
+            {
                 break model;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the speech replica must register");
+    .expect("the speech replica must be ready to serve");
     assert_eq!(
         manager.served_model_types(),
         ModelType::Transcriptions | ModelType::Realtime

@@ -1427,8 +1427,10 @@ impl ModelManager {
     ) -> Result<(String, FrameStreamEngine), ModelManagerError> {
         let catalog = self.catalog.load();
         let model = if let Some(name) = name {
+            // An alias may be advertised by only a subset of the primary's worker sets.
             catalog
-                .get_model(name)
+                .models
+                .get(name)
                 .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_owned()))?
         } else if model_type == ModelType::Actions {
             match catalog.action_policies() {
@@ -1448,7 +1450,8 @@ impl ModelManager {
             }
             model
         };
-        Ok((model.name().to_owned(), model.get_frame_engine(model_type)?))
+        let engine = model.get_frame_engine(model_type)?;
+        Ok((catalog.canonical_name(model.name()).to_owned(), engine))
     }
 
     pub fn get_realtime_engine(
@@ -5209,11 +5212,12 @@ mod tests {
     }
 
     fn commit_action_policy(manager: &ModelManager, name: &str, aliases: &[&str]) {
-        commit_action_policy_with(manager, name, aliases, |_| {});
+        commit_action_policy_with(manager, name, name, aliases, |_| {});
     }
 
     fn commit_action_policy_with(
         manager: &ModelManager,
+        deployment: &str,
         name: &str,
         aliases: &[&str],
         configure: impl FnOnce(&mut WorkerSet),
@@ -5222,13 +5226,20 @@ mod tests {
         card.model_type = ModelType::Actions;
         card.model_input = dynamo_model_card::model_type::ModelInput::Text;
         card.worker_type = Some(WorkerType::Aggregated);
+        card.enable_frame_input();
         card.aliases = aliases.iter().map(|name| name.to_string()).collect();
         let mut workers =
-            WorkerSet::new("deployment".into(), card.mdcsum().to_string(), card.clone());
+            WorkerSet::new(deployment.into(), card.mdcsum().to_string(), card.clone());
         workers.frame_engine = Some(Arc::new(UncalledEngine));
         configure(&mut workers);
         manager
-            .commit_discovery_group(name, name, workers, vec![(name.to_string(), card)], vec![])
+            .commit_discovery_group(
+                deployment,
+                deployment,
+                workers,
+                vec![(deployment.to_string(), card)],
+                vec![],
+            )
             .unwrap();
     }
 
@@ -5257,13 +5268,11 @@ mod tests {
             .unwrap()
             .1;
         for name in [None, Some("first-alias"), Some("another-alias")] {
-            assert!(Arc::ptr_eq(
-                &first,
-                &manager
-                    .select_frame_engine(name, ModelType::Actions)
-                    .unwrap()
-                    .1
-            ));
+            let (primary, engine) = manager
+                .select_frame_engine(name, ModelType::Actions)
+                .unwrap();
+            assert_eq!(primary, "first");
+            assert!(Arc::ptr_eq(&first, &engine));
         }
         assert!(not_found(&manager, "missing"));
 
@@ -5296,13 +5305,31 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn action_alias_only_routes_to_deployments_that_advertise_it() {
+        let manager = ModelManager::new();
+        let (_workers, no_workers) = tokio::sync::watch::channel(Vec::new());
+        commit_action_policy_with(&manager, "v1", "policy", &[], |_| {});
+        commit_action_policy_with(&manager, "v2", "policy", &["canary"], |workers| {
+            workers.set_instance_watcher(no_workers)
+        });
+
+        manager
+            .select_frame_engine(Some("policy"), ModelType::Actions)
+            .unwrap();
+        assert!(matches!(
+            manager.select_frame_engine(Some("canary"), ModelType::Actions),
+            Err(ModelManagerError::ModelUnavailable(_))
+        ));
+    }
+
     /// A policy with no worker left is unavailable, not unknown, and still counts as a
     /// registered policy: a session that names none does not go to the other one.
     #[test]
     fn action_policy_without_workers_is_unavailable_and_still_counted() {
         let manager = ModelManager::new();
         let (_workers, no_workers) = tokio::sync::watch::channel(Vec::new());
-        commit_action_policy_with(&manager, "down", &[], |workers| {
+        commit_action_policy_with(&manager, "down", "down", &[], |workers| {
             workers.set_instance_watcher(no_workers)
         });
         for name in [None, Some("down")] {
