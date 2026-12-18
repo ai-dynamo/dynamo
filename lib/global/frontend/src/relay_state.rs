@@ -18,6 +18,8 @@ pub(crate) struct RelayPoolState {
     serving_load: Option<Arc<ServingLoadUpdate>>,
     kv_load: Option<Arc<KvPoolLoadUpdate>>,
     ready_models: HashSet<String>,
+    /// Every model the Relay reports, ready or not.
+    reported_models: HashSet<String>,
     source: RelaySource,
     serving_sequence: Option<u64>,
     kv_sequence: Option<u64>,
@@ -127,6 +129,26 @@ impl RelayPoolState {
                 ready_models.extend(registration.aliases.iter().cloned());
             }
         }
+        // A model whose workers are not ready is still served by this pool,
+        // so a request for it is retried rather than told it is unserved.
+        let mut reported_models = HashSet::new();
+        for entry in &readiness.entries {
+            reported_models.insert(entry.canonical_model_id.clone());
+            reported_models.extend(
+                entry
+                    .adapters
+                    .iter()
+                    .map(|adapter| adapter.canonical_model_id.clone()),
+            );
+        }
+        for registration in producers.iter().flat_map(|pool| &pool.registrations) {
+            if dynamo_pool_relay::wan::grpc::protocol::validate_model_registration(registration)
+                .is_ok()
+            {
+                reported_models.insert(registration.canonical_model_id.clone());
+                reported_models.extend(registration.aliases.iter().cloned());
+            }
+        }
         let source = RelaySource {
             runtime_id: identity.drt_instance_id,
             incarnation: identity.relay_incarnation,
@@ -136,6 +158,7 @@ impl RelayPoolState {
             serving_load,
             kv_load,
             ready_models,
+            reported_models,
             source,
             serving_sequence,
             kv_sequence,
@@ -155,6 +178,10 @@ impl RelayPoolState {
 
     pub(crate) fn ready_models(&self) -> &HashSet<String> {
         &self.ready_models
+    }
+
+    pub(crate) fn reported_models(&self) -> &HashSet<String> {
+        &self.reported_models
     }
 
     fn canonical_model<'a>(&'a self, model: &'a str) -> &'a str {
