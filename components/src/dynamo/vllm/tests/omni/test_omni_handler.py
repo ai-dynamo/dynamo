@@ -149,8 +149,6 @@ def _make_handler(stage_types=("diffusion",)):
     handler._paused = False
     handler._pause_lock = asyncio.Lock()
     handler.loaded_loras = handler._lora_state.loaded_loras
-    handler._lora_load_locks = handler._lora_state.lora_load_locks
-    handler._lora_load_locks_guard = handler._lora_state.lora_load_locks_guard
     handler._lora_capacity = None
     handler._lora_capacity_guard = (
         asyncio.Lock()
