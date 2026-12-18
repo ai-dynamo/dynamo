@@ -37,11 +37,32 @@ class TestBuildMmRoutingInfoFromFeatures:
     def _make_feature(self, mm_hash, offset, length, is_embed=None):
         feat = MagicMock()
         feat.mm_hash = mm_hash
+        feat.modality = "image"
         feat.mm_position = MagicMock()
         feat.mm_position.offset = offset
         feat.mm_position.length = length
         feat.mm_position.is_embed = is_embed
         return feat
+
+    def test_equal_image_pads_keep_high_bits_and_order_per_block(self):
+        def project(a, b):
+            return build_mm_routing_info_from_features(
+                [
+                    self._make_feature(f"{a:016x}", 4, 1),
+                    self._make_feature(f"{b:016x}", 6, 4),
+                ],
+                list(range(12)),
+                block_size=4,
+            )
+
+        high = 1 << 40
+        ab = project(7, high | 7)
+        ba = project(high | 7, 7)
+        assert ab["routing_token_ids"] == ba["routing_token_ids"]
+        first = {"mm_objects": [{"mm_hash": high, "offsets": []}]}
+        second = {"mm_objects": [{"mm_hash": high | 1, "offsets": []}]}
+        assert ab["block_mm_infos"] == [None, second, first]
+        assert ba["block_mm_infos"] == [None, first, None]
 
     def test_single_feature_substitutes_pad_value(self):
         mm_hash = int("abcdef0123456789", 16)
