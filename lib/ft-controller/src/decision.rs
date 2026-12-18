@@ -2595,8 +2595,6 @@ mod tests {
             Decision::Pause(vec![0, 1, 3])
         );
         incident.record_pauses(&[0, 1, 3], &[], &[], t0);
-        // Rank 0 shows its pause, then stops answering. Ranks 1 and 3 stay
-        // healthy.
         let shown = world(vec![diagnosing(), healthy(), dead(), healthy()]);
         let wait = decide_now(&shown, &state, &mut incident, &p, t0 + S / 4);
         assert!(matches!(wait, Decision::Wait(_)), "{wait:?}");
