@@ -1798,20 +1798,31 @@ mod tests {
     #[test]
     fn named_kimi_k3_is_intrinsic_even_when_global_mode_is_off() {
         let named = ToolChoice::Named("get_weather".to_string());
-        assert!(requires_intrinsic_structural_tag(Some("kimi_k3"), &named));
-        assert!(requires_intrinsic_structural_tag(Some("kimi-k3"), &named));
+        for parser in ["kimi_k3", "kimi-k3"] {
+            for family in [None, unified_parser::selected_family(Some(parser), None)] {
+                assert!(requires_intrinsic_structural_tag(
+                    Some(parser),
+                    family,
+                    &named
+                ));
+            }
+        }
     }
 
     #[test]
     fn forced_kimi_k2_is_intrinsic_even_when_global_mode_is_off() {
-        assert!(requires_intrinsic_structural_tag(
-            Some("kimi_k2"),
-            &ToolChoice::Required
-        ));
-        assert!(requires_intrinsic_structural_tag(
-            Some("kimi_k2"),
-            &ToolChoice::Named("get_weather".to_string())
-        ));
+        for family in [None, unified_parser::selected_family(Some("kimi_k2"), None)] {
+            assert!(requires_intrinsic_structural_tag(
+                Some("kimi_k2"),
+                family,
+                &ToolChoice::Required
+            ));
+            assert!(requires_intrinsic_structural_tag(
+                Some("kimi_k2"),
+                family,
+                &ToolChoice::Named("get_weather".to_string())
+            ));
+        }
     }
 
     // Durable registry-parity property: every parser/tool_choice combination the
@@ -1839,7 +1850,11 @@ mod tests {
         ];
         for (parser, choice) in cases {
             assert!(
-                requires_intrinsic_structural_tag(Some(parser), choice),
+                requires_intrinsic_structural_tag(
+                    Some(parser),
+                    unified_parser::selected_family(Some(parser), None),
+                    choice,
+                ),
                 "test fixture drifted: '{parser}' + {choice:?} is no longer intrinsic"
             );
             assert!(
@@ -1853,18 +1868,19 @@ mod tests {
 
     #[test]
     fn other_choices_and_parsers_still_follow_the_global_mode() {
-        assert!(!requires_intrinsic_structural_tag(
-            Some("kimi_k3"),
-            &ToolChoice::Required
-        ));
-        assert!(!requires_intrinsic_structural_tag(
-            Some("hermes"),
-            &ToolChoice::Named("get_weather".to_string())
-        ));
-        assert!(!requires_intrinsic_structural_tag(
-            Some("kimi_k2"),
-            &ToolChoice::Auto
-        ));
+        for (parser, choice) in [
+            ("kimi_k3", ToolChoice::Required),
+            ("hermes", ToolChoice::Named("get_weather".to_string())),
+            ("kimi_k2", ToolChoice::Auto),
+        ] {
+            for family in [None, unified_parser::selected_family(Some(parser), None)] {
+                assert!(!requires_intrinsic_structural_tag(
+                    Some(parser),
+                    family,
+                    &choice
+                ));
+            }
+        }
     }
 
     #[test]
