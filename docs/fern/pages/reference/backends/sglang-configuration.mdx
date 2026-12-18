@@ -91,7 +91,7 @@ The SGLang wrapper selects a worker role from these flags and the native `--disa
 </ParamField>
 
 <ParamField path="--enable-rl" type="boolean" default="false">
-  Enable reinforcement-learning request handling. The decode or aggregated worker uploads per-request rollout metadata when a request sets `nvext.metadata_upload`. RL token-in requests (`nvext.token_data` or `nvext.token_in`) use SGLang's default sampling parameters instead of the model's defaults.
+  Enable reinforcement-learning request handling. The decode or aggregated worker uploads per-request rollout metadata when a request sets `nvext.metadata_upload`. RL token-in requests (`nvext.token_data`) use SGLang's default sampling parameters instead of the model's defaults.
 
   This flag registers no engine route. To expose an SGLang Engine or tokenizer-manager method under `/engine/<path>`, list it with `--engine-route` or `DYN_SGLANG_ENGINE_ROUTES`; see [Configurable SGLang Method Routes](../../developer-guide/knowledge-base/modular-components/backends/sglang/reference-guide.md#configurable-sglang-method-routes).
 
