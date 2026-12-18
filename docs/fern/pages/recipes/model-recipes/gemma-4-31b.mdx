@@ -98,7 +98,7 @@ Pick your GPU architecture; every command on this page updates to match.
 
 <div data-sku="h200-certified">
 
-- A Kubernetes cluster with the Dynamo platform 1.8.0 installed from the enterprise Helm chart and 8x H200 GPUs available. See [Install](../../enterprise/install.mdx).
+- A Kubernetes cluster with the Dynamo platform 1.8.0 installed from the enterprise Helm chart and 8x H200 GPUs available. See [Install](../../enterprise/install.mdx) and set `RELEASE_VERSION=1.8.0` before running the Helm install.
 - A Hugging Face token with access to `google/gemma-4-31B-it`.
 - Room for 16 CPUs and 16 GiB of memory for the frontend pod, and 32 CPUs, 384 GiB of memory, and 128 GiB of ephemeral storage per worker pod.
 
@@ -284,7 +284,7 @@ The Job passes the trace to AIPerf with `--custom-dataset-type mooncake_trace`. 
 
 <div data-sku="h200-certified">
 
-The benchmark Job reads the trace from the `shared-model-cache` PVC, which the certified recipe does not create. Create it from `recipes/gemma4-31b/model-cache/model-cache.yaml` before staging the trace.
+The benchmark Job reads the trace from the `shared-model-cache` PVC, which the certified recipe does not create. Set `storageClassName` in `recipes/gemma4-31b/model-cache/model-cache.yaml` to a ReadWriteMany storage class on your cluster (`kubectl get storageclass`), then apply it before staging the trace.
 
 </div>
 
@@ -390,8 +390,7 @@ NIM Factory measured accuracy on the 1.8.0-rc.9 vLLM runtime image, release cand
 | GPQA Diamond, majority@8 | 87.88 |
 | OCRBench v2, English | 65.03 |
 | OCRBench v2, Chinese | 47.65 |
-
-The same release candidate also ran Video-MME v2 with 60 frames and thinking off.
+| Video-MME v2, 250 videos, 60 frames, thinking off | 19.26 |
 
 ## Source
 

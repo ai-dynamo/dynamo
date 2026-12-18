@@ -96,9 +96,9 @@ Each target below is a Dynamo + SGLang deployment of Z.AI's GLM-5.3/5.2 tuned fo
 
 </div>
 
-<div data-sku="b200-certified">
+<div data-sku="b200-certified" data-variant="disagg">
 
-- A Kubernetes cluster with the Dynamo platform 1.8.0 installed from the enterprise Helm chart and 20 B200 GPUs on four RDMA-capable nodes in one InfiniBand cluster. See [Install](../../enterprise/install.mdx).
+- A Kubernetes cluster with the Dynamo platform 1.8.0 installed from the enterprise Helm chart and 20 B200 GPUs on four RDMA-capable nodes in one InfiniBand cluster. See [Install](../../enterprise/install.mdx) and set `RELEASE_VERSION=1.8.0` before running the Helm install.
 - An RDMA device plugin that exposes `rdma/shared_hca`.
 - A Hugging Face token with access to `RadixArk/GLM-5.3-NVFP4`.
 - Room for 16 CPUs and 16 GiB of memory for the frontend pod; 32 CPUs, 1 TiB of memory, and 640 GiB of ephemeral storage per prefill worker pod; and 32 CPUs, 200 GiB of memory, and 640 GiB of ephemeral storage for the decode worker pod.
@@ -121,7 +121,7 @@ For the open-source targets, edit `storageClassName` in `model-cache/model-cache
 
 ## Deploy
 
-<div data-sku="b200-certified">
+<div data-sku="b200-certified" data-variant="disagg">
 
 The certified manifest needs no model-cache PVC: each worker downloads the checkpoint into its own `emptyDir` volume at startup, and the startup probe waits up to 4 hours. It serves GLM-5.3 only.
 
@@ -247,9 +247,9 @@ Edit the `env` block in `perf/perf.yaml` to target your deployed DGD — set `EN
 | H200 disaggregated | `glm53-disagg-h200-agentic-frontend:8000` | `250000` | `24` |
 | B200 Certified disaggregated | `glm53-disagg-b200-agentic-frontend:8000` | `500000` | `128` |
 
-<div data-sku="b200-certified">
+<div data-sku="b200-certified" data-variant="disagg">
 
-The benchmark Job reads the trace from and writes artifacts to the `model-cache` PVC, which the certified manifest does not create. Create it from `recipes/glm-5.3/model-cache/model-cache.yaml` first. The synthetic-acceptance variables are commented on the certified decode worker as well.
+The benchmark Job reads the trace from and writes artifacts to the `model-cache` PVC, which the certified manifest does not create. Set `storageClassName` in `recipes/glm-5.3/model-cache/model-cache.yaml` to a ReadWriteMany class available on your cluster (`kubectl get storageclass`), then apply it first. The synthetic-acceptance variables are commented on the certified decode worker as well.
 
 </div>
 
@@ -276,7 +276,7 @@ Measured on the 15% agentic trace subset. System throughput is per-GPU output to
 
 </div>
 
-<div data-sku="b200-certified">
+<div data-sku="b200-certified" data-variant="disagg">
 
 The B200 Certified row comes from NIM Factory release candidate `01M9W2W16ZMCQ72D87DVJAC6ZY` on the 1.8.0-rc.7 SGLang runtime image, with the same synthetic acceptance settings on the decode worker. All 3,541 requests completed.
 

@@ -34,11 +34,12 @@ body:has(#recipe-framework-vllm:checked):has(#recipe-sku-vr200:checked):has(#rec
   font-weight: 600;
 }
 
-/* The certified targets: show only their blocks, and hide the open-source model-cache steps. */
+/* The certified targets: show only their blocks, and hide the open-source model-cache steps and the steps for the missing H200 Certified aggregated target. */
 body:has(#recipe-sku-b200-certified:checked) [data-sku]:not([data-sku~="b200-certified"]),
 body:has(#recipe-sku-h200-certified:checked) [data-sku]:not([data-sku~="h200-certified"]),
 body:has(#recipe-framework-vllm:checked):has(#recipe-sku-b200-certified:checked) .dynamo-super-vl-open-source,
 body:has(#recipe-framework-vllm:checked):has(#recipe-sku-h200-certified:checked) .dynamo-super-vl-open-source,
+body:has(#recipe-framework-vllm:checked):has(#recipe-sku-h200-certified:checked):has(#recipe-variant-agg:checked) .dynamo-super-vl-deployment,
 body:not(:has(#recipe-framework-vllm:checked):has(#recipe-sku-b200-certified:checked)):not(:has(#recipe-framework-vllm:checked):has(#recipe-sku-h200-certified:checked)) .dynamo-super-vl-certified {
   display: none;
 }
@@ -282,7 +283,7 @@ The **B200 Certified** and **H200 Certified** targets use only [Dynamo Enterpris
 
 <div data-recipe-framework="vllm" data-sku="b200-certified" data-variant="agg">
 
-- A Kubernetes cluster with the Dynamo platform 1.8.0 installed from the enterprise Helm chart and 4 B200 GPUs available. See [Install](../../enterprise/install.mdx).
+- A Kubernetes cluster with the Dynamo platform 1.8.0 installed from the enterprise Helm chart and 4 B200 GPUs available. See [Install](../../enterprise/install.mdx) and set `RELEASE_VERSION=1.8.0` before running the Helm install.
 - A Hugging Face token with access to the checkpoint `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4`.
 - Room for 16 CPUs and 16 GiB of memory for the frontend pod, and 20 CPUs, 336 GiB of memory, and 100 GiB of ephemeral storage per worker pod, including the sidecar.
 
@@ -290,7 +291,7 @@ The **B200 Certified** and **H200 Certified** targets use only [Dynamo Enterpris
 
 <div data-recipe-framework="vllm" data-sku="b200-certified" data-variant="disagg">
 
-- A Kubernetes cluster with the Dynamo platform 1.8.0 installed from the enterprise Helm chart and 5 B200 GPUs available. See [Install](../../enterprise/install.mdx).
+- A Kubernetes cluster with the Dynamo platform 1.8.0 installed from the enterprise Helm chart and 5 B200 GPUs available. See [Install](../../enterprise/install.mdx) and set `RELEASE_VERSION=1.8.0` before running the Helm install.
 - A Hugging Face token with access to the checkpoint `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4`.
 - Room for 16 CPUs and 16 GiB of memory for the frontend pod, and 20 CPUs, 336 GiB of memory, and 100 GiB of ephemeral storage per worker pod, including the sidecar.
 - An RDMA device plugin that exposes `rdma/shared_hca`.
@@ -299,7 +300,7 @@ The **B200 Certified** and **H200 Certified** targets use only [Dynamo Enterpris
 
 <div data-recipe-framework="vllm" data-sku="h200-certified" data-variant="disagg">
 
-- A Kubernetes cluster with the Dynamo platform 1.8.0 installed from the enterprise Helm chart and 2 H200 GPUs available. See [Install](../../enterprise/install.mdx).
+- A Kubernetes cluster with the Dynamo platform 1.8.0 installed from the enterprise Helm chart and 2 H200 GPUs available. See [Install](../../enterprise/install.mdx) and set `RELEASE_VERSION=1.8.0` before running the Helm install.
 - A Hugging Face token with access to the checkpoint `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4`.
 - Room for 16 CPUs and 16 GiB of memory for the frontend pod, and 20 CPUs and 128 GiB of ephemeral storage per worker pod, with 440 GiB of memory for the prefill worker and 336 GiB for the decode worker, including the sidecar.
 - An RDMA device plugin that exposes `rdma/shared_hca`.
@@ -497,7 +498,7 @@ kubectl apply -f recipes/certified/nemotron-3.5-super-vl-120b-a12b/vllm/disagg-b
 <div data-recipe-framework="vllm" data-sku="h200-certified" data-variant="disagg">
 
 ```bash
-export DGD=super-3-5-vllm-h200-disagg-swebenchpro
+export DGD=super-3-5-vllm-h200-disagg-certified
 kubectl apply -f recipes/certified/nemotron-3.5-super-vl-120b-a12b/vllm/disagg-h200-swebenchpro/deploy.yaml -n ${NAMESPACE}
 ```
 

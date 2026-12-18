@@ -188,7 +188,7 @@ spec:
                 - name: UCX_TLS
                   value: rc_x,rc,cuda_copy
                 - name: NIXL_TELEMETRY_ENABLE
-                  value: y
+                  value: "y"
                 - name: VLLM_VIDEO_LOADER_BACKEND
                   value: opencv
                 - name: VLLM_HTTP_MAX_REQUEST_BODY_SIZE
@@ -375,7 +375,7 @@ spec:
                 - name: UCX_TLS
                   value: rc_x,rc,cuda_copy
                 - name: NIXL_TELEMETRY_ENABLE
-                  value: y
+                  value: "y"
                 - name: VLLM_VIDEO_LOADER_BACKEND
                   value: opencv
                 - name: VLLM_HTTP_MAX_REQUEST_BODY_SIZE

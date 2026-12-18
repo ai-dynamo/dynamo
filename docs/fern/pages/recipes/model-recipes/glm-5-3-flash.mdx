@@ -181,7 +181,7 @@ The `nscale` overlay selects amd64 nodes and `nvidia.com/gpu.product=NVIDIA-B200
 
 <div data-recipe-framework="sglang" data-sku="gb200-certified" data-variant="disagg">
 
-- A Kubernetes cluster with the Dynamo platform 1.8.0 installed from the enterprise Helm chart and 12 GB200 GPUs on three arm64 nodes in one NVLink clique. See [Install](../../enterprise/install.mdx).
+- A Kubernetes cluster with the Dynamo platform 1.8.0 installed from the enterprise Helm chart and 12 GB200 GPUs on three arm64 nodes in one NVLink clique. See [Install](../../enterprise/install.mdx) and set `RELEASE_VERSION=1.8.0` before running the Helm install.
 - The NVIDIA DRA driver and `resource.nvidia.com/v1beta1` ComputeDomain CRD, and GB200 nodes labeled with `nvidia.com/gpu.clique`.
 - A Hugging Face token with access to `RadixArk/GLM-5.3-Flash-NVFP4`.
 - Room for 4 CPUs and 16 GiB of memory for the frontend pod; 16 CPUs, 448 GiB of memory, and 384 GiB of ephemeral storage per prefill worker pod; and 16 CPUs, 256 GiB of memory, and 384 GiB of ephemeral storage for the decode worker pod.
@@ -419,7 +419,7 @@ kubectl port-forward svc/glm53-flash-sglang-agg-b200-frontend 8000:8000 -n "$NAM
 
 </div>
 
-<div data-recipe-framework="sglang" data-sku="b200 gb200 gb200-certified">
+<div data-recipe-framework="sglang" data-sku="b200 gb200">
 
 In another terminal, verify registration and send a request using the SGLang served model name:
 
@@ -433,6 +433,21 @@ curl --fail-with-body http://localhost:8000/v1/chat/completions \
 The SGLang workers use the `glm45` reasoning parser and `glm47` tool-call parser. All three recipes enable `--enable-multimodal` and `--mm-enable-dp-encoder`. Aggregated workers enable `--frontend-decoding`, so the Dynamo frontend decodes images and videos before passing them to the backend. Disaggregated workers omit `--frontend-decoding` on both prefill and decode workers and support text and image input only.
 
 Video input is unavailable in the SGLang disaggregated recipe because frontend decoding is unsupported on this path and the runtime image omits SGLang's video decoder dependencies.
+
+</div>
+
+<div data-recipe-framework="sglang" data-sku="gb200-certified" data-variant="disagg">
+
+In another terminal, verify registration and send a request using the SGLang served model name:
+
+```bash
+curl --fail-with-body http://localhost:8000/v1/models
+curl --fail-with-body http://localhost:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"RadixArk/GLM-5.3-Flash-NVFP4","messages":[{"role":"user","content":"What is 2 + 2?"}],"max_tokens":128,"temperature":0}'
+```
+
+The SGLang workers use the `glm45` reasoning parser and `glm47` tool-call parser, and enable `--enable-multimodal` and `--mm-enable-dp-encoder`. The prefill and decode workers omit `--frontend-decoding` and support text and image input only.
 
 </div>
 
@@ -458,7 +473,7 @@ Set the `CONCURRENCY` environment variable in the benchmark Job to **56 for eith
 
 <div data-recipe-framework="sglang" data-sku="gb200-certified" data-variant="disagg">
 
-Use the [AIPerf benchmark guide](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/perf/README.md) and [benchmark manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/perf/perf.yaml). The Job reads the trace from the `shared-model-cache` PVC, which the certified manifest does not create; create it from the [SGLang storage manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/sglang/model-cache/model-cache.yaml) first. Set `CONCURRENCY` to **128**.
+Use the [AIPerf benchmark guide](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/perf/README.md) and [benchmark manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/perf/perf.yaml). The Job reads the trace from the `shared-model-cache` PVC, which the certified manifest does not create. Set `storageClassName` in the [SGLang storage manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/sglang/model-cache/model-cache.yaml) to a ReadWriteMany storage class on your cluster (`kubectl get storageclass`), and apply it first. Set `CONCURRENCY` to **128**.
 
 ### Certified Performance
 

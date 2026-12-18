@@ -218,7 +218,7 @@ Each target below is a Dynamo + vLLM or SGLang deployment of Moonshot AI's Kimi-
 
 <div data-recipe-framework="sglang" data-sku="gb300-certified" data-variant="disagg">
 
-- A Kubernetes cluster with the Dynamo platform 1.8.0 installed from the enterprise Helm chart and 16 GB300 GPUs on four arm64 nodes in one NVLink clique. See [Install](../../enterprise/install.mdx).
+- A Kubernetes cluster with the Dynamo platform 1.8.0 installed from the enterprise Helm chart and 16 GB300 GPUs on four arm64 nodes in one NVLink clique. See [Install](../../enterprise/install.mdx) and set `RELEASE_VERSION=1.8.0` before running the Helm install.
 - The NVIDIA DRA driver and `resource.nvidia.com/v1beta1` ComputeDomain CRD, and GB300 nodes labeled with `nvidia.com/gpu.clique`.
 - A Hugging Face token with access to the checkpoint `moonshotai/Kimi-K3` and draft model `RadixArk/Kimi-K3-DSpark`.
 - Room for 16 CPUs and 128 GiB of memory for the frontend pod, and 16 CPUs, 512 GiB of memory, and 2 TiB of ephemeral storage per worker pod.
@@ -440,7 +440,7 @@ The GPQA Diamond and OCRBench v2 runs on release candidate `01MA1JFZ6KAGTNB9B34H
 
 ## Certified Target
 
-The GB300 Certified target uses the engine settings NIM Factory certified, which differ from the open-source GB300 disaggregated target, and it differs in deployment as follows:
+The GB300 Certified target uses the same engine settings as the open-source GB300 disaggregated target and differs in deployment as follows:
 
 - It uses the 1.8.0 enterprise images, which publish on NGC with the Dynamo 1.8.0 release. NIM Factory certified it on 1.8.0-rc.9.
 - It is a single manifest that declares its own ComputeDomain and pins the checkpoint and DSpark draft revisions.

@@ -82,7 +82,7 @@ kubectl apply -f recipes/certified/nemotron-3.5-super-vl-120b-a12b/vllm/disagg-b
 To deploy the H200 disaggregated target:
 
 ```bash
-export DGD=super-3-5-vllm-h200-disagg-swebenchpro
+export DGD=super-3-5-vllm-h200-disagg-certified
 kubectl apply -f recipes/certified/nemotron-3.5-super-vl-120b-a12b/vllm/disagg-h200-swebenchpro/deploy.yaml -n ${NAMESPACE}
 ```
 

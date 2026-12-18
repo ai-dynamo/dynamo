@@ -37,7 +37,7 @@
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 metadata:
-  name: super-3-5-vllm-h200-disagg-swebenchpro
+  name: super-3-5-vllm-h200-disagg-certified
 spec:
   backendFramework: vllm
   components:
@@ -195,7 +195,7 @@ spec:
                 - name: UCX_RCACHE_MAX_UNRELEASED
                   value: '1024'
                 - name: NIXL_TELEMETRY_ENABLE
-                  value: y
+                  value: "y"
                 - name: VLLM_VIDEO_LOADER_BACKEND
                   value: opencv
                 - name: VLLM_HTTP_MAX_REQUEST_BODY_SIZE
@@ -386,7 +386,7 @@ spec:
                 - name: UCX_RCACHE_MAX_UNRELEASED
                   value: '1024'
                 - name: NIXL_TELEMETRY_ENABLE
-                  value: y
+                  value: "y"
                 - name: VLLM_VIDEO_LOADER_BACKEND
                   value: opencv
                 - name: VLLM_HTTP_MAX_REQUEST_BODY_SIZE
