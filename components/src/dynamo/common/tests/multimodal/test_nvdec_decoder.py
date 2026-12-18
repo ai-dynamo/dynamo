@@ -254,6 +254,21 @@ def test_decode_samples_uniformly(monkeypatch):
     assert meta["frames_indices"][-1] == 99
 
 
+def test_decode_uses_the_given_frame_selector(monkeypatch):
+    monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv(num_frames=100))
+    monkeypatch.setattr(
+        nd, "_frame_to_rgb_hwc", lambda f: np.asarray(f, dtype=np.uint8)
+    )
+    frames, meta = nd.decode_video_nvdec(
+        b"x", num_frames=32, select_indices=lambda total, fps: [0, 50, 99]
+    )
+    assert meta["frames_indices"] == [0, 50, 99]
+    assert [int(f[0, 0, 0]) for f in frames] == [0, 50, 99]
+
+    with pytest.raises(RuntimeError, match="outside"):
+        nd.decode_video_nvdec(b"x", num_frames=32, select_indices=lambda t, f: [100])
+
+
 def test_decode_caps_at_total_frames(monkeypatch):
     monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv(num_frames=3))
     monkeypatch.setattr(

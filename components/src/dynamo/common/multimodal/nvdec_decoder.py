@@ -37,6 +37,7 @@ import math
 import os
 import tempfile
 import warnings
+from collections.abc import Callable
 
 import numpy as np
 
@@ -244,7 +245,11 @@ def _compute_num_frames(
 
 
 def decode_video_nvdec(
-    data: bytes, num_frames: int, gpu_id: int | None = None, fps: float = -1
+    data: bytes,
+    num_frames: int,
+    gpu_id: int | None = None,
+    fps: float = -1,
+    select_indices: Callable[[int, float], list[int]] | None = None,
 ) -> tuple[np.ndarray, dict]:
     """Decode H.264/H.265 (or any NVDEC-supported codec) bytes to sampled frames.
 
@@ -257,6 +262,10 @@ def decode_video_nvdec(
     ``num_frames`` is a cap, and ``fps`` an optional second one: sample at most
     that many frames per second of source, i.e. ``floor(duration * fps)``.
     ``fps <= 0`` (the default) leaves sampling to ``num_frames`` alone.
+
+    ``select_indices(total_frames, source_fps)``, when given, replaces that
+    uniform choice with a model's own sampler; ``num_frames`` and ``fps`` are
+    then unused.
     """
     import PyNvVideoCodec as nvc
 
@@ -280,8 +289,16 @@ def decode_video_nvdec(
         if total <= 0:
             raise RuntimeError("NVDEC decode produced no frames")
         source_fps = _source_fps(decoder)
-        n = _compute_num_frames(num_frames, fps, total, source_fps)
-        indices = np.unique(np.linspace(0, total - 1, n).astype(int))
+        if select_indices is not None:
+            indices = np.asarray(select_indices(total, source_fps), dtype=int)
+            if indices.size == 0 or indices.min() < 0 or indices.max() >= total:
+                raise RuntimeError(
+                    f"video sampler chose frames outside 0..{total - 1}: "
+                    f"{indices.tolist()}"
+                )
+        else:
+            n = _compute_num_frames(num_frames, fps, total, source_fps)
+            indices = np.unique(np.linspace(0, total - 1, n).astype(int))
         frames = [_frame_to_rgb_hwc(decoder[int(i)]) for i in indices]
 
     stacked = np.ascontiguousarray(np.stack(frames)).astype(np.uint8, copy=False)

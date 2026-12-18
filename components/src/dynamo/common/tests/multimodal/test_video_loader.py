@@ -337,6 +337,79 @@ async def test_decode_video_bytes_falls_back_on_nvdec_failure(monkeypatch):
     assert media_io.calls == [b"hevc-bytes"]
 
 
+@pytest.mark.parametrize(
+    "env_num_frames,video_backend,expected_loader,expected_num_frames",
+    [
+        # Unset: the model sampler, built as vLLM's fetch_video builds it,
+        # with VideoMediaIO's own num_frames default.
+        (None, "qwen3_vl", "Qwen3VLVideoBackend", 32),
+        # No registered sampler: vLLM's uniform loader, as before.
+        (None, None, "VideoBackend", 32),
+        # An operator frame count keeps the uniform sampler, which honors it.
+        ("4", "qwen3_vl", "VideoBackend", 4),
+    ],
+)
+def test_vllm_video_io_uses_model_sampler(
+    monkeypatch, env_num_frames, video_backend, expected_loader, expected_num_frames
+):
+    monkeypatch.delenv("VLLM_VIDEO_LOADER_BACKEND", raising=False)
+    if env_num_frames is None:
+        monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    else:
+        monkeypatch.setenv("DYN_MM_VIDEO_NUM_FRAMES", env_num_frames)
+
+    media_io = VideoLoader(video_backend=video_backend)._create_vllm_video_io()
+
+    assert type(media_io.video_loader).__name__ == expected_loader
+    assert media_io.num_frames == expected_num_frames
+
+
+@pytest.mark.asyncio
+async def test_data_url_decodes_with_model_sampler(monkeypatch):
+    monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    loader = VideoLoader(url_policy=UrlValidationPolicy(), video_backend="qwen3_vl")
+    seen = {}
+
+    async def _decode(content, media_io, source_url=""):
+        seen["loader"] = type(media_io.video_loader).__name__
+        return np.zeros((1, 2, 2, 3), dtype=np.uint8), {}
+
+    monkeypatch.setattr(loader, "_decode_video_bytes", _decode)
+
+    await loader._load_video_with_vllm("data:video/mp4;base64,Zm9v")
+
+    assert seen["loader"] == "Qwen3VLVideoBackend"
+
+
+@pytest.mark.asyncio
+async def test_nvdec_picks_the_model_sampler_indices(monkeypatch):
+    """H.264/H.265 on NVDEC get the frames the model sampler would pick."""
+    from vllm.multimodal.video import Qwen3VLVideoBackend
+    from vllm.multimodal.video_decoders import VideoSourceMetadata, VideoTargetMetadata
+
+    monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    loader = VideoLoader(video_backend="qwen3_vl")
+    monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda b: "h264")
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: True)
+    selected = {}
+
+    def _decode(content, num_frames, fps, select_indices):
+        # A 20 s clip at 30 fps: 600 source frames.
+        selected["indices"] = select_indices(600, 30.0)
+        return np.zeros((1, 2, 2, 3), dtype=np.uint8), {}
+
+    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", _decode)
+
+    await loader._decode_video_bytes(b"h264-bytes", loader._create_vllm_video_io())
+
+    # Qwen3-VL samples at 2 fps: 40 frames, not a uniform 32.
+    expected = Qwen3VLVideoBackend.compute_frames_index_to_sample(
+        VideoSourceMetadata(600, 30.0, 20.0), VideoTargetMetadata(32, 2, 300)
+    )
+    assert len(expected) == 40
+    assert selected["indices"] == expected
+
+
 class _RecordingMediaIO:
     """Stub for vLLM's VideoMediaIO: records load_bytes calls."""
 

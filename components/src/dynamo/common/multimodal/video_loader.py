@@ -15,10 +15,11 @@
 
 import asyncio
 import functools
+import inspect
 import logging
 import os
 import re
-from typing import Any, Awaitable, Dict, Final, List
+from typing import Any, Awaitable, Callable, Dict, Final, List
 from urllib.parse import urlparse
 
 import numpy as np
@@ -43,6 +44,11 @@ from dynamo.common.multimodal.nvdec_decoder import (
     decode_video_nvdec,
     probe_video_codec,
     should_use_nvdec,
+)
+from dynamo.common.utils.media_decoder import (
+    DEFAULT_FRONTEND_VIDEO_NUM_FRAMES,
+    DYN_MM_VIDEO_NUM_FRAMES,
+    _video_num_frames,
 )
 from dynamo.common.utils.runtime import run_async
 
@@ -138,18 +144,34 @@ def _require_vllm_video_media() -> tuple[Any, Any, Any]:
     return MediaConnector, VideoMediaIO, ImageMediaIO
 
 
-class VideoLoader:
-    NUM_FRAMES_DEFAULT = int(os.environ.get("DYN_MM_VIDEO_NUM_FRAMES", "32"))
+def _configured_num_frames() -> int | None:
+    """``DYN_MM_VIDEO_NUM_FRAMES`` when the operator set it, else ``None``."""
+    if not os.getenv(DYN_MM_VIDEO_NUM_FRAMES, "").strip():
+        return None
+    return _video_num_frames()
 
+
+class VideoLoader:
     def __init__(
         self,
         http_timeout: float = 60.0,
-        num_frames: int = NUM_FRAMES_DEFAULT,
+        num_frames: int | None = None,
         enable_frontend_decoding: bool = False,
         url_policy: UrlValidationPolicy | None = None,
+        video_backend: str | None = None,
     ) -> None:
+        """``video_backend`` names the model's registered vLLM video sampler.
+
+        ``num_frames`` (or ``DYN_MM_VIDEO_NUM_FRAMES``) fixes the frame count.
+        Model samplers such as ``qwen3_vl`` ignore a frame count, so a fixed
+        count keeps vLLM's uniform sampler and ``video_backend`` is dropped.
+        With neither set, frames are chosen as ``vllm serve`` chooses them.
+        """
         self._http_timeout = int(http_timeout)
-        self._num_frames = num_frames
+        self._num_frames = (
+            num_frames if num_frames is not None else _configured_num_frames()
+        )
+        self._video_backend = video_backend if self._num_frames is None else None
         self._enable_frontend_decoding = enable_frontend_decoding
         self._url_policy = url_policy or UrlValidationPolicy.from_env()
         self._nixl_connector = None
@@ -174,9 +196,14 @@ class VideoLoader:
         self, media_io_kwargs: Dict[str, Any] | None = None
     ) -> Any:
         _, VideoMediaIO, ImageMediaIO = _require_vllm_video_media()
-        video_io_kwargs = VideoMediaIO.merge_kwargs(
-            {"num_frames": self._num_frames}, media_io_kwargs or {}
-        )
+        # Mirror vLLM's MediaConnector.fetch_video: the model sampler, and
+        # VideoMediaIO's own num_frames default unless the operator set one.
+        defaults: Dict[str, Any] = {}
+        if self._video_backend is not None:
+            defaults["video_backend"] = self._video_backend
+        if self._num_frames is not None:
+            defaults["num_frames"] = self._num_frames
+        video_io_kwargs = VideoMediaIO.merge_kwargs(defaults, media_io_kwargs or {})
         return VideoMediaIO(
             ImageMediaIO(image_mode="RGB"),
             **video_io_kwargs,
@@ -224,8 +251,9 @@ class VideoLoader:
         codec, or a known container, stays a missing-decoder error.
 
         The NVDEC path honors the two ``media_io_kwargs`` that decide *which*
-        frames come back -- ``num_frames`` and ``fps`` -- because it samples
-        uniformly just as vLLM does. Backend-specific keys (``video_backend``,
+        frames come back -- ``num_frames`` and ``fps``. Without a model
+        sampler it samples uniformly just as vLLM does; with one, the sampler
+        picks the indices NVDEC decodes. Decoder keys (``backend``,
         ``seek_mode``, ...) name decoders NVDEC is not and are ignored for
         H.264/H.265. Only vLLM's video backend owns the full
         ``media_io_kwargs`` contract, so it is reached for royalty-free codecs,
@@ -275,9 +303,10 @@ class VideoLoader:
             ) from exc
 
     def _extract_nvdec_args(self, media_io: Any) -> dict[str, Any]:
-        num_frames = getattr(media_io, "num_frames", self._num_frames)
+        fallback = self._num_frames or DEFAULT_FRONTEND_VIDEO_NUM_FRAMES
+        num_frames = getattr(media_io, "num_frames", fallback)
         if not isinstance(num_frames, int) or num_frames < 1:
-            num_frames = self._num_frames
+            num_frames = fallback
 
         fps = (getattr(media_io, "kwargs", None) or {}).get("fps", -1)
         try:
@@ -286,10 +315,58 @@ class VideoLoader:
             logger.warning("Ignoring non-numeric video media_io fps: %r", fps)
             fps = -1.0
 
-        return {
+        args: dict[str, Any] = {
             "num_frames": num_frames,
             "fps": fps,
         }
+        if self._video_backend is not None:
+            args["select_indices"] = self._model_frame_selector(media_io)
+        return args
+
+    @staticmethod
+    def _model_frame_selector(media_io: Any) -> Callable[[int, float], list[int]]:
+        """Frame indices ``media_io``'s sampler would pick, for the NVDEC branch.
+
+        Rebuilds the target that the sampler's ``load_bytes`` would build from
+        ``media_io``. It raises when the sampler cannot choose indices from
+        metadata alone, which sends the clip to the software decoder.
+        """
+        loader = media_io.video_loader
+        from vllm.multimodal.video_decoders import (
+            VideoSourceMetadata,
+            VideoTargetMetadata,
+            resolve_video_backend_kwargs,
+        )
+
+        params = inspect.signature(loader.load_bytes).parameters
+
+        def default(name: str, fallback: Any) -> Any:
+            param = params.get(name)
+            if param is None or param.default is inspect.Parameter.empty:
+                return fallback
+            return param.default
+
+        kwargs = dict(media_io.kwargs)
+        target = VideoTargetMetadata(
+            num_frames=media_io.num_frames,
+            fps=kwargs.pop("fps", default("fps", -1)),
+            max_duration=kwargs.pop("max_duration", default("max_duration", 300)),
+        )
+        kwargs.pop("frame_recovery", None)
+        decoder = kwargs.pop("backend", default("backend", "opencv"))
+        sampling_kwargs, _ = resolve_video_backend_kwargs(decoder, kwargs)
+
+        def select(total_frames: int, source_fps: float) -> list[int]:
+            source = loader._prepare_source(
+                VideoSourceMetadata(total_frames, source_fps, total_frames / source_fps)
+            )
+            return list(
+                loader.compute_frames_index_to_sample(
+                    source=source, target=target, **sampling_kwargs
+                )
+            )
+
+        return select
 
     async def load_video(
         self, video_url: str, media_io_kwargs: Dict[str, Any] | None = None
@@ -302,6 +379,13 @@ class VideoLoader:
                 raise ValueError(
                     "Failed to extract video frames from "
                     f"{describe_media_source(video_url)}. Decoded clip is empty."
+                )
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "Sampled video %s: backend=%s frames_indices=%s",
+                    describe_media_source(video_url),
+                    metadata.get("video_backend"),
+                    metadata.get("frames_indices"),
                 )
             return np.ascontiguousarray(frames), metadata
         except FileNotFoundError:

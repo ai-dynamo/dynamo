@@ -713,6 +713,45 @@ async def test_worker_video_media_io_kwargs_control_nvdec_decode(
     assert requested == {"num_frames": expected_num_frames, "fps": expected_fps}
 
 
+@pytest.mark.parametrize(
+    "pinned_backend,expected", [(None, "qwen3_vl"), ("opencv", None)]
+)
+def test_video_loader_gets_the_model_video_sampler(
+    monkeypatch, pinned_backend, expected
+):
+    """Qwen3-VL resolves to vLLM's registered ``qwen3_vl`` sampler.
+
+    The HF config lookup is stubbed; the processor-to-sampler registry is
+    vLLM's own. An operator-pinned VLLM_VIDEO_LOADER_BACKEND is left alone.
+    """
+    import vllm.transformers_utils.processor as vllm_processor
+
+    class _ModelConfig:
+        pass
+
+    monkeypatch.setattr(mod, "ModelConfig", _ModelConfig)
+    monkeypatch.setattr(
+        vllm_processor,
+        "get_video_processor_cls_name",
+        lambda model_config: "Qwen3VLVideoProcessor",
+    )
+    monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    if pinned_backend is None:
+        monkeypatch.delenv("VLLM_VIDEO_LOADER_BACKEND", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", pinned_backend)
+
+    processor = mod.VllmMultimodalRequestProcessor(
+        model="Qwen/Qwen3-VL-2B-Instruct",
+        engine_client=SimpleNamespace(
+            vllm_config=SimpleNamespace(model_config=_ModelConfig())
+        ),
+        enable_multimodal=True,
+    )
+
+    assert processor.video_loader._video_backend == expected
+
+
 @pytest.mark.asyncio
 async def test_worker_rejects_null_video_media_io_kwargs():
     processor = _processor()

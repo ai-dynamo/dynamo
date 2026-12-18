@@ -113,6 +113,9 @@ curl http://localhost:8000/v1/chat/completions \
 
 `DYN_MM_VIDEO_NUM_FRAMES` (default `32`) sets the maximum number of frames
 sampled from each clip. Keep it the same on the frontend and every worker.
+When it is unset, a vLLM worker that decodes the clip itself samples frames
+with the model's own video sampler when vLLM registers one, as `vllm serve`
+does. For example, Qwen3-VL samples about 2 frames per second.
 
 Video URLs are fetched under the same default-deny policy as images: `https://`
 and `data:` sources pass, and internal or plain `http://` hosts need

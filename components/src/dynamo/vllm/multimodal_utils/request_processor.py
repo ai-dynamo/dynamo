@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import os
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -391,6 +392,32 @@ class MultimodalTransferError(RuntimeError):
         )
 
 
+def _model_video_backend(model_config: Any) -> Optional[str]:
+    """The video sampler ``vllm serve`` registers for this model, if any.
+
+    ``None`` keeps vLLM's default loader: no model config, no registered
+    sampler, a failed lookup, or an operator-pinned VLLM_VIDEO_LOADER_BACKEND.
+    """
+    if not isinstance(model_config, ModelConfig) or os.environ.get(
+        "VLLM_VIDEO_LOADER_BACKEND"
+    ):
+        return None
+    try:
+        from vllm.multimodal.video import get_video_loader_backend_for_processor
+        from vllm.transformers_utils.processor import get_video_processor_cls_name
+
+        return get_video_loader_backend_for_processor(
+            get_video_processor_cls_name(model_config)
+        )
+    except Exception as exc:  # noqa: BLE001 - keep the default loader
+        logger.warning(
+            "Could not resolve the model's video sampler; using vLLM's default "
+            "video loader: %s",
+            exc,
+        )
+        return None
+
+
 def _advertised_mm_transfer(
     request: dict[str, Any],
 ) -> Optional[tuple[dict[str, Any], str, Any]]:
@@ -442,7 +469,8 @@ class VllmMultimodalRequestProcessor:
             enable_frontend_decoding=enable_frontend_decoding, to_rgb=to_rgb
         )
         self.video_loader = video_loader or VideoLoader(
-            enable_frontend_decoding=enable_frontend_decoding
+            enable_frontend_decoding=enable_frontend_decoding,
+            video_backend=_model_video_backend(model_config),
         )
         self.audio_loader = audio_loader or AudioLoader(
             enable_frontend_decoding=enable_frontend_decoding
