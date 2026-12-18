@@ -50,7 +50,7 @@ _SOURCE_PACKAGES = ("vllm", "flashinfer", "gpu_memory_service", "transformers_mo
 # list, envs.compile_factors(), also hashes ports, timeouts and the DP rank,
 # which legitimately differ between a writer and its readers, so it would
 # refuse every attach.
-_KERNEL_ENV = (
+_KERNEL_ENV: tuple[str, ...] = (
     "VLLM_BATCH_INVARIANT",
     "VLLM_USE_DEEP_GEMM",
     "VLLM_MOE_USE_DEEP_GEMM",
