@@ -458,6 +458,7 @@ impl RequestScope {
                     stop_token_ids,
                     stop_token_ids_visible,
                     stop_token_ids_hidden,
+                    stop_exempt_until,
                 }
             );
         }
