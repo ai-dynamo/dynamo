@@ -933,6 +933,14 @@ class TestConvertTools:  # FRONTEND.3 — OpenAI tool schema → SGLang Tool/Fun
 # ---------------------------------------------------------------------------
 
 
+class _ByteTokenizer:
+    """Decode each token as one byte to exercise split UTF-8 sequences."""
+
+    def decode(self, token_ids, *, skip_special_tokens=False):
+        del skip_special_tokens
+        return bytes(token_ids).decode("utf-8", errors="replace")
+
+
 class TestCreateParsers:  # FRONTEND.2 — tool/reasoning parser dispatch
     """Test parser creation logic."""
 
@@ -1186,11 +1194,6 @@ class TestCreateParsers:  # FRONTEND.2 — tool/reasoning parser dispatch
     @pytest.mark.parametrize("chunk_size", [None, 7])
     def test_muse_reasoning_and_tool_call_handoff(self, chunk_size):
         """Muse preamble followed by a tool call parses into structured tool_calls."""
-
-        class _ByteTokenizer:
-            def decode(self, ids, skip_special_tokens=False):
-                return bytes(ids).decode("utf-8", errors="replace")
-
         tools = [
             {
                 "type": "function",
@@ -1269,11 +1272,6 @@ class TestCreateParsers:  # FRONTEND.2 — tool/reasoning parser dispatch
     @pytest.mark.parametrize("tool_choice", ["auto", "none"])
     def test_muse_plain_answer_has_no_channel_framing(self, tool_choice):
         """Plain Muse answers emit bare content without leaking channel headers."""
-
-        class _ByteTokenizer:
-            def decode(self, ids, skip_special_tokens=False):
-                return bytes(ids).decode("utf-8", errors="replace")
-
         tools = [
             {
                 "type": "function",
@@ -6126,12 +6124,7 @@ def test_generator_preserves_decode_options(requested, use_pool, monkeypatch):
 class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
     """Test safe-boundary incremental detokenization."""
 
-    class ByteTokenizer:
-        """Decode each token as one byte to exercise split UTF-8 sequences."""
-
-        def decode(self, token_ids, *, skip_special_tokens):
-            del skip_special_tokens
-            return bytes(token_ids).decode("utf-8", errors="replace")
+    ByteTokenizer = _ByteTokenizer
 
     @pytest.mark.parametrize("batch_size", [512, 7])
     @pytest.mark.parametrize("name", ["lookup", "other_tool"])
