@@ -92,6 +92,9 @@ impl FrontendInput for HttpInput {
             .enable_systemone(config.frontend_api_config().systemone_enabled())
             .enable_chat_engine_factory()
             .embed_system_routes();
+        if config.frontend_api_config().native_websockets() {
+            setup.enable_frame_types(ModelType::Realtime | ModelType::Audios);
+        }
         Ok(())
     }
 

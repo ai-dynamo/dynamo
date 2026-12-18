@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 pub(super) mod frames;
+pub(super) mod native;
 
 use super::{openai::ErrorMessage, service_v2::State};
 

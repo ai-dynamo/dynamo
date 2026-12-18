@@ -1175,7 +1175,7 @@ fn backend_status_action(status: StatusCode, class: ErrorClass) -> BackendStatus
     BackendStatusAction::triage(status)
 }
 
-fn backend_http_error_class(status: StatusCode, message: Option<&str>) -> ErrorClass {
+pub(super) fn backend_http_error_class(status: StatusCode, message: Option<&str>) -> ErrorClass {
     if status.as_u16() == 499 {
         return ErrorClass::Cancelled;
     }
