@@ -10,6 +10,7 @@ import zlib
 from random import Random, randint
 from unittest.mock import AsyncMock, MagicMock
 
+import msgspec
 import pytest
 import torch
 
@@ -19,6 +20,7 @@ from dynamo.common.multimodal.embedding_transfer import (
     LocalEmbeddingSender,
     NixlReadEmbeddingReceiver,
     NixlReadEmbeddingSender,
+    NixlTransferRequest,
     NixlWriteEmbeddingReceiver,
     NixlWriteEmbeddingSender,
     RingBuffer,
@@ -520,3 +522,198 @@ class TestRingBuffer:
             for allocated_id in allocated_batches:
                 ring_buffer.release_buffer(allocated_id)
             allocated_batches = current_batch_ids
+
+
+class _FakeNixlAgent:
+    """Minimal fake NIXL agent for CPU unit tests of NixlWriteEmbeddingSender."""
+
+    def __init__(
+        self,
+        terminal_state: str = "DONE",
+        fail_transfer_on_call: int | None = None,
+    ):
+        self.terminal_state = terminal_state
+        self.fail_transfer_on_call = fail_transfer_on_call
+        self.fail_get_xfer_descs = False
+        self.next_reg_id = 1
+        self.next_handle_id = 1
+        self.init_calls = 0
+        self.transfer_calls = 0
+        self.registered = []
+        self.deregistered = []
+        self.released_handles = []
+        self.pending_notifs = {}
+
+    def get_agent_metadata(self):
+        return b"sender-metadata"
+
+    def add_remote_agent(self, metadata):
+        return "receiver-agent"
+
+    def register_memory(self, tensor):
+        reg_desc = f"reg-{self.next_reg_id}"
+        self.next_reg_id += 1
+        self.registered.append(reg_desc)
+        return reg_desc
+
+    def deregister_memory(self, reg_desc):
+        self.deregistered.append(reg_desc)
+
+    def get_xfer_descs(self, arg, mem_type=None):
+        if self.fail_get_xfer_descs:
+            raise RuntimeError("mock get_xfer_descs failure")
+        return ("desc", arg, mem_type)
+
+    def get_new_notifs(self):
+        notifs = self.pending_notifs
+        self.pending_notifs = {}
+        return notifs
+
+    def initialize_xfer(
+        self, op, source_desc, target_desc, remote_agent_id, done_signal
+    ):
+        self.init_calls += 1
+        handle = f"handle-{self.next_handle_id}"
+        self.next_handle_id += 1
+        return handle
+
+    def transfer(self, xfer_handle, done_signal):
+        self.transfer_calls += 1
+        if (
+            self.fail_transfer_on_call is not None
+            and self.transfer_calls == self.fail_transfer_on_call
+        ):
+            raise RuntimeError("mock transfer submission failure")
+
+    def check_xfer_state(self, xfer_handle):
+        return self.terminal_state
+
+    def release_xfer_handle(self, xfer_handle):
+        self.released_handles.append(xfer_handle)
+
+
+def _decode_tensor_id(request: TransferRequest) -> int:
+    return NixlTransferRequest.model_validate_json(request.serialized_request).tensor_id
+
+
+def _encode_handshake(tensor_id: int, byte_size: int, write_done_id: int) -> bytes:
+    return msgspec.msgpack.encode(
+        (
+            tensor_id,
+            (0x1000 + tensor_id * 0x100, byte_size, -1, "DRAM"),
+            write_done_id,
+            b"receiver-metadata",
+        )
+    )
+
+
+class TestNixlWriteSenderHandleAndRegistrationCleanup:
+    """CPU unit tests for NIXL WRITE sender xfer handle release and rollback."""
+
+    def _create_sender(
+        self, monkeypatch, agent: _FakeNixlAgent
+    ) -> NixlWriteEmbeddingSender:
+        monkeypatch.setattr(
+            "dynamo.common.multimodal.embedding_transfer._load_nixl_api",
+            lambda: (lambda *args, **kwargs: agent, lambda **kwargs: object()),
+        )
+        return NixlWriteEmbeddingSender()
+
+    @pytest.mark.asyncio
+    @pytest.mark.gpu_0
+    @pytest.mark.parametrize("terminal_state", ["DONE", "ERR"])
+    async def test_releases_xfer_handle_on_completion(
+        self, monkeypatch, terminal_state
+    ):
+        agent = _FakeNixlAgent(terminal_state=terminal_state)
+        sender = self._create_sender(monkeypatch, agent)
+        try:
+            tensor = torch.ones((2, 4), dtype=torch.float32)
+            req, fut = await sender.send_embeddings(tensor, stage_embeddings=True)
+            tensor_id = _decode_tensor_id(req)
+            agent.pending_notifs = {
+                "receiver-1": [_encode_handshake(tensor_id, tensor.nbytes, 1)]
+            }
+
+            await asyncio.wait_for(fut, timeout=2.0)
+
+            assert agent.released_handles == ["handle-1"]
+            assert agent.deregistered == ["reg-1"]
+            assert sender.registered_descs == {}
+            assert sender.transfer_tracker == {}
+        finally:
+            sender._state_update_task.cancel()
+            await asyncio.gather(sender._state_update_task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.gpu_0
+    async def test_transfer_submission_error_releases_handle_and_continues_batch(
+        self, monkeypatch
+    ):
+        agent = _FakeNixlAgent(terminal_state="DONE", fail_transfer_on_call=1)
+        sender = self._create_sender(monkeypatch, agent)
+        try:
+            tensor_0 = torch.ones((2, 4), dtype=torch.float32)
+            tensor_1 = torch.full((2, 4), 2.0, dtype=torch.float32)
+            req_0, fut_0 = await sender.send_embeddings(tensor_0, stage_embeddings=True)
+            req_1, fut_1 = await sender.send_embeddings(tensor_1, stage_embeddings=True)
+
+            agent.pending_notifs = {
+                "receiver-1": [
+                    _encode_handshake(_decode_tensor_id(req_0), tensor_0.nbytes, 1),
+                    _encode_handshake(_decode_tensor_id(req_1), tensor_1.nbytes, 2),
+                ]
+            }
+
+            await asyncio.wait_for(asyncio.gather(fut_0, fut_1), timeout=2.0)
+
+            assert agent.released_handles == ["handle-1", "handle-2"]
+            assert set(agent.deregistered) == {"reg-1", "reg-2"}
+            assert sender.registered_descs == {}
+            assert sender.transfer_tracker == {}
+            assert not sender._state_update_task.done()
+        finally:
+            sender._state_update_task.cancel()
+            await asyncio.gather(sender._state_update_task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.gpu_0
+    async def test_send_embeddings_rolls_back_registration_on_get_xfer_descs_failure(
+        self, monkeypatch
+    ):
+        agent = _FakeNixlAgent()
+        sender = self._create_sender(monkeypatch, agent)
+        try:
+            isolated_tensor = torch.ones((2, 4), dtype=torch.float32)
+            agent.fail_get_xfer_descs = True
+            with pytest.raises(RuntimeError, match="mock get_xfer_descs failure"):
+                await sender.send_embeddings(isolated_tensor, stage_embeddings=False)
+
+            assert agent.registered == ["reg-1"]
+            assert agent.deregistered == ["reg-1"]
+            assert sender.registered_descs == {}
+            assert sender.transfer_tracker == {}
+            assert sender.transfer_queue.empty()
+
+            # Shared tensor with an active transfer should preserve refcount=1
+            agent.fail_get_xfer_descs = False
+            shared_tensor = torch.zeros((2, 4), dtype=torch.float32)
+            req_active, _ = await sender.send_embeddings(
+                shared_tensor, stage_embeddings=True
+            )
+            desc_key = (shared_tensor.data_ptr(), shared_tensor.get_device())
+            assert sender.registered_descs[desc_key][1] == 1
+
+            agent.fail_get_xfer_descs = True
+            with pytest.raises(RuntimeError, match="mock get_xfer_descs failure"):
+                await sender.send_embeddings(shared_tensor, stage_embeddings=True)
+
+            assert sender.registered_descs[desc_key][1] == 1
+            assert agent.registered == ["reg-1", "reg-2"]
+            assert agent.deregistered == ["reg-1"]
+            assert list(sender.transfer_tracker.keys()) == [
+                _decode_tensor_id(req_active)
+            ]
+        finally:
+            sender._state_update_task.cancel()
+            await asyncio.gather(sender._state_update_task, return_exceptions=True)

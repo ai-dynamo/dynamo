@@ -469,21 +469,36 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
 
                     # initiate NIXL WRITE transfer
                     source_tensor, source_desc, _ = self.transfer_tracker[tensor_id]
-                    target_desc = self.nixl_agent.get_xfer_descs(
-                        [
-                            (target_buffer, target_byte_size, target_device_id),
-                        ],
-                        mem_type=target_mem_str,
-                    )
-                    done_signal = str(write_done_id).encode()
-                    xfer_handle = self.nixl_agent.initialize_xfer(
-                        "WRITE",
-                        source_desc,
-                        target_desc,
-                        remote_agent_id,
-                        done_signal,
-                    )
-                    self.nixl_agent.transfer(xfer_handle, done_signal)
+                    xfer_handle = None
+                    try:
+                        target_desc = self.nixl_agent.get_xfer_descs(
+                            [
+                                (target_buffer, target_byte_size, target_device_id),
+                            ],
+                            mem_type=target_mem_str,
+                        )
+                        done_signal = str(write_done_id).encode()
+                        xfer_handle = self.nixl_agent.initialize_xfer(
+                            "WRITE",
+                            source_desc,
+                            target_desc,
+                            remote_agent_id,
+                            done_signal,
+                        )
+                        self.nixl_agent.transfer(xfer_handle, done_signal)
+                    except Exception as e:
+                        logger.error(
+                            f"Failed to initiate WRITE transfer for tensor_id {tensor_id}: {e}"
+                        )
+                        if xfer_handle is not None:
+                            self._release_xfer_handle(xfer_handle)
+                        self._complete_transfer(tensor_id)
+                        try:
+                            scheduled_transfer_task = self.transfer_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            if not inflight_transfers:
+                                scheduled_transfer_task = None
+                        continue
 
                     inflight_transfers[tensor_id] = [
                         xfer_handle,
@@ -516,6 +531,7 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
                     # NOTE future is set with result None in "ERR" and "DONE", so the sender will not
                     # be able to distinguish failure with success, we can consider
                     # adding more explicit failure signal in the future if needed.
+                    self._release_xfer_handle(xfer_handle)
                     self._complete_transfer(tensor_id)
                     inflight_transfers.pop(tensor_id)
                     try:
@@ -569,6 +585,12 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
                 )
         return write_requests
 
+    def _release_xfer_handle(self, xfer_handle: Any) -> None:
+        try:
+            self.nixl_agent.release_xfer_handle(xfer_handle)
+        except Exception as e:
+            logger.warning(f"Failed to release NIXL xfer handle: {e}")
+
     def _complete_transfer(self, tensor_id):
         transfer_info = self.transfer_tracker.pop(tensor_id, None)
         if transfer_info is not None:
@@ -614,7 +636,15 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
         else:
             self.registered_descs[desc_key][1] += 1
 
-        desc = self.nixl_agent.get_xfer_descs(embeddings)
+        try:
+            desc = self.nixl_agent.get_xfer_descs(embeddings)
+        except Exception:
+            self.registered_descs[desc_key][1] -= 1
+            if self.registered_descs[desc_key][1] == 0:
+                self.nixl_agent.deregister_memory(self.registered_descs[desc_key][0])
+                del self.registered_descs[desc_key]
+            raise
+
         # use tracker to also extend lifecycle of transfer-related objects
         self.transfer_tracker[tensor_id] = (embeddings, desc, fut)
         self.transfer_queue.put_nowait("task_indicator")
