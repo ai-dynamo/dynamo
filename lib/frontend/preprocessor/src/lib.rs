@@ -2613,7 +2613,7 @@ impl OpenAIPreprocessor {
                 .mm_routing_info
                 .as_ref()
                 .map(|mm| mm.expanded_prompt_len),
-            request.multi_modal_data.as_ref(),
+            request.multi_modal_data.as_deref(),
             request.token_ids.len(),
         );
         if let Some(prompt_len) = exact_prompt_len {
@@ -3788,10 +3788,7 @@ impl OpenAIPreprocessor {
             builder.router(Some(router_params.clone()));
         }
 
-        // `build()` clones every field; move the media into the request instead.
-        let media = builder.take_multi_modal_data();
         let mut preprocessed = builder.build()?;
-        preprocessed.multi_modal_data = media;
         preprocessed.require_reasoning |=
             Self::is_minimax_m3_reasoning_parser(self.runtime_config.reasoning_parser.as_deref())
                 && prompt_injected_reasoning.legacy
