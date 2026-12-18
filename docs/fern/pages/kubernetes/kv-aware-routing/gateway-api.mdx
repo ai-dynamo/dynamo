@@ -25,7 +25,12 @@ You need:
 - The Dynamo operator installed.
 - Gateway API, GAIE, and a compatible Gateway implementation installed. See
   [Install Gateway API Inference Extension](../installation/gateway-api-routing.mdx).
-- A `Gateway` named `inference-gateway` in the DGD namespace.
+- A `Gateway` named `inference-gateway` whose listener accepts routes from the DGD namespace. The
+  agentgateway install script creates it in `$AGW_NAMESPACE` (default `agentgateway-system`) with
+  `allowedRoutes.namespaces.from: All`. The Istio install method, or a Gateway you create next to
+  the DGD, puts it in the DGD namespace. See
+  [Install Gateway API Inference Extension](../installation/gateway-api-routing.mdx) for the
+  namespace layout.
 
 This page modifies an existing DGD named `qwen` that serves `Qwen/Qwen3-0.6B`. Keep your existing
 model credentials, storage, worker images, and backend settings when adapting the example.
@@ -34,10 +39,13 @@ model credentials, storage, worker images, and backend settings when adapting th
 
 <Step title="Set the deployment variables">
 
-Set the namespace, resource names, model, and local filenames used throughout the procedure:
+Set the namespaces, resource names, model, and local filenames used throughout the procedure.
+`GATEWAY_NAMESPACE` is the namespace of the `inference-gateway` Gateway: `$AGW_NAMESPACE` with the
+agentgateway install script, or `$NAMESPACE` with Istio or a Gateway in the DGD namespace.
 
 ```bash
 export NAMESPACE=my-model
+export GATEWAY_NAMESPACE=${AGW_NAMESPACE:-agentgateway-system}   # or $NAMESPACE for Istio or a colocated Gateway
 export DYNAMO_VERSION=1.5.0
 export DGD_NAME=qwen
 export DGD_MANIFEST=qwen-gateway.yaml
@@ -190,6 +198,7 @@ metadata:
 spec:
   parentRefs:
   - name: inference-gateway
+    namespace: ${GATEWAY_NAMESPACE}
   rules:
   - matches:
     - headers:
@@ -219,11 +228,11 @@ kubectl get httproute "$ROUTE_NAME" -n "$NAMESPACE"
 Port-forward the Service created for the Gateway implementation:
 
 ```bash
-export GATEWAY_SERVICE=$(kubectl get service -n "$NAMESPACE" \
+export GATEWAY_SERVICE=$(kubectl get service -n "$GATEWAY_NAMESPACE" \
   -l gateway.networking.k8s.io/gateway-name=inference-gateway \
   -o jsonpath='{.items[0].metadata.name}')
 
-kubectl port-forward -n "$NAMESPACE" "service/$GATEWAY_SERVICE" 8000:80
+kubectl port-forward -n "$GATEWAY_NAMESPACE" "service/$GATEWAY_SERVICE" 8000:80
 ```
 
 In another terminal, restore the variables and send a request through the Gateway:
@@ -289,6 +298,7 @@ from the setup steps above.
 
 ```bash
 export NAMESPACE=my-model
+export GATEWAY_NAMESPACE=${AGW_NAMESPACE:-agentgateway-system}   # or $NAMESPACE for Istio or a colocated Gateway
 export OLD_DGD_NAME=qwen
 export NEW_DGD_NAME=qwen-rust-epp
 export OLD_DGD_MANIFEST=qwen-gateway.yaml         # already applied for $OLD_DGD_NAME
@@ -395,6 +405,7 @@ metadata:
 spec:
   parentRefs:
   - name: inference-gateway
+    namespace: ${GATEWAY_NAMESPACE}
   rules:
   - matches:
     - headers:
@@ -544,6 +555,7 @@ Pod through a standard Kubernetes Deployment rolling update behind the existing 
 
 ```bash
 export NAMESPACE=my-model
+export GATEWAY_NAMESPACE=${AGW_NAMESPACE:-agentgateway-system}   # or $NAMESPACE for Istio or a colocated Gateway
 export DGD_NAME=qwen
 export DGD_MANIFEST=qwen-gateway.yaml
 export DYNAMO_VERSION=1.5.0
@@ -575,15 +587,18 @@ order:
 
 ```bash
 export NAMESPACE=my-model
+export GATEWAY_NAMESPACE=${AGW_NAMESPACE:-agentgateway-system}   # or $NAMESPACE for Istio or a colocated Gateway
 export DGD_NAME=qwen
 export ROUTE_NAME=qwen
 
-kubectl describe gateway inference-gateway -n "$NAMESPACE"
+kubectl describe gateway inference-gateway -n "$GATEWAY_NAMESPACE"
 kubectl describe httproute "$ROUTE_NAME" -n "$NAMESPACE"
 kubectl describe inferencepool "${DGD_NAME}-pool" -n "$NAMESPACE"
 kubectl get pods -n "$NAMESPACE" -l nvidia.com/dynamo-component-type=epp
 ```
 
+- If the `HTTPRoute` has no accepted parent, verify that `parentRefs[].namespace` names the Gateway
+  namespace and that the Gateway listener allows routes from `$NAMESPACE`.
 - If the DGD is rejected because the `InferencePool` API is unavailable, install GAIE before applying
   a DGD with an EPP component.
 - If the Gateway returns HTTP 500 in an Istio-injected namespace, verify that the Gateway proxy does

@@ -283,6 +283,14 @@ First, deploy the Dynamo Graph per instructions above, substituting the Qwen3-0.
 
 Then follow [Deploy Inference Gateway Section 2](../deploy/inference-gateway/README.md#2-deploy-inference-gateway) to install GAIE.
 
+The recipe HTTPRoute points to `inference-gateway` in `agentgateway-system`, the default
+agentgateway namespace. If you set `AGW_NAMESPACE` to another namespace, or use Istio or a
+Gateway in the workload namespace, change `spec.parentRefs[0].namespace` in
+`qwen3-0.6b/vllm/agg/gaie/httproute.yaml` to the Gateway namespace before applying the recipe.
+Set `GATEWAY_NAMESPACE` to that same value when running `gaie_checks.sh`; it defaults to
+`${AGW_NAMESPACE:-agentgateway-system}`. `NAMESPACE` still names the workload namespace, and
+`GATEWAY_CONTROLLER_NAMESPACE` independently names the agentgateway controller namespace.
+
 Update the containers.epp.image in the deployment file, i.e. qwen3-0.6b/vllm/agg/gaie/deploy.yaml. It should match the release tag and be in the format `nvcr.io/nvidia/ai-dynamo/frontend:<version>` e.g. `nvcr.io/nvidia/ai-dynamo/frontend:0.9.0`
 The recipe assumes you are using Kubernetes discovery backend and sets the `DYN_DISCOVERY_BACKEND` env variable in the epp deployment. If you want to use etcd enable the lines below and remove the DYN_DISCOVERY_BACKEND env var.
 ```bash
