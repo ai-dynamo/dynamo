@@ -69,11 +69,11 @@ func (s *faultyStore) GetCluster(ctx context.Context, key store.ClusterKey) (sto
 	return s.Store.GetCluster(ctx, key)
 }
 
-func (s *faultyStore) DeleteCluster(ctx context.Context, key store.ClusterKey) error {
+func (s *faultyStore) DeleteCluster(ctx context.Context, key store.ClusterKey, instanceID string) error {
 	if err := s.err("delete"); err != nil {
 		return err
 	}
-	return s.Store.DeleteCluster(ctx, key)
+	return s.Store.DeleteCluster(ctx, key, instanceID)
 }
 
 func (s *faultyStore) loadCount() int {
@@ -338,7 +338,7 @@ func TestCompactionKeepsExpiredClustersByDefault(t *testing.T) {
 	assert.Equal(t, uint64(2), snap.Exports[0].Generation)
 
 	// Retirement is explicit: mcs-admin delete-cluster calls DeleteCluster.
-	require.NoError(t, st.DeleteCluster(ctx, key))
+	require.NoError(t, st.DeleteCluster(ctx, key, ""))
 	snap, err = st.LoadClusterSet(ctx, cs)
 	require.NoError(t, err)
 	assert.Empty(t, snap.Clusters)
@@ -374,7 +374,7 @@ func TestCompactionRechecksBeforeDelete(t *testing.T) {
 	st.set("delete", nil)
 
 	// A cluster already deleted elsewhere leaves the view too.
-	require.NoError(t, st.DeleteCluster(ctx, store.ClusterKey{ClusterSet: cs, Cluster: "a"}))
+	require.NoError(t, st.DeleteCluster(ctx, store.ClusterKey{ClusterSet: cs, Cluster: "a"}, ""))
 	require.NoError(t, c.Compact(ctx))
 	_, ok = f.view.ClusterRecord(store.ClusterKey{ClusterSet: cs, Cluster: "a"})
 	assert.False(t, ok)

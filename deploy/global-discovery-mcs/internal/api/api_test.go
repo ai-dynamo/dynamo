@@ -25,6 +25,7 @@ import (
 	mcsv1 "github.com/ai-dynamo/dynamo/deploy/global-discovery-mcs/api/gen/go/dynamo/mcs/v1"
 	"github.com/ai-dynamo/dynamo/deploy/global-discovery-mcs/internal/clock"
 	"github.com/ai-dynamo/dynamo/deploy/global-discovery-mcs/internal/metrics"
+	"github.com/ai-dynamo/dynamo/deploy/global-discovery-mcs/internal/store"
 	"github.com/ai-dynamo/dynamo/deploy/global-discovery-mcs/internal/store/memory"
 	"github.com/ai-dynamo/dynamo/deploy/global-discovery-mcs/internal/view"
 )
@@ -174,6 +175,44 @@ func TestClusterIDInUse(t *testing.T) {
 	took, err := reg("uid-2")
 	require.NoError(t, err)
 	assert.Equal(t, "uid-2", took.GetCluster().GetInstanceId())
+}
+
+// A deregistration from another cluster instance deletes nothing, even after
+// the lease expired: the registration is not the caller's.
+func TestDeregisterOfAnotherInstanceIsRefused(t *testing.T) {
+	e := newEnv(t, view.HubOptions{})
+	_, err := e.clusters.RegisterCluster(ctx(t), &mcsv1.RegisterClusterRequest{
+		Clusterset: cs, Cluster: "a", InstanceId: "uid-1", LeaseTtl: durationpb.New(10 * time.Second),
+	})
+	require.NoError(t, err)
+	dereg := func(instance string) error {
+		_, err := e.clusters.DeregisterCluster(ctx(t), &mcsv1.DeregisterClusterRequest{Clusterset: cs, Cluster: "a", InstanceId: instance})
+		return err
+	}
+	get := func() error {
+		_, err := e.clusters.GetCluster(ctx(t), &mcsv1.GetClusterRequest{Clusterset: cs, Cluster: "a"})
+		return err
+	}
+
+	e.clock.Advance(time.Hour)
+	requireError(t, dereg("uid-2"), codes.AlreadyExists, mcsapi.ReasonClusterIDInUse)
+	require.NoError(t, get(), "the registration is kept")
+
+	require.NoError(t, dereg("uid-1"))
+	requireError(t, get(), codes.NotFound, mcsapi.ReasonClusterNotRegistered)
+	require.NoError(t, dereg("uid-2"), "deleting an unknown cluster succeeds")
+
+	orphan := store.ExportKey{ClusterSet: cs, Cluster: "a", Namespace: "llm", Name: "orphan"}
+	require.NoError(t, e.store.PutExport(ctx(t), store.ExportRecord{Key: orphan, Generation: 1}))
+	require.NoError(t, dereg("uid-2"))
+	snap, err := e.store.LoadClusterSet(ctx(t), cs)
+	require.NoError(t, err)
+	assert.Empty(t, snap.Exports, "an unknown cluster's orphaned exports are deleted")
+
+	_, err = e.clusters.RegisterCluster(ctx(t), &mcsv1.RegisterClusterRequest{Clusterset: cs, Cluster: "a", InstanceId: "uid-1"})
+	require.NoError(t, err)
+	require.NoError(t, dereg(""), "an empty instance_id skips the check")
+	requireError(t, get(), codes.NotFound, mcsapi.ReasonClusterNotRegistered)
 }
 
 func TestClusterFlow(t *testing.T) {

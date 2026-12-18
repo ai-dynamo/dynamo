@@ -59,7 +59,8 @@ type ClusterStore interface {
 	// UpdatedAt to now, increments Generation, keeps the RegisteredAt of an
 	// existing registration (now for a new one) and stores rec.Lease.TTL.
 	// It returns the stored record. It returns ErrClusterIDInUse, writing
-	// nothing, when ClusterIDInUse holds for the stored record.
+	// nothing, when ClusterIDInUse holds for the stored record; a renewal
+	// that lands while the check runs makes the check run again.
 	PutCluster(ctx context.Context, rec ClusterRecord, now time.Time) (ClusterRecord, error)
 	// RenewClusterLease sets Lease.RenewedAt to now when epoch equals the
 	// stored lease epoch. It returns ErrNotFound for an unknown cluster and
@@ -70,8 +71,10 @@ type ClusterStore interface {
 	// DeleteCluster removes the cluster and every export and endpoint set of
 	// the cluster. It is idempotent: deleting an unknown cluster succeeds,
 	// and records of the cluster written without a registration are removed
-	// as well.
-	DeleteCluster(ctx context.Context, key ClusterKey) error
+	// as well. A non-empty instanceID must match the registration's
+	// (OtherInstance): otherwise it returns ErrClusterIDInUse and deletes
+	// nothing, and the check is atomic with the deletion of the registration.
+	DeleteCluster(ctx context.Context, key ClusterKey, instanceID string) error
 }
 
 // ExportStore persists ServiceExport records.
