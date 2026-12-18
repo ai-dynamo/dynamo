@@ -3,6 +3,8 @@
 
 //! Direct OpenAI routes. The upstream server owns the session protocol.
 
+mod http;
+
 use std::sync::Arc;
 
 use dynamo_model_card::{endpoint_type::EndpointType, model_type::ModelType};
@@ -19,7 +21,8 @@ const SOCKETS: [(EndpointType, ModelType, &str); 2] = [
 ];
 
 pub(crate) fn model_types() -> ModelType {
-    SOCKETS.iter().map(|(_, ty, _)| *ty).collect()
+    let sockets: ModelType = SOCKETS.iter().map(|(_, ty, _)| *ty).collect();
+    sockets | http::model_types()
 }
 
 pub(super) fn override_routes(
@@ -30,8 +33,18 @@ pub(super) fn override_routes(
         !service.media_rejection().enabled(),
         "The OpenAI relay cannot enforce media rejection"
     );
+    http::override_routes(service, routes)?;
     for (endpoint, model_type, path) in SOCKETS {
-        routes.insert(endpoint, native::router(service.clone(), model_type, path));
+        let (mut docs, mut router) = native::router(service.clone(), model_type, path);
+        // Speech synthesis shares one endpoint gate for POST and WebSocket input.
+        if endpoint == EndpointType::Audios {
+            let Some((http_docs, http_router)) = routes.remove(&endpoint) else {
+                anyhow::bail!("Missing speech synthesis route");
+            };
+            docs.extend(http_docs);
+            router = router.merge(http_router);
+        }
+        routes.insert(endpoint, (docs, router));
     }
     Ok(())
 }

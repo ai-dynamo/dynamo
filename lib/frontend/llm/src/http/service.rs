@@ -9,9 +9,8 @@
 //! In order to create a common pattern, the HttpService forwards the incoming OAI Chat Request or OAI Completion Request to the
 //! to a model-specific engines.  The engines can be attached and detached dynamically using the [`ModelManager`](dynamo_discovery::ModelManager).
 //!
-//! Note: All requests, whether the client requests `stream=true` or `stream=false`, are propagated downstream as `stream=true`.
-//! This enables use to handle only 1 pattern of request-response in the downstream services. Non-streaming user requests are
-//! aggregated by the HttpService and returned as a single response.
+//! Typed completion handlers aggregate streamed responses for non-streaming clients.
+//! The direct OpenAI relay preserves the client's streaming mode.
 //!
 //! TODO(): Add support for model-specific metadata and status. Status will allow us to return a 503 when the model is supposed
 //! to be ready, but there is a problem with the model.
@@ -45,6 +44,14 @@ pub mod systemone;
 #[cfg(test)]
 mod unified_replay_tests;
 mod websocket;
+
+struct StopGeneration(dynamo_runtime::engine::Context);
+
+impl Drop for StopGeneration {
+    fn drop(&mut self) {
+        self.0.stop_generating();
+    }
+}
 
 pub use crate::frontend_input::route_doc::{OpenApiRouteKind, RouteDoc};
 pub use axum;

@@ -836,7 +836,7 @@ class FrontendArgGroup(ArgGroup):
             env_var="DYN_DIRECT_BACKEND",
             default="sglang",
             help=(
-                "Engine type behind --engine-url in --direct mode: sglang, openai (WebSocket), or "
+                "Engine type behind --engine-url in --direct mode: sglang, openai (HTTP and WebSocket), or "
                 "policy-scheduler (experimental gRPC action policy), which Dynamo ships, "
                 "or an engine type that a custom image adds through the engine catalog. "
                 "openai requires exactly one model ID from /v1/models per server. "
