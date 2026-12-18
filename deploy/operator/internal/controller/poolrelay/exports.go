@@ -51,13 +51,6 @@ import (
 // ServiceExports, as of its other writes.
 const exportFieldManager = "dynamo-pool-relay"
 
-// The Relay's Exported condition reports on the pool's exports: True once the
-// Services that the pool can export are exported, False with reason Withdrawn
-// while the Relay is withdrawn, and otherwise False with the reason of the pool's
-// first problem. Apart from a failure, the problems are the ones that only the
-// operator can see; the MCS implementation reports on each export in the export's
-// own status.
-//
 // The controller records a Warning event for each problem when the condition
 // changes, not on every reconcile. A problem's event names the DGD or
 // ClusterProperty that it is about, at the version read, so that a problem with
@@ -66,6 +59,11 @@ const exportFieldManager = "dynamo-pool-relay"
 // its note. Normal events record each export that the controller creates,
 // repairs or deletes, and name that export.
 const (
+	// conditionExported reports on the pool's exports: True once the Services that
+	// the pool can export are exported, and otherwise False, with reason
+	// ClusterIDMismatch while the Relay is withheld for its clusterId, Withdrawn
+	// while it is withdrawn for another reason, or that of the pool's first problem.
+	// The MCS implementation reports on each export in the export's own status.
 	conditionExported = "Exported"
 
 	reasonExported           = "Exported"
@@ -199,8 +197,9 @@ func (r *reconciler) reconcileExports(
 }
 
 // withdrawExports withdraws every export that the Relay controls, as it withdraws
-// the Relay's Service, and reports that in the Relay's Exported condition.
-func (r *reconciler) withdrawExports(ctx context.Context, relay *v1alpha1.DynamoPoolRelay) error {
+// the Relay's Service, and reports that in the Relay's Exported condition, with
+// problems, if any, as the reasons.
+func (r *reconciler) withdrawExports(ctx context.Context, relay *v1alpha1.DynamoPoolRelay, problems []exportProblem) error {
 	if r.exports == nil {
 		return nil
 	}
@@ -209,7 +208,7 @@ func (r *reconciler) withdrawExports(ctx context.Context, relay *v1alpha1.Dynamo
 		Type: conditionExported, Status: metav1.ConditionFalse, Reason: reasonWithdrawn,
 		Message: "The Relay withdrew its Service, and with it the pool's exports",
 	}
-	return errors.Join(err, r.setExported(ctx, relay, withdrawnCondition, nil, err))
+	return errors.Join(err, r.setExported(ctx, relay, withdrawnCondition, problems, err))
 }
 
 // setExported sets the Relay's Exported condition to condition or, with problems
@@ -334,8 +333,7 @@ func (r *reconciler) convergeExports(
 			errs = append(errs, err)
 		}
 	}
-	problems, err = r.exportProblems(ctx, relay, dgd, unexported, notControlled)
-	return exported, missing, problems, errors.Join(append(errs, err)...)
+	return exported, missing, exportProblems(dgd, unexported, notControlled), errors.Join(errs...)
 }
 
 // resolvePoolService reads the Service named name in the Relay's namespace, and
@@ -510,16 +508,12 @@ func (r *reconciler) withdrawExport(ctx context.Context, relay *v1alpha1.DynamoP
 
 // exportProblems returns the problems of the pool that only the operator can
 // see: a PoolRelay Service that the Relay does not control, a Service that the
-// implementation cannot export, a DGD without a frontend, and a cluster ID that
-// differs from the cluster's ID in its ClusterSet. A failed read of that ID is an
-// error.
-func (r *reconciler) exportProblems(
-	ctx context.Context,
-	relay *v1alpha1.DynamoPoolRelay,
+// implementation cannot export, and a DGD without a frontend.
+func exportProblems(
 	dgd *v1beta1.DynamoGraphDeployment,
 	unexported []unexportedService,
 	notControlled []string,
-) ([]exportProblem, error) {
+) []exportProblem {
 	var problems []exportProblem
 	if len(notControlled) > 0 {
 		problems = append(problems, exportProblem{reason: reasonServiceNotOwned, message: fmt.Sprintf(
@@ -537,24 +531,37 @@ func (r *reconciler) exportProblems(
 		problems = append(problems, exportProblem{reason: reasonNoFrontend, related: dgd, message: fmt.Sprintf(
 			"DGD %s has no frontend component, so the Global Router has nowhere to send the pool's requests", dgd.Name)})
 	}
+	return problems
+}
 
-	// A standard implementation labels the pool's imports with the cluster's ID in
-	// its ClusterSet, and the Global Discovery Service joins the pool's
-	// registration to them only under the same cluster ID.
-	if !r.exports.clusterPropertyWatched {
-		return problems, nil
+// clusterIDMismatch reports whether the Relay's clusterId differs from the
+// cluster's ID in its ClusterSet, with the problem that withholds the Relay. With
+// the pool's exports off, without a watch of that ID, or while the cluster has
+// none, there is no mismatch. A failed read of the ID is an error.
+func (r *reconciler) clusterIDMismatch(ctx context.Context, relay *v1alpha1.DynamoPoolRelay) (exportProblem, bool, error) {
+	if r.exports == nil || !r.exports.clusterPropertyWatched {
+		return exportProblem{}, false, nil
 	}
 	property, err := multicluster.ReadClusterIDProperty(ctx, r.exports.cache)
 	if err != nil || property == nil {
-		return problems, err
+		return exportProblem{}, false, err
 	}
-	if clusterID := multicluster.ClusterPropertyValue(property); clusterID != "" && clusterID != relay.Spec.ClusterID {
-		problems = append(problems, exportProblem{reason: reasonClusterIDMismatch, related: property, message: fmt.Sprintf(
-			"clusterId %q differs from the ID %q that ClusterProperty %s gives this cluster in its ClusterSet; "+
-				"the Global Discovery Service lists the pool only when they match",
-			relay.Spec.ClusterID, clusterID, multicluster.ClusterIDProperty)})
+	clusterID := multicluster.ClusterPropertyValue(property)
+	if clusterID == "" || clusterID == relay.Spec.ClusterID {
+		return exportProblem{}, false, nil
 	}
-	return problems, nil
+
+	// A standard implementation labels the pool's imports with the cluster's ID in
+	// its ClusterSet, and the Global Discovery Service lists the pool under it.
+	// Global Routers match a Relay's state stream to a pool by clusterId.
+	return exportProblem{reason: reasonClusterIDMismatch, related: property, message: fmt.Sprintf(
+		"clusterId %q differs from the ID %q that ClusterProperty %s gives this cluster in its ClusterSet. "+
+			"Global Routers would not match this Relay's state to this cluster's pool. If cluster %q has a "+
+			"pool %s/%s too, they would take this Relay's models and load as that pool's, and could send that "+
+			"pool requests for models that only this cluster serves. The operator removes the Relay's Deployment and "+
+			"Service and the pool's exports until clusterId is %q",
+		relay.Spec.ClusterID, clusterID, multicluster.ClusterIDProperty,
+		relay.Spec.ClusterID, relay.Namespace, relay.Name, clusterID)}, true, nil
 }
 
 // serviceList names the Services named names in a message.

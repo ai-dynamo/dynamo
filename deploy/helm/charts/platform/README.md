@@ -230,6 +230,41 @@ every Pod that `kubectl get pods` lists has a line, and all lines show the same 
 the rules above. A `clusterId` such as `$(POD_NAME)` gave each Pod its own value, which changed
 whenever the Pod was replaced, so there is no one name to keep.
 
+##### PoolRelays whose cluster ID names another cluster are withheld
+
+**Change:** With `dynamo-operator.dynamo.multiCluster.mcsImplementation` set to `mcs`, the operator
+withholds a `DynamoPoolRelay` whose `clusterId` differs from the cluster's ID in its ClusterSet,
+which the About API's `ClusterProperty` `cluster.clusterset.k8s.io` holds. Until `clusterId`
+matches, it removes the relay's Deployment and Service and the pool's exports, and sets the relay's
+`Ready` and `Exported` conditions to `False` with reason `ClusterIDMismatch`. The 1.8.0 operator
+only reported the mismatch, in the relay's `Exported` condition and a Warning event, and kept the
+relay running; earlier operators did not check it. With `--pool-discovery mcs`, Global Routers now
+take a pool's models from its relay's state, which they match to a pool by `clusterId`, namespace
+and name. A relay that used another cluster's ID could add its models to that cluster's pool of the
+same namespace and name.
+
+**Affected:** With `mcs`, each relay whose `clusterId` differs from the value of that
+`ClusterProperty`, in a cluster that serves the About API when the upgraded operator starts. With
+`--pool-discovery mcs`, the Global Discovery Service did not list their pools, so withholding them
+takes no requests away. With `--pool-discovery registrations`, it listed each such pool under the
+relay's `clusterId`, and the pool gets no requests while its relay is withheld.
+
+**Action:** Before upgrading, list each relay's `clusterId`, and the cluster's ID in its
+ClusterSet:
+
+```bash
+kubectl get dynamopoolrelays -A \
+  -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,CLUSTER_ID:.spec.clusterId
+kubectl get clusterproperty cluster.clusterset.k8s.io -o jsonpath='{.spec.value}{"\n"}'
+```
+
+If the second command finds no property or prints an empty line, the operator withholds no relay.
+Otherwise, set the `clusterId` of each relay whose `CLUSTER_ID` differs from that ID to that ID. Its
+Pods restart, and its pool takes the name `<cluster ID>/<namespace>/<DGD>`. If the relay's
+`podTemplate` sets `DYN_RELAY_ROUTING_POOL` (`<cluster>/<namespace>/<DGD>`), set its cluster to the
+same ID in the same edit. Compare the IDs rather than the relays' `Exported` reasons: the 1.8.0
+operator showed `ClusterIDMismatch` there only for a pool with no other export problem.
+
 ##### LPX units-only deployment contract
 
 **Change:** LPX reconciliation reads `deployment.v1.capnp.bin` with explicit `lpuUnits`.

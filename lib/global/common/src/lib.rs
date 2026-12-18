@@ -15,8 +15,8 @@
 //!   | `GET /routers` | | [`RoutersResponse`] |
 //!   | `POST /routers` | [`RouterRegistration`] | [`Lease`] |
 //!
-//!   A router matches a connecting PoolRelay against a listing's
-//!   `relay_identities` with [`address_identity`].
+//!   A router reads the addresses in a listing's `relay_identities` with
+//!   [`parse_address_identity`], to compare them with a connecting PoolRelay's.
 //! - Global Router replicas ([`RouterReplica`]), and list-and-watch events
 //!   and snapshots ([`WatchEvent`], [`Snapshot`]), which the service's watch
 //!   contract and its clients share.
@@ -37,7 +37,7 @@ mod watch;
 
 pub use discovery::{
     Lease, LeaseError, PoolListing, PoolRegistration, PoolsResponse, RouterRegistration,
-    RouterRegistrationError, RoutersResponse, address_identity,
+    RouterRegistrationError, RoutersResponse, address_identity, parse_address_identity,
 };
 pub use pool::{PoolId, PoolIdDeriver, PoolKey, PoolKeyError, PoolLocation, V1PoolIdDeriver};
 pub use replicas::{RouterReplica, RouterReplicaEvent, RouterReplicaId};

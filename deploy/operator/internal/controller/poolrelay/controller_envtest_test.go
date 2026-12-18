@@ -316,33 +316,35 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 	if err := apiClient.Create(ctx, invalidRelay); !apierrors.IsInvalid(err) {
 		t.Fatalf("expected invalid cluster ID to be rejected, got %v", err)
 	}
-	t.Log("The API server applies the globalDiscovery rules: a region in the label-value format, and URLs without user information")
+	t.Log("The API server applies the globalDiscovery rules: region and frontends are set together, the region in the label-value format, and URLs without user information")
+	frontends := []string{"http://green.example.com:8000"}
 	for _, tc := range []struct {
 		globalDiscovery v1alpha1.DynamoPoolRelayGlobalDiscovery
 		valid           bool
 	}{
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1"}, true},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "https://discovery.example.com", Region: "us-east-1"}, true},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}, true},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "https://discovery.example.com", Region: "us-east-1", Frontends: frontends}, true},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Frontends: frontends}, false},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "discovery:8080", Region: "us-east-1"}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "https:///", Region: "us-east-1"}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "grpc://discovery:8080", Region: "us-east-1"}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/a b", Region: "us-east-1"}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "https://user:pw@discovery:8080", Region: "us-east-1"}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "HTTP://user@discovery:8080/", Region: "us-east-1"}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/v1/@team?owner=a@b", Region: "us-east-1"}, true},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/" + strings.Repeat("a", 490), Region: "us-east-1"}, true},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/" + strings.Repeat("a", 491), Region: "us-east-1"}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: " us-east-1"}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1\x1f"}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us east-1"}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "-us-east-1"}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1."}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us/east-1"}, false},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "US_East.1"}, true},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: strings.Repeat("a", 63)}, true},
-		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: strings.Repeat("a", 64)}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "discovery:8080"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "https:///"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "grpc://discovery:8080"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/a b"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "https://user:pw@discovery:8080"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "HTTP://user@discovery:8080/"}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/v1/@team?owner=a@b"}, true},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/" + strings.Repeat("a", 490)}, true},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/" + strings.Repeat("a", 491)}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: " us-east-1", Frontends: frontends}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1\x1f", Frontends: frontends}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us east-1", Frontends: frontends}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "-us-east-1", Frontends: frontends}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1.", Frontends: frontends}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us/east-1", Frontends: frontends}, false},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "US_East.1", Frontends: frontends}, true},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: strings.Repeat("a", 63), Frontends: frontends}, true},
+		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: strings.Repeat("a", 64), Frontends: frontends}, false},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1", Frontends: []string{"HTTPS://Green.Example.com/v1", "http://[fd00::1]:8000/"}}, true},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1", Frontends: []string{"grpc://green:8000"}}, false},
 		{v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1", Frontends: []string{"http:///green"}}, false},
@@ -362,17 +364,25 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 			t.Fatalf("globalDiscovery %+v: want valid = %v, got %v", tc.globalDiscovery, tc.valid, err)
 		}
 	}
-	t.Log("A manifest can leave out the region key, which the typed client always sends, and the API server rejects it")
-	withoutRegion := relay.DeepCopy()
-	withoutRegion.Name = "global-discovery"
-	withoutRegion.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1"}
-	fields, err := runtime.DefaultUnstructuredConverter.ToUnstructured(withoutRegion)
-	if err != nil {
-		t.Fatal(err)
-	}
-	unstructured.RemoveNestedField(fields, "spec", "globalDiscovery", "region")
-	if err := apiClient.Create(ctx, &unstructured.Unstructured{Object: fields}, client.DryRunAll); !apierrors.IsInvalid(err) {
-		t.Fatalf("expected globalDiscovery without a region key to be rejected, got %v", err)
+	t.Log("The API server rejects an empty region or frontends list rather than taking it as unset")
+	for _, globalDiscovery := range []map[string]any{
+		{"url": "http://discovery:8080/", "region": "", "frontends": []any{"http://green.example.com:8000"}},
+		{"url": "http://discovery:8080/", "region": "us-east-1", "frontends": []any{}},
+		{"url": "http://discovery:8080/", "region": "", "frontends": []any{}},
+	} {
+		candidate := relay.DeepCopy()
+		candidate.Name = "empty-global-discovery"
+		candidate.TypeMeta = metav1.TypeMeta{APIVersion: v1alpha1.GroupVersion.String(), Kind: "DynamoPoolRelay"}
+		fields, err := runtime.DefaultUnstructuredConverter.ToUnstructured(candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := unstructured.SetNestedField(fields, globalDiscovery, "spec", "globalDiscovery"); err != nil {
+			t.Fatal(err)
+		}
+		if err := apiClient.Create(ctx, &unstructured.Unstructured{Object: fields}, client.DryRunAll); !apierrors.IsInvalid(err) {
+			t.Fatalf("globalDiscovery %v: want invalid, got %v", globalDiscovery, err)
+		}
 	}
 	t.Log("The API server takes only DNS-1123 subdomains as cluster IDs")
 	for _, tc := range []struct {
@@ -381,12 +391,12 @@ func TestControllerPublishesAndWithdrawsOneDGDService(t *testing.T) {
 		valid           bool
 	}{
 		{"us-east-1.prod", nil, true},
-		{"us-east-1.prod", &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1"}, true},
+		{"us-east-1.prod", &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}, true},
 		{strings.Repeat("a", 128), nil, true},
 		{strings.Repeat("a", 129), nil, false},
 		{"aws/east", nil, false},
-		{"aws/east", &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1"}, false},
-		{"ea\u0085st", &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/", Region: "us-east-1"}, false},
+		{"aws/east", &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}, false},
+		{"ea\u0085st", &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}, false},
 		{"East", nil, false},
 		{"aws_east", nil, false},
 		{"-east", nil, false},

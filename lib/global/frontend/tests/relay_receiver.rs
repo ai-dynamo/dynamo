@@ -112,7 +112,9 @@ async fn two_routers_forward_only_while_a_relay_is_live_and_reconnect_recovers()
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let shutdown = cancel.clone();
-            let receiver = tokio::spawn(serve_relay_views(listener, catalog, shutdown));
+            let relay_views = Metrics::new(None, Arc::default()).relay_views();
+            let receiver =
+                tokio::spawn(serve_relay_views(listener, catalog, relay_views, shutdown));
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!(
                 "http://{}/v1/chat/completions",
@@ -219,6 +221,7 @@ async fn present_snapshots_and_upserts_require_state() {
         let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(serve_relay_views(
             listener,
             catalog,
+            Metrics::new(None, Arc::default()).relay_views(),
             cancel.clone(),
         )));
         for upsert in [false, true] {
