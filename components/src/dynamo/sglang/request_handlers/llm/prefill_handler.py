@@ -47,6 +47,7 @@ from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
     reject_unconsumed_media,
 )
 from dynamo.sglang.request_handlers.multimodal.nvdec_video_decoder import (
+    engine_mm_processor_name,
     engine_model_type,
     install_load_video_passthrough,
     resolve_sglang_video_inputs,
@@ -232,6 +233,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                     mm_kwargs["video_data"],
                     url_policy=self._url_policy,
                     model_type=engine_model_type(self.engine),
+                    mm_processor_name=engine_mm_processor_name(self.engine),
                     request_id=context.id(),
                 )
 

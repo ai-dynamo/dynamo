@@ -343,9 +343,39 @@ def test_engine_model_type_missing_returns_empty() -> None:
     )
 
 
+def test_engine_mm_processor_name_reads_processor() -> None:
+    class Glm4vImageProcessor:
+        pass
+
+    engine = SimpleNamespace(
+        tokenizer_manager=SimpleNamespace(mm_processor=Glm4vImageProcessor())
+    )
+    assert mod.engine_mm_processor_name(engine) == "Glm4vImageProcessor"
+
+
+def test_engine_mm_processor_name_missing_returns_empty() -> None:
+    assert mod.engine_mm_processor_name(SimpleNamespace()) == ""
+    assert (
+        mod.engine_mm_processor_name(
+            SimpleNamespace(tokenizer_manager=SimpleNamespace())
+        )
+        == ""
+    )
+    assert (
+        mod.engine_mm_processor_name(
+            SimpleNamespace(tokenizer_manager=SimpleNamespace(mm_processor=None))
+        )
+        == ""
+    )
+
+
 @pytest.mark.asyncio
 async def test_resolve_returns_urls_when_nvdec_disabled(monkeypatch) -> None:
-    monkeypatch.setattr(mod, "nvdec_video_enabled", lambda model_type="": False)
+    monkeypatch.setattr(
+        mod,
+        "nvdec_video_enabled",
+        lambda model_type="", *, mm_processor_name="": False,
+    )
     urls = ["https://example.com/v.mp4"]
     assert await mod.resolve_sglang_video_inputs(urls, model_type="anything") is urls
     assert await mod.resolve_sglang_video_inputs([]) == []
@@ -355,9 +385,48 @@ async def test_resolve_returns_urls_when_nvdec_disabled(monkeypatch) -> None:
 @pytest.mark.asyncio
 async def test_resolve_gated_model_type_returns_urls(monkeypatch) -> None:
     """A gated model_type must keep the raw URLs even with NVDEC available."""
+    monkeypatch.delenv(mod.DISABLE_ENV, raising=False)
     monkeypatch.setattr(mod, "nvdec_available", lambda: True)
     urls = ["https://example.com/v.mp4"]
     out = await mod.resolve_sglang_video_inputs(urls, model_type="qwen3_vl")
+    assert out is urls
+
+
+@pytest.mark.parametrize(
+    "model_type",
+    ["dots3_note", "moss_vl", "bailing_moe_v3_vl", "mimo_v2_flash"],
+)
+@pytest.mark.asyncio
+async def test_resolve_raw_video_model_type_returns_urls(
+    monkeypatch, model_type
+) -> None:
+    """Raw-video model types keep URLs even with NVDEC available."""
+    monkeypatch.delenv(mod.DISABLE_ENV, raising=False)
+    monkeypatch.setattr(mod, "nvdec_available", lambda: True)
+    urls = ["https://example.com/v.mp4"]
+    out = await mod.resolve_sglang_video_inputs(urls, model_type=model_type)
+    assert out is urls
+
+
+@pytest.mark.parametrize(
+    "processor",
+    [
+        "DotsNoteOmniProcessor",
+        "MossVLImageProcessor",
+        "BailingMMMultimodalProcessor",
+        "MiMoV2Processor",
+        "TransformersAutoMultimodalProcessor",
+    ],
+)
+@pytest.mark.asyncio
+async def test_resolve_raw_video_processor_returns_urls(monkeypatch, processor) -> None:
+    """Raw-video processors gate NVDEC regardless of a generic model_type."""
+    monkeypatch.delenv(mod.DISABLE_ENV, raising=False)
+    monkeypatch.setattr(mod, "nvdec_available", lambda: True)
+    urls = ["https://example.com/v.mp4"]
+    out = await mod.resolve_sglang_video_inputs(
+        urls, model_type="custom_vlm", mm_processor_name=processor
+    )
     assert out is urls
 
 
@@ -373,6 +442,7 @@ async def test_disable_env_returns_urls_unchanged(resolver_env, monkeypatch) -> 
 @pytest.fixture
 def resolver_env(monkeypatch):
     """NVDEC enabled; fetch/validate/probe all faked at the module seam."""
+    monkeypatch.delenv(mod.DISABLE_ENV, raising=False)
     monkeypatch.setattr(mod, "nvdec_available", lambda: True)
 
     async def _validate(url, policy):
@@ -416,9 +486,21 @@ async def test_resolve_hw_codec_returns_nvdec_decoder(resolver_env) -> None:
     assert len(out) == 3
     assert isinstance(out[0], resolver_env.FakeNvdec)
     assert isinstance(out[1], resolver_env.FakeNvdec)
-    # Non-string items pass through untouched.
     assert out[2] == b"already-bytes"
     assert len(resolver_env.constructed) == 2
+
+
+@pytest.mark.asyncio
+async def test_resolve_compatible_processor_still_routes_to_nvdec(
+    resolver_env,
+) -> None:
+    out = await mod.resolve_sglang_video_inputs(
+        ["https://example.com/a.mp4"],
+        model_type="custom_vlm",
+        mm_processor_name="Glm4vImageProcessor",
+    )
+    assert out is not None
+    assert isinstance(out[0], resolver_env.FakeNvdec)
 
 
 @pytest.mark.asyncio

@@ -287,6 +287,31 @@ NVDEC_UNSAFE_MODEL_TYPES = frozenset(
     {"qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe", "intern_s2_preview"}
 )
 
+# SGLang 1.0.0 model types / multimodal processors that read raw
+# ``request_obj.video_data`` URLs or bytes themselves instead of routing
+# through ``load_video`` -> ``VideoDecoderWrapper``, so wrapping their inputs
+# in ``NvdecVideoDecoder`` would break them.
+NVDEC_RAW_VIDEO_MODEL_TYPES = frozenset(
+    {
+        "dots3_note",
+        "moss_vl",
+        "bailing_moe_v3_vl",
+        "bailingmm_moe_v2_lite",
+        "bailingmm",
+        "mimo_v2",
+        "mimo_v2_flash",
+    }
+)
+NVDEC_RAW_VIDEO_PROCESSORS = frozenset(
+    {
+        "DotsNoteOmniProcessor",
+        "MossVLImageProcessor",
+        "BailingMMMultimodalProcessor",
+        "MiMoV2Processor",
+        "TransformersAutoMultimodalProcessor",
+    }
+)
+
 
 def software_video_decoder_imports() -> bool:
     """True when SGLang's software video decoder (torchcodec or decord)
@@ -311,13 +336,25 @@ def engine_model_type(engine: Any) -> str:
     return getattr(hf_config, "model_type", "") or ""
 
 
-def nvdec_video_enabled(model_type: str = "") -> bool:
+def engine_mm_processor_name(engine: Any) -> str:
+    """Class name of the engine's loaded multimodal processor (``""`` if absent)."""
+    tokenizer_manager = getattr(engine, "tokenizer_manager", None)
+    mm_processor = getattr(tokenizer_manager, "mm_processor", None)
+    return type(mm_processor).__name__ if mm_processor is not None else ""
+
+
+def nvdec_video_enabled(model_type: str = "", *, mm_processor_name: str = "") -> bool:
     """Whether video URLs should be routed through NVDEC on this worker."""
     if env_bool(DISABLE_ENV):
         return False
     if not nvdec_available():
         return False
-    return model_type not in NVDEC_UNSAFE_MODEL_TYPES
+    if (
+        model_type in NVDEC_UNSAFE_MODEL_TYPES
+        or model_type in NVDEC_RAW_VIDEO_MODEL_TYPES
+    ):
+        return False
+    return mm_processor_name not in NVDEC_RAW_VIDEO_PROCESSORS
 
 
 def install_load_video_passthrough(
@@ -472,7 +509,6 @@ async def resolve_nvdec_video_input(
     elif is_local_media_url(normalized):
         content = await read_local_media_bytes(normalized, url_policy)
     else:
-        # If nothing is fetched and no error occurs, the caller retains the URL.
         return None
 
     codec = probe_video_codec(content)
@@ -511,6 +547,7 @@ async def resolve_sglang_video_inputs(
     *,
     url_policy: UrlValidationPolicy | None = None,
     model_type: str = "",
+    mm_processor_name: str = "",
     request_id: str | None = None,
 ) -> list[str] | list[str | bytes | NvdecVideoDecoder] | None:
     """Map video URLs to ``NvdecVideoDecoder``/bytes for the SGLang engine.
@@ -523,7 +560,7 @@ async def resolve_sglang_video_inputs(
     """
     if not video_urls:
         return video_urls
-    if not nvdec_video_enabled(model_type):
+    if not nvdec_video_enabled(model_type, mm_processor_name=mm_processor_name):
         return video_urls
     policy = url_policy if url_policy is not None else UrlValidationPolicy.from_env()
     resolved: list[str | bytes | NvdecVideoDecoder] = []
