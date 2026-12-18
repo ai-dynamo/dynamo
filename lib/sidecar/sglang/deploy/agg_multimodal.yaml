@@ -22,6 +22,11 @@ spec:
           env:
           - name: DYN_MAX_REQUEST_SIZE_MB
             value: "128"
+          # The frontend checks each encoded data: URL (prefix and base64)
+          # against this 16 MiB default. Raise it here for larger inline media.
+          # The sidecar and engine use the separate message limits below.
+          - name: DYN_MM_MAX_DATA_URL_MB
+            value: "16"
   - name: SGLangWorker
     type: worker
     replicas: 1
