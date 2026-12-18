@@ -20,8 +20,8 @@ use super::frontend_extension::{
 };
 use crate::frontend_input::{
     FrontendCore, FrontendCoreConfig, FrontendHandle, SystemRoutes, admin_api_enabled_from_env,
-    default_admin_host, default_admin_port, default_rl_port, log_http_response, rl_routes,
-    spawn_admin_listener, spawn_rl_listener, system_trace_layer,
+    default_admin_host, default_admin_port, default_rl_port, log_http_failure, log_http_response,
+    rl_routes, spawn_admin_listener, spawn_rl_listener, system_trace_layer,
 };
 use anyhow::Result;
 use derive_builder::Builder;
@@ -222,6 +222,11 @@ struct InferenceReadinessState {
 
 impl InferenceReadinessState {
     fn rejection(&self, request: &axum::extract::Request) -> axum::response::Response {
+        // This middleware runs outside the inference `TraceLayer`, so enter a request span
+        // here: the rejection log then carries the request and trace ids, and the response
+        // reuses the span's request id.
+        let span = make_inference_request_span(request);
+        let _entered = span.enter();
         // Records the unavailable failure once; the protocol bodies below must not record again.
         let (status, axum::Json(error)) = super::openai::ErrorMessage::_service_unavailable();
         let Some(protocol) = self
@@ -1736,7 +1741,8 @@ impl HttpServiceConfigBuilder {
         inference_router = inference_router.layer(
             TraceLayer::new_for_http()
                 .make_span_with(make_inference_request_span)
-                .on_response(log_http_response),
+                .on_response(log_http_response)
+                .on_failure(log_http_failure),
         );
         inference_router = inference_router.layer(axum::middleware::from_fn_with_state(
             Arc::new(InferenceReadinessState {
@@ -1778,7 +1784,8 @@ impl HttpServiceConfigBuilder {
                 // at the default log level.
                 TraceLayer::new_for_http()
                     .make_span_with(make_inference_request_span)
-                    .on_response(log_http_response),
+                    .on_response(log_http_response)
+                    .on_failure(log_http_failure),
             );
         let router = router.fallback_service(unmatched_router);
 
@@ -3307,6 +3314,46 @@ mod tests {
         let body = response.into_body();
         assert_eq!(body.size_hint().exact(), Some(4));
         assert_eq!(body.collect().await.unwrap().to_bytes(), "data");
+    }
+
+    #[test]
+    fn readiness_rejection_logs_inside_the_request_span() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let service = HttpService::builder().build().unwrap();
+        let readiness = InferenceReadinessState {
+            state: service.state_clone(),
+            mounted_protocols: Default::default(),
+        };
+        let request = axum::http::Request::post("/v1/chat/completions")
+            .header("x-request-id", "readiness-probe")
+            .body(Body::empty())
+            .unwrap();
+
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let mut output = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(output.try_clone().unwrap())
+            .finish();
+        let response =
+            tracing::subscriber::with_default(subscriber, || readiness.rejection(&request));
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        output.seek(SeekFrom::Start(0)).unwrap();
+        let mut logs = String::new();
+        output.read_to_string(&mut logs).unwrap();
+        let line = logs
+            .lines()
+            .find(|line| line.contains("Service is not ready"))
+            .unwrap_or_else(|| panic!("no readiness rejection line:\n{logs}"));
+        assert!(line.contains("http-request{"), "{line}");
+        assert!(line.contains("readiness-probe"), "{line}");
+        assert!(line.contains("request_id="), "{line}");
     }
 
     #[tokio::test]

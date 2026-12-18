@@ -57,11 +57,11 @@ struct PolicyListResponse {
 }
 
 fn error(status: StatusCode, message: impl ToString) -> Response {
-    (
-        status,
-        Json(serde_json::json!({"error": message.to_string()})),
-    )
-        .into_response()
+    let message = message.to_string();
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        tracing::warn!(status = %status.as_u16(), error_message = %message, "Router policy unavailable");
+    }
+    (status, Json(serde_json::json!({"error": message}))).into_response()
 }
 
 fn policy_error(error_value: RuntimePolicyError) -> Response {

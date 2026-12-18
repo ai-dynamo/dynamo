@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::http::Response;
+use axum::http::{Response, StatusCode};
 use dynamo_discovery::ModelManager;
 use dynamo_discovery::lora::register_lora_allocation_metrics;
 use dynamo_http_server::lifecycle::{InflightPermit, ServiceObserver};
@@ -36,6 +36,7 @@ use dynamo_runtime::metrics::{
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
+use tower_http::classify::ServerErrorsFailureClass;
 use tower_http::trace::TraceLayer;
 
 use super::busy_threshold;
@@ -476,10 +477,55 @@ pub(crate) fn log_http_response(
 ) {
     let status = response.status();
     let latency_ms = latency.as_millis();
-    if status.is_server_error() || status.is_client_error() {
-        tracing::error!(status = %status.as_u16(), latency_ms = %latency_ms, "http response sent");
-    } else {
+    let class = response
+        .extensions()
+        .get::<dynamo_metrics::request::RequestFailure>()
+        .map(dynamo_metrics::request::RequestFailure::class)
+        .or_else(|| {
+            use dynamo_error::ErrorClass;
+            if status.as_u16() == 499 {
+                Some(ErrorClass::Cancelled)
+            } else if status.is_success() || status.is_redirection() || status.is_informational() {
+                None
+            } else if status == dynamo_error::http::overload_status_code()
+                || status == StatusCode::TOO_MANY_REQUESTS
+            {
+                Some(ErrorClass::CapacityExhausted)
+            } else if status == StatusCode::SERVICE_UNAVAILABLE {
+                Some(ErrorClass::Unavailable)
+            } else if status.is_client_error() {
+                Some(ErrorClass::InvalidRequest)
+            } else {
+                Some(ErrorClass::Internal)
+            }
+        });
+    let Some(class) = class else {
         tracing::info!(status = %status.as_u16(), latency_ms = %latency_ms, "http response sent");
+        return;
+    };
+    match dynamo_metrics::request::error_log_level(class) {
+        tracing::Level::DEBUG => {
+            tracing::debug!(status = %status.as_u16(), latency_ms = %latency_ms, "http response sent")
+        }
+        tracing::Level::WARN => {
+            tracing::warn!(status = %status.as_u16(), latency_ms = %latency_ms, "http response sent")
+        }
+        _ => {
+            tracing::error!(status = %status.as_u16(), latency_ms = %latency_ms, "http response sent")
+        }
+    }
+}
+
+/// Logs body and stream failures. A 5xx status is already on the
+/// [`log_http_response`] line, so the default `response failed` ERROR line for
+/// it would be a duplicate.
+pub(crate) fn log_http_failure(
+    failure: ServerErrorsFailureClass,
+    latency: Duration,
+    _span: &tracing::Span,
+) {
+    if let ServerErrorsFailureClass::Error(error) = failure {
+        tracing::error!(latency_ms = %latency.as_millis(), error = %error, "response failed");
     }
 }
 
@@ -487,7 +533,8 @@ pub(crate) fn system_trace_layer(router: Router) -> Router {
     router.layer(
         TraceLayer::new_for_http()
             .make_span_with(make_system_request_span)
-            .on_response(log_http_response),
+            .on_response(log_http_response)
+            .on_failure(log_http_failure),
     )
 }
 

@@ -46,6 +46,9 @@ pub mod system_health;
 pub mod telemetry;
 #[cfg(test)]
 use dynamo_transports::test_utils;
+#[cfg(test)]
+#[path = "test_utils/tests.rs"]
+mod test_utils_tests;
 
 pub use dynamo_transports::env_config;
 pub use dynamo_transports::tls_utils;

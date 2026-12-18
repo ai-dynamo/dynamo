@@ -85,7 +85,6 @@ pub mod session_affinity;
 
 // Only the tracing guard of the shared test helpers is used here.
 #[cfg(test)]
-#[allow(dead_code)]
 #[path = "../../../transports/src/test_utils.rs"]
 mod test_utils;
 

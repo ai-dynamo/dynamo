@@ -27,7 +27,9 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use tracing::Instrument;
 
-use super::disconnect::monitor_for_disconnects_with_error;
+use super::disconnect::{
+    StreamErrorSignal, monitor_for_disconnects_with_formatter_and_error_signal,
+};
 use super::openai::{
     check_model_serving_ready, check_ready, get_or_create_request_id,
     preprocessed_context_from_headers,
@@ -45,7 +47,8 @@ use dynamo_generate_format::{
 use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
 use dynamo_http_server::request::get_body_limit;
 use dynamo_metrics::request::{
-    CancellationLabels, ErrorType, HttpQueueGuard, ResponseMetricCollector,
+    CancellationLabels, ErrorType, HttpQueueGuard, RequestFailure, ResponseMetricCollector,
+    error_log_level, error_log_level_for_metric,
 };
 
 pub(super) const DEFAULT_PATH: &str = "/generate";
@@ -152,6 +155,30 @@ fn stream_error(
         message,
     } = format.worker_error(error, ErrorPhase::Stream { cancelled: false });
     (error_type, format.error_body(status, &message).to_string())
+}
+
+fn classified_error<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+    error_type: &ErrorType,
+) -> Option<&'a DynamoError> {
+    if *error_type == ErrorType::Cancelled {
+        return dynamo_error::queue_deadline_error(error)
+            .or_else(|| dynamo_error::find_cancelled_error_in_chain(error));
+    }
+    dynamo_error::http::find_canonical_error_in_chain(error)
+        .filter(|error| error.reason().as_str() != "runtime.unclassified")
+}
+
+fn mark_worker_failure(
+    guard: &mut dynamo_metrics::request::InflightGuard,
+    error_type: ErrorType,
+    error: &(dyn std::error::Error + 'static),
+) {
+    if let Some(failure) = classified_error(error, &error_type) {
+        guard.mark_failure(error_type, RequestFailure::from_error(failure));
+    } else {
+        guard.mark_error(error_type);
+    }
 }
 
 fn adapt_openai_error(format: &SharedFormat, response: super::openai::ErrorResponse) -> Response {
@@ -395,7 +422,13 @@ async fn handler(
                 }
                 _ => StatusCode::NOT_FOUND,
             };
-            return reject(error_response(format, status, &error.to_string()));
+            let message = error.to_string();
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                dispatch_span.in_scope(|| {
+                    tracing::warn!(status = %status.as_u16(), error_message = %message, "Service unavailable");
+                });
+            }
+            return reject(error_response(format, status, &message));
         }
     };
     let image_routing = selection.image_routing.as_deref().map(GenerateImageRouting);
@@ -465,7 +498,7 @@ async fn handler(
     {
         Ok(response) => response,
         Err(error) => {
-            tracing::error!(%error, "generate dispatch task panicked");
+            tracing::debug!(%error, "generate dispatch task panicked");
             let status = StatusCode::INTERNAL_SERVER_ERROR;
             error_response(format, status, "internal server error")
         }
@@ -579,12 +612,16 @@ impl Dispatch {
                         .metrics_clone()
                         .inc_rejection(&model, dynamo_metrics::request::Endpoint::Generate);
                 }
-                if error_type == ErrorType::Internal {
-                    tracing::error!(%request_id, error = %format!("{error:#}"), "generate engine call failed");
-                } else {
+                let level = classified_error(error.as_ref(), &error_type).map_or_else(
+                    || error_log_level_for_metric(&error_type),
+                    |failure| error_log_level(failure.class()),
+                );
+                if level == tracing::Level::WARN {
                     tracing::warn!(%request_id, error = %format!("{error:#}"), "generate request failed before streaming");
+                } else {
+                    tracing::debug!(%request_id, error = %format!("{error:#}"), "generate engine call failed");
                 }
-                inflight_guard.mark_error(error_type);
+                mark_worker_failure(&mut inflight_guard, error_type, error.as_ref());
                 return error_response(&format, status, &message);
             }
         };
@@ -622,22 +659,39 @@ impl Dispatch {
                             cancelled: request_context.is_killed() || engine_context.is_killed(),
                         },
                     );
-                    if error_type == ErrorType::Internal {
-                        tracing::error!(%request_id, %error, "generate stream failed");
+                    let level = classified_error(&error, &error_type).map_or_else(
+                        || error_log_level_for_metric(&error_type),
+                        |failure| error_log_level(failure.class()),
+                    );
+                    if level == tracing::Level::WARN {
+                        tracing::warn!(%request_id, status = %status.as_u16(), %error, "generate stream failed");
+                    } else {
+                        tracing::debug!(%request_id, %error, "generate stream failed");
                     }
-                    inflight_guard.mark_error(error_type);
+                    mark_worker_failure(&mut inflight_guard, error_type, &error);
                     error_response(&format, status, &message)
                 }
                 _ => cancelled(&mut inflight_guard),
             };
         }
         let stream = events(stream, exchange);
-        let stream = monitor_for_disconnects_with_error(
+        let error_signal = StreamErrorSignal::default();
+        let formatter_signal = error_signal.clone();
+        let stream = monitor_for_disconnects_with_formatter_and_error_signal(
             stream,
             engine_context,
             inflight_guard,
             stream_handle,
-            move |error| stream_error(&format, error),
+            move |error| {
+                let (error_type, body) = stream_error(&format, error);
+                if let Some(semantic) = classified_error(error, &error_type) {
+                    formatter_signal.set_semantic(error_type.clone(), semantic);
+                } else {
+                    formatter_signal.set(error_type.clone());
+                }
+                (error_type, body)
+            },
+            error_signal,
         );
         let mut response = Sse::new(stream);
         if let Some(keep_alive) = state.sse_keep_alive() {

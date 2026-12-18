@@ -1278,6 +1278,22 @@ pub fn request_was_unavailable(err: &(dyn std::error::Error + 'static)) -> bool 
     match_error_chain(err, UNAVAILABLE, AVAILABLE)
 }
 
+/// Find the typed cancellation cause retained by an error chain.
+pub fn find_cancelled_error_in_chain<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a DynamoError> {
+    let mut current = Some(err);
+    while let Some(error) = current {
+        if let Some(error) = error.downcast_ref::<DynamoError>()
+            && error.class() == ErrorClass::Cancelled
+        {
+            return Some(error);
+        }
+        current = error.source();
+    }
+    None
+}
+
 /// Check whether an error chain indicates the request was cancelled.
 pub fn request_was_cancelled(err: &(dyn std::error::Error + 'static)) -> bool {
     const CANCELLATION: &[ErrorClass] = &[
