@@ -551,7 +551,8 @@ def _cpu_engine_when_no_accelerator(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "reserved_path", ["control/start_profile", "update/model_taints"]
+    "reserved_path",
+    ["control/start_profile", "update/model_taints", "control/weights_checker"],
 )
 def test_configured_engine_route_cannot_replace_built_in_route(reserved_path):
     handler = object.__new__(DecodeWorkerHandler)
@@ -610,6 +611,7 @@ def test_builtin_engine_routes_include_model_taint_update(monkeypatch):
     handler = object.__new__(DecodeWorkerHandler)
     handler.engine = SimpleNamespace(
         tokenizer_manager=SimpleNamespace(
+            check_weights=AsyncMock(),
             pause_generation=lambda: None,
             continue_generation=lambda: None,
             release_memory_occupation=lambda: None,
@@ -623,8 +625,13 @@ def test_builtin_engine_routes_include_model_taint_update(monkeypatch):
     taint_route_endpoints = []
 
     class Runtime:
+        def system_status_server_url(self):
+            return "system-listener"
+
         def register_engine_route(self, path, route_handler):
             registered_routes.append((path, route_handler))
+
+        register_engine_http_handler = register_engine_route
 
     runtime = Runtime()
     monkeypatch.setattr(
@@ -638,6 +645,7 @@ def test_builtin_engine_routes_include_model_taint_update(monkeypatch):
 
     assert taint_route_endpoints == [(runtime, handler.generate_endpoint)]
     assert {path for path, _ in registered_routes} >= {
+        "control/weights_checker",
         "control/start_profile",
         "control/stop_profile",
         "pause_generation",
@@ -3430,6 +3438,7 @@ def warmup_startup(monkeypatch):
         )
         engine = _decode_warmup_engine(events)
         engine.server_args = server_args
+        engine.tokenizer_manager.check_weights = AsyncMock()
         config = SimpleNamespace(
             server_args=server_args,
             dynamo_args=sglang_args.DynamoConfig.from_cli_args(
@@ -3455,7 +3464,13 @@ def warmup_startup(monkeypatch):
             first_token_source=AsyncMock(),
             client=AsyncMock(),
         )
-        runtime = SimpleNamespace(endpoint=lambda name: endpoint)
+        runtime = SimpleNamespace(
+            endpoint=lambda name: endpoint,
+            system_status_server_url=lambda: "system-listener",
+            register_engine_http_handler=lambda path, handler: events.append(
+                ("route", path, handler)
+            ),
+        )
         monkeypatch.setattr(init_llm_mod.sgl, "Engine", lambda **kwargs: engine)
         if worker is not None:
             init = {
@@ -3489,6 +3504,36 @@ def warmup_startup(monkeypatch):
         return engine
 
     return events, start
+
+
+@pytest.mark.parametrize(
+    "mode, worker",
+    [
+        ("null", None),
+        ("decode", None),
+        ("prefill", None),
+        ("null", "embedding"),
+        ("null", "rerank"),
+    ],
+)
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_direct_workers_register_weights_checker(warmup_startup, mode, worker):
+    events, start = warmup_startup
+    engine = await start(mode, multimodal=worker is None, worker=worker)
+    routes = [event for event in events if event[0] == "route"]
+    (route,) = routes
+    assert route[1] == "control/weights_checker"
+    assert events.index(route) < events.index(("serve",))
+    manager = engine.tokenizer_manager
+    manager.check_weights.return_value = (
+        True,
+        "OK",
+        [{"checksums": {"x": "abc"}}],
+        "digest",
+    )
+    response = await route[2]({"method": "POST", "path": "", "body": {}})
+    assert response["body"]["per_engine_checksum"] == "digest"
 
 
 @pytest.mark.parametrize(
