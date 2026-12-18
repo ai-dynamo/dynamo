@@ -129,6 +129,7 @@ impl SidecarFixture for Fixture {
     async fn engine(&self) -> Self::Engine {
         let mut argv = vec![
             "dynamo-lpx-sidecar".into(),
+            "serve".into(),
             "--grpc-endpoint".into(),
             self.server.endpoint(),
             "--model-path".into(),
@@ -143,11 +144,11 @@ impl SidecarFixture for Fixture {
             "5".into(),
         ];
         argv.extend(self.config.grpc_args());
-        let args = <dynamo_lpx_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
-        LpxEngine::connect(args.unwrap().engine_options())
-            .await
-            .unwrap()
-            .0
+        let cli = dynamo_lpx_sidecar::args::Cli::try_parse_from(argv);
+        let dynamo_lpx_sidecar::args::Command::Serve(args) = cli.unwrap().command else {
+            panic!("`serve` is the command of the engine");
+        };
+        LpxEngine::connect(args.engine_options()).await.unwrap().0
     }
 
     fn eof_error() -> BackendError {
@@ -334,7 +335,7 @@ impl ProcessFixture for Fixture {
     /// model directory comes from the command line.
     fn command(model: &str) -> Command {
         let mut command = sidecar_command("dynamo-lpx-sidecar", "DYNAMO_LPX_SIDECAR");
-        command.args(["--model-path", model]);
+        command.args(["serve", "--model-path", model]);
         command
     }
 
