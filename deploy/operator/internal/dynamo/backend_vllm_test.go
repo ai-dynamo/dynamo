@@ -1,12 +1,21 @@
 package dynamo
 
 import (
+	"bytes"
+	"encoding/pem"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
@@ -1384,8 +1393,95 @@ func TestGenerateWaitLeaderConfigMap(t *testing.T) {
 	g.Expect(script).To(gomega.ContainSubstring("kubernetes.default.svc"))
 	g.Expect(script).To(gomega.ContainSubstring("fieldSelector=status.podIP="))
 	g.Expect(script).To(gomega.ContainSubstring("deletionTimestamp"))
+	g.Expect(script).To(gomega.ContainSubstring(`not in ("Succeeded", "Failed")`))
 	g.Expect(script).To(gomega.ContainSubstring("socket.create_connection"))
 	g.Expect(script).To(gomega.ContainSubstring("time.sleep(5)"))
+}
+
+func TestWaitLeaderScriptSkipsTerminalPods(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 is required to run the wait-for-leader script")
+	}
+	const finishedPod = `{"metadata": {"name": "finished-job", "uid": "finished-uid"}, "status": {"phase": "Succeeded", "podIP": "127.0.0.1"}}`
+	const evictedPod = `{"metadata": {"name": "evicted-pod", "uid": "evicted-uid"}, "status": {"phase": "Failed", "podIP": "127.0.0.1"}}`
+	const leaderPod = `{"metadata": {"name": "leader", "uid": "leader-uid"}, "status": {"phase": "Running", "podIP": "127.0.0.1"}}`
+	for _, test := range []struct {
+		name        string
+		pods        string
+		wantConnect bool
+	}{
+		{name: "Succeeded pod listed before the leader", pods: finishedPod + ", " + leaderPod, wantConnect: true},
+		{name: "Failed pod listed before the leader", pods: evictedPod + ", " + leaderPod, wantConnect: true},
+		{name: "only a Succeeded pod has the leader IP", pods: finishedPod},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			g := gomega.NewGomegaWithT(t)
+
+			t.Log("Serve the pods recorded with the leader IP from a stub API server")
+			var requests atomic.Int32
+			api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				if r.URL.Path != "/api/v1/namespaces/test-ns/pods" || r.URL.Query().Get("fieldSelector") != "status.podIP=127.0.0.1" || r.Header.Get("Authorization") != "Bearer test-token" {
+					t.Errorf("unexpected pods request %s with Authorization %q", r.URL, r.Header.Get("Authorization"))
+				}
+				_, _ = fmt.Fprintf(w, `{"items": [%s]}`, test.pods)
+			}))
+			defer api.Close()
+			leaderListener, err := net.Listen("tcp", "127.0.0.1:0")
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			defer func() { _ = leaderListener.Close() }()
+
+			t.Log("Point the script's service account files and API host at the stub and shorten its sleeps")
+			dir := t.TempDir()
+			ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: api.Certificate().Raw})
+			g.Expect(os.WriteFile(filepath.Join(dir, "ca.crt"), ca, 0o600)).To(gomega.Succeed())
+			g.Expect(os.WriteFile(filepath.Join(dir, "token"), []byte("test-token"), 0o600)).To(gomega.Succeed())
+			g.Expect(os.WriteFile(filepath.Join(dir, "namespace"), []byte("test-ns"), 0o600)).To(gomega.Succeed())
+			g.Expect(WaitLeaderScript).To(gomega.ContainSubstring(`SA = "/var/run/secrets/kubernetes.io/serviceaccount"`))
+			g.Expect(WaitLeaderScript).To(gomega.ContainSubstring("https://kubernetes.default.svc/"))
+			script := strings.NewReplacer(
+				`"/var/run/secrets/kubernetes.io/serviceaccount"`, strconv.Quote(dir),
+				"kubernetes.default.svc", api.Listener.Addr().String(),
+				"time.sleep(5)", "time.sleep(0.1)",
+				"now - last_status >= 30", "now - last_status >= 1",
+			).Replace(WaitLeaderScript)
+			scriptPath := filepath.Join(dir, "wait-for-leader.py")
+			g.Expect(os.WriteFile(scriptPath, []byte(script), 0o600)).To(gomega.Succeed())
+
+			t.Log("Run the script with the leader address")
+			var output bytes.Buffer
+			cmd := exec.Command(python, scriptPath)
+			cmd.Env = append(os.Environ(), "LEADER_HOST=127.0.0.1", fmt.Sprintf("LEADER_PORT=%d", leaderListener.Addr().(*net.TCPAddr).Port))
+			cmd.Stdout = &output
+			cmd.Stderr = &output
+			g.Expect(cmd.Start()).To(gomega.Succeed())
+			exited := make(chan error, 1)
+			go func() { exited <- cmd.Wait() }()
+			defer func() { _ = cmd.Process.Kill() }()
+
+			if test.wantConnect {
+				t.Log("The script skips the terminal pod and connects to the leader")
+				select {
+				case err := <-exited:
+					g.Expect(err).NotTo(gomega.HaveOccurred(), output.String())
+				case <-time.After(15 * time.Second):
+					g.Expect(cmd.Process.Kill()).To(gomega.Succeed())
+					g.Expect(<-exited).To(gomega.HaveOccurred())
+					t.Fatalf("script did not connect to the leader:\n%s", output.String())
+				}
+				g.Expect(output.String()).To(gomega.ContainSubstring("Leader master port ready"))
+				g.Expect(output.String()).To(gomega.ContainSubstring("pod=leader uid=leader-uid phase=Running"))
+				return
+			}
+
+			t.Log("The script keeps polling the API while only the terminal pod has the leader IP")
+			g.Eventually(requests.Load, 15*time.Second).Should(gomega.BeNumerically(">=", 3))
+			g.Expect(cmd.Process.Kill()).To(gomega.Succeed())
+			g.Expect(<-exited).To(gomega.HaveOccurred())
+			g.Expect(output.String()).NotTo(gomega.ContainSubstring("Leader master port ready"))
+		})
+	}
 }
 
 func TestGetWaitLeaderConfigMapName(t *testing.T) {
