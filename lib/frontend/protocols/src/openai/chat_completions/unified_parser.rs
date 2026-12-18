@@ -457,7 +457,7 @@ impl StructuredJsonDocument {
     fn spans(family: &str, text: &str) -> bool {
         match Self::default().scan(text) {
             JsonDocumentScan::Open => {
-                !complete_recipient_json_answer(family, text)
+                !complete_channel_json_answer(family, text)
                     && !reasoning_closer_end(family, text)
                         .is_some_and(|end| opens_json_value(&text[end..]))
             }
@@ -920,18 +920,28 @@ fn reasoning_marker_prefill(
         .transpose()
 }
 
-fn complete_recipient_json_answer(family: &str, text: &str) -> bool {
-    if !registration(family).is_some_and(|entry| {
-        entry.descriptor.prompt_style
-            == dynamo_parsers_v2::unified::prefill::PromptStyle::RecipientChannels
-    }) {
+fn complete_channel_json_answer(family: &str, text: &str) -> bool {
+    let Some(entry) = registration(family) else {
         return false;
-    }
-    const TRANSITION: &str = "<|eom|><|start|>assistant to=user<|message|>";
-    text.match_indices(TRANSITION).any(|(at, _)| {
-        let answer = &text[at + TRANSITION.len()..];
+    };
+    let descriptor = &entry.descriptor;
+    let (transition, terminator) = if descriptor.prompt_style
+        == dynamo_parsers_v2::unified::prefill::PromptStyle::RecipientChannels
+    {
+        ("<|eom|><|start|>assistant to=user<|message|>", "<|eot|>")
+    } else if descriptor.batch_prefill == dynamo_parsers_v2::unified::BatchPrefill::HarmonyChannels
+    {
+        (
+            "<|end|><|start|>assistant<|channel|>final<|message|>",
+            "<|return|>",
+        )
+    } else {
+        return false;
+    };
+    text.match_indices(transition).any(|(at, _)| {
+        let answer = &text[at + transition.len()..];
         matches!(StructuredJsonDocument::default().scan(answer), JsonDocumentScan::Closed(end)
-            if answer[end..].trim() == "<|eot|>")
+            if answer[end..].trim() == terminator)
     })
 }
 
@@ -3821,7 +3831,7 @@ fn parse_complete_in_mode(
         {
             policy.starting_state(family, bare_json_starting_state(family))
         }
-        None if complete_recipient_json_answer(family, &content[..retained]) => {
+        None if complete_channel_json_answer(family, &content[..retained]) => {
             policy.starting_state(family, UnifiedParserStartingState::Reasoning)
         }
         None if policy.bare_json_answer(family, guided_tool_constraint)
@@ -4646,7 +4656,7 @@ fn guided_prefix_decision(
                 && native_marker_precedes_reasoning_closer(descriptor, &probe.text)
         })
         && !StructuredJsonDocument::spans(family, &probe.text);
-    if terminal && complete_recipient_json_answer(family, &probe.text) || native_reasoning {
+    if terminal && complete_channel_json_answer(family, &probe.text) || native_reasoning {
         Ok(Some(UnifiedParserStartingState::Reasoning))
     } else if terminal
         && (policy.bare_json_answer(family, constraint)
@@ -17859,9 +17869,9 @@ pub(crate) mod tests {
         }
         for quoted in [false, true] {
             let header = if quoted {
-                "\" <|tool_call:start|>ping\n\""
+                "\" <|tool_call:start|>ping\n<|tool_call:end|>\""
             } else {
-                " <|tool_call:start|>ping\n"
+                " <|tool_call:start|>ping\n<|tool_call:end|>"
             };
             for count in [32, 64, 128] {
                 let mut probe = JsonPrefillProbe::default();
