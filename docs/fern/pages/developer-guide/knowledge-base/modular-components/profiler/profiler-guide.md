@@ -712,8 +712,10 @@ The profiler generates plots to visualize performance data:
 ## Runtime Profiling
 
 SGLang and vLLM workers expose profiling endpoints for runtime performance
-analysis. SGLang accepts `output_dir`, `start_step`, and `num_steps`; vLLM
-accepts the optional `profile_prefix` field instead:
+analysis. SGLang accepts `output_dir`, `start_step`, and `num_steps`. vLLM
+accepts the optional fields of `vllm serve`'s `/start_profile`:
+`profile_prefix`, `delay_iterations`, `max_iterations`, and `profiler_kwargs`.
+For SGLang:
 
 ```bash
 # Start profiling
@@ -727,12 +729,13 @@ curl -X POST http://localhost:9090/engine/control/start_profile \
 curl -X POST http://localhost:9090/engine/control/stop_profile
 ```
 
-For vLLM, start profiling with a prefix:
+For vLLM, start profiling with a prefix, skip 10 engine iterations, and stop
+after the next 20:
 
 ```bash
 curl -X POST http://localhost:9090/engine/control/start_profile \
   -H "Content-Type: application/json" \
-  -d '{"profile_prefix": "dynamo-profile"}'
+  -d '{"profile_prefix": "dynamo-profile", "delay_iterations": 10, "max_iterations": 20}'
 ```
 
 View traces using Chrome's `chrome://tracing`, [Perfetto UI](https://ui.perfetto.dev/), or TensorBoard.
