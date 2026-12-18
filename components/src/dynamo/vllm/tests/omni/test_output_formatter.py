@@ -17,10 +17,12 @@ from PIL import Image
 
 from dynamo.common.storage import get_fs
 from dynamo.common.utils.output_modalities import RequestType
+from dynamo.llm.exceptions import HttpError
 
 try:
     import torch
 
+    from dynamo.vllm.errors import ENGINE_ERROR_FINISH_MESSAGE
     from dynamo.vllm.omni.output_formatter import (
         AudioAggregateState,
         AudioFormatter,
@@ -98,6 +100,14 @@ class TestTextFormatter:
         ro = _make_request_output("done", finish_reason="abort")
         chunk = f.format(ro, "req-1")
         assert chunk["choices"][0]["finish_reason"] == "cancelled"
+
+    def test_bare_error_finish_raises_public_error(self):
+        f = TextFormatter(model_name="test-model")
+        ro = _make_request_output("", finish_reason="error")
+        with pytest.raises(HttpError) as exc_info:
+            f.format(ro, "req-1")
+        assert exc_info.value.code == 500
+        assert exc_info.value.message == ENGINE_ERROR_FINISH_MESSAGE
 
     def test_finish_reason_none_when_not_finished(self):
         f = TextFormatter(model_name="test-model")

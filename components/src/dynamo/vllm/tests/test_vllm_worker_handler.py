@@ -29,6 +29,7 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
 )
 from dynamo.health_check import HEALTH_CHECK_KEY
 from dynamo.llm.exceptions import HttpError, InvalidArgument
+from dynamo.vllm.errors import ENGINE_ERROR_FINISH_MESSAGE
 from dynamo.vllm.health_check import VllmPrefillHealthCheckPayload
 from dynamo.vllm.multimodal_utils.protocol import (
     PatchedTokensPrompt,
@@ -1051,7 +1052,7 @@ async def test_generate_engine_failure_status(case):
     VLLMValidationError; vLLM 0.31/0.32 dropped the reason and finished the
     request with a bare finish_reason="error". That bare "error" is now only
     vLLM's internal request failure (KV load, encoder cache, ...), which vLLM
-    itself maps to 500, so it stays the terminal error chunk."""
+    itself maps to 500, so it raises a 500 with a fixed public message."""
     from vllm.exceptions import VLLMValidationError
 
     handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
@@ -1103,8 +1104,10 @@ async def test_generate_engine_failure_status(case):
     handler.engine_client = SimpleNamespace(generate=fake_generate, tokenizer=None)
     generate = handler.generate(request, MagicMock())
     if case == "engine_error":
-        chunks = [chunk async for chunk in generate]
-        assert chunks[-1]["finish_reason"] == "error"
+        with pytest.raises(HttpError) as exc_info:
+            _ = [chunk async for chunk in generate]
+        assert exc_info.value.code == 500
+        assert exc_info.value.message == ENGINE_ERROR_FINISH_MESSAGE
         return
 
     chunks = []
@@ -1116,6 +1119,54 @@ async def test_generate_engine_failure_status(case):
     assert str(error) in str(exc_info.value)
     assert exc_info.value.__cause__ is error
     assert chunks == []
+
+
+def _bare_error_output(request_id):
+    return RequestOutput(
+        request_id=request_id,
+        prompt=None,
+        prompt_token_ids=[1, 2, 3],
+        prompt_logprobs=None,
+        outputs=[
+            CompletionOutput(
+                index=0,
+                text="",
+                token_ids=[],
+                cumulative_logprob=None,
+                logprobs=None,
+                finish_reason="error",
+                stop_reason=None,
+            )
+        ],
+        finished=True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+async def test_text_mode_raises_public_error_for_bare_error_finish():
+    handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
+    handler.input_param_manager.get_input_param.return_value = "hello"
+    handler._cap_sampling_params = MagicMock()
+    handler._served_model_name = "test-model"
+    handler._to_local_dp_rank = MagicMock(return_value=None)
+    handler._abort_monitor = MagicMock(return_value=nullcontext())
+
+    async def fake_generate(*args, **kwargs):
+        yield _bare_error_output("req-text")
+
+    handler.engine_client = SimpleNamespace(generate=fake_generate)
+    request = {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 2}
+
+    with pytest.raises(HttpError) as exc_info:
+        _ = [
+            chunk
+            async for chunk in handler._generate_text_mode(
+                request, MagicMock(), "req-text"
+            )
+        ]
+    assert exc_info.value.code == 500
+    assert exc_info.value.message == ENGINE_ERROR_FINISH_MESSAGE
 
 
 @pytest.mark.asyncio
@@ -1958,7 +2009,7 @@ def prefill_probe_handler():
     handler._abort_monitor = abort_monitor
     response = _make_engine_response()
     response.prompt_token_ids = [1]
-    response.outputs = [SimpleNamespace(token_ids=[2])]
+    response.outputs = [SimpleNamespace(token_ids=[2], finish_reason="length")]
     response.num_cached_tokens = 0
 
     async def generate(*args, **kwargs):
@@ -2347,6 +2398,51 @@ async def test_prefill_emits_attempt_cache_reuse(monkeypatch, cached_tokens, n):
             "prompt_tokens": 3,
             "reused_tokens": cached_tokens,
         }
+
+
+@pytest.mark.asyncio
+async def test_prefill_raises_public_error_for_bare_error_finish(monkeypatch):
+    handler = mod.PrefillWorkerHandler.__new__(mod.PrefillWorkerHandler)
+    request = {"token_ids": [1, 2, 3]}
+
+    async def responses():
+        yield _bare_error_output("prefill-error")
+
+    handler._multimodal_request_processor = SimpleNamespace(
+        prepare_input=AsyncMock(
+            return_value=PreparedMultimodalInput(
+                request=request, multi_modal_data=None, mm_processor_kwargs=None
+            )
+        ),
+    )
+    handler._build_prompt_from_request = MagicMock(
+        return_value={"prompt_token_ids": request["token_ids"]}
+    )
+    handler.default_sampling_params = {}
+    handler.model_max_len = 128
+    handler.config = SimpleNamespace(enable_rl=False)
+    handler.engine_client = MagicMock()
+    handler._resolve_lora_request = MagicMock(return_value=None)
+    handler._to_local_dp_rank = MagicMock(return_value=None)
+    handler._abort_monitor = MagicMock(return_value=AsyncMock())
+    handler._generate_with_lora_admission_lock = MagicMock(return_value=responses())
+    handler._prefill_disaggregated_params = MagicMock()
+    handler._prefill_kv_protocol = MagicMock()
+    monkeypatch.setattr(
+        mod, "build_sampling_params", lambda *args, **kwargs: mod.SamplingParams()
+    )
+
+    with pytest.raises(HttpError) as exc_info:
+        _ = [
+            chunk
+            async for chunk in handler._generate_token_mode(
+                request, MagicMock(), "prefill-error"
+            )
+        ]
+    assert exc_info.value.code == 500
+    assert exc_info.value.message == ENGINE_ERROR_FINISH_MESSAGE
+    # The failed prefill must not hand its KV state to the decode worker.
+    handler._prefill_disaggregated_params.assert_not_called()
 
 
 @pytest.mark.asyncio

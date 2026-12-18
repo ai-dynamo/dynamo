@@ -81,7 +81,7 @@ from dynamo.common.utils.video_utils import (
     frames_to_numpy,
     normalize_video_frames,
 )
-from dynamo.vllm.handlers import build_prompt_tokens_details
+from dynamo.vllm.handlers import build_prompt_tokens_details, engine_error_finish
 from dynamo.vllm.omni.utils import is_empty_payload
 
 logger = logging.getLogger(__name__)
@@ -218,11 +218,14 @@ class TextFormatter:
 
         Raises:
             AttributeError: If the request output lacks required choice fields.
+            HttpError: If vLLM ended the request with a bare "error" finish.
         """
         if not request_output.outputs:
             return _error_chunk(request_id, self._model_name, "No outputs from engine")
 
         output = request_output.outputs[0]
+        if output.finish_reason == "error":
+            raise engine_error_finish(request_id)
         delta_text = output.text[len(previous_text) :]
 
         chunk: Dict[str, Any] = {
