@@ -414,13 +414,14 @@ COPY lib/ /opt/dynamo/lib/
 COPY components/ /opt/dynamo/components/
 
 # Build ai-dynamo (pure Python) and ai-dynamo-runtime (maturin) wheels
+# Use private caches to isolate concurrent writers without serializing wheel builds.
 ARG USE_SCCACHE
 ARG TARGETARCH
 ARG ENABLE_MEDIA_FFMPEG
 RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token \
     --mount=type=secret,id=aws-role-arn,env=AWS_ROLE_ARN \
-    --mount=type=cache,target=/root/.cargo/registry,sharing=shared \
-    --mount=type=cache,target=/root/.cargo/git,sharing=shared \
+    --mount=type=cache,id=dynamo-cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=private \
+    --mount=type=cache,id=dynamo-cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=private \
     --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.cache/uv,sharing=shared \
     export AWS_WEB_IDENTITY_TOKEN_FILE=/run/secrets/aws-token && \
     export UV_CACHE_DIR=/root/.cache/uv && \
@@ -468,7 +469,19 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     else \
         maturin build --release --features "kv-indexer,slot-tracker,select-service,mm-routing,ais-forward-pass,request-trace-s3,nvtx" --out /opt/dynamo/dist; \
     fi && \
-    /tmp/use-sccache.sh show-stats "Dynamo Runtime"
+    /tmp/use-sccache.sh show-stats "Dynamo Runtime" && \
+    # Persist crate license texts in the wheel layer, not in the mutable cache.
+    { src="${CARGO_HOME}/registry/src"; \
+      if [ -d "$src" ]; then \
+        find "$src" -mindepth 2 -maxdepth 2 -type d | while IFS= read -r crate; do \
+            dest="/opt/dynamo/rust-licenses/$(basename "$crate")"; \
+            for lf in "$crate"/LICENSE* "$crate"/LICENCE* "$crate"/COPYING* "$crate"/NOTICE* "$crate"/UNLICENSE*; do \
+                [ -e "$lf" ] || continue; \
+                mkdir -p "$dest" && cp "$lf" "$dest/" 2>/dev/null || true; \
+            done; \
+        done; \
+      fi; \
+      echo "rust license harvest: $(find /opt/dynamo/rust-licenses -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l) crates with license files"; }
 
 # Complete the root Cargo workspace after the expensive runtime build. Planner
 # wheel metadata and optional source archival both validate every member.
@@ -494,26 +507,6 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
         --dest /opt/dynamo/dist \
         --requirement /opt/dynamo/container/deps/requirements.aisimulate.txt
 {% endif %}
-
-# Compliance: harvest each crate's real LICENSE files from the cargo registry
-# source cache so the rust NOTICES generator can inline upstream license text
-# (the runtime image keeps only the compiled wheel). Keyed "<name>-<version>"
-# to match generators/rust.py. Best-effort: unreadable/absent files are skipped
-# and the generator falls back to canonical SPDX text. cargo's registry lives
-# under CARGO_HOME and/or the cache-mounted /root/.cargo — scan both.
-RUN --mount=type=cache,target=/root/.cargo/registry,sharing=shared \
-    for src in "${CARGO_HOME}/registry/src" /root/.cargo/registry/src; do \
-        [ -d "$src" ] || continue; \
-        find "$src" -mindepth 2 -maxdepth 2 -type d | while IFS= read -r crate; do \
-            dest="/opt/dynamo/rust-licenses/$(basename "$crate")"; \
-            for lf in "$crate"/LICENSE* "$crate"/LICENCE* "$crate"/COPYING* "$crate"/NOTICE* "$crate"/UNLICENSE*; do \
-                [ -e "$lf" ] || continue; \
-                mkdir -p "$dest" && cp "$lf" "$dest/" 2>/dev/null || true; \
-            done; \
-        done; \
-    done; \
-    echo "rust license harvest: $(find /opt/dynamo/rust-licenses -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l) crates with license files"; \
-    true
 
 # Compliance: bundle the human-readable third-party Rust NOTICES into the
 # maturin wheels themselves (PEP 639 <dist-info>/licenses/), using the harvested
@@ -541,11 +534,8 @@ RUN set -u; injected=0; \
 # wheels' embedded SBOMs to keep only the third-party crates we actually
 # ship. Stay scoped to one RUN layer (cache invalidation contained).
 ARG ENABLE_SOURCE_ARCHIVAL=false
-# Mount cargo registry + git caches so re-runs don't re-download the
-# ~750 crates from crates.io every build. `sharing=shared` lets parallel
-# builds (e.g. multiple frameworks in CI) read the same cache concurrently.
-RUN --mount=type=cache,target=/root/.cargo/registry,sharing=shared \
-    --mount=type=cache,target=/root/.cargo/git,sharing=shared \
+RUN --mount=type=cache,id=dynamo-cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=private \
+    --mount=type=cache,id=dynamo-cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=private \
     if [ "$ENABLE_SOURCE_ARCHIVAL" = "true" ]; then \
         mkdir -p /tmp/dynamo-vendor-full && \
         cd /opt/dynamo && \
