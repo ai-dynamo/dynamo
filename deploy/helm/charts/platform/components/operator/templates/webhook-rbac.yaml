@@ -34,16 +34,24 @@ rules:
   - {{ .Values.webhook.certificateSecret.name }}
   verbs:
   - get
-  - list
-  - watch
   - update
   - patch
+# The cert rotator (open-policy-agent/cert-controller) lists and watches Secrets
+# in this namespace without a metadata.name field selector. RBAC authorizes a
+# list/watch against resourceNames only when the request carries that field
+# selector, so list/watch cannot be restricted by name here. Without these verbs
+# the rotator's Secret cache never syncs whenever the manager role does not
+# already cover this namespace (namespace-restricted mode with a different
+# targetNamespace). Narrow this back to resourceNames once cert-controller
+# filters its Secret cache by name (open-policy-agent/cert-controller#590).
 - apiGroups:
   - ""
   resources:
   - secrets
   verbs:
   - create
+  - list
+  - watch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
