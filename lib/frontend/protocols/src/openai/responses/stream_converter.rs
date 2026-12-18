@@ -956,6 +956,9 @@ impl ResponseStreamConverter {
                         self.deferred_tool_calls.push(tc_index);
                     }
                     if should_start || should_defer {
+                        let phase = self.message_phase;
+                        self.close_current_message(events);
+                        self.message_phase = phase;
                         // Starting an allowed tool call is an explicit reasoning
                         // phase boundary, independent of the finish reason.
                         self.append_active_reasoning_done_events(events, OutputStatus::Completed);
@@ -2139,6 +2142,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Default::default(),
         }
     }
 
@@ -2174,6 +2178,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Default::default(),
         }
     }
 
@@ -2209,6 +2214,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Default::default(),
         }
     }
 
@@ -3973,11 +3979,200 @@ mod tests {
         ));
         let tool_types = event_types(&tool_events);
         assert!(!tool_types.contains(&"response.function_call_arguments.done".to_string()));
-        assert!(!tool_types.contains(&"response.output_item.done".to_string()));
+        assert!(tool_events.iter().any(|event| {
+            let value = event_json(event);
+            value["type"] == "response.output_item.done" && value["item"]["type"] == "message"
+        }));
 
         let end_types = event_types(&conv.emit_end_events());
         assert!(end_types.contains(&"response.function_call_arguments.done".to_string()));
         assert!(end_types.contains(&"response.output_item.done".to_string()));
+    }
+
+    #[rstest::rstest]
+    #[case::separate_chunks(false)]
+    #[case::one_chunk(true)]
+    fn response_text_tool_text_keeps_terminal_item_order(#[case] packed: bool) {
+        let mut converter = ResponseStreamConverter::new("model".into(), default_params());
+        let chunks = vec![
+            text_chunk("A"),
+            tool_call_chunk(0, Some("call-a"), Some("lookup"), Some("{}")),
+            text_chunk("B"),
+        ];
+        let chunks = if packed {
+            let mut combined = text_chunk("");
+            combined.inner.choices = chunks
+                .into_iter()
+                .flat_map(|chunk| chunk.inner.choices)
+                .collect();
+            vec![combined]
+        } else {
+            chunks
+        };
+        let mut events = Vec::new();
+        for chunk in chunks {
+            events.extend(converter.process_chunk(&chunk));
+        }
+        events.extend(converter.process_chunk(&finish_chunk(FinishReason::ToolCalls)));
+        events.extend(converter.emit_end_events());
+        let values: Vec<_> = events.iter().map(event_json).collect();
+        let output = values.last().unwrap()["response"]["output"]
+            .as_array()
+            .unwrap();
+        assert_eq!(values.last().unwrap()["type"], "response.completed");
+        assert_eq!(
+            output
+                .iter()
+                .map(|item| item["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["message", "function_call", "message"]
+        );
+        assert_eq!(output[0]["content"][0]["text"], "A");
+        assert_eq!(output[1]["name"], "lookup");
+        assert_eq!(output[2]["content"][0]["text"], "B");
+        let added: Vec<_> = values
+            .iter()
+            .filter(|event| event["type"] == "response.output_item.added")
+            .map(|event| event["output_index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(added, [0, 1, 2]);
+        for item in output {
+            let done: Vec<_> = values
+                .iter()
+                .filter(|event| {
+                    event["type"] == "response.output_item.done"
+                        && event["item"]["id"] == item["id"]
+                })
+                .collect();
+            assert_eq!(done.len(), 1);
+            assert_eq!(&done[0]["item"], item);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::custom_separate_chunks(true, false)]
+    #[case::custom_one_chunk(true, true)]
+    #[case::lower_id_missing_separate_chunks(false, false)]
+    #[case::lower_id_missing_one_chunk(false, true)]
+    fn response_text_deferred_tool_text_keeps_terminal_item_order(
+        #[case] custom: bool,
+        #[case] packed: bool,
+    ) {
+        let params = if custom {
+            ResponseParams {
+                tools: Some(
+                    serde_json::from_value(serde_json::json!([
+                        {"type":"custom", "name":"run", "format":{"type":"text"}}
+                    ]))
+                    .unwrap(),
+                ),
+                ..default_params()
+            }
+        } else {
+            default_params()
+        };
+        let mut converter = ResponseStreamConverter::new("model".into(), params);
+        // Index 1 is deferred because index 0 has not supplied its ID. The
+        // custom call is deferred even though its own identity is complete.
+        let call_index = if custom { 0 } else { 1 };
+        let name = if custom { "run" } else { "lookup" };
+        let arguments = if custom {
+            r#"{"input":"echo ready"}"#
+        } else {
+            "{}"
+        };
+        let chunks = vec![
+            text_chunk("A"),
+            tool_call_chunk(call_index, Some("call-a"), Some(name), Some(arguments)),
+            text_chunk("B"),
+        ];
+        let chunks = if packed {
+            let mut combined = text_chunk("");
+            combined.inner.choices = chunks
+                .into_iter()
+                .flat_map(|chunk| chunk.inner.choices)
+                .collect();
+            vec![combined]
+        } else {
+            chunks
+        };
+        let mut events = Vec::new();
+        for (position, chunk) in chunks.iter().enumerate() {
+            let chunk_events = converter.process_chunk(chunk);
+            if !packed && position == 1 {
+                assert_eq!(converter.deferred_tool_calls, [call_index as usize]);
+                assert!(
+                    !chunk_events
+                        .iter()
+                        .any(|event| { event_json(event)["type"] == "response.output_item.added" })
+                );
+            }
+            events.extend(chunk_events);
+        }
+        assert!(converter.deferred_tool_calls.is_empty());
+        events.extend(converter.process_chunk(&finish_chunk(FinishReason::ToolCalls)));
+        events.extend(converter.emit_end_events());
+        let values: Vec<_> = events.iter().map(event_json).collect();
+        assert_eq!(values.last().unwrap()["type"], "response.completed");
+        let output = values.last().unwrap()["response"]["output"]
+            .as_array()
+            .unwrap();
+        let call_kind = if custom {
+            "custom_tool_call"
+        } else {
+            "function_call"
+        };
+        assert_eq!(
+            output
+                .iter()
+                .map(|item| item["type"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["message", call_kind, "message"]
+        );
+        assert_eq!(output[0]["content"][0]["text"], "A");
+        assert_eq!(output[1]["name"], name);
+        if custom {
+            assert_eq!(output[1]["input"], "echo ready");
+        } else {
+            assert_eq!(output[1]["arguments"], "{}");
+        }
+        assert_eq!(output[2]["content"][0]["text"], "B");
+        let added: Vec<_> = values
+            .iter()
+            .filter(|event| event["type"] == "response.output_item.added")
+            .map(|event| {
+                (
+                    event["output_index"].as_u64().unwrap(),
+                    event["item"]["type"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(added, [(0, "message"), (1, call_kind), (2, "message")]);
+        let event_position = |kind, index| {
+            values
+                .iter()
+                .position(|event| event["type"] == kind && event["output_index"] == index)
+                .unwrap()
+        };
+        assert!(
+            event_position("response.output_item.done", 0)
+                < event_position("response.output_item.added", 1)
+        );
+        assert!(
+            event_position("response.output_item.done", 1)
+                < event_position("response.output_item.added", 2)
+        );
+        for item in output {
+            let done: Vec<_> = values
+                .iter()
+                .filter(|event| {
+                    event["type"] == "response.output_item.done"
+                        && event["item"]["id"] == item["id"]
+                })
+                .collect();
+            assert_eq!(done.len(), 1);
+            assert_eq!(&done[0]["item"], item);
+        }
     }
 
     #[test]
@@ -4209,6 +4404,9 @@ mod tests {
         assert_eq!(
             event_types(&events),
             vec![
+                "response.output_text.done".to_string(),
+                "response.content_part.done".to_string(),
+                "response.output_item.done".to_string(),
                 "response.output_item.added".to_string(),
                 "response.function_call_arguments.delta".to_string(),
             ]

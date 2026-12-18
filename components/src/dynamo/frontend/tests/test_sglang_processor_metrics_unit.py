@@ -8,6 +8,7 @@ import builtins
 import importlib
 import sys
 import types
+from enum import IntFlag
 
 import pytest
 from _routed_engine_fakes import FakeRoutedEngine
@@ -21,6 +22,15 @@ pytestmark = [
 ]
 
 _MISSING = object()
+
+
+class _ModelType(IntFlag):
+    Empty = 0
+    Chat = 1
+    Completions = 2
+    Images = 4
+    Videos = 8
+    Audios = 16
 
 
 @pytest.fixture
@@ -172,6 +182,7 @@ def _load_processor_module(
 ):
     """Import a fresh processor against the selected SGLang module layout."""
     install_module, remove_module = module_stubs
+    model_type = getattr(sys.modules.get("dynamo.llm"), "ModelType", _ModelType)
     for name in (
         "sglang.srt.hf_transformers",
         "sglang.srt.utils.hf_transformers",
@@ -228,6 +239,7 @@ def _load_processor_module(
     _install_module(
         install_module,
         "dynamo.llm",
+        ModelType=model_type,
         ModelCardInstanceId=object,
         PythonAsyncEngine=object,
         RoutedEngine=object,

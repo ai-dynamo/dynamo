@@ -623,6 +623,7 @@ async fn anthropic_messages(
 
     tracing::trace!("Received Anthropic messages request: {:?}", &*request);
 
+    request.insert(dynamo_preprocessor::CLIENT_STREAMING_CONTEXT_KEY, streaming);
     let (mut orig_request, context) = request.into_parts();
     let model_for_resp = orig_request.model.clone();
 
@@ -733,6 +734,15 @@ async fn anthropic_messages(
         prompt_injected_reasoning,
         state.chat_template_defaults(),
     );
+    // Resolve the converted control in every template dialect before dispatch,
+    // as Chat and Responses do. Ergo reads `thinking`, while the Anthropic
+    // adapter supplies `enable_thinking`; both chat processors need the decision.
+    chat_request
+        .normalize_reasoning_template_args()
+        .map_err(|error| {
+            AnthropicHandlerError::validation(error.to_string())
+                .into_marked_response(&mut inflight_guard)
+        })?;
 
     let mut request = context.map(|_req| chat_request);
 

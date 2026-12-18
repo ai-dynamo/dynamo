@@ -26,6 +26,7 @@ from dynamo.common.configuration.groups.router_args import (
 from dynamo.common.configuration.groups.runtime_args import DynamoRuntimeArgGroup
 from dynamo.common.configuration.utils import split_served_model_names
 from dynamo.common.constants import DisaggregationMode
+from dynamo.common.ergo import declares_ergo
 from dynamo.common.model_fetch import fetch_model, needs_local_model_path
 from dynamo.common.snapshot.lifecycle import (
     configure_snapshot_capture_env,
@@ -36,6 +37,7 @@ from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.sglang._compat import (
     ConfigArgumentMerger,
     add_sglang_cli_compat,
+    get_sglang_model_config,
     kv_events_config_with_dynamo_format,
     resolved_server_args,
     sglang_default_mla_attention_backend,
@@ -139,17 +141,64 @@ class Config:
         else:
             return DisaggregationMode.AGGREGATED
 
-    def validate_dcp_attention_backend(self, server_args: Any) -> None:
-        """Check the resolved attention backend before serving or warmup."""
+    def validate_engine_server_args(self, server_args: Any) -> None:
+        """Re-run the launch checks a built engine's configuration can answer.
+
+        Call this on ``engine.server_args`` before the engine takes a request
+        of any kind, including a warmup one.
+        """
+        _validate_native_chat_protocol(server_args)
         _validate_dcp_attention_backend(
             server_args, backend_from_cli=self.attention_backend_from_cli
         )
 
     def use_resolved_server_args(self, server_args: Any) -> Any:
         """Switch post-runtime Dynamo code to SGLang's resolved configuration."""
-        self.validate_dcp_attention_backend(server_args)
+        self.validate_engine_server_args(server_args)
         self.server_args = resolved_server_args(server_args)
         return self.server_args
+
+
+def _validate_native_chat_protocol(server_args: Any) -> None:
+    """Check tokenizer and parser overrides together at launch and engine setup."""
+    resolved = resolved_server_args(server_args)
+    skip_tokenizer = getattr(resolved, "skip_tokenizer_init", False)
+    # SGLang resolves auto before we check the native parser contract.
+    incompatible = {
+        flag: parser
+        for flag in ("reasoning_parser", "tool_call_parser")
+        if (parser := getattr(resolved, flag, None)) not in (None, "ergo")
+    }
+    if not skip_tokenizer and not incompatible:
+        return
+
+    tokenizer_path = getattr(resolved, "tokenizer_path", None) or getattr(
+        resolved, "model_path", None
+    )
+    if not declares_ergo(
+        get_sglang_model_config(server_args).hf_config, tokenizer_path
+    ):
+        return
+
+    if skip_tokenizer:
+        raise ValueError(
+            "--skip-tokenizer-init is not supported for Ergo workers. Keep the "
+            "SGLang worker tokenizer initialized for tool grammars, strict thinking, "
+            "and the interaction-close stop token, including when the Dynamo "
+            "frontend sends prompt token IDs. This applies to aggregated, prefill, "
+            "and decode workers."
+        )
+
+    if incompatible:
+        flags = ", ".join(
+            f"--{flag.replace('_', '-')} {parser}"
+            for flag, parser in incompatible.items()
+        )
+        raise ValueError(
+            f"Ergo requires the native ergo reasoning and tool parsers; got {flags}. "
+            "Leave both flags unset for SGLang's model defaults or select ergo. "
+            "The native reasoning parser gates tool grammars on the CONTROL close ID."
+        )
 
 
 def _diffusion_generator_kwargs(server_args: Any) -> dict[str, Any]:
@@ -944,8 +993,9 @@ async def parse_args(args: list[str]) -> Config:
         )
 
     backend_from_cli = _attention_backend_from_cli(parsed_args)
-    # FPM workers run this model lookup after SGLang normalizes --quantization unquant.
+    # FPM workers run these model lookups after plugins, GMS and SGLang resolution.
     if not parsed_args.enable_forward_pass_metrics:
+        _validate_native_chat_protocol(server_args)
         _validate_dcp_attention_backend(server_args, backend_from_cli=backend_from_cli)
 
     if dynamo_config.use_sglang_tokenizer:

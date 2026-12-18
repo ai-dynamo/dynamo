@@ -322,6 +322,22 @@ mod tests {
     }
 
     #[test]
+    fn ergo_requires_the_token_native_v2_path() {
+        for (tool, reasoning) in [
+            (Some("ergo"), Some("ergo")),
+            (Some("ergo"), None),
+            (None, Some("ergo")),
+        ] {
+            for version in [ParserVersion::Auto, ParserVersion::V2] {
+                assert!(validate_parser_version_for_mode(version, tool, reasoning).is_ok());
+            }
+            let error = validate_parser_version_for_mode(ParserVersion::V1, tool, reasoning)
+                .expect_err("CONTROL tokens cannot use the text-only v1 parser");
+            assert!(error.to_string().contains("no compatible v1 parser"));
+        }
+    }
+
+    #[test]
     fn parser_validation_preserves_supported_split_and_unified_configurations() {
         for version in [ParserVersion::Auto, ParserVersion::V1] {
             for (tool, reasoning) in [

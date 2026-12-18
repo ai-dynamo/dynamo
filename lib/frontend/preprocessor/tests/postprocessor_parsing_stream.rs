@@ -512,6 +512,7 @@ fn mock_content_chunk(content: &str) -> NvCreateChatCompletionStreamResponse {
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        token_parsed_choices: Default::default(),
     }
 }
 
@@ -560,6 +561,7 @@ fn mock_multi_choice_content_chunk(
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        token_parsed_choices: Default::default(),
     }
 }
 
@@ -605,6 +607,7 @@ fn mock_reasoning_only_chunk(reasoning: &str) -> NvCreateChatCompletionStreamRes
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        token_parsed_choices: Default::default(),
     }
 }
 
@@ -645,6 +648,7 @@ fn mock_final_chunk() -> NvCreateChatCompletionStreamResponse {
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        token_parsed_choices: Default::default(),
     }
 }
 
@@ -677,6 +681,7 @@ fn mock_usage_only_chunk() -> NvCreateChatCompletionStreamResponse {
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        token_parsed_choices: Default::default(),
     }
 }
 
@@ -722,6 +727,7 @@ fn mock_multi_choice_final_chunk(indices: &[u32]) -> NvCreateChatCompletionStrea
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        token_parsed_choices: Default::default(),
     }
 }
 
@@ -6903,6 +6909,160 @@ fn kimi_native_calls(
         }
     }
     calls
+}
+
+#[tokio::test]
+async fn kimi_k3_completed_retry_survives_single_tool_responses_sse_at_every_split() {
+    use axum::response::{IntoResponse, Sse};
+    use dynamo_frontend_protocols::openai::responses::{
+        ResponseParams, chat_completion_to_response, stream_converter::ResponseStreamConverter,
+    };
+
+    if test_utils::run_isolated(
+        concat!(
+            module_path!(),
+            "::kimi_k3_completed_retry_survives_single_tool_responses_sse_at_every_split"
+        ),
+        &[
+            (env_llm::DYN_PARSER_VERSION, "2"),
+            (env_llm::DYN_KIMI_K3_TOOL_CALL_STREAMING, "false"),
+        ],
+    ) {
+        return;
+    }
+    let preprocessor = build_preprocessor(Some("kimi_k3"), Some("kimi_k3"));
+    let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "test", "messages": [{"role": "user", "content": "run the command"}],
+        "stream": true, "parallel_tool_calls": false,
+        "tools": [{"type": "function", "function": {
+            "name": "bash", "parameters": {"type": "object", "properties": {
+                "command": {"type": "string"}
+            }}
+        }}]
+    }))
+    .unwrap();
+    let raw = concat!(
+        "<|open|>response<|sep|>Start text<|close|>response<|sep|>",
+        "<|open|>tools<|sep|><|open|>call tool=\"bash\" index=\"0\"<|sep|>",
+        "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo first",
+        "<|close|>response<|sep|><|open|>tools<|sep|>",
+        "<|open|>call tool=\"bash\" index=\"1\"<|sep|>",
+        "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo retry",
+        "<|close|>argument<|sep|><|close|>call<|sep|>",
+        "<|close|>tools<|sep|><|close|>message<|sep|>",
+    );
+    // Every internal byte boundary is a valid UTF-8 split for this ASCII fixture.
+    // This includes the call-abandonment/retry boundaries that exposed index 1.
+    assert_eq!(raw.len() - 1, 412);
+    let params = ResponseParams {
+        parallel_tool_calls: Some(false),
+        ..Default::default()
+    };
+    for split in 1..raw.len() {
+        let parsed = preprocessor
+            .postprocessor_parsing_stream(
+                stream::iter([
+                    kimi_native_chunk(&raw[..split], None),
+                    kimi_native_chunk(&raw[split..], Some("stop")),
+                ]),
+                &request,
+                false,
+                false,
+            )
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            parsed.iter().all(|chunk| chunk.data.is_some()),
+            "split {split}"
+        );
+        let calls = kimi_native_calls(&parsed);
+        assert_eq!(calls.len(), 1, "split {split}");
+        let call = calls
+            .get(&0)
+            .expect("the first completed call must use public index 0");
+        assert_eq!(call.name.as_deref(), Some("bash"), "split {split}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&call.arguments).unwrap(),
+            serde_json::json!({"command": "echo retry"}),
+            "split {split}"
+        );
+
+        let mut converter = ResponseStreamConverter::new("test".into(), params.clone());
+        let mut events = converter.emit_start_events();
+        for chunk in parsed.iter().filter_map(|chunk| chunk.data.as_ref()) {
+            events.extend(converter.process_chunk(chunk));
+        }
+        events.extend(converter.emit_end_events());
+        let body = Sse::new(stream::iter(events)).into_response().into_body();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let wire = std::str::from_utf8(&bytes).unwrap();
+        let payloads: Vec<Value> = wire
+            .split("\n\n")
+            .filter_map(|frame| frame.lines().find_map(|line| line.strip_prefix("data: ")))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        let completed_calls: Vec<_> = payloads
+            .iter()
+            .filter(|payload| {
+                payload["type"] == "response.output_item.done"
+                    && payload["item"]["type"] == "function_call"
+            })
+            .map(|payload| &payload["item"])
+            .collect();
+        assert_eq!(completed_calls.len(), 1, "SSE split {split}: {wire}");
+        assert_eq!(completed_calls[0]["name"], "bash", "split {split}");
+        assert_eq!(
+            serde_json::from_str::<Value>(completed_calls[0]["arguments"].as_str().unwrap())
+                .unwrap(),
+            serde_json::json!({"command": "echo retry"}),
+            "SSE split {split}"
+        );
+        let completed = payloads
+            .iter()
+            .find(|payload| payload["type"] == "response.completed")
+            .expect("Responses SSE must complete");
+        let streamed_calls: Vec<_> = completed["response"]["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "function_call")
+            .collect();
+        assert_eq!(streamed_calls, completed_calls, "split {split}");
+        assert!(
+            !wire.contains("echo first"),
+            "abandoned call leaked at split {split}"
+        );
+
+        let unary = NvCreateChatCompletionResponse::from_annotated_stream(
+            stream::iter(parsed),
+            ParsingOptions::new(Some("kimi_k3".into()), Some("kimi_k3".into())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            unary.inner.choices[0].finish_reason,
+            Some(FinishReason::ToolCalls)
+        );
+        let unary_response = chat_completion_to_response(unary, &params, None).unwrap();
+        let unary_json = serde_json::to_value(unary_response).unwrap();
+        let unary_calls: Vec<_> = unary_json["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "function_call")
+            .collect();
+        assert_eq!(unary_calls.len(), 1, "unary split {split}");
+        // Response item IDs belong to each conversion; the backend call ID and
+        // completed tool payload must agree across unary and streaming APIs.
+        for field in ["call_id", "name", "arguments", "status"] {
+            assert_eq!(
+                unary_calls[0][field], streamed_calls[0][field],
+                "unary/SSE {field} split {split}"
+            );
+        }
+    }
 }
 
 // This asserts the serving adapter's pre-close progress and transport evidence;

@@ -55,6 +55,7 @@ fn create_mock_response_chunk(
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        token_parsed_choices: Default::default(),
     };
 
     Annotated {
