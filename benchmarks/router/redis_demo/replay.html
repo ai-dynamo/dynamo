@@ -15,8 +15,11 @@
   svg{display:block;width:100%;height:100%}
   #slide{cursor:pointer}
   #player:not([hidden]){position:absolute;top:79.1%;left:4.55%;right:4.55%;display:flex;align-items:center;gap:1.4cqw;color:var(--muted);font-size:1.38cqw;font-weight:550}
-  #pair[hidden]{display:none}
-  #pair[aria-pressed=true]{color:var(--amber);border-color:var(--amber)}
+  #views{display:flex;gap:.25cqw;background:#0a1422;padding:.22cqw;border-radius:.8cqw;border:1px solid #33465c}
+  #views button{height:2.8cqw;background:none;border-color:transparent;color:var(--muted)}
+  #views button[hidden]{display:none}
+  #views button[aria-pressed=true]{background:#1c3940;color:var(--mint);border-color:#38796b}
+  #speed{white-space:nowrap}
   #play{width:8.1cqw;color:var(--mint)}
   #seek{flex:1;min-width:0;accent-color:var(--mint);cursor:pointer}
   #time{font-variant-numeric:tabular-nums;color:var(--paper);width:8cqw;text-align:right}
@@ -50,8 +53,12 @@
   </svg>
   <div id="player" hidden>
     <button id="play" title="Play or pause the replay (P)">▶ Play</button>
-    <button id="pair" aria-pressed="false">Show pair</button>
-    <span>4× replay</span>
+    <div id="views" role="group" aria-label="Replay view">
+      <button id="all" aria-pressed="true">Full replay</button>
+      <button id="pair" aria-pressed="false">Show pair</button>
+      <button id="imbalance" aria-pressed="false">Queue imbalance</button>
+    </div>
+    <span id="speed">4× replay</span>
     <input type="range" id="seek" min="0" step=".01" value="0" aria-label="Seconds into the measured workload">
     <span id="time"></span>
   </div>
@@ -157,7 +164,7 @@ function results(){
     metric(813,"p95 ITL","Average time between tokens per request",data.itl,2);
 }
 function fairness(){
-  const {counts,p95_ms,example}=data.fairness;
+  const {counts,p95_ms}=data.fairness;
   const maximum=Math.max(1,...p95_ms.flat()), total=counts.reduce((sum,n)=>sum+n,0);
   let out=setup()+label(74,209,"Standard requests · p95 time to first token",36,white,650)+
     label(1526,206,fmt(total)+" requests  ·  Sessions pinned to frontends",22,dim,550,"end");
@@ -179,17 +186,17 @@ function fairness(){
         label(x+685,y+9,(t/1000).toFixed(2)+" s",27,white,650,"end");
     }
   }
-  if(example){
-    const {short_fe:short,long_fe:long,depth,age_us,offset_us}=example;
-    out+=box(73,651,1454,119,"#112237","#304961",17)+
-      label(101,698,"LOCAL",18,blue,680)+label(100,739,clock(offset_us),31,white,680)+
-      path("M236 675v72","#39536b",2)+
-      label(264,698,"FE "+(short+1)+" booked its only request while FE "+(long+1)+" had "+fmt(depth)+" waiting.",30,white,650)+
-      label(264,739,"FE "+(long+1)+"’s oldest request fit and had waited "+(age_us/second).toFixed(1)+" s. The longer queue got no extra priority.",24,dim,520);
-  }else{
-    out+=label(800,717,"A longer local queue gets no extra priority over a shorter one.",28,white,540,"middle");
-  }
-  return out;
+  const [local,shared]=data.standard_ttft;
+  const change=local?Math.round(100*(shared/local-1)):null;
+  const delta=change==null?"—":change===0?"No change":Math.abs(change)+"% "+(change<0?"lower":"higher");
+  return out+box(73,651,1454,119,"#112237","#304961",17)+
+    label(105,702,"Overall p95 TTFT",30,white,650)+
+    label(105,739,"All standard requests",22,dim,510)+
+    label(622,722,(local/1000).toFixed(2)+" s",40,"#ffaa92",650,"middle")+
+    path("M767 707h66m-13 -12 13 12 -13 12",dim,4)+
+    label(980,722,(shared/1000).toFixed(2)+" s",40,mint,650,"middle")+
+    path("M1151 676v70","#39536b",2)+
+    label(1339,722,delta,40,change<0?mint:white,670,"middle");
 }
 function kvPanel(i,x){
   const {peaks,limit,over,case:pair}=data.kv;
@@ -284,38 +291,56 @@ function waitChart(i,x){
 }
 function panel(i,x){
   const accent=i?mint:"#ffaa92", [vip,standard]=data.pairs[i];
-  const headline=focusPair?(i?"VIP first":"Standard first"):(data.wait_p95[i]/1000).toFixed(2)+" s";
-  const detail=focusPair?"VIP wait  "+Math.round((vip.booked-vip.submitted)/1000)+" ms":"p95 VIP wait for a worker";
+  const snapshot=view==="imbalance", pair=view==="pair";
+  const [recent,older]=data.standard_pairs[i];
+  const earlierFirst=snapshot&&older.booked<recent.booked;
+  const headline=snapshot?"FE "+((earlierFirst?older:recent).fe+1)+" first":pair?(i?"VIP first":"Standard first"):(data.wait_p95[i]/1000).toFixed(2)+" s";
+  const detail=snapshot?"FE "+(older.fe+1)+" wait  "+((older.booked-older.submitted)/second).toFixed(1)+" s":pair?"VIP wait  "+Math.round((vip.booked-vip.submitted)/1000)+" ms":"p95 VIP wait for a worker";
   let out=box(x,227,715,458,"url(#panel)","#304763")+
     label(x+25,268,i?"Redis":"Replica sync",34,white,670)+
     label(x+26,298,i?"One shared queue":"Four local queues",22,accent,600)+
-    label(x+690,268,headline,focusPair?33:40,focusPair?(i?gold:blue):accent,680,"end")+
+    label(x+690,268,headline,view==="all"?40:33,pair?(i?gold:blue):accent,680,"end")+
     label(x+690,298,detail,20,dim,540,"end")+
     path("M"+(x+24)+" 312h667","#344961",1.5)+
     label(x+26,338,"FRONTENDS",16,dim,650)+
     label(x+562,338,data.workers+" WORKERS",16,dim,650,"middle");
   for(let j=0;j<data.frontends;j++){
     const y=lanes(j);
-    const color=focusPair&&j===vip.fe?gold:focusPair&&j===standard.fe?blue:null;
+    const color=snapshot?(j===recent.fe?blue:j===older.fe?mint:null):pair&&j===vip.fe?gold:pair&&j===standard.fe?blue:null;
     out+=box(x+25,y-20,80,40,color?color+"1a":"#1c344e",color||"#405879",10)+
       label(x+65,y+7,"FE "+(j+1),21,color||white,620,"middle")+
       path("M"+(x+105)+" "+y+"h"+(i?27:10),"#55738f",2);
-    if(i)out+=icon(x+132,y,j===vip.fe&&focusPair,color?8:4);
+    if(i)out+=snapshot&&color?box(x+126,y-6,12,12,color,"none",6):icon(x+132,y,j===vip.fe&&pair,color?8:4);
   }
   if(i)out+=path("M"+(x+132)+" 369v162m0 -81h22","#7096a9",2)+
     box(x+154,365,166,170,"url(#redis)","#3c8577",14)+
     label(x+237,397,"REDIS",20,mint,700,"middle")+
     label(x+170,429,"VIP",21,gold,600)+label(x+165,512,"Standard",18,blue,560);
-  return out+waitChart(i,x)+'<g id="activity'+i+'"></g><g id="flow'+i+'"></g>';
+  if(snapshot){
+    const a="FE "+(recent.fe+1), b="FE "+(older.fe+1);
+    const title=i?(earlierFirst?b+"’s older request went first.":a+"’s newer request went first."):
+        a+" booked its only request.";
+    const detail=i?(older.booked<recent.submitted?b+" got a worker before "+a+"’s request arrived.":"Both frontends used the same queue."):
+        b+" had "+fmt(imbalance.depth)+" waiting. Its oldest also fit.";
+    out+=path("M"+(x+23)+" 559h669","#344961",1.5)+
+      label(x+26,605,title,28,i?mint:white,650)+label(x+26,648,detail,23,dim,510);
+  }else out+=waitChart(i,x);
+  return out+'<g id="activity'+i+'"></g><g id="flow'+i+'"></g>';
 }
 function replay(){
+  if(view==="imbalance"){
+    return setup()+label(73,202,"A longer local queue gets no extra priority.",36,white,660)+
+      label(1526,201,"Same two standard requests  ·  Sessions pinned to frontends",20,dim,520,"end")+
+      panel(0,73)+panel(1,812);
+  }
+  const pair=view==="pair";
   const [a,b]=data.wait_p95, delta=a?Math.round((a-b)/a*100):0;
-  const title=focusPair?"Which request got a worker first?":
+  const title=pair?"Which request got a worker first?":
     delta>0?"Redis cut p95 VIP wait by "+delta+"%":"How long did VIPs wait for a worker?";
-  const key=focusPair?"Same two requests":"All "+fmt(data.vip_count)+" VIPs";
+  const key=pair?"Same two requests":"All "+fmt(data.vip_count)+" VIPs";
   return setup()+label(73,202,title,37,white,660)+
-    icon(939,194,true,11)+label(961,201,focusPair?"VIP · FE "+(data.local.vip_fe+1):"VIP",21,gold,620)+
-    icon(1107,194,false,11)+label(1126,201,focusPair?"Standard · FE "+(data.local.standard_fe+1):"Standard",21,blue,620)+
+    icon(939,194,true,11)+label(961,201,pair?"VIP · FE "+(data.local.vip_fe+1):"VIP",21,gold,620)+
+    icon(1107,194,false,11)+label(1126,201,pair?"Standard · FE "+(data.local.standard_fe+1):"Standard",21,blue,620)+
     label(1526,201,key,21,dim,530,"end")+
     panel(0,73)+panel(1,812);
 }
@@ -334,7 +359,8 @@ function activity(i,x,t){
        label(x+309,512,fmt(waiting-urgent),19,white,640,"end");
   }else{
     for(const [j,[normal,vip]] of waits.entries()){
-      s+=queue(lanes(j),x+115,normal,vip)+label(x+304,lanes(j)+8,fmt(normal+vip),22,white,620,"end");
+      const color=view==="imbalance"&&j===imbalance.long_fe?mint:white;
+      s+=queue(lanes(j),x+115,normal,vip)+label(x+304,lanes(j)+8,fmt(normal+vip),22,color,620,"end");
     }
   }
   for(const [w,[normal,vip]] of active.entries()){
@@ -348,8 +374,11 @@ function activity(i,x,t){
   $("activity"+i).innerHTML=s;
 }
 function flow(i,x,t){
-  if(focusPair){
-    const winner=data.pairs[i][i?0:1];
+  if(view!=="all"){
+    // Redis may have finished the older request before this snapshot.
+    // Draw only the local decision that triggered the imbalance example.
+    if(view==="imbalance"&&i)return;
+    const winner=view==="imbalance"?data.standard_pairs[0][0]:data.pairs[i][i?0:1];
     const color=i?gold:blue, y=i?450:lanes(winner.fe), target=lanes(Math.floor(winner.worker/columns));
     const d="M"+(x+316)+" "+y+"C"+(x+382)+" "+y+" "+(x+374)+" "+target+" "+(x+431)+" "+target;
     $("flow"+i).innerHTML=path(d,color,4)+icon(x+431,target,i===1,8)+
@@ -373,29 +402,34 @@ function flow(i,x,t){
 // has a booking in each run. Disable this view if the intervals do not overlap.
 const [[lv,ls],[rv,rs]]=data.pairs;
 const instant=Math.max(ls.booked,rv.booked);
-let focusPair=false;
+let view="all";
+const imbalance=data.fairness?.example;
 $("pair").hidden=!sameBoth||instant>=Math.min(lv.booked,rs.booked,duration);
-function selectPair(on){
-  focusPair=on;
-  $("pair").textContent=on?"Full replay":"Show pair";
-  $("pair").setAttribute("aria-pressed",String(on));
+$("imbalance").hidden=!imbalance;
+function selectView(name){
+  view=name;
+  for(const button of $("views").children)button.setAttribute("aria-pressed",String(button.id===view));
+  $("speed").textContent=view==="all"?"4× replay":"Paused";
   $("content").innerHTML=replay();
   painted=-Infinity;
 }
-$("pair").onclick=()=>{
-  play(false);
-  selectPair(!focusPair);
-  cursor=focusPair?instant:0;
-  paint();
-  if(!focusPair)play(true);
-};
+for(const button of $("views").children){
+  button.onclick=()=>{
+    play(false);
+    selectView(view===button.id?"all":button.id);
+    // Include the request leaving the short queue. Counts are immediately before booking.
+    cursor=view==="imbalance"?imbalance.offset_us-1:view==="pair"?instant:0;
+    paint();
+    if(view==="all")play(true);
+  };
+}
 let current=0, frame=0, cursor=0, last=0, painted=-Infinity;
 function clock(t){const sec=Math.floor(t/second);return Math.floor(sec/60)+":"+String(sec%60).padStart(2,"0")}
 function paint(){
   for(const [i,x] of [73,812].entries()){
     if(Math.abs(cursor-painted)>=second/4)activity(i,x,cursor);
     flow(i,x,cursor);
-    $("marker"+i).setAttribute("transform","translate("+axisX(x,cursor)+" 0)");
+    $("marker"+i)?.setAttribute("transform","translate("+axisX(x,cursor)+" 0)");
   }
   if(Math.abs(cursor-painted)>=second/4)painted=cursor;
   $("time").textContent=clock(cursor)+" / "+clock(duration);
@@ -412,7 +446,7 @@ function play(on){
   frame=0;
   $("play").textContent=on?"Ⅱ  Pause":"▶  Play";
   if(on){
-    if(focusPair)selectPair(false);
+    if(view!=="all")selectView("all");
     if(cursor>=duration)cursor=0;
     last=performance.now();
     frame=requestAnimationFrame(tick);
@@ -422,7 +456,7 @@ $("play").onclick=()=>play(!frame);
 $("seek").max=data.seconds;
 $("seek").oninput=()=>{
   play(false);
-  if(focusPair)selectPair(false);
+  if(view!=="all")selectView("all");
   cursor=Number($("seek").value)*second;
   painted=-Infinity;
   paint();
@@ -448,7 +482,7 @@ function show(n){
   $("player").hidden=current!==2;
   $("slide").setAttribute("aria-live",current===2?"off":"polite");
   if(current===2){
-    selectPair(false);
+    selectView("all");
     cursor=0;
     painted=-Infinity;
     paint();

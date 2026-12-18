@@ -56,15 +56,17 @@ Open the generated show/index.html offline. Advance with a click, Space or the r
 
 The two charts use the same axes. Each gold line shows one measured VIP. The horizontal position gives its arrival time. The height gives the wait from frontend submission to a worker booking, including the first network hop to Redis. The charts and p95 values include the full wait for requests booked during drain. The moving marker shows the replay time.
 
-Select **Show pair** to pause at the first moment when each deployment has booked one of the highlighted requests. The line on each panel shows which request went first. This control appears only if the same two requests changed order and the recordings share such a moment. **Full replay** restarts playback.
+Select **Show pair** to pause at the first moment when each deployment has booked one of the highlighted requests. The line on each panel shows which request went first. This control appears only if the same two requests changed order and the recordings share such a moment. Select **Queue imbalance** to freeze the counters immediately before FE 1 books its only request in the local run. FE 2 has 1,469 standard requests waiting. The arrow shows the next local booking. At the same elapsed time in the Redis run, the older FE 2 request had already finished. The wait labels give the full time from submission to booking for that request. The control appears only when the validator finds a qualifying example.
+
+**Full replay** restarts playback. **Play** resumes from the current time. You can also drag the slider to leave either snapshot.
 
 ## Frontend fairness
 
 We pinned each AgentX session tree to the same frontend in both deployments. A burst from a single session could therefore build up on one frontend. Workers remained free to serve any frontend. In the local scheduler, a longer queue has no priority over a shorter queue on another frontend. The shared queue orders requests across all four frontends. It does not allocate a fixed share to each frontend.
 
-The bars use one scale for p95 time to first token across standard requests. The ratio divides the slowest frontend's p95 by the fastest. In this recording, FE 2 and FE 4 improved while FE 1 and FE 3 slowed down. Redis also uses a 16-request lookahead for backfill, so the comparison cannot isolate the effect of shared order alone.
+The bars use one scale for p95 time to first token across standard requests. The ratio divides the slowest frontend's p95 by the fastest. The overall p95 uses all standard requests pooled across frontends. In this recording, FE 2 and FE 4 improved while FE 1 and FE 3 slowed down. Redis also uses a 16-request lookahead for backfill, so the comparison cannot isolate the effect of shared order alone.
 
-The example is the first local booking from a queue of one standard request while another frontend had at least 1,000 standard requests waiting and no VIPs. Both the booked request and the older request at the head of the other queue must fit separately on the selected worker. We checked this against reconstructed active reservations. Each frontend could have seen a different state because of the replication delay.
+The **Queue imbalance** example is the first local booking from a queue of one standard request while another frontend had at least 1,000 standard requests waiting and no VIPs. Both the booked request and the older request at the head of the other queue must fit separately on the selected worker. We checked this against reconstructed active reservations. Each frontend could have seen a different state because of the replication delay.
 
 ## KV overbooking
 

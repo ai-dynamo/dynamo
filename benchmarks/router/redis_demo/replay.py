@@ -780,7 +780,7 @@ def examples(before, after, validation, margin):
     )
 
 
-def playback(path, records, example):
+def playback(path, records, example, imbalance):
     """Keep the lead-in requests still waiting or running at time zero."""
     driver = json.loads((path / "driver.json").read_text())
     start = round(driver["start_ms"] * 1000)
@@ -810,19 +810,24 @@ def playback(path, records, example):
     workers = {w: i for i, w in enumerate(sorted({row[4] for row in rows}, key=int))}
     for row in rows:
         row[4] = workers[row[4]]
-    pair = []
-    for key in ("vip_id", "standard_id"):
-        record = records[example[key]]
+
+    def booking(request_id):
+        record = records[request_id]
         book = record["book"]
-        pair.append(
-            dict(
-                fe=book["fe"],
-                worker=workers[book["worker"]],
-                submitted=record["queue"]["ts_us"] - start,
-                booked=book["ts_us"] - start,
-            )
+        return dict(
+            fe=book["fe"],
+            worker=workers[book["worker"]],
+            submitted=record["queue"]["ts_us"] - start,
+            booked=book["ts_us"] - start,
         )
-    return dict(rows=sorted(rows), waits=sorted(vip_waits), pair=pair)
+
+    pair = [booking(example[key]) for key in ("vip_id", "standard_id")]
+    standard = (
+        [booking(imbalance[key]) for key in ("booked", "waiting")] if imbalance else []
+    )
+    return dict(
+        rows=sorted(rows), waits=sorted(vip_waits), pair=pair, standard=standard
+    )
 
 
 def kv_comparison(validation, before, after):
@@ -963,10 +968,23 @@ def main():
     details = markdown(report)
     (out / "report.md").write_text(details)
     print(details)
+    imbalance = report.get("fairness", {}).get("example")
     runs = [
-        playback(args.baseline, before, local),
-        playback(args.redis, after, global_queue),
+        playback(args.baseline, before, local, imbalance),
+        playback(args.redis, after, global_queue, imbalance),
     ]
+    if imbalance:
+        short, long = runs[0]["standard"]
+        t = short["booked"]
+        depths = Counter(fe for q, b, _, fe, _, _ in runs[0]["rows"] if q < t <= b)
+        if (
+            t != imbalance["offset_us"]
+            or depths[short["fe"]] != 1
+            or depths[long["fe"]] != imbalance["depth"]
+            or long["booked"] <= t
+            or t - long["submitted"] != imbalance["age_us"]
+        ):
+            raise ValueError("The queue imbalance example does not match the recording")
     peak = 1
     for run, summary in zip(runs, (a, b), strict=True):
         rows = run["rows"]
@@ -1001,6 +1019,8 @@ def main():
         traffic=[run["rows"] for run in runs],
         waits=[run["waits"] for run in runs],
         pairs=[run["pair"] for run in runs],
+        standard_pairs=[run["standard"] for run in runs],
+        standard_ttft=[r["standard"]["ttft_ms"]["p95"] for r in (a, b)],
         wait_p95=[r["vip"]["queue_wait_ms"]["p95"] for r in (a, b)],
         peak=peak,
         kv=report["kv"],
