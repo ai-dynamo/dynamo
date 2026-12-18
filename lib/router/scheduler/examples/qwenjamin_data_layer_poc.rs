@@ -7,6 +7,15 @@
 //! routing policy reads them on BOTH the request path (`WorkerInputs::WORKER_METRICS` + lent
 //! `&PoolSnapshot`) and the background path (`PoolStateHandle::changed().await`), shifting live
 //! routing decisions immediately when a worker's metrics flip via gRPC `SetMetrics`.
+//!
+//! Use two dedicated QF workers with the `dynamo.metrics.v1.WorkerMetrics` service.
+//! This demo changes their synthetic metrics. The optional HTTP addresses enable chat probes.
+//!
+//! ```sh
+//! cargo run -p dynamo-scheduler --example qwenjamin_data_layer_poc -- \
+//!   --worker 1=http://127.0.0.1:50151,127.0.0.1:18101 \
+//!   --worker 2=http://127.0.0.1:50152,127.0.0.1:18102
+//! ```
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -107,7 +116,8 @@ async fn probe_chat_completion(addr: &str, prompt: &str) -> Result<String> {
     let req_body = serde_json::json!({
         "model": "Qwen/Qwen4-35B-A3B-FP8",
         "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": 24,
+        // The worker can spend the first tokens on reasoning before emitting a reply.
+        "max_tokens": 1024,
         "temperature": 0.0
     })
     .to_string();
@@ -134,11 +144,15 @@ async fn probe_chat_completion(addr: &str, prompt: &str) -> Result<String> {
     let parsed: serde_json::Value = serde_json::from_str(resp_body)?;
     let content = parsed["choices"][0]["message"]["content"]
         .as_str()
-        .or_else(|| parsed["choices"][0]["message"]["reasoning_content"].as_str())
-        .unwrap_or("<empty>")
-        .trim()
-        .to_string();
-    Ok(content)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .with_context(|| {
+            format!(
+                "empty chat reply from {addr} (finish_reason={})",
+                parsed["choices"][0]["finish_reason"]
+            )
+        })?;
+    Ok(content.to_owned())
 }
 
 fn parse_workers() -> Result<Vec<WorkerEndpoint>> {
