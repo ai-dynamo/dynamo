@@ -596,9 +596,9 @@ class _FakeNixlAgent:
             raise RuntimeError("mock transfer submission failure")
 
     def check_xfer_state(self, xfer_handle):
-        assert xfer_handle not in self.released_handles, (
-            f"Polled already-released handle {xfer_handle}"
-        )
+        assert (
+            xfer_handle not in self.released_handles
+        ), f"Polled already-released handle {xfer_handle}"
         return self.check_state_by_handle.get(xfer_handle, self.terminal_state)
 
     def release_xfer_handle(self, xfer_handle):
