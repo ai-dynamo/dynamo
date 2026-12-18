@@ -20,6 +20,7 @@ use dynamo_backend_common::{
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_runtime::discovery::{DiscoveryInstance, DiscoveryQuery, DiscoverySpec};
 use dynamo_runtime::distributed::DistributedConfig;
+use dynamo_runtime::error::RetryHint;
 use dynamo_runtime::traits::DistributedRuntimeProvider;
 use dynamo_runtime::{DistributedRuntime, Runtime};
 use futures::{Stream, StreamExt};
@@ -42,6 +43,7 @@ use pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams;
 #[derive(Clone, Default)]
 struct FakeVllm {
     sequence_outputs: Option<Vec<pb::SequenceOutput>>,
+    stream_error: Option<Status>,
     requests: Arc<Mutex<Vec<pb::GenerateRequest>>>,
     data_parallel_rank_metadata: Arc<Mutex<Vec<Option<String>>>>,
     loras: Arc<Mutex<Vec<pb::LoraAdapter>>>,
@@ -233,6 +235,7 @@ impl pb::inference_server::Inference for FakeVllm {
         let release_first_token = self.release_first_token.clone();
         let dropped = self.server_stream_dropped.clone();
         let sequence_outputs = self.sequence_outputs.clone();
+        let stream_error = self.stream_error.clone();
 
         let stream = async_stream::try_stream! {
             let _drop_signal = DropSignal(dropped);
@@ -296,6 +299,9 @@ impl pb::inference_server::Inference for FakeVllm {
                     json_to_struct_v14(handoff.clone(), "kv_transfer_params").expect("encode handoff")
                 });
                 yield sequence_response(true, wants_logprobs, kv);
+            }
+            if let Some(error) = stream_error {
+                Err(error)?;
             }
         };
         Ok(Response::new(Box::pin(stream)))
@@ -2709,6 +2715,49 @@ async fn prefill_decode_handoff_is_opaque_and_repeatable() {
         let mut expected = handoff.clone();
         expected["remote_port"] = json!("20097");
         assert_eq!(decoded, expected);
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_decode_failure_retries_only_before_tokens_with_remote_prefill() {
+    for (kv_params, emitted_token, expected_hint) in [
+        (
+            json!({"do_remote_prefill": true}),
+            false,
+            Some(RetryHint::UnclassifiedDecodeFailure),
+        ),
+        (json!({"do_remote_prefill": false}), false, None),
+        (json!({}), false, None),
+        (json!({"do_remote_prefill": true}), true, None),
+    ] {
+        let sequence_outputs = if emitted_token {
+            vec![sequence_response(false, false, None).outputs.unwrap()]
+        } else {
+            Vec::new()
+        };
+        let server = FakeServer::start(FakeVllm {
+            sequence_outputs: Some(sequence_outputs),
+            stream_error: Some(Status::internal("engine failed during generation")),
+            ..Default::default()
+        })
+        .await;
+        let decode = engine(
+            &server.endpoint,
+            DisaggregationMode::Decode,
+            1,
+            model_info(),
+        );
+        decode.start(1).await.expect("start decode");
+
+        let mut decode_request = request();
+        decode_request.prefill_result = Some(PrefillResult {
+            disaggregated_params: kv_params,
+            prompt_tokens_details: None,
+        });
+        let error = collect_result(&decode, decode_request)
+            .await
+            .expect_err("vLLM error should terminate the stream");
+        assert_eq!(error.retry_hint(), expected_hint);
     }
 }
 

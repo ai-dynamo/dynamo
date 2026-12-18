@@ -14,7 +14,7 @@ import pytest
 import torch
 
 from dynamo.common.constants import DisaggregationMode
-from dynamo.llm.exceptions import InvalidArgument
+from dynamo.llm.exceptions import InvalidArgument, KvTransferFailed
 from dynamo.sglang.protocol import (
     DisaggSglangMultimodalRequest,
     MultiModalGroup,
@@ -1106,3 +1106,59 @@ async def test_multimodal_decode_preserves_position_metadata_without_embeddings(
         assert "feature" not in item
         assert isinstance(item["hash"], int)
     assert image["hash"] != video["hash"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize(
+    ("is_decode", "status", "message", "migrates"),
+    [
+        (True, 500, "Decode transfer failed for request rank=0 rid=req", True),
+        (False, 500, "Decode transfer failed for request rank=0 rid=req", False),
+        (True, 400, "Decode transfer failed for request rank=0 rid=req", False),
+        (True, 500, "Grammar compiler failed internally", False),
+    ],
+)
+async def test_multimodal_transfer_abort_preserves_migration(
+    monkeypatch, is_decode, status, message, migrates
+):
+    async def engine_stream():
+        yield {
+            "output_ids": [],
+            "meta_info": {
+                "finish_reason": {
+                    "type": "abort",
+                    "status_code": status,
+                    "message": message,
+                }
+            },
+        }
+
+    def process_stream():
+        return worker_handler.StreamProcessor.process_sglang_stream(
+            engine_stream(), is_disaggregated_decode=is_decode
+        )
+
+    handler = MultimodalWorkerHandler.__new__(MultimodalWorkerHandler)
+    handler.serving_mode = (
+        DisaggregationMode.DECODE if is_decode else DisaggregationMode.AGGREGATED
+    )
+    monkeypatch.setattr(handler, "_validate_and_parse_request", lambda request: request)
+
+    async def generate(request, end_ttft, **kwargs):
+        async for output in process_stream():
+            yield output
+
+    monkeypatch.setattr(handler, "_generate_disaggregated", generate)
+    monkeypatch.setattr(handler, "_generate_aggregated", generate)
+    stream = handler.generate({}, _FakeContext("req"))
+
+    if migrates:
+        with pytest.raises(KvTransferFailed, match="Decode transfer failed"):
+            await anext(stream)
+    else:
+        output = json.loads(await anext(stream))
+        assert output["finish_reason"] == "cancelled"
+        assert output["finished"]
+    with pytest.raises(StopAsyncIteration):
+        await anext(stream)

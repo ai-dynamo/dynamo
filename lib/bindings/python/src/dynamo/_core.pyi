@@ -3525,6 +3525,23 @@ class Disconnected(DynamoException):
 
     ...
 
+class KvTransferFailed(Disconnected):
+    """A disaggregated decode worker could not load its prefill worker's KV cache.
+
+    The frontend migrates the request. Automatic routing avoids that prefill
+    worker on the retry; an explicit worker target remains authoritative.
+    """
+
+    ...
+
+class UnclassifiedDecodeFailure(Disconnected):
+    """Decode failed before output while loading remote KV was still possible.
+
+    Request migration keeps both workers eligible for the retry.
+    """
+
+    ...
+
 class ConnectionTimeout(DynamoException):
     """A connection or request timed out."""
 
