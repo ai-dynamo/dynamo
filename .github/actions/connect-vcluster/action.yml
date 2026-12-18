@@ -37,7 +37,6 @@ runs:
       env:
         VCLUSTER_NAME: ${{ inputs.vcluster_name }}
         NAMESPACE: ${{ inputs.vcluster_namespace }}
-        HAS_HOST_KUBECONFIG: ${{ inputs.host_kubeconfig_base64 != '' }}
       run: |
         echo "::group::Port-forward and generate vCluster kubeconfig"
         set -e
@@ -45,8 +44,7 @@ runs:
         # A runner in the vCluster's host cluster has a ServiceAccount token and no
         # Teleport kubeconfig; it reaches the vCluster Service directly.
         IN_CLUSTER=false
-        if [ "${HAS_HOST_KUBECONFIG}" != "true" ] \
-           && [ -s /var/run/secrets/kubernetes.io/serviceaccount/token ] \
+        if [ -s /var/run/secrets/kubernetes.io/serviceaccount/token ] \
            && [ ! -f /teleport/kubeconfig.yaml ]; then
           IN_CLUSTER=true
           VCLUSTER_SERVER="https://${VCLUSTER_NAME}.${NAMESPACE}.svc:443"

@@ -914,12 +914,11 @@ class InClusterEndpoint:
     """A Pod address reached directly from an in-cluster runner.
 
     Returned by ManagedDeployment.port_forward in place of a kr8s port-forward:
-    it has the same local_port, servers and stop(), and holds no stream.
+    it has the same local_port and stop(), and holds no stream.
     """
 
     host: str
     local_port: int
-    servers: list = field(default_factory=list)
 
     def stop(self) -> None:
         pass
@@ -1960,7 +1959,11 @@ class ManagedDeployment:
                     continue
                 endpoint = InClusterEndpoint(host=pod_ip, local_port=remote_port)
                 response = requests.head(f"{forward_base_url(endpoint)}/", timeout=5)
-            except Exception as e:
+            except (
+                requests.ConnectionError,
+                requests.Timeout,
+                *_KR8S_VCLUSTER_CONNECTION_ERRORS,
+            ) as e:
                 self._logger.warning(
                     "Connection test failed for pod %s (attempt %d/%d): %s",
                     pod.name,
@@ -1969,7 +1972,7 @@ class ManagedDeployment:
                     e,
                 )
                 continue
-            if response.status_code in (200, 404):  # 404 is acceptable
+            if response.status_code in (200, 404):
                 return endpoint
             self._logger.warning(
                 "Connection test for pod %s returned HTTP %s (attempt %d/%d)",

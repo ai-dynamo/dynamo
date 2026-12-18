@@ -540,7 +540,7 @@ async def test_gaie_deployment(
 
         try:
             gateway_url = forward_base_url(gateway_pf)
-            logger.info(f"Gateway endpoint: {gateway_url}")
+            logger.info("Gateway endpoint: %s", gateway_url)
 
             endpoint = deployment_spec.endpoint
             headers = {"Host": route_hostname}
