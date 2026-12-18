@@ -3,9 +3,11 @@
 
 mod crd;
 mod daemon;
+mod pods;
 mod utils;
 
 pub use crd::DynamoWorkerMetadata;
+pub use pods::{PodChanges, watch_ready_pods};
 // hash_pod_name/hash_container_name are used by C bindings and the Rust EPP
 // for pod- and container-level worker ID mapping.
 pub use utils::{hash_container_name, hash_pod_name};
