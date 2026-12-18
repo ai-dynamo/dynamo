@@ -223,7 +223,7 @@ class Endpoint:
 
     async def first_token_source(self, worker_type: WorkerType) -> Optional[FirstTokenSource]: ...
 
-    async def serve_endpoint(self, handler: RequestHandler, graceful_shutdown: bool = True, metrics_labels: Optional[List[Tuple[str, str]]] = None, health_check_payload: Optional[Dict[str, Any]] = None, *, track_response_completion: bool = False) -> None:
+    async def serve_endpoint(self, handler: RequestHandler, graceful_shutdown: bool = True, metrics_labels: Optional[List[Tuple[str, str]]] = None, health_check_payload: Optional[Dict[str, Any]] = None, *, track_response_completion: bool = False, health_check_on_completion_only: bool = False) -> None:
         """
         Serve an endpoint discoverable by all connected clients at
         `{{ namespace }}/components/{{ component_name }}/endpoints/{{ endpoint_name }}`
@@ -235,6 +235,8 @@ class Endpoint:
             health_check_payload: Optional dict containing the health check request payload
                                   that will be used to verify endpoint health
             track_response_completion: Keep requests in flight until the TCP writer exits
+            health_check_on_completion_only: Reset the health-check timer only when a live
+                                             request ends cleanly, not on each response
         """
         ...
 
