@@ -133,6 +133,9 @@ integers. Unknown `DYN_RELAY_*` names are not consumed by the launcher; check sp
 | `DYN_RELAY_PUBLICATION_DELAY_MS` | `1` | Publication coalescing delay in milliseconds. |
 | `DYN_RELAY_RECOVERY_ATTEMPT_TIMEOUT_MS` | `30000` | Timeout for a worker recovery attempt. |
 
+Each relay process allows up to 16 concurrent initial snapshot queries and 16 concurrent event-gap
+queries. All pools in that process share both limits.
+
 The capacity selected by `--expected-unique-blocks` must fit the CBI1 maximum of `16777216`
 buckets. The Rust producer rejects a larger derived CKF layout at startup.
 
