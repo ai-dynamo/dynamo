@@ -441,11 +441,10 @@ const INVALID_ARGUMENT_MESSAGE: &str =
     "Received multimodal data but multimodal processing is not enabled";
 
 /// Engine that yields a single `Backend(InvalidArgument)` error frame as the
-/// first stream event after `delay` — modeling a text-only model refusing
-/// multimodal input. A non-zero delay models a backend that fails only after
-/// the frontend's bounded peek window has elapsed.
+/// first stream event, modeling a text-only model refusing multimodal input.
 struct InvalidArgumentEngine {
     delay: std::time::Duration,
+    headers_received: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// Engine that rejects during request admission, before a response stream exists.
@@ -483,8 +482,13 @@ impl
         let (_request, context) = request.transfer(());
         let ctx = context.context();
         let delay = self.delay;
+        let headers_received = self.headers_received.clone();
         let stream = stream! {
-            tokio::time::sleep(delay).await;
+            if let Some(headers_received) = headers_received {
+                headers_received.notified().await;
+            } else {
+                tokio::time::sleep(delay).await;
+            }
             yield invalid_argument_error_frame();
         };
         Ok(ResponseStream::new(Box::pin(stream), ctx))
@@ -506,8 +510,13 @@ impl
         let (_request, context) = request.transfer(());
         let ctx = context.context();
         let delay = self.delay;
+        let headers_received = self.headers_received.clone();
         let stream = stream! {
-            tokio::time::sleep(delay).await;
+            if let Some(headers_received) = headers_received {
+                headers_received.notified().await;
+            } else {
+                tokio::time::sleep(delay).await;
+            }
             yield invalid_argument_error_frame();
         };
         Ok(ResponseStream::new(Box::pin(stream), ctx))
@@ -2055,6 +2064,7 @@ async fn test_streaming_responses_returns_4xx_on_backend_invalid_argument() {
             card.mdcsum(),
             Arc::new(InvalidArgumentEngine {
                 delay: std::time::Duration::ZERO,
+                headers_received: None,
             }),
         )
         .unwrap();
@@ -2097,14 +2107,7 @@ async fn test_streaming_responses_returns_4xx_on_backend_invalid_argument() {
 
 const DELAYED_ERROR_MODEL: &str = "delayed-error-model";
 
-/// Delay before `InvalidArgumentEngine` emits its error frame in the tests
-/// below: longer than any bounded peek window they configure, shorter than
-/// the request timeouts.
-///
-/// The margin over the 20 ms window is deliberately wide. `check_for_backend_error`
-/// selects on the window and the stream without bias, so a scheduler stall
-/// longer than the gap would leave both arms ready at once and let the error
-/// win a window that should already have elapsed.
+/// Delay for checks that wait for the backend error before sending headers.
 const BACKEND_ERROR_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
 
 async fn post_streaming_with_check(
@@ -2128,8 +2131,13 @@ async fn post_streaming_with_check(
     wait_for_service_ready(port).await;
 
     let card = ModelDeploymentCard::with_name_only(DELAYED_ERROR_MODEL);
+    // A short peek must finish before the error, regardless of runner stalls.
+    let headers_received = (path == "/v1/chat/completions"
+        && matches!(check, BackendErrorCheck::Bounded(window) if window < BACKEND_ERROR_DELAY))
+    .then(|| Arc::new(tokio::sync::Notify::new()));
     let engine = Arc::new(InvalidArgumentEngine {
         delay: BACKEND_ERROR_DELAY,
+        headers_received: headers_received.clone(),
     });
     state
         .manager()
@@ -2154,6 +2162,9 @@ async fn post_streaming_with_check(
     .expect("response headers did not arrive")
     .expect("request failed");
     let status = response.status();
+    if let Some(headers_received) = headers_received {
+        headers_received.notify_one();
+    }
     let text = timeout(std::time::Duration::from_secs(5), response.text())
         .await
         .expect("response body did not finish")
@@ -2264,12 +2275,10 @@ async fn test_streaming_chat_delayed_backend_error_status_follows_check() {
             post_streaming_with_check(check, "/v1/chat/completions", delayed_error_chat_body())
                 .await;
         assert_eq!(status, expected, "{check:?}: body: {text}");
-        if expected == StatusCode::BAD_REQUEST {
-            assert!(
-                text.contains(INVALID_ARGUMENT_MESSAGE),
-                "{check:?}: expected typed backend error message; got: {text}"
-            );
-        }
+        assert!(
+            text.contains(INVALID_ARGUMENT_MESSAGE),
+            "{check:?}: expected typed backend error message; got: {text}"
+        );
     }
 }
 
