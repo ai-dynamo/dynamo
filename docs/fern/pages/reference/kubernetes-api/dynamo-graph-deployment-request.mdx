@@ -194,7 +194,7 @@ spec:
               spec:
                 containers:
                   - name: main
-                    image: registry.example/runtime:1.7.0
+                    image: registry.example/runtime:1.8.0
 ```
 
 The override is frozen into the immutable Run spec and applied atomically: if a target
@@ -281,7 +281,7 @@ spec: # Immutable, opaque DGD spec; preserved even when validation fails.
         spec:
           containers:
             - name: main
-              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
     - name: worker
       type: worker
       replicas: 1
@@ -289,7 +289,7 @@ spec: # Immutable, opaque DGD spec; preserved even when validation fails.
         spec:
           containers:
             - name: main
-              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
               args: [--model, Qwen/Qwen3-0.6B]
 status:
   parameters: # Original resolved simulation inputs.

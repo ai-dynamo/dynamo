@@ -628,6 +628,8 @@ def build_sampling_params(
     model_max_len: int | None = None,
 ) -> dict[str, Any]:
     sampling_options = request.get("sampling_options", {}) or {}
+    if sampling_options.get("watermarking") is not None:
+        raise InvalidArgument("TokenSpeed does not support watermarking overrides")
     stop_conditions = request.get("stop_conditions", {}) or {}
 
     params: dict[str, Any] = {}
