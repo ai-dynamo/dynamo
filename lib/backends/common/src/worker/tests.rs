@@ -128,19 +128,19 @@ impl RawEngine for ValidationRawMock {
     }
 }
 
-/// Minimal `ActionEngine` for validation tests — never started/served.
-struct ValidationActionMock;
+/// Minimal `FrameEngine` for validation tests — never started/served.
+struct ValidationFrameMock;
 
 #[async_trait]
-impl ActionEngine for ValidationActionMock {
+impl FrameEngine for ValidationFrameMock {
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
         unreachable!("not used in validation tests")
     }
     async fn generate(
         &self,
-        _frames: dynamo_runtime::pipeline::ManyIn<crate::experimental::actions::ActionFrame>,
+        _frames: dynamo_runtime::pipeline::ManyIn<crate::experimental::frames::Frame>,
     ) -> Result<
-        dynamo_runtime::pipeline::ManyOut<crate::experimental::actions::ActionResponse>,
+        dynamo_runtime::pipeline::ManyOut<crate::experimental::frames::FrameResponse>,
         DynamoError,
     > {
         unreachable!("not used in validation tests")
@@ -301,9 +301,9 @@ fn validate_model_input_raw_rejects_tokens() {
 // `from_kind` takes any kind, as an engine plugin's factory returns it; `run` refuses the
 // one a `Worker` does not serve before it starts anything.
 #[tokio::test]
-async fn a_worker_built_from_an_action_engine_is_rejected_by_run() {
+async fn a_worker_built_from_a_frame_engine_is_rejected_by_run() {
     let worker = Worker::from_kind(
-        EngineKind::Action(Arc::new(ValidationActionMock)),
+        EngineKind::Frames(Arc::new(ValidationFrameMock)),
         WorkerConfig::default(),
     );
     let e = worker
