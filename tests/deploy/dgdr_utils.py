@@ -383,7 +383,7 @@ class ManagedDGDR:
         return await retry_vcluster_api_async(
             operation,
             partial(request, *args, **kwargs),
-            (aiohttp.ClientConnectionError,),
+            (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError),
             logger,
         )
 

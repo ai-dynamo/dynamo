@@ -384,13 +384,22 @@ async def test_get_output_dgd_retries_vcluster_connection_refusal(
     sleep.assert_awaited_once_with(5)
 
 
-async def test_cleanup_retries_vcluster_connection_failures(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "tunnel_error",
+    [
+        vcluster_connection_error(),
+        aiohttp.ClientPayloadError("Response payload is not completed"),
+    ],
+)
+async def test_cleanup_retries_vcluster_connection_failures(
+    monkeypatch, tunnel_error
+) -> None:
     manager = initialized_manager()
     assert manager.custom is not None
     manager._created_names = ["request"]
-    manager.get = AsyncMock(side_effect=[vcluster_connection_error(), None])
+    manager.get = AsyncMock(side_effect=[tunnel_error, None])
     manager.custom.delete_namespaced_custom_object = AsyncMock(
-        side_effect=[vcluster_connection_error(), None]
+        side_effect=[tunnel_error, None]
     )
     manager._wait_until_dgdr_absent = AsyncMock()
     manager._delete_output_configmap = AsyncMock()
