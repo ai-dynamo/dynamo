@@ -137,3 +137,43 @@ class TestBuildMmRoutingInfoFromFeatures:
             self._make_feature("opaque-key", 2, 2),
         ]
         assert build_mm_routing_info_from_features(features, list(range(4))) is None
+
+    @pytest.mark.parametrize(
+        ("offset", "length", "mask", "expected"),
+        [
+            (-1, 1, None, None),
+            (-1, 2, [True, True], None),
+            (1, 2, [], None),
+            (0, 2, [False, False], None),
+            (3, 4, [False, True, True, True], None),
+            (5, 4, [True] * 4, None),
+            (3, 4, [True, True, True, True], [0, 1, 2, 1000001]),
+            (1, 3, [True, False], [0, 1000001, 2, 3]),
+            (1, 2, [False, 1, 1], [0, 1, 1000001, 3]),
+        ],
+    )
+    def test_mask_clipped_to_both_prompt_and_placeholder(
+        self, offset, length, mask, expected
+    ):
+        feat = self._make_feature("0000000000000001", offset, length, mask)
+        prompt = (0, 1, 2, 3)
+        result = build_mm_routing_info_from_features([feat], prompt)
+        if expected is None:
+            assert result is None
+        else:
+            assert result == {
+                "routing_token_ids": expected,
+                "expanded_prompt_len": len(prompt),
+                "block_mm_infos": [],
+            }
+
+    def test_overlapping_mask_keeps_prior_routed_tokens(self):
+        features = [
+            self._make_feature("0000000000000001", 0, 3),
+            self._make_feature("0000000000000002", 1, 3, [True, False, True]),
+        ]
+        prompt = [0, 1, 2, 3]
+        result = build_mm_routing_info_from_features(features, prompt)
+        assert result is not None
+        assert result["routing_token_ids"] == [1000001, 1000002, 1000001, 1000002]
+        assert prompt == [0, 1, 2, 3]
