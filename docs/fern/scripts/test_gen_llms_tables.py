@@ -206,19 +206,54 @@ class TestAgainstRealData:
             version = pins[crate]["version"].removeprefix("=")
             assert f"`{crate}` {version} " in row
 
+    def test_release_notes_are_relative_only_in_mdx(self) -> None:
+        real = gen.parse_data_module(gen.DATA_TS)
+        page = gen.render_releases_data(real)
+        assert "[release notes](releases/dynamo-v1-7-0.mdx#v171post1)" in page
+        assert "[release notes](releases/dynamo-v1-7-0.mdx)" in page
+        assert (
+            "[release notes](https://github.com/ai-dynamo/dynamo/releases/tag/v1.1.0-dev.2)"
+            in page
+        )
+        url = "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-7-0#v171post1"
+        assert url in gen.build_json(real)
+        assert url in gen.build_atom(real)
+
     def test_renders_from_the_checked_in_module(self):
         real = gen.parse_data_module(gen.DATA_TS)
         table = gen.driver_floor_table(real)
         assert table.startswith("| Driver |")
         assert "TensorRT-LLM" in table
 
-    def test_compatibility_table_excludes_partial_release_rows(self) -> None:
+    def test_compatibility_table_excludes_frontend_only_release(self) -> None:
         real = gen.parse_data_module(gen.DATA_TS)
         table = gen.render_compatibility(real)
         assert "| v1.7.1 | patch |" in table
-        for release in real["RELEASES"]:
-            if release.get("partial"):
-                assert f"| {release['version']} |" not in table
+        assert "| v1.7.1.post1 |" not in table
+
+    @pytest.mark.parametrize(
+        "version",
+        [
+            "v1.2.0-deepseek-v4-dev.3",
+            "v1.2.0-deepseek-v4-dev.2",
+            "v1.1.0-dev.3",
+            "v1.1.0-dev.2",
+        ],
+    )
+    def test_compatibility_table_keeps_backend_previews(self, version: str) -> None:
+        real = gen.parse_data_module(gen.DATA_TS)
+        assert f"| {version} |" in gen.render_compatibility(real)
+
+    def test_compatibility_table_omits_releases_without_engine_pins(self) -> None:
+        real = gen.parse_data_module(gen.DATA_TS)
+        real["RELEASES"].append(
+            {
+                "version": "v0.0.1",
+                "kind": "model-build",
+                "pins": {"pinsNote": "unavailable"},
+            }
+        )
+        assert "| v0.0.1 |" not in gen.render_compatibility(real)
 
     def test_frontend_only_post_release_precedes_its_base(self) -> None:
         real = gen.parse_data_module(gen.DATA_TS)

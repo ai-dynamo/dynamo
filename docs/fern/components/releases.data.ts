@@ -63,6 +63,8 @@ export interface Release {
    *  composed from the release page's Highlights themes. */
   notesSummary?: string;
   partial?: boolean;
+  /** Only the Frontend image shipped. Backend pins refer to the base release. */
+  frontendOnly?: boolean;
   /** NGC publish date of the release's -enterprise artifacts. The newest
    *  release carrying it is the enterprise-supported set. */
   enterprise?: string;
@@ -106,6 +108,7 @@ export const RELEASES: Release[] = [
     date: "Dec 4, 2026",
     kind: "patch",
     partial: true,
+    frontendOnly: true,
     github: `${GH}v1.7.1.post1`,
     pins: { sglang: "0.5.23", trtllm: "1.4.0rc2", vllm: "0.33.0", nixlSglang: "1.5.2", nixlTrtllm: "1.5.2", nixlVllm: "1.5.0" },
     wheel: "1.7.1",
