@@ -837,7 +837,7 @@ class FrontendArgGroup(ArgGroup):
             default="sglang",
             help=(
                 "Engine type behind --engine-url in --direct mode: sglang, "
-                "openai (experimental WebSocket), or policy-scheduler "
+                "openai (experimental HTTP and WebSocket), or policy-scheduler "
                 "(experimental gRPC action policy), which Dynamo ships, "
                 "or an engine type that a custom image adds through the engine catalog. "
                 "openai requires exactly one model ID from /v1/models per server. "
