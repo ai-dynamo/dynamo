@@ -48,6 +48,13 @@ from gpu_memory_service.integrations.common.utils import (
     strip_gms_model_loader_config,
     torch_device,
 )
+from gpu_memory_service.integrations.vllm.load_diff import (
+    descriptor as load_diff_descriptor,
+)
+from gpu_memory_service.integrations.vllm.load_diff import writer as load_diff_writer
+from gpu_memory_service.integrations.vllm.load_diff.state import (
+    snapshot as load_diff_snapshot,
+)
 from gpu_memory_service.v1.client.parameter_storage import (
     copy_non_parameter_tensors_to_default_allocator,
 )
@@ -477,6 +484,13 @@ def _prepare_write(
     from vllm.utils.torch_utils import set_default_torch_dtype
 
     mx_ctx = get_mx_load_context(vllm_config, model_config)
+    # Readers check identity before they construct; construction can change
+    # the HF config.
+    load_diff_identity = (
+        load_diff_descriptor.identity(vllm_config, model_config)
+        if load_diff_writer.selected(vllm_config)
+        else None
+    )
 
     # Loading is for inference. Recording a graph for derived weights (casts,
     # clones, scales) can retain tensors that look like external exports.
@@ -488,6 +502,11 @@ def _prepare_write(
                 model = initialize_model(
                     vllm_config=vllm_config, model_config=model_config
                 )
+            load_diff = (
+                load_diff_writer.LoadDiff(load_diff_snapshot(model), load_diff_identity)
+                if load_diff_identity is not None
+                else None
+            )
 
             if mx_ctx is not None:
                 # On a partial load MX may discard this module and retry with
@@ -506,6 +525,7 @@ def _prepare_write(
         mx_exports=(
             mx_ctx.tensors.values() if mx_ctx is not None and mx_ctx.p2p_enabled else ()
         ),
+        load_diff=load_diff,
     )
     _store_pending_gms_write(gms_client, stats, rebound_bytes, owners, model)
 
@@ -566,14 +586,18 @@ def _register_and_release_pool(
     model: torch.nn.Module,
     *,
     mx_exports: Iterable[torch.Tensor] = (),
+    load_diff: load_diff_writer.LoadDiff | None = None,
 ) -> tuple[GMSCommittedMemoryStats, int, list[_RegisteredStorage]]:
     """Register once, move writable tensors out and release the weight pool."""
     owners: dict[int, _RegisteredStorage] = {}
     read_only: dict[int, torch.Tensor] = {}
     in_tree: set[int] = set()
+    registered: list[RegisteredTensor] = []
 
     def retain(entry: RegisteredTensor) -> None:
         # A second module walk may see a different tensor from a property.
+        if load_diff is not None:
+            registered.append(entry)
         tensor = entry.tensor
         if entry.kind == "parameter":
             # Count tied weights once and exclude parameters outside GMS.
@@ -587,6 +611,10 @@ def _register_and_release_pool(
             )
 
     referenced = register_module_tensors(gms_client, model, on_register=retain)
+    if load_diff is not None:
+        load_diff_writer.publish(gms_client, model, load_diff, registered)
+        # Drop temporary property views before checking for live aliases.
+        registered.clear()
     # MX keeps param.data and raw storage views for NIXL re-registration on
     # wake. Preserve those exact TensorImpls at their registered addresses.
     # Other aliases, including the model's writable buffers, still move.

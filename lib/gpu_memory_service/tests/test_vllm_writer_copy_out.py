@@ -10,6 +10,7 @@ pool: one "allocation" is a single storage that the model's tensors view.
 """
 
 import gc
+import hashlib
 import sys
 from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
@@ -27,6 +28,7 @@ from gpu_memory_service.client.torch import allocator, module
 from gpu_memory_service.common.locks import GrantedLockType
 from gpu_memory_service.integrations.common import utils as common_utils
 from gpu_memory_service.integrations.vllm import model_loader
+from gpu_memory_service.integrations.vllm.load_diff import descriptor
 
 pytestmark = [
     pytest.mark.pre_merge,
@@ -61,7 +63,13 @@ class _Manager:
         self.metadata = {}
 
     def metadata_put(self, key, allocation_id, offset_bytes, value):
-        self.metadata[key] = (allocation_id, offset_bytes)
+        self.metadata[key] = (allocation_id, offset_bytes, value)
+
+    def metadata_get(self, key):
+        return self.metadata.get(key)
+
+    def metadata_list(self):
+        return list(self.metadata)
 
     def destroy_mapping(self, va):
         self.total_bytes -= self.mappings.pop(va).aligned_size
@@ -104,7 +112,12 @@ def write_with(monkeypatch):
     monkeypatch.setattr(model_loader, "get_mx_load_context", lambda *args: None)
     monkeypatch.setattr(model_loader, "gms_use_mem_pool", lambda *args: nullcontext())
 
-    def run(build, allocations=1):
+    def run(
+        build,
+        extra_config=None,
+        load_weights=lambda model, model_config: None,
+        allocations=1,
+    ):
         storages = [
             torch.zeros(_ARENA_BYTES, dtype=torch.uint8).untyped_storage()
             for _ in range(allocations)
@@ -135,14 +148,37 @@ def write_with(monkeypatch):
         monkeypatch.setitem(sys.modules, loader_utils.__name__, loader_utils)
         monkeypatch.setitem(sys.modules, torch_utils.__name__, torch_utils)
 
+        vllm_config = SimpleNamespace(
+            load_config=SimpleNamespace(model_loader_extra_config=extra_config or {})
+        )
         model = model_loader._load_write_mode(
             manager,
-            SimpleNamespace(),
+            vllm_config,
             SimpleNamespace(dtype=torch.float32),
-            SimpleNamespace(load_weights=lambda model, model_config: None),
+            SimpleNamespace(load_weights=load_weights),
             torch.device("cpu"),
         )
         return manager, model, storages[0]
+
+    return run
+
+
+@pytest.fixture(params=["default", "load_diff"])
+def write_in_mode(request, write_with, monkeypatch):
+    """Run the same ownership checks with and without a reconstruction descriptor."""
+    use_diff = request.param == "load_diff"
+    config = {"gms_reconstruction_mode": "load_diff"} if use_diff else {}
+    monkeypatch.setattr(descriptor, "identity", lambda *args: {"model": "test"})
+
+    def run(build, **kwargs):
+        manager, model, storage = write_with(build, config, **kwargs)
+        assert (descriptor.KEY in manager.metadata) == use_diff
+        if use_diff:
+            registered = {
+                name for name in manager.metadata if not name.startswith(descriptor.KEY)
+            }
+            assert set(descriptor.get(manager)["aliases"]) == registered
+        return manager, model, storage
 
     return run
 
@@ -227,7 +263,7 @@ def test_parameter_held_outside_the_module_tree_fails_the_write(write_with):
 
 
 @pytest.mark.parametrize("sparse", [False, True])
-def test_writer_ignores_unregistered_cpu_parameters(write_with, monkeypatch, sparse):
+def test_writer_ignores_unregistered_cpu_parameters(write_in_mode, monkeypatch, sparse):
     """Only the simulated pool weights should participate in ownership checks."""
     extra = torch.nn.Parameter(torch.eye(2), requires_grad=False)
     if sparse:
@@ -238,13 +274,16 @@ def test_writer_ignores_unregistered_cpu_parameters(write_with, monkeypatch, spa
 
     def build(storage):
         model = torch.nn.Module()
+        model.extra = extra
         model.weight = torch.nn.Parameter(_view(storage, torch.float32, 0, (4,)))
         model.tied = model.weight
-        model.extra = extra
         return model
 
-    manager, model, _ = write_with(build)
-    assert set(manager.metadata) == {"weight", "tied"}
+    manager, model, _ = write_in_mode(build)
+    assert {k for k in manager.metadata if not k.startswith(descriptor.KEY)} == {
+        "weight",
+        "tied",
+    }
     assert model.extra is extra
     if not sparse:
         assert exported.data_ptr() == extra.data_ptr()
@@ -254,7 +293,7 @@ def test_writer_ignores_unregistered_cpu_parameters(write_with, monkeypatch, spa
     "transpose,retry", [(False, False), (True, False), (False, True)]
 )
 def test_mx_exports_keep_registered_addresses(
-    write_with, monkeypatch, transpose, retry
+    write_in_mode, monkeypatch, transpose, retry
 ):
     """MX reuses these exact tensors for NIXL registration after wake."""
     ctx = SimpleNamespace(p2p_enabled=True, tensors={})
@@ -289,7 +328,7 @@ def test_mx_exports_keep_registered_addresses(
     monkeypatch.setattr(
         model_loader, "LoadStrategyChain", SimpleNamespace(run=register), raising=False
     )
-    manager, model, _ = write_with(build)
+    manager, model, _ = write_in_mode(build)
 
     assert {k: t.data_ptr() for k, t in ctx.tensors.items()} == registered
     assert all(manager.in_gms(t) for t in ctx.tensors.values())
@@ -301,11 +340,16 @@ def test_mx_exports_keep_registered_addresses(
     model.counts.fill_(2)
     assert not model.weight.count_nonzero()
     assert not ctx.tensors["counts"].count_nonzero()
+    committed = []
+    monkeypatch.setattr(model_loader, "publish_gms_write", committed.append)
+    assert model_loader.publish_pending_gms_write()
+    assert committed == [manager]
+    assert {k: t.data_ptr() for k, t in ctx.tensors.items()} == registered
 
 
 @pytest.mark.parametrize("grad", [True, False])
 @pytest.mark.parametrize("export", [False, True])
-def test_weight_view_with_autograd_and_dlpack(write_with, grad, export):
+def test_weight_view_with_autograd_and_dlpack(write_in_mode, grad, export):
     """A gradient accumulator and a DLPack export can each add one reference."""
     capsules = []
 
@@ -320,11 +364,11 @@ def test_weight_view_with_autograd_and_dlpack(write_with, grad, export):
 
     if export:
         with pytest.raises(RuntimeError, match="DLPack exports"):
-            write_with(build)
+            write_in_mode(build)
         assert not model_loader.has_pending_gms_write()
         return
 
-    manager, model, _ = write_with(build)
+    manager, model, _ = write_in_mode(build)
     assert manager.in_gms(model.weight)
     assert not manager.in_gms(model.rows)
     with torch.no_grad():
@@ -391,7 +435,7 @@ def test_frozen_buffer_owns_an_anonymous_view_base(write_with):
 @pytest.mark.parametrize(
     "kind", ["buffer", "replacement", "dlpack", "dropped_view", "parameter"]
 )
-def test_alias_created_during_profiling(write_with, monkeypatch, kind):
+def test_alias_created_during_profiling(write_in_mode, monkeypatch, kind):
     def build(storage):
         model = torch.nn.Module()
         model.weight = torch.nn.Parameter(_view(storage, torch.float32, 0, (4, 8)))
@@ -401,7 +445,7 @@ def test_alias_created_during_profiling(write_with, monkeypatch, kind):
 
     committed = []
     monkeypatch.setattr(model_loader, "publish_gms_write", committed.append)
-    manager, model, _ = write_with(build)
+    manager, model, _ = write_in_mode(build)
     if kind == "parameter":
         model.weight = torch.nn.Parameter(model.weight.detach())
         assert model_loader.publish_pending_gms_write()
@@ -428,7 +472,7 @@ def test_alias_created_during_profiling(write_with, monkeypatch, kind):
     assert model_loader._pending_write is None
 
 
-def test_module_buffers_frozen_by_gc_still_leave_gms(write_with):
+def test_module_buffers_frozen_by_gc_still_leave_gms(write_in_mode):
     """gc.freeze() hides objects from the heap scan (Dynamo's benchmark GC
     policy freezes periodically); tensors that modules hold are still found."""
 
@@ -445,7 +489,7 @@ def test_module_buffers_frozen_by_gc_still_leave_gms(write_with):
         return model
 
     try:
-        manager, model, storage = write_with(build)
+        manager, model, storage = write_in_mode(build)
     finally:
         gc.unfreeze()
 
@@ -457,7 +501,7 @@ def test_module_buffers_frozen_by_gc_still_leave_gms(write_with):
     assert model.last.item() == 7
 
 
-def test_writer_refuses_to_split_aliases_across_storages(write_with):
+def test_writer_refuses_to_split_aliases_across_storages(write_in_mode):
     external = []
 
     def build(storage):
@@ -468,11 +512,11 @@ def test_writer_refuses_to_split_aliases_across_storages(write_with):
         return model
 
     with pytest.raises(RuntimeError, match="distinct storages"):
-        write_with(build)
+        write_in_mode(build)
     assert not model_loader.has_pending_gms_write()
 
 
-def test_ownership_is_captured_when_the_property_is_registered(write_with):
+def test_ownership_is_captured_when_the_property_is_registered(write_in_mode):
     values = []
 
     class Layer(torch.nn.Module):
@@ -486,8 +530,11 @@ def test_ownership_is_captured_when_the_property_is_registered(write_with):
         values.append(_view(buffer, torch.float32, 0, (4,)))
         return model
 
-    manager, _, _ = write_with(build, allocations=2)
-    assert set(manager.metadata) == {"weight", "initial"}
+    manager, _, _ = write_in_mode(build, allocations=2)
+    assert {k for k in manager.metadata if not k.startswith(descriptor.KEY)} == {
+        "weight",
+        "initial",
+    }
     assert len(model_loader._pending_write.owners) == len(manager.mappings) == 2
 
 
@@ -551,3 +598,106 @@ def test_one_tensor_under_many_names_stays_one_copy(write_with):
     assert int(model.topk_indices_buffer.sum()) == 5 * 16 * 64
     # One copy's worth of private memory, not one per name.
     assert model_loader.get_model_memory_usage_offset_bytes() == 16 * 64 * 4
+
+
+class _Method:
+    pass
+
+
+class _Impl:
+    pass
+
+
+def test_load_diff_writer_publishes_what_loading_changed(write_with, monkeypatch):
+    """In load-diff mode the writer takes identity before construction, which
+    can change the HF config, snapshots the model before and after loading,
+    and describes the registered tensors as they sit in GMS, before the
+    copy-out moves the non-parameters."""
+    events = []
+
+    def identity(vllm_config, model_config):
+        events.append("identity")
+        return {"model": "m"}
+
+    monkeypatch.setattr(model_loader.load_diff_descriptor, "identity", identity)
+
+    def build(storage):
+        events.append("construct")
+        model = torch.nn.Module()
+        model.weight = torch.nn.Parameter(
+            _view(storage, torch.float32, 0, (1024,)), requires_grad=False
+        )
+        model.register_buffer("scale", _view(storage, torch.float32, 0x2000, (1,)))
+        model.register_buffer("shift", _view(storage, torch.float32, 0x2100, (1,)))
+        model.register_buffer("outside_gms", torch.zeros(4))
+        model.experts = torch.nn.Module()
+        model.experts.quant_method = _Method()
+        model.experts.impl = _Impl()
+        model.experts.register_buffer(
+            "_expert_map", _view(storage, torch.int32, 0x3000, (4,))
+        )
+        return model
+
+    def load_weights(model, model_config):
+        model.loaded_scale = 0.5
+
+    manager, model, _ = write_with(
+        build, {"gms_reconstruction_mode": "load_diff"}, load_weights
+    )
+
+    assert events == ["identity", "construct"]
+    published = descriptor.get(manager)
+    assert published["identity"] == {"model": "m"}
+    names = ["weight", "scale", "shift", "experts._expert_map"]
+    assert published["aliases"] == {name: name for name in names}
+    assert published["storage_aliases"] == {
+        "scale": ["scale", 0],
+        "shift": ["scale", 0x100],
+        "experts._expert_map": ["scale", 0x1000],
+    }
+    # The registered model has already entered eval mode.
+    assert published["changed"] == {
+        "|module": {"loaded_scale": {"absent": True}, "training": {"v": True}},
+        "experts|module": {"training": {"v": True}},
+    }
+    assert published["final"]["|module"]["training"] == {"v": False}
+    assert published["modules"]["experts"] == {
+        "cls": "torch.nn.modules.module.Module",
+        "quant": f"{__name__}._Method",
+        "impl": f"{__name__}._Impl",
+        "params": [],
+        "routing": {
+            "shape": [4],
+            "dtype": "torch.int32",
+            "sha256": hashlib.sha256(bytes(16)).hexdigest(),
+        },
+    }
+    assert not manager.in_gms(model.scale)
+
+
+def test_load_diff_aliases_only_names_of_one_tensor(write_with, monkeypatch):
+    """Tensors a property creates must not be taken for aliases of each other
+    because a freed tensor's id was reused."""
+    monkeypatch.setattr(model_loader.load_diff_descriptor, "identity", lambda *args: {})
+
+    def build(storage):
+        # Properties that return a new view of the weight on every access.
+        views = type(
+            "Views",
+            (torch.nn.Module,),
+            {
+                f"row{i}": property(lambda self, i=i: self.weight[i : i + 1])
+                for i in range(8)
+            },
+        )()
+        views.weight = torch.nn.Parameter(
+            _view(storage, torch.float32, 0, (8, 4)), requires_grad=False
+        )
+        return views
+
+    manager, _, _ = write_with(build, {"gms_reconstruction_mode": "load_diff"})
+
+    aliases = descriptor.get(manager)["aliases"]
+    assert {name: aliases[name] for name in aliases if name.startswith("row")} == {
+        f"row{i}": f"row{i}" for i in range(8)
+    }
