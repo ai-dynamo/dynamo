@@ -44,6 +44,10 @@ spec:
         - name: main
           # Requires vLLM v0.32.0 or later for `vllm serve --grpc-port`.
           image: vllm/vllm-openai:<tag>
+          # Port name scraped by the dynamo-worker PodMonitor.
+          ports:
+          - name: engine-http
+            containerPort: 8000
           securityContext:
             runAsUser: 0
             capabilities:
@@ -133,6 +137,10 @@ spec:
         - name: main
           # Requires vLLM v0.32.0 or later for `vllm serve --grpc-port`.
           image: vllm/vllm-openai:<tag>
+          # Port name scraped by the dynamo-worker PodMonitor.
+          ports:
+          - name: engine-http
+            containerPort: 8000
           securityContext:
             runAsUser: 0
             capabilities:

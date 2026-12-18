@@ -65,6 +65,10 @@ on:
         default: false
         type: boolean
 
+concurrency:
+  group: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/pull-request/') && format('fern-docs-{0}', github.ref_name) || format('fern-docs-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/pull-request/') }}
+
 permissions:
   contents: write
   pull-requests: write
@@ -111,7 +115,7 @@ jobs:
     # on main a documented-symbol change must republish the generated API
     # reference pages or the live site shows the previous code.
     if: |
-      always() &&
+      always() && !cancelled() &&
       github.ref_type != 'tag' &&
       (
         needs.changed-files.outputs.docs == 'true' ||

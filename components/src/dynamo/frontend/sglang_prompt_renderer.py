@@ -19,6 +19,10 @@ from sglang.srt.parser.jinja_template_utils import (
 
 from dynamo._core import _is_kimi_k3_prompt_hint
 
+from .prompt_token_ids import (
+    apply_kimi_k3_tool_result_indices as _apply_kimi_k3_tool_result_indices,
+)
+from .prompt_token_ids import truncate_prompt_token_ids as _truncate_prompt_token_ids
 from .reasoning import normalize_reasoning_content
 from .sglang_deepseek import (
     RecipeRequestError,
@@ -300,13 +304,35 @@ class KimiK3PromptRenderer:
         template_messages = _normalize_kimi_k3_messages(
             _normalize_messages_for_template(messages, self._tokenizer)
         )
+        result_indices = request.get("positional_tool_result_indices")
+        has_result_indices = (
+            bool(result_indices) and request.get("positional_tool_history") is not None
+        )
+        truncation = template_kwargs.get("truncation")
+        if has_result_indices:
+            # Validate the complete history before shortening the rendered prompt.
+            template_kwargs["truncation"] = False
         try:
             rendered = self._tokenizer.apply_chat_template(
                 template_messages, **template_kwargs
             )
         except (TemplateError, TypeError) as exc:
             raise PreprocessError(str(exc)) from exc
-        return RenderedPrompt(_normalize_prompt_token_ids(rendered))
+        token_ids = _normalize_prompt_token_ids(rendered)
+        if has_result_indices and result_indices:
+            token_ids = _apply_kimi_k3_tool_result_indices(
+                self._tokenizer,
+                token_ids,
+                result_indices,
+                result_count=sum(
+                    message.get("role") == "tool" for message in template_messages
+                ),
+            )
+            template_kwargs["truncation"] = truncation
+            token_ids = _truncate_prompt_token_ids(
+                self._tokenizer, token_ids, template_kwargs
+            )
+        return RenderedPrompt(token_ids)
 
 
 class DeepSeekPromptRenderer:
@@ -978,20 +1004,3 @@ def _reject_unsupported_tokenizer_controls(template_kwargs: dict[str, Any]) -> N
             "that contains tool-call delimiters while --isolate-tool-call-markers "
             "is enabled"
         )
-
-
-def _truncate_prompt_token_ids(
-    tokenizer: Any, prompt_token_ids: list[int], template_kwargs: dict[str, Any]
-) -> list[int]:
-    """Apply ``truncation``/``max_length`` as ``tokenizer.__call__`` would."""
-    truncation = template_kwargs.get("truncation")
-    if truncation not in (True, "longest_first", "only_first"):
-        return prompt_token_ids
-    limit = template_kwargs.get("max_length") or getattr(
-        tokenizer, "model_max_length", None
-    )
-    if not limit or len(prompt_token_ids) <= limit:
-        return prompt_token_ids
-    if getattr(tokenizer, "truncation_side", "right") == "left":
-        return prompt_token_ids[-limit:]
-    return prompt_token_ids[:limit]
