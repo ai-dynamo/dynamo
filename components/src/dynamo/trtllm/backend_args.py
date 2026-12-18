@@ -159,7 +159,11 @@ class DynamoTrtllmArgGroup(ArgGroup):
             env_var="DYN_TRTLLM_FREE_GPU_MEMORY_FRACTION",
             default=0.9,
             arg_type=float,
-            help="Free GPU memory fraction reserved for KV Cache,  after model weights and buffers are allocated.",
+            help=(
+                "Fraction of free GPU memory to reserve for the KV cache after allocating model weights and buffers.\n"
+                "The --extra-engine-args YAML file overrides this flag if it sets "
+                "kv_cache_config.free_gpu_memory_fraction."
+            ),
         )
         add_argument(
             g,
