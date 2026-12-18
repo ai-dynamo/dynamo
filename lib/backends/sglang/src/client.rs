@@ -505,7 +505,7 @@ const SERVING_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const SERVING_POLL_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const SERVING_POLL_FAILURES: u32 = 3;
 
-/// api.v1 has no engine-state stream, so this polls GetModelInfo and returns
+/// Polls static metadata independently of controller admission and returns
 /// why once a poll cannot reach SGLang (UNAVAILABLE), or once
 /// [`SERVING_POLL_FAILURES`] polls in a row fail otherwise or time out.
 /// SGLang answers GetModelInfo from static metadata. HealthCheck instead runs

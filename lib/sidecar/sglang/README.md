@@ -25,6 +25,7 @@ server. See the [sidecar overview](../README.md) for installation.
 | KV routing | Yes |
 | Kubernetes multinode tensor parallelism (TP) | Yes |
 | Attention DP (`--attn-dp-size N`) | Yes, one sidecar per node |
+| Controller-managed discovery (`--controller-managed`) | Language workers with [`WatchEngineState`](../SUPPORT_NOTES.md#sglang) on every local rank |
 | Replica DP (`--dp-size N`) | Aggregated and decode; SGLang's Rust server rejects it for prefill |
 | Image, video, and audio input | Yes, as URLs |
 | Standalone encoder selected by Dynamo (`--route-to-encoder`) | Aggregated language worker only, on an SGLang build with sgl-project/sglang#51754 (see [support notes](../SUPPORT_NOTES.md#sglang)) |
@@ -45,6 +46,10 @@ See [support notes](../SUPPORT_NOTES.md#sglang) for feature restrictions and ope
 > example with a Kubernetes NetworkPolicy.
 
 ## Run locally
+
+For an external training controller, start the sidecar against a versioned
+SGLang worker with `dynamo-sglang-sidecar --grpc-endpoint localhost:30001 --controller-managed`.
+It stays out of discovery until the controller [admits its weights](../SUPPORT_NOTES.md#sglang).
 
 See [`launch/`](launch/) for all topologies. For example, aggregated serving on
 one GPU:

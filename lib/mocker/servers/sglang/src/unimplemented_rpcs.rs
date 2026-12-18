@@ -7,8 +7,8 @@
 //! Rust trait impl must define every one. A test server writes the RPCs it
 //! serves; this macro adds the rest, each answering `Unimplemented`.
 //!
-//! The RPC list is SGLang's published service minus the eleven RPCs the test
-//! servers implement (`generate`, `health_check`, `get_model_info`,
+//! The RPC list is SGLang's published service minus the twelve RPCs the test
+//! servers implement (`watch_engine_state`, `generate`, `health_check`, `get_model_info`,
 //! `get_server_info`, `list_models`, `detokenize`, `abort`, and the four HiCache
 //! storage RPCs). A new `sglang-api-types` release that adds an RPC fails to
 //! compile until it is added here.

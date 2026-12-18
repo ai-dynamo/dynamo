@@ -30,6 +30,7 @@
 //!
 //! The crate never depends on the SGLang engine.
 
+mod admission;
 mod client;
 mod discovery;
 mod encoder;

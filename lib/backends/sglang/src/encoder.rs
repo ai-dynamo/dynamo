@@ -441,7 +441,14 @@ impl Encoder {
     ) -> Result<EngineConfig, DynamoError> {
         let deadline = Instant::now() + transport.startup_deadline;
         let health = self.endpoint.with_path("/health");
-        NativeHttp::await_health(&self.http, health, deadline, transport.retry_interval).await?;
+        NativeHttp::await_health(
+            &self.http,
+            health,
+            deadline,
+            transport.retry_interval,
+            false,
+        )
+        .await?;
         Ok(EngineConfig {
             model: self.model_path.clone(),
             served_model_name: self.served_model_name.clone(),
