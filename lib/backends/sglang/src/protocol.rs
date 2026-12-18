@@ -68,6 +68,10 @@ pub(crate) fn build_generate_request(
             request.stop_conditions.min_tokens.map(i64::from),
         )
     };
+    // An unset max_new_tokens means SGLang's 128-token default. An omitted
+    // budget runs to the end of the context instead, which SGLang measures on
+    // the prompt it actually runs, image tokens expanded.
+    let use_remaining_context = max_new_tokens.is_none().then_some(true);
 
     // SGLang keeps a matched stop token in `output_ids` and trims only text,
     // which is never requested, so visible stops (e.g. Harmony's `<|call|>`)
@@ -121,6 +125,7 @@ pub(crate) fn build_generate_request(
             .map(|(token_id, bias)| (token_id.to_string(), f64::from(*bias)))
             .collect(),
         sampling_seed: sampling_options.seed,
+        use_remaining_context,
         ..Default::default()
     };
     if let Some(guided) = sampling_options.guided_decoding.as_ref() {

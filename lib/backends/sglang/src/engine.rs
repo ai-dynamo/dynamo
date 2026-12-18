@@ -61,7 +61,6 @@ enum NativeService {
 struct StartedState {
     listeners: NodeListeners,
     kv_event_sources: Vec<DiscoveredKvEventSource>,
-    combined_token_limit: Option<u32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -563,7 +562,6 @@ impl LLMEngine for SglangEngine {
         let serving = listeners.watch_serving(self.transport.connect_attempt_timeout);
 
         let kv_event_source_count = kv_event_sources.len();
-        let combined_token_limit = combined_token_limit(&node.engine);
         if lacks_draft_reserve(&node.engine) {
             tracing::warn!(
                 "SGLang runs EAGLE speculative decoding but reports no draft-token reserve \
@@ -571,14 +569,10 @@ impl LLMEngine for SglangEngine {
                  listed in lib/sidecar/sglang/README.md, so no token budget is published"
             );
         }
-        if combined_token_limit.is_none() {
-            tracing::warn!("requests without max_tokens keep SGLang's 128-token default");
-        }
         self.state
             .set(StartedState {
                 listeners,
                 kv_event_sources,
-                combined_token_limit,
             })
             .map_err(|_| client::engine_shutdown("sglang sidecar already started"))?;
         tracing::info!(
@@ -598,7 +592,7 @@ impl LLMEngine for SglangEngine {
 
     async fn generate(
         &self,
-        mut request: PreprocessedRequest,
+        request: PreprocessedRequest,
         ctx: GenerateContext,
     ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
         if let NativeService::Encoder(encoder) = &self.service {
@@ -642,13 +636,6 @@ impl LLMEngine for SglangEngine {
             })?;
             let stream = native_http.generate(native_request, ctx, self.cancel.child_token());
             return Ok(dispatched.attach(stream));
-        }
-        if request.stop_conditions.max_tokens.is_none() {
-            request.stop_conditions.max_tokens = omitted_max_tokens_default(
-                state.combined_token_limit,
-                request.token_ids.len(),
-                request.stop_conditions.min_tokens,
-            );
         }
         let channel = listener.pool.stream_channel();
         let max_message_size = listener.pool.max_message_size;
@@ -1009,19 +996,6 @@ fn sglang_token_budget(discovery: &EngineInfo) -> Option<TokenBudget> {
     })
 }
 
-/// SGLang's gRPC bridge turns an unset `max_new_tokens` into its 128-token
-/// default, so ask for the room left in the context. Leave it unset when that
-/// room cannot hold `min_tokens`, and SGLang clamps the request itself.
-fn omitted_max_tokens_default(
-    combined_token_limit: Option<u32>,
-    prompt_len: usize,
-    min_tokens: Option<u32>,
-) -> Option<u32> {
-    combined_token_limit?
-        .checked_sub(u32::try_from(prompt_len).ok()?)
-        .filter(|remaining| *remaining >= min_tokens.unwrap_or(0).max(1))
-}
-
 /// What the frontend's SGLang format needs to continue migrated requests.
 /// All listeners of a node share one engine launch, so one listener's
 /// settings describe them all.
@@ -1137,8 +1111,7 @@ mod tests {
         BootstrapHostFallback, DisaggregationMode, DiscoveredKvEventSource, EngineConfig,
         EngineInfo, SglangEncoderOptions, SglangEngine, SglangEngineOptions, WORKER_GROUP_KEY,
         combined_token_limit, discovery_bootstrap_port, lacks_draft_reserve,
-        omitted_max_tokens_default, resolve_bootstrap_host, resolve_bootstrap_host_with_local,
-        sglang_eagle_enabled,
+        resolve_bootstrap_host, resolve_bootstrap_host_with_local, sglang_eagle_enabled,
     };
     use crate::discovery;
     use crate::node::node_of;
@@ -1863,8 +1836,7 @@ mod tests {
 
     /// EAGLE reserves at least one draft-token slot, so an EAGLE server that
     /// reports none predates the field. Its reserve is unknown: no budget is
-    /// published and omitted max_tokens keep SGLang's default, rather than a
-    /// budget the draft tokens would overrun.
+    /// published rather than a budget the draft tokens would overrun.
     #[test]
     fn eagle_without_a_reported_draft_reserve_publishes_no_budget() {
         let info = |algorithm: Option<&str>, reserved: u64| {
@@ -1958,15 +1930,6 @@ mod tests {
         );
         assert_eq!(budget(0, 0, false), None);
         assert_eq!(budget(4, 5, false), None);
-    }
-
-    #[test]
-    fn omitted_max_tokens_default_fills_the_remaining_budget() {
-        assert_eq!(omitted_max_tokens_default(Some(4096), 3, None), Some(4093));
-        assert_eq!(omitted_max_tokens_default(Some(8), 3, Some(5)), Some(5));
-        assert_eq!(omitted_max_tokens_default(Some(8), 3, Some(6)), None);
-        assert_eq!(omitted_max_tokens_default(Some(3), 3, None), None);
-        assert_eq!(omitted_max_tokens_default(None, 3, None), None);
     }
 
     #[test]

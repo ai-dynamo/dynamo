@@ -164,6 +164,27 @@ fn prefill_clamps_generation_and_disables_decode_only_options() {
     assert!(room >= 0);
 }
 
+/// SGLang reads an unset max_new_tokens as 128 tokens, and only SGLang knows
+/// how long an expanded image prompt is. An omitted max_tokens therefore asks
+/// SGLang for the rest of the context instead of a budget the sidecar computed.
+#[test]
+fn omitted_max_tokens_asks_for_the_remaining_context() {
+    let mut omitted = request();
+    omitted.stop_conditions.max_tokens = None;
+    omitted.stop_conditions.min_tokens = Some(4);
+    let mapped = build(&omitted, DisaggregationMode::Aggregated).unwrap();
+    assert_eq!(sampling(&mapped).max_new_tokens, None);
+    assert_eq!(sampling(&mapped).use_remaining_context, Some(true));
+    assert_eq!(sampling(&mapped).min_new_tokens, Some(4));
+
+    // An explicit budget, and prefill's one token, keep their own limit.
+    let explicit = build(&request(), DisaggregationMode::Aggregated).unwrap();
+    assert_eq!(sampling(&explicit).use_remaining_context, None);
+    let prefill = build(&omitted, DisaggregationMode::Prefill).unwrap();
+    assert_eq!(sampling(&prefill).max_new_tokens, Some(1));
+    assert_eq!(sampling(&prefill).use_remaining_context, None);
+}
+
 #[test]
 fn prefill_handoff_round_trips_to_decode_request() {
     let (prefill, handoff) = build_generate_request(
@@ -330,6 +351,8 @@ fn optional_controls_distinguish_absence_from_explicit_zero_or_false() {
                 presence_penalty: explicit.then_some(0.0),
                 repetition_penalty: explicit.then_some(0.0),
                 max_new_tokens: explicit.then_some(0),
+                // An omitted budget runs to the end of the context; zero is a budget.
+                use_remaining_context: (!explicit).then_some(true),
                 min_new_tokens: explicit.then_some(0),
                 ignore_eos: explicit.then_some(false),
                 n: explicit.then_some(1),
@@ -773,6 +796,10 @@ fn guided_decoding_lowers_to_one_flat_constraint() {
         request.stop_conditions.max_tokens = None;
         request.sampling_options.guided_decoding = Some(guided);
         let mapped = build(&request, DisaggregationMode::Aggregated).unwrap();
+        let expected = pb::SamplingParams {
+            use_remaining_context: Some(true),
+            ..expected
+        };
         assert_eq!(sampling(&mapped), &expected);
     }
 
