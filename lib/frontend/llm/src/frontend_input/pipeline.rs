@@ -159,6 +159,11 @@ mod tests {
         check_qwen3_opener_usage("[THINK]", true).await;
     }
 
+    #[tokio::test]
+    async fn reasoning_usage_estimator_uses_decoded_opener_without_logprobs() {
+        check_qwen3_opener_usage("[THINK]", false).await;
+    }
+
     async fn check_qwen3_opener_usage(opener_piece: &str, logprobs: bool) {
         use dynamo_runtime::pipeline::AsyncEngine;
         use futures::StreamExt;
