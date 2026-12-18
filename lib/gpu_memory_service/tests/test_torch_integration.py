@@ -580,11 +580,13 @@ def test_vllm_writer_rejects_resized_storage_before_commit(running_gms, monkeypa
         with gms_allocator.gms_use_mem_pool("weights", torch.device(_DEVICE, 0)):
             model = torch.nn.Linear(8, 4, bias=False, device=_DEVICE)
         stats, copied, owners = model_loader._register_and_release_pool(writer, model)
-        model_loader._store_pending_gms_write(writer, stats, copied, owners, model)
+        model_loader._store_pending_gms_write(writer, stats, copied, owners)
         model.weight.untyped_storage().resize_(0)
         _synchronize()
         torch.accelerator.empty_cache()
-        with pytest.raises(RuntimeError, match="Registered storage changed"):
+        with pytest.raises(
+            RuntimeError, match="Registered storage of 'weight' changed"
+        ):
             model_loader.publish_pending_gms_write()
         assert not model_loader.has_pending_gms_write()
         assert not writer.is_connected
@@ -674,16 +676,18 @@ def test_vllm_writer_interior_dlpack_weight(running_gms, native_block):
 @pytest.mark.parametrize(
     "kind,reason",
     [
-        ("block", "unregistered live block"),
-        ("view", "live alias"),
-        ("dlpack", "DLPack exports"),
-        ("dlpack_weight", "DLPack exports"),
-        ("import_buffer", "non-resizable storage"),
-        ("import_weight", "non-resizable storage"),
+        ("block", None),
+        ("view", None),
+        ("dlpack_weight", None),
+        ("dlpack", "distinct storages"),
+        ("import_buffer", "distinct storages"),
+        ("import_weight", "does not start at a live pool block"),
+        ("borrowed_weight", "non-resizable storage"),
     ],
 )
-def test_vllm_writer_rejects_frozen_external_counter(running_gms, kind, reason):
-    """A frozen DLPack alias has a separate StorageImpl for the same bytes."""
+def test_vllm_writer_with_frozen_external_counter(running_gms, kind, reason):
+    """A gc.freeze() during loading hides the counter from the heap scan. The
+    writer moves it out, or refuses a layout that borrows memory via DLPack."""
     if _allocator_ext is None:
         pytest.skip("GMS allocator extension is not built")
     writer = gms_allocator.get_or_create_gms_client_memory_manager(
@@ -704,6 +708,13 @@ def test_vllm_writer_rejects_frozen_external_counter(running_gms, kind, reason):
             elif kind == "import_buffer":
                 counter = model.counts
                 model.counts = torch.from_dlpack(counter)
+            elif kind == "borrowed_weight":
+                # A second Parameter borrows the weight's bytes. Neither moves.
+                model.tied = torch.nn.Parameter(
+                    torch.from_dlpack(model.weight.requires_grad_(False)),
+                    requires_grad=False,
+                )
+                counter = model.tied
             else:
                 counter = torch.zeros_like(model.weight)
                 model.weight = torch.nn.Parameter(
@@ -711,12 +722,57 @@ def test_vllm_writer_rejects_frozen_external_counter(running_gms, kind, reason):
                 )
         assert len(writer.mappings) == 1
         assert _in_gms(writer, counter)
+        weight = model.weight.detach().clone()
         gc.freeze()
         try:
-            with pytest.raises(RuntimeError, match=reason):
-                model_loader._register_and_release_pool(writer, model)
+            if reason is not None:
+                with pytest.raises(RuntimeError, match=reason):
+                    model_loader._register_and_release_pool(writer, model)
+                return
+            _, _, owners = model_loader._register_and_release_pool(writer, model)
+            assert gc.get_freeze_count() > 0
         finally:
             gc.unfreeze()
+        assert not _in_gms(writer, counter)
+        publish_gms_write(writer)
+        # The counter is writable after the weights become read-only.
+        counter.add_(1.0)
+        _synchronize()
+        _assert_exact_tensor_equal(weight, model.weight.detach())
+        del owners
+    finally:
+        model = counter = None
+        writer.close()
+
+
+def test_vllm_writer_refuses_when_a_freeze_lands_during_the_scan(
+    running_gms, monkeypatch
+):
+    """The writer unfreezes the heap once. A periodic gc.freeze() that fires
+    before the scan hides the counter again, and the block check refuses."""
+    if _allocator_ext is None:
+        pytest.skip("GMS allocator extension is not built")
+    collect = gc.collect
+
+    def collect_then_freeze():
+        collect()
+        gc.freeze()
+
+    writer = gms_allocator.get_or_create_gms_client_memory_manager(
+        running_gms, 0, RequestedLockType.RW, tag="weights"
+    )
+    try:
+        with gms_allocator.gms_use_mem_pool("weights", torch.device(_DEVICE, 0)):
+            model = torch.nn.Linear(8, 4, bias=False, device=_DEVICE)
+            counter = torch.zeros(3, device=_DEVICE)
+        monkeypatch.setattr(gc, "collect", collect_then_freeze)
+        try:
+            with pytest.raises(RuntimeError, match="unregistered live block"):
+                model_loader._register_and_release_pool(writer, model)
+        finally:
+            monkeypatch.setattr(gc, "collect", collect)
+            gc.unfreeze()
+        assert _in_gms(writer, counter)
     finally:
         model = counter = None
         writer.close()

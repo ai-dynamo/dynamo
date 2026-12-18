@@ -20,7 +20,6 @@ if not HAS_GMS:
 if not HAS_TORCH:
     pytest.skip("torch is required", allow_module_level=True)
 
-import torch
 from gpu_memory_service.client.torch import allocator as torch_allocator
 from gpu_memory_service.common.locks import GrantedLockType
 from gpu_memory_service.integrations.common import utils as common_utils
@@ -113,7 +112,7 @@ def test_prepare_registers_prunes_and_defers_commit(gms_write):
     assert stats.pruned_bytes == 40
     assert stats.pruned_count == 1
 
-    model_loader._store_pending_gms_write(allocator, stats, 12, [], torch.nn.Module())
+    model_loader._store_pending_gms_write(allocator, stats, 12, [])
 
     assert model_loader.get_imported_weights_bytes() == 60
     assert model_loader.get_model_memory_usage_offset_bytes() == 52
@@ -121,7 +120,7 @@ def test_prepare_registers_prunes_and_defers_commit(gms_write):
 
 def test_pending_write_publish_clears_pending(gms_write):
     allocator, stats, events = gms_write
-    model_loader._store_pending_gms_write(allocator, stats, 12, [], torch.nn.Module())
+    model_loader._store_pending_gms_write(allocator, stats, 12, [])
     assert model_loader.has_pending_gms_write()
 
     assert model_loader.publish_pending_gms_write()
@@ -134,9 +133,7 @@ def test_pending_write_publish_clears_pending(gms_write):
 def test_pending_write_abort_releases_writer_without_cuda_cleanup(gms_write):
     allocator, stats, events = gms_write
     retained = [object()]
-    model_loader._store_pending_gms_write(
-        allocator, stats, 12, retained, torch.nn.Module()
-    )
+    model_loader._store_pending_gms_write(allocator, stats, 12, retained)
 
     assert model_loader.abort_pending_gms_write()
 
@@ -150,7 +147,7 @@ def test_pending_write_abort_releases_writer_without_cuda_cleanup(gms_write):
 def test_publication_failure_releases_writer_and_preserves_error(gms_write):
     allocator, stats, events = gms_write
     allocator.fail_commit = True
-    model_loader._store_pending_gms_write(allocator, stats, 12, [], torch.nn.Module())
+    model_loader._store_pending_gms_write(allocator, stats, 12, [])
 
     with pytest.raises(RuntimeError, match="commit failed"):
         model_loader.publish_pending_gms_write()
@@ -163,7 +160,7 @@ def test_free_failure_is_logged_and_prevents_publication(gms_write, monkeypatch)
     """The native free callback cannot raise, so the failure is logged and
     surfaces when the writer publishes."""
     allocator, stats, events = gms_write
-    model_loader._store_pending_gms_write(allocator, stats, 12, [], torch.nn.Module())
+    model_loader._store_pending_gms_write(allocator, stats, 12, [])
     failure = RuntimeError("server release failed")
 
     def destroy_mapping(va):
@@ -187,7 +184,7 @@ def test_free_failure_is_logged_and_prevents_publication(gms_write, monkeypatch)
 
 def test_successful_free_during_profiling_stops_publication(gms_write):
     allocator, stats, events = gms_write
-    model_loader._store_pending_gms_write(allocator, stats, 12, [], torch.nn.Module())
+    model_loader._store_pending_gms_write(allocator, stats, 12, [])
     allocator.mappings.clear()
     allocator.total_bytes = 0
     with pytest.raises(RuntimeError, match="allocation changed during profiling"):
@@ -233,7 +230,7 @@ def test_failed_write_preparation_releases_the_writer(monkeypatch):
 
 def test_second_write_does_not_release_the_pending_write(gms_write):
     allocator, stats, events = gms_write
-    model_loader._store_pending_gms_write(allocator, stats, 12, [], torch.nn.Module())
+    model_loader._store_pending_gms_write(allocator, stats, 12, [])
     config = SimpleNamespace(load_config=SimpleNamespace(model_loader_extra_config={}))
 
     with pytest.raises(RuntimeError, match="already awaiting publication"):

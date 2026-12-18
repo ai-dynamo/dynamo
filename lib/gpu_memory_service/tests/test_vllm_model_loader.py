@@ -5,6 +5,7 @@
 
 import gc
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -46,7 +47,6 @@ def test_publication_keeps_initial_value_storage_alive(monkeypatch):
         "_pending_write",
         model_loader._PendingWrite(
             SimpleNamespace(total_bytes=storage.nbytes()),
-            torch.nn.Module(),
             [
                 model_loader._RegisteredStorage(
                     storage, storage.data_ptr(), storage.nbytes()
@@ -97,7 +97,6 @@ def test_pool_that_is_still_referenced_is_reported(monkeypatch):
 
 def test_private_peer_tables_are_scoped_to_the_writer(monkeypatch):
     """Another thread and later calls must see Torch's original behavior."""
-    from concurrent.futures import ThreadPoolExecutor
 
     def rendezvous(group):
         return group

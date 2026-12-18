@@ -567,8 +567,8 @@ The integration uses a custom worker class (`GMSWorker`) that:
 The writer registers the initial model tensors once. It moves writable PyTorch
 buffers and workspaces to private storage before profiling, preserving aliases
 between them. It retains the original storage for readers. After profiling it
-checks the backing storage and outstanding references again before mapping the
-published allocations read-only in every engine, including the writer.
+checks the backing storage again before mapping the published allocations
+read-only in every engine, including the writer.
 
 - Treat shared weights and registered ModelExpress exports as immutable.
   Keep mutable state in separate buffers. Do not create writable aliases of
@@ -578,8 +578,8 @@ published allocations read-only in every engine, including the writer.
   reference. GMS cannot discover or relocate that pointer. Acquire pointers
   to private buffers after the writer moves them.
 - Release borrowed handles such as DLPack capsules before returning from
-  loading. The writer can reject publication when it cannot account for a
-  reference, even if the holder only reads the tensor.
+  loading. A capsule keeps the address it was created with. GMS cannot
+  relocate it, and a consumer that later writes through it faults.
 
 #### SGLang
 

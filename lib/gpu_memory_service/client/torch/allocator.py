@@ -430,7 +430,8 @@ def release_gms_mem_pool(
                 raise RuntimeError(
                     "[GMS] An unregistered live block shares a weight allocation "
                     "after copy-out. Publishing it read-only could fault on a "
-                    "later write. Check for tensors hidden by gc.freeze()"
+                    "later write. Check for native allocations in the weight "
+                    "pool or a gc.freeze() during loading"
                 )
         # A DLPack import of a slice can start inside a block. Keeping the
         # imported storage alive does not establish ownership of that block.

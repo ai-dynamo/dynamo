@@ -304,25 +304,15 @@ def test_mx_exports_keep_registered_addresses(
 
 
 @pytest.mark.parametrize("grad", [True, False])
-@pytest.mark.parametrize("export", [False, True])
-def test_weight_view_with_autograd_and_dlpack(write_with, grad, export):
-    """A gradient accumulator and a DLPack export can each add one reference."""
-    capsules = []
+def test_weight_view_recorded_by_autograd_leaves_gms(write_with, grad):
+    """eval() leaves grad tracking on, so a view of a weight can hold a graph."""
 
     def build(storage):
         model = torch.nn.Linear(8, 4, bias=False).eval()
         model.weight = torch.nn.Parameter(_view(storage, torch.float32, 0, (4, 8)))
         with torch.set_grad_enabled(grad):
             model.rows = model.weight[:1]
-        if export:
-            capsules.append(torch.utils.dlpack.to_dlpack(model.weight))
         return model
-
-    if export:
-        with pytest.raises(RuntimeError, match="DLPack exports"):
-            write_with(build)
-        assert not model_loader.has_pending_gms_write()
-        return
 
     manager, model, _ = write_with(build)
     assert manager.in_gms(model.weight)
@@ -347,27 +337,24 @@ def test_derived_weights_do_not_retain_a_training_graph(write_with):
     assert model.scales.grad_fn is None and model.cache.grad_fn is None
 
 
-@pytest.mark.parametrize("export", [False, True])
-def test_complex_rotary_cache_and_hidden_export(write_with, export):
+def test_complex_rotary_cache_and_its_slices_stay_one_copy(write_with):
     """Llama 4 vision builds its rotary cache with view_as_complex."""
-    capsules = []
 
     def build(storage):
         model = torch.nn.Module()
         pairs = _view(storage, torch.float32, 0, (8, 2))
         pairs.copy_(torch.tensor([1.0, 2.0]))
         model.register_buffer("cache", torch.view_as_complex(pairs))
-        if export:
-            capsules.append(torch.utils.dlpack.to_dlpack(pairs))
+        model.short = model.cache[:4]
+        model.again = torch.view_as_complex(pairs)
         return model
 
-    if export:
-        with pytest.raises(RuntimeError, match="DLPack exports"):
-            write_with(build)
-        return
     manager, model, _ = write_with(build)
     assert not manager.in_gms(model.cache)
     assert model.cache.tolist() == [1 + 2j] * 8
+    model.cache.fill_(3j)
+    assert model.short.tolist() == [3j] * 4
+    assert model.again.tolist() == [3j] * 8
 
 
 def test_frozen_buffer_owns_an_anonymous_view_base(write_with):
@@ -388,44 +375,85 @@ def test_frozen_buffer_owns_an_anonymous_view_base(write_with):
     assert model.table._base.sum().item() == 32
 
 
-@pytest.mark.parametrize(
-    "kind", ["buffer", "replacement", "dlpack", "dropped_view", "parameter"]
-)
-def test_alias_created_during_profiling(write_with, monkeypatch, kind):
+def test_weight_rewrapped_during_profiling_is_published(write_with, monkeypatch):
     def build(storage):
         model = torch.nn.Module()
         model.weight = torch.nn.Parameter(_view(storage, torch.float32, 0, (4, 8)))
-        if kind == "dropped_view":
-            model.rows = model.weight[1:]
         return model
 
     committed = []
     monkeypatch.setattr(model_loader, "publish_gms_write", committed.append)
     manager, model, _ = write_with(build)
-    if kind == "parameter":
-        model.weight = torch.nn.Parameter(model.weight.detach())
-        assert model_loader.publish_pending_gms_write()
-        assert committed == [manager]
-        assert model_loader._pending_write is None
-        return
-
-    if kind == "dlpack":
-        model.capsule = torch.utils.dlpack.to_dlpack(model.weight)
-    elif kind == "dropped_view":
-        # The net TensorImpl count stays unchanged, and the exporter itself
-        # switches storage. The capsule still has the registered address.
-        del model.rows
-        model.capsule = torch.utils.dlpack.to_dlpack(model.weight)
-        model.weight.data = torch.zeros_like(model.weight)
-    else:
-        model.register_buffer("scratch", model.weight.detach()[1:])
-        if kind == "replacement":
-            model.weight = torch.nn.Parameter(torch.zeros_like(model.weight))
-    with pytest.raises(RuntimeError, match="during profiling"):
-        model_loader.publish_pending_gms_write()
-    assert not committed
-    assert not model_loader.has_pending_gms_write()
+    model.weight = torch.nn.Parameter(model.weight.detach())
+    assert model_loader.publish_pending_gms_write()
+    assert committed == [manager]
     assert model_loader._pending_write is None
+
+
+def test_frozen_tensor_outside_the_module_tree_leaves_gms(write_with):
+    """A gc.freeze() during loading (Dynamo's benchmark GC policy freezes every
+    minute) hides a kernel workspace from the heap scan. The writer must still
+    move it, and leave the heap frozen as it found it."""
+    backend = SimpleNamespace()
+
+    def build(storage):
+        model = torch.nn.Module()
+        model.weight = torch.nn.Parameter(
+            _view(storage, torch.float32, 0, (1024,)), requires_grad=False
+        )
+        backend.kv_counter = _view(storage, torch.uint8, 0x2200, (512,))
+        gc.freeze()
+        return model
+
+    try:
+        manager, model, _ = write_with(build)
+        assert gc.get_freeze_count() > 0
+    finally:
+        gc.unfreeze()
+    assert manager.in_gms(model.weight)
+    assert not manager.in_gms(backend.kv_counter)
+    backend.kv_counter.add_(1)
+    assert int(backend.kv_counter.sum()) == 512
+
+
+def test_startup_freeze_is_not_rescanned(write_with, monkeypatch):
+    """vLLM freezes its startup heap before loading. Nothing in the weight
+    pool is that old, so the writer must not pay to scan that heap again."""
+    unfreezes = []
+
+    def build(storage):
+        model = torch.nn.Module()
+        model.weight = torch.nn.Parameter(_view(storage, torch.float32, 0, (4,)))
+        model.register_buffer("scale", _view(storage, torch.float32, 64, (4,)))
+        return model
+
+    gc.freeze()
+    unfreeze = gc.unfreeze
+    monkeypatch.setattr(gc, "unfreeze", lambda: unfreezes.append(1))
+    try:
+        manager, model, _ = write_with(build)
+    finally:
+        unfreeze()
+    assert not unfreezes
+    assert not manager.in_gms(model.scale)
+
+
+def test_parameters_in_a_plain_list_stay_registered(write_with):
+    """A Parameter in a list attribute registers as a tensor attribute, but
+    copy-out leaves every Parameter in place."""
+
+    def build(storage):
+        model = torch.nn.Module()
+        model.weight = torch.nn.Parameter(_view(storage, torch.float32, 0, (4,)))
+        model.scales = [
+            torch.nn.Parameter(_view(storage, torch.float32, 64 * i, (4,)))
+            for i in (1, 2)
+        ]
+        return model
+
+    manager, model, _ = write_with(build)
+    assert set(manager.metadata) == {"weight", "scales.0", "scales.1"}
+    assert all(manager.in_gms(p) for p in model.scales)
 
 
 def test_module_buffers_frozen_by_gc_still_leave_gms(write_with):
