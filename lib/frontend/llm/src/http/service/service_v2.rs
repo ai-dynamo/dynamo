@@ -292,7 +292,6 @@ async fn limit_zstd_request_body(
 
 /// HTTP service shared state
 pub struct State {
-    pub(super) models_are_discovered: bool,
     metrics: Arc<Metrics>,
     manager: Arc<ModelManager>,
     discovery_client: Arc<dyn Discovery>,
@@ -364,7 +363,6 @@ fn bounded_systemone_limit(env_name: &'static str, default: usize, maximum: usiz
 
 /// Typed config needed only to construct HTTP shared state.
 struct StateConfig {
-    models_are_discovered: bool,
     runtime_lora_config: RuntimeLoraConfig,
     frontend_api_config: FrontendApiConfig,
     responses_api_enabled: bool,
@@ -615,7 +613,6 @@ impl State {
             MAX_SYSTEMONE_INFLIGHT_BRANCHES,
         );
         Self {
-            models_are_discovered: config.models_are_discovered,
             manager: frontend.catalog().clone(),
             metrics: frontend.request_metrics().clone(),
             discovery_client: frontend.discovery().clone(),
@@ -1458,11 +1455,9 @@ impl HttpServiceConfigBuilder {
         frontend: Arc<FrontendHandle>,
         tls: Option<TlsAcceptor>,
         system_routes: SystemRoutes,
-        models_are_discovered: bool,
     ) -> Result<HostedHttpService, anyhow::Error> {
         let config: HttpServiceConfig = self.build_internal()?;
-        let built =
-            Self::build_transport(&config, &frontend, system_routes, models_are_discovered)?;
+        let built = Self::build_transport(&config, &frontend, system_routes)?;
         Ok(HostedHttpService {
             state: built.state,
             router: built.router,
@@ -1487,7 +1482,7 @@ impl HttpServiceConfigBuilder {
         })?;
         let frontend = core.handle().clone();
         let system_routes = frontend.build_system_routes(&config.frontend_route_extensions)?;
-        let mut built = Self::build_transport(&config, &frontend, system_routes, false)?;
+        let mut built = Self::build_transport(&config, &frontend, system_routes)?;
 
         // Admin routes are served on their own listener, so they are documented after the
         // inference port's `/openapi.json` is built: `route_docs()` lists them, that spec does not.
@@ -1556,7 +1551,6 @@ impl HttpServiceConfigBuilder {
         config: &HttpServiceConfig,
         frontend: &FrontendHandle,
         embedded_system: SystemRoutes,
-        models_are_discovered: bool,
     ) -> Result<BuiltHttpTransport, anyhow::Error> {
         super::image_edits::validate_config()?;
         LazyLock::force(&DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION);
@@ -1574,7 +1568,6 @@ impl HttpServiceConfigBuilder {
         let state = Arc::new(State::from_frontend(
             frontend,
             StateConfig {
-                models_are_discovered,
                 runtime_lora_config,
                 frontend_api_config,
                 responses_api_enabled: config.enable_responses_endpoints,
@@ -1819,10 +1812,24 @@ impl HttpServiceConfigBuilder {
             super::openai::pooling_router(state.clone(), var(HTTP_SVC_POOLING_PATH_ENV).ok());
         let (images_docs, images_route) = super::openai::images_router(state.clone(), None);
         let (videos_docs, videos_route) = super::openai::videos_router(state.clone(), None);
-        let (audios_docs, audios_route) = super::openai::audios_router(state.clone(), None);
         let (transcriptions_docs, transcriptions_route) =
             super::transcriptions::transcriptions_router(state.clone(), None);
-        let (realtime_docs, realtime_route) = super::realtime::realtime_router(state.clone(), None);
+        let (audios, realtime) = if state.frontend_api_config.native_websockets() {
+            use super::websocket::native;
+            anyhow::ensure!(
+                !state.media_rejection().enabled(),
+                "Native WebSockets cannot enforce media rejection"
+            );
+            (
+                native::speech_router(state.clone()),
+                native::realtime_router(state.clone()),
+            )
+        } else {
+            (
+                super::openai::audios_router(state.clone(), None),
+                super::realtime::realtime_router(state.clone(), None),
+            )
+        };
         let (actions_docs, actions_route) = super::openpi::robot_openpi_router(state.clone());
         let (responses_docs, responses_route) = super::openai::responses_router(
             state.clone(),
@@ -1838,13 +1845,13 @@ impl HttpServiceConfigBuilder {
         endpoint_routes.insert(EndpointType::Pooling, (pooling_docs, pooling_route));
         endpoint_routes.insert(EndpointType::Images, (images_docs, images_route));
         endpoint_routes.insert(EndpointType::Videos, (videos_docs, videos_route));
-        endpoint_routes.insert(EndpointType::Audios, (audios_docs, audios_route));
+        endpoint_routes.insert(EndpointType::Audios, audios);
         endpoint_routes.insert(
             EndpointType::Transcriptions,
             (transcriptions_docs, transcriptions_route),
         );
         endpoint_routes.insert(EndpointType::Actions, (actions_docs, actions_route));
-        endpoint_routes.insert(EndpointType::Realtime, (realtime_docs, realtime_route));
+        endpoint_routes.insert(EndpointType::Realtime, realtime);
         endpoint_routes.insert(EndpointType::Responses, (responses_docs, responses_route));
 
         if enable_batch_endpoints {
@@ -2430,7 +2437,6 @@ mod tests {
                 let state = Arc::new(State::from_frontend(
                     core.handle(),
                     StateConfig {
-                        models_are_discovered: false,
                         runtime_lora_config: RuntimeLoraConfig { enabled: true },
                         frontend_api_config: FrontendApiConfig::default(),
                         anthropic_api_enabled: false,
@@ -4549,13 +4555,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn native_websockets_require_media_input() {
+        let mut api = FrontendApiConfig::default();
+        api.enable_native_websockets();
+        api.set_media_rejection(MediaRejectionConfig::new(true, 415).unwrap());
+        let error = build_error_message(HttpService::builder().frontend_api_config(api));
+        assert!(error.contains("cannot enforce media rejection"), "{error}");
+    }
+
+    #[test]
+    fn typed_frontend_leaves_streaming_speech_to_extensions() {
+        let path = "/v1/audio/speech/stream";
+        let service = HttpService::builder().build().unwrap();
+        assert!(!service.route_docs().iter().any(|doc| doc.path() == path));
+        HttpService::builder()
+            .add_frontend_route_extension(move |ctx| test_status_extension(ctx, path))
+            .build()
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn realtime_withdrawal_rejects_upgrades_before_the_route_is_disabled() {
         let core = FrontendCore::new(FrontendCoreConfig::default()).unwrap();
         let routes = core.handle().build_system_routes(&[]).unwrap();
+        let mut api = FrontendApiConfig::default();
+        api.enable_native_websockets();
         let service = HttpService::builder()
-            .build_hosted(core.handle().clone(), None, routes, true)
+            .frontend_api_config(api)
+            .build_hosted(core.handle().clone(), None, routes)
             .unwrap();
+        for path in ["/v1/audio/speech", "/v1/audio/speech/stream"] {
+            assert!(service.route_docs().iter().any(|doc| doc.path() == path));
+        }
         let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("asr");
         card.model_type = ModelType::Realtime;
         card.enable_frame_input();
