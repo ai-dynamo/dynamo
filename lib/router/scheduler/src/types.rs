@@ -240,6 +240,8 @@ pub struct AdmittedSchedulingResponse {
     pub attempt: AdmissionAttempt,
     /// Priority for the engine, including any override from the dispatch gate.
     pub backend_priority: Option<i32>,
+    /// Policy class resolved by the request classifier, when overridden.
+    pub policy_class: Option<String>,
 }
 
 /// Whether an admitted scheduling response owns tracked request state.
@@ -317,6 +319,10 @@ pub enum ScheduleMode {
     QueryOnly {
         request_id: Option<String>,
     },
+    /// Probe a worker without routing on the result or updating picker state.
+    Preview {
+        request_id: Option<String>,
+    },
     /// Tracks worker state; the caller releases it with `free`.
     Tracked {
         request_id: String,
@@ -329,7 +335,7 @@ pub enum ScheduleMode {
 impl ScheduleMode {
     pub fn request_id(&self) -> Option<&str> {
         match self {
-            Self::QueryOnly { request_id } => request_id.as_deref(),
+            Self::QueryOnly { request_id } | Self::Preview { request_id } => request_id.as_deref(),
             Self::Tracked { request_id } | Self::TrackedWithLifecycle { request_id } => {
                 Some(request_id)
             }
@@ -346,13 +352,13 @@ impl ScheduleMode {
     pub(crate) fn lifecycle_request_id(&self) -> Option<&str> {
         match self {
             Self::TrackedWithLifecycle { request_id } => Some(request_id),
-            Self::QueryOnly { .. } | Self::Tracked { .. } => None,
+            Self::QueryOnly { .. } | Self::Preview { .. } | Self::Tracked { .. } => None,
         }
     }
 
     pub fn tracked_request_id(&self) -> Option<&str> {
         match self {
-            Self::QueryOnly { .. } => None,
+            Self::QueryOnly { .. } | Self::Preview { .. } => None,
             Self::Tracked { request_id } | Self::TrackedWithLifecycle { request_id } => {
                 Some(request_id)
             }

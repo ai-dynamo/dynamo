@@ -73,6 +73,7 @@ pub(super) fn is_inhibited(err: &(dyn std::error::Error + 'static)) -> bool {
     ];
     // Pre-stream request rejections can carry an outer CannotConnect wrapper.
     // A `Conflict` is a worker refusing a request id it is still serving.
+    // `PayloadTooLarge` is a size limit the worker enforced on this request.
     !is_worker_overloaded(err)
         && match_error_chain(
             err,
@@ -80,6 +81,7 @@ pub(super) fn is_inhibited(err: &(dyn std::error::Error + 'static)) -> bool {
             &[
                 ErrorType::InvalidRequest,
                 ErrorType::InvalidArgument,
+                ErrorType::PayloadTooLarge,
                 ErrorType::Backend(BackendError::InvalidArgument),
                 ErrorType::Conflict,
             ],
@@ -351,6 +353,22 @@ mod tests {
             .message("Server unavailable: unknown endpoint a/generate")
             .build();
         assert!(is_inhibited(&err));
+    }
+
+    /// A size rejection is the request's fault, not the worker's, whether it
+    /// arrives on its own or as the cause of a pre-stream `CannotConnect`.
+    #[test]
+    fn size_rejection_never_quarantines_the_worker() {
+        use crate::pipeline::network::egress::tcp_client::max_message_size_error;
+
+        let rejection = || max_message_size_error(std::io::Error::other("7315 bytes"));
+        assert!(!is_inhibited(&rejection()));
+        let wrapped = DynamoError::builder()
+            .error_type(ErrorType::CannotConnect)
+            .message("Worker generate() failed before response stream")
+            .cause(rejection())
+            .build();
+        assert!(!is_inhibited(&wrapped));
     }
 
     #[test]
@@ -655,6 +673,11 @@ mod tests {
             ),
             (ErrorType::Conflict, ErrorType::CannotConnect, false),
             (ErrorType::NotImplemented, ErrorType::NotImplemented, false),
+            (
+                ErrorType::PayloadTooLarge,
+                ErrorType::PayloadTooLarge,
+                false,
+            ),
             (ErrorType::Internal, ErrorType::CannotConnect, true),
             (
                 ErrorType::Backend(BackendError::Unknown),

@@ -77,8 +77,33 @@ func newDCDWorkloadRenderer(
 	}
 }
 
+// workloadDependencyReadError keeps failed dependency reads retryable during rendering.
+type workloadDependencyReadError struct{ error }
+
+func (e workloadDependencyReadError) Unwrap() error { return e.error }
+
+// workloadDependencyReader distinguishes read failures from invalid render inputs.
+type workloadDependencyReader struct{ client.Reader }
+
+func (r workloadDependencyReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := r.Reader.Get(ctx, key, obj, opts...); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return err
+		}
+		return workloadDependencyReadError{err}
+	}
+	return nil
+}
+
+func (r workloadDependencyReader) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if err := r.Reader.List(ctx, list, opts...); err != nil {
+		return workloadDependencyReadError{err}
+	}
+	return nil
+}
+
 func (r *DynamoComponentDeploymentReconciler) workloadRenderer() *dcdWorkloadRenderer {
-	return newDCDWorkloadRenderer(r.Client, r.Config, r.RuntimeConfig, r.DockerSecretRetriever)
+	return newDCDWorkloadRenderer(workloadDependencyReader{r.Client}, r.Config, r.RuntimeConfig, r.DockerSecretRetriever)
 }
 
 // renderMultinodePodTemplateSpecs renders the leader and worker pod templates

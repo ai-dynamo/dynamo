@@ -4,6 +4,7 @@
 //! One admission on the actor: select a worker, book it, respond.
 
 use super::*;
+use crate::types::ScheduleMode;
 
 struct SelectedWorkerForRequest {
     selection: WorkerSelectionResult,
@@ -133,7 +134,6 @@ impl<
                 } else {
                     None
                 };
-                let progress = |worker| self.slots.decode_progress_for(worker);
                 // Held for this selection, so the snapshot the policy reads borrows live counters.
                 let resident_blocks = self
                     .resident_blocks
@@ -148,7 +148,8 @@ impl<
                             self.block_size,
                         )
                         .with_resident_blocks(resident_blocks.as_deref().map(|counts| &**counts))
-                        .with_decode_progress(Some(&progress)),
+                        .with_decode_progress(Some(&self.slots))
+                        .with_preview(matches!(request.mode, ScheduleMode::Preview { .. })),
                         prepared,
                         trace,
                     )
@@ -320,6 +321,8 @@ impl<
                 response,
                 attempt: AdmissionAttempt::Untracked,
                 backend_priority: context.backend_priority,
+                // The caller that classified the request fills this in.
+                policy_class: None,
             })) {
                 Admission::Selected
             } else {
@@ -418,6 +421,8 @@ impl<
             response,
             attempt: AdmissionAttempt::Tracked(attempt_id),
             backend_priority,
+            // The caller that classified the request fills this in.
+            policy_class: None,
         })) {
             if let Some(selection) = non_max_overlap_selection
                 && let Some(observer) = self.non_max_overlap_selection_observer.get()

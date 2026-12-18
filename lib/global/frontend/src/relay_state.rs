@@ -312,8 +312,8 @@ fn pool_report(update: &ServingLoadUpdate, model: &str) -> Option<LoadReport> {
 #[cfg(test)]
 mod tests {
     use dynamo_pool_relay::wan::grpc::protocol::{
-        KvPoolLoadEntry, LoadView, ModelServingLoad, PoolDeploymentStatus, PoolServingLoad,
-        RequestLifecycleStats, TokenLoadStats,
+        KvPoolLoadEntry, LoadView, ModelDeploymentStatus, ModelServingLoad, PoolDeploymentStatus,
+        PoolServingLoad, RequestLifecycleStats, TokenLoadStats,
     };
 
     use super::*;
@@ -460,6 +460,42 @@ mod tests {
             None
         );
         assert_eq!(pool_report(&update(Some(128), &[]), "qwen"), None);
+    }
+
+    #[test]
+    fn rollout_catalog_namespaces_do_not_duplicate_or_hide_frontend_load() {
+        let mut msg = update(Some(128), &[("qwen", Some(2), Some(5))]);
+        msg.models[0].namespace = "base".into();
+        msg.models[0].load.as_mut().unwrap().status = DataStatus::Complete as i32;
+        msg.models[0].deployment = Some(ModelDeploymentStatus {
+            expected_frontends: 1,
+            observed_frontends: 1,
+            ..Default::default()
+        });
+        for namespace in ["base-old", "base-new"] {
+            let mut model = update(None, &[("qwen", Some(0), Some(0))]).models.remove(0);
+            model.namespace = namespace.into();
+            model.load.as_mut().unwrap().status = DataStatus::Complete as i32;
+            model.deployment = Some(ModelDeploymentStatus::default());
+            msg.models.push(model);
+        }
+        let report = pool_report(&msg, "qwen").unwrap();
+        assert_eq!(report.in_flight, 7);
+        assert_eq!(report.generating, 5);
+        assert_eq!(report.max_concurrency, Some(128));
+
+        // An unknown revision roster still invalidates the combined request load.
+        msg.models[1].load.as_mut().unwrap().status = DataStatus::Unavailable as i32;
+        let requests = msg.models[1]
+            .load
+            .as_mut()
+            .unwrap()
+            .requests
+            .as_mut()
+            .unwrap();
+        requests.requests_awaiting_first_token = None;
+        requests.requests_generating = None;
+        assert_eq!(pool_report(&msg, "qwen"), None);
     }
 
     #[test]
