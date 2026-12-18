@@ -347,6 +347,7 @@ fn assemble(
             let request_metrics =
                 RouterRequestMetrics::from_component(kv_router.client().endpoint.component());
             Ok(RoutingHost {
+                parallel_sampling_configs: Default::default(),
                 inner,
                 policy: RoutingPolicy::Kv(kv_router),
                 request_metrics,
@@ -372,6 +373,7 @@ fn assemble(
             let request_metrics =
                 RouterRequestMetrics::from_component(inner.client.endpoint.component());
             Ok(RoutingHost {
+                parallel_sampling_configs: Default::default(),
                 inner,
                 policy,
                 request_metrics,

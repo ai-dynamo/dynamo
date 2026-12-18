@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::any::Any;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -469,6 +470,13 @@ pub struct PreprocessedRequest {
     #[serde(default)]
     pub sampling_options: SamplingOptions,
 
+    /// Original choice count when the router splits a parallel-sampling request.
+    /// Workers validate this count against their effective sampling defaults and
+    /// limits before executing the single-choice child.
+    #[builder(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_sampling_n: Option<u8>,
+
     /// OutputOptions are options that control the output of the inference engine such as whether
     /// to return log probabilities, or whether to skip special tokens in output.
     #[serde(default)]
@@ -770,6 +778,20 @@ impl PreprocessedRequestBuilder {
 }
 
 impl PreprocessedRequest {
+    /// Collect storage handles that keep frontend-decoded media registered during dispatch.
+    pub fn decoded_media_source_guards(&self) -> Vec<Arc<dyn Any + Send + Sync>> {
+        self.multi_modal_data
+            .as_ref()
+            .into_iter()
+            .flat_map(|media| media.values())
+            .flatten()
+            .filter_map(|item| match item {
+                MultimodalData::Decoded(descriptor) => descriptor.source_storage.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn phase(&self) -> RequestPhase {
         self.tracker
             .as_ref()
@@ -1402,6 +1424,29 @@ mod tests {
         assert_eq!(guided["require_reasoning"], true);
         let back: PreprocessedRequest = serde_json::from_value(guided).unwrap();
         assert!(back.require_reasoning);
+    }
+
+    #[test]
+    fn parallel_sampling_n_serde_round_trip() {
+        let mut req = PreprocessedRequest::builder()
+            .model("t".to_string())
+            .token_ids(vec![1])
+            .stop_conditions(StopConditions::default())
+            .sampling_options(SamplingOptions::default())
+            .output_options(OutputOptions::default())
+            .build()
+            .unwrap();
+
+        let legacy = serde_json::to_value(&req).unwrap();
+        assert!(legacy.get("parallel_sampling_n").is_none());
+        let back: PreprocessedRequest = serde_json::from_value(legacy).unwrap();
+        assert_eq!(back.parallel_sampling_n, None);
+
+        req.parallel_sampling_n = Some(4);
+        let child = serde_json::to_value(&req).unwrap();
+        assert_eq!(child["parallel_sampling_n"], 4);
+        let back: PreprocessedRequest = serde_json::from_value(child).unwrap();
+        assert_eq!(back.parallel_sampling_n, Some(4));
     }
 
     #[test]

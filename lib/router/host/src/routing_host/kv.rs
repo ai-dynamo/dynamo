@@ -532,7 +532,7 @@ impl RoutingHost {
     /// affinity invalidates a hold whose target is no longer valid.
     pub(super) async fn dispatch_selection(
         &self,
-        request: SingleIn<PreprocessedRequest>,
+        mut request: SingleIn<PreprocessedRequest>,
         selection: WorkerSelection,
         phase: RequestPhase,
         mut guard: RequestGuard,
@@ -549,6 +549,17 @@ impl RoutingHost {
             guard.abort(Some(error.as_ref())).await;
             return Err(error);
         }
+        let parallel_sampling_error = match self.prepare_parallel_sampling_dispatch(
+            &mut request,
+            worker.worker_id,
+            request_context.as_ref(),
+        ) {
+            Ok(error) => error,
+            Err(error) => {
+                guard.abort(Some(error.as_ref())).await;
+                return Err(error);
+            }
+        };
         self.warn_if_output_replay_annotation_ignored(&request, &selection);
 
         let (mut backend_input, context) = request.into_parts();
@@ -636,6 +647,16 @@ impl RoutingHost {
         {
             record_route_error(&route_span, error.as_ref());
             return Err(error);
+        }
+        if let Some(error) = parallel_sampling_error {
+            record_route_error(&route_span, error.as_ref());
+            return Err(Self::drain_parallel_sampling_cleanup(
+                response_stream,
+                error,
+                budget,
+                guard,
+            )
+            .await);
         }
         Ok(wrap_route_span(
             into_monitored_response(response_stream, guard),

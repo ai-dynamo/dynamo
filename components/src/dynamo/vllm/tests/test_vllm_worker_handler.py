@@ -2288,10 +2288,18 @@ async def test_prefill_raises_typed_error_when_multimodal_is_disabled():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("cached_tokens", "n"), [(0, 1), (2, 1), (None, 1), (2, 2)])
-async def test_prefill_emits_attempt_cache_reuse(monkeypatch, cached_tokens, n):
+@pytest.mark.parametrize(
+    ("cached_tokens", "n", "parent_n"),
+    [(0, 1, None), (2, 1, None), (None, 1, None), (2, 2, None), (2, 1, 4)],
+)
+async def test_prefill_emits_attempt_cache_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+    cached_tokens: int | None,
+    n: int,
+    parent_n: int | None,
+) -> None:
     handler = mod.PrefillWorkerHandler.__new__(mod.PrefillWorkerHandler)
-    request = {"token_ids": [1, 2, 3]}
+    request = {"token_ids": [1, 2, 3], "parallel_sampling_n": parent_n}
     response = mod.RequestOutput(
         request_id="prefill-reuse",
         prompt=None,
@@ -2340,7 +2348,7 @@ async def test_prefill_emits_attempt_cache_reuse(monkeypatch, cached_tokens, n):
         )
     ]
 
-    if cached_tokens is None or n > 1:
+    if cached_tokens is None or n > 1 or parent_n is not None:
         assert "engine_data" not in chunks[0]
     else:
         assert chunks[0]["engine_data"]["kv_cache_hit"] == {
@@ -2392,15 +2400,18 @@ async def test_prefill_engine_dead_during_iteration_exits_only_outside_shutdown(
 @pytest.mark.asyncio
 @pytest.mark.timeout(5)
 @pytest.mark.parametrize(
-    ("prefill_result", "expected_report"),
+    ("prefill_result", "parent_n", "expected_report"),
     [
-        (None, True),
-        ({"disaggregated_params": {"kv_transfer_params": {"remote": 1}}}, False),
+        (None, None, True),
+        (None, 4, False),
+        ({"disaggregated_params": {"kv_transfer_params": {"remote": 1}}}, None, False),
     ],
 )
 async def test_decode_reports_cache_hit_only_without_transferred_kv(
-    prefill_result, expected_report
-):
+    prefill_result: dict[str, object] | None,
+    parent_n: int | None,
+    expected_report: bool,
+) -> None:
     """A decode worker loading prefill KV counts it as cached, so it must not report."""
     config = _make_config(disaggregation_mode="DECODE")
     handler = _make_handler(config=config)
@@ -2432,6 +2443,7 @@ async def test_decode_reports_cache_hit_only_without_transferred_kv(
         "stop_conditions": {},
         "output_options": {},
         "prefill_result": prefill_result,
+        "parallel_sampling_n": parent_n,
         "routing": {},
         "model": "test-model",
     }

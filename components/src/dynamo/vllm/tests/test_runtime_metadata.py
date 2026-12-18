@@ -21,7 +21,9 @@ from dynamo.vllm.capacity import (
 from dynamo.vllm.engine_generate import (
     VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY,
     VLLM_GENERATE_CAPABILITY,
+    VLLM_PARALLEL_SAMPLING_CAPABILITY,
     publish_engine_generate_capability,
+    publish_parallel_sampling_capability,
 )
 
 pytestmark = [
@@ -198,6 +200,28 @@ def test_vllm_generate_capability_publication(
             ),
         ]
         assert runtime_config.set_engine_specific.call_args_list == expected_calls
+    else:
+        runtime_config.set_engine_specific.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("model_input", "worker_type", "expected"),
+    [
+        (ModelInput.Tokens, WorkerType.Prefill, True),
+        (ModelInput.Tokens, WorkerType.Decode, True),
+        (ModelInput.Text, WorkerType.Decode, False),
+        (ModelInput.Tokens, WorkerType.Encode, False),
+    ],
+)
+def test_vllm_parallel_sampling_capability_publication(
+    model_input: ModelInput, worker_type: WorkerType, expected: bool
+) -> None:
+    runtime_config = SimpleNamespace(set_engine_specific=Mock())
+    publish_parallel_sampling_capability(runtime_config, model_input, worker_type)
+    if expected:
+        runtime_config.set_engine_specific.assert_called_once_with(
+            VLLM_PARALLEL_SAMPLING_CAPABILITY, json.dumps(True)
+        )
     else:
         runtime_config.set_engine_specific.assert_not_called()
 
