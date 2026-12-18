@@ -37,6 +37,10 @@ spec:
           args:
           - --grpc-endpoint
           - 127.0.0.1:30001
+          - --dyn-reasoning-parser
+          - qwen3
+          - --dyn-tool-call-parser
+          - hermes
           - --disaggregation-mode
           - prefill
           restartPolicy: Always
@@ -79,6 +83,9 @@ spec:
           env:
           - name: VLLM_USE_RUST_FRONTEND
             value: '1'
+          # vLLM reads telemetry after each NIXL transfer. The operator disables it by default.
+          - name: NIXL_TELEMETRY_ENABLE
+            value: "y"
           - name: VLLM_NIXL_SIDE_CHANNEL_HOST
             valueFrom:
               fieldRef:
@@ -111,7 +118,7 @@ spec:
           - --grpc-port
           - '30001'
           - --reasoning-parser
-          - none
+          - qwen3
           - --kv-transfer-config
           - '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
   - name: decode
@@ -130,6 +137,10 @@ spec:
           args:
           - --grpc-endpoint
           - 127.0.0.1:30001
+          - --dyn-reasoning-parser
+          - qwen3
+          - --dyn-tool-call-parser
+          - hermes
           - --disaggregation-mode
           - decode
           restartPolicy: Always
@@ -172,6 +183,9 @@ spec:
           env:
           - name: VLLM_USE_RUST_FRONTEND
             value: '1'
+          # vLLM reads telemetry after each NIXL transfer. The operator disables it by default.
+          - name: NIXL_TELEMETRY_ENABLE
+            value: "y"
           - name: VLLM_NIXL_SIDE_CHANNEL_HOST
             valueFrom:
               fieldRef:
@@ -204,7 +218,7 @@ spec:
           - --grpc-port
           - '30001'
           - --reasoning-parser
-          - none
+          - qwen3
           - --kv-transfer-config
           - '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
   backendFramework: vllm
