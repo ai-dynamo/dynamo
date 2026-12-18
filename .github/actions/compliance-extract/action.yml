@@ -98,7 +98,7 @@ inputs:
     description: |
       Token with `actions: read` used to download the baseline compliance
       artifact from its (different) workflow run. Pass
-      secrets.GITHUB_TOKEN. When empty, the diff step skips the fetch and emits a
+      github.token. When empty, the diff step skips the fetch and emits a
       baseline_unavailable marker.
     required: false
     default: ''
