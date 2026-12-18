@@ -609,7 +609,7 @@ def test_describe_media_source_bounds_data_uri_metadata() -> None:
 def test_describe_media_source_elides_data_uri_payload(scheme) -> None:
     label = describe_media_source(scheme + ":image/png;base64," + "A" * 50_000)
 
-    assert label.startswith("data:image/png (")
+    assert label.startswith("data:<redacted> (")
     assert "payload elided" in label
 
 
@@ -639,6 +639,38 @@ def test_malformed_inline_source_label_elides_payload(scheme) -> None:
 )
 def test_http_source_label_redacts_credentials(source, expected) -> None:
     assert describe_media_source(source) == expected
+
+
+@pytest.mark.parametrize(
+    "source, expected",
+    [
+        (
+            "gs://user:synthetic-secret@bucket/image.png?sig=synthetic-secret#synthetic-secret",
+            "gs://bucket/image.png",
+        ),
+        ("file:///image.png?sig=synthetic-secret", "file:///image.png"),
+        (
+            "//user:synthetic-secret@bucket/image.png?sig=synthetic-secret",
+            "//bucket/image.png",
+        ),
+    ],
+)
+def test_non_http_source_label_redacts_credentials(source, expected) -> None:
+    assert describe_media_source(source) == expected
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "data:synthetic-secret",
+        "data:synthetic-secret;base64,AAAA",
+        "data:image/png;token=synthetic-secret;base64,AAAA",
+    ],
+)
+def test_data_source_label_redacts_untrusted_prefix(source) -> None:
+    assert describe_media_source(source) == (
+        f"data:<redacted> ({len(source)} chars, payload elided)"
+    )
 
 
 def test_validate_local_path_keeps_an_ordinary_path_intact(tmp_path) -> None:

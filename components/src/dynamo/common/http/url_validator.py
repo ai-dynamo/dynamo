@@ -133,9 +133,9 @@ def describe_media_source(source: str, limit: int = SOURCE_LABEL_LIMIT) -> str:
 
     A ``data:`` URI carries the whole media payload inline, so echoing one into
     an error message serializes megabytes of base64 -- to the client, and to
-    every log sink that records the failure. Describe those by media type and
-    size instead, never by content. HTTP credentials, queries and fragments
-    are omitted, and other sources are truncated.
+    every log sink that records the failure. Describe those by size instead,
+    never by content: even the metadata prefix is untrusted. Credentials,
+    queries and fragments are omitted for every URL scheme.
 
     Lives here rather than in ``multimodal.media_source`` so the validators
     below can bound their own messages: importing that package pulls in torch.
@@ -147,19 +147,10 @@ def describe_media_source(source: str, limit: int = SOURCE_LABEL_LIMIT) -> str:
     except ValueError:
         return f"<invalid media source> ({len(source)} chars)"
     if parsed.scheme == "data":
-        meta = parsed.path.partition(",")[0]
-        media_type = meta.split(";")[0] or "application/octet-stream"
-        # The media-type field is client-supplied and unbounded: a reference of
-        # ``"data:" + "A" * 200_000 + ",AAAA"`` puts all of it here, so eliding
-        # the payload alone still renders a 200 KB label. Bound it like any
-        # other source. Omitting the comma takes the same path.
-        if len(media_type) > limit:
-            media_type = f"{media_type[:limit]}... ({len(media_type)} chars)"
-        return f"data:{media_type} ({len(source)} chars, payload elided)"
-    if parsed.scheme in ("http", "https"):
-        source = parsed._replace(
-            netloc=parsed.netloc.rsplit("@", 1)[-1], query="", fragment=""
-        ).geturl()
+        return f"data:<redacted> ({len(source)} chars, payload elided)"
+    source = parsed._replace(
+        netloc=parsed.netloc.rsplit("@", 1)[-1], query="", fragment=""
+    ).geturl()
     if len(source) > limit:
         return f"{source[:limit]}... ({len(source)} chars)"
     return source

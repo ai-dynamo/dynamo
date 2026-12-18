@@ -229,6 +229,34 @@ fn encode_request_input<T>(
         .into())
 }
 
+/// Redact credentials and inline media without changing the URL used for fetching or hashing.
+#[cfg(feature = "mm-routing")]
+fn image_url_for_log(url: &str) -> String {
+    if url
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
+        return "data:<redacted>".to_string();
+    }
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        return "<unparseable url>".to_string();
+    };
+    // Parsing also normalizes leading whitespace and embedded tabs/newlines.
+    if parsed.scheme() == "data" {
+        return "data:<redacted>".to_string();
+    }
+    let had_query = parsed.query().is_some();
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    if had_query {
+        format!("{parsed}?<redacted>")
+    } else {
+        parsed.to_string()
+    }
+}
+
 // Preserves terminal versus recoverable failures when moka shares a
 // dimension fetch among concurrent callers.
 #[cfg(feature = "mm-routing")]
@@ -4863,20 +4891,9 @@ impl OpenAIPreprocessor {
                         if crate::media::is_policy_rejection(&e) {
                             return Err(e);
                         }
-                        // Redact `data:` URIs to just the media-type prefix —
-                        // the comma-separated payload is the entire (base64)
-                        // image body and ships in logs would be log bloat /
-                        // potential PII spillage if logs are aggregated.
-                        let url_for_log = if url.starts_with("data:") {
-                            url.split_once(',')
-                                .map(|(p, _)| format!("{p},<redacted>"))
-                                .unwrap_or_else(|| "data:<redacted>".to_string())
-                        } else {
-                            url.to_string()
-                        };
                         tracing::warn!(
                             target: "mm_routing",
-                            url = %url_for_log,
+                            url = %image_url_for_log(&url),
                             error = %e,
                             "mm-routing: failed to fetch image dims; MM routing entry skipped"
                         );
@@ -5372,7 +5389,10 @@ impl OpenAIPreprocessor {
         }
 
         if !(url.starts_with("http://") || url.starts_with("https://")) {
-            anyhow::bail!("unsupported url scheme for dim fetch: {}", url);
+            anyhow::bail!(
+                "unsupported url scheme for dim fetch: {}",
+                image_url_for_log(url)
+            );
         }
 
         // `DIM_FETCH_MEDIA_FETCHER` and `DIM_FETCH_HTTP_CLIENT` are
@@ -5397,7 +5417,7 @@ impl OpenAIPreprocessor {
                 .timeout(DIM_FETCH_TIMEOUT)
                 .send()
                 .await
-                .map_err(|error| crate::media::map_fetch_error(error.into()))?;
+                .map_err(|error| crate::media::map_fetch_error(error.without_url().into()))?;
             let status = resp.status();
             // Require 206 Partial Content — if the origin ignored the
             // Range header and answered 200 OK, `.bytes()` would buffer
@@ -5411,7 +5431,7 @@ impl OpenAIPreprocessor {
                     status
                 );
             }
-            let bytes = resp.bytes().await?;
+            let bytes = resp.bytes().await.map_err(reqwest::Error::without_url)?;
             let last_attempt = range_end == LARGE_RANGE;
             match Self::dimensions_from_image_bytes(&bytes, dimension_policy, last_attempt) {
                 Ok((w, h)) => return Ok((w, h)),
@@ -21311,6 +21331,139 @@ mod tests {
             ImageDimFetchFailure::from_error(anyhow::anyhow!("image header was truncated"));
         let recoverable = recoverable.to_error();
         assert!(!crate::media::is_policy_rejection(&recoverable));
+    }
+
+    #[cfg(feature = "mm-routing")]
+    #[test]
+    fn image_url_for_log_redacts_credentials_and_inline_media() {
+        for (url, expected) in [
+            (
+                "https://user:synthetic-password@example.com/image.png?signature=synthetic-token#synthetic-fragment",
+                "https://example.com/image.png?<redacted>",
+            ),
+            (
+                "https://example.com/image.png",
+                "https://example.com/image.png",
+            ),
+            (
+                "gs://bucket/image.png?signature=synthetic-token",
+                "gs://bucket/image.png?<redacted>",
+            ),
+            ("data:image/png;base64,synthetic-payload", "data:<redacted>"),
+            (
+                "DATA:image/png;token=synthetic-token,synthetic-payload",
+                "data:<redacted>",
+            ),
+            ("data:synthetic-prefix-without-comma", "data:<redacted>"),
+            ("\t DATA:image/png,synthetic-payload", "data:<redacted>"),
+            ("da\nta:image/png,synthetic-payload", "data:<redacted>"),
+            ("invalid synthetic-token", "<unparseable url>"),
+        ] {
+            assert_eq!(image_url_for_log(url), expected);
+        }
+    }
+
+    #[cfg(feature = "mm-routing")]
+    #[tokio::test]
+    async fn image_dim_fetch_errors_do_not_expose_url_credentials() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::image_dim_fetch_errors_do_not_expose_url_credentials"
+            ),
+            &[("DYN_MM_ALLOW_INTERNAL", "1")],
+        ) {
+            return;
+        }
+        // Malformed headers fail send(); a truncated 206 fails bytes().
+        for (reply, expected_error) in [
+            ("not HTTP\r\n\r\n", "error sending request"),
+            (
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: 100\r\nConnection: close\r\n\r\nx",
+                "error decoding response body",
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = tokio::io::BufReader::new(socket);
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            });
+            let url = format!(
+                "http://user:synthetic-password@{address}/image.png?signature=synthetic-token#synthetic-fragment"
+            );
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                OpenAIPreprocessor::fetch_image_dims_uncached(
+                    &url,
+                    RoutingImageDimensionPolicy::Encoded,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains(expected_error), "{message}");
+            assert!(!message.contains("synthetic-"), "{message}");
+            assert!(!crate::media::is_policy_rejection(&error));
+            tokio::time::timeout(std::time::Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[cfg(feature = "mm-routing")]
+    #[tokio::test]
+    async fn image_dim_warning_redacts_passthrough_url() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let mdc = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        let preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": [{
+                "type": "image_url",
+                "image_url": {"url": "gs://user:synthetic-password@bucket/image.png?signature=synthetic-token#synthetic-fragment"}
+            }]}]
+        })).unwrap();
+        let mut output = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(output.try_clone().unwrap())
+            .finish();
+        let _interest = crate::test_utils::tracing_interest_guard();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let mut builder = PreprocessedRequest::builder();
+        preprocessor
+            .gather_multi_modal_data(&request, &mut builder, None, &[])
+            .await
+            .unwrap();
+        output.seek(SeekFrom::Start(0)).unwrap();
+        let mut logs = String::new();
+        output.read_to_string(&mut logs).unwrap();
+        assert!(
+            logs.contains("mm-routing: failed to fetch image dims"),
+            "{logs}"
+        );
+        assert!(logs.contains("gs://bucket/image.png?<redacted>"), "{logs}");
+        assert!(!logs.contains("synthetic-"), "{logs}");
     }
 
     /// The gather loop applies the workers' data: URL cap on the path that
