@@ -92,7 +92,7 @@ Relay uses the shared `DistributedRuntime`, created by `@dynamo_worker()`.
 
 | Variable | Default | Relay usage |
 | --- | --- | --- |
-| `DYN_NAMESPACE` | `dynamo` | Namespace of Relay's own runtime endpoints; does not select watched worker namespaces. |
+| `DYN_NAMESPACE` | `dynamo` | Names the Relay's runtime endpoints and adds a namespace for frontend load. Worker discovery is independent. |
 | `DYN_DISCOVERY_BACKEND` | `etcd` | Shared discovery backend; set `kubernetes` for the Kubernetes how-to. |
 | `DYN_REQUEST_PLANE` | `tcp` | Shared runtime request transport, independent of the WAN gRPC listener. |
 | `DYN_EVENT_PLANE` | Backend-dependent | Match worker event transport: `zmq` for direct TCP events without NATS, or `nats`. Set explicitly in deployment manifests. |
@@ -120,7 +120,16 @@ itself:
 
 Set it on all of them. The Relay cannot see a frontend or router that does not publish, so when
 only some do, their load reads as the complete load. Without it anywhere, every serving-load view
-is `UNAVAILABLE`, and after 30 seconds the Relay logs a warning naming the variable.
+is `UNAVAILABLE`.
+
+Frontends publish in their explicitly configured namespace, falling back to their
+`DYN_NAMESPACE` and then `dynamo`. The Relay listens in its own `DYN_NAMESPACE` and the
+namespaces of catalog pools and served models.
+
+The Relay logs a `frontend_load` warning listing these namespaces once per silent period.
+For 30 consecutive seconds, the Relay must have at least one pool, no registered frontend
+publishers, and zero observed frontends for every model. A registered publisher suppresses
+the warning even if it sends no reports, so the absence of a warning does not confirm delivery.
 
 ## Producer Tuning
 
