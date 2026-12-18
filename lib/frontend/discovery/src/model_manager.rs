@@ -70,7 +70,7 @@ use dynamo_router_host::{
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_state_sync::indexer::KvEventSourceRequirement;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum ModelManagerError {
     #[error("Model not found: {0}")]
     ModelNotFound(String),
@@ -100,17 +100,24 @@ pub enum ModelManagerError {
 /// implausible while keeping the value readable in Grafana dropdowns.
 pub const UNKNOWN_METRIC_MODEL: &str = "unknown_model";
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RealtimeProtocol {
+    Typed,
+    Frames,
+}
+
+type DefaultFrameModel = OnceLock<Result<Arc<Model>, ModelManagerError>>;
+
 #[derive(Default)]
 pub struct CommittedCatalog {
     pub(crate) models: Arc<HashMap<String, Arc<Model>>>,
     cards: Arc<HashMap<String, Arc<ModelDeploymentCard>>>,
     pub(crate) aliases: Arc<HashMap<String, String>>,
     pub(crate) runtime_lora_groups: Option<Arc<HashSet<String>>>,
-    // Cache primary candidates per snapshot. Selection still checks live worker readiness.
-    action_policies: OnceLock<Vec<Arc<Model>>>,
-    realtime_frames: OnceLock<Vec<Arc<Model>>>,
-    realtime_uses_frames: OnceLock<bool>,
-    speech_frames: OnceLock<Vec<Arc<Model>>>,
+    realtime_protocol: OnceLock<Option<RealtimeProtocol>>,
+    action_policies: DefaultFrameModel,
+    realtime_frames: DefaultFrameModel,
+    speech_frames: DefaultFrameModel,
 }
 
 impl CommittedCatalog {
@@ -118,24 +125,61 @@ impl CommittedCatalog {
         self.aliases.get(name).map_or(name, String::as_str)
     }
 
-    // Scan only on first use of a type in this catalog. Check the engine before
-    // hashing the name since most models do not serve this type.
-    fn cached_frame_models(&self, model_type: ModelType) -> Option<&[Arc<Model>]> {
+    /// Aliases can be queried explicitly, even when their primary is absent.
+    pub fn realtime_protocol(&self) -> Option<RealtimeProtocol> {
+        *self.realtime_protocol.get_or_init(|| {
+            self.models.values().find_map(|model| {
+                if model.has_frame_engine(ModelType::Realtime) {
+                    Some(RealtimeProtocol::Frames)
+                } else if model.has_realtime_engine() {
+                    Some(RealtimeProtocol::Typed)
+                } else {
+                    None
+                }
+            })
+        })
+    }
+
+    fn default_frame_model(&self, model_type: ModelType) -> Result<&Model, ModelManagerError> {
+        let find = || {
+            // Unavailable models still count. Never switch models just because one is down.
+            let mut candidates = self.models.iter().filter(|(name, model)| {
+                model.has_frame_engine(model_type) && !self.aliases.contains_key(*name)
+            });
+            match candidates.next() {
+                None => Err(ModelManagerError::NoModelRegistered),
+                Some((_, model)) if candidates.next().is_none() => Ok(model),
+                Some(_) => Err(ModelManagerError::ModelNameRequired),
+            }
+        };
         let cache = match model_type {
             ModelType::Actions => &self.action_policies,
             ModelType::Realtime => &self.realtime_frames,
             ModelType::Audios => &self.speech_frames,
-            _ => return None,
+            _ => return find().map(Arc::as_ref),
         };
-        Some(cache.get_or_init(|| {
+        cache
+            .get_or_init(|| find().cloned())
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+
+    /// Resolve the model from the same snapshot used for protocol selection.
+    pub fn select_frame_engine(
+        &self,
+        name: Option<&str>,
+        model_type: ModelType,
+    ) -> Result<(String, FrameStreamEngine), ModelManagerError> {
+        let model = if let Some(name) = name {
+            // An alias may be advertised by only a subset of the primary's worker sets.
             self.models
-                .iter()
-                .filter(|(name, model)| {
-                    model.has_frame_engine(model_type) && !self.aliases.contains_key(*name)
-                })
-                .map(|(_, model)| model.clone())
-                .collect()
-        }))
+                .get(name)
+                .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_owned()))?
+        } else {
+            self.default_frame_model(model_type)?
+        };
+        let engine = model.get_frame_engine(model_type)?;
+        Ok((self.canonical_name(model.name()).to_owned(), engine))
     }
 
     pub(crate) fn get_model(&self, name: &str) -> Option<&Model> {
@@ -322,7 +366,7 @@ impl ModelManager {
             runtime_lora_groups,
             action_policies: OnceLock::new(),
             realtime_frames: OnceLock::new(),
-            realtime_uses_frames: OnceLock::new(),
+            realtime_protocol: OnceLock::new(),
             speech_frames: OnceLock::new(),
         }));
     }
@@ -360,7 +404,7 @@ impl ModelManager {
         self.catalog.load().models.get(model_name).cloned()
     }
 
-    /// Pin one catalog generation across runtime-LoRA resolution and engine selection.
+    /// Pin one catalog generation across related lookups and engine selection.
     pub fn catalog_snapshot(&self) -> Arc<CommittedCatalog> {
         self.catalog.load_full()
     }
@@ -417,18 +461,15 @@ impl ModelManager {
     fn check_realtime_protocol(&self, workers: &WorkerSet) -> Result<(), ModelManagerError> {
         let typed = workers.has_realtime_engine();
         let frames = workers.frame_engine_for(ModelType::Realtime).is_some();
-        let conflict = match (typed, frames) {
+        let incoming = match (typed, frames) {
             (false, false) => return Ok(()),
-            (true, true) => true,
-            (true, false) => self.realtime_uses_frames(),
-            (false, true) => self
-                .catalog
-                .load()
-                .models
-                .values()
-                .any(|m| m.has_realtime_engine()),
+            (true, true) => return Err(ModelManagerError::ConflictingRealtimeProtocols),
+            (true, false) => RealtimeProtocol::Typed,
+            (false, true) => RealtimeProtocol::Frames,
         };
-        if conflict {
+        if let Some(current) = self.catalog.load().realtime_protocol()
+            && incoming != current
+        {
             return Err(ModelManagerError::ConflictingRealtimeProtocols);
         }
         Ok(())
@@ -1469,46 +1510,7 @@ impl ModelManager {
         name: Option<&str>,
         model_type: ModelType,
     ) -> Result<(String, FrameStreamEngine), ModelManagerError> {
-        let catalog = self.catalog.load();
-        let model = if let Some(name) = name {
-            // An alias may be advertised by only a subset of the primary's worker sets.
-            catalog
-                .models
-                .get(name)
-                .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_owned()))?
-        } else if let Some(models) = catalog.cached_frame_models(model_type) {
-            match models {
-                [] => return Err(ModelManagerError::NoModelRegistered),
-                [only] => only,
-                _ => return Err(ModelManagerError::ModelNameRequired),
-            }
-        } else {
-            let mut candidates = catalog.models.iter().filter(|(name, model)| {
-                model.has_frame_engine(model_type) && !catalog.aliases.contains_key(*name)
-            });
-            let (_, model) = candidates
-                .next()
-                .ok_or(ModelManagerError::NoModelRegistered)?;
-            if candidates.next().is_some() {
-                return Err(ModelManagerError::ModelNameRequired);
-            }
-            model
-        };
-        let engine = model.get_frame_engine(model_type)?;
-        Ok((catalog.canonical_name(model.name()).to_owned(), engine))
-    }
-
-    /// The frontend uses one realtime protocol across all registered models.
-    pub fn realtime_uses_frames(&self) -> bool {
-        let catalog = self.catalog.load();
-        // An explicitly named alias also selects the protocol, even if its primary
-        // is absent from the list of candidates for unnamed sessions.
-        *catalog.realtime_uses_frames.get_or_init(|| {
-            catalog
-                .models
-                .values()
-                .any(|model| model.has_frame_engine(ModelType::Realtime))
-        })
+        self.catalog.load().select_frame_engine(name, model_type)
     }
 
     pub fn get_realtime_engine(
@@ -4274,7 +4276,10 @@ mod tests {
         let (workers, _) = realtime_frame_workers("primary");
         assert!(manager.register_alias("alias", "primary"));
         assert!(manager.add_worker_set_arc("alias", "primary", Arc::new(workers)));
-        assert!(manager.realtime_uses_frames());
+        assert_eq!(
+            manager.catalog_snapshot().realtime_protocol(),
+            Some(RealtimeProtocol::Frames)
+        );
         assert!(
             manager
                 .select_frame_engine(Some("alias"), ModelType::Realtime)
@@ -4313,7 +4318,10 @@ mod tests {
                 .downcast_ref::<ModelManagerError>(),
             Some(ModelManagerError::ConflictingRealtimeProtocols)
         ));
-        assert!(!manager.realtime_uses_frames());
+        assert_eq!(
+            manager.catalog_snapshot().realtime_protocol(),
+            Some(RealtimeProtocol::Typed)
+        );
         assert!(manager.get_realtime_engine("typed").is_ok());
         manager.remove_realtime_model("typed").unwrap();
 
@@ -4347,7 +4355,10 @@ mod tests {
             add_typed(),
             Err(ModelManagerError::ConflictingRealtimeProtocols)
         ));
-        assert!(manager.realtime_uses_frames());
+        assert_eq!(
+            manager.catalog_snapshot().realtime_protocol(),
+            Some(RealtimeProtocol::Frames)
+        );
         assert_eq!(
             manager
                 .select_frame_engine(None, ModelType::Realtime)
@@ -4357,8 +4368,12 @@ mod tests {
         );
 
         manager.remove_discovery_group("second").unwrap();
+        assert_eq!(manager.catalog_snapshot().realtime_protocol(), None);
         add_typed().unwrap();
-        assert!(!manager.realtime_uses_frames());
+        assert_eq!(
+            manager.catalog_snapshot().realtime_protocol(),
+            Some(RealtimeProtocol::Typed)
+        );
     }
 
     #[test]
