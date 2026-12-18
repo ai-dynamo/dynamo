@@ -19,7 +19,10 @@ service ClusterService
   // RegisterCluster creates or replaces the registration of a cluster and
   // mints a new lease epoch. It is idempotent: a restarted controller
   // registers again and keeps its exports. lease_ttl is clamped to
-  // [10 s, 5 m] and defaults to 30 s.
+  // [10 s, 5 m] and defaults to 30 s. While the lease is active, a
+  // registration with another non-empty instance_id fails with
+  // ALREADY_EXISTS and reason CLUSTER_ID_IN_USE: two clusters run with the
+  // same cluster id.
   rpc RegisterCluster(RegisterClusterRequest) returns (RegisterClusterResponse)
   {
     option (google.api.http) = {
@@ -103,6 +106,9 @@ message Cluster
   // Time of the first registration; kept across re-registrations.
   google.protobuf.Timestamp registered_at = 11;
   google.protobuf.Timestamp updated_at = 12;
+  // Identity of the cluster instance that holds the registration, for
+  // example the UID of its kube-system namespace.
+  string instance_id = 13;
 }
 
 // ClusterSetSummary describes one clusterset.
@@ -127,6 +133,10 @@ message RegisterClusterRequest
   string agent_version = 8;
   // Requested lease duration; clamped to [10 s, 5 m]; 30 s when unset.
   google.protobuf.Duration lease_ttl = 9;
+  // Identity of the cluster instance, for example the UID of its kube-system
+  // namespace. While the lease is active, another instance_id is refused
+  // with CLUSTER_ID_IN_USE. Empty skips the check.
+  string instance_id = 10;
 }
 
 message RegisterClusterResponse
