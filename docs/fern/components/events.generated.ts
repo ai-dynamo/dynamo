@@ -26,19 +26,6 @@ export const GENERATED_ON = "2026-12-17";
 
 export const UPCOMING_EVENTS: DynamoEvent[] = [
   {
-    "title": "Dynamo SIG RL",
-    "start": "2026-12-18T02:00:00.000Z",
-    "month": "Dec",
-    "day": "17",
-    "year": "2026",
-    "dateLabel": "Thu, Dec 17, 2026",
-    "timeLabel": "6:00 PM",
-    "isPast": false,
-    "location": null,
-    "locationUrl": null,
-    "addUrl": "https://calendar.google.com/calendar/render?action=TEMPLATE&text=Dynamo+SIG+RL&dates=20261218T020000Z%2F20261218T023000Z&details=Join+with+Google+Meet%3A+https%3A%2F%2Fmeet.google.com%2Fzcd-qdkb-jvg%0AOr+dial%3A+%28US%29+%2B1+216-755-4682+PIN%3A+144011069%23%0AMore+phone+numbers%3A+https%3A%2F%2Ftel.meet%2Fzcd-qdkb-jvg%3Fpin%3D7388412058326%26hs%3D7%0A%0ALearn+more+about+Meet+at%3A+https%3A%2F%2Fsupport.google.com%2Fa%2Fusers%2Fanswer%2F9282720"
-  },
-  {
     "title": "Dynamo SIG Deploy",
     "start": "2026-12-29T16:00:00.000Z",
     "month": "Dec",
@@ -128,10 +115,36 @@ export const UPCOMING_EVENTS: DynamoEvent[] = [
     "location": null,
     "locationUrl": null,
     "addUrl": "https://calendar.google.com/calendar/render?action=TEMPLATE&text=SIG+Frontend+%E2%80%94+Biweekly+Sync&dates=20270114T210000Z%2F20270114T220000Z&details=Join+with+Google+Meet%3A+https%3A%2F%2Fmeet.google.com%2Fkuz-iapc-efd%0AOr+dial%3A+%28US%29+%2B1+929-333-4713+PIN%3A+602380682%23%0AMore+phone+numbers%3A+https%3A%2F%2Ftel.meet%2Fkuz-iapc-efd%3Fpin%3D5046305483125%26hs%3D7%0A%0ALearn+more+about+Meet+at%3A+https%3A%2F%2Fsupport.google.com%2Fa%2Fusers%2Fanswer%2F9282720"
+  },
+  {
+    "title": "Dynamo SIG RL",
+    "start": "2027-01-15T02:00:00.000Z",
+    "month": "Jan",
+    "day": "14",
+    "year": "2027",
+    "dateLabel": "Thu, Jan 14, 2027",
+    "timeLabel": "6:00 PM",
+    "isPast": false,
+    "location": null,
+    "locationUrl": null,
+    "addUrl": "https://calendar.google.com/calendar/render?action=TEMPLATE&text=Dynamo+SIG+RL&dates=20270115T020000Z%2F20270115T023000Z&details=Join+with+Google+Meet%3A+https%3A%2F%2Fmeet.google.com%2Fzcd-qdkb-jvg%0AOr+dial%3A+%28US%29+%2B1+216-755-4682+PIN%3A+144011069%23%0AMore+phone+numbers%3A+https%3A%2F%2Ftel.meet%2Fzcd-qdkb-jvg%3Fpin%3D7388412058326%26hs%3D7%0A%0ALearn+more+about+Meet+at%3A+https%3A%2F%2Fsupport.google.com%2Fa%2Fusers%2Fanswer%2F9282720"
   }
 ];
 
 export const PAST_EVENTS: DynamoEvent[] = [
+  {
+    "title": "Dynamo SIG RL",
+    "start": "2026-12-18T02:00:00.000Z",
+    "month": "Dec",
+    "day": "17",
+    "year": "2026",
+    "dateLabel": "Thu, Dec 17, 2026",
+    "timeLabel": "6:00 PM",
+    "isPast": true,
+    "location": null,
+    "locationUrl": null,
+    "addUrl": "https://calendar.google.com/calendar/render?action=TEMPLATE&text=Dynamo+SIG+RL&dates=20261218T020000Z%2F20261218T023000Z&details=Join+with+Google+Meet%3A+https%3A%2F%2Fmeet.google.com%2Fzcd-qdkb-jvg%0AOr+dial%3A+%28US%29+%2B1+216-755-4682+PIN%3A+144011069%23%0AMore+phone+numbers%3A+https%3A%2F%2Ftel.meet%2Fzcd-qdkb-jvg%3Fpin%3D7388412058326%26hs%3D7%0A%0ALearn+more+about+Meet+at%3A+https%3A%2F%2Fsupport.google.com%2Fa%2Fusers%2Fanswer%2F9282720"
+  },
   {
     "title": "SIG Frontend — Biweekly Sync",
     "start": "2026-12-17T21:00:00.000Z",
@@ -196,18 +209,5 @@ export const PAST_EVENTS: DynamoEvent[] = [
     "location": null,
     "locationUrl": null,
     "addUrl": "https://calendar.google.com/calendar/render?action=TEMPLATE&text=SIG+Frontend+%E2%80%94+Biweekly+Sync&dates=20261203T210000Z%2F20261203T220000Z&details=Join+with+Google+Meet%3A+https%3A%2F%2Fmeet.google.com%2Fkuz-iapc-efd%0AOr+dial%3A+%28US%29+%2B1+929-333-4713+PIN%3A+602380682%23%0AMore+phone+numbers%3A+https%3A%2F%2Ftel.meet%2Fkuz-iapc-efd%3Fpin%3D5046305483125%26hs%3D7%0A%0ALearn+more+about+Meet+at%3A+https%3A%2F%2Fsupport.google.com%2Fa%2Fusers%2Fanswer%2F9282720"
-  },
-  {
-    "title": "SIG Router",
-    "start": "2026-12-03T16:30:00.000Z",
-    "month": "Dec",
-    "day": "3",
-    "year": "2026",
-    "dateLabel": "Thu, Dec 3, 2026",
-    "timeLabel": "8:30 AM",
-    "isPast": true,
-    "location": null,
-    "locationUrl": null,
-    "addUrl": "https://calendar.google.com/calendar/render?action=TEMPLATE&text=SIG+Router&dates=20261203T163000Z%2F20261203T173000Z&details=Join+with+Google+Meet%3A+https%3A%2F%2Fmeet.google.com%2Fwan-wzmn-zfz%0AOr+dial%3A+%28US%29+%2B1+316-789-6527+PIN%3A+316996382%23%0AMore+phone+numbers%3A+https%3A%2F%2Ftel.meet%2Fwan-wzmn-zfz%3Fpin%3D8174162176244%26hs%3D7%0A%0ALearn+more+about+Meet+at%3A+https%3A%2F%2Fsupport.google.com%2Fa%2Fusers%2Fanswer%2F9282720"
   }
 ];
