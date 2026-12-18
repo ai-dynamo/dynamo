@@ -452,6 +452,7 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
     async def _state_update(self):
         """Long-running async task that processes transfer requests."""
         inflight_transfers = {}
+        pending_completions: set[int] = set()
         scheduled_transfer_task = None
         while True:
             try:
@@ -477,7 +478,8 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
                             )
                             # Can't proceed with the transfer without receiver metadata,
                             # mark the transfer as completed to unblock the sender.
-                            self._complete_transfer(tensor_id)
+                            if not self._complete_transfer(tensor_id):
+                                pending_completions.add(tensor_id)
                             continue
                         self.remote_agents[
                             remote_agent_id
@@ -518,11 +520,13 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
                                 time.perf_counter(),
                             ]
                             continue
-                        self._complete_transfer(tensor_id)
+                        if not self._complete_transfer(tensor_id):
+                            pending_completions.add(tensor_id)
+                            continue
                         try:
                             scheduled_transfer_task = self.transfer_queue.get_nowait()
                         except asyncio.QueueEmpty:
-                            if not inflight_transfers:
+                            if not inflight_transfers and not pending_completions:
                                 scheduled_transfer_task = None
                         continue
 
@@ -559,12 +563,14 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
                     # adding more explicit failure signal in the future if needed.
                     if not self._release_xfer_handle(xfer_handle):
                         continue
-                    self._complete_transfer(tensor_id)
                     inflight_transfers.pop(tensor_id)
+                    if not self._complete_transfer(tensor_id):
+                        pending_completions.add(tensor_id)
+                        continue
                     try:
                         scheduled_transfer_task = self.transfer_queue.get_nowait()
                     except asyncio.QueueEmpty:
-                        if inflight_transfers:
+                        if inflight_transfers or pending_completions:
                             logger.error(
                                 f"Unexpected no scheduled transfer request, while there are still {len(inflight_transfers)} inflight transfers"
                             )
@@ -573,6 +579,17 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
                         logger.debug("No pending transfer task in the queue.")
                         scheduled_transfer_task = None
                         break
+
+                for tensor_id in list(pending_completions):
+                    if not self._complete_transfer(tensor_id):
+                        continue
+                    pending_completions.remove(tensor_id)
+                    try:
+                        scheduled_transfer_task = self.transfer_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        if not inflight_transfers and not pending_completions:
+                            scheduled_transfer_task = None
+                            break
 
                 # short pause to yield control and allow cancellation
                 await asyncio.sleep(0.001)
@@ -620,20 +637,34 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
             logger.warning("Failed to release NIXL xfer handle: %s", e)
             return False
 
-    def _complete_transfer(self, tensor_id):
-        transfer_info = self.transfer_tracker.pop(tensor_id, None)
-        if transfer_info is not None:
-            # Clean up registered memory after transfer completion
-            embeddings, _, fut = transfer_info
-            desc_key = (embeddings.data_ptr(), embeddings.get_device())
-            self.registered_descs[desc_key][1] -= 1
-            if self.registered_descs[desc_key][1] == 0:
-                self.nixl_agent.deregister_memory(self.registered_descs[desc_key][0])
+    def _complete_transfer(self, tensor_id) -> bool:
+        transfer_info = self.transfer_tracker.get(tensor_id)
+        if transfer_info is None:
+            return True
+        # Clean up registered memory after transfer completion
+        embeddings, _, fut = transfer_info
+        desc_key = (embeddings.data_ptr(), embeddings.get_device())
+        reg_entry = self.registered_descs.get(desc_key)
+        if reg_entry is not None:
+            if reg_entry[1] <= 1:
+                try:
+                    self.nixl_agent.deregister_memory(reg_entry[0])
+                except self._nixl_error_types as e:
+                    logger.warning(
+                        "Failed to deregister NIXL memory for tensor_id %s: %s",
+                        tensor_id,
+                        e,
+                    )
+                    return False
                 del self.registered_descs[desc_key]
-            # Future can be 'done' if the embeddings is not external
-            # (send_embeddings with stage_embeddings=False)
-            if not fut.done():
-                fut.set_result(None)
+            else:
+                reg_entry[1] -= 1
+        self.transfer_tracker.pop(tensor_id, None)
+        # Future can be 'done' if the embeddings is not external
+        # (send_embeddings with stage_embeddings=False)
+        if not fut.done():
+            fut.set_result(None)
+        return True
 
     async def send_embeddings(
         self,

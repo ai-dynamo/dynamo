@@ -533,11 +533,13 @@ class _FakeNixlAgent:
         fail_transfer_on_call: int | None = None,
         check_state_by_handle: dict[str, str] | None = None,
         fail_release_counts: dict[str, int] | None = None,
+        fail_deregister_counts: dict[str, int] | None = None,
     ):
         self.terminal_state = terminal_state
         self.fail_transfer_on_call = fail_transfer_on_call
         self.check_state_by_handle = check_state_by_handle or {}
         self.fail_release_counts = fail_release_counts or {}
+        self.fail_deregister_counts = fail_deregister_counts or {}
         self.fail_get_xfer_descs = False
         self.next_reg_id = 1
         self.next_handle_id = 1
@@ -561,6 +563,10 @@ class _FakeNixlAgent:
         return reg_desc
 
     def deregister_memory(self, reg_desc):
+        remaining = self.fail_deregister_counts.get(reg_desc, 0)
+        if remaining > 0:
+            self.fail_deregister_counts[reg_desc] = remaining - 1
+            raise RuntimeError("mock deregister_memory failure")
         self.deregistered.append(reg_desc)
 
     def get_xfer_descs(self, arg, mem_type=None):
@@ -590,6 +596,9 @@ class _FakeNixlAgent:
             raise RuntimeError("mock transfer submission failure")
 
     def check_xfer_state(self, xfer_handle):
+        assert xfer_handle not in self.released_handles, (
+            f"Polled already-released handle {xfer_handle}"
+        )
         return self.check_state_by_handle.get(xfer_handle, self.terminal_state)
 
     def release_xfer_handle(self, xfer_handle):
@@ -765,6 +774,34 @@ class TestNixlWriteSenderHandleAndRegistrationCleanup:
 
             assert set(agent.released_handles) == {"handle-1", "handle-2"}
             assert set(agent.deregistered) == {"reg-1", "reg-2"}
+            assert sender.registered_descs == {}
+            assert sender.transfer_tracker == {}
+        finally:
+            sender._state_update_task.cancel()
+            await asyncio.gather(sender._state_update_task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.gpu_0
+    async def test_released_handle_not_polled_again_when_deregister_fails_then_recovers(
+        self, monkeypatch
+    ):
+        agent = _FakeNixlAgent(
+            terminal_state="DONE",
+            fail_deregister_counts={"reg-1": 1},
+        )
+        sender = self._create_sender(monkeypatch, agent)
+        try:
+            tensor = torch.ones((2, 4), dtype=torch.float32)
+            req, fut = await sender.send_embeddings(tensor, stage_embeddings=True)
+            tensor_id = _decode_tensor_id(req)
+            agent.pending_notifs = {
+                "receiver-1": [_encode_handshake(tensor_id, tensor.nbytes, 1)]
+            }
+
+            await asyncio.wait_for(fut, timeout=2.0)
+
+            assert agent.released_handles == ["handle-1"]
+            assert agent.deregistered == ["reg-1"]
             assert sender.registered_descs == {}
             assert sender.transfer_tracker == {}
         finally:
