@@ -1,0 +1,228 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+title: Configure Planner
+subtitle: Find where each Planner setting is documented, and configure the performance model and periodic retune.
+---
+
+Deploy with [Get Started with Planner](../../../../kubernetes/auto-deployment/planner-get-started.mdx)
+first. The [Planner Configuration reference](../../../../reference/components/planner-configuration.mdx)
+lists every field, default, and validation rule.
+
+<a id="plannerconfig-reference"></a>
+<a id="scaling-modes"></a>
+<a id="optimization-target"></a>
+<a id="scaling-mode-fields-sla-mode"></a>
+<a id="scaling-and-prediction-settings"></a>
+<a id="throughput-based-scaling-settings"></a>
+<a id="load-based-scaling-settings"></a>
+<a id="general-settings"></a>
+<a id="traffic-prediction-settings"></a>
+<a id="kalman-filter-settings"></a>
+<a id="diagnostics-reports"></a>
+<a id="runtime-minimum-endpoint-api"></a>
+<a id="unavailable-scaling-inputs"></a>
+<a id="scheduling--plugin-pipeline"></a>
+<a id="dgdr-example"></a>
+<a id="integration-with-profiler"></a>
+<a id="hierarchical-deployments"></a>
+<a id="monitoring-and-limitations"></a>
+<a id="current-limitations"></a>
+<a id="load-based-scaling"></a>
+<a id="general"></a>
+<a id="monitoring"></a>
+<a id="grafana-dashboard"></a>
+<a id="prometheus-metrics"></a>
+<a id="advisory-mode"></a>
+<a id="diagnostics-metrics"></a>
+<a id="html-diagnostics-reports"></a>
+<a id="see-also"></a>
+
+## Find a Setting
+
+Planner reads one `PlannerConfig`. On Kubernetes, place it under
+`spec.features.planner` in a DynamoGraphDeploymentRequest (DGDR). The profiler
+writes the final config, including a generated `ais_perf_model` when available,
+to a ConfigMap that the Planner reads with `--config`. Thorough sweeping can add
+a separate profile-data ConfigMap; see the [Profiler Guide](../profiler/profiler-guide.md).
+
+| To change | Go to |
+|---|---|
+| Worker roles, optimization target, or SLA scaling methods | [Choose a Planner Mode](choose-planner-mode.md) |
+| Latency targets, replica floors, GPU budget, and advisory validation on Kubernetes | [Tune the Planner](../../../../kubernetes/auto-deployment/dynamo-planner.mdx) |
+| A scaling knob, starting from an observed symptom | [When to tune the scaling knobs](../../../../kubernetes/auto-deployment/dynamo-planner.mdx#when-to-tune-the-scaling-knobs) |
+| Predictive sizing cadence, headroom, or feedforward behavior | [Throughput-based scaling reference](../../../../reference/components/planner-configuration.mdx#throughput-based-scaling) |
+| Reactive cadence, FPM sampling, scale-down gates, or cooldowns | [Load-based scaling reference](../../../../reference/components/planner-configuration.mdx#load-based-scaling) |
+| Replica floors, budgets, topology, or runtime environment | [Core settings](../../../../reference/components/planner-configuration.mdx#core-settings) and [GPU budgets](../../../../reference/components/planner-configuration.mdx#gpu-budget) |
+| The traffic predictor and its warmup | [Load prediction reference](../../../../reference/components/planner-configuration.mdx#load-prediction), [predictor examples](planner-examples.md#custom-load-predictors), and [Kalman filter tuning](planner-examples.md#kalman-filter-tuning) |
+| The performance model behind `sla` | [Performance Model](#performance-model-sla-mode) on this page |
+| Pipeline cadence, tick deadlines, or external plugins | [Scheduling and plugin pipeline reference](../../../../reference/components/planner-configuration.mdx#scheduling-and-plugin-pipeline) and [Runtime Pipeline](planner-design.md#runtime-pipeline) |
+| Metrics, diagnostics reports, missing inputs, or runtime floor and budget changes | [Planner Operations](planner-operations.md) |
+| Backend requirements and scale-down limitations | [Current Limitations](planner-operations.md#current-limitations) |
+| Router and Planner parameters, retuned from served traffic | [Periodic Retune](#periodic-retune-experimental) on this page |
+| Several DGDs, a shared GPU budget, or one endpoint over multiple pools | [Global Planner Guide](global-planner-guide.md) |
+
+<a id="pre-deployment-sweeping"></a>
+
+## Performance Model (SLA mode)
+
+With `optimization_target: sla`, Planner converts latency targets into replica
+counts using a per-role performance model. `pre_deployment_sweeping_mode`
+selects how bootstrap data is generated: `rapid` (default), `thorough`, or
+`none`. See [Warm up the performance model](../../../../kubernetes/auto-deployment/dynamo-planner.mdx#warm-up-the-performance-model)
+for the cost and accuracy of each.
+
+SLA mode constructs each role's model through
+`aisim_core.sdk.RustForwardPassPerfModel.best_available(config)`. Set
+`ais_perf_model` to one config per deployed worker type: a list with a `prefill` and a
+`decode` config for disaggregated deployments, or an `aggregated` config for an
+aggregated deployment. Each config in a list names its `worker_type`. One config
+without `worker_type` covers every worker type. For the keys of a config, see
+[Unified perf-model input](https://github.com/ai-dynamo/aisimulate/blob/main/docs/perf-model/configuration.md#unified-perf-model-input)
+in the AISimulate documentation.
+
+New configurations default to `estimation_mode: auto` and `fallback_policy: deny`.
+Auto searches `op_level`, `fpm_interpolation`, then `fpm_regression`; `deny` prevents
+fallback only when you explicitly select a mode. Without `ais_perf_model`, the
+Planner creates a cold `fpm_regression` model and trains it from self-benchmark
+or live forward-pass metrics (FPM).
+
+Each config accepts the complete upstream schema, including ordered `systems_paths`,
+`database_mode`, `transfer_policy`, quantization and speculation settings, and
+nested `estimator_config` controls. Explicit estimator controls override the
+Planner's sampling defaults. `fpm_sample_bucket_size: 16` corresponds to a
+`[4, 4]` grid; regression and correction may use separate grids. Unknown fields
+are rejected, and so is a worker type that appears twice. The retired
+`aic_perf_model` field and `hf_id` / parallel-pick shape are rejected.
+
+<Warning>
+**Deprecated.** Use a list of configs. Removed in v1.9. The `roles` and
+`dataset_profiles` keys of `ais_perf_model` still work and print one warning.
+`dynamo.replay.run_trace_replay` and `run_synthetic_trace_replay` print it too for a
+`planner_config` written this way. `roles` and `dataset_profiles` can be written
+together when they name different worker types. Either of them next to any other key
+of `ais_perf_model` is an error.
+</Warning>
+
+At startup, the planner always tries to fetch self-benchmark results from the `get_perf_metrics` Dynamo endpoint. If unavailable, it falls back to rapid-mode AIC interpolation data or profiler-generated data (npz or JSON) at `profile_results_dir` when configured. These sources are converted to ForwardPassMetrics and used to tune or bootstrap the perf model. With `pre_deployment_sweeping_mode: none`, the planner can still start; throughput decisions report `model_not_ready` until native AIS estimates are available or enough live FPMs have warmed the regression fallback.
+
+KV hit rate and speculative decode accept length are runtime signals rather
+than predicted traffic shape. Planner reuses the latest valid observations;
+before any arrive, it applies no prefix-cache discount and uses accept length `1.0`.
+
+Configure the role models in a DynamoGraphDeploymentRequest:
+
+```yaml
+spec:
+  features:
+    planner:
+      optimization_target: sla
+      mode: disagg
+      ais_perf_model:
+        - worker_type: prefill
+          model: Qwen/Qwen3-32B
+          system: h200_sxm
+          backend: vllm
+          estimation_mode: auto
+          fallback_policy: deny
+          tp: 1
+        - worker_type: decode
+          model: Qwen/Qwen3-32B
+          system: h200_sxm
+          backend: vllm
+          estimation_mode: auto
+          fallback_policy: deny
+          tp: 1
+          estimator_config:
+            fpm_regression:
+              sampling:
+                bins_per_axis: [4, 4]
+                max_observations: 64
+              min_observations: 5
+```
+
+<Note>
+With `optimization_target: sla`, the profiler compares `model`, `system`, `backend`,
+`tp`, and the other parallelism keys of each config with the deployment it selects. A
+key you leave out counts with its default, so no `tp` means `tp: 1`. A difference fails
+the request, for example
+`ais_perf_model entry for prefill: tp=1 conflicts with selected deployment tp=2`.
+Leave `ais_perf_model` unset to let the profiler write it. For the full rule, see
+[`ais_perf_model` in the DynamoGraphDeploymentRequest reference](../../../../reference/kubernetes-api/dynamo-graph-deployment-request.mdx#performance-model-and-pre-deployment-sweeping).
+</Note>
+
+## Periodic Retune (Experimental)
+
+<Warning>
+**Experimental.** `retune.executor` selects where retune runs. With `local`, the default, it runs
+only in offline simulation: `aisimulate predict --stack dynamo` and
+`dynamo.replay.run_trace_replay`, and a live Planner rejects it at startup. With `dgdr`, a live
+Planner on Kubernetes retunes three KV router knobs, and with scaling its own Planner fields,
+through DGDR v1beta2 Requests; it is for development clusters only. See
+[Planner Live Retune](../../../../kubernetes/auto-deployment/planner-live-retune.md).
+</Warning>
+
+Retune lets the Planner tune its own runtime parameters from the traffic it served. Every
+`retune.interval_seconds`, it takes the window of the request trace that just ended and replays it
+once per candidate parameter point, on the deployment's engine configuration and from the replica
+counts at the window start. It scores each candidate on `retune.objective`, by default SLA goodput
+per GPU: SLA-good output tokens per second of the window, divided by the GPUs provisioned. The
+objective takes the DGDR v1beta2 `spec.objective.metric` values, such as `ThroughputPerGPU` or
+`TTFT`; see [Objectives](../../../../reference/components/planner-configuration.mdx#objectives).
+When the best candidate beats the current point on the same window by more than
+`min_improvement_percentage`, the Planner switches to it.
+
+Retune searches parameters a running deployment can change without a restart:
+
+- **Router parameters** of the KV router, in `retune.router`: `overlap_score_credit`,
+  `prefill_load_scale`, `temperature`, and four more `/router_policy` parameters.
+- **Planner runtime fields**, in `retune.planner`: the scaling policy (which scaling modes run, and
+  their intervals), load-scaling sensitivity, the load predictor,
+  `max_throughput_scaling_replicas`, and the thresholds of `optimization_target: load`.
+
+The engine, the topology, the router mode, Planner settings fixed at startup such as
+`scheduling.scale_interval_seconds` and the FPM sampling, and `ttft_ms` / `itl_ms` stay as
+configured. Minimum worker counts and GPU budgets are user constraints: retune never searches
+them, and every candidate replays within them.
+
+Retune supports two scenarios:
+
+| Scenario | Planner | Searched | Each candidate replay |
+|---|---|---|---|
+| Fixed replicas | Retune-only mode: `retune` set with both `enable_load_scaling: false` and `enable_throughput_scaling: false`. The Planner never scales | Router parameters | Keeps the replica counts fixed |
+| Autoscaling | Load-based or throughput-based scaling, or both. `retune.objective` must be `GoodputPerGPU` or `ThroughputPerGPU`, because the candidates' GPU counts differ | Router parameters, Planner fields, or both | Runs the current Planner with the candidate's fields |
+
+With `advisory: true`, the Planner still runs every sweep but only records the decision it would
+apply, with outcome `advisory`; the router and Planner parameters keep their starting values.
+
+A decision lands at least one Planner tick after its sweep launches, and later when
+`decision_latency_seconds` models the sweep's duration; the old parameters serve traffic until
+then. All candidates of a window share one random seed, so a candidate that changes
+no routing or scaling decision ties the current point and is kept. A candidate that changes
+decisions is judged on one replay of one window, so `min_improvement_percentage` sets the margin
+it must clear; see
+[Measure the Gain](aisimulate-planner-replay.mdx#measure-the-gain).
+
+This minimal fixed-replica configuration searches the 108-point default router domain every six
+hours. It is a `PlannerConfig` for the `planner_config` argument of `dynamo.replay.run_trace_replay`
+(see [Run Retune from Python](aisimulate-planner-replay.mdx#run-retune-from-python)), not a DGDR
+`spec.features.planner` fragment: a live Planner rejects it, because it uses the default
+`executor: local`. In `aisimulate predict`, the `planner` section takes `retune` and the two
+scaling flags, and `mode` comes from `engine.mode`; see
+[Scenario 1](aisimulate-planner-replay.mdx#scenario-1-fixed-replicas-router-only).
+
+```yaml
+mode: disagg
+enable_load_scaling: false
+enable_throughput_scaling: false
+retune:
+  interval_seconds: 21600
+  router: default
+```
+
+| Next | Guide |
+|---|---|
+| Run retune offline and read its decisions | [Simulate Retune](aisimulate-planner-replay.mdx#simulate-retune-experimental) |
+| Run retune on a live development cluster | [Planner Live Retune](../../../../kubernetes/auto-deployment/planner-live-retune.md) |
+| Understand windows, candidates, scoring, and decision timing | [Planner Design](planner-design.md#retune-experimental) |
+| Look up every field and the search-domain syntax | [`retune` reference](../../../../reference/components/planner-configuration.mdx#retune-experimental) |
