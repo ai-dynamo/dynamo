@@ -27,7 +27,7 @@
 # Prerequisites:
 #   - Dynamo Platform 1.8.0 installed
 #   - NVIDIA DRA driver with the ComputeDomain CRD (resource.nvidia.com/v1beta1) installed
-#   - GB300 nodes labeled with nvidia.com/gpu.clique
+#   - GB300 nodes labeled with nvidia.com/gpu.clique and nvidia.com/gpu.product=NVIDIA-GB300
 #   - An arm64 node for the frontend, which does not tolerate the nvidia.com/gpu taint
 #   - HF_TOKEN secret created:
 #       kubectl create secret generic hf-token-secret \
@@ -36,18 +36,18 @@
 apiVersion: resource.nvidia.com/v1beta1
 kind: ComputeDomain
 metadata:
-  name: kimi-k3-sglang-gb300-disagg-agentic-compute-domain
+  name: kimi-k3-sglang-gb300-disagg-agentic-certified-compute-domain
 spec:
   numNodes: 0
   channel:
     allocationMode: Single
     resourceClaimTemplate:
-      name: kimi-k3-sglang-gb300-disagg-agentic-compute-domain-channel
+      name: kimi-k3-sglang-gb300-disagg-agentic-certified-compute-domain-channel
 ---
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 metadata:
-  name: kimi-k3-sglang-gb300-disagg-agentic
+  name: kimi-k3-sglang-gb300-disagg-agentic-certified
 spec:
   backendFramework: sglang
   components:
@@ -66,7 +66,7 @@ spec:
           effect: NoSchedule
         containers:
         - name: main
-          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend-enterprise:1.8.0
           imagePullPolicy: IfNotPresent
           command:
           - python3
@@ -133,20 +133,21 @@ spec:
     podTemplate:
       metadata:
         labels:
-          dynamo-recipe-worker: kimi-k3-sglang-gb300-disagg-agentic
+          dynamo-recipe-worker: kimi-k3-sglang-gb300-disagg-agentic-certified
       spec:
         resourceClaims:
         - name: compute-domain-channel
-          resourceClaimTemplateName: kimi-k3-sglang-gb300-disagg-agentic-compute-domain-channel
+          resourceClaimTemplateName: kimi-k3-sglang-gb300-disagg-agentic-certified-compute-domain-channel
         affinity:
           podAffinity:
             requiredDuringSchedulingIgnoredDuringExecution:
             - labelSelector:
                 matchLabels:
-                  dynamo-recipe-worker: kimi-k3-sglang-gb300-disagg-agentic
+                  dynamo-recipe-worker: kimi-k3-sglang-gb300-disagg-agentic-certified
               topologyKey: nvidia.com/gpu.clique
         nodeSelector:
           kubernetes.io/arch: arm64
+          nvidia.com/gpu.product: NVIDIA-GB300
         tolerations:
         - key: kubernetes.io/arch
           operator: Equal
@@ -269,10 +270,6 @@ spec:
             value: moonshotai/Kimi-K3
           - name: PYTHONPATH
             value: /sgl-workspace/sglang/python
-          - name: NVIDIA_DRIVER_CAPABILITIES
-            value: video,compute,utility
-          - name: DYN_DISABLE_NVDEC
-            value: '0'
           - name: HF_TOKEN
             valueFrom:
               secretKeyRef:
@@ -375,20 +372,21 @@ spec:
     podTemplate:
       metadata:
         labels:
-          dynamo-recipe-worker: kimi-k3-sglang-gb300-disagg-agentic
+          dynamo-recipe-worker: kimi-k3-sglang-gb300-disagg-agentic-certified
       spec:
         resourceClaims:
         - name: compute-domain-channel
-          resourceClaimTemplateName: kimi-k3-sglang-gb300-disagg-agentic-compute-domain-channel
+          resourceClaimTemplateName: kimi-k3-sglang-gb300-disagg-agentic-certified-compute-domain-channel
         affinity:
           podAffinity:
             requiredDuringSchedulingIgnoredDuringExecution:
             - labelSelector:
                 matchLabels:
-                  dynamo-recipe-worker: kimi-k3-sglang-gb300-disagg-agentic
+                  dynamo-recipe-worker: kimi-k3-sglang-gb300-disagg-agentic-certified
               topologyKey: nvidia.com/gpu.clique
         nodeSelector:
           kubernetes.io/arch: arm64
+          nvidia.com/gpu.product: NVIDIA-GB300
         tolerations:
         - key: kubernetes.io/arch
           operator: Equal
@@ -504,10 +502,6 @@ spec:
             value: moonshotai/Kimi-K3
           - name: PYTHONPATH
             value: /sgl-workspace/sglang/python
-          - name: NVIDIA_DRIVER_CAPABILITIES
-            value: video,compute,utility
-          - name: DYN_DISABLE_NVDEC
-            value: '0'
           - name: HF_TOKEN
             valueFrom:
               secretKeyRef:

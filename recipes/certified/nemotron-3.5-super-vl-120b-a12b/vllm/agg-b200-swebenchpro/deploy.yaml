@@ -84,6 +84,22 @@ spec:
                       name: hf-token-secret
                       key: HF_TOKEN
                       optional: true
+              livenessProbe:
+                httpGet:
+                  path: /live
+                  port: 8000
+                periodSeconds: 30
+                timeoutSeconds: 30
+                failureThreshold: 10
+                successThreshold: 1
+              readinessProbe:
+                httpGet:
+                  path: /health
+                  port: 8000
+                periodSeconds: 30
+                timeoutSeconds: 30
+                failureThreshold: 10
+                successThreshold: 1
               resources:
                 requests:
                   cpu: '16'

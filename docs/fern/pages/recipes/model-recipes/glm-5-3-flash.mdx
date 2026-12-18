@@ -394,7 +394,7 @@ kubectl port-forward svc/glm53-flash-sglang-disagg-gb200-frontend 8000:8000 -n "
 Wait for the frontend and all workers to become ready, then forward the frontend Service:
 
 ```bash
-kubectl port-forward svc/glm53-flash-sglang-disagg-gb200-frontend 8000:8000 -n "$NAMESPACE"
+kubectl port-forward svc/glm53-flash-sglang-disagg-gb200-certified-frontend 8000:8000 -n "$NAMESPACE"
 ```
 
 </div>
@@ -463,7 +463,7 @@ Set the `CONCURRENCY` environment variable in the benchmark Job to **56 for eith
 
 <div data-recipe-framework="sglang" data-sku="gb200-certified" data-variant="disagg">
 
-Use the [AIPerf benchmark guide](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/perf/README.md) and [benchmark manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/perf/perf.yaml). The Job reads the trace from the `shared-model-cache` PVC, which the certified manifest does not create. Set `storageClassName` in the [SGLang storage manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/sglang/model-cache/model-cache.yaml) to a ReadWriteMany storage class on your cluster (`kubectl get storageclass`), and apply it first. Set `CONCURRENCY` to **128**.
+Use the [AIPerf benchmark guide](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/perf/README.md) and [benchmark manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/perf/perf.yaml). The Job reads the trace from the `shared-model-cache` PVC, which the certified manifest does not create. Set `storageClassName` in the [SGLang storage manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/sglang/model-cache/model-cache.yaml) to a ReadWriteMany storage class on your cluster (`kubectl get storageclass`), and apply it first. Set `CONCURRENCY` to **128**. `perf.yaml` targets the open-source deployment: change `INFERENCE_URL` to `http://glm53-flash-sglang-disagg-gb200-certified-frontend:8000/v1/chat/completions` and the frontend `podAffinity` value to `glm53-flash-sglang-disagg-gb200-certified`.
 
 ### Certified Performance
 
@@ -535,8 +535,8 @@ All three SGLang targets use the pinned NVFP4 checkpoint and FP8 E4M3 KV cache. 
 The GB200 Certified target uses the same engine settings as the open-source GB200 disaggregated target and differs as follows:
 
 - It uses the 1.8.0 enterprise images, which publish on NGC with the Dynamo 1.8.0 release.
-- It is a single manifest rather than a Kustomize overlay, and it declares its own ComputeDomain.
-- Each worker downloads the checkpoint into an `emptyDir` volume, in place of the `shared-model-cache` PVC, so offline mode is off. To download once and reuse the weights across pods, create the `model-cache` PVC from `recipes/glm-5.3-flash/model-cache/model-cache.yaml` with a ReadWriteMany storage class that supports file locking, then replace the `hf-cache` `emptyDir` in every worker with that PVC, mounted at `/hf-cache` with `subPath: hub`.
+- It is a single manifest rather than a Kustomize overlay, and it declares its own ComputeDomain. Its resource names end in `-certified`, so it can run beside the open-source target in one namespace.
+- Each worker downloads the checkpoint into an `emptyDir` volume, in place of the `shared-model-cache` PVC, so offline mode is off. To download once and reuse the weights across pods, create the `shared-model-cache` PVC from `recipes/glm-5.3-flash/sglang/model-cache/model-cache.yaml` with a ReadWriteMany storage class that supports file locking, then replace the `hf-cache` `emptyDir` in every worker with that PVC, mounted at `/hf-cache` with `subPath: hub`.
 
 ## Related Feature Benchmarks
 

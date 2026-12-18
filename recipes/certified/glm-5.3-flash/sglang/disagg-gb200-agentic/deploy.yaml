@@ -36,7 +36,7 @@
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 metadata:
-  name: glm53-flash-sglang-disagg-gb200
+  name: glm53-flash-sglang-disagg-gb200-certified
 spec:
   backendFramework: sglang
   components:
@@ -70,6 +70,12 @@ spec:
                 - --kv-cache-block-size
                 - "64"
               env:
+                - name: DYN_TCP_MAX_MESSAGE_SIZE
+                  value: "2147483648"
+                - name: DYN_MM_MAX_DATA_URL_MB
+                  value: "1024"
+                - name: DYN_HTTP_BODY_LIMIT_MB
+                  value: "1024"
                 - name: DYN_ROUTER_MODE
                   value: kv
                 - name: HF_TOKEN
@@ -81,6 +87,22 @@ spec:
               ports:
                 - name: http
                   containerPort: 8000
+              livenessProbe:
+                httpGet:
+                  path: /live
+                  port: 8000
+                periodSeconds: 30
+                timeoutSeconds: 30
+                failureThreshold: 10
+                successThreshold: 1
+              readinessProbe:
+                httpGet:
+                  path: /health
+                  port: 8000
+                periodSeconds: 30
+                timeoutSeconds: 30
+                failureThreshold: 10
+                successThreshold: 1
               resources:
                 requests:
                   cpu: "4"
@@ -93,17 +115,17 @@ spec:
       podTemplate:
         metadata:
           labels:
-            dynamo-recipe-worker: glm53-flash-sglang-disagg-gb200
+            dynamo-recipe-worker: glm53-flash-sglang-disagg-gb200-certified
         spec:
           resourceClaims:
             - name: compute-domain-channel
-              resourceClaimTemplateName: glm53-flash-sglang-disagg-gb200-channel
+              resourceClaimTemplateName: glm53-flash-sglang-disagg-gb200-certified-channel
           affinity:
             podAffinity:
               requiredDuringSchedulingIgnoredDuringExecution:
                 - labelSelector:
                     matchLabels:
-                      dynamo-recipe-worker: glm53-flash-sglang-disagg-gb200
+                      dynamo-recipe-worker: glm53-flash-sglang-disagg-gb200-certified
                   topologyKey: nvidia.com/gpu.clique
           nodeSelector:
             kubernetes.io/arch: arm64
@@ -274,17 +296,17 @@ spec:
       podTemplate:
         metadata:
           labels:
-            dynamo-recipe-worker: glm53-flash-sglang-disagg-gb200
+            dynamo-recipe-worker: glm53-flash-sglang-disagg-gb200-certified
         spec:
           resourceClaims:
             - name: compute-domain-channel
-              resourceClaimTemplateName: glm53-flash-sglang-disagg-gb200-channel
+              resourceClaimTemplateName: glm53-flash-sglang-disagg-gb200-certified-channel
           affinity:
             podAffinity:
               requiredDuringSchedulingIgnoredDuringExecution:
                 - labelSelector:
                     matchLabels:
-                      dynamo-recipe-worker: glm53-flash-sglang-disagg-gb200
+                      dynamo-recipe-worker: glm53-flash-sglang-disagg-gb200-certified
                   topologyKey: nvidia.com/gpu.clique
           nodeSelector:
             kubernetes.io/arch: arm64
@@ -453,10 +475,10 @@ spec:
 apiVersion: resource.nvidia.com/v1beta1
 kind: ComputeDomain
 metadata:
-  name: glm53-flash-sglang-disagg-gb200
+  name: glm53-flash-sglang-disagg-gb200-certified
 spec:
   numNodes: 0
   channel:
     allocationMode: Single
     resourceClaimTemplate:
-      name: glm53-flash-sglang-disagg-gb200-channel
+      name: glm53-flash-sglang-disagg-gb200-certified-channel

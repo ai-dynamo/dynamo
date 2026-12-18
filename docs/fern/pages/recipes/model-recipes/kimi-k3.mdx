@@ -211,7 +211,7 @@ Each target below is a Dynamo + vLLM or SGLang deployment of Moonshot AI's Kimi-
 <div data-recipe-framework="sglang" data-sku="gb300-certified" data-variant="disagg">
 
 - A Kubernetes cluster with the Dynamo platform 1.8.0 installed from the enterprise Helm chart and 16 GB300 GPUs on four arm64 nodes in one NVLink clique. See [Install](../../enterprise/install.mdx) and set `RELEASE_VERSION=1.8.0` before running the Helm install.
-- The NVIDIA DRA driver and `resource.nvidia.com/v1beta1` ComputeDomain CRD, and GB300 nodes labeled with `nvidia.com/gpu.clique`.
+- The NVIDIA DRA driver and `resource.nvidia.com/v1beta1` ComputeDomain CRD, and GB300 nodes labeled with `nvidia.com/gpu.clique` and `nvidia.com/gpu.product=NVIDIA-GB300`. GPU Feature Discovery sets both; if your cluster uses a different `gpu.product` value, change the worker `nodeSelector` to match.
 - A Hugging Face token with access to the checkpoint `moonshotai/Kimi-K3` and draft model `RadixArk/Kimi-K3-DSpark`.
 - Room for 16 CPUs and 128 GiB of memory for the frontend pod, and 16 CPUs, 512 GiB of memory, and 2 TiB of ephemeral storage per worker pod.
 - An arm64 node for the frontend pod. It tolerates `kubernetes.io/arch=arm64:NoSchedule` but not the `nvidia.com/gpu` taint, so if every arm64 node carries that taint, add the GPU toleration to the frontend.
@@ -334,7 +334,7 @@ kubectl apply -f recipes/kimi-k3/sglang/disagg-gb300-agentic/deploy.yaml -n ${NA
 The certified manifest needs no model-cache PVC: an init container in each worker Pod downloads the pinned checkpoint and DSpark draft revisions into its own `emptyDir` volume, so each of the four worker Pods downloads both. The manifest creates its ComputeDomain and keeps the four worker Pods in one NVLink clique with Pod affinity on `nvidia.com/gpu.clique`.
 
 ```bash
-export DGD=kimi-k3-sglang-gb300-disagg-agentic
+export DGD=kimi-k3-sglang-gb300-disagg-agentic-certified
 kubectl apply -f recipes/certified/kimi-k3/sglang/disagg-gb300-agentic/deploy.yaml -n ${NAMESPACE}
 ```
 
@@ -393,7 +393,7 @@ Benchmarking uses a synthetic acceptance length with the SpeedBench coding AL.
 
 <div data-recipe-framework="sglang" data-sku="gb300-certified" data-variant="disagg">
 
-The benchmark Job reads the trace from the `shared-model-cache` PVC, which the certified manifest does not create; create it from [model-cache.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/kimi-k3/model-cache/model-cache.yaml) and stage the trace first. Set `CONCURRENCY` to **18**.
+The benchmark Job reads the trace from the `shared-model-cache` PVC, which the certified manifest does not create; create it from [model-cache.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/kimi-k3/model-cache/model-cache.yaml) and stage the trace first. Set `CONCURRENCY` to **18**. `perf.yaml` targets the aggregated deployment: change `INFERENCE_URL` to `http://kimi-k3-sglang-gb300-disagg-agentic-certified-frontend:8000/v1/chat/completions` and the frontend `podAffinity` value to `kimi-k3-sglang-gb300-disagg-agentic-certified`, or the Job stays Pending and targets the wrong Service.
 
 ### Certified Performance
 
@@ -439,8 +439,8 @@ The GB300 Certified target differs from the open-source GB300 disaggregated targ
 
 - Its decode worker sets `--mem-fraction-static` to 0.88 instead of 0.92, the value the GB200 targets use. At 0.92, the decode worker ran out of GPU memory in a DSpark softmax about 4 minutes into the OCRBench v2 run. All other engine settings match.
 - It uses the 1.8.0 enterprise images, which publish on NGC with the Dynamo 1.8.0 release. NIM Factory certified it on 1.8.0-rc.9.
-- It is a single manifest that declares its own ComputeDomain and pins the checkpoint and DSpark draft revisions.
-- Each worker Pod downloads both checkpoints into an `emptyDir` volume, in place of the `shared-model-cache` PVC, so offline mode is off. To download once and reuse the weights across pods, create the `shared-model-cache` PVC from `recipes/kimi-k3/model-cache/model-cache.yaml` with a ReadWriteMany storage class that supports file locking, then replace the `hf-cache` `emptyDir` in every worker with that PVC, mounted at `/hf-cache` with `subPath: hub`.
+- It is a single manifest that declares its own ComputeDomain and pins the checkpoint and DSpark draft revisions. Its resource names end in `-certified`, so it can run beside the open-source target in one namespace.
+- Each worker Pod downloads both checkpoints into an `emptyDir` volume, in place of the `shared-model-cache` PVC, so offline mode is off. The `download-model` init container writes flat `kimi-k3-serving` and `kimi-k3-dspark-serving` directories, not the standard Hugging Face cache layout, so do not point all four init containers at one shared volume. To download once and reuse the weights across pods, create the `shared-model-cache` PVC from `recipes/kimi-k3/model-cache/model-cache.yaml`, populate `kimi-k3-serving` and `kimi-k3-dspark-serving` under its `hub` directory once with the init container's `snapshot_download` commands, then in every worker replace the `hf-cache` `emptyDir` with that PVC, mounted at `/hf-cache` with `subPath: hub`, and remove the `download-model` init container.
 - It accepts text and image input only; video is not supported.
 
 ## Workaround: Health Check During Long Prefill
