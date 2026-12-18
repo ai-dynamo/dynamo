@@ -42,6 +42,7 @@ from dynamo.frontend.prepost import (
     StreamingPostProcessor,
     _prepare_request,
     build_tool_call_guided_decoding,
+    is_gemma4_parser_pair,
 )
 from dynamo.llm.exceptions import (
     HttpError,
@@ -1889,6 +1890,7 @@ async def test_generator_forwards_chat_logprobs_count(
                     min_p=None,
                     cache_salt=None,
                     mm_processor_kwargs=None,
+                    response_format=None,
                 ),
                 tool_parser=None,
                 chat_template_kwargs={},
@@ -2011,6 +2013,7 @@ async def test_include_reasoning_false_keeps_response_parser_active(
                     top_logprobs=None,
                     cache_salt=None,
                     mm_processor_kwargs=None,
+                    response_format=None,
                     include_reasoning=False,
                     top_k=None,
                     min_p=None,
@@ -2161,15 +2164,17 @@ async def test_generator_sends_the_sampling_values_vllm_resolved(
     expected_min_p,
 ):
     class RequestForSampling(SimpleNamespace):
-        model_fields = frozenset({"temperature", "top_k", "min_p"})
+        model_fields = frozenset({"temperature", "top_k", "min_p", "watermarking"})
 
     request_for_sampling = RequestForSampling(
+        watermarking=False,
         max_completion_tokens=None,
         max_tokens=1,
         logprobs=None,
         top_logprobs=None,
         cache_salt=None,
         mm_processor_kwargs=None,
+        response_format=None,
         **{"temperature": None, "top_k": None, "min_p": None, **requested},
     )
     monkeypatch.setattr(
@@ -2194,6 +2199,7 @@ async def test_generator_sends_the_sampling_values_vllm_resolved(
     )
 
     def process_inputs(request_id, engine_inputs, sampling_params, supported_tasks):
+        assert sampling_params.watermarking is None
         # InputProcessor.process_inputs clones, which applies the greedy reset.
         return SimpleNamespace(
             sampling_params=sampling_params.clone(), mm_features=None
@@ -2226,12 +2232,17 @@ async def test_generator_sends_the_sampling_values_vllm_resolved(
     monkeypatch.setattr(processor, "_generate_and_stream", capture_generate_and_stream)
 
     async for _ in processor._generator_inner(
-        {"model": "test", "messages": [{"role": "user", "content": "Hello"}]}
+        {
+            "model": "test",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "watermarking": False,
+        }
     ):
         pass
 
     assert captured["sampling_options"]["top_k"] == expected_top_k
     assert captured["sampling_options"]["min_p"] == expected_min_p
+    assert captured["sampling_options"]["watermarking"] is False
     # The worker's own generation-config defaults do not carry these, so a value
     # the config sets reaches it only from here.
     assert captured["sampling_options"]["seed"] == generation_config.get("seed")
@@ -4506,9 +4517,13 @@ class TestControlMarkerStrip:
         reasoning_parser_class=None,
         response_reasoning_ended=None,
         chat_template_kwargs=None,
+        response_format=None,
     ):
         request = json.loads(json.dumps(TOOL_REQUEST))
         request.pop("tools", None)
+        request["tool_choice"] = "none"
+        if response_format is not None:
+            request["response_format"] = response_format
         request, _, _, _, _ = _prepare_request(
             request, tokenizer=tokenizer, tool_parser_class=None
         )
@@ -4537,6 +4552,23 @@ class TestControlMarkerStrip:
         )
         assert choice is not None
         return choice["delta"].get("content")
+
+    @staticmethod
+    def _chunked_content(post, chunks):
+        content = ""
+        for at, text in enumerate(chunks):
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text=text,
+                    token_ids=[],
+                    finish_reason="stop" if at == len(chunks) - 1 else None,
+                    logprobs=None,
+                )
+            )
+            if choice is not None:
+                content += choice["delta"].get("content") or ""
+        return content
 
     def test_reported_leak_is_removed(self, tokenizer):
         post = self._post(
@@ -4600,6 +4632,408 @@ class TestControlMarkerStrip:
         )
         assert post.reasoning_parser is None
         assert self._content(post, "<|im_end|>408<|im_end|>") == "408"
+
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            ['{"note":"<|im_end|>"}'],
+            ['{"a":"\\', '"<|im_end|>"}'],
+            ['{"note":"', '<|im_end|>"}'],
+        ],
+        ids=["one-chunk", "split-escape", "split-string"],
+    )
+    def test_structured_json_keeps_literal_markers(self, tokenizer, chunks):
+        """A marker inside the leading JSON document's strings is data (#19345)."""
+        post = self._post(
+            tokenizer,
+            reasoning_parser_class=_InactiveReasoningParser,
+            chat_template_kwargs={"enable_thinking": False},
+            response_format={"type": "json_object"},
+        )
+        assert self._chunked_content(post, chunks) == "".join(chunks)
+
+    @pytest.mark.parametrize(
+        "text, expected, response_format",
+        [
+            ('{"a":1}<|im_end|>', '{"a":1}', "json_object"),
+            ("<|im_end|>408", "408", "json_object"),
+            ('{"a":1 <|im_end|>', '{"a":1 ', "json_object"),
+            ('{"note":"<|im_end|>"}', '{"note":""}', "text"),
+        ],
+        ids=["after-document", "not-json", "unquoted-markup", "text-format"],
+    )
+    def test_structured_json_suffix_and_non_json_still_strip(
+        self, tokenizer, text, expected, response_format
+    ):
+        post = self._post(
+            tokenizer,
+            reasoning_parser_class=_InactiveReasoningParser,
+            chat_template_kwargs={"enable_thinking": False},
+            response_format={"type": response_format},
+        )
+        assert self._content(post, text) == expected
+
+    @pytest.mark.parametrize(
+        "tool_choice, expected",
+        [
+            ("auto", '{"note":"<|im_end|>"}'),
+            ("required", '{"note":""}'),
+            (
+                {"type": "function", "function": {"name": "get_weather"}},
+                '{"note":""}',
+            ),
+        ],
+        ids=["auto", "required", "named"],
+    )
+    def test_forced_tool_choice_with_retained_response_format_still_strips(
+        self, tokenizer, tool_choice, expected
+    ):
+        # Some tool parsers leave response_format set even for forced choices.
+        request, _, _, _, _ = _prepare_request(
+            {
+                **TOOL_REQUEST,
+                "tool_choice": tool_choice,
+                "response_format": {"type": "json_object"},
+            },
+            tokenizer=tokenizer,
+            tool_parser_class=None,
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=request,
+            sampling_params=SamplingParams(),
+            prompt_token_ids=[],
+            tool_parser=_PassthroughStreamingToolParser(tokenizer, tools=request.tools),
+            reasoning_parser_class=None,
+            chat_template_kwargs={},
+        )
+        assert self._content(post, '{"note":"<|im_end|>"}<|im_end|>') == expected
+
+
+class _Gemma4ChannelTokenizer:
+    """The Qwen3 fixture plus Gemma 4's channel special tokens.
+
+    Ids match google/gemma-4-E2B-it: `<|channel>`=100, `<channel|>`=101, and
+    `thought\n` encodes to [45518, 107]. Keeps the file on its one model.
+    """
+
+    OPEN_ID = 100
+    CLOSE_ID = 101
+    LABEL_IDS = (45518, 107)
+
+    def __init__(self, base):
+        self._base = base
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+    @property
+    def all_special_tokens(self):
+        return [*self._base.all_special_tokens, "<|channel>", "<channel|>"]
+
+    def convert_tokens_to_ids(self, token):
+        ids = {"<|channel>": self.OPEN_ID, "<channel|>": self.CLOSE_ID}
+        if token in ids:
+            return ids[token]
+        return self._base.convert_tokens_to_ids(token)
+
+    def encode(self, text, add_special_tokens=True):
+        if text == "thought\n" and not add_special_tokens:
+            return list(self.LABEL_IDS)
+        return self._base.encode(text, add_special_tokens=add_special_tokens)
+
+
+_G4 = _Gemma4ChannelTokenizer
+# (text, id) per generated token, as the engine detokenizes them.
+_G4_LABEL_EMPTY = [
+    ("", _G4.OPEN_ID),
+    ("thought", _G4.LABEL_IDS[0]),
+    ("\n", _G4.LABEL_IDS[1]),
+    ("", _G4.CLOSE_ID),
+    ("final", 7),
+    (" answer", 8),
+]
+_G4_RAW_EMPTY = [
+    ("<|channel>", _G4.OPEN_ID),
+    ("thought", _G4.LABEL_IDS[0]),
+    ("\n", _G4.LABEL_IDS[1]),
+    ("<channel|>", _G4.CLOSE_ID),
+    ("final", 7),
+    (" answer", 8),
+]
+_G4_LABEL_NON_EMPTY = [
+    ("", _G4.OPEN_ID),
+    ("thought", _G4.LABEL_IDS[0]),
+    ("\n", _G4.LABEL_IDS[1]),
+    ("private", 9),
+    ("", _G4.CLOSE_ID),
+    ("final", 7),
+    (" answer", 8),
+]
+_G4_LABEL_WITHOUT_CHANNEL = [
+    ("thought", _G4.LABEL_IDS[0]),
+    ("\n", _G4.LABEL_IDS[1]),
+    ("final", 7),
+    (" answer", 8),
+]
+
+
+def _gemma4_parser_classes():
+    return (
+        ToolParserManager.get_tool_parser("gemma4"),
+        ReasoningParserManager.get_reasoning_parser("gemma4"),
+    )
+
+
+class TestGemma4EmptyThoughtChannel:
+    """A leading empty Gemma 4 thought channel must not reach content.
+
+    With the Gemma 4 parser pair configured, enable_thinking=false, and no
+    tools, no parser runs, so the special tokens are removed but the plain
+    `thought\n` label would leak. Mirrors the no-tool cases of
+    assert_gemma4_without_enable_thinking in
+    lib/llm/tests/postprocessor_parsing_stream.rs: every split point across
+    two deltas plus a final empty chunk.
+    """
+
+    @staticmethod
+    def _post(
+        tokenizer,
+        *,
+        gemma4_parser_pair=True,
+        chat_template_kwargs=None,
+        response_reasoning_ended=None,
+    ):
+        request = json.loads(json.dumps(TOOL_REQUEST))
+        request.pop("tools", None)
+        request, _, _, _, _ = _prepare_request(
+            request, tokenizer=tokenizer, tool_parser_class=None
+        )
+        _, reasoning_parser_class = _gemma4_parser_classes()
+        return StreamingPostProcessor(
+            tokenizer=_Gemma4ChannelTokenizer(tokenizer),
+            request_for_sampling=request,
+            sampling_params=SamplingParams(),
+            prompt_token_ids=[],
+            tool_parser=None,
+            reasoning_parser_class=reasoning_parser_class,
+            chat_template_kwargs=(
+                {"enable_thinking": False}
+                if chat_template_kwargs is None
+                else chat_template_kwargs
+            ),
+            response_reasoning_ended=response_reasoning_ended,
+            stream_response=True,
+            gemma4_parser_pair=gemma4_parser_pair,
+        )
+
+    @staticmethod
+    def _stream(post, deltas):
+        """Feed (text, token_ids) deltas plus a final empty stop chunk."""
+        pieces = []
+        chunks = [*deltas, ("", [])]
+        for i, (text, token_ids) in enumerate(chunks):
+            last = i == len(chunks) - 1
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text=text,
+                    token_ids=list(token_ids),
+                    finish_reason="stop" if last else None,
+                    logprobs=None,
+                )
+            )
+            if last:
+                assert choice is not None and choice["finish_reason"] == "stop"
+            if choice is not None and choice["delta"].get("content"):
+                pieces.append(choice["delta"]["content"])
+        return "".join(pieces)
+
+    @staticmethod
+    def _text_splits(text):
+        """Every char split into two text-only deltas (no token ids)."""
+        return [[(text[:k], []), (text[k:], [])] for k in range(len(text) + 1)]
+
+    @staticmethod
+    def _token_splits(tokens):
+        """Every token-boundary split into two deltas carrying their ids."""
+        splits = []
+        for k in range(len(tokens) + 1):
+            deltas = []
+            for part in (tokens[:k], tokens[k:]):
+                deltas.append(
+                    ("".join(t for t, _ in part), [token_id for _, token_id in part])
+                )
+            splits.append(deltas)
+        return splits
+
+    def _assert_all_splits(self, tokenizer, splits, expected, **post_kwargs):
+        for deltas in splits:
+            post = self._post(tokenizer, **post_kwargs)
+            assert self._stream(post, deltas) == expected, deltas
+
+    def test_pair_detected_from_parser_classes(self):
+        tool_parser_class, reasoning_parser_class = _gemma4_parser_classes()
+        assert is_gemma4_parser_pair(tool_parser_class, reasoning_parser_class)
+        assert not is_gemma4_parser_pair(None, reasoning_parser_class)
+        assert not is_gemma4_parser_pair(tool_parser_class, None)
+        assert not is_gemma4_parser_pair(
+            ToolParserManager.get_tool_parser("hermes"), reasoning_parser_class
+        )
+
+    def test_raw_empty_channel_text_is_stripped(self, tokenizer):
+        self._assert_all_splits(
+            tokenizer,
+            self._text_splits("<|channel>thought\n<channel|>final answer"),
+            "final answer",
+        )
+
+    def test_raw_empty_channel_tokens_are_stripped(self, tokenizer):
+        self._assert_all_splits(
+            tokenizer, self._token_splits(_G4_RAW_EMPTY), "final answer"
+        )
+
+    def test_bare_label_after_channel_token_is_stripped(self, tokenizer):
+        """skip_special_tokens=true leaves only `thought\n`; the ids prove it."""
+        self._assert_all_splits(
+            tokenizer, self._token_splits(_G4_LABEL_EMPTY), "final answer"
+        )
+
+    @pytest.mark.parametrize("whitespace", ["\n", " \n\t"])
+    @pytest.mark.parametrize(
+        "tokens", [_G4_LABEL_EMPTY, _G4_RAW_EMPTY], ids=["hidden", "visible"]
+    )
+    def test_empty_channel_after_whitespace_is_stripped(
+        self, tokenizer, whitespace, tokens
+    ):
+        """Leading whitespace must be skipped in both the text and token checks."""
+        prefix = [
+            (tokenizer.decode([token_id]), token_id)
+            for token_id in tokenizer.encode(whitespace, add_special_tokens=False)
+        ]
+        self._assert_all_splits(
+            tokenizer, self._token_splits([*prefix, *tokens]), "final answer"
+        )
+        post = self._post(tokenizer)
+        deltas = [(text, [token_id]) for text, token_id in [*prefix, *tokens]]
+        assert self._stream(post, deltas) == "final answer"
+
+    @pytest.mark.parametrize(
+        "tokens, expected",
+        [
+            (_G4_LABEL_WITHOUT_CHANNEL, "thought\nfinal answer"),
+            (_G4_LABEL_NON_EMPTY, "thought\nprivatefinal answer"),
+        ],
+        ids=["ordinary-label", "non-empty-channel"],
+    )
+    def test_whitespace_before_other_text_is_preserved(
+        self, tokenizer, tokens, expected
+    ):
+        """Whitespace does not make a label or a non-empty channel removable."""
+        prefix = [
+            (tokenizer.decode([token_id]), token_id)
+            for token_id in tokenizer.encode("\n", add_special_tokens=False)
+        ]
+        self._assert_all_splits(
+            tokenizer, self._token_splits([*prefix, *tokens]), "\n" + expected
+        )
+
+    def test_one_token_per_chunk_is_stripped(self, tokenizer):
+        post = self._post(tokenizer)
+        deltas = [(text, [token_id]) for text, token_id in _G4_LABEL_EMPTY]
+        assert self._stream(post, deltas) == "final answer"
+
+    @pytest.mark.parametrize("whitespace", ["", "\n"])
+    def test_text_lagging_ids_is_stripped(self, tokenizer, whitespace):
+        """A request `stop` makes vLLM's detokenizer hold text back, so the
+        channel ids can be complete while the text is still `thought`."""
+        post = self._post(tokenizer)
+        deltas = [
+            (whitespace, tokenizer.encode(whitespace, add_special_tokens=False)),
+            ("", [100]),
+            ("thought", [45518]),
+            ("", [107]),
+            ("", [101]),
+            ("\nfinal", [7]),
+            (" answer", [8]),
+        ]
+        assert self._stream(post, deltas) == "final answer"
+
+    def test_plain_answer_is_unchanged(self, tokenizer):
+        self._assert_all_splits(
+            tokenizer, self._text_splits("final answer"), "final answer"
+        )
+
+    @pytest.mark.parametrize(
+        "splits",
+        [
+            pytest.param(
+                lambda cls: cls._token_splits(_G4_LABEL_WITHOUT_CHANNEL),
+                id="token-ids",
+            ),
+            pytest.param(
+                lambda cls: cls._text_splits("thought\nfinal answer"),
+                id="no-token-ids",
+            ),
+        ],
+    )
+    def test_answer_starting_with_thought_label_is_unchanged(self, tokenizer, splits):
+        """Without the channel token ids the label is ordinary answer text."""
+        self._assert_all_splits(
+            tokenizer,
+            splits(TestGemma4EmptyThoughtChannel),
+            "thought\nfinal answer",
+        )
+
+    def test_non_empty_channel_is_not_stripped(self, tokenizer):
+        """Only the empty channel is removed; the markers still are."""
+        self._assert_all_splits(
+            tokenizer,
+            self._token_splits(_G4_LABEL_NON_EMPTY),
+            "thought\nprivatefinal answer",
+        )
+        raw_text = {_G4.OPEN_ID: "<|channel>", _G4.CLOSE_ID: "<channel|>"}
+        raw_non_empty = [
+            (raw_text.get(token_id, text), token_id)
+            for text, token_id in _G4_LABEL_NON_EMPTY
+        ]
+        self._assert_all_splits(
+            tokenizer, self._token_splits(raw_non_empty), "thought\nprivatefinal answer"
+        )
+
+    @pytest.mark.parametrize(
+        "deltas, expected",
+        [
+            ([("<|chan", [])], "<|chan"),
+            ([("thou", [])], "thou"),
+            ([("", [_G4.OPEN_ID]), ("thought", [_G4.LABEL_IDS[0]])], "thought"),
+            ([("  ", [])], "  "),
+            ([("<|channel>thought\n<channel|>", [])], None),
+        ],
+        ids=["raw-prefix", "label-prefix", "label-with-ids", "whitespace", "full"],
+    )
+    def test_undecided_buffer_is_flushed_at_eof(self, tokenizer, deltas, expected):
+        post = self._post(tokenizer)
+        content = self._stream(post, deltas)
+        assert content == (expected or "")
+
+    @pytest.mark.parametrize(
+        "post_kwargs",
+        [
+            {"gemma4_parser_pair": False},
+            {"chat_template_kwargs": {}, "response_reasoning_ended": True},
+            {
+                "chat_template_kwargs": {"enable_thinking": True},
+                "response_reasoning_ended": True,
+            },
+        ],
+        ids=["parser-pair-not-configured", "thinking-unset", "thinking-enabled"],
+    )
+    def test_cleanup_needs_pair_and_disabled_thinking(self, tokenizer, post_kwargs):
+        post = self._post(tokenizer, **post_kwargs)
+        assert post._fast_plain_text and not post._empty_thought_pending
+        deltas = [(text, [token_id]) for text, token_id in _G4_LABEL_EMPTY]
+        assert self._stream(post, deltas) == "thought\nfinal answer"
 
 
 class TestToolCallGuidedDecoding:
@@ -5990,6 +6424,7 @@ class TestReasoningTokenAccounting:
             include_reasoning=include_reasoning,
             tool_choice="auto" if tools else "none",
             model_fields=frozenset(),
+            response_format=None,
         )
         return StreamingPostProcessor(
             tokenizer=tokenizer,
@@ -6079,7 +6514,10 @@ class TestReasoningTokenAccounting:
         reports.
         """
         request = SimpleNamespace(
-            include_reasoning=True, tool_choice="none", model_fields=frozenset()
+            include_reasoning=True,
+            tool_choice="none",
+            model_fields=frozenset(),
+            response_format=None,
         )
         post = StreamingPostProcessor(
             tokenizer=tokenizer,
@@ -6102,7 +6540,10 @@ class TestReasoningTokenAccounting:
         from vllm.reasoning import ReasoningParserManager
 
         request = SimpleNamespace(
-            include_reasoning=True, tool_choice="none", model_fields=frozenset()
+            include_reasoning=True,
+            tool_choice="none",
+            model_fields=frozenset(),
+            response_format=None,
         )
         return StreamingPostProcessor(
             tokenizer=tokenizer,
@@ -7192,7 +7633,10 @@ class TestBufferedToolPathReasoningSplit:
         from vllm.tool_parsers.qwen3_engine_tool_parser import Qwen3EngineToolParser
 
         request = SimpleNamespace(
-            include_reasoning=True, tool_choice="auto", model_fields=frozenset()
+            include_reasoning=True,
+            tool_choice="auto",
+            model_fields=frozenset(),
+            response_format=None,
         )
         post = StreamingPostProcessor(
             tokenizer=tokenizer,
@@ -7261,7 +7705,10 @@ class TestBufferedToolPathReasoningSplit:
             (29, ">"),
         ]
         request = SimpleNamespace(
-            include_reasoning=True, tool_choice="auto", model_fields=frozenset()
+            include_reasoning=True,
+            tool_choice="auto",
+            model_fields=frozenset(),
+            response_format=None,
         )
         post = StreamingPostProcessor(
             tokenizer=tokenizer,
@@ -7333,6 +7780,7 @@ class TestBufferedToolPathReasoningSplit:
             parallel_tool_calls=None,
             tools=None,
             model_fields=frozenset(),
+            response_format=None,
         )
         post = StreamingPostProcessor(
             tokenizer=tokenizer,
