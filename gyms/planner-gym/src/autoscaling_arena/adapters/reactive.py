@@ -13,7 +13,7 @@ lower bound the smarter autoscalers must beat.
 
 ``EngineProtocol`` implementation. Consumes ``worker_counts`` (current fleet)
 and ``fpm_observations`` (per-worker queue/KV), reduced to fleet-level scalars
-via the shared :mod:`autoscaling_arena.adapters.aggregation` helpers so every
+via the shared :mod:`dynamo.planner.core.fleet_signals` helpers so every
 adapter reads the substrate the same way.
 """
 
@@ -22,12 +22,12 @@ from __future__ import annotations
 from typing import Optional
 
 from autoscaling_arena.adapters._regression_bootstrap import _NoopRegressionBootstrap
-from autoscaling_arena.adapters.aggregation import (
+
+from dynamo.planner.core.fleet_signals import (
     aggregate_kv_util,
     aggregate_queue_depth,
     current_replica_target,
 )
-
 from dynamo.planner.core.types import (
     PlannerEffects,
     ScalingDecision,

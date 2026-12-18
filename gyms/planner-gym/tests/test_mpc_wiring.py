@@ -520,14 +520,16 @@ def _install_fake_mpc_module(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         def __init__(self, **kwargs):
             self.kwargs = kwargs
 
-    fake_module = types.ModuleType("autoscaling_arena.adapters.mpc")
+    fake_module = types.ModuleType("autoscaling_arena.adapters.planner_mpc")
     fake_module.AISCapacityModel = FakeAISCapacityModel  # type: ignore[attr-defined]
     fake_module.RooflineCapacityModel = FakeRooflineCapacityModel  # type: ignore[attr-defined]
     fake_module.MPCAutoscaler = FakeMPC  # type: ignore[attr-defined]
     fake_adapters = types.ModuleType("autoscaling_arena.adapters")
-    fake_adapters.mpc = fake_module  # type: ignore[attr-defined]
+    fake_adapters.planner_mpc = fake_module  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "autoscaling_arena.adapters", fake_adapters)
-    monkeypatch.setitem(sys.modules, "autoscaling_arena.adapters.mpc", fake_module)
+    monkeypatch.setitem(
+        sys.modules, "autoscaling_arena.adapters.planner_mpc", fake_module
+    )
     created["mpc_cls"] = FakeMPC
     return created
 
@@ -687,7 +689,7 @@ def test_mpc_rejects_disaggregated_settings_in_aggregated_topology(tmp_path: Pat
 
 def test_mpc_example_builds_the_real_controller():
     pytest.importorskip("dynamo.planner.core.types")
-    from autoscaling_arena.adapters.mpc import AISCapacityModel, MPCAutoscaler
+    from autoscaling_arena.adapters.planner_mpc import AISCapacityModel, MPCAutoscaler
 
     backend = load_match_config(MPC_EXAMPLE).backend
     entry = next(a for a in backend.autoscalers if a.type == "mpc")

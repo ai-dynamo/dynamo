@@ -33,12 +33,12 @@ import math
 from typing import Literal, Optional
 
 from autoscaling_arena.adapters._regression_bootstrap import _NoopRegressionBootstrap
-from autoscaling_arena.adapters.aggregation import (
+
+from dynamo.planner.core.fleet_signals import (
     aggregate_kv_util,
     aggregate_queue_depth,
     current_replica_target,
 )
-
 from dynamo.planner.core.types import (
     PlannerEffects,
     ScalingDecision,

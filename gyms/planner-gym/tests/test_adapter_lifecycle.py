@@ -17,7 +17,7 @@ planner_types = pytest.importorskip(
 )
 
 adapters = importlib.import_module("autoscaling_arena.adapters")
-aggregation = importlib.import_module("autoscaling_arena.adapters.aggregation")
+aggregation = importlib.import_module("dynamo.planner.core.fleet_signals")
 KedaAutoscaler = adapters.KedaAutoscaler
 ReactiveAutoscaler = adapters.ReactiveAutoscaler
 StaticAutoscaler = adapters.StaticAutoscaler

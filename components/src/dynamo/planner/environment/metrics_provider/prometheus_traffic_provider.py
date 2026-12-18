@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from dataclasses import dataclass
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, TypeGuard
 
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.live_signals import LiveSignals
+from dynamo.planner.core.outcome_feedback import MAX_FEEDBACK_AGE_S
 from dynamo.planner.core.types import TrafficObservation
 from dynamo.planner.environment.interface import (
     DeploymentStateSource,
@@ -22,6 +24,12 @@ from dynamo.planner.monitoring.burst_signals import PrometheusSignalFeeder
 from dynamo.planner.monitoring.traffic_metrics import Metrics, PrometheusAPIClient
 
 logger = logging.getLogger(__name__)
+
+
+def _measured(length: Optional[float]) -> TypeGuard[float]:
+    """Whether an average request length was measured: a window in which no
+    request ended has none (NaN), and an idle one is read as 0."""
+    return length is not None and math.isfinite(length) and length > 0
 
 
 @dataclass(frozen=True)
@@ -47,6 +55,9 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
         # Feeder of the frontend series the burst_scaling options read;
         # built on first use.
         self._signal_feeder: Optional[PrometheusSignalFeeder] = None
+        # The request lengths (input, output) a whole-fleet policy was last
+        # given as measured; 0 before any were.
+        self._request_lengths = (0.0, 0.0)
         self.config = config
         self.state_source = state_source
         self.metrics_state = metrics_state
@@ -93,8 +104,24 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
                 ", ".join(normalized_idle_metrics),
             )
 
+        policy = self.config.fleet_policy()
+        reads_series = (
+            policy is not None and getattr(self.config, policy).feedback == "frontend"
+        )
         num_req, isl, osl = m.num_req, m.isl, m.osl
-        if num_req is None or isl is None or osl is None or not m.is_valid():
+        if reads_series:
+            # The policy counts its requests on the frontend series and reads
+            # its latencies from its feedback: of this pull it needs the
+            # request lengths. An undefined ITL, which a window of one-token
+            # responses has, does not make them unusable. A window in which
+            # no request ended has no lengths: the requests that started in
+            # it are still counted, with the lengths that were last measured.
+            num_req = None
+            last_isl, last_osl = self._request_lengths
+            isl = isl if _measured(isl) else last_isl
+            osl = osl if _measured(osl) else last_osl
+            self._request_lengths = (isl, osl)
+        elif isl is None or osl is None or num_req is None or not m.is_valid():
             logger.info("Metrics contain None or NaN values, skipping")
             return None
 
@@ -102,24 +129,81 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
         accept_length_str = (
             f"{m.accept_length:.3f}" if m.accept_length is not None else "n/a"
         )
-        logger.info(
-            "Observed num_req: %.2f isl: %.2f osl: %.2f kv_hit_rate: %s "
-            "accept_length: %s",
-            m.num_req,
-            m.isl,
-            m.osl,
-            hit_rate_str,
-            accept_length_str,
-        )
+        if m.num_req is None:
+            logger.info(
+                "Observed num_req: n/a isl: %.2f osl: %.2f kv_hit_rate: %s "
+                "accept_length: %s",
+                isl,
+                osl,
+                hit_rate_str,
+                accept_length_str,
+            )
+        else:
+            logger.info(
+                "Observed num_req: %.2f isl: %.2f osl: %.2f kv_hit_rate: %s "
+                "accept_length: %s",
+                m.num_req,
+                isl,
+                osl,
+                hit_rate_str,
+                accept_length_str,
+            )
+
+        window_s: float = duration_s
+        if policy is not None and reads_series:
+            started = self._started_in_policy_interval(policy)
+            if started is None:
+                logger.info(
+                    "The frontend series hold no scrape of the last %g s; %s "
+                    "has no request count for this tick",
+                    MAX_FEEDBACK_AGE_S,
+                    policy,
+                )
+                return None
+            num_req, window_s = started
+            logger.info(
+                "Requests started in the last %.0f s of the frontend series, "
+                "for %s: %.0f",
+                window_s,
+                policy,
+                num_req,
+            )
+        if num_req is None:
+            return None
 
         return TrafficObservation(
-            duration_s=duration_s,
+            duration_s=window_s,
             num_req=num_req,
             isl=isl,
             osl=osl,
             kv_hit_rate=m.kv_hit_rate,
             accept_length=m.accept_length,
         )
+
+    def _started_in_policy_interval(self, policy: str) -> Optional[tuple[float, float]]:
+        """(requests started, seconds) over the interval a whole-fleet policy
+        decides at, read from the frontend series.
+
+        The pull above is PromQL increases over the throughput loop's window,
+        180 s by default: a policy that decides every few seconds would read
+        a burst spread over that window, where replay hands it the requests
+        of its own interval. A PromQL range of that interval holds too few
+        samples to evaluate. The frontend series count the started requests
+        scrape by scrape; they were read at the start of this tick.
+
+        None while no scrape is readable, and while the newest one is older
+        than the feedback a policy accepts: series that stopped being fed
+        still hold their last scrapes, which are not this interval's."""
+        feeder = self._signal_feeder
+        if feeder is None:
+            return None
+        signals = feeder.signals
+        newest_scrape_s = signals.read_at_s - signals.readable_lag_s
+        age_s = signals.time_of_read(time.time()) - newest_scrape_s
+        if age_s > MAX_FEEDBACK_AGE_S + 1e-6:
+            return None
+        interval_s = getattr(self.config, policy).adjustment_interval_seconds
+        return signals.started_over(interval_s)
 
     async def _collect_metrics(
         self, interval_str: str, *, scope: Literal["traffic", "kv", "accept_length"]
@@ -152,7 +236,7 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
         """Read the frontend series the ``burst_scaling`` options use up to
         now. None when no option needs them. A failed query leaves the
         series as they were; they turn stale and the options stand down."""
-        if not self.config.burst_scaling.enabled:
+        if not self.config.reads_frontend_series():
             self._signal_feeder = None
             return None
         async with self._collection_lock:

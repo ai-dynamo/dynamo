@@ -17,7 +17,7 @@ dynamo_types = pytest.importorskip(
     reason="MPC adapter tests require the optional Dynamo runtime",
 )
 
-from autoscaling_arena.adapters.mpc import (  # noqa: E402
+from autoscaling_arena.adapters.planner_mpc import (  # noqa: E402
     AISCapacityModel,
     CapacityModel,
     MPCAutoscaler,

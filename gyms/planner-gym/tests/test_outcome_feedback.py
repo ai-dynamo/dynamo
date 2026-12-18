@@ -7,7 +7,7 @@ import pytest
 from feedback_fixtures import SLO, sample
 
 pytest.importorskip("dynamo.planner.core.types")
-from autoscaling_arena.adapters.outcome_feedback import (  # noqa: E402
+from dynamo.planner.core.outcome_feedback import (  # noqa: E402
     GoodnessCurve,
     OutcomeFeedback,
 )
