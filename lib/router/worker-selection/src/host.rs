@@ -9,16 +9,21 @@
 //! functions here, not methods on the contract types, so a plugin, which does not name this
 //! module, cannot call them. This list is the host contract.
 
+use std::sync::Arc;
+
 use dynamo_router_protocol::session::SessionContext;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_session_affinity::WorkerAffinityTarget;
 use dynamo_slot_tracker::WorkerLoadProjection;
+use dynamo_slot_tracker::host::{DecodeProgress, PartialDecodeProgress};
+use parking_lot::Mutex;
 
 use crate::inputs::{ResidentBlockSource, WorkerCopyInput, WorkerLoadInput};
 use crate::policy::{
     CandidatePreparer, CandidateRowSource, PreparedRows, RowPick, SelectionFailure,
 };
 use crate::request::{RequestInfo, WorkerSelectionRequest};
+use crate::softmax_picker::SoftmaxPicker;
 
 pub use crate::request::CallerHints;
 
@@ -27,22 +32,24 @@ pub use crate::conditional_disagg::{
 };
 pub use crate::error::WorkerSelectionPolicyError;
 pub use crate::hosted::{HostedSelectionRequest, HostedWorkerPicker};
-pub use crate::lora_filter::LoraWorkerFilter;
 pub use crate::policy::WorkerSelectionPolicy;
 pub use crate::runtime::RuntimePolicyError;
 pub use crate::selection_config::{SelectionConfig, SharedCacheType};
 pub use crate::shared_cache::SharedCacheHits;
 pub use crate::trace::{SelectionTrace, SelectionTraceSpec};
 
-// What the frontend host (lib/llm) names beyond the lists above.
+// What the frontend host (lib/frontend/llm) names beyond the lists above.
 pub use crate::conditional_disagg::{ConditionalDisaggPolicy, make_conditional_disagg_policy};
 
 /// A live lookup lent by the scheduler for one selection. Pickers reach it through
 /// `experimental::decode_progress`; the returned summary belongs to this frontend.
-pub type DecodeProgressSource<'a> = dyn Fn(
-        dynamo_router_protocol::worker::WorkerWithDpRank,
-    ) -> Option<dynamo_slot_tracker::host::DecodeProgress>
-    + 'a;
+pub trait DecodeProgressSource {
+    /// Read progress only when every active request has finished prefill and is observed.
+    fn complete(&self, worker: WorkerWithDpRank) -> Option<DecodeProgress>;
+
+    /// Read the observed subset and the number of active requests without an observation.
+    fn partial(&self, worker: WorkerWithDpRank) -> Option<PartialDecodeProgress>;
+}
 
 mod sealed {
     /// Keeps the host traits implementable only here, so a method can be added to one.
@@ -52,6 +59,20 @@ mod sealed {
 impl sealed::Sealed for WorkerSelectionRequest<'_> {}
 impl sealed::Sealed for WorkerSelectionPolicy {}
 impl sealed::Sealed for SelectionConfig {}
+impl sealed::Sealed for SoftmaxPicker {}
+
+/// How hosts and replay runners attach a shared seeded RNG handle to a [`SoftmaxPicker`].
+pub trait SoftmaxPickerHostExt: sealed::Sealed + Sized {
+    /// Construct a [`SoftmaxPicker`] backed by `rng` when `Some`, so replay and parity tests can
+    /// share one deterministic stream across runtime rebuilds. `None` matches [`SoftmaxPicker::new`].
+    fn with_rng(temperature: f64, rng: Option<Arc<Mutex<fastrand::Rng>>>) -> Self;
+}
+
+impl SoftmaxPickerHostExt for SoftmaxPicker {
+    fn with_rng(temperature: f64, rng: Option<Arc<Mutex<fastrand::Rng>>>) -> Self {
+        Self::from_rng(temperature, rng)
+    }
+}
 
 /// How the kernel builds the request view a policy reads. A plugin only reads a
 /// [`WorkerSelectionRequest`]; its tests get one through `dynamo_kv_router::plugins::testing`.
@@ -82,7 +103,7 @@ pub trait WorkerSelectionRequestHostExt<'a>: sealed::Sealed + Sized {
 
     /// Lend a live worker lookup to pickers declaring the experimental decode-progress input.
     /// The lookup is called only when the picker reads a candidate's progress.
-    fn with_decode_progress(self, progress: Option<&'a DecodeProgressSource<'a>>) -> Self;
+    fn with_decode_progress(self, progress: Option<&'a dyn DecodeProgressSource>) -> Self;
 }
 
 /// How the kernel runs a [`WorkerSelectionPolicy`] a plugin built: selection over candidate
