@@ -7,8 +7,8 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -28,32 +28,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 // Minimum trigger Pod age before cascading, limiting crash-loop recreation rate.
 const groveMultinodeRestartCooldown = 60 * time.Second
-
-type podDeleteTarget struct {
-	name string
-	uid  types.UID
-}
-
-type pendingCascade struct {
-	dgd          *nvidiacomv1beta1.DynamoGraphDeployment
-	triggerUID   types.UID
-	pcsgName     string
-	replicaIndex string
-	targets      []podDeleteTarget
-}
-
-type grovePodReplica struct {
-	dgd           *nvidiacomv1beta1.DynamoGraphDeployment
-	pcsg          *grovev1alpha1.PodCliqueScalingGroup
-	componentName string
-	replicaIndex  string
-}
 
 // Temporary Grove workaround until Grove supports RecreateGroupOnPodRestart natively
 // or engines reliably self-exit on peer loss.
@@ -63,8 +45,9 @@ type groveMultinodeRestartReconciler struct {
 	runtimeConfig *commoncontroller.RuntimeConfig
 	recorder      events.EventRecorder
 
-	mu      sync.Mutex
-	pending map[types.NamespacedName]pendingCascade
+	pending pendingCascades
+	// Owner watches resume only observed restart requests, not historical restart counts.
+	waitingForOwner sync.Map
 }
 
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;delete
@@ -72,21 +55,28 @@ type groveMultinodeRestartReconciler struct {
 // +kubebuilder:rbac:groups=grove.io,resources=podcliques;podcliquescalinggroups;podcliquesets,verbs=get;list;watch
 
 func (r *groveMultinodeRestartReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	// A retry uses its frozen targets even if the original trigger is gone.
+	r.waitingForOwner.Delete(req.NamespacedName)
 	var pod corev1.Pod
+	triggerFound := true
 	if err := r.Get(ctx, req.NamespacedName, &pod); err != nil {
-		if apierrors.IsNotFound(err) {
-			r.setPending(req.NamespacedName, nil)
-			return ctrl.Result{}, nil
+		if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, err
+		triggerFound = false
 	}
 
-	cascade, hasPending := r.getPending(req.NamespacedName, pod.UID)
+	// Verify every owner before starting a new cascade.
+	cascade, hasPending := r.pending.lookup(req.NamespacedName)
 	if !hasPending {
-		if !isGroveMultinodeRestartCandidate(&pod) || totalRestartCount(&pod) == 0 {
+		if !triggerFound || !isGroveMultinodeRestartCandidate(&pod) || totalRestartCount(&pod) == 0 {
 			return ctrl.Result{}, nil
 		}
-		replica, ok, err := r.resolvePodReplica(ctx, &pod)
+		replica, ok, err := resolvePodReplica(ctx, r.Client, &pod, true)
+		if errors.Is(err, errCascadeOwnerPending) {
+			r.waitingForOwner.Store(req.NamespacedName, struct{}{})
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
 		if err != nil || !ok || !isOptedInMultinodeComponent(replica) {
 			return ctrl.Result{}, err
 		}
@@ -94,6 +84,10 @@ func (r *groveMultinodeRestartReconciler) Reconcile(ctx context.Context, req ctr
 			return ctrl.Result{RequeueAfter: wait}, nil
 		}
 		targets, err := r.snapshotReplicaTargets(ctx, &pod, replica)
+		if errors.Is(err, errCascadeOwnerPending) {
+			r.waitingForOwner.Store(req.NamespacedName, struct{}{})
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
 		if err != nil || len(targets) == 0 {
 			return ctrl.Result{}, err
 		}
@@ -101,68 +95,33 @@ func (r *groveMultinodeRestartReconciler) Reconcile(ctx context.Context, req ctr
 			dgd: replica.dgd, triggerUID: pod.UID, pcsgName: replica.pcsg.Name,
 			replicaIndex: replica.replicaIndex, targets: targets,
 		}
-		r.setPending(req.NamespacedName, &cascade)
+		r.pending.set(req.NamespacedName, &cascade)
 	}
 
-	for i, target := range cascade.targets {
-		uid := target.uid
-		err := r.Delete(ctx, &corev1.Pod{Namespace: pod.Namespace, Name: target.name},
-			&client.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
-		if err == nil || apierrors.IsNotFound(err) {
-			continue
-		}
-		if gone, checkErr := r.isTargetAlreadyGone(ctx, pod.Namespace, target, err); checkErr == nil && gone {
-			continue
-		} else if checkErr != nil {
-			err = checkErr
-		}
-		cascade.targets = cascade.targets[i:]
-		r.setPending(req.NamespacedName, &cascade)
+	// Keep successful deletions across retries so ignored NotFound responses alone emit no event.
+	remaining, deleted, err := deleteFrozenTargets(ctx, r.Client, req.Namespace, cascade.targets)
+	cascade.deleted = cascade.deleted || deleted
+	if err != nil {
+		cascade.targets = remaining
+		r.pending.set(req.NamespacedName, &cascade)
 		return ctrl.Result{}, fmt.Errorf("delete pod %s/%s (uid %s) in Grove group %s replica %s: %w",
-			pod.Namespace, target.name, target.uid, cascade.pcsgName, cascade.replicaIndex, err)
+			req.Namespace, remaining[0].name, remaining[0].uid, cascade.pcsgName, cascade.replicaIndex, err)
 	}
 
-	r.setPending(req.NamespacedName, nil)
-	log.FromContext(ctx).Info("cascade-deleted Grove multinode group after container restart",
-		"trigger", pod.Name, "pcsg", cascade.pcsgName, "pcsgReplica", cascade.replicaIndex)
-	r.recorder.Eventf(cascade.dgd, &pod, corev1.EventTypeWarning, "MultinodeRestartCascade", "Delete",
-		"Container restarted in Pod %s; deleted Grove group %s replica %s", pod.Name, cascade.pcsgName, cascade.replicaIndex)
-	return ctrl.Result{}, nil
-}
-
-func (r *groveMultinodeRestartReconciler) getPending(key types.NamespacedName, uid types.UID) (pendingCascade, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	cascade, ok := r.pending[key]
-	if !ok || cascade.triggerUID != uid {
-		delete(r.pending, key)
-		return pendingCascade{}, false
+	// Report the original cascade on its deployment, without attaching a replacement trigger.
+	r.pending.set(req.NamespacedName, nil)
+	log.FromContext(ctx).Info("finished Grove multinode cascade after container restart",
+		"trigger", req.Name, "pcsg", cascade.pcsgName, "pcsgReplica", cascade.replicaIndex)
+	sameTrigger := triggerFound && pod.UID == cascade.triggerUID
+	if cascade.deleted {
+		var related client.Object
+		if sameTrigger {
+			related = &pod
+		}
+		r.recorder.Eventf(cascade.dgd, related, corev1.EventTypeWarning, "MultinodeRestartCascade", "Delete",
+			"Container restarted in Pod %s; deleted Grove group %s replica %s", req.Name, cascade.pcsgName, cascade.replicaIndex)
 	}
-	return cascade, true
-}
-
-func (r *groveMultinodeRestartReconciler) setPending(key types.NamespacedName, cascade *pendingCascade) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if cascade == nil {
-		delete(r.pending, key)
-		return
-	}
-	if r.pending == nil {
-		r.pending = make(map[types.NamespacedName]pendingCascade)
-	}
-	r.pending[key] = *cascade
-}
-
-func (r *groveMultinodeRestartReconciler) isTargetAlreadyGone(ctx context.Context, namespace string, target podDeleteTarget, deleteErr error) (bool, error) {
-	if !apierrors.IsConflict(deleteErr) {
-		return false, nil
-	}
-	var current corev1.Pod
-	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: target.name}, &current); err != nil {
-		return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
-	}
-	return current.UID != target.uid || !current.DeletionTimestamp.IsZero(), nil
+	return ctrl.Result{Requeue: triggerFound && !sameTrigger}, nil
 }
 
 func (r *groveMultinodeRestartReconciler) snapshotReplicaTargets(ctx context.Context, trigger *corev1.Pod, replica *grovePodReplica) ([]podDeleteTarget, error) {
@@ -171,102 +130,7 @@ func (r *groveMultinodeRestartReconciler) snapshotReplicaTargets(ctx context.Con
 		return nil, fmt.Errorf("list Grove multinode group pods: %w", err)
 	}
 
-	verifiedCliques := make(map[types.UID]bool)
-	peers := make([]podDeleteTarget, 0, len(componentPods))
-	var triggerTarget *podDeleteTarget
-	for i := range componentPods {
-		member := &componentPods[i]
-		if !member.DeletionTimestamp.IsZero() {
-			continue
-		}
-		belongs, err := r.podBelongsToReplica(ctx, member, replica.pcsg.UID, replica.replicaIndex, verifiedCliques)
-		if err != nil {
-			return nil, err
-		}
-		if !belongs {
-			continue
-		}
-		target := podDeleteTarget{name: member.Name, uid: member.UID}
-		if member.UID == trigger.UID {
-			triggerTarget = &target
-			continue
-		}
-		peers = append(peers, target)
-	}
-	// Delete peers before the trigger Pod so retry keeps the trigger alive until peers are gone.
-	if triggerTarget != nil {
-		peers = append(peers, *triggerTarget)
-	}
-	return peers, nil
-}
-
-func (r *groveMultinodeRestartReconciler) resolvePodReplica(ctx context.Context, pod *corev1.Pod) (*grovePodReplica, bool, error) {
-	var clique grovev1alpha1.PodClique
-	if ok, err := r.getControllerOwner(ctx, pod, grovev1alpha1.SchemeGroupVersion.Group, "PodClique", &clique); err != nil || !ok {
-		return nil, false, err
-	}
-	componentName, replicaIndex := clique.Labels[commonconsts.KubeLabelDynamoComponent], clique.Labels[groveLabelPCSGReplicaIndex]
-	if componentName == "" || replicaIndex == "" {
-		return nil, false, nil
-	}
-	var pcsg grovev1alpha1.PodCliqueScalingGroup
-	if ok, err := r.getControllerOwner(ctx, &clique, grovev1alpha1.SchemeGroupVersion.Group, "PodCliqueScalingGroup", &pcsg); err != nil || !ok {
-		return nil, false, err
-	}
-	var pcs grovev1alpha1.PodCliqueSet
-	if ok, err := r.getControllerOwner(ctx, &pcsg, grovev1alpha1.SchemeGroupVersion.Group, "PodCliqueSet", &pcs); err != nil || !ok {
-		return nil, false, err
-	}
-	var dgd nvidiacomv1beta1.DynamoGraphDeployment
-	if ok, err := r.getControllerOwner(ctx, &pcs, nvidiacomv1beta1.GroupVersion.Group, "DynamoGraphDeployment", &dgd); err != nil || !ok || !dgd.DeletionTimestamp.IsZero() {
-		return nil, false, err
-	}
-	return &grovePodReplica{dgd: &dgd, pcsg: &pcsg, componentName: componentName, replicaIndex: replicaIndex}, true, nil
-}
-
-func (r *groveMultinodeRestartReconciler) podBelongsToReplica(
-	ctx context.Context,
-	pod *corev1.Pod,
-	pcsgUID types.UID,
-	replicaIndex string,
-	verifiedCliques map[types.UID]bool,
-) (bool, error) {
-	cliqueRef := metav1.GetControllerOf(pod)
-	if !hasControllerOwner(cliqueRef, grovev1alpha1.SchemeGroupVersion.Group, "PodClique") {
-		return false, nil
-	}
-	if ok, cached := verifiedCliques[cliqueRef.UID]; cached {
-		return ok, nil
-	}
-	var clique grovev1alpha1.PodClique
-	ok, err := r.getControllerOwner(ctx, pod, grovev1alpha1.SchemeGroupVersion.Group, "PodClique", &clique)
-	if err != nil {
-		return false, err
-	}
-	pcsgRef := metav1.GetControllerOf(&clique)
-	belongs := ok && clique.Labels[groveLabelPCSGReplicaIndex] == replicaIndex &&
-		hasControllerOwner(pcsgRef, grovev1alpha1.SchemeGroupVersion.Group, "PodCliqueScalingGroup") &&
-		pcsgRef.UID == pcsgUID
-	verifiedCliques[cliqueRef.UID] = belongs
-	return belongs, nil
-}
-
-func (r *groveMultinodeRestartReconciler) getControllerOwner(ctx context.Context, child client.Object, group, kind string, dst client.Object) (bool, error) {
-	ref := metav1.GetControllerOf(child)
-	if !hasControllerOwner(ref, group, kind) {
-		return false, nil
-	}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: child.GetNamespace(), Name: ref.Name}, dst); err != nil {
-		if apierrors.IsNotFound(err) {
-			return false, nil
-		}
-		return false, fmt.Errorf("get %s %s/%s: %w", kind, child.GetNamespace(), ref.Name, err)
-	}
-	return dst.GetUID() == ref.UID, nil
-}
-
-func hasControllerOwner(ref *metav1.OwnerReference, group, kind string) bool {
-	return ref != nil && ref.Kind == kind && strings.HasPrefix(ref.APIVersion, group+"/")
+	return freezeReplicaTargets(ctx, r.Client, trigger, componentPods, replica.pcsg.UID, replica.replicaIndex, false, true)
 }
 
 func isOptedInMultinodeComponent(replica *grovePodReplica) bool {
@@ -285,8 +149,26 @@ func (r *groveMultinodeRestartReconciler) setupWithManager(mgr ctrl.Manager) err
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("grove-multinode-restart-cascade").
 		For(&corev1.Pod{}, builder.WithPredicates(groveMultinodeRestartPredicate())).
+		Watches(&grovev1alpha1.PodClique{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePendingOwnerPods), builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
+		Watches(&grovev1alpha1.PodCliqueScalingGroup{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePendingOwnerPods), builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
+		Watches(&grovev1alpha1.PodCliqueSet{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePendingOwnerPods), builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
+		Watches(&nvidiacomv1beta1.DynamoGraphDeployment{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePendingOwnerPods), builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
 		WithEventFilter(commoncontroller.EphemeralDeploymentEventFilter(r.config, r.runtimeConfig)).
 		Complete(r)
+}
+
+// enqueuePendingOwnerPods resumes requests waiting for owners within the changed owner's namespace.
+func (r *groveMultinodeRestartReconciler) enqueuePendingOwnerPods(_ context.Context, owner client.Object) []reconcile.Request {
+	// Restrict owner events to requests already waiting, so an upgrade does not cascade healthy groups.
+	var requests []reconcile.Request
+	r.waitingForOwner.Range(func(key, _ any) bool {
+		name := key.(types.NamespacedName)
+		if name.Namespace == owner.GetNamespace() {
+			requests = append(requests, reconcile.Request{NamespacedName: name})
+		}
+		return true
+	})
+	return requests
 }
 
 func isGroveMultinodeRestartCandidate(pod *corev1.Pod) bool {
