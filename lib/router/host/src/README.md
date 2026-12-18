@@ -159,6 +159,85 @@ invalidates a conditional media plan: release its decode booking and return retr
 A failed decision falls back to remote prefill, except for `Cancelled` and `InvalidArgument`
 errors, which return to the client.
 
+### Session order of speculative decoding
+
+A decode set uses the session order when the card of its workers has, in `runtime_data`,
+`disagg_spec_decode` with `"version": 1` and `"order": "session"`, and `draft_model` with the
+name of a second model. The frontend then installs a `SessionOrder` on the `PrefillRouter` of
+that set and gives the decode `KvRouter` the cache term. Other sets do not change.
+
+The adapters are the decode workers of the draft model. One request to an adapter is one draft
+session. The prefill workers of the draft model stand for the draft prefill servers.
+
+The session order finds the worker sets of the draft model through `DraftModelProvider`, a
+trait that the model manager implements. It gets the decode endpoint of the draft model and a
+`DraftPrefillSelector`. The selector has one operation: the selection of step 3. The session
+order thus cannot use the prefill router of the draft model for a different purpose.
+
+1. Make `seed` and `max_tokens` explicit. The draft decoder and the target decoder must
+   sample with the same values, thus the two get the values of this request. The draft
+   decoder needs the two values in each session. The default of `max_tokens` comes from the
+   context length of the target model, which only the frontend knows.
+2. Wait for a free session of an adapter that has a paired target decoder. Each adapter has
+   at most `sessions` open requests. This count can be ahead of the draft decoder, which
+   releases a session some time after the stop of a request. The adapter has the exact
+   count: the adapter request of step 4 waits in the adapter until the draft decoder has a
+   free session, and the adapter tries the open step again when the draft decoder refuses a
+   session. The session order thus sends the adapter request one time. A request with `nvext.cache_salt` uses only an adapter whose card block has
+   `"cache_salt": true`: its draft side keeps the prefix caches of two salts apart. When no
+   adapter has this key, the request fails with a client error.
+3. Select a prefill worker of the draft model (`select_draft_prefill`, no request) and read
+   `url` from the `disagg_spec_decode` block of its card: the base URL of its draft prefill
+   server. The cache salt is the namespace of this selection and of its record in the
+   predicted cache state, as on the standard prefill path. When the draft model has prefill
+   workers and this step gives no URL, the request fails here, before a leg starts.
+4. Run the stock prefill leg and the adapter request at the same time. The adapter request is
+   the same request with
+   `extra_args.disagg_spec_decode = {"version": 1, "draft_prefill_url": "<url>"}`.
+   It goes directly to the selected adapter.
+5. When the prefill result and the first frame of the adapter are there, send the decode
+   request with `extra_args.disagg_spec_decode = {"version": 1, "descriptor": D}`.
+   `routing.allowed_worker_ids` permits only the decoders whose `pairing` is that of the
+   adapter. When the request has `allowed_worker_ids`, the result is the intersection of
+   the two sets: step 2 uses only an adapter that has a permitted decoder in its pair, and
+   the request fails when there is none. The first frame does not go to the client.
+6. When the decode stream ends or the client drops it, stop the adapter request. The session
+   count of step 2 is free when the stream of the adapter request ends.
+
+The descriptor has `request_id`, the ID of the session on the draft decoder, and the two
+addresses `prefilled_relay` and `draft_api`. The session order does not read it.
+
+The first frame of the adapter has a time limit of 30 s. The limit includes the wait in the
+adapter for a free session and each new try of the open step there. A failure of the adapter
+request fails the client request. The session order reads the class of the failure, not its
+text: the refusal of a full draft decoder stays a capacity error, thus the client gets the
+overload status, and each other failure is `Unavailable`. Only KV routing applies `allowed_worker_ids`, thus
+the session order needs the KV router mode. For a different router mode, the frontend refuses
+the model when it configures the worker set.
+
+The adapter request can fail while the prefill leg is in progress, or after the prefill leg
+completed its transfer. Only a decoder releases the blocks of a completed transfer: it
+receives them. The session order thus waits for the end of the prefill leg before it fails
+the client request. It stops the prefill leg only where the stock path does that for a client
+that stops: the prefill worker has the capability `disagg_prefill_cancel_anytime_v1`, the
+decode side supports that capability, and the handoff is not one that the decoder must
+consume. A prefill leg that stops without this capability can leave the blocks of a transfer
+that completed at the same time.
+
+The decode request of the client must not start, because it has no draft session. For a
+completed transfer, a release request goes out in its place: a decode request with
+`max_tokens` 1, a stopped context and
+`extra_args.disagg_spec_decode = {"version": 1, "release_only": true}`. It goes to a target
+decoder whose card has `"release_only": true` in its `disagg_spec_decode` block. The pairing
+does not apply to it, because a release needs no draft session. When the request has
+`allowed_worker_ids`, only a decoder of that set gets the release request. Such a decoder
+receives the blocks and starts no draft session for the request. When no permitted decoder
+has this key, no request goes out and the blocks stay until the time limit of the prefill
+worker.
+
+The same release request goes out when the transfer is complete and the decode request of
+step 5 cannot start: no permitted decoder has the pairing of the adapter at that time.
+
 ## What selection reads from a request
 
 | Input | Source |
