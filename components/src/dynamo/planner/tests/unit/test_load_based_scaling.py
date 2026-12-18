@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from dynamo.planner.config.planner_config import PlannerConfig
+from dynamo.planner.config.planner_config import AISPerfModelSpec, PlannerConfig
 from dynamo.planner.core.base import NativePlannerBase
 from dynamo.planner.core.types import TrafficObservation
 from dynamo.planner.environment.base import PlannerEnvironmentImpl
@@ -116,6 +116,99 @@ class TestRefreshWorkerInfoFromConnector:
 
     def _prefill_info(self, planner):
         return planner.environment.deployment_state().prefill.info
+
+    def test_decode_topology_refreshes_with_existing_budget(self):
+        planner = self._make_planner()
+        planner.environment.config.mode = "decode"
+        info = self._decode_info(planner)
+        info.max_num_batched_tokens = 64
+        info.data_parallel_size = 1
+
+        for size in (2, 1, None):
+            connector = self._install_mock_connector(
+                planner,
+                max_num_batched_tokens=64,
+                data_parallel_size=size,
+                registered_metadata=True,
+            )
+            self._refresh_worker_info(planner)
+            connector.get_worker_info.assert_called_once()
+            assert self._decode_info(planner).data_parallel_size == size
+
+    @pytest.mark.parametrize("profiled", [False, True])
+    async def test_replacement_decode_card_clears_withdrawn_capacity_metadata(
+        self, profiled
+    ):
+        profile = (
+            AISPerfModelSpec(
+                roles={
+                    "decode": {
+                        "model": "Qwen/Qwen3-0.6B",
+                        "system": "h200_sxm",
+                        "backend": "vllm",
+                        "attention_dp": 2,
+                        "estimation_mode": "fpm_regression",
+                    }
+                }
+            )
+            if profiled
+            else None
+        )
+        planner = self._make_planner()
+        planner.environment.config.mode = "decode"
+        planner.environment.config.ais_perf_model = profile
+        engine = planner._ensure_engine()
+        connector = self._install_mock_connector(
+            planner,
+            registered_metadata=True,
+            data_parallel_size=2,
+            max_num_batched_tokens=4096,
+            speculative_nextn=4,
+            max_num_seqs=16,
+            total_kv_blocks=96,
+            kv_cache_block_size=16,
+        )
+        await planner._refresh_and_update_capabilities()
+
+        connector.get_worker_info.return_value = WorkerInfo(max_num_batched_tokens=8192)
+        await planner._refresh_and_update_capabilities()
+        caps = engine._scaling_state._capabilities.decode
+        assert (caps.max_num_batched_tokens, caps.speculative_nextn) == (4096, 4)
+        assert (caps.max_num_seqs, caps.max_kv_tokens) == (16, 1536)
+
+        connector.get_worker_info.return_value = None
+        await planner._refresh_and_update_capabilities()
+        caps = engine._scaling_state._capabilities.decode
+        assert (caps.max_num_seqs, caps.max_kv_tokens) == (16, 1536)
+
+        connector.get_worker_info.return_value = WorkerInfo(
+            registered_metadata=True,
+            data_parallel_size=2,
+            max_num_batched_tokens=4096,
+        )
+        await planner._refresh_and_update_capabilities()
+        caps = engine._scaling_state._capabilities.decode
+        assert (caps.max_num_batched_tokens, caps.speculative_nextn) == (4096, None)
+        assert (caps.max_num_seqs, caps.max_kv_tokens, caps.kv_cache_block_size) == (
+            None,
+            None,
+            None,
+        )
+
+        connector.get_worker_info.return_value = WorkerInfo(
+            registered_metadata=True, data_parallel_size=1
+        )
+        await planner._refresh_and_update_capabilities()
+        hot = engine._scaling_state._capabilities.decode
+
+        cold_planner = self._make_planner()
+        cold_planner.environment.config.mode = "decode"
+        cold_planner.environment.config.ais_perf_model = profile
+        cold_engine = cold_planner._ensure_engine()
+        cold_planner.environment.controller = connector
+        await cold_planner._refresh_and_update_capabilities()
+        assert hot == cold_engine._scaling_state._capabilities.decode
+        assert (hot.max_num_batched_tokens, hot.speculative_nextn) == (None, None)
 
     def test_refresh_populates_missing_fields(self):
         """Connector returns a populated WorkerInfo; missing fields backfill."""
