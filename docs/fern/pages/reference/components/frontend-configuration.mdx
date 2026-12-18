@@ -106,17 +106,11 @@ see the [TLS reference](tls-configuration.mdx#http-tls-and-mtls).
 The Rust HTTP server also reads these environment variables, which are not exposed as CLI arguments:
 
 <ParamField path="DYN_HTTP_BODY_LIMIT_MB" type="integer" default="45">
-  Maximum HTTP request body size in MB. This is the client-facing ingress cap.
-  After preprocessing, the frontend sends the worker-bound frame over the request
-  plane. On the default TCP plane that frame is independently limited by
-  `DYN_TCP_MAX_MESSAGE_SIZE` (32 MiB by default). Inline `data:` media is
-  forwarded once in `multi_modal_data`; a serialized frame that still exceeds the
-  TCP cap is rejected with HTTP 400 before the connection is written. Raise
-  `DYN_TCP_MAX_MESSAGE_SIZE` together with this value when operators need larger
-  inline-media requests, or keep HTTP images as `https://` URLs so only a
-  reference crosses the request plane.
-
-  See [Runtime Configuration](runtime-configuration.mdx) for `DYN_TCP_MAX_MESSAGE_SIZE`.
+  Maximum HTTP request body size in MiB. Overrides `DYN_MAX_REQUEST_SIZE_MB` for
+  HTTP ingress only. The frontend returns HTTP 413 for oversized bodies.
+  After preprocessing, a serialized frame can still exceed the TCP limit and
+  return HTTP 400. See [Runtime Configuration](runtime-configuration.mdx#communication-planes)
+  for the shared setting and transport overrides.
 </ParamField>
 
 <ParamField path="DYN_HTTP_LISTEN_BACKLOG" type="integer" default="4096">
@@ -660,7 +654,7 @@ Steps 1 and 2 exist only for prefill and decode. An override value is a policy t
 | `kvcr` | The default cost model plus credit, at `shared_cache_multiplier`, for blocks a worker could copy from a peer through a KV fetch hint. |
 | `thunderagent` | Follows the paired ThunderAgent classifier's worker and rank choice, else the least-loaded worker. |
 | `dynamo-two-tier-cost-fn` | Picks the least-loaded worker when active requests are badly imbalanced; otherwise the least-loaded worker with the most weighted prefix overlap, on the device and in host-pinned (CPU offload) memory, if that overlap passes `cache_threshold`; otherwise the least-loaded worker. Host-pinned blocks count at the router-wide `--router-host-cache-hit-weight` (default `0.75`; set `0.0` for device-only ranking); the policy rejects `host_cache_hit_weight` in its own `parameters`. Ported from the experimental SGLang router's `cache_aware_zmq` policy; the defaults reproduce its thresholds. |
-| `dynamo-sticky-min-load` | Binds a session's first request to the least-loaded worker and keeps later requests with the same `X-Dynamo-Session-ID` there, ignoring cache and load, until the worker leaves the candidate set. Inspired by SMG's `manual` policy with `assignment_mode: min_load`. |
+| `dynamo-sticky-min-load` | Binds a session's first request to the least-loaded worker and keeps later requests with the same `X-Dynamo-Session-ID` there, ignoring cache and load, until the worker leaves the candidate set or the session has been idle for longer than `max_idle_secs`. After such a timeout, the session's next request selects a worker as a new session would. "Least loaded" means the fewest active requests, or with `balance_by: bound_sessions` the fewest live sessions bound to the worker. Requests without a session ID go to the worker with the fewest active requests. Inspired by SMG's `manual` policy with `assignment_mode: min_load`. |
 
 #### Default policy parameters
 
@@ -690,9 +684,14 @@ Steps 1 and 2 exist only for prefill and decode. An override value is a policy t
 | `dynamo-two-tier-cost-fn` | `balance_abs_threshold` | `32` | The load tier applies only when the spread in active requests is greater than this. |
 | `dynamo-two-tier-cost-fn` | `balance_rel_threshold` | `1.1` | The load tier also needs the largest active-request count to be greater than this ratio, at least `1.0`, times the smallest. |
 | `dynamo-sticky-min-load` | `max_idle_secs` | `14400` | Seconds, greater than `0`, a binding can go unused before it is dropped. |
-| `dynamo-sticky-min-load` | `eviction_interval_secs` | `60` | Minimum seconds between sweeps for idle bindings. |
+| `dynamo-sticky-min-load` | `eviction_interval_secs` | `60` | Minimum seconds between sweeps for idle bindings under `balance_by: active_requests`. |
+| `dynamo-sticky-min-load` | `balance_by` | `active_requests` | What the policy counts to place a new session. `active_requests` counts the requests in flight on each worker. `bound_sessions` counts the live sessions bound to each worker, including sessions that are idle between requests, and breaks ties by active requests. |
 
-Both two-tier load gates must hold before load wins over cache. The sticky policy keeps separate bindings per worker pool, so prefill and decode bind sessions separately. Its table holds at most 131,072 bindings and ignores session IDs longer than 256 bytes; requests it cannot bind go to the least-loaded worker.
+Both two-tier load gates must hold before load wins over cache. The sticky policy keeps separate bindings per worker pool, so prefill and decode bind sessions separately. Its table holds at most 131,072 bindings and ignores session IDs longer than 256 bytes; requests it cannot bind go to the worker with the fewest active requests.
+
+Under `bound_sessions`, a binding leaves the counts as soon as it has been idle for `max_idle_secs`, so a worker whose sessions timed out takes new sessions at once. The idle time runs from the session's last routed request, not from the end of its response, so a request that runs longer than `max_idle_secs` outlives its binding. The counts cover only the sessions that this router bound; they are not shared between router replicas and are separate from the `--router-session-affinity-ttl-secs` table.
+
+A selection that only previews a worker, such as the prefill-load probe of conditional disaggregation, creates, moves, and refreshes no binding. A query-only selection does bind the session to the worker it returns: a request annotated `query_instance_id`, or a `POST /select` to the standalone selection service without `"advisory": true`. A later `POST /reservations` books that worker without running the policy again, so the query is the only selection the policy sees for that request. If the client never sends the request, the binding still counts toward the worker under `bound_sessions` until it has been idle for `max_idle_secs`.
 
 ### Shared router settings
 

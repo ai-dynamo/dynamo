@@ -420,7 +420,12 @@ message ModelDeploymentStatus
 // TopologyEntry; alias traffic is counted under the canonical model.
 // COMPLETE when frontend discovery succeeded and every expected frontend
 // published recently, DEGRADED when some are silent or discovery failed,
-// UNAVAILABLE when none published recently.
+// UNAVAILABLE when none published recently, except for a shared-frontend zero.
+// A namespace contributes that COMPLETE zero only when its discovery roster is
+// known empty, it has no retained frontend source, and a fresh frontend reports
+// this model separately in the Relay namespace with complete coverage. In that
+// case expected_frontends, observed_frontends, and load.source_observed_ms are
+// zero; no local frontend observation is implied.
 message ModelServingLoad
 {
   string namespace = 1;
