@@ -95,7 +95,7 @@ class PrometheusTrafficProvider(TrafficMetricsProvider):
 
         num_req, isl, osl = m.num_req, m.isl, m.osl
         if num_req is None or isl is None or osl is None or not m.is_valid():
-            logger.info("Metrics contain None or NaN values, skipping")
+            logger.info("Metrics contain missing or non-finite values, skipping")
             return None
 
         hit_rate_str = f"{m.kv_hit_rate:.3f}" if m.kv_hit_rate is not None else "n/a"
