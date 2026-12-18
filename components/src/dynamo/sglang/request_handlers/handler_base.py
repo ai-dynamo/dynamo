@@ -39,6 +39,7 @@ from dynamo.llm import (
 )
 from dynamo.runtime import DistributedRuntime
 from dynamo.sglang._compat import (
+    reject_control_tokens_gained_by_engine,
     sglang_mm_routing_mode,
     supports_disagg_prefill_cancel_anytime,
 )
@@ -616,6 +617,7 @@ class BaseWorkerHandler(
 
         if engine is not None:
             self._max_input_token_id = self._resolve_max_input_token_id(engine)
+            reject_control_tokens_gained_by_engine(engine)
             self.input_param_manager = InputParamManager(
                 self.engine.tokenizer_manager.tokenizer
                 if self.use_sglang_tokenizer

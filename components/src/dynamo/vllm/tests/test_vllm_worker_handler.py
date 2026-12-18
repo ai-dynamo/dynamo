@@ -1020,10 +1020,19 @@ async def test_tito_images_take_the_multimodal_path():
         return_value=PreparedMultimodalInput(request, None, None, prompt)
     )
     placeholders = {"image": [PlaceholderRange(offset=1, length=3)]}
-    rendered = {"type": "multimodal", "mm_placeholders": placeholders}
+    rendered = {
+        "type": "multimodal",
+        "mm_placeholders": placeholders,
+        "mm_hashes": {"image": ["image-hash"]},
+        "mm_kwargs": {"image": [object()]},
+    }
+    queue_invalidations = MagicMock()
     handler.engine_client = SimpleNamespace(
         vllm_config=SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=1)),
-        renderer=SimpleNamespace(render_cmpl_async=AsyncMock(return_value=[rendered])),
+        renderer=SimpleNamespace(
+            render_cmpl_async=AsyncMock(return_value=[rendered]),
+            queue_mm_cache_invalidations=queue_invalidations,
+        ),
     )
     handler._resolve_lora_request = MagicMock(return_value=None)
     handler._abort_monitor = MagicMock(return_value=nullcontext())
@@ -1040,6 +1049,74 @@ async def test_tito_images_take_the_multimodal_path():
     expected = {"image": [{"offset": 1, "length": 3}]}
     assert chunks[0]["engine_data"]["mm_placeholders"] == expected
     assert "engine_data" not in chunks[1]
+    # The engine core gets this request and its image: nothing to send again.
+    queue_invalidations.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "comparison, raised",
+    [
+        (
+            {"return_value": "Request text spells control tokens of this model"},
+            mod.InvalidArgument,
+        ),
+        # The client went away while the prompt was compared.
+        ({"side_effect": asyncio.CancelledError()}, asyncio.CancelledError),
+    ],
+    ids=["gained_control_tokens", "cancelled"],
+)
+async def test_tito_images_whose_rendered_prompt_is_not_served(comparison, raised):
+    """A prompt the worker renders itself skips vLLM's input processing, so
+    the worker compares the rendered ids with the caller's here. A prompt that
+    gained control tokens gets the 400; that request, and one cancelled during
+    the comparison, does not reach the engine."""
+    handler = _make_decode_handler(disaggregation_mode="AGGREGATED")
+    tito = {"sampling_params": {"max_tokens": 2}, "return_token_ids": True}
+    request = {
+        "token_ids": [1, 99, 2],
+        "multi_modal_data": {"image_url": [{"Url": "data:image/png;base64,AAAA"}]},
+        "extra_args": {"vllm_tito": tito},
+    }
+    prompt = {
+        "prompt_token_ids": [1, 99, 2],
+        "multi_modal_data": {"image": ["loaded-image"]},
+    }
+    handler._multimodal_request_processor.prepare_input = AsyncMock(
+        return_value=PreparedMultimodalInput(request, None, None, prompt)
+    )
+    # Two images: the one this request carries, and one that an earlier
+    # request already sent to the engine core.
+    rendered = {
+        "type": "multimodal",
+        "prompt_token_ids": [1, 7, 7, 7, 2],
+        "mm_hashes": {"image": ["image-hash", "sent-before-hash"]},
+        "mm_kwargs": {"image": [object(), None]},
+    }
+    queue_invalidations = MagicMock()
+    handler.engine_client = SimpleNamespace(
+        vllm_config=SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=1)),
+        renderer=SimpleNamespace(
+            render_cmpl_async=AsyncMock(return_value=[rendered]),
+            queue_mm_cache_invalidations=queue_invalidations,
+        ),
+    )
+    handler._resolve_lora_request = MagicMock(return_value=None)
+    handler.generate_tokens = MagicMock()
+
+    reason = AsyncMock(**comparison)
+    with patch.object(mod, "gained_control_tokens_reason", reason):
+        with pytest.raises(raised) as excinfo:
+            async for _ in handler._generate_token_mode(request, MagicMock(), "r"):
+                pass
+
+    if raised is mod.InvalidArgument:
+        assert "spells control tokens" in str(excinfo.value)
+    reason.assert_awaited_once_with(handler.engine_client, prompt, [1, 7, 7, 7, 2])
+    handler.generate_tokens.assert_not_called()
+    # Rendering noted the carried image as sent to the engine core, which
+    # never gets it. The core may hold the other one, so it is left alone.
+    queue_invalidations.assert_called_once_with(["image-hash"])
 
 
 @pytest.mark.asyncio
