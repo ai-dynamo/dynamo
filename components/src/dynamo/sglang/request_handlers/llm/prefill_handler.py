@@ -66,6 +66,11 @@ _DP_RANK_UNSET = 2**32 - 1
 class PrefillWorkerHandler(BaseWorkerHandler):
     """Handler for prefill workers in disaggregated serving mode."""
 
+    # Class-level default: __init__ replaces it with UrlValidationPolicy.from_env(),
+    # but handlers built via __new__ in unit tests keep None, which skips the
+    # video-URL fetch path entirely.
+    _url_policy: UrlValidationPolicy | None = None
+
     def __init__(
         self,
         engine: sgl.Engine,
@@ -222,11 +227,12 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             mm_kwargs = build_disagg_mm_kwargs(
                 inner_request, routing_labels=self._mm_routing_labels_supported
             )
-            if mm_kwargs.get("video_data"):
+            if mm_kwargs.get("video_data") and self._url_policy is not None:
                 mm_kwargs["video_data"] = await resolve_sglang_video_inputs(
                     mm_kwargs["video_data"],
-                    url_policy=getattr(self, "_url_policy", None),
+                    url_policy=self._url_policy,
                     model_type=engine_model_type(self.engine),
+                    request_id=context.id(),
                 )
 
             routing = inner_request.get("routing") or {}

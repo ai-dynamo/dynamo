@@ -558,6 +558,11 @@ def _extract_sglang_stop_reason(
 class DecodeWorkerHandler(BaseWorkerHandler):
     """Handler for decode workers in both aggregated and disaggregated serving modes."""
 
+    # Class-level default: __init__ replaces it with UrlValidationPolicy.from_env(),
+    # but handlers built via __new__ in unit tests keep None, which skips the
+    # video-URL fetch path entirely.
+    _url_policy: UrlValidationPolicy | None = None
+
     def __init__(
         self,
         engine: sgl.Engine,
@@ -981,11 +986,12 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 decode_mm_kwargs = build_disagg_mm_kwargs(
                     request, routing_labels=self._mm_routing_labels_supported
                 )
-                if decode_mm_kwargs.get("video_data"):
+                if decode_mm_kwargs.get("video_data") and self._url_policy is not None:
                     decode_mm_kwargs["video_data"] = await resolve_sglang_video_inputs(
                         decode_mm_kwargs["video_data"],
-                        url_policy=getattr(self, "_url_policy", None),
+                        url_policy=self._url_policy,
                         model_type=engine_model_type(self.engine),
+                        request_id=context.id(),
                     )
 
                 nvtx_stages.engine_start(sglang_request_id)
@@ -1092,11 +1098,12 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 else:
                     image_data = extract_media_urls(mm_data, IMAGE_URL_KEY)
                     video_data = extract_media_urls(mm_data, VIDEO_URL_KEY)
-                    if video_data:
+                    if video_data and self._url_policy is not None:
                         video_data = await resolve_sglang_video_inputs(
                             video_data,
-                            url_policy=getattr(self, "_url_policy", None),
+                            url_policy=self._url_policy,
                             model_type=engine_model_type(self.engine),
+                            request_id=context.id(),
                         )
 
                 trace_header = context.trace_headers() if self.enable_trace else None

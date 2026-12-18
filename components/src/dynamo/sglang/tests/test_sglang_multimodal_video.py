@@ -936,7 +936,7 @@ async def test_vp9_without_software_decoder_is_actionable(monkeypatch):
     monkeypatch.setattr(ewh, "fetch_bytes", fake_fetch)
     monkeypatch.setattr(ewh, "probe_video_codec", lambda b: "vp9")
     monkeypatch.setattr(ewh, "should_use_nvdec", lambda c: False)
-    monkeypatch.setattr(ewh.importlib, "import_module", _selective_import(set()))
+    monkeypatch.setattr(importlib, "import_module", _selective_import(set()))
 
     handler = _bare_handler()
     with pytest.raises(MissingMediaDecoderError) as exc_info:
@@ -964,7 +964,7 @@ async def test_vp9_with_software_decoder_passes_bytes_through(monkeypatch):
     monkeypatch.setattr(ewh, "fetch_bytes", fake_fetch)
     monkeypatch.setattr(ewh, "probe_video_codec", lambda b: "vp9")
     monkeypatch.setattr(ewh, "should_use_nvdec", lambda c: False)
-    monkeypatch.setattr(ewh.importlib, "import_module", _selective_import({"decord"}))
+    monkeypatch.setattr(importlib, "import_module", _selective_import({"decord"}))
 
     handler = _bare_handler()
     result = await handler._maybe_nvdec_decoder("https://example.com/clip.webm")
@@ -982,7 +982,7 @@ async def test_remote_video_fetch_honors_configured_media_limit(monkeypatch):
     monkeypatch.setattr(ewh, "fetch_bytes", fetch)
     monkeypatch.setattr(ewh, "probe_video_codec", lambda b: "vp9")
     monkeypatch.setattr(ewh, "should_use_nvdec", lambda c: False)
-    monkeypatch.setattr(ewh.importlib, "import_module", _selective_import({"decord"}))
+    monkeypatch.setattr(importlib, "import_module", _selective_import({"decord"}))
 
     handler = _bare_handler()
     await handler._maybe_nvdec_decoder("https://example.com/clip.webm")
