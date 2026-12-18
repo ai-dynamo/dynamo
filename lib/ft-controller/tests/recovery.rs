@@ -1486,8 +1486,7 @@ async fn request_ids_never_repeat_across_incidents_and_restarts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pause_survivors_request_ids_never_repeat_across_incidents_and_restarts() {
-    // Pauses have their own counter, so they never use up round numbers,
-    // and no id is sent twice.
+    // Pauses and rounds share one sequence, so no id is sent twice.
     request_ids_never_repeat(true).await;
 }
 
@@ -1530,10 +1529,15 @@ async fn request_ids_never_repeat(pause: bool) {
     ids.push(second.recovered().await.1.request_id);
     second.stop().await;
 
-    for (id, prefix) in ids
-        .iter()
-        .zip(["w-ids-e1-r1-", "w-ids-e1-r2-", "w-ids-e2-r1-"])
-    {
+    // Pauses and rounds share one sequence per epoch. With pauses, each
+    // incident is a pause and then a round: pause 1, round 2, pause 3,
+    // round 4, and in the next epoch pause 1, round 2.
+    let rounds = if pause {
+        ["w-ids-e1-r2-", "w-ids-e1-r4-", "w-ids-e2-r2-"]
+    } else {
+        ["w-ids-e1-r1-", "w-ids-e1-r2-", "w-ids-e2-r1-"]
+    };
+    for (id, prefix) in ids.iter().zip(rounds) {
         assert!(id.starts_with(prefix), "{id} should start with {prefix}");
     }
     let unique: BTreeSet<&String> = ids.iter().collect();
@@ -1542,7 +1546,7 @@ async fn request_ids_never_repeat(pause: bool) {
     if pause {
         // Idle rank 1 was paused once in each incident.
         assert_eq!(pauses.len(), 3, "{pauses:?}");
-        let prefixes = ["w-ids-e1-p1-", "w-ids-e1-p2-", "w-ids-e2-p1-"];
+        let prefixes = ["w-ids-e1-p1-", "w-ids-e1-p3-", "w-ids-e2-p1-"];
         for (sent, prefix) in pauses.iter().zip(prefixes) {
             assert_eq!(sent.rank, 1, "{sent:?}");
             assert!(

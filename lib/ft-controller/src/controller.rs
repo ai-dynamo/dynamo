@@ -292,7 +292,6 @@ impl Controller {
             events: self.events,
             epoch,
             seq: 0,
-            pauses: 0,
             pause_refused: false,
             store,
             unconfirmed,
@@ -552,10 +551,10 @@ struct Runner {
     escalator: Arc<dyn Escalator>,
     events: Option<UnboundedSender<Event>>,
     epoch: u64,
+    /// Orders numbered in this epoch, pause batches and rounds alike,
+    /// including a round that escalated before it went out. It numbers their
+    /// request ids, so each order is numbered above every earlier one.
     seq: u64,
-    /// Pause batches sent in this epoch; they number the pauses' request
-    /// ids. Apart from `seq`, so pauses never use up round numbers.
-    pauses: u64,
     /// A front end refused a pause with HTTP 400: it does not know `pause`.
     /// No rank gets one for the rest of the run.
     pause_refused: bool,
@@ -900,8 +899,8 @@ impl Runner {
                 unanswered: Vec::new(),
             };
         }
-        self.pauses += 1;
-        let order = pause_order(pause_id(&self.settings.world, self.epoch, self.pauses));
+        self.seq += 1;
+        let order = pause_order(pause_id(&self.settings.world, self.epoch, self.seq));
         let request_id = &order.request_id;
         info!(
             phase = "pause",

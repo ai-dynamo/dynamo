@@ -41,8 +41,7 @@ pub trait EngineFt: Send + Sync {
     async fn status(&self) -> Result<EngineReport>;
     /// Sends one recovery order. Callers never call this twice for a round,
     /// and implementations must not retry it. A pause is an order of its
-    /// own: one that may not have arrived is followed by a new pause with a
-    /// new request id, never resent.
+    /// own, with a request id of its own; no order is ever resent.
     async fn apply(&self, order: &ApplyRequest) -> Result<(), ApplyError>;
     /// Sends one tiny request so an idle engine runs a step and notices a dead
     /// peer. Its answer does not matter.
