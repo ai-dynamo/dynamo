@@ -33,6 +33,25 @@ pub struct Args {
     /// The value includes tensor, pipeline, prefill-context, and data parallelism.
     #[arg(long, env = "DYN_VLLM_RL_WORLD_SIZE")]
     pub vllm_rl_world_size: Option<NonZeroU32>,
+
+    /// Allow vLLM to download HTTP(S) media; inline data is always allowed.
+    #[arg(
+        long,
+        env = "DYN_MM_ALLOW_REMOTE_URLS",
+        default_value = "true",
+        action = clap::ArgAction::Set,
+        value_parser = parse_remote_media_urls
+    )]
+    pub allow_remote_media_urls: bool,
+}
+
+/// Keep blank values enabled, as in the frontend's remote media policy.
+fn parse_remote_media_urls(value: &str) -> Result<bool, String> {
+    if value.trim().is_empty() {
+        return Ok(true);
+    }
+    dynamo_runtime::config::parse_bool(value)
+        .map_err(|error| format!("DYN_MM_ALLOW_REMOTE_URLS: {error}"))
 }
 
 impl Args {
@@ -45,6 +64,7 @@ impl Args {
             http_endpoint: self.vllm_http_endpoint,
             rl_world_size: self.vllm_rl_world_size,
             structural_tag: common.dyn_structural_tag.take(),
+            allow_remote_media_urls: self.allow_remote_media_urls,
             worker: common.worker_config(),
         }
     }
@@ -102,6 +122,8 @@ mod tests {
             "decode",
             "--route-to-encoder",
             "--enable-rl",
+            "--allow-remote-media-urls",
+            "false",
         ])
         .unwrap()
         .engine_options();
@@ -119,6 +141,7 @@ mod tests {
             Some(parse_http_endpoint("http://worker.example:8120").unwrap())
         );
         assert_eq!(options.rl_world_size, NonZeroU32::new(4));
+        assert!(!options.allow_remote_media_urls);
         // An explicit `false`, which the engine must not turn back on.
         assert_eq!(options.structural_tag, Some(StructuralTagFlag(None)));
 
@@ -149,5 +172,31 @@ mod tests {
         assert_eq!(options.structural_tag, None);
         assert_eq!(options.http_endpoint, None);
         assert_eq!(options.rl_world_size, None);
+    }
+
+    #[test]
+    fn remote_url_policy_defaults_and_boolean_vocabulary() {
+        for value in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("1"),
+            Some("TRUE"),
+            Some(" on "),
+            Some("yes"),
+        ] {
+            assert!(
+                parse_remote_media_urls(value.unwrap_or("true")).unwrap(),
+                "{value:?}"
+            );
+        }
+        for value in ["0", "FALSE", " off ", "no"] {
+            assert!(!parse_remote_media_urls(value).unwrap(), "{value}");
+        }
+        assert!(
+            parse_remote_media_urls("invalid")
+                .unwrap_err()
+                .contains("DYN_MM_ALLOW_REMOTE_URLS")
+        );
     }
 }
