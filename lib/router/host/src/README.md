@@ -218,7 +218,9 @@ queueing are both configured and the policy sets no decode busy threshold.
 
 Encoder handoffs that require Prefill, or lack producer release support, cannot bypass
 an active Prefill pool. Raw media stays on Prefill after an optional Encode failure or when
-Prefill requires encoder output; ordinary P/D media bypass is unchanged. A changed binding
+Prefill requires encoder output. With `media_requires_prefill` enabled, raw media also stays
+on Prefill when `block_mm_routing_info()` returns no metadata. Expanded image routing tokens
+with an empty block list still follow the configured bypass policy. A changed binding
 invalidates a conditional media plan: release its decode booking and return retryable
 `WorkerUnavailable`. A late untargeted fallback restores the prior request phase.
 
@@ -324,8 +326,8 @@ newer booking that reused the same request id and worker.
 - **Active**: run the prefill hop.
 - **Pending**: a target is set but its binding is still being built. Fail closed with a
   retryable error; a decode-only worker cannot run the request without the hop.
-- **Untargeted**: no prefill target. Pass through unless an encoder handoff still
-  requires the retired prefill stage; reject that request with a retryable error.
+- **Untargeted**: no prefill target. Return retryable `WorkerUnavailable` when an encoder
+  handoff or the conditional `media_requires_prefill` rule requires Prefill. Otherwise pass through.
 
 While it builds the binding, and for each prefill dispatch, the hop asks its
 `PrefillEndpointProvider` (the model manager) for the endpoint's runtime-config watch, for the
