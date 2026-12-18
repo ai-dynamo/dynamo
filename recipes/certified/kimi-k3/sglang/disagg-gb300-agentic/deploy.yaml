@@ -20,9 +20,9 @@
 #
 # Input modalities are text and images. Video is not supported by this recipe.
 #
-# An init container in each worker Pod downloads moonshotai/Kimi-K3 at revision 0352df43ab9a and
-# RadixArk/Kimi-K3-DSpark at revision 3c5bac301d9c into an emptyDir, so each of the four worker Pods
-# needs room for both checkpoints.
+# Each worker downloads moonshotai/Kimi-K3 at revision 0352df43ab9a and RadixArk/Kimi-K3-DSpark at
+# revision 3c5bac301d9c into an emptyDir Hugging Face cache, so each of the four worker Pods needs
+# room for both checkpoints.
 #
 # Prerequisites:
 #   - Dynamo Platform 1.8.0 installed
@@ -158,40 +158,6 @@ spec:
           value: present
           effect: NoSchedule
         terminationGracePeriodSeconds: 60
-        initContainers:
-        - name: download-model
-          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
-          imagePullPolicy: IfNotPresent
-          command:
-          - python3
-          - -c
-          - |
-            from huggingface_hub import snapshot_download
-            snapshot_download('moonshotai/Kimi-K3', revision='0352df43ab9ad7b90c37b473adbcdda2d4a7a66b', local_dir='/hf-cache/kimi-k3-serving', max_workers=16)
-            snapshot_download('RadixArk/Kimi-K3-DSpark', revision='3c5bac301d9cf392706189d82ed947feca6c2f0f', local_dir='/hf-cache/kimi-k3-dspark-serving', max_workers=16)
-          env:
-          - name: HF_XET_HIGH_PERFORMANCE
-            value: '1'
-          - name: HOME
-            value: /tmp/home
-          - name: XDG_CACHE_HOME
-            value: /tmp/.cache
-          - name: HF_TOKEN
-            valueFrom:
-              secretKeyRef:
-                name: hf-token-secret
-                key: HF_TOKEN
-                optional: true
-          resources:
-            requests:
-              cpu: '8'
-              memory: 32Gi
-          securityContext:
-            runAsUser: 1000
-            runAsGroup: 0
-          volumeMounts:
-          - name: hf-cache
-            mountPath: /hf-cache
         containers:
         - name: main
           image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
@@ -203,6 +169,8 @@ spec:
           - dynamo.sglang
           - --model-path
           - $(MODEL_NAME)
+          - --revision
+          - 0352df43ab9ad7b90c37b473adbcdda2d4a7a66b
           - --served-model-name
           - $(SERVED_MODEL_NAME)
           - --trust-remote-code
@@ -217,7 +185,9 @@ spec:
           - --speculative-algorithm
           - DSPARK
           - --speculative-draft-model-path
-          - /hf-cache/kimi-k3-dspark-serving
+          - RadixArk/Kimi-K3-DSpark
+          - --speculative-draft-model-revision
+          - 3c5bac301d9cf392706189d82ed947feca6c2f0f
           - --speculative-dspark-block-size
           - '7'
           - --disable-overlap-schedule
@@ -265,11 +235,9 @@ spec:
           - --dyn-enable-structural-tag
           env:
           - name: MODEL_NAME
-            value: /hf-cache/kimi-k3-serving
+            value: moonshotai/Kimi-K3
           - name: SERVED_MODEL_NAME
             value: moonshotai/Kimi-K3
-          - name: PYTHONPATH
-            value: /sgl-workspace/sglang/python
           - name: HF_TOKEN
             valueFrom:
               secretKeyRef:
@@ -308,6 +276,12 @@ spec:
             value: '1'
           - name: SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
             value: '2048'
+          # Synthetic DSpark acceptance length for performance benchmarking only.
+          # Uncomment for throughput runs; keep commented for accuracy evaluation.
+          # - name: SGLANG_SIMULATE_ACC_LEN
+          #   value: '4.05'
+          # - name: SGLANG_SIMULATE_ACC_METHOD
+          #   value: match-expected
           - name: HOME
             value: /tmp/home
           - name: XDG_CACHE_HOME
@@ -397,40 +371,6 @@ spec:
           value: present
           effect: NoSchedule
         terminationGracePeriodSeconds: 60
-        initContainers:
-        - name: download-model
-          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
-          imagePullPolicy: IfNotPresent
-          command:
-          - python3
-          - -c
-          - |
-            from huggingface_hub import snapshot_download
-            snapshot_download('moonshotai/Kimi-K3', revision='0352df43ab9ad7b90c37b473adbcdda2d4a7a66b', local_dir='/hf-cache/kimi-k3-serving', max_workers=16)
-            snapshot_download('RadixArk/Kimi-K3-DSpark', revision='3c5bac301d9cf392706189d82ed947feca6c2f0f', local_dir='/hf-cache/kimi-k3-dspark-serving', max_workers=16)
-          env:
-          - name: HF_XET_HIGH_PERFORMANCE
-            value: '1'
-          - name: HOME
-            value: /tmp/home
-          - name: XDG_CACHE_HOME
-            value: /tmp/.cache
-          - name: HF_TOKEN
-            valueFrom:
-              secretKeyRef:
-                name: hf-token-secret
-                key: HF_TOKEN
-                optional: true
-          resources:
-            requests:
-              cpu: '8'
-              memory: 32Gi
-          securityContext:
-            runAsUser: 1000
-            runAsGroup: 0
-          volumeMounts:
-          - name: hf-cache
-            mountPath: /hf-cache
         containers:
         - name: main
           image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
@@ -442,6 +382,8 @@ spec:
           - dynamo.sglang
           - --model-path
           - $(MODEL_NAME)
+          - --revision
+          - 0352df43ab9ad7b90c37b473adbcdda2d4a7a66b
           - --served-model-name
           - $(SERVED_MODEL_NAME)
           - --trust-remote-code
@@ -460,7 +402,9 @@ spec:
           - --speculative-algorithm
           - DSPARK
           - --speculative-draft-model-path
-          - /hf-cache/kimi-k3-dspark-serving
+          - RadixArk/Kimi-K3-DSpark
+          - --speculative-draft-model-revision
+          - 3c5bac301d9cf392706189d82ed947feca6c2f0f
           - --speculative-dspark-block-size
           - '7'
           - --disaggregation-mode
@@ -497,11 +441,9 @@ spec:
           - --enable-linear-replayssm-spec
           env:
           - name: MODEL_NAME
-            value: /hf-cache/kimi-k3-serving
+            value: moonshotai/Kimi-K3
           - name: SERVED_MODEL_NAME
             value: moonshotai/Kimi-K3
-          - name: PYTHONPATH
-            value: /sgl-workspace/sglang/python
           - name: HF_TOKEN
             valueFrom:
               secretKeyRef:
@@ -536,6 +478,12 @@ spec:
             value: static
           - name: SGLANG_K3_SP_COLLECTIVE
             value: '1'
+          # Synthetic DSpark acceptance length for performance benchmarking only.
+          # Uncomment for throughput runs; keep commented for accuracy evaluation.
+          # - name: SGLANG_SIMULATE_ACC_LEN
+          #   value: '4.05'
+          # - name: SGLANG_SIMULATE_ACC_METHOD
+          #   value: match-expected
           - name: HOME
             value: /tmp/home
           - name: XDG_CACHE_HOME

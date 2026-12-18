@@ -429,6 +429,14 @@ spec:
                   value: NVLINK
                 - name: MC_FORCE_MNNVL
                   value: "true"
+                # Synthetic EAGLE acceptance length for performance benchmarking only.
+                # Uncomment for throughput runs; keep commented for accuracy evaluation.
+                # - name: SGLANG_SIMULATE_ACC_LEN
+                #   value: "2.5657"
+                # - name: SGLANG_SIMULATE_ACC_METHOD
+                #   value: match-expected
+                # - name: SGLANG_SIMULATE_ACC_TOKEN_MODE
+                #   value: real-draft-token
               ports:
                 - name: system
                   containerPort: 9090
