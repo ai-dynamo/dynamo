@@ -798,8 +798,13 @@ impl JsonPrefillProbe {
         }
         self.marker_suffix.push_str(&unquoted);
         self.marker_inspected_bytes += self.marker_suffix.len();
-        let has_candidate = registration(family)
-            .is_some_and(|entry| entry.descriptor.has_reasoning_boundary(&self.marker_suffix));
+        // The shield already handles quotes; this suffix can begin inside a string.
+        let has_candidate = registration(family).is_some_and(|entry| {
+            shield.markers.iter().any(|marker| {
+                self.marker_suffix.contains(marker)
+                    && entry.descriptor.has_reasoning_boundary(marker)
+            })
+        });
         let suffix_limit = shield.markers.iter().map(String::len).max().unwrap_or(0);
         let mut keep_from = self.marker_suffix.len().saturating_sub(suffix_limit);
         while !self.marker_suffix.is_char_boundary(keep_from) {
@@ -17836,6 +17841,21 @@ pub(crate) mod tests {
                 shield_work,
                 raw.len(),
             );
+        }
+        for family in [QWEN3_UNIFIED_FAMILY, "glm47"] {
+            let raw = r#"{"private":"plan"}</think>{"answer":"ok"}"#;
+            for split in 0..=raw.len() {
+                let mut probe = JsonPrefillProbe::default();
+                let (first, second) = raw.split_at(split);
+                probe.push(first);
+                probe.decision_for_family(family, false, first).unwrap();
+                probe.push(second);
+                assert_eq!(
+                    probe.decision_for_family(family, false, second).unwrap(),
+                    Some(UnifiedParserStartingState::Reasoning),
+                    "family={family} split={split}",
+                );
+            }
         }
         for quoted in [false, true] {
             let header = if quoted {
