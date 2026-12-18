@@ -3661,6 +3661,7 @@ dependencies = [
  "once_cell",
  "parking_lot",
  "prometheus",
+ "ring",
  "rmp-serde",
  "rstest 0.23.0",
  "rustls",
