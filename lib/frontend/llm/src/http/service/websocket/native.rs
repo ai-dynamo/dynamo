@@ -12,8 +12,10 @@ use axum::{
     response::Response,
     routing::get,
 };
-use dynamo_backend_common::experimental::frames::{RequestHead, call};
-use dynamo_discovery::CommittedCatalog;
+use dynamo_backend_common::{
+    error::connection_timeout,
+    experimental::frames::{RequestHead, call},
+};
 use dynamo_error::http::HttpError;
 use dynamo_model_card::model_type::ModelType;
 use dynamo_runtime::pipeline::{AsyncEngineContextProvider, RequestStream};
@@ -26,40 +28,39 @@ use crate::http::service::{
     openai::{self, ErrorMessage, ErrorResponse},
 };
 
-const SPEECH_PATH: &str = "/v1/audio/speech/stream";
-
-pub(in crate::http::service) fn speech_router(service: Arc<ServiceState>) -> (RouteDoc, Router) {
-    let route = Router::new()
-        .route(SPEECH_PATH, get(speech))
-        .with_state(service);
-    (RouteDoc::new(Method::GET, SPEECH_PATH), route)
-}
-
 #[derive(serde::Deserialize)]
 struct SessionQuery {
     model: Option<String>,
 }
 
-async fn speech(
-    State(service): State<Arc<ServiceState>>,
-    client: WebSocketUpgrade,
-    request: Request,
-) -> Result<Response, ErrorResponse> {
-    let catalog = service.manager().catalog_snapshot();
-    open(
-        service,
-        catalog,
-        SPEECH_PATH,
-        ModelType::Audios,
-        client,
-        request,
-    )
-    .await
+pub(in crate::http::service) fn speech_router(state: Arc<ServiceState>) -> (Vec<RouteDoc>, Router) {
+    let (mut docs, post) = openai::audios_router(state.clone(), None);
+    let (stream_docs, stream) = router(state, "/v1/audio/speech/stream", ModelType::Audios);
+    docs.extend(stream_docs);
+    (docs, post.merge(stream))
 }
 
-pub(in crate::http::service) async fn open(
+pub(in crate::http::service) fn realtime_router(
+    state: Arc<ServiceState>,
+) -> (Vec<RouteDoc>, Router) {
+    router(state, "/v1/realtime", ModelType::Realtime)
+}
+
+fn router(
+    state: Arc<ServiceState>,
+    path: &'static str,
+    model_type: ModelType,
+) -> (Vec<RouteDoc>, Router) {
+    let handler =
+        move |State(service): State<Arc<ServiceState>>,
+              client: WebSocketUpgrade,
+              request: Request| open(service, path, model_type, client, request);
+    let route = Router::new().route(path, get(handler)).with_state(state);
+    (vec![RouteDoc::new(Method::GET, path)], route)
+}
+
+async fn open(
     service: Arc<ServiceState>,
-    catalog: Arc<CommittedCatalog>,
     path: &'static str,
     model_type: ModelType,
     client: WebSocketUpgrade,
@@ -68,22 +69,26 @@ pub(in crate::http::service) async fn open(
     let (parts, _) = request.into_parts();
     let session =
         Query::<SessionQuery>::try_from_uri(&parts.uri).map_err(ErrorMessage::bad_request)?;
-    let (model, engine) = catalog
+    let (model, engine) = service
+        .manager()
         .select_frame_engine(session.model.as_deref(), model_type)
         .map_err(|error| ErrorMessage::from_model_error(&error))?;
-    drop(catalog);
     let headers = parts.headers;
     openai::check_ready(&service)?;
-    let head = RequestHead {
-        query: parts.uri.query().map(str::to_owned),
-        headers: headers
-            .get("openai-beta")
-            .and_then(|v| v.to_str().ok())
-            .map(|v| ("openai-beta".into(), v.into()))
-            .into_iter()
-            .collect(),
-        ..RequestHead::websocket(path, model)
-    };
+    let mut head = RequestHead::websocket(path, model);
+    head.query = parts.uri.query().map(str::to_owned);
+    let mut beta = headers.get_all("openai-beta").iter();
+    if let Some(value) = beta.next() {
+        if beta.next().is_some() {
+            return Err(ErrorMessage::bad_request(
+                "Expected a single OpenAI-Beta header",
+            ));
+        }
+        let value = value
+            .to_str()
+            .map_err(|_| ErrorMessage::bad_request("Invalid OpenAI-Beta header"))?;
+        head.headers.push(("openai-beta".into(), value.to_owned()));
+    }
     let (tx, rx) = mpsc::channel(1);
     let input = openai::context_from_headers(
         RequestStream::new(Box::pin(ReceiverStream::new(rx))),
@@ -95,7 +100,7 @@ pub(in crate::http::service) async fn open(
     let (reply, output) = match timeout(Duration::from_secs(12), handshake).await {
         Ok(Ok(reply)) => reply,
         Ok(Err(err)) => return Err(ErrorMessage::from_anyhow(err, "WebSocket handshake failed")),
-        Err(_) => return Err(refused(504)),
+        Err(_) => return Err(handshake_timeout()),
     };
     if reply.status != 101 {
         return Err(refused(reply.status));
@@ -106,6 +111,11 @@ pub(in crate::http::service) async fn open(
     Ok(upgrade(client, service, move |writer, reader, _| {
         Box::pin(frames::pump(reader, writer, tx, stop, ready(Ok(output))))
     }))
+}
+
+fn handshake_timeout() -> ErrorResponse {
+    let error = connection_timeout("WebSocket handshake timed out");
+    ErrorMessage::from_anyhow(error.into(), "WebSocket handshake failed")
 }
 
 fn refused(code: u16) -> ErrorResponse {
@@ -128,6 +138,15 @@ fn refused(code: u16) -> ErrorResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_handshake_timeout_is_a_deadline_error() {
+        let (status, body) = handshake_timeout();
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        let body = serde_json::to_value(body.0).unwrap();
+        assert_eq!(body["type"], "Gateway Timeout");
+        assert_eq!(body["message"], "Request deadline exceeded");
+    }
 
     #[test]
     fn handshake_errors_keep_overload_status_and_use_the_model_error_shape() {
