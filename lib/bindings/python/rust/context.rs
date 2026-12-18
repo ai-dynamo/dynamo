@@ -439,6 +439,15 @@ impl Context {
             .and_then(|ctx| ctx.parent_id.clone())
     }
 
+    /// The session identity the HTTP frontend resolved from the request's
+    /// session headers, the one the router uses for session affinity.
+    #[getter]
+    pub(crate) fn session_affinity_id(&self) -> Option<String> {
+        self.session_affinity
+            .as_ref()
+            .map(|session| session.as_str().to_string())
+    }
+
     /// Handle on the framework's `engine.generate` span — the parent span
     /// that engine attributes / events should attach to. Always returns a
     /// `SpanProxy`; when no parent was plumbed in (test contexts) or the
