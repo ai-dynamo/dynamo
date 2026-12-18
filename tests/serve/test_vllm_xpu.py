@@ -38,6 +38,8 @@ from tests.utils.payload_builder import (
     completion_payload_default,
     completion_payload_with_logprobs,
     kv_events_metrics_payload,
+    lmcache_mp_chunks_chat_payload,
+    lmcache_mp_server_metrics_payload,
     lora_chat_payload,
     metric_payload_default,
     router_cached_tokens_chat_payload,
@@ -162,6 +164,10 @@ vllm_configs = {
             chat_payload_default(),
             completion_payload_default(),
             metric_payload_default(min_num_requests=6, backend="vllm"),
+            # A prompt of whole LMCache chunks, then the lmcache server's own
+            # counters: proves KV data went through LMCacheMPConnector.
+            lmcache_mp_chunks_chat_payload(),
+            lmcache_mp_server_metrics_payload(),
         ],
     ),
     "agg-request-plane-tcp": VLLMConfig(
