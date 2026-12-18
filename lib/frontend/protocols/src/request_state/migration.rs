@@ -45,6 +45,7 @@ pub struct MigrationState {
 #[derive(Debug, Default)]
 struct MigrationStateInner {
     excluded_worker_ids: Vec<WorkerId>,
+    excluded_prefill_worker_ids: Vec<WorkerId>,
     last_error: Option<DynamoError>,
     request_lifecycle: Option<Box<RequestLifecycle>>,
     prefill_release: Option<Box<dyn PrefillBookingRelease>>,
@@ -52,18 +53,34 @@ struct MigrationStateInner {
 }
 
 impl MigrationState {
-    pub fn record_failure(&self, worker_id: WorkerId, error: Option<DynamoError>) {
+    fn record_failure_into(
+        &self,
+        worker_id: WorkerId,
+        error: Option<DynamoError>,
+        target: impl FnOnce(&mut MigrationStateInner) -> &mut Vec<WorkerId>,
+    ) {
         let mut inner = self
             .inner
             .get_or_init(Default::default)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !inner.excluded_worker_ids.contains(&worker_id) {
-            inner.excluded_worker_ids.push(worker_id);
+        let excluded = target(&mut inner);
+        if !excluded.contains(&worker_id) {
+            excluded.push(worker_id);
         }
         if error.is_some() {
             inner.last_error = error;
         }
+    }
+
+    pub fn record_failure(&self, worker_id: WorkerId, error: Option<DynamoError>) {
+        self.record_failure_into(worker_id, error, |inner| &mut inner.excluded_worker_ids);
+    }
+
+    pub fn record_prefill_failure(&self, worker_id: WorkerId, error: Option<DynamoError>) {
+        self.record_failure_into(worker_id, error, |inner| {
+            &mut inner.excluded_prefill_worker_ids
+        });
     }
 
     pub fn excluded_worker_ids(&self) -> Vec<WorkerId> {
@@ -75,6 +92,27 @@ impl MigrationState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .excluded_worker_ids
             .clone()
+    }
+
+    pub fn excluded_worker_ids_for_phase(
+        &self,
+        phase: super::tracker::RequestPhase,
+    ) -> Vec<WorkerId> {
+        let Some(inner) = self.inner.get() else {
+            return Vec::new();
+        };
+        let guard = inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut excluded = guard.excluded_worker_ids.clone();
+        if phase == super::tracker::RequestPhase::Prefill {
+            for &worker_id in &guard.excluded_prefill_worker_ids {
+                if !excluded.contains(&worker_id) {
+                    excluded.push(worker_id);
+                }
+            }
+        }
+        excluded
     }
 
     pub fn exhausted_error(&self) -> Option<DynamoError> {
@@ -198,4 +236,40 @@ pub fn owned_abort_error(error: &AbortCause) -> Arc<AbortCause> {
     Arc::new(DynamoError::from(
         error as &(dyn std::error::Error + 'static),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tracker::RequestPhase;
+    use super::*;
+
+    #[test]
+    fn prefill_failure_excludes_prefill_phase_without_hiding_decode_worker() {
+        let state = MigrationState::default();
+        state.record_prefill_failure(7, None);
+        assert!(state.excluded_worker_ids().is_empty());
+        assert_eq!(
+            state.excluded_worker_ids_for_phase(RequestPhase::Decode),
+            Vec::<u64>::new()
+        );
+        assert_eq!(
+            state.excluded_worker_ids_for_phase(RequestPhase::Aggregated),
+            Vec::<u64>::new()
+        );
+        assert_eq!(
+            state.excluded_worker_ids_for_phase(RequestPhase::Prefill),
+            vec![7]
+        );
+
+        state.record_failure(9, None);
+        assert_eq!(state.excluded_worker_ids(), vec![9]);
+        assert_eq!(
+            state.excluded_worker_ids_for_phase(RequestPhase::Decode),
+            vec![9]
+        );
+        assert_eq!(
+            state.excluded_worker_ids_for_phase(RequestPhase::Prefill),
+            vec![9, 7]
+        );
+    }
 }

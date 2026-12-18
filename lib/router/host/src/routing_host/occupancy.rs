@@ -30,12 +30,13 @@ impl HostedOccupancy {
 
     /// Book `pinned_worker` when given. Otherwise take a full embedding-cache holder, unbooked,
     /// when the routing mode has one, or the picker's choice, booked.
-    pub(crate) fn select_and_reserve(
+    pub(crate) fn select_and_reserve_excluding(
         &self,
         router: &PushRouter<PreprocessedRequest, Annotated<LLMEngineOutput>>,
         picker: &HostedWorkerPicker,
         request: &PreprocessedRequest,
         pinned_worker: Option<u64>,
+        excluded_worker_ids: &[u64],
     ) -> Result<HostedOccupancySelection> {
         if let Some(worker_id) = pinned_worker {
             router.ensure_routable(worker_id)?;
@@ -48,7 +49,18 @@ impl HostedOccupancy {
             });
         }
 
-        let candidates = router.selectable_worker_ids()?;
+        let mut candidates = router.selectable_worker_ids()?;
+        if !excluded_worker_ids.is_empty() {
+            candidates.retain(|id| !excluded_worker_ids.contains(id));
+            if candidates.is_empty()
+                && let Some(error) = request
+                    .migration_state
+                    .as_ref()
+                    .and_then(|state| state.exhausted_error())
+            {
+                return Err(anyhow::anyhow!(error));
+            }
+        }
         if let Some(worker_id) = router.select_full_cache_holder(request, &candidates) {
             return Ok(HostedOccupancySelection {
                 worker_id,
