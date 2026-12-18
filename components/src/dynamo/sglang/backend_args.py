@@ -189,6 +189,20 @@ class DynamoSGLangArgGroup(ArgGroup):
 
         add_negatable_bool_argument(
             g,
+            flag_name="--late-bind-decode",
+            env_var="DYN_SGL_LATE_BIND_DECODE",
+            default=False,
+            help=(
+                "Prefill worker: do not publish the SGLang bootstrap endpoint to "
+                "discovery. The prefill router then chooses the decode worker when "
+                "this worker's first response (bootstrap host, port and room) "
+                "arrives, instead of when it dispatches the request. With stock "
+                "SGLang that response comes as soon as the engine accepts the "
+                "request; it comes after prefill only if the SGLang engine delays it."
+            ),
+        )
+        add_negatable_bool_argument(
+            g,
             flag_name="--freeze-gc-after-init",
             env_var="DYN_SGL_FREEZE_GC_AFTER_INIT",
             default=False,
@@ -233,6 +247,7 @@ class DynamoSGLangConfig(ConfigBase):
     enable_rl: bool
     engine_routes: list[str]
     frontend_decoding: bool = False
+    late_bind_decode: bool = False
     freeze_gc_after_init: bool = False
     sglang_trace_level: int
 
