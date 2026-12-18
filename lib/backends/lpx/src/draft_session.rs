@@ -5,10 +5,10 @@
 //! decoding.
 //!
 //! In disaggregated speculative decoding, a target decoder gets its draft
-//! tokens from a draft decoder, which is a Quasar on LPUs. The two exchange
-//! the tokens directly. Dynamo owns the session between them: for each client
-//! request, the frontend sends one request to [`DraftSessionEngine`], and that
-//! request is the session.
+//! tokens from a draft decoder on LPUs. The two exchange the tokens directly.
+//! Dynamo owns the session between them: for each client request, the
+//! frontend sends one request to [`DraftSessionEngine`], and that request is
+//! the session.
 //!
 //! ```text
 //!  frontend             adapter                draft decoder
@@ -116,8 +116,8 @@ use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
+use crate::draft_decoder::{DraftDecoder, Prompt, Session};
 use crate::prefilled_relay::{self, PrefilledRelay, RelayedSession};
-use crate::quasar::{Prompt, Quasar, Session};
 
 /// The key of the speculative decoding block in a model card, in the
 /// `extra_args` of a request, and in the first frame of the adapter.
@@ -171,7 +171,7 @@ pub struct DraftSessionOptions {
     /// The address at which the adapter reaches the draft decoder. The draft
     /// decoder is in the Pod of the adapter, thus the usual value is the
     /// loopback address.
-    pub quasar_host: String,
+    pub draft_decoder_host: String,
     /// The session port of the draft decoder.
     pub session_port: u16,
     /// The status port of the draft decoder.
@@ -275,13 +275,13 @@ impl DraftSessionEngine {
         )
         .await?;
         let draft_api = prefilled_relay::endpoint(pod_address, options.draft_api_port);
-        let quasar = Quasar::new(
-            options.quasar_host,
+        let draft_decoder = DraftDecoder::new(
+            options.draft_decoder_host,
             options.session_port,
             options.status_port,
             http.clone(),
         );
-        if !quasar.wait_ready().await {
+        if !draft_decoder.wait_ready().await {
             tracing::error!(
                 "The draft decoder in this Pod is not rank 0, thus the rank of the adapter is \
                  wrong. The adapter does not register."
@@ -324,7 +324,7 @@ impl DraftSessionEngine {
             ..worker
         };
         let sessions = Sessions {
-            quasar,
+            draft_decoder,
             draft_api,
             mirrors: Arc::new(Mirrors {
                 http,
@@ -384,7 +384,7 @@ impl LLMEngine for DraftSessionEngine {
 
 /// What each session of the adapter uses.
 struct Sessions {
-    quasar: Quasar,
+    draft_decoder: DraftDecoder,
     /// `<address>:<port>` of the DraftAPI listener of the draft decoder.
     draft_api: String,
     mirrors: Arc<Mirrors>,
@@ -551,7 +551,7 @@ impl Sessions {
         let mut refusal = None;
         let open = async {
             loop {
-                let socket = self.quasar.connect().await?;
+                let socket = self.draft_decoder.connect().await?;
                 match Session::open(socket, prompt, draft_prefill_url, cache_salt).await {
                     Err(error) if no_session_was_free(&error) => {
                         if refusal.is_none() {
@@ -845,7 +845,7 @@ mod tests {
         DraftSessionOptions {
             served_model_name: "target-draft".to_string(),
             model_path: None,
-            quasar_host: "127.0.0.1".to_string(),
+            draft_decoder_host: "127.0.0.1".to_string(),
             session_port,
             status_port,
             draft_api_port: 49120,
@@ -893,11 +893,11 @@ mod tests {
     /// One session from the registration to the release of the mirror.
     #[tokio::test]
     async fn session_runs_from_open_to_mirror_release() {
-        let quasar = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let draft_decoder = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (status_port, _status) = http_server("ready\n").await;
         let (draft_prefill_port, mut releases) = http_server(r#"{"released":4097}"#).await;
         let draft_prefill_url = format!("http://127.0.0.1:{draft_prefill_port}");
-        let options = options(quasar.local_addr().unwrap().port(), status_port);
+        let options = options(draft_decoder.local_addr().unwrap().port(), status_port);
         let (engine, worker) = DraftSessionEngine::connect(options).await.unwrap();
 
         // The registration.
@@ -924,7 +924,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let (mut replies, mut session, open) = accept_session(&quasar).await;
+        let (mut replies, mut session, open) = accept_session(&draft_decoder).await;
         assert_eq!(
             open,
             json!({
@@ -1013,11 +1013,11 @@ mod tests {
     async fn request_to_new_adapter(
         session_limit: Duration,
     ) -> (TcpListener, BoxStream<'static, Frame>) {
-        let quasar = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let draft_decoder = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (status_port, _status) = http_server("ready\n").await;
         let options = DraftSessionOptions {
             timeout: session_limit,
-            ..options(quasar.local_addr().unwrap().port(), status_port)
+            ..options(draft_decoder.local_addr().unwrap().port(), status_port)
         };
         let (engine, _worker) = DraftSessionEngine::connect(options).await.unwrap();
         let ctx = dynamo_backend_common::testing::mock_context();
@@ -1028,7 +1028,7 @@ mod tests {
             )
             .await
             .unwrap();
-        (quasar, stream)
+        (draft_decoder, stream)
     }
 
     const FULL_REFUSAL: &[u8] = b"{\"error\":\"draft session capacity is occupied\"}\n";
@@ -1038,14 +1038,14 @@ mod tests {
     /// The adapter tries again, and the frontend gets no refusal.
     #[tokio::test]
     async fn open_step_is_tried_again_while_the_draft_decoder_has_no_free_session() {
-        let (quasar, mut stream) = request_to_new_adapter(Duration::from_secs(5)).await;
+        let (draft_decoder, mut stream) = request_to_new_adapter(Duration::from_secs(5)).await;
 
-        let (_replies, mut session, first_open) = accept_session(&quasar).await;
+        let (_replies, mut session, first_open) = accept_session(&draft_decoder).await;
         session.write_all(FULL_REFUSAL).await.unwrap();
         drop(session);
-        let (replies, session, _open) = accept_session(&quasar).await;
+        let (replies, session, _open) = accept_session(&draft_decoder).await;
         drop((replies, session));
-        let (_replies, mut session, third_open) = accept_session(&quasar).await;
+        let (_replies, mut session, third_open) = accept_session(&draft_decoder).await;
         // Each try sends the same request.
         assert_eq!(third_open, first_open);
         session.write_all(b"{\"ready\":41}\n").await.unwrap();
@@ -1062,10 +1062,10 @@ mod tests {
     /// worker that is full.
     #[tokio::test]
     async fn open_step_fails_with_the_refusal_at_the_session_limit() {
-        let (quasar, mut stream) = request_to_new_adapter(Duration::from_millis(300)).await;
+        let (draft_decoder, mut stream) = request_to_new_adapter(Duration::from_millis(300)).await;
         tokio::spawn(async move {
             loop {
-                let (_replies, mut session, _open) = accept_session(&quasar).await;
+                let (_replies, mut session, _open) = accept_session(&draft_decoder).await;
                 let _ = session.write_all(FULL_REFUSAL).await;
             }
         });
@@ -1132,14 +1132,14 @@ mod tests {
         OwnedWriteHalf,
         mpsc::UnboundedReceiver<String>,
     ) {
-        let quasar = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let draft_decoder = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (status_port, _status) = http_server("ready\n").await;
         let (draft_prefill_port, releases) = http_server(r#"{"released":4097}"#).await;
         let draft_prefill_url = format!("http://127.0.0.1:{draft_prefill_port}");
         let options = DraftSessionOptions {
             timeout: session_limit,
             release_timeout: release_limit,
-            ..options(quasar.local_addr().unwrap().port(), status_port)
+            ..options(draft_decoder.local_addr().unwrap().port(), status_port)
         };
         let (engine, _worker) = DraftSessionEngine::connect(options).await.unwrap();
         let ctx = dynamo_backend_common::testing::mock_context();
@@ -1150,7 +1150,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let (replies, mut session, _open) = accept_session(&quasar).await;
+        let (replies, mut session, _open) = accept_session(&draft_decoder).await;
         session
             .write_all(b"{\"ready_with_mirror\":{\"request_id\":41,\"mirror_id\":4097}}\n")
             .await
@@ -1235,9 +1235,9 @@ mod tests {
             request.routing_mut().cache_namespace = Some(salt.to_string());
             request
         };
-        let quasar = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let draft_decoder = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (status_port, _status) = http_server("ready\n").await;
-        let session_port = quasar.local_addr().unwrap().port();
+        let session_port = draft_decoder.local_addr().unwrap().port();
 
         let with_capability = DraftSessionOptions {
             cache_salt: true,
@@ -1257,7 +1257,7 @@ mod tests {
                 .generate(salted(salt), GenerateContext::new(ctx.clone(), None))
                 .await
                 .unwrap();
-            let (_replies, _session, open) = accept_session(&quasar).await;
+            let (_replies, _session, open) = accept_session(&draft_decoder).await;
             assert_eq!(
                 open["cache_salt"],
                 json!(format!("dynamo-cache-salt:{salt}"))
@@ -1285,7 +1285,7 @@ mod tests {
             "{error}"
         );
         assert!(error.to_string().contains("cache salt"), "{error}");
-        let no_session = timeout(Duration::from_millis(100), quasar.accept()).await;
+        let no_session = timeout(Duration::from_millis(100), draft_decoder.accept()).await;
         assert!(no_session.is_err(), "the adapter must open no session");
     }
 
@@ -1455,9 +1455,9 @@ mod tests {
     /// sessions.
     #[tokio::test]
     async fn adapter_publishes_the_number_of_session_requests() {
-        let quasar = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let draft_decoder = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (status_port, _status) = http_server("ready\n").await;
-        let port = quasar.local_addr().unwrap().port();
+        let port = draft_decoder.local_addr().unwrap().port();
         let larger = DraftSessionOptions {
             session_requests: 36,
             ..options(port, status_port)
@@ -1534,8 +1534,8 @@ mod tests {
     #[tokio::test]
     async fn session_count_becomes_free_without_a_release_reply() {
         let release_limit = Duration::from_millis(600);
-        let quasar = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let engine = adapter(1, quasar.local_addr().unwrap().port(), release_limit).await;
+        let draft_decoder = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine = adapter(1, draft_decoder.local_addr().unwrap().port(), release_limit).await;
         let send = |seed| {
             let ctx = dynamo_backend_common::testing::mock_context();
             let request = session_request(seed);
@@ -1548,18 +1548,19 @@ mod tests {
 
         // The draft decoder closes the connection of the first session.
         let (mut first, first_ctx) = send(0).await;
-        let (replies, mut session, _open) = accept_session(&quasar).await;
+        let (replies, mut session, _open) = accept_session(&draft_decoder).await;
         session.write_all(b"{\"ready\":41}\n").await.unwrap();
         first.next().await.unwrap().unwrap();
         let (mut second, second_ctx) = send(1).await;
-        let early = timeout(Duration::from_millis(100), quasar.accept()).await;
+        let early = timeout(Duration::from_millis(100), draft_decoder.accept()).await;
         assert!(early.is_err(), "the second request must wait");
         first_ctx.stop_generating();
         drop((replies, session));
         first.next().await.unwrap().unwrap_err();
-        let (replies, mut session, open) = timeout(release_limit / 2, accept_session(&quasar))
-            .await
-            .expect("the count must be free when the connection ends");
+        let (replies, mut session, open) =
+            timeout(release_limit / 2, accept_session(&draft_decoder))
+                .await
+                .expect("the count must be free when the connection ends");
         assert_eq!(open["seed"], json!(1));
         session.write_all(b"{\"ready\":42}\n").await.unwrap();
         second.next().await.unwrap().unwrap();
@@ -1568,9 +1569,9 @@ mod tests {
         let (mut third, _third_ctx) = send(2).await;
         let stopped_at = Instant::now();
         second_ctx.stop_generating();
-        let early = timeout(release_limit / 2, quasar.accept()).await;
+        let early = timeout(release_limit / 2, draft_decoder.accept()).await;
         assert!(early.is_err(), "the third request must wait for the limit");
-        let (_replies, mut later, open) = accept_session(&quasar).await;
+        let (_replies, mut later, open) = accept_session(&draft_decoder).await;
         assert!(stopped_at.elapsed() >= release_limit);
         assert_eq!(open["seed"], json!(2));
         later.write_all(b"{\"ready\":43}\n").await.unwrap();

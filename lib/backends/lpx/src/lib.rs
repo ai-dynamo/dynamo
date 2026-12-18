@@ -20,6 +20,7 @@
 
 mod client;
 mod convert;
+mod draft_decoder;
 mod draft_prefill;
 mod draft_session;
 mod engine;
@@ -27,7 +28,6 @@ mod handoff;
 mod load;
 mod model;
 mod prefilled_relay;
-mod quasar;
 
 /// The `openengine.v1` types, reused from the TensorRT-LLM engine crate, which
 /// re-exports them from the `openengine` crate.

@@ -233,24 +233,24 @@ pub struct DraftSessionArgs {
     /// decoder is in the Pod of the adapter, thus the default is the loopback
     /// address.
     #[arg(long, default_value = "127.0.0.1")]
-    pub quasar_host: String,
+    pub draft_decoder_host: String,
 
     /// The session port of the draft decoder.
     #[arg(long)]
-    pub quasar_session_port: u16,
+    pub draft_decoder_session_port: u16,
 
     /// The status port of the draft decoder. The adapter registers when this
     /// port answers `/readyz` with `ready`. The answer `rank` shows that the
     /// draft decoder in the Pod is not rank 0. The adapter then logs an error
     /// and does not register.
     #[arg(long, default_value_t = 18091)]
-    pub quasar_status_port: u16,
+    pub draft_decoder_status_port: u16,
 
     /// The DraftAPI port of the draft decoder. With the address of the Pod,
     /// it goes into each session descriptor. A target decoder connects to it
     /// for the draft tokens.
     #[arg(long, default_value_t = 49120)]
-    pub quasar_draft_api_port: u16,
+    pub draft_decoder_draft_api_port: u16,
 
     /// The number of sessions that the draft decoder can have open at one
     /// time. The adapter has no more open sessions than this.
@@ -326,10 +326,10 @@ impl DraftSessionArgs {
         DraftSessionOptions {
             served_model_name: self.model.served_model_name,
             model_path: self.model.model_path,
-            quasar_host: self.quasar_host,
-            session_port: self.quasar_session_port,
-            status_port: self.quasar_status_port,
-            draft_api_port: self.quasar_draft_api_port,
+            draft_decoder_host: self.draft_decoder_host,
+            session_port: self.draft_decoder_session_port,
+            status_port: self.draft_decoder_status_port,
+            draft_api_port: self.draft_decoder_draft_api_port,
             sessions: self.sessions,
             session_requests: self.session_requests.unwrap_or(self.sessions),
             pairing: self.pairing,
@@ -456,7 +456,7 @@ mod tests {
         "target-draft",
         "--namespace",
         "test-namespace",
-        "--quasar-session-port",
+        "--draft-decoder-session-port",
         "49121",
         "--sessions",
         "24",
@@ -496,7 +496,7 @@ mod tests {
         assert_eq!(options.release_timeout, Duration::from_secs(660));
         assert_eq!(options.served_model_name, "target-draft");
         assert_eq!(options.model_path, None);
-        assert_eq!(options.quasar_host, "127.0.0.1");
+        assert_eq!(options.draft_decoder_host, "127.0.0.1");
         assert_eq!(options.session_port, 49121);
         assert_eq!(options.status_port, 18091);
         assert_eq!(options.draft_api_port, 49120);

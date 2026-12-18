@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Client of the draft session protocol of Quasar.
+//! Client of the session protocol of the draft decoder.
 //!
 //! A session is one TCP connection with JSON lines in the two directions. The
-//! client sends one line that opens the session. Quasar answers "ready", then
-//! "prefilled". The client closes the write side of the connection to end the
-//! session, and Quasar answers "released".
+//! client sends one line that opens the session. The draft decoder answers
+//! "ready", then "prefilled". The client closes the write side of the
+//! connection to end the session, and the draft decoder answers "released".
 
 use std::fmt::Write as _;
 use std::time::Duration;
@@ -20,11 +20,11 @@ use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::time::{sleep, timeout};
 
-/// The largest reply line that Quasar sends.
+/// The largest reply line that the draft decoder sends.
 const REPLY_LIMIT: usize = 1024;
-/// The largest session ID that Quasar gives.
+/// The largest session ID that the draft decoder gives.
 const MAX_REQUEST_ID: u64 = 0x7FFF_FFFF;
-/// The refusal of a Quasar that has no free session.
+/// The refusal of a draft decoder that has no free session.
 const FULL: &str = "draft session capacity is occupied";
 /// Below this temperature vLLM decodes greedily.
 const GREEDY_TEMPERATURE: f64 = 1e-5;
@@ -155,8 +155,8 @@ impl Prompt {
     }
 
     /// The line that opens a session. `producer_url` is the base URL of the
-    /// draft prefill server that Dynamo selected. With it, Quasar also
-    /// returns the mirror ID of the session. `cache_salt` is the cache salt
+    /// draft prefill server that Dynamo selected. With it, the draft decoder
+    /// also returns the mirror ID of the session. `cache_salt` is the cache salt
     /// of the request: the draft side keeps the prefix caches of two salts
     /// apart.
     fn open_frame(&self, producer_url: Option<&str>, cache_salt: Option<&str>) -> String {
@@ -310,11 +310,11 @@ fn admitted(reply: &Value) -> Result<(u64, Option<u64>), DynamoError> {
 
 /// One open session.
 pub(crate) struct Session {
-    /// The ID that Quasar gave to the session. The target decoder uses it in
-    /// each exchange with Quasar.
+    /// The ID that the draft decoder gave to the session. The target decoder
+    /// uses it in each exchange with the draft decoder.
     pub(crate) request_id: u64,
-    /// The ID of the prompt mirror at the draft prefill server. Quasar gives
-    /// it only to a session that names a draft prefill server.
+    /// The ID of the prompt mirror at the draft prefill server. The draft
+    /// decoder gives it only to a session that names a draft prefill server.
     pub(crate) mirror_id: Option<u64>,
     replies: Replies,
     writer: OwnedWriteHalf,
@@ -363,8 +363,8 @@ impl Session {
         Ok(())
     }
 
-    /// Waits for a fault. Between "prefilled" and the close, Quasar sends
-    /// nothing, thus each reply and each disconnect is a fault.
+    /// Waits for a fault. Between "prefilled" and the close, the draft
+    /// decoder sends nothing, thus each reply and each disconnect is a fault.
     pub(crate) async fn fault(&mut self) -> DynamoError {
         match self.replies.next().await {
             Ok(reply) => unexpected(&reply),
@@ -389,19 +389,19 @@ impl Session {
     }
 }
 
-/// The Quasar rank in the Pod of the adapter.
+/// The rank of the draft decoder in the Pod of the adapter.
 ///
-/// One Quasar draft decoder has a rank in each Pod, and only rank 0 accepts
+/// One draft decoder has a rank in each Pod, and only rank 0 accepts
 /// sessions. The adapter that serves is in the Pod of rank 0, thus it has no
 /// list of hosts and looks for no rank.
-pub(crate) struct Quasar {
+pub(crate) struct DraftDecoder {
     host: String,
     session_port: u16,
     status_port: u16,
     http: reqwest::Client,
 }
 
-impl Quasar {
+impl DraftDecoder {
     pub(crate) fn new(
         host: String,
         session_port: u16,
@@ -426,9 +426,9 @@ impl Quasar {
         timeout(PROBE_TIMEOUT, status).await.ok().flatten()
     }
 
-    /// Waits until Quasar accepts sessions: the status port answers `/readyz`
-    /// with `ready`. Returns false when the answer is `rank`. That Quasar is
-    /// not rank 0 and accepts no session at all.
+    /// Waits until the draft decoder accepts sessions: the status port
+    /// answers `/readyz` with `ready`. Returns false when the answer is
+    /// `rank`. That rank is not rank 0 and accepts no session at all.
     pub(crate) async fn wait_ready(&self) -> bool {
         loop {
             let state = self.readyz().await;
