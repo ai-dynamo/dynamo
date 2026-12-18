@@ -39,7 +39,7 @@ Busy filtering preserves error classification:
 
 `--router-queue-threshold` is not candidate eligibility. It is admission backpressure.
 
-When queueing is enabled, the router checks active prefill tokens for the request's eligible workers. If all eligible workers are above the configured fraction of `max_num_batched_tokens`, the request waits in the router queue. The request is scored only after capacity frees up, so dispatch uses fresh load and cache state.
+When queueing is enabled, the router checks active prefill tokens for the request's eligible workers. If all eligible workers are above the configured fraction of `max_num_batched_tokens`, the request waits in the router queue. The routing decision is made after capacity frees up, and dispatch reads worker load at that time. Cache overlap is computed when the request arrives. When the router keeps its own KV indexer (not `--use-remote-indexer`) and the request has waited at least `DYN_ROUTER_OVERLAP_REFRESH_AFTER_SECS` (default `10` seconds; `0` disables the refresh), the router looks up cache overlap again before dispatch. Otherwise, or when that lookup fails or takes longer than 250 ms, dispatch uses the earlier overlap scores. See [Router Configuration and Tuning](configuration-and-tuning.md#tuning-guidelines).
 
 Queueing does not permanently remove a worker from the candidate set. It delays the routing decision; busy-threshold overload filtering removes overloaded workers from candidate selection.
 
