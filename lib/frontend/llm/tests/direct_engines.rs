@@ -814,7 +814,7 @@ async fn open_policy_session(
 #[tokio::test]
 async fn openai_websockets_discover_one_worker_and_relay_text_and_binary() {
     use dynamo_llm::entrypoint::{EngineConfig, HttpFrontend};
-    use dynamo_model_card::{frontend_config::FrontendApiConfig, local_model::LocalModelBuilder};
+    use dynamo_model_card::local_model::LocalModelBuilder;
 
     const NS: &str = "direct-websocket";
     let drt = host_frame_engines(NS, &[A], |_| {
@@ -822,13 +822,10 @@ async fn openai_websockets_discover_one_worker_and_relay_text_and_binary() {
     })
     .await;
     let port = ports::get_random_port().await;
-    let mut config = FrontendApiConfig::default();
-    config.enable_openai_relay();
     let model = LocalModelBuilder::default()
         .namespace(Some(NS.into()))
         .http_host(Some("127.0.0.1".into()))
         .http_port(port)
-        .frontend_api_config(config)
         .build()
         .await
         .unwrap();
@@ -855,8 +852,13 @@ async fn openai_websockets_discover_one_worker_and_relay_text_and_binary() {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        for path in ["/v1/realtime", "/v1/audio/speech/stream"] {
-            let url = format!("ws://127.0.0.1:{port}{path}?model=policy");
+        for path in [
+            "/v1/realtime?model=policy",
+            "/v1/audio/speech/stream?model=policy",
+            "/v1/realtime",
+            "/v1/audio/speech/stream",
+        ] {
+            let url = format!("ws://127.0.0.1:{port}{path}");
             let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
             for frame in [
                 Message::Text("first".into()),
@@ -1258,4 +1260,72 @@ async fn least_loaded_routes_action_sessions_to_idle_policy_until_active_session
     drop(tx3);
     drop(s3);
     drt.shutdown();
+}
+
+#[tokio::test]
+async fn realtime_mixed_protocols_on_one_endpoint() {
+    let (listener, port) = ports::bind_random_port().await;
+    let service = HttpService::builder().port(port).build().unwrap();
+    service
+        .enable_model_endpoint(EndpointType::Realtime, true)
+        .unwrap();
+    let manager = service.state().manager_clone();
+    manager
+        .add_realtime_model(
+            "typed",
+            "0",
+            Arc::new(dynamo_discovery::engines::EchoBidirectionalEngine),
+        )
+        .unwrap();
+    let drt = watch_frame_engines_in(
+        manager.clone(),
+        "mixed-realtime",
+        &[A],
+        RouterConfig::default(),
+        |_| Arc::new(EchoFrames(ModelType::Realtime)),
+    )
+    .await;
+    let shutdown = CancellationToken::new();
+    let server = service
+        .spawn_with_listener(shutdown.clone(), listener)
+        .await;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !service.state().is_ready()
+            || manager
+                .select_frame_engine(Some("policy"), ModelType::Realtime)
+                .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let base = format!("ws://127.0.0.1:{port}/v1/realtime");
+        let (mut native, _) = tokio_tungstenite::connect_async(format!("{base}?model=policy"))
+            .await
+            .unwrap();
+        for suffix in ["", "?model=typed"] {
+            let (mut typed, _) = tokio_tungstenite::connect_async(format!("{base}{suffix}"))
+                .await
+                .unwrap();
+            let hello = typed.next().await.unwrap().unwrap().into_text().unwrap();
+            assert!(hello.contains("session.created"));
+            typed
+                .send(Message::Text(
+                    r#"{"type":"session.update","session":{"type":"realtime","model":"typed"}}"#
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            let reply = typed.next().await.unwrap().unwrap().into_text().unwrap();
+            assert!(reply.contains("session.updated"), "{reply}");
+            let frame = Message::Binary(vec![0, 255, 1].into());
+            native.send(frame.clone()).await.unwrap();
+            assert_eq!(native.next().await.unwrap().unwrap(), frame);
+            typed.close(None).await.unwrap();
+        }
+        native.close(None).await.unwrap();
+    })
+    .await
+    .unwrap();
+    shutdown.cancel();
+    drt.shutdown();
+    server.await.unwrap().unwrap();
 }

@@ -25,7 +25,6 @@ mod image_edits;
 mod image_omission;
 pub mod metadata;
 mod openai;
-pub(crate) mod openai_relay;
 mod transcriptions;
 
 pub mod busy_threshold;
@@ -53,29 +52,10 @@ pub use frontend_extension::{
     validate_extension_route_method, validate_extension_route_path,
 };
 
-use std::{collections::HashMap, sync::Arc};
-
 use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, is_thinking_control_key,
 };
-use dynamo_model_card::{
-    endpoint_type::EndpointType,
-    frontend_config::{ChatTemplateDefaults, FrontendApiConfig},
-};
-
-type EndpointRoutes = HashMap<EndpointType, (Vec<RouteDoc>, axum::Router)>;
-
-// Replace handlers before the service attaches its endpoint gates and middleware.
-fn apply_endpoint_overrides(
-    config: &FrontendApiConfig,
-    state: &Arc<service_v2::State>,
-    routes: &mut EndpointRoutes,
-) -> anyhow::Result<()> {
-    if config.openai_relay() {
-        openai_relay::override_routes(state, routes)?;
-    }
-    Ok(())
-}
+use dynamo_model_card::frontend_config::ChatTemplateDefaults;
 
 /// Layer the frontend's default chat template kwargs under the request's own. The chat
 /// handlers call this before they resolve thinking controls, so every later reader sees

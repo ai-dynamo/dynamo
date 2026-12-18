@@ -13,6 +13,7 @@ use axum::{
     routing::get,
 };
 use dynamo_backend_common::experimental::frames::{RequestHead, call};
+use dynamo_discovery::types::experimental::frames::FrameStreamEngine;
 use dynamo_model_card::model_type::ModelType;
 use dynamo_runtime::pipeline::{AsyncEngineContextProvider, RequestStream};
 use tokio::{sync::mpsc, time::timeout};
@@ -24,47 +25,43 @@ use crate::http::service::{
     openai::{self, ErrorMessage, ErrorResponse},
 };
 
-#[derive(Clone)]
-struct Route {
-    service: Arc<ServiceState>,
-    model_type: ModelType,
-    path: &'static str,
-}
+const SPEECH_PATH: &str = "/v1/audio/speech/stream";
 
-pub(in crate::http::service) fn router(
-    service: Arc<ServiceState>,
-    model_type: ModelType,
-    path: &'static str,
-) -> (Vec<RouteDoc>, Router) {
-    let route = Router::new().route(path, get(connect)).with_state(Route {
-        service,
-        model_type,
-        path,
-    });
-    (vec![RouteDoc::new(Method::GET, path)], route)
+pub(in crate::http::service) fn speech_router(service: Arc<ServiceState>) -> (RouteDoc, Router) {
+    let route = Router::new()
+        .route(SPEECH_PATH, get(speech))
+        .with_state(service);
+    (RouteDoc::new(Method::GET, SPEECH_PATH), route)
 }
 
 #[derive(serde::Deserialize)]
-struct Session {
-    model: Option<String>,
+pub(in crate::http::service) struct SessionQuery {
+    pub(in crate::http::service) model: Option<String>,
 }
 
-async fn connect(
-    State(Route {
-        service,
-        model_type,
-        path,
-    }): State<Route>,
+async fn speech(
+    State(service): State<Arc<ServiceState>>,
     RawQuery(query): RawQuery,
-    Query(session): Query<Session>,
+    Query(session): Query<SessionQuery>,
+    headers: HeaderMap,
+    client: WebSocketUpgrade,
+) -> Result<Response, ErrorResponse> {
+    let selected = service
+        .manager()
+        .select_frame_engine(session.model.as_deref(), ModelType::Audios)
+        .map_err(|error| ErrorMessage::from_model_error(&error))?;
+    open(service, SPEECH_PATH, selected, query, headers, client).await
+}
+
+pub(in crate::http::service) async fn open(
+    service: Arc<ServiceState>,
+    path: &'static str,
+    (model, engine): (String, FrameStreamEngine),
+    query: Option<String>,
     headers: HeaderMap,
     client: WebSocketUpgrade,
 ) -> Result<Response, ErrorResponse> {
     openai::check_ready(&service)?;
-    let (model, engine) = service
-        .manager()
-        .select_frame_engine(session.model.as_deref(), model_type)
-        .map_err(|error| ErrorMessage::from_model_error(&error))?;
     let head = RequestHead {
         query,
         headers: headers
@@ -85,7 +82,7 @@ async fn connect(
     let handshake = call(&engine, head, input);
     let (reply, output) = match timeout(Duration::from_secs(12), handshake).await {
         Ok(Ok(reply)) => reply,
-        Ok(Err(_)) => return Ok(refused(502)),
+        Ok(Err(err)) => return Err(ErrorMessage::from_anyhow(err, "WebSocket handshake failed")),
         Err(_) => return Ok(refused(504)),
     };
     if reply.status != 101 {
