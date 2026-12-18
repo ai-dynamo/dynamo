@@ -14,6 +14,7 @@ This page helps you choose which fault tolerance behaviors a production Kubernet
 | Request | 3. Request migration | Off | You want best-effort continuity for long-running generations when a worker fails mid-request | [Request Migration](request-migration.md) |
 | System | 4. Admission control | Off until you set an engine limit | You need to protect serving capacity and decide how competing requests share it | [Admission Control](admission-control.md) |
 | Worker | 5. Graceful shutdown | On | Always; tune the grace period to match your rollout and scale-down behavior | [Graceful Shutdown](graceful-shutdown.md) |
+| Worker | Local worker readiness | Optional | Hold a worker out of Kubernetes pod discovery until local inference validation passes | [Local Worker Readiness](local-worker-readiness.md) |
 | Worker | Failure detection | On | Always: liveness, readiness, and engine-monitoring endpoints, plus service discovery and leases, take failed workers out of routing | [Health Check Reference](../../reference/observability/health-checks.mdx), [Distributed Runtime](../../developer-guide/knowledge-base/concepts/system-architecture/architecture.md#distributed-runtime) |
 | Worker | Shadow engine failover | Off | You want a standby engine on the same node to take over after an engine failure, without reloading weights. It does not preserve in-flight requests or KV cache state | [Set Up Shadow Engine Failover](../../developer-guide/knowledge-base/concepts/fault-tolerance/set-up-shadow-engine-failover.mdx) |
 
