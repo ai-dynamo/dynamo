@@ -163,14 +163,8 @@ def _configured_num_frames() -> int | None:
     return value
 
 
-# vLLM samplers whose ``load_bytes`` returns the frames that their
-# ``compute_frames_index_to_sample`` picks, each read once and in order as
-# vLLM's OpenCV reader reads them, so NVDEC can decode those same indices. The
-# value is True when ``load_bytes`` then repeats the last frame to make an odd
-# count even. The other samplers change frames or metadata in ``load_bytes``
-# (``embedding_gemma2``, ``molmo2``, ``nemotron_vl``, ``openpangu``,
-# ``clef_omni``, ``minimax_m3_vl``), so NVDEC keeps its uniform choice for
-# them. Checked against vLLM 0.34.0.
+# vLLM samplers whose ``load_bytes`` keeps the frames ``compute_frames_index_to_sample``
+# picks, so NVDEC can match them; True if it repeats the last frame (vLLM 0.34.0).
 _NVDEC_MODEL_SAMPLERS: Final[dict[str, bool]] = {
     "qwen3_vl": False,
     "qwen2_vl": False,
