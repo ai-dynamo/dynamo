@@ -126,6 +126,8 @@ for _profile in SGLANG_MULTIMODAL_PROFILES:
         )
     )
 
+_mm_configs["mm_pd_qwen3-vl-2b"].timeout = 900
+
 # SGLang test configurations
 # NOTE: pytest.mark.gpu_1 tests take ~167s (2m 47s) total to run sequentially (with models pre-cached)
 # TODO: Now that these tests use dynamic ports and each config has a profiled_vram_gib marker,
@@ -365,10 +367,11 @@ sglang_configs = {
             ),  # KV cache cap (2x safety over min=18736)
             # Local repro took ~289s wall time with worker readiness reaching
             # "ready" at ~176s on a warm-cache RTX 6000 Ada.
-            pytest.mark.timeout(470),  # 3x ~155s (sglang gpu_1 log)
+            pytest.mark.timeout(960),  # 900s readiness plus requests and cleanup
             pytest.mark.pre_merge,
         ],
         model="Qwen/Qwen3-0.6B",
+        timeout=900,
         delayed_start=10,
         health_check_workers=True,
         env={},
@@ -413,10 +416,11 @@ sglang_configs = {
             pytest.mark.gpu_1,
             pytest.mark.profiled_vram_gib(13.0),
             pytest.mark.requested_sglang_kv_tokens(37472),
-            pytest.mark.timeout(470),  # 3x ~156s (sglang gpu_1 log)
+            pytest.mark.timeout(960),  # 900s readiness plus requests and cleanup
             pytest.mark.post_merge,
         ],
         model="Qwen/Qwen3-0.6B",
+        timeout=900,
         delayed_start=10,
         health_check_workers=True,
         env={"DYN_CHAT_PROCESSOR": "sglang"},
@@ -436,10 +440,11 @@ sglang_configs = {
             pytest.mark.gpu_1,
             pytest.mark.profiled_vram_gib(13.0),
             pytest.mark.requested_sglang_kv_tokens(37472),
-            pytest.mark.timeout(470),  # 3x ~151s (sglang gpu_1 log)
+            pytest.mark.timeout(960),  # 900s readiness plus requests and cleanup
             pytest.mark.post_merge,
         ],
         model="Qwen/Qwen3-0.6B",
+        timeout=900,
         delayed_start=10,
         health_check_workers=True,
         env={

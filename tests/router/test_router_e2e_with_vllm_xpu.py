@@ -204,7 +204,9 @@ class XPUVLLMProcess(ManagedEngineProcessMixin):
                 display_output=True,
                 health_check_ports=[kv_event_port],
                 health_check_urls=[],
-                log_dir=request.node.name,
+                log_dir=os.path.join(
+                    request.node.name, f"{self.component_name}_worker{worker_idx}"
+                ),
                 terminate_all_matching_process_names=False,
             )
             self.worker_processes.append(process)

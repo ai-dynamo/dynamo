@@ -77,6 +77,8 @@ fi
 
 DISAGG_BOOTSTRAP_PORT="${DYN_DISAGG_BOOTSTRAP_PORT:-12345}"
 
+unset DYN_SYSTEM_PORT
+
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
 print_launch_banner "Launching Disaggregated (same GPU)" "$MODEL" "$HTTP_PORT" \
     "Workers:     2 (prefill + decode, fraction is per worker)"
@@ -120,12 +122,9 @@ python3 -m "$WORKER_MODULE" \
   --enable-metrics \
   "${EXTRA_ARGS[@]}" &
 
-# Wait for prefill worker to initialize before starting decode worker.
-# Both workers share one GPU with --delete-ckpt-after-loading; without this
-# wait they compete for GPU memory during model loading and the scheduler OOMs.
-# || true: don't let set -e kill the script on timeout (wait_for_ready returns 1).
+# Avoid concurrent model loading on the shared GPU.
 PREFILL_SYSTEM_PORT="${DYN_SYSTEM_PORT1:-8081}"
-wait_for_ready "http://localhost:${PREFILL_SYSTEM_PORT}/health" 45 || true
+wait_for_ready "http://localhost:${PREFILL_SYSTEM_PORT}/health" 300
 
 # run decode worker with metrics on port 8082
 CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES \

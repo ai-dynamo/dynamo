@@ -63,6 +63,22 @@ inherited_gpu_id() {
     printf '%s\n' "$device"
 }
 
+# Compare comma-separated CUDA_VISIBLE_DEVICES lists for a shared device.
+cuda_devices_overlap() {
+    local -a first_devices second_devices
+    local first_device second_device
+    IFS=',' read -r -a first_devices <<< "$1"
+    IFS=',' read -r -a second_devices <<< "$2"
+    for first_device in "${first_devices[@]}"; do
+        for second_device in "${second_devices[@]}"; do
+            if [[ -n "$first_device" && "$first_device" == "$second_device" ]]; then
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+
 
 # ---------------------------------------------------------------------------
 # build_sglang_gpu_mem_args

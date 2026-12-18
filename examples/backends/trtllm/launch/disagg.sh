@@ -5,6 +5,7 @@
 set -e
 
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+source "$SCRIPT_DIR/../../../common/gpu_utils.sh"
 source "$SCRIPT_DIR/../../../common/launch_utils.sh"
 
 # Environment variables with defaults
@@ -75,6 +76,10 @@ python3 -m "$WORKER_MODULE" \
   --modality "$MODALITY" \
   --disaggregation-mode prefill \
   "${TRACE_ARGS[@]}" &
+
+if cuda_devices_overlap "$PREFILL_CUDA_VISIBLE_DEVICES" "$DECODE_CUDA_VISIBLE_DEVICES"; then
+    wait_for_ready "http://localhost:${DYN_SYSTEM_PORT1:-8081}/health" 300
+fi
 
 # run decode worker
 OTEL_SERVICE_NAME=dynamo-worker-decode \

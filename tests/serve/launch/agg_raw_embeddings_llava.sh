@@ -23,6 +23,7 @@ SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 # ── Configuration ─────────────────────────────────────────────────────────────
 export DYNAMO_HOME=${DYNAMO_HOME:-"/workspace"}
 source "${DYNAMO_HOME}/examples/common/launch_utils.sh"
+source "${DYNAMO_HOME}/examples/common/gpu_utils.sh"
 export MODEL_PATH=${MODEL_PATH:-"llava-hf/llava-v1.6-mistral-7b-hf"}
 export SERVED_MODEL_NAME=${SERVED_MODEL_NAME:-"llava-hf/llava-v1.6-mistral-7b-hf"}
 export MODEL_REVISION=${MODEL_REVISION:-"52320fb52229"}
@@ -201,6 +202,10 @@ CUDA_VISIBLE_DEVICES=$ENCODE_CUDA_VISIBLE_DEVICES python3 -m dynamo.trtllm \
   --disaggregation-mode encode &
 ENCODE_PID=$!
 echo "[Phase 2] Encode worker PID=${ENCODE_PID}"
+
+if cuda_devices_overlap "$ENCODE_CUDA_VISIBLE_DEVICES" "$PD_CUDA_VISIBLE_DEVICES"; then
+    wait_for_ready "http://localhost:${DYN_SYSTEM_PORT1:-8081}/health" 900
+fi
 
 # Aggregated PD worker
 echo "[Phase 2] Starting PD worker on GPU ${PD_CUDA_VISIBLE_DEVICES} ..."
