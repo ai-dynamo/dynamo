@@ -822,8 +822,8 @@ class FrontendArgGroup(ArgGroup):
             help=(
                 "Dial inference engines directly over their native API, with no "
                 "Dynamo sidecar beside them, instead of discovering Dynamo workers. "
-                "Requires --engine-url. Routing, disaggregated prefill/decode serving "
-                "and request migration work as they do with sidecars. Uses in-process "
+                "Requires --engine-url. For SGLang, routing, disaggregated prefill/decode "
+                "serving and request migration work as they do with sidecars. Uses in-process "
                 "discovery, so --discovery-backend is ignored. The switch is explicit so that a "
                 "stray DYN_ENGINE_URLS fails startup instead of changing how the "
                 "frontend discovers workers."
@@ -836,8 +836,9 @@ class FrontendArgGroup(ArgGroup):
             env_var="DYN_DIRECT_BACKEND",
             default="sglang",
             help=(
-                "Engine type behind --engine-url in --direct mode: sglang, openai (WebSocket), or "
-                "policy-scheduler (experimental gRPC action policy), which Dynamo ships, "
+                "Engine type behind --engine-url in --direct mode: sglang, "
+                "openai (experimental WebSocket), or policy-scheduler "
+                "(experimental gRPC action policy), which Dynamo ships, "
                 "or an engine type that a custom image adds through the engine catalog. "
                 "openai requires exactly one model ID from /v1/models per server. "
                 "sglang is SGLang's Rust server (SGLANG_RUST_SERVER=1, v0.5.23 or later) "

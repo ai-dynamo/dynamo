@@ -3,7 +3,7 @@
 
 //! A selected replica owns the WebSocket and its application protocol.
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use dynamo_backend_common::{
     DynamoError,
@@ -19,22 +19,7 @@ use tokio_tungstenite::{
     tungstenite::{Error as WsError, Message, client::IntoClientRequest, protocol::CloseFrame},
 };
 
-pub(super) fn connector(base: &Url) -> Result<Connector, DynamoError> {
-    if base.scheme() == "http" {
-        return Ok(Connector::Plain);
-    }
-    // Both ring and aws-lc are linked. Select the provider locally.
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_| cannot_connect("cannot configure WebSocket TLS"))?
-    .with_root_certificates(rustls::RootCertStore::from_iter(
-        webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-    ))
-    .with_no_client_auth();
-    Ok(Connector::Rustls(Arc::new(tls)))
-}
+const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) async fn connect(
     mut url: Url,
@@ -84,6 +69,8 @@ pub(super) async fn connect(
                 sent = &mut upload => {
                     if let Err(error) = sent {
                         yield FrameResponse::from_err(error);
+                    } else {
+                        let _ = timeout(CLOSE_DRAIN_TIMEOUT, drain_close(&mut reader)).await;
                     }
                     break;
                 }
@@ -95,7 +82,7 @@ pub(super) async fn connect(
                 Some(Ok(Message::Close(frame))) => {
                     // Reading Close queues the protocol acknowledgement.
                     drop(upload);
-                    let _ = timeout(Duration::from_secs(5), writer.flush()).await;
+                    let _ = timeout(CLOSE_DRAIN_TIMEOUT, writer.flush()).await;
                     let (code, reason) = frame.map(|f| (f.code.into(), f.reason.to_string())).unzip();
                     yield FrameResponse::from_data(Frame::close(code, reason));
                     break;
@@ -110,6 +97,15 @@ pub(super) async fn connect(
         }
     };
     Ok((ResponseHead::switching_protocols(), stream.boxed()))
+}
+
+// Dropping the socket with unread audio can reset TCP before the peer sees our Close.
+async fn drain_close(reader: &mut (impl futures::Stream<Item = Result<Message, WsError>> + Unpin)) {
+    while let Some(Ok(message)) = reader.next().await {
+        if message.is_close() {
+            break;
+        }
+    }
 }
 
 async fn upload(
@@ -140,4 +136,42 @@ async fn upload(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn client_close_waits_for_upstream_acknowledgement() {
+        timeout(Duration::from_secs(3), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = Url::parse(&format!("http://{addr}/v1/realtime")).unwrap();
+            let close = Frame::close(Some(1001), Some("leaving".into()));
+            let input = futures::stream::iter([close]).boxed();
+            let (opened, mut upstream) = tokio::join!(
+                connect(url, Connector::Plain, &[], input),
+                async {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    tokio_tungstenite::accept_async(stream).await.unwrap()
+                }
+            );
+            let (_, mut responses) = opened.unwrap();
+            let close = tokio::select! {
+                _ = responses.next() => panic!("relay ended before the upstream acknowledged Close"),
+                close = upstream.next() => close.unwrap().unwrap(),
+            };
+            let Message::Close(Some(frame)) = close else {
+                panic!("expected Close");
+            };
+            assert_eq!(u16::from(frame.code), 1001);
+            assert_eq!(frame.reason.as_str(), "leaving");
+            // Reading Close queues the acknowledgement. Flushing it ends the relay.
+            assert!(futures::poll!(responses.next()).is_pending());
+            upstream.flush().await.unwrap();
+            assert!(responses.next().await.is_none());
+        }).await.unwrap();
+    }
 }
