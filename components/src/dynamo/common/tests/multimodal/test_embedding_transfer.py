@@ -10,15 +10,18 @@ import zlib
 from random import Random, randint
 from unittest.mock import AsyncMock, MagicMock
 
+import msgspec
 import pytest
 import torch
 
 from dynamo import nixl_connect
+from dynamo.common.multimodal import embedding_transfer
 from dynamo.common.multimodal.embedding_transfer import (
     LocalEmbeddingReceiver,
     LocalEmbeddingSender,
     NixlReadEmbeddingReceiver,
     NixlReadEmbeddingSender,
+    NixlTransferRequest,
     NixlWriteEmbeddingReceiver,
     NixlWriteEmbeddingSender,
     RingBuffer,
@@ -136,6 +139,92 @@ class TestNixlWriteEmbeddingTransfer:
         receiver = NixlWriteEmbeddingReceiver()
 
         await benchmark(sender, receiver, from_cuda=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.gpu_0
+class TestNixlWriteReceiverBufferLifetime:
+    @pytest.fixture
+    def receiver(self, monkeypatch):
+        agent = MagicMock()
+        agent.get_agent_metadata.return_value = b"receiver metadata"
+        agent.notifs = {}
+        agent.update_notifs.side_effect = lambda: agent.notifs
+        monkeypatch.setattr(
+            embedding_transfer,
+            "_load_nixl_api",
+            lambda: (MagicMock(return_value=agent), MagicMock()),
+        )
+        return NixlWriteEmbeddingReceiver(buffer_size=16)
+
+    @pytest.fixture
+    def request_to_receive(self):
+        return TransferRequest(
+            embeddings_shape=[16],
+            embedding_dtype_str="int8",
+            serialized_request=NixlTransferRequest(
+                sender_agent_id="sender",
+                agent_metadata="bWV0YWRhdGE=",
+                tensor_id=7,
+                tensor_size=16,
+            ).model_dump_json(),
+        )
+
+    @pytest.mark.timeout(10)  # <5ms measured; bounds the polling loops on CI
+    @pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])
+    async def test_reclaims_buffer_after_write_completion(
+        self, receiver, request_to_receive, cancel
+    ):
+        agent = receiver.nixl_agent
+        if cancel:
+            handshake_sent = asyncio.Event()
+            agent.send_notif.side_effect = lambda *args, **kwargs: handshake_sent.set()
+            receive = asyncio.create_task(
+                receiver.receive_embeddings(request_to_receive)
+            )
+            try:
+                await asyncio.wait_for(handshake_sent.wait(), timeout=1)
+            finally:
+                receive.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await receive
+            agent.send_notif.side_effect = None
+        else:
+            with pytest.raises(TimeoutError, match="waiting for transfer completion"):
+                await receiver.receive_embeddings(request_to_receive, receive_timeout=0)
+
+        _, _, done_id, _ = msgspec.msgpack.decode(
+            agent.send_notif.call_args.kwargs["notif_msg"]
+        )
+        done = str(done_id).encode()
+        agent.notifs["other_sender"] = [done]
+        agent.notifs["sender"] = [done + b"0"]
+        with pytest.raises(TimeoutError, match="waiting for available buffer"):
+            await receiver.receive_embeddings(request_to_receive, receive_timeout=0)
+        agent.send_notif.assert_called_once()
+
+        agent.notifs["sender"].append(done)
+
+        def complete_next_write(sender, *, notif_msg):
+            _, _, next_done_id, _ = msgspec.msgpack.decode(notif_msg)
+            agent.notifs[sender].append(str(next_done_id).encode())
+
+        agent.send_notif.side_effect = complete_next_write
+        tensor_id, tensor = await receiver.receive_embeddings(
+            request_to_receive, receive_timeout=0.1
+        )
+        assert tensor.shape == (16,)
+        assert agent.notifs == {"other_sender": [done], "sender": [done + b"0"]}
+        receiver.release_tensor(tensor_id)
+
+    async def test_releases_buffer_if_view_fails(self, receiver, request_to_receive):
+        request_to_receive.embeddings_shape = [17]
+        with pytest.raises(RuntimeError, match="shape"):
+            await receiver.receive_embeddings(request_to_receive)
+        receiver.nixl_agent.send_notif.assert_not_called()
+        buffer_id, tensor = receiver.ring_buffer.get_buffer(16)
+        assert tensor is not None
+        receiver.ring_buffer.release_buffer(buffer_id)
 
 
 @pytest.mark.asyncio
