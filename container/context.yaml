@@ -131,6 +131,26 @@ vllm:
     # NIXL for the CPU source build.
     nixl_ref: v1.5.2
     nixl_ucx_ref: v1.23.0-rc1
+  rocm:
+    # Same image for base and runtime (the xpu precedent). Building NIXL inside the
+    # runtime image guarantees the Python ABI, glibc and ROCm minor match by
+    # construction, and gives nixl_builder the image's ROCm for UCX's --with-rocm.
+    base_image: vllm/vllm-openai-rocm
+    runtime_image: vllm/vllm-openai-rocm
+    # Same vLLM release as the cuda13.2 runtime_image_tag above. The image's own
+    # PYTORCH_ROCM_ARCH decides which AMD GPUs it serves; Dynamo adds no GPU kernels.
+    base_image_tag: v0.35.0
+    runtime_image_tag: v0.35.0
+    # v0.35.0 runs on the system Python 3.14 (no /opt/venv) and ships ROCm as
+    # pip SDK wheels under ROCM_PATH, not /opt/rocm.
+    python_version: "3.14"
+    # Same NIXL as xpu/cpu. v1.5.2 builds -Dwheel_variant=rocm as nixl_rocm, and
+    # its `nixl` meta package falls back to nixl_rocm when no CUDA is found.
+    nixl_ref: v1.5.2
+    nixl_ucx_ref: v1.23.0-rc1
+    # vLLM-Omni is pinned for the CUDA vLLM release; an empty ref skips it on rocm.
+    vllm_omni_ref: ""
+    # No baseline_sbom: rocm images are unshipped and skip the compliance stages.
   vllm_omni_ref: "v0.34.0"
   enable_media_ffmpeg: "true"
   enable_gpu_memory_service: "true"
@@ -174,6 +194,19 @@ sglang:
     # NIXL for the SGLang XPU source build. CUDA uses upstream's NIXL.
     nixl_ref: v1.5.2
     nixl_ucx_ref: v1.23.0-rc1
+  rocm:
+    # Same image for base and runtime (the xpu precedent) — see vllm.rocm.
+    base_image: lmsysorg/sglang
+    runtime_image: lmsysorg/sglang
+    # Same SGLang release as the cuda13.0 runtime_image_tag above, on ROCm 7.2.4.
+    # The mi35x and mi30x tags are built for Instinct (PYTORCH_ROCM_ARCH
+    # gfx942;gfx950;gfx1250); Radeon needs a base built for its gfx target.
+    base_image_tag: v1.0.0-rocm724-mi35x
+    runtime_image_tag: v1.0.0-rocm724-mi35x
+    # NIXL as vllm.rocm.
+    nixl_ref: v1.5.2
+    nixl_ucx_ref: v1.23.0-rc1
+    # No baseline_sbom: rocm images are unshipped and skip the compliance stages.
   enable_media_ffmpeg: "true"
   enable_gpu_memory_service: "true"
   enable_modelexpress: "true"

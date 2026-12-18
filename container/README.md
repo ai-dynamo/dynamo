@@ -132,6 +132,13 @@ docker build -t dynamo:latest-sglang-xpu-runtime -f container/sglang-runtime-xpu
 container/run.sh --image dynamo:latest-sglang-xpu-runtime --device=xpu -it
 ```
 
+AMD ROCm variant (vLLM and SGLang) — pass `--device=rocm` to both `render.py` and `run.sh`:
+```bash
+container/render.py --framework=vllm --device=rocm --target=runtime
+docker build -t dynamo:latest-vllm-rocm-runtime -f container/vllm-runtime-rocm-amd64-rendered.Dockerfile .
+container/run.sh --image dynamo:latest-vllm-rocm-runtime --device=rocm -it
+```
+
 ### 2. test image (layers test deps on top of runtime):
 ```bash
 # Build test image from a runtime image (for running tests locally)
@@ -263,7 +270,8 @@ docker build --network=host --build-arg RUNTIME_IMAGE_TAG=26.11-py3 -t dynamo:la
 ```
 
 The `--device` flag selects the accelerator backend. It defaults to `cuda`; pass `--device=xpu`
-to produce an Intel XPU image (currently supported for `--framework=sglang`).
+to produce an Intel XPU image (currently supported for `--framework=sglang`), or `--device=rocm`
+to produce an AMD ROCm image (`--framework=vllm` or `--framework=sglang`).
 
 After building, use `run.sh` to launch the container (see [run.sh - Container Runtime Manager](#runsh---container-runtime-manager) below for full options):
 ```bash
