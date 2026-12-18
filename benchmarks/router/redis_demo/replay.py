@@ -184,6 +184,17 @@ def analyze(path, margin_us, workers, validation=None, *, story=None):
     }
     if story is not None:
         stats["vip"]["avg_itl_ms"] = vip_itl(path, rows)
+        stats["standard"]["frontend_ttft_ms"] = [
+            quantiles(
+                r["ttft_ms"]
+                for r in rows
+                if r["fe"] == fe
+                and not r["vip"]
+                and r["status"] == 200
+                and not r["error"]
+            )
+            for fe in range(4)
+        ]
     wait = {"vip": [], "standard": []}
     by_fe = defaultdict(Counter)
     normal = defaultdict(list)
@@ -553,6 +564,40 @@ def markdown(report):
     if "peak_blocks" in local:
         add("Peak booked prompt blocks on one worker", lambda r: r["peak_blocks"])
         add("Budget per worker in blocks", lambda r: r["budget_blocks"])
+    if fairness := report.get("fairness"):
+        lines.extend(
+            [
+                "",
+                "## Frontend fairness",
+                "",
+                "Each session and its child requests stayed on the same frontend in both deployments. The table groups standard requests by that frontend. Each column uses the same requests, including responses that finished during drain.",
+                "",
+                "| Frontend | Requests | Local p95 TTFT | Redis p95 TTFT |",
+                "|---|---:|---:|---:|",
+            ]
+        )
+        for i, (n, left, right) in enumerate(
+            zip(fairness["counts"], *fairness["p95_ms"], strict=True), 1
+        ):
+            lines.append(
+                f"| FE {i} | {n:,} | {left / 1000:.2f} s | {right / 1000:.2f} s |"
+            )
+        lines.extend(
+            [
+                "",
+                "The ratio compares the largest frontend p95 with the smallest. Local queue depth gives no extra priority across frontends. Redis orders requests globally and can admit a smaller standard request from the first 16 entries when an earlier one cannot fit. The comparison measures both changes together.",
+            ]
+        )
+        if ex := fairness["example"]:
+            lines.extend(
+                [
+                    "",
+                    f"At {ex['offset_us'] / 1e6:.6f} s, FE {ex['short_fe'] + 1} booked its only request after {ex['wait_us']:,} µs. FE {ex['long_fe'] + 1} had {ex['depth']:,} waiting. Its oldest had waited {ex['age_us'] / 1e6:.1f} s. Both requests had standard priority. Either fit the selected worker under the reconstructed KV budget.",
+                    "",
+                    f"- Booked request `{ex['booked']}`",
+                    f"- Waiting request `{ex['waiting']}`",
+                ]
+            )
     if kv := report.get("kv"):
         lines.extend(
             [
@@ -900,6 +945,18 @@ def main():
     )
     report["illustrations"] = {"local": local, "redis": global_queue}
     report["kv"] = kv_comparison(validation, before, after)
+    by_fe = [run["standard"]["frontend_ttft_ms"] for run in (a, b)]
+    counts = [fe["n"] for fe in by_fe[0]]
+    if counts != [fe["n"] for fe in by_fe[1]]:
+        ap.error(
+            "The two recordings have different standard request counts by frontend"
+        )
+    if all(counts):
+        report["fairness"] = dict(
+            counts=counts,
+            p95_ms=[[fe["p95"] for fe in run] for run in by_fe],
+            example=validation.get("replica_sync", {}).get("queue_example"),
+        )
     out = args.output
     out.mkdir(parents=True, exist_ok=True)
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -947,6 +1004,7 @@ def main():
         wait_p95=[r["vip"]["queue_wait_ms"]["p95"] for r in (a, b)],
         peak=peak,
         kv=report["kv"],
+        fairness=report.get("fairness"),
         budget_pct=a["budget_pct"],
     )
     data = json.dumps(payload, separators=(",", ":")).replace("<", "\\u003c")

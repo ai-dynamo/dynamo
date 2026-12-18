@@ -114,6 +114,7 @@ def slot_summary(path, start_ms, chains, stats, client_ids):
     positions = {}
     order_sources = set()
     depth_events = []
+    local_arrivals = []
     for file in sorted(path.glob("fe[0-9]*.jsonl")):
         if config["arm"] == "redis":
             journal, source = redis_events(file)
@@ -134,6 +135,8 @@ def slot_summary(path, start_ms, chains, stats, client_ids):
             arrival = "visible" if config["arm"] == "redis" else "queue"
             if scored and (kind == arrival or kind == "book"):
                 depth_events.append((position, 1 if kind == arrival else -1))
+            if config["arm"] == "base" and kind == "queue":
+                local_arrivals.append((ts, key, event["vip"]))
             if scored and kind == "queue" and event["vip"]:
                 queued[key] = ts
             if scored and kind == "visible" and event["vip"]:
@@ -180,6 +183,9 @@ def slot_summary(path, start_ms, chains, stats, client_ids):
     peaks = Counter()
     previous = {}
     collision = None
+    arrivals = deque(sorted(local_arrivals))
+    queues = defaultdict(OrderedDict)
+    queue_example = None
     peak = longest = peak_requests = bookings = 0
     # Acknowledgements can return out of order across publishers. The revision
     # gives the decision order and the winning publisher wrote each batch in order.
@@ -231,6 +237,43 @@ def slot_summary(path, start_ms, chains, stats, client_ids):
                 head_no_fit += not fits(chains[oldest], refs, cap)
         if len(chain) != blocks or key in active:
             raise ValueError(f"Inconsistent booking for {key}")
+        # A short local queue can book ahead of a much older remote head.
+        # Require equal priority and enough capacity for either request alone.
+        if not versioned and queue_example is None:
+            while arrivals and arrivals[0][0] <= ts:
+                entered, request, vip = arrivals.popleft()
+                queues[request[0]][request] = (entered, vip)
+            own = queues[key[0]]
+            submitted, _ = own.pop(key)
+            if (
+                in_window
+                and scored
+                and phase == 3
+                and not own
+                and fits(chain, refs, cap)
+            ):
+                for fe, queue in queues.items():
+                    if len(queue) < 1000:
+                        continue
+                    head = next(iter(queue))
+                    since, _ = queue[head]
+                    if (
+                        since < submitted
+                        and client_ids[head].startswith("agentx:")
+                        and not any(v for _, v in queue.values())
+                        and fits(chains[head], refs, cap)
+                    ):
+                        queue_example = dict(
+                            offset_us=ts - start_us,
+                            short_fe=key[0],
+                            long_fe=fe,
+                            depth=len(queue),
+                            age_us=ts - since,
+                            wait_us=ts - submitted,
+                            booked=client_ids[key],
+                            waiting=client_ids[head],
+                        )
+                        break
         active[key] = (ts, worker)
         before = len(refs)
         refs.update(chain)
@@ -283,6 +326,7 @@ def slot_summary(path, start_ms, chains, stats, client_ids):
         ),
         peak_active_requests=peak_requests,
         max_booking_ms=round(longest / 1000, 3),
+        queue_example=queue_example,
         kv_window=dict(peaks=peaks, collision=collision),
         worker_budget_blocks=cap,
         peak_unique_prompt_blocks_per_worker=peak,

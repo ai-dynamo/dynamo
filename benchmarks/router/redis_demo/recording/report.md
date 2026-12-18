@@ -33,6 +33,24 @@ The local check reconstructs the active prompt blocks immediately before the sta
 | Peak booked prompt blocks on one worker | 38235 | 29491 |
 | Budget per worker in blocks | 29491 | 29491 |
 
+## Frontend fairness
+
+Each session and its child requests stayed on the same frontend in both deployments. The table groups standard requests by that frontend. Each column uses the same requests, including responses that finished during drain.
+
+| Frontend | Requests | Local p95 TTFT | Redis p95 TTFT |
+|---|---:|---:|---:|
+| FE 1 | 1,467 | 5.98 s | 30.10 s |
+| FE 2 | 2,566 | 59.76 s | 29.55 s |
+| FE 3 | 1,759 | 10.31 s | 29.81 s |
+| FE 4 | 1,092 | 76.96 s | 29.05 s |
+
+The ratio compares the largest frontend p95 with the smallest. Local queue depth gives no extra priority across frontends. Redis orders requests globally and can admit a smaller standard request from the first 16 entries when an earlier one cannot fit. The comparison measures both changes together.
+
+At 76.078784 s, FE 1 booked its only request after 54 µs. FE 2 had 1,469 waiting. Its oldest had waited 48.3 s. Both requests had standard priority. Either fit the selected worker under the reconstructed KV budget.
+
+- Booked request `agentx:212e46e294bd09113e425ebc8a430cc528a6:85:10`
+- Waiting request `agentx:82cba15c64ba6bf065188e845a44f3a0815d:448:-`
+
 ## KV overbooking
 
 During the 120-second measurement, 16 of 16 workers exceeded their booking limit with replica sync. With Redis, 0 exceeded it. The limit was 29,491 unique active prompt blocks per worker. These counts measure reservations. Physical KV usage is measured separately.

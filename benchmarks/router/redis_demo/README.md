@@ -4,7 +4,7 @@
 
 Download [the self-contained HTML file](recording/index.html) and open it in a browser. It works offline. Press **F** for full screen, **Space** to advance and **R** to restart. See the [presenter cues](recording/speaker-notes.md) and [benchmark report](recording/report.md).
 
-The first four screens follow VIP requests through local and shared queues. The last screen shows two frontends booking the same worker 6 µs apart and compares the peak reservations of all 16 workers.
+The first four screens follow VIP requests through local and shared queues. The fifth compares standard request latency across frontends. The last screen shows two frontends booking the same worker 6 µs apart and compares the peak reservations of all 16 workers.
 
 ## Prototype
 
@@ -58,9 +58,17 @@ The two charts use the same axes. Each gold line shows one measured VIP. The hor
 
 Select **Show pair** to pause at the first moment when each deployment has booked one of the highlighted requests. The line on each panel shows which request went first. This control appears only if the same two requests changed order and the recordings share such a moment. **Full replay** restarts playback.
 
+## Frontend fairness
+
+We pinned each AgentX session tree to the same frontend in both deployments. A burst from a single session could therefore build up on one frontend. Workers remained free to serve any frontend. In the local scheduler, a longer queue has no priority over a shorter queue on another frontend. The shared queue orders requests across all four frontends. It does not allocate a fixed share to each frontend.
+
+The bars use one scale for p95 time to first token across standard requests. The ratio divides the slowest frontend's p95 by the fastest. In this recording, FE 2 and FE 4 improved while FE 1 and FE 3 slowed down. Redis also uses a 16-request lookahead for backfill, so the comparison cannot isolate the effect of shared order alone.
+
+The example is the first local booking from a queue of one standard request while another frontend had at least 1,000 standard requests waiting and no VIPs. Both the booked request and the older request at the head of the other queue must fit separately on the selected worker. We checked this against reconstructed active reservations. Each frontend could have seen a different state because of the replication delay.
+
 ## KV overbooking
 
-The fifth screen uses the per-worker history from `validate.py --slots`. It counts unique active prompt blocks at each booking and release in the 120-second window, including reservations carried in from warmup. Each bar represents a worker's peak. A worker counts once if its reservations exceeded the 90% limit at any point. Peaks can occur at different times. The charts measure scheduler reservations. Actual Mocker memory use is separate.
+The sixth screen uses the per-worker history from `validate.py --slots`. It counts unique active prompt blocks at each booking and release in the 120-second window, including reservations carried in from warmup. Each bar represents a worker's peak. A worker counts once if its reservations exceeded the 90% limit at any point. Peaks can occur at different times. The charts measure scheduler reservations. Actual Mocker memory use is separate.
 
 The example uses the first consecutive pair of measured bookings on one worker from different frontends less than one replica hop apart. Each prompt must fit on its own, consume its full block count and exceed the budget together with the other prompt. The Redis panel shows where those same requests actually went. Worker numbers are local to each deployment. The example does not assume Redis tried the same worker or booked both requests at the same time. If no pair qualifies, the screen shows only the peak comparison.
 

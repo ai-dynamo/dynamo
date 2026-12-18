@@ -100,7 +100,7 @@ function diagram(shared){
   const winner=shared?gold:blue;
   const stage=shared?"AFTER    /    SHARED QUEUE":"BEFORE    /    LOCAL QUEUES";
   const heading=shared?"The VIP goes ahead of "+r.earlier_standard.toLocaleString()+" earlier standard request"+(r.earlier_standard===1?"":"s")+".":"A standard request goes first while a VIP waits.";
-  const comparison=sameBoth?"Same two requests in both runs":sameVIP?"Same VIP, different standard requests":"Different examples from the two runs";
+  const comparison=sameBoth?"Same two requests  ·  Each session stays on one frontend":sameVIP?"Same VIP, different standard requests":"Different examples from the two runs";
   let out=setup()+
     label(74,209,stage,22,mint,680)+label(74,266,heading,43,white,650)+label(1525,206,comparison,22,dim,510,"end");
   out+=origin(r.vip_fe,394,true)+origin(r.standard_fe,595,false);
@@ -155,6 +155,41 @@ function results(){
     label(1525,230,data.vip_count.toLocaleString()+" VIPs  ·  "+data.rate+" requests/s  ·  "+data.seconds+" seconds",24,dim,500,"end")+
     metric(74,"p95 TTFT","Time to first token",data.ttft,1)+
     metric(813,"p95 ITL","Average time between tokens per request",data.itl,2);
+}
+function fairness(){
+  const {counts,p95_ms,example}=data.fairness;
+  const maximum=Math.max(1,...p95_ms.flat()), total=counts.reduce((sum,n)=>sum+n,0);
+  let out=setup()+label(74,209,"Standard requests · p95 time to first token",36,white,650)+
+    label(1526,206,fmt(total)+" requests  ·  Sessions pinned to frontends",22,dim,550,"end");
+  for(const [i,x] of [73,812].entries()){
+    const times=p95_ms[i], color=i?mint:"#ffaa92";
+    const ratio=Math.max(...times)/Math.min(...times);
+    const gap=Number.isFinite(ratio)?ratio.toFixed(ratio<10?2:1)+"×":"—";
+    out+=box(x,239,715,389)+
+      label(x+29,291,i?"Redis":"Replica sync",35,white,670)+
+      label(x+29,326,i?"One shared queue":"Four local queues",22,dim,520)+
+      label(x+685,293,gap,46,color,700,"end")+
+      label(x+685,325,"Slowest vs. fastest frontend",20,dim,530,"end")+
+      path("M"+(x+28)+" 349h659","#344961",1.5);
+    for(const [j,t] of times.entries()){
+      const y=396+j*61;
+      out+=label(x+29,y+8,"FE "+(j+1),24,white,600)+
+        box(x+117,y-11,429,22,"#253952","none",5)+
+        box(x+117,y-11,429*t/maximum,22,color,"none",5)+
+        label(x+685,y+9,(t/1000).toFixed(2)+" s",27,white,650,"end");
+    }
+  }
+  if(example){
+    const {short_fe:short,long_fe:long,depth,age_us,offset_us}=example;
+    out+=box(73,651,1454,119,"#112237","#304961",17)+
+      label(101,698,"LOCAL",18,blue,680)+label(100,739,clock(offset_us),31,white,680)+
+      path("M236 675v72","#39536b",2)+
+      label(264,698,"FE "+(short+1)+" booked its only request while FE "+(long+1)+" had "+fmt(depth)+" waiting.",30,white,650)+
+      label(264,739,"FE "+(long+1)+"’s oldest request fit and had waited "+(age_us/second).toFixed(1)+" s. The longer queue got no extra priority.",24,dim,520);
+  }else{
+    out+=label(800,717,"A longer local queue gets no extra priority over a shorter one.",28,white,540,"middle");
+  }
+  return out;
 }
 function kvPanel(i,x){
   const {peaks,limit,over,case:pair}=data.kv;
@@ -393,16 +428,23 @@ $("seek").oninput=()=>{
   paint();
 };
 
-if(data.kv){
+const extra=[];
+for(const [enabled,name,heading,draw] of [
+  [data.fairness,"Fairness","Frontend Fairness",fairness],
+  [data.kv,"KV overbooking","Preventing KV Overbooking",budget],
+]){
+  if(!enabled)continue;
+  extra.push({heading,draw});
   const button=document.createElement("button");
-  button.textContent="KV overbooking";
+  button.textContent=name;
   $("steps").appendChild(button);
 }
 const steps=[...document.querySelectorAll("#steps button")];
 function show(n){
   play(false);
   current=Math.max(0,Math.min(steps.length-1,n));
-  $("heading").textContent=current===4?"Preventing KV Overbooking":"Global Priority Scheduling";
+  const page=extra[current-4];
+  $("heading").textContent=page?.heading??"Global Priority Scheduling";
   $("player").hidden=current!==2;
   $("slide").setAttribute("aria-live",current===2?"off":"polite");
   if(current===2){
@@ -411,7 +453,7 @@ function show(n){
     painted=-Infinity;
     paint();
     play(!matchMedia("(prefers-reduced-motion: reduce)").matches);
-  }else $("content").innerHTML=current===4?budget():current===3?results():diagram(current===1);
+  }else $("content").innerHTML=page?page.draw():current===3?results():diagram(current===1);
   $("slide").setAttribute("aria-label",steps[current].textContent);
   steps.forEach((step,i)=>step.setAttribute("aria-current",String(i===current)));
   $("back").disabled=current===0;
