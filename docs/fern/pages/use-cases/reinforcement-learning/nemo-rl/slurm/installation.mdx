@@ -1,0 +1,116 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+title: Install and Set Up NeMo RL with Dynamo on Slurm
+subtitle: Get the NeMo RL image and NeMo RL's Slurm launcher, and stage the model and dataset on a shared filesystem
+---
+
+<Warning title="Not yet run end to end">
+These pages haven't been run on a Slurm cluster. They use the image and the training command that the [Kubernetes](../kubernetes/installation.mdx) and [single-machine](../single-machine/installation.mdx) tutorials validated, and NeMo RL's own Slurm launcher, `ray.sub`, from the same NeMo RL commit.
+</Warning>
+
+## Prerequisites
+
+- A [Slurm](https://slurm.schedmd.com/) cluster whose GPU nodes have [enroot](https://github.com/NVIDIA/enroot) and the [pyxis](https://github.com/NVIDIA/pyxis) plugin, which NeMo RL's launcher uses to start containers with `srun`, and Slurm's PMIx support, because the launcher starts its steps with `--mpi=pmix`
+- A partition whose nodes have at least 3 NVIDIA H100 or H200 GPUs and NVIDIA driver 580 or later. The launcher allocates whole nodes.
+- A shared filesystem, mounted at the same path on the login node and the GPU nodes, with room for the image file plus about 100 GB for the model, the dataset, and caches
+- Access from the GPU nodes to Hugging Face and to your container registry
+- A container registry that the GPU nodes can pull from, and [Docker Buildx](https://docs.docker.com/build/install-buildx/) if you build the NeMo RL image yourself
+
+You don't need Kubernetes or a separate Dynamo installation. NeMo RL starts Dynamo from the Python packages in its own image.
+
+## Choose a Working Directory
+
+Run the commands on these pages from a login node. Pick a directory on the shared filesystem for the image file, NeMo RL's launcher, the model and dataset, and each job's logs, and set the Slurm account and partition to run in:
+
+```bash
+export WORKDIR=<shared-filesystem-path>/nemo-rl-dynamo
+export ACCOUNT=<account>
+export PARTITION=<partition>
+mkdir -p "$WORKDIR"
+cd "$WORKDIR"
+```
+
+The containers mount `WORKDIR` at the same path, so the paths on these pages are the same inside and outside a container.
+
+## Build the NeMo RL Image
+
+The training job runs in a NeMo RL image that supports the `dynamo: true` setting. Set `IMAGE` to the image's name in a registry that your GPU nodes can pull from:
+
+```bash
+export IMAGE=<registry>/nemo-rl:d51b2842-dynamo
+```
+
+If that image exists already, for example because you built it for the [Kubernetes](../kubernetes/installation.mdx) or [single-machine](../single-machine/installation.mdx) tutorial, skip to [Import the Image](#import-the-image). Otherwise, build and push it from a machine with Docker:
+
+<Markdown src="../_snippets/build-image.mdx" />
+
+## Import the Image
+
+pyxis starts containers from images in enroot's format, a single SquashFS file. Importing the image once into `WORKDIR` saves every job from pulling the 17 GB image again. If the file exists already, skip this step.
+
+Import the image on a GPU node, which has enroot:
+
+```bash
+export CONTAINER="$WORKDIR/nemo-rl-d51b2842-dynamo.sqsh"
+srun --account="$ACCOUNT" --partition="$PARTITION" --nodes=1 --ntasks=1 --cpus-per-task=16 --time=1:00:00 \
+  enroot import --output "$CONTAINER" "docker://${IMAGE/\//#}"
+```
+
+`${IMAGE/\//#}` replaces the first `/` in `IMAGE` with `#`, because an enroot image address separates the registry from the image name with `#`, as in `docker://<registry>#nemo-rl:d51b2842-dynamo`. For a private registry, add its credentials to enroot's credentials file, `~/.config/enroot/.credentials`, as `machine <registry> login <user> password <token>`. If your partition requires every job to request a GPU, add `--gres=gpu:1` to this command and to the download in [Download the Model and Dataset](#download-the-model-and-dataset).
+
+## Get NeMo RL's Launcher
+
+NeMo RL's Slurm launcher, `ray.sub`, is a batch script. It starts a Ray cluster in containers on the job's nodes, runs the training command on the first node, and stops Ray when the command exits. Download it from the NeMo RL commit that the image was built from:
+
+```bash
+curl -fsSLo "$WORKDIR/ray.sub" \
+  https://raw.githubusercontent.com/NVIDIA-NeMo/RL/d51b2842e87403b4d1fbd008d28cd52694ced487/ray.sub
+```
+
+## Download the Model and Dataset
+
+The training job reads Qwen2.5-1.5B and the prepared OpenMathInstruct-2 dataset from the Hugging Face cache in `WORKDIR`, `$WORKDIR/hf-home`. If the cache has them already, for example from an earlier run, set `HF_HOME` as the first line below shows and skip to [Next Steps](#next-steps). Otherwise, download them in the NeMo RL container on a GPU node:
+
+<Accordion title="Download the model and dataset" defaultOpen={true}>
+
+Run NeMo RL's Python in the image that you imported. It fills the Hugging Face cache in `HF_HOME`:
+
+1. Downloads `Qwen/Qwen2.5-1.5B`.
+2. Loads the `train_1M` split of `nvidia/OpenMathInstruct-2` with NeMo RL's own dataset class, which also splits off 5% of the problems, as the training job does. The training job then finds the prepared dataset in the cache instead of preparing it while it holds its GPUs.
+
+```bash
+export HF_HOME="$WORKDIR/hf-home"
+srun --account="$ACCOUNT" --partition="$PARTITION" --nodes=1 --ntasks=1 --cpus-per-task=8 --mem=64G --time=1:30:00 \
+  --container-image="$CONTAINER" --container-mounts="$WORKDIR:$WORKDIR" --no-container-mount-home \
+  /opt/nemo_rl_venv/bin/python -c '
+from huggingface_hub import snapshot_download
+from nemo_rl.data.datasets.response_datasets.openmathinstruct2 import OpenMathInstruct2Dataset
+
+snapshot_download("Qwen/Qwen2.5-1.5B")
+data = OpenMathInstruct2Dataset(split="train_1M", split_validation_size=0.05, seed=42)
+print(f"OpenMathInstruct-2: {len(data.dataset):,} training and {len(data.val_dataset):,} held-out problems")
+'
+```
+
+`srun` passes your environment, including `HF_HOME`, into the container. The download needs no GPU. The model downloads in about a minute. The dataset takes about 10 minutes, because `datasets` downloads and prepares all four splits of OpenMathInstruct-2, about 38 GB, to load one. The command ends by printing the number of problems in the training split and in the 5% split off from it:
+
+```text
+OpenMathInstruct-2: 950,000 training and 50,000 held-out problems
+```
+
+</Accordion>
+
+## Included in the Image
+
+<Markdown src="../_snippets/image-contents.mdx" />
+
+`ray.sub` starts Ray from the image's own Ray installation, so you don't need Ray on the login node.
+
+## Hugging Face Access
+
+The download fetches the public `Qwen/Qwen2.5-1.5B` model and `nvidia/OpenMathInstruct-2` dataset, so it needs no token. For a gated model, `export HF_TOKEN=<token>` before you run the download and before you submit the training job. `srun` and `ray.sub` pass it into the containers.
+
+## Next Steps
+
+[Train with NeMo RL on Slurm](train.mdx) to run GRPO with rollouts served by Dynamo.

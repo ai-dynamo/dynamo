@@ -155,6 +155,116 @@ Markdown for the second panel.
 </SharingMethodPicker>
 ```
 
+### SlimeRLLoop
+
+On the Slime Integration overview only. It takes no props and renders its own
+styles from `SlimeRLLoopStyles.tsx`. It lists the integration's parts, then
+steps from the two-box RL loop to Slime with Dynamo, using the layout that
+`SlimeIntegrationMap` uses for the tutorial.
+
+```mdx
+import { SlimeRLLoop } from "@/components/SlimeRLLoop";
+
+<SlimeRLLoop />
+```
+
+### SlimeClusterMap
+
+On the Slime Integration overview only. It takes no props and renders its own
+styles from `SlimeClusterMapStyles.tsx`. It is the overview's system diagram,
+laid out like the system-design diagram from the Slime docs review: the two
+operators on top, KubeRay's Ray cluster on the left, Dynamo's inference Pods
+on the right, and the shared volume below, each box colored by its owner,
+with the rollout, engine-control, and weight paths drawn between them. Two
+buttons, DynamoGraphDeployment and RayJob, each blur the parts that object
+doesn't involve and play what happens after you apply it, step by step, with
+packets moving along the arrows and Pods appearing when their step creates
+them. Its Pods and paths follow the Slime tutorial pages.
+
+```mdx
+import { SlimeClusterMap } from "@/components/SlimeClusterMap";
+
+<SlimeClusterMap />
+```
+
+### SlimeIntegrationMap
+
+On the Slime Integration overview only. It takes no props and renders its own
+styles from `SlimeIntegrationMapStyles.tsx`. Its numbers follow the Slime
+tutorial pages, so update the component when the tutorial's run changes. It
+shows KV-aware routing, which the tutorial's DynamoGraphDeployment doesn't turn
+on, so the page says so next to it.
+
+```mdx
+import { SlimeIntegrationMap } from "@/components/SlimeIntegrationMap";
+
+<SlimeIntegrationMap />
+```
+
+### SlimeRoutingChart
+
+On the Slime Serve Inference page only, under Routing. It takes no props and
+renders its own styles from `SlimeRoutingChartStyles.tsx`. Two column charts
+compare KV-aware routing with round-robin over the 10 steps of two runs of
+Slime's ReTool example: the prompt tokens that the engines computed, and each
+rollout's time. Hovering or focusing a step shows both values, and a
+collapsed table lists every value. The page's `<llms-only>` table repeats the
+numbers, so change both together.
+
+```mdx
+import { SlimeRoutingChart } from "@/components/SlimeRoutingChart";
+
+<SlimeRoutingChart />
+```
+
+### NemoRLLoop
+
+On the NeMo RL Integration overview only. It takes no props and renders its own
+styles from `NemoRLLoopStyles.tsx`. It lists the integration's parts, then steps
+from the two-box RL loop to NeMo RL with `policy.generation.dynamo: true`. The
+last step switches between NeMo RL alone and NeMo RL with Dynamo and lists what
+changes. It names no platform. Its numbers follow the NeMo RL tutorial pages.
+
+```mdx
+import { NemoRLLoop } from "@/components/NemoRLLoop";
+
+<NemoRLLoop />
+```
+
+### NemoRLPlatformMap
+
+On the NeMo RL Integration overview only. It takes no props and renders its own
+styles from `NemoRLPlatformMapStyles.tsx`. It draws the Ray cluster that the
+tutorial's training job runs, in `NemoRLRound`'s arrangement, and a platform
+toggle redraws what surrounds it on Kubernetes, on Slurm, and on one machine:
+what you run, what starts the cluster, where the files live, and where the log
+goes. Play walks through that platform's launch steps. Its facts follow the
+NeMo RL tutorial pages, so update the component when they change.
+
+```mdx
+import { NemoRLPlatformMap } from "@/components/NemoRLPlatformMap";
+
+<NemoRLPlatformMap />
+```
+
+### NemoRLRound
+
+On the NeMo RL Integration overview only. It takes no props and renders its own
+styles from `NemoRLRoundStyles.tsx`. Owner cards for Dynamo, NeMo RL, and Ray sit
+above a diagram of the Ray cluster, and Play animates one GRPO step of the
+tutorial's run: rollouts through the Dynamo frontend's KV router to two vLLM
+engines, scoring, training while the engines generate the next batch, and the
+NCCL weight sync that empties the engines' KV caches. A counter steps through the
+run's 25 steps with each step's real mean reward. It names no platform. Its
+numbers follow the NeMo RL tutorial pages, so update the component when the
+tutorial's run changes.
+
+```mdx
+import { NemoRLRound } from "@/components/NemoRLRound";
+
+<NemoRLRound />
+```
+
 ## Generated Modules
 
 `nightly-selector-data.generated.ts` is gitignored and rebuilt by the docs

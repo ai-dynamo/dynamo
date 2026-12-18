@@ -1,0 +1,55 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+subtitle: Build the NeMo RL image; shared by the NeMo RL Kubernetes, Slurm, and single-machine pages
+---
+
+<Accordion title="Build and push the NeMo RL image">
+
+<Note>
+NeMo RL's release images, up to v0.8.0, predate the `dynamo: true` setting, and its nightly images aren't public. These steps build an image from the NeMo RL commit that these pages were validated with. Once a NeMo RL release image supports `dynamo: true`, you can use it instead and skip this build.
+</Note>
+
+<Steps>
+  <Step title="Clone NeMo RL">
+
+Clone NeMo RL with its submodules, check out the commit, and update the submodules to match it:
+
+```bash
+git clone --recursive https://github.com/NVIDIA-NeMo/RL.git nemo-rl
+cd nemo-rl
+git checkout d51b2842e87403b4d1fbd008d28cd52694ced487
+git submodule update --init --recursive
+```
+
+  </Step>
+  <Step title="Build and push the image">
+
+Build the image from the `nemo-rl` directory and push it as `IMAGE`. The command is the one that NeMo RL's CI uses, with build arguments that leave out what the tutorial doesn't need:
+
+```bash
+docker buildx build --platform linux/amd64 \
+  --file docker/Dockerfile --target release --build-context nemo-rl=. \
+  --build-arg BUILD_DYNAMO=1 \
+  --build-arg SKIP_SGLANG_BUILD=1 \
+  --build-arg SKIP_TRTLLM_BUILD=1 \
+  --build-arg STRIP_UV_CACHE=1 \
+  --build-arg NVTE_CUDA_ARCHS=90 \
+  --build-arg MAX_JOBS=4 \
+  --build-arg CUSTOM_SETUP_FNAME= \
+  --tag "$IMAGE" --push .
+```
+
+- `BUILD_DYNAMO=1` adds the `etcd` and `nats-server` binaries that NeMo RL starts, in `/opt/dynamo/bin`. Dynamo itself, `ai-dynamo` 1.5.1, is one of NeMo RL's vLLM dependencies, so the image has it either way.
+- `SKIP_SGLANG_BUILD=1` and `SKIP_TRTLLM_BUILD=1` leave out the SGLang and TensorRT-LLM environments.
+- `STRIP_UV_CACHE=1` leaves out uv's package cache, so run NeMo RL with the image's Python, `/opt/nemo_rl_venv/bin/python`, instead of `uv run`, as these pages do.
+- `NVTE_CUDA_ARCHS=90` builds Transformer Engine's PyTorch extension for Hopper GPUs only. The default, `90;100`, also builds it for Blackwell GPUs.
+- `MAX_JOBS=4` limits the number of parallel compile jobs, as NeMo RL's CI does.
+- `CUSTOM_SETUP_FNAME=` skips the Apptainer installation that the image includes by default.
+
+The build compiles CUDA extensions from source, such as DeepEP, FlashMLA, and flash-attn, which NeMo RL's CI restores from a cache image instead. On a builder with 64 CPUs and 384 GiB of memory, the build took 1 hour 38 minutes, 23 minutes of them to export and push the image. The image is 17 GB compressed.
+
+  </Step>
+</Steps>
+
+</Accordion>
