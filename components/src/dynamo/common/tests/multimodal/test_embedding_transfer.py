@@ -531,9 +531,13 @@ class _FakeNixlAgent:
         self,
         terminal_state: str = "DONE",
         fail_transfer_on_call: int | None = None,
+        check_state_by_handle: dict[str, str] | None = None,
+        fail_release_counts: dict[str, int] | None = None,
     ):
         self.terminal_state = terminal_state
         self.fail_transfer_on_call = fail_transfer_on_call
+        self.check_state_by_handle = check_state_by_handle or {}
+        self.fail_release_counts = fail_release_counts or {}
         self.fail_get_xfer_descs = False
         self.next_reg_id = 1
         self.next_handle_id = 1
@@ -586,9 +590,13 @@ class _FakeNixlAgent:
             raise RuntimeError("mock transfer submission failure")
 
     def check_xfer_state(self, xfer_handle):
-        return self.terminal_state
+        return self.check_state_by_handle.get(xfer_handle, self.terminal_state)
 
     def release_xfer_handle(self, xfer_handle):
+        remaining = self.fail_release_counts.get(xfer_handle, 0)
+        if remaining > 0:
+            self.fail_release_counts[xfer_handle] = remaining - 1
+            raise RuntimeError("mock release_xfer_handle refused")
         self.released_handles.append(xfer_handle)
 
 
@@ -714,6 +722,51 @@ class TestNixlWriteSenderHandleAndRegistrationCleanup:
             assert list(sender.transfer_tracker.keys()) == [
                 _decode_tensor_id(req_active)
             ]
+        finally:
+            sender._state_update_task.cancel()
+            await asyncio.gather(sender._state_update_task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.gpu_0
+    async def test_transfer_submission_error_keeps_buffer_alive_until_release_succeeds(
+        self, monkeypatch
+    ):
+        agent = _FakeNixlAgent(
+            terminal_state="DONE",
+            fail_transfer_on_call=1,
+            fail_release_counts={"handle-1": 1},
+            check_state_by_handle={"handle-1": "PROC", "handle-2": "DONE"},
+        )
+        sender = self._create_sender(monkeypatch, agent)
+        try:
+            tensor_0 = torch.ones((2, 4), dtype=torch.float32)
+            tensor_1 = torch.full((2, 4), 2.0, dtype=torch.float32)
+            req_0, fut_0 = await sender.send_embeddings(tensor_0, stage_embeddings=True)
+            req_1, fut_1 = await sender.send_embeddings(tensor_1, stage_embeddings=True)
+            tensor_id_0 = _decode_tensor_id(req_0)
+            tensor_id_1 = _decode_tensor_id(req_1)
+
+            agent.pending_notifs = {
+                "receiver-1": [
+                    _encode_handshake(tensor_id_0, tensor_0.nbytes, 1),
+                    _encode_handshake(tensor_id_1, tensor_1.nbytes, 2),
+                ]
+            }
+
+            await asyncio.wait_for(fut_1, timeout=2.0)
+
+            assert not fut_0.done()
+            assert "reg-1" not in agent.deregistered
+            assert tensor_id_0 in sender.transfer_tracker
+            assert agent.released_handles == ["handle-2"]
+
+            agent.check_state_by_handle["handle-1"] = "DONE"
+            await asyncio.wait_for(fut_0, timeout=2.0)
+
+            assert set(agent.released_handles) == {"handle-1", "handle-2"}
+            assert set(agent.deregistered) == {"reg-1", "reg-2"}
+            assert sender.registered_descs == {}
+            assert sender.transfer_tracker == {}
         finally:
             sender._state_update_task.cancel()
             await asyncio.gather(sender._state_update_task, return_exceptions=True)

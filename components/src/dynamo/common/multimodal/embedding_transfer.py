@@ -36,6 +36,21 @@ def _load_nixl_api():
     return nixl_agent, nixl_agent_config
 
 
+def _load_nixl_error_types() -> tuple[type[Exception], ...]:
+    error_types: list[type[Exception]] = [RuntimeError, ValueError]
+    try:
+        from nixl import _bindings as nixl_bindings
+    except ImportError:
+        return tuple(error_types)
+
+    for attr_name in dir(nixl_bindings):
+        if attr_name.startswith("nixl") and attr_name.endswith("Error"):
+            attr = getattr(nixl_bindings, attr_name)
+            if isinstance(attr, type) and issubclass(attr, Exception):
+                error_types.append(attr)
+    return tuple(error_types)
+
+
 def _load_nixl_connect():
     try:
         import dynamo.nixl_connect as nixl_connect
@@ -406,6 +421,7 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
         self.nixl_agent = nixl_agent(
             self.sender_id, nixl_agent_config(num_threads=8, capture_telemetry=True)
         )
+        self._nixl_error_types = _load_nixl_error_types()
         self.remote_agents = {}
         self.agent_metadata = self.nixl_agent.get_agent_metadata()
         self.agent_metadata_b64 = base64.b64encode(self.agent_metadata).decode("utf-8")
@@ -486,12 +502,22 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
                             done_signal,
                         )
                         self.nixl_agent.transfer(xfer_handle, done_signal)
-                    except Exception as e:
+                    except self._nixl_error_types as e:
                         logger.error(
-                            f"Failed to initiate WRITE transfer for tensor_id {tensor_id}: {e}"
+                            "Failed to initiate WRITE transfer for tensor_id %s: %s",
+                            tensor_id,
+                            e,
                         )
-                        if xfer_handle is not None:
-                            self._release_xfer_handle(xfer_handle)
+                        if xfer_handle is not None and not self._release_xfer_handle(
+                            xfer_handle
+                        ):
+                            # NIXL may still have the handle active if release was refused;
+                            # keep staged memory, registration, and future alive until poll/release succeeds.
+                            inflight_transfers[tensor_id] = [
+                                xfer_handle,
+                                time.perf_counter(),
+                            ]
+                            continue
                         self._complete_transfer(tensor_id)
                         try:
                             scheduled_transfer_task = self.transfer_queue.get_nowait()
@@ -531,7 +557,8 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
                     # NOTE future is set with result None in "ERR" and "DONE", so the sender will not
                     # be able to distinguish failure with success, we can consider
                     # adding more explicit failure signal in the future if needed.
-                    self._release_xfer_handle(xfer_handle)
+                    if not self._release_xfer_handle(xfer_handle):
+                        continue
                     self._complete_transfer(tensor_id)
                     inflight_transfers.pop(tensor_id)
                     try:
@@ -585,11 +612,13 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
                 )
         return write_requests
 
-    def _release_xfer_handle(self, xfer_handle: Any) -> None:
+    def _release_xfer_handle(self, xfer_handle: Any) -> bool:
         try:
             self.nixl_agent.release_xfer_handle(xfer_handle)
-        except Exception as e:
-            logger.warning(f"Failed to release NIXL xfer handle: {e}")
+            return True
+        except self._nixl_error_types as e:
+            logger.warning("Failed to release NIXL xfer handle: %s", e)
+            return False
 
     def _complete_transfer(self, tensor_id):
         transfer_info = self.transfer_tracker.pop(tensor_id, None)
