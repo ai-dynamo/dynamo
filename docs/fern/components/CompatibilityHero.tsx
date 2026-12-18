@@ -11,6 +11,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 
+import { hasBackendCompatibility } from "./compatibility";
 import {
   RELEASES,
   MAIN_TOT,
@@ -23,7 +24,7 @@ import {
 
 const VERSION_PARAM = "compat-version";
 const MAIN_VALUE = "main";
-const BACKEND_RELEASES = RELEASES.filter((release) => !release.partial);
+const BACKEND_RELEASES = RELEASES.filter(hasBackendCompatibility);
 
 const HERO_CSS = `
 .dynref-hero-header {

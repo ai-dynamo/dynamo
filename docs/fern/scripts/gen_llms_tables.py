@@ -1014,6 +1014,13 @@ def render_releases_data(data: dict) -> str:
     for rel in data["RELEASES"]:
         pins = rel.get("pins") or {}
         link = release_link(rel)
+        # Keep MDX links in the reader's docs version. JSON and Atom need
+        # absolute URLs because they are consumed outside the site.
+        if notes := re.fullmatch(
+            r"/dynamo/dev/reference/releases/(v\d+-\d+-\d+)(#.*)?",
+            rel.get("notesHref") or "",
+        ):
+            link = f"releases/dynamo-{notes[1]}.mdx{notes[2] or ''}"
         rel_rows.append(
             [
                 rel["version"],

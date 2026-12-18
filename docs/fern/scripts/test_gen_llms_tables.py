@@ -192,6 +192,19 @@ class TestPostTrainInheritance:
 
 
 class TestAgainstRealData:
+    def test_release_notes_are_relative_only_in_mdx(self) -> None:
+        real = gen.parse_data_module(gen.DATA_TS)
+        page = gen.render_releases_data(real)
+        assert "[release notes](releases/dynamo-v1-7-0.mdx#v171post1)" in page
+        assert "[release notes](releases/dynamo-v1-7-0.mdx)" in page
+        assert (
+            "[release notes](https://github.com/ai-dynamo/dynamo/releases/tag/v1.1.0-dev.2)"
+            in page
+        )
+        url = "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-7-0#v171post1"
+        assert url in gen.build_json(real)
+        assert url in gen.build_atom(real)
+
     def test_renders_from_the_checked_in_module(self):
         real = gen.parse_data_module(gen.DATA_TS)
         table = gen.driver_floor_table(real)
