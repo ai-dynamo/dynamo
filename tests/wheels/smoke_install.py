@@ -389,8 +389,8 @@ assert metadata.version("ai-dynamo") == metadata.version("ai-dynamo-runtime")
 
 
 def run_ais_core_import_smoke(venv_python: Path) -> None:
-    # AISim fetches its operation-latency tables on first use; the smoke below
-    # runs offline.
+    # Cache the operation tables and the model configuration before going offline.
+    model_id = "Qwen/Qwen3-32B"
     run(
         [
             str(venv_python),
@@ -399,10 +399,25 @@ def run_ais_core_import_smoke(venv_python: Path) -> None:
             "default_systems_path()",
         ]
     )
+    run(
+        [
+            str(venv_python),
+            "-m",
+            "aisim",
+            "data",
+            "fetch",
+            "--category",
+            "model-config",
+            "--model",
+            model_id,
+        ]
+    )
     code = r"""
 import os
+import sys
 from importlib.resources import files
 
+os.environ["AISIM_DATA_OFFLINE"] = "1"
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
@@ -419,12 +434,12 @@ from dynamo.common.forward_pass_metrics import (
 assert aisim_core and compile_engine and estimate_num_gpu_blocks
 
 package_root = files("aisim_core")
-assert (package_root / "model_configs/Qwen--Qwen3-32B_config.json").is_file()
+assert (package_root / "data/hf_model_manifest.json").is_file()
 assert (package_root / "systems/h200_sxm.yaml").is_file()
 
 model = RustForwardPassPerfModel.best_available(
     {
-        "model": "Qwen/Qwen3-32B",
+        "model": sys.argv[1],
         "system": "h200_sxm",
         "backend": "vllm",
         "worker_type": "aggregated",
@@ -451,7 +466,7 @@ assert diagnostics["source"] == "aic"
 assert diagnostics["readiness"] == "ready"
 assert diagnostics["last_warning"] is None
 """
-    run([str(venv_python), "-c", code])
+    run([str(venv_python), "-c", code, model_id])
 
 
 def install_core(wheelhouse: Path, python_spec: str) -> None:
