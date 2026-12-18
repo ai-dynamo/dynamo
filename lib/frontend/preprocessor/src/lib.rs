@@ -6732,13 +6732,13 @@ impl OpenAIPreprocessor {
                         let chunk_tokens = backend_output.token_ids.len();
                         self.cumulative_output_tokens += chunk_tokens;
 
-                        if self.trace_tokens_enabled {
-                            if let (Some(usage), Some(tracker)) = (
+                        if self.trace_tokens_enabled
+                            && let (Some(usage), Some(tracker)) = (
                                 backend_output.completion_usage.as_ref(),
                                 self.detokenize_metrics.tracker(),
-                            ) {
-                                tracker.record_worker_prompt_tokens(usage.prompt_tokens as usize);
-                            }
+                            )
+                        {
+                            tracker.record_worker_prompt_tokens(usage.prompt_tokens as usize);
                         }
 
                         let isl = backend_output
