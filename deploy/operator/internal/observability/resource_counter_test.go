@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -75,4 +76,98 @@ func TestDeploymentResourceCountersListV1Beta1(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCountResourcesByStateDeletesSeriesThatAreGone(t *testing.T) {
+	tests := []struct {
+		name  string
+		ticks [][]v1beta1.DynamoGraphDeployment
+		want  map[string]float64
+	}{
+		{
+			name: "a state change moves the count to the new status",
+			ticks: [][]v1beta1.DynamoGraphDeployment{
+				{newDGD("a", "ns-a", v1beta1.DGDStatePending)},
+				{newDGD("a", "ns-a", v1beta1.DGDStateSuccessful)},
+			},
+			want: map[string]float64{"ns-a/successful": 1},
+		},
+		{
+			name: "deleting the last resource of a namespace removes its series",
+			ticks: [][]v1beta1.DynamoGraphDeployment{
+				{newDGD("a", "ns-a", v1beta1.DGDStatePending), newDGD("b", "ns-b", v1beta1.DGDStateSuccessful)},
+				{newDGD("b", "ns-b", v1beta1.DGDStateSuccessful)},
+			},
+			want: map[string]float64{"ns-b/successful": 1},
+		},
+		{
+			name: "a status that still has resources keeps its count",
+			ticks: [][]v1beta1.DynamoGraphDeployment{
+				{newDGD("a", "ns-a", v1beta1.DGDStatePending), newDGD("b", "ns-a", v1beta1.DGDStatePending)},
+				{newDGD("a", "ns-a", v1beta1.DGDStatePending), newDGD("b", "ns-a", v1beta1.DGDStateSuccessful)},
+			},
+			want: map[string]float64{"ns-a/pending": 1, "ns-a/successful": 1},
+		},
+		{
+			name: "deleting every resource removes every series",
+			ticks: [][]v1beta1.DynamoGraphDeployment{
+				{newDGD("a", "ns-a", v1beta1.DGDStatePending)},
+				{},
+			},
+			want: map[string]float64{},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			resourceType := "test-" + t.Name()
+
+			t.Log("count the resources on each tick")
+			for _, items := range test.ticks {
+				countResourcesByState(
+					items,
+					nil,
+					resourceType,
+					func(d *v1beta1.DynamoGraphDeployment) *v1beta1.DynamoGraphDeployment { return d },
+				)
+			}
+
+			t.Log("only the resources of the last tick are exported")
+			if got := resourceSeries(t, resourceType); !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("series = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+func newDGD(name, namespace string, state v1beta1.DGDState) v1beta1.DynamoGraphDeployment {
+	dgd := v1beta1.DynamoGraphDeployment{Name: name, Namespace: namespace}
+	dgd.SetState(state)
+	return dgd
+}
+
+// resourceSeries returns the exported resources_total series of resourceType, keyed by namespace/status.
+func resourceSeries(t *testing.T, resourceType string) map[string]float64 {
+	t.Helper()
+
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(resourcesTotal)
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+
+	series := map[string]float64{}
+	for _, family := range families {
+		for _, metric := range family.GetMetric() {
+			labels := map[string]string{}
+			for _, label := range metric.GetLabel() {
+				labels[label.GetName()] = label.GetValue()
+			}
+			if labels["resource_type"] == resourceType {
+				series[labels["namespace"]+"/"+labels["status"]] = metric.GetGauge().GetValue()
+			}
+		}
+	}
+	return series
 }
