@@ -23,7 +23,11 @@ rattle_exports(
 
 cc_binary(
     name = "image",
-    linkopts = ["-Wl,-soname,librattle_kv_indexer.so"],
+    # A Rattle library's shared object must stay loaded.
+    linkopts = [
+        "-Wl,-soname,librattle_kv_indexer.so",
+        "-Wl,-z,nodelete",
+    ],
     linkshared = True,
     tags = ["manual"],
     deps = [":exports"],

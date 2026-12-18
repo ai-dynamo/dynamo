@@ -57,6 +57,17 @@ impl Default for PrefillLoadSnapshot {
 impl PrefillLoadSnapshot {
     /// A `now` earlier than credit settlement can read above the booked total.
     pub(super) fn active_tokens_at(&self, now: Instant) -> usize {
+        #[cfg(feature = "rattle")]
+        let tokens = self.rattle_active_tokens_at(now);
+        #[cfg(not(feature = "rattle"))]
+        let tokens = self.rust_active_tokens_at(now);
+        tokens
+    }
+
+    /// `active_tokens_at` in Rust. With the `rattle` feature, the tests check the Rattle rule
+    /// against it.
+    #[cfg_attr(feature = "rattle", allow(dead_code))]
+    fn rust_active_tokens_at(&self, now: Instant) -> usize {
         let Some(anchored_prefill) = self.anchored_prefill else {
             return 0;
         };
@@ -96,6 +107,59 @@ impl PrefillLoadSnapshot {
             .checked_sub(anchored_full)
             .expect("prefill_full_tokens_sum smaller than anchored load")
             + anchored_remaining
+    }
+}
+
+#[cfg(feature = "rattle")]
+mod rattle {
+    /// Mirrors `Prefill` in `lib/router/rattle/slot_limits`.
+    #[repr(C)]
+    pub(super) struct Prefill {
+        pub full_tokens: u64,
+        pub has_anchor: bool,
+        pub anchor_tokens: u64,
+        pub has_duration: bool,
+        pub duration_secs: u64,
+        pub duration_subsec_nanos: u32,
+        pub elapsed_secs: u64,
+        pub elapsed_subsec_nanos: u32,
+        pub all_modeled: bool,
+    }
+
+    unsafe extern "C" {
+        fn rattle_active_prefill_tokens(prefill: &Prefill) -> u64;
+    }
+
+    pub(super) fn active_prefill_tokens(prefill: &Prefill) -> u64 {
+        // SAFETY: the function reads its argument and nothing else.
+        unsafe { rattle_active_prefill_tokens(prefill) }
+    }
+}
+
+#[cfg(feature = "rattle")]
+impl PrefillLoadSnapshot {
+    /// `active_tokens_at`, computed by the Rattle slot limits.
+    fn rattle_active_tokens_at(&self, now: Instant) -> usize {
+        let anchor = self.anchored_prefill;
+        let duration = anchor
+            .and_then(|anchor| anchor.expected_prefill_duration)
+            .unwrap_or_default();
+        let elapsed = anchor
+            .map(|anchor| now.saturating_duration_since(anchor.anchored_since))
+            .unwrap_or_default();
+        let prefill = rattle::Prefill {
+            full_tokens: self.prefill_full_tokens_sum as u64,
+            has_anchor: anchor.is_some(),
+            anchor_tokens: anchor
+                .map_or(0, |anchor| anchor.initial_effective_prefill_tokens as u64),
+            has_duration: anchor.is_some_and(|anchor| anchor.expected_prefill_duration.is_some()),
+            duration_secs: duration.as_secs(),
+            duration_subsec_nanos: duration.subsec_nanos(),
+            elapsed_secs: elapsed.as_secs(),
+            elapsed_subsec_nanos: elapsed.subsec_nanos(),
+            all_modeled: self.all_prefills_modeled,
+        };
+        usize::try_from(rattle::active_prefill_tokens(&prefill)).unwrap_or(usize::MAX)
     }
 }
 
@@ -429,6 +493,56 @@ mod tests {
             initial_effective_prefill_tokens: tokens,
             expected_prefill_duration: None,
         }
+    }
+
+    #[cfg(feature = "rattle")]
+    #[test]
+    fn rattle_decay_matches_the_rust_decay() {
+        let epoch = Instant::now();
+        let durations = [
+            None,
+            Some(Duration::ZERO),
+            Some(Duration::from_nanos(1)),
+            Some(Duration::from_millis(7)),
+            Some(Duration::from_secs(3)),
+            Some(Duration::new(10, 333_333_333)),
+            Some(Duration::MAX),
+        ];
+        let elapsed = [
+            Duration::ZERO,
+            Duration::from_nanos(1),
+            Duration::from_millis(5),
+            Duration::from_secs(1),
+            Duration::new(10, 333_333_332),
+            Duration::from_secs(1 << 40),
+        ];
+        for anchor_tokens in [0, 1, 7, 100, 4096, usize::MAX / 2] {
+            for extra in [0, 1, 60, 1 << 20] {
+                for expected_prefill_duration in durations {
+                    for all_prefills_modeled in [true, false] {
+                        for since in elapsed {
+                            let snapshot = PrefillLoadSnapshot {
+                                prefill_full_tokens_sum: anchor_tokens + extra,
+                                anchored_prefill: Some(AnchoredPrefillSnapshot {
+                                    initial_effective_prefill_tokens: anchor_tokens,
+                                    expected_prefill_duration,
+                                    anchored_since: epoch,
+                                }),
+                                all_prefills_modeled,
+                            };
+                            let now = epoch + since;
+                            assert_eq!(
+                                snapshot.rattle_active_tokens_at(now),
+                                snapshot.rust_active_tokens_at(now),
+                                "{snapshot:?} after {since:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let idle = PrefillLoadSnapshot::default();
+        assert_eq!(idle.rattle_active_tokens_at(epoch), 0);
     }
 
     #[test]

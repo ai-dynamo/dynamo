@@ -7,7 +7,7 @@
 //! slices: each call returns how many items there are, and fills as many as fit.
 
 use kv_indexer::{Block, Dump, EventError, Rank, Tree};
-use slot_limits::{Limits, Load};
+use slot_limits::{Limits, Load, Prefill};
 use worker_cost::{Request, Weights, Worker};
 use std::alloc::Heap;
 
@@ -249,4 +249,10 @@ pub extern "C" fn rattle_worker_cost(weights: &Weights, request: &Request, worke
 #[unsafe(no_mangle)]
 pub extern "C" fn rattle_has_room(limits: &Limits, load: &Load) -> bool {
     slot_limits::has_room(limits, load)
+}
+
+/// A rank's prefill tokens still to compute.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_active_prefill_tokens(prefill: &Prefill) -> u64 {
+    slot_limits::active_prefill_tokens(prefill)
 }
