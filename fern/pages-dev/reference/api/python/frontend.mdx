@@ -619,7 +619,7 @@ from dynamo.frontend.prepost import StreamingPostProcessor
 StreamingPostProcessor(*, tokenizer: TokenizerLike, request_for_sampling: ChatCompletionRequest, sampling_params: SamplingParams, prompt_token_ids: Sequence[int], tool_parser: ToolParser | None, reasoning_parser_class: type[ReasoningParser] | None, chat_template_kwargs: dict[str, Any], model_config: ModelConfig | None = None, response_reasoning_ended: bool | None = None, stream_response: bool = True, uses_dynamo_json_tool_call_fallback: bool = False, gemma4_parser_pair: bool = False, backend_defers_grammar: bool = False, tool_catalog_names: frozenset[str] | None = None, request_id: str | None = None) -> None
 ```
 
-[`components/src/dynamo/frontend/prepost.py#L1408`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/prepost.py#L1408)
+[`components/src/dynamo/frontend/prepost.py#L1469`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/prepost.py#L1469)
 
 **Public methods**
 
@@ -631,7 +631,7 @@ __init__(*, tokenizer: TokenizerLike, request_for_sampling: ChatCompletionReques
 
 No summary available.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/prepost.py#L1409)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/prepost.py#L1470)
 
 <h4 id="api-dynamo-frontend-prepost-streamingpostprocessor-process-output">process_output</h4>
 
@@ -641,7 +641,7 @@ process_output(output: Any) -> dict[str, Any] | None
 
 Parse one engine chunk into a response choice, or wait for buffered output.
 
-[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/prepost.py#L2155)
+[source](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/prepost.py#L2238)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-vllm-processor-vllmprocessor" title="VllmProcessor (class)">
@@ -1151,7 +1151,7 @@ is_gemma4_parser_pair(tool_parser_class: type[ToolParser] | None, reasoning_pars
 Keyed on parser identity, not model name, like is_gemma4_tool_parser in
 lib/llm/src/preprocessor.rs.
 
-[`components/src/dynamo/frontend/prepost.py#L1385`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/prepost.py#L1385)
+[`components/src/dynamo/frontend/prepost.py#L1446`](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/frontend/prepost.py#L1446)
 </Accordion>
 
 <Accordion id="api-dynamo-frontend-utils-legacy-guided-decoding" title="legacy_guided_decoding (function)">
