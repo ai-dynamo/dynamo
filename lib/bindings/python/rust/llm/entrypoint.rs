@@ -555,19 +555,19 @@ pub(crate) struct EntrypointArgs {
     direct: Option<DirectEngines>,
 }
 
-/// Engines the frontend dials directly over their native gRPC API (`--direct`).
+/// Engines the frontend dials directly over their native API (`--direct`).
 #[derive(Clone)]
 struct DirectEngines {
     /// What `--direct-backend` resolved to when the arguments were built, so an engine type
     /// that is not linked fails before any model is fetched.
     backend: plugins::EngineFactory,
-    urls: Vec<String>,
+    specs: Vec<DirectEngineSpec>,
 }
 
 impl std::fmt::Debug for DirectEngines {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DirectEngines")
-            .field("urls", &self.urls)
+            .field("specs", &self.specs)
             .finish_non_exhaustive()
     }
 }
@@ -732,6 +732,27 @@ impl EntrypointArgs {
             ));
         }
 
+        let direct = if let Some(backend) = direct_backend {
+            let factory = resolve_direct_backend(&backend).map_err(PyValueError::new_err)?;
+            let specs = direct_engine_specs(&backend, &engine_urls.unwrap_or_default())
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            if matches!(engine_type, EngineType::Dynamic) && backend == "openai" {
+                let api = frontend_api_config.get_or_insert_with(FrontendApiConfig::default);
+                if api.media_rejection().enabled() {
+                    return Err(PyValueError::new_err(
+                        "The OpenAI relay cannot enforce media rejection",
+                    ));
+                }
+                api.enable_native_websockets();
+            }
+            Some(DirectEngines {
+                backend: factory,
+                specs,
+            })
+        } else {
+            None
+        };
+
         Ok(EntrypointArgs {
             engine_type,
             model_path,
@@ -764,16 +785,7 @@ impl EntrypointArgs {
             migration_max_seq_len,
             chat_engine_factory,
             ais_perf_config,
-            direct: direct_backend
-                .map(|backend| {
-                    let backend =
-                        resolve_direct_backend(&backend).map_err(PyValueError::new_err)?;
-                    Ok::<_, PyErr>(DirectEngines {
-                        backend,
-                        urls: engine_urls.unwrap_or_default(),
-                    })
-                })
-                .transpose()?,
+            direct,
         })
     }
 }
@@ -932,7 +944,7 @@ async fn serve_direct_engines(
         namespace,
         model_path,
     };
-    let specs = direct_engine_specs(&direct.urls)?;
+    let specs = direct.specs;
     let factory = plugins::host::direct_engine_factory(direct.backend, options);
     dynamo_backend_common::direct::serve_direct_engines(drt, specs, factory).await?;
     Ok(())
@@ -978,14 +990,13 @@ fn direct_namespace(namespace: Option<&str>, namespace_prefix: Option<&str>) -> 
 /// every spelling of an address is the same engine. A malformed address fails
 /// startup.
 fn direct_engine_specs(
+    backend: &str,
     urls: &[String],
 ) -> Result<Vec<DirectEngineSpec>, dynamo_runtime::error::DynamoError> {
     urls.iter()
         .map(|url| {
-            let endpoint =
-                dynamo_backend_common::transport::GrpcEndpoint::parse(url, "--engine-url")?;
             Ok(DirectEngineSpec {
-                url: endpoint.as_str().to_string(),
+                url: dynamo_engine_plugins::direct_url(backend, url)?,
             })
         })
         .collect()
@@ -1162,15 +1173,24 @@ mod direct_engine_tests {
     #[test]
     fn spellings_of_one_address_are_one_engine_and_a_malformed_one_fails() {
         let urls = ["10.0.0.7:30001", "grpc://10.0.0.7:30001/"].map(String::from);
-        let specs = direct_engine_specs(&urls).unwrap();
+        let specs = direct_engine_specs("sglang", &urls).unwrap();
         assert_eq!(specs[0], specs[1]);
 
-        let rejected = direct_engine_specs(&["https://engine:30001".to_string()]).unwrap_err();
+        let rejected =
+            direct_engine_specs("sglang", &["https://engine:30001".to_string()]).unwrap_err();
         assert!(rejected.to_string().contains("--engine-url"), "{rejected}");
     }
 
     #[test]
+    fn openai_addresses_are_normalized_at_startup() {
+        let urls = ["https://engine", "https://engine:443/v1/"].map(String::from);
+        let specs = direct_engine_specs("openai", &urls).unwrap();
+        assert_eq!(specs[0], specs[1]);
+    }
+
+    #[test]
     fn an_unknown_direct_backend_fails_with_the_linked_engine_types() {
+        assert!(resolve_direct_backend("openai").is_ok());
         assert!(resolve_direct_backend("sglang").is_ok());
         assert!(resolve_direct_backend("policy-scheduler").is_ok());
         let Err(error) = resolve_direct_backend("toy") else {
@@ -1178,7 +1198,7 @@ mod direct_engine_tests {
         };
         assert_eq!(
             error,
-            r#"--direct-backend: unknown engine type "toy"; available: policy-scheduler, sglang"#
+            r#"--direct-backend: unknown engine type "toy"; available: openai, policy-scheduler, sglang"#
         );
     }
 
@@ -1203,10 +1223,10 @@ mod direct_engine_tests {
         let linked = linked_engine_plugins(catalog_with("toy")).unwrap();
         assert_eq!(
             linked.engine_types().collect::<Vec<_>>(),
-            ["policy-scheduler", "sglang", "toy"]
+            ["openai", "policy-scheduler", "sglang", "toy"]
         );
 
-        for shipped in ["sglang", "policy-scheduler"] {
+        for shipped in ["openai", "sglang", "policy-scheduler"] {
             let Err(err) = linked_engine_plugins(catalog_with(shipped)) else {
                 panic!("a catalog must not replace shipped engine type {shipped}");
             };
