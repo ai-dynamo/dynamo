@@ -101,7 +101,7 @@ The request plane (`DYN_REQUEST_PLANE` or `--request-plane`) carries requests to
 
 ### When the Router Builds an Index
 
-The policy's `WorkerInputs::CACHE` declaration decides whether the router builds an indexer. Setting `--router-kv-overlap-score-credit` to 0 changes scoring but does not turn indexing off.
+The policy's `WorkerInputs::CACHE` declaration decides whether the router builds an indexer. The default policy stops declaring `CACHE` when `--router-kv-overlap-score-credit` is `0`, so the router then builds no indexer for that role. The linear policy does the same unless its `parameters` set another nonzero cache weight.
 
 | Policy asks for `CACHE` | `--no-router-kv-events` | Result |
 |---|---|---|

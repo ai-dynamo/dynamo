@@ -36,7 +36,11 @@ pytestmark = [
     pytest.mark.planner,
 ]
 
-_KNOBS = {"overlap_score_credit": 0.1, "prefill_load_scale": 3.0, "temperature": 0.1}
+_KNOBS = {
+    "balance_abs_threshold": 1.0,
+    "balance_rel_threshold": 3.0,
+    "cache_threshold": 0.1,
+}
 _KNOB_CHOICES = {name: {"choices": [value]} for name, value in _KNOBS.items()}
 _AIS = {"policy": "kv_router", "prefill_load_model": {"type": "ais"}}
 # A search that can also pick round robin or no load model.

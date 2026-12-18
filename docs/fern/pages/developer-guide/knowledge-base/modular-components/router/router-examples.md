@@ -120,7 +120,7 @@ if __name__ == "__main__":
 
 | Field | Effect |
 |---|---|
-| `track_prefill_tokens` | Whether the request's prompt counts as prefill load, both when scoring workers and in the selected worker's tracked load. Set it to `False` when another worker already ran the prefill. |
+| `track_prefill_tokens` | Whether the request's prompt counts as prefill load in the selected worker's tracked load. `dynamo-linear-cost-fn` also reads it when scoring workers; the default policy does not score prefill load. Set it to `False` when another worker already ran the prefill. |
 | `assume_kv_reuse` | Whether active-block tracking counts the request's prefix blocks once when the same blocks are already active on the worker. Set it to `False` when the worker does not deduplicate those blocks, such as KV blocks transferred from a prefill worker. |
 
 For example, to select a decode worker for a request whose prompt was prefilled elsewhere:
@@ -138,7 +138,7 @@ worker_id, dp_rank, overlap = await router.best_worker(
 
 Because this call passes `request_id`, manage the request lifecycle as described in [Manual State Management](#2-manual-state-management-advanced).
 
-The default policy ignores the scoring fields `overlap_score_credit`, `prefill_load_scale`, `shared_cache_multiplier`, and `router_temperature` in `router_config_override`, so they do not change which worker it selects. Set scoring weights and temperature as default-policy parameters in the YAML file passed to `--router-policy-config`, or to `KvRouterConfig(router_policy_config=...)` from Python; see [Configure the Default Policy](configuration-and-tuning.md#configure-the-default-policy). A [custom worker-selection policy](custom-worker-selection.mdx) can read a per-request temperature through `router_temperature_override()`.
+The default policy ignores the scoring fields `overlap_score_credit`, `prefill_load_scale`, `shared_cache_multiplier`, and `router_temperature` in `router_config_override`, so they do not change which worker it selects. Set scoring weights and temperature as linear policy parameters in the YAML file passed to `--router-policy-config`, or to `KvRouterConfig(router_policy_config=...)` from Python; see [Configure the Linear Policy](configuration-and-tuning.md#configure-the-linear-policy). A [custom worker-selection policy](custom-worker-selection.mdx) can read a per-request temperature through `router_temperature_override()`.
 
 ## K8s Examples
 

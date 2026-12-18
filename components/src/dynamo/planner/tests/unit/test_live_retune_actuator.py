@@ -49,29 +49,22 @@ pytestmark = [
 
 DGD = DgdRef(name="dgd", namespace="ns", uid="dgd-uid", dynamo_namespace="dyn-ns")
 
-# KvRouterConfig defaults resolved by policy_parameters("aggregated").
+# Use distinct startup values to exercise resets.
 STARTUP = {
-    "decode_active_request_weight": 0.0,
-    "disk_cache_hit_weight": 0.25,
-    "host_cache_hit_weight": 0.75,
-    "overlap_score_credit": 1.0,
-    "overlap_score_credit_decay": 0.0,
-    "prefill_load_scale": 1.0,
-    "router_temperature": 0.0,
-    "shared_cache_multiplier": 0.0,
+    "cache_threshold": 1.0,
+    "balance_rel_threshold": 1.0,
+    "balance_abs_threshold": 0.0,
 }
 CHOSEN = {
     **STARTUP,
-    "overlap_score_credit": 0.5,
-    "prefill_load_scale": 2.0,
-    "router_temperature": 0.2,
+    "cache_threshold": 0.5,
+    "balance_rel_threshold": 2.0,
+    "balance_abs_threshold": 2.0,
 }
-# policy_parameters("decode") of the defaults: plain decode has no cache input.
+# Use a distinct decode map to catch accidental cross-role updates.
 DECODE_STARTUP = {
     **STARTUP,
-    "overlap_score_credit": 0.0,
-    "disk_cache_hit_weight": 0.0,
-    "host_cache_hit_weight": 0.0,
+    "cache_threshold": 0.0,
 }
 
 
@@ -542,9 +535,9 @@ async def test_apply_patches_only_differing_keys_with_explicit_values() -> None:
             "r1",
             0,
             {
-                "overlap_score_credit": 0.5,
-                "prefill_load_scale": 2.0,
-                "router_temperature": 0.2,
+                "cache_threshold": 0.5,
+                "balance_rel_threshold": 2.0,
+                "balance_abs_threshold": 2.0,
             },
         )
     ]
@@ -563,7 +556,7 @@ async def test_apply_patches_only_differing_keys_with_explicit_values() -> None:
 
 async def test_apply_learns_an_unknown_initial_with_a_reset_first() -> None:
     actuator, _, client, _ = make_actuator([pod("fe-0")])
-    tampered = {**STARTUP, "router_temperature": 0.9}
+    tampered = {**STARTUP, "balance_abs_threshold": 9.0}
     router = client.frontend("fe-0").add(
         FakeRouter("r1", STARTUP, revision=2, current=tampered)
     )
@@ -587,7 +580,7 @@ async def test_apply_learns_an_unknown_initial_with_a_reset_first() -> None:
 
 async def test_parity_mismatch_blocks_apply_and_never_loops() -> None:
     actuator, _, client, _ = make_actuator([pod("fe-0"), pod("fe-1", ip="10.0.0.2")])
-    odd = {**STARTUP, "overlap_score_credit_decay": 0.5}
+    odd = {**STARTUP, "cache_threshold": 0.8}
     client.frontend("fe-0").add(FakeRouter("good", STARTUP))
     client.frontend("fe-1").add(FakeRouter("odd", odd))
     initials = {"good": dict(STARTUP), "odd": dict(odd)}
@@ -599,7 +592,7 @@ async def test_parity_mismatch_blocks_apply_and_never_loops() -> None:
         assert report.parity_ok is False
         assert len(report.parity_mismatches) == 1
         assert report.parity_mismatches[0].startswith("fe-1/odd/aggregated:")
-        assert "overlap_score_credit_decay initial=0.5 startup=0.0" in (
+        assert "cache_threshold initial=0.8 startup=1.0" in (
             report.parity_mismatches[0]
         )
         assert not report.converged
@@ -617,7 +610,7 @@ async def test_disagg_needs_both_worker_types() -> None:
         mode="apply",
         desired_by_wt={
             "prefill": dict(CHOSEN),
-            "decode": {**DECODE_STARTUP, "router_temperature": 0.2},
+            "decode": {**DECODE_STARTUP, "balance_abs_threshold": 2.0},
         },
     )
     initials = {"p": dict(STARTUP), "d": dict(DECODE_STARTUP)}
@@ -628,7 +621,7 @@ async def test_disagg_needs_both_worker_types() -> None:
 
     decode = frontend.add(FakeRouter("d", DECODE_STARTUP, worker_type="decode"))
     report = await actuator.reconcile(target, initials=initials, expected_frontends=1)
-    assert decode.current == {**DECODE_STARTUP, "router_temperature": 0.2}
+    assert decode.current == {**DECODE_STARTUP, "balance_abs_threshold": 2.0}
     assert report.converged
     assert report.parity_ok is True
 
@@ -831,7 +824,7 @@ async def test_conflict_regets_and_retries_once() -> None:
 
     def someone_else_writes(op: str, pod_name: str, router_id: str) -> None:
         if client.write_failures:  # the write that answers 409
-            router.current = {**STARTUP, "router_temperature": 0.7}
+            router.current = {**STARTUP, "balance_abs_threshold": 7.0}
             router.revision += 1
 
     client.before_write = someone_else_writes
@@ -842,8 +835,8 @@ async def test_conflict_regets_and_retries_once() -> None:
 
     patches = [call for call in client.writes() if call[0] == "patch"]
     assert [call[3] for call in patches] == [0, 1]
-    # The retry diff comes from the fresh GET (temperature 0.7 -> 0.2).
-    assert patches[1][4]["router_temperature"] == 0.2
+    # The retry diff comes from the fresh GET (balance_abs_threshold 7.0 -> 2.0).
+    assert patches[1][4]["balance_abs_threshold"] == 2.0
     assert router.current == CHOSEN
     assert report.errors == {"patch:409": 1}
     assert metrics.patch_errors == ["409"]
@@ -864,7 +857,7 @@ async def test_convergence_and_presence_need_the_expected_frontends() -> None:
     assert report.parity_ok is None and client.writes() == []
 
     # Present even though the router does not match the apply target.
-    frontend.add(FakeRouter("r1", {**STARTUP, "router_temperature": 0.9}))
+    frontend.add(FakeRouter("r1", {**STARTUP, "balance_abs_threshold": 9.0}))
     report = await actuator.reconcile(OBSERVE, initials={}, expected_frontends=1)
     assert report.converged and report.routers_present is True
     report = await actuator.reconcile(OBSERVE, initials={}, expected_frontends=2)
@@ -1055,7 +1048,7 @@ async def test_client_speaks_the_router_policy_wire_format(frontend_server) -> N
     )
     assert custom.configuration is None and custom.revision == 0
 
-    patched = await client.patch(target, "6f1c", 3, {"overlap_score_credit": 0})
+    patched = await client.patch(target, "6f1c", 3, {"cache_threshold": 0})
     reset = await client.reset(target, "6f1c", 7)
     assert frontend.requests == [
         ("GET", {}),  # no ?model=
@@ -1064,20 +1057,20 @@ async def test_client_speaks_the_router_policy_wire_format(frontend_server) -> N
             {
                 "router_id": "6f1c",
                 "expected_revision": 3,
-                "parameters": {"overlap_score_credit": 0.0},
+                "parameters": {"cache_threshold": 0.0},
             },
         ),
         ("PATCH", {"router_id": "6f1c", "expected_revision": 7, "reset": True}),
     ]
     assert patched.router is not None and patched.router.revision == 4
-    assert patched.router.configuration["overlap_score_credit"] == 0.0
+    assert patched.router.configuration["cache_threshold"] == 0.0
     assert reset.status == 200 and reset.router.revision == 8
 
 
 async def test_client_errors_are_statuses(frontend_server) -> None:
     frontend, client, target = frontend_server
     frontend.patch_status = 409
-    result = await client.patch(target, "6f1c", 1, {"router_temperature": 0.1})
+    result = await client.patch(target, "6f1c", 1, {"balance_abs_threshold": 1.0})
     assert (result.status, result.router) == (409, None)
     assert result.error == "policy revision conflict: expected 1, current 2"
 

@@ -53,30 +53,30 @@ T0 = 1_800_000_000.0
 K = int(T0 // INTERVAL) - 1
 L_K = T0 + GRACE
 ROUTER = {
-    "overlap_score_credit": {"choices": [0.0, 1.0]},
-    "prefill_load_scale": 1.0,
-    "temperature": {"choices": [0.0, 0.5]},
+    "cache_threshold": {"choices": [0.0, 1.0]},
+    "balance_rel_threshold": 1.0,
+    "balance_abs_threshold": {"choices": [0.0, 5.0]},
 }
 ROUTER_DOMAIN = {
-    "overlap_score_credit": (0.0, 1.0),
-    "prefill_load_scale": (1.0,),
-    "router_temperature": (0.0, 0.5),
+    "cache_threshold": (0.0, 1.0),
+    "balance_rel_threshold": (1.0,),
+    "balance_abs_threshold": (0.0, 5.0),
 }
 SPEC = {"aggregated": 2}
 
 
-def _point(credit, temperature):
+def _point(cache_threshold, balance_abs_threshold):
     return RetuneParams(
         router={
-            "overlap_score_credit": credit,
-            "prefill_load_scale": 1.0,
-            "router_temperature": temperature,
+            "cache_threshold": cache_threshold,
+            "balance_rel_threshold": 1.0,
+            "balance_abs_threshold": balance_abs_threshold,
         }
     )
 
 
 STARTUP = _point(1.0, 0.0)
-BEST = _point(0.0, 0.5)
+BEST = _point(0.0, 5.0)
 
 
 class FakeSweeps:
@@ -162,7 +162,7 @@ def _inputs(origin_ms=0.0):
     return RetuneInputs(
         engine=RetuneEngineSpec(
             router_mode="kv_router",
-            router_config=json.loads(KvRouterConfig().to_json()),
+            router_config=json.loads(KvRouterConfig(**STARTUP.router).to_json()),
         ),
         trace_paths=("/trace/segments/dgd",),
         trace_origin_ms=origin_ms,
@@ -691,7 +691,9 @@ async def test_restore_desired_sets_the_deployed_point_but_not_startup():
         controller.close()
 
     expected = KvRouterConfig.from_json(
-        json.dumps({**json.loads(KvRouterConfig().to_json()), **BEST.router})
+        json.dumps(
+            {**json.loads(KvRouterConfig(**STARTUP.router).to_json()), **BEST.router}
+        )
     ).policy_parameters("aggregated")
     assert result.router_parameters == {"aggregated": dict(expected)}
     (request,) = sweeps.requests

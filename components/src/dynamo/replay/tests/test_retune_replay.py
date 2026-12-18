@@ -8,9 +8,9 @@
 The integration case replays a small generated ``dynamo.request.trace.v1``
 workload: a dense 20 s head (25 requests/s) and a sparse tail that keeps the
 replay ticking past the first decision. Under the startup router point
-(``router_temperature: 100``, near-random worker sampling) the head violates
-a tight TTFT SLA far more often than under greedy routing
-(``router_temperature: 0``), so the first retune sweep applies the greedy
+(``cache_threshold: 1``, load-only routing) the head violates
+a tight TTFT SLA far more often than under cache-aware routing
+(``cache_threshold: 0``), so the first retune sweep applies the cache-aware
 point and the replay router picks it up mid-run.
 """
 
@@ -56,20 +56,20 @@ _LAUNCH_S = 125.0
 _DECIDE_S = 130.0
 _HEAD_REQUESTS = 500
 _TAIL_REQUESTS = 125
-# AISimulate recommend syntax: credit and scale pinned at the router's
-# startup values, so the grid is the two temperatures.
+# AISimulate recommend syntax: balance thresholds pinned at the router's
+# startup values, so the grid is the two cache thresholds.
 _ROUTER_DOMAIN = {
-    "overlap_score_credit": 1.0,
-    "prefill_load_scale": 1.0,
-    "temperature": {"choices": [0.0, 100.0]},
+    "balance_abs_threshold": 32.0,
+    "balance_rel_threshold": 1.1,
+    "cache_threshold": {"choices": [0.0, 1.0]},
 }
 
 
-def _router_point(temperature: float) -> dict[str, float]:
+def _router_point(cache_threshold: float) -> dict[str, float]:
     return {
-        "overlap_score_credit": 1.0,
-        "prefill_load_scale": 1.0,
-        "router_temperature": temperature,
+        "balance_abs_threshold": 32.0,
+        "balance_rel_threshold": 1.1,
+        "cache_threshold": cache_threshold,
     }
 
 
@@ -83,7 +83,7 @@ def _write_trace(
     start_ms: int = _BASE_MS,
     prefix: str = "request",
 ) -> Path:
-    """Write ``count`` requests, ``gap_ms`` apart, each with a unique prompt."""
+    """Write ``count`` requests, ``gap_ms`` apart, with 16 recurring prefixes."""
 
     with path.open("w", encoding="utf-8") as sink:
         for index in range(count):
@@ -100,7 +100,9 @@ def _write_trace(
                         "trace_block_size": 64,
                         "input_length": 64 * blocks,
                         "input_sequence_hashes": [
-                            index * 1_000 + block for block in range(blocks)
+                            (index % 16 if block < blocks - 1 else index) * 1_000
+                            + block
+                            for block in range(blocks)
                         ],
                     },
                 },
@@ -189,7 +191,7 @@ def test_retune_lands_router_and_planner_changes_mid_run(tmp_path, monkeypatch):
             "interval_seconds": _INTERVAL_S,
             "grace_seconds": 1,
             "max_parallel": 2,
-            "sla_ttft_ms": 60.0,
+            "sla_ttft_ms": 45.0,
             "sla_itl_ms": 100.0,
             "router": _ROUTER_DOMAIN,
             "planner": {
@@ -203,7 +205,7 @@ def test_retune_lands_router_and_planner_changes_mid_run(tmp_path, monkeypatch):
         traces,
         trace_format="dynamo",
         router_mode="kv_router",
-        router_config=KvRouterConfig(router_temperature=100.0),
+        router_config=KvRouterConfig(cache_threshold=1.0),
         num_workers=4,
         extra_engine_args=_engine(),
         planner_config=planner_config,
@@ -215,7 +217,7 @@ def test_retune_lands_router_and_planner_changes_mid_run(tmp_path, monkeypatch):
     assert first["outcome"] == "applied", first
     assert first["launched_at_s"] == _LAUNCH_S
     assert first["decided_at_s"] == _DECIDE_S
-    assert first["previous"]["router"] == _router_point(100.0)
+    assert first["previous"]["router"] == _router_point(1.0)
     assert first["chosen"]["router"] == _router_point(0.0)
     assert first["best_score"] > first["baseline_score"]
     assert report.to_dict()["planner"]["retune_events"] == report.planner.retune_events
@@ -236,21 +238,21 @@ def test_retune_lands_router_and_planner_changes_mid_run(tmp_path, monkeypatch):
     decide_ms = _DECIDE_S * 1000.0
     for tick in ticks:
         desired = tick["runtime_decision"]["router_parameters"]
-        expected = 0.0 if tick["at_ms"] >= decide_ms else 100.0
+        expected = 0.0 if tick["at_ms"] >= decide_ms else 1.0
         assert set(desired) == {"aggregated"}
-        assert desired["aggregated"]["router_temperature"] == expected
+        assert desired["aggregated"]["cache_threshold"] == expected
     history = _router_revisions(ticks)["aggregated"]
     assert all(rev == 0 for at_ms, rev in history if at_ms <= decide_ms), history
     revisions_after = [rev for at_ms, rev in history if at_ms > decide_ms]
     assert revisions_after and set(revisions_after) == {1}, history
     later = [tick["router_policies"] for tick in ticks if tick["at_ms"] > decide_ms][0]
-    assert {policy["parameters"]["router_temperature"] for policy in later} == {0.0}
+    assert {policy["parameters"]["cache_threshold"] for policy in later} == {0.0}
 
 
 @pytest.mark.integration
 @pytest.mark.timeout(300)
 def test_retune_lands_a_scaling_policy_change_mid_run(tmp_path, monkeypatch):
-    # The router temperature wins the window; the load interval rides along.
+    # The router cache_threshold wins the window; the load interval rides along.
     # Neither grid interval is the running 5 s, so the decision changes it,
     # and the running engine re-registers its load plugin at the new one.
     traces = _write_workload(tmp_path, blocks=16, output_tokens=128)
@@ -279,7 +281,7 @@ def test_retune_lands_a_scaling_policy_change_mid_run(tmp_path, monkeypatch):
             "interval_seconds": _INTERVAL_S,
             "grace_seconds": 1,
             "max_parallel": 2,
-            "sla_ttft_ms": 60.0,
+            "sla_ttft_ms": 45.0,
             "sla_itl_ms": 100.0,
             "router": _ROUTER_DOMAIN,
             "planner": {
@@ -295,7 +297,7 @@ def test_retune_lands_a_scaling_policy_change_mid_run(tmp_path, monkeypatch):
         traces,
         trace_format="dynamo",
         router_mode="kv_router",
-        router_config=KvRouterConfig(router_temperature=100.0),
+        router_config=KvRouterConfig(cache_threshold=1.0),
         num_workers=4,
         extra_engine_args=_engine(),
         planner_config=planner_config,
@@ -320,7 +322,7 @@ def test_retune_lands_a_scaling_policy_change_mid_run(tmp_path, monkeypatch):
 @pytest.mark.integration
 @pytest.mark.timeout(120)
 def test_candidate_replays_share_common_random_numbers(tmp_path):
-    # Near-random routing (router_temperature 100) makes every placement a
+    # Load-only routing breaks ties with a
     # draw from the selector's rng; candidate replays share one canonical
     # seed, so equal decisions give equal scores.
     window = _write_trace(
@@ -328,7 +330,7 @@ def test_candidate_replays_share_common_random_numbers(tmp_path):
     )
     engine = RetuneEngineSpec(
         extra_engine_args=_engine(),
-        router_config=json.loads(KvRouterConfig(router_temperature=100.0).to_json()),
+        router_config=json.loads(KvRouterConfig(cache_threshold=1.0).to_json()),
     )
 
     def evaluate(router: dict) -> tuple[float, dict]:
@@ -340,7 +342,7 @@ def test_candidate_replays_share_common_random_numbers(tmp_path):
             {"aggregated": 4},
             None,
             None,
-            60.0,
+            45.0,
             100.0,
             8.0,
             "GoodputPerGPU",
@@ -348,10 +350,12 @@ def test_candidate_replays_share_common_random_numbers(tmp_path):
 
     baseline = evaluate({})
     assert evaluate({}) == baseline
-    # These workers take no KV fetch hints and replay has no shared cache, so
-    # this candidate changes no routing decision: it ties the baseline and is kept.
-    assert evaluate({"shared_cache_multiplier": 0.5}) == baseline
-    assert evaluate({"router_temperature": 0.0})[0] != baseline[0]
+    # At cache_threshold 1.0 the cache tier never applies, and the load tier and
+    # the fallback both take the least-loaded worker. Dropping the spread gate
+    # moves requests into the load tier and changes no routing decision, so this
+    # candidate ties the baseline and is kept.
+    assert evaluate({"balance_abs_threshold": 0.0}) == baseline
+    assert evaluate({"cache_threshold": 0.0})[0] != baseline[0]
 
 
 # Report fields measured on the wall clock, not on the simulated one.
@@ -710,7 +714,7 @@ def test_retune_inputs_pin_the_outer_engine_and_time_axis(tmp_path):
         output_tokens=2,
         prefix="history",
     )
-    router_config = KvRouterConfig(router_temperature=0.25)
+    router_config = KvRouterConfig(cache_threshold=0.25)
     config = PlannerConfig.model_validate(_throughput_config(history))
 
     inputs = api._retune_inputs(

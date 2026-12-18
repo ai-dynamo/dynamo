@@ -251,8 +251,8 @@ When the best candidate beats the current point on the same window by more than
 
 Retune searches parameters a running deployment can change without a restart:
 
-- **Router parameters** of the KV router, in `retune.router`: `overlap_score_credit`,
-  `prefill_load_scale`, `temperature`, and four more `/router_policy` parameters.
+- **Router parameters** of the KV router, in `retune.router`: `cache_threshold`,
+  `balance_abs_threshold`, `balance_rel_threshold`.
 - **Planner runtime fields**, in `retune.planner`: the scaling policy (which scaling modes run, and
   their intervals), load-scaling sensitivity, the load predictor,
   `max_throughput_scaling_replicas`, and the thresholds of `optimization_target: load`.
@@ -280,7 +280,7 @@ decisions is judged on one replay of one window, so `min_improvement_percentage`
 it must clear; see
 [Measure the Gain](aisimulate-planner-replay.mdx#measure-the-gain).
 
-This minimal fixed-replica configuration searches the 108-point default router domain every six
+This minimal fixed-replica configuration searches the 27-point default router domain every six
 hours. It is a `PlannerConfig` for the `planner_config` argument of `dynamo.replay.run_trace_replay`
 (see [Run Retune from Python](aisimulate-planner-replay.mdx#run-retune-from-python)), not a DGDR
 `spec.features.planner` fragment: a live Planner rejects it, because it uses the default

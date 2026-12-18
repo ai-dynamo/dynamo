@@ -81,7 +81,7 @@ async fn shared_core_books_and_releases_with_the_builtin_default() {
     control
         .update(RuntimePolicyUpdate::patch(
             initial.revision(),
-            serde_json::json!({"prefill_load_scale": 2.0})
+            serde_json::json!({"balance_rel_threshold": 2.0})
                 .as_object()
                 .unwrap()
                 .clone(),
@@ -116,7 +116,7 @@ async fn runtime_updates_are_conditional_and_cancelled_writes_do_not_apply() {
         .unwrap();
     let control = partition.scheduler().policy_control();
     let patch = || {
-        serde_json::json!({"prefill_load_scale": 3.0})
+        serde_json::json!({"balance_rel_threshold": 3.0})
             .as_object()
             .unwrap()
             .clone()
@@ -142,7 +142,7 @@ async fn runtime_updates_are_conditional_and_cancelled_writes_do_not_apply() {
     drop(abandoned);
     let current = control.get().await.unwrap();
     assert_eq!(current.revision(), 1);
-    assert_eq!(current.parameters()["prefill_load_scale"], 3.0);
+    assert_eq!(current.parameters()["balance_rel_threshold"], 3.0);
     core.shutdown();
 }
 

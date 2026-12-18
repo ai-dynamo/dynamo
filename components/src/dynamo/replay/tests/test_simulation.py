@@ -175,9 +175,9 @@ def test_trace_runner_sends_the_engine_stack_traffic(
                         config={
                             "router_mode": "kv_router",
                             "router_config": {
-                                "overlap_score_credit": 0.5,
-                                "prefill_load_scale": 1.0,
-                                "router_temperature": 0.0,
+                                "cache_threshold": 0.5,
+                                "balance_rel_threshold": 1.0,
+                                "balance_abs_threshold": 0.0,
                             },
                         },
                     ),

@@ -4,7 +4,7 @@ mod support;
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_kv_router::plugins::worker_selection::*;
-use dynamo_router_policies::{default_policy, default_policy_with_rng, default_registry};
+use dynamo_router_policies::{default_registry, linear_policy, linear_policy_with_rng};
 use dynamo_scheduler::host::WorkerIdSet;
 use dynamo_scheduler::host::WorkerSelectionInput;
 use dynamo_scheduler::host::WorkerSelector;
@@ -13,9 +13,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use support::*;
 
-/// The default policy on a seeded random stream, driven as a `WorkerSelector`.
+/// The linear policy on a seeded random stream, driven as a `WorkerSelector`.
 fn seeded(config: &KvRouterConfig, worker_label: &'static str, seed: u64) -> WorkerSelectionPolicy {
-    default_policy_with_rng(
+    linear_policy_with_rng(
         SelectionConfig::from(config),
         worker_label,
         Some(Arc::new(Mutex::new(fastrand::Rng::with_seed(seed)))),
@@ -46,7 +46,7 @@ fn runtime_parameters_change_selection_and_reset_to_resolved_startup_values() {
         router_temperature: 0.0,
         ..Default::default()
     };
-    let mut policy = default_policy(SelectionConfig::from(&config), "prefill");
+    let mut policy = linear_policy(SelectionConfig::from(&config), "prefill");
     let select = |policy: &WorkerSelectionPolicy| {
         policy
             .select_worker(selection_input(&workers, &request, 16))
@@ -142,7 +142,7 @@ fn runtime_parameters_cannot_enable_worker_signals_missing_at_startup() {
         (KvRouterConfig::default(), WorkerType::Decode),
     ] {
         let mut policy =
-            dynamo_router_policies::default_factory()(WorkerSelectionPolicyContext::new(
+            dynamo_router_policies::linear_factory()(WorkerSelectionPolicyContext::new(
                 &SelectionConfig::from(&config),
                 role,
                 RoutingPartitionRef::new("model", "default"),
@@ -235,7 +235,7 @@ fn runtime_cache_tier_weights_change_selection_without_device_credit() {
                 ..Default::default()
             };
             let mut policy =
-                dynamo_router_policies::default_factory()(WorkerSelectionPolicyContext::new(
+                dynamo_router_policies::linear_factory()(WorkerSelectionPolicyContext::new(
                     &SelectionConfig::from(&config),
                     role,
                     RoutingPartitionRef::new("model", "default"),
@@ -266,11 +266,11 @@ fn runtime_cache_tier_weights_change_selection_without_device_credit() {
     }
 }
 
-/// The default picker's sampling buffers live in one thread-local slot per thread, shared by
+/// The linear picker's sampling buffers live in one thread-local slot per thread, shared by
 /// every instance. Instances on many threads, and two roles interleaved on one thread, must
 /// each pick exactly what the single-threaded reference picks with the same seed.
 #[test]
-fn default_picker_sampling_buffers_are_safe_across_threads_and_roles() {
+fn linear_picker_sampling_buffers_are_safe_across_threads_and_roles() {
     const SELECTIONS: usize = 64;
     let config = KvRouterConfig {
         router_temperature: 0.7,
@@ -580,7 +580,7 @@ fn unseeded_sampling_matches_reference_with_the_same_random_draw() {
                     Some(SelectionConfig::from(&config)),
                     "prefill",
                 );
-                let plugin = default_policy(SelectionConfig::from(&config), "prefill");
+                let plugin = linear_policy(SelectionConfig::from(&config), "prefill");
                 for seed in 0..64 {
                     let input = WorkerSelectionInput::configured(
                         &workers,
@@ -607,7 +607,7 @@ fn unseeded_sampling_matches_reference_with_the_same_random_draw() {
 #[test]
 fn unseeded_minimum_picker_only_selects_workers_tied_for_lowest_cost() {
     let (workers, mut request) = fixture(8, 17);
-    let policy = default_policy(
+    let policy = linear_policy(
         SelectionConfig::from(&KvRouterConfig {
             overlap_score_credit: 0.0,
             prefill_load_scale: 0.0,
@@ -721,50 +721,10 @@ fn exact_prompt_and_accounting_inputs_are_available_to_external_pickers() {
 }
 
 #[test]
-fn configured_default_resolves_for_every_role_and_uses_exclusive_affinity() {
-    let registry = default_registry();
-    for conditional_disagg_enabled in [false, true] {
-        for role in [
-            WorkerType::Aggregated,
-            WorkerType::Prefill,
-            WorkerType::Decode,
-            WorkerType::Encode,
-        ] {
-            let config = KvRouterConfig {
-                conditional_disagg_enabled,
-                ..Default::default()
-            };
-            let factory = registry
-                .resolve_for_worker_type(&config, role)
-                .unwrap()
-                .unwrap();
-            let policy = factory(WorkerSelectionPolicyContext::new(
-                &SelectionConfig::from(&config),
-                role,
-                RoutingPartitionRef::new("model", "default"),
-            ));
-            let inputs =
-                <WorkerSelectionPolicy as WorkerSelector<TestWorker>>::required_worker_inputs(
-                    &policy,
-                );
-            assert_eq!(
-                inputs.contains(WorkerInputs::CACHE),
-                role != WorkerType::Decode || conditional_disagg_enabled
-            );
-            assert!(
-                <WorkerSelectionPolicy as WorkerSelector<TestWorker>>::uses_exclusive_affinity_target(
-                    &policy
-                )
-            );
-        }
-    }
-}
-
-#[test]
 fn mandatory_pin_is_preserved() {
     let (workers, mut request) = fixture(4, 17);
     request.pinned_worker = Some(WorkerWithDpRank::new(3, 1));
-    let selected = default_policy(SelectionConfig::default(), "test")
+    let selected = linear_policy(SelectionConfig::default(), "test")
         .select_worker(support::selection_input(&workers, &request, 16))
         .unwrap();
     assert_eq!(Some(selected.worker), request.pinned_worker);
@@ -797,7 +757,7 @@ fn configured_parameters_replace_request_score_overrides() {
         router_temperature: 0.0,
         ..Default::default()
     };
-    let policy = default_policy(SelectionConfig::from(&config), "prefill");
+    let policy = linear_policy(SelectionConfig::from(&config), "prefill");
     for _ in 0..32 {
         let result = policy
             .select_worker(support::selection_input(&workers, &request, 16))
@@ -969,7 +929,7 @@ fn shared_cache_credit_defaults_and_legacy_precedence_apply_to_selection() {
         );
         if parameters == "{}" {
             assert_eq!(
-                select(default_policy(SelectionConfig::from(&config), "prefill")),
+                select(linear_policy(SelectionConfig::from(&config), "prefill")),
                 expected_worker
             );
         }
@@ -1016,59 +976,5 @@ fn selector_runtime_update_keeps_the_seeded_random_stream() {
             fixed.select_worker(input).unwrap().worker,
             "round={round}"
         );
-    }
-}
-
-#[test]
-fn startup_policy_parameters_match_the_default_factory_for_every_role() {
-    use dynamo_router_policies::startup_policy_parameters;
-
-    for conditional_disagg_enabled in [false, true] {
-        for config in [
-            KvRouterConfig::default(),
-            KvRouterConfig {
-                overlap_score_credit: 1.5,
-                overlap_score_credit_decay: 0.3,
-                prefill_load_scale: 2.0,
-                decode_active_request_weight: 0.4,
-                host_cache_hit_weight: 0.5,
-                disk_cache_hit_weight: 0.2,
-                shared_cache_multiplier: Some(0.3),
-                router_temperature: 0.7,
-                ..Default::default()
-            },
-            // Zero credit zeroes the inherited cache-tier weights.
-            KvRouterConfig {
-                overlap_score_credit: 0.0,
-                shared_cache_multiplier: Some(0.5),
-                ..Default::default()
-            },
-        ] {
-            let config = KvRouterConfig {
-                conditional_disagg_enabled,
-                ..config
-            };
-            for role in [
-                WorkerType::Aggregated,
-                WorkerType::Prefill,
-                WorkerType::Decode,
-            ] {
-                let policy =
-                    dynamo_router_policies::default_factory()(WorkerSelectionPolicyContext::new(
-                        &SelectionConfig::from(&config),
-                        role,
-                        RoutingPartitionRef::new("model", "default"),
-                    ));
-                let expected = policy.runtime_config().unwrap();
-                let startup = startup_policy_parameters(&SelectionConfig::from(&config), role);
-                assert_eq!(
-                    &startup,
-                    expected.parameters(),
-                    "role={role:?} conditional_disagg={conditional_disagg_enabled}"
-                );
-                assert_eq!(startup.len(), 8);
-                assert!(startup.values().all(serde_json::Value::is_number));
-            }
-        }
     }
 }

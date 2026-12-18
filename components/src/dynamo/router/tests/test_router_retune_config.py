@@ -7,8 +7,6 @@
 
 from __future__ import annotations
 
-import re
-
 import pytest
 from pydantic import ValidationError
 
@@ -17,13 +15,14 @@ pytest.importorskip(
     reason="AI Simulate is an optional Dynamo simulation dependency",
 )
 
+from dynamo.common.router_thresholds import DEFAULT_THRESHOLDS, ROUTER_PUBLIC_TO_LIVE
 from dynamo.llm import KvRouterConfig
 from dynamo.router.simulation.config import (
     ROUTER_KNOB_DEFAULTS,
-    ROUTER_NOT_RETUNABLE,
-    ROUTER_PUBLIC_TO_LIVE,
-    ROUTER_RETUNE_EXTENSIONS,
+    RouterPredictionConfig,
+    RouterRecommendationConfig,
     RouterRetuneConfig,
+    RouterSearchSpace,
 )
 
 pytestmark = [
@@ -34,23 +33,79 @@ pytestmark = [
 ]
 
 
-def test_every_policy_parameter_is_public_an_extension_or_not_retunable() -> None:
-    # A new PolicyParameters field must be classified before retune can see it.
-    policy_parameters = set(KvRouterConfig().policy_parameters("aggregated"))
-    public = set(ROUTER_PUBLIC_TO_LIVE.values())
-    extensions = set(ROUTER_RETUNE_EXTENSIONS)
-    not_retunable = set(ROUTER_NOT_RETUNABLE)
-    assert len(policy_parameters) == 8
-    assert public | extensions | not_retunable == policy_parameters
-    assert len(public) + len(extensions) + len(not_retunable) == 8
-    assert list(ROUTER_KNOB_DEFAULTS) == list(ROUTER_PUBLIC_TO_LIVE)
-    # The retune schema has no field for them; writing one names the reason.
-    assert not not_retunable & set(RouterRetuneConfig.model_fields)
-    for name, reason in ROUTER_NOT_RETUNABLE.items():
-        with pytest.raises(
-            ValidationError, match=re.escape(f"{name} is not retunable: {reason}")
-        ):
-            RouterRetuneConfig.model_validate({name: 1.0})
+def test_retune_domain_matches_live_policy() -> None:
+    parameters = KvRouterConfig().policy_parameters("aggregated")
+    assert parameters == DEFAULT_THRESHOLDS
+    assert set(parameters) == set(ROUTER_PUBLIC_TO_LIVE.values())
+    assert ROUTER_KNOB_DEFAULTS.keys() == ROUTER_PUBLIC_TO_LIVE.keys()
+    for key, value in parameters.items():
+        assert value in ROUTER_KNOB_DEFAULTS[key]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"cache_threshold": 1.1},
+        {"balance_rel_threshold": 0.9},
+        {"balance_abs_threshold": 0.5},
+        {"overlap_score_credit": 1.0},
+    ],
+)
+def test_reject_invalid_threshold(invalid):
+    with pytest.raises(ValidationError):
+        RouterRetuneConfig.model_validate(invalid)
+
+
+_LINEAR_POLICY_KNOBS = (
+    "overlap_score_credit",
+    "prefill_load_scale",
+    "temperature",
+    "router_temperature",
+    "overlap_score_credit_decay",
+    "decode_active_request_weight",
+)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        RouterPredictionConfig,
+        RouterRecommendationConfig,
+        RouterRetuneConfig,
+        RouterSearchSpace,
+    ],
+)
+@pytest.mark.parametrize("knob", _LINEAR_POLICY_KNOBS)
+def test_router_sections_name_the_thresholds_for_a_linear_policy_knob(
+    schema, knob
+) -> None:
+    with pytest.raises(
+        ValidationError,
+        match=(
+            f"{knob} belongs to the dynamo-linear-cost-fn policy; the default "
+            "two-tier policy is tuned with cache_threshold, balance_abs_threshold "
+            "and balance_rel_threshold"
+        ),
+    ):
+        schema.model_validate({"policy": "kv_router", knob: 1.0})
+
+
+def test_router_section_names_every_linear_policy_knob_it_sets() -> None:
+    with pytest.raises(
+        ValidationError,
+        match=(
+            "overlap_score_credit, prefill_load_scale and temperature belong to "
+            "the dynamo-linear-cost-fn policy"
+        ),
+    ):
+        RouterPredictionConfig.model_validate(
+            {
+                "policy": "kv_router",
+                "temperature": 0.0,
+                "prefill_load_scale": 1.0,
+                "overlap_score_credit": 1.0,
+            }
+        )
 
 
 def test_retune_router_section_rejects_key() -> None:

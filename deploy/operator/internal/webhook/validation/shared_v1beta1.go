@@ -451,15 +451,25 @@ func (v *sharedValidation) validateRetuneSpec(spec *nvidiacomv1beta1.RetuneSpec,
 	// Validate numeric inputs even when this optional feature is disabled.
 	if router := spec.Router; router != nil {
 		for _, setting := range []struct {
-			name  string
-			value *float64
+			name    string
+			value   *float64
+			inBound func(float64) bool
+			bound   string
 		}{
-			{"overlapScoreCredit", router.OverlapScoreCredit},
-			{"prefillLoadScale", router.PrefillLoadScale},
-			{"temperature", router.Temperature},
+			{"cacheThreshold", router.CacheThreshold, func(value float64) bool { return value <= 1 }, "must be at most 1"},
+			{"balanceAbsThreshold", router.BalanceAbsThreshold, func(value float64) bool { return math.Trunc(value) == value }, "must be an integer"},
+			{"balanceRelThreshold", router.BalanceRelThreshold, func(value float64) bool { return value >= 1 }, "must be at least 1"},
 		} {
-			if setting.value != nil && (math.IsNaN(*setting.value) || math.IsInf(*setting.value, 0) || *setting.value < 0) {
-				allErrs = append(allErrs, field.Invalid(fldPath.Child("router", setting.name), *setting.value, "must be finite and non-negative"))
+			if setting.value == nil {
+				continue
+			}
+
+			// Report one error per field: the shared check first, then the field's own bound.
+			value, settingPath := *setting.value, fldPath.Child("router", setting.name)
+			if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+				allErrs = append(allErrs, field.Invalid(settingPath, value, "must be finite and non-negative"))
+			} else if !setting.inBound(value) {
+				allErrs = append(allErrs, field.Invalid(settingPath, value, setting.bound))
 			}
 		}
 	}

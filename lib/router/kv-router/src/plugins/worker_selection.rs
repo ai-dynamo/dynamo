@@ -18,8 +18,8 @@ pub(crate) mod config;
 // that creates one policy per routing partition.
 pub use dynamo_scheduler::WorkerSelectionPolicyFactory;
 pub use dynamo_worker_selection::{
-    SelectionConfig, SharedCacheType, SoftmaxPicker, WorkerFilter, WorkerPicker, WorkerScorer,
-    WorkerSelectionPolicy, WorkerSelectionPolicyContext, WorkerSelectionPolicyError,
+    SelectionConfig, SharedCacheType, SoftmaxPicker, TwoTierThresholds, WorkerFilter, WorkerPicker,
+    WorkerScorer, WorkerSelectionPolicy, WorkerSelectionPolicyContext, WorkerSelectionPolicyError,
 };
 
 // Parameters a policy lets an operator change while it runs. The update and the snapshot are

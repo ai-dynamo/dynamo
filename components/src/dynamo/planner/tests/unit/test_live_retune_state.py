@@ -72,8 +72,8 @@ pytestmark = [
 ]
 
 DGD = DgdRef(name="graph", namespace="test-ns", uid="uid-1", dynamo_namespace="dyn")
-STARTUP = {"aggregated": {"overlap_score_credit": 1.0, "router_temperature": 0.0}}
-DEPLOYED = {"aggregated": {"overlap_score_credit": 0.5, "router_temperature": 0.2}}
+STARTUP = {"aggregated": {"cache_threshold": 1.0, "balance_abs_threshold": 0.0}}
+DEPLOYED = {"aggregated": {"cache_threshold": 0.5, "balance_abs_threshold": 2.0}}
 
 
 class FakeClock:
@@ -102,9 +102,9 @@ def live_config(**overrides) -> PlannerConfig:
         "grace_seconds": 120,
         "timeout_seconds": 20400,
         "router": {
-            "overlap_score_credit": {"choices": [0.5, 1.0]},
-            "prefill_load_scale": 1.0,
-            "temperature": {"choices": [0.0, 0.2]},
+            "cache_threshold": {"choices": [0.5, 1.0]},
+            "balance_rel_threshold": 1.0,
+            "balance_abs_threshold": {"choices": [0.0, 2.0]},
         },
         "executor": "dgdr",
         "dgdr": {
@@ -165,7 +165,7 @@ def deployed_state(**changes) -> RetuneState:
         fingerprint="fp",
         mode="active",
         deploy_seq=3,
-        flat={"overlap_score_credit": 0.5},
+        flat={"cache_threshold": 0.5},
         by_wt=DEPLOYED,
         initials={"r1": dict(STARTUP["aggregated"])},
         last_window_end_ms=1_000,
@@ -388,7 +388,7 @@ def test_unreadable_checkpointed_binding_cannot_be_treated_as_resettable_corrupt
     annotations = state.to_annotations()
     body = json.loads(annotations[STATE_ANNOTATION])
     if mutation == "version":
-        body["retune_capability"]["version"] = 2
+        body["retune_capability"]["version"] = 1
     else:
         body["retune_capability"]["traceStorage"] = None
     annotations[STATE_ANNOTATION] = json.dumps(body)

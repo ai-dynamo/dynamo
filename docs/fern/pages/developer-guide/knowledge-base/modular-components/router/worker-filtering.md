@@ -50,7 +50,14 @@ behavior, and oversized-request bulk credit, see
 
 ## Scoring Signals
 
-These signals affect candidate scoring, not hard filtering:
+These signals affect which eligible worker is selected, not hard filtering. The default [two-tier policy](two-tier-policy.mdx) reads:
+
+- KV cache overlap on device and in host-pinned memory
+- Active-request count
+- `preferred_taints`, which multiply the worker's projected load when present
+- `cache_threshold`, `balance_abs_threshold`, and `balance_rel_threshold`
+
+`dynamo-linear-cost-fn` reads:
 
 - KV cache overlap on device, host-pinned memory, disk, or shared cache
 - Active decode blocks, active-request count, and prompt-side prefill load
@@ -58,4 +65,4 @@ These signals affect candidate scoring, not hard filtering:
 - `router_temperature`, which samples among eligible candidates when non-zero
 - `overlap_score_credit`, `prefill_load_scale`, `decode_active_request_weight`, and shared-cache weighting
 
-Use required taints or allowed worker IDs when routing must exclude workers. Use preferred taints and cost-model tuning when routing should only bias toward a subset.
+Use required taints or allowed worker IDs when routing must exclude workers. Use preferred taints and policy tuning when routing should only bias toward a subset.

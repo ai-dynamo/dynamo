@@ -2171,6 +2171,9 @@ class KvRouterConfig:
         conditional_disagg_eff_isl_ratio_threshold: float = 0.7,
         conditional_disagg_prefill_busy_threshold: Optional[float] = None,
         conditional_disagg_decode_busy_threshold: Optional[float] = None,
+        cache_threshold: float = 0.5,
+        balance_abs_threshold: float = 32.0,
+        balance_rel_threshold: float = 1.1,
         overlap_score_credit: float = 1.0,
         overlap_score_credit_decay: float = 0.0,
         prefill_load_scale: float = 1.0,
@@ -2187,6 +2190,9 @@ class KvRouterConfig:
 
         Args:
             overlap_score_weight: Deprecated positional/keyword alias for prefill_load_scale. When present, it takes precedence over prefill_load_scale; a value of 0 also sets overlap_score_credit to 0.
+            cache_threshold: Minimum weighted overlap fraction for cache affinity (strictly exceeded).
+            balance_abs_threshold: Absolute active-request spread required to bypass affinity.
+            balance_rel_threshold: Relative load ratio required to bypass affinity.
             overlap_score_credit: Finite, non-negative credit multiplier for device-local prefix overlap (default: 1.0). Values above 1.0 give device overlap extra credit, with adjusted prefill cost clamped at zero.
             prefill_load_scale: Scale for adjusted prompt-side prefill load after cache-hit credits (default: 1.0)
             decode_active_request_weight: Experimental block-equivalent decode cost added for each active request on a candidate worker (default: 0.0)
@@ -2242,7 +2248,7 @@ class KvRouterConfig:
                 Lineage is fed from two sources: routing-lookup matches, and stored-block KV events that carry a session ID. Stored blocks without a session ID do not update lineage.
                 The index neither holds nor restores KV cache, so a match is a routing hint rather than a guarantee that the blocks are still resident.
                 The index retains at most 16,384 least-recently-used sessions and opportunistically reclaims unreferenced logical leaves.
-            shared_cache_multiplier: Deprecated; set this in the default policy parameters. Omitted values use the policy default (0.5 when shared cache is enabled).
+            shared_cache_multiplier: Deprecated; set this in the dynamo-linear-cost-fn or kvcr policy parameters. The default two-tier policy does not read it. Omitted values use the policy default (0.5 when shared cache is enabled).
             shared_cache_type: External shared KV cache type, "none" or "hicache" (default: "none").
             conditional_disagg_enabled: Enable conditional-disagg bypass from prefill to decode (default: False).
             conditional_disagg_policy: Conditional-disagg policy, one of "isl_bounding", "prefill_load", or "isl_or_load" (default: "isl_bounding").
@@ -2284,12 +2290,8 @@ class KvRouterConfig:
             worker_type: "aggregated", "prefill" or "decode".
 
         Returns:
-            The 8 runtime policy parameters, keyed by their `PATCH /router_policy`
-            names: overlap_score_credit, overlap_score_credit_decay,
-            prefill_load_scale, decode_active_request_weight,
-            host_cache_hit_weight, disk_cache_hit_weight,
-            shared_cache_multiplier and router_temperature. Plain decode workers
-            (decode without conditional disaggregation) report zero cache credits.
+            The two-tier policy parameters cache_threshold, balance_abs_threshold
+            and balance_rel_threshold, keyed by their PATCH /router_policy names.
 
         Raises:
             ValueError: worker_type is not one of the accepted values, or the

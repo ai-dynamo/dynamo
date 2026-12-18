@@ -17,9 +17,9 @@ use crate::tracking_hash::{
 use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_kv_hashing::routing::BlockHashOptions;
 use dynamo_router_protocol::WorkerType;
-use dynamo_worker_selection::host::SelectionConfigHostExt;
+use dynamo_worker_selection::host::{SelectionConfigHostExt, TwoTierThresholdsHostExt};
 pub use dynamo_worker_selection::{ConditionalDisaggConfig, ConditionalDisaggPolicyKind};
-pub use dynamo_worker_selection::{SelectionConfig, SharedCacheType};
+pub use dynamo_worker_selection::{SelectionConfig, SharedCacheType, TwoTierThresholds};
 use dynamo_worker_selection::{
     default_conditional_disagg_eff_isl_ratio_threshold,
     default_conditional_disagg_eff_isl_threshold,
@@ -121,6 +121,7 @@ pub fn try_kv_router_config_from_dynamo_env() -> Result<KvRouterConfig, String> 
 
 fn log_env_config(config: &KvRouterConfig) {
     tracing::info!(
+        two_tier = ?config.two_tier,
         overlap_score_credit = config.overlap_score_credit,
         overlap_score_credit_decay = config.overlap_score_credit_decay,
         prefill_load_scale = config.prefill_load_scale,
@@ -183,39 +184,74 @@ fn kv_router_config_from_lookup(
     // migration release; wire compatibility fields have a separate N-2 lifetime.
     let get_env = |key: &str| {
         let value = get_env(key)?;
+        // `true` marks a linear cost-function weight, which the default policy does not apply.
         let replacement = match key {
             "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT" => {
-                Some("default policy parameters.overlap_score_credit")
+                Some(("linear policy parameters.overlap_score_credit", true))
             }
             "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT_DECAY" => {
-                Some("default policy parameters.overlap_score_credit_decay")
+                Some(("linear policy parameters.overlap_score_credit_decay", true))
             }
             "DYN_ROUTER_PREFILL_LOAD_SCALE"
             | "DYN_ROUTER_KV_OVERLAP_SCORE_WEIGHT"
-            | "DYN_OVERLAP_SCORE_WEIGHT" => Some("default policy parameters.prefill_load_scale"),
-            "DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT" => {
-                Some("default policy parameters.decode_active_request_weight")
+            | "DYN_OVERLAP_SCORE_WEIGHT" => {
+                Some(("linear policy parameters.prefill_load_scale", true))
             }
-            "DYN_ROUTER_TEMPERATURE" => Some("default policy parameters.router_temperature"),
+            "DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT" => Some((
+                "linear policy parameters.decode_active_request_weight",
+                true,
+            )),
+            "DYN_ROUTER_TEMPERATURE" => Some(("linear policy parameters.router_temperature", true)),
             "DYN_SHARED_CACHE_MULTIPLIER" => {
-                Some("default policy parameters.shared_cache_multiplier")
+                Some(("linear policy parameters.shared_cache_multiplier", true))
             }
-            DYN_ROUTER_PREFILL_POLICY => Some("worker_selection.prefill"),
-            DYN_ROUTER_DECODE_POLICY => Some("worker_selection.decode"),
-            "DYN_ROUTER_QUEUE_THRESHOLD" => Some("policy_classes[].prefill_busy_threshold_frac"),
-            "DYN_ROUTER_QUEUE_POLICY" => Some("policy_classes[].queue_policy"),
+            DYN_ROUTER_PREFILL_POLICY => Some(("worker_selection.prefill", false)),
+            DYN_ROUTER_DECODE_POLICY => Some(("worker_selection.decode", false)),
+            "DYN_ROUTER_QUEUE_THRESHOLD" => {
+                Some(("policy_classes[].prefill_busy_threshold_frac", false))
+            }
+            "DYN_ROUTER_QUEUE_POLICY" => Some(("policy_classes[].queue_policy", false)),
             _ => None,
         };
-        if let Some(replacement) = replacement {
-            tracing::warn!(
-                "{key} is deprecated and will be removed in v1.7; use {replacement} in DYN_ROUTER_POLICY_CONFIG."
-            );
+        match replacement {
+            Some((replacement, true)) => {
+                // A zero overlap credit is the one additive value the default still reads,
+                // and a zero weight alias sets it.
+                let exception = if matches!(
+                    key,
+                    "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT"
+                        | "DYN_ROUTER_KV_OVERLAP_SCORE_WEIGHT"
+                        | "DYN_OVERLAP_SCORE_WEIGHT"
+                ) {
+                    ", except that 0 turns its cache inputs off"
+                } else {
+                    ""
+                };
+                tracing::warn!(
+                    "{key} is deprecated and will be removed in a future release. The default two-tier policy does not apply it{exception}; select dynamo-linear-cost-fn and set {replacement} in DYN_ROUTER_POLICY_CONFIG."
+                );
+            }
+            Some((replacement, false)) => {
+                tracing::warn!(
+                    "{key} is deprecated and will be removed in a future release; use {replacement} in DYN_ROUTER_POLICY_CONFIG."
+                );
+            }
+            None => {}
         }
         Some(value)
     };
 
     let mut config = KvRouterConfig::default();
 
+    if let Some(value) = parse_f64(&get_env, "DYN_ROUTER_CACHE_THRESHOLD") {
+        config.two_tier = config.two_tier.with_cache_threshold(value);
+    }
+    if let Some(value) = parse_f64(&get_env, "DYN_ROUTER_BALANCE_ABS_THRESHOLD") {
+        config.two_tier = config.two_tier.with_balance_abs_threshold(value);
+    }
+    if let Some(value) = parse_f64(&get_env, "DYN_ROUTER_BALANCE_REL_THRESHOLD") {
+        config.two_tier = config.two_tier.with_balance_rel_threshold(value);
+    }
     if let Some(value) = parse_f64(&get_env, "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT") {
         config.overlap_score_credit = value;
     }
@@ -358,6 +394,10 @@ pub use dynamo_admission::RouterQueuePolicy;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct KvRouterConfigSerde {
+    cache_threshold: f64,
+    balance_abs_threshold: f64,
+    balance_rel_threshold: f64,
+
     overlap_score_credit: f64,
     overlap_score_credit_decay: f64,
     prefill_load_scale: f64,
@@ -405,6 +445,10 @@ impl Default for KvRouterConfigSerde {
     fn default() -> Self {
         let config = KvRouterConfig::default();
         Self {
+            cache_threshold: config.two_tier.cache_threshold(),
+            balance_abs_threshold: config.two_tier.balance_abs_threshold(),
+            balance_rel_threshold: config.two_tier.balance_rel_threshold(),
+
             overlap_score_credit: config.overlap_score_credit,
             overlap_score_credit_decay: config.overlap_score_credit_decay,
             prefill_load_scale: config.prefill_load_scale,
@@ -454,6 +498,9 @@ impl Default for KvRouterConfigSerde {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "KvRouterConfigSerde")]
 pub struct KvRouterConfig {
+    // Older frontends reject unknown model-card fields during a rolling upgrade.
+    #[serde(flatten, skip_serializing_if = "is_default_two_tier")]
+    pub two_tier: TwoTierThresholds,
     /// Device-local prefix-overlap credit multiplier applied to the prefill
     /// load before sampling. Values must be finite and non-negative. Values above
     /// 1.0 give device overlap extra credit. Set to 0.0 to ignore prefix matching.
@@ -638,9 +685,14 @@ pub struct KvRouterConfig {
     pub conditional_disagg_decode_busy_threshold: Option<f64>,
 }
 
+fn is_default_two_tier(value: &TwoTierThresholds) -> bool {
+    *value == TwoTierThresholds::default()
+}
+
 impl Default for KvRouterConfig {
     fn default() -> Self {
         Self {
+            two_tier: Default::default(),
             overlap_score_credit: 1.0,
             overlap_score_credit_decay: default_overlap_score_credit_decay(),
             prefill_load_scale: default_prefill_load_scale(),
@@ -703,6 +755,10 @@ impl TryFrom<KvRouterConfigSerde> for KvRouterConfig {
         }
 
         let config = Self {
+            two_tier: TwoTierThresholds::default()
+                .with_cache_threshold(compat.cache_threshold)
+                .with_balance_abs_threshold(compat.balance_abs_threshold)
+                .with_balance_rel_threshold(compat.balance_rel_threshold),
             overlap_score_credit,
             overlap_score_credit_decay: compat.overlap_score_credit_decay,
             prefill_load_scale,
@@ -976,7 +1032,9 @@ impl KvRouterConfig {
         .map(|selection| selection.label().to_owned()))
     }
 
-    /// Return worker roles with a non-default policy selected after applying standard precedence.
+    /// Return worker roles with a non-default policy selected for that role, by its own
+    /// override or its `worker_selection` entry. `DYN_ROUTER_WORKER_SELECTION_POLICY` names
+    /// every role at once, so it marks no role as explicitly configured.
     pub fn explicit_worker_selection_policy_types(
         &self,
     ) -> Result<Vec<WorkerType>, WorkerSelectionPolicyConfigError> {
@@ -988,16 +1046,19 @@ impl KvRouterConfig {
         self.explicit_worker_selection_policy_types_from(selected)
     }
 
+    /// `selected` is the global override as the environment holds it. An unreadable value
+    /// fails here as it does when the policy is resolved; a readable one marks no role.
     fn explicit_worker_selection_policy_types_from(
         &self,
         selected: Result<Option<String>, VarError>,
     ) -> Result<Vec<WorkerType>, WorkerSelectionPolicyConfigError> {
+        selected.map_err(|source| WorkerSelectionPolicyConfigError::Environment { source })?;
         let WorkerSelectionPolicySelections {
             aggregated,
             prefill,
             decode,
             encode,
-        } = self.selected_worker_selection_policy_instances_from(selected)?;
+        } = self.selected_worker_selection_policy_instances_from(Ok(None))?;
         Ok([
             (WorkerType::Aggregated, aggregated),
             (WorkerType::Prefill, prefill),
@@ -1095,6 +1156,7 @@ impl KvRouterConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.two_tier.validate()?;
         validate_overlap_score_credit(self.overlap_score_credit)?;
         validate_finite_non_negative(
             "overlap_score_credit_decay",
@@ -1264,6 +1326,7 @@ impl From<&KvRouterConfig> for SelectionConfig {
     fn from(config: &KvRouterConfig) -> Self {
         // One builder per `SelectionConfig` field, in declaration order.
         Self::default()
+            .with_two_tier(config.two_tier)
             .with_overlap_score_credit(config.overlap_score_credit)
             .with_overlap_score_credit_decay(config.overlap_score_credit_decay)
             .with_prefill_load_scale(config.prefill_load_scale)
@@ -1324,6 +1387,24 @@ impl From<&KvRouterConfig> for dynamo_scheduler::RouterConfig {
 #[cfg(test)]
 mod tests {
     use crate::tracking_hash::tracking_hash_context;
+    #[test]
+    fn default_thresholds_preserve_the_model_card_wire_format() {
+        let mut config = KvRouterConfig::default();
+        let defaults = serde_json::to_value(&config).unwrap();
+        for key in [
+            "cache_threshold",
+            "balance_abs_threshold",
+            "balance_rel_threshold",
+        ] {
+            assert!(defaults.get(key).is_none());
+        }
+        config.two_tier = config.two_tier.with_cache_threshold(0.25);
+        let tuned = serde_json::to_value(&config).unwrap();
+        assert_eq!(tuned["cache_threshold"], 0.25);
+        let restored: KvRouterConfig = serde_json::from_value(tuned).unwrap();
+        assert_eq!(restored.two_tier, config.two_tier);
+    }
+
     #[test]
     fn router_settings_override_legacy_values_once_and_preserve_process_fields() {
         let policy_file = tempfile::NamedTempFile::new().unwrap();
@@ -2110,18 +2191,13 @@ worker_selection:
                 vec![WorkerType::Prefill],
             ),
             (
-                "global custom policy applies to every role",
+                "a global override alone marks no role",
                 &global_only_config,
                 Some("global"),
-                vec![
-                    WorkerType::Aggregated,
-                    WorkerType::Prefill,
-                    WorkerType::Decode,
-                    WorkerType::Encode,
-                ],
+                Vec::new(),
             ),
             (
-                "stage overrides take precedence over global policy",
+                "a global override leaves role-specific selections explicit",
                 &config,
                 Some("global"),
                 vec![

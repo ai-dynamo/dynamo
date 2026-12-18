@@ -6,6 +6,7 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, Literal
 
 from dynamo.llm import KvRouterConfig
@@ -66,14 +67,13 @@ def _build_router_config(
     overlap_score_credit: float,
     prefill_load_scale: float,
 ) -> KvRouterConfig:
-    if not base_router_config:
-        return KvRouterConfig(
-            overlap_score_credit=overlap_score_credit,
-            prefill_load_scale=prefill_load_scale,
-        )
-    # Non-empty router input is user intent; materialize it once, then apply
-    # the two sweep dimensions owned by the optimizer.
-    router_config = KvRouterConfig.from_json(json.dumps(dict(base_router_config)))
+    # This optimizer explicitly sweeps the linear policy's two coefficients.
+    config = dict(base_router_config or {})
+    # KvRouterConfig.to_json() writes the unset path as null, so an absent key
+    # and a null one both mean that the caller selected no policy file.
+    if config.get("router_policy_config") is None:
+        config["router_policy_config"] = str(Path(__file__).with_name("linear.yaml"))
+    router_config = KvRouterConfig.from_json(json.dumps(config))
     router_config.overlap_score_credit = overlap_score_credit
     router_config.prefill_load_scale = prefill_load_scale
     return router_config

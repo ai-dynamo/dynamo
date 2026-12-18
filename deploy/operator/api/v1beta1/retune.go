@@ -23,33 +23,47 @@ type RetuneSpec struct {
 	TraceStorage *RetuneTraceStorageSpec `json:"traceStorage,omitempty"`
 
 	// router supplies initial serving values, not Planner search domains. The
-	// operator injects these through existing frontend environment variables.
+	// operator injects these through the frontend environment variables
+	// DYN_ROUTER_CACHE_THRESHOLD, DYN_ROUTER_BALANCE_ABS_THRESHOLD, and
+	// DYN_ROUTER_BALANCE_REL_THRESHOLD.
 	// Explicit CLI arguments and router-policy configuration retain their normal
 	// precedence; effective runtime validation is not provided by this setting.
-	// Omission uses overlapScoreCredit 1, prefillLoadScale 1, and temperature 0.
+	// Omission uses cacheThreshold 0.5, balanceAbsThreshold 32, and balanceRelThreshold 1.1.
 	// +optional
 	Router *RetuneRouterSpec `json:"router,omitempty"`
 }
 
-// RetuneRouterSpec supplies the supported startup settings for Retune.
+// RetuneRouterSpec supplies the supported startup settings for Retune: the
+// thresholds of the router's two-tier worker selection. When both load gates
+// hold, the router selects the least-loaded worker. Otherwise, when the cache
+// gate holds, it selects the least-loaded of the workers with the largest
+// cached overlap. When neither applies, it selects the least-loaded worker.
 type RetuneRouterSpec struct {
-	// overlapScoreCredit is the initial KV overlap credit. Defaults to 1.
+	// cacheThreshold is the cache gate, a fraction from 0 to 1. The gate holds
+	// when the largest fraction of the request's blocks that any worker has
+	// cached is strictly greater than this value. Defaults to 0.5.
 	// +optional
-	// +kubebuilder:default=1
+	// +kubebuilder:default=0.5
 	// +kubebuilder:validation:Minimum=0
-	OverlapScoreCredit *float64 `json:"overlapScoreCredit,omitempty"`
+	// +kubebuilder:validation:Maximum=1
+	CacheThreshold *float64 `json:"cacheThreshold,omitempty"`
 
-	// prefillLoadScale is the initial prefill-load weight. Defaults to 1.
+	// balanceAbsThreshold is the absolute load gate, a non-negative integer.
+	// The gate holds when the active request counts of the most and the least
+	// loaded workers differ by more than this value. Defaults to 32.
 	// +optional
-	// +kubebuilder:default=1
+	// +kubebuilder:default=32
 	// +kubebuilder:validation:Minimum=0
-	PrefillLoadScale *float64 `json:"prefillLoadScale,omitempty"`
+	// +kubebuilder:validation:MultipleOf=1
+	BalanceAbsThreshold *float64 `json:"balanceAbsThreshold,omitempty"`
 
-	// temperature is the initial router sampling temperature. Defaults to 0.
+	// balanceRelThreshold is the relative load gate, at least 1. The gate holds
+	// when the largest active request count among the workers is greater than
+	// this multiple of the smallest. Defaults to 1.1.
 	// +optional
-	// +kubebuilder:default=0
-	// +kubebuilder:validation:Minimum=0
-	Temperature *float64 `json:"temperature,omitempty"`
+	// +kubebuilder:default=1.1
+	// +kubebuilder:validation:Minimum=1
+	BalanceRelThreshold *float64 `json:"balanceRelThreshold,omitempty"`
 }
 
 // RetuneTraceStorageSpec references storage shared by the frontend and Planner.

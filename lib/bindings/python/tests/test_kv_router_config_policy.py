@@ -17,32 +17,10 @@ pytestmark = [
     pytest.mark.unit,
 ]
 
-POLICY_PARAMETER_NAMES = {
-    "overlap_score_credit",
-    "overlap_score_credit_decay",
-    "prefill_load_scale",
-    "decode_active_request_weight",
-    "host_cache_hit_weight",
-    "disk_cache_hit_weight",
-    "shared_cache_multiplier",
-    "router_temperature",
-}
-CACHE_CREDIT_NAMES = (
-    "overlap_score_credit",
-    "host_cache_hit_weight",
-    "disk_cache_hit_weight",
-    "shared_cache_multiplier",
-)
-
 NON_DEFAULT_PARAMETERS = {
-    "overlap_score_credit": 1.5,
-    "overlap_score_credit_decay": 0.3,
-    "prefill_load_scale": 2.0,
-    "decode_active_request_weight": 0.4,
-    "host_cache_hit_weight": 0.5,
-    "disk_cache_hit_weight": 0.2,
-    "shared_cache_multiplier": 0.3,
-    "router_temperature": 0.7,
+    "cache_threshold": 0.75,
+    "balance_abs_threshold": 16.0,
+    "balance_rel_threshold": 1.5,
 }
 
 
@@ -82,19 +60,11 @@ def test_router_queue_policy_keeps_fcfs_default_and_accepts_edf() -> None:
 
 def test_policy_parameters_resolve_every_worker_type() -> None:
     config = _non_default_config()
-    for worker_type in ("aggregated", "prefill"):
+    for worker_type in ("aggregated", "prefill", "decode"):
         parameters = config.policy_parameters(worker_type)
-        assert set(parameters) == POLICY_PARAMETER_NAMES
+        assert set(parameters) == set(NON_DEFAULT_PARAMETERS)
         assert all(isinstance(value, float) for value in parameters.values())
         assert parameters == pytest.approx(NON_DEFAULT_PARAMETERS), worker_type
-
-    # A plain decode worker has no cache inputs, so its cache credits are zero.
-    decode = config.policy_parameters("decode")
-    assert set(decode) == POLICY_PARAMETER_NAMES
-    for name in CACHE_CREDIT_NAMES:
-        assert decode[name] == 0.0, name
-    for name in POLICY_PARAMETER_NAMES.difference(CACHE_CREDIT_NAMES):
-        assert decode[name] == pytest.approx(NON_DEFAULT_PARAMETERS[name]), name
 
     for worker_type in ("encode", "Aggregated"):
         with pytest.raises(ValueError, match="worker_type"):

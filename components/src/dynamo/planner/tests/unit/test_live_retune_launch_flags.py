@@ -37,6 +37,11 @@ pytestmark = [
         (["--router-policy-config=/not-read.yaml"], "router_policy_config"),
         (["--router-kv-overlap-score-weight=2"], "overlap_score_weight"),
         (["--router-kv-overlap-score-credit-decay=0.5"], "overlap_score_credit_decay"),
+        # Linear-policy knobs the two-tier default does not retune, so the
+        # binding no longer injects them.
+        (["--router-kv-overlap-score-credit=0"], "overlap_score_credit=0.0"),
+        (["--router-prefill-load-scale", "2"], "prefill_load_scale=2.0"),
+        (["--router-temperature=0.5"], "router_temperature=0.5"),
         (["--no-router-kv-events"], "use_kv_events"),
         (["--router-track-output-blocks"], "router_track_output_blocks"),
         (["--router-prefill-load-model=ais"], "router_prefill_load_model"),
@@ -108,9 +113,9 @@ def test_injected_flags_are_not_settings_sources_or_reparsed():
                     "name": "main",
                     "args": [
                         "--router-mode=unknown",
-                        "--router-kv-overlap-score-credit=not-a-number",
-                        "--router-prefill-load-scale=$(SCALE)",
-                        "--router-temperature=99",
+                        "--router-balance-abs-threshold=not-a-number",
+                        "--router-balance-rel-threshold=$(SCALE)",
+                        "--router-cache-threshold=0.8",
                     ],
                 }
             ]

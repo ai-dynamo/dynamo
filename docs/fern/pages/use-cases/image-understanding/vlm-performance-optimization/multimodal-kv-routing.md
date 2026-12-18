@@ -35,7 +35,7 @@ The routing flow in general has three steps:
 
 1. The frontend computes a stable identity for each supported media object.
 2. The frontend represents the media in a routing-only token view. Dynamo translates backend cache events into that same view.
-3. The KV router includes that overlap in its combined cache-and-load score, selects the lowest-cost eligible worker, and forwards the media and its routing metadata.
+3. The KV router counts that overlap as cached prefix when its worker-selection policy picks an eligible worker, and forwards the media and its routing metadata.
 
 ![A request with a repeated image reaches the frontend. The frontend hashes the image URL, reads the image size, counts image tokens, builds a routing-only prompt, and scores workers. Worker A, which holds the image's KV blocks, is selected; workers B and C are considered but not chosen.](../../../../assets/img/mm-kv-routing.svg)
 

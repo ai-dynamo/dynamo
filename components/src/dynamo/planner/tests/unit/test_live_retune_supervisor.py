@@ -114,20 +114,23 @@ START_WALL = 1_800_000_100.0
 DGD_NAME = "graph"
 STATE_NAME = state_lease_name(DGD_NAME)
 LEADER_NAME = leadership_lease_name(DGD_NAME)
-CREDIT = "overlap_score_credit"
-SCALE = "prefill_load_scale"
-TEMP = "router_temperature"
-KEYS = (CREDIT, SCALE, TEMP)
+CACHE = "cache_threshold"
+REL = "balance_rel_threshold"
+ABS = "balance_abs_threshold"
+KEYS = (ABS, REL, CACHE)
 # The searched router domain of live_config(), by AISimulate knob name.
 ROUTER = {
-    "overlap_score_credit": {"choices": [0.5, 1.0]},
-    "prefill_load_scale": 1.0,
-    "temperature": {"choices": [0.0, 0.2]},
+    "cache_threshold": {"choices": [0.5, 1.0]},
+    "balance_rel_threshold": 1.0,
+    "balance_abs_threshold": {"choices": [0.0, 2.0]},
 }
 # The same domain by live knob name.
-DOMAIN = {CREDIT: [0.5, 1.0], SCALE: [1.0], TEMP: [0.0, 0.2]}
+DOMAIN = {CACHE: [0.5, 1.0], REL: [1.0], ABS: [0.0, 2.0]}
 # Two frontend startups: the KvRouterConfig JSON the frontend parses to.
-ROUTER_CONFIG = {"a": {CREDIT: 1.0}, "b": {CREDIT: 0.5}}
+ROUTER_CONFIG = {
+    "a": {CACHE: 1.0, ABS: 0.0, REL: 1.0},
+    "b": {CACHE: 0.5, ABS: 0.0, REL: 1.0},
+}
 SPEC_COUNTS = WorkerCounts(ready_num_decode=2)
 # The due window at START_WALL.
 DUE0 = math.floor((START_WALL - GRACE) / INTERVAL) - 1
@@ -150,16 +153,11 @@ def startup_flat(variant: str) -> dict[str, float]:
     return resolver(variant).startup_flat(KEYS)
 
 
-# policy_parameters("aggregated") of each startup: its routers' 8 parameters.
+# policy_parameters("aggregated") of each startup: its routers' 3 parameters.
 _DEFAULT_POLICY = {
-    "decode_active_request_weight": 0.0,
-    "disk_cache_hit_weight": 0.25,
-    "host_cache_hit_weight": 0.75,
-    "overlap_score_credit": 1.0,
-    "overlap_score_credit_decay": 0.0,
-    "prefill_load_scale": 1.0,
-    "router_temperature": 0.0,
-    "shared_cache_multiplier": 0.0,
+    "cache_threshold": 1.0,
+    "balance_rel_threshold": 1.0,
+    "balance_abs_threshold": 0.0,
 }
 VARIANTS = {
     variant: {"aggregated": {**_DEFAULT_POLICY, **config}}
@@ -852,8 +850,8 @@ def deployed(**changes) -> RetuneState:
         fingerprint="fp",
         mode="active",
         deploy_seq=4,
-        flat={CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2},
-        by_wt=by_wt("a", {CREDIT: 0.5, TEMP: 0.2}),
+        flat={CACHE: 0.5, REL: 1.0, ABS: 2.0},
+        by_wt=by_wt("a", {CACHE: 0.5, ABS: 2.0}),
         last_window_end_ms=777,
     )
     values.update(changes)
@@ -932,13 +930,13 @@ def test_init_table_advisory_rows() -> None:
 def test_init_table_active_rows() -> None:
     restore = plan(deployed())
     assert restore.row == "active_restore" and not restore.write
-    assert restore.restore_flat == {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    assert restore.restore_flat == {CACHE: 0.5, REL: 1.0, ABS: 2.0}
 
     for state, pending in (
         (deployed(fingerprint="old"), True),
         (deployed(mode="advisory"), False),
         (deployed(rollback_pending=True), True),
-        (deployed(flat={CREDIT: 0.5}), True),
+        (deployed(flat={CACHE: 0.5}), True),
         (deployed(fingerprint="old", by_wt=VARIANTS["a"]), False),
     ):
         result = plan(state)
@@ -950,7 +948,7 @@ def test_init_table_active_rows() -> None:
 
 
 def test_init_table_promotes_a_recent_matching_advisory() -> None:
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     entry = {
         "decision_id": "retune-w9000000",
         "outcome": "advisory",
@@ -1109,7 +1107,7 @@ async def test_applied_decision_is_persisted_then_deployed() -> None:
     world = World()
     process = await leading(world)
     sup, controller = process.sup, process.controller
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     controller.restore_desired(chosen)
     enqueue(process, make_decision(K0 + 1, "applied", chosen=chosen))
     assert sup.outbox_size == 1
@@ -1138,7 +1136,7 @@ def _with_planner_changes(process: Process, k: int) -> RetuneDecision:
     """An applied decision with a Planner field, recorded in the controller
     as its decide step does."""
 
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     process.controller.restore_desired(chosen)
     changes = {"load_scaling_down_sensitivity": 70}
     process.controller._pending_planner.update(changes)
@@ -1183,7 +1181,7 @@ async def test_advisory_decision_records_the_recommendation_only() -> None:
     world = World()
     process = await leading(world, advisory=True)
     sup = process.sup
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     enqueue(
         process,
         make_decision(
@@ -1203,7 +1201,7 @@ async def test_advisory_decision_records_the_recommendation_only() -> None:
     scores = process.metrics.of("scores")[-1]
     assert scores["missing_candidates"] == 2 and scores["best"] == 1.5
     assert sup.target() == ActuationTarget(mode="observe")
-    world.frontend.manual_patch(TEMP, 0.7)
+    world.frontend.manual_patch(ABS, 7.0)
     await settle([process], world)
     assert world.frontend.writes == []
 
@@ -1416,7 +1414,7 @@ async def test_a_stolen_lease_aborts_the_old_leaders_claim() -> None:
 async def test_restart_restores_the_persisted_point() -> None:
     world = World()
     first = await leading(world)
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     first.controller.restore_desired(chosen)
     enqueue(first, make_decision(K0 + 1, "applied", chosen=chosen))
     await first.sup.outbox_round()
@@ -1437,7 +1435,7 @@ async def test_planner_changes_are_recorded_but_not_restored_after_a_restart(
 ) -> None:
     world = World()
     first = await leading(world)
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     first.controller.restore_desired(chosen)
     decision = dataclasses.replace(
         make_decision(K0 + 1, "applied", chosen=chosen),
@@ -1463,7 +1461,7 @@ async def test_planner_changes_are_recorded_but_not_restored_after_a_restart(
 async def test_fingerprint_change_resets_with_a_two_phase_rollback() -> None:
     world = World()
     first = await leading(world)
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     first.controller.restore_desired(chosen)
     enqueue(first, make_decision(K0 + 1, "applied", chosen=chosen))
     await first.sup.outbox_round()
@@ -1473,7 +1471,7 @@ async def test_fingerprint_change_resets_with_a_two_phase_rollback() -> None:
     await first.sup.stop()
     world.spec.variant = "b"
     world.frontend.restart(VARIANTS["b"])
-    world.frontend.manual_patch(TEMP, 0.9)
+    world.frontend.manual_patch(ABS, 9.0)
     world.kube.add_pod(FRONTEND_POD, dgd=DGD_NAME)
     second = await leading(world, "p2")
     state = world.shared_state()
@@ -1500,7 +1498,7 @@ async def test_fingerprint_change_resets_with_a_two_phase_rollback() -> None:
 async def test_applied_during_a_pending_rollback_wins() -> None:
     world = World()
     first = await leading(world)
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     first.controller.restore_desired(chosen)
     enqueue(first, make_decision(K0 + 1, "applied", chosen=chosen))
     await first.sup.outbox_round()
@@ -1511,7 +1509,7 @@ async def test_applied_during_a_pending_rollback_wins() -> None:
     assert world.shared_state().rollback_pending
     seq = world.shared_state().deploy_seq
     # An applied decision lands while the rollback is pending.
-    applied = {CREDIT: 1.0, SCALE: 1.0, TEMP: 0.2}
+    applied = {CACHE: 1.0, REL: 1.0, ABS: 2.0}
     second.controller.restore_desired(applied)
     enqueue(second, make_decision(K0 + 2, "applied", chosen=applied))
     await second.sup.outbox_round()
@@ -1531,7 +1529,7 @@ async def test_applied_during_a_pending_rollback_wins() -> None:
 async def test_rollback_complete_lost_reply_hands_off_the_binding_once(reply_error):
     world = World()
     process = await leading(world)
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     process.controller.restore_desired(chosen)
     enqueue(process, make_decision(K0 + 1, "applied", chosen=chosen))
     await process.sup.outbox_round()
@@ -1582,7 +1580,7 @@ async def test_a_stale_rollback_complete_is_discarded(racing: str) -> None:
 
     world = World()
     first = await leading(world)
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     first.controller.restore_desired(chosen)
     enqueue(first, make_decision(K0 + 1, "applied", chosen=chosen))
     await first.sup.outbox_round()
@@ -1636,7 +1634,7 @@ async def test_a_stale_rollback_complete_is_discarded(racing: str) -> None:
 async def test_advisory_switch_rolls_back_only_what_was_deployed() -> None:
     world = World()
     first = await leading(world)
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     first.controller.restore_desired(chosen)
     enqueue(first, make_decision(K0 + 1, "applied", chosen=chosen))
     await first.sup.outbox_round()
@@ -1654,7 +1652,7 @@ async def test_advisory_switch_rolls_back_only_what_was_deployed() -> None:
     planner_writes = [w for w in world.frontend.writes if w[0] == "p2"]
     assert planner_writes and all(w[2] == "reset" for w in planner_writes)
     # Now advisory only observes: a manual change is left alone.
-    world.frontend.manual_patch(TEMP, 0.9)
+    world.frontend.manual_patch(ABS, 9.0)
     before = len(world.frontend.writes)
     await settle([second], world, rounds=3)
     assert len(world.frontend.writes) == before
@@ -1666,7 +1664,7 @@ async def test_advisory_rollback_leaves_unlatched_routers_alone() -> None:
 
     world = World()
     first = await leading(world)
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     first.controller.restore_desired(chosen)
     enqueue(first, make_decision(K0 + 1, "applied", chosen=chosen))
     await first.sup.outbox_round()
@@ -1677,7 +1675,7 @@ async def test_advisory_rollback_leaves_unlatched_routers_alone() -> None:
     # The frontend restarts and an operator patches its router before any
     # planner latched it.
     world.frontend.restart(VARIANTS["a"])
-    world.frontend.manual_patch(TEMP, 0.7)
+    world.frontend.manual_patch(ABS, 7.0)
     world.kube.add_pod(FRONTEND_POD, dgd=DGD_NAME)
     (manual,) = world.frontend.routers.values()
     second = await leading(world, "p2", advisory=True)
@@ -1686,7 +1684,7 @@ async def test_advisory_rollback_leaves_unlatched_routers_alone() -> None:
     await settle([second], world, rounds=5)
     # Never written, and the rollback still completes without it.
     assert not [w for w in world.frontend.writes if w[0] == "p2"]
-    assert manual.config[TEMP] == 0.7 and manual.revision == 1
+    assert manual.config[ABS] == 7.0 and manual.revision == 1
     assert not world.shared_state().rollback_pending
     await second.sup.stop()
 
@@ -1720,7 +1718,7 @@ def test_rollback_targets_learn_unknown_routers_only_when_active() -> None:
 async def test_promote_applies_the_last_advisory_recommendation() -> None:
     world = World()
     first = await leading(world, advisory=True)
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     enqueue(first, make_decision(K0 + 1, "advisory", chosen=chosen))
     await first.sup.outbox_round()
     await first.sup.stop()
@@ -1773,7 +1771,7 @@ async def test_spec_flip_rebuilds_rolls_back_and_recovers() -> None:
     world = World()
     process = await leading(world)
     sup, host = process.sup, process.host
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     process.controller.restore_desired(chosen)
     enqueue(process, make_decision(K0 + 1, "applied", chosen=chosen))
     await sup.outbox_round()
@@ -1848,7 +1846,7 @@ async def test_historical_cleanup_cannot_establish_current_profile_readiness() -
     # A replacement Planner starts with a new profile while old frontends remain.
     world.spec.variant = "b"
     world.spec.capability = dataclasses.replace(
-        PROCESS_CAPABILITY, config_hash="replacement-profile", overlap_score_credit=0.5
+        PROCESS_CAPABILITY, config_hash="replacement-profile", cache_threshold=0.5
     )
     replacement = await leading(world, "replacement")
     sup = replacement.sup
@@ -1944,7 +1942,7 @@ async def test_an_actuator_round_overtaken_by_a_local_loss_is_discarded() -> Non
             sup._epoch += 1  # a local loss ran while this round awaited I/O
             return ActuationReport(
                 converged=False,
-                new_initials={"stale-router": {CREDIT: 9.0}},
+                new_initials={"stale-router": {CACHE: 0.9}},
                 seen_router_ids=frozenset({"stale-router"}),
                 parity_ok=False,
             )
@@ -2049,7 +2047,7 @@ async def test_a_hung_reconciler_never_blocks_revalidation_or_actuation() -> Non
         assert await asyncio.to_thread(reconciler.entered.wait, 5)
         # The round runs in its own task; the control loop goes on and never
         # starts a second round while the first one's call still runs.
-        chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+        chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
         process.controller.restore_desired(chosen)
         enqueue(process, make_decision(K0 + 1, "applied", chosen=chosen))
         await sup.outbox_round()
@@ -2713,7 +2711,7 @@ def decommission_supervisor(
 async def test_decommission_rolls_back_then_deletes_everything() -> None:
     world = World()
     first = await leading(world)
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     first.controller.restore_desired(chosen)
     enqueue(first, make_decision(K0 + 1, "applied", chosen=chosen))
     await first.sup.outbox_round()
@@ -2742,7 +2740,7 @@ async def test_missing_publication_does_not_pause_new_process_legacy_cleanup(
 ):
     world = World()
     first = await leading(world)
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     first.controller.restore_desired(chosen)
     enqueue(first, make_decision(K0 + 1, "applied", chosen=chosen))
     await first.sup.outbox_round()
@@ -2862,7 +2860,7 @@ async def test_replica_only_status_lag_pauses_without_rolling_back_deployed_poli
         frontend=FakeFrontendModule(Spec().startup()),
         process_capability=PROCESS_CAPABILITY,
     )
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     process.controller.restore_desired(chosen)
     enqueue(process, make_decision(K0 + 1, "applied", chosen=chosen))
     await sup.outbox_round()
@@ -3140,7 +3138,7 @@ async def test_removed_capability_restart_cleanup_uses_persisted_process_ownersh
 ):
     world = World()
     first = await leading(world)
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     first.controller.restore_desired(chosen)
     enqueue(first, make_decision(K0 + 1, "applied", chosen=chosen))
     await first.sup.outbox_round()
@@ -3186,7 +3184,7 @@ async def test_legacy_deployment_cannot_adopt_an_unrelated_current_binding(
 ):
     world = World()
     first = await leading(world)
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     first.controller.restore_desired(chosen)
     enqueue(first, make_decision(K0 + 1, "applied", chosen=chosen))
     await first.sup.outbox_round()
@@ -3337,8 +3335,8 @@ def test_kv_router_resolver_matches_the_router_config() -> None:
         key: float(resolved[key] if serialized.get(key) is None else serialized[key])
         for key in KEYS
     }
-    resolved = resolver.by_wt({CREDIT: 0.5})
-    config = llm.KvRouterConfig.from_json(json.dumps({CREDIT: 0.5}))
+    resolved = resolver.by_wt({CACHE: 0.5})
+    config = llm.KvRouterConfig.from_json(json.dumps({CACHE: 0.5}))
     assert resolved == {
         wt: {k: float(v) for k, v in dict(config.policy_parameters(wt)).items()}
         for wt in ("prefill", "decode")
@@ -3438,7 +3436,7 @@ def test_evaluate_spec_uses_launch_contract_and_target_hash_without_role_status(
     deployment["metadata"]["generation"] = 4
     deployment["spec"]["components"][0]["podTemplate"]["spec"]["containers"][0][
         "args"
-    ] = ["--router-temperature", "0.2"]
+    ] = ["--router-balance-abs-threshold", "2.0"]
     pending = bootstrap.evaluate_spec(
         deployment,
         config=config,
@@ -3455,7 +3453,7 @@ def test_evaluate_spec_uses_launch_contract_and_target_hash_without_role_status(
     deployment["status"]["observedGeneration"] = 4
     deployment["status"]["components"]["Planner"]["retune"]["configHash"] = "changed"
     replacement = dataclasses.replace(
-        PROCESS_CAPABILITY, config_hash="changed", temperature=0.2
+        PROCESS_CAPABILITY, config_hash="changed", balance_abs_threshold=2.0
     )
     applied = bootstrap.evaluate_spec(
         deployment,
@@ -3465,7 +3463,7 @@ def test_evaluate_spec_uses_launch_contract_and_target_hash_without_role_status(
         process_capability=replacement,
     )
     assert applied.report.p4_ok and applied.startup is not None
-    assert applied.startup.router_config["router_temperature"] == 0.2
+    assert applied.startup.router_config["balance_abs_threshold"] == 2.0
     assert applied.inputs is not None and applied.generation == 4
 
 
@@ -3820,7 +3818,7 @@ async def test_a_stop_before_the_initials_write_leaves_no_router_retuned() -> No
     initial is persisted."""
 
     world = World()
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     first = await started(world)
     store = StateStore(world.kube, first.sup.dgd)
     await first.sup.lease_round()
@@ -3854,7 +3852,7 @@ async def test_a_stop_before_the_initials_write_leaves_no_router_retuned() -> No
 async def test_initials_are_persisted_before_the_routers_are_patched() -> None:
     world = World()
     process = await leading(world)
-    chosen = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    chosen = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
     process.controller.restore_desired(chosen)
     enqueue(process, make_decision(K0 + 1, "applied", chosen=chosen))
     await process.sup.outbox_round()
@@ -3906,7 +3904,7 @@ async def test_real_controller_launches_harvests_and_persists() -> None:
     process = await leading(world)
     sup, controller = process.sup, process.controller
     assert sup.ready() and controller.router_keys == KEYS
-    best = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.2}
+    best = {CACHE: 0.5, REL: 1.0, ABS: 2.0}
 
     async def tick(now_s):
         world.clock.wall = now_s

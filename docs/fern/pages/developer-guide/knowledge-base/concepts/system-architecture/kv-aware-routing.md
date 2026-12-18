@@ -5,13 +5,13 @@ title: KV-Aware Routing
 subtitle: Select workers using reusable KV cache state and projected active load.
 ---
 
-KV-aware routing chooses the worker that can serve a request at the lowest projected cost. It combines reusable key-value (KV) cache state with active prefill and decode load, reducing repeated prompt computation without concentrating work on cache-rich workers.
+KV-aware routing chooses a worker from reusable key-value (KV) cache state and active load, reducing repeated prompt computation without concentrating work on cache-rich workers.
 
 ## Why KV State Affects Routing
 
 Two requests with the same prompt can have very different costs on different workers. A worker that already holds the request prefix can reuse its cached attention state and avoid recomputing that portion of prefill. A worker with no matching prefix must compute the whole prompt.
 
-Round-robin and load-only policies do not account for that difference. KV-aware routing does, while still charging workers for in-flight prompt and decode work so that cache locality does not create a hot spot.
+Round-robin and load-only policies do not account for that difference. KV-aware routing does, while still accounting for the work each worker has in flight so that cache locality does not create a hot spot.
 
 ## Selection and Feedback Loop
 
@@ -23,9 +23,9 @@ Workers publish KV creation and release events that keep the index current. When
 
 ## Cache Locality and Load Work Together
 
-The router estimates the prompt work that a worker can reuse, then combines the remaining prompt work with projected decode load. A large cache overlap lowers the prefill part of the score. Active prefill, active decode blocks, and optional active-request accounting raise it.
+By default, the router sends a request to the worker that holds the largest share of its prefix, as long as that share passes a threshold and active requests are not badly imbalanced across workers. Otherwise it picks the least-loaded worker. The [two-tier policy](../../modular-components/router/two-tier-policy.mdx) defines the thresholds. The alternative `dynamo-linear-cost-fn` policy folds both signals into one cost: a large cache overlap lowers the prefill part of the score, and active prefill, active decode blocks, and optional active-request accounting raise it.
 
-This makes routing a placement decision, not an unconditional affinity rule. A cache-hot worker can lose to a colder worker when its active load makes the total cost higher. For the cost model, worker filters, and configuration surface, see [Routing Concepts](../../modular-components/router/routing-concepts.md) and [Router Filtering](../../modular-components/router/worker-filtering.md).
+Either way, routing is a placement decision, not an unconditional affinity rule. A cache-hot worker can lose to a colder worker when it carries too much load. For the cost model, worker filters, and configuration surface, see [Routing Concepts](../../modular-components/router/routing-concepts.md) and [Router Filtering](../../modular-components/router/worker-filtering.md).
 
 ## Request-Path Hosts
 

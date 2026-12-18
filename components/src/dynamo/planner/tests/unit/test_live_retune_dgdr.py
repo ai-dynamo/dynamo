@@ -87,16 +87,16 @@ pytestmark = [
     pytest.mark.planner,
 ]
 
-CREDIT = "overlap_score_credit"
-SCALE = "prefill_load_scale"
-TEMP = "router_temperature"
-LIVE_TO_PUBLIC = {CREDIT: CREDIT, SCALE: SCALE, TEMP: "temperature"}
-DEFAULT_DOMAIN = {
-    CREDIT: (0.0, 0.5, 1.0),
-    SCALE: (0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0),
-    TEMP: (0.0, 0.2, 0.5, 1.0),
+CACHE = "cache_threshold"
+REL = "balance_rel_threshold"
+ABS = "balance_abs_threshold"
+LIVE_TO_PUBLIC = {CACHE: CACHE, REL: REL, ABS: "balance_abs_threshold"}
+LARGE_DOMAIN = {
+    CACHE: (0.0, 0.5, 1.0),
+    REL: (1.0, 1.05, 1.1, 1.25, 2.0, 4.0, 8.0, 16.0, 32.0),
+    ABS: (0.0, 2.0, 5.0, 10.0),
 }
-SMALL_DOMAIN = {CREDIT: (0.5, 1.0), SCALE: (1.0, 2.0), TEMP: (0.0, 0.5)}
+SMALL_DOMAIN = {CACHE: (0.5, 1.0), REL: (1.0, 2.0), ABS: (0.0, 5.0)}
 WINDOW_END_MS = 1_793_000_000_000
 INTERVAL_S = 3600.0
 GRACE_S = 120.0
@@ -488,11 +488,11 @@ def lose_leadership_after_start(h: Harness, request: SweepRequest) -> None:
 # ------------------------------------------------------------------ shards
 
 
-def test_plan_shards_default_grid_is_three_balanced_shards_and_a_probe():
-    points = grid(DEFAULT_DOMAIN)
+def test_plan_shards_large_grid_is_three_balanced_shards_and_a_probe():
+    points = grid(LARGE_DOMAIN)
     baseline = points[0]
     shards = plan_shards(
-        DEFAULT_DOMAIN,
+        LARGE_DOMAIN,
         baseline=baseline,
         startup=baseline,
         max_shards=3,
@@ -507,14 +507,14 @@ def test_plan_shards_default_grid_is_three_balanced_shards_and_a_probe():
         # Each shard is the Cartesian product of its choices.
         assert shard.size == math.prod(len(v) for v in shard.choices.values())
     probe = shards[-1]
-    # The middle value of each knob, a positive temperature.
-    assert probe.points == ({CREDIT: 0.5, SCALE: 2.0, TEMP: 0.5},)
-    assert probe.choices == {CREDIT: (0.5,), SCALE: (2.0,), TEMP: (0.5,)}
+    # The middle value of each knob, including zero when selected.
+    assert probe.points == ({CACHE: 0.5, REL: 2.0, ABS: 5.0},)
+    assert probe.choices == {CACHE: (0.5,), REL: (2.0,), ABS: (5.0,)}
 
 
 def test_plan_shards_adds_off_grid_baseline_and_startup_points():
-    off_baseline = {CREDIT: 0.75, SCALE: 1.0, TEMP: 0.0}
-    off_startup = {CREDIT: 1.0, SCALE: 3.0, TEMP: 0.0}
+    off_baseline = {CACHE: 0.75, REL: 1.0, ABS: 0.0}
+    off_startup = {CACHE: 1.0, REL: 3.0, ABS: 0.0}
     shards = plan_shards(
         SMALL_DOMAIN,
         baseline=off_baseline,
@@ -549,21 +549,21 @@ def test_plan_shards_adds_off_grid_baseline_and_startup_points():
 
 
 def test_plan_shards_splits_uneven_dimension_and_rejects_impossible_grids():
-    domain = {CREDIT: tuple(float(v) for v in range(250))}
-    zero = {CREDIT: 0.0}
+    domain = {ABS: tuple(float(v) for v in range(250))}
+    zero = {ABS: 0.0}
     shards = plan_shards(
         domain, baseline=zero, startup=zero, max_shards=3, parallelism=8, probe=False
     )
     assert [shard.size for shard in shards] == [84, 83, 83]
-    assert shards[0].choices[CREDIT][0] == 0.0
-    assert shards[-1].choices[CREDIT][-1] == 249.0
+    assert shards[0].choices[ABS][0] == 0.0
+    assert shards[-1].choices[ABS][-1] == 249.0
     with pytest.raises(ValueError, match="cannot be split"):
         plan_shards(domain, baseline=zero, startup=zero, max_shards=2, parallelism=8)
     with pytest.raises(ValueError, match="cannot be split"):
         plan_shards(
-            DEFAULT_DOMAIN,
-            baseline=grid(DEFAULT_DOMAIN)[0],
-            startup=grid(DEFAULT_DOMAIN)[0],
+            LARGE_DOMAIN,
+            baseline=grid(LARGE_DOMAIN)[0],
+            startup=grid(LARGE_DOMAIN)[0],
             max_shards=1,
             parallelism=8,
         )
@@ -580,26 +580,26 @@ def test_plan_shards_splits_uneven_dimension_and_rejects_impossible_grids():
     assert sizes(max_shards=3, parallelism=8) == [8]
     assert sizes(max_shards=16, parallelism=8) == [1] * 8
     assert sizes(max_shards=3, parallelism=1) == [4, 4]
-    # The default grid is three shards of 36.
+    # This 108-point grid requires three shards of 36.
     default = plan_shards(
-        DEFAULT_DOMAIN,
-        baseline=grid(DEFAULT_DOMAIN)[0],
-        startup=grid(DEFAULT_DOMAIN)[0],
+        LARGE_DOMAIN,
+        baseline=grid(LARGE_DOMAIN)[0],
+        startup=grid(LARGE_DOMAIN)[0],
         max_shards=3,
         parallelism=8,
     )
     assert [shard.size for shard in default] == [36, 36, 36, 1]
 
 
-def test_plan_shards_validates_inputs_and_probe_falls_back_to_zero_temperature():
-    point = {CREDIT: 0.5, SCALE: 1.0}
+def test_plan_shards_validates_inputs_and_probes_the_middle_point():
+    point = {CACHE: 0.5, REL: 1.0}
     with pytest.raises(ValueError, match="do not match"):
         plan_shards(
             SMALL_DOMAIN, baseline=point, startup=point, max_shards=3, parallelism=8
         )
     with pytest.raises(ValueError, match="empty"):
         plan_shards({}, baseline={}, startup={}, max_shards=3, parallelism=8)
-    domain = {CREDIT: (0.0, 1.0), SCALE: (1.0,), TEMP: (0.0,)}
+    domain = {CACHE: (0.0, 1.0), REL: (1.0,), ABS: (0.0,)}
     shards = plan_shards(
         domain,
         baseline=grid(domain)[0],
@@ -607,7 +607,7 @@ def test_plan_shards_validates_inputs_and_probe_falls_back_to_zero_temperature()
         max_shards=3,
         parallelism=8,
     )
-    assert shards[-1].points == ({CREDIT: 1.0, SCALE: 1.0, TEMP: 0.0},)
+    assert shards[-1].points == ({CACHE: 1.0, REL: 1.0, ABS: 0.0},)
 
 
 # ---------------------------------------------------------------- Request
@@ -677,9 +677,9 @@ def test_build_request_aggregated_grid_shard():
     assert overrides["router"] == {
         "policy": "kv_router",
         "prefill_load_model": {"type": "none"},
-        "overlap_score_credit": {"choices": [0.5, 1.0]},
-        "prefill_load_scale": {"choices": [1.0, 2.0]},
-        "temperature": {"choices": [0.0, 0.5]},
+        "cache_threshold": {"choices": [0.5, 1.0]},
+        "balance_rel_threshold": {"choices": [1.0, 2.0]},
+        "balance_abs_threshold": {"choices": [0.0, 5.0]},
     }
     assert overrides["optimizer"] == {
         "algorithm": "random",
@@ -746,9 +746,9 @@ def test_build_request_point_shard_uses_scalars_and_disagg_budget():
     assert workers["aggregated"] is None
     assert workers["prefill"]["parallelism"]["preset"][0]["replicas"] == 2
     assert workers["decode"]["parallelism"]["preset"][0]["replicas"] == 4
-    assert overrides["router"]["temperature"] == 0.5
-    assert overrides["router"]["overlap_score_credit"] == 1.0
-    assert overrides["router"]["prefill_load_scale"] == 2.0
+    assert overrides["router"]["balance_abs_threshold"] == 5.0
+    assert overrides["router"]["cache_threshold"] == 1.0
+    assert overrides["router"]["balance_rel_threshold"] == 2.0
     assert overrides["optimizer"]["max_trials"] == 2
     assert spec["recommendation"]["maxCandidates"] == 1
     assert body["metadata"]["labels"][LABEL_ATTEMPT] == "3"
@@ -780,7 +780,7 @@ def test_build_request_rejects_spec_replicas_it_cannot_pin(replicas, match):
 def test_build_request_requires_the_three_dgdr_knobs():
     cfg = make_cfg()
     shard = Shard(
-        id="grid-0", kind="grid", choices={CREDIT: (1.0,)}, points=({CREDIT: 1.0},)
+        id="grid-0", kind="grid", choices={CACHE: (1.0,)}, points=({CACHE: 1.0},)
     )
     with pytest.raises(ValueError, match="exactly"):
         build_request(
@@ -872,7 +872,7 @@ def test_input_read_back_accepts_the_operator_lowering_and_finds_drift():
     ] = 1
     # A role the overrides delete must stay deleted.
     drifted["engine"]["workers"]["prefill"] = {}
-    drifted["router"]["temperature"] = {"choices": [0.0]}
+    drifted["router"]["balance_abs_threshold"] = {"choices": [0.0]}
     drifted["evaluation"]["sla"]["e2e_ms"] = 10.0
     drifted["traffic"]["load"]["speedup"] = 2.0
     drifted["traffic"]["source"]["paths"] = ["/elsewhere/trace.jsonl.gz"]
@@ -883,7 +883,7 @@ def test_input_read_back_accepts_the_operator_lowering_and_finds_drift():
         "engine.workers.prefill",
         "evaluation.sla.e2e_ms",
         "optimization.strict_sla",
-        "router.temperature.choices",
+        "router.balance_abs_threshold.choices",
         "traffic.load.speedup",
         "traffic.source.paths.0",
     ]
@@ -1042,8 +1042,8 @@ def test_fresh_window_creates_cuts_harvests_and_scores(tmp_path):
 
 def test_default_grid_with_off_grid_startup_runs_five_requests(tmp_path):
     h = Harness(tmp_path)
-    startup = {CREDIT: 1.0, SCALE: 1.5, TEMP: 0.0}
-    request = make_request(DEFAULT_DOMAIN, baseline=startup, startup=startup)
+    startup = {CACHE: 1.0, REL: 1.5, ABS: 0.0}
+    request = make_request(LARGE_DOMAIN, baseline=startup, startup=startup)
     result = h.sweep(request)
     assert result.status == "ok", result.error
     assert_scores(result, request)
@@ -1612,16 +1612,16 @@ def test_launch_too_late_for_an_ordinary_shard_leaves_its_points_missing(tmp_pat
     )
     h = Harness(tmp_path, cfg=cfg)
     domain = {
-        CREDIT: tuple(float(v) for v in range(10)),
-        SCALE: (1.0,),
-        TEMP: (0.0, 0.5),
+        CACHE: (0.0, 0.5),
+        REL: (1.0,),
+        ABS: tuple(float(v) for v in range(10)),
     }
-    baseline = {CREDIT: 2.5, SCALE: 1.0, TEMP: 0.0}  # off the grid
+    baseline = {CACHE: 0.25, REL: 1.0, ABS: 0.0}  # off the grid
     shards = plan_shards(
         domain, baseline=baseline, startup=baseline, max_shards=3, parallelism=1
     )
     sizes = {shard.id: shard.size for shard in shards}
-    # Ten credits in chunks of 4, 3 and 3; the probe (credit 5) is in grid-1.
+    # Ten spread values in chunks of 4, 3 and 3; the probe (index 5) is in grid-1.
     assert sizes == {
         "grid-0": 8,
         "grid-1": 6,
@@ -1629,7 +1629,7 @@ def test_launch_too_late_for_an_ordinary_shard_leaves_its_points_missing(tmp_pat
         "point-baseline": 1,
         "probe": 1,
     }
-    assert shards[-1].points[0][CREDIT] == 5.0
+    assert shards[-1].points[0][ABS] == 5.0
     need6 = dgdr_need_seconds(shards[1].size, cfg, needs_cut=True)
     need8 = dgdr_need_seconds(shards[0].size, cfg, needs_cut=True)
     assert need6 < need8
@@ -1648,7 +1648,7 @@ def test_launch_too_late_for_an_ordinary_shard_leaves_its_points_missing(tmp_pat
 
 def test_failed_run_of_an_ordinary_shard_leaves_its_points_missing(tmp_path):
     h = Harness(tmp_path)
-    startup = {CREDIT: 1.0, SCALE: 1.5, TEMP: 0.0}
+    startup = {CACHE: 1.0, REL: 1.5, ABS: 0.0}
     request = make_request(baseline=grid(SMALL_DOMAIN)[0], startup=startup)
 
     def fail_startup(kube, created):
@@ -1780,7 +1780,7 @@ def test_adopted_failed_run_without_time_for_a_new_attempt_fails(tmp_path):
 
 def test_adopted_failed_run_of_an_ordinary_shard_is_replaced(tmp_path):
     h = Harness(tmp_path)
-    startup = {CREDIT: 1.0, SCALE: 1.5, TEMP: 0.0}
+    startup = {CACHE: 1.0, REL: 1.5, ABS: 0.0}
     request = make_request(baseline=grid(SMALL_DOMAIN)[0], startup=startup)
     lose_leadership_after_start(h, request)
     old = h.request_of_shard("point-startup")["metadata"]["name"]
@@ -1822,7 +1822,7 @@ def test_failed_run_of_a_request_this_sweep_created_is_not_replaced(tmp_path):
 
 def test_input_mismatch_of_an_ordinary_shard_leaves_points_missing(tmp_path):
     h = Harness(tmp_path)
-    startup = {CREDIT: 1.0, SCALE: 1.5, TEMP: 0.0}
+    startup = {CACHE: 1.0, REL: 1.5, ABS: 0.0}
     request = make_request(baseline=grid(SMALL_DOMAIN)[0], startup=startup)
 
     def skew(name, effective):
@@ -1883,7 +1883,7 @@ def test_crn_probe_within_tolerance_passes(tmp_path):
 
 
 def test_unscored_probe_is_a_crn_mismatch(tmp_path):
-    probe_point = {CREDIT: 1.0, SCALE: 2.0, TEMP: 0.5}
+    probe_point = {CACHE: 1.0, REL: 2.0, ABS: 5.0}
 
     def evaluate(request, point):
         if request["metadata"]["labels"][LABEL_SHARD] == "probe":
@@ -1899,8 +1899,8 @@ def test_unscored_probe_is_a_crn_mismatch(tmp_path):
 
 def test_unpublished_and_unscorable_points_are_none(tmp_path):
     request = make_request()
-    dropped = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.0}
-    broken = {CREDIT: 0.5, SCALE: 2.0, TEMP: 0.0}
+    dropped = {CACHE: 0.5, REL: 1.0, ABS: 0.0}
+    broken = {CACHE: 0.5, REL: 2.0, ABS: 0.0}
 
     def evaluate(request_obj, point):
         if point == public(dropped):
@@ -1957,16 +1957,16 @@ def test_router_policy_drift_is_engine_not_pinned(tmp_path):
 def test_candidate_with_an_unknown_point_is_ignored(tmp_path):
     h = Harness(tmp_path)
     request = make_request()
-    odd = {CREDIT: 0.5, SCALE: 1.0, TEMP: 0.0}
+    odd = {CACHE: 0.5, REL: 1.0, ABS: 0.0}
 
     def drift(name, parameters):
         router = parameters["adapters"]["dynamo.router"]
         if (
-            router["overlap_score_credit"],
-            router["prefill_load_scale"],
-            router["temperature"],
+            router["cache_threshold"],
+            router["balance_rel_threshold"],
+            router["balance_abs_threshold"],
         ) == (0.5, 1.0, 0.0):
-            router["prefill_load_scale"] = 7.0
+            router["balance_rel_threshold"] = 7.0
 
     h.operator.mutate_parameters = drift
     result = h.sweep(request)
@@ -2054,7 +2054,7 @@ def test_unexpected_exception_never_escapes(tmp_path):
         ({"router_domain": None}, "invalid_request"),
         ({"planner": {"load_scaling_down_sensitivity": 50}}, "invalid_request"),
         (
-            {"router_domain": {CREDIT: tuple(float(v) for v in range(500))}},
+            {"router_domain": {ABS: tuple(float(v) for v in range(500))}},
             "invalid_domain",
         ),
     ],

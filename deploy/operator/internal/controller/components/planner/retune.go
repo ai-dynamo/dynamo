@@ -41,9 +41,9 @@ type RetuneTraceStorage struct {
 
 // RetuneRouterConfiguration supplies the typed router startup values.
 type RetuneRouterConfiguration struct {
-	OverlapScoreCredit float64 `json:"overlapScoreCredit"`
-	PrefillLoadScale   float64 `json:"prefillLoadScale"`
-	Temperature        float64 `json:"temperature"`
+	CacheThreshold      float64 `json:"cacheThreshold"`
+	BalanceAbsThreshold float64 `json:"balanceAbsThreshold"`
+	BalanceRelThreshold float64 `json:"balanceRelThreshold"`
 }
 
 // ResolveRetuneConfiguration compiles semantic intent without reading workload recipes.
@@ -85,26 +85,42 @@ func ResolveRetuneConfiguration(dgd *v1beta1.DynamoGraphDeployment) (string, *Re
 		return "", nil, fmt.Errorf("component %q: enabled retune requires traceStorage.claimName", planner.ComponentName)
 	}
 	configuration := &RetuneLaunchConfiguration{
-		Version:               1,
+		Version:               2,
 		FrontendComponentName: frontend.ComponentName,
 		TraceStorage: RetuneTraceStorage{
 			ClaimName: planner.Retune.TraceStorage.ClaimName,
 			MountPath: "/trace", SegmentsDir: "segments", WindowsDir: "windows",
 		},
 		AdminPort: 8002,
-		Router:    RetuneRouterConfiguration{OverlapScoreCredit: 1, PrefillLoadScale: 1},
+		Router:    RetuneRouterConfiguration{CacheThreshold: 0.5, BalanceAbsThreshold: 32, BalanceRelThreshold: 1.1},
 	}
 
 	// Default the three public inputs identically for admission-bypassed objects.
 	if router := planner.Retune.Router; router != nil {
-		configuration.Router.OverlapScoreCredit = ptr.Deref(router.OverlapScoreCredit, 1)
-		configuration.Router.PrefillLoadScale = ptr.Deref(router.PrefillLoadScale, 1)
-		configuration.Router.Temperature = ptr.Deref(router.Temperature, 0)
+		configuration.Router.CacheThreshold = ptr.Deref(router.CacheThreshold, configuration.Router.CacheThreshold)
+		configuration.Router.BalanceAbsThreshold = ptr.Deref(router.BalanceAbsThreshold, configuration.Router.BalanceAbsThreshold)
+		configuration.Router.BalanceRelThreshold = ptr.Deref(router.BalanceRelThreshold, configuration.Router.BalanceRelThreshold)
 	}
-	for _, value := range []float64{configuration.Router.OverlapScoreCredit, configuration.Router.PrefillLoadScale, configuration.Router.Temperature} {
-		if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
-			return "", nil, fmt.Errorf("component %q: retune router values must be finite and non-negative", planner.ComponentName)
+
+	// Name the first invalid field and its value: the shared check first, then the field's own bound.
+	thresholds := configuration.Router
+	for _, setting := range []struct {
+		name    string
+		value   float64
+		inBound bool
+		bound   string
+	}{
+		{"cacheThreshold", thresholds.CacheThreshold, thresholds.CacheThreshold <= 1, "must be at most 1"},
+		{"balanceAbsThreshold", thresholds.BalanceAbsThreshold, math.Trunc(thresholds.BalanceAbsThreshold) == thresholds.BalanceAbsThreshold, "must be an integer"},
+		{"balanceRelThreshold", thresholds.BalanceRelThreshold, thresholds.BalanceRelThreshold >= 1, "must be at least 1"},
+	} {
+		message := setting.bound
+		if math.IsNaN(setting.value) || math.IsInf(setting.value, 0) || setting.value < 0 {
+			message = "must be finite and non-negative"
+		} else if setting.inBound {
+			continue
 		}
+		return "", nil, fmt.Errorf("component %q: retune.router.%s %v %s", planner.ComponentName, setting.name, setting.value, message)
 	}
 
 	// Bind semantic intent and selected identities, never scaling or global generation.
@@ -172,9 +188,9 @@ func retuneFrontendEnvironment(dgdName string, configuration *RetuneLaunchConfig
 	return []corev1.EnvVar{
 		{Name: "DYN_ROUTER_MODE", Value: "kv"},
 		{Name: "DYN_ROUTER_REPLICA_SYNC", Value: "true"},
-		{Name: "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT", Value: strconv.FormatFloat(configuration.Router.OverlapScoreCredit, 'g', -1, 64)},
-		{Name: "DYN_ROUTER_PREFILL_LOAD_SCALE", Value: strconv.FormatFloat(configuration.Router.PrefillLoadScale, 'g', -1, 64)},
-		{Name: "DYN_ROUTER_TEMPERATURE", Value: strconv.FormatFloat(configuration.Router.Temperature, 'g', -1, 64)},
+		{Name: "DYN_ROUTER_CACHE_THRESHOLD", Value: strconv.FormatFloat(configuration.Router.CacheThreshold, 'g', -1, 64)},
+		{Name: "DYN_ROUTER_BALANCE_ABS_THRESHOLD", Value: strconv.FormatFloat(configuration.Router.BalanceAbsThreshold, 'g', -1, 64)},
+		{Name: "DYN_ROUTER_BALANCE_REL_THRESHOLD", Value: strconv.FormatFloat(configuration.Router.BalanceRelThreshold, 'g', -1, 64)},
 		{Name: "DYN_POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
 		{Name: "DYN_REQUEST_TRACE", Value: "1"},
 		{Name: "DYN_REQUEST_TRACE_RECORDS", Value: "request_end"},

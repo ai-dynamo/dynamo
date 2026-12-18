@@ -110,7 +110,7 @@ Each policy stage has one job:
 
 Each example keeps its implemented stages in these matching files. `lib.rs` parses parameters, composes the stages, and registers the policy. The stacked example keeps each scorer implementation in a separate file under [`scorer/`](simple-stacked-score-pick/src/scorer/).
 
-A policy that wants Dynamo's standard pick has no `picker.rs`: it passes `SoftmaxPicker` from `dynamo_kv_router::plugins::worker_selection`, the picker the built-in `default` policy uses. It takes the lowest cost with random tie-breaks at temperature `0.0` and samples a softmax at a positive temperature. [`adaptive-imbalance`](adaptive-imbalance/README.md) does this.
+A policy that wants Dynamo's standard pick has no `picker.rs`: it passes `SoftmaxPicker` from `dynamo_kv_router::plugins::worker_selection`, the picker the built-in `dynamo-linear-cost-fn` policy uses. It takes the lowest cost with random tie-breaks at temperature `0.0` and samples a softmax at a positive temperature. [`adaptive-imbalance`](adaptive-imbalance/README.md) does this.
 
 Read the [custom worker-selection guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/router/custom-worker-selection.mdx) for input groups, method contracts, and error handling.
 

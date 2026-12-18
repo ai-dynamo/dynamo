@@ -12092,24 +12092,37 @@ spec:
                     router:
                       description: |-
                         router supplies initial serving values, not Planner search domains. The
-                        operator injects these through existing frontend environment variables.
+                        operator injects these through the frontend environment variables
+                        DYN_ROUTER_CACHE_THRESHOLD, DYN_ROUTER_BALANCE_ABS_THRESHOLD, and
+                        DYN_ROUTER_BALANCE_REL_THRESHOLD.
                         Explicit CLI arguments and router-policy configuration retain their normal
                         precedence; effective runtime validation is not provided by this setting.
-                        Omission uses overlapScoreCredit 1, prefillLoadScale 1, and temperature 0.
+                        Omission uses cacheThreshold 0.5, balanceAbsThreshold 32, and balanceRelThreshold 1.1.
                       properties:
-                        overlapScoreCredit:
-                          default: 1
-                          description: overlapScoreCredit is the initial KV overlap credit. Defaults to 1.
+                        balanceAbsThreshold:
+                          default: 32
+                          description: |-
+                            balanceAbsThreshold is the absolute load gate, a non-negative integer.
+                            The gate holds when the active request counts of the most and the least
+                            loaded workers differ by more than this value. Defaults to 32.
                           minimum: 0
+                          multipleOf: 1
                           type: number
-                        prefillLoadScale:
-                          default: 1
-                          description: prefillLoadScale is the initial prefill-load weight. Defaults to 1.
-                          minimum: 0
+                        balanceRelThreshold:
+                          default: 1.1
+                          description: |-
+                            balanceRelThreshold is the relative load gate, at least 1. The gate holds
+                            when the largest active request count among the workers is greater than
+                            this multiple of the smallest. Defaults to 1.1.
+                          minimum: 1
                           type: number
-                        temperature:
-                          default: 0
-                          description: temperature is the initial router sampling temperature. Defaults to 0.
+                        cacheThreshold:
+                          default: 0.5
+                          description: |-
+                            cacheThreshold is the cache gate, a fraction from 0 to 1. The gate holds
+                            when the largest fraction of the request's blocks that any worker has
+                            cached is strictly greater than this value. Defaults to 0.5.
+                          maximum: 1
                           minimum: 0
                           type: number
                       type: object
@@ -30309,24 +30322,37 @@ spec:
                     router:
                       description: |-
                         router supplies initial serving values, not Planner search domains. The
-                        operator injects these through existing frontend environment variables.
+                        operator injects these through the frontend environment variables
+                        DYN_ROUTER_CACHE_THRESHOLD, DYN_ROUTER_BALANCE_ABS_THRESHOLD, and
+                        DYN_ROUTER_BALANCE_REL_THRESHOLD.
                         Explicit CLI arguments and router-policy configuration retain their normal
                         precedence; effective runtime validation is not provided by this setting.
-                        Omission uses overlapScoreCredit 1, prefillLoadScale 1, and temperature 0.
+                        Omission uses cacheThreshold 0.5, balanceAbsThreshold 32, and balanceRelThreshold 1.1.
                       properties:
-                        overlapScoreCredit:
-                          default: 1
-                          description: overlapScoreCredit is the initial KV overlap credit. Defaults to 1.
+                        balanceAbsThreshold:
+                          default: 32
+                          description: |-
+                            balanceAbsThreshold is the absolute load gate, a non-negative integer.
+                            The gate holds when the active request counts of the most and the least
+                            loaded workers differ by more than this value. Defaults to 32.
                           minimum: 0
+                          multipleOf: 1
                           type: number
-                        prefillLoadScale:
-                          default: 1
-                          description: prefillLoadScale is the initial prefill-load weight. Defaults to 1.
-                          minimum: 0
+                        balanceRelThreshold:
+                          default: 1.1
+                          description: |-
+                            balanceRelThreshold is the relative load gate, at least 1. The gate holds
+                            when the largest active request count among the workers is greater than
+                            this multiple of the smallest. Defaults to 1.1.
+                          minimum: 1
                           type: number
-                        temperature:
-                          default: 0
-                          description: temperature is the initial router sampling temperature. Defaults to 0.
+                        cacheThreshold:
+                          default: 0.5
+                          description: |-
+                            cacheThreshold is the cache gate, a fraction from 0 to 1. The gate holds
+                            when the largest fraction of the request's blocks that any worker has
+                            cached is strictly greater than this value. Defaults to 0.5.
+                          maximum: 1
                           minimum: 0
                           type: number
                       type: object

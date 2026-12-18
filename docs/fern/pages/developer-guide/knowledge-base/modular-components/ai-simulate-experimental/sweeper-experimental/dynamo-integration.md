@@ -99,7 +99,7 @@ The public recommendation YAML places the adapter-owned domains at the top level
 router:
   policy: {choices: [round_robin, kv_router]}
   prefill_load_model: {type: none}
-  overlap_score_credit: {choices: [0.0, 0.5, 1.0]}
+  cache_threshold: {choices: [0.0, 0.5, 1.0]}
 planner:
   policy: enabled
   scaling_policy: {preset: [disabled, load_180_5]}

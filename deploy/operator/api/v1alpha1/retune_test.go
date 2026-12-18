@@ -20,7 +20,7 @@ func TestRetuneNativeConversion(t *testing.T) {
 		{name: "enabled", spec: &v1beta1.RetuneSpec{Enabled: true, TraceStorage: &v1beta1.RetuneTraceStorageSpec{ClaimName: "request-traces"}}},
 		{name: "router startup inputs including explicit zero", spec: &v1beta1.RetuneSpec{Enabled: true,
 			TraceStorage: &v1beta1.RetuneTraceStorageSpec{ClaimName: "request-traces"},
-			Router:       &v1beta1.RetuneRouterSpec{OverlapScoreCredit: new(float64(0)), PrefillLoadScale: new(float64(2)), Temperature: new(float64(0.5))},
+			Router:       &v1beta1.RetuneRouterSpec{CacheThreshold: new(float64(0)), BalanceAbsThreshold: new(float64(2)), BalanceRelThreshold: new(float64(1.5))},
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

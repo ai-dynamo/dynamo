@@ -17,27 +17,18 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, Optional, Protocol
 
-# The eight builtin default-policy parameters a frontend router exposes on
-# GET/PATCH /router_policy, by their live (PATCH) names.
-POLICY_PARAMETER_KEYS: tuple[str, ...] = (
-    "decode_active_request_weight",
-    "disk_cache_hit_weight",
-    "host_cache_hit_weight",
-    "overlap_score_credit",
-    "overlap_score_credit_decay",
-    "prefill_load_scale",
-    "router_temperature",
-    "shared_cache_multiplier",
+from dynamo.common.router_thresholds import (
+    DEFAULT_THRESHOLDS,
+    ROUTER_PUBLIC_TO_LIVE,
+    validate_threshold,
 )
 
-# Router knobs a DGDR v1beta2 Request can search, AISimulate public name ->
-# live name. ``dynamo.router.simulation.config.ROUTER_PUBLIC_TO_LIVE`` is the
-# source of truth; this mirrors it for modules that must not import the
-# router simulation stack.
-DGDR_ROUTER_KNOBS: dict[str, str] = {
-    "overlap_score_credit": "overlap_score_credit",
-    "prefill_load_scale": "prefill_load_scale",
-    "temperature": "router_temperature",
+POLICY_PARAMETER_KEYS = tuple(DEFAULT_THRESHOLDS)
+DGDR_ROUTER_KNOBS = ROUTER_PUBLIC_TO_LIVE
+_ROUTER_FIELDS = {
+    "cache_threshold": "cacheThreshold",
+    "balance_abs_threshold": "balanceAbsThreshold",
+    "balance_rel_threshold": "balanceRelThreshold",
 }
 
 # Immutable binding rendered into the Planner Pod by the operator.
@@ -141,13 +132,13 @@ class RetuneCapability:
     windows_dir: str
     admin_port: int
     config_hash: str
-    overlap_score_credit: float
-    prefill_load_scale: float
-    temperature: float
+    cache_threshold: float
+    balance_abs_threshold: float
+    balance_rel_threshold: float
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "version": 1,
+            "version": 2,
             "configHash": self.config_hash,
             "frontendComponentName": self.frontend_component_name,
             "traceStorage": {
@@ -158,9 +149,7 @@ class RetuneCapability:
             },
             "adminPort": self.admin_port,
             "router": {
-                "overlapScoreCredit": self.overlap_score_credit,
-                "prefillLoadScale": self.prefill_load_scale,
-                "temperature": self.temperature,
+                name: getattr(self, key) for key, name in _ROUTER_FIELDS.items()
             },
         }
 
@@ -168,7 +157,7 @@ class RetuneCapability:
     def from_dict(cls, value: Any) -> RetuneCapability:
         if not isinstance(value, Mapping):
             raise ValueError("the Retune capability is unavailable")
-        if type(value.get("version")) is not int or value["version"] != 1:
+        if type(value.get("version")) is not int or value["version"] != 2:
             raise ValueError("unsupported Retune launch contract version")
         config_hash = value.get("configHash")
         if not isinstance(config_hash, str) or not config_hash:
@@ -176,8 +165,8 @@ class RetuneCapability:
         router = value.get("router")
         if not isinstance(router, Mapping):
             raise ValueError("Retune router settings are unavailable")
-        parameters = []
-        for name in ("overlapScoreCredit", "prefillLoadScale", "temperature"):
+        parameters = {}
+        for key, name in _ROUTER_FIELDS.items():
             parameter = router.get(name)
             if isinstance(parameter, bool) or not isinstance(parameter, (int, float)):
                 raise ValueError(
@@ -193,7 +182,8 @@ class RetuneCapability:
                 raise ValueError(
                     f"Retune router.{name} must be finite and non-negative"
                 )
-            parameters.append(number)
+            validate_threshold(key, number)
+            parameters[key] = number
         storage = value.get("traceStorage")
         if not isinstance(storage, Mapping):
             raise ValueError("Retune traceStorage is unavailable")
@@ -247,7 +237,7 @@ class RetuneCapability:
             windows,
             port,
             config_hash,
-            *parameters,
+            **parameters,
         )
 
 
@@ -398,7 +388,7 @@ class RouterInfo:
     namespace: str
     worker_type: str
     revision: int
-    # The 8 PolicyParameters; None for a custom policy without runtime config.
+    # The three two-tier thresholds; None for a custom policy without runtime config.
     configuration: Optional[dict[str, float]]
     model: Optional[str] = None
 
@@ -441,7 +431,7 @@ ActuationMode = Literal["apply", "rollback", "observe"]
 class ActuationTarget:
     """What one actuator round converges to.
 
-    ``apply``: PATCH explicit values so every router's 8 parameters equal
+    ``apply``: PATCH explicit values so every router's thresholds equal
     ``desired_by_wt[worker_type]``. ``rollback``: reset every router whose
     configuration differs from its latched initial (never by revision).
     ``observe``: no writes; latch initials and check parity only.

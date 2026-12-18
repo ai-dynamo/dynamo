@@ -55,7 +55,7 @@ func TestRetuneTargetStatusThroughGroveController(t *testing.T) {
 		},
 	}}
 	require.NoError(t, env.Client().Create(t.Context(), source))
-	require.Equal(t, &v1beta1.RetuneRouterSpec{OverlapScoreCredit: new(float64(1)), PrefillLoadScale: new(float64(1)), Temperature: new(float64(0))}, source.GetComponentByName("optimizer").Retune.Router)
+	require.Equal(t, &v1beta1.RetuneRouterSpec{CacheThreshold: new(float64(0.5)), BalanceAbsThreshold: new(float64(32)), BalanceRelThreshold: new(float64(1.1))}, source.GetComponentByName("optimizer").Retune.Router)
 	key := client.ObjectKeyFromObject(source)
 	pcs := &grovev1alpha1.PodCliqueSet{}
 	pcsKey := client.ObjectKey{Name: dynamo.PCSNameForDGD(source, nil), Namespace: source.Namespace}
@@ -96,9 +96,9 @@ func TestRetuneTargetStatusThroughGroveController(t *testing.T) {
 			require.Contains(t, main.Env, corev1.EnvVar{Name: "DYN_ENABLE_FRONTEND_ADMIN_API", Value: "1"})
 			require.Contains(t, main.Env, corev1.EnvVar{Name: "DYN_ROUTER_MODE", Value: "kv"})
 			require.Contains(t, main.Env, corev1.EnvVar{Name: "DYN_ROUTER_REPLICA_SYNC", Value: "true"})
-			require.Contains(t, main.Env, corev1.EnvVar{Name: "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT", Value: "1"})
-			require.Contains(t, main.Env, corev1.EnvVar{Name: "DYN_ROUTER_PREFILL_LOAD_SCALE", Value: "1"})
-			require.Contains(t, main.Env, corev1.EnvVar{Name: "DYN_ROUTER_TEMPERATURE", Value: "0"})
+			require.Contains(t, main.Env, corev1.EnvVar{Name: "DYN_ROUTER_CACHE_THRESHOLD", Value: "0.5"})
+			require.Contains(t, main.Env, corev1.EnvVar{Name: "DYN_ROUTER_BALANCE_ABS_THRESHOLD", Value: "32"})
+			require.Contains(t, main.Env, corev1.EnvVar{Name: "DYN_ROUTER_BALANCE_REL_THRESHOLD", Value: "1.1"})
 			require.Nil(t, findEnv(main.Env, "DYN_FRONTEND_RETUNE_CAPABILITY"))
 		} else {
 			require.Contains(t, main.Env, corev1.EnvVar{Name: "DYN_PLANNER_RETUNE_CAPABILITY", Value: string(capabilityJSON)})
@@ -137,9 +137,9 @@ func TestRetuneTargetStatusThroughGroveController(t *testing.T) {
 				assert.Nil(c, findEnv(main.Env, "DYN_PLANNER_RETUNE_CAPABILITY"))
 				assert.Nil(c, findEnv(main.Env, "DYN_ROUTER_MODE"))
 				assert.Nil(c, findEnv(main.Env, "DYN_ROUTER_REPLICA_SYNC"))
-				assert.Nil(c, findEnv(main.Env, "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT"))
-				assert.Nil(c, findEnv(main.Env, "DYN_ROUTER_PREFILL_LOAD_SCALE"))
-				assert.Nil(c, findEnv(main.Env, "DYN_ROUTER_TEMPERATURE"))
+				assert.Nil(c, findEnv(main.Env, "DYN_ROUTER_CACHE_THRESHOLD"))
+				assert.Nil(c, findEnv(main.Env, "DYN_ROUTER_BALANCE_ABS_THRESHOLD"))
+				assert.Nil(c, findEnv(main.Env, "DYN_ROUTER_BALANCE_REL_THRESHOLD"))
 			}
 		}
 	}, 20*time.Second, 50*time.Millisecond)

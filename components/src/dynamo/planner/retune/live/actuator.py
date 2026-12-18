@@ -28,8 +28,8 @@ router's initial.
 
 Modes (``ActuationTarget.mode``):
 
-- ``apply``: PATCH explicit values for every one of the 8 policy parameters
-  that differs from ``desired_by_wt[worker_type]``. A router whose initial is
+- ``apply``: PATCH explicit values for every one of the three two-tier
+  thresholds that differs from ``desired_by_wt[worker_type]``. A router whose initial is
   unknown (revision > 0, never latched) is reset once first to learn it; a
   router whose initial differs from the startup map (P14) is never written,
   so planner-parsed values cannot leak into keys the sweep did not search.
@@ -978,7 +978,7 @@ def _close(left: Optional[float], right: Optional[float]) -> bool:
 def _same_map(
     left: Optional[Mapping[str, float]], right: Optional[Mapping[str, float]]
 ) -> bool:
-    """Equal on the 8 policy parameters (a missing key is never equal)."""
+    """Equal on the three two-tier thresholds (a missing key is never equal)."""
 
     if left is None or right is None:
         return False

@@ -7,7 +7,7 @@ use dynamo_kv_hints::WorkerKvTransferKeys;
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::host::SelectionTraceSpec;
 use dynamo_kv_router::plugins::worker_selection::*;
-use dynamo_router_policies::default_policy;
+use dynamo_router_policies::linear_policy;
 use dynamo_scheduler::host::{WorkerKvTransferKeysExt, WorkerSelector};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -47,6 +47,28 @@ fn allocations(mut select: impl FnMut()) -> usize {
 }
 
 fn bench(c: &mut Criterion) {
+    let mut group = c.benchmark_group("two_tier_selection");
+    for count in [8, 64, 256, 1024, 4096] {
+        let (workers, request) = support::fixture(count, 2048);
+        let policy = dynamo_router_policies::default_factory()(WorkerSelectionPolicyContext::new(
+            &SelectionConfig::default(),
+            WorkerType::Prefill,
+            RoutingPartitionRef::new("bench", "default"),
+        ));
+        let select = || {
+            black_box(
+                policy
+                    .select_worker(support::selection_input(&workers, &request, 16))
+                    .unwrap(),
+            );
+        };
+        eprintln!(
+            "two-tier allocations per 100 warm selections: workers={count} allocations={}",
+            allocations(select)
+        );
+        group.bench_function(BenchmarkId::from_parameter(count), |b| b.iter(select));
+    }
+    group.finish();
     let decay: f64 = std::env::var("DYN_BENCH_OVERLAP_DECAY")
         .unwrap_or_else(|_| "0".into())
         .parse()
@@ -69,7 +91,7 @@ fn bench(c: &mut Criterion) {
                 Some(SelectionConfig::from(&config)),
                 "prefill",
             );
-            let plugin = default_policy(SelectionConfig::from(&config), "prefill");
+            let plugin = linear_policy(SelectionConfig::from(&config), "prefill");
             let reference_allocs = allocations(|| {
                 black_box(
                     reference
@@ -124,7 +146,7 @@ fn bench(c: &mut Criterion) {
             ("all", Some(SelectionTraceSpec { top_k: 0 })),
         ] {
             let (workers, request) = support::fixture(count, 2048);
-            let plugin = default_policy(
+            let plugin = linear_policy(
                 SelectionConfig::from(&KvRouterConfig {
                     router_temperature: 0.0,
                     ..Default::default()
@@ -248,7 +270,7 @@ fn shared_cache(c: &mut Criterion) {
                     request.shared_cache_hits = Some(SharedCacheHits::from_ranges(
                         (0..range_count).map(|i| i * 4..i * 4 + 2).collect(),
                     ));
-                    let policy = default_policy(
+                    let policy = linear_policy(
                         SelectionConfig::from(&KvRouterConfig {
                             shared_cache_multiplier: Some(credit),
                             overlap_score_credit_decay: 0.6,
@@ -368,7 +390,7 @@ fn kv_transfer(c: &mut Criterion) {
                     routing_snapshot: None,
                 });
             }
-            let policy = default_policy(
+            let policy = linear_policy(
                 SelectionConfig::from(&KvRouterConfig {
                     shared_cache_multiplier: Some(credit),
                     overlap_score_credit_decay: 0.6,

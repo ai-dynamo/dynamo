@@ -49,10 +49,10 @@ Each offloading backend uses the same `--kv-transfer-config` hook with a differe
 | **[LMCache MP](./lmcache.mdx)** | `LMCacheMPConnector` | LMCache server config (`LMCacheEngine` CR) | Prefill-once / reuse-everywhere across a fleet |
 | **vLLM Native Offloading** | `OffloadingConnector` | `cpu_bytes_to_use` in `kv_connector_extra_config` | Single-worker local CPU offloading with no extra server |
 | **FlexKV** | `FlexKVConnectorV1` | `DYNAMO_USE_FLEXKV=1`, `FLEXKV_CPU_CACHE_GB` (env) | Distributed KV offloading runtime |
-| **SGLang HiCache** | n/a - use `--enable-hierarchical-cache` on the worker and `DYN_SHARED_CACHE_TYPE` on the frontend instead | `DYN_SHARED_CACHE_MULTIPLIER` | SGLang hierarchical cache with a tier-aware router |
+| **SGLang HiCache** | n/a - use `--enable-hierarchical-cache` on the worker, and `DYN_SHARED_CACHE_TYPE` with the `dynamo-linear-cost-fn` policy on the frontend instead | `DYN_SHARED_CACHE_MULTIPLIER` | SGLang hierarchical cache with a tier-aware router |
 
 <Note>
-SGLang HiCache does not use the `--kv-transfer-config` connector mechanism. Set `--enable-hierarchical-cache` in the SGLang worker's `args`, and set `DYN_SHARED_CACHE_TYPE` in the frontend's container `env`: the KV router reads it, not the worker. See [Using HiCache](../../developer-guide/knowledge-base/modular-components/backends/kv-cache-offloading.mdx).
+SGLang HiCache does not use the `--kv-transfer-config` connector mechanism. Set `--enable-hierarchical-cache` in the SGLang worker's `args`, and set `DYN_SHARED_CACHE_TYPE` in the frontend's container `env`: the KV router reads it, not the worker. The default router policy gives shared-cache hits no credit, so also select `dynamo-linear-cost-fn` on the frontend, for example with `DYN_ROUTER_WORKER_SELECTION_POLICY=dynamo-linear-cost-fn` in the same `env`. See [Using HiCache](../../developer-guide/knowledge-base/modular-components/backends/kv-cache-offloading.mdx).
 </Note>
 
 </Step>

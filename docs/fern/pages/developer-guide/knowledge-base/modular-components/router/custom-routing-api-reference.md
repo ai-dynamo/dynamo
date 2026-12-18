@@ -36,7 +36,7 @@ A plugin crate depends only on `dynamo-kv-router` and imports the module for its
 | `WorkerPicker::pick` | All remaining workers and their total costs | One row index | An out-of-range row is rejected before accounting or reservation. |
 | Policy factory | One `WorkerSelectionPolicyContext` | One `WorkerSelectionPolicy` | Called once per routing partition at router construction, not per request. |
 
-Build a policy with `WorkerSelectionPolicy::new`, or `WorkerSelectionPolicy::new_with_filters` when it has filters. Candidate order is unspecified. An external policy owns its filters, scorers and picker; Dynamo's default scorer is internal and can change. The default picker is public as [`SoftmaxPicker`](custom-worker-selection.mdx#pick-a-worker), with a narrower promise than the rest of the plugin API: its type and methods follow the [compatibility rule](#public-plugin-api-and-compatibility), but which row a random draw selects and how many draws a pick takes follow the built-in routing algorithm and can change with it.
+Build a policy with `WorkerSelectionPolicy::new`, or `WorkerSelectionPolicy::new_with_filters` when it has filters. Candidate order is unspecified. An external policy owns its filters, scorers and picker; Dynamo's linear scorer is internal and can change. The linear policy's picker is public as [`SoftmaxPicker`](custom-worker-selection.mdx#pick-a-worker), with a narrower promise than the rest of the plugin API: its type and methods follow the [compatibility rule](#public-plugin-api-and-compatibility), but which row a random draw selects and how many draws a pick takes follow the built-in routing algorithm and can change with it.
 
 | `WorkerSelectionPolicyContext` accessor | Value |
 |---|---|
@@ -280,7 +280,7 @@ A policy opts in to runtime updates with `WorkerSelectionPolicy::with_runtime_co
 - Read or update a policy through the scheduler's `policy_control()` handle; the HTTP contract is in [Router Policy Updates](../../../../reference/components/frontend-configuration.mdx#router-policy-updates).
 - Updates run between selections. A replacement cannot add input groups, change the worker label or change exclusive-affinity behavior.
 - Queues, discovery, cache indexes and host accounting are kept, but the replacement's components are new, so state such as a cursor does not carry over.
-- A cancelled control request still in the actor queue is skipped. Policies that do not opt in stay startup-only. The built-in default policy opts in for its scoring weights and temperature, and the [simple-filter-score-pick example](https://github.com/ai-dynamo/dynamo/blob/main/examples/router/custom-policy-example/simple-filter-score-pick/src/lib.rs) for its `min_device_overlap_blocks` parameter.
+- A cancelled control request still in the actor queue is skipped. Policies that do not opt in stay startup-only. The default policy supports updates to its three thresholds, the linear policy to its scoring weights and temperature, and the [simple-filter-score-pick example](https://github.com/ai-dynamo/dynamo/blob/main/examples/router/custom-policy-example/simple-filter-score-pick/src/lib.rs) for its `min_device_overlap_blocks` parameter.
 
 ## Policy Contract
 
