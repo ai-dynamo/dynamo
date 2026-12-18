@@ -129,7 +129,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: xpu-build-log
+          name: xpu-build-log-${{ env.FRAMEWORK }}
           path: |
             build-xpu.log
             build-xpu-test.log
@@ -154,7 +154,7 @@ jobs:
         shell: bash
         run: |
           echo "🧹 Removing any leftover pytest containers..."
-          CONTAINER_ID_PREFIX="test_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}"
+          CONTAINER_ID_PREFIX="test_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}_${{ env.FRAMEWORK }}"
           docker rm -f "${CONTAINER_ID_PREFIX}_pytest" 2>/dev/null || true
 
       - name: Validate XPU GMS runtime
@@ -192,6 +192,7 @@ jobs:
           parallel_mode: 'none'
           dind_as_sidecar: 'true'
           start_minio: 'false'
+          framework: ${{ env.FRAMEWORK }}
 
       - name: Collect XPU diagnostics
         if: always()
@@ -235,7 +236,7 @@ jobs:
         shell: bash
         run: |
           echo "🧹 Stopping and removing pytest containers..."
-          CONTAINER_ID_PREFIX="test_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}"
+          CONTAINER_ID_PREFIX="test_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}_${{ env.FRAMEWORK }}"
           docker rm -f "${CONTAINER_ID_PREFIX}_pytest" 2>/dev/null || true
           echo "✓ Pytest container cleanup finished"
 
@@ -258,7 +259,7 @@ jobs:
         shell: bash
         run: |
           echo "🧹 Removing any leftover pytest containers..."
-          CONTAINER_ID_PREFIX="test_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}"
+          CONTAINER_ID_PREFIX="test_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}_${{ env.FRAMEWORK }}"
           docker rm -f "${CONTAINER_ID_PREFIX}_pytest" 2>/dev/null || true
 
       - name: Run Sanity Check on Runtime Image
@@ -288,13 +289,14 @@ jobs:
           parallel_mode: 'none'
           dind_as_sidecar: 'true'
           start_minio: 'false'
+          framework: ${{ env.FRAMEWORK }}
 
       - name: Cleanup Pytest Containers
         if: always()
         shell: bash
         run: |
           echo "🧹 Stopping and removing pytest containers..."
-          CONTAINER_ID_PREFIX="test_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}"
+          CONTAINER_ID_PREFIX="test_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}_${{ env.FRAMEWORK }}"
           docker rm -f "${CONTAINER_ID_PREFIX}_pytest" 2>/dev/null || true
           echo "✓ Pytest container cleanup finished"
 
@@ -321,7 +323,7 @@ jobs:
         shell: bash
         run: |
           echo "🧹 Removing any leftover pytest containers..."
-          CONTAINER_ID_PREFIX="test_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}"
+          CONTAINER_ID_PREFIX="test_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}_${{ env.FRAMEWORK }}"
           docker rm -f "${CONTAINER_ID_PREFIX}_pytest" 2>/dev/null || true
 
       - name: Run XPU 2-card tests
@@ -336,13 +338,14 @@ jobs:
           parallel_mode: 'none'
           dind_as_sidecar: 'true'
           start_minio: 'false'
+          framework: ${{ env.FRAMEWORK }}
 
       - name: Cleanup Pytest Containers
         if: always()
         shell: bash
         run: |
           echo "🧹 Stopping and removing pytest containers..."
-          CONTAINER_ID_PREFIX="test_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}"
+          CONTAINER_ID_PREFIX="test_${{ github.run_id }}_${{ github.run_attempt }}_${{ github.job }}_${{ env.FRAMEWORK }}"
           docker rm -f "${CONTAINER_ID_PREFIX}_pytest" 2>/dev/null || true
           echo "✓ Pytest container cleanup finished"
 
