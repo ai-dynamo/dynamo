@@ -25,6 +25,16 @@ pytestmark = [
 
 
 @dataclass
+class Transfer:
+    engine_id: str
+    kv_role: str = "kv_consumer"
+    kv_connector: str = "NixlConnector"
+    kv_buffer_device: str = "cuda"
+    kv_connector_module_path: str | None = None
+    kv_connector_extra_config: dict = field(default_factory=dict)
+
+
+@dataclass
 class EngineArgs:
     model: str = "example"
     tensor_parallel_size: int = 2
@@ -43,7 +53,8 @@ class EngineArgs:
     )
     enforce_eager = enable_dbo = enable_lora = enable_sleep_mode = False
     speculative_config = spec_method = distributed_executor_backend = None
-    kv_transfer_config = all2all_backend = None
+    kv_transfer_config: Transfer | None = None
+    all2all_backend = None
 
 
 @pytest.fixture(autouse=True)
@@ -100,6 +111,49 @@ def test_job_publishes_to_read_only_workers_once(tmp_path):
     args.num_gpu_blocks_override += 1
     with archive_start(args, store, save=False, shadow=False):
         assert args.cuda_graph_persistence is None
+
+
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+def test_nixl_archive_preserves_endpoint_and_separates_roles(tmp_path, role):
+    store = str(tmp_path)
+    job = EngineArgs(kv_transfer_config=Transfer("job", role))
+    with archive_start(job, store, save=True, shadow=False):
+        write_ranks(job)
+    worker = EngineArgs(kv_transfer_config=Transfer("worker", role))
+    with archive_start(worker, store, save=False, shadow=False):
+        assert worker.cuda_graph_persistence == "load"
+        assert worker.kv_transfer_config.engine_id == "worker"
+    assert job.kv_transfer_config.engine_id == "job"
+    other = "kv_producer" if role == "kv_consumer" else "kv_consumer"
+    for transfer in (
+        None,
+        Transfer("worker", other),
+        Transfer("worker", role, kv_connector_extra_config={"backends": ["UCX"]}),
+    ):
+        worker.kv_transfer_config = transfer
+        with archive_start(worker, store, save=False, shadow=False):
+            assert worker.cuda_graph_persistence is None
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"kv_connector": "MultiConnector"},
+        {"kv_connector_module_path": "custom"},
+        {"kv_buffer_device": "cpu"},
+        {"kv_role": "kv_both"},
+        {"kv_connector_extra_config": {"transfer_mode": "push"}},
+        {"kv_connector_extra_config": {"bidirectional_kv_xfer": True}},
+    ],
+)
+def test_unsupported_transfer_refused_before_archive_lookup(tmp_path, options):
+    args = EngineArgs(kv_transfer_config=Transfer("worker", **options))
+    store = tmp_path / "store"
+    with pytest.raises(ValueError, match="NixlConnector"), archive_start(
+        args, str(store), save=False, shadow=False
+    ):
+        pytest.fail("invalid engine started")
+    assert not store.exists()
 
 
 def test_shadow_uses_same_store_without_loading_an_ordinary_archive(
@@ -182,6 +236,12 @@ def test_disabled_and_missing_interface(tmp_path):
         ),
         (False, False, {"cuda_graph_persistence": "save"}, "persistence flags"),
         (False, False, {"enforce_eager": True}, "require CUDA graphs"),
+        (
+            False,
+            True,
+            {"load_format": "gms", "kv_transfer_config": Transfer("shadow")},
+            "GMS shadow",
+        ),
         (True, False, {"pipeline_parallel_size": 2}, "pipeline parallelism"),
     ],
 )

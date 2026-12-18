@@ -90,6 +90,15 @@ def _identity(args: Any, shadow: bool) -> dict:
         for f in dataclasses.fields(args)
         if f.name not in ignore
     }
+    transfer = args.kv_transfer_config
+    if transfer is not None:
+        # Each NIXL endpoint needs a unique ID, even when its graphs match a
+        # capture Job. Keep the live config intact, including the generated ID.
+        engine["kv_transfer_config"] = {
+            f.name: getattr(transfer, f.name)
+            for f in dataclasses.fields(transfer)
+            if f.name != "engine_id"
+        }
     engine["loader"] = {
         k: v
         for k, v in (args.model_loader_extra_config or {}).items()
@@ -156,15 +165,26 @@ def _check_args(args: Any, shadow: bool, save: bool) -> None:
         )
     if args.distributed_executor_backend not in (None, "mp", "uni"):
         raise ValueError("Graph archives require a local vLLM executor")
-    if (
-        args.enable_sleep_mode
-        or args.kv_transfer_config
-        or args.all2all_backend
-        in (
-            "deepep_low_latency",
-            "deepep_high_throughput",
-            "nixl_ep",
-        )
+    transfer = args.kv_transfer_config
+    if transfer is not None:
+        if shadow:
+            raise ValueError("GMS shadow graph archives do not support KV transfer")
+        if (
+            transfer.kv_connector != "NixlConnector"
+            or transfer.kv_connector_module_path is not None
+            or transfer.kv_role not in ("kv_producer", "kv_consumer")
+            or transfer.kv_buffer_device != "cuda"
+            or transfer.kv_connector_extra_config.get("transfer_mode", "pull") != "pull"
+            or transfer.kv_connector_extra_config.get("bidirectional_kv_xfer", False)
+        ):
+            raise ValueError(
+                "Graph archives require the built-in NixlConnector with CUDA "
+                "buffers and one-way pull transfer for kv_producer or kv_consumer"
+            )
+    if args.enable_sleep_mode or args.all2all_backend in (
+        "deepep_low_latency",
+        "deepep_high_throughput",
+        "nixl_ep",
     ):
         raise ValueError("Unsupported graph archive memory layout or transfer backend")
     if os.environ.get("FOUNDRY_VLLM_CONFIG") or os.environ.get("FOUNDRY_VLLM_MODE"):
