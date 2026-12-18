@@ -42,8 +42,13 @@ Fields vary by event and active span. Common fields include:
 | `x_request_id` | Caller-provided request identifier, when present |
 | `component` and `endpoint` | Dynamo component and endpoint context, when present |
 
-`DYN_LOGGING_SPAN_EVENTS=true` adds span creation and exit events. This is useful for detailed
-debugging but increases log volume.
+`DYN_LOGGING_SPAN_EVENTS=true` adds an event when a span is first entered and another when it
+closes, with span timing. Only spans that pass the active log filters produce these events. It takes
+effect only when Dynamo builds trace context: with `DYN_LOGGING_CONSOLE_FORMAT=jsonl`, with the
+legacy `DYN_LOGGING_JSONL` switch, or with OTLP trace or log export enabled. With the default
+readable output and no OTLP export, it has no effect. In JSONL output the events have the messages
+`SPAN_FIRST_ENTRY` and `SPAN_CLOSED`. In readable output the close event has the message `close`.
+Span events help detailed debugging but increase log volume.
 
 ## Log Levels
 
