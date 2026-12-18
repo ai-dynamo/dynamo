@@ -33,10 +33,11 @@ use crate::types::{
     },
 };
 use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
+use dynamo_frontend_protocols::nvext::SessionAffinityId;
 use dynamo_model_card::{decision::DecisionExecution, model_card::ModelDeploymentCard};
 use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 use dynamo_router_host::{
-    EncoderRouter,
+    EncoderRouter, RoutingHost,
     prefill_router::PrefillRouterLifecycle,
     worker_set_target::{CommittedWorkerSetTarget, RouterTargetState, WorkerSetTarget},
 };
@@ -186,6 +187,18 @@ fn published_max_logprobs(card: &ModelDeploymentCard) -> u8 {
         .unwrap_or(dynamo_frontend_protocols::openai::validate::MAX_TOP_LOGPROBS)
 }
 
+/// The session bindings held by a WorkerSet's router, as WorkerSet selection reads them.
+pub(crate) trait SessionBindings: Send + Sync {
+    /// The live worker `session` is bound to in this set.
+    fn bound_worker(&self, session: &SessionAffinityId) -> Option<u64>;
+}
+
+impl SessionBindings for RoutingHost {
+    fn bound_worker(&self, session: &SessionAffinityId) -> Option<u64> {
+        self.session_binding(session).map(|target| target.worker_id)
+    }
+}
+
 /// A set of workers from the same namespace/configuration with their own pipeline.
 pub struct WorkerSet {
     /// Full namespace (e.g., "ns-abc12345")
@@ -248,6 +261,9 @@ pub struct WorkerSet {
     /// deactivation/reactivation when Encode workers leave or rejoin.
     pub(crate) encoder_router: Option<Arc<EncoderRouter>>,
 
+    /// Session bindings of this set's router. `None` when the set has no routed pipeline.
+    pub(crate) session_bindings: Option<Arc<dyn SessionBindings>>,
+
     /// Watcher for available instance IDs (from the Client's discovery watch).
     /// None for in-process models (http/grpc) which don't have a discovery client.
     instance_count_rx: Option<watch::Receiver<Vec<u64>>>,
@@ -308,6 +324,7 @@ impl WorkerSet {
             load_thresholds: None,
             prefill_router: None,
             encoder_router: None,
+            session_bindings: None,
             instance_count_rx: None,
             runtime_configs: None,
             lifecycle_cancellation: None,
@@ -361,6 +378,11 @@ impl WorkerSet {
                 .encoder_router
                 .as_ref()
                 .is_none_or(|router| router.inspect_target(&target_allows_image_omission))
+    }
+
+    /// The live worker `session` is bound to in this set.
+    pub(crate) fn session_worker(&self, session: &SessionAffinityId) -> Option<u64> {
+        self.session_bindings.as_ref()?.bound_worker(session)
     }
 
     pub fn mdcsum(&self) -> &str {
@@ -789,6 +811,7 @@ impl WorkerSet {
             load_thresholds: self.load_thresholds.clone(),
             prefill_router: self.prefill_router.clone(),
             encoder_router: self.encoder_router.clone(),
+            session_bindings: self.session_bindings.clone(),
             instance_count_rx: self.instance_count_rx.clone(),
             runtime_configs: self.runtime_configs.clone(),
             lifecycle_cancellation: self

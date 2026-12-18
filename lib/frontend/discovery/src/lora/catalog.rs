@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::types::openai::completions::OpenAICompletionsStreamingEngine;
+use dynamo_frontend_protocols::nvext::SessionAffinityId;
 use dynamo_frontend_protocols::openai::ParsingOptions;
 use dynamo_lora::runtime::{
     RuntimeLoraConfig, RuntimeLoraError, RuntimeLoraSelection, resolve_runtime_lora_model,
@@ -158,6 +159,7 @@ pub fn chat_selection(
     catalog: &CommittedCatalog,
     name: &str,
     capability: Option<&str>,
+    session: Option<&SessionAffinityId>,
 ) -> Result<Option<(String, ChatEngineSelection)>, ModelManagerError> {
     let canonical = catalog.canonical_name(name);
     let model = catalog
@@ -176,7 +178,8 @@ pub fn chat_selection(
         };
     }
     model
-        .select_worker_set_with_projection(
+        .select_worker_set_for_session(
+            session,
             |worker_set| {
                 if !matches_request(worker_set) {
                     return None;
@@ -198,12 +201,14 @@ pub fn chat_selection(
 pub fn completions_selection(
     catalog: &CommittedCatalog,
     name: &str,
+    session: Option<&SessionAffinityId>,
 ) -> Result<(OpenAICompletionsStreamingEngine, ParsingOptions), ModelManagerError> {
     let model = catalog
         .get_model(name)
         .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_string()))?;
     model
-        .select_worker_set_with_projection(
+        .select_worker_set_for_session(
+            session,
             |worker_set| {
                 worker_set
                     .completions_engine
@@ -428,9 +433,13 @@ mod tests {
         manager.add_worker_set("base", "python", python.workers);
         let catalog = manager.catalog_snapshot();
 
-        assert!(chat_selection(&catalog, "base", None).unwrap().is_some());
         assert!(
-            chat_selection(&catalog, "base", Some(JSON_MULTIMODAL_CAPABILITY))
+            chat_selection(&catalog, "base", None, None)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            chat_selection(&catalog, "base", Some(JSON_MULTIMODAL_CAPABILITY), None)
                 .unwrap()
                 .is_none()
         );
@@ -468,7 +477,9 @@ mod tests {
         assert!(manager.register_alias("alias", "base"));
         let catalog = manager.catalog_snapshot();
         for _ in 0..32 {
-            let (name, selected) = chat_selection(&catalog, "alias", None).unwrap().unwrap();
+            let (name, selected) = chat_selection(&catalog, "alias", None, None)
+                .unwrap()
+                .unwrap();
             assert_eq!(name, "base");
             if Arc::ptr_eq(&selected.engine, &native_engine) {
                 assert_eq!(selected.input_policy, ChatInputPolicy::Mistral);
@@ -480,12 +491,13 @@ mod tests {
             }
             assert!(!selected.parsing_options.output_parsed_by_chat_processor);
             assert!(Arc::ptr_eq(
-                &completions_selection(&catalog, "base").unwrap().0,
+                &completions_selection(&catalog, "base", None).unwrap().0,
                 &completions
             ));
-            let (_, selected) = chat_selection(&catalog, "base", Some(JSON_MULTIMODAL_CAPABILITY))
-                .unwrap()
-                .unwrap();
+            let (_, selected) =
+                chat_selection(&catalog, "base", Some(JSON_MULTIMODAL_CAPABILITY), None)
+                    .unwrap()
+                    .unwrap();
             assert!(Arc::ptr_eq(&selected.engine, &native_engine));
             assert_eq!(selected.input_policy, ChatInputPolicy::Mistral);
             assert!(selected.omit_images);
@@ -493,25 +505,25 @@ mod tests {
         native.configs.send_replace(HashMap::new());
         standard.configs.send_replace(HashMap::new());
         assert!(matches!(
-            chat_selection(&catalog, "base", None),
+            chat_selection(&catalog, "base", None, None),
             Err(ModelManagerError::ModelUnavailable(_))
         ));
         assert!(matches!(
-            completions_selection(&catalog, "base"),
+            completions_selection(&catalog, "base", None),
             Err(ModelManagerError::ModelUnavailable(_))
         ));
         assert!(matches!(
-            chat_selection(&catalog, "base", Some(JSON_MULTIMODAL_CAPABILITY)),
+            chat_selection(&catalog, "base", Some(JSON_MULTIMODAL_CAPABILITY), None),
             Err(ModelManagerError::ModelUnavailable(_))
         ));
         assert!(
-            chat_selection(&catalog, "base", Some("unsupported-test-capability"))
+            chat_selection(&catalog, "base", Some("unsupported-test-capability"), None)
                 .unwrap()
                 .is_none()
         );
         assert!(
             catalog.models["base"]
-                .get_chat_engine_with_image_policy()
+                .get_chat_engine_with_image_policy(None)
                 .is_ok()
         );
     }
