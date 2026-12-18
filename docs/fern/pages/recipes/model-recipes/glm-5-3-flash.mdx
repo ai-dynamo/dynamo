@@ -467,21 +467,21 @@ Use the [AIPerf benchmark guide](https://github.com/ai-dynamo/dynamo/blob/main/r
 
 ### Certified Performance
 
-NIM Factory measured the certified manifest with real EAGLE verification, not synthetic acceptance, in release candidate `01MA0YM4SHSMQF3M6MQ6HR1DC3`. It ran on an sglang-runtime-enterprise nightly image with the same digest as 1.8.0-rc.9; 2 of 3,493 requests failed.
+NIM Factory measured the certified manifest with real EAGLE verification, not synthetic acceptance, in release candidate `01MA429XVGPRGQ8MTPJ1B47YTN` on sglang-runtime-enterprise:1.8.0; 5 of 3,493 requests failed. Accuracy comes from the same release candidate.
 
 | Workload | Framework | Recipe | SKU | `CONCURRENCY` | System output tok/s/GPU | User output tok/s (P50) | TTFT P50 (ms) |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: |
-| Agentic (15% subset) | SGLang | Disaggregated (2P1D) | GB200 Certified | 128 | 816.6 | 87.34 | 538 |
+| Agentic (15% subset) | SGLang | Disaggregated (2P1D) | GB200 Certified | 128 | 814.1 | 87.12 | 459 |
 
 ### Certified Accuracy
 
 | Benchmark | GB200 Certified |
 | --- | ---: |
-| GPQA Diamond, pass@1 (8 runs) | 89.90 |
-| GPQA Diamond, majority@8 | 92.42 |
-| OCRBench v2, pass@1 (3 runs) | 61.35 |
-| OCRBench v2, English | 62.33 |
-| OCRBench v2, Chinese | 56.08 |
+| GPQA Diamond, pass@1 (8 runs) | 89.08 |
+| GPQA Diamond, majority@8 | 91.16 |
+| OCRBench v2, pass@1 | 61.38 |
+| OCRBench v2, English | 62.20 |
+| OCRBench v2, Chinese | 56.31 |
 
 Z.ai does not publish GPQA Diamond or OCRBench v2 references for this model. Video was not certified because the SGLang disaggregated path does not support video input.
 
