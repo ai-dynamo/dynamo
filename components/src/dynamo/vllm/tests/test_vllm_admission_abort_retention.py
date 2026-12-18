@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from vllm.outputs import CompletionOutput, RequestOutput
 
 from dynamo.llm.exceptions import EngineShutdown
 from dynamo.vllm.constants import DisaggregationMode
@@ -32,37 +33,42 @@ pytestmark = [
 ]
 
 _REQUEST_ID = "pre-reg-abort"
-_KV_PARAMS = {
-    "do_remote_prefill": True,
-    "do_remote_decode": False,
-    "remote_engine_id": "prefill-worker",
-    "remote_request_id": "prefill-request",
-    "remote_block_ids": [[1, 2]],
-    "remote_host": "127.0.0.1",
-    "remote_port": 12345,
-}
-_ROUTER_KV_REQUEST = {
-    "token_ids": [1, 2],
-    "stop_conditions": {"max_tokens": 2},
-    "prefill_result": {"disaggregated_params": {"kv_transfer_params": _KV_PARAMS}},
-}
-_EMPTY_HANDOFF_REQUEST = {
-    "token_ids": [1, 2],
-    "stop_conditions": {"max_tokens": 2},
-    "prefill_result": {"disaggregated_params": {"kv_transfer_params": {}}},
-}
-_PLAIN_REQUEST = {"token_ids": [1, 2], "stop_conditions": {"max_tokens": 2}}
-
-_REQUEST_MODES = pytest.mark.parametrize(
-    ("decode", "request_body"),
-    [
-        (DisaggregationMode.DECODE, _ROUTER_KV_REQUEST),
-        (DisaggregationMode.DECODE, _EMPTY_HANDOFF_REQUEST),
-        (DisaggregationMode.AGGREGATED, _PLAIN_REQUEST),
-    ],
-    ids=["decode-router-kv", "decode-empty-handoff", "aggregated-plain"],
-    indirect=["decode"],
+_REQUEST_CASES = (
+    pytest.param(DisaggregationMode.DECODE, "router-kv", id="decode-router-kv"),
+    pytest.param(DisaggregationMode.DECODE, "empty-handoff", id="decode-empty-handoff"),
+    pytest.param(DisaggregationMode.AGGREGATED, "plain", id="aggregated-plain"),
 )
+_REQUEST_MODES = pytest.mark.parametrize(
+    ("decode", "request_body"), _REQUEST_CASES, indirect=["decode", "request_body"]
+)
+_LIFETIME_MODES = pytest.mark.parametrize(
+    ("decode", "request_body"),
+    (*_REQUEST_CASES, pytest.param("text", "text", id="text")),
+    indirect=["decode", "request_body"],
+)
+
+
+@pytest.fixture
+def request_body(request):
+    if request.param == "text":
+        return {"prompt": "test", "max_tokens": 2}
+    body = {"token_ids": [1, 2], "stop_conditions": {"max_tokens": 2}}
+    if request.param in ("router-kv", "empty-handoff"):
+        kv_params = {}
+        if request.param == "router-kv":
+            kv_params = {
+                "do_remote_prefill": True,
+                "do_remote_decode": False,
+                "remote_engine_id": "prefill-worker",
+                "remote_request_id": "prefill-request",
+                "remote_block_ids": [[1, 2]],
+                "remote_host": "127.0.0.1",
+                "remote_port": 12345,
+            }
+        body["prefill_result"] = {
+            "disaggregated_params": {"kv_transfer_params": kv_params}
+        }
+    return body
 
 
 class _Engine:
@@ -81,6 +87,7 @@ class _Engine:
         self.abort_called = asyncio.Event()
         self.silent_until_abort = False
         self.admission_error: Exception | None = None
+        self.empty_stream = False
         self._aborted: dict[str, asyncio.Event] = {}
         self.vllm_config = SimpleNamespace(
             scheduler_config=SimpleNamespace(max_num_seqs=8),
@@ -98,6 +105,8 @@ class _Engine:
         await self.admit.wait()
         if self.admission_error is not None:
             raise self.admission_error
+        if self.empty_stream:
+            return
         aborted = self._aborted.setdefault(request_id, asyncio.Event())
         self.events.append("registered")
         self.registered.set()
@@ -110,6 +119,30 @@ class _Engine:
             return
         self.events.append("ran-on")
         yield {"token_ids": [4], "index": 0, "finish_reason": "length"}
+
+    async def generate(self, prompt, sampling_params, request_id, **kwargs):
+        tokens = []
+        async for chunk in self.generate_tokens(
+            prompt, sampling_params, request_id, **kwargs
+        ):
+            tokens.extend(chunk["token_ids"])
+            yield RequestOutput(
+                request_id=request_id,
+                prompt=None,
+                prompt_token_ids=[1, 2],
+                prompt_logprobs=None,
+                outputs=[
+                    CompletionOutput(
+                        index=0,
+                        text="x" * len(tokens),
+                        token_ids=list(tokens),
+                        cumulative_logprob=None,
+                        logprobs=None,
+                        finish_reason=chunk.get("finish_reason"),
+                    )
+                ],
+                finished=bool(chunk.get("finish_reason")),
+            )
 
 
 @pytest.fixture
@@ -127,11 +160,17 @@ def decode(request):
 
     handler = DecodeWorkerHandler.__new__(DecodeWorkerHandler)
     handler.config = SimpleNamespace(
-        disaggregation_mode=request.param,
+        disaggregation_mode=(
+            DisaggregationMode.AGGREGATED if request.param == "text" else request.param
+        ),
         enable_rl=False,
         max_output_tokens=None,
     )
-    handler.use_vllm_tokenizer = False
+    handler.use_vllm_tokenizer = request.param == "text"
+    handler.input_param_manager = SimpleNamespace(
+        get_input_param=lambda request, **kwargs: [1, 2]
+    )
+    handler._served_model_name = "test-model"
     handler._first_token_source = None
     handler._custom_encoder = None
     handler.shutdown_event = asyncio.Event()
@@ -269,7 +308,7 @@ async def test_request_without_abort_runs_to_the_end(decode, request_body):
     assert d.handler._admin_aborts_before_first_output == {}
 
 
-@_REQUEST_MODES
+@_LIFETIME_MODES
 async def test_no_abort_record_is_left_after_admission_fails(decode, request_body):
     d = decode
     d.engine.admission_error = RuntimeError("admission failed")
@@ -281,7 +320,7 @@ async def test_no_abort_record_is_left_after_admission_fails(decode, request_bod
     assert d.handler._admin_aborts_before_first_output == {}
 
 
-@_REQUEST_MODES
+@_LIFETIME_MODES
 async def test_no_abort_record_is_left_after_request_task_is_cancelled(
     decode, request_body
 ):
@@ -296,7 +335,7 @@ async def test_no_abort_record_is_left_after_request_task_is_cancelled(
     assert d.handler._admin_aborts_before_first_output == {}
 
 
-@_REQUEST_MODES
+@_LIFETIME_MODES
 async def test_no_abort_record_is_left_after_stream_is_closed_early(
     decode, request_body
 ):
@@ -308,3 +347,114 @@ async def test_no_abort_record_is_left_after_stream_is_closed_early(
     await stream.aclose()
 
     assert d.handler._admin_aborts_before_first_output == {}
+
+
+@_REQUEST_MODES
+async def test_admin_abort_during_prompt_preparation_is_retained(decode, request_body):
+    d = decode
+    preparing = asyncio.Event()
+    prepared = asyncio.Event()
+    original_prepare = d.handler._multimodal_request_processor.prepare_input
+
+    async def prepare(request, *args):
+        preparing.set()
+        await prepared.wait()
+        return await original_prepare(request, *args)
+
+    d.handler._multimodal_request_processor.prepare_input = prepare
+    d.engine.admit.set()
+    task = asyncio.create_task(_consume(d, request_body))
+    await preparing.wait()
+    await _admin_aborts(d)
+    prepared.set()
+
+    await task
+
+    assert "ran-on" not in d.engine.events, d.engine.events
+    assert d.handler._admin_aborts_before_first_output == {}
+
+
+@pytest.mark.parametrize("decode", [DisaggregationMode.AGGREGATED], indirect=True)
+@pytest.mark.parametrize(
+    "abort",
+    [_caller_disconnects, _admin_aborts, _worker_shuts_down],
+    ids=["disconnect", "admin-abort", "shutdown"],
+)
+async def test_text_mode_abort_before_registration_is_retained(decode, abort):
+    d = decode
+    d.handler.use_vllm_tokenizer = True
+    task = asyncio.create_task(_consume(d, {"prompt": "test", "max_tokens": 2}))
+    await d.engine.admission_started.wait()
+    await abort(d)
+    await d.engine.abort_called.wait()
+    d.engine.admit.set()
+
+    if abort is _worker_shuts_down:
+        with pytest.raises(EngineShutdown):
+            await task
+    else:
+        await task
+
+    assert "ran-on" not in d.engine.events, d.engine.events
+    assert d.handler._admin_aborts_before_first_output == {}
+
+
+@pytest.mark.parametrize("decode", [DisaggregationMode.AGGREGATED], indirect=True)
+async def test_text_mode_without_abort_runs_to_completion(decode):
+    d = decode
+    d.handler.use_vllm_tokenizer = True
+    d.engine.admit.set()
+
+    chunks = await _consume(d, {"prompt": "test", "max_tokens": 2})
+
+    assert [chunk["choices"][0]["delta"]["content"] for chunk in chunks] == ["x", "x"]
+    assert chunks[-1]["choices"][0]["finish_reason"] == "length"
+    assert d.engine.events == ["registered", "ran-on"]
+
+
+@_REQUEST_MODES
+async def test_no_abort_record_is_left_after_prompt_preparation_fails(
+    decode, request_body
+):
+    async def prepare(request, *args):
+        raise RuntimeError("prompt preparation failed")
+
+    decode.handler._multimodal_request_processor.prepare_input = prepare
+
+    with pytest.raises(RuntimeError, match="prompt preparation failed"):
+        await _consume(decode, request_body)
+
+    assert decode.handler._admin_aborts_before_first_output == {}
+    assert decode.engine.events == []
+
+
+@_REQUEST_MODES
+async def test_no_abort_record_is_left_after_prompt_preparation_is_cancelled(
+    decode, request_body
+):
+    preparing = asyncio.Event()
+    prepared = asyncio.Event()
+
+    async def prepare(request, *args):
+        preparing.set()
+        await prepared.wait()
+
+    decode.handler._multimodal_request_processor.prepare_input = prepare
+    task = asyncio.create_task(_consume(decode, request_body))
+    await preparing.wait()
+
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert decode.handler._admin_aborts_before_first_output == {}
+    assert decode.engine.events == []
+
+
+@_LIFETIME_MODES
+async def test_no_abort_record_is_left_after_empty_engine_stream(decode, request_body):
+    decode.engine.empty_stream = True
+    decode.engine.admit.set()
+
+    assert await _consume(decode, request_body) == []
+    assert decode.handler._admin_aborts_before_first_output == {}

@@ -75,6 +75,7 @@ def _handler(
     mode: DisaggregationMode = DisaggregationMode.AGGREGATED,
 ) -> DecodeWorkerHandler:
     handler = object.__new__(DecodeWorkerHandler)
+    handler._admin_aborts_before_first_output = {}
     handler.config = SimpleNamespace(
         disaggregation_mode=mode,
         engine_args=_engine_args(),

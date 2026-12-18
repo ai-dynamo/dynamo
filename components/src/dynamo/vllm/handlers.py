@@ -3771,6 +3771,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             ),
             request_id,
         )
+        # Prompt preparation may await before vLLM admission starts.
+        self._admin_aborts_before_first_output[request_id] = False
         try:
             with time_and_log_code_section(
                 f"[DECODE] request: {request_id} generate"
@@ -3812,6 +3814,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             context.notify_first_token()
                     yield chunk
         finally:
+            self._admin_aborts_before_first_output.pop(request_id, None)
             nvtx_stages.close()
 
     async def _assemble_custom_encoder_prompt(
@@ -4347,7 +4350,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         abort there stops it instead of letting it run on. The repeat is a
         no-op if the first abort already took effect.
         """
-        self._admin_aborts_before_first_output[request_id] = False
         try:
             chunk = await anext(generator, None)
         finally:
@@ -4408,62 +4410,70 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     **({"kv_hints": kv_hints} if kv_hints is not None else {}),
                 )
 
-                async for res in gen:
-                    if nvtx_stages.first_output_pending:
-                        nvtx_stages.first_output()
-                    if not res.outputs:
-                        yield {
-                            "id": openai_request_id,
-                            "created": int(time.time()),
-                            "object": "chat.completion.chunk",
-                            "model": model_name,
-                            "choices": [
-                                {
-                                    "index": 0,
-                                    "delta": {"role": "assistant", "content": ""},
-                                    "finish_reason": "error",
-                                }
-                            ],
-                        }
-                        break
+                async with aclosing(gen):
+                    res = await self._first_output_after_admission(
+                        gen, context, request_id
+                    )
+                    while res is not None:
+                        if nvtx_stages.first_output_pending:
+                            nvtx_stages.first_output()
+                        if not res.outputs:
+                            yield {
+                                "id": openai_request_id,
+                                "created": int(time.time()),
+                                "object": "chat.completion.chunk",
+                                "model": model_name,
+                                "choices": [
+                                    {
+                                        "index": 0,
+                                        "delta": {"role": "assistant", "content": ""},
+                                        "finish_reason": "error",
+                                    }
+                                ],
+                            }
+                            break
 
-                    for output in res.outputs:
-                        if not first_token_output_seen and getattr(
-                            output, "token_ids", None
-                        ):
-                            first_token_output_seen = True
-                            context.notify_first_token()
-                        output_idx = getattr(output, "index", 0) or 0
-                        previous_text = previous_text_per_choice.get(output_idx, "")
-                        # Calculate the delta text (new text since last chunk)
-                        delta_text = output.text[len(previous_text) :]
+                        for output in res.outputs:
+                            if not first_token_output_seen and getattr(
+                                output, "token_ids", None
+                            ):
+                                first_token_output_seen = True
+                                context.notify_first_token()
+                            output_idx = getattr(output, "index", 0) or 0
+                            previous_text = previous_text_per_choice.get(output_idx, "")
+                            # Calculate the delta text (new text since last chunk)
+                            delta_text = output.text[len(previous_text) :]
 
-                        choice_data = {
-                            "index": output_idx,
-                            "delta": {
-                                "role": "assistant",
-                                "content": delta_text,
-                            },
-                            "finish_reason": normalize_finish_reason(
-                                output.finish_reason
-                            ),
-                        }
+                            choice_data = {
+                                "index": output_idx,
+                                "delta": {
+                                    "role": "assistant",
+                                    "content": delta_text,
+                                },
+                                "finish_reason": normalize_finish_reason(
+                                    output.finish_reason
+                                ),
+                            }
 
-                        chunk = {
-                            "id": openai_request_id,
-                            "created": int(time.time()),
-                            "object": "chat.completion.chunk",
-                            "model": model_name,
-                            "choices": [choice_data],
-                        }
+                            chunk = {
+                                "id": openai_request_id,
+                                "created": int(time.time()),
+                                "object": "chat.completion.chunk",
+                                "model": model_name,
+                                "choices": [choice_data],
+                            }
 
-                        if output.finish_reason:
-                            chunk["usage"] = BaseWorkerHandler._build_completion_usage(
-                                request_output=res,
-                            )
+                            if output.finish_reason:
+                                chunk[
+                                    "usage"
+                                ] = BaseWorkerHandler._build_completion_usage(
+                                    request_output=res,
+                                )
 
-                        yield chunk
-                        previous_text_per_choice[output_idx] = output.text
+                            yield chunk
+                            previous_text_per_choice[output_idx] = output.text
+
+                        res = await anext(gen, None)
 
             except EngineDeadError as e:
                 self._shutdown_on_engine_dead(e, request_id)
