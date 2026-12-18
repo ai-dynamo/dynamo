@@ -178,6 +178,8 @@ pub(crate) fn embedded_partition_key(model_name: Option<&str>) -> RoutingPartiti
 
 /// One `SelectionService` partition driven directly by the router.
 pub(crate) struct EmbeddedSelection {
+    #[cfg(feature = "redis-admission")]
+    pub(crate) redis: Option<dynamo_scheduler::host::RedisAdmission>,
     /// Keeps the service (listeners, sweep, replica sync) alive for as long as
     /// the router holds the partition.
     service: Arc<SelectionService>,
@@ -255,6 +257,78 @@ impl EmbeddedSelection {
                 args.metric_worker_type,
             ),
         ));
+        #[cfg(feature = "redis-admission")]
+        let redis = {
+            let delay = std::env::var("DYN_DEMO_HOP_MS")
+                .unwrap_or_else(|_| "0".into())
+                .parse::<u64>()?;
+            if delay > 0
+                && let Some(tx) = channels.outbound.take()
+            {
+                use futures::StreamExt;
+                let (egress, mut rx) = tokio::sync::mpsc::channel(4096);
+                channels.outbound = Some(egress);
+                let cancel = cancellation_token.child_token();
+                tokio::spawn(async move {
+                    let mut ordered = futures::stream::poll_fn(move |cx| rx.poll_recv(cx))
+                        .map(move |event| async move {
+                            tokio::time::sleep(Duration::from_millis(delay)).await;
+                            event
+                        })
+                        .buffered(4096);
+                    loop {
+                        let event = tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            event = ordered.next() => event,
+                        };
+                        let Some(event) = event else { break };
+                        if tx.send(event).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            if let Ok(url) = std::env::var("DYN_ROUTER_REDIS_URL") {
+                anyhow::ensure!(
+                    worker_type == WorkerType::Aggregated
+                        && !args.kv_router_config.router_replica_sync,
+                    "Redis admission needs aggregated workers with peer sync disabled"
+                );
+                let namespace = std::env::var("DYN_ROUTER_REDIS_NAMESPACE")?;
+                let cap = std::env::var("DYN_ROUTER_REDIS_BLOCKS")?.parse::<usize>()?;
+                anyhow::ensure!(
+                    !namespace.is_empty() && cap > 0,
+                    "A namespace and positive booking limit are required"
+                );
+                let host_weight = args.kv_router_config.host_cache_hit_weight;
+                let picker = Arc::new(
+                    move |rows: &[dynamo_scheduler::host::RedisCandidate], blocks: usize| {
+                        let counts: Vec<_> =
+                            rows.iter().map(|row| row.active_requests as u64).collect();
+                        dynamo_router_policies::select_two_tier_default(
+                            &counts,
+                            blocks as u64,
+                            |i| {
+                                rows[i].device_blocks as f64
+                                    + host_weight * rows[i].host_blocks as f64
+                            },
+                        )
+                    },
+                );
+                Some(
+                    dynamo_scheduler::host::RedisAdmission::new(
+                        &url,
+                        &format!("{namespace}:{}", key.model_name),
+                        delay,
+                        cap,
+                        picker,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            }
+        };
         let slot = std::sync::Mutex::new(Some(channels));
         let replica_sync: Option<dynamo_scheduler::host::HostReplicaSyncFactory> =
             Some(Arc::new(move |_partition| {
@@ -372,6 +446,8 @@ impl EmbeddedSelection {
         );
         Ok((
             Self {
+                #[cfg(feature = "redis-admission")]
+                redis,
                 service,
                 _worker_registration: worker_registration,
                 partition,
@@ -405,6 +481,11 @@ impl EmbeddedSelection {
             .affinity
             .get_or_init(|| crate::session_affinity::AffinityCoordinator::wrap(table))
             .clone())
+    }
+
+    #[cfg(feature = "redis-admission")]
+    pub(crate) fn core(&self) -> &dynamo_scheduler::host::SelectionCore {
+        self.service.core()
     }
 
     pub(crate) fn partition_key(&self) -> &RoutingPartitionId {

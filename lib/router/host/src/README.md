@@ -7,6 +7,25 @@ For which processes embed it and where their boundaries are, see
 [`components/src/dynamo/router/AGENTS.md`](../../../../components/src/dynamo/router/AGENTS.md).
 The module map and the rules for changing this code are in [`AGENTS.md`](AGENTS.md).
 
+## Experimental Redis admission
+
+The optional `redis-admission` build feature and `DYN_ROUTER_REDIS_URL` enable a
+second path for the aggregated benchmark. The embedding host filters the discovered
+ranks, and `SelectionCore::select_redis` computes tracking hashes and overlap with
+the normal indexer. The Rust frontend ranks eligible workers for each request. A preloaded
+Redis script checks priority and available capacity and grants the lease in one
+call when space is available. The scheduler uses the default
+two-tier ranking and a projected block limit. The local queue actor does not
+book that request.
+
+The origin owns one `RedisLease` from selection through the route plan and
+request guard. First output marks prefill complete. Completion, cancellation or
+drop releases the attempt. Each request task renews its own lease, and a subsequent
+admission pass reclaims expired ones. Only committed bookings can dispatch.
+Local scheduler-load gauges do not include Redis reservations. The
+[benchmark guide](../../../../benchmarks/router/redis_demo/README.md) describes the
+recording, limits, and opt-in local comparison gate.
+
 ## Layer map
 
 The frontend pipeline (`lib/frontend/discovery/src/pipeline.rs`, `PreprocessedRouting::build_pipeline`)

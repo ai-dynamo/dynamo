@@ -17,6 +17,8 @@ pub use crate::protocols::{
     PotentialLoad, RouterEventSink, RoutingConstraints, WorkerConfigLike, WorkerSelectionResult,
 };
 pub use crate::queue::{ClassQueueStats, RuntimePolicyControl, classify_inputs, dispatch_head_of};
+#[cfg(feature = "redis-admission")]
+pub use crate::redis_admission::{RedisAdmission, RedisCandidate, RedisLease};
 pub use crate::replication::{
     AffinityBindingEvent, HostReplicaChannels, HostReplicaSyncFactory, ReplicaIngressObserver,
     ReplicaSyncConfig, SchedulerLoadSink,

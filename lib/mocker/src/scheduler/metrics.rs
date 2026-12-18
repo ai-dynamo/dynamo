@@ -8,6 +8,10 @@
 pub struct MockerMetrics {
     pub dp_rank: dynamo_router_protocol::worker::DpRank,
     pub active_decode_blocks: u64,
+    #[cfg(feature = "demo-metrics")]
+    pub inactive_decode_blocks: u64,
+    #[cfg(feature = "demo-metrics")]
+    pub physical_gpu_cache_usage_perc: f64,
     pub total_blocks: u64,
     pub gpu_cache_usage_perc: f64,
     pub running_requests: u64,
@@ -45,6 +49,10 @@ impl MockerMetrics {
         Self {
             dp_rank,
             active_decode_blocks,
+            #[cfg(feature = "demo-metrics")]
+            inactive_decode_blocks: 0,
+            #[cfg(feature = "demo-metrics")]
+            physical_gpu_cache_usage_perc: gpu_cache_usage_perc,
             total_blocks,
             gpu_cache_usage_perc,
             running_requests,

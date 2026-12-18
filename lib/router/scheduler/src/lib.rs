@@ -9,6 +9,8 @@
 //! below.
 
 mod config;
+#[cfg(feature = "redis-admission")]
+mod demo;
 mod filter;
 mod hint_policy;
 pub mod host;
@@ -21,6 +23,8 @@ mod overlap_summary;
 mod prefill_load;
 mod protocols;
 mod queue;
+#[cfg(feature = "redis-admission")]
+mod redis_admission;
 mod replication;
 mod resolve;
 mod selection;

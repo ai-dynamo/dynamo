@@ -1,0 +1,440 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Global Priority Scheduling with Redis</title>
+<style>
+  :root{color-scheme:dark;--paper:#f2f6ff;--muted:#a4b6d2;--mint:#66f6c9;--amber:#ffd46b;--blue:#86bbff}
+  *{box-sizing:border-box}
+  body{margin:0;height:100dvh;display:grid;place-items:center;background:#070e18;color:var(--paper);font-family:"Ubuntu Sans",Arial,sans-serif}
+  main{container-type:inline-size;position:relative;width:min(100vw,177.7778dvh);aspect-ratio:16/9;
+    background:radial-gradient(ellipse at 84% 0%,#112d39 0%,transparent 45%),linear-gradient(155deg,#10192a,#080f1d 74%);overflow:hidden}
+  svg{display:block;width:100%;height:100%}
+  #slide{cursor:pointer}
+  #player:not([hidden]){position:absolute;top:79.1%;left:4.55%;right:4.55%;display:flex;align-items:center;gap:1.4cqw;color:var(--muted);font-size:1.38cqw;font-weight:550}
+  #pair[hidden]{display:none}
+  #pair[aria-pressed=true]{color:var(--amber);border-color:var(--amber)}
+  #play{width:8.1cqw;color:var(--mint)}
+  #seek{flex:1;min-width:0;accent-color:var(--mint);cursor:pointer}
+  #time{font-variant-numeric:tabular-nums;color:var(--paper);width:8cqw;text-align:right}
+  text{font-variant-numeric:tabular-nums}
+  nav{position:absolute;bottom:3.4%;left:4.5%;right:4.5%;display:flex;align-items:center;gap:1cqw}
+  button{display:flex;align-items:center;justify-content:center;gap:.5cqw;font:600 1.25cqw "Ubuntu Sans",Arial,sans-serif;
+    background:#18283b;color:var(--paper);border:1px solid #32465e;border-radius:.72cqw;height:3.3cqw;min-width:3.3cqw;cursor:pointer;padding:0 .95cqw}
+  button svg{height:1.45cqw;width:1.45cqw}
+  button:hover,button:focus-visible{outline:2px solid var(--mint);outline-offset:2px}
+  button:disabled{cursor:default;opacity:.3;outline:none}
+  #next{background:var(--mint);color:#082521;border-color:transparent;min-width:7.4cqw}
+  #steps{display:flex;gap:.25cqw;margin-right:auto}
+  #steps button{font-size:1.2cqw;border:none;background:none;min-width:auto;gap:.45cqw;color:var(--muted);font-weight:500;padding:0 .6cqw}
+  #steps button::before{content:"";width:.55cqw;height:.55cqw;border-radius:50%;background:#465c77}
+  #steps button[aria-current=true]{color:var(--paper);font-weight:650}
+  #steps button[aria-current=true]::before{width:1.6cqw;border-radius:4px;background:var(--mint)}
+</style>
+</head>
+<body>
+<main>
+  <svg id="slide" viewBox="0 0 1600 900" role="img" aria-live="polite">
+    <defs>
+      <linearGradient id="panel" x2="0%" y2="100%"><stop stop-color="#182940"/><stop offset="1" stop-color="#111e31"/></linearGradient>
+      <linearGradient id="redis" x2="100%" y2="100%"><stop stop-color="#14383c"/><stop offset="1" stop-color="#0d262e"/></linearGradient>
+    </defs>
+    <g fill="#66f6c9"><rect x="74" y="38" width="8" height="12" rx="2"/><rect x="87" y="32" width="8" height="18" rx="2"/><rect x="100" y="26" width="8" height="24" rx="2"/></g>
+    <text x="125" y="46" font-size="19" fill="#d9e8ff" font-weight="700" letter-spacing="2.2">DYNAMO</text>
+    <text x="72" y="119" fill="white" font-weight="680" font-size="59" letter-spacing="-1.3"><tspan id="heading">Global Priority Scheduling</tspan> <tspan fill="#66f6c9">with Redis</tspan></text>
+    <path d="M72 153H1528M72 794H1528" stroke="#314258" stroke-width="1.5"/>
+    <g id="content"></g>
+  </svg>
+  <div id="player" hidden>
+    <button id="play" title="Play or pause the replay (P)">▶ Play</button>
+    <button id="pair" aria-pressed="false">Show pair</button>
+    <span>4× replay</span>
+    <input type="range" id="seek" min="0" step=".01" value="0" aria-label="Seconds into the measured workload">
+    <span id="time"></span>
+  </div>
+  <nav aria-label="Presentation controls">
+    <div id="steps"><button>Local queues</button><button>Shared queue</button><button>Queue replay</button><button>VIP latency</button></div>
+    <button id="reset" title="Restart (R)" aria-label="Restart"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 4v6h6 M3 10a9 9 0 1 1 2 8"/></svg></button>
+    <button id="full" title="Fullscreen (F)" aria-label="Fullscreen"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9V3h6 M15 3h6v6 M3 15v6h6 M15 21h6v-6"/></svg></button>
+    <button id="back">← Back</button><button id="next">Next →</button>
+  </nav>
+</main>
+<script>
+"use strict";
+const data = /*DATA*/;
+const white="#f2f6ff",dim="#a9bcd4",mint="#66f6c9",gold="#ffd46b",blue="#86bbff";
+const sameVIP=data.local.vip_id===data.shared.vip_id;
+const sameBoth=sameVIP&&data.local.standard_id===data.shared.standard_id;
+const $=id=>document.getElementById(id);
+const esc=str=>String(str).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;");
+function label(x,y,value,size=24,color=white,weight=520,anchor="start"){
+  return '<text x="'+x+'" y="'+y+'" text-anchor="'+anchor+'" font-size="'+size+'" fill="'+color+'" font-weight="'+weight+'">'+esc(value)+'</text>';
+}
+function box(x,y,w,h,bg="url(#panel)",stroke="#344c68",radius=21){
+  return '<rect x="'+x+'" y="'+y+'" width="'+w+'" height="'+h+'" rx="'+radius+'" fill="'+bg+'" stroke="'+stroke+'" stroke-width="1.7"/>';
+}
+function path(d,color,width=4,dash=""){
+  return '<path d="'+d+'" stroke="'+color+'" stroke-width="'+width+'" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-dasharray="'+dash+'"/>';
+}
+function icon(x,y,vip,r=14){
+  return vip?'<path d="M'+x+' '+(y-r)+'l'+r+' '+r+' -'+r+' '+r+' -'+r+' -'+r+'Z" fill="'+gold+'"/>':
+    '<circle cx="'+x+'" cy="'+y+'" r="'+(r*.8)+'" fill="'+blue+'"/>';
+}
+function origin(id,y,vip){
+  const color=vip?gold:blue;
+  return box(74,y-62,285,124)+label(103,y-17,"Frontend "+(id+1),26,dim)+
+    icon(119,y+23,vip,17)+label(151,y+35,vip?"VIP":"Standard",37,color,670)+
+    path("M360 "+y+"H471m-12 -11 12 11 -12 11",color);
+}
+function ticket(y,vip,booked){
+  const color=vip?gold:blue;
+  return box(507,y-36,452,72,booked?color+"18":"#0c1626",booked?color:"#2f4258",13)+
+    icon(543,y,vip,16)+label(574,y+10,vip?"VIP":"Standard",31,color,650)+
+    label(933,y+9,booked?"Booked":"Waiting",24,booked?white:dim,580,"end");
+}
+function diagram(shared){
+  const r=shared?data.shared:data.local;
+  const winner=shared?gold:blue;
+  const stage=shared?"AFTER    /    SHARED QUEUE":"BEFORE    /    LOCAL QUEUES";
+  const heading=shared?"The VIP goes ahead of "+r.earlier_standard.toLocaleString()+" earlier standard request"+(r.earlier_standard===1?"":"s")+".":"A standard request goes first while a VIP waits.";
+  const comparison=sameBoth?"Same two requests in both runs":sameVIP?"Same VIP, different standard requests":"Different examples from the two runs";
+  let out=setup()+
+    label(74,209,stage,22,mint,680)+label(74,266,heading,43,white,650)+label(1525,206,comparison,22,dim,510,"end");
+  out+=origin(r.vip_fe,394,true)+origin(r.standard_fe,595,false);
+  if(shared){
+    const waiting=Object.values(r.waiting_by_fe).reduce((a,b)=>a+b,0);
+    out+=box(482,302,501,366,"url(#redis)","#348477")+
+      label(510,345,"Redis",26,mint,670)+label(955,345,"Shared queue",23,dim,500,"end")+
+      ticket(394,true,true)+ticket(595,false,false)+
+      label(732,507,waiting.toLocaleString()+" requests waiting",22,dim,510,"middle");
+  }else{
+    for(const [vip,y] of [[true,394],[false,595]]){
+      const fe=vip?r.vip_fe:r.standard_fe;
+      out+=box(482,y-90,501,161)+label(509,y-52,"Local queue",23,dim,560)+
+        label(953,y-52,(r.waiting_by_fe[fe]||0).toLocaleString()+" waiting",21,dim,490,"end")+
+        ticket(y,vip,!vip);
+    }
+  }
+  const moving=shared?394:595, paused=shared?595:394;
+  out+=path("M984 "+paused+" H1064","#516680",4,"8 11")+
+    path("M1077 "+(paused-13)+"v26m11 -26v26","#8294ad",5)+
+    path("M984 "+moving+" C1095 "+moving+" 1059 496 1170 496m-15 -14 15 14 -15 14",winner,5);
+  out+=box(1183,365,343,261,"url(#panel)",winner)+
+    label(1354,422,"Booked first",27,dim,560,"middle")+
+    icon(1354,480,shared,30)+label(1354,557,shared?"VIP":"Standard",46,winner,680,"middle")+
+    label(1354,598,"Worker reserved",21,dim,490,"middle");
+  const description=shared?
+    (r.vip_overtakes===data.vip_count?"All "+data.vip_count:r.vip_overtakes+" of "+data.vip_count)+" VIPs went ahead of an earlier standard request from another frontend.":
+    "Replica sync shares worker load. Each frontend sees only its own queue.";
+  out+=label(800,731,description,30,white,510,"middle");
+  return out;
+}
+function metric(x,name,meaning,values,places){
+  const [a,b]=values;
+  const delta=a?100*(b-a)/a:null;
+  const change=delta==null?"—":delta===0?"0%":(delta<0?"−":"+")+Math.abs(delta).toFixed(Math.abs(delta)<1?2:1)+"%";
+  const color=delta==null||Math.abs(delta)<.1?dim:delta<0?mint:"#ff9885";
+  let out=box(x,287,713,459)+label(x+36,349,name,40,white,660)+label(x+36,393,meaning,24,dim,480);
+  for(let i=0;i<2;i++){
+    const y=469+i*91,v=values[i],w=640*v/Math.max(a,b,1e-6);
+    out+=label(x+36,y,i?"Redis":"Local queues",27,i?mint:dim,570)+
+      label(x+676,y,v==null?"—":v.toLocaleString("en-US",{minimumFractionDigits:places,maximumFractionDigits:places})+" ms",34,white,650,"end")+
+      box(x+36,y+17,640,12,"#24384f","none",6)+box(x+36,y+17,w,12,i?mint:"#7794bd","none",6);
+  }
+  return out+path("M"+(x+36)+" 628h640","#33455d",1.5)+label(x+36,699,"Change",28,dim,550)+
+    label(x+676,702,change,53,color,680,"end");
+}
+function setup(){
+  return label(1527,46,"Recorded AgentX  ·  "+data.frontends+" frontends  ·  "+data.workers+" CPU workers  ·  "+data.hop+" ms per hop  ·  "+data.timing,20,dim,520,"end");
+}
+function results(){
+  return setup()+label(74,233,"VIP latency",46,white,660)+
+    label(1525,230,data.vip_count.toLocaleString()+" VIPs  ·  "+data.rate+" requests/s  ·  "+data.seconds+" seconds",24,dim,500,"end")+
+    metric(74,"p95 TTFT","Time to first token",data.ttft,1)+
+    metric(813,"p95 ITL","Average time between tokens per request",data.itl,2);
+}
+function kvPanel(i,x){
+  const {peaks,limit,over,case:pair}=data.kv;
+  const red="#ff907c", accent=over[i]?red:mint;
+  let out=box(x,237,715,478)+label(x+29,286,i?"Redis":"Replica sync",35,white,670);
+  if(pair){
+    const subtitle=i?"Redis checks and reserves capacity in one step.":
+      "Worker "+pair.local_worker+" had "+fmt(pair.remaining)+" blocks left in its budget.";
+    out+=label(x+29,325,subtitle,24,dim);
+    for(const [j,fe] of pair.frontends.entries()){
+      const y=391+j*105, dest=i?y:443+(j?14:-14);
+      out+=box(x+29,y-40,286,80,"#101d30","#3b5471",14)+
+        label(x+48,y+8,"FE "+(fe+1),24,blue,650)+
+        label(x+295,y+8,fmt(pair.blocks[j])+" blocks",24,white,620,"end");
+      const d="M"+(x+316)+" "+y+"C"+(x+382)+" "+y+" "+(x+367)+" "+dest+" "+(x+439)+" "+dest;
+      out+=path(d,i?mint:red,4)+path("M"+(x+428)+" "+(dest-10)+"l11 10 -11 10",i?mint:red,4);
+      if(i)out+=box(x+450,y-40,236,80,"url(#redis)","#429d89",14)+
+        label(x+568,y+9,"Worker "+pair.redis_workers[j],28,mint,650,"middle");
+    }
+    if(!i)out+=box(x+450,351,236,185,"#35232b","#c4675e",15)+
+      label(x+568,398,"Worker "+pair.local_worker,28,white,650,"middle")+
+      label(x+568,449,fmt(pair.blocks[0]+pair.blocks[1])+" booked",23,white,550,"middle")+
+      label(x+568,498,fmt(pair.extra)+" over",31,red,680,"middle");
+    out+=path("M"+(x+28)+" 560h659","#344961",1.5);
+  }
+  // The two plots share one blocks-to-pixels scale. Only the excess is red.
+  const scale=(pair?104:240)/Math.max(limit,...peaks.flat()), step=402/data.workers;
+  const bottom=685, lineY=bottom-limit*scale;
+  out+=label(x+28,638,over[i]+" of "+data.workers,48,accent,680)+
+    label(x+29,680,"workers over limit",23,dim,540);
+  for(const [j,n] of peaks[i].entries()){
+    const left=x+284+j*step, h=n*scale;
+    out+="<g><title>Worker "+(j+1)+" · "+fmt(n)+" blocks at peak</title>"+
+      box(left,bottom-h,step-6,h,n>limit?red:mint,"none",3);
+    if(n>limit)out+=box(left,lineY,step-6,bottom-lineY,"#4a688a","none",0);
+    out+="</g>";
+  }
+  return out+path("M"+(x+273)+" "+lineY+"h417",white,2,"6 5");
+}
+function budget(){
+  const pair=data.kv.case;
+  const heading=pair?"Two frontends booked one worker "+fmt(pair.gap_us)+" µs apart.":"Which workers exceeded the KV booking limit?";
+  return setup()+label(73,206,heading,37,white,650)+
+    label(1527,203,pair?"Same two requests in both runs":"Full measurement",21,dim,540,"end")+
+    kvPanel(0,73)+kvPanel(1,812)+
+    label(73,762,"Each bar shows one worker’s peak KV reservations over "+data.seconds+" seconds.",23,dim,520)+
+    path("M1050 754h53",white,2,"6 5")+label(1120,762,data.budget_pct+"% limit  ·  "+fmt(data.kv.limit)+" blocks",23,white,570);
+}
+// Both panels use the same offset from the start of their measured window.
+// Keep all bookings for counts. Sample a route per frontend per second for legibility.
+const second=1e6, duration=data.seconds*second, fmt=n=>n.toLocaleString("en-US");
+const lanes=i=>369+i*54, columns=data.workers>16?8:4, cell=260/columns;
+const routes=data.traffic.map(rows=>{
+  const sampled=new Map();
+  for(const row of rows){
+    const [,book,,fe]=row;
+    if(book<0||book>=duration)continue;
+    const key=Math.floor(book/second)*data.frontends+fe;
+    if(!sampled.has(key)||sampled.get(key)[1]>book)sampled.set(key,row);
+  }
+  return [...sampled.values()];
+});
+function queue(y,x,standard,vip){
+  let s=box(x,y-17,118,34,"#091525","#324662",8);
+  for(let j=0;j<7;j++){
+    const left=x+13+j*15;
+    s+=j<vip+standard?icon(left,y,j<vip,6.5):box(left-2,y-2,4,4,"#36465c","none",2);
+  }
+  return s;
+}
+const waitScale=Math.max(1,...data.waits.flat().map(([,wait])=>Math.ceil(wait/second)));
+const axisX=(x,t)=>x+153+534*t/duration;
+function waitChart(i,x){
+  // Common axes. Each line is one VIP at its submission time. Include the
+  // complete wait even when the booking occurred during drain.
+  const left=x+153;
+  let s=path("M"+(x+23)+" 559h669","#344961",1.5)+
+    label(x+23,599,"VIP wait",21,white,630)+label(x+23,625,"by arrival",18,dim)+
+    label(left-10,584,waitScale+"s",16,dim,500,"end")+
+    label(left-10,649,"0s",16,dim,500,"end")+
+    path("M"+left+" 579h534M"+left+" 612h534M"+left+" 645h534","#364960",1.3);
+  for(let j=0;j<=4;j++){
+    const t=duration*j/4;
+    s+=label(axisX(x,t),668,clock(t),16,dim,500,"middle");
+  }
+  let bars="";
+  for(const [t,wait] of data.waits[i]){
+    bars+="M"+axisX(x,t).toFixed(2)+" 645v-"+Math.max(1,66*wait/second/waitScale).toFixed(2);
+  }
+  return s+path(bars,gold,2)+'<g id="marker'+i+'">'+path("M0 573v76",white,2)+
+    '<path d="M-6 571H6L0 579Z" fill="white"/></g>';
+}
+function panel(i,x){
+  const accent=i?mint:"#ffaa92", [vip,standard]=data.pairs[i];
+  const headline=focusPair?(i?"VIP first":"Standard first"):(data.wait_p95[i]/1000).toFixed(2)+" s";
+  const detail=focusPair?"VIP wait  "+Math.round((vip.booked-vip.submitted)/1000)+" ms":"p95 VIP wait for a worker";
+  let out=box(x,227,715,458,"url(#panel)","#304763")+
+    label(x+25,268,i?"Redis":"Replica sync",34,white,670)+
+    label(x+26,298,i?"One shared queue":"Four local queues",22,accent,600)+
+    label(x+690,268,headline,focusPair?33:40,focusPair?(i?gold:blue):accent,680,"end")+
+    label(x+690,298,detail,20,dim,540,"end")+
+    path("M"+(x+24)+" 312h667","#344961",1.5)+
+    label(x+26,338,"FRONTENDS",16,dim,650)+
+    label(x+562,338,data.workers+" WORKERS",16,dim,650,"middle");
+  for(let j=0;j<data.frontends;j++){
+    const y=lanes(j);
+    const color=focusPair&&j===vip.fe?gold:focusPair&&j===standard.fe?blue:null;
+    out+=box(x+25,y-20,80,40,color?color+"1a":"#1c344e",color||"#405879",10)+
+      label(x+65,y+7,"FE "+(j+1),21,color||white,620,"middle")+
+      path("M"+(x+105)+" "+y+"h"+(i?27:10),"#55738f",2);
+    if(i)out+=icon(x+132,y,j===vip.fe&&focusPair,color?8:4);
+  }
+  if(i)out+=path("M"+(x+132)+" 369v162m0 -81h22","#7096a9",2)+
+    box(x+154,365,166,170,"url(#redis)","#3c8577",14)+
+    label(x+237,397,"REDIS",20,mint,700,"middle")+
+    label(x+170,429,"VIP",21,gold,600)+label(x+165,512,"Standard",18,blue,560);
+  return out+waitChart(i,x)+'<g id="activity'+i+'"></g><g id="flow'+i+'"></g>';
+}
+function replay(){
+  const [a,b]=data.wait_p95, delta=a?Math.round((a-b)/a*100):0;
+  const title=focusPair?"Which request got a worker first?":
+    delta>0?"Redis cut p95 VIP wait by "+delta+"%":"How long did VIPs wait for a worker?";
+  const key=focusPair?"Same two requests":"All "+fmt(data.vip_count)+" VIPs";
+  return setup()+label(73,202,title,37,white,660)+
+    icon(939,194,true,11)+label(961,201,focusPair?"VIP · FE "+(data.local.vip_fe+1):"VIP",21,gold,620)+
+    icon(1107,194,false,11)+label(1126,201,focusPair?"Standard · FE "+(data.local.standard_fe+1):"Standard",21,blue,620)+
+    label(1526,201,key,21,dim,530,"end")+
+    panel(0,73)+panel(1,812);
+}
+function activity(i,x,t){
+  const waits=Array.from({length:data.frontends},()=>[0,0]);
+  const active=Array.from({length:data.workers},()=>[0,0]);
+  let waiting=0,urgent=0;
+  for(const [q,b,r,fe,w,v] of data.traffic[i]){
+    if(q>t)break;
+    if(t<b){waits[fe][v]++;waiting++;urgent+=v}
+    else if(t<r)active[w][v]++;
+  }
+  let s=label(x+301,338,fmt(waiting)+" QUEUED",16,dim,650,"end");
+  if(i){
+    s+=queue(463,x+178,waiting-urgent,urgent)+label(x+305,429,fmt(urgent),23,gold,660,"end")+
+       label(x+309,512,fmt(waiting-urgent),19,white,640,"end");
+  }else{
+    for(const [j,[normal,vip]] of waits.entries()){
+      s+=queue(lanes(j),x+115,normal,vip)+label(x+304,lanes(j)+8,fmt(normal+vip),22,white,620,"end");
+    }
+  }
+  for(const [w,[normal,vip]] of active.entries()){
+    const cx=x+432+cell*(w%columns+.5),cy=lanes(Math.floor(w/columns));
+    const n=normal+vip,h=Math.min(40,40*n/data.peak);
+    s+=box(cx-cell/2+3,cy-22,cell-6,44,"#111f33","#405673",9);
+    if(h)s+=box(cx-cell/2+5,cy+20-h,cell-10,h,"#345884","none",5);
+    if(vip)s+=icon(cx-cell/2+12,cy-13,true,4.8);
+    s+=label(cx,cy+7,n,columns===4?21:14,white,650,"middle");
+  }
+  $("activity"+i).innerHTML=s;
+}
+function flow(i,x,t){
+  if(focusPair){
+    const winner=data.pairs[i][i?0:1];
+    const color=i?gold:blue, y=i?450:lanes(winner.fe), target=lanes(Math.floor(winner.worker/columns));
+    const d="M"+(x+316)+" "+y+"C"+(x+382)+" "+y+" "+(x+374)+" "+target+" "+(x+431)+" "+target;
+    $("flow"+i).innerHTML=path(d,color,4)+icon(x+431,target,i===1,8)+
+      box(x+435+cell*(winner.worker%columns),target-22,cell-6,44,color+"22",color,9);
+    return;
+  }
+  let s="";
+  for(const [,b,,fe,w,v] of routes[i]){
+    const age=(t-b)/second;
+    if(age<0||age>=1.6)continue;
+    const y=i?450:lanes(fe),target=lanes(Math.floor(w/columns));
+    const color=v?gold:blue,dx=x+(i?320:315);
+    const d="M"+dx+" "+y+"C"+(x+382)+" "+y+" "+(x+374)+" "+target+" "+(x+431)+" "+target;
+    s+='<g opacity="'+Math.min(1,(1.6-age)*2)+'">'+path(d,color+"70",2.5)+
+      '<path d="'+d+'" pathLength="1" stroke="'+color+'" stroke-width="5" stroke-linecap="round" fill="none" stroke-dasharray=".12 1" stroke-dashoffset="'+(.12-Math.min(1,age/1.25))+'"/>'+
+      icon(x+431,target,v,5.5)+box(x+435+cell*(w%columns),target-22,cell-6,44,"none",color,9)+'</g>';
+  }
+  $("flow"+i).innerHTML=s;
+}
+// Freeze at a common instant when exactly one member of the pair
+// has a booking in each run. Disable this view if the intervals do not overlap.
+const [[lv,ls],[rv,rs]]=data.pairs;
+const instant=Math.max(ls.booked,rv.booked);
+let focusPair=false;
+$("pair").hidden=!sameBoth||instant>=Math.min(lv.booked,rs.booked,duration);
+function selectPair(on){
+  focusPair=on;
+  $("pair").textContent=on?"Full replay":"Show pair";
+  $("pair").setAttribute("aria-pressed",String(on));
+  $("content").innerHTML=replay();
+  painted=-Infinity;
+}
+$("pair").onclick=()=>{
+  play(false);
+  selectPair(!focusPair);
+  cursor=focusPair?instant:0;
+  paint();
+  if(!focusPair)play(true);
+};
+let current=0, frame=0, cursor=0, last=0, painted=-Infinity;
+function clock(t){const sec=Math.floor(t/second);return Math.floor(sec/60)+":"+String(sec%60).padStart(2,"0")}
+function paint(){
+  for(const [i,x] of [73,812].entries()){
+    if(Math.abs(cursor-painted)>=second/4)activity(i,x,cursor);
+    flow(i,x,cursor);
+    $("marker"+i).setAttribute("transform","translate("+axisX(x,cursor)+" 0)");
+  }
+  if(Math.abs(cursor-painted)>=second/4)painted=cursor;
+  $("time").textContent=clock(cursor)+" / "+clock(duration);
+  $("seek").value=cursor/second;
+}
+function tick(now){
+  cursor=(cursor+Math.max(0,now-last)*4000)%duration;
+  last=now;
+  paint();
+  frame=requestAnimationFrame(tick);
+}
+function play(on){
+  cancelAnimationFrame(frame);
+  frame=0;
+  $("play").textContent=on?"Ⅱ  Pause":"▶  Play";
+  if(on){
+    if(focusPair)selectPair(false);
+    if(cursor>=duration)cursor=0;
+    last=performance.now();
+    frame=requestAnimationFrame(tick);
+  }
+}
+$("play").onclick=()=>play(!frame);
+$("seek").max=data.seconds;
+$("seek").oninput=()=>{
+  play(false);
+  if(focusPair)selectPair(false);
+  cursor=Number($("seek").value)*second;
+  painted=-Infinity;
+  paint();
+};
+
+if(data.kv){
+  const button=document.createElement("button");
+  button.textContent="KV overbooking";
+  $("steps").appendChild(button);
+}
+const steps=[...document.querySelectorAll("#steps button")];
+function show(n){
+  play(false);
+  current=Math.max(0,Math.min(steps.length-1,n));
+  $("heading").textContent=current===4?"Preventing KV Overbooking":"Global Priority Scheduling";
+  $("player").hidden=current!==2;
+  $("slide").setAttribute("aria-live",current===2?"off":"polite");
+  if(current===2){
+    selectPair(false);
+    cursor=0;
+    painted=-Infinity;
+    paint();
+    play(!matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }else $("content").innerHTML=current===4?budget():current===3?results():diagram(current===1);
+  $("slide").setAttribute("aria-label",steps[current].textContent);
+  steps.forEach((step,i)=>step.setAttribute("aria-current",String(i===current)));
+  $("back").disabled=current===0;
+  $("next").disabled=current===steps.length-1;
+}
+function fullscreen(){if(document.fullscreenElement)document.exitFullscreen();else document.documentElement.requestFullscreen()}
+steps.forEach((button,i)=>button.onclick=()=>show(i));
+$("slide").onclick=$("next").onclick=()=>show(current+1);
+$("back").onclick=()=>show(current-1);
+$("reset").onclick=()=>show(0);
+$("full").onclick=fullscreen;
+document.addEventListener("keydown",e=>{
+  if(e.repeat||e.altKey||e.ctrlKey||e.metaKey)return;
+  if(e.target===$("seek")&&e.key.startsWith("Arrow"))return;
+  if(current===2&&["p","P"].includes(e.key))play(!frame);
+  else if([" ","ArrowRight","ArrowDown","PageDown"].includes(e.key))show(current+1);
+  else if(["ArrowLeft","ArrowUp","PageUp","Backspace"].includes(e.key))show(current-1);
+  else if(["r","R","Home"].includes(e.key))show(0);
+  else if(["f","F"].includes(e.key))fullscreen();
+  else return;
+  e.preventDefault();
+});
+show(0);
+</script>
+</body>
+</html>

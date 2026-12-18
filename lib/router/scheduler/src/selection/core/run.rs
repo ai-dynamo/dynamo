@@ -768,6 +768,44 @@ impl SelectionCore {
         }
     }
 
+    /// Embedded Redis policy only. Use the normal tracking hash and worker KV
+    /// event index, then wait on the request task rather than in the queue actor.
+    #[cfg(feature = "redis-admission")]
+    pub async fn select_redis(
+        &self,
+        key: &RoutingPartitionId,
+        redis: &crate::redis_admission::RedisAdmission,
+        request_id: &str,
+        priority: u32,
+        prompt: PromptView<'_>,
+        eligible: Vec<WorkerWithDpRank>,
+    ) -> anyhow::Result<(crate::redis_admission::RedisLease, OverlapSignals)> {
+        let entry = self.ready_entry(key)?;
+        let inputs = self
+            .prepare_selection_inputs(&entry, &prompt, Some(true), true, false, false, &mut None)
+            .await?;
+        let tiers = &inputs.overlap.tier_overlap_blocks;
+        let rows = eligible
+            .into_iter()
+            .map(|worker| crate::redis_admission::RedisCandidate {
+                worker,
+                active_requests: 0,
+                device_blocks: tiers.device.get(&worker).copied().unwrap_or_default() as usize,
+                host_blocks: tiers.host_pinned.get(&worker).copied().unwrap_or_default() as usize,
+            })
+            .collect();
+        let lease = redis
+            .admit(
+                request_id,
+                priority,
+                inputs.isl_tokens.div_ceil(entry.block_size as usize),
+                &inputs.sequence_hashes,
+                rows,
+            )
+            .await?;
+        Ok((lease, inputs.overlap))
+    }
+
     /// Normalize the prompt and gather cache signals. The indexer lookup and
     /// the optional shared-cache lookup run concurrently; the shared cache is
     /// consulted only when `query_shared_cache` is set, a shared cache is

@@ -22,6 +22,7 @@ name = "_core"
 crate-type = ["cdylib", "rlib"]
 
 [features]
+redis-admission = ["dynamo-router-host/redis-admission", "dynamo-mocker-engine/demo-metrics"]
 default = ["custom-policy", "custom-engine", "jemalloc"]
 # jemalloc as the Rust global allocator (rust/allocator.rs). For the system allocator, build with
 # `--no-default-features --features custom-policy,custom-engine`.

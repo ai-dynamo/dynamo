@@ -739,6 +739,16 @@ where
                 Instant::now(),
             )
             .map_err(|error| KvSchedulerError::BookingFailed(error.to_string()))?;
+        #[cfg(feature = "redis-admission")]
+        if !matches!(completion, PrefillCompletion::Unchanged) {
+            crate::demo::record(
+                "prefill",
+                &booking.request_id,
+                Some(booking.worker.worker_id),
+                0,
+                0,
+            );
+        }
         Ok(match completion {
             PrefillCompletion::Unchanged => LifecycleMutationOutcome::NoChange,
             PrefillCompletion::PhaseChanged => LifecycleMutationOutcome::Applied,

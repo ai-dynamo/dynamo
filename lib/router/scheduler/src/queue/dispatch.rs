@@ -51,6 +51,8 @@ fn gate_allows(
 /// pass, for the first head with an exclusive affinity target, whichever lane it waits in.
 struct DispatchPass<'a, P: SequencePublisher, C> {
     slots: &'a ActorSlots<P>,
+    #[cfg(feature = "redis-admission")]
+    projections: &'a mut FxHashMap<WorkerWithDpRank, WorkerLoadProjection>,
     eligibility: &'a QueueEligibility,
     workers: &'a watch::Receiver<HashMap<WorkerId, C>>,
     gate: Option<&'a dyn DispatchGate>,
@@ -116,6 +118,49 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
         }
         let request = &queued.request;
         let target = queued.affinity_target();
+        // A shared class-wide answer is invalid when the incoming prompt changes
+        // the footprint on each rank. Keep the exact candidates for this pick.
+        #[cfg(feature = "redis-admission")]
+        if let Some(cap) = self.eligibility.projected_blocks
+            && request.mode.is_tracked()
+        {
+            self.slots.project_worker_loads_into(
+                request.token_seq.as_deref(),
+                self.decay_now,
+                self.projections,
+                None,
+            );
+            return self.eligibility.with_refresh(
+                request,
+                target,
+                self.workers,
+                self.full_ranks,
+                false,
+                queued.eligibility_refresh.as_ref(),
+                |configs, routing, _, _, _| {
+                    let mut ids = queued.projected_ids.take().unwrap_or_default();
+                    ids.clear();
+                    let mut any = false;
+                    routing.for_each_eligible_worker_rank(configs, |rank, _| {
+                        any = true;
+                        if self
+                            .projections
+                            .get(&rank)
+                            .is_some_and(|load| load.potential_decode_blocks() <= cap)
+                        {
+                            ids.insert(rank.worker_id);
+                        }
+                    });
+                    if !any {
+                        // Preserve the selector's normal no-endpoint error.
+                        return LaneCheck::Dispatch;
+                    }
+                    let fits = !ids.is_empty();
+                    queued.projected_ids.set(Some(ids));
+                    fits.into()
+                },
+            );
+        }
         let has_exclusive_target = self.eligibility.exclusive && target.is_some();
         let shared_answer =
             !has_exclusive_target && queued.eligibility_refresh.is_none() && unconstrained(request);
@@ -220,6 +265,8 @@ impl<
         self.class_room.resize(self.pending.class_count(), None);
         let mut pass = DispatchPass {
             slots: &self.slots,
+            #[cfg(feature = "redis-admission")]
+            projections: &mut self.projected_loads,
             eligibility: &self.eligibility,
             workers: &self.workers_with_configs,
             gate,
@@ -366,6 +413,14 @@ impl<
             let prepared = self
                 .turn_prepared
                 .take_for(queued.enqueue_turn, was_refreshed);
+            #[cfg(feature = "redis-admission")]
+            let prepared = if let Some(ids) = queued.projected_ids.take() {
+                queued.request.allowed_worker_ids = Some(ids);
+                // Caller-prepared rows predate this request-specific filter.
+                None
+            } else {
+                prepared
+            };
             tracing::trace!(
                 policy_class = self.profile.class(class_index).name,
                 "scheduling request from pending queue"

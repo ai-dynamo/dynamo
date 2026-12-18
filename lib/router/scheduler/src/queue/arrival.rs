@@ -36,6 +36,16 @@ impl<
         queue_metadata: QueueMetadata,
         eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
     ) -> bool {
+        #[cfg(feature = "redis-admission")]
+        if let Some(id) = request.mode.lifecycle_request_id() {
+            crate::demo::record(
+                "queue",
+                id,
+                None,
+                request.caller_hints.strict_priority,
+                request.token_seq.as_ref().map_or(0, Vec::len),
+            );
+        }
         let class_index = queue_metadata.class_index;
         self.class_counters[class_index]
             .received_total
@@ -55,6 +65,25 @@ impl<
             backend_priority: ingress_priority,
         };
         let class = self.profile.class(class_index);
+        #[cfg(feature = "redis-admission")]
+        if let Some(cap) = self.eligibility.projected_blocks
+            && request.mode.is_tracked()
+            && (!class.queueing_enabled()
+                || class.never_queues()
+                || request.token_seq.as_ref().is_none_or(|seq| {
+                    seq.len() > cap || seq.len() * self.block_size as usize != request.isl_tokens
+                })
+                || self
+                    .workers_with_configs
+                    .borrow()
+                    .values()
+                    .any(|c| c.data_parallel_size() != 1))
+        {
+            request.respond(Err(KvSchedulerError::BookingFailed(
+                "Projected admission needs a queued class, DP=1 and full tracked blocks within the cap".into(),
+            )));
+            return false;
+        }
         let mut limits_now = decay_now;
         // With zero discovered workers every per-worker limit scales to zero and
         // `queue_rejection` would reject with `limit: 0`. Admit directly instead
@@ -118,6 +147,8 @@ impl<
         } = context;
         let placement = self.eligibility.lane(&request, queue_metadata.lane_key);
         let queued = QueuedRequest {
+            #[cfg(feature = "redis-admission")]
+            projected_ids: Cell::new(None),
             ingress_priority,
             request,
             eligibility_refresh,

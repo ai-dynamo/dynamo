@@ -804,12 +804,27 @@ impl MockerExecutionContext {
         cancel_token: CancellationToken,
         tasks: TaskTracker,
     ) -> Result<()> {
+        #[cfg(feature = "demo-metrics")]
+        let worker_id = endpoint.component().drt().connection_id().to_string();
         let metrics_publisher = Arc::new(WorkerMetricsPublisher::new()?);
 
         if let Err(e) = metrics_publisher.create_endpoint(endpoint).await {
             tracing::error!("Metrics endpoint failed: {e}");
         }
         for engine in engines {
+            #[cfg(feature = "demo-metrics")]
+            let worker_id = worker_id.clone();
+            #[cfg(feature = "demo-metrics")]
+            let mut journal = std::env::var_os("DYN_DEMO_WORKER_TRACE")
+                .map(|path| {
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                })
+                .transpose()?;
+            #[cfg(feature = "demo-metrics")]
+            let mut previous_sample = None;
             let mut metrics_rx = engine.metrics_receiver();
             let publisher = metrics_publisher.clone();
             let native_metrics = native_metrics.clone();
@@ -823,6 +838,25 @@ impl MockerExecutionContext {
                             // Get the latest metrics
                             let metrics = metrics_rx.borrow().clone();
                             native_metrics.update_scheduler_snapshot(&metrics);
+                            #[cfg(feature = "demo-metrics")]
+                            if let Some(file) = &mut journal && previous_sample.as_ref() != Some(&metrics) {
+                                previous_sample = Some(metrics.clone());
+                                use std::io::Write;
+                                use std::time::{SystemTime,UNIX_EPOCH};
+                                // One append per snapshot across all workers in this process.
+                                let event = serde_json::json!({
+                                    "ts_us":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as u64,
+                                    "worker":worker_id, "rank":metrics.dp_rank,
+                                    "total":metrics.total_blocks, "active":metrics.active_decode_blocks,
+                                    "inactive":metrics.inactive_decode_blocks,
+                                    "kv":metrics.gpu_cache_usage_perc, "resident":metrics.physical_gpu_cache_usage_perc,
+                                    "running":metrics.running_requests, "waiting":metrics.waiting_requests,
+                                    "preemptions":metrics.vllm_preemptions_total,
+                                });
+                                if let Err(error)=file.write_all(format!("{event}\n").as_bytes()) {
+                                    tracing::error!(%error,"failed to record worker occupancy");
+                                }
+                            }
 
                             // Publish metrics using flat API
                             if let Err(e) = publisher.publish(

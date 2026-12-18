@@ -290,14 +290,21 @@ impl RoutingHost {
             .select_with_request_lifecycle(request, phase, select)
             .await?;
         drop(route_guard);
+        let cleanup = KvRequestCleanup::new(
+            Arc::clone(self.kv_router()),
+            request.context().id().to_string(),
+            selection.worker,
+            selection.booking.take(),
+        );
+        #[cfg(feature = "redis-admission")]
+        let cleanup = {
+            let mut cleanup = cleanup;
+            cleanup.redis = selection.redis.take();
+            cleanup
+        };
         Ok(RoutePlan {
             phase,
-            cleanup: KvRequestCleanup::new(
-                Arc::clone(self.kv_router()),
-                request.context().id().to_string(),
-                selection.worker,
-                selection.booking.take(),
-            ),
+            cleanup,
             selection,
             affinity,
             budget,

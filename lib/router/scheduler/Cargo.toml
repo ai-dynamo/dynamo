@@ -15,11 +15,13 @@ description = "Dynamo router scheduler kernel: runs the routing stages atomicall
 
 [features]
 default = []
+redis-admission = ["dep:redis"]
 # Test-only hooks consumed by dependent crates' tests; never enable in release.
 testing = ["dynamo-router-protocol/testing", "dynamo-kv-indexer/testing", "dynamo-slot-tracker/testing", "dynamo-session-affinity/testing", "dynamo-worker-selection/testing", "dynamo-admission/testing"]
 bench = ["testing", "dynamo-router-protocol/bench", "dynamo-kv-indexer/bench", "dynamo-worker-selection/bench"]
 
 [dependencies]
+redis = { version = "1.3", features = ["tokio-comp", "connection-manager"], optional = true }
 dynamo-admission = { workspace = true }
 dynamo-kv-events = { workspace = true }
 dynamo-kv-hashing = { workspace = true }

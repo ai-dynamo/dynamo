@@ -543,6 +543,10 @@ impl RankDispatch {
         let mut metrics = MockerMetrics {
             dp_rank: metrics.dp_rank,
             active_decode_blocks: metrics.active_blocks,
+            #[cfg(feature = "demo-metrics")]
+            inactive_decode_blocks: metrics.inactive_blocks,
+            #[cfg(feature = "demo-metrics")]
+            physical_gpu_cache_usage_perc: metrics.physical_cache_usage,
             total_blocks: metrics.total_blocks,
             gpu_cache_usage_perc: metrics.cache_usage,
             running_requests: metrics.running_requests,

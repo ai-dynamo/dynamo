@@ -429,6 +429,8 @@ pub(super) struct KvRequestCleanup {
     worker: WorkerWithDpRank,
     approximate_lru: Option<ApproximateRequestLease>,
     lifecycle: Option<RequestAttemptLease>,
+    #[cfg(feature = "redis-admission")]
+    pub(super) redis: Option<dynamo_scheduler::host::RedisLease>,
     /// Classifier lifecycle for this attempt. Living here keeps it structurally
     /// tied to KV routing: builtin and occupancy cleanups cannot hold one.
     request_lifecycle: Option<Box<RequestLifecycle>>,
@@ -463,6 +465,8 @@ impl KvRequestCleanup {
             worker,
             approximate_lru,
             lifecycle,
+            #[cfg(feature = "redis-admission")]
+            redis: None,
             request_lifecycle: None,
         }
     }
@@ -478,6 +482,10 @@ impl KvRequestCleanup {
     }
 
     pub(super) async fn finish(&self) {
+        #[cfg(feature = "redis-admission")]
+        if let Some(lease) = &self.redis {
+            lease.finish();
+        }
         if let Some(lifecycle) = &self.lifecycle {
             lifecycle.finish().await;
         }
@@ -894,6 +902,12 @@ impl RequestGuard {
             .is_some_and(|data| !data.token_ids.is_empty());
         if !has_tokens {
             return;
+        }
+        #[cfg(feature = "redis-admission")]
+        if let RequestCleanup::Kv(cleanup) = &self.cleanup
+            && let Some(lease) = &cleanup.redis
+        {
+            lease.mark_prefill();
         }
         if let RequestCleanup::Kv(cleanup) = &self.cleanup
             && let Some(lifecycle) = cleanup.lifecycle()

@@ -34,6 +34,8 @@ pub(super) struct WorkerSelection {
     pub(super) worker: WorkerWithDpRank,
     /// The booking's handle until the request's cleanup takes it over.
     pub(super) booking: Option<AdmittedBooking>,
+    #[cfg(feature = "redis-admission")]
+    pub(super) redis: Option<dynamo_scheduler::host::RedisLease>,
     pub(super) overlap_amount: u32,
     pub(super) effective_overlap_blocks: f64,
     pub(super) cached_tokens: usize,
@@ -149,7 +151,102 @@ impl RoutingHost {
         Ok(())
     }
 
+    #[cfg(feature = "redis-admission")]
+    async fn redis_match(
+        &self,
+        args: BestMatchArgs<'_>,
+        redis: &dynamo_scheduler::host::RedisAdmission,
+    ) -> Result<SelectionOutcome, Error> {
+        use dynamo_scheduler::host::PromptView;
+        let router = self.kv_router();
+        let partition = &router.selection;
+        let eligible = || {
+            let mut candidates = Vec::new();
+            let available: HashSet<_> =
+                self.inner.client.instance_ids_avail().into_iter().collect();
+            let configs = router.workers_with_configs.borrow();
+            RoutingEligibility::new(
+                args.allowed_worker_ids.as_ref(),
+                None,
+                args.pinned_worker,
+                &args.routing_constraints,
+            )
+            .for_each_eligible_worker_rank(&configs, |rank, _| {
+                if available.contains(&rank.worker_id) {
+                    candidates.push(rank);
+                }
+            });
+            candidates
+        };
+        let candidates = eligible();
+        anyhow::ensure!(
+            !candidates.is_empty(),
+            "no workers eligible for Redis booking"
+        );
+        let prompt = PromptView {
+            token_ids: Some(args.routing_parts.token_ids),
+            mm_routing_info: None,
+            block_mm_infos: args.routing_parts.block_mm_infos,
+            block_hashes: None,
+            sequence_hashes: None,
+            isl_tokens: None,
+            lora_name: args.lora_name.as_deref(),
+            cache_namespace: args.cache_namespace.as_deref(),
+            lookahead_tokens: Some(router.lookahead_tokens()),
+        };
+        let (lease, overlap) = partition
+            .core()
+            .select_redis(
+                partition.partition_key(),
+                redis,
+                args.context_id,
+                args.strict_priority,
+                prompt,
+                candidates,
+            )
+            .await?;
+        let worker = lease.worker;
+        anyhow::ensure!(
+            eligible().contains(&worker),
+            "worker left while waiting for Redis admission"
+        );
+        let blocks = overlap
+            .effective_overlap_blocks
+            .get(&worker)
+            .copied()
+            .unwrap_or_default();
+        let cached = overlap
+            .effective_cached_tokens
+            .get(&worker)
+            .copied()
+            .unwrap_or_default();
+        Ok(SelectionOutcome::Routed(WorkerSelection {
+            worker,
+            booking: None,
+            redis: Some(lease),
+            overlap_amount: blocks.round() as u32,
+            effective_overlap_blocks: blocks,
+            cached_tokens: cached,
+            selected_raw_cached_tokens: Some(cached),
+            max_raw_cached_tokens: overlap.effective_cached_tokens.values().copied().max(),
+            potential_decode_blocks: 0,
+            selected_worker_load: None,
+            routing_hashes: None,
+            kv_hint: None,
+            request_lifecycle: None,
+            backend_priority: None,
+            policy_class: args.policy_class,
+        }))
+    }
+
     async fn select_best_match(&self, args: BestMatchArgs<'_>) -> Result<SelectionOutcome, Error> {
+        #[cfg(feature = "redis-admission")]
+        if args.update_states
+            && matches!(args.admission, FindBestMatchAdmission::WithAdmission)
+            && let Some(redis) = self.kv_router().selection.redis.as_ref()
+        {
+            return Box::pin(self.redis_match(args, redis)).await;
+        }
         let admitted = self
             .kv_router()
             .find_best_match_details_with_policy_class_inner(
@@ -189,6 +286,8 @@ impl RoutingHost {
             } => Ok(SelectionOutcome::Routed(WorkerSelection {
                 worker,
                 booking: admitted.booking,
+                #[cfg(feature = "redis-admission")]
+                redis: None,
                 overlap_amount: overlap_blocks,
                 effective_overlap_blocks,
                 cached_tokens,

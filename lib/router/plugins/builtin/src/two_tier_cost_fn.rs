@@ -62,9 +62,7 @@ struct Parameters {
 
 /// Startup values consumed by the picker: the tunables plus the router's host-cache weight.
 struct PolicyParameters {
-    cache_threshold: f64,
-    balance_abs_threshold: usize,
-    balance_rel_threshold: f64,
+    gates: Parameters,
     host_cache_weight: f64,
 }
 
@@ -83,9 +81,7 @@ impl Parameters {
     /// Attach the router's host-cache weight.
     fn resolve(self, config: &SelectionConfig) -> PolicyParameters {
         PolicyParameters {
-            cache_threshold: self.cache_threshold,
-            balance_abs_threshold: self.balance_abs_threshold,
-            balance_rel_threshold: self.balance_rel_threshold,
+            gates: self,
             host_cache_weight: config.host_cache_hit_weight(),
         }
     }
@@ -135,6 +131,30 @@ fn select_row(
         return None;
     }
 
+    rank_rows(&parameters.gates, load, request_blocks, |row| {
+        effective_overlap(
+            cache.get(row).expect("validated cache row"),
+            parameters.host_cache_weight,
+        )
+    })
+}
+
+/// Score a batch of eligible rows from an external admission snapshot. The
+/// caller supplies device + weighted host overlap in the same order as load.
+pub fn select_two_tier_default(
+    load: &[u64],
+    request_blocks: u64,
+    overlap: impl Fn(usize) -> f64,
+) -> Option<usize> {
+    rank_rows(&Parameters::default(), load, request_blocks, overlap)
+}
+
+fn rank_rows(
+    parameters: &Parameters,
+    load: &[u64],
+    request_blocks: u64,
+    overlap: impl Fn(usize) -> f64,
+) -> Option<usize> {
     let min_load = load.iter().copied().min()?;
     let max_load = load.iter().copied().max()?;
     if max_load.saturating_sub(min_load) > parameters.balance_abs_threshold as u64
@@ -143,23 +163,17 @@ fn select_row(
         return least_loaded(load, 0..load.len());
     }
 
-    let max_overlap = cache
-        .iter()
-        .map(|item| effective_overlap(item, parameters.host_cache_weight))
-        .max_by(f64::total_cmp)?;
+    let max_overlap = (0..load.len()).map(&overlap).max_by(f64::total_cmp)?;
     let cache_ratio = if request_blocks == 0 {
         0.0
     } else {
         max_overlap / request_blocks as f64
     };
     if cache_ratio > parameters.cache_threshold {
+        // Both values use the same expression, so exact equality is intentional.
         return least_loaded(
             load,
-            cache.iter().enumerate().filter_map(|(row, item)| {
-                // Both values use the same expression, so exact equality is intentional.
-                (effective_overlap(item, parameters.host_cache_weight) == max_overlap)
-                    .then_some(row)
-            }),
+            (0..load.len()).filter(|&row| overlap(row) == max_overlap),
         );
     }
 

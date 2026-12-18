@@ -398,6 +398,14 @@ impl<
                 return Admission::Refused;
             }
         };
+        #[cfg(feature = "redis-admission")]
+        crate::demo::record(
+            "book",
+            &request_id,
+            Some(worker.worker_id),
+            request.caller_hints.strict_priority,
+            request.isl_tokens.div_ceil(self.block_size as usize),
+        );
         if let Some(transfer) = lifecycle_transfer {
             transfer.arm_booking(SchedulerBookingDescriptor {
                 request_id: request_id.clone(),

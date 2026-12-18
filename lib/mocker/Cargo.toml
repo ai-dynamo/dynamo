@@ -17,6 +17,7 @@ readme = "README.md"
 ignored = ["flate2"]
 
 [features]
+demo-metrics = []
 default = []
 profile = []
 # Benchmark builds for replay parity tooling. Canonical (seeded) replay needs no

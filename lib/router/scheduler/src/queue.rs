@@ -127,6 +127,9 @@ pub struct ClassQueueStats {
 }
 
 struct QueuedRequest {
+    // The demo selects only from the ranks that fit when this head was checked.
+    #[cfg(feature = "redis-admission")]
+    projected_ids: Cell<Option<HashSet<WorkerId>>>,
     ingress_priority: Option<i32>,
     request: SchedulingRequest,
     eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
@@ -244,6 +247,8 @@ impl ActorWriteLog {
 
 #[derive(Clone)]
 struct QueueEligibility {
+    #[cfg(feature = "redis-admission")]
+    projected_blocks: Option<usize>,
     overloaded: Option<OverloadedWorkerProvider>,
     available: Option<Arc<AvailableWorkerIds>>,
     exclusive: bool,
@@ -738,6 +743,10 @@ impl<
                         slots.expire_if_booking(request_id, *worker, *attempt_id, now)?
                     }
                 };
+                #[cfg(feature = "redis-admission")]
+                if outcome.is_applied() && matches!(release, Release::Free) {
+                    crate::demo::record("release", request_id, Some(worker.worker_id), 0, 0);
+                }
                 if outcome.is_applied()
                     && let Some(updates) =
                         capacity_wake(&capacity_updates, &actor_wake, &dispatch_gate)
@@ -748,6 +757,10 @@ impl<
             })
         };
         let eligibility = QueueEligibility {
+            #[cfg(feature = "redis-admission")]
+            projected_blocks: std::env::var("DYN_DEMO_PROJECTED_BLOCKS")
+                .ok()
+                .map(|s| s.parse().expect("invalid DYN_DEMO_PROJECTED_BLOCKS")),
             overloaded: overloaded_worker_provider,
             available: available_worker_provider
                 .map(|provider| Arc::new(AvailableWorkerIds::new(provider))),
@@ -7517,6 +7530,35 @@ mod tests {
             metadata,
             None,
         )
+    }
+
+    #[cfg(feature = "redis-admission")]
+    #[tokio::test]
+    async fn demo_projected_blocks_gates_each_rank_and_reuses_shared_prefixes() {
+        let (queue, slots) = make_queue(2, 16, 256, Some(1.0));
+        let mut actor = actor_for_test(&queue, &slots);
+        actor.eligibility.projected_blocks = Some(2);
+        let mut send = |id: &str, hashes: Vec<u64>, pin| {
+            let (mut req, rx) = make_request(id, hashes.len() * 16);
+            req.token_seq = Some(hashes);
+            req.pinned_worker = pin;
+            enqueue_request_into_actor(&queue, &mut actor, req, None, None);
+            actor.handle_update(None);
+            rx
+        };
+        let a = WorkerWithDpRank::new(0, 0);
+        let b = WorkerWithDpRank::new(1, 0);
+        let picked = |mut rx: SchedulingResponseReceiver| {
+            rx.try_recv().unwrap().unwrap().response.best_worker
+        };
+        assert_eq!(picked(send("first", vec![1, 2], Some(a))), a);
+        assert_eq!(picked(send("other", vec![1, 3], None)), b);
+        assert_eq!(picked(send("shared", vec![1, 2], None)), a);
+        let mut blocked = send("blocked", vec![4], None);
+        assert!(blocked.try_recv().is_err());
+        slots.free(&"other".to_string(), Instant::now()).unwrap();
+        actor.handle_update(Some(RecheckScope::Capacity));
+        assert_eq!(picked(blocked), b);
     }
 
     struct BlockedSharedHead {
