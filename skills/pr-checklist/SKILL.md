@@ -54,6 +54,7 @@ Exclude tests, documentation, comments, and whitespace from this count, as they 
 
 - Frontend: [frontend review prompt](../../.github/review-prompts/frontend.md)
 - Runtime: [runtime review prompt](../../.github/review-prompts/runtime.md)
+- CI workflows (`.github/workflows/`): [CI workflow review prompt](../../.github/review-prompts/ci-workflows.md)
 - Rust: the `graham-code-review` skill
 - Python: [Python guidelines](../../.ai/python-guidelines.md)
 - Tests: [pytest guidelines](../../.ai/pytest-guidelines.md) and [test model size guardrails](../../.ai/test-model-size-guardrails.md)

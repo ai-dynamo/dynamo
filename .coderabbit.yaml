@@ -41,6 +41,8 @@ reviews:
       instructions: "If the change adds or modifies a metric, a log event, or a trace span, review it against .ai/metrics-guidelines.md, using the checks and finding format in .ai/metrics-review.md."
     - path: "docs/fern/pages/reference/observability/*.mdx"
       instructions: "Review metric entries that the change adds, deprecates, or removes against the Stability and Documentation rules in .ai/metrics-guidelines.md, using steps 18 and 19 and the finding format in .ai/metrics-review.md."
+    - path: ".github/workflows/**"
+      instructions: "Review against .github/review-prompts/ci-workflows.md. This is an advisory pilot: report only actionable findings tied to changed lines."
 knowledge_base:
   code_guidelines:
     filePatterns:
@@ -49,5 +51,7 @@ knowledge_base:
         applyTo: "**/*.{rs,py,go}, docs/fern/pages/reference/observability/*.mdx"
       - files: ".ai/metrics-review.md"
         applyTo: "**/*.{rs,py,go}, docs/fern/pages/reference/observability/*.mdx"
+      - files: ".github/review-prompts/ci-workflows.md"
+        applyTo: ".github/workflows/**"
 chat:
   auto_reply: true
