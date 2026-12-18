@@ -135,7 +135,8 @@ the Gateway API setup, supported features, and configuration.
 
 > This repo ships agent skills: if you work with an AI coding agent (Claude Code, Codex,
 > Cursor), clone the repo and ask it to deploy, troubleshoot, benchmark, or optimize a Dynamo
-> deployment. The skills activate automatically; no setup required.
+> deployment. Agents discover the skills automatically in a checkout that preserves symlinks.
+> Otherwise, point your agent at `skills/`. See the [Agent Skills overview](docs/fern/pages/agent-skills/overview.mdx).
 
 ### Option A: Container (fastest)
 
