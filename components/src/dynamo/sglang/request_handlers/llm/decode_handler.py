@@ -15,6 +15,7 @@ from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 from dynamo._core import Context
 from dynamo.common.backend import logprobs as _shared_logprobs
 from dynamo.common.constants import DisaggregationMode
+from dynamo.common.http.url_validator import UrlValidationPolicy
 from dynamo.common.metadata_upload import MetadataUploader
 from dynamo.common.multimodal.image_loader import (
     ImageLoader,
@@ -64,6 +65,11 @@ from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
     extract_mm_hashes,
     raise_if_unextracted_multimodal,
     reject_unconsumed_media,
+)
+from dynamo.sglang.request_handlers.multimodal.nvdec_video_decoder import (
+    engine_model_type,
+    install_load_video_passthrough,
+    resolve_sglang_video_inputs,
 )
 from dynamo.sglang.request_utils import request_cache_salt
 from dynamo.sglang.thinking_budget import (
@@ -599,6 +605,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             self._image_loader = ImageLoader(enable_frontend_decoding=True)
             self._video_loader = VideoLoader(enable_frontend_decoding=True)
         self._mm_hashes_supported: bool = self._resolve_mm_hashes_supported(self.engine)
+        # NVDEC hardware decode for H.264/H.265 video input on the engine path:
+        # resolve fetched video bytes into an NvdecVideoDecoder so SGLang keeps
+        # its own frame-selection policy (see nvdec_video_decoder).
+        self._url_policy = UrlValidationPolicy.from_env()
+        install_load_video_passthrough()
         # Without these, requests that leave top_k/top_p unset sample the full
         # vocabulary, unlike sglang.launch_server, and decode more slowly.
         self._default_sampling_params = _model_default_sampling_params(self.engine)
@@ -969,6 +980,12 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 decode_mm_kwargs = build_disagg_mm_kwargs(
                     request, routing_labels=self._mm_routing_labels_supported
                 )
+                if decode_mm_kwargs.get("video_data"):
+                    decode_mm_kwargs["video_data"] = await resolve_sglang_video_inputs(
+                        decode_mm_kwargs["video_data"],
+                        url_policy=getattr(self, "_url_policy", None),
+                        model_type=engine_model_type(self.engine),
+                    )
 
                 nvtx_stages.engine_start(sglang_request_id)
                 decode = await self.engine.async_generate(
@@ -1039,7 +1056,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 mm_data = request.get("multi_modal_data", {})
                 audio_data = extract_media_urls(mm_data, AUDIO_URL_KEY)
                 image_data: list[str] | list[PILImage] | None
-                video_data: list[str] | list[FrontendDecodedVideo] | None
+                video_data: list[Any] | None
                 if self._enable_frontend_decoding:
                     # Invariant from __init__: _image_loader is non-None iff
                     # _enable_frontend_decoding is True. Assert narrows the
@@ -1069,6 +1086,12 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 else:
                     image_data = extract_media_urls(mm_data, IMAGE_URL_KEY)
                     video_data = extract_media_urls(mm_data, VIDEO_URL_KEY)
+                    if video_data:
+                        video_data = await resolve_sglang_video_inputs(
+                            video_data,
+                            url_policy=getattr(self, "_url_policy", None),
+                            model_type=engine_model_type(self.engine),
+                        )
 
                 trace_header = context.trace_headers() if self.enable_trace else None
 

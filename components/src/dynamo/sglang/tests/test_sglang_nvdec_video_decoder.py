@@ -170,3 +170,285 @@ def test_satisfies_sglangs_isinstance_gate(decoder) -> None:
     from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
     assert isinstance(decoder, VideoDecoderWrapper)
+
+
+# ---------------------------------------------------------------------------
+# frame_shape / get_frames_at / close lifecycle
+# ---------------------------------------------------------------------------
+
+
+def test_frame_shape_from_stream_metadata(fake_nvc) -> None:
+    class _WithDims(_FakeSimpleDecoder):
+        def get_stream_metadata(self):
+            return SimpleNamespace(
+                average_fps=_FPS, num_frames=_TOTAL, duration=5.0, height=7, width=9
+            )
+
+    fake_nvc.SimpleDecoder = _WithDims
+    d = NvdecVideoDecoder(b"fake-mp4-bytes")
+    assert d.frame_shape == (7, 9, 3)
+    assert d._decoder.requested == []  # metadata path never decodes
+    assert d.frame_shape == (7, 9, 3)  # cached
+    d.close()
+
+
+def test_frame_shape_falls_back_to_first_frame(decoder) -> None:
+    """_FakeSimpleDecoder metadata carries no height/width."""
+    assert decoder.frame_shape == (_HEIGHT, _WIDTH, 3)
+    assert decoder._decoder.requested == [0]
+    # Cached: no further decode on repeat access.
+    assert decoder.frame_shape == (_HEIGHT, _WIDTH, 3)
+    assert decoder._decoder.requested == [0]
+
+
+def test_get_frames_at_returns_exact_frames_in_order(decoder) -> None:
+    out = decoder.get_frames_at([2, 0, 2])
+    assert isinstance(out, np.ndarray)
+    assert out.shape == (3, _HEIGHT, _WIDTH, 3)
+    assert out.dtype == np.uint8
+    assert decoder._decoder.requested == [2, 0, 2]
+    assert [int(out[i, 0, 0, 0]) for i in range(3)] == [2, 0, 2]
+
+
+def test_get_frames_at_rejects_empty_indices(decoder) -> None:
+    with pytest.raises(ValueError, match="at least one index"):
+        decoder.get_frames_at([])
+
+
+def test_close_releases_the_decoder_session(fake_nvc) -> None:
+    """close() frees the NVDEC session promptly, not just the temp file."""
+    d = NvdecVideoDecoder(b"fake-mp4-bytes")
+    tmp_path = d._tmp_path
+    assert d._decoder is not None
+    d.close()
+    assert d._decoder is None
+    assert not os.path.exists(tmp_path)
+    d.close()  # idempotent
+    assert d._decoder is None
+
+
+# ---------------------------------------------------------------------------
+# install_load_video_passthrough
+# ---------------------------------------------------------------------------
+
+
+def _fake_load_video(video_file, *args, **kwargs):
+    if isinstance(video_file, (bytes, bytearray)):
+        return video_file
+    raise ValueError(f"Unsupported video input type: {type(video_file)}")
+
+
+@pytest.fixture
+def fake_sglang_modules(monkeypatch):
+    """Stand in for the sglang modules install_load_video_passthrough patches.
+
+    Each module binds its own ``load_video`` name, matching how the real
+    modules do ``from sglang.srt.utils import load_video`` -- patching one
+    binding must not leak into another.
+    """
+    import types
+
+    created = {}
+
+    def make(name, with_load_video=True):
+        m = types.ModuleType(name)
+        if with_load_video:
+            m.load_video = _fake_load_video
+        monkeypatch.setitem(sys.modules, name, m)
+        created[name] = m
+        return m
+
+    encoder = make("sglang.srt.disaggregation.encoder.preprocessor")
+    make("sglang.srt.multimodal.processors.base_processor")
+    make("sglang.srt.utils")
+    make("sglang.srt.utils.common")
+    video_decoder = make("sglang.srt.utils.video_decoder", with_load_video=False)
+
+    class _Wrapper:
+        pass
+
+    video_decoder.VideoDecoderWrapper = _Wrapper
+    monkeypatch.setattr(mod, "SGLANG_VIDEO_DECODER_AVAILABLE", True)
+    # install_load_video_passthrough imports this lazily from _compat; stub the
+    # module entry so this test does not require sglang.srt at import time.
+    monkeypatch.setitem(
+        sys.modules,
+        "dynamo.sglang._compat",
+        SimpleNamespace(get_encoder_preprocessor_modules=lambda: (encoder,)),
+    )
+    return created
+
+
+def test_install_load_video_passthrough_patches_each_binding(
+    fake_sglang_modules,
+) -> None:
+    mod.install_load_video_passthrough()
+    wrapper_instance = fake_sglang_modules[
+        "sglang.srt.utils.video_decoder"
+    ].VideoDecoderWrapper()
+    for name in (
+        "sglang.srt.disaggregation.encoder.preprocessor",
+        "sglang.srt.multimodal.processors.base_processor",
+        "sglang.srt.utils",
+        "sglang.srt.utils.common",
+    ):
+        lv = fake_sglang_modules[name].load_video
+        assert lv(wrapper_instance) is wrapper_instance, name
+        # Non-decoder input still flows to the original implementation.
+        assert lv(b"raw-bytes") == b"raw-bytes", name
+
+
+def test_install_load_video_passthrough_is_idempotent(fake_sglang_modules) -> None:
+    mod.install_load_video_passthrough()
+    first = fake_sglang_modules["sglang.srt.utils"].load_video
+    mod.install_load_video_passthrough()
+    assert fake_sglang_modules["sglang.srt.utils"].load_video is first
+
+
+# ---------------------------------------------------------------------------
+# engine_model_type / nvdec_video_enabled / resolve_sglang_video_inputs
+# ---------------------------------------------------------------------------
+
+
+def test_engine_model_type_reads_hf_config() -> None:
+    engine = SimpleNamespace(
+        tokenizer_manager=SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="qwen3_vl")
+            )
+        )
+    )
+    assert mod.engine_model_type(engine) == "qwen3_vl"
+
+
+def test_engine_model_type_missing_returns_empty() -> None:
+    assert mod.engine_model_type(SimpleNamespace()) == ""
+    assert (
+        mod.engine_model_type(SimpleNamespace(tokenizer_manager=SimpleNamespace()))
+        == ""
+    )
+
+
+@pytest.mark.asyncio
+async def test_resolve_returns_urls_when_nvdec_disabled(monkeypatch) -> None:
+    monkeypatch.setattr(mod, "nvdec_video_enabled", lambda model_type="": False)
+    urls = ["https://example.com/v.mp4"]
+    assert await mod.resolve_sglang_video_inputs(urls, model_type="anything") is urls
+    assert await mod.resolve_sglang_video_inputs([]) == []
+    assert await mod.resolve_sglang_video_inputs(None) is None
+
+
+@pytest.mark.asyncio
+async def test_resolve_gated_model_type_returns_urls(monkeypatch) -> None:
+    """A gated model_type must keep the raw URLs even with NVDEC available."""
+    monkeypatch.setattr(mod, "nvdec_available", lambda: True)
+    urls = ["https://example.com/v.mp4"]
+    out = await mod.resolve_sglang_video_inputs(urls, model_type="qwen3_vl")
+    assert out is urls
+
+
+@pytest.mark.asyncio
+async def test_disable_env_returns_urls_unchanged(resolver_env, monkeypatch) -> None:
+    """DYN_DISABLE_NVDEC overrides availability and leaves URLs untouched."""
+    monkeypatch.setenv(mod.DISABLE_ENV, "1")
+    assert mod.nvdec_video_enabled() is False
+    urls = ["https://example.com/a.mp4"]
+    assert await mod.resolve_sglang_video_inputs(urls) is urls
+
+
+@pytest.fixture
+def resolver_env(monkeypatch):
+    """NVDEC enabled; fetch/validate/probe all faked at the module seam."""
+    monkeypatch.setattr(mod, "nvdec_available", lambda: True)
+
+    async def _validate(url, policy):
+        return url
+
+    async def _fetch(url, timeout, *, policy, max_bytes):
+        return b"container:h264"
+
+    monkeypatch.setattr(mod, "validate_media_url", _validate)
+    monkeypatch.setattr(mod, "fetch_bytes", _fetch)
+    monkeypatch.setattr(mod, "is_local_media_url", lambda url: url.startswith("data:"))
+
+    async def _read_local(url, policy):
+        return b"container:h264"
+
+    monkeypatch.setattr(mod, "read_local_media_bytes", _read_local)
+    monkeypatch.setattr(mod, "probe_video_codec", lambda content: "h264")
+    monkeypatch.setattr(mod, "should_use_nvdec", lambda codec: codec == "h264")
+
+    constructed = []
+
+    class _FakeNvdec:
+        def __init__(self, content):
+            self.content = content
+            constructed.append(self)
+
+    monkeypatch.setattr(mod, "NvdecVideoDecoder", _FakeNvdec)
+    return SimpleNamespace(constructed=constructed, FakeNvdec=_FakeNvdec)
+
+
+@pytest.mark.asyncio
+async def test_resolve_hw_codec_returns_nvdec_decoder(resolver_env) -> None:
+    out = await mod.resolve_sglang_video_inputs(
+        ["https://example.com/a.mp4", "data:video/mp4;base64,AAAA", 123]
+    )
+    assert len(out) == 3
+    assert isinstance(out[0], resolver_env.FakeNvdec)
+    assert isinstance(out[1], resolver_env.FakeNvdec)
+    # Non-string items pass through untouched.
+    assert out[2] == 123
+    assert len(resolver_env.constructed) == 2
+
+
+@pytest.mark.asyncio
+async def test_resolve_sw_codec_without_software_decoder_raises(
+    resolver_env, monkeypatch
+) -> None:
+    from dynamo.common.multimodal.codec_errors import MissingMediaDecoderError
+
+    monkeypatch.setattr(mod, "probe_video_codec", lambda content: "vp9")
+    monkeypatch.setattr(mod, "software_video_decoder_imports", lambda: False)
+    with pytest.raises(MissingMediaDecoderError):
+        await mod.resolve_sglang_video_inputs(["https://example.com/a.webm"])
+
+
+@pytest.mark.asyncio
+async def test_resolve_sw_codec_returns_validated_bytes(
+    resolver_env, monkeypatch
+) -> None:
+    monkeypatch.setattr(mod, "probe_video_codec", lambda content: "vp9")
+    monkeypatch.setattr(mod, "software_video_decoder_imports", lambda: True)
+    out = await mod.resolve_sglang_video_inputs(["https://example.com/a.webm"])
+    assert out == [b"container:h264"]
+
+
+@pytest.mark.asyncio
+async def test_resolve_decoder_failure_falls_back_to_bytes(
+    resolver_env, monkeypatch
+) -> None:
+    class _Boom:
+        def __init__(self, content):
+            raise RuntimeError("nvdec exploded")
+
+    monkeypatch.setattr(mod, "NvdecVideoDecoder", _Boom)
+    monkeypatch.setattr(mod, "software_video_decoder_imports", lambda: True)
+    out = await mod.resolve_sglang_video_inputs(["https://example.com/a.mp4"])
+    assert out == [b"container:h264"]
+
+
+@pytest.mark.asyncio
+async def test_resolve_decoder_failure_without_software_decoder_raises(
+    resolver_env, monkeypatch
+) -> None:
+    from dynamo.common.multimodal.codec_errors import MissingMediaDecoderError
+
+    class _Boom:
+        def __init__(self, content):
+            raise RuntimeError("nvdec exploded")
+
+    monkeypatch.setattr(mod, "NvdecVideoDecoder", _Boom)
+    monkeypatch.setattr(mod, "software_video_decoder_imports", lambda: False)
+    with pytest.raises(MissingMediaDecoderError):
+        await mod.resolve_sglang_video_inputs(["https://example.com/a.mp4"])

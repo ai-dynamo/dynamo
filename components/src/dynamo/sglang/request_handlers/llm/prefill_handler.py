@@ -10,6 +10,7 @@ import sglang as sgl
 
 from dynamo._core import Context
 from dynamo.common.backend import logprobs as _shared_logprobs
+from dynamo.common.http.url_validator import UrlValidationPolicy
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.health_check import HEALTH_CHECK_KEY
 from dynamo.sglang._compat import (
@@ -44,6 +45,11 @@ from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
     engine_consumes_media,
     raise_if_unextracted_multimodal,
     reject_unconsumed_media,
+)
+from dynamo.sglang.request_handlers.multimodal.nvdec_video_decoder import (
+    engine_model_type,
+    install_load_video_passthrough,
+    resolve_sglang_video_inputs,
 )
 from dynamo.sglang.request_utils import request_cache_salt
 from dynamo.sglang.thinking_budget import (
@@ -84,6 +90,11 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         # Prefill samples the first output token, so it needs the same defaults
         # as decode.
         self._default_sampling_params = _model_default_sampling_params(self.engine)
+        # NVDEC hardware decode for H.264/H.265 video input on the engine path:
+        # resolve fetched video bytes into an NvdecVideoDecoder so SGLang keeps
+        # its own frame-selection policy (see nvdec_video_decoder).
+        self._url_policy = UrlValidationPolicy.from_env()
+        install_load_video_passthrough()
         logging.info(
             f"Prefill worker handler initialized - bootstrap host: {self.bootstrap_host}, bootstrap port: {self.bootstrap_port}"
         )
@@ -211,6 +222,12 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             mm_kwargs = build_disagg_mm_kwargs(
                 inner_request, routing_labels=self._mm_routing_labels_supported
             )
+            if mm_kwargs.get("video_data"):
+                mm_kwargs["video_data"] = await resolve_sglang_video_inputs(
+                    mm_kwargs["video_data"],
+                    url_policy=getattr(self, "_url_policy", None),
+                    model_type=engine_model_type(self.engine),
+                )
 
             routing = inner_request.get("routing") or {}
             priority = routing.get("priority")
