@@ -3574,3 +3574,20 @@ def test_checkpoint_video_frame_limits_reach_loader(monkeypatch):
     assert len(loader._model_frame_selector(media_io)(600, 30)) == 32
     overridden = loader._create_vllm_video_io({"max_frames": 40})
     assert len(loader._model_frame_selector(overridden)(600, 30)) == 40
+
+
+def test_disaggregated_video_keeps_legacy_startup_policy(monkeypatch):
+    monkeypatch.setattr(mod, "ModelConfig", _ModelConfig)
+    monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    config = _ModelConfig()
+    config.multimodal_config = SimpleNamespace(media_io_kwargs={"video": {"fps": 1}})
+    processor = mod.VllmMultimodalRequestProcessor(
+        model="Qwen/Qwen3-VL-2B-Instruct",
+        enable_multimodal=True,
+        model_video_sampler=False,
+        engine_client=SimpleNamespace(vllm_config=SimpleNamespace(model_config=config)),
+    )
+    assert processor.video_loader._video_io_defaults == {}
+    media_io = processor.video_loader._create_vllm_video_io()
+    assert media_io.num_frames == 32
+    assert "fps" not in media_io.kwargs

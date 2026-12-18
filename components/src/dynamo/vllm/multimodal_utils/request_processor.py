@@ -478,10 +478,16 @@ class VllmMultimodalRequestProcessor:
             if model_video_sampler and enable_multimodal and video_loader is None
             else None
         )
-        video_defaults = dict(
-            getattr(
-                getattr(model_config, "multimodal_config", None), "media_io_kwargs", {}
-            ).get("video", {})
+        video_defaults = (
+            dict(
+                getattr(
+                    getattr(model_config, "multimodal_config", None),
+                    "media_io_kwargs",
+                    {},
+                ).get("video", {})
+            )
+            if model_video_sampler
+            else {}
         )
         if video_backend is not None:
             try:
