@@ -23,7 +23,7 @@ fn store_data(hashes: &[u64]) -> KvCacheStoreData {
                 block_hash: ExternalSequenceBlockHash(h),
                 tokens_hash: LocalBlockHash(h * 10),
                 mm_extra_info: None,
-                plain_tokens_hash: None,
+                lookahead_tokens_hash: None,
             })
             .collect(),
     }

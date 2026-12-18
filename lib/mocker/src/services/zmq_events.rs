@@ -441,7 +441,7 @@ mod tests {
                     block_hash: ExternalSequenceBlockHash(10),
                     tokens_hash: LocalBlockHash(100),
                     mm_extra_info: None,
-                    plain_tokens_hash: None,
+                    lookahead_tokens_hash: None,
                 }],
             }),
             dp_rank: 0,

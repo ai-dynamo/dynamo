@@ -440,7 +440,7 @@ fn stored(event_id: u64, hash: u64) -> RouterEvent {
                     block_hash: ExternalSequenceBlockHash(hash ^ EXTERNAL_MASK),
                     tokens_hash: LocalBlockHash(hash),
                     mm_extra_info: None,
-                    plain_tokens_hash: None,
+                    lookahead_tokens_hash: None,
                 }],
             }),
             dp_rank: 0,

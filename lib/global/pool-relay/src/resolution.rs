@@ -462,7 +462,7 @@ mod tests {
                             ),
                             tokens_hash: *local_hash,
                             mm_extra_info: None,
-                            plain_tokens_hash: None,
+                            lookahead_tokens_hash: None,
                         })
                         .collect(),
                 }),

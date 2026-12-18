@@ -259,7 +259,7 @@ mod tests {
                             block_hash: ExternalSequenceBlockHash(*sequence_hash ^ EXTERNAL_MASK),
                             tokens_hash: *local_hash,
                             mm_extra_info: None,
-                            plain_tokens_hash: None,
+                            lookahead_tokens_hash: None,
                         })
                         .collect(),
                 }),

@@ -89,69 +89,32 @@ pub struct KvCacheStoreData {
 }
 
 /// Represents data for a stored block.
-///
-/// On the wire, a block whose `tokens_hash` covers more than one lookahead token
-/// carries [`Self::plain_tokens_hash`] in `tokens_hash`, and `tokens_hash` in an
-/// extra `lookahead_tokens_hash` key. Frontends older than 1.8 know no lookahead
-/// wider than one token and match the plain hash; decoding swaps the two back.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct KvCacheStoredBlockData {
     /// The hash of the block.
     pub block_hash: ExternalSequenceBlockHash,
-    /// The hash of the tokens in the block.
+    /// The hash of the tokens in the block. SGLang and vLLM with EAGLE also hash
+    /// the one token after the block. vLLM with a wider lookahead hashes only the
+    /// block's tokens here, for Dynamo frontends older than v1.8.0, and puts its
+    /// full hash in `lookahead_tokens_hash`.
     pub tokens_hash: LocalBlockHash,
     /// Extra multimodal metadata for this block
     /// Note: Do NOT use skip_serializing_if with bincode - it breaks deserialization
     /// because bincode is positional and expects all fields to be present.
     pub mm_extra_info: Option<BlockExtraInfo>,
-    /// The hash of the block's tokens without the lookahead tokens, set only when
-    /// `tokens_hash` covers more than one lookahead token.
-    pub plain_tokens_hash: Option<LocalBlockHash>,
+    /// The hash of the tokens in the block plus the `L` tokens after it. Only vLLM
+    /// workers that hash with `L > 1` (multi-module MTP) set it. Dynamo frontends
+    /// v1.8.0 and later index the block by this hash when it is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookahead_tokens_hash: Option<LocalBlockHash>,
 }
 
-#[derive(Serialize)]
-struct StoredBlockWireRef<'a> {
-    block_hash: ExternalSequenceBlockHash,
-    tokens_hash: LocalBlockHash,
-    mm_extra_info: &'a Option<BlockExtraInfo>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    lookahead_tokens_hash: Option<LocalBlockHash>,
-}
-
-#[derive(Deserialize)]
-struct StoredBlockWire {
-    block_hash: ExternalSequenceBlockHash,
-    tokens_hash: LocalBlockHash,
-    mm_extra_info: Option<BlockExtraInfo>,
-    #[serde(default)]
-    lookahead_tokens_hash: Option<LocalBlockHash>,
-}
-
-impl Serialize for KvCacheStoredBlockData {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        StoredBlockWireRef {
-            block_hash: self.block_hash,
-            tokens_hash: self.plain_tokens_hash.unwrap_or(self.tokens_hash),
-            mm_extra_info: &self.mm_extra_info,
-            lookahead_tokens_hash: self.plain_tokens_hash.map(|_| self.tokens_hash),
-        }
-        .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for KvCacheStoredBlockData {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = StoredBlockWire::deserialize(deserializer)?;
-        let (tokens_hash, plain_tokens_hash) = match wire.lookahead_tokens_hash {
-            Some(lookahead) => (lookahead, Some(wire.tokens_hash)),
-            None => (wire.tokens_hash, None),
-        };
-        Ok(Self {
-            block_hash: wire.block_hash,
-            tokens_hash,
-            mm_extra_info: wire.mm_extra_info,
-            plain_tokens_hash,
-        })
+impl KvCacheStoredBlockData {
+    /// The hash that Dynamo v1.8.0 and later index the block by:
+    /// `lookahead_tokens_hash` when it is set, otherwise `tokens_hash`.
+    #[inline]
+    pub fn routing_tokens_hash(&self) -> LocalBlockHash {
+        self.lookahead_tokens_hash.unwrap_or(self.tokens_hash)
     }
 }
 
@@ -702,7 +665,7 @@ mod tests {
                     block_hash: ExternalSequenceBlockHash(0),
                     mm_extra_info: None,
                     tokens_hash: LocalBlockHash(13226331709069118873),
-                    plain_tokens_hash: None,
+                    lookahead_tokens_hash: None,
                 }],
             }),
             dp_rank: 0,
@@ -723,7 +686,7 @@ mod tests {
         }
     }
 
-    /// `KvCacheStoredBlockData` as Dynamo 1.6 and 1.7 frontends define it.
+    /// `KvCacheStoredBlockData` as Dynamo frontends before v1.8.0 define it.
     #[derive(Serialize, Deserialize, Debug, PartialEq)]
     struct StoredBlockBefore18 {
         block_hash: ExternalSequenceBlockHash,
@@ -733,31 +696,31 @@ mod tests {
 
     #[test]
     fn stored_block_wire_shape_across_versions() {
-        let exact = LocalBlockHash(2);
-        let plain = LocalBlockHash(1);
-        let block = |plain_tokens_hash| KvCacheStoredBlockData {
+        let tokens_hash = LocalBlockHash(1);
+        let lookahead = LocalBlockHash(2);
+        let block = |lookahead_tokens_hash| KvCacheStoredBlockData {
             block_hash: ExternalSequenceBlockHash(9),
-            tokens_hash: exact,
+            tokens_hash,
             mm_extra_info: None,
-            plain_tokens_hash,
+            lookahead_tokens_hash,
         };
         let before = StoredBlockBefore18 {
             block_hash: ExternalSequenceBlockHash(9),
-            tokens_hash: exact,
+            tokens_hash,
             mm_extra_info: None,
         };
 
-        // Lookahead of at most one token: the bytes are the ones a 1.7 worker sends.
+        // Without a wide lookahead, the bytes are the ones a worker before v1.8.0 sends.
         let bytes = rmp_serde::to_vec_named(&block(None)).unwrap();
         assert_eq!(bytes, rmp_serde::to_vec_named(&before).unwrap());
         let decoded: KvCacheStoredBlockData = rmp_serde::from_slice(&bytes).unwrap();
-        assert_eq!(decoded, block(None));
+        assert_eq!(decoded.routing_tokens_hash(), tokens_hash);
 
-        // Wider lookahead: an older frontend reads the plain hash, a current one the exact hash.
-        let bytes = rmp_serde::to_vec_named(&block(Some(plain))).unwrap();
+        // With one, a frontend before v1.8.0 ignores the new key and reads `tokens_hash`.
+        let bytes = rmp_serde::to_vec_named(&block(Some(lookahead))).unwrap();
         let older: StoredBlockBefore18 = rmp_serde::from_slice(&bytes).unwrap();
-        assert_eq!(older.tokens_hash, plain);
+        assert_eq!(older, before);
         let decoded: KvCacheStoredBlockData = rmp_serde::from_slice(&bytes).unwrap();
-        assert_eq!(decoded, block(Some(plain)));
+        assert_eq!(decoded.routing_tokens_hash(), lookahead);
     }
 }

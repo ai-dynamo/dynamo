@@ -40,7 +40,7 @@ pub fn stored_blocks_with_sequence_hashes(
             tokens_hash: local,
             block_hash: ExternalSequenceBlockHash(seq),
             mm_extra_info: None,
-            plain_tokens_hash: None,
+            lookahead_tokens_hash: None,
         })
         .collect()
 }
@@ -67,7 +67,7 @@ pub fn make_blocks(hashes: Vec<u64>) -> Vec<KvCacheStoredBlockData> {
             tokens_hash: LocalBlockHash(*i),
             block_hash: ExternalSequenceBlockHash(*i * 100),
             mm_extra_info: None,
-            plain_tokens_hash: None,
+            lookahead_tokens_hash: None,
         })
         .collect()
 }
@@ -386,7 +386,7 @@ pub fn recurrent_store(
                     block_hash: ExternalSequenceBlockHash(hash),
                     tokens_hash: LocalBlockHash(0),
                     mm_extra_info: None,
-                    plain_tokens_hash: None,
+                    lookahead_tokens_hash: None,
                 }],
             }),
         },
