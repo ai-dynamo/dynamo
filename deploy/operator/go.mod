@@ -1,6 +1,6 @@
 module github.com/ai-dynamo/dynamo/deploy/operator
 
-go 1.27.3
+go 1.27.5
 
 require (
 	capnproto.org/go/capnp/v3 v3.1.0-alpha.2

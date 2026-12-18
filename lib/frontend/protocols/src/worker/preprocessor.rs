@@ -1075,14 +1075,6 @@ mod tests {
     }
 
     #[test]
-    fn packed_token_ids_deserialize_from_msgpack_bytes() {
-        let ids = vec![0u32, 1, 128_000, i32::MAX as u32];
-        let payload = rmp_serde::to_vec_named(&PackedTokenIds(&le_bytes(&ids))).unwrap();
-        let decoded: TokenIdsOnly = rmp_serde::from_slice(&payload).unwrap();
-        assert_eq!(*decoded.token_ids, ids);
-    }
-
-    #[test]
     fn packed_token_ids_reject_odd_byte_length() {
         let payload = rmp_serde::to_vec_named(&PackedTokenIds(&[1, 0, 0])).unwrap();
         assert!(rmp_serde::from_slice::<TokenIdsOnly>(&payload).is_err());

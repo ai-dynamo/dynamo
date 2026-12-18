@@ -28,6 +28,10 @@ struct Envelope<'a> {
     remaining_ms: Option<u32>,
     #[serde(borrow, with = "serde_bytes")]
     observation: &'a [u8],
+    #[serde(default)]
+    client_rtt_ms: Option<u32>,
+    #[serde(default)]
+    replan_interval_ms: Option<u32>,
 }
 
 pub(super) struct PolicyRequest {
@@ -66,6 +70,8 @@ impl PolicyRequest {
                 tick: envelope.tick,
                 remaining_ms: envelope.remaining_ms,
                 observation: frame.data.slice_ref(envelope.observation),
+                client_rtt_ms: envelope.client_rtt_ms,
+                replan_interval_ms: envelope.replan_interval_ms,
             }
         } else {
             Observation {
@@ -75,6 +81,8 @@ impl PolicyRequest {
                 tick,
                 remaining_ms: None,
                 observation: frame.data,
+                client_rtt_ms: None,
+                replan_interval_ms: None,
             }
         };
         Ok(Self {

@@ -34,6 +34,8 @@ of control.
   </Card>
 </CardGroup>
 
+To run each worker as a sidecar beside a stock engine image, see [Sidecar Backends](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.md). To convert an existing DGD, see [Migrate to Sidecar Backends](migrate-to-sidecar-backends.md).
+
 ## Choose a Deployment Topology
 
 Start with aggregated serving when one worker can handle both prompt processing and

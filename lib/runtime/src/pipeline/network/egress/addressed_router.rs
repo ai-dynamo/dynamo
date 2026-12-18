@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -37,8 +36,8 @@ use crate::pipeline::network::StreamReceiver;
 use crate::pipeline::network::StreamSender;
 use crate::pipeline::network::TwoPartCodec;
 use crate::pipeline::network::codec::TwoPartMessage;
+use crate::pipeline::network::quic_response;
 use crate::pipeline::network::tcp;
-use crate::pipeline::network::{quic_response, velo_response};
 use crate::pipeline::{ManyIn, ManyOut, PipelineError, ResponseStream, SingleIn};
 use crate::protocols::maybe_error::MaybeError;
 use crate::traits::DistributedRuntimeProvider;
@@ -49,7 +48,7 @@ use parking_lot::Mutex;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio_stream::{StreamExt, StreamNotifyClose, wrappers::ReceiverStream};
+use tokio_stream::{StreamExt, StreamNotifyClose};
 use tracing::Instrument;
 
 /// Error reasons that must never be attached as the cause of a pre-stream
@@ -373,7 +372,12 @@ where
                         response_bytes_len,
                         "failed deserializing request-plane response"
                     );
-                    Some(U::from_err(DynamoError::msg(err.to_string())))
+                    Some(U::from_err(
+                        DynamoError::builder()
+                            .class(ErrorClass::BackendProtocol)
+                            .message(err.to_string())
+                            .build(),
+                    ))
                 }
             }
         } else if is_complete_final {
@@ -1542,6 +1546,50 @@ mod tests {
         })
         .await
         .expect("QUIC router did not deliver the established response stream");
+    }
+
+    #[tokio::test]
+    async fn malformed_response_payload_has_backend_protocol_class() {
+        for codec in [
+            RequestPlanePayloadCodec::Json,
+            RequestPlanePayloadCodec::Msgpack,
+        ] {
+            let (tx, rx) = tokio::sync::mpsc::channel(2);
+            let malformed = super::NetworkStreamWrapper {
+                data: Some(Annotated::from_data(
+                    serde_json::json!({"unexpected": "shape"}),
+                )),
+                complete_final: false,
+            };
+            tx.send(codec.encode(&malformed).unwrap().into())
+                .await
+                .unwrap();
+            let complete = super::NetworkStreamWrapper::<Annotated<u64>> {
+                data: None,
+                complete_final: true,
+            };
+            tx.send(codec.encode(&complete).unwrap().into())
+                .await
+                .unwrap();
+            drop(tx);
+
+            super::REQUEST_PLANE_INFLIGHT.inc();
+            let mut response = super::decode_response_stream::<Annotated<u64>>(
+                rx.into(),
+                Context::new(()).context(),
+                std::time::Instant::now(),
+                std::time::Instant::now(),
+                super::InflightGuard::new(),
+                codec,
+            );
+            tokio::time::timeout(Duration::from_secs(1), async {
+                let error = response.next().await.unwrap().error.unwrap();
+                assert_eq!(error.class(), super::ErrorClass::BackendProtocol);
+                assert!(response.next().await.is_none());
+            })
+            .await
+            .expect("malformed response and completion must be delivered");
+        }
     }
 
     #[tokio::test]

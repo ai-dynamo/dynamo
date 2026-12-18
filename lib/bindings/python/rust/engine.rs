@@ -107,7 +107,7 @@ where
         // request object and calls the handler's `generate`. Not token
         // generation: the generator has not been advanced when this range ends.
         let _nvtx = dynamo_nvtx_keyed_range!("pybridge.invoke_generator", nvtx_key);
-        Python::attach(|py| {
+        Python::attach(|py| -> Result<PyItemStream> {
             let python_input = to_python_input(py)?;
 
             // The closure returns the FULL kwarg list rather than just the
@@ -125,10 +125,17 @@ where
                 }
                 // Legacy: no keyword arguments at all.
                 None => generator.call1(py, (python_input,)),
-            }?;
+            }
+            // A handler that raises when called gets the class it would get
+            // raising on the first `__anext__`.
+            .map_err(map_python_exception)?;
 
             let locals = TaskLocals::new(event_loop.bind(py).clone());
-            demand_driven_python_stream(locals, gen_result.into_bound(py), nvtx_key)
+            Ok(demand_driven_python_stream(
+                locals,
+                gen_result.into_bound(py),
+                nvtx_key,
+            )?)
         })
     })
     .await

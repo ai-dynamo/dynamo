@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# EXPERIMENTAL: multinode TensorRT-LLM tensor parallelism (TP) with explicit leader and worker templates.
+# Multinode TensorRT-LLM tensor parallelism (TP) with explicit leader and worker templates.
 # Each engine group spans two Pods. The leader launches every MPI rank with
 # mpirun over SSH and runs the only Dynamo sidecar. The worker runs sshd.
 # See docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/sidecar.md#deploy-on-kubernetes.
@@ -42,7 +42,7 @@ spec:
       spec:
         containers:
         - name: main
-          # Same nightly as the sidecar below. Only this pairing was tested.
+          # Match the Dynamo release tag used on the sidecar below.
           image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<tag>
           env:
           - name: DYN_ROUTER_MODE

@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
 use super::{
-    PinnedRoute, PushRouter, RouterMode, occupancy::OccupancyPermit, transport::TransportFallback,
+    PinnedRoute, PushRouter, RouterMode, occupancy::track_occupancy_stream,
+    transport::TransportFallback,
 };
 use crate::{
     component::Instance,
@@ -23,6 +24,7 @@ use crate::{
         },
     },
     protocols::maybe_error::MaybeError,
+    routing_policy::OccupancyReservation,
 };
 
 #[derive(Clone, Copy)]
@@ -46,9 +48,11 @@ where
         self.dispatch_by(RouterMode::Random, request).await
     }
 
-    /// Issue a request to the instance with the fewest requests in flight.
-    pub async fn least_loaded(&self, request: SingleIn<T>) -> anyhow::Result<ManyOut<U>> {
-        self.dispatch_by(RouterMode::LeastLoaded, request).await
+    /// Issue a request with device-aware weighted routing, splitting work between CPU and
+    /// accelerator instances by load.
+    pub async fn device_aware_weighted(&self, request: SingleIn<T>) -> anyhow::Result<ManyOut<U>> {
+        self.dispatch_by(RouterMode::DeviceAwareWeighted, request)
+            .await
     }
 
     async fn dispatch_by(
@@ -72,7 +76,7 @@ where
     where
         F: FnOnce(&mut T, &Instance) -> anyhow::Result<M>,
     {
-        let selected = self.select_by(mode)?;
+        let selected = self.select_by(mode, Some(request.content()))?;
         tracing::info!(
             router_mode = mode.telemetry_label(),
             worker_id = selected.instance_id,
@@ -80,7 +84,7 @@ where
             load = selected.load,
             "Selected worker"
         );
-        self.dispatch_selected(selected.instance_id, request, selected.permit, prepare)
+        self.dispatch_selected(selected.instance_id, request, selected.reservation, prepare)
             .await
     }
 
@@ -95,29 +99,22 @@ where
             worker_id = instance_id,
             "Selected worker"
         );
-        self.generate_with_fault_detection(instance_id, request, TransportFallback::Deny)
-            .await
+        self.dispatch_unprepared(
+            instance_id,
+            request,
+            TransportFallback::Deny,
+            OverloadCheck::Required,
+        )
+        .await
     }
 
-    /// Dispatch to a selected endpoint with transport fallback.
+    /// Dispatch to a selected endpoint with transport fallback, preparing the request after
+    /// transport resolution and returning the preparation metadata alongside the response stream.
     ///
     /// Unlike [`Self::direct`], if the selected instance disappears between selection and
     /// dispatch, this method may reselect another worker. When `allowed_fallback` is `Some`,
     /// reselection is constrained to that set; callers that pre-narrowed the candidates (e.g.
     /// LoRA replica-set filtering) use it to prevent fallback to an arbitrary worker.
-    pub async fn direct_within(
-        &self,
-        request: SingleIn<T>,
-        instance_id: u64,
-        allowed_fallback: Option<&HashSet<u64>>,
-    ) -> anyhow::Result<ManyOut<U>> {
-        self.direct_within_prepared(request, instance_id, allowed_fallback, |_, _| Ok(()))
-            .await
-            .map(|(_, stream)| stream)
-    }
-
-    /// Like [`Self::direct_within`], but prepares the request after transport resolution and
-    /// returns the preparation metadata alongside the response stream.
     pub async fn direct_within_prepared<M, F>(
         &self,
         request: SingleIn<T>,
@@ -128,51 +125,11 @@ where
     where
         F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
     {
-        let fallback = allowed_fallback
-            .map(TransportFallback::Within)
-            .unwrap_or(TransportFallback::Allow);
-        self.direct_prepared_with_fallback(instance_id, request, fallback, prepare)
-            .await
-    }
-
-    /// Dispatch a worker already selected by a routing host.
-    ///
-    /// `PushRouter` may still resolve transport fallback if the selected worker
-    /// disappears before dispatch. The callback receives that final worker so
-    /// the caller can retarget its own reservation and telemetry.
-    pub async fn dispatch_preselected_prepared<M, F>(
-        &self,
-        request: SingleIn<T>,
-        instance_id: u64,
-        prepare: F,
-    ) -> anyhow::Result<(M, ManyOut<U>)>
-    where
-        F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
-    {
-        self.dispatch_preselected_with_fallback(
-            instance_id,
-            request,
-            TransportFallback::Allow,
-            prepare,
-        )
-        .await
-    }
-
-    async fn direct_prepared_with_fallback<M, F>(
-        &self,
-        instance_id: u64,
-        request: SingleIn<T>,
-        fallback: TransportFallback<'_>,
-        prepare: F,
-    ) -> anyhow::Result<(M, ManyOut<U>)>
-    where
-        F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
-    {
+        let fallback = allowed_fallback.map_or(TransportFallback::Allow, TransportFallback::Within);
         // Fallback resolution owns the unavailable-target decision. Allowing it
         // to see a worker already absent from discovery preserves Direct's
         // historical standalone fallback; `Deny` remains exact-target behavior.
-        let selected_is_discovered = self.client.is_instance_live(instance_id);
-        if !selected_is_discovered {
+        if !self.client.is_instance_live(instance_id) {
             let fallback_is_available = self
                 .client
                 .routing_instances()
@@ -192,11 +149,13 @@ where
             }
         }
         let ((metadata, resolved_instance_id), response_stream) = self
-            .generate_with_fault_detection_prepared(
+            .dispatch_with_fault_detection(
                 instance_id,
                 request,
                 fallback,
-                |request, resolved_instance_id| {
+                OverloadCheck::Required,
+                |request, instance| {
+                    let resolved_instance_id = instance.id();
                     prepare(request, resolved_instance_id)
                         .map(|metadata| (metadata, resolved_instance_id))
                 },
@@ -210,11 +169,15 @@ where
         Ok((metadata, response_stream))
     }
 
-    async fn dispatch_preselected_with_fallback<M, F>(
+    /// Dispatch a worker already selected by a routing host.
+    ///
+    /// `PushRouter` may still resolve transport fallback if the selected worker
+    /// disappears before dispatch. The callback receives that final worker so
+    /// the caller can retarget its own reservation and telemetry.
+    pub async fn dispatch_preselected_prepared<M, F>(
         &self,
-        instance_id: u64,
         request: SingleIn<T>,
-        fallback: TransportFallback<'_>,
+        instance_id: u64,
         prepare: F,
     ) -> anyhow::Result<(M, ManyOut<U>)>
     where
@@ -225,8 +188,14 @@ where
         // fallback is considered only if the selected worker disappears after this check.
         self.ensure_discovered_for_dispatch(instance_id)?;
 
-        self.generate_with_fault_detection_prepared(instance_id, request, fallback, prepare)
-            .await
+        self.dispatch_with_fault_detection(
+            instance_id,
+            request,
+            TransportFallback::Allow,
+            OverloadCheck::Required,
+            |request, instance| prepare(request, instance.id()),
+        )
+        .await
     }
 
     /// Dispatch to exactly one worker without transport fallback.
@@ -238,8 +207,13 @@ where
         request: SingleIn<T>,
         instance_id: u64,
     ) -> anyhow::Result<ManyOut<U>> {
-        self.generate_with_fault_detection(instance_id, request, TransportFallback::Deny)
-            .await
+        self.dispatch_unprepared(
+            instance_id,
+            request,
+            TransportFallback::Deny,
+            OverloadCheck::Required,
+        )
+        .await
     }
 
     /// Dispatch exactly to a worker whose KV selection step already performed
@@ -256,36 +230,13 @@ where
         if !self.router_mode.is_kv_routing() {
             anyhow::bail!("admitted dispatch is only valid in KV routing mode");
         }
-        self.generate_with_fault_detection_inner(
+        self.dispatch_unprepared(
             instance_id,
             request,
             TransportFallback::Deny,
             OverloadCheck::AlreadyAdmitted,
         )
         .await
-    }
-
-    /// Select and book one worker, prepare the request for that exact worker,
-    /// then dispatch without reselection or transport fallback.
-    pub async fn select_and_dispatch_exact<M, F>(
-        &self,
-        mut request: SingleIn<T>,
-        pinned_worker: Option<u64>,
-        prepare: F,
-    ) -> anyhow::Result<(M, ManyOut<U>)>
-    where
-        F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
-    {
-        let (instance_id, permit) = self
-            .select_exact_target(request.content(), pinned_worker)
-            .await?;
-        let metadata = prepare(&mut request, instance_id)?;
-        let stream = self.dispatch_exact(request, instance_id).await?;
-        let stream = match permit {
-            Some(permit) => permit.into_tracked_stream(stream),
-            None => stream,
-        };
-        Ok((metadata, stream))
     }
 
     /// Select a worker using the configured routing mode, prepare the request with the worker
@@ -329,9 +280,6 @@ where
         F: FnOnce(&mut T, &Instance) -> anyhow::Result<M>,
     {
         match self.router_mode {
-            RouterMode::DeviceAwareWeighted => {
-                self.device_aware_weighted_prepared(request, prepare).await
-            }
             RouterMode::KV => anyhow::bail!("KV routing should not call select_and_dispatch"),
             RouterMode::Direct => anyhow::bail!(
                 "Direct routing should use direct_within_prepared instead of select_and_dispatch"
@@ -344,66 +292,41 @@ where
         &self,
         instance_id: u64,
         request: SingleIn<T>,
-        mut permit: Option<OccupancyPermit>,
+        mut reservation: Option<OccupancyReservation>,
         prepare: F,
     ) -> anyhow::Result<(M, ManyOut<U>)>
     where
         F: FnOnce(&mut T, &Instance) -> anyhow::Result<M>,
     {
         let (metadata, stream) = self
-            .generate_with_fault_detection_prepared_inner(
+            .dispatch_with_fault_detection(
                 instance_id,
                 request,
                 TransportFallback::Allow,
                 OverloadCheck::Required,
                 |request, instance| {
-                    if let Some(permit) = permit.as_mut() {
-                        permit.retarget(instance.id());
+                    if let Some(reservation) = reservation.as_mut() {
+                        reservation.retarget(instance.id());
                     }
                     prepare(request, instance)
                 },
             )
             .await?;
-        let stream = match permit {
-            Some(permit) => permit.into_tracked_stream(stream),
+        let stream = match reservation {
+            Some(reservation) => track_occupancy_stream(reservation, stream),
             None => stream,
         };
         Ok((metadata, stream))
     }
 
-    /*
-    pub async fn r#static(&self, request: SingleIn<T>) -> anyhow::Result<ManyOut<U>> {
-        let subject = self.client.endpoint.subject();
-        tracing::debug!("static got subject: {subject}");
-        let request = request.map(|req| AddressedRequest::new(req, subject));
-        tracing::debug!("router generate");
-        self.addressed.generate(request).await
-    }
-    */
-
-    async fn generate_with_fault_detection(
-        &self,
-        instance_id: u64,
-        request: SingleIn<T>,
-        fallback: TransportFallback<'_>,
-    ) -> anyhow::Result<ManyOut<U>> {
-        self.generate_with_fault_detection_inner(
-            instance_id,
-            request,
-            fallback,
-            OverloadCheck::Required,
-        )
-        .await
-    }
-
-    async fn generate_with_fault_detection_inner(
+    async fn dispatch_unprepared(
         &self,
         instance_id: u64,
         request: SingleIn<T>,
         fallback: TransportFallback<'_>,
         overload_check: OverloadCheck,
     ) -> anyhow::Result<ManyOut<U>> {
-        self.generate_with_fault_detection_prepared_inner(
+        self.dispatch_with_fault_detection(
             instance_id,
             request,
             fallback,
@@ -411,30 +334,10 @@ where
             |_, _| Ok(()),
         )
         .await
-        .map(|(_, stream)| stream)
+        .map(|((), stream)| stream)
     }
 
-    async fn generate_with_fault_detection_prepared<M, F>(
-        &self,
-        instance_id: u64,
-        request: SingleIn<T>,
-        fallback: TransportFallback<'_>,
-        prepare: F,
-    ) -> anyhow::Result<(M, ManyOut<U>)>
-    where
-        F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
-    {
-        self.generate_with_fault_detection_prepared_inner(
-            instance_id,
-            request,
-            fallback,
-            OverloadCheck::Required,
-            |request, instance| prepare(request, instance.id()),
-        )
-        .await
-    }
-
-    async fn generate_with_fault_detection_prepared_inner<M, F>(
+    async fn dispatch_with_fault_detection<M, F>(
         &self,
         instance_id: u64,
         mut request: SingleIn<T>,
@@ -517,11 +420,12 @@ where
         Ok((metadata, stream))
     }
 
-    /// Bidirectional sibling of [`Self::generate_with_fault_detection`].
+    /// Bidirectional sibling of [`Self::dispatch_with_fault_detection`].
     pub(super) async fn bidirectional_dispatch(
         &self,
         instance_id: u64,
         input: ManyIn<T>,
+        mut reservation: Option<OccupancyReservation>,
     ) -> anyhow::Result<ManyOut<U>> {
         let route_start = Instant::now();
         let request_id = input.context().id().to_string();
@@ -555,6 +459,9 @@ where
                 return Err(error);
             }
         };
+        if let Some(reservation) = reservation.as_mut() {
+            reservation.retarget(instance_id);
+        }
         record_route_span_start(&route_span, route_trace_context.as_deref(), instance_id);
         if let Err(error) = self.check_workers_available(instance_id, &request_id) {
             record_route_error(&route_span, error.as_ref());
@@ -570,7 +477,11 @@ where
             .addressed
             .generate_bidirectional(instance, address, input);
         let stream = instrument_bidirectional_setup(&route_span, setup).await;
-        self.wrap_with_fault_detection(stream, instance_id, route_span)
+        let stream = self.wrap_with_fault_detection(stream, instance_id, route_span)?;
+        Ok(match reservation {
+            Some(reservation) => track_occupancy_stream(reservation, stream),
+            None => stream,
+        })
     }
 }
 
@@ -590,7 +501,6 @@ where
                     "Direct routing should not call generate on PushRouter directly; use RoutingHost"
                 );
             }
-            RouterMode::DeviceAwareWeighted => self.device_aware_weighted(request).await,
             mode => self.dispatch_by(mode, request).await,
         }
     }
@@ -602,8 +512,12 @@ where
 /// worker. KV and Direct modes inherit the same `bail!` invariants as the
 /// unary impl.
 ///
+/// Every session type goes through this impl, realtime and action-policy sessions alike.
+/// Under `LeastLoaded` a session counts as one in-flight request on its worker from the pick
+/// until its response stream ends, yields an error, or is dropped.
+///
 /// **Reserve-before-observe rationale.** The router-mode strategies
-/// (`RoundRobin`, `Random`, `LeastLoaded`, `DeviceAwareWeighted`) don't depend on frame contents, so selection
+/// ([`RouterMode::supports_bidirectional`]) don't depend on frame contents, so selection
 /// runs immediately and connection setup proceeds in parallel with the
 /// client producing its first frame. A client that connects but never
 /// sends one still releases the slot via the response-stream-drop path;
@@ -615,7 +529,7 @@ where
     U: Data + for<'de> Deserialize<'de> + MaybeError,
 {
     async fn generate(&self, input: ManyIn<T>) -> Result<ManyOut<U>, Error> {
-        match self.router_mode {
+        let mode = match self.router_mode {
             RouterMode::KV => {
                 anyhow::bail!("KV routing should not call generate on PushRouter");
             }
@@ -624,28 +538,23 @@ where
                     "Direct routing should not call generate on PushRouter directly; use RoutingHost"
                 );
             }
-            // These modes drive `select_next_worker()` to `None` — they rely on
-            // the occupancy/load-aware selection the bidirectional path does not
-            // wire yet, which would otherwise surface as a misleading "no
-            // instances available" error below. Reject them explicitly until
-            // bidirectional support lands; tracked in
-            // https://github.com/ai-dynamo/dynamo/issues/10320.
-            RouterMode::PowerOfTwoChoices
-            | RouterMode::LeastLoaded
-            | RouterMode::DeviceAwareWeighted => {
-                anyhow::bail!(
-                    "{:?} routing is not yet supported for bidirectional dispatch",
-                    self.router_mode
-                );
+            mode if mode.supports_bidirectional() => mode,
+            mode => {
+                anyhow::bail!("{mode:?} routing is not yet supported for bidirectional dispatch");
             }
-            RouterMode::RoundRobin | RouterMode::Random => {}
-        }
+        };
 
-        let instance_id = self
-            .select_next_worker()
-            .ok_or_else(|| anyhow::anyhow!("no instances available for bidirectional routing"))?;
-
-        self.bidirectional_dispatch(instance_id, input).await
+        let selected = self.select_by(mode, None)?;
+        // The route span that `bidirectional_dispatch` opens records the worker and the mode.
+        tracing::debug!(
+            router_mode = mode.telemetry_label(),
+            worker_id = selected.instance_id,
+            candidate_count = selected.candidate_count,
+            load = selected.load,
+            "Selected worker"
+        );
+        self.bidirectional_dispatch(selected.instance_id, input, selected.reservation)
+            .await
     }
 }
 
@@ -765,105 +674,218 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bidirectional_generate_rejects_unsupported_load_aware_modes() {
+    async fn bidirectional_generate_rejects_device_aware_weighted() {
         let rt = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
             .await
             .unwrap();
         let ns = drt.namespace("test_bidi_load_aware".to_string()).unwrap();
         let component = ns.component("test_component".to_string()).unwrap();
-
-        for mode in [RouterMode::LeastLoaded, RouterMode::DeviceAwareWeighted] {
-            let endpoint = component.endpoint("test_endpoint".to_string());
-            let client = endpoint.client().await.unwrap();
-            let router = PushRouter::<u64, TestResponse>::for_test(client, mode)
+        let endpoint = component.endpoint("test_endpoint".to_string());
+        let client = endpoint.client().await.unwrap();
+        let router =
+            PushRouter::<u64, TestResponse>::for_test(client, RouterMode::DeviceAwareWeighted)
                 .await
                 .unwrap();
 
-            let input: ManyIn<u64> =
-                Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
-            let result = router.generate(input).await;
-            assert!(
-                result.is_err(),
-                "bidirectional generate must reject {mode:?} (not yet supported)"
-            );
-            let err_msg = format!("{:?}", result.unwrap_err());
-            assert!(
-                err_msg.contains("not yet supported for bidirectional dispatch"),
-                "error should explain the mode is unsupported, not 'no instances': got {err_msg}"
-            );
+        let input: ManyIn<u64> =
+            Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
+        let result = router.generate(input).await;
+        assert!(
+            result.is_err(),
+            "bidirectional generate must reject DeviceAwareWeighted (not yet supported)"
+        );
+        let err_msg = format!("{:?}", result.unwrap_err());
+        assert!(
+            err_msg.contains("not yet supported for bidirectional dispatch"),
+            "error should explain the mode is unsupported, not 'no instances': got {err_msg}"
+        );
+
+        rt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn bidirectional_least_loaded_tracks_session_occupancy_until_closed() {
+        struct EchoBidiDispatch {
+            picked: std::sync::Mutex<Vec<u64>>,
+            fail_next: std::sync::atomic::AtomicBool,
         }
 
-        rt.shutdown();
-    }
+        #[async_trait]
+        impl StreamingDispatch<u64, TestResponse> for EchoBidiDispatch {
+            async fn generate(
+                &self,
+                _request: SingleIn<AddressedRequest<u64>>,
+            ) -> Result<ManyOut<TestResponse>, Error> {
+                unreachable!("bidirectional test only")
+            }
 
-    #[tokio::test]
-    async fn exact_selection_releases_occupancy_when_preparation_fails() {
+            async fn generate_bidirectional(
+                &self,
+                instance: Instance,
+                _address: String,
+                input: ManyIn<u64>,
+            ) -> Result<ManyOut<TestResponse>, Error> {
+                self.picked.lock().unwrap().push(instance.id());
+                if self.fail_next.swap(false, Ordering::SeqCst) {
+                    return Err(crate::error::DynamoError::builder()
+                        .error_type(ErrorType::Cancelled)
+                        .message("session cancelled")
+                        .build()
+                        .into());
+                }
+                let ctx = input.context();
+                let (stream, _) = input.into_parts();
+                let stream = stream.take().unwrap();
+                let out = stream.map(|_| TestResponse { error: None });
+                Ok(crate::engine::ResponseStream::new(Box::pin(out), ctx))
+            }
+        }
+
         let rt = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
             .await
             .unwrap();
-        let ns = drt
-            .namespace("test_exact_prepare_failure".to_string())
-            .unwrap();
-        let component = ns.component("test_component".to_string()).unwrap();
-        let endpoint = component.endpoint("test_endpoint".to_string());
-        let client = endpoint.client().await.unwrap();
-        endpoint.register_endpoint_instance().await.unwrap();
-        let worker_id = client.wait_for_instances().await.unwrap()[0].id();
-
-        let router = PushRouter::<u64, TestResponse>::for_test(client, RouterMode::LeastLoaded)
-            .await
-            .unwrap();
-        let state = router.occupancy_state.clone().unwrap();
-        let result = router
-            .select_and_dispatch_exact(SingleIn::new(42), None, |_, _| {
-                Err::<(), _>(anyhow::anyhow!("metadata preparation failed"))
-            })
-            .await;
-
-        assert!(result.is_err());
-        assert_eq!(
-            state.load(worker_id),
-            0,
-            "preparation failure must release the selected worker"
-        );
-        rt.shutdown();
-    }
-
-    #[tokio::test]
-    async fn exact_dispatch_revalidates_overload_after_preparation() {
-        let rt = Runtime::from_current().unwrap();
-        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
-            .await
-            .unwrap();
-        let ns = drt
-            .namespace("test_exact_overload_revalidation".to_string())
-            .unwrap();
-        let component = ns.component("test_component".to_string()).unwrap();
-        let endpoint = component.endpoint("test_endpoint".to_string());
-        let client = endpoint.client().await.unwrap();
-        endpoint.register_endpoint_instance().await.unwrap();
-        let worker_id = client.wait_for_instances().await.unwrap()[0].id();
-
-        let router =
-            PushRouter::<u64, TestResponse>::for_test(client.clone(), RouterMode::LeastLoaded)
+        let endpoint = drt
+            .namespace("test_bidi_least_loaded".to_string())
+            .unwrap()
+            .component("test_component".to_string())
+            .unwrap()
+            .endpoint("test_endpoint".to_string());
+        let id = endpoint.id();
+        for (instance_id, url) in [(101u64, "http://a:1"), (202u64, "http://b:1")] {
+            drt.discovery()
+                .register_instance(crate::discovery::DiscoveryInstance::Endpoint(Instance {
+                    namespace: id.namespace.clone(),
+                    component: id.component.clone(),
+                    endpoint: id.name.clone(),
+                    instance_id,
+                    transport: crate::component::TransportType::Direct(url.to_string()),
+                    device_type: None,
+                    request_plane_codec: None,
+                }))
                 .await
                 .unwrap();
-        let state = router.occupancy_state.clone().unwrap();
-        let result = router
-            .select_and_dispatch_exact(SingleIn::new(42), Some(worker_id), |_, worker_id| {
-                client.set_overloaded_instances(&[worker_id]);
-                Ok(())
-            })
-            .await;
+        }
+        let client = endpoint.client().await.unwrap();
+        assert!(poll_until(|| client.instance_ids().len() == 2).await);
 
-        assert!(result.is_err());
+        let dispatch = Arc::new(EchoBidiDispatch {
+            picked: std::sync::Mutex::new(Vec::new()),
+            fail_next: std::sync::atomic::AtomicBool::new(false),
+        });
+        let router = PushRouter::<u64, TestResponse>::from_client_with_options(
+            client.clone(),
+            RouterMode::LeastLoaded,
+            PushRouterOptions {
+                selectors: Some(test_selectors()),
+                dispatch: Some(dispatch.clone()),
+                ..PushRouterOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let (tx1, rx1) = tokio::sync::mpsc::channel(4);
+        let in1: ManyIn<u64> = Context::new(RequestStream::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx1),
+        )));
+        let mut s1 = router.generate(in1).await.unwrap();
+        let first = *dispatch.picked.lock().unwrap().last().unwrap();
+        let other = if first == 101 { 202 } else { 101 };
+        assert_eq!(router.occupancy_for_test(first), 1);
+        assert_eq!(router.occupancy_for_test(other), 0);
+
+        // Sending normal frames keeps occupancy pinned at 1 for the entire session.
+        tx1.send(1).await.unwrap();
+        assert!(s1.next().await.unwrap().err().is_none());
+        assert_eq!(router.occupancy_for_test(first), 1);
+
+        // A second concurrent session goes to the idle worker.
+        let (tx2, rx2) = tokio::sync::mpsc::channel(4);
+        let in2: ManyIn<u64> = Context::new(RequestStream::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx2),
+        )));
+        let s2 = router.generate(in2).await.unwrap();
+        assert_eq!(*dispatch.picked.lock().unwrap().last().unwrap(), other);
+        assert_eq!(router.occupancy_for_test(first), 1);
+        assert_eq!(router.occupancy_for_test(other), 1);
+
+        // Dropping session 2 releases its occupancy immediately.
+        drop(tx2);
+        drop(s2);
+        assert_eq!(router.occupancy_for_test(other), 0);
+        assert_eq!(router.occupancy_for_test(first), 1);
+
+        // A failed setup releases its occupancy immediately.
+        dispatch.fail_next.store(true, Ordering::SeqCst);
+        let in_fail: ManyIn<u64> =
+            Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
+        assert!(router.generate(in_fail).await.is_err());
+        assert_eq!(router.occupancy_for_test(other), 0);
+
+        // Closing session 1 to EOF releases its occupancy.
+        drop(tx1);
+        assert!(s1.next().await.is_none());
+        assert_eq!(router.occupancy_for_test(first), 0);
+
+        rt.shutdown();
+    }
+
+    /// A session whose picked worker has left discovery opens on another one. It must then
+    /// count against the worker that serves it, not the one that is gone, or least-loaded
+    /// reads the serving worker as idle for the whole session.
+    #[tokio::test]
+    async fn bidirectional_fallback_books_the_session_on_the_worker_that_serves_it() {
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("test_bidi_fallback_booking".to_string())
+            .unwrap()
+            .component("test_component".to_string())
+            .unwrap()
+            .endpoint("test_endpoint".to_string());
+        let client = endpoint.client().await.unwrap();
+        endpoint.register_endpoint_instance().await.unwrap();
+        let real_id = client.wait_for_instances().await.unwrap()[0].id();
+        let stale_id = real_id.wrapping_add(1);
+        client.override_instance_avail(vec![stale_id, real_id]);
+
+        let dispatch = Arc::new(RecordingDispatch::default());
+        let router = PushRouter::<u64, TestResponse>::from_client_with_options(
+            client,
+            RouterMode::LeastLoaded,
+            PushRouterOptions {
+                selectors: Some(test_selectors()),
+                dispatch: Some(dispatch.clone()),
+                ..PushRouterOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let state = router.occupancy_state.clone().unwrap();
+
+        // What `select_by` hands over when it picked `stale_id` just before it left.
+        let reservation = state.reserve(stale_id);
+        let input: ManyIn<u64> =
+            Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
+        let session = router
+            .bidirectional_dispatch(stale_id, input, Some(reservation))
+            .await
+            .unwrap();
+
+        assert_eq!(dispatch.bidi.lock().unwrap().last().unwrap().1, real_id);
+        assert_eq!(state.load(stale_id), 0, "the vanished worker holds nothing");
         assert_eq!(
-            state.load(worker_id),
-            0,
-            "validation failure must release the selected worker"
+            state.load(real_id),
+            1,
+            "the serving worker holds the session"
         );
+
+        drop(session);
+        assert_eq!(state.load(real_id), 0);
         rt.shutdown();
     }
 
@@ -946,7 +968,7 @@ mod tests {
             .unwrap();
         let allowed = HashSet::from([worker_id]);
         let error = router
-            .direct_within(SingleIn::new(42), worker_id, Some(&allowed))
+            .direct_within_prepared(SingleIn::new(42), worker_id, Some(&allowed), |_, _| Ok(()))
             .await
             .unwrap_err();
 
@@ -1004,9 +1026,8 @@ mod tests {
                 },
             )
             .await;
-        let error = match result {
-            Ok(_) => panic!("direct dispatch should reach request preparation"),
-            Err(error) => error,
+        let Err(error) = result else {
+            panic!("direct dispatch should reach request preparation");
         };
         assert_eq!(error.to_string(), "direct prepare sentinel");
 
@@ -1016,9 +1037,8 @@ mod tests {
                 Ok::<(), anyhow::Error>(())
             })
             .await;
-        let error = match result {
-            Ok(_) => panic!("direct dispatch should reject a worker absent from discovery"),
-            Err(error) => error,
+        let Err(error) = result else {
+            panic!("direct dispatch should reject a worker absent from discovery");
         };
         assert!(
             error
