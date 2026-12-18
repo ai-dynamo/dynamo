@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import copy
 import gzip
+import hashlib
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from dataclasses import replace
+from itertools import permutations
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +20,7 @@ import pytest
 import requests
 
 from tests.frontend.trace_replay import __main__ as cli
-from tests.frontend.trace_replay import runner
+from tests.frontend.trace_replay import prepare, runner
 from tests.frontend.trace_replay.__main__ import main
 from tests.frontend.trace_replay.contract import (
     MISSING,
@@ -36,6 +38,7 @@ from tests.frontend.trace_replay.contract import (
     read_request_seeds,
     same_json,
     scheduled_events,
+    validate_profile,
     validate_source,
     write_json,
 )
@@ -53,6 +56,8 @@ from tests.frontend.trace_replay.runner import (
 )
 
 FIXTURES = Path(__file__).parent / "trace_replay" / "fixtures" / "deepseek_v41"
+AUTHORED = FIXTURES.parent / "deepseek_v41_authored"
+GPT_OSS = FIXTURES.parent / "gpt_oss"
 pytestmark = [
     pytest.mark.pre_merge,
     pytest.mark.gpu_0,
@@ -116,7 +121,37 @@ def test_v41_native_bundle_can_omit_nonexistent_generation_config(
     assert len(load_corpus(tmp_path).profile["model"]["assets"]) == 4
 
 
-def test_public_v41_fixtures_have_five_reviewed_responses_and_native_assets() -> None:
+@pytest.mark.parametrize(
+    "missing", ["o200k_base.tiktoken", "chat_template.jinja", "generation_config.json"]
+)
+def test_harmony_requires_pinned_assets(missing: str) -> None:
+    profile = load_corpus(GPT_OSS).profile
+    del profile["model"]["assets"][missing]
+    with pytest.raises(ReplayError, match="hashed native"):
+        validate_profile(profile)
+
+
+@pytest.mark.parametrize("parser", ["reasoning_parser", "tool_call_parser"])
+def test_harmony_rejects_mixed_parser_pairs(parser: str) -> None:
+    profile = load_corpus(GPT_OSS).profile
+    profile["runtime_config"][parser] = "deepseek_v41"
+    with pytest.raises(ReplayError, match="matching .* parser pair"):
+        validate_profile(profile)
+
+
+def test_public_v41_capture_bindings_preserve_original_shard() -> None:
+    reviewed, _ = prepare._reviewed(
+        FIXTURES, *prepare.load_profile(FIXTURES / "manifest.json")
+    )
+    assert set(reviewed) == {case.identifier for case in load_corpus(FIXTURES).cases}
+    lines = (FIXTURES / "cases.jsonl").read_bytes().splitlines(keepends=True)
+    # Digest of the five records published together in the original shard.
+    assert hashlib.sha256(b"".join(lines[:5])).hexdigest() == (
+        "f8b82d961ed3a9672ab24e1883639a0d1d965d093e34ce7320bfb4cde7bf3486"
+    )
+
+
+def test_public_v41_captures_have_reviewed_responses_and_native_assets() -> None:
     corpus = load_corpus(FIXTURES)
     assert [case.identifier for case in corpus.cases] == [
         "bfcl.simple_python_245.thinking-disabled",
@@ -124,8 +159,11 @@ def test_public_v41_fixtures_have_five_reviewed_responses_and_native_assets() ->
         "bfcl.parallel_82.thinking-enabled",
         "bfcl.parallel_multiple_48.thinking-disabled",
         "bfcl.irrelevance_28.thinking-disabled",
+        "bfcl.live_irrelevance_123-9-3.thinking-enabled",
+        "bfcl.live_irrelevance_456-123-0.thinking-enabled",
     ]
-    assert all(case.expected_response is not None for case in corpus.cases)
+    leak = corpus.cases[-1].expected_response
+    assert leak is not None and len(leak["message"]["content"]) == 459
     assert corpus.profile["runtime_config"]["tool_call_parser"] == "deepseek_v41"
     assert corpus.profile["runtime_config"]["reasoning_parser"] == "deepseek_v41"
     assert set(corpus.profile["model"]["assets"]) == {
@@ -133,6 +171,15 @@ def test_public_v41_fixtures_have_five_reviewed_responses_and_native_assets() ->
         "tokenizer.json",
         "tokenizer_config.json",
     }
+
+
+@pytest.mark.parametrize("path,count", [(FIXTURES, 7), (AUTHORED, 7), (GPT_OSS, 3)])
+def test_public_corpora_have_complete_review_coverage(path: Path, count: int) -> None:
+    corpus = load_corpus(path)
+    approved = corpus.manifest["provenance"]["golden_review"]["ids"]
+    assert len(corpus.cases) == count
+    assert set(approved) == {case.identifier for case in corpus.cases}
+    assert all(case.expected_response is not None for case in corpus.cases)
 
 
 @pytest.mark.parametrize(
@@ -354,12 +401,12 @@ def test_gzip_corpus_limit_does_not_change_total_or_silently_cap_full_run(
     with gzip.open(destination, "wb") as stream:
         stream.write(source.read_bytes())
     manifest["traces"] = [
-        {"path": destination.name, "sha256": file_digest(destination), "count": 5}
+        {"path": destination.name, "sha256": file_digest(destination), "count": 7}
     ]
     (tmp_path / "manifest.json").write_text(dumps(manifest))
     limited = load_corpus(tmp_path, 1)
-    assert len(limited.cases) == 1 and limited.total_cases == 5
-    assert len(load_corpus(tmp_path).cases) == 5
+    assert len(limited.cases) == 1 and limited.total_cases == 7
+    assert len(load_corpus(tmp_path).cases) == 7
     with pytest.raises(ReplayError):
         load_corpus(tmp_path, 0)
 
@@ -476,6 +523,155 @@ def _chunk(delta: dict, finish: str | None = None) -> dict:
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
         "usage": None,
     }
+
+
+def test_only_one_of_24_channel_orders_matches_the_parallel_completion() -> None:
+    case = load_corpus(AUTHORED).cases[-1]
+    expected = case.expected_response
+    assert expected is not None and expected["finish_reason"] == "length"
+    message = expected["message"]
+    transitions = [
+        _chunk({"reasoning_content": message["reasoning_content"]}),
+        _chunk({"content": message["content"]}),
+    ]
+    for index, call in enumerate(message["tool_calls"]):
+        function = call["function"]
+        transitions.append(
+            _chunk(
+                {
+                    "tool_calls": [
+                        {
+                            "index": index,
+                            "id": f"call-{index}",
+                            "function": {
+                                "name": function["name"],
+                                "arguments": dumps(function["arguments"]),
+                            },
+                        }
+                    ]
+                }
+            )
+        )
+    assert len(transitions) == 4
+    rejected = 0
+    for permutation in permutations(transitions):
+        chunks = [
+            _chunk({"role": "assistant"}),
+            *permutation,
+            _chunk({}, "length"),
+            {"id": "response-1", "choices": [], "usage": expected["usage"]},
+        ]
+        order: list[str] = []
+        response = assemble_sse(_stream(chunks), order=order)
+        # Accumulation alone loses all cross-channel order, including tool order.
+        assert not judge_response(case, response)
+        failures = judge_response(case, response, sse_order=order)
+        if list(permutation) == transitions:
+            assert not failures
+        else:
+            assert [failure["path"] for failure in failures] == ["/sse_order"]
+            rejected += 1
+    assert rejected == 23
+
+
+def test_sse_order_merges_only_adjacent_nonempty_fragments() -> None:
+    chunks = [
+        _chunk({"role": "assistant", "content": ""}),
+        _chunk({"reasoning_content": "A"}),
+        _chunk({"reasoning_content": "B"}),
+        _chunk(
+            {
+                "content": " ",
+                "tool_calls": [{"index": 0, "function": {"arguments": ""}}],
+            }
+        ),
+        _chunk({"reasoning_content": "C"}),
+        _chunk({"tool_calls": [{"index": 0, "id": "id", "function": {"name": "f"}}]}),
+        _chunk({"tool_calls": [{"index": 0, "function": {"arguments": "{}"}}]}),
+        _chunk({}, "tool_calls"),
+    ]
+    order: list[str] = []
+    assemble_sse(_stream(chunks), order=order)
+    assert order == [
+        "reasoning_content",
+        "content",
+        "reasoning_content",
+        "tool_calls[0]",
+    ]
+    chunks[1] = _chunk({"content": "x", "reasoning_content": "A"})
+    with pytest.raises(ReplayError, match="ambiguous"):
+        assemble_sse(_stream(chunks), order=[])
+    chunks[1] = _chunk({"content": "x", "tool_calls": [{"index": 0, "id": "id"}]})
+    with pytest.raises(ReplayError, match="ambiguous"):
+        assemble_sse(_stream(chunks), order=[])
+
+
+@pytest.mark.parametrize(
+    "order", [None, "content", [], ["content", "content"], ["tool_calls[1]"]]
+)
+def test_invalid_sse_order_is_rejected(order: Any) -> None:
+    value = loads((GPT_OSS / "cases.jsonl").read_bytes().splitlines()[-1])
+    value["expect"]["response"]["sse_order"] = order
+    with pytest.raises(ReplayError, match="sse_order"):
+        parse_case(value)
+
+
+def test_thinking_control_changes_only_the_prompt_and_output_channel() -> None:
+    enabled, disabled, omitted = load_corpus(AUTHORED).cases[:3]
+    assert enabled.worker_events == disabled.worker_events == omitted.worker_events
+    assert enabled.worker_events[0]["token_ids"] == [19923, 2058, 3]
+    assert "chat_template_kwargs" not in omitted.request
+    assert enabled.expected_preprocessed == omitted.expected_preprocessed
+    for case, count, last in ((enabled, 31, 128821), (disabled, 5, 128822)):
+        prompt = case.expected_preprocessed["token_ids"]
+        assert (len(prompt), prompt[-1]) == (count, last)
+        assert case.request["max_tokens"] == 3
+    assert enabled.expected_response == omitted.expected_response
+    assert (
+        enabled.expected_response is not None and disabled.expected_response is not None
+    )
+    wrong = {
+        **enabled.expected_response,
+        "message": disabled.expected_response["message"],
+    }
+    assert [f["path"] for f in judge_response(enabled, wrong)] == ["/message"]
+
+
+def test_harmony_stop_visibility_is_distinct_from_response_termination() -> None:
+    call, returned, answer = load_corpus(GPT_OSS).cases
+    call_ids, return_ids = (
+        case.worker_events[0]["token_ids"] for case in (call, returned)
+    )
+    assert len(call_ids) == 28 and call_ids[:-1] == return_ids[:-1]
+    assert (call_ids[-1], return_ids[-1]) == (200012, 200002)
+    assert call.request == returned.request
+    assert call.expected_response == returned.expected_response
+    assert answer.worker_events[0]["token_ids"][-1] == 200002
+    observed = {
+        "token_ids": returned.expected_preprocessed["token_ids"],
+        "eos_token_ids": [200012, 200002, 199999],
+        "stop_conditions": {
+            "max_tokens": returned.request["max_tokens"],
+            "stop_token_ids_hidden": [199999],
+            "stop_token_ids_visible": [200012, 200002],
+        },
+    }
+    assert not judge_preprocessed(returned, observed)
+    stable = _stable_ir(observed)
+    observed["stop_conditions"]["stop_token_ids_visible"].reverse()
+    assert stable == _stable_ir(observed)
+    observed["stop_conditions"].update(
+        stop_token_ids_hidden=[200002, 199999], stop_token_ids_visible=[200012]
+    )
+    assert {failure["path"] for failure in judge_preprocessed(returned, observed)} == {
+        "/stop_conditions/stop_token_ids_visible",
+        "/stop_conditions/stop_token_ids_hidden",
+    }
+    assert returned.expected_response is not None
+    provisional = {**returned.expected_response, "finish_reason": "length"}
+    assert [f["path"] for f in judge_response(returned, provisional)] == [
+        "/finish_reason"
+    ]
 
 
 def test_sse_accumulates_typed_tool_arguments_and_detects_wrong_value() -> None:
@@ -869,6 +1065,8 @@ def test_replay_environment_drops_inherited_routes_and_does_not_report_secrets(
     monkeypatch.setenv("DYN_DEFAULT_CHAT_TEMPLATE_KWARGS", '{"enable_thinking":false}')
     monkeypatch.setenv("DYN_TOKENIZER", "wrong-model")
     monkeypatch.setenv("DYN_REPLAY_HARNESS_REVISION", "parent-metadata")
+    monkeypatch.setenv("TIKTOKEN_ENCODINGS_BASE", "/wrong-vocab")
+    monkeypatch.setenv("DYNAMO_PARSERS_DISABLE_QUOTE_AWARE_PARSING", "1")
     monkeypatch.setenv("HF_TOKEN", "test-credential-must-not-be-reported")
     env = _environment(tmp_path)
     assert (
@@ -877,6 +1075,8 @@ def test_replay_environment_drops_inherited_routes_and_does_not_report_secrets(
             "DYN_DEFAULT_CHAT_TEMPLATE_KWARGS",
             "DYN_TOKENIZER",
             "DYN_REPLAY_HARNESS_REVISION",
+            "TIKTOKEN_ENCODINGS_BASE",
+            "DYNAMO_PARSERS_DISABLE_QUOTE_AWARE_PARSING",
         }
         & env.keys()
     )
@@ -888,27 +1088,36 @@ def test_replay_environment_drops_inherited_routes_and_does_not_report_secrets(
 
 
 @pytest.mark.timeout(20)
+@pytest.mark.parametrize("corpus", [FIXTURES, GPT_OSS])
 def test_startup_report_pins_migration_and_preserves_parent_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corpus: Path
 ) -> None:
-    monkeypatch.setattr(runner, "verify_assets", lambda *_: {})
+    monkeypatch.setattr(
+        runner, "verify_assets", lambda selected, _: selected.profile["model"]["assets"]
+    )
     monkeypatch.setattr(runner, "allocate_port", lambda *_: 12345)
     monkeypatch.setattr(runner, "deallocate_port", lambda *_: None)
     monkeypatch.setenv("DYN_REPLAY_HARNESS_REVISION", "harness-metadata")
+    monkeypatch.setenv("TIKTOKEN_ENCODINGS_BASE", "/unverified")
+    child_env: dict[str, str] = {}
 
     def unavailable_process(**kwargs: Any) -> None:
+        child_env.update(kwargs["env"])
         raise RuntimeError("test startup failure")
 
     monkeypatch.setattr(runner, "ManagedProcess", unavailable_process)
-    code, summary = runner.run(RunOptions(FIXTURES, tmp_path, tmp_path / "results"))
+    code, summary = runner.run(RunOptions(corpus, tmp_path, tmp_path / "results"))
     assert code == 2
     command = summary["build"]["execution"]["frontend_command"]
     assert command[command.index("--migration-limit") + 1] == "0"
     assert summary["harness_revision"] == "harness-metadata"
-    assert (
-        "DYN_REPLAY_HARNESS_REVISION"
-        not in summary["build"]["execution"]["environment"]
-    )
+    reported = summary["build"]["execution"]["environment"]
+    assert "DYN_REPLAY_HARNESS_REVISION" not in reported
+    for env in (child_env, reported):
+        if corpus == GPT_OSS:
+            assert env["TIKTOKEN_ENCODINGS_BASE"] == str(tmp_path.resolve())
+        else:
+            assert "TIKTOKEN_ENCODINGS_BASE" not in env
     foreign = tmp_path / "foreign-cwd"
     package = foreign
     for name in ("tests", "frontend", "trace_replay"):

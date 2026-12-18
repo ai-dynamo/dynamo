@@ -1,6 +1,6 @@
 # DeepSeek V4.1 BFCL replay fixtures
 
-These five fixtures derive from the Berkeley Function Calling Leaderboard
+The seven captured fixtures derive from the Berkeley Function Calling Leaderboard
 (BFCL), part of [ShishirPatil/gorilla](https://github.com/ShishirPatil/gorilla/tree/6ea57973c7a6097fd7c5915698c54c17c5b1b6c8/berkeley-function-call-leaderboard),
 revision `6ea57973c7a6097fd7c5915698c54c17c5b1b6c8`. The upstream
 [Apache 2.0 license](LICENSE.BFCL) is retained here. Each record links its
@@ -36,15 +36,16 @@ unary or SSE transport. Captured thinking settings are preserved.
 | `parallel_82` | enabled | 467 | 159 |
 | `parallel_multiple_48` | disabled | 397 | 85 |
 | `irrelevance_28` | disabled | 339 | 9 |
+| `live_irrelevance_123-9-3` | enabled | 57 | 194 |
+| `live_irrelevance_456-123-0` | enabled | 540 | 395 |
 
-Recorded prompt IDs, output IDs, and source JSONL record bytes survive
-unchanged. All five completed output arrays include terminal EOS token 1.
+Recorded prompt IDs and output IDs survive unchanged. All seven completed output arrays include terminal EOS token 1.
 Their worker finish is `stop`, with null stop reason; the frontend must derive
 API `tool_calls` for the four tool-bearing cases. The worker does not inject
 the parser-derived API finish reason. Chunk schedules are synthetic
 rechunking of recorded IDs and make no claim about original streaming timing.
 
-The five response expectations were independently reviewed using the pinned
+The seven response expectations were independently reviewed using the pinned
 checkpoint's
 [official encoding implementation](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/2cba9e42aa026125f3ed06c6d98c1db82f7ca027/encoding/encoding.py),
 SHA-256 `502bdaec8a3fd88ebc24c4721a7038fbe42f2063c664638127056107920035c1`,
@@ -62,15 +63,17 @@ content/reasoning channels are projected to nullable OpenAI channels. Tool
 arguments remain typed JSON values, including V4.1's explicit `unit: "km/h"`
 velocity arguments, and tool order is significant.
 
-The manifest's inline `provenance.prompt_audit` records the five prompt checks.
+The manifest's inline `provenance.prompt_audit` records the seven prompt checks.
 Its `requests_sha256` identifies the full source capture request set of 9,392
-requests, not a five-request document. The full source capture and audit are
+requests. The full source capture and audit are
 not public; `source_selection` retains the source audit hash, immutable source
 commit, and source manifest hash. The `golden_review` approval ledger retains
 the model, tokenizer, vendor encoder, request-byte, prompt-ID, and output-ID
-identities that bind each reviewed response to its original evidence. All five
-original JSONL lines are copied verbatim; only public-safe manifest metadata
-is selected.
+identities that bind each reviewed response to its original evidence. The original five
+JSONL lines are copied verbatim. The two added records include reviewed
+responses and SSE channel order. The authored `v41.parallel_82.length`
+variant also derives from BFCL `parallel_82`. It retains the prompt and both
+complete calls, lowers the generation cap to 158 and omits terminal EOS.
 
 Additional traces without independent response expectations remain
 **unjudged** at the output checkpoint until review. Captured peer responses

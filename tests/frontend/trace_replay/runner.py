@@ -26,7 +26,9 @@ from tests.utils.port_utils import allocate_port, deallocate_port
 
 from .assets import ensure_assets
 from .contract import (
+    HARMONY_VOCAB,
     SCHEDULES,
+    STOP_ID_PATHS,
     Case,
     Corpus,
     ReplayError,
@@ -38,6 +40,8 @@ from .contract import (
     judge_response,
     load_corpus,
     loads,
+    ordered_stop_ids,
+    pointer,
     same_json,
     scheduled_events,
     verify_assets,
@@ -52,6 +56,7 @@ REPLAY_ENVIRONMENT = (
     "HF_HUB_OFFLINE",
     "TRANSFORMERS_OFFLINE",
     "CUDA_VISIBLE_DEVICES",
+    "TIKTOKEN_ENCODINGS_BASE",
 )
 
 
@@ -107,8 +112,15 @@ def _sse_lines(response: requests.Response) -> Iterable[str]:
             raise ReplayError("SSE line is not valid UTF-8") from exc
 
 
-def assemble_sse(lines: Iterable[str]) -> dict[str, Any]:
+def assemble_sse(
+    lines: Iterable[str], *, order: list[str] | None = None
+) -> dict[str, Any]:
     """Independent Chat Completions accumulator with terminal/order checks."""
+
+    def observe(channel: str) -> None:
+        if order is not None and (not order or order[-1] != channel):
+            order.append(channel)
+
     payloads = _sse_payloads(lines)
     content: list[str] = []
     reasoning: list[str] = []
@@ -147,12 +159,16 @@ def assemble_sse(lines: Iterable[str]) -> dict[str, Any]:
             if delta["role"] != "assistant":
                 raise ReplayError("unexpected streamed role")
             role = "assistant"
+        text_channels = 0
         for key, parts in (("content", content), ("reasoning_content", reasoning)):
             value = delta.get(key)
             if value is not None:
                 if not isinstance(value, str):
                     raise ReplayError(f"{key} delta is not text")
                 parts.append(value)
+                if value:
+                    text_channels += 1
+                    observe(key)
                 if key == "content":
                     saw_content = True
                 else:
@@ -162,6 +178,7 @@ def assemble_sse(lines: Iterable[str]) -> dict[str, Any]:
             call_deltas = []
         if not isinstance(call_deltas, list):
             raise ReplayError("streamed tool_calls must be an array")
+        has_tool_data = False
         for call in call_deltas:
             if not isinstance(call, dict):
                 raise ReplayError("streamed tool call must be an object")
@@ -191,6 +208,12 @@ def assemble_sse(lines: Iterable[str]) -> dict[str, Any]:
                     if not isinstance(value, str):
                         raise ReplayError("streamed function fields must be text")
                     target["function"][key] += value
+            if call.get("id") or function.get("name") or function.get("arguments"):
+                has_tool_data = True
+                observe(f"tool_calls[{index}]")
+        # Only arrays establish order within one delta. Empty fragments don't count.
+        if order is not None and text_channels + int(has_tool_data) > 1:
+            raise ReplayError("ambiguous cross-channel order in one delta")
         if choice.get("finish_reason") is not None:
             finish = choice["finish_reason"]
     if finish not in ("stop", "tool_calls", "length") or role != "assistant":
@@ -237,6 +260,10 @@ def normalize_unary(payload: Any) -> dict[str, Any]:
 
 def _stable_ir(request: dict[str, Any]) -> dict[str, Any]:
     result = copy.deepcopy(request)
+    for path in STOP_ID_PATHS:
+        ids = pointer(result, path)
+        if isinstance(ids, list):
+            ids[:] = ordered_stop_ids(ids)
     result.pop("mdc_sum", None)
     # Router dispatch timing; it differs on every execution.
     result.pop("elapsed_since_arrival_ms", None)
@@ -404,7 +431,14 @@ def _exchange(
                     try:
                         if mode == "sse":
                             raw = list(_sse_lines(response))
-                            result["response"] = assemble_sse(raw)
+                            if (
+                                case.expected_response
+                                and "sse_order" in case.expected_response
+                            ):
+                                result["sse_order"] = []
+                            result["response"] = assemble_sse(
+                                raw, order=result.get("sse_order")
+                            )
                         else:
                             raw = response.text
                             result["response"] = normalize_unary(loads(raw))
@@ -454,7 +488,9 @@ def _exchange(
     if result["response"] is not None:
         result["failures"].extend(
             {"boundary": "response", **failure}
-            for failure in judge_response(case, result["response"])
+            for failure in judge_response(
+                case, result["response"], sse_order=result.get("sse_order")
+            )
         )
     result["latency_ms"] = (time.monotonic() - started) * 1000
     result["status"] = (
@@ -579,6 +615,8 @@ def _environment(output_dir: Path) -> dict[str, str]:
     env = {
         name: value for name, value in os.environ.items() if not name.startswith("DYN_")
     }
+    env.pop("DYNAMO_PARSERS_DISABLE_QUOTE_AWARE_PARSING", None)
+    env.pop("TIKTOKEN_ENCODINGS_BASE", None)
     root = Path(__file__).resolve().parents[3]
     env.update(
         PYTHONPATH=str(root),
@@ -680,6 +718,8 @@ def run(options: RunOptions) -> tuple[int, dict[str, Any]]:
     comparisons: dict[str, int] = {}
     port = allocate_port(DynamoPortRange.FRONTEND.value)
     env = _environment(options.output_dir.resolve())
+    if HARMONY_VOCAB in assets:
+        env["TIKTOKEN_ENCODINGS_BASE"] = str(options.model_dir.resolve())
     env["DYN_FILE_KV"] = str((options.output_dir / "discovery").resolve())
     Path(env["DYN_FILE_KV"]).mkdir(mode=0o700)
     endpoint = env["DYN_NAMESPACE"] + ".replay.generate"

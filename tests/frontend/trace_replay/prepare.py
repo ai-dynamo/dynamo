@@ -88,6 +88,8 @@ def load_profile(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     if not isinstance(document, dict) or document.get("schema") != SCHEMA:
         raise ReplayError(f"profile document schema must be {SCHEMA}")
     profile = validate_profile(document.get("profile"))
+    if profile["runtime_config"]["tool_call_parser"] == "harmony":
+        raise ReplayError("vendor encoder preparation requires a DeepSeek profile")
     reference = document.get("reference")
     if reference is None:
         provenance = document.get("provenance", {})
@@ -129,14 +131,20 @@ def read_seeds(data: bytes, profile: dict[str, Any]) -> list[dict[str, Any]]:
     return contract.read_request_seeds(data, profile["model_name"])
 
 
-def validate_seeds(seeds: list[dict[str, Any]], *, captured: bool) -> None:
+def validate_seeds(
+    seeds: list[dict[str, Any]], profile: dict[str, Any], *, captured: bool
+) -> None:
     """Check the complete supported request surface without loading assets."""
     for seed in seeds:
         if "preparation" in seed.get("reference", {}):
             raise ReplayError(
                 "seed.reference.preparation is reserved for generated evidence"
             )
-        rendering_input(seed["request"], captured=captured)
+        rendering_input(
+            seed["request"],
+            captured=captured,
+            v41=profile["runtime_config"]["tool_call_parser"] == "deepseek_v41",
+        )
 
 
 def validate_tokenizers_version(version: str) -> None:
@@ -157,9 +165,12 @@ def _closed(value: Any, keys: set[str] | frozenset[str], label: str) -> None:
 
 
 def rendering_input(
-    request: dict[str, Any], *, captured: bool
+    request: dict[str, Any], *, captured: bool, v41: bool = False
 ) -> tuple[list[dict[str, Any]], str, Any, list[str]]:
-    _closed(request, REQUEST_KEYS, "request")
+    continuation_keys = {"continue_final_message", "add_generation_prompt"}
+    _closed(
+        request, REQUEST_KEYS | continuation_keys if v41 else REQUEST_KEYS, "request"
+    )
     if (
         request.get("stream", False) is not False
         or request.get("return_token_ids", True) is not True
@@ -190,13 +201,13 @@ def rendering_input(
             raise ReplayError("invalid sampling control: " + key)
     if "tool_choice" in request and request["tool_choice"] != "auto":
         raise ReplayError("only tool_choice:auto is supported")
-    kwargs = request.get("chat_template_kwargs")
+    kwargs = request.get("chat_template_kwargs", {})
     _closed(
         kwargs,
         {"thinking", "thinking_mode", "reasoning_effort"},
         "chat_template_kwargs",
     )
-    if "thinking" not in kwargs and "thinking_mode" not in kwargs:
+    if not v41 and "thinking" not in kwargs and "thinking_mode" not in kwargs:
         raise ReplayError("an explicit thinking mode is required")
     mode = kwargs.get("thinking_mode")
     if "thinking_mode" in kwargs and mode not in ("chat", "thinking"):
@@ -208,6 +219,8 @@ def rendering_input(
         if mode is not None and mode != alias:
             raise ReplayError("thinking aliases disagree")
         mode = alias
+    if mode is None:
+        mode = "thinking"
     effort = kwargs.get("reasoning_effort")
     if effort is not None and not (
         (type(effort) is int and 1 <= effort <= 100)
@@ -275,6 +288,20 @@ def rendering_input(
                     raise ReplayError(
                         "function call requires name and JSON-object argument string"
                     )
+    if continuation_keys.intersection(request):
+        final = messages[-1]
+        if (
+            request.get("continue_final_message") is not True
+            or request.get("add_generation_prompt") is not False
+            or final["role"] != "assistant"
+            or not final.get("content")
+            or final.get("tool_calls")
+        ):
+            raise ReplayError(
+                "continuation requires assistant text, continue_final_message:true and add_generation_prompt:false"
+            )
+        final["wo_eos"] = True
+        transformations.append("continue final assistant text without EOS")
     tools = request.get("tools", [])
     if not isinstance(tools, list):
         raise ReplayError("tools must be an array")
@@ -318,6 +345,7 @@ class ReferenceEncoder:
         encoder: Path | None = None,
     ) -> None:
         self.profile = profile
+        self.v41 = profile["runtime_config"]["tool_call_parser"] == "deepseek_v41"
         self.reference = reference
         self.assets: dict[str, bytes] = {}
         for name, expected in profile["model"]["assets"].items():
@@ -402,7 +430,7 @@ class ReferenceEncoder:
         self, request: dict[str, Any], *, captured: bool
     ) -> tuple[list[int], list[str]]:
         messages, mode, effort, transformations = rendering_input(
-            request, captured=captured
+            request, captured=captured, v41=self.v41
         )
         try:
             rendered = self.namespace["encode_messages"](
@@ -422,7 +450,11 @@ class ReferenceEncoder:
         return _ids(ids, "reference prompt"), transformations
 
     def synthetic(self, request: dict[str, Any]) -> list[int]:
-        messages, mode, effort, _ = rendering_input(request, captured=False)
+        messages, mode, effort, _ = rendering_input(
+            request, captured=False, v41=self.v41
+        )
+        if request.get("continue_final_message"):
+            mode = "chat"  # Only generate the visible suffix.
         messages.append({"role": "assistant", "content": "OK", "reasoning_content": ""})
         rendered = self.namespace["render_message"](
             len(messages) - 1, messages, mode, reasoning_effort=effort
@@ -439,6 +471,59 @@ class ReferenceEncoder:
         if cap is not None and len(ids) > cap:
             raise ReplayError("synthetic completion exceeds the explicit token cap")
         return ids
+
+    def candidate_response(
+        self, request: dict[str, Any], prompt: list[int], output: list[int]
+    ) -> dict[str, Any] | None:
+        """Propose a response only for a losslessly parsed, complete capture."""
+        parse = self.namespace.get("parse_message_from_completion_text")
+        if not callable(parse) or output[-1] not in self.eos_ids:
+            return None
+        messages, mode, effort, _ = rendering_input(
+            request, captured=True, v41=self.v41
+        )
+        if request.get("continue_final_message"):
+            mode = "chat"
+        try:
+            # decode() silently drops unknown IDs, which can fake a round trip.
+            if any(self.tokenizer.id_to_token(token) is None for token in output):
+                return None
+            decoded = self.tokenizer.decode(output, skip_special_tokens=False)
+            parsed = parse(decoded, mode)
+            rendered = self.namespace["render_message"](
+                len(messages), messages + [parsed], mode, reasoning_effort=effort
+            )
+            # v1 only expresses bare function names. Never discard a namespace.
+            if rendered != decoded or any(
+                call.get("namespace") is not None
+                for call in parsed.get("tool_calls", [])
+            ):
+                return None
+            message = contract.expected_message(parsed)
+        except (
+            AssertionError,
+            AttributeError,
+            IndexError,
+            KeyError,
+            TypeError,
+            ValueError,
+            NotImplementedError,
+        ):
+            # A vendor parse failure leaves this output available for manual review.
+            return None
+        for key in ("content", "reasoning_content"):
+            if message[key] == "":
+                message[key] = None
+        return {
+            "http_status": 200,
+            "message": message,
+            "finish_reason": "tool_calls" if message["tool_calls"] else "stop",
+            "usage": {
+                "prompt_tokens": len(prompt),
+                "completion_tokens": len(output),
+                "total_tokens": len(prompt) + len(output),
+            },
+        }
 
 
 def normalize_terminal(
@@ -679,7 +764,7 @@ def preflight_requests(
     """Verify all captured-mode prompts before spending reference inference."""
     profile, reference = load_profile(profile_path)
     seeds = read_seeds(requests_path.read_bytes(), profile)
-    validate_seeds(seeds, captured=True)
+    validate_seeds(seeds, profile, captured=True)
     native = ReferenceEncoder(profile, reference, model_dir, encoder)
     for seed in seeds:
         native.prompt(seed["request"], captured=True)
@@ -723,7 +808,7 @@ def prepare_corpus(
         data = requests.read_bytes()
         seeds, records = read_seeds(data, profile), []
         evidence = {"kind": "synthetic", "requests_sha256": _sha(data)}
-    validate_seeds(seeds, captured=captures is not None)
+    validate_seeds(seeds, profile, captured=captures is not None)
     reviewed: dict[str, Any] = {}
     review_evidence: dict[str, Any] | None = None
     if reviewed_corpus is not None:
@@ -745,6 +830,10 @@ def prepare_corpus(
                 raise ReplayError(
                     "vendor prompt IDs disagree with captured prompt: " + seed["id"]
                 )
+            if terminal == "stop":
+                candidate = native.candidate_response(request, prompt, output)
+                if candidate is not None:
+                    preparation["candidate_response"] = candidate
             preparation["capture"] = {
                 "request_sha256": record["request_sha256"],
                 "response_sha256": record["response_sha256"],

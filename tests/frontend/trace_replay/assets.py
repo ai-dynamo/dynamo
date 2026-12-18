@@ -18,7 +18,22 @@ from urllib.parse import urlsplit
 
 import requests
 
-from .contract import ReplayError, digest, file_digest, validate_profile
+from .contract import HARMONY_VOCAB, ReplayError, digest, file_digest, validate_profile
+
+HARMONY_TEMPLATE_SHA256 = (
+    "a4c9919cbbd4acdd51ccffe22da049264b1b73e59055fa58811a99efbd7c8146"
+)
+
+
+def _freeze_harmony_date(path: Path) -> None:
+    """Keep the upstream file immutable and checksum both sides of the edit."""
+    if file_digest(path) != HARMONY_TEMPLATE_SHA256:
+        raise ReplayError("upstream Harmony template has the wrong hash")
+    original = path.read_bytes()
+    clock = b'strftime_now("%Y-%m-%d")'
+    if original.count(clock) != 1:
+        raise ReplayError("expected one clock call in the Harmony template")
+    path.write_bytes(original.replace(clock, b'"2026-01-01"'))
 
 
 @dataclass(frozen=True)
@@ -157,6 +172,9 @@ def ensure_assets(
             temporary = Path(temporary_name)
             url = f"https://huggingface.co/{model['repo_id']}/resolve/{model['revision']}/{name}"
             headers = {"Authorization": "Bearer " + token} if token else {}
+            if name == HARMONY_VOCAB:
+                url = f"https://openaipublic.blob.core.windows.net/encodings/{name}"
+                headers = {}
             try:
                 with os.fdopen(descriptor, "wb") as stream:
                     try:
@@ -170,6 +188,8 @@ def ensure_assets(
                         raise ReplayError(
                             f"asset download failed: {name} ({type(exc).__name__})"
                         ) from None
+                if name == "chat_template.jinja":
+                    _freeze_harmony_date(temporary)
                 if file_digest(temporary) != expected:
                     raise ReplayError(
                         "downloaded model asset has the wrong hash: " + name
