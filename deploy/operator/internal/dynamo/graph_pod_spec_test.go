@@ -1154,6 +1154,8 @@ func TestGenerateBasePodSpec_GPUMemoryServiceRejectsMissingExtraClientContainers
 	assert.Contains(t, err.Error(), "missing-b")
 }
 
+// assertGMSClientContainer checks the GMS socket env, shared mount, and DRA claim
+// on a client container. container must be non-nil.
 func assertGMSClientContainer(t *testing.T, container *corev1.Container) {
 	t.Helper()
 
@@ -1170,6 +1172,8 @@ func assertGMSClientContainer(t *testing.T, container *corev1.Container) {
 	assert.Equal(t, dra.ClaimName, container.Resources.Claims[0].Name)
 }
 
+// findInitContainerByName returns the init container named name, or nil when
+// podSpec is nil or no init container has that name.
 func findInitContainerByName(podSpec *corev1.PodSpec, name string) *corev1.Container {
 	if podSpec == nil {
 		return nil
@@ -1327,7 +1331,7 @@ func TestGenerateBasePodSpec_VolumeMounts(t *testing.T) {
 				return
 			}
 
-			// Check expected PVCs are present in volumes
+			t.Log("Check expected PVCs are present in volumes")
 			for _, expectedPVC := range tt.expectedPVCs {
 				found := false
 				for _, volume := range podSpec.Volumes {
@@ -1343,7 +1347,7 @@ func TestGenerateBasePodSpec_VolumeMounts(t *testing.T) {
 				}
 			}
 
-			// Check expected mounts are present
+			t.Log("Check expected mounts are present")
 			if len(podSpec.Containers) == 0 {
 				t.Errorf("GenerateBasePodSpec() no containers found")
 				return
@@ -1607,7 +1611,7 @@ func TestGenerateBasePodSpec_ResourceClaims(t *testing.T) {
 				return
 			}
 
-			// Check containers exist
+			t.Log("Check containers exist")
 			if len(podSpec.Containers) == 0 {
 				t.Errorf("GenerateBasePodSpec() no containers found")
 				return
@@ -1615,19 +1619,19 @@ func TestGenerateBasePodSpec_ResourceClaims(t *testing.T) {
 
 			container := podSpec.Containers[0]
 
-			// Check resource claims in container resources using reflect.DeepEqual
+			t.Log("Check resource claims in container resources using reflect.DeepEqual")
 			if !reflect.DeepEqual(container.Resources.Claims, tt.expectedResourceClaims) {
 				t.Errorf("GenerateBasePodSpec() resource claims mismatch:\ngot:  %+v\nwant: %+v",
 					container.Resources.Claims, tt.expectedResourceClaims)
 			}
 
-			// Check pod resource claims using reflect.DeepEqual
+			t.Log("Check pod resource claims using reflect.DeepEqual")
 			if !reflect.DeepEqual(podSpec.ResourceClaims, tt.expectedPodClaims) {
 				t.Errorf("GenerateBasePodSpec() pod resource claims mismatch:\ngot:  %+v\nwant: %+v",
 					podSpec.ResourceClaims, tt.expectedPodClaims)
 			}
 
-			// Check expected volumes if specified using reflect.DeepEqual
+			t.Log("Check expected volumes if specified using reflect.DeepEqual")
 			if tt.expectedVolumes != nil {
 				if !reflect.DeepEqual(podSpec.Volumes, tt.expectedVolumes) {
 					t.Errorf("GenerateBasePodSpec() volumes mismatch:\ngot:  %+v\nwant: %+v",
@@ -1635,9 +1639,9 @@ func TestGenerateBasePodSpec_ResourceClaims(t *testing.T) {
 				}
 			}
 
-			// Verify resource requests and limits are properly set when claims are present
+			t.Log("Verify resource requests and limits are properly set when claims are present")
 			if len(tt.expectedResourceClaims) > 0 {
-				// Check that standard resources are still processed correctly
+				t.Log("Check that standard resources are still processed correctly")
 				if tt.component.Resources != nil {
 					if tt.component.Resources.Requests != nil {
 						if tt.component.Resources.Requests.CPU != "" {
@@ -1821,7 +1825,7 @@ func TestGenerateBasePodSpec_UseAsCompilationCache_BackendSupport(t *testing.T) 
 			}
 
 			if tt.expectedMount != nil {
-				// Check PVC volume exists
+				t.Log("Check PVC volume exists")
 				found := false
 				for _, volume := range podSpec.Volumes {
 					if volume.Name == tt.expectedMount.Name && volume.PersistentVolumeClaim != nil {
@@ -1835,7 +1839,7 @@ func TestGenerateBasePodSpec_UseAsCompilationCache_BackendSupport(t *testing.T) 
 					t.Errorf("GenerateBasePodSpec() expected PVC volume %s not found", tt.expectedMount.Name)
 				}
 
-				// Check volume mount exists
+				t.Log("Check volume mount exists")
 				if len(podSpec.Containers) == 0 {
 					t.Errorf("GenerateBasePodSpec() no containers found")
 					return
@@ -2339,7 +2343,7 @@ func TestGenerateBasePodSpec_SecurityContext(t *testing.T) {
 				return
 			}
 
-			// Compare the entire SecurityContext using cmp.Diff
+			t.Log("Compare the entire SecurityContext using cmp.Diff")
 			if diff := cmp.Diff(tt.expectedSecurityContext, podSpec.SecurityContext); diff != "" {
 				t.Errorf("GenerateBasePodSpec() SecurityContext mismatch (-want +got):\n%s\nDescription: %s", diff, tt.description)
 			}
