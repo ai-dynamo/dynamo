@@ -28,6 +28,7 @@ use dynamo_router_host::{
     migration::Migration,
     session_affinity::{SessionAffinityMode, create_affinity_coordinator},
 };
+use dynamo_runtime::traits::DistributedRuntimeProvider as _;
 use dynamo_runtime::{
     component::Client,
     discovery::ModelCardInstanceId,
@@ -37,6 +38,7 @@ use dynamo_runtime::{
         ServiceBackend, ServiceEngine, SingleIn, Source,
     },
 };
+use dynamo_shadow::{ShadowOrigin, ShadowTaps};
 use dynamo_state_sync::{
     indexer::{preprocessed_multimodal_cache_keys, try_build_cache_indexer},
     load::RoutingLoadContext,
@@ -69,6 +71,8 @@ pub struct PreprocessedRouting {
         ServiceEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>>,
     prefill_router: Arc<PrefillRouter>,
     encoder_router: Arc<EncoderRouter>,
+    /// `None` when `DYN_SHADOW_TAP_CONFIG` is unset: the tap is then not linked.
+    shadow_taps: Option<ShadowTaps>,
 }
 
 async fn wait_for_min_initial_workers(
@@ -287,6 +291,7 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
         backend_engine,
         prefill_router,
         encoder_router,
+        shadow_taps: dynamo_shadow::taps(client.endpoint.component().drt()).await?,
     })
 }
 
@@ -320,9 +325,21 @@ impl PreprocessedRouting {
         let encoder_op = self.encoder_router.into_operator();
         let backend = ServiceBackend::from_engine(self.backend_engine.clone());
 
-        let engine = frontend
-            .link(preprocessor_op.forward_edge())?
-            .link(migration.forward_edge())?
+        // The tap sits above migration, so it sees each client request once:
+        // migration replays a request below it when a worker fails.
+        let shadow_tap = self.shadow_taps.as_ref().map(|taps| {
+            dynamo_shadow::tap_for(taps, ShadowOrigin::of_request::<Req>())
+                .into_operator_for::<BackendOutput>()
+        });
+        let migration_in = migration.forward_edge();
+        let preprocessed = frontend.link(preprocessor_op.forward_edge())?;
+        match &shadow_tap {
+            Some(tap) => preprocessed
+                .link(tap.forward_edge())?
+                .link(migration_in.clone())?,
+            None => preprocessed.link(migration_in.clone())?,
+        };
+        let migrated = migration_in
             .link(token_backend.forward_edge())?
             .link(encoder_op.forward_edge())?
             .link(prefill_op.forward_edge())?
@@ -330,9 +347,15 @@ impl PreprocessedRouting {
             .link(prefill_op.backward_edge())?
             .link(encoder_op.backward_edge())?
             .link(token_backend.backward_edge())?
-            .link(migration.backward_edge())?
-            .link(preprocessor_op.backward_edge())?
-            .link_terminal(frontend)?;
+            .link(migration.backward_edge())?;
+        let postprocess = preprocessor_op.backward_edge();
+        match &shadow_tap {
+            Some(tap) => migrated
+                .link(tap.backward_edge())?
+                .link(postprocess.clone())?,
+            None => migrated.link(postprocess.clone())?,
+        };
+        let engine = postprocess.link_terminal(frontend)?;
 
         Ok(engine)
     }
@@ -363,15 +386,30 @@ impl PreprocessedRouting {
         let encoder_op = self.encoder_router.into_operator();
         let backend = ServiceBackend::from_engine(self.backend_engine.clone());
 
-        let engine = frontend
-            .link(migration.forward_edge())?
+        let shadow_tap = self.shadow_taps.as_ref().map(|taps| {
+            dynamo_shadow::tap_for(taps, ShadowOrigin::Preprocessed)
+                .into_operator_for::<LLMEngineOutput>()
+        });
+        let migration_in = migration.forward_edge();
+        match &shadow_tap {
+            Some(tap) => frontend
+                .link(tap.forward_edge())?
+                .link(migration_in.clone())?,
+            None => frontend.link(migration_in.clone())?,
+        };
+        let migrated = migration_in
             .link(encoder_op.forward_edge())?
             .link(prefill_op.forward_edge())?
             .link(backend)?
             .link(prefill_op.backward_edge())?
             .link(encoder_op.backward_edge())?
-            .link(migration.backward_edge())?
-            .link_terminal(frontend)?;
+            .link(migration.backward_edge())?;
+        let engine = match &shadow_tap {
+            Some(tap) => migrated
+                .link(tap.backward_edge())?
+                .link_terminal(frontend)?,
+            None => migrated.link_terminal(frontend)?,
+        };
 
         Ok(engine)
     }
