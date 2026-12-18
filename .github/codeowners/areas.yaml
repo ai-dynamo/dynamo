@@ -238,6 +238,7 @@ areas:
   - lib/sidecar/SUPPORT_NOTES.md
   - lib/sidecar/common/
   - lib/sidecar/testkit/
+  - lib/sidecar/tilert/
   - lib/bindings/
   - lib/bindings/python/
   - lib/error/
@@ -261,6 +262,9 @@ areas:
   - lib/telemetry/src/perf/
   - lib/frontend/llm/tests/
   - lib/router/host/tests/
+  - lib/pipeline/
+  - lib/planes/
+  - lib/transports/
   - lib/runtime/
   - lib/runtime/benches/
   - lib/runtime/docs/
@@ -268,7 +272,6 @@ areas:
   - lib/runtime/lib/
   - lib/runtime/src/component/
   - lib/runtime/src/compute/
-  - lib/runtime/src/config/
   - lib/env-names/
   - lib/runtime/src/discovery/
   - lib/runtime/src/pipeline/
@@ -310,6 +313,7 @@ areas:
   - lib/telemetry/src/lib.rs
   - lib/telemetry/src/stream.rs
   - lib/metrics/
+  - lib/planes/src/transport_metrics.rs
   - lib/runtime/src/metrics/
 - label: fault-tolerance
   github_team: '@ai-dynamo/dynamo-fault-tolerance-codeowners'
@@ -1306,6 +1310,10 @@ shared:
   - backend-sglang
   - sidecar
 - glob: lib/sidecar/testkit/
+  owners:
+  - runtime
+  - sidecar
+- glob: lib/sidecar/tilert/
   owners:
   - runtime
   - sidecar

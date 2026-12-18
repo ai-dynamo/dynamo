@@ -25,6 +25,9 @@ data:
         enable_kv_cache_events: true
         endpoint: tcp://127.0.0.1:5557
 ---
+# Mounts: the sidecar loads the tokenizer from its own --model-path. Point it at
+# the same model as the engine; if it is a local path, mount it into `runtime`.
+
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 metadata:
@@ -117,6 +120,8 @@ spec:
         initContainers:
         # Start the Dynamo sidecar before the engine.
         - name: runtime
+          # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+          # (tensorrtllm-runtime), use command: [python3, -m, dynamo.trtllm.sidecar].
           image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           restartPolicy: Always
           command:

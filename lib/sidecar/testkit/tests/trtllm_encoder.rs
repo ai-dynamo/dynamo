@@ -4,6 +4,7 @@
 //! OpenEngine's unary encoder contract and encoder-only node lifecycle.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -31,12 +32,12 @@ use support::{FixtureConfig, ProcessFixture, SidecarFixture};
 
 fn image_request() -> PreprocessedRequest {
     let mut request = request("mocker-model", vec![11, 22, 33], 1);
-    request.multi_modal_data = Some(HashMap::from([(
+    request.multi_modal_data = Some(Arc::new(HashMap::from([(
         "image_url".into(),
         vec![MultimodalData::RawUrl(
             "https://example.com/image.png".into(),
         )],
-    )]));
+    )])));
     request
 }
 

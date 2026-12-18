@@ -153,14 +153,14 @@ fn unsupported_requests_are_rejected_before_dispatch() {
         ),
         (
             |r| {
-                r.multi_modal_data = Some(
+                r.multi_modal_data = Some(std::sync::Arc::new(
                     [(
                         "image_url".to_string(),
                         vec![MultimodalData::RawUrl("data:,".to_string())],
                     )]
                     .into_iter()
                     .collect(),
-                )
+                ))
             },
             "multimodal",
         ),
