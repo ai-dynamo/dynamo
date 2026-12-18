@@ -471,8 +471,15 @@ async def test_profiling_failure_diagnostics_include_job_and_pod_logs() -> None:
 
 @pytest.mark.parametrize("diagnostic", ["dgd", "job", "pods", "logs"])
 @pytest.mark.parametrize("recovers", [True, False])
+@pytest.mark.parametrize(
+    "tunnel_error",
+    [
+        vcluster_connection_error(),
+        aiohttp.ClientPayloadError("Response payload is not completed"),
+    ],
+)
 async def test_failed_test_cleanup_survives_diagnostic_transport_errors(
-    monkeypatch, caplog, diagnostic, recovers
+    monkeypatch, caplog, diagnostic, recovers, tunnel_error
 ) -> None:
     manager = initialized_manager()
     manager._created_names = ["request"]
@@ -510,7 +517,7 @@ async def test_failed_test_cleanup_survives_diagnostic_transport_errors(
         nonlocal failures_left
         if failures_left:
             failures_left -= 1
-            raise vcluster_connection_error()
+            raise tunnel_error
         return reader.return_value
 
     reader.side_effect = read
