@@ -4,7 +4,7 @@
 
 Download [the self-contained HTML file](recording/index.html) and open it in a browser. It works offline. Press **F** for full screen, **Space** to advance and **R** to restart. See the [presenter cues](recording/speaker-notes.md) and [benchmark report](recording/report.md).
 
-The first four screens follow VIP requests through local and shared queues. The fifth compares standard request latency across frontends. The last screen shows two frontends booking the same worker 6 µs apart and compares the peak reservations of all 16 workers.
+The two-minute demo has four screens. Start on **Priority**, press Space for **Replay**, then **Results**, then **KV overbooking**. The replay starts automatically unless you use reduced motion. Its full wait charts are visible immediately. You can advance at any time. Save **Show pair**, **Fairness** and **Queue imbalance** for questions.
 
 ## Prototype
 
@@ -62,7 +62,7 @@ Select **Show pair** to pause at the first moment when each deployment has booke
 
 ## Frontend fairness
 
-The **Fairness** screen opens on **Results** for the full run. Select **Queue imbalance** to freeze the counters immediately before FE 1 books its only request in the local run. FE 2 has 1,469 standard requests waiting. The arrow shows the next local booking. At the same elapsed time in the Redis run, the older FE 2 request had already finished. The wait labels give the full time from submission to booking for that request. The control appears only when the validator finds a qualifying example. Select **Results** to return to the charts. Both views are on the same screen.
+On **Results**, select **Fairness** to compare standard requests by frontend. Select **Queue imbalance** to freeze the counters immediately before FE 1 books its only request in the local run. FE 2 has 1,469 standard requests waiting. The arrow shows the next local booking. At the same elapsed time in the Redis run, the older FE 2 request had already finished. The wait labels give the full time from submission to booking for that request. The control appears only when the validator finds a qualifying example. Select **Summary** to return to the main comparison. Space advances directly to KV overbooking from any of these views.
 
 We pinned each AgentX session tree to the same frontend in both deployments. A burst from a single session could therefore build up on one frontend. Workers remained free to serve any frontend. In the local scheduler, a longer queue has no priority over a shorter queue on another frontend. The shared queue orders requests across all four frontends. It does not allocate a fixed share to each frontend.
 
@@ -72,7 +72,7 @@ The **Queue imbalance** example is the first local booking from a queue of one s
 
 ## KV overbooking
 
-The sixth screen uses the per-worker history from `validate.py --slots`. It counts unique active prompt blocks at each booking and release in the 120-second window, including reservations carried in from warmup. Each bar represents a worker's peak. A worker counts once if its reservations exceeded the 90% limit at any point. Peaks can occur at different times. The charts measure scheduler reservations. Actual Mocker memory use is separate.
+The fourth screen uses the per-worker history from `validate.py --slots`. It counts unique active prompt blocks at each booking and release in the 120-second window, including reservations carried in from warmup. Each bar represents a worker's peak. A worker counts once if its reservations exceeded the 90% limit at any point. Peaks can occur at different times. The charts measure scheduler reservations. Actual Mocker memory use is separate.
 
 The example uses the first consecutive pair of measured bookings on one worker from different frontends less than one replica hop apart. Each prompt must fit on its own, consume its full block count and exceed the budget together with the other prompt. The Redis panel shows where those same requests actually went. Worker numbers are local to each deployment. The example does not assume Redis tried the same worker or booked both requests at the same time. If no pair qualifies, the screen shows only the peak comparison.
 
@@ -86,7 +86,7 @@ A root conversation and all its children share one frontend and priority. Select
 
 In windows.csv, scheduled and vip count planned arrivals. The sent and sent_vip columns use actual submission times. The queue_mean column gives the time-weighted number of requests waiting. The queue_busy_pct column gives the percentage of the interval with at least one request waiting. Redis waiting starts when the shared queue can see the request. The submit columns include the first network hop.
 
-The results screen shows client time to first text and Dynamo's average inter-token time per completed multi-token request. Both report the 95th percentile over VIP requests. Validate matching inputs, outcomes, cache hits, service to standard requests and queue pressure separately. The Redis server records the instant an admission becomes visible to other requests, which is later than submission at the frontend.
+The results screen shows p95 time to first text for VIP and standard requests, plus the VIP median. The report also includes p95 inter-token latency, using the average for each completed multi-token VIP request. Validate matching inputs, outcomes, cache hits, service to standard requests and queue pressure separately. The Redis server records the instant an admission becomes visible to other requests, which is later than submission at the frontend.
 
 ## Prototype limits
 

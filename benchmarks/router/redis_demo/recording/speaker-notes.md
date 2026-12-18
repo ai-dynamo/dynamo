@@ -1,33 +1,21 @@
 # Global Priority Scheduling with Redis
 
-*Aim for 90 seconds. Press Space between screens. Skip the optional views.*
+### Slide 1 · Priority
 
-### 1 · Local queues
+Why did the VIP lose? Frontend 1 couldn’t see frontend 4’s queue.
 
-**What good is VIP priority if only one frontend knows you’re waiting?**
+I gave all four frontends one Redis queue. **Now the VIP goes first.**
 
-Four Dynamo frontends share 16 CPU mock workers. Each frontend has its own queue. Frontend 1 can’t see the VIP on frontend 4, so a standard request goes first.
+### Slide 2 · Replay
 
-### 2 · Shared queue
+*Point to the last spike.* Same AgentX traffic, same 16 mock workers. VIP queue wait fell **47%** at p95.
 
-We replayed the same AgentX traffic through one shared queue. Rust ranks workers. Redis checks priority and reserves KV space atomically. **Now the VIP goes first.**
+### Slide 3 · Results
 
-### 3 · Replay
+P95 time to first token fell **42%** for VIPs and **54%** for standard requests. The VIP median rose.
 
-*Point to the last spike on the left.*
+### Slide 4 · KV overbooking
 
-One VIP waited **4.5 seconds** for a worker. With Redis, the same request waited **under a second**.
+Two frontends booked the same space six microseconds apart. Redis checks and reserves capacity atomically.
 
-### 4 · VIP latency
-
-Across 796 VIPs, p95 time to first token fell **42%**. The median rose, so the gain is in the tail.
-
-### 5 · Fairness
-
-What about standard requests? We pinned sessions to frontends. Local p95 ranged from **6 to 77 seconds**. With Redis, all four were around **30 seconds**.
-
-### 6 · KV overbooking
-
-One last race. Worker 8 had room for one request. Two frontends booked it six microseconds apart.
-
-How many workers exceeded their KV booking limit? **All 16 with local queues. Zero with Redis.**
+**Workers over the KV booking limit? All 16 locally. Zero with Redis.**
