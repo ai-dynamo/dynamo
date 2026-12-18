@@ -1527,6 +1527,7 @@ def test_build_sampling_params_forwards_sampling_options_for_token_requests():
                 # The msgpack request plane decodes the Rust u32 keys as ints.
                 "logit_bias": {18: -10.0},
                 "seed": 1234,
+                "watermarking": False,
             },
             "stop_conditions": {"max_tokens": 8},
         }
@@ -1541,6 +1542,7 @@ def test_build_sampling_params_forwards_sampling_options_for_token_requests():
     assert sampling_params["min_p"] == 0.01
     assert sampling_params["logit_bias"] == {"18": -10.0}
     assert sampling_params["sampling_seed"] == 1234
+    assert sampling_params["watermark"] == {"enabled": False}
     assert "seed" not in sampling_params
 
 
@@ -1949,6 +1951,35 @@ def test_multimodal_build_sampling_params_maps_min_tokens():
     assert sampling_params["ignore_eos"] is True
 
 
+@pytest.mark.parametrize("multimodal", [False, True])
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, None),
+        ({"watermarking": None}, None),
+        ({"watermarking": False}, False),
+        ({"watermarking": True}, True),
+    ],
+)
+def test_watermarking_params_are_accepted_by_sglang(options, expected, multimodal):
+    from sglang.srt.sampling.sampling_params import SamplingParams
+
+    raw = {"token_ids": [1], "stop_conditions": {}, "sampling_options": options}
+    if multimodal:
+        request = SglangMultimodalRequest.model_validate({"request": raw})
+        params = SglangUtils.build_sampling_params(request)
+    else:
+        params = _new_decode_handler()._build_sampling_params(raw)
+
+    watermark = SamplingParams(**params).watermark
+    if expected is None:
+        assert "watermark" not in params
+        assert watermark is None
+    else:
+        assert watermark is not None
+        assert watermark.enabled is expected
+
+
 @pytest.mark.parametrize(
     ("raw_options", "expected"),
     [
@@ -2123,6 +2154,7 @@ def test_build_sampling_params_forwards_sampling_options_for_openai_requests():
             "min_p": 0.01,
             "logit_bias": {"18": -10.0},
             "seed": 1234,
+            "watermarking": True,
             "max_tokens": 8,
         }
     )
@@ -2136,6 +2168,7 @@ def test_build_sampling_params_forwards_sampling_options_for_openai_requests():
     assert sampling_params["min_p"] == 0.01
     assert sampling_params["logit_bias"] == {"18": -10.0}
     assert sampling_params["sampling_seed"] == 1234
+    assert sampling_params["watermark"] == {"enabled": True}
     assert "seed" not in sampling_params
 
 
