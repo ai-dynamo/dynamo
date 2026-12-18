@@ -34,9 +34,13 @@ def build_headless_namespace(config: Config) -> argparse.Namespace:
     leak transport details.
     """
     ns = argparse.Namespace(**vars(config.engine_args))
-    # run_headless() reads api_server_count; default to 0 (no API server)
+    # run_headless() also reads these `vllm serve` command-line-only options,
+    # which AsyncEngineArgs does not carry: 0 means no API server, and None is
+    # the `vllm serve` default for the handshake address.
     if not hasattr(ns, "api_server_count"):
         ns.api_server_count = 0
+    if not hasattr(ns, "headless_client_handshake_address"):
+        ns.headless_client_handshake_address = None
     return ns
 
 
