@@ -987,6 +987,27 @@ fn combined_token_limit(discovery: &EngineInfo) -> Option<u32> {
         .checked_sub(discovery.num_reserved_tokens?)
 }
 
+/// SGLang keys a prefix tree that holds recurrent (Mamba or linear attention)
+/// state by single tokens even under EAGLE, so such a model must register
+/// without `enable_eagle` or the router's bigram hashes never match its KV
+/// events. A checkpoint whose `config.json` is not readable keeps the EAGLE
+/// default.
+fn sglang_tree_holds_recurrent_state(discovery: &EngineInfo) -> bool {
+    let Some(config) =
+        discovery::read_model_config(&[&discovery.model_path, &discovery.tokenizer_path])
+    else {
+        return false;
+    };
+    let recurrent = discovery::config_has_recurrent_state(&config);
+    if recurrent && sglang_eagle_enabled(discovery.speculative_algorithm.as_deref()) {
+        tracing::info!(
+            "SGLang keys this recurrent-state model's prefix tree by single tokens under \
+             EAGLE; registering without enable_eagle so KV-router hashes match"
+        );
+    }
+    recurrent
+}
+
 /// EAGLE reserves at least one draft-token slot per request, so a server that
 /// reports none predates the field and the reserve is unknown.
 fn lacks_draft_reserve(discovery: &EngineInfo) -> bool {
@@ -1069,7 +1090,8 @@ fn build_engine_config(
         ));
     }
 
-    let enable_eagle = sglang_eagle_enabled(discovery.speculative_algorithm.as_deref());
+    let enable_eagle = sglang_eagle_enabled(discovery.speculative_algorithm.as_deref())
+        && !sglang_tree_holds_recurrent_state(discovery);
 
     let mut runtime_data = HashMap::new();
     runtime_data.insert(
@@ -1988,6 +2010,55 @@ mod tests {
         };
         assert!(enable_eagle(Some("EAGLE")));
         assert!(!enable_eagle(None));
+    }
+
+    #[test]
+    fn recurrent_state_models_register_without_enable_eagle() {
+        let enable_eagle = |config: serde_json::Value, algorithm: &str| {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "dynamo-sglang-eagle-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+            let path = dir.to_str().unwrap().to_string();
+            let enabled = build_engine_config(
+                &discovery(|reported| {
+                    reported.model.model_path = path.clone();
+                    reported.deployment.speculative_algorithm = Some(algorithm.into());
+                    reported.deployment.page_size = Some(64);
+                }),
+                DisaggregationMode::Aggregated,
+                None,
+                None,
+            )
+            .unwrap()
+            .llm
+            .unwrap()
+            .enable_eagle;
+            std::fs::remove_dir_all(&dir).unwrap();
+            enabled
+        };
+        // Qwen3.5 (GDN linear attention) under MTP: SGLang keeps unigram keys.
+        let qwen3_5 = serde_json::json!({
+            "model_type": "qwen3_5_moe",
+            "text_config": {
+                "model_type": "qwen3_5_moe_text",
+                "layer_types": ["linear_attention", "linear_attention", "full_attention"],
+            },
+        });
+        assert!(!enable_eagle(qwen3_5, "EAGLE"));
+        // Gemma 4 (sliding window, no recurrent state) keeps bigram keys.
+        let gemma4 = serde_json::json!({
+            "model_type": "gemma4",
+            "text_config": {
+                "model_type": "gemma4_text",
+                "layer_types": ["sliding_attention", "full_attention"],
+            },
+        });
+        assert!(enable_eagle(gemma4, "FROZEN_KV_MTP"));
     }
 
     #[test]
