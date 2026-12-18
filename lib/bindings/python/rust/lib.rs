@@ -901,10 +901,19 @@ fn register_model<'p>(
     }
 
     let is_actions = model_type.inner.supports_actions();
-    if is_actions && !matches!(model_input, ModelInput::Text) {
-        return Err(PyValueError::new_err(
-            "register_model: ModelType.Actions requires ModelInput.Text (frames pass through opaque)",
-        ));
+    if is_actions {
+        if !matches!(model_input, ModelInput::Text) {
+            return Err(PyValueError::new_err(
+                "register_model: ModelType.Actions requires ModelInput.Text",
+            ));
+        }
+        if model_type.inner != dynamo_model_card::model_type::ModelType::Actions
+            || !matches!(worker_type_unwrapped, WorkerType::Aggregated)
+        {
+            return Err(PyValueError::new_err(
+                "register_model: register Actions on a separate aggregated endpoint",
+            ));
+        }
     }
 
     let model_input = match model_input {
@@ -1087,6 +1096,9 @@ fn register_model<'p>(
                 rc.max_gpu_lora_count = max_gpu_lora_count;
             }
             card.runtime_config = rc;
+            if is_actions {
+                card.enable_frame_input();
+            }
             card.tensor_model_config = tensor_model_config;
             card.router_config = explicit_router_config.clone();
             card.indexer_identity = indexer_identity;

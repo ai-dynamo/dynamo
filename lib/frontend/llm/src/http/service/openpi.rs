@@ -20,6 +20,7 @@ use axum::{
     routing::get,
 };
 use dynamo_discovery::ModelManagerError;
+use dynamo_model_card::model_type::ModelType;
 use dynamo_protocols::experimental::openpi;
 use futures::SinkExt;
 use serde::Deserialize;
@@ -63,8 +64,11 @@ async fn handle_socket(
     state: &service_v2::State,
     model: Option<String>,
 ) -> Option<Message> {
-    let error = match state.manager().select_action_engine(model.as_deref()) {
-        Ok(engine) => return relay(ws_rx, ws_tx, engine).await,
+    let error = match state
+        .manager()
+        .select_frame_engine(model.as_deref(), ModelType::Actions)
+    {
+        Ok((_, engine)) => return relay(ws_rx, ws_tx, engine).await,
         Err(error) => error,
     };
     let mut reply = openpi::TextError::policy_unavailable();

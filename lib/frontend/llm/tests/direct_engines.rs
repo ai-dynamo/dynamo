@@ -14,7 +14,7 @@ use dynamo_backend_common::direct::{
     DirectDispatch, DirectEngineFactory, DirectEngineOptions, DirectEngineSpec,
     instance_id_for_url, serve_direct_engines_with_shutdown_drain,
 };
-use dynamo_backend_common::experimental::frames::{Frame, FrameEngine, FrameResponse};
+use dynamo_backend_common::experimental::frames::{Frame, FrameEngine, FrameResponse, ModelType};
 use dynamo_backend_common::plugins::host::{self, EnginePluginRegistryHostExt};
 use dynamo_backend_common::plugins::{
     EngineBuild, EngineFactory, EngineHost, EngineParameters, EnginePluginRegistry, EngineTarget,
@@ -630,10 +630,14 @@ async fn kv_routing_scores_published_blocks_and_reaches_engines_without_publishe
     assert_eq!(frontend.states[B].cached_tokens.load(Ordering::SeqCst), 0);
 }
 
-struct EchoFrames;
+struct EchoFrames(ModelType);
 
 #[async_trait]
 impl FrameEngine for EchoFrames {
+    fn model_type(&self) -> ModelType {
+        self.0
+    }
+
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
         Ok(EngineConfig {
             model: "policy".to_string(),
@@ -663,6 +667,10 @@ struct RefusingPolicy {
 
 #[async_trait]
 impl FrameEngine for RefusingPolicy {
+    fn model_type(&self) -> ModelType {
+        ModelType::Actions
+    }
+
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
         Ok(EngineConfig {
             model: "policy".to_string(),
@@ -726,7 +734,7 @@ async fn watch_frame_engines_in(
         .await
         .unwrap();
 
-    let watcher = Arc::new(ModelWatcher::new(
+    let mut watcher = ModelWatcher::new(
         drt.clone(),
         manager,
         router_config,
@@ -735,14 +743,17 @@ async fn watch_frame_engines_in(
         None,
         None,
         Arc::new(Metrics::new()),
-    ));
+    );
+    watcher.set_supported_frame_types(
+        ModelType::Actions | ModelType::Transcriptions | ModelType::Realtime,
+    );
     let filter = NamespaceFilter::Exact(namespace.to_string());
     let models = drt
         .discovery()
         .list_and_watch(filter.model_query(), Some(drt.primary_token()))
         .await
         .unwrap();
-    tokio::spawn(watcher.clone().watch(models, filter));
+    tokio::spawn(Arc::new(watcher).watch(models, filter));
     drt
 }
 
@@ -752,7 +763,7 @@ async fn open_policy_session(
     manager: &ModelManager,
     frames: Vec<Frame>,
 ) -> Option<Result<ManyOut<FrameResponse>, dynamo_runtime::pipeline::Error>> {
-    let policy = match manager.select_action_engine(None) {
+    let (_, policy) = match manager.select_frame_engine(None, ModelType::Actions) {
         Ok(policy) => policy,
         Err(ModelManagerError::NoModelRegistered | ModelManagerError::ModelUnavailable(_)) => {
             return None;
@@ -764,9 +775,60 @@ async fn open_policy_session(
 }
 
 #[tokio::test]
+async fn a_frame_replica_only_serves_its_advertised_model_types() {
+    let (drt, manager) = watch_frame_engines("direct-speech", &[A], |_| {
+        Arc::new(EchoFrames(ModelType::Transcriptions | ModelType::Realtime))
+    })
+    .await;
+    let model = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(model) = manager.get_committed_model("policy")
+                && model.is_ready_to_serve()
+            {
+                break model;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the speech replica must be ready to serve");
+    assert_eq!(
+        manager.served_model_types(),
+        ModelType::Transcriptions | ModelType::Realtime
+    );
+    assert_eq!(manager.list_realtime_models(), ["policy"]);
+    assert!(manager.has_models_of_type(ModelType::Chat | ModelType::Realtime));
+    assert!(!manager.has_models_of_type(ModelType::Actions));
+    assert!(!model.has_transcriptions_engine());
+    assert!(!model.has_realtime_engine());
+    assert!(model.has_frame_engine(ModelType::Transcriptions));
+    assert!(model.has_frame_engine(ModelType::Realtime));
+    assert!(!model.has_frame_engine(ModelType::Actions));
+    for name in [Some("policy"), None] {
+        let (model, _) = manager
+            .select_frame_engine(name, ModelType::Transcriptions)
+            .unwrap();
+        assert_eq!(model, "policy");
+    }
+    assert!(matches!(
+        manager.select_frame_engine(Some("policy"), ModelType::Chat),
+        Err(ModelManagerError::ModelNotFound(_))
+    ));
+    assert!(matches!(
+        manager.select_frame_engine(None, ModelType::Actions),
+        Err(ModelManagerError::NoModelRegistered)
+    ));
+    assert!(model.get_transcriptions_engine().is_err());
+    assert!(model.get_realtime_engine().is_err());
+    drt.shutdown();
+}
+
+#[tokio::test]
 async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
-    let (drt, manager) =
-        watch_frame_engines("direct-action-policy", &[A], |_| Arc::new(EchoFrames)).await;
+    let (drt, manager) = watch_frame_engines("direct-action-policy", &[A], |_| {
+        Arc::new(EchoFrames(ModelType::Actions))
+    })
+    .await;
 
     let frames = vec![Frame::binary(vec![0xc1, 0xff]), Frame::text("observation")];
     // The policy's card and its endpoint instance reach the catalog and the router
@@ -815,7 +877,7 @@ async fn an_openpi_client_reaches_a_hosted_policy_through_the_route() {
         "direct-openpi-route",
         &[A],
         RouterConfig::default(),
-        |_| Arc::new(EchoFrames),
+        |_| Arc::new(EchoFrames(ModelType::Actions)),
     )
     .await;
     let shutdown = CancellationToken::new();
@@ -868,7 +930,7 @@ async fn sessions_sent_to_a_refusing_policy(
                 sessions: counter.clone(),
             })
         } else {
-            Arc::new(EchoFrames)
+            Arc::new(EchoFrames(ModelType::Actions))
         }
     })
     .await;
@@ -965,6 +1027,10 @@ struct NamedEchoPolicy {
 
 #[async_trait]
 impl FrameEngine for NamedEchoPolicy {
+    fn model_type(&self) -> ModelType {
+        ModelType::Actions
+    }
+
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
         Ok(EngineConfig {
             model: "policy".to_string(),
@@ -1013,7 +1079,7 @@ async fn least_loaded_routes_action_sessions_to_idle_policy_until_active_session
         let manager = manager.clone();
         async move {
             let (tx, rx) = tokio::sync::mpsc::channel::<Frame>(4);
-            let policy = manager.select_action_engine(None).ok()?;
+            let (_, policy) = manager.select_frame_engine(None, ModelType::Actions).ok()?;
             let input = Context::new(RequestStream::new(Box::pin(
                 tokio_stream::wrappers::ReceiverStream::new(rx),
             )));

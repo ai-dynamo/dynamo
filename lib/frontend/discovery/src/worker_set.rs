@@ -33,6 +33,7 @@ use crate::types::{
     },
 };
 use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
+use dynamo_model_card::model_type::ModelType;
 use dynamo_model_card::{decision::DecisionExecution, model_card::ModelDeploymentCard};
 use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 use dynamo_router_host::{
@@ -222,7 +223,7 @@ pub struct WorkerSet {
     pub(crate) transcriptions_engine: Option<OpenAITranscriptionsStreamingEngine>,
     pub(crate) tensor_engine: Option<TensorStreamingEngine>,
     pub(crate) realtime_engine: Option<RealtimeBidirectionalEngine>,
-    pub(crate) action_engine: Option<FrameStreamEngine>,
+    pub(crate) frame_engine: Option<FrameStreamEngine>,
     pub(crate) generate_engine: Option<GenerateStreamingEngine>,
     pub(crate) canonical_decision_engine: Option<DecisionWorkerStreamingEngine>,
 
@@ -298,7 +299,7 @@ impl WorkerSet {
             transcriptions_engine: None,
             tensor_engine: None,
             realtime_engine: None,
-            action_engine: None,
+            frame_engine: None,
             generate_engine: None,
             canonical_decision_engine: None,
             decision_profile,
@@ -419,8 +420,20 @@ impl WorkerSet {
         self.realtime_engine.is_some()
     }
 
+    pub fn has_frame_engine(&self) -> bool {
+        self.frame_engine.is_some()
+    }
+
+    pub(crate) fn frame_engine_for(&self, model_type: ModelType) -> Option<&FrameStreamEngine> {
+        self.frame_engine.as_ref().filter(|_| {
+            !model_type.is_empty()
+                && !model_type.supports_prefill()
+                && self.card.model_type.contains(model_type)
+        })
+    }
+
     pub fn has_action_engine(&self) -> bool {
-        self.action_engine.is_some()
+        self.frame_engine_for(ModelType::Actions).is_some()
     }
 
     pub fn has_generate_engine(&self) -> bool {
@@ -476,7 +489,7 @@ impl WorkerSet {
             || self.has_audios_engine()
             || self.has_transcriptions_engine()
             || self.has_realtime_engine()
-            || self.has_action_engine()
+            || self.has_frame_engine()
             || self.has_generate_engine()
             || self.has_canonical_decision_engine()
     }
@@ -605,7 +618,7 @@ impl WorkerSet {
     /// Install an action-policy engine directly, for frontend tests that skip discovery.
     #[cfg(any(test, feature = "testing"))]
     pub fn set_action_engine(&mut self, engine: FrameStreamEngine) {
-        self.action_engine = Some(engine);
+        self.frame_engine = Some(engine);
     }
 
     /// Install the System One preprocessor directly, for frontend tests that skip discovery.
@@ -731,7 +744,7 @@ impl WorkerSet {
         retain_for_requests!(transcriptions_engine);
         retain_for_requests!(tensor_engine);
         retain_for_requests!(realtime_engine);
-        retain_for_requests!(action_engine);
+        retain_for_requests!(frame_engine);
         retain_for_requests!(generate_engine);
         retain_for_requests!(canonical_decision_engine);
         self.allocator_trim_wrapped = true;
@@ -778,7 +791,7 @@ impl WorkerSet {
             // inject the adapter identity. Fail closed instead of serving the base weights.
             realtime_engine: None,
             // Bidirectional like Realtime: no LoRA context wrapper, so fail closed.
-            action_engine: None,
+            frame_engine: None,
             generate_engine,
             // Canonical decisions do not support adapter identity propagation.
             canonical_decision_engine: None,
@@ -906,10 +919,10 @@ mod tests {
     }
 
     /// [`StubEngine`] for the action slot, whose response is not an `Annotated`.
-    struct StubActionEngine;
+    struct StubFrameEngine;
 
     #[async_trait]
-    impl AsyncEngine<ManyIn<Frame>, ManyOut<FrameResponse>, Error> for StubActionEngine {
+    impl AsyncEngine<ManyIn<Frame>, ManyOut<FrameResponse>, Error> for StubFrameEngine {
         async fn generate(&self, _frames: ManyIn<Frame>) -> Result<ManyOut<FrameResponse>, Error> {
             unimplemented!("stub for is_prefill_set classification tests only")
         }
@@ -1094,10 +1107,24 @@ mod tests {
     }
 
     #[test]
+    fn frame_engine_only_serves_advertised_model_types() {
+        let mut card = ModelDeploymentCard::with_name_only("speech");
+        card.model_type = ModelType::Transcriptions | ModelType::Prefill;
+        card.enable_frame_input();
+        let mut ws = WorkerSet::new("ns".into(), card.mdcsum().into(), card);
+        assert!(ws.frame_engine_for(ModelType::Transcriptions).is_none());
+        ws.frame_engine = Some(Arc::new(StubFrameEngine));
+        assert!(ws.frame_engine_for(ModelType::Transcriptions).is_some());
+        assert!(ws.frame_engine_for(ModelType::Prefill).is_none());
+        assert!(ws.frame_engine_for(ModelType::empty()).is_none());
+        assert!(!ws.has_transcriptions_engine());
+    }
+
+    #[test]
     fn adapter_view_does_not_advertise_unwrapped_bidirectional_engines() {
         let mut base = make_worker_set("ns1", "abc123");
         base.realtime_engine = Some(Arc::new(crate::engines::EchoBidirectionalEngine));
-        base.action_engine = Some(Arc::new(StubActionEngine));
+        base.frame_engine = Some(Arc::new(StubFrameEngine));
         let mut adapter_card = ModelDeploymentCard::with_name_only("adapter-model");
         adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
             name: "adapter-model".to_string(),
@@ -1108,8 +1135,8 @@ mod tests {
 
         assert!(base.has_realtime_engine());
         assert!(!adapter.has_realtime_engine());
-        assert!(base.has_action_engine());
-        assert!(!adapter.has_action_engine());
+        assert!(base.has_frame_engine());
+        assert!(!adapter.has_frame_engine());
     }
 
     /// `is_prefill_set` must exclude every serving-engine field on `WorkerSet`. If a new
@@ -1205,9 +1232,9 @@ mod tests {
             "realtime"
         );
         check!(
-            action_engine,
-            has_action_engine,
-            Arc::new(StubActionEngine),
+            frame_engine,
+            has_frame_engine,
+            Arc::new(StubFrameEngine),
             "action"
         );
         check!(

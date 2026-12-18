@@ -130,6 +130,12 @@ pub const VLLM_INFERENCE_V1_GENERATE_CAPABILITY: &str = "vllm_inference_v1_gener
 /// media, so absence means unsupported.
 pub const VLLM_GENERATE_CONTENT_PARTS_CAPABILITY: &str = "vllm_generate_content_parts";
 
+/// The worker serves every advertised model type over opaque frames.
+/// Keep this experimental capability in runtime data so the model card schema
+/// and Python API stay stable. If the protocol stabilizes, we can add
+/// `ModelInput::Frames` to the model card instead.
+pub const FRAME_CAPABILITY: &str = "dynamo.frames.v1";
+
 /// An opted-in worker can consume opaque JSON through `multi_modal_data`.
 /// Absence means unsupported, including workers predating this transport.
 pub const JSON_MULTIMODAL_CAPABILITY: &str = "custom_json_v1";
