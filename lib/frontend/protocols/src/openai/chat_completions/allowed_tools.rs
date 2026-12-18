@@ -252,8 +252,9 @@ impl ToolAllowlist {
             Entry::Occupied(mut entry) => match entry.get_mut() {
                 CallState::Named(approved) => {
                     let repeats_name = name.is_some();
-                    // Dispatch drops a call whose identity changes, so stop the
-                    // stream before ordinary SSE delivers the changed fragment.
+                    // Identity conflicts before dispatch invalidate the call.
+                    // Stop SSE before the changed fragment; an earlier dispatch
+                    // cannot be undone.
                     if let ToolCallMergeOutcome::IdentityConflict { field } =
                         merge_tool_call_chunk(approved, identity(call))
                     {

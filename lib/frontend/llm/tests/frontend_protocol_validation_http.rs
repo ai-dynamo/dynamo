@@ -1972,10 +1972,21 @@ async fn chat_allowed_tools_blocks_disallowed_or_conflicting_backend_calls() {
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         let body = bounded(response.text()).await.unwrap();
         let events = http_harness::parse_json_sse(&body).await.unwrap();
-        assert!(
-            events.iter().any(|event| event.data["error"].is_object()),
-            "{body}"
-        );
+        let error_position = events
+            .iter()
+            .position(|event| event.data["error"].is_object())
+            .unwrap_or_else(|| panic!("Missing changed-ID error: {body}"));
+        let named_position = events
+            .iter()
+            .position(|event| {
+                event.data["choices"][0]["delta"]["tool_calls"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|call| call["id"] == "call-1")
+            })
+            .unwrap_or_else(|| panic!("Missing approved tool-call ID: {body}"));
+        assert!(named_position < error_position, "{body}");
         assert!(
             events.iter().all(|event| {
                 event.event != "tool_call_dispatch"
