@@ -13,7 +13,7 @@ use super::*;
 /// the rows were built from. Load inputs and the ranks past the host's reject
 /// thresholds depend on the actor's earlier bookings. The caller fills the loads from
 /// its own projection, `load`; at selection the actor fills again those of the ranks it
-/// wrote since, or all of them, and drops the rows of workers whose every rank is full.
+/// wrote since, or all of them, and drops the row of each full rank.
 /// Full ranks require fresh rows only when exclusive affinity or fetch sources can
 /// change preparation's eligibility.
 ///

@@ -920,16 +920,11 @@ fn select_with_policy<C: WorkerConfigLike>(
             rows
         })
     });
-    // The rows were built before the actor's projection: a worker whose every rank is now
-    // past the reject thresholds leaves, the rest keep their order, and the policy recounts
-    // the best eligible cached prefix from the rows it adopts.
+    // Rows predate the actor's projection: drop each rank now past the reject thresholds,
+    // even if its worker has room. The policy recounts the cached prefix from rows it adopts.
     let prepared = prepared.map(|mut rows| {
         if source.eligibility.skips_full_workers() {
-            rows.retain(|row| {
-                !source
-                    .eligibility
-                    .is_worker_full(row.worker.worker_id, u32::from(row.dp_size))
-            });
+            rows.retain(|row| !source.eligibility.is_rank_full(row.worker));
         }
         rows
     });
