@@ -50,6 +50,7 @@ from dynamo.llm.exceptions import (
 )
 from dynamo.vllm.errors import vllm_client_error_to_public_error
 
+from .gc_policy import note_chat_request
 from .prepost import (
     StreamingPostProcessor,
     _glm_prompt_reasoning_open,
@@ -981,6 +982,7 @@ class VllmProcessor:
         Run a single request through the engine. Does pre and post processing on this machine, delegates
         model inference to a backend using the router.
         """
+        note_chat_request()
         try:
             with _nvtx.annotate("mm_frontend:generator", color="blue"):
                 async for item in self._generator_inner(request, context=context):
