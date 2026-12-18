@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use dynamo_kv_events::event::RouterEvent;
-use dynamo_router_protocol::worker::{DpRank, WorkerId};
+use dynamo_router_protocol::worker::{DpRank, WorkerId, WorkerWithDpRank};
 use std::future::Future;
 
 use crate::indexer::Indexer;
@@ -43,6 +43,22 @@ pub trait RecoveryTarget: Send + Sync + 'static {
         reason: RecoveryResetReason,
     ) -> impl Future<Output = anyhow::Result<()>> + Send;
 
+    /// Predeclare advertised layouts before these sources can publish attention events.
+    fn declare_recurrent_ranks(&self, _workers: &[WorkerWithDpRank]) {}
+
+    /// Allow a source to announce its layout with a checkpoint event.
+    fn allow_recurrent_stores(&self, _worker: WorkerWithDpRank) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Unlist layouts after their sources are stopped and attention resets have completed.
+    fn retire_recurrent_ranks(
+        &self,
+        _workers: &[WorkerWithDpRank],
+    ) -> impl Future<Output = ()> + Send {
+        async {}
+    }
+
     /// Mark a source's initial recovery attempt complete when it did not install a tree dump.
     /// Targets that batch cold-start replacements use this to close the initial recovery wave.
     fn complete_initial_recovery(
@@ -66,6 +82,22 @@ impl IndexerRecoveryTarget {
 }
 
 impl RecoveryTarget for IndexerRecoveryTarget {
+    fn declare_recurrent_ranks(&self, workers: &[WorkerWithDpRank]) {
+        self.indexer.declare_recurrent_layouts(workers);
+    }
+
+    fn allow_recurrent_stores(&self, worker: WorkerWithDpRank) -> anyhow::Result<()> {
+        self.indexer
+            .allow_recurrent_stores(worker)
+            .map_err(Into::into)
+    }
+
+    async fn retire_recurrent_ranks(&self, workers: &[WorkerWithDpRank]) {
+        if let Err(error) = self.indexer.retire_local_recurrent_layouts(workers).await {
+            tracing::error!(%error, "Failed to retire departed recurrent layouts");
+        }
+    }
+
     async fn admit_event(
         &self,
         _publisher_id: PublisherId,
