@@ -1998,12 +1998,21 @@ async fn decode_progress_collection_follows_picker_declaration() {
             _request: &WorkerSelectionRequest<'_>,
             input: WorkerInputView<'_>,
         ) -> Result<usize, WorkerSelectionPolicyError> {
-            *self.seen.lock().unwrap() = input.decode_progress(0).map(|progress| {
+            let complete = input.decode_progress(0).map(|progress| {
                 (
                     progress.observed_requests(),
                     progress.remaining_token_budget(),
                 )
             });
+            let partial = input.partial_decode_progress(0).map(|progress| {
+                assert_eq!(progress.unknown_requests(), 0);
+                (
+                    progress.observed_requests(),
+                    progress.observed_remaining_token_budget(),
+                )
+            });
+            assert_eq!(partial, complete);
+            *self.seen.lock().unwrap() = complete;
             Ok(0)
         }
     }
@@ -2363,7 +2372,7 @@ async fn router_with_config_classifier_and_policy(
         None,
         "decode",
         None,
-        false,
+        0,
         None,
         None,
     )
@@ -2737,7 +2746,7 @@ async fn router_with_recorded_dispatch_affinity_and_classifier(
         None,
         "decode",
         None,
-        false,
+        0,
         None,
         None,
     )
@@ -3300,7 +3309,7 @@ impl DispatchGate for PausingGate {
             self.checked.notify_one();
             DispatchDecision::Hold { until: None }
         } else {
-            DispatchDecision::Go { target: None }
+            DispatchDecision::go(None)
         }
     }
 
@@ -3406,7 +3415,7 @@ async fn runtime_lora_rechecks_worker_metadata_after_queued_selection() {
             None,
             "decode",
             None,
-            false,
+            0,
             None,
             Some(filter),
         ),
@@ -4798,7 +4807,7 @@ async fn two_worker_migration_harness(
         None,
         "decode",
         None,
-        false,
+        0,
         None,
         None,
         load_context.scheduler_load_sender(),
@@ -6810,4 +6819,84 @@ worker_selection:
         &[WorkerType::Prefill, WorkerType::Decode, WorkerType::Encode],
     )
     .unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn classifier_token_inputs_capture_prompt_and_primary_choice_output() {
+    use dynamo_admission::{RequestInputs, RequestProgress};
+
+    struct TokenCaptureClassifier {
+        expected_prompt: Vec<u32>,
+        progress: Arc<std::sync::Mutex<Option<RequestProgress>>>,
+    }
+
+    impl RequestClassifier for TokenCaptureClassifier {
+        fn required_request_inputs(&self) -> RequestInputs {
+            RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS
+        }
+
+        fn classify(
+            &mut self,
+            request: ClassifyRequest,
+            _workers: WorkerCandidates<'_>,
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+            assert_eq!(
+                request.progress().prompt_tokens(),
+                Some(self.expected_prompt.as_slice()),
+                "prompt tokens must be available during classify()"
+            );
+            *self.progress.lock().unwrap() = Some(request.progress().clone());
+            Ok(request)
+        }
+    }
+
+    let retained = Arc::new(std::sync::Mutex::new(None));
+    let (host, runtime) = Box::pin(router_with_classifier(
+        TokenCaptureClassifier {
+            expected_prompt: vec![10, 20, 30],
+            progress: Arc::clone(&retained),
+        },
+        None,
+    ))
+    .await;
+
+    let mut content = request();
+    content.token_ids = Arc::new(vec![10, 20, 30]);
+    let ctx = Context::new(content);
+
+    let (mut selected, _) = host
+        .select_with_affinity(&ctx, RequestPhase::Decode, false, &CleanupBudget::default())
+        .await
+        .unwrap();
+    let mut guard = track_selection(
+        &host,
+        &ctx,
+        &mut selected,
+        RequestPhase::Decode,
+        &CleanupBudget::default(),
+    )
+    .await
+    .unwrap();
+    guard.on_dispatched();
+
+    for (index, token_ids) in [(None, vec![4]), (Some(1), vec![90]), (Some(0), vec![5, 6])] {
+        guard
+            .on_item(&Annotated::from_data(LLMEngineOutput {
+                index,
+                token_ids,
+                ..Default::default()
+            }))
+            .await;
+    }
+    guard.complete().await;
+
+    let progress = retained
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("classifier must have retained RequestProgress");
+    assert_eq!(progress.prompt_tokens(), Some(&[10, 20, 30][..]));
+    assert_eq!(progress.output_tokens(), vec![4, 5, 6]);
+    runtime.shutdown();
 }

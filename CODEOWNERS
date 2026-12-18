@@ -199,16 +199,19 @@
 # === runtime  (@ai-dynamo/dynamo-runtime-codeowners) ===
 /tests/                                                                                                 @ai-dynamo/dynamo-runtime-codeowners
 /lib/error/                                                                                             @ai-dynamo/dynamo-runtime-codeowners
+/lib/planes/                                                                                            @ai-dynamo/dynamo-runtime-codeowners
 /lib/truthy/                                                                                            @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/                                                                                           @ai-dynamo/dynamo-runtime-codeowners
 /tests/basic/                                                                                           @ai-dynamo/dynamo-runtime-codeowners
 /tests/serve/                                                                                           @ai-dynamo/dynamo-runtime-codeowners
 /tests/utils/                                                                                           @ai-dynamo/dynamo-runtime-codeowners
 /lib/bindings/                                                                                          @ai-dynamo/dynamo-runtime-codeowners
+/lib/pipeline/                                                                                          @ai-dynamo/dynamo-runtime-codeowners
 /tests/parity/                                                                                          @ai-dynamo/dynamo-runtime-codeowners
 /lib/env-names/                                                                                         @ai-dynamo/dynamo-runtime-codeowners
 /lib/telemetry/                                                                                         @ai-dynamo/dynamo-runtime-codeowners
 /lib/model-card/                                                                                        @ai-dynamo/dynamo-runtime-codeowners
+/lib/transports/                                                                                        @ai-dynamo/dynamo-runtime-codeowners
 /tests/CLAUDE.md                                                                                        @ai-dynamo/dynamo-runtime-codeowners
 /tests/README.md                                                                                        @ai-dynamo/dynamo-runtime-codeowners
 /examples/common/                                                                                       @ai-dynamo/dynamo-runtime-codeowners
@@ -220,6 +223,7 @@
 /tests/hf_cache.py                                                                                      @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/tests/                                                                                     @ai-dynamo/dynamo-runtime-codeowners
 /lib/sidecar/common/                                                                                    @ai-dynamo/dynamo-runtime-codeowners
+/lib/sidecar/tilert/                                                                                    @ai-dynamo/dynamo-runtime-codeowners
 /tests/dependencies/                                                                                    @ai-dynamo/dynamo-runtime-codeowners
 /tests/serve/launch/                                                                                    @ai-dynamo/dynamo-runtime-codeowners
 /tests/serve/trtllm/                                                                                    @ai-dynamo/dynamo-runtime-codeowners
@@ -234,7 +238,6 @@
 /lib/runtime/src/utils/                                                                                 @ai-dynamo/dynamo-runtime-codeowners
 /lib/frontend/discovery/                                                                                @ai-dynamo/dynamo-runtime-codeowners
 /lib/frontend/llm/tests/                                                                                @ai-dynamo/dynamo-runtime-codeowners
-/lib/runtime/src/config/                                                                                @ai-dynamo/dynamo-runtime-codeowners
 /lib/telemetry/src/perf/                                                                                @ai-dynamo/dynamo-runtime-codeowners
 /examples/custom_backend/                                                                               @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/src/compute/                                                                               @ai-dynamo/dynamo-runtime-codeowners
@@ -539,6 +542,7 @@ requirements.txt                                                                
 /lib/router/state-sync/src/indexer/                                                                     @ai-dynamo/dynamo-router-codeowners
 /lib/router/state-sync/src/metrics/                                                                     @ai-dynamo/dynamo-router-codeowners
 /lib/bindings/python/rust/parsers.rs                                                                    @ai-dynamo/dynamo-frontend-codeowners
+/lib/planes/src/transport_metrics.rs                                                                    @ai-dynamo/dynamo-observability-codeowners
 /lib/router/host/src/lora_routing.rs                                                                    @ai-dynamo/dynamo-frontend-codeowners
 /lib/router/state-sync/src/sequence/                                                                    @ai-dynamo/dynamo-router-codeowners
 /tests/fault_tolerance/cancellation/                                                                    @ai-dynamo/dynamo-fault-tolerance-codeowners
@@ -609,7 +613,6 @@ requirements.txt                                                                
 /Cargo.toml                                                                                             @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-runtime-codeowners
 /agent-docs/                                                                                            @ai-dynamo/dynamo-process-codeowners @ai-dynamo/dynamo-agents-codeowners
 /.lycheeignore                                                                                          @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-docs-codeowners
-/tests/deploy/                                                                                          @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-operator-codeowners
 /deploy/**/*lpx*                                                                                        @ai-dynamo/dynamo-operator-codeowners
 /lib/sidecar/lpx/                                                                                       @ai-dynamo/dynamo-lpx-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /lib/backends/lpx/                                                                                      @ai-dynamo/dynamo-lpx-codeowners @ai-dynamo/dynamo-sidecar-codeowners
@@ -623,6 +626,7 @@ requirements.txt                                                                
 /lib/mocker/servers/                                                                                    @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /lib/sidecar/common/                                                                                    @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /lib/sidecar/sglang/                                                                                    @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-sidecar-codeowners
+/lib/sidecar/tilert/                                                                                    @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /lib/sidecar/triton/                                                                                    @ai-dynamo/dynamo-backend-triton-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /lib/sidecar/trtllm/                                                                                    @ai-dynamo/dynamo-backend-trtllm-codeowners @ai-dynamo/dynamo-sidecar-codeowners
 /tests/serve/trtllm/                                                                                    @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-backend-trtllm-codeowners
@@ -674,6 +678,7 @@ requirements.txt                                                                
 /lib/http-server/src/scrape.rs                                                                          @ai-dynamo/dynamo-frontend-codeowners @ai-dynamo/dynamo-observability-codeowners
 /lib/router/host/src/README.md                                                                          @ai-dynamo/dynamo-router-codeowners @ai-dynamo/dynamo-epp-codeowners
 /tests/serve/test_vllm_omni.py                                                                          @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-backend-vllm-codeowners
+/tests/deploy/vcluster_utils.py                                                                         @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-operator-codeowners
 /tests/test_kustomize_matrix.py                                                                         @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-ops-codeowners
 /.github/workflows/fern-docs.yml                                                                        @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-docs-codeowners
 /examples/deployments/**/vllm/**                                                                        @ai-dynamo/dynamo-operator-codeowners @ai-dynamo/dynamo-backend-vllm-codeowners
@@ -719,7 +724,8 @@ requirements.txt                                                                
 /lib/router/kv-hashing/src/multimodal/                                                                  @ai-dynamo/dynamo-router-codeowners @ai-dynamo/dynamo-multimodal-codeowners @ai-dynamo/dynamo-kv-memory-codeowners
 /lib/router/plugins/builtin/src/lib.rs                                                                  @ai-dynamo/dynamo-router-codeowners @ai-dynamo/dynamo-epp-codeowners
 /recipes/**/tokenspeed/**/*Dockerfile*                                                                  @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-tokenspeed-codeowners @ai-dynamo/dynamo-ops-codeowners
-/tests/deploy/test_dynamocheckpoint.py                                                                  @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-operator-codeowners @ai-dynamo/dynamo-gms-codeowners
+/tests/deploy/test_dynamocheckpoint.py                                                                  @ai-dynamo/dynamo-operator-codeowners @ai-dynamo/dynamo-gms-codeowners
+/tests/deploy/test_vcluster_kubectl.py                                                                  @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-operator-codeowners
 /components/src/dynamo/vllm/snapshot.py                                                                 @ai-dynamo/dynamo-backend-vllm-codeowners @ai-dynamo/dynamo-gms-codeowners
 /components/src/dynamo/vllm/tests/omni/                                                                 @ai-dynamo/dynamo-backend-vllm-codeowners @ai-dynamo/dynamo-multimodal-codeowners
 /container/deps/requirements.sglang.txt                                                                 @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-backend-sglang-codeowners

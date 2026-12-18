@@ -350,6 +350,18 @@ fn internal_error_type() -> String {
         .to_string()
 }
 
+/// `error_type` for a genuine 404 (unknown model, unmatched or disabled route)
+/// that is not a load-shed rejection. Same reasoning as `unavailable_error_type`:
+/// `map_error_code_to_error_type` checks `code == overload_status_code()`
+/// first, and an operator can configure `DYN_HTTP_OVERLOAD_STATUS_CODE=404`,
+/// which would otherwise relabel every one of these 404s as "Overloaded".
+fn not_found_error_type() -> String {
+    StatusCode::NOT_FOUND
+        .canonical_reason()
+        .expect("404 is IANA-registered")
+        .to_string()
+}
+
 /// Classify an untyped error response for legacy request metrics by status code.
 fn classify_error_for_metrics(code: StatusCode) -> ErrorType {
     // Same reason as `map_error_code_to_error_type`: the configured overload
@@ -638,7 +650,7 @@ impl ErrorMessage {
     pub fn model_not_found() -> ErrorResponse {
         let code = StatusCode::NOT_FOUND;
         record_local_failure(ErrorClass::NotFound);
-        let error_type = map_error_code_to_error_type(code);
+        let error_type = not_found_error_type();
         (
             code,
             Json(ErrorMessage {
@@ -647,7 +659,7 @@ impl ErrorMessage {
                 code: code.as_u16(),
                 details: None,
                 context_length: None,
-                metric_error_type: None,
+                metric_error_type: Some(ErrorType::NotFound),
             }),
         )
     }
@@ -1290,7 +1302,7 @@ pub(super) fn context_from_headers<T: Send + Sync + 'static>(
     request_id: String,
     headers: &HeaderMap,
 ) -> Result<Context<T>, ErrorResponse> {
-    context_from_headers_with_input_trigger(request, request_id, headers, |_| None)
+    context_from_headers_with_input_trigger(request, request_id, headers, |_| InputTrigger::Other)
 }
 
 fn context_from_headers_with_input_trigger<T, F>(
@@ -1301,7 +1313,7 @@ fn context_from_headers_with_input_trigger<T, F>(
 ) -> Result<Context<T>, ErrorResponse>
 where
     T: Send + Sync + 'static,
-    F: FnOnce(&T) -> Option<InputTrigger>,
+    F: FnOnce(&T) -> InputTrigger,
 {
     let agent_context = agent_context_from_headers(headers);
     context_from_headers_with_agent_context(
@@ -1322,7 +1334,7 @@ fn context_from_headers_with_agent_context<T, F>(
 ) -> Result<Context<T>, ErrorResponse>
 where
     T: Send + Sync + 'static,
-    F: FnOnce(&T) -> Option<InputTrigger>,
+    F: FnOnce(&T) -> InputTrigger,
 {
     let metadata = extract_metadata_from_http(headers)
         .map_err(|err| ErrorMessage::request_headers_too_large(&err.to_string()))?;
@@ -1333,7 +1345,7 @@ where
             SESSION_AFFINITY_CONTEXT_KEY,
             SessionAffinityId::new(agent_context.session_id.as_str()),
         );
-        agent_context.input_trigger = classify_input_trigger(request.content());
+        agent_context.input_trigger = Some(classify_input_trigger(request.content()));
         request.insert(AGENT_CONTEXT_CONTEXT_KEY, agent_context);
     }
     Ok(request)
@@ -1367,7 +1379,9 @@ pub(super) fn preprocessed_context_from_headers(
 > {
     let agent_context = agent_context_from_headers(headers);
     request.agent_context = agent_context.clone();
-    context_from_headers_with_agent_context(request, request_id, headers, agent_context, |_| None)
+    context_from_headers_with_agent_context(request, request_id, headers, agent_context, |_| {
+        InputTrigger::Other
+    })
 }
 
 fn copy_context_metadata<T: Send + Sync + 'static, U: Send + Sync + 'static>(
@@ -1547,6 +1561,9 @@ async fn handler_completions(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateCompletionRequest = parse_json_request("completions", &body)?;
+    // The handler stays alive until its response is ready, which for a unary request is the
+    // whole generation. Release the raw body now so inline media is not pinned for that long.
+    drop(body);
     if *FORCE_INCLUDE_USAGE && request.inner.stream.unwrap_or(false) {
         delta_common::force_include_usage(&mut request.inner.stream_options);
     }
@@ -1607,7 +1624,7 @@ async fn handler_completions(
     };
     let mut request =
         context_from_headers_with_input_trigger(request, request_id, &headers, |request| {
-            Some(classify_completion_request(request))
+            classify_completion_request(request)
         })?;
     if let Some(runtime_lora) = runtime_lora {
         request.insert(RUNTIME_LORA_CONTEXT_KEY, runtime_lora);
@@ -2309,6 +2326,8 @@ async fn embeddings(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateEmbeddingRequest = parse_json_request("embeddings", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service or model is not ready
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.inner.model)?;
@@ -2463,6 +2482,8 @@ async fn classify(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateClassifyRequest = parse_json_request("classify", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service or model is not ready
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.model)?;
@@ -2819,6 +2840,8 @@ async fn pooling(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreatePoolingRequest = parse_json_request("pooling", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service or model is not ready
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.model)?;
@@ -3015,6 +3038,9 @@ async fn handler_chat_completions(
             return Err(error);
         }
     };
+    // The handler stays alive until its response is ready, which for a unary request is the
+    // whole generation. Release the raw body now so inline media is not pinned for that long.
+    drop(body);
     if *FORCE_INCLUDE_USAGE && request.inner.stream.unwrap_or(false) {
         delta_common::force_include_usage(&mut request.inner.stream_options);
     }
@@ -3093,7 +3119,7 @@ async fn handler_chat_completions(
     };
     let mut request =
         match context_from_headers_with_input_trigger(request, request_id, &headers, |request| {
-            Some(classify_chat_request(request))
+            classify_chat_request(request)
         }) {
             Ok(request) => request,
             Err(error) => {
@@ -3347,14 +3373,14 @@ fn unsupported_media_type_error() -> ErrorResponse {
 /// Returns the standard error response for a request body that exceeds the
 /// configured size limit.
 pub(super) fn payload_too_large_error() -> ErrorResponse {
+    let (limit, setting) = dynamo_runtime::config::env_config::http_body_limit_with_setting();
     ErrorMessage::from_http_error(
         ErrorClass::PayloadTooLarge,
         HttpError {
             code: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
             message: format!(
-                "Request body exceeds the limit of {} MB set by {}",
-                get_body_limit() / (1024 * 1024),
-                env_llm::DYN_HTTP_BODY_LIMIT_MB
+                "Request body exceeds the limit of {} MB set by {setting}",
+                limit / (1024 * 1024),
             ),
         },
     )
@@ -4151,6 +4177,7 @@ fn is_empty_completion_stream_response(resp: &NvCreateCompletionResponse) -> boo
                 index: _,
                 logprobs,
                 finish_reason,
+                ..
             } = c;
             text.is_empty() && finish_reason.is_none() && logprobs.is_none()
         })
@@ -5418,10 +5445,13 @@ fn responses_context_from_headers(
         session_affinity_header_value(headers).or(body_affinity)
     };
     let agent = session_id.map(|session_id| {
-        AgentContext::from(agent_context_header_values_for_session(headers, session_id))
+        AgentContext::from_header_values(
+            agent_context_header_values_for_session(headers, session_id),
+            InputTrigger::Other,
+        )
     });
     context_from_headers_with_agent_context(request, request_id, headers, agent, |request| {
-        Some(classify_response_request(request))
+        classify_response_request(request)
     })
 }
 
@@ -5448,6 +5478,9 @@ async fn handler_responses(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let (body_value, tool_indices) = normalize_responses_input("responses", &body)?;
+    // The handler stays alive until its response is ready, which for a unary request is the
+    // whole generation. Release the raw body now so inline media is not pinned for that long.
+    drop(body);
     let body_affinity =
         dynamo_frontend_protocols::openai::responses::request_compat::body_affinity(&body_value)
             .map(str::to_owned);
@@ -5607,12 +5640,23 @@ async fn responses(
         return Err(err_response);
     }
 
-    if let Err(err_response) = reject_media(media_refusal_for_content_type(&state, || {
+    let auto_truncation_requested = matches!(
+        request.inner.truncation,
+        Some(dynamo_protocols::types::responses::Truncation::Auto)
+    );
+    let media_content_type = if auto_truncation_requested || state.media_rejection().enabled() {
         responses_media_content_type(&request)
+    } else {
+        None
+    };
+    if let Err(err_response) = reject_media(media_refusal_for_content_type(&state, || {
+        media_content_type
     })) {
         inflight_guard.mark_error(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
+    // Image omission and conversion can turn multimodal input into text.
+    let auto_truncate = auto_truncation_requested && media_content_type.is_none();
     let engine_selection = state.manager().get_chat_completions_selection(&model);
     if let Ok((canonical, _)) = &engine_selection {
         request.inner.model = Some(canonical.clone());
@@ -5754,6 +5798,12 @@ async fn responses(
         parsing_options.responses_preserve_bare_tool_spelling();
 
     let mut request = context.map(|mut _req| chat_request);
+    if auto_truncate {
+        request.insert(
+            dynamo_preprocessor::responses_truncation::RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY,
+            true,
+        );
+    }
     if response_params.max_output_tokens.is_none() {
         request.insert(PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, true);
     }
@@ -6132,22 +6182,39 @@ pub(crate) fn check_ready(state: &Arc<service_v2::State>) -> Result<(), ErrorRes
     Ok(())
 }
 
-/// Returns an OpenAI-compatible JSON `404` error response for an
-/// unmatched route.
-pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> ErrorResponse {
+/// Builds an OpenAI-compatible JSON `404` error response and records the
+/// not-found failure.
+fn not_found_response(message: String) -> ErrorResponse {
     let code = StatusCode::NOT_FOUND;
     record_local_failure(ErrorClass::NotFound);
     (
         code,
         Json(ErrorMessage {
-            message: format!("Route not found: {} {}", method, uri.path()),
-            error_type: map_error_code_to_error_type(code),
+            message,
+            error_type: not_found_error_type(),
             code: code.as_u16(),
             details: None,
             context_length: None,
             metric_error_type: None,
         }),
     )
+}
+
+/// Returns an OpenAI-compatible JSON `404` error response for an
+/// unmatched route.
+pub(crate) fn unmatched_route_response(method: &Method, uri: &Uri) -> ErrorResponse {
+    not_found_response(format!("Route not found: {} {}", method, uri.path()))
+}
+
+/// Returns an OpenAI-compatible JSON `404` error response for a mounted
+/// inference route whose endpoint type is switched off.
+pub(crate) fn disabled_endpoint_response(uri: &Uri) -> ErrorResponse {
+    not_found_response(format!(
+        "The `{}` endpoint is disabled on this frontend. \
+         If no registered model serves it, \
+         its workers may be stopped or still starting.",
+        uri.path()
+    ))
 }
 
 /// Canonical, customer-facing message for "model is registered but not yet
@@ -6637,6 +6704,8 @@ async fn images(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateImageRequest = parse_json_request("images", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     super::image_edits::prepare(&mut request)?;
     images_with_request(state, headers, request).await
 }
@@ -6823,6 +6892,8 @@ async fn videos(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateVideoRequest = parse_json_request("videos", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service or model is not ready
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.model)?;
@@ -6961,6 +7032,8 @@ async fn video_stream(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateVideoRequest = parse_json_request("video stream", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     check_ready(&state)?;
     check_model_serving_ready(&state, &request.model)?;
 
@@ -7108,24 +7181,28 @@ async fn video_stream(
 /// Create an Axum [`Router`] for the OpenAI API Videos endpoint
 /// If no path is provided, the default path is `/v1/videos`
 ///
-/// Two routes are registered:
-/// - `POST /v1/videos`        — non-streaming, returns a single JSON response
+/// - `POST /v1/videos`        — Identical to `/v1/videos/sync` currently, may move to async behavior in the future.
+/// - `POST /v1/videos/sync`   — Generates video in the same request. Returns a single JSON
+///   response by default, or streams Server-Sent Events (SSE) with `"stream": true`.
 /// - `POST /v1/videos/stream` — MJPEG streaming via `multipart/x-mixed-replace`
 pub fn videos_router(
     state: Arc<service_v2::State>,
     path: Option<String>,
 ) -> (Vec<RouteDoc>, Router) {
     let path = path.unwrap_or("/v1/videos".to_string());
+    let sync_path = format!("{path}/sync");
     let stream_path = format!("{}/stream", path);
     let doc = RouteDoc::new(axum::http::Method::POST, &path);
+    let sync_doc = RouteDoc::new(axum::http::Method::POST, &sync_path);
     let stream_doc = RouteDoc::new(axum::http::Method::POST, &stream_path);
     let router = Router::new()
         .route(&path, post(videos))
+        .route(&sync_path, post(videos))
         .route(&stream_path, post(video_stream))
         .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
         .with_state(state);
-    (vec![doc, stream_doc], router)
+    (vec![doc, sync_doc, stream_doc], router)
 }
 
 fn audio_content_type(format: &str) -> &'static str {
@@ -7163,6 +7240,8 @@ async fn handler_audio_speech(
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
     let mut request: NvCreateAudioSpeechRequest = parse_json_request("audio speech", &body)?;
+    // As in handler_completions: release the raw body before the response is awaited.
+    drop(body);
     // return a 503 if the service is not ready
     // (per-model readiness check is deferred until after we resolve the
     // Option<String> model field; see below)
@@ -7178,15 +7257,6 @@ async fn handler_audio_speech(
         )
         && request.speed == 1.0;
     let request_id = get_or_create_request_id(&headers);
-    if streams_audio_chunks {
-        // Advertise that this frontend can concatenate incremental worker
-        // responses. Older frontends omit the signal, so new workers aggregate.
-        // TODO(v1.7): Remove when v1.4 falls outside the N-2 window.
-        request
-            .nvext
-            .get_or_insert_default()
-            .frontend_accepts_audio_chunks = Some(true);
-    }
     request.nest_passthrough();
     let mut request = context_from_headers(request, request_id, &headers)?;
 
@@ -8395,6 +8465,8 @@ mod tests {
             .get::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY)
             .expect("context agent_context");
         assert_eq!(in_context.session_id, on_request.session_id);
+        assert_eq!(on_request.input_trigger, Some(InputTrigger::Other));
+        assert_eq!(in_context.input_trigger, on_request.input_trigger);
         assert!(
             Arc::ptr_eq(&in_context.agent_headers, &on_request.agent_headers),
             "headers are parsed once and the captured map is shared"
@@ -8418,7 +8490,7 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let classify = |_: &()| {
             calls.set(calls.get() + 1);
-            Some(InputTrigger::Other)
+            InputTrigger::ToolResult
         };
 
         context_from_headers_with_input_trigger(
@@ -8442,6 +8514,16 @@ mod tests {
         assert_eq!(calls.get(), 1);
         assert_eq!(
             source
+                .get::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY)
+                .unwrap()
+                .input_trigger,
+            Some(InputTrigger::ToolResult)
+        );
+
+        // Routes without a classifier still send a trigger.
+        let unclassified = context_from_headers((), "request-3".to_string(), &headers).unwrap();
+        assert_eq!(
+            unclassified
                 .get::<AgentContext>(AGENT_CONTEXT_CONTEXT_KEY)
                 .unwrap()
                 .input_trigger,
@@ -10222,6 +10304,21 @@ mod tests {
                     .contains("secret")
             );
         }
+    }
+
+    #[test]
+    fn tcp_message_size_error_returns_413_with_public_message() {
+        use dynamo_runtime::pipeline::network::egress::tcp_client::{
+            MAX_MESSAGE_SIZE_USER_MESSAGE, max_message_size_error,
+        };
+
+        let err = max_message_size_error(std::io::Error::other("7315 bytes (max: 4096 bytes)"));
+        let response = ErrorMessage::from_anyhow(err.into(), BACKUP_ERROR_MESSAGE);
+
+        assert_eq!(response.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(response.1.code, StatusCode::PAYLOAD_TOO_LARGE.as_u16());
+        assert_eq!(response.1.message, MAX_MESSAGE_SIZE_USER_MESSAGE);
+        assert!(!response.1.message.contains("7315"));
     }
 
     #[test]
@@ -12386,6 +12483,39 @@ mod tests {
         assert!(!response.1.message.contains("private"));
     }
 
+    #[test]
+    fn not_found_routes_are_not_overload_when_status_collides() {
+        const CHILD: &str = "DYNAMO_TEST_NOT_FOUND_404_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "http::service::openai::tests::not_found_routes_are_not_overload_when_status_collides", "--nocapture"])
+                .env(CHILD, "1")
+                .env("DYN_HTTP_OVERLOAD_STATUS_CODE", "404")
+                .output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        assert_eq!(overload_status_code().as_u16(), 404);
+        let unknown_model = ErrorMessage::model_not_found();
+        assert_eq!(unknown_model.1.error_type, "Not Found");
+        assert_eq!(
+            extract_error_type_from_response(&unknown_model),
+            ErrorType::NotFound
+        );
+        let unmatched =
+            unmatched_route_response(&Method::GET, &Uri::from_static("/v1/nonexistent"));
+        assert_eq!(unmatched.1.error_type, "Not Found");
+        let disabled = disabled_endpoint_response(&Uri::from_static("/v1/chat/completions"));
+        assert_eq!(disabled.1.error_type, "Not Found");
+    }
+
     #[tokio::test]
     async fn test_check_for_backend_error_replays_leading_annotation_frames() {
         use dynamo_discovery::types::openai::chat_completions::NvCreateChatCompletionStreamResponse;
@@ -13307,6 +13437,7 @@ mod tests {
     ) -> ChatChoiceStream {
         #[allow(deprecated)]
         ChatChoiceStream {
+            token_ids: None,
             index,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13360,6 +13491,7 @@ mod tests {
     ) -> ChatChoiceStream {
         #[allow(deprecated)]
         ChatChoiceStream {
+            token_ids: None,
             index,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13483,6 +13615,7 @@ mod tests {
         };
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13556,6 +13689,7 @@ mod tests {
         };
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -13593,6 +13727,7 @@ mod tests {
         };
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: None,
@@ -14384,6 +14519,7 @@ mod tests {
         use dynamo_protocols::types::ChatCompletionMessageContent;
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 content: content.map(|s| ChatCompletionMessageContent::Text(s.to_string())),
@@ -14841,6 +14977,8 @@ mod tests {
         usage: Option<dynamo_protocols::types::CompletionUsage>,
     ) -> NvCreateCompletionResponse {
         let choice = Choice {
+            prompt_token_ids: None,
+            token_ids: None,
             text: text.to_string(),
             index: 0,
             logprobs: None,
