@@ -292,6 +292,7 @@ async fn limit_zstd_request_body(
 
 /// HTTP service shared state
 pub struct State {
+    pub(super) models_are_discovered: bool,
     metrics: Arc<Metrics>,
     manager: Arc<ModelManager>,
     discovery_client: Arc<dyn Discovery>,
@@ -363,6 +364,7 @@ fn bounded_systemone_limit(env_name: &'static str, default: usize, maximum: usiz
 
 /// Typed config needed only to construct HTTP shared state.
 struct StateConfig {
+    models_are_discovered: bool,
     runtime_lora_config: RuntimeLoraConfig,
     frontend_api_config: FrontendApiConfig,
     responses_api_enabled: bool,
@@ -613,6 +615,7 @@ impl State {
             MAX_SYSTEMONE_INFLIGHT_BRANCHES,
         );
         Self {
+            models_are_discovered: config.models_are_discovered,
             manager: frontend.catalog().clone(),
             metrics: frontend.request_metrics().clone(),
             discovery_client: frontend.discovery().clone(),
@@ -1455,9 +1458,11 @@ impl HttpServiceConfigBuilder {
         frontend: Arc<FrontendHandle>,
         tls: Option<TlsAcceptor>,
         system_routes: SystemRoutes,
+        models_are_discovered: bool,
     ) -> Result<HostedHttpService, anyhow::Error> {
         let config: HttpServiceConfig = self.build_internal()?;
-        let built = Self::build_transport(&config, &frontend, system_routes)?;
+        let built =
+            Self::build_transport(&config, &frontend, system_routes, models_are_discovered)?;
         Ok(HostedHttpService {
             state: built.state,
             router: built.router,
@@ -1482,7 +1487,7 @@ impl HttpServiceConfigBuilder {
         })?;
         let frontend = core.handle().clone();
         let system_routes = frontend.build_system_routes(&config.frontend_route_extensions)?;
-        let mut built = Self::build_transport(&config, &frontend, system_routes)?;
+        let mut built = Self::build_transport(&config, &frontend, system_routes, false)?;
 
         // Admin routes are served on their own listener, so they are documented after the
         // inference port's `/openapi.json` is built: `route_docs()` lists them, that spec does not.
@@ -1551,6 +1556,7 @@ impl HttpServiceConfigBuilder {
         config: &HttpServiceConfig,
         frontend: &FrontendHandle,
         embedded_system: SystemRoutes,
+        models_are_discovered: bool,
     ) -> Result<BuiltHttpTransport, anyhow::Error> {
         super::image_edits::validate_config()?;
         LazyLock::force(&DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION);
@@ -1568,6 +1574,7 @@ impl HttpServiceConfigBuilder {
         let state = Arc::new(State::from_frontend(
             frontend,
             StateConfig {
+                models_are_discovered,
                 runtime_lora_config,
                 frontend_api_config,
                 responses_api_enabled: config.enable_responses_endpoints,
@@ -2425,6 +2432,7 @@ mod tests {
                 let state = Arc::new(State::from_frontend(
                     core.handle(),
                     StateConfig {
+                        models_are_discovered: false,
                         runtime_lora_config: RuntimeLoraConfig { enabled: true },
                         frontend_api_config: FrontendApiConfig::default(),
                         anthropic_api_enabled: false,
@@ -4541,6 +4549,44 @@ mod tests {
             )
             .await;
         }
+    }
+
+    #[tokio::test]
+    async fn realtime_withdrawal_rejects_upgrades_before_the_route_is_disabled() {
+        let core = FrontendCore::new(FrontendCoreConfig::default()).unwrap();
+        let routes = core.handle().build_system_routes(&[]).unwrap();
+        let service = HttpService::builder()
+            .build_hosted(core.handle().clone(), None, routes, true)
+            .unwrap();
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("asr");
+        card.model_type = ModelType::Realtime;
+        card.enable_frame_input();
+        let mut workers = dynamo_discovery::WorkerSet::new("ns".into(), "worker".into(), card);
+        workers.set_action_engine(Arc::new(ReadinessOnlyEngine));
+        assert!(core.catalog().add_worker_set("asr", "ns", workers));
+        service
+            .sync_model_endpoints(&mut ModelType::empty())
+            .unwrap();
+        // Keep the gate open until the host processes the removal notification.
+        core.catalog().remove_worker_set("asr", "ns").unwrap();
+        assert!(service.state.flags.get(&EndpointType::Realtime));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://{}/v1/realtime?model=asr",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(axum::serve(listener, service.router).into_future());
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio_tungstenite::connect_async(url),
+        )
+        .await;
+        server.abort();
+        let Err(tokio_tungstenite::tungstenite::Error::Http(reply)) = result.unwrap() else {
+            panic!("a withdrawn model must not start a typed session");
+        };
+        assert_eq!(reply.status(), axum::http::StatusCode::NOT_FOUND);
     }
 
     #[test]
