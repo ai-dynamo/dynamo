@@ -67,7 +67,7 @@ pub(crate) async fn relay(
             (info.engine_role == pb::EngineRole::Encoder as i32) == is_encoder,
             "sidecar role does not match native encoder role"
         );
-        if is_encoder || options.worker.route_to_encoder {
+        if is_encoder || options.worker.route_to_encoder || options.epd_decode {
             crate::check_schema_release(&info.schema_release).map_err(anyhow::Error::msg)?;
         }
         ensure!(

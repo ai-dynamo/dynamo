@@ -123,10 +123,12 @@ allowing text requests to use conditional prefill bypass.
 - Separate P: `disable_mm_encoder: true`, native NIXL KV transfer, and a sidecar
   with `--disaggregation-mode prefill --route-to-encoder`.
 - Separate D: `disable_mm_encoder: true`, the same native KV transfer backend,
-  and a sidecar with `--disaggregation-mode decode`.
+  and a sidecar with `--disaggregation-mode decode --epd-decode`.
 
-Every D host must also use the pinned compatible TRT-LLM build. The decode
-sidecar does not enforce the EPD schema pin at startup.
+Every D host must also use the pinned compatible TRT-LLM build. With
+`--epd-decode`, the decode sidecar refuses to start against an engine whose
+OpenEngine schema release is not one of the tested releases. Text-only P/D
+decode does not set it, so it keeps starting during rolling upgrades.
 
 Set `TRTLLM_OPENENGINE_ENCODER_TRANSFER=nixl` and
 `TRTLLM_OPENENGINE_ENCODER_MODEL_REVISION` to the immutable revision on E and its

@@ -33,7 +33,7 @@ pub mod plugin;
 #[doc(hidden)]
 pub use openengine::v1 as proto;
 
-/// OpenEngine schema releases validated for encoder routing. EPD startup
+/// OpenEngine schema releases validated for image EPD. EPD startup
 /// accepts a server only if its `GetServerInfo.schema_release` is listed here.
 ///
 /// Entries are literals, so an `openengine` crate bump does not change what
@@ -52,7 +52,7 @@ pub(crate) fn check_schema_release(reported: &str) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "encoder routing requires the pinned OpenEngine schema release: the engine reports \
+        "image EPD requires the pinned OpenEngine schema release: the engine reports \
          {reported:?}, tested releases are {TESTED_SCHEMA_RELEASES:?}"
     ))
 }
