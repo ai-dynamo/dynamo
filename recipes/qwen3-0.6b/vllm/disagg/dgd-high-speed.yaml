@@ -1,0 +1,61 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: portable-kv
+spec:
+  backendFramework: vllm
+  components:
+    - name: frontend
+      type: frontend
+      replicas: 1
+      podTemplate:
+        spec:
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
+              command: [python3, -m, dynamo.frontend]
+    # The operator resolves this worker image alias from the selected profile.
+    - name: prefill
+      type: prefill
+      replicas: 1
+      podTemplate:
+        spec:
+          affinity:
+            podAntiAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      nvidia.com/dynamo-graph-deployment-name: portable-kv
+                      nvidia.com/dynamo-component: decode
+          containers:
+            - name: main
+              image: runtime.dynamo.invalid/vllm:1.8.0
+              command: [python3, -m, dynamo.vllm]
+              args: [--model, Qwen/Qwen3-0.6B, --tensor-parallel-size, "4", --disaggregation-mode, prefill]
+              resources:
+                limits:
+                  nvidia.com/gpu: "4"
+    - name: decode
+      type: decode
+      replicas: 1
+      podTemplate:
+        spec:
+          affinity:
+            podAntiAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      nvidia.com/dynamo-graph-deployment-name: portable-kv
+                      nvidia.com/dynamo-component: prefill
+          containers:
+            - name: main
+              image: runtime.dynamo.invalid/vllm:1.8.0
+              command: [python3, -m, dynamo.vllm]
+              args: [--model, Qwen/Qwen3-0.6B, --tensor-parallel-size, "4", --disaggregation-mode, decode]
+              resources:
+                limits:
+                  nvidia.com/gpu: "4"

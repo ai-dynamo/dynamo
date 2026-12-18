@@ -50,9 +50,9 @@ EXPECTED_TYPE_COUNTS = {
     # PodSnapshotContentSource/Spec/Status, PodSnapshotReference), which are
     # owned by github.com/ai-dynamo/snapshot.
     "nvidia.com/v1alpha1": 75,
-    "nvidia.com/v1beta1": 81,
+    "nvidia.com/v1beta1": 83,
     "nvidia.com/v1beta2": 45,
-    "operator.config.dynamo.nvidia.com/v1alpha1": 32,
+    "operator.config.dynamo.nvidia.com/v1alpha1": 33,
 }
 EXPECTED_OPERATOR_DEFAULT_SECTIONS = (
     "Pod Specification Defaults",

@@ -1257,6 +1257,8 @@ Kubernetes: `>=1.30.0-0`
 | dynamo-operator.namespaceRestriction.lease.renewInterval | string | `"10s"` | DEVELOPMENT AND TESTING ONLY: Namespace ownership Lease renewal interval. |
 | dynamo-operator.gpuDiscovery | object | `{"enabled":true}` | DEVELOPMENT AND TESTING ONLY: GPU discovery settings for namespace-restricted operators. |
 | dynamo-operator.gpuDiscovery.enabled | bool | `true` | DEVELOPMENT AND TESTING ONLY: Enable GPU discovery in namespace-restricted mode. |
+| dynamo-operator.autoNetworking | bool | `false` | Automatically resolve high-speed networking for new compatible graphs. |
+| dynamo-operator.networkProfiles | list | `[]` | Restrict experimental high-speed networking to these pool profiles. An empty list uses built-in detection. Nscale DRA profiles require interfaces. Shared InfiniBand profiles require workerImage for the portable worker image alias. |
 | dynamo-operator.controllerManager.tolerations | list | `[]` | Node tolerations for controller manager pods |
 | dynamo-operator.controllerManager.affinity | object | `{}` | Affinity for controller manager pods |
 | dynamo-operator.controllerManager.leaderElection.id | string | `""` | Leader election ID for cluster-wide coordination. WARNING: All cluster-wide operators must use the SAME ID to prevent split-brain. Different IDs would allow multiple leaders simultaneously. |
@@ -1318,6 +1320,55 @@ Kubernetes: `>=1.30.0-0`
 | kaiQueueWait.affinity | object | `{}` | Affinity for the wait Job. Tolerations are inherited from kai-scheduler.global.tolerations. |
 | kaiQueueWait.podSecurityContext | object | `nil` | Full replacement of the wait pod security context. Null defaults to runAsNonRoot=true, runAsUser=65532 and seccompProfile.type=RuntimeDefault. On OpenShift, supply a context without runAsUser for admission to assign it. |
 | etcd.image.repository | string | `"bitnamilegacy/etcd"` | following bitnami announcement for brownout - https://github.com/bitnami/charts/tree/main/bitnami/etcd#%EF%B8%8F-important-notice-upcoming-changes-to-the-bitnami-catalog, we need to use the legacy repository until we migrate to the new "secure" repository |
+
+### Experimental high-speed worker networking
+
+Set `dynamo-operator.autoNetworking: true` to resolve high-speed networking for new compatible
+graphs. The setting defaults to `false` and leaves existing workers in place. A new graph keeps
+ordinary networking if the operator finds no eligible fabric. A graph can request high-speed
+networking explicitly with `spec.experimental.networking.className: high-speed` or opt out with
+`className: disabled`. The operator does not change the submitted graph spec.
+
+Use `dynamo-operator.networkProfiles` to select pools by node labels and specify an allocation
+method for each pool. If you omit the list, the operator uses built-in detection. The operator checks
+the advertised devices before it renders the workers.
+
+For dedicated bulk KV transfers, the operator divides the eligible devices per host in
+proportion to each worker's share of that host's GPUs. It rounds down and leaves the remainder
+unused. For a share below one, set an explicit device count or request more GPUs.
+
+This example sets a fixed count of four InfiniBand devices per worker pod on Nscale.
+List only the interfaces approved for GPU traffic. The `gpu-legacy.nvidia.com` DeviceClass must map the
+`nvidia.com/gpu` extended resource. With one approved NIC per GPU and complete matching PCIe
+roots, the operator can request a joint claim for workers without existing claims.
+
+```yaml
+dynamo-operator:
+  networkProfiles:
+    - name: dedicated-ib
+      className: high-speed
+      nodeSelector:
+        dynamo.example.com/network-pool: dedicated-ib
+      transport: ucx-ib
+      deviceClassName: rdma.nscale.com
+      devicesPerPod: 4
+      interfaces: [ibs1, ibs2, ibs3, ibs4, ibs5, ibs6, ibs7, ibs8]
+```
+
+Set `workerImage` when the profile uses `rdma/shared_ib` and the workers use the image alias
+`runtime.dynamo.invalid/vllm:1.8.0`. For other pools, the alias resolves to the profile's
+`workerImage` when set. Otherwise it uses the NVIDIA vLLM runtime tag `1.8.0-efa` for EFA
+and `1.8.0` for the other pools. The operator leaves literal image references unchanged.
+
+For NVLink KV transfer, pin all peers to one `nvidia.com/gpu.clique`. Set `computeDomainName`
+to the name of an existing ComputeDomain in the DGD namespace. The operator attaches its channel
+while the nodes join and keeps full RDMA capacity until the domain reports Ready.
+
+For a pool with `rdma/shared_ib` and no DRA, set `verifiedIMEX: true` only after you confirm
+that GPU policy supplies a common IMEX channel to each worker. Set `nvidia.com/gpu.clique` in
+the profile's `nodeSelector` and omit `computeDomainName`. The operator grants no device access
+to IMEX. It evaluates NCCL collectives within each multi-node worker group separately from KV
+traffic between prefill and decode. Local collectives alone never reduce the RDMA allocation.
 
 ### DGDR Output-Copier Image
 

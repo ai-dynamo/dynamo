@@ -10,13 +10,13 @@ subtitle: Full Kubernetes CRD + operator-config API reference, generated from th
 > [!WARNING]
 > **Auto-generated from source.** This page is regenerated from the Dynamo operator CRDs by `docs/fern/scripts/gen_kubernetes_api.py` and covers **every** type across all three API packages: the deprecated `nvidia.com/v1alpha1` surface, the supported `nvidia.com/v1beta1` surface, and the operator's own `operator.config.dynamo.nvidia.com/v1alpha1` configuration. The trimmed [DGD](dynamo-graph-deployment.mdx), [DGDR](dynamo-graph-deployment-request.mdx), and [DCD](dynamo-component-deployment.mdx) references cover only user-facing `v1beta1` fields. To edit the surface, change the Go types under `deploy/operator/api/` and let CI regenerate this page.
 
-Dynamo publishes 4 Kubernetes API packages with 233 typed CRD and config sections.
+Dynamo publishes 4 Kubernetes API packages with 236 typed CRD and config sections.
 
 <CardGroup cols={3}>
 <Card title="nvidia.com/v1alpha1" href="#nvidia-com-v1alpha1">75 types</Card>
-<Card title="nvidia.com/v1beta1" href="#nvidia-com-v1beta1">81 types</Card>
+<Card title="nvidia.com/v1beta1" href="#nvidia-com-v1beta1">83 types</Card>
 <Card title="nvidia.com/v1beta2" href="#nvidia-com-v1beta2">45 types</Card>
-<Card title="operator.config.dynamo.nvidia.com/v1alpha1" href="#operator-config-dynamo-nvidia-com-v1alpha1">32 types</Card>
+<Card title="operator.config.dynamo.nvidia.com/v1alpha1" href="#operator-config-dynamo-nvidia-com-v1alpha1">33 types</Card>
 </CardGroup>
 
 <div id="nvidia-com-v1alpha1" />
@@ -2725,6 +2725,19 @@ ComponentKind represents the type of underlying Kubernetes resource backing a DG
 - <Badge intent="note" minimal>LeaderWorkerSet</Badge>
 </Accordion>
 
+<Accordion id="componentnetworkingspec" title="ComponentNetworkingSpec">
+ComponentNetworkingSpec sets the device count for a worker.
+
+
+**Kind:** `type`
+**Appears in:** [ExperimentalSpec](#experimentalspec)
+
+<ParamField path="devicesPerPod" type="integer" required={true}>
+devicesPerPod is the number of network devices to request for each worker pod.
+**Validation:** Minimum: 1  Required: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
 <Accordion id="componentreplicastatus" title="ComponentReplicaStatus">
 ComponentReplicaStatus contains replica information for a single component.
 
@@ -3322,6 +3335,12 @@ kvTransferPolicy configures topology-aware routing for KV-cache transfers betwee
 See [KvTransferPolicy](#v1beta1-kvtransferpolicy).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
+
+<ParamField path="networking" type="NetworkingSpec">
+networking selects high-speed networking for prefill and decode workers or disables automatic networking for this graph.
+See [NetworkingSpec](#networkingspec).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
 </Accordion>
 
 <Accordion id="v1beta1-dynamographdeploymentrequest" title="v1beta1 DynamoGraphDeploymentRequest">
@@ -3911,6 +3930,12 @@ power configures the runtime GPU power limit for a worker in a DynamoGraphDeploy
 See [PowerSpec](#powerspec).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
+
+<ParamField path="networking" type="ComponentNetworkingSpec">
+networking overrides the device count for a prefill or decode worker when the parent graph requests a networking class.
+See [ComponentNetworkingSpec](#componentnetworkingspec).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
 </Accordion>
 
 <Accordion id="v1beta1-failoverspec" title="FailoverSpec">
@@ -4326,6 +4351,19 @@ MultinodeSpec configures a multinode component.
 <ParamField path="nodeCount" type="integer" default="2">
 nodeCount is the number of nodes to deploy for the multinode component. Total GPUs used is `nodeCount * container GPU request`. The value is immutable after creation.
 **Validation:** Minimum: 2  Optional: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
+<Accordion id="networkingspec" title="NetworkingSpec">
+NetworkingSpec selects a networking class for prefill and decode workers.
+
+
+**Kind:** `type`
+**Appears in:** [DynamoGraphDeploymentExperimentalSpec](#v1beta1-dynamographdeploymentexperimentalspec)
+
+<ParamField path="className" type="string" required={true}>
+className requests high-speed networking or disables automatic networking.
+**Validation:** Enum: [high-speed disabled]  Required: \&#123;\&#125;
 </ParamField>
 </Accordion>
 
@@ -6580,6 +6618,54 @@ See [Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.
 </ParamField>
 </Accordion>
 
+<Accordion id="networkprofile" title="NetworkProfile">
+NetworkProfile maps a class and node selector to one allocation mechanism.
+This operator configuration is unversioned by DGD hub/spoke conversion.
+
+
+**Kind:** `type`
+**Appears in:** [OperatorConfiguration](#operatorconfiguration)
+
+<ParamField path="name" type="string">
+</ParamField>
+
+<ParamField path="className" type="string">
+</ParamField>
+
+<ParamField path="nodeSelector" type="object (keys:string, values:string)">
+</ParamField>
+
+<ParamField path="transport" type="string">
+</ParamField>
+
+<ParamField path="resourceName" type="string">
+</ParamField>
+
+<ParamField path="deviceClassName" type="string">
+</ParamField>
+
+<ParamField path="driver" type="string">
+</ParamField>
+
+<ParamField path="networks" type="string array">
+</ParamField>
+
+<ParamField path="devicesPerPod" type="integer">
+</ParamField>
+
+<ParamField path="gidIndex" type="integer">
+</ParamField>
+
+<ParamField path="interfaces" type="string array">
+</ParamField>
+
+<ParamField path="workerImage" type="string">
+</ParamField>
+
+<ParamField path="computeDomainName" type="string">
+</ParamField>
+</Accordion>
+
 <Accordion id="operatorconfiguration" title="OperatorConfiguration">
 OperatorConfiguration is the Schema for the operator configuration.
 
@@ -6621,6 +6707,17 @@ See [OrchestratorConfiguration](#orchestratorconfiguration).
 <ParamField path="dra" type="DRAConfiguration">
 DRA (Dynamic Resource Allocation) settings with optional override
 See [DRAConfiguration](#draconfiguration).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="autoNetworking" type="boolean">
+AutoNetworking resolves high-speed networking for new graphs with compatible workers.
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="networkProfiles" type="NetworkProfile array">
+NetworkProfiles restrict high-speed networking to administrator-selected pools.
+See [NetworkProfile](#networkprofile).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 

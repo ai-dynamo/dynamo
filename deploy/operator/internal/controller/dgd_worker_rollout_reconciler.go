@@ -67,6 +67,24 @@ func (t unsupportedWorkerHashTransition) needsCommit() bool {
 // controller.
 type dgdWorkerRolloutReconciler struct {
 	dgdResourceSyncer
+	// primary is the submitted graph when networking creates a separate rendering copy.
+	primary *nvidiacomv1beta1.DynamoGraphDeployment
+}
+
+// persistWorkerHashes updates the submitted graph, keeping resolved Pod settings local.
+// dgd must be non-nil.
+func (r *dgdWorkerRolloutReconciler) persistWorkerHashes(ctx context.Context, dgd *nvidiacomv1beta1.DynamoGraphDeployment) error {
+	if r.primary == nil {
+		return r.Update(ctx, dgd)
+	}
+
+	// Preserve the resource version needed for the outer status write.
+	r.primary.Annotations = maps.Clone(dgd.Annotations)
+	if err := r.Update(ctx, r.primary); err != nil {
+		return err
+	}
+	dgd.ResourceVersion = r.primary.ResourceVersion
+	return nil
 }
 
 func newDGDWorkerRolloutReconciler(
@@ -116,7 +134,7 @@ func (r *dgdWorkerRolloutReconciler) commitUnsupportedWorkerHashTransition(
 	}
 
 	r.setCurrentWorkerHashes(dgd, transition.next)
-	if err := r.Update(ctx, dgd); err != nil {
+	if err := r.persistWorkerHashes(ctx, dgd); err != nil {
 		return err
 	}
 	if !transition.hashChanged {
@@ -295,7 +313,7 @@ func (r *dgdWorkerRolloutReconciler) initializeWorkerHashIfNeeded(
 
 		// Set sentinel hash — next reconcile triggers a real rolling update from "legacy" -> computed hash
 		r.setLegacyWorkerHash(dgd)
-		if err := r.Update(ctx, dgd); err != nil {
+		if err := r.persistWorkerHashes(ctx, dgd); err != nil {
 			return fmt.Errorf("failed to set legacy worker hash: %w", err)
 		}
 
@@ -313,7 +331,7 @@ func (r *dgdWorkerRolloutReconciler) initializeWorkerHashIfNeeded(
 	}
 	r.setCurrentWorkerHashes(dgd, workerHashesForCompletedGeneration(hashes.v2, hashes))
 
-	if err := r.Update(ctx, dgd); err != nil {
+	if err := r.persistWorkerHashes(ctx, dgd); err != nil {
 		return fmt.Errorf("failed to initialize worker hash: %w", err)
 	}
 
@@ -348,7 +366,7 @@ func (r *dgdWorkerRolloutReconciler) migrateCurrentWorkerHashIfNeeded(
 	// Record the current desired state as v2 without changing the active v1 suffix.
 	next := workerGenerationHashes{v1: current.v1, v2: desired.v2}
 	r.setCurrentWorkerHashes(dgd, next)
-	if err := r.Update(ctx, dgd); err != nil {
+	if err := r.persistWorkerHashes(ctx, dgd); err != nil {
 		return fmt.Errorf("failed to migrate worker hash annotations: %w", err)
 	}
 	logger.Info("Migrated worker hash annotations",
@@ -744,7 +762,7 @@ func (r *dgdWorkerRolloutReconciler) completeRollingUpdate(
 	}
 
 	r.setCurrentWorkerHashes(dgd, workerHashesForCompletedGeneration(newWorkerHash, desired))
-	if err := r.Update(ctx, dgd); err != nil {
+	if err := r.persistWorkerHashes(ctx, dgd); err != nil {
 		return fmt.Errorf("failed to update current worker hash: %w", err)
 	}
 

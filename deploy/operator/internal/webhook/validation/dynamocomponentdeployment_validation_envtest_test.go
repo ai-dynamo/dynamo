@@ -81,6 +81,10 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 		{name: "standalone DCD rejects runtime power", deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
 			dcd.Spec.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Power: &nvidiacomv1beta1.PowerSpec{LimitWattsPerGPU: 300}}
 		}), wantWebhookErrs: []string{"spec.experimental.power: Forbidden: runtime power limits are supported only on DynamoGraphDeployment components"}},
+		{name: "standalone DCD rejects networking override", deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+			dcd.Spec.ComponentType = nvidiacomv1beta1.ComponentTypePrefill
+			dcd.Spec.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Networking: &nvidiacomv1beta1.ComponentNetworkingSpec{DevicesPerPod: 2}}
+		}), wantWebhookErrs: []string{"spec.experimental.networking: Forbidden: networking overrides are supported only on DynamoGraphDeployment components"}},
 		{name: "DGD-owned vLLM multi-GPU automatic candidate is admitted without checkpointRef", deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
 			enableBetaSnapshotFailover(&dcd.Spec.DynamoComponentDeploymentSharedSpec, "vllm")
 			dcd.OwnerReferences = []metav1.OwnerReference{{APIVersion: nvidiacomv1beta1.GroupVersion.String(), Kind: "DynamoGraphDeployment", Name: "graph", UID: "graph-uid", Controller: new(true)}}

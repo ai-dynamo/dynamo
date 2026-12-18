@@ -22,6 +22,7 @@ import (
 	"fmt"
 
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/networking"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	corev1 "k8s.io/api/core/v1"
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
@@ -35,6 +36,7 @@ import (
 const disaggregatedSetEligibleConditionType = "DisaggregatedSetEligible"
 
 type disaggregatedSetProgram struct {
+	network         networking.Reconciler
 	sharedResources *dgdSharedResourcesReconciler
 	rollout         *dgdWorkerRolloutReconciler
 	workloads       *disaggregatedSetWorkloadsReconciler
@@ -45,6 +47,7 @@ type disaggregatedSetProgram struct {
 func (r *DynamoGraphDeploymentReconciler) newDisaggregatedSetProgram() *disaggregatedSetProgram {
 	rollout := newDGDWorkerRolloutReconciler(r.Client, r.Recorder)
 	return &disaggregatedSetProgram{
+		network: r.networkReconciler(),
 		sharedResources: newDGDSharedResourcesReconciler(
 			r.Client,
 			r.Recorder,
@@ -66,6 +69,7 @@ func (p *disaggregatedSetProgram) Reconcile(
 	req workloadProgramRequest,
 ) (programResult workloadProgramResult, retErr error) {
 	programResult = newWorkloadProgramResult(req.DGD)
+
 	if p.gate == nil || !p.gate.Enabled(features.DisaggregatedSet) {
 		err := failWorkloadProgram(
 			reasonSelectedWorkloadProviderUnavailable,
@@ -105,6 +109,12 @@ func (p *disaggregatedSetProgram) Reconcile(
 			Reason:  "disaggregated_set_intent_unsupported",
 			Message: Message(reason),
 		})
+		return programResult, nil
+	}
+
+	// Resolve the complete graph before computing worker hashes or changing shared resources.
+	req.DGD = programResult.resolveNetworking(ctx, req.DGD, p.network, p.rollout)
+	if req.DGD == nil {
 		return programResult, nil
 	}
 

@@ -223,6 +223,12 @@ data:
     gpu:
       discoveryEnabled: {{ .Values.gpuDiscovery.enabled }}
     {{- end }}
+    {{- if .Values.autoNetworking }}
+    autoNetworking: true
+    {{- end }}
+    {{- with .Values.networkProfiles }}
+    networkProfiles: {{- toYaml . | nindent 6 }}
+    {{- end }}
     lpx:
       enabled: {{ .Values.lpx.enabled }}
       {{- with .Values.lpx.modelRegistryURL }}

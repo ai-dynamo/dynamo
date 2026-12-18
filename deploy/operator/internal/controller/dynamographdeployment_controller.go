@@ -31,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
@@ -71,6 +72,7 @@ const (
 // DynamoGraphDeploymentReconciler reconciles a DynamoGraphDeployment object
 type DynamoGraphDeploymentReconciler struct {
 	client.Client
+	APIReader             client.Reader
 	Config                *configv1alpha1.OperatorConfiguration
 	RuntimeConfig         *commoncontroller.RuntimeConfig
 	RestConfig            *rest.Config
@@ -96,6 +98,8 @@ type DynamoGraphDeploymentReconciler struct {
 // +kubebuilder:rbac:groups=nvidia.com,resources=snapshotjobs,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshots,verbs=get;list;watch;patch;delete
 // +kubebuilder:rbac:groups=resource.k8s.io,resources=resourceclaimtemplates,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=resource.k8s.io,resources=resourceslices,verbs=list;watch
+// +kubebuilder:rbac:groups=resource.nvidia.com,resources=computedomains,verbs=get;list;watch
 // +kubebuilder:rbac:groups=resource.k8s.io,resources=deviceclasses,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch;create;delete
@@ -284,6 +288,7 @@ func (r *DynamoGraphDeploymentReconciler) SetupWithManager(mgr ctrl.Manager) err
 
 // controllerBuilder shares production watches and indexes with instrumented reconcilers.
 func (r *DynamoGraphDeploymentReconciler) controllerBuilder(mgr ctrl.Manager) (*builder.Builder, error) {
+	r.APIReader = mgr.GetAPIReader()
 	if err := mgr.GetFieldIndexer().IndexField(
 		context.Background(),
 		&corev1.Pod{},
@@ -377,7 +382,20 @@ func (r *DynamoGraphDeploymentReconciler) controllerBuilder(mgr ctrl.Manager) (*
 				builder.WithPredicates(predicate.ResourceVersionChangedPredicate{}),
 			)
 	}
+	// Avoid making optional cluster-wide watches a prerequisite for unrelated workloads.
+	if r.RuntimeConfig.Gate.GPUDiscovery && canWatchNetworkResource(mgr.GetClient(), "", "nodes", "") {
+		ctrlBuilder = ctrlBuilder.Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(r.mapDeviceClassToDGDRequests), builder.WithPredicates(networkNodeChanges()))
+	}
 	if r.RuntimeConfig.Gate.Enabled(features.DRA) {
+		if canWatchNetworkResource(mgr.GetClient(), "resource.k8s.io", "resourceslices", "") {
+			ctrlBuilder = ctrlBuilder.Watches(&resourcev1.ResourceSlice{}, handler.EnqueueRequestsFromMapFunc(r.mapDeviceClassToDGDRequests), builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+		}
+		domain := &unstructured.Unstructured{}
+		domain.SetAPIVersion("resource.nvidia.com/v1beta1")
+		domain.SetKind("ComputeDomain")
+		if _, err := mgr.GetRESTMapper().RESTMapping(domain.GroupVersionKind().GroupKind(), "v1beta1"); err == nil && canWatchNetworkResource(mgr.GetClient(), "resource.nvidia.com", "computedomains", r.Config.Namespace.Restricted) {
+			ctrlBuilder = ctrlBuilder.Watches(domain, handler.EnqueueRequestsFromMapFunc(r.mapDeviceClassToDGDRequests), builder.WithPredicates(predicate.ResourceVersionChangedPredicate{}))
+		}
 		ctrlBuilder = ctrlBuilder.Watches(
 			&resourcev1.ResourceClaim{},
 			handler.EnqueueRequestsFromMapFunc(r.mapResourceClaimToDGDRequests),

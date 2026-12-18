@@ -45,6 +45,14 @@ type OperatorConfiguration struct {
 	// +optional
 	DRA DRAConfiguration `json:"dra,omitempty"`
 
+	// AutoNetworking resolves high-speed networking for new graphs with compatible workers.
+	// +optional
+	AutoNetworking bool `json:"autoNetworking,omitempty"`
+
+	// NetworkProfiles restrict high-speed networking to administrator-selected pools.
+	// +optional
+	NetworkProfiles []NetworkProfile `json:"networkProfiles,omitempty"`
+
 	// Service mesh and infrastructure addresses
 	// +required
 	Infrastructure InfrastructureConfiguration `json:"infrastructure"`
@@ -97,6 +105,26 @@ type OperatorConfiguration struct {
 	// LPX scheduler integration and model-registry configuration.
 	// +required
 	LPX LPXConfiguration `json:"lpx"`
+}
+
+// NetworkProfile maps a class and node selector to one allocation mechanism.
+// This operator configuration is unversioned by DGD hub/spoke conversion.
+type NetworkProfile struct {
+	Name              string            `json:"name"`
+	ClassName         string            `json:"className"`
+	NodeSelector      map[string]string `json:"nodeSelector"`
+	Transport         string            `json:"transport"`
+	ResourceName      string            `json:"resourceName,omitempty"`
+	DeviceClassName   string            `json:"deviceClassName,omitempty"`
+	Driver            string            `json:"driver,omitempty"`
+	Networks          []string          `json:"networks,omitempty"`
+	DevicesPerPod     int32             `json:"devicesPerPod,omitempty"`
+	GIDIndex          *int32            `json:"gidIndex,omitempty"`
+	Interfaces        []string          `json:"interfaces,omitempty"`
+	WorkerImage       string            `json:"workerImage,omitempty"`
+	ComputeDomainName string            `json:"computeDomainName,omitempty"`
+	// VerifiedIMEX attests that GPU policy grants a common IMEX channel on the selected clique.
+	VerifiedIMEX bool `json:"verifiedIMEX,omitempty"`
 }
 
 // DefaultDGDROutputCopierImage is used when no output-copier image is configured.

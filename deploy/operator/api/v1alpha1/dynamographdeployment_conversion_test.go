@@ -2150,6 +2150,56 @@ func TestDGD_ApplyIdempotence_CSAMergePatch(t *testing.T) {
 	}
 }
 
+func TestDGD_RoundTrip_Networking(t *testing.T) {
+	t.Log("Create a beta graph with networking and a KV transfer policy")
+	hub := &v1beta1.DynamoGraphDeployment{
+		Spec: v1beta1.DynamoGraphDeploymentSpec{
+			Experimental: &v1beta1.DynamoGraphDeploymentExperimentalSpec{
+				Networking:       &v1beta1.NetworkingSpec{ClassName: "high-speed"},
+				KvTransferPolicy: &v1beta1.KvTransferPolicy{LabelKey: "topology.kubernetes.io/zone"},
+			},
+			Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
+				{ComponentName: "decode", ComponentType: v1beta1.ComponentTypeDecode, Experimental: &v1beta1.ExperimentalSpec{
+					Networking: &v1beta1.ComponentNetworkingSpec{DevicesPerPod: 2},
+				}},
+				{ComponentName: "prefill", ComponentType: v1beta1.ComponentTypePrefill, Experimental: &v1beta1.ExperimentalSpec{
+					Checkpoint: &v1beta1.ComponentCheckpointConfig{Enabled: true},
+					Networking: &v1beta1.ComponentNetworkingSpec{DevicesPerPod: 4},
+				}},
+			},
+		},
+	}
+	if diff := cmp.Diff(hub, roundTripFromV1beta1(t, hub)); diff != "" {
+		t.Fatalf("round-trip changed the graph (-want +got):\n%s", diff)
+	}
+
+	t.Log("Make sure that the alpha view only saves fields it cannot express")
+	spoke := &DynamoGraphDeployment{}
+	if err := spoke.ConvertFrom(hub); err != nil {
+		t.Fatal(err)
+	}
+	saved := spoke.Annotations[annDGDSpec]
+	if !strings.Contains(saved, `"networking"`) || strings.Contains(saved, `"kvTransferPolicy"`) || strings.Contains(saved, `"checkpoint"`) {
+		t.Fatalf("unexpected preserved fields: %s", saved)
+	}
+
+	t.Log("Remove a worker and clear the alpha policy and checkpoint without editing the saved fields")
+	delete(spoke.Spec.Services, "decode")
+	spoke.Spec.Experimental = nil
+	spoke.Spec.Services["prefill"].Checkpoint = nil
+	got := &v1beta1.DynamoGraphDeployment{}
+	if err := spoke.ConvertTo(got); err != nil {
+		t.Fatal(err)
+	}
+	want := hub.Spec.DeepCopy()
+	want.Experimental.KvTransferPolicy = nil
+	want.Components = want.Components[1:]
+	want.Components[0].Experimental.Checkpoint = nil
+	if diff := cmp.Diff(*want, got.Spec); diff != "" {
+		t.Fatalf("restoring networking changed live source fields (-want +got):\n%s", diff)
+	}
+}
+
 // TestDGD_RoundTrip_KvTransferPolicy verifies that KvTransferPolicy survives a
 // v1beta1 → v1alpha1 → v1beta1 round-trip (and vice versa) without data loss.
 func TestDGD_RoundTrip_KvTransferPolicy(t *testing.T) {

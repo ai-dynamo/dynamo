@@ -354,6 +354,32 @@ The annotation and these checks apply only to a change of `spec.backendFramework
       Required and used only when `enforcement` is `preferred`. Higher values create a stronger same-domain routing preference but do not guarantee same-domain selection; the value is not a probability. `0` disables the topology preference; `1` is the strongest supported preference. Minimum `0`, maximum `1`.
     </ParamField>
   </Indent>
+  <ParamField path="networking" type="NetworkingSpec">
+    Sets the networking class for prefill and decode workers or a multi-node worker group. If the graph omits this field, the operator can resolve high-speed networking for a new compatible graph when the chart sets `dynamo-operator.autoNetworking: true`. Without an eligible fabric, a new graph keeps ordinary networking. The automatic setting leaves existing workers in place and does not change the submitted spec.
+
+    Each worker needs one shared pod template and a positive `nvidia.com/gpu` limit. Explicit role templates, GPU Memory Service and checkpointing are outside this preview.
+
+    Launch each worker directly with `python -m dynamo.vllm` or `python3 -m dynamo.vllm` for automatic selection. For disaggregated serving, set `--disaggregation-mode` to the worker role and use an image with the NIXL plugin for the selected transport.
+
+    Use the exact image alias `runtime.dynamo.invalid/vllm:1.8.0` to let the operator select the image for each worker. A profile that uses the shared InfiniBand resource `rdma/shared_ib` must set `workerImage` to resolve the alias. For other pools, the alias resolves to the profile's `workerImage` when set. Otherwise it uses the NVIDIA vLLM runtime tag `1.8.0-efa` for EFA and `1.8.0` for the other pools. The operator leaves literal image references unchanged.
+
+    The operator resolves the request against worker placement and cluster capabilities before it creates or rolls workers.
+
+    Compatible explicit worker settings take precedence. The operator otherwise uses a matching network profile from `dynamo-operator.networkProfiles` in the platform chart. If the chart configures no profiles, the operator uses built-in defaults. To supply a device count for a worker, set [component networking](dynamo-component-deployment.mdx#experimentalspec).
+
+    For dedicated RDMA devices, the operator multiplies the GPU request per host by that host's eligible device count and divides by the GPU capacity of the same host. It rounds down and leaves the remainder unused. A share below one requires an explicit count or a larger GPU request. Shared InfiniBand uses one logical device. Named GKE networks require an explicit count on partial nodes.
+
+    The Nscale DRA pool requires a profile `interfaces` allowlist. Its `gpu-legacy.nvidia.com` DeviceClass maps the scalar `nvidia.com/gpu` resource. If both drivers advertise a one-to-one PCIe root match on every eligible node, the operator can replace the scalar GPU request with a joint claim. This requires one NIC per GPU and no existing worker claims. The generated claim constrains each GPU and NIC pair to the same PCIe root.
+
+    For NVLink KV transfer, all peers must share one physical NVLink group (`nvidia.com/gpu.clique`) and a common channel. A profile can name an existing ComputeDomain with `computeDomainName`. The operator mounts the channel while the nodes join and keeps full RDMA capacity until the domain reports Ready. It then requests one dedicated device per pod for control traffic unless an explicit count takes precedence. This change can require spare capacity for a worker rollout. For shared InfiniBand without DRA, an administrator can set `verifiedIMEX: true` only after confirming that GPU policy grants every worker in the selected group access to the same IMEX channel.
+
+    The operator evaluates NCCL collectives separately for each multi-node worker group. For example, a decode group can use NVLink for expert communication while KV transfers from prefill still need all RDMA devices. For an aggregated worker, the operator leaves model parallelism unchanged and adds no KV connector.
+  </ParamField>
+  <Indent>
+    <ParamField path="className" type="string" required={true}>
+      Set `high-speed` to require high-speed networking. Set `disabled` to opt out of automatic networking.
+    </ParamField>
+  </Indent>
 </Indent>
 
 ## Status
@@ -366,6 +392,8 @@ The operator maintains observed state under `status`.
 
 <ParamField path="status.conditions" type="[]metav1.Condition">
   Latest observed conditions, merged by type. Includes `Available` and `DynamoComponentReady`. For Grove deployments, `TopologyLevelsAvailable` reflects the applied PodCliqueSet topology. Dynamo clears the condition when the DGD requests no topology and its observed PodCliqueSet has no topology constraints.
+
+  `NetworkingResolved` reports whether the operator found compatible allocation and runtime settings. Worker readiness is reported separately. When required high-speed networking fails to resolve, the operator preserves existing workers and retries without falling back to TCP.
 
   <a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/apis/meta/v1#Condition" target="_blank">metav1.Condition</a>
 </ParamField>
@@ -697,6 +725,9 @@ kubectl describe dgd my-graph -n $NAMESPACE
 
 # Per-component readiness
 kubectl get dgd my-graph -n $NAMESPACE -o jsonpath='{.status.components}'
+
+# Networking resolution and its reason for this generation
+kubectl get dgd my-graph -n $NAMESPACE -o jsonpath='{.status.conditions[?(@.type=="NetworkingResolved")]}'
 ```
 
 ## Related pages

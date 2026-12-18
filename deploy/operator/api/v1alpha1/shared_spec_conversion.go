@@ -622,11 +622,12 @@ func saveSharedHubOnlySpec(src *v1beta1.DynamoComponentDeploymentSharedSpec, con
 	}
 	if experimentalNeedsWholeHubPreservation(src.Experimental) {
 		save.Experimental = src.Experimental.DeepCopy()
-	} else if src.Experimental != nil && (src.Experimental.Grove != nil || src.Experimental.Power != nil) {
+	} else if src.Experimental != nil && (src.Experimental.Grove != nil || src.Experimental.Power != nil || src.Experimental.Networking != nil) {
 		// Preserve hub-only fields when the rest of experimental converts to alpha fields.
 		save.Experimental = &v1beta1.ExperimentalSpec{
-			Grove: src.Experimental.Grove.DeepCopy(),
-			Power: src.Experimental.Power.DeepCopy(),
+			Grove:      src.Experimental.Grove.DeepCopy(),
+			Power:      src.Experimental.Power.DeepCopy(),
+			Networking: src.Experimental.Networking,
 		}
 	}
 	return nil
@@ -1726,6 +1727,7 @@ func restoreSharedHubOnlyFields(dst, preserved *v1beta1.DynamoComponentDeploymen
 		// Merge hub-only fields into the experimental block rebuilt from alpha fields.
 		dst.Experimental.Grove = preserved.Experimental.Grove.DeepCopy()
 		dst.Experimental.Power = preserved.Experimental.Power.DeepCopy()
+		dst.Experimental.Networking = preserved.Experimental.Networking
 	}
 	return nil
 }
