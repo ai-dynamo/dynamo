@@ -34,9 +34,7 @@ body:has(#recipe-framework-vllm:checked):has(#recipe-sku-vr200:checked):has(#rec
   font-weight: 600;
 }
 
-/* The certified targets: show only their blocks, and hide the open-source model-cache steps and the steps for the missing H200 Certified aggregated target. */
-body:has(#recipe-sku-b200-certified:checked) [data-sku]:not([data-sku~="b200-certified"]),
-body:has(#recipe-sku-h200-certified:checked) [data-sku]:not([data-sku~="h200-certified"]),
+/* The certified targets: hide the open-source model-cache steps and the steps for the missing H200 Certified aggregated target. */
 body:has(#recipe-framework-vllm:checked):has(#recipe-sku-b200-certified:checked) .dynamo-super-vl-open-source,
 body:has(#recipe-framework-vllm:checked):has(#recipe-sku-h200-certified:checked) .dynamo-super-vl-open-source,
 body:has(#recipe-framework-vllm:checked):has(#recipe-sku-h200-certified:checked):has(#recipe-variant-agg:checked) .dynamo-super-vl-deployment,
@@ -675,7 +673,7 @@ The benchmark replays the Weka-format agentic trace described in [perf/README.md
 
 The vLLM disaggregated results for B200, GB200, B300, and GB300 were measured before [PR #17977](https://github.com/ai-dynamo/dynamo/pull/17977) removed the decode CPU KV cache.
 
-The Certified rows come from NIM Factory performance release candidate `01M9T555B2PNTRDAQKNPM6ZPPS`. The runs replay the text-only SWE-bench Pro trace with a synthetic MTP acceptance length of 4.06 (4.063 on H200) and five draft tokens; the manifests default to natural acceptance, and the synthetic setting is a commented line. Apart from that line, the runs used the manifests as given. The H200 Certified TTFT P50 misses the 5 s target. There are no performance results for image requests.
+The Certified rows come from NIM Factory performance release candidate `01M9T555B2PNTRDAQKNPM6ZPPS`. The runs replay the text-only SWE-bench Pro trace with a synthetic MTP acceptance length of 4.06 (4.063 on H200) and five draft tokens; the manifests default to natural acceptance, and the synthetic setting is a commented line. The runs used the NIM LLM 2.2.0 release candidate image, which carries the same vLLM runtime as `vllm-runtime-enterprise:1.8.0`; apart from the image and that line, they used the manifests as given. The H200 Certified TTFT P50 misses the 5 s target. There are no performance results for image requests.
 
 The VR200 rows replay SWE-bench Pro agentic multi-turn traces. Throughput is raw output tokens.
 Each VR200 row is the highest output per GPU with at least 50 output tokens/s per user (P50) and TTFT P50 under 5 s.
@@ -727,7 +725,7 @@ The Certified targets differ from the open-source B200 and H200 targets as follo
 - Each worker pod runs vLLM's native gRPC server (`vllm-rs serve`) as its main container and the Dynamo vLLM sidecar as a native sidecar, an init container named `runtime` with `restartPolicy: Always`. The sidecar registers the engine with Dynamo and forwards requests to it over gRPC.
 - Each worker downloads the checkpoint into an `emptyDir` volume, in place of the `shared-model-cache` PVC. To download it once and reuse it across pods, mount the PVC instead; see [Shared Model Cache](https://github.com/ai-dynamo/dynamo/blob/main/recipes/certified/nemotron-3.5-super-vl-120b-a12b/README.md#shared-model-cache).
 - The manifests serve text and image requests and disable video on every worker. They raise the request size limits for large images; see [Multimodal Workloads](https://github.com/ai-dynamo/dynamo/blob/main/recipes/certified/nemotron-3.5-super-vl-120b-a12b/README.md#multimodal-workloads).
-- The H200 manifest sets `DYN_TCP_REQUEST_TIMEOUT` to 120 s and the NIXL KV lease (`kv_lease_duration`) to 2400 s, so decode does not read KV that prefill has already released.
+- The H200 manifest sets `DYN_TCP_REQUEST_TIMEOUT` to 120 s and the NIXL KV lease (`kv_lease_duration`) to 2400 s. The request timeout bounds the wait for a worker to accept a request, not the KV transfer. The longer lease reduces, but does not eliminate, the chance that decode reads KV blocks after prefill has released them.
 - Aggregated and prefill workers offload KV cache to CPU, 200 GiB per worker on B200 and 400 GiB on H200, and the decode workers use `NixlConnector` alone. H200 has no native NVFP4, so its MoE runs on Marlin.
 
 ### Certified Accuracy

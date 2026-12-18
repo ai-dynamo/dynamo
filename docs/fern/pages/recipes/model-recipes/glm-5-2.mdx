@@ -9,13 +9,6 @@ import { RecipeStyles } from "@/components/RecipeStyles";
 
 <RecipeStyles />
 
-<style>{`
-/* The certified target: show only its blocks. */
-body:has(#recipe-sku-b200-certified:checked) [data-sku]:not([data-sku~="b200-certified"]) {
-  display: none;
-}
-`}</style>
-
 Each target below is a Dynamo + SGLang deployment of Z.AI's GLM-5.3/5.2 tuned for an agentic workload (64K median ISL / 400 median OSL, 90% KV cache hit rate) with KV-aware routing and EAGLE-style MTP speculative decoding. B200 serves the NVFP4 checkpoint at up to 500K context with HiCache CPU offload; H200 serves the FP8 checkpoint at up to 250K context. Both run aggregated or with prefill/decode disaggregation. The **B200 Certified** target serves GLM-5.3 disaggregated with only [Dynamo Enterprise Support](../../enterprise/overview.mdx) images pinned to release 1.8.0, and NIM Factory certified it. Pick your GPU architecture and serving topology; every command on this page updates to match.
 
 <div className="dynamo-target-picker">

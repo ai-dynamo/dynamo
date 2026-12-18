@@ -28,6 +28,7 @@
 #   - Dynamo Platform 1.8.0 installed
 #   - NVIDIA DRA driver with the ComputeDomain CRD (resource.nvidia.com/v1beta1) installed
 #   - GB300 nodes labeled with nvidia.com/gpu.clique
+#   - An arm64 node for the frontend, which does not tolerate the nvidia.com/gpu taint
 #   - HF_TOKEN secret created:
 #       kubectl create secret generic hf-token-secret \
 #         --from-literal=HF_TOKEN=<your-token> -n <namespace>

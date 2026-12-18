@@ -161,13 +161,15 @@ options for large image requests:
 - The H200 manifest also sets `DYN_TCP_REQUEST_TIMEOUT=120` on the frontend and every sidecar,
   and `"kv_lease_duration":2400` in the `NixlConnector` settings of `KV_TRANSFER_CONFIG` on the
   prefill and decode workers. Prefill otherwise releases unread KV blocks after 30 s, and a
-  decode worker that is slow to pull them then generates from stale KV. Prefill holds the KV
+  decode worker that is slow to pull them then generates from stale KV. The longer lease reduces
+  this risk but does not eliminate it. Prefill holds the KV
   blocks of abandoned requests for the whole lease. See
   [#16155](https://github.com/ai-dynamo/dynamo/issues/16155) and
   [vllm-project/vllm#61229](https://github.com/vllm-project/vllm/issues/61229).
 
-The performance results were measured with the manifests as given, apart from the synthetic
-`--speculative-config` value described under [Benchmark](#benchmark). There are no performance
+The performance results were measured on the NIM LLM 2.2.0 release candidate image, which carries
+the same vLLM runtime as `vllm-runtime-enterprise:1.8.0`, with the manifests as given apart from the
+synthetic `--speculative-config` value described under [Benchmark](#benchmark). There are no performance
 results for image requests.
 
 ## Benchmark

@@ -9,17 +9,6 @@ import { RecipeStyles } from "@/components/RecipeStyles";
 
 <RecipeStyles />
 
-<style>{`
-/* The certified target: show only its blocks, and highlight its rows. */
-body:has(#recipe-sku-h200-certified:checked) [data-sku]:not([data-sku~="h200-certified"]) {
-  display: none;
-}
-body:has(#recipe-sku-h200-certified:checked) [data-highlight-sku~="h200-certified"] {
-  background: color-mix(in srgb, var(--nv-color-green) 18%, transparent);
-  font-weight: 600;
-}
-`}</style>
-
 Each open-source target below is a Dynamo + TensorRT-LLM deployment of Gemma-4-31B for multimodal, reasoning, and tool-calling workloads.
 
 B200 and GB200 serve the NVFP4 checkpoint with FP8 KV cache and MTP speculative decoding, while H200 serves the BF16 checkpoint. All targets use KV-aware routing and CPU KV-cache offload.
@@ -275,6 +264,12 @@ Edit the `env` block in `perf/perf.yaml` to target your deployed DGD. Set `ENDPO
 | H200 Certified aggregated agentic | `gemma4-31b-vllm-h200-agg-agentic-frontend:8000` | `google/gemma-4-31B-it` | `32` |
 
 All targets use `/model-cache/traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl` as `TRACE_FILE`.
+
+<div data-sku="h200-certified">
+
+The certified run capped input at the 262,144-token context length. To reproduce it, uncomment `--synthesis-max-isl "$SYNTHESIS_MAX_ISL"` in `perf/perf.yaml` and move it into the `aiperf profile` command; `SYNTHESIS_MAX_ISL` is already `262144`.
+
+</div>
 
 ### Dataset
 

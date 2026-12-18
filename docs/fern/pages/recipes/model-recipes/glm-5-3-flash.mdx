@@ -11,17 +11,6 @@ import { RecipeStyles } from "@/components/RecipeStyles";
 
 <RecipeStyles />
 
-<style>{`
-/* The certified target: show only its blocks, and highlight its rows. */
-body:has(#recipe-sku-gb200-certified:checked) [data-sku]:not([data-sku~="gb200-certified"]) {
-  display: none;
-}
-body:has(#recipe-sku-gb200-certified:checked) [data-highlight-sku~="gb200-certified"] {
-  background: color-mix(in srgb, var(--nv-color-green) 18%, transparent);
-  font-weight: 600;
-}
-`}</style>
-
 Deploy Z.AI's GLM-5.3-Flash with NVIDIA Dynamo using SGLang or vLLM. The SGLang B200 and GB200 recipes use a pinned NVFP4 checkpoint, FP8 KV cache, EAGLE ReplaySSM speculative decoding, and HiCache CPU offload. Choose single-node B200 or GB200 TP4 aggregated serving, or GB200 disaggregated serving with two TP4/EP4 prefill workers plus one TP4 decode worker, KV events, and Mooncake NVLink transfer. The vLLM targets use an FP8 checkpoint with BF16 KV cache on GB200 or H200. The **GB200 Certified** target is SGLang disaggregated serving with only [Dynamo Enterprise Support](../../enterprise/overview.mdx) images pinned to release 1.8.0, and NIM Factory certified it. Pick your framework, GPU architecture, and serving topology.
 
 <div className="dynamo-target-picker">
@@ -185,6 +174,7 @@ The `nscale` overlay selects amd64 nodes and `nvidia.com/gpu.product=NVIDIA-B200
 - The NVIDIA DRA driver and `resource.nvidia.com/v1beta1` ComputeDomain CRD, and GB200 nodes labeled with `nvidia.com/gpu.clique`.
 - A Hugging Face token with access to `RadixArk/GLM-5.3-Flash-NVFP4`.
 - Room for 4 CPUs and 16 GiB of memory for the frontend pod; 16 CPUs, 448 GiB of memory, and 384 GiB of ephemeral storage per prefill worker pod; and 16 CPUs, 256 GiB of memory, and 384 GiB of ephemeral storage for the decode worker pod.
+- An arm64 node for the frontend pod. It tolerates `kubernetes.io/arch=arm64:NoSchedule` but not the `nvidia.com/gpu` taint, so if every arm64 node carries that taint, add the GPU toleration to the frontend.
 
 </div>
 
