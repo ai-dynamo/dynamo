@@ -14,7 +14,7 @@ use super::{
     tcp_request_header_size, tcp_request_headers_len,
 };
 use crate::get_tcp_max_message_size;
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use dynamo_env_names::request_plane::DYN_TCP_SHRINK_MESSAGE_SIZE;
 use std::io;
 use std::sync::OnceLock;
@@ -88,6 +88,36 @@ pub struct ZeroCopyTcpDecoder {
 }
 
 impl ZeroCopyTcpDecoder {
+    /// Discard exactly one rejected frame, preserving any pipelined bytes.
+    pub async fn drain_frame<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        total_len: usize,
+    ) -> io::Result<()> {
+        const MAX_DRAIN_FRAME_SIZE: usize = 1024 * 1024 * 1024;
+        if total_len > MAX_DRAIN_FRAME_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "frame exceeds drain limit",
+            ));
+        }
+        let buffered = self.read_buffer.len().min(total_len);
+        self.read_buffer.advance(buffered);
+        let remaining = (total_len - buffered) as u64;
+        if remaining > 0 {
+            let mut limited = reader.take(remaining);
+            let copied = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::io::copy(&mut limited, &mut tokio::io::sink()),
+            )
+            .await??;
+            if copied != remaining {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        Ok(())
+    }
+
     /// Create a new decoder with default buffer size
     pub fn new() -> Self {
         Self::with_capacity(INITIAL_BUFFER_SIZE)
@@ -379,39 +409,60 @@ mod tests {
 
     #[tokio::test]
     async fn test_zero_copy_decoder_total_size_limit() {
-        // Test that the decoder validates total message size, not just payload size
-        // Create a message where total_len exceeds max but payload alone might not
-        let max_size = 1024; // 1KB limit
+        let request = super::super::TcpRequestMessage::with_headers(
+            "test/endpoint".to_string(),
+            [("request-id".to_string(), "test".to_string())].into(),
+            Bytes::from_static(b"payload"),
+        );
+        let frame_len = request.encoded_len().unwrap();
+        let frame = request.encode().unwrap();
+        assert_eq!(frame.len(), frame_len);
+
         let mut decoder = ZeroCopyTcpDecoder::with_capacity(256);
-        decoder.max_message_size = max_size;
+        decoder.max_message_size = frame_len;
+        let message = decoder.read_message(&mut frame.as_ref()).await.unwrap();
+        assert_eq!(message.total_size(), frame_len);
 
-        // Create a message that exceeds the limit with overhead included
-        let endpoint = "test/endpoint";
-        let payload = vec![0x42u8; max_size]; // Payload equals max
-        let headers: Vec<u8> = vec![]; // Empty headers
-
-        let mut message = Vec::new();
-        // path_len + path
-        message.extend_from_slice(&(endpoint.len() as u16).to_be_bytes());
-        message.extend_from_slice(endpoint.as_bytes());
-        // headers_len + headers
-        message.extend_from_slice(&(headers.len() as u16).to_be_bytes());
-        message.extend_from_slice(&headers);
-        // payload_len + payload
-        message.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        message.extend_from_slice(&payload);
-
-        // total_len = 2 + 13 + 2 + 0 + 4 + 1024 = 1045 bytes > 1024 max
-        let mut reader = &message[..];
-        let result = decoder.read_message(&mut reader).await;
-
-        // Should fail with InvalidData error
-        assert!(result.is_err());
-        let err = result.unwrap_err();
+        decoder.max_message_size = frame_len - 1;
+        let err = decoder.read_message(&mut frame.as_ref()).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("message too large"));
-        assert!(err.to_string().contains("1045")); // total_len
-        assert!(err.to_string().contains("1024")); // max_message_size
+    }
+
+    #[tokio::test]
+    async fn draining_preserves_the_next_frame() {
+        let mut decoder = ZeroCopyTcpDecoder::new();
+        decoder.read_buffer.extend_from_slice(b"bodynext");
+        let mut reader = b"more".as_slice();
+        decoder.drain_frame(&mut reader, 4).await.unwrap();
+        assert_eq!(decoder.read_buffer.as_ref(), b"next");
+        assert_eq!(reader, b"more");
+
+        decoder.drain_frame(&mut reader, 6).await.unwrap();
+        assert_eq!(decoder.buffered_len(), 0);
+        assert_eq!(reader, b"re");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_drain_times_out() {
+        let mut decoder = ZeroCopyTcpDecoder::new();
+        let (mut reader, _writer) = tokio::io::duplex(16);
+        let err = decoder.drain_frame(&mut reader, 1).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn draining_rejects_unbounded_and_truncated_frames() {
+        let mut decoder = ZeroCopyTcpDecoder::new();
+        let mut reader = b"short".as_slice();
+        let err = decoder
+            .drain_frame(&mut reader, (1 << 30) + 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(reader, b"short");
+        let err = decoder.drain_frame(&mut reader, 6).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[tokio::test]

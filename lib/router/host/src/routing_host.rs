@@ -719,7 +719,9 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
     ///
     /// On the KV plane, `query_instance_id` performs an advisory selection:
     ///    - Returns the best matching worker ID without routing the request
-    ///    - Does NOT update any router local states
+    ///    - Does NOT update any router local states. A worker-selection policy still sees the
+    ///      selection as admitted, not as a preview, so a policy that keeps its own state may
+    ///      update it: `dynamo-sticky-min-load` binds the session to the returned worker.
     ///    - Response includes worker_instance_id and token_data annotations
     ///
     /// The built-in Random and RoundRobin plane has no KV query path: it selects a worker and
