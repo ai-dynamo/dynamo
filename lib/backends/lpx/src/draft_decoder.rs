@@ -155,10 +155,9 @@ impl Prompt {
     }
 
     /// The line that opens a session. `producer_url` is the base URL of the
-    /// draft prefill server that Dynamo selected. With it, the draft decoder
-    /// also returns the mirror ID of the session. `cache_salt` is the cache salt
-    /// of the request: the draft side keeps the prefix caches of two salts
-    /// apart.
+    /// draft prefill server that Dynamo selected. `cache_salt` is the cache
+    /// salt of the request: the draft side keeps the prefix caches of two
+    /// salts apart.
     fn open_frame(&self, producer_url: Option<&str>, cache_salt: Option<&str>) -> String {
         let mut frame = format!(
             r#"{{"version":2,"token_ids":{},"temperature":{},"top_p":{},"top_k":{},"seed":{},"max_output_tokens":{}"#,
@@ -172,7 +171,7 @@ impl Prompt {
         if let Some(url) = producer_url {
             // `Value` writes the URL as a JSON string.
             let url = Value::from(url);
-            let _ = write!(frame, r#","include_mirror_id":true,"producer_url":{url}"#);
+            let _ = write!(frame, r#","producer_url":{url}"#);
         }
         if let Some(salt) = cache_salt {
             let salt = Value::from(salt);
@@ -284,8 +283,8 @@ impl Replies {
     }
 }
 
-/// The session ID and the mirror ID of an admission reply.
-fn admitted(reply: &Value) -> Result<(u64, Option<u64>), DynamoError> {
+/// The session ID of an admission reply.
+fn admitted(reply: &Value) -> Result<u64, DynamoError> {
     if let Some(refusal) = reply.get("error").and_then(Value::as_str) {
         return Err(if refusal == FULL {
             backend_error(
@@ -296,15 +295,9 @@ fn admitted(reply: &Value) -> Result<(u64, Option<u64>), DynamoError> {
             invalid_argument(format!("the draft decoder refused the session: {refusal}"))
         });
     }
-    let ready = match reply.get("ready_with_mirror") {
-        Some(pair) => pair["request_id"]
-            .as_u64()
-            .zip(pair["mirror_id"].as_u64())
-            .map(|(request_id, mirror_id)| (request_id, Some(mirror_id))),
-        None => reply["ready"].as_u64().map(|request_id| (request_id, None)),
-    };
-    ready
-        .filter(|(request_id, _)| (1..=MAX_REQUEST_ID).contains(request_id))
+    reply["ready"]
+        .as_u64()
+        .filter(|request_id| (1..=MAX_REQUEST_ID).contains(request_id))
         .ok_or_else(|| unexpected(reply))
 }
 
@@ -313,9 +306,6 @@ pub(crate) struct Session {
     /// The ID that the draft decoder gave to the session. The target decoder
     /// uses it in each exchange with the draft decoder.
     pub(crate) request_id: u64,
-    /// The ID of the prompt mirror at the draft prefill server. The draft
-    /// decoder gives it only to a session that names a draft prefill server.
-    pub(crate) mirror_id: Option<u64>,
     replies: Replies,
     writer: OwnedWriteHalf,
     prefilled: bool,
@@ -339,10 +329,9 @@ impl Session {
             socket: reader,
             pending: Vec::new(),
         };
-        let (request_id, mirror_id) = admitted(&replies.next().await?)?;
+        let request_id = admitted(&replies.next().await?)?;
         Ok(Self {
             request_id,
-            mirror_id,
             replies,
             writer,
             prefilled: false,
@@ -398,6 +387,7 @@ pub(crate) struct DraftDecoder {
     host: String,
     session_port: u16,
     status_port: u16,
+    /// The client of the status port.
     http: reqwest::Client,
 }
 
@@ -406,14 +396,21 @@ impl DraftDecoder {
         host: String,
         session_port: u16,
         status_port: u16,
-        http: reqwest::Client,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, DynamoError> {
+        // The draft decoder is a peer in the cluster, thus a proxy from the
+        // environment does not apply.
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .map_err(|error| {
+                invalid_argument(format!("could not configure the HTTP client: {error}"))
+            })?;
+        Ok(Self {
             host,
             session_port,
             status_port,
             http,
-        }
+        })
     }
 
     /// The text that the status port gives for `/readyz`, if it answers.

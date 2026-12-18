@@ -18,7 +18,6 @@
 //!     |                    |<-- "prefilled" ------|
 //!     |--- stop ---------->|--- half-close ------>|
 //!     |                    |<-- "released" -------|
-//!     |                    |--- release mirror --------> draft prefill server
 //!     |<-- end ------------|
 //! ```
 //!
@@ -27,17 +26,11 @@
 //! the prompt and of the sampling values as `prompt_sha256_v2`. The target
 //! decoder computes the same digest from its request and refuses a session
 //! with a different value. The target decoder accepts this form of the digest
-//! only with `LPU_FAST_PREPARED_DIGEST=1` in its environment. A draft prefill server computes the
-//! draft state of the prompt and keeps a mirror of the prompt for the session.
-//! The adapter releases the mirror when the session is gone.
+//! only with `LPU_FAST_PREPARED_DIGEST=1` in its environment.
 //!
-//! The draft decoder uses the mirror until it sends "released": a transfer
-//! from the draft prefill server can be in progress when the request stops.
-//! The adapter thus releases the mirror only after "released". The wait for
-//! that reply has its own limit, which is not less than the limit that the
-//! draft decoder has for a release. If the reply does not come, the adapter
-//! keeps the mirror until that limit has passed after the close request. The
-//! draft decoder then uses the mirror no more.
+//! A draft prefill server computes the draft state of the prompt, and the
+//! draft decoder gets that state from the server. The adapter sends no
+//! request to a draft prefill server and holds no state of one.
 //!
 //! The draft decoder has a fixed number of sessions, and it refuses a new
 //! session while all of them are open. A session stays open until the draft
@@ -47,7 +40,10 @@
 //! no free session waits in the adapter, in the order of arrival, and no
 //! session request goes to a full draft decoder. A session keeps its count
 //! until "released" comes, until its connection ends, or until the release
-//! limit has passed.
+//! limit has passed. A transfer from the draft prefill server can be in
+//! progress when the request stops, thus the wait for "released" has its own
+//! limit, which is not less than the limit that the draft decoder has for a
+//! release.
 //!
 //! The count can be wrong for a short time: for example, the draft decoder
 //! holds the sessions of an adapter process that stopped. The draft decoder
@@ -69,8 +65,7 @@
 //!
 //! The frontend selects the draft prefill server of each session and puts
 //! the base URL of that server in the request. The adapter gives the URL to
-//! the draft decoder and uses it for the release of the mirror. The adapter
-//! thus has no list of draft prefill servers.
+//! the draft decoder. The adapter thus has no list of draft prefill servers.
 //!
 //! A request can have a cache salt. Two salts must not share a prefix cache.
 //! When the draft decoder and its draft prefill servers keep the caches of
@@ -102,7 +97,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use dynamo_backend_common::error::{backend_error, connection_timeout, invalid_argument};
+use dynamo_backend_common::error::{connection_timeout, invalid_argument};
 use dynamo_backend_common::{
     AsyncEngineContext, BackendError, DisaggregationMode, DynamoError, EngineConfig, ErrorType,
     GenerateContext, LLMEngine, LLMEngineOutput, LlmRegistration, PreprocessedRequest,
@@ -112,7 +107,7 @@ use dynamo_runtime::metrics::prometheus_names::labels;
 use futures::stream::BoxStream;
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
-use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
+use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
@@ -192,8 +187,6 @@ pub struct DraftSessionOptions {
     /// The pairing tag. A target decoder works only with the adapter that
     /// publishes the same tag.
     pub pairing: String,
-    /// The API key of the draft prefill servers.
-    pub api_key: Option<String>,
     /// The address of the Pod of the adapter. The target decoders reach the
     /// relay of the adapter and the DraftAPI listener of the draft decoder
     /// at this address. It is the host part of `prefilled_relay` and of
@@ -208,14 +201,14 @@ pub struct DraftSessionOptions {
     /// draft decoder. Without it, the adapter refuses a request that has a
     /// cache salt.
     pub cache_salt: bool,
-    /// The limit of each wait for the draft decoder or for a draft prefill
-    /// server, but not of the wait for the release of a session.
+    /// The limit of each wait for the draft decoder, but not of the wait for
+    /// the release of a session.
     pub timeout: Duration,
     /// The limit of the wait for "released" after the close of a session. It
     /// must not be less than the limit that the draft decoder has for the
-    /// release of a session. Before this time has passed after the close
-    /// request, the adapter releases the mirror of the session only when
-    /// "released" came.
+    /// release of a session. A session that gets no "released" and keeps
+    /// its connection keeps its count until this time has passed after the
+    /// close request.
     pub release_timeout: Duration,
     /// The caller's worker settings. [`DraftSessionEngine::connect`] sets the
     /// decode role and its component, the model names, and the metrics
@@ -258,14 +251,6 @@ impl DraftSessionEngine {
                  decoder has sessions",
             ));
         }
-        // The draft decoder and the draft prefill servers are peers in the
-        // cluster, thus a proxy from the environment does not apply.
-        let http = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .map_err(|error| {
-                invalid_argument(format!("could not configure the HTTP client: {error}"))
-            })?;
         let cancel = CancellationToken::new();
         let relay = PrefilledRelay::bind(
             pod_address,
@@ -279,8 +264,7 @@ impl DraftSessionEngine {
             options.draft_decoder_host,
             options.session_port,
             options.status_port,
-            http.clone(),
-        );
+        )?;
         if !draft_decoder.wait_ready().await {
             tracing::error!(
                 "The draft decoder in this Pod is not rank 0, thus the rank of the adapter is \
@@ -326,11 +310,6 @@ impl DraftSessionEngine {
         let sessions = Sessions {
             draft_decoder,
             draft_api,
-            mirrors: Arc::new(Mirrors {
-                http,
-                api_key: options.api_key,
-                timeout: options.timeout,
-            }),
             free: Semaphore::new(options.sessions as usize),
             timeout: options.timeout,
             release_timeout: options.release_timeout,
@@ -387,7 +366,6 @@ struct Sessions {
     draft_decoder: DraftDecoder,
     /// `<address>:<port>` of the DraftAPI listener of the draft decoder.
     draft_api: String,
-    mirrors: Arc<Mirrors>,
     /// The free sessions of the draft decoder: one permit for each session
     /// that it can have open. A session has its permit from before the open
     /// step until the draft decoder holds the session no more.
@@ -477,7 +455,6 @@ impl Sessions {
         tracing::debug!(
             request_id = ctx.id(),
             session = session.request_id,
-            mirror = session.mirror_id,
             draft_prefill_url,
             "Draft session is open"
         );
@@ -512,7 +489,7 @@ impl Sessions {
             tracing::warn!(request_id = ctx.id(), %error, "Draft session failed");
             let _ = output.send(Err(error)).await;
         }
-        let closed = self.close(session, draft_prefill_url, permit).await;
+        let closed = self.close(session, permit).await;
         tracing::debug!(request_id = ctx.id(), "Draft session is closed");
         if !faulted {
             return closed.map(|()| End::Stopped);
@@ -539,7 +516,7 @@ impl Sessions {
     ///
     /// Returns `None` when the request stops between two tries. A try that
     /// is in progress completes first: the draft decoder can have the
-    /// session then, and only the close step releases its mirror.
+    /// session then, and only the close step ends it.
     async fn open(
         &self,
         prompt: &Prompt,
@@ -644,107 +621,24 @@ impl Sessions {
         }
     }
 
-    /// Closes the session, then releases the mirror of its prompt at the
-    /// draft prefill server.
-    ///
-    /// The mirror release goes out only after "released". Without that
-    /// reply, the draft decoder can be in a transfer that uses the mirror,
-    /// and a release at that time makes the transfer fail. The mirror then
-    /// stays reserved until the release limit has passed after the close
-    /// request. At that time the draft decoder has released the session or
-    /// has stopped.
+    /// Closes the session and waits for "released", up to the release limit.
     ///
     /// `permit` is the count of the session. It becomes free when the draft
     /// decoder holds the session no more: "released" came, the session
     /// connection ended, or the release limit has passed. A request that
-    /// waits for a free session then gets it. The release of the mirror does
-    /// not hold the count.
+    /// waits for a free session then gets it.
     async fn close(
         &self,
         session: Session,
-        draft_prefill_url: Option<&str>,
         permit: SemaphorePermit<'_>,
     ) -> Result<(), DynamoError> {
-        let mirror = draft_prefill_url.zip(session.mirror_id);
-        let final_at = Instant::now() + self.release_timeout;
-        let released = match timeout_at(final_at, session.close()).await {
-            Ok(released) => released,
-            Err(_) => Err(connection_timeout(
-                "the draft decoder did not release the session in time",
-            )),
-        };
+        let released = timeout(self.release_timeout, session.close()).await;
         drop(permit);
-        let Some((url, mirror_id)) = mirror else {
-            return released;
-        };
-        match released {
-            Ok(()) => self.mirrors.release(url, mirror_id).await,
-            Err(error) => {
-                tracing::warn!(
-                    mirror = mirror_id,
-                    %error,
-                    "The draft decoder did not confirm the release of the session. The mirror \
-                     stays reserved until the release limit has passed."
-                );
-                let mirrors = Arc::clone(&self.mirrors);
-                let url = url.to_owned();
-                let cancel = self.cancel.clone();
-                tokio::spawn(async move {
-                    tokio::select! {
-                        _ = sleep_until(final_at) => {}
-                        // The adapter stops. Its draft decoder stops with it.
-                        _ = cancel.cancelled() => return,
-                    }
-                    match mirrors.release(&url, mirror_id).await {
-                        Ok(()) => tracing::info!(
-                            mirror = mirror_id,
-                            "Released the mirror of a session that had no release reply"
-                        ),
-                        Err(error) => tracing::warn!(%error, "Late mirror release failed"),
-                    }
-                });
-                Err(error)
-            }
-        }
-    }
-}
-
-/// The client of the mirror release of the draft prefill servers.
-struct Mirrors {
-    http: reqwest::Client,
-    api_key: Option<String>,
-    timeout: Duration,
-}
-
-impl Mirrors {
-    async fn release(&self, url: &str, mirror_id: u64) -> Result<(), DynamoError> {
-        let failed = |reason: String| {
-            backend_error(
-                BackendError::Unknown,
-                format!(
-                    "the draft prefill server did not release the mirror {mirror_id}: {reason}"
-                ),
-            )
-        };
-        let mut request = self
-            .http
-            .post(format!("{url}/v1/lpu-mirrors/release"))
-            .timeout(self.timeout)
-            .json(&json!({"request_id": mirror_id}));
-        if let Some(key) = &self.api_key {
-            request = request.bearer_auth(key);
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| failed(error.to_string()))?;
-        let status = response.status();
-        let reply = response.json::<Value>().await.ok();
-        if status.is_success() && reply == Some(json!({"released": mirror_id})) {
-            Ok(())
-        } else {
-            Err(failed(format!("HTTP {status}")))
-        }
+        released.unwrap_or_else(|_| {
+            Err(connection_timeout(
+                "the draft decoder did not release the session in time",
+            ))
+        })
     }
 }
 
@@ -777,6 +671,7 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::Instant;
 
     use super::*;
 
@@ -852,7 +747,6 @@ mod tests {
             sessions: 24,
             session_requests: 24,
             pairing: "group-0".to_string(),
-            api_key: Some("test-key".to_string()),
             pod_address: "127.0.0.1".to_string(),
             prefilled_relay_port: 0,
             cache_salt: false,
@@ -890,13 +784,13 @@ mod tests {
             .expect("request")
     }
 
-    /// One session from the registration to the release of the mirror.
+    /// One session from the registration to the release of the session.
     #[tokio::test]
-    async fn session_runs_from_open_to_mirror_release() {
+    async fn session_runs_from_open_to_release() {
         let draft_decoder = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (status_port, _status) = http_server("ready\n").await;
-        let (draft_prefill_port, mut releases) = http_server(r#"{"released":4097}"#).await;
-        let draft_prefill_url = format!("http://127.0.0.1:{draft_prefill_port}");
+        // The adapter sends no request to the draft prefill server.
+        let draft_prefill_url = "http://127.0.0.1:9";
         let options = options(draft_decoder.local_addr().unwrap().port(), status_port);
         let (engine, worker) = DraftSessionEngine::connect(options).await.unwrap();
 
@@ -919,7 +813,7 @@ mod tests {
         let ctx = dynamo_backend_common::testing::mock_context();
         let mut stream = engine
             .generate(
-                request(&draft_prefill_url),
+                request(draft_prefill_url),
                 GenerateContext::new(ctx.clone(), None),
             )
             .await
@@ -930,13 +824,10 @@ mod tests {
             json!({
                 "version": 2, "token_ids": [5, 0, 200008], "temperature": 1.0, "top_p": 0.5,
                 "top_k": 0, "seed": 7, "max_output_tokens": 9,
-                "include_mirror_id": true, "producer_url": draft_prefill_url,
+                "producer_url": draft_prefill_url,
             })
         );
-        session
-            .write_all(b"{\"ready_with_mirror\":{\"request_id\":41,\"mirror_id\":4097}}\n")
-            .await
-            .unwrap();
+        session.write_all(b"{\"ready\":41}\n").await.unwrap();
         let first = stream.next().await.unwrap().unwrap();
         // The system selected the port of the relay.
         let relay = first.disaggregated_params.as_ref().unwrap()[BLOCK_KEY]["descriptor"]
@@ -979,29 +870,18 @@ mod tests {
         let idle = timeout(Duration::from_millis(100), stream.next()).await;
         assert!(idle.is_err(), "the request must stay open: {idle:?}");
 
-        // The stop: half-close, "released", then the release of the mirror.
+        // The stop: half-close, then "released". The request stays open
+        // until the draft decoder released the session.
         ctx.stop_generating();
         let mut rest = String::new();
         replies.read_to_string(&mut rest).await.unwrap();
         assert_eq!(rest, "", "the adapter must send nothing more");
+        let early = timeout(Duration::from_millis(100), stream.next()).await;
         assert!(
-            releases.try_recv().is_err(),
-            "the mirror must wait for \"released\""
+            early.is_err(),
+            "the request must wait for \"released\": {early:?}"
         );
         session.write_all(b"{\"released\":41}\n").await.unwrap();
-        let release = releases.recv().await.unwrap().to_ascii_lowercase();
-        assert!(
-            release.starts_with("post /v1/lpu-mirrors/release http/1.1\r\n"),
-            "{release}"
-        );
-        assert!(
-            release.contains("\r\nauthorization: bearer test-key\r\n"),
-            "{release}"
-        );
-        assert!(
-            release.ends_with("\r\n\r\n{\"request_id\":4097}"),
-            "{release}"
-        );
         let last = stream.next().await.unwrap().unwrap();
         assert_eq!(last.finish_reason, Some(FinishReason::Cancelled));
         assert!(stream.next().await.is_none());
@@ -1091,7 +971,7 @@ mod tests {
     /// completes, and no frame after the fault.
     #[tokio::test]
     async fn session_fault_goes_to_the_frontend_before_the_close() {
-        let (mut stream, _ctx, mut replies, mut session, mut releases) =
+        let (mut stream, _ctx, mut replies, mut session) =
             open_session(Duration::from_secs(5), Duration::from_secs(30)).await;
         session.write_all(b"{\"prefilled\":41}\n").await.unwrap();
         // Between "prefilled" and the close, each line of the draft decoder is a fault.
@@ -1104,24 +984,17 @@ mod tests {
             .unwrap_err();
         assert!(fault.to_string().contains("not expected"), "{fault}");
 
-        // The close continues: half-close, "released", then the release of the mirror.
+        // The close continues: half-close, then "released".
         let mut rest = String::new();
         replies.read_to_string(&mut rest).await.unwrap();
         assert_eq!(rest, "", "the adapter must half-close the session");
-        assert!(
-            releases.try_recv().is_err(),
-            "the mirror must wait for \"released\""
-        );
         session.write_all(b"{\"released\":41}\n").await.unwrap();
-        let release = releases.recv().await.unwrap();
-        assert!(release.ends_with("{\"request_id\":4097}"), "{release}");
         assert!(stream.next().await.is_none(), "the fault is the last frame");
     }
 
-    /// Opens one session with the mirror 4097 on a new adapter. Returns the
-    /// stream of the request, its context, the two sides of the session
-    /// connection of the fake draft decoder, and the requests that the fake
-    /// draft prefill server gets.
+    /// Opens one session on a new adapter. Returns the stream of the
+    /// request, its context, and the two sides of the session connection of
+    /// the fake draft decoder.
     async fn open_session(
         session_limit: Duration,
         release_limit: Duration,
@@ -1130,12 +1003,9 @@ mod tests {
         Arc<dyn AsyncEngineContext>,
         BufReader<OwnedReadHalf>,
         OwnedWriteHalf,
-        mpsc::UnboundedReceiver<String>,
     ) {
         let draft_decoder = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (status_port, _status) = http_server("ready\n").await;
-        let (draft_prefill_port, releases) = http_server(r#"{"released":4097}"#).await;
-        let draft_prefill_url = format!("http://127.0.0.1:{draft_prefill_port}");
         let options = DraftSessionOptions {
             timeout: session_limit,
             release_timeout: release_limit,
@@ -1145,27 +1015,25 @@ mod tests {
         let ctx = dynamo_backend_common::testing::mock_context();
         let mut stream = engine
             .generate(
-                request(&draft_prefill_url),
+                request("http://127.0.0.1:9"),
                 GenerateContext::new(ctx.clone(), None),
             )
             .await
             .unwrap();
         let (replies, mut session, _open) = accept_session(&draft_decoder).await;
-        session
-            .write_all(b"{\"ready_with_mirror\":{\"request_id\":41,\"mirror_id\":4097}}\n")
-            .await
-            .unwrap();
+        session.write_all(b"{\"ready\":41}\n").await.unwrap();
         stream.next().await.unwrap().unwrap();
-        (stream, ctx, replies, session, releases)
+        (stream, ctx, replies, session)
     }
 
     /// The request stops while the draft decoder prepares the session. The
     /// draft decoder answers "released" later than the session limit. The
-    /// mirror release must wait for that reply.
+    /// request must stay open until that reply: the release has its own
+    /// limit.
     #[tokio::test]
-    async fn mirror_release_waits_for_a_late_release_reply() {
+    async fn close_waits_for_a_release_reply_later_than_the_session_limit() {
         let session_limit = Duration::from_millis(100);
-        let (mut stream, ctx, mut replies, mut session, mut releases) =
+        let (mut stream, ctx, mut replies, mut session) =
             open_session(session_limit, Duration::from_secs(30)).await;
 
         // No "prefilled": the draft decoder is in the prepare step.
@@ -1173,32 +1041,23 @@ mod tests {
         let mut rest = String::new();
         replies.read_to_string(&mut rest).await.unwrap();
         assert_eq!(rest, "", "the adapter must half-close the session");
-        tokio::time::sleep(session_limit * 5).await;
         assert!(
-            releases.try_recv().is_err(),
-            "the mirror must stay while the draft decoder can use it"
-        );
-        assert!(
-            timeout(Duration::from_millis(50), stream.next())
-                .await
-                .is_err(),
+            timeout(session_limit * 5, stream.next()).await.is_err(),
             "the request must stay open until the session is released"
         );
 
         session.write_all(b"{\"released\":41}\n").await.unwrap();
-        let release = releases.recv().await.unwrap();
-        assert!(release.ends_with("{\"request_id\":4097}"), "{release}");
         let last = stream.next().await.unwrap().unwrap();
         assert_eq!(last.finish_reason, Some(FinishReason::Cancelled));
     }
 
     /// The session connection fails after the close request, thus no
-    /// "released" comes. The request fails immediately. The mirror release
-    /// goes out only when the release limit has passed.
+    /// "released" comes. The request fails immediately: it does not wait
+    /// for the release limit.
     #[tokio::test]
-    async fn mirror_release_waits_for_the_release_limit_without_a_reply() {
-        let release_limit = Duration::from_millis(800);
-        let (mut stream, ctx, replies, session, mut releases) =
+    async fn close_fails_immediately_when_the_session_connection_ends() {
+        let release_limit = Duration::from_secs(30);
+        let (mut stream, ctx, replies, session) =
             open_session(Duration::from_secs(5), release_limit).await;
 
         let stopped_at = Instant::now();
@@ -1213,15 +1072,6 @@ mod tests {
         );
         assert!(stream.next().await.is_none());
         assert!(stopped_at.elapsed() < release_limit / 2);
-        assert!(
-            releases.try_recv().is_err(),
-            "the mirror must stay until the release limit"
-        );
-
-        let release = releases.recv().await.unwrap();
-        assert!(release.ends_with("{\"request_id\":4097}"), "{release}");
-        // The close request was after the stop.
-        assert!(stopped_at.elapsed() >= release_limit);
     }
 
     /// With the capability, the adapter publishes it and sends the cache salt
@@ -1364,8 +1214,7 @@ mod tests {
         }
     }
 
-    /// A session request with this seed. It names no draft prefill server,
-    /// thus its session has no mirror.
+    /// A session request with this seed. It names no draft prefill server.
     fn session_request(seed: i64) -> PreprocessedRequest {
         let mut request = request("unused");
         request.extra_args = None;

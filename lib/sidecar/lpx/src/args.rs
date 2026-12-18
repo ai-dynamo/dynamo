@@ -12,10 +12,6 @@ use dynamo_backend_common::{CommonArgs, WorkerConfig};
 use dynamo_lpx::{DraftPrefillOptions, DraftSessionOptions, LpxEngineOptions};
 use dynamo_sidecar_common::SidecarArgs;
 
-/// The environment variable that holds the API key of the draft prefill
-/// servers. It is not an argument, so that the key shows in no command line.
-const DRAFT_PREFILL_API_KEY_ENV: &str = "LPU_RIFT_API_KEY";
-
 /// The name of the executable.
 const EXECUTABLE: &str = "dynamo-lpx-sidecar";
 /// The name of the subcommand that a start with no subcommand runs.
@@ -121,9 +117,9 @@ pub enum Command {
     /// target decoder refuses each session.
     ///
     /// The adapter has no list of draft prefill servers. Each request names
-    /// the server that the frontend selected for the session. When the
-    /// session ends, the adapter releases the mirror of its prompt at that
-    /// server. The API key of the servers comes from the environment.
+    /// the server that the frontend selected for the session, and the adapter
+    /// gives that name to the draft decoder. The adapter sends no request to
+    /// a draft prefill server.
     DraftSession(DraftSessionArgs),
 
     /// Register a draft prefill server as a prefill worker of the draft model
@@ -290,9 +286,9 @@ pub struct DraftSessionArgs {
     #[arg(long)]
     pub draft_cache_salt: bool,
 
-    /// The limit, in seconds, of each wait for the draft decoder or for a
-    /// draft prefill server. The wait for the release of a session has its
-    /// own limit, `--session-release-timeout-secs`.
+    /// The limit, in seconds, of each wait for the draft decoder. The wait
+    /// for the release of a session has its own limit,
+    /// `--session-release-timeout-secs`.
     #[arg(
         long,
         default_value_t = 30,
@@ -303,9 +299,9 @@ pub struct DraftSessionArgs {
     /// The limit, in seconds, of the wait for the reply of the draft decoder
     /// to the close of a session. The draft decoder replies only when the
     /// transfer of the session is final, thus set this limit to the release
-    /// limit of the draft decoder plus a margin. The adapter releases the
-    /// mirror of a session only after this reply, or when this limit has
-    /// passed after the close request.
+    /// limit of the draft decoder plus a margin. A session keeps its count
+    /// until this reply comes, until its connection ends, or until this
+    /// limit has passed after the close request.
     #[arg(
         long,
         default_value_t = 660,
@@ -333,9 +329,6 @@ impl DraftSessionArgs {
             sessions: self.sessions,
             session_requests: self.session_requests.unwrap_or(self.sessions),
             pairing: self.pairing,
-            api_key: std::env::var(DRAFT_PREFILL_API_KEY_ENV)
-                .ok()
-                .filter(|key| !key.is_empty()),
             pod_address: self.pod_address,
             prefilled_relay_port: self.prefilled_relay_port,
             cache_salt: self.draft_cache_salt,
