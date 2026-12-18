@@ -17,7 +17,7 @@ use super::{
 };
 use crate::storage::kv;
 
-const INSTANCES_BUCKET: &str = "v1/instances";
+pub(crate) const INSTANCES_BUCKET: &str = "v1/instances";
 const MODELS_BUCKET: &str = "v1/mdc";
 const EVENT_CHANNELS_BUCKET: &str = "v1/event_channels";
 const EVENT_SOURCES_BUCKET: &str = "v1/event_sources";

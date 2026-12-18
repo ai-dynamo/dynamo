@@ -159,6 +159,18 @@ class DistributedRuntime:
         """
         ...
 
+    async def serve_replica_group(
+        self,
+        handlers: List[Tuple[str, RequestHandler]],
+        replica_budget: int,
+        metrics_labels: Optional[List[Tuple[str, str]]] = None,
+    ) -> None:
+        """Serve one component's endpoints under a shared etcd registration budget.
+
+        The first path identifies the group. Use one group per runtime.
+        """
+        ...
+
     def set_health_status(self, ready: bool) -> None:
         """
         Explicitly set the system-level health status (Ready / NotReady).
