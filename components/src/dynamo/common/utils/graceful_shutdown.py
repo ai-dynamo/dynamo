@@ -3,6 +3,7 @@
 
 import asyncio
 import logging
+import math
 import os
 import signal
 from typing import Any, Callable, Coroutine, Iterable, Optional
@@ -25,6 +26,8 @@ def get_grace_period_seconds() -> float:
         return _DEFAULT_GRACE_PERIOD_SECS
     try:
         parsed = float(value)
+        if not math.isfinite(parsed):
+            raise ValueError("grace period must be finite")
     except ValueError:
         logger.warning(
             "Invalid %s=%r; using default %s",
