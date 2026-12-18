@@ -86,10 +86,31 @@ fn reject_self_connect(stream: &TcpStream) -> io::Result<()> {
     ))
 }
 
+/// A channel that connects on first use and again after its connection fails, for a caller
+/// that probes an engine that may be down. `configure` sets the timeouts and keepalive of
+/// the tonic endpoint.
+///
+/// A TCP endpoint is dialed through the pool's connector, so a loopback connect made before
+/// the engine listens cannot connect to itself. Tonic dials a Unix socket itself, as in
+/// [`GrpcChannelPool::connect`]: it gives a custom connector a placeholder URI, not the path.
+pub fn lazy_channel(
+    endpoint: &GrpcEndpoint,
+    configure: impl FnOnce(Endpoint) -> Endpoint,
+) -> Result<Channel, DynamoError> {
+    let tonic_endpoint = Endpoint::from_shared(endpoint.to_string())
+        .map_err(|error| invalid_argument(format!("invalid gRPC endpoint {endpoint}: {error}")))?;
+    if endpoint.is_unix_socket() {
+        let tonic_endpoint = tonic_endpoint.origin(Uri::from_static(UNIX_SOCKET_ORIGIN));
+        return Ok(configure(tonic_endpoint).connect_lazy());
+    }
+    Ok(configure(tonic_endpoint).connect_with_connector_lazy(RejectSelfConnect::new()))
+}
+
 /// Connected channels distributed in round-robin order.
 pub struct GrpcChannelPool {
     channels: Vec<Channel>,
     next: AtomicUsize,
+    max_message_size: usize,
 }
 
 impl GrpcChannelPool {
@@ -139,7 +160,21 @@ impl GrpcChannelPool {
         Ok(Self {
             channels,
             next: AtomicUsize::new(0),
+            max_message_size: transport.max_message_size_bytes.get(),
         })
+    }
+
+    /// The configured maximum gRPC message size, which clients built from
+    /// this pool's channels must apply in both directions (tonic defaults to
+    /// 4 MiB for decoding).
+    pub fn max_message_size(&self) -> usize {
+        self.max_message_size
+    }
+
+    /// Check a direct prost request before handing it to a generated client.
+    pub fn check_request_size(&self, request: &impl prost::Message) -> Result<(), DynamoError> {
+        crate::transport::check_encoded_size(request.encoded_len(), self.max_message_size())
+            .map_err(invalid_argument)
     }
 
     pub fn len(&self) -> usize {
@@ -154,6 +189,20 @@ impl GrpcChannelPool {
         let index = self.next.fetch_add(1, Ordering::Relaxed) % self.channels.len();
         self.channels[index].clone()
     }
+}
+
+/// Tonic merges response headers into local unary errors. Match its decode
+/// diagnostic against our receive limit, not the status metadata. A request
+/// within our send limit can still be rejected by a smaller engine limit.
+pub fn response_status(status: tonic::Status, limit: usize) -> tonic::Status {
+    let message = status.message();
+    if status.code() == tonic::Code::OutOfRange
+        && message.starts_with("Error, decoded message length too large:")
+        && message.ends_with(&format!("the limit is: {limit} bytes"))
+    {
+        return tonic::Status::internal(message);
+    }
+    status
 }
 
 pub(crate) async fn connect_pool_with<C, F, E>(
@@ -405,6 +454,7 @@ mod tests {
             connect_attempt_timeout: Duration::from_millis(50),
             retry_interval: Duration::from_millis(10),
             startup_deadline: Duration::from_millis(100),
+            ..GrpcTransportConfig::default()
         };
         let endpoint = GrpcEndpoint::parse(&address.to_string(), "--test-endpoint").unwrap();
         let result = tokio::time::timeout(

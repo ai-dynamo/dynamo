@@ -68,6 +68,7 @@ fn choice(
     finish_reason: Option<FinishReason>,
 ) -> ChatChoiceStream {
     ChatChoiceStream {
+        token_ids: None,
         index: 0,
         delta: ChatCompletionStreamResponseDelta {
             content: None,

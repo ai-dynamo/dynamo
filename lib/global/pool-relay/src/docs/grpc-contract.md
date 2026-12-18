@@ -43,10 +43,9 @@ including restarts that reuse the same runtime instance.
 ### Unknown Types and Validation
 
 Validate the envelope first, then each complete snapshot entry independently. The wire helpers
-return errors without mutating state; `WireIdentityError::is_unsupported()` distinguishes an
-unsupported entry from malformed known data. `*_UNSPECIFIED`, missing required fields, duplicate
-sets, and namespace inconsistencies remain invalid. `ServingReadinessState.UNKNOWN` is a valid
-state, not an unknown enum value.
+return errors without mutating state and distinguish an unsupported entry from malformed known
+data. `*_UNSPECIFIED`, missing required fields, duplicate sets, and namespace inconsistencies
+remain invalid. `ServingReadinessState.UNKNOWN` is a valid state, not an unknown enum value.
 
 | Observation | Required scope and action |
 | --- | --- |
@@ -81,7 +80,7 @@ Relay application errors include the ASCII trailing metadata key `kv-relay-error
 Its value is the exact protobuf `RelayErrorReason` name, for example
 `RELAY_ERROR_REASON_PRODUCER_CHANGED`. This is a custom trailer, not `google.rpc.Status`
 inside `grpc-status-details-bin`; no error payload is inserted into the data stream.
-Rust callers can use `relay_error_reason(&tonic::Status)`. Diagnostic message text is not stable.
+Diagnostic message text is not stable.
 
 The table omits the common `RELAY_ERROR_REASON_` prefix:
 
@@ -168,6 +167,9 @@ replace the local catalog with the first snapshot after reconnecting.
 - `DYNAMO_STANDARD_V1` uses `kv_block_size` token windows.
 - `DYNAMO_EAGLE_V1` uses `kv_block_size + 1` token windows with a `kv_block_size` stride.
 
+A card whose KV hash lookahead covers more than one token after each block has no query format.
+Pool Relay rejects its query semantics, as it does for a zero block size.
+
 Each format also fixes token and multimodal encoding, request-wide LoRA/cache-namespace salting,
 local block hashing, and rolling sequence hashing. Compute hashes separately for each pool using
 its declared semantics; Prefill and Decode formats can differ. Unknown or unspecified formats
@@ -219,7 +221,7 @@ Entry key: `(namespace, canonical_model_id)`.
 | `present_roles[]` / `missing_roles[]` | Live vs missing typed roles across the namespace. Cleared when `state = UNKNOWN`. |
 | `members[]` | One per participating endpoint: `{endpoint, declared roles, optional pool_id}`. `pool_id` is the **stable** pool link, present only while the pool is materialized; the current generation is resolved through the catalog. |
 | `duplicate_role_endpoints[]` | Typed roles declared by more than one endpoint under this key. Only `PREFILL`/`DECODE` are valid values. An observable fact; any "disaggregation degraded" interpretation is version-dependent consumer policy. |
-| `legacy_fallback_active` | True when any card without a `worker_type` disabled strict gating (readiness = any live worker). |
+| `legacy_fallback_active` | Always false. Kept for wire compatibility: a card without a `worker_type` no longer bypasses readiness gating; it makes the entry `UNAVAILABLE`. |
 | `adapters[]` | Per-LoRA readiness: `{canonical_model_id, state, missing_roles}`. Adapters never appear as top-level entries. |
 
 Validation: at least one member; member roles non-empty; entry/member
@@ -275,15 +277,16 @@ Each `LoadView.status` states coverage of its expected sources:
 
 | Status | Pools (router schedulers) | Models (frontends in the namespace) |
 | --- | --- | --- |
-| `COMPLETE` | Every expected router has a recent report of every declared rank. | The roster is known and every expected frontend published recently. |
+| `COMPLETE` | Every expected router has a recent report of every declared rank. | The roster is known and every expected frontend published recently, or the namespace contributes the shared-frontend zero described below. |
 | `DEGRADED` | Some reports are missing, or the router roster is unknown. | Some expected frontends are silent, or the frontend roster is unknown. |
-| `UNAVAILABLE` | No router reported recently. | No frontend published recently. |
+| `UNAVAILABLE` | No router reported recently. | No frontend published recently and the shared-frontend zero exception does not apply. |
 
 These states describe report coverage only. `UNAVAILABLE` here means no report was heard; it
 says nothing about whether the pool or model can serve, which is what
 `SubscribeServingReadiness` reports.
 
-`COMPLETE` means every source publishing this stream has reported; it does not mean every
+`COMPLETE` normally means every source publishing this stream has reported. The shared-frontend
+zero exception below has no local source. Neither case means every
 process that should publish is alive, or publishes at all. A frontend or router that does not
 publish (the gate is off, or it predates this RPC) is invisible to the Relay, so a fleet where only
 some of them publish reads `COMPLETE` with a partial sum. Enable the gate on every frontend and
@@ -320,6 +323,16 @@ serve every namespace's models, so their load of a model that catalog pools regi
 one other namespace counts under that namespace, and their coverage counts toward it. A model
 registered in several namespaces stays under the Relay's namespace.
 
+When a fresh shared frontend reports the model separately in the Relay namespace and coverage
+there is complete, a catalog namespace with a known empty frontend roster and no retained frontend
+reports `COMPLETE` with zero request gauges. Its catalog links remain available. The
+Relay-namespace entry counts the shared frontend load once. An aged registration still prevents
+an authoritative zero until discovery removes it. A stale report also prevents zero until the
+Relay prunes its source after ten minutes of silence with no registration. Unknown or incomplete
+shared frontend coverage leaves the revision entries incomplete. In the zero case,
+`expected_frontends`, `observed_frontends`, and `source_observed_ms` are all zero; the timestamp
+does not claim a local frontend observation.
+
 Totals stay monotonic within a frontend incarnation. Three cases still miscount; they are bounded
 and never make a counter go backwards:
 
@@ -347,9 +360,9 @@ Validate with `validate_serving_load_update` before applying a window: an invali
 a missing relay identity, a pool without an identifiable producer, or a duplicate pool or model
 key invalidates the whole serving-load plane. Then validate each entry with
 `validate_pool_serving_load` or `validate_model_serving_load`. An unknown `DataStatus` or
-unsupported pool identity (`is_unsupported()`) quarantines that entry only; a malformed entry
-with a trustworthy key, including a presence-rule violation, is also quarantined. Never read an
-unset gauge as zero.
+unsupported pool identity quarantines that entry only; a malformed entry with a trustworthy
+key, including a presence-rule violation, is also quarantined. Never read an unset gauge as
+zero.
 
 ## Consumer lifecycle rules
 
