@@ -600,12 +600,15 @@ def _build_dynamo_preproc(
             "n": request.get("n", 1),
             "presence_penalty": request.get("presence_penalty", 0.0),
             "frequency_penalty": request.get("frequency_penalty", 0.0),
-            "repetition_penalty": request.get("repetition_penalty", 1.0),
-            "temperature": request.get("temperature", 1.0),
-            "top_p": request.get("top_p", 1.0),
+            # Unset when omitted (top_k and min_p below too), so the worker
+            # applies the model's generation_config defaults, as
+            # sglang.launch_server does.
+            "repetition_penalty": request.get("repetition_penalty"),
+            "temperature": request.get("temperature"),
+            "top_p": request.get("top_p"),
             # SGLang uses -1 for "disabled", OpenAI/vLLM use 0
-            "top_k": request.get("top_k", 0) or -1,
-            "min_p": request.get("min_p", 0.0),
+            "top_k": -1 if request.get("top_k") == 0 else request.get("top_k"),
+            "min_p": request.get("min_p"),
             "seed": request.get("seed"),
             "logit_bias": logit_bias,
             "guided_decoding": guided_decoding,
