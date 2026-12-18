@@ -158,7 +158,8 @@ Unless a field is marked environment-only, it has both a CLI flag and an environ
 
   If unset or invalid, HTTP, KServe, sidecars and TCP receivers default to
   64 MiB. TCP senders keep a 32 MiB default for compatibility with older workers.
-  Raise the sender limit only after all workers can receive larger frames.
+  Both `DYN_MAX_REQUEST_SIZE_MB` and `DYN_TCP_MAX_MESSAGE_SIZE` change the TCP
+  send and receive limits. Update all workers before raising the frontend limit.
   The inline media limit (`DYN_MM_MAX_DATA_URL_MB`) applies separately.
 </ParamField>
 
