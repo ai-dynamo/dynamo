@@ -256,9 +256,7 @@ impl<'a> RoutingEligibility<'a> {
             });
         }
 
-        if self.is_worker_overloaded(worker.worker_id)
-            || self.is_rank_full(worker)
-        {
+        if self.is_worker_overloaded(worker.worker_id) || self.is_rank_full(worker) {
             return Err(WorkerEligibilityError::WorkerOverloaded {
                 worker_id: worker.worker_id,
             });
