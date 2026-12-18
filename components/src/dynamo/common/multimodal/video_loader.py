@@ -41,6 +41,7 @@ from dynamo.common.multimodal.media_source import (
     read_local_media_bytes,
 )
 from dynamo.common.multimodal.nvdec_decoder import (
+    DecodedVideoTooLargeError,
     decode_video_nvdec,
     probe_video_codec,
     should_use_nvdec,
@@ -163,6 +164,16 @@ def _configured_num_frames() -> int | None:
     return value
 
 
+def _request_frame_count(media_io_kwargs: Dict[str, Any] | None) -> bool:
+    """Whether the request's video ``media_io_kwargs`` fix a frame count."""
+    num_frames = (media_io_kwargs or {}).get("num_frames")
+    return (
+        isinstance(num_frames, int)
+        and not isinstance(num_frames, bool)
+        and num_frames > 0
+    )
+
+
 # vLLM samplers whose ``load_bytes`` keeps the frames ``compute_frames_index_to_sample``
 # picks, so NVDEC can match them; True if it repeats the last frame (vLLM 0.34.0).
 _NVDEC_MODEL_SAMPLERS: Final[dict[str, bool]] = {
@@ -202,19 +213,27 @@ class VideoLoader:
         enable_frontend_decoding: bool = False,
         url_policy: UrlValidationPolicy | None = None,
         video_backend: str | None = None,
+        max_decoded_bytes: int | None = None,
     ) -> None:
         """``video_backend`` names the model's registered vLLM video sampler.
 
-        ``num_frames`` (or ``DYN_MM_VIDEO_NUM_FRAMES``) fixes the frame count.
-        Model samplers such as ``qwen3_vl`` ignore a frame count, so a fixed
-        count keeps vLLM's uniform sampler and ``video_backend`` is dropped.
-        With neither set, frames are chosen as ``vllm serve`` chooses them.
+        ``num_frames`` (or ``DYN_MM_VIDEO_NUM_FRAMES``) fixes the frame count,
+        and so does a positive ``num_frames`` in a request's
+        ``media_io_kwargs``. Model samplers such as ``qwen3_vl`` ignore a frame
+        count, so a fixed count keeps vLLM's uniform sampler and
+        ``video_backend`` is dropped. With neither set, frames are chosen as
+        ``vllm serve`` chooses them.
+
+        ``max_decoded_bytes`` bounds the frames NVDEC decodes for the model
+        sampler, whose frame count grows with the clip's length; a larger clip
+        is rejected with HTTP 413.
         """
         self._http_timeout = int(http_timeout)
         self._num_frames = (
             num_frames if num_frames is not None else _configured_num_frames()
         )
         self._video_backend = video_backend if self._num_frames is None else None
+        self._max_decoded_bytes = max_decoded_bytes
         if (
             self._video_backend is not None
             and self._video_backend not in _NVDEC_MODEL_SAMPLERS
@@ -251,7 +270,9 @@ class VideoLoader:
         # Mirror vLLM's MediaConnector.fetch_video: the model sampler, and
         # VideoMediaIO's own num_frames default unless the operator set one.
         defaults: Dict[str, Any] = {}
-        if self._video_backend is not None:
+        if self._video_backend is not None and not _request_frame_count(
+            media_io_kwargs
+        ):
             defaults["video_backend"] = self._video_backend
         if self._num_frames is not None:
             defaults["num_frames"] = self._num_frames
@@ -266,6 +287,7 @@ class VideoLoader:
     ) -> tuple[np.ndarray, Dict[str, Any]]:
         normalized_url = await validate_media_url(video_url, self._url_policy)
         media_io = self._create_vllm_video_io(media_io_kwargs)
+        fixed_frame_count = _request_frame_count(media_io_kwargs)
 
         # HTTP(S) goes through our SSRF-safe fetcher so each redirect hop is
         # revalidated; vLLM's own fetcher honors redirects without re-checking.
@@ -277,7 +299,9 @@ class VideoLoader:
                 policy=self._url_policy,
                 max_bytes=max_media_bytes(),
             )
-            return await self._decode_video_bytes(content, media_io, normalized_url)
+            return await self._decode_video_bytes(
+                content, media_io, normalized_url, fixed_frame_count
+            )
 
         # file:// and data: never touch the network, but they still deserve
         # hardware decode: without this they reach only the software decoder,
@@ -287,7 +311,9 @@ class VideoLoader:
         # connector below uses, so this adds no local-read surface.
         if is_local_media_url(normalized_url):
             content = await read_local_media_bytes(normalized_url, self._url_policy)
-            return await self._decode_video_bytes(content, media_io, normalized_url)
+            return await self._decode_video_bytes(
+                content, media_io, normalized_url, fixed_frame_count
+            )
 
         connector = self._get_vllm_media_connector()
         return await connector.load_from_url_async(
@@ -295,7 +321,11 @@ class VideoLoader:
         )
 
     async def _decode_video_bytes(
-        self, content: bytes, media_io: Any, source_url: str = ""
+        self,
+        content: bytes,
+        media_io: Any,
+        source_url: str = "",
+        fixed_frame_count: bool = False,
     ) -> tuple[np.ndarray, Dict[str, Any]]:
         """Decode video bytes: H.264/H.265 on NVDEC, all else software.
 
@@ -305,7 +335,9 @@ class VideoLoader:
         The NVDEC path honors the two ``media_io_kwargs`` that decide *which*
         frames come back -- ``num_frames`` and ``fps``. It samples uniformly
         just as vLLM does, unless ``_NVDEC_MODEL_SAMPLERS`` lists the model
-        sampler; then that sampler picks the indices NVDEC decodes. Decoder keys (``backend``,
+        sampler and no frame count is fixed (``fixed_frame_count`` for the
+        request, ``num_frames`` for the operator); then that sampler picks the
+        indices NVDEC decodes. Decoder keys (``backend``,
         ``seek_mode``, ...) name decoders NVDEC is not and are ignored for
         H.264/H.265. Only vLLM's video backend owns the full
         ``media_io_kwargs`` contract, so it is reached for royalty-free codecs,
@@ -313,7 +345,11 @@ class VideoLoader:
         """
         codec = probe_video_codec(content)
         if should_use_nvdec(codec):
-            sampler = _nvdec_model_sampler(media_io)
+            sampler = (
+                None
+                if fixed_frame_count or self._num_frames is not None
+                else _nvdec_model_sampler(media_io)
+            )
             logger.debug(
                 "NVDEC decoding a %s clip with sampler=%s",
                 codec,
@@ -325,6 +361,11 @@ class VideoLoader:
                     content,
                     **self._extract_nvdec_args(media_io, sampler),
                 )
+            except DecodedVideoTooLargeError as exc:
+                logger.warning("Rejecting video over the decoded size limit: %s", exc)
+                raise HttpStatusError(
+                    413, "Video exceeds the decoded size limit", source_url
+                ) from exc
             except Exception as exc:  # noqa: BLE001 - fall back to software decode
                 logger.warning(
                     "NVDEC decode failed for a %s clip (%s); using software decode",
@@ -382,6 +423,8 @@ class VideoLoader:
         if sampler is not None:
             args["select_indices"] = self._model_frame_selector(media_io)
             args["pad_to_even"] = _NVDEC_MODEL_SAMPLERS[sampler]
+            if self._max_decoded_bytes is not None:
+                args["max_decoded_bytes"] = self._max_decoded_bytes
         return args
 
     @staticmethod
@@ -452,12 +495,11 @@ class VideoLoader:
         except FileNotFoundError:
             raise
         except HttpStatusError as exc:
-            # A 415 is the payload, not the URL. Other statuses are the URL.
-            action = (
-                "Unsupported video loading"
-                if exc.status == 415
-                else "URL rejected loading video"
-            )
+            # A 413 or 415 is the payload, not the URL. Other statuses are the URL.
+            action = {
+                413: "Video too large to decode",
+                415: "Unsupported video loading",
+            }.get(exc.status, "URL rejected loading video")
             logger.error("%s: '%s'", action, describe_media_source(video_url))
             raise
         except (UrlValidationError, HttpConfigurationError):

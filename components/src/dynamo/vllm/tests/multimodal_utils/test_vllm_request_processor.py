@@ -713,6 +713,22 @@ async def test_worker_video_media_io_kwargs_control_nvdec_decode(
     assert requested == {"num_frames": expected_num_frames, "fps": expected_fps}
 
 
+class _ModelConfig:
+    pass
+
+
+def _video_processor(monkeypatch, *, model_video_sampler=True):
+    monkeypatch.setattr(mod, "ModelConfig", _ModelConfig)
+    return mod.VllmMultimodalRequestProcessor(
+        model="Qwen/Qwen3-VL-2B-Instruct",
+        engine_client=SimpleNamespace(
+            vllm_config=SimpleNamespace(model_config=_ModelConfig())
+        ),
+        enable_multimodal=True,
+        model_video_sampler=model_video_sampler,
+    )
+
+
 @pytest.mark.parametrize(
     "pinned_backend,expected", [(None, "qwen3_vl"), ("opencv", "qwen3_vl")]
 )
@@ -724,14 +740,8 @@ def test_video_loader_gets_the_model_video_sampler(
     The HF config lookup is stubbed; the processor-to-sampler registry is
     vLLM's own. As in ``vllm serve``, it wins over VLLM_VIDEO_LOADER_BACKEND.
     """
-    import vllm.transformers_utils.processor as vllm_processor
-
-    class _ModelConfig:
-        pass
-
-    monkeypatch.setattr(mod, "ModelConfig", _ModelConfig)
     monkeypatch.setattr(
-        vllm_processor,
+        mod,
         "get_video_processor_cls_name",
         lambda model_config: "Qwen3VLVideoProcessor",
     )
@@ -740,16 +750,45 @@ def test_video_loader_gets_the_model_video_sampler(
         monkeypatch.delenv("VLLM_VIDEO_LOADER_BACKEND", raising=False)
     else:
         monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", pinned_backend)
+    monkeypatch.setenv("VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", "1234")
 
-    processor = mod.VllmMultimodalRequestProcessor(
-        model="Qwen/Qwen3-VL-2B-Instruct",
-        engine_client=SimpleNamespace(
-            vllm_config=SimpleNamespace(model_config=_ModelConfig())
-        ),
-        enable_multimodal=True,
-    )
+    processor = _video_processor(monkeypatch)
 
     assert processor.video_loader._video_backend == expected
+    assert processor.video_loader._max_decoded_bytes == 1234
+
+
+def test_disaggregated_workers_keep_the_uniform_video_default(monkeypatch):
+    """Prefill and decode each load the video; neither may follow the model."""
+    monkeypatch.setattr(
+        mod,
+        "get_video_processor_cls_name",
+        lambda model_config: "Qwen3VLVideoProcessor",
+    )
+    monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+
+    processor = _video_processor(monkeypatch, model_video_sampler=False)
+
+    assert processor.video_loader._video_backend is None
+
+
+@pytest.mark.parametrize(
+    "error,resolved",
+    [(OSError("unreadable config"), True), (RuntimeError("bug"), False)],
+)
+def test_video_sampler_lookup_recovers_only_from_config_errors(
+    monkeypatch, error, resolved
+):
+    def _lookup(model_config):
+        raise error
+
+    monkeypatch.setattr(mod, "get_video_processor_cls_name", _lookup)
+
+    if resolved:
+        assert _video_processor(monkeypatch).video_loader._video_backend is None
+    else:
+        with pytest.raises(RuntimeError, match="bug"):
+            _video_processor(monkeypatch)
 
 
 @pytest.mark.asyncio

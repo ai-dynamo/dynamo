@@ -277,6 +277,35 @@ def test_decode_uses_the_given_frame_selector(monkeypatch):
         nd.decode_video_nvdec(b"x", num_frames=32, select_indices=lambda t, f: [100])
 
 
+def test_decode_rejects_frames_over_the_byte_limit(monkeypatch):
+    """The limit is checked after one frame, before the rest are decoded."""
+    monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv(num_frames=100))
+    read = []
+
+    def _to_rgb(frame):
+        read.append(int(frame[0, 0, 0]))
+        return np.asarray(frame, dtype=np.uint8)
+
+    monkeypatch.setattr(nd, "_frame_to_rgb_hwc", _to_rgb)
+    # Each fake frame is 4 x 6 RGB: 72 bytes.
+    with pytest.raises(nd.DecodedVideoTooLargeError, match="216 bytes"):
+        nd.decode_video_nvdec(
+            b"x",
+            num_frames=32,
+            select_indices=lambda t, f: [0, 50, 99],
+            max_decoded_bytes=215,
+        )
+    assert read == [0]
+
+    frames, _ = nd.decode_video_nvdec(
+        b"x",
+        num_frames=32,
+        select_indices=lambda t, f: [0, 50, 99],
+        max_decoded_bytes=216,
+    )
+    assert frames.nbytes == 216
+
+
 def test_decode_caps_at_total_frames(monkeypatch):
     monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv(num_frames=3))
     monkeypatch.setattr(

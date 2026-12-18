@@ -20,12 +20,15 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 import torch
+import vllm.envs as vllm_envs
 from vllm.config import ModelConfig
 from vllm.inputs import TokensPrompt
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import LruKeyReplicatedSenderCache
 from vllm.multimodal.inputs import MultiModalKwargsItem, PlaceholderRange
 from vllm.multimodal.media.image import ImageMediaIO
+from vllm.multimodal.video import get_video_loader_backend_for_processor
+from vllm.transformers_utils.processor import get_video_processor_cls_name
 
 from dynamo.common.constants import DisaggregationMode
 from dynamo.common.multimodal.audio_loader import AudioLoader
@@ -395,19 +398,16 @@ def _model_video_backend(model_config: Any) -> Optional[str]:
     """The video sampler ``vllm serve`` registers for this model, if any.
 
     Like ``vllm serve``, it wins over VLLM_VIDEO_LOADER_BACKEND. ``None``
-    keeps vLLM's default loader: no model config, no registered sampler, or a
-    failed lookup.
+    keeps vLLM's default loader: no model config, no registered sampler, or
+    unreadable processor config files.
     """
     if not isinstance(model_config, ModelConfig):
         return None
     try:
-        from vllm.multimodal.video import get_video_loader_backend_for_processor
-        from vllm.transformers_utils.processor import get_video_processor_cls_name
-
         return get_video_loader_backend_for_processor(
             get_video_processor_cls_name(model_config)
         )
-    except Exception as exc:  # noqa: BLE001 - keep the default loader
+    except (OSError, ValueError) as exc:
         logger.warning(
             "Could not resolve the model's video sampler; using vLLM's default "
             "video loader: %s",
@@ -446,8 +446,14 @@ class VllmMultimodalRequestProcessor:
         audio_loader: Optional[AudioLoader] = None,
         use_unified_vision_chunk: Optional[bool] = None,
         trust_remote_code: bool = False,
+        model_video_sampler: bool = True,
     ) -> None:
-        """Bind the engine client, loaders, and model-specific multimodal policy."""
+        """Bind the engine client, loaders, and model-specific multimodal policy.
+
+        ``model_video_sampler=False`` keeps the uniform 32-frame video default.
+        Disaggregated workers use it: prefill and decode each load the video,
+        and the handoff does not carry which frames prefill chose.
+        """
         self.model = model
         self.engine_client = engine_client
         self.enable_multimodal = enable_multimodal
@@ -468,7 +474,10 @@ class VllmMultimodalRequestProcessor:
         )
         self.video_loader = video_loader or VideoLoader(
             enable_frontend_decoding=enable_frontend_decoding,
-            video_backend=_model_video_backend(model_config),
+            video_backend=(
+                _model_video_backend(model_config) if model_video_sampler else None
+            ),
+            max_decoded_bytes=vllm_envs.VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES,
         )
         self.audio_loader = audio_loader or AudioLoader(
             enable_frontend_decoding=enable_frontend_decoding

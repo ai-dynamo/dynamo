@@ -244,6 +244,10 @@ def _compute_num_frames(
     return n
 
 
+class DecodedVideoTooLargeError(ValueError):
+    """The sampled frames would exceed the decoded-bytes limit."""
+
+
 def decode_video_nvdec(
     data: bytes,
     num_frames: int,
@@ -251,6 +255,7 @@ def decode_video_nvdec(
     fps: float = -1,
     select_indices: Callable[[int, float], list[int]] | None = None,
     pad_to_even: bool = False,
+    max_decoded_bytes: int | None = None,
 ) -> tuple[np.ndarray, dict]:
     """Decode H.264/H.265 (or any NVDEC-supported codec) bytes to sampled frames.
 
@@ -271,6 +276,10 @@ def decode_video_nvdec(
 
     ``pad_to_even`` repeats the last frame when the count is odd, as GLM-GA's
     ``load_bytes`` does; ``frames_indices`` stays unpadded, as in vLLM.
+
+    ``max_decoded_bytes``, when positive, bounds the RGB bytes of the returned
+    frames. The first frame gives the size; ``DecodedVideoTooLargeError`` is
+    raised before the rest are decoded.
     """
     import PyNvVideoCodec as nvc
 
@@ -306,7 +315,18 @@ def decode_video_nvdec(
         else:
             n = _compute_num_frames(num_frames, fps, total, source_fps)
             indices = np.unique(np.linspace(0, total - 1, n).astype(int))
-        frames = [_frame_to_rgb_hwc(decoder[int(i)]) for i in indices]
+        first = _frame_to_rgb_hwc(decoder[int(indices[0])])
+        count = len(indices) + int(pad_to_even and len(indices) & 1)
+        if max_decoded_bytes is not None and 0 < max_decoded_bytes < (
+            count * first.nbytes
+        ):
+            raise DecodedVideoTooLargeError(
+                f"{count} decoded frames of {first.shape[1]}x{first.shape[0]} "
+                f"need {count * first.nbytes} bytes; the limit is "
+                f"{max_decoded_bytes}"
+            )
+        frames = [first]
+        frames.extend(_frame_to_rgb_hwc(decoder[int(i)]) for i in indices[1:])
         if pad_to_even and len(frames) & 1:
             frames.append(frames[-1])
 

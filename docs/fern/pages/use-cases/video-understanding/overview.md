@@ -113,10 +113,13 @@ curl http://localhost:8000/v1/chat/completions \
 
 `DYN_MM_VIDEO_NUM_FRAMES` sets the maximum number of frames sampled from each
 clip. Keep it the same on the frontend and every worker. When it is unset,
-frontend decoding and the SGLang and TensorRT-LLM workers sample 32 frames. A
-vLLM worker that decodes the clip itself uses the model's own video sampler
-when vLLM registers one, as `vllm serve` does, and 32 frames otherwise. For
-example, Qwen3-VL samples about 2 frames per second.
+frontend decoding and the SGLang and TensorRT-LLM workers sample 32 frames. An
+aggregated vLLM worker that decodes the clip itself uses the model's own video
+sampler when vLLM registers one, as `vllm serve` does, and 32 frames otherwise.
+For example, Qwen3-VL samples about 2 frames per second. Disaggregated prefill
+and decode workers keep 32 frames, because each loads the clip and they must
+choose the same frames. A request that sets a positive
+`media_io_kwargs.video.num_frames` gets that many frames, sampled uniformly.
 
 Video URLs are fetched under the same default-deny policy as images: `https://`
 and `data:` sources pass, and internal or plain `http://` hosts need
