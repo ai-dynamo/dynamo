@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from kr8s.objects import Pod
 
-from tests.deploy.dgd_utils import ManagedDeployment
+from tests.deploy.dgd_utils import ManagedDeployment, forward_base_url
 from tests.utils.client import wait_for_model_availability
 
 LOG_FORMAT = "[TEST] %(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -565,7 +565,7 @@ def client(
             logger.error("Failed to select pod or setup port forwarding")
             return
 
-        url = f"http://localhost:{port}"
+        url = forward_base_url(pod_ports[pod_name])
 
         # Get endpoint from deployment_spec (default: /v1/chat/completions)
         endpoint = getattr(deployment_spec, "_endpoint", "/v1/chat/completions")

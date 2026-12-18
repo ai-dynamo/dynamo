@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from tests.deploy.api_checks import check_chat_api, check_embedding_api
-from tests.deploy.dgd_utils import ManagedDeployment
+from tests.deploy.dgd_utils import ManagedDeployment, forward_base_url
 from tests.deploy.n2_utils import (
     DEFAULT_RELEASE_LINE,
     MODELS,
@@ -110,7 +110,7 @@ async def test_n2_compatibility(mixed_deployment, scenario):
         deployment.port_forward, pods["Frontend"][0], 8000
     )
     assert forward is not None, "Frontend port forwarding failed"
-    base = f"http://127.0.0.1:{forward.local_port}"
+    base = forward_base_url(forward)
     endpoint = "/v1/embeddings" if scenario == "embedding" else "/v1/chat/completions"
     payload = {"model": model, "input": "test"} if scenario == "embedding" else None
     assert await asyncio.to_thread(

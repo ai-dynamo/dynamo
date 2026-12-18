@@ -34,10 +34,13 @@ from tests.deploy.dgd_utils import (
     MIN_RESPONSE_CONTENT_LENGTH,
     TEST_PROMPT,
     DeploymentSpec,
+    InClusterEndpoint,
     ManagedDeployment,
     _get_workspace_dir,
+    forward_base_url,
     validate_chat_response,
 )
+from tests.deploy.vcluster_utils import in_cluster_runner
 from tests.utils.client import send_request, wait_for_model_availability
 from tests.utils.output_paths import resolve_test_output_path
 
@@ -218,7 +221,7 @@ async def test_deployment(
                 port_forward is not None
             ), f"Failed to establish port forward to {frontend_pod.name}:{port}"
 
-            base_url = f"http://localhost:{port_forward.local_port}"
+            base_url = forward_base_url(port_forward)
             logger.info(f"Port forwarding established: {base_url}")
 
             if profile == "agg_embed":
@@ -526,13 +529,18 @@ async def test_gaie_deployment(
         assert (
             len(gateway_svcs) > 0
         ), f"inference-gateway service not found in namespace {GAIE_AGW_NAMESPACE}"
-        gateway_pf = gateway_svcs[0].portforward(remote_port=80, local_port=0)
-        gateway_pf.start()
-        time.sleep(2)
+        if in_cluster_runner():
+            gateway_pf = InClusterEndpoint(
+                host=gateway_svcs[0].raw["spec"]["clusterIP"], local_port=80
+            )
+        else:
+            gateway_pf = gateway_svcs[0].portforward(remote_port=80, local_port=0)
+            gateway_pf.start()
+            time.sleep(2)
 
         try:
-            gateway_url = f"http://localhost:{gateway_pf.local_port}"
-            logger.info(f"Gateway port-forward established: {gateway_url}")
+            gateway_url = forward_base_url(gateway_pf)
+            logger.info("Gateway endpoint: %s", gateway_url)
 
             endpoint = deployment_spec.endpoint
             headers = {"Host": route_hostname}

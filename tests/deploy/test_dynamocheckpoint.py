@@ -16,7 +16,12 @@ import pytest
 import requests
 from kubernetes_asyncio.client import exceptions as k8s_exceptions
 
-from tests.deploy.dgd_utils import DeploymentSpec, ManagedDeployment, _get_workspace_dir
+from tests.deploy.dgd_utils import (
+    DeploymentSpec,
+    ManagedDeployment,
+    _get_workspace_dir,
+    forward_base_url,
+)
 from tests.utils.client import send_request, wait_for_model_availability
 
 logger = logging.getLogger(__name__)
@@ -695,7 +700,7 @@ async def test_dgd_checkpoint_restore_deploy(
         port_forward = deployment.port_forward(frontend_pods[0], deployment_spec.port)
         if port_forward is None:
             pytest.fail("failed to establish frontend port-forward", pytrace=False)
-        base_url = f"http://localhost:{port_forward.local_port}"
+        base_url = forward_base_url(port_forward)
 
         old_pod_names: set[str] | None = None
         if backend.checkpoint_startup_policy is None:

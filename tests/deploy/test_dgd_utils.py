@@ -14,7 +14,7 @@ import pytest
 import requests
 import yaml
 
-from tests.deploy import dgd_utils
+from tests.deploy import dgd_utils, vcluster_utils
 from tests.deploy.dgd_utils import DeploymentSpec, ManagedDeployment
 
 pytestmark = [pytest.mark.unit, pytest.mark.pre_merge, pytest.mark.gpu_0]
@@ -412,3 +412,49 @@ async def test_discovery_capture_and_cleanup(
             pass
 
     assert events == expected_events
+
+
+def test_port_forward_in_cluster_returns_pod_address(monkeypatch, tmp_path) -> None:
+    deployment = managed_deployment(tmp_path)
+    pod = MagicMock()
+    pod.name = "frontend-0"
+    pod.raw = {"status": {"podIP": "10.244.4.11"}}
+    head = MagicMock(return_value=MagicMock(status_code=404))
+    monkeypatch.setattr("tests.deploy.dgd_utils.in_cluster_runner", lambda: True)
+    monkeypatch.setattr("tests.deploy.dgd_utils.time.sleep", MagicMock())
+    monkeypatch.setattr("tests.deploy.dgd_utils.requests.head", head)
+
+    endpoint = deployment.port_forward(pod, 8000)
+
+    assert isinstance(endpoint, dgd_utils.InClusterEndpoint)
+    assert dgd_utils.forward_base_url(endpoint) == "http://10.244.4.11:8000"
+    head.assert_called_once_with("http://10.244.4.11:8000/", timeout=5)
+    pod.refresh.assert_called_once_with()
+    pod.portforward.assert_not_called()
+
+
+def test_port_forward_in_cluster_waits_for_pod_ip(monkeypatch, tmp_path) -> None:
+    deployment = managed_deployment(tmp_path)
+    pod = MagicMock()
+    pod.name = "frontend-0"
+    pod.raw = {"status": {}}
+    monkeypatch.setattr("tests.deploy.dgd_utils.in_cluster_runner", lambda: True)
+    monkeypatch.setattr("tests.deploy.dgd_utils.time.sleep", MagicMock())
+
+    assert deployment.port_forward(pod, 8000, max_connection_attempts=2) is None
+    assert pod.refresh.call_count == 2
+
+
+def test_in_cluster_runner_requires_token_without_teleport(
+    monkeypatch, tmp_path
+) -> None:
+    token = tmp_path / "token"
+    teleport = tmp_path / "kubeconfig.yaml"
+    monkeypatch.setattr(vcluster_utils, "SERVICE_ACCOUNT_TOKEN_PATH", str(token))
+    monkeypatch.setattr(vcluster_utils, "TELEPORT_KUBECONFIG_PATH", str(teleport))
+
+    assert not vcluster_utils.in_cluster_runner()
+    token.write_text("token")
+    assert vcluster_utils.in_cluster_runner()
+    teleport.write_text("kubeconfig")
+    assert not vcluster_utils.in_cluster_runner()
