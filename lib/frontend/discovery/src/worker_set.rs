@@ -33,7 +33,9 @@ use crate::types::{
     },
 };
 use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
-use dynamo_model_card::{decision::DecisionExecution, model_card::ModelDeploymentCard};
+use dynamo_model_card::{
+    decision::DecisionExecution, model_card::ModelDeploymentCard, model_type::ModelType,
+};
 use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 use dynamo_router_host::{
     EncoderRouter,
@@ -371,6 +373,31 @@ impl WorkerSet {
         &self.card
     }
 
+    /// Model types with a serving engine in this worker set.
+    pub fn engine_model_types(&self) -> ModelType {
+        let mut types = ModelType::empty();
+        for (has_engine, model_type) in [
+            (self.has_chat_engine(), ModelType::Chat),
+            (self.has_completions_engine(), ModelType::Completions),
+            (self.has_embeddings_engine(), ModelType::Embedding),
+            (self.has_images_engine(), ModelType::Images),
+            (self.has_audios_engine(), ModelType::Audios),
+            (self.has_transcriptions_engine(), ModelType::Transcriptions),
+            (self.has_videos_engine(), ModelType::Videos),
+            (self.has_tensor_engine(), ModelType::TensorBased),
+            (self.has_realtime_engine(), ModelType::Realtime),
+            (self.has_action_engine(), ModelType::Actions),
+            (self.has_classify_engine(), ModelType::Classify),
+            (self.has_pooling_engine(), ModelType::Pooling),
+            (self.has_rerank_engine(), ModelType::Rerank),
+        ] {
+            if has_engine {
+                types |= model_type;
+            }
+        }
+        types
+    }
+
     pub fn has_chat_engine(&self) -> bool {
         self.chat_engine.is_some()
     }
@@ -650,6 +677,10 @@ impl WorkerSet {
         &self,
     ) -> Option<&(DecisionExecution, dynamo_decisions::Capabilities)> {
         self.decision_profile.as_ref()
+    }
+
+    pub fn has_ready_decision_engine(&self) -> bool {
+        self.has_decision_engine() && self.decision_worker_count() > 0
     }
 
     pub(crate) fn has_decision_engine(&self) -> bool {

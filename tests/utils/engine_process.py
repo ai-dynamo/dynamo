@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 import requests
 
 from tests.utils.constants import DefaultPort
+from tests.utils.http_checks import frontend_instances_url
 from tests.utils.managed_process import ManagedProcess
 from tests.utils.payloads import BasePayload, check_health_generate, check_models_api
 
@@ -228,7 +229,7 @@ class EngineProcess(ManagedProcess):
                 check_models_api,
             ),
             (
-                f"http://localhost:{config.frontend_port}/health?instances=true",
+                frontend_instances_url(config.frontend_port, env),
                 check_health_generate,
             ),
         ]

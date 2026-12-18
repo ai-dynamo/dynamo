@@ -509,7 +509,7 @@ def test_request_migration_vllm_kv_transfer(
             logger.info("Decode Worker 1 PID: %s", decode1.get_pid())
             logger.info("Decode Worker 2 PID: %s", decode2.get_pid())
             wait_for_endpoint_instances(
-                frontend.frontend_port,
+                frontend,
                 {("prefill", "generate"): 1, ("backend", "generate"): 2},
             )
 

@@ -23,6 +23,7 @@ use dynamo_frontend_protocols::openai::chat_completions::{
 };
 use dynamo_frontend_protocols::worker::llm_backend::BackendOutput;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+use dynamo_llm::http::service::health::configured_health_path;
 use dynamo_llm::http::service::service_v2::HttpService;
 use dynamo_model_card::local_model::runtime_config::{
     SUPPORTED_INPUT_MODALITIES, TOKEN_BUDGET_RUNTIME_KEY, TokenBudget,
@@ -212,7 +213,7 @@ impl TestService {
     }
 
     async fn wait_for_health(&self) {
-        let url = format!("http://127.0.0.1:{}/health", self.port);
+        let url = format!("http://127.0.0.1:{}{}", self.port, configured_health_path());
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if self

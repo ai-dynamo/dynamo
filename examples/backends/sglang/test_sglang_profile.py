@@ -55,6 +55,9 @@ def start_frontend():
 
     process = subprocess.Popen(cmd)
 
+    health_path = os.environ.get("DYN_HTTP_SVC_HEALTH_PATH", "/health")
+    health_url = f"http://{HOST}:{PORT}{health_path}"
+
     # Wait for frontend to be ready
     max_wait = 30
     start_time = time.time()
@@ -62,8 +65,7 @@ def start_frontend():
 
     while time.time() - start_time < max_wait:
         try:
-            # Check /health endpoint first
-            response = requests.get(f"http://{HOST}:{PORT}/health", timeout=1)
+            response = requests.get(health_url, timeout=1)
             if response.status_code == 200:
                 print("✓ Frontend is ready!")
                 frontend_ready = True

@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use dynamo_frontend_protocols::Annotated;
 use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
+use dynamo_llm::http::service::health::configured_health_path;
 use dynamo_llm::http::service::service_v2::HttpService;
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_protocols::types::{
@@ -144,13 +145,9 @@ async fn wire_labels(
         .build()
         .expect("failed to build HTTP client");
     let base_url = format!("http://127.0.0.1:{port}");
+    let health_url = format!("{base_url}{}", configured_health_path());
     tokio::time::timeout(Duration::from_secs(5), async {
-        while client
-            .get(format!("{base_url}/health"))
-            .send()
-            .await
-            .is_err()
-        {
+        while client.get(&health_url).send().await.is_err() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

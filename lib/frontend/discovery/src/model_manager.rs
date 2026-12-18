@@ -1057,11 +1057,16 @@ impl ModelManager {
     /// Whether any registered model can serve at least one inference request
     /// right now. See [`Model::is_ready_to_serve`].
     pub fn has_any_ready_model(&self) -> bool {
+        self.has_any_ready_worker_set(WorkerSet::has_any_serving_engine)
+    }
+
+    /// Whether a committed model has a routable worker set matching this input.
+    pub fn has_any_ready_worker_set(&self, matches: impl Fn(&WorkerSet) -> bool) -> bool {
         self.catalog
             .load()
             .models
             .values()
-            .any(|model| model.is_ready_to_serve())
+            .any(|model| model.has_ready_worker_set(&matches))
     }
 
     pub fn model_display_names(&self) -> HashSet<String> {

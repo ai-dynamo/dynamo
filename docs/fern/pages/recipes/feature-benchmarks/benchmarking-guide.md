@@ -115,13 +115,17 @@ examples in [examples/backends](https://github.com/ai-dynamo/dynamo/tree/main/ex
 
 #### Step 2: Port-Forward and Run a Single Benchmark
 
-> **Wait for model readiness.** Before benchmarking, ensure your deployment has fully loaded the model. Check pod logs or hit the health endpoint (`curl http://localhost:8000/health`) — it should return `200 OK` before you proceed.
+Keep the port-forward running in a separate terminal.
 
 ```bash
-# Port-forward the frontend service
-kubectl port-forward -n <namespace> svc/<frontend-service-name> 8000:8000 > /dev/null 2>&1 &
+kubectl port-forward -n <namespace> svc/<frontend-service-name> 8000:8000
+```
 
-# Run a single benchmark
+Wait for the frontend to return `200 OK` for the model you pass to `--model`.
+URL-encode the model name if it contains a slash.
+
+```bash
+curl -fsS 'http://localhost:8000/v1/models/<url-encoded-model-name>/ready' && \
 aiperf profile \
     --model <your-model-name> \
     --url http://localhost:8000 \
@@ -325,9 +329,9 @@ Deploy a `DynamoGraphDeployment` using a matching
 [Dynamo Recipe](https://github.com/ai-dynamo/dynamo/tree/main/recipes), the
 [Model Deployment](../../kubernetes/model-deployment/introduction.mdx), or the backend
 examples in [examples/backends](https://github.com/ai-dynamo/dynamo/tree/main/examples/backends).
-Ensure it has a frontend service exposed and the model is fully loaded before
-running benchmarks — check pod logs or verify the health endpoint returns
-`200 OK`.
+Expose the frontend service. Before running the benchmark job, check that
+`GET /v1/models/<model>/ready` returns `200 OK` on that service for the model
+you set as `MODEL` below. URL-encode the model name if it contains a slash.
 
 #### Step 2: Configure and Run Benchmark Job
 

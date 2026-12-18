@@ -18,6 +18,7 @@ use dynamo_frontend_protocols::{
         completions::{NvCreateCompletionRequest, NvCreateCompletionResponse},
     },
 };
+use dynamo_llm::http::service::health::configured_health_path;
 use dynamo_llm::http::service::service_v2::{BackendErrorCheck, HttpService};
 use dynamo_metrics::request::{Endpoint, ErrorType, Metrics, RequestType, Status};
 use dynamo_model_card::{endpoint_type::EndpointType, model_card::ModelDeploymentCard};
@@ -1071,8 +1072,9 @@ async fn test_http_service() {
 async fn wait_for_service_ready(port: u16) {
     let start = tokio::time::Instant::now();
     let timeout = tokio::time::Duration::from_secs(5);
+    let health_url = format!("http://localhost:{port}{}", configured_health_path());
     loop {
-        match reqwest::get(&format!("http://localhost:{}/health", port)).await {
+        match reqwest::get(&health_url).await {
             Ok(_) => break,
             Err(_) if start.elapsed() < timeout => {
                 tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;

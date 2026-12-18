@@ -40,6 +40,7 @@ from tests.utils.constants import DefaultPort
 from tests.utils.engine_metrics import EngineMetrics
 from tests.utils.http_checks import check_health_generate as check_health_generate
 from tests.utils.http_checks import check_models_api as check_models_api
+from tests.utils.http_checks import frontend_instances_url
 from tests.utils.prometheus import find_metric_samples, sum_metric_samples
 from tests.utils.router_nvext import (
     RouterNvextExpectation,
@@ -988,12 +989,11 @@ class _KvRoutingPayload(ChatPayload):
     def _generate_instances(self, counts: dict[str, int]) -> dict[str, list[int]]:
         """Return frontend-discovered generate instance IDs once each component has its count."""
         deadline = time.monotonic() + 60
+        url = frontend_instances_url(self.port, self._env, host=self.host)
         instances: dict[str, list[int]] = {component: [] for component in counts}
         while time.monotonic() < deadline:
             try:
-                response = requests.get(
-                    f"http://{self.host}:{self.port}/health?instances=true", timeout=5
-                )
+                response = requests.get(url, timeout=5)
                 if response.status_code == 200:
                     health = response.json()
                     instances = {

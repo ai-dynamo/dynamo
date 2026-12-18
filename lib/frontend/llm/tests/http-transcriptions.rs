@@ -13,6 +13,7 @@ use dynamo_frontend_protocols::Annotated;
 use dynamo_frontend_protocols::openai::transcriptions::{
     NvAudioTranscriptionResponse, NvCreateAudioTranscriptionRequest,
 };
+use dynamo_llm::http::service::health::configured_health_path;
 use dynamo_llm::http::service::service_v2::HttpService;
 use dynamo_metrics::request::{
     Endpoint, ErrorType as MetricErrorType, Metrics, RequestType, Status,
@@ -184,11 +185,12 @@ impl TestService {
             .build()
             .expect("failed to build HTTP client");
         let base_url = format!("http://127.0.0.1:{port}");
+        let health_url = format!("{base_url}{}", configured_health_path());
 
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if client
-                    .get(format!("{base_url}/health"))
+                    .get(&health_url)
                     .send()
                     .await
                     .is_ok_and(|response| response.status().is_success())

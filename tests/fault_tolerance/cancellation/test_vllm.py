@@ -32,6 +32,7 @@ from tests.utils.device import (
     get_default_vllm_block_size,
 )
 from tests.utils.gpu_args import build_gpu_mem_args
+from tests.utils.http_checks import frontend_instances_url
 from tests.utils.managed_process import ManagedProcess, check_health_ready
 from tests.utils.payloads import check_health_generate, check_models_api
 from tests.utils.port_utils import allocate_port, deallocate_port
@@ -137,7 +138,7 @@ class DynamoWorkerProcess(ManagedProcess):
                 (f"http://localhost:{self.system_port}/health", check_health_ready),
                 (f"http://localhost:{frontend_port}/v1/models", check_models_api),
                 (
-                    f"http://localhost:{frontend_port}/health?instances=true",
+                    frontend_instances_url(frontend_port, os.environ),
                     check_health_generate,
                 ),
             ]
@@ -146,7 +147,7 @@ class DynamoWorkerProcess(ManagedProcess):
                 (f"http://localhost:{self.system_port}/health", check_health_ready),
                 (f"http://localhost:{frontend_port}/v1/models", check_models_api),
                 (
-                    f"http://localhost:{frontend_port}/health?instances=true",
+                    frontend_instances_url(frontend_port, os.environ),
                     check_health_generate,
                 ),
             ]

@@ -436,7 +436,7 @@ impl KserveServiceConfigBuilder {
             .enable_embeddings_endpoints(false)
             .enable_responses_endpoints(false)
             .enable_anthropic_endpoints(false)
-            .build()?;
+            .build_kserve_companion()?;
 
         // Share the HTTP service's model manager, metrics, and lifecycle observer with gRPC state
         let state = Arc::new(

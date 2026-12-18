@@ -26,6 +26,7 @@ from tests.fault_tolerance.cancellation.utils import (
     verify_runtime_cancellation_metrics,
 )
 from tests.utils.constants import FAULT_TOLERANCE_MODEL_NAME, DynamoPortRange
+from tests.utils.http_checks import frontend_instances_url
 from tests.utils.managed_process import ManagedProcess, check_health_ready
 from tests.utils.payloads import check_health_generate, check_models_api
 from tests.utils.port_utils import allocate_port, deallocate_port
@@ -123,7 +124,7 @@ class DynamoWorkerProcess(ManagedProcess):
                 (f"http://localhost:{system_port}/health", check_health_ready),
                 (f"http://localhost:{frontend_port}/v1/models", check_models_api),
                 (
-                    f"http://localhost:{frontend_port}/health?instances=true",
+                    frontend_instances_url(frontend_port, os.environ),
                     check_health_generate,
                 ),
             ]
