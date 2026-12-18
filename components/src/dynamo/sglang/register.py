@@ -25,6 +25,7 @@ else:
 from dynamo._core import Endpoint
 from dynamo.common.configuration.groups.router_args import build_router_config
 from dynamo.common.constants import SGLANG_EBNF_FULL_ASSISTANT_CAPABILITY
+from dynamo.common.forward_pass_metrics import FPM_PUBLISHER_KEY
 from dynamo.common.native_offloading import NATIVE_OFFLOADING_CAPACITY_RUNTIME_KEY
 from dynamo.common.token_budget import TokenBudget, publish_token_budget
 from dynamo.common.utils.media_decoder import (
@@ -71,6 +72,8 @@ from dynamo.sglang.gateway import (
     GATEWAY_WORKERS_KEY,
     effective_gateway_workers,
     gateway_engine_id,
+    is_gateway_child,
+    owns_engine_metrics,
 )
 from dynamo.sglang.kv_hints import publish_kvcr_hint_capabilities
 from dynamo.sglang.state_agent import inventory_sources
@@ -268,7 +271,12 @@ async def _register_model_with_runtime_config(
     Returns:
         True if registration succeeded, False otherwise.
     """
-    runtime_config = await get_runtime_config(engine, server_args, dynamo_args)
+    runtime_config = await get_runtime_config(
+        engine,
+        server_args,
+        dynamo_args,
+        worker_id=str(endpoint.connection_id()) if is_gateway_child() else None,
+    )
     canonical_block_ids = (
         engine is not None
         and dynamo_args.use_kv_events
@@ -657,6 +665,8 @@ async def get_runtime_config(
     engine: Optional[sgl.Engine],
     server_args: ServerArgs,
     dynamo_args: DynamoConfig,
+    *,
+    worker_id: Optional[str] = None,
 ) -> Optional[ModelRuntimeConfig]:
     """Extract runtime configuration from SGLang engine and args.
 
@@ -664,6 +674,9 @@ async def get_runtime_config(
         engine: The SGLang engine instance, or None for multimodal encode workers.
         server_args: SGLang server configuration.
         dynamo_args: Dynamo-specific configuration.
+        worker_id: This process's endpoint instance id. A gateway sibling whose id
+            differs from the one stamped on the engine's forward-pass metrics marks
+            its card as not publishing them.
 
     Returns:
         ModelRuntimeConfig with extracted values, or None if extraction fails.
@@ -771,6 +784,17 @@ async def get_runtime_config(
             GATEWAY_WORKERS_KEY,
             json.dumps(effective_gateway_workers(server_args, dynamo_args)),
         )
+        if (
+            getattr(server_args, "enable_forward_pass_metrics", False)
+            and not owns_engine_metrics()
+            and worker_id
+            != getattr(server_args, "forward_pass_metrics_worker_id", None)
+        ):
+            # Child 0 relays the shared schedulers' FPM under its own identity.
+            # With Kubernetes discovery every process of the pod shares that
+            # identity: the card then leaves the flag off, so the id is still
+            # reported missing when its FPM never arrives.
+            runtime_config.set_engine_specific(FPM_PUBLISHER_KEY, json.dumps(False))
 
     # Set topology and KV transfer policy for topology-aware routing
     apply_topology_config(runtime_config)

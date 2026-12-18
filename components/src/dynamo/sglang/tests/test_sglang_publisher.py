@@ -938,7 +938,8 @@ def test_init_fpm_relay_groups_local_emitters(monkeypatch, layout, expected_grou
 
     class FakeFpmEventRelay:
         @classmethod
-        def for_ranks(cls, endpoint, first_rank, sockets):
+        def for_ranks(cls, endpoint, first_rank, sockets, *, worker_id=None):
+            assert worker_id is None
             relayed.append((first_rank, sockets))
             return cls()
 
@@ -974,6 +975,40 @@ def test_init_fpm_relay_groups_local_emitters(monkeypatch, layout, expected_grou
         (group[0], [f"ipc:///tmp/fpm.{rank}" for rank in group])
         for group in expected_groups
     ]
+
+
+@pytest.mark.parametrize("child_index, expected", [("0", ["77", "77"]), ("1", [])])
+def test_gateway_child_zero_alone_relays_fpm_under_its_identity(
+    monkeypatch, child_index, expected
+):
+    """The leader stamps the shared schedulers' FPM with its own identity, which
+    no gateway child registers: child 0 re-stamps it, its siblings relay none."""
+    monkeypatch.setenv("DYN_SGLANG_GATEWAY_PARENT_PID", "4242")
+    monkeypatch.setenv("DYN_SGLANG_GATEWAY_CHILD_INDEX", child_index)
+    relayed = []
+
+    class FakeFpmEventRelay:
+        @classmethod
+        def for_ranks(cls, endpoint, first_rank, sockets, *, worker_id=None):
+            relayed.extend([worker_id] * len(sockets))
+            return cls()
+
+    monkeypatch.setattr("dynamo.llm.FpmEventRelay", FakeFpmEventRelay, raising=False)
+    server_args = SimpleNamespace(
+        forward_pass_metrics_ipc_name="ipc:///tmp/fpm",
+        dp_size=2,
+        enable_dp_attention=False,
+        nnodes=1,
+        node_rank=0,
+    )
+    publisher = DynamoSglangPublisher.__new__(DynamoSglangPublisher)
+    publisher.server_args = server_args
+    publisher.generate_endpoint = SimpleNamespace(connection_id=lambda: 77)
+    publisher.dynamo_args = SimpleNamespace()
+
+    publisher.init_fpm_relay()
+
+    assert relayed == expected
 
 
 def test_init_kv_event_publish_uses_effective_kv_event_setting():

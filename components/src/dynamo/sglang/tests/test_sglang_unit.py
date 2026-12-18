@@ -2653,7 +2653,7 @@ async def test_systemone_serial_capability_published_only_when_isolated(
         set_engine_specific=lambda key, value: published.update({key: value})
     )
 
-    async def fake_get_runtime_config(*args):
+    async def fake_get_runtime_config(*args, **kwargs):
         return runtime_config
 
     async def fake_register_model(*args, **kwargs):
@@ -2799,7 +2799,7 @@ async def test_register_model_preserves_source_with_sglang_modelexpress(
 
     captured: dict = {}
 
-    async def fake_get_runtime_config(engine, server_args, dynamo_args):
+    async def fake_get_runtime_config(engine, server_args, dynamo_args, **kwargs):
         return None
 
     async def fake_register_model(*args, **kwargs):
@@ -2877,7 +2877,7 @@ async def test_register_model_uses_engine_managed_path_for_runai_object_storage(
 
     captured: dict = {}
 
-    async def fake_get_runtime_config(engine, server_args, dynamo_args):
+    async def fake_get_runtime_config(engine, server_args, dynamo_args, **kwargs):
         return None
 
     async def fake_register_model(*args, **kwargs):
@@ -2991,7 +2991,7 @@ async def test_lora_registration_model_type_gate(
         }
     )
 
-    async def fake_get_runtime_config(engine, server_args, dynamo_args):
+    async def fake_get_runtime_config(engine, server_args, dynamo_args, **kwargs):
         return lora_runtime_config
 
     # Fake LoRA manager that returns a successful download.
