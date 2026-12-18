@@ -6,6 +6,7 @@ import errno
 import hashlib
 import logging
 import os
+import random
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from io import BytesIO
@@ -26,6 +27,7 @@ from ..http import (
     HttpStatusError,
     HttpTimeoutError,
     fetch_bytes,
+    get_default_client,
 )
 from ..http.media_reference import max_media_bytes
 from ..http.url_validator import (
@@ -46,6 +48,17 @@ URL_VARIANT_KEY: Final = "Url"
 DECODED_VARIANT_KEY: Final = "Decoded"
 IMAGE_CACHE_SCOPE_KEY: Final = "image_cache_scope"
 IMAGE_CACHE_SESSION_SCOPED_ENV: Final = "DYN_MM_IMAGE_CACHE_SESSION_SCOPED"
+IMAGE_FETCH_ATTEMPTS_ENV: Final = "DYN_MM_IMAGE_FETCH_ATTEMPTS"
+_DEFAULT_IMAGE_FETCH_ATTEMPTS: Final = 3
+# Statuses that an origin sends for a temporary fault of its own. Object
+# stores document them as safe to retry for a GET. Every other 4xx is a verdict
+# on the link, and a second try gets the same answer.
+_RETRYABLE_FETCH_STATUSES: Final = frozenset({408, 429, 500, 502, 503, 504})
+# The wait before try n + 1 is a random time up to base * 2**(n - 1), and
+# never more than the cap. The random part keeps the requests that failed
+# together from coming back together.
+_FETCH_BACKOFF_BASE_S = 0.2
+_FETCH_BACKOFF_CAP_S = 2.0
 
 
 # Pillow reports a codec allocation failure as an OSError without errno.
@@ -77,6 +90,22 @@ def image_cache_session_scoped_from_env() -> bool:
             f"{IMAGE_CACHE_SESSION_SCOPED_ENV} must be '0' or '1', got {value!r}"
         )
     return value == "1"
+
+
+def image_fetch_attempts_from_env() -> int:
+    """Return how many times a remote image is fetched before the load fails."""
+    value = os.environ.get(IMAGE_FETCH_ATTEMPTS_ENV)
+    if value is None or not value.strip():
+        return _DEFAULT_IMAGE_FETCH_ATTEMPTS
+    try:
+        attempts = int(value)
+    except ValueError:
+        attempts = 0
+    if attempts < 1:
+        raise ValueError(
+            f"{IMAGE_FETCH_ATTEMPTS_ENV} must be a positive integer, got {value!r}"
+        )
+    return attempts
 
 
 def scope_image_cache_key(
@@ -188,6 +217,7 @@ class ImageLoader:
         session_scoped_cache: bool | None = None,
         max_pixels: int | None = None,
         to_rgb: Callable[[Image.Image], Image.Image] = _pillow_rgb,
+        fetch_attempts: int | None = None,
     ):
         """
         Initialize the ImageLoader with caching, HTTP settings, and optional NIXL config for
@@ -214,8 +244,22 @@ class ImageLoader:
                 transparency differently passes that conversion. It must return an
                 RGB image and be safe to call from a worker thread. Frontend-decoded
                 arrays that are already RGB skip it.
+            fetch_attempts: How many times a remote image is fetched before the
+                load fails. 1 turns retries off. ``None`` (default) reads
+                DYN_MM_IMAGE_FETCH_ATTEMPTS (default 3). The time limit of one
+                fetch, which is ``http_timeout`` or DYN_HTTP_TIMEOUT when that
+                is set, bounds all tries of one image together.
         """
         self._http_timeout = http_timeout
+        if fetch_attempts is None:
+            fetch_attempts = image_fetch_attempts_from_env()
+        elif (
+            isinstance(fetch_attempts, bool)
+            or not isinstance(fetch_attempts, int)
+            or fetch_attempts < 1
+        ):
+            raise ValueError("fetch_attempts must be a positive integer")
+        self._fetch_attempts = fetch_attempts
         self._cache_size = cache_size
         self._configured_max_bytes = max_bytes
         if max_pixels is not None and (
@@ -335,6 +379,81 @@ class ImageLoader:
                 self._image_cache.popitem(last=False)
             self._image_cache[key] = image
 
+    async def _fetch_remote(self, image_url: str) -> bytes:
+        """Fetch ``image_url``, and try again after a temporary fault.
+
+        A connection error, a timeout and a status in
+        ``_RETRYABLE_FETCH_STATUSES`` are tried again, up to ``fetch_attempts``
+        tries. One time limit bounds the fetch as a whole: every try, every
+        redirect of a try and every wait between two tries. It is the limit
+        that the HTTP client gives one request, so retries never make a
+        request wait longer for an image than one slow try could. The error
+        of the last try is raised unchanged.
+
+        With ``fetch_attempts`` of 1 this is one call of the HTTP client.
+        """
+        if self._fetch_attempts == 1:
+            return await self._fetch_once(image_url, self._http_timeout)
+        budget = get_default_client().total_timeout(self._http_timeout)
+        # The HTTP client reads a time limit of 0 or less as no limit, and
+        # the tries then have no deadline either.
+        deadline = asyncio.get_running_loop().time() + budget if budget > 0 else None
+        try:
+            async with asyncio.timeout_at(deadline) as limit:
+                return await self._fetch_until(image_url, deadline)
+        except TimeoutError as e:
+            if not limit.expired():
+                raise
+            raise HttpTimeoutError(
+                f"The tries for one image took longer than {budget}s"
+            ) from e
+
+    async def _fetch_once(self, image_url: str, timeout: float) -> bytes:
+        return await fetch_bytes(
+            image_url,
+            timeout,
+            policy=self._url_policy,
+            max_bytes=self._max_bytes(),
+        )
+
+    async def _fetch_until(self, image_url: str, deadline: float | None) -> bytes:
+        """Try the fetch until it answers, or until a try may not be repeated.
+
+        ``deadline`` is a time of the event loop, or ``None`` for no deadline.
+        No try starts after it, and no wait runs past it; the caller ends a
+        try that is still running then.
+        """
+        loop = asyncio.get_running_loop()
+        attempt = 1
+        while True:
+            try:
+                return await self._fetch_once(
+                    image_url,
+                    self._http_timeout if deadline is None else deadline - loop.time(),
+                )
+            except (HttpConnectionError, HttpTimeoutError, HttpStatusError) as e:
+                if (
+                    isinstance(e, HttpStatusError)
+                    and e.status not in _RETRYABLE_FETCH_STATUSES
+                ):
+                    raise
+                if attempt >= self._fetch_attempts:
+                    raise
+                delay = random.uniform(
+                    0.0,
+                    min(
+                        _FETCH_BACKOFF_CAP_S, _FETCH_BACKOFF_BASE_S * 2 ** (attempt - 1)
+                    ),
+                )
+                if deadline is not None and deadline - loop.time() <= delay:
+                    raise
+                await asyncio.sleep(delay)
+                # A busy event loop can end the wait late. A try that starts
+                # with no time left would run with no time limit of its own.
+                if deadline is not None and deadline <= loop.time():
+                    raise
+                attempt += 1
+
     async def _fetch_and_process(
         self,
         key: str | None,
@@ -371,12 +490,7 @@ class ImageLoader:
                         await self._shared_image_cache.delete(key)
 
             with _nvtx.annotate("mm:img:http_fetch", color="lime"):
-                content = await fetch_bytes(
-                    image_url,
-                    self._http_timeout,
-                    policy=self._url_policy,
-                    max_bytes=self._max_bytes(),
-                )
+                content = await self._fetch_remote(image_url)
                 if not content:
                     raise ValueError("Empty response content from image URL")
                 image_data = BytesIO(content)

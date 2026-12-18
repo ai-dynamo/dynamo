@@ -18,11 +18,13 @@
 import asyncio
 import base64
 import errno
+import http.server
 import logging
 import random
 import struct
 import threading
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import quote
 
@@ -41,6 +43,7 @@ from dynamo.common.http import (
 from dynamo.common.http.media_reference import DYN_MM_MAX_FILE_SIZE_MB
 from dynamo.common.http.url_validator import UrlValidationError, UrlValidationPolicy
 from dynamo.common.multimodal import image_loader as il_mod
+from dynamo.common.multimodal import image_loader as image_loader_module
 from dynamo.common.multimodal import media_source
 from dynamo.common.multimodal.image_loader import (
     URL_VARIANT_KEY,
@@ -195,10 +198,13 @@ def _mock_fetch_bytes(
 
 @pytest.fixture(autouse=True)
 def loader() -> ImageLoader:
+    # One try per fetch: these tests pin the result of a single fetch. The
+    # retry tests build their own loader.
     return ImageLoader(
         cache_size=4,
         http_timeout=30.0,
         url_policy=_permissive_policy(),
+        fetch_attempts=1,
     )
 
 
@@ -418,6 +424,314 @@ async def test_http_status_error_propagated(loader: ImageLoader, status: int) ->
         assert raised.message.startswith(f"Image download returned HTTP {status}.")
         assert "resend the image data before retrying" in raised.message
         assert "SECRET" not in raised.message
+
+
+# --- Retries of a remote fetch ---
+
+
+def _fetch_bytes_failing_first(*errors: Exception) -> AsyncMock:
+    """Return a ``fetch_bytes`` mock that raises ``errors`` in order, then answers."""
+    remaining = list(errors)
+
+    async def _fetch(url, timeout, *, policy=None, max_bytes=None):
+        if remaining:
+            raise remaining.pop(0)
+        return PNG_BYTES
+
+    return AsyncMock(side_effect=_fetch)
+
+
+@pytest.fixture
+def no_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the wait between two tries zero, so that the tests do not sleep."""
+    monkeypatch.setattr(image_loader_module, "_FETCH_BACKOFF_BASE_S", 0.0)
+
+
+@pytest.mark.parametrize(
+    "failure", ["connection", "timeout", "408", "429", "500", "502", "503", "504"]
+)
+async def test_fetch_retries_a_fault_that_can_pass(no_backoff, failure) -> None:
+    """A fault of the network or of the origin gets another try."""
+    url = "https://example.com/img.png"
+    error = {
+        "connection": HttpConnectionError("connection reset"),
+        "timeout": HttpTimeoutError("connect timed out"),
+        "408": HttpStatusError(408, "Request Timeout", url),
+        "500": HttpStatusError(500, "Internal Server Error", url),
+        "502": HttpStatusError(502, "Bad Gateway", url),
+        "503": HttpStatusError(503, "Unavailable", url),
+        "504": HttpStatusError(504, "Gateway Timeout", url),
+        "429": HttpStatusError(429, "Too Many Requests", url),
+    }[failure]
+    retrying = ImageLoader(url_policy=_permissive_policy(), fetch_attempts=3)
+    fetch = _fetch_bytes_failing_first(error)
+
+    with patch(_FETCH_BYTES_PATH, fetch):
+        image = await retrying.load_image(url)
+
+    assert image.size == (2, 2)
+    assert fetch.await_count == 2
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+async def test_fetch_does_not_retry_a_verdict_on_the_link(no_backoff, status) -> None:
+    """A second try of a refused link would get the same answer."""
+    url = "https://example.com/img.png"
+    error = HttpStatusError(status, "Refused", url)
+    retrying = ImageLoader(url_policy=_permissive_policy(), fetch_attempts=3)
+    fetch = _fetch_bytes_failing_first(error)
+
+    with patch(_FETCH_BYTES_PATH, fetch), pytest.raises(HttpStatusError) as exc_info:
+        await retrying.load_image(url)
+
+    if status in il_mod.IMAGE_FETCH_ERROR_MESSAGES:
+        assert exc_info.value.status == 400
+        assert exc_info.value.__cause__ is error
+    else:
+        assert exc_info.value is error
+    assert fetch.await_count == 1
+
+
+@pytest.mark.parametrize("final_failure", ["connection", "timeout", "503"])
+async def test_fetch_raises_the_last_error_after_all_tries(
+    no_backoff, final_failure
+) -> None:
+    """The error contract of one fetch holds for the last try."""
+    retrying = ImageLoader(url_policy=_permissive_policy(), fetch_attempts=3)
+    url = "https://example.com/img.png"
+    last_error, expected_status = {
+        "connection": (HttpConnectionError("third connection failure"), 400),
+        "timeout": (HttpTimeoutError("third timeout"), 408),
+        "503": (HttpStatusError(503, "third status failure", url), 503),
+    }[final_failure]
+    fetch = _fetch_bytes_failing_first(
+        HttpConnectionError("first failure"),
+        HttpTimeoutError("second failure"),
+        last_error,
+    )
+
+    with patch(_FETCH_BYTES_PATH, fetch), pytest.raises(HttpStatusError) as exc_info:
+        await retrying.load_image(url)
+
+    assert exc_info.value.status == expected_status
+    assert (
+        exc_info.value if expected_status == 503 else exc_info.value.__cause__
+    ) is last_error
+    assert fetch.await_count == 3
+
+
+@pytest.fixture
+def scripted_origin(monkeypatch: pytest.MonkeyPatch):
+    """Serve the answers of ``state.script`` on loopback, one per request.
+
+    An answer is ``(wait, status)``: the server waits ``wait`` seconds and then
+    sends ``status``. A 200 carries a PNG, and a 302 sends the client to the
+    same link again. A wait of ``None`` holds the response until cleanup.
+    ``state.requests`` counts the requests that arrived.
+    """
+    for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("DYN_HTTP_TIMEOUT", raising=False)
+    state = SimpleNamespace(
+        script=[], requests=0, url="", on_request=lambda count: None
+    )
+    lock = threading.Lock()
+    done = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - http.server API
+            with lock:
+                state.requests += 1
+                wait, status = state.script.pop(0)
+                state.on_request(state.requests)
+            done.wait(wait)
+            body = PNG_BYTES if status == 200 else b""
+            try:
+                self.send_response(status)
+                if status == 302:
+                    self.send_header("Location", state.url)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # the client gave up
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    ).start()
+    state.url = f"http://127.0.0.1:{server.server_address[1]}/img.png"
+    try:
+        yield state
+    finally:
+        done.set()
+        server.shutdown()
+        server.server_close()
+
+
+# The tests below build a real connector, and aiohttp then warns that
+# enable_cleanup_closed does nothing on Python 3.12.7 and later.
+_allows_cleanup_closed_notice = pytest.mark.filterwarnings(
+    "ignore:enable_cleanup_closed ignored because:DeprecationWarning"
+)
+
+
+@_allows_cleanup_closed_notice
+@pytest.mark.timeout(10)
+async def test_fetch_retries_a_503_of_a_real_origin(
+    no_backoff, scripted_origin
+) -> None:
+    """The loader and the HTTP client together get the image at the second try."""
+    scripted_origin.script = [(0.0, 503), (0.0, 200)]
+    retrying = ImageLoader(url_policy=_permissive_policy(), fetch_attempts=3)
+
+    image = await retrying.load_image(scripted_origin.url)
+
+    assert image.size == (2, 2)
+    assert scripted_origin.requests == 2
+
+
+@_allows_cleanup_closed_notice
+@pytest.mark.timeout(10)
+async def test_fetch_tries_fit_in_the_timeout_override(
+    no_backoff, scripted_origin, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``DYN_HTTP_TIMEOUT`` bounds all tries together, not each try again."""
+    monkeypatch.setenv("DYN_HTTP_TIMEOUT", "1.0")
+    scripted_origin.script = [(None, 200)]
+    retrying = ImageLoader(
+        http_timeout=30.0, url_policy=_permissive_policy(), fetch_attempts=3
+    )
+
+    with pytest.raises(HttpStatusError) as exc_info:
+        await retrying.load_image(scripted_origin.url)
+
+    assert exc_info.value.status == 408
+    assert scripted_origin.requests == 1
+
+
+@_allows_cleanup_closed_notice
+@pytest.mark.timeout(10)
+async def test_fetch_retries_without_a_deadline_when_the_timeout_is_off(
+    no_backoff, scripted_origin, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A time limit of 0 means no limit to the HTTP client, and to the tries."""
+    monkeypatch.setenv("DYN_HTTP_TIMEOUT", "0")
+    scripted_origin.script = [(0.0, 503), (0.0, 200)]
+    retrying = ImageLoader(url_policy=_permissive_policy(), fetch_attempts=3)
+
+    image = await retrying.load_image(scripted_origin.url)
+
+    assert image.size == (2, 2)
+    assert scripted_origin.requests == 2
+
+
+@_allows_cleanup_closed_notice
+@pytest.mark.timeout(10)
+async def test_fetch_cancels_redirected_retry_when_shared_deadline_expires(
+    no_backoff, scripted_origin, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Expire the real outer timeout only after the redirect target is reached."""
+    loop = asyncio.get_running_loop()
+    final_hop = asyncio.Event()
+    limits = []
+    timeout_at = asyncio.timeout_at
+
+    def capture_timeout(deadline):
+        limit = timeout_at(deadline)
+        limits.append(limit)
+        return limit
+
+    def on_request(count):
+        if count == 3:
+            loop.call_soon_threadsafe(final_hop.set)
+
+    monkeypatch.setattr(
+        image_loader_module,
+        "asyncio",
+        SimpleNamespace(**{**vars(asyncio), "timeout_at": capture_timeout}),
+    )
+    scripted_origin.on_request = on_request
+    scripted_origin.script = [(0.0, 503), (0.0, 302), (None, 200)]
+    retrying = ImageLoader(
+        http_timeout=60.0, url_policy=_permissive_policy(), fetch_attempts=3
+    )
+    task = asyncio.create_task(retrying.load_image(scripted_origin.url))
+    try:
+        await final_hop.wait()
+        assert len(limits) == 1
+        assert limits[0].when() is not None
+        limits[0].reschedule(loop.time())
+        with pytest.raises(HttpStatusError) as exc_info:
+            await task
+        assert exc_info.value.status == 408
+        assert isinstance(exc_info.value.__cause__, HttpTimeoutError)
+        assert scripted_origin.requests == 3
+        assert limits[0].expired()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_fetch_with_one_attempt_is_one_call_of_the_client() -> None:
+    """Retries turned off leave the fetch as it was: one call, its own timeout."""
+    single = ImageLoader(
+        http_timeout=30.0, url_policy=_permissive_policy(), fetch_attempts=1
+    )
+    fetch = _mock_fetch_bytes(side_effect=HttpStatusError(503, "Unavailable", "u"))
+
+    with patch(_FETCH_BYTES_PATH, fetch), pytest.raises(HttpStatusError):
+        await single.load_image("https://example.com/img.png")
+
+    assert fetch.await_count == 1
+    assert fetch.await_args.args[1] == 30.0
+
+
+async def test_successful_retry_does_not_warn(no_backoff, caplog) -> None:
+    url = "https://example.com/ref.png?sig=private-token"
+    retrying = ImageLoader(url_policy=_permissive_policy(), fetch_attempts=2)
+    fetch = _fetch_bytes_failing_first(HttpConnectionError(f"Connection failed: {url}"))
+
+    with caplog.at_level(logging.WARNING), patch(_FETCH_BYTES_PATH, fetch):
+        image = await retrying.load_image(url)
+
+    assert image.size == (2, 2)
+    assert fetch.await_count == 2
+    assert caplog.records == []
+
+
+async def test_exhausted_retries_log_one_redacted_error(no_backoff, caplog) -> None:
+    url = "https://example.com/ref.png?sig=private-token"
+    retrying = ImageLoader(url_policy=_permissive_policy(), fetch_attempts=2)
+    fetch = _fetch_bytes_failing_first(
+        HttpConnectionError(f"First connection failed: {url}"),
+        HttpConnectionError(f"Last connection failed: {url}"),
+    )
+
+    with (
+        caplog.at_level(logging.WARNING),
+        patch(_FETCH_BYTES_PATH, fetch),
+        pytest.raises(HttpStatusError),
+    ):
+        await retrying.load_image(url)
+
+    assert fetch.await_count == 2
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.ERROR
+    assert "HttpConnectionError loading image" in caplog.text
+    assert "private-token" not in caplog.text
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "two"])
+async def test_fetch_attempts_env_rejects_invalid_value(
+    monkeypatch: pytest.MonkeyPatch, value
+) -> None:
+    monkeypatch.setenv("DYN_MM_IMAGE_FETCH_ATTEMPTS", value)
+    with pytest.raises(ValueError, match="DYN_MM_IMAGE_FETCH_ATTEMPTS"):
+        ImageLoader(url_policy=_permissive_policy())
 
 
 @pytest.mark.parametrize(
