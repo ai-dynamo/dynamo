@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,12 +27,10 @@ use super::zmq_ingress::ZmqDirectIngress;
 use crate::plugins::RouterPluginRegistry;
 use crate::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_router_protocol::WorkerType;
-#[cfg(feature = "ingest-zmq")]
-use dynamo_scheduler::host::HostCache;
-#[cfg(feature = "ingest-zmq")]
-use dynamo_scheduler::host::KvIndexSource;
 use dynamo_scheduler::host::SelectionCacheConfig;
 use dynamo_scheduler::host::SelectionError;
+#[cfg(feature = "ingest-zmq")]
+use dynamo_scheduler::host::{HostCache, KvIndexSource};
 use dynamo_scheduler::host::{
     ModelLoadInspection, ModelLoadResponse, OverlapScoresRequest, OverlapScoresResponse,
     PotentialLoadsRequest, ReadyResponse, ReservationRequest, ReservationResponse,
@@ -55,6 +54,7 @@ pub struct SelectionServiceBuilder {
     selection_cache: SelectionCacheConfig,
     worker_type: WorkerType,
     plugin_registry: RouterPluginRegistry,
+    defer_indexer_for_bootstrap: bool,
     host: SelectionHost,
     worker_selection_policy_factory: Option<WorkerSelectionPolicyFactory>,
     session_affinity_ttl: Option<Duration>,
@@ -105,6 +105,7 @@ impl SelectionServiceBuilder {
             selection_cache: SelectionCacheConfig::default(),
             worker_type,
             plugin_registry,
+            defer_indexer_for_bootstrap: false,
             // The standalone service's partitions index worker KV events
             // published over ZMQ; `host` overrides this. Without
             // the ZMQ ingress the host feeds the index itself.
@@ -155,6 +156,13 @@ impl SelectionServiceBuilder {
     #[cfg(all(feature = "ingest-zmq", feature = "peer-recovery"))]
     pub fn indexer_peers(mut self, indexer_peers: Vec<String>) -> Self {
         self.indexer_peers = indexer_peers;
+        self
+    }
+
+    /// Keep new ZMQ listeners buffering until
+    /// [`SelectionService::bootstrap_indexer`] completes recovery.
+    pub fn defer_indexer_for_bootstrap(mut self) -> Self {
+        self.defer_indexer_for_bootstrap = true;
         self
     }
 
@@ -323,7 +331,9 @@ impl SelectionServiceBuilder {
                 }
             }
         }
-        core.signal_indexer_ready();
+        if !self.defer_indexer_for_bootstrap {
+            core.signal_indexer_ready();
+        }
 
         #[cfg(feature = "replica-sync-zmq")]
         let peer_manager = if replica_runtime.is_some() {
@@ -497,10 +507,6 @@ impl Drop for StartupGuard {
 
 pub struct SelectionService {
     #[cfg(feature = "ingest-zmq")]
-    #[cfg_attr(
-        not(any(feature = "http", feature = "peer-recovery")),
-        allow(dead_code)
-    )]
     zmq_ingress: Option<Arc<ZmqDirectIngress>>,
     core: Arc<SelectionCore>,
     /// `None` when replication is disabled; the inner `None` once taken.
@@ -627,6 +633,39 @@ impl SelectionService {
     #[cfg(feature = "replica-sync-zmq")]
     pub fn replica_sync_port(&self) -> Option<u16> {
         self.replica_sync_port
+    }
+
+    /// Complete subscribe-first indexer bootstrap around a caller-provided recovery step.
+    ///
+    /// The service waits until every registered ZMQ listener is buffering, runs
+    /// `recover`, then drains the buffered tail before returning. The builder
+    /// must have been configured with [`SelectionServiceBuilder::defer_indexer_for_bootstrap`].
+    pub async fn bootstrap_indexer<F, Fut>(&self, recover: F) -> anyhow::Result<()>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = anyhow::Result<()>>,
+    {
+        #[cfg(feature = "ingest-zmq")]
+        let Some(ingress) = self.zmq_ingress.as_ref() else {
+            anyhow::bail!("indexer bootstrap requires the service's ZMQ-direct ingress");
+        };
+        #[cfg(not(feature = "ingest-zmq"))]
+        {
+            let _ = recover;
+            anyhow::bail!("indexer bootstrap requires the ingest-zmq feature");
+        }
+        #[cfg(feature = "ingest-zmq")]
+        {
+            anyhow::ensure!(
+                !ingress.listeners_started(),
+                "indexer bootstrap requires deferred listener start; construct the service with \
+             SelectionServiceBuilder::defer_indexer_for_bootstrap()"
+            );
+            ingress.wait_for_listeners_buffering().await?;
+            recover().await?;
+            ingress.start_listeners();
+            ingress.wait_for_listeners_active().await
+        }
     }
 
     pub async fn patch_worker(
@@ -905,6 +944,53 @@ mod tests {
                 context.worker_type().default_selector_label(),
             )
         }))
+    }
+
+    #[tokio::test]
+    async fn builder_starts_indexer_listeners_by_default() {
+        let service =
+            SelectionServiceBuilder::new(test_config(), WorkerType::Aggregated, test_registry())
+                .indexer_threads(1)
+                .build()
+                .await
+                .unwrap();
+        assert!(service.zmq_ingress.as_ref().unwrap().listeners_started());
+        let error = service
+            .bootstrap_indexer(|| async { Ok(()) })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("deferred listener start"));
+        service.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn deferred_builder_bootstraps_indexer_in_order() {
+        let service =
+            SelectionServiceBuilder::new(test_config(), WorkerType::Aggregated, test_registry())
+                .indexer_threads(1)
+                .defer_indexer_for_bootstrap()
+                .build()
+                .await
+                .unwrap();
+        assert!(!service.zmq_ingress.as_ref().unwrap().listeners_started());
+        let error = service
+            .bootstrap_indexer(|| async { Err(anyhow::anyhow!("recovery failed")) })
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "recovery failed");
+        assert!(
+            !service.zmq_ingress.as_ref().unwrap().listeners_started(),
+            "failed recovery must leave buffered listeners gated"
+        );
+        service
+            .bootstrap_indexer(|| async {
+                assert!(!service.zmq_ingress.as_ref().unwrap().listeners_started());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(service.zmq_ingress.as_ref().unwrap().listeners_started());
+        service.shutdown().await;
     }
 
     #[tokio::test]
