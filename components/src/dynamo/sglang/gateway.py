@@ -24,6 +24,7 @@ import sglang as sgl
 
 from dynamo.common.snapshot.constants import SNAPSHOT_CONTROL_DIR_ENV
 from dynamo.common.utils.graceful_shutdown import get_grace_period_seconds
+from dynamo.sglang._compat import resolved_server_args
 
 ENV_PARENT_PID = "DYN_SGLANG_GATEWAY_PARENT_PID"
 ENV_CHILD_INDEX = "DYN_SGLANG_GATEWAY_CHILD_INDEX"
@@ -126,7 +127,7 @@ def validate_gateway_mode(server_args, dynamo_args, count: int) -> None:
             "gateway mode is not supported with --enable-lora: dynamic LoRA state "
             "lives in each gateway process"
         )
-    if getattr(server_args, "enable_forward_pass_metrics", False):
+    if getattr(resolved_server_args(server_args), "enable_forward_pass_metrics", False):
         port_hint = (
             " DYN_FORWARDPASS_METRIC_PORT is set and enables these metrics automatically."
             if os.environ.get("DYN_FORWARDPASS_METRIC_PORT")

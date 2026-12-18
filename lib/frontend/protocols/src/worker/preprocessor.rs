@@ -233,8 +233,8 @@ pub struct AgentContext {
 
     /// Causal trigger that produced the request, derived from inbound request content.
     #[builder(default, setter(strip_option))]
-    // Optional for v1.2/v1.3 payloads during the v1.4/v1.5 N-2 window.
-    // TODO(v1.6): Make required after v1.3 falls outside the N-2 window.
+    // Frontends through v1.8 omit this on routes that do not classify the request body.
+    // TODO(v1.11): Make required after v1.8 falls outside the N-2 window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_trigger: Option<InputTrigger>,
 }
@@ -760,6 +760,14 @@ impl std::fmt::Debug for PreprocessedRequest {
     }
 }
 
+impl PreprocessedRequestBuilder {
+    /// Removes the media set on the builder. `build()` clones every field, so a caller that
+    /// owns the builder takes the media out first and moves it into the built request.
+    pub fn take_multi_modal_data(&mut self) -> Option<MultimodalDataMap> {
+        self.multi_modal_data.take().flatten()
+    }
+}
+
 impl PreprocessedRequest {
     pub fn phase(&self) -> RequestPhase {
         self.tracker
@@ -846,15 +854,6 @@ impl PreprocessedRequest {
             return (&self.token_ids, None);
         }
         (tokens, Some(mm.block_mm_infos.as_slice()))
-    }
-
-    /// Length of the routing token stream before optional multimodal block padding.
-    pub fn logical_routing_len(&self) -> usize {
-        let (tokens, _) = self.block_mm_routing_info();
-        self.mm_routing_info
-            .as_ref()
-            .filter(|mm| !mm.routing_token_ids.is_empty() && mm.expanded_prompt_len > 0)
-            .map_or(tokens.len(), |mm| mm.expanded_prompt_len.min(tokens.len()))
     }
 
     pub fn expanded_prompt_token_count(&self) -> usize {
@@ -1520,7 +1519,8 @@ mod tests {
     }
 
     #[test]
-    fn agent_context_accepts_missing_input_trigger() {
+    fn agent_context_input_trigger_wire_compatibility() {
+        // Frontends through v1.8 send no trigger on native `/generate`.
         let context: AgentContext = serde_json::from_str(r#"{"session_id":"root"}"#).unwrap();
         assert_eq!(context.input_trigger, None);
     }
