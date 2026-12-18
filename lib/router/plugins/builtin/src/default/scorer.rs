@@ -3,6 +3,7 @@
 
 //! Cache and load cost calculation. The host owns snapshots and validates finite scores.
 
+use super::admission::{self, PreparedAdmission, ShortestPrefillFirst};
 use super::parameters::PolicyParameters;
 use dynamo_kv_router::plugins::worker_selection::*;
 
@@ -32,6 +33,7 @@ pub(super) struct DefaultScorer<const REQUEST_COST: bool, const SHARED_CREDIT: b
     decode_active_request_weight: f64,
     prefill_load_scale: f64,
     is_decode: bool,
+    shortest_prefill: Option<ShortestPrefillFirst>,
 }
 
 /// Values shared by every worker score in one selection. Preparation keeps their conversions
@@ -43,6 +45,19 @@ pub(super) struct PreparedRequest {
     overlap_credit: f64,
     needs_decay: bool,
     needs_decode_subtraction: bool,
+    /// Shortest-prefill-first pricing for this prefill selection, when configured.
+    admission: Option<PreparedAdmission>,
+}
+
+/// A worker's cached prefix in blocks over every tier, with the device part read as the
+/// scorer reads it.
+fn cached_blocks(cache: WorkerCacheInput<'_>) -> f64 {
+    let device = if cache.has_tier_matches() {
+        cache.device_overlap_blocks()
+    } else {
+        cache.accounting_cache_estimate().0
+    };
+    device + cache.host_overlap_blocks() + cache.disk_overlap_blocks()
 }
 
 /// Division by a power-of-two integer has an exact reciprocal. Both inputs to this helper
@@ -84,6 +99,10 @@ impl<const REQUEST_COST: bool, const SHARED_CREDIT: bool>
             decode_active_request_weight: config.decode_active_request_weight,
             prefill_load_scale: config.prefill_load_scale,
             is_decode: worker_label == "decode",
+            shortest_prefill: ShortestPrefillFirst::new(
+                config.prefill_small_request_tokens,
+                config.prefill_demotion_blocks,
+            ),
         }
     }
 }
@@ -105,7 +124,27 @@ impl<const REQUEST_COST: bool, const SHARED_CREDIT: bool>
             overlap_credit: self.overlap_score_credit,
             needs_decay: request.tracks_prefill_tokens() && self.overlap_score_credit_decay > 0.0,
             needs_decode_subtraction: self.is_decode && !request.tracks_prefill_tokens(),
+            admission: None,
         };
+        if let Some(shortest_prefill) = self.shortest_prefill
+            && request.tracks_prefill_tokens()
+        {
+            let request_blocks = prepared
+                .block_size
+                .divide(request.info().isl_tokens() as f64);
+            let min_uncached = candidates
+                .iter()
+                .map(|candidate| {
+                    let cached = candidate.cache().map_or(0.0, cached_blocks);
+                    admission::uncached_blocks(request_blocks, cached)
+                })
+                .fold(f64::INFINITY, f64::min);
+            prepared.admission = Some(shortest_prefill.prepare(
+                prepared.block_size.value,
+                request_blocks,
+                min_uncached,
+            ));
+        }
         if prepared.needs_decay {
             let mut minimum = usize::MAX;
             for candidate in candidates.iter() {
@@ -130,7 +169,7 @@ impl<const REQUEST_COST: bool, const SHARED_CREDIT: bool>
         let load = candidate
             .load()
             .ok_or_else(|| WorkerSelectionPolicyError::failed("load input unavailable"))?;
-        let (cached_tokens, credit) = if let Some(cache) = candidate.cache() {
+        let (cached_tokens, credit, cached_blocks) = if let Some(cache) = candidate.cache() {
             let (estimated_overlap, cached_tokens) = cache.accounting_cache_estimate();
             let device = if cache.has_tier_matches() {
                 cache.device_overlap_blocks()
@@ -163,9 +202,14 @@ impl<const REQUEST_COST: bool, const SHARED_CREDIT: bool>
                 + self.host_cache_hit_weight * cache.host_overlap_blocks()
                 + self.disk_cache_hit_weight * cache.disk_overlap_blocks()
                 + shared_credit;
-            (cached_tokens, credit)
+            let cached_blocks = if prepared.admission.is_some() {
+                device + cache.host_overlap_blocks() + cache.disk_overlap_blocks()
+            } else {
+                0.0
+            };
+            (cached_tokens, credit, cached_blocks)
         } else {
-            (0, 0.0)
+            (0, 0.0, 0.0)
         };
         let request_cost = if REQUEST_COST {
             self.decode_active_request_weight * load.active_requests() as f64
@@ -174,6 +218,20 @@ impl<const REQUEST_COST: bool, const SHARED_CREDIT: bool>
         };
         let logit = if prepared.needs_decode_subtraction {
             (load.decode_cost_blocks() - credit).max(0.0) + request_cost
+        } else if let Some(admission) = &prepared.admission
+            && load.is_available()
+        {
+            let prefill = admission.prefill_blocks(
+                cached_blocks,
+                credit,
+                prepared
+                    .block_size
+                    .divide(load.active_prefill_tokens() as f64),
+                load.active_requests() as f64,
+            );
+            // Equal costs go to the longer cached prefix, not to a random pick.
+            self.prefill_load_scale * prefill + load.decode_cost_blocks() + request_cost
+                - admission::TIE_BREAK_PER_CACHED_BLOCK * cached_blocks
         } else {
             let raw_tokens = if !request.tracks_prefill_tokens() {
                 0
@@ -196,7 +254,9 @@ impl<const REQUEST_COST: bool, const SHARED_CREDIT: bool> WorkerScorer
 {
     fn required_worker_inputs(&self) -> WorkerInputs {
         let inputs = WorkerInputs::LOAD | WorkerInputs::PREFERRED_TAINT;
+        // Shortest-prefill-first pricing classifies the request by its cached prefix.
         if SHARED_CREDIT
+            || self.shortest_prefill.is_some()
             || self.overlap_score_credit != 0.0
             || self.host_cache_hit_weight != 0.0
             || self.disk_cache_hit_weight != 0.0

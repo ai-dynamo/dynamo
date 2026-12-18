@@ -157,6 +157,7 @@ fn runtime_parameters_cannot_enable_worker_signals_missing_at_startup() {
             "host_cache_hit_weight",
             "disk_cache_hit_weight",
             "shared_cache_multiplier",
+            "prefill_small_request_tokens",
         ] {
             assert_eq!(initial.parameters()[name], 0.0);
             assert!(
@@ -263,6 +264,147 @@ fn runtime_cache_tier_weights_change_selection_without_device_credit() {
                 .unwrap();
             assert_eq!(select(&policy), 1, "{name}");
         }
+    }
+}
+
+/// Shortest-prefill-first pricing keeps a mostly cached request on the worker that holds its
+/// prefix while a long prefill is booked there, where arrival-order pricing moves it to an idle
+/// worker that must recompute the prompt. A request that is large on every worker is placed as
+/// before.
+#[test]
+fn shortest_prefill_pricing_keeps_a_cached_request_ahead_of_a_booked_prefill() {
+    use dynamo_kv_router::plugins::worker_selection::*;
+    use serde_json::json;
+
+    // 320 blocks of 16 tokens. Worker 0 holds 310 of them behind 1,980 booked blocks; worker 1
+    // holds none and has 358 booked. The small class is 1,024 tokens, 64 blocks.
+    let (workers, mut request) = fixture(2, 320 * 16);
+    request.overlap = Default::default();
+    for (worker, load) in &mut request.worker_loads {
+        let busy = worker.worker_id == 0;
+        *load = Default::default();
+        load.active_prefill_tokens = if busy { 1980 * 16 } else { 358 * 16 };
+        load.active_requests = if busy { 3 } else { 2 };
+        request
+            .overlap
+            .tier_overlap_blocks
+            .device
+            .insert(*worker, if busy { 310 } else { 0 });
+    }
+    let config = KvRouterConfig {
+        overlap_score_credit: 1.0,
+        host_cache_hit_weight: 0.0,
+        disk_cache_hit_weight: 0.0,
+        router_temperature: 0.0,
+        ..Default::default()
+    };
+    let mut policy = dynamo_router_policies::default_factory()(WorkerSelectionPolicyContext::new(
+        &SelectionConfig::from(&config),
+        WorkerType::Prefill,
+        RoutingPartitionRef::new("model", "default"),
+    ));
+    let select = |policy: &WorkerSelectionPolicy, request: &_| {
+        policy
+            .select_worker(selection_input(&workers, request, 16))
+            .unwrap()
+            .worker
+            .worker_id
+    };
+    // Arrival order: 1980 + 320 - 310 on worker 0 against 358 + 320 on worker 1.
+    assert_eq!(select(&policy, &request), 1);
+    let shortest_prefill = |revision| {
+        RuntimePolicyUpdate::patch(
+            revision,
+            json!({"prefill_small_request_tokens": 1024.0})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+    };
+    policy.update_runtime_config(shortest_prefill(0)).unwrap();
+    // Small on worker 0 (10 uncached blocks): 3 x 10 + 320 - 310. Large on worker 1 while
+    // small on worker 0: 358 + 1024 + 320.
+    assert_eq!(select(&policy, &request), 0);
+
+    // Cold on both workers, so large everywhere: the default cost decides.
+    request.overlap = Default::default();
+    assert_eq!(select(&policy, &request), 1);
+    policy
+        .update_runtime_config(RuntimePolicyUpdate::reset(1))
+        .unwrap();
+    assert_eq!(select(&policy, &request), 1);
+}
+
+/// A cache credit above one block per block clamps the cost of every worker that holds enough
+/// of the prompt at zero. Arrival-order pricing leaves those ties to the random pick, so the
+/// request leaves the worker with the longer prefix about half the time; shortest-prefill-first
+/// pricing sends it to the longer prefix over every tier.
+#[test]
+fn shortest_prefill_pricing_breaks_clamped_ties_toward_the_longer_cached_prefix() {
+    use dynamo_kv_router::plugins::worker_selection::*;
+    use serde_json::json;
+
+    // 320 blocks of 16 tokens, both workers small (at most 64 uncached blocks): worker 0 holds
+    // 300 blocks behind 50 booked, worker 1 holds 280 and is idle. With a credit of four per
+    // block both costs clamp at zero under either pricing.
+    let (workers, mut request) = fixture(2, 320 * 16);
+    let place =
+        |request: &mut dynamo_scheduler::host::SchedulingRequest, host: bool, longer: u64| {
+            request.overlap = Default::default();
+            for (worker, load) in &mut request.worker_loads {
+                *load = Default::default();
+                load.active_prefill_tokens = if worker.worker_id == 0 { 50 * 16 } else { 0 };
+                load.active_requests = 1;
+                let cached = if worker.worker_id == longer { 300 } else { 280 };
+                let tiers = &mut request.overlap.tier_overlap_blocks;
+                if host && worker.worker_id == longer {
+                    tiers.host_pinned.insert(*worker, cached);
+                } else {
+                    tiers.device.insert(*worker, cached);
+                }
+            }
+        };
+    let config = KvRouterConfig {
+        overlap_score_credit: 4.0,
+        host_cache_hit_weight: 4.0,
+        disk_cache_hit_weight: 0.0,
+        router_temperature: 0.0,
+        ..Default::default()
+    };
+    let mut policy = dynamo_router_policies::default_factory()(WorkerSelectionPolicyContext::new(
+        &SelectionConfig::from(&config),
+        WorkerType::Prefill,
+        RoutingPartitionRef::new("model", "default"),
+    ));
+    let picks = |policy: &WorkerSelectionPolicy, request: &_| {
+        (0..64)
+            .map(|_| {
+                policy
+                    .select_worker(selection_input(&workers, request, 16))
+                    .unwrap()
+                    .worker
+                    .worker_id
+            })
+            .collect::<HashSet<_>>()
+    };
+    place(&mut request, false, 0);
+    assert_eq!(picks(&policy, &request), HashSet::from([0, 1]));
+    policy
+        .update_runtime_config(RuntimePolicyUpdate::patch(
+            0,
+            json!({"prefill_small_request_tokens": 1024.0})
+                .as_object()
+                .unwrap()
+                .clone(),
+        ))
+        .unwrap();
+    for (host, longer) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+        place(&mut request, host, longer);
+        assert_eq!(
+            picks(&policy, &request),
+            HashSet::from([longer]),
+            "host {host}, longer prefix on worker {longer}"
+        );
     }
 }
 
@@ -814,6 +956,10 @@ fn named_default_parameters_resolve_and_reject_invalid_values() {
         ("overlap_score_credit: -1.0", false),
         ("router_temperature: .inf", false),
         ("router_temperature: .nan", false),
+        ("prefill_small_request_tokens: 16384", true),
+        ("prefill_small_request_tokens: -1", false),
+        ("prefill_demotion_blocks: 0", true),
+        ("prefill_demotion_blocks: .inf", false),
         ("unknown: 1", false),
     ] {
         let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -1066,7 +1212,7 @@ fn startup_policy_parameters_match_the_default_factory_for_every_role() {
                     expected.parameters(),
                     "role={role:?} conditional_disagg={conditional_disagg_enabled}"
                 );
-                assert_eq!(startup.len(), 8);
+                assert_eq!(startup.len(), 10);
                 assert!(startup.values().all(serde_json::Value::is_number));
             }
         }

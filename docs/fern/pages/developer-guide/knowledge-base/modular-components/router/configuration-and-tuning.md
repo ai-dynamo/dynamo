@@ -91,6 +91,7 @@ Start with the defaults, then change one setting at a time against representativ
 | A router that serves only decode | `--no-router-track-prefill-tokens` |
 | Output-heavy traffic | `--router-track-output-blocks`, with `nvext.agent_hints.osl` |
 | Smoother prefill load | `--router-prefill-load-model ais` |
+| The engine admits short prefills first (SGLang `--schedule-policy shortest-prefill-first`) | Set `prefill_small_request_tokens` to its `--shortest-prefill-small-bypass-tokens`. See [Shortest-Prefill-First Admission](../../../../reference/components/frontend-configuration.mdx#shortest-prefill-first-admission). |
 
 For per-request hints (`priority`, `osl`, `speculative_prefill`), see [NVIDIA Request Extensions (`nvext`)](../../../additional-resources/nvidia-request-extensions-nvext.md#agent-hints).
 

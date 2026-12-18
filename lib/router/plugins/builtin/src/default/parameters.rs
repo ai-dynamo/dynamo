@@ -11,6 +11,10 @@ use super::{Preset, policy_for_role};
 /// Policy type of the `kvcr` preset, selected under a `worker_selection` role.
 pub const KVCR_POLICY_TYPE: &str = "kvcr";
 
+/// Default `prefill_demotion_blocks`: the extra wait, in blocks, priced on a worker where a
+/// request would leave the engine's small-request class.
+pub(super) const DEFAULT_PREFILL_DEMOTION_BLOCKS: f64 = 1024.0;
+
 #[derive(Default, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Parameters {
@@ -22,6 +26,8 @@ struct Parameters {
     disk_cache_hit_weight: Option<f64>,
     shared_cache_multiplier: Option<f64>,
     router_temperature: Option<f64>,
+    prefill_small_request_tokens: Option<f64>,
+    prefill_demotion_blocks: Option<f64>,
 }
 
 /// Only the startup values consumed by the default scorer and picker.
@@ -35,6 +41,10 @@ pub(super) struct PolicyParameters {
     pub(super) disk_cache_hit_weight: f64,
     pub(super) shared_cache_multiplier: f64,
     pub(super) router_temperature: f64,
+    /// The engine's small-request class for shortest-prefill-first admission, in tokens;
+    /// zero prices prefills in arrival order.
+    pub(super) prefill_small_request_tokens: f64,
+    pub(super) prefill_demotion_blocks: f64,
 }
 
 impl From<&SelectionConfig> for PolicyParameters {
@@ -60,6 +70,11 @@ impl Parameters {
             ("disk_cache_hit_weight", self.disk_cache_hit_weight),
             ("shared_cache_multiplier", self.shared_cache_multiplier),
             ("router_temperature", self.router_temperature),
+            (
+                "prefill_small_request_tokens",
+                self.prefill_small_request_tokens,
+            ),
+            ("prefill_demotion_blocks", self.prefill_demotion_blocks),
         ] {
             if value.is_some_and(|value| !value.is_finite() || value < 0.0) {
                 return Err(WorkerSelectionPolicyProviderError::new(format!(
@@ -111,6 +126,10 @@ impl Parameters {
             router_temperature: self
                 .router_temperature
                 .unwrap_or(config.router_temperature()),
+            prefill_small_request_tokens: self.prefill_small_request_tokens.unwrap_or(0.0),
+            prefill_demotion_blocks: self
+                .prefill_demotion_blocks
+                .unwrap_or(DEFAULT_PREFILL_DEMOTION_BLOCKS),
         }
     }
 }
