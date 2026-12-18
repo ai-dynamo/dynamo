@@ -234,20 +234,33 @@ mod websocket {
 
     #[tokio::test]
     async fn rejects_unknown_model_and_upstream_refusal_before_upgrade() {
+        let overload = dynamo_error::http::overload_status_code();
         let upstream = Router::new().route(
             "/v1/realtime",
-            get(|| async { StatusCode::TOO_MANY_REQUESTS }),
+            get(move |RawQuery(query): RawQuery| async move {
+                if query.as_deref() == Some("model=speech&busy=true") {
+                    overload
+                } else {
+                    StatusCode::TOO_MANY_REQUESTS
+                }
+            }),
         );
         with_frontend([upstream], async |port| {
-            for (model, status) in [
-                ("unknown", StatusCode::NOT_FOUND),
-                ("speech", StatusCode::TOO_MANY_REQUESTS),
+            for (query, status) in [
+                ("model=unknown", StatusCode::NOT_FOUND),
+                ("model=speech", StatusCode::TOO_MANY_REQUESTS),
+                ("model=speech&busy=true", overload),
             ] {
-                let url = format!("ws://127.0.0.1:{port}/v1/realtime?model={model}");
+                let url = format!("ws://127.0.0.1:{port}/v1/realtime?{query}");
                 let Err(Error::Http(reply)) = connect_async(url).await else {
-                    panic!("expected HTTP refusal for {model}")
+                    panic!("expected HTTP refusal for {query}")
                 };
                 assert_eq!(reply.status(), status);
+                let error: serde_json::Value =
+                    serde_json::from_slice(reply.body().as_deref().unwrap()).unwrap();
+                assert_eq!(error["code"], status.as_u16());
+                assert!(error["message"].is_string());
+                assert!(error["type"].is_string());
             }
             let url = format!("ws://127.0.0.1:{port}/v1/audio/speech/stream?model=speech");
             let Err(Error::Http(reply)) = connect_async(url).await else {
@@ -256,10 +269,7 @@ mod websocket {
             assert_eq!(reply.status(), StatusCode::NOT_FOUND);
             let error: serde_json::Value =
                 serde_json::from_slice(reply.body().as_deref().unwrap()).unwrap();
-            assert_eq!(
-                error["error"]["message"],
-                "Upstream WebSocket route is unavailable"
-            );
+            assert_eq!(error["message"], "Upstream WebSocket route is unavailable");
         })
         .await;
     }
