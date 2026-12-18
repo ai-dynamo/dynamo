@@ -10,6 +10,7 @@ BACKEND_IMAGE_NAMES: dict[str, str] = {
 }
 
 PLANNER_IMAGE_NAME = "dynamo-planner"
+NIGHTLY_SUFFIX = "-nightly"
 
 
 def _replace_image_name(image_ref: str, new_name: str) -> str:
@@ -27,6 +28,10 @@ def _replace_image_name(image_ref: str, new_name: str) -> str:
         )
     tag = name_and_tag[colon_idx:] if colon_idx >= 0 else ""
     source_name = name_and_tag[:colon_idx] if colon_idx >= 0 else name_and_tag
+    # Nightly images are published to separate "-nightly" repositories, and the
+    # shared tag only exists there. Keep the channel when deriving a sibling.
+    if source_name.endswith(NIGHTLY_SUFFIX) and not new_name.endswith(NIGHTLY_SUFFIX):
+        new_name += NIGHTLY_SUFFIX
     if source_name == new_name:
         return image_ref
     return f"{prefix}{new_name}{tag}"
