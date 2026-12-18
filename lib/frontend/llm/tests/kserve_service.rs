@@ -494,6 +494,97 @@ pub mod kserve_test {
 
     #[rstest]
     #[tokio::test]
+    async fn test_completion_stream_emits_one_request_id_annotation(
+        service_with_engines: (
+            KserveService,
+            Arc<SplitEngine>,
+            Arc<AlwaysFailEngine>,
+            Arc<LongRunningEngine>,
+        ),
+    ) {
+        use futures::StreamExt;
+
+        let request: NvCreateCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "split",
+            "prompt": "dynamo is fun",
+            "nvext": {
+                "annotations": ["request_id", "request_id", "formatted_prompt", "request_id"]
+            }
+        }))
+        .unwrap();
+
+        let metadata = tonic::metadata::MetadataMap::new();
+        let (stream, _) = dynamo_llm::grpc::service::openai::completion_response_stream(
+            service_with_engines.0.state_clone(),
+            request,
+            &metadata,
+        )
+        .await
+        .unwrap();
+        let responses: Vec<_> = stream.collect().await;
+
+        let request_id_events = responses
+            .iter()
+            .filter(|r| r.event.as_deref() == Some("request_id"))
+            .count();
+        assert_eq!(request_id_events, 1);
+        assert_eq!(responses[0].event.as_deref(), Some("request_id"));
+        assert!(responses[0].data.is_none());
+        let words: Vec<_> = responses[1..]
+            .iter()
+            .map(|r| r.data.as_ref().unwrap().inner.choices[0].text.clone())
+            .collect();
+        assert_eq!(words, vec!["dynamo", "is", "fun"]);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_tensor_stream_emits_one_request_id_annotation(
+        service_with_engines: (
+            KserveService,
+            Arc<SplitEngine>,
+            Arc<AlwaysFailEngine>,
+            Arc<LongRunningEngine>,
+        ),
+    ) {
+        use futures::StreamExt;
+
+        let card = ModelDeploymentCard::with_name_only("tensor");
+        service_with_engines
+            .0
+            .model_manager()
+            .add_tensor_model("tensor", card.mdcsum(), Arc::new(TensorEngine {}))
+            .unwrap();
+
+        let request: NvCreateTensorRequest = serde_json::from_value(serde_json::json!({
+            "model": "tensor",
+            "tensors": [],
+            "nvext": {
+                "annotations": ["request_id", "request_id", "formatted_prompt", "request_id"]
+            }
+        }))
+        .unwrap();
+
+        let metadata = tonic::metadata::MetadataMap::new();
+        let stream = dynamo_llm::grpc::service::tensor::tensor_response_stream(
+            service_with_engines.0.state_clone(),
+            request,
+            true,
+            &metadata,
+        )
+        .await
+        .unwrap();
+        let responses: Vec<_> = stream.collect().await;
+
+        assert_eq!(responses.len(), 2);
+        assert_eq!(responses[0].event.as_deref(), Some("request_id"));
+        assert!(responses[0].data.is_none());
+        assert_eq!(responses[1].event, None);
+        assert_eq!(responses[1].data.as_ref().unwrap().model, "tensor");
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn test_infer_success(
         #[with(TestPort::InferSuccess as u16)] service_with_engines: (
             KserveService,
