@@ -50,6 +50,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends make && apt-get
 COPY --from=operator-chart . /helm/charts/platform/components/operator/
 ENV OPERATOR_CHART_DIR=/helm/charts/platform/components/operator
 
+# The controller tests read the same recipe as a local checkout.
+COPY --from=portable-recipe dgd-high-speed.yaml /recipes/qwen3-0.6b/vllm/disagg/dgd-high-speed.yaml
+
 # Run tests using Makefile
 RUN make test
 

@@ -38,6 +38,7 @@ const (
 	computeDomainKind       = "ComputeDomain"
 	computeDomainClaimAlias = "compute-domain-channel"
 	mnnvlEnv                = "UCX_CUDA_IPC_ENABLE_MNNVL"
+	cudaTransport           = "cuda"
 )
 
 // Compile only the selector forms used to establish driver and device identity.
@@ -190,7 +191,7 @@ func networkClassSelectors(class *resourcev1.DeviceClass) (string, []deviceAttri
 		if selector.CEL == nil {
 			return "", nil, fmt.Errorf("network DeviceClass %q has an unsupported selector", class.Name)
 		}
-		for _, part := range strings.Split(selector.CEL.Expression, "&&") {
+		for part := range strings.SplitSeq(selector.CEL.Expression, "&&") {
 			part = strings.TrimSpace(part)
 			switch {
 			case driverEquality.MatchString(part):
@@ -482,7 +483,7 @@ func applyDomain(ctx context.Context, reader client.Reader, graph *v1beta1.Dynam
 			return false, fmt.Errorf("worker %q has a conflicting ComputeDomain channel claim binding", component.ComponentName)
 		}
 		pod.ResourceClaims = append(pod.ResourceClaims, corev1.PodResourceClaim{
-			Name: computeDomainClaimAlias, ResourceClaimTemplateName: ptr.To(templateName),
+			Name: computeDomainClaimAlias, ResourceClaimTemplateName: new(templateName),
 		})
 		main.Resources.Claims = append(main.Resources.Claims, corev1.ResourceClaim{Name: computeDomainClaimAlias})
 	}
@@ -529,7 +530,7 @@ func workerMNNVL(graphEnv []corev1.EnvVar, component *v1beta1.DynamoComponentDep
 		case "y", "yes":
 			// The injected UCX defaults include CUDA IPC. A worker override must still enable it for NVLink.
 			if tls.Name != "" && (tls.ValueFrom != nil || !slices.ContainsFunc(strings.Split(tls.Value, ","), func(transport string) bool {
-				return transport == "cuda_ipc" || transport == "cuda"
+				return transport == "cuda_ipc" || transport == cudaTransport
 			})) {
 				return false, true, fmt.Errorf("worker %q must include cuda_ipc or cuda in UCX_TLS to use %s", component.ComponentName, mnnvlEnv)
 			}

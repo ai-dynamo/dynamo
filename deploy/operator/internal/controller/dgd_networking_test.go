@@ -77,7 +77,7 @@ func TestNetworkingEnrollment(t *testing.T) {
 			original := dgd.DeepCopy()
 
 			t.Log("Resolve against an eligible GPU node and replay the initial enrollment if present")
-			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-node", Labels: map[string]string{"eks.amazonaws.com/nodegroup": "test"}}}
+			node := &corev1.Node{Name: "gpu-node", Labels: map[string]string{"eks.amazonaws.com/nodegroup": "test"}}
 			node.Status.Allocatable = corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("8")}
 			if tc.fabric {
 				node.Status.Allocatable["vpc.amazonaws.com/efa"] = resource.MustParse("32")

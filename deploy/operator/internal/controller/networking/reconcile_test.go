@@ -17,10 +17,8 @@ import (
 	resourcev1 "k8s.io/api/resource/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -73,7 +71,7 @@ func TestReconcileNetworkPoolSelection(t *testing.T) {
 		},
 		{
 			name: "explicit resource belongs to another fabric", pools: []string{"efa"},
-			explicitResource: ib, explicitDevices: "1", wantError: "resource rdma/ib conflicts with network profile",
+			explicitResource: ib, explicitDevices: "1", wantError: "at least 1 rdma/ib",
 		},
 		{
 			name: "explicit worker count conflicts with device resource", pools: []string{"efa"},
@@ -219,8 +217,8 @@ func TestReconcileNetworkPoolSelection(t *testing.T) {
 // testNetworkPoolObjects builds a simulated GPU node and its fabric advertisements.
 func testNetworkPoolObjects(name string) []client.Object {
 	node := &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{testPoolLabel: name}},
-		Status:     corev1.NodeStatus{Allocatable: corev1.ResourceList{gpu: resource.MustParse("4")}},
+		Name: name, Labels: map[string]string{testPoolLabel: name},
+		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{gpu: resource.MustParse("4")}},
 	}
 	switch name {
 	case "efa", "missing-efa":
@@ -238,22 +236,22 @@ func testNetworkPoolObjects(name string) []client.Object {
 		node.Labels["eks.amazonaws.com/nodegroup"] = "roce"
 		node.Labels[product] = "NVIDIA-GB300"
 		class := &resourcev1.DeviceClass{
-			ObjectMeta: metav1.ObjectMeta{Name: awsRoCEClass},
+			Name: awsRoCEClass,
 			Spec: resourcev1.DeviceClassSpec{Selectors: []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{
 				Expression: `device.driver == "dra.networking.k8s.aws" && device.attributes["dra.vpc.amazonaws.com"].deviceType == "roce"`,
 			}}}},
 		}
 		slice := &resourcev1.ResourceSlice{
-			ObjectMeta: metav1.ObjectMeta{Name: "roce-devices"},
+			Name: "roce-devices",
 			Spec: resourcev1.ResourceSliceSpec{
 				Driver: awsDriver, Pool: resourcev1.ResourcePool{Name: name, ResourceSliceCount: 1},
-				NodeName: ptr.To(node.Name), Devices: make([]resourcev1.Device, 8),
+				NodeName: new(node.Name), Devices: make([]resourcev1.Device, 8),
 			},
 		}
 		for i := range slice.Spec.Devices {
 			slice.Spec.Devices[i] = resourcev1.Device{
 				Name: fmt.Sprintf("nic%d", i), Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-					"dra.vpc.amazonaws.com/deviceType": {StringValue: ptr.To("roce")},
+					"dra.vpc.amazonaws.com/deviceType": {StringValue: new("roce")},
 				},
 			}
 		}
@@ -261,16 +259,16 @@ func testNetworkPoolObjects(name string) []client.Object {
 	case "filtered-dra":
 		node.Status.Allocatable[gpu] = resource.MustParse("8")
 		class := &resourcev1.DeviceClass{
-			ObjectMeta: metav1.ObjectMeta{Name: nscaleIBClass},
+			Name: nscaleIBClass,
 			Spec: resourcev1.DeviceClassSpec{Selectors: []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{
 				Expression: `device.driver == "dra.net" && device.attributes["dra.net"].rdma == true`,
 			}}}},
 		}
 		slice := &resourcev1.ResourceSlice{
-			ObjectMeta: metav1.ObjectMeta{Name: "ib-devices"},
+			Name: "ib-devices",
 			Spec: resourcev1.ResourceSliceSpec{
 				Driver: draNetDriver, Pool: resourcev1.ResourcePool{Name: name, ResourceSliceCount: 1},
-				NodeName: ptr.To(node.Name),
+				NodeName: new(node.Name),
 			},
 		}
 		// The driver publishes twelve RDMA interfaces, but the profile approves only the eight worker rails.
@@ -281,8 +279,8 @@ func testNetworkPoolObjects(name string) []client.Object {
 			}
 			slice.Spec.Devices = append(slice.Spec.Devices, resourcev1.Device{
 				Name: fmt.Sprintf("nic%d", i), Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-					"rdma":   {BoolValue: ptr.To(true)},
-					"ifName": {StringValue: ptr.To(fmt.Sprintf("%s-%d", prefix, i))},
+					"rdma":   {BoolValue: new(true)},
+					"ifName": {StringValue: new(fmt.Sprintf("%s-%d", prefix, i))},
 				},
 			})
 		}

@@ -19,6 +19,7 @@ import (
 const (
 	kvTransferConfigFlag = "--kv-transfer-config"
 	enableCuMemFlag      = "--enable-cumem-allocator"
+	ucxAuto              = "auto"
 )
 
 // applyRuntime configures a prefill or decode worker on the rendering copy.
@@ -50,38 +51,18 @@ func applyRuntime(dgd *v1beta1.DynamoGraphDeployment, component *v1beta1.DynamoC
 	backend := "UCX"
 	var defaults []runtimeEnvDefault
 	switch transport {
-	case "libfabric-efa":
+	case transportEFA:
 		backend = "LIBFABRIC"
 		defaults = []runtimeEnvDefault{
 			{name: "FI_PROVIDER", value: "efa"},
 			{name: "FI_EFA_USE_DEVICE_RDMA", value: "1", accepts: func(s string) bool { return s == "1" || s == "true" }},
 			{name: "FI_EFA_ENABLE_SHM_TRANSFER", value: "0", accepts: func(s string) bool { return s == "0" || s == "false" }},
 		}
-	case "ucx-ib", "ucx-roce":
-		// UCX discovers the visible RDMA devices at runtime. Its allowlist excludes TCP.
-		defaults = []runtimeEnvDefault{{name: "UCX_TLS", value: "rc_x,rc,cuda_copy,cuda_ipc", accepts: func(value string) bool {
-			return rdmaOnlyUCX(value, localKV)
-		}}}
-		if transport == "ucx-roce" {
-			defaults = append(defaults, runtimeEnvDefault{name: "UCX_IB_ADDR_TYPE", value: "eth", accepts: func(s string) bool {
-				return s == "eth" || s == "auto"
-			}})
-		} else {
-			defaults = append(defaults, runtimeEnvDefault{name: "UCX_IB_ADDR_TYPE", value: "auto", accepts: func(s string) bool {
-				return s == "auto" || s == "ib_local" || s == "ib_site_local" || s == "ib_global"
-			}})
+	case transportIB, transportRoCE:
+		defaults, err = ucxRuntimeDefaults(transport, gidIndex, localKV)
+		if err != nil {
+			return err
 		}
-		gid := runtimeEnvDefault{name: "UCX_IB_GID_INDEX", accepts: func(s string) bool {
-			_, err := strconv.ParseUint(s, 10, 8)
-			return s == "auto" || err == nil
-		}}
-		if gidIndex != nil {
-			if *gidIndex < 0 || *gidIndex > 255 {
-				return fmt.Errorf("networking profile GID index must be between 0 and 255")
-			}
-			gid.value = strconv.FormatInt(int64(*gidIndex), 10)
-		}
-		defaults = append(defaults, gid)
 	default:
 		return fmt.Errorf("unsupported high-speed transport %q", transport)
 	}
@@ -118,6 +99,35 @@ func applyRuntime(dgd *v1beta1.DynamoGraphDeployment, component *v1beta1.DynamoC
 	main.Args = flags
 	main.Env = append(main.Env, extraEnv...)
 	return nil
+}
+
+// ucxRuntimeDefaults configures RDMA over InfiniBand or RoCE.
+// A nil gidIndex leaves GID selection to UCX.
+func ucxRuntimeDefaults(transport string, gidIndex *int32, localKV bool) ([]runtimeEnvDefault, error) {
+	// UCX discovers the visible RDMA devices at runtime. Its allowlist excludes TCP.
+	tls := runtimeEnvDefault{name: "UCX_TLS", value: "rc_x,rc,cuda_copy,cuda_ipc", accepts: func(value string) bool {
+		return rdmaOnlyUCX(value, localKV)
+	}}
+	address := runtimeEnvDefault{name: "UCX_IB_ADDR_TYPE", value: ucxAuto, accepts: func(s string) bool {
+		return s == ucxAuto || s == "ib_local" || s == "ib_site_local" || s == "ib_global"
+	}}
+	if transport == transportRoCE {
+		address.value = "eth"
+		address.accepts = func(s string) bool { return s == "eth" || s == ucxAuto }
+	}
+
+	// Only a configured profile supplies a fixed GID index.
+	gid := runtimeEnvDefault{name: "UCX_IB_GID_INDEX", accepts: func(s string) bool {
+		_, err := strconv.ParseUint(s, 10, 8)
+		return s == ucxAuto || err == nil
+	}}
+	if gidIndex != nil {
+		if *gidIndex < 0 || *gidIndex > 255 {
+			return nil, fmt.Errorf("networking profile GID index must be between 0 and 255")
+		}
+		gid.value = strconv.FormatInt(int64(*gidIndex), 10)
+	}
+	return []runtimeEnvDefault{tls, address, gid}, nil
 }
 
 // applyCollectiveDefaults mutates only the selected multinode group. main must be non-nil.
@@ -368,11 +378,11 @@ func resolveRuntimeEnv(general, worker []corev1.EnvVar, defaults []runtimeEnvDef
 // The localKV path also requires CUDA IPC.
 func rdmaOnlyUCX(value string, localKV bool) bool {
 	rdma, cuda, ipc := false, false, false
-	for _, transport := range strings.Split(value, ",") {
+	for transport := range strings.SplitSeq(value, ",") {
 		switch transport {
 		case "rc", "rc_x", "rc_v", "rc_verbs", "rc_mlx5", "dc", "dc_x", "dc_mlx5", "ib":
 			rdma = true
-		case "cuda":
+		case cudaTransport:
 			cuda, ipc = true, true
 		case "cuda_copy":
 			cuda = true

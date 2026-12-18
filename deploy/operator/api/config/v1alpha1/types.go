@@ -110,20 +110,34 @@ type OperatorConfiguration struct {
 // NetworkProfile maps a class and node selector to one allocation mechanism.
 // This operator configuration is unversioned by DGD hub/spoke conversion.
 type NetworkProfile struct {
-	Name              string            `json:"name"`
-	ClassName         string            `json:"className"`
-	NodeSelector      map[string]string `json:"nodeSelector"`
-	Transport         string            `json:"transport"`
-	ResourceName      string            `json:"resourceName,omitempty"`
-	DeviceClassName   string            `json:"deviceClassName,omitempty"`
-	Driver            string            `json:"driver,omitempty"`
-	Networks          []string          `json:"networks,omitempty"`
-	DevicesPerPod     int32             `json:"devicesPerPod,omitempty"`
-	GIDIndex          *int32            `json:"gidIndex,omitempty"`
-	Interfaces        []string          `json:"interfaces,omitempty"`
-	WorkerImage       string            `json:"workerImage,omitempty"`
-	ComputeDomainName string            `json:"computeDomainName,omitempty"`
+	// +required
+	Name string `json:"name"`
+	// +required
+	ClassName string `json:"className"`
+	// +required
+	NodeSelector map[string]string `json:"nodeSelector"`
+	// +required
+	Transport string `json:"transport"`
+	// +optional
+	ResourceName string `json:"resourceName,omitempty"`
+	// +optional
+	DeviceClassName string `json:"deviceClassName,omitempty"`
+	// +optional
+	Driver string `json:"driver,omitempty"`
+	// +optional
+	Networks []string `json:"networks,omitempty"`
+	// +optional
+	DevicesPerPod int32 `json:"devicesPerPod,omitempty"`
+	// +optional
+	GIDIndex *int32 `json:"gidIndex,omitempty"`
+	// +optional
+	Interfaces []string `json:"interfaces,omitempty"`
+	// +optional
+	WorkerImage string `json:"workerImage,omitempty"`
+	// +optional
+	ComputeDomainName string `json:"computeDomainName,omitempty"`
 	// VerifiedIMEX attests that GPU policy grants a common IMEX channel on the selected clique.
+	// +optional
 	VerifiedIMEX bool `json:"verifiedIMEX,omitempty"`
 }
 

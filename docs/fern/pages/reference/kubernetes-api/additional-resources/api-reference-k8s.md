@@ -4758,19 +4758,20 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `name` _string_ |  |  |  |
-| `className` _string_ |  |  |  |
-| `nodeSelector` _object (keys:string, values:string)_ |  |  |  |
-| `transport` _string_ |  |  |  |
-| `resourceName` _string_ |  |  |  |
-| `deviceClassName` _string_ |  |  |  |
-| `driver` _string_ |  |  |  |
-| `networks` _string array_ |  |  |  |
-| `devicesPerPod` _integer_ |  |  |  |
-| `gidIndex` _integer_ |  |  |  |
-| `interfaces` _string array_ |  |  |  |
-| `workerImage` _string_ |  |  |  |
-| `computeDomainName` _string_ |  |  |  |
+| `name` _string_ |  |  | Required: \{\} <br /> |
+| `className` _string_ |  |  | Required: \{\} <br /> |
+| `nodeSelector` _object (keys:string, values:string)_ |  |  | Required: \{\} <br /> |
+| `transport` _string_ |  |  | Required: \{\} <br /> |
+| `resourceName` _string_ |  |  | Optional: \{\} <br /> |
+| `deviceClassName` _string_ |  |  | Optional: \{\} <br /> |
+| `driver` _string_ |  |  | Optional: \{\} <br /> |
+| `networks` _string array_ |  |  | Optional: \{\} <br /> |
+| `devicesPerPod` _integer_ |  |  | Optional: \{\} <br /> |
+| `gidIndex` _integer_ |  |  | Optional: \{\} <br /> |
+| `interfaces` _string array_ |  |  | Optional: \{\} <br /> |
+| `workerImage` _string_ |  |  | Optional: \{\} <br /> |
+| `computeDomainName` _string_ |  |  | Optional: \{\} <br /> |
+| `verifiedIMEX` _boolean_ | VerifiedIMEX attests that GPU policy grants a common IMEX channel on the selected clique. |  | Optional: \{\} <br /> |
 
 
 #### OperatorConfiguration

@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
@@ -47,35 +46,35 @@ func TestNetworkDeviceCounts(t *testing.T) {
 			scheme := runtime.NewScheme()
 			require.NoError(t, resourcev1.AddToScheme(scheme))
 			class := &resourcev1.DeviceClass{
-				ObjectMeta: metav1.ObjectMeta{Name: tc.class},
+				Name: tc.class,
 				Spec: resourcev1.DeviceClassSpec{Selectors: []resourcev1.DeviceSelector{
 					{CEL: &resourcev1.CELDeviceSelector{Expression: tc.expression}},
 				}},
 			}
 			newSlice := &resourcev1.ResourceSlice{
-				ObjectMeta: metav1.ObjectMeta{Name: "new"},
+				Name: "new",
 				Spec: resourcev1.ResourceSliceSpec{
 					Driver:   tc.driver,
-					NodeName: ptr.To("node1"),
+					NodeName: new("node1"),
 					Pool: resourcev1.ResourcePool{
 						Name: "node1", Generation: 2, ResourceSliceCount: tc.slices,
 					},
 					Devices: []resourcev1.Device{
 						{Name: "rdma", Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-							"dra.vpc.amazonaws.com/deviceType": {StringValue: ptr.To("roce")},
-							"rdma":                             {BoolValue: ptr.To(true)},
-							"ifName":                           {StringValue: ptr.To("ibs1")},
-							pcieRoot:                           {StringValue: ptr.To("pci0000:80")},
+							"dra.vpc.amazonaws.com/deviceType": {StringValue: new("roce")},
+							"rdma":                             {BoolValue: new(true)},
+							"ifName":                           {StringValue: new("ibs1")},
+							pcieRoot:                           {StringValue: new("pci0000:80")},
 						}},
 						{Name: "nic", Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-							"dra.vpc.amazonaws.com/deviceType": {StringValue: ptr.To("ena")},
-							"rdma":                             {BoolValue: ptr.To(false)},
+							"dra.vpc.amazonaws.com/deviceType": {StringValue: new("ena")},
+							"rdma":                             {BoolValue: new(false)},
 						}},
 						{Name: "ibs2", Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-							"dra.vpc.amazonaws.com/deviceType": {StringValue: ptr.To("ena")},
-							"rdma":                             {BoolValue: ptr.To(true)},
-							"ifName":                           {StringValue: ptr.To("ibs255f0")},
-							pcieRoot:                           {StringValue: ptr.To("pci0000:80")},
+							"dra.vpc.amazonaws.com/deviceType": {StringValue: new("ena")},
+							"rdma":                             {BoolValue: new(true)},
+							"ifName":                           {StringValue: new("ibs255f0")},
+							pcieRoot:                           {StringValue: new("pci0000:80")},
 						}},
 					},
 				},
@@ -95,7 +94,7 @@ func TestNetworkDeviceCounts(t *testing.T) {
 			}
 			if tc.includeNodeTwo {
 				second := newSlice.DeepCopy()
-				second.Name, second.Spec.Pool.Name, second.Spec.NodeName = "second-node", "node2", ptr.To("node2")
+				second.Name, second.Spec.Pool.Name, second.Spec.NodeName = "second-node", "node2", new("node2")
 				builder.WithObjects(second)
 			}
 			c := builder.Build()
@@ -145,42 +144,42 @@ func TestLegacyGPUCounts(t *testing.T) {
 			scheme := runtime.NewScheme()
 			require.NoError(t, resourcev1.AddToScheme(scheme))
 			class := &resourcev1.DeviceClass{
-				ObjectMeta: metav1.ObjectMeta{Name: legacyGPUClass},
+				Name: legacyGPUClass,
 				Spec: resourcev1.DeviceClassSpec{
-					ExtendedResourceName: ptr.To(tc.extendedResource),
+					ExtendedResourceName: new(tc.extendedResource),
 					Selectors:            []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: tc.selector}}},
 				},
 			}
 			slice := &resourcev1.ResourceSlice{
-				ObjectMeta: metav1.ObjectMeta{Name: "slice"},
+				Name: "slice",
 				Spec: resourcev1.ResourceSliceSpec{
 					Driver:   legacyGPUDriver,
-					NodeName: ptr.To("node1"),
+					NodeName: new("node1"),
 					Pool:     resourcev1.ResourcePool{Name: "node1", ResourceSliceCount: 1},
 					Devices: []resourcev1.Device{
 						{Name: "gpu", Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-							"type":   {StringValue: ptr.To("gpu")},
-							pcieRoot: {StringValue: ptr.To("pci0000:80")},
+							"type":   {StringValue: new("gpu")},
+							pcieRoot: {StringValue: new("pci0000:80")},
 						}},
 						{Name: "mig", Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-							"type":   {StringValue: ptr.To("mig")},
-							pcieRoot: {StringValue: ptr.To("pci0000:80")},
+							"type":   {StringValue: new("mig")},
+							pcieRoot: {StringValue: new("pci0000:80")},
 						}},
 						{Name: "gpu-local-attribute", Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-							"type":     {StringValue: ptr.To("gpu")},
-							"pcieRoot": {StringValue: ptr.To("pci0000:80")},
+							"type":     {StringValue: new("gpu")},
+							"pcieRoot": {StringValue: new("pci0000:80")},
 						}},
 						{Name: "gpu-wrong-type", Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-							"type":   {StringValue: ptr.To("gpu")},
-							pcieRoot: {BoolValue: ptr.To(true)},
+							"type":   {StringValue: new("gpu")},
+							pcieRoot: {BoolValue: new(true)},
 						}},
 						{Name: "gpu-empty-root", Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-							"type":   {StringValue: ptr.To("gpu")},
-							pcieRoot: {StringValue: ptr.To("")},
+							"type":   {StringValue: new("gpu")},
+							pcieRoot: {StringValue: new("")},
 						}},
-						{Name: "gpu-shared", AllowMultipleAllocations: ptr.To(true), Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
-							"type":   {StringValue: ptr.To("gpu")},
-							pcieRoot: {StringValue: ptr.To("pci0000:80")},
+						{Name: "gpu-shared", AllowMultipleAllocations: new(true), Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{
+							"type":   {StringValue: new("gpu")},
+							pcieRoot: {StringValue: new("pci0000:80")},
 						}},
 					},
 				},
@@ -252,7 +251,7 @@ func TestSharedComputeDomain(t *testing.T) {
 			scheme := runtime.NewScheme()
 			require.NoError(t, resourcev1.AddToScheme(scheme))
 			template := &resourcev1.ResourceClaimTemplate{
-				ObjectMeta: metav1.ObjectMeta{Name: templateName, Namespace: namespace},
+				Name: templateName, Namespace: namespace,
 				Spec: resourcev1.ResourceClaimTemplateSpec{
 					Spec: resourcev1.ResourceClaimSpec{
 						Devices: resourcev1.DeviceClaim{
@@ -262,13 +261,11 @@ func TestSharedComputeDomain(t *testing.T) {
 							Config: []resourcev1.DeviceClaimConfiguration{
 								{
 									Requests: []string{"channel"},
-									DeviceConfiguration: resourcev1.DeviceConfiguration{
-										Opaque: &resourcev1.OpaqueDeviceConfiguration{
-											Driver: computeDomainDriver,
-											Parameters: runtime.RawExtension{Raw: []byte(
-												`{"kind":"ComputeDomainChannelConfig","apiVersion":"resource.nvidia.com/v1beta1","domainID":"domain-uid","allocationMode":"Single"}`,
-											)},
-										},
+									Opaque: &resourcev1.OpaqueDeviceConfiguration{
+										Driver: computeDomainDriver,
+										Parameters: runtime.RawExtension{Raw: []byte(
+											`{"kind":"ComputeDomainChannelConfig","apiVersion":"resource.nvidia.com/v1beta1","domainID":"domain-uid","allocationMode":"Single"}`,
+										)},
 									},
 								},
 							},
@@ -277,7 +274,7 @@ func TestSharedComputeDomain(t *testing.T) {
 				},
 			}
 			if tc.adminAccess {
-				template.Spec.Spec.Devices.Requests[0].Exactly.AdminAccess = ptr.To(true)
+				template.Spec.Spec.Devices.Requests[0].Exactly.AdminAccess = new(true)
 			}
 			status := "Ready"
 			if tc.pending {
@@ -325,7 +322,7 @@ func TestSharedComputeDomain(t *testing.T) {
 				decode.PodTemplate.Spec.Containers[1].Resources.Claims = nil
 			}
 			dgd := &v1beta1.DynamoGraphDeployment{
-				ObjectMeta: metav1.ObjectMeta{Namespace: namespace},
+				Namespace: namespace,
 				Spec: v1beta1.DynamoGraphDeploymentSpec{
 					Components: []v1beta1.DynamoComponentDeploymentSharedSpec{prefill, *decode},
 				},

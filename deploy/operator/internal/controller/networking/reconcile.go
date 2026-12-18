@@ -131,17 +131,8 @@ func (r Reconciler) Reconcile(ctx context.Context, dgd *v1beta1.DynamoGraphDeplo
 		return nil, "", fmt.Errorf("waiting for GPU nodes to establish networking capabilities")
 	}
 	inv := inventory{reader: r.Reader, nodes: nodes.Items, profiles: r.Profiles, dra: r.DRA, counts: map[string]map[string]deviceInventory{}}
-	// An explicit device request on either peer selects dedicated IB for the graph.
-	for i := range dgd.Spec.Components {
-		c := &dgd.Spec.Components[i]
-		if c.ComponentType != v1beta1.ComponentTypePrefill && c.ComponentType != v1beta1.ComponentTypeDecode && !collectiveWorker(c) {
-			continue
-		}
-		main := dynamo.GetMainContainer(c)
-		if main != nil && (main.Resources.Requests.Name(ib, "").Sign() > 0 || main.Resources.Limits.Name(ib, "").Sign() > 0) {
-			inv.dedicatedIBRequested = true
-			break
-		}
+	if err := inv.selectIB(dgd); err != nil {
+		return nil, "", err
 	}
 	// The graph must share one fabric, even when worker placement differs.
 	selected, err := inv.graphPool(ctx, dgd)
@@ -150,32 +141,9 @@ func (r Reconciler) Reconcile(ctx context.Context, dgd *v1beta1.DynamoGraphDeplo
 	}
 	profile := selected.profile
 	graph := dgd.DeepCopy()
-	var domainStatus string
-	if profile.ComputeDomainName != "" {
-		if !r.DRA {
-			return nil, "", fmt.Errorf("computeDomainName requires DRA")
-		}
-		ready, err := applyDomain(ctx, r.Reader, graph, profile.ComputeDomainName)
-		if err != nil {
-			return nil, "", err
-		}
-		if !ready {
-			domainStatus = ", ComputeDomain " + profile.ComputeDomainName + " pending"
-		}
-	} else if profile.VerifiedIMEX {
-		domainStatus = ", administrator-verified IMEX"
-	}
-	nvlink, err := sharedKVDomain(ctx, r.Reader, graph, profile)
+	nvlink, domainStatus, err := r.prepareKVDomain(ctx, graph, profile)
 	if err != nil {
 		return nil, "", err
-	}
-	if nvlink && ((!r.DRA && !profile.VerifiedIMEX) || profile.Transport == "libfabric-efa") {
-		return nil, "", fmt.Errorf("multi-node NVLink KV requires UCX and a ComputeDomain or verified IMEX")
-	}
-
-	// KV peers span the graph. Collectives are scoped to each multinode worker group.
-	if (nvlink || profile.ComputeDomainName != "") && !confinedToClique(graph, profile.NodeSelector) {
-		return nil, "", fmt.Errorf("multi-node NVLink requires graph-local workers pinned to the same nvidia.com/gpu.clique")
 	}
 	var summary []string
 	templates := map[string]*resourcev1.ResourceClaimTemplate{}
@@ -222,6 +190,72 @@ func (r Reconciler) Reconcile(ctx context.Context, dgd *v1beta1.DynamoGraphDeplo
 		summary = append(summary, allocation)
 	}
 
+	if err := r.ensureTemplates(ctx, dgd, templates); err != nil {
+		return nil, "", err
+	}
+	return graph, fmt.Sprintf("%s (%s), KV=%s%s, devices per Pod: %s", profile.Name, profile.Transport, kv, domainStatus, strings.Join(summary, ", ")), nil
+}
+
+// selectIB applies an explicit resource on either peer to the whole graph. dgd must be non-nil.
+func (inv *inventory) selectIB(dgd *v1beta1.DynamoGraphDeployment) error {
+	for i := range dgd.Spec.Components {
+		c := &dgd.Spec.Components[i]
+		if c.ComponentType != v1beta1.ComponentTypePrefill && c.ComponentType != v1beta1.ComponentTypeDecode && !collectiveWorker(c) {
+			continue
+		}
+		main := dynamo.GetMainContainer(c)
+		if main == nil {
+			continue // graphPool reports invalid worker templates.
+		}
+		for _, key := range []corev1.ResourceName{ib, sharedIB} {
+			_, requested := main.Resources.Requests[key]
+			_, limited := main.Resources.Limits[key]
+			if !requested && !limited {
+				continue
+			}
+			if inv.requestedIB != "" && inv.requestedIB != string(key) {
+				return fmt.Errorf("conflicting InfiniBand resources %s and %s", inv.requestedIB, key)
+			}
+			inv.requestedIB = string(key)
+		}
+	}
+	return nil
+}
+
+// prepareKVDomain validates placement before sizing any worker. graph must be a non-nil rendering copy.
+func (r Reconciler) prepareKVDomain(ctx context.Context, graph *v1beta1.DynamoGraphDeployment, profile config.NetworkProfile) (bool, string, error) {
+	var domainStatus string
+	if profile.ComputeDomainName != "" {
+		if !r.DRA {
+			return false, "", fmt.Errorf("computeDomainName requires DRA")
+		}
+		ready, err := applyDomain(ctx, r.Reader, graph, profile.ComputeDomainName)
+		if err != nil {
+			return false, "", err
+		}
+		if !ready {
+			domainStatus = ", ComputeDomain " + profile.ComputeDomainName + " pending"
+		}
+	} else if profile.VerifiedIMEX {
+		domainStatus = ", administrator-verified IMEX"
+	}
+	nvlink, err := sharedKVDomain(ctx, r.Reader, graph, profile)
+	if err != nil {
+		return false, "", err
+	}
+	if nvlink && ((!r.DRA && !profile.VerifiedIMEX) || profile.Transport == transportEFA) {
+		return false, "", fmt.Errorf("multi-node NVLink KV requires UCX and a ComputeDomain or verified IMEX")
+	}
+
+	// KV peers span the graph. Collectives are scoped to each multinode worker group.
+	if (nvlink || profile.ComputeDomainName != "") && !confinedToClique(graph, profile.NodeSelector) {
+		return false, "", fmt.Errorf("multi-node NVLink requires graph-local workers pinned to the same nvidia.com/gpu.clique")
+	}
+	return nvlink, domainStatus, nil
+}
+
+// ensureTemplates writes claims only after every worker resolved. dgd must be non-nil.
+func (r Reconciler) ensureTemplates(ctx context.Context, dgd *v1beta1.DynamoGraphDeployment, templates map[string]*resourcev1.ResourceClaimTemplate) error {
 	// Never adopt or replace another owner's immutable claim. Old revisions stay valid for draining Pods.
 	for _, name := range slices.Sorted(maps.Keys(templates)) {
 		desired := templates[name]
@@ -230,15 +264,15 @@ func (r Reconciler) Reconcile(ctx context.Context, dgd *v1beta1.DynamoGraphDeplo
 		switch {
 		case apierrors.IsNotFound(err):
 			if err := r.Writer.Create(ctx, desired); err != nil {
-				return nil, "", fmt.Errorf("create network ResourceClaimTemplate %s: %w", name, err)
+				return fmt.Errorf("create network ResourceClaimTemplate %s: %w", name, err)
 			}
 		case err != nil:
-			return nil, "", fmt.Errorf("read network ResourceClaimTemplate %s: %w", name, err)
+			return fmt.Errorf("read network ResourceClaimTemplate %s: %w", name, err)
 		case !current.DeletionTimestamp.IsZero() || !metav1.IsControlledBy(&current, dgd) || !equality.Semantic.DeepEqual(current.Spec, desired.Spec):
-			return nil, "", fmt.Errorf("conflicting owner or allocation on network ResourceClaimTemplate %s", name)
+			return fmt.Errorf("conflicting owner or allocation on network ResourceClaimTemplate %s", name)
 		}
 	}
-	return graph, fmt.Sprintf("%s (%s), KV=%s%s, devices per Pod: %s", profile.Name, profile.Transport, kv, domainStatus, strings.Join(summary, ", ")), nil
+	return nil
 }
 
 // collectiveDomain checks the channel of one multinode group independently of KV peers.
@@ -280,18 +314,11 @@ func (inv *inventory) graphPool(ctx context.Context, dgd *v1beta1.DynamoGraphDep
 			}
 			continue
 		}
-		main := dynamo.GetMainContainer(component)
-		if main == nil || len(component.Roles) != 0 || component.Experimental != nil && (component.Experimental.GPUMemoryService != nil || component.Experimental.Checkpoint != nil && component.Experimental.Checkpoint.Enabled) {
-			return pool{}, fmt.Errorf("worker %s requires one shared Pod template with main, without GPU sharing or checkpointing", component.ComponentName)
+		gpus, err := workerGPUCount(component)
+		if err != nil {
+			return pool{}, err
 		}
-
-		// Only standard scalar GPUs have a tested sizing rule here.
-		gpus, err := dra.ExtractGPUCountFromResourceRequirements(main.Resources)
-		request, declared := main.Resources.Requests[gpu]
-		if err != nil || gpus <= 0 || main.Resources.Limits.Name(gpu, "").Value() != int64(gpus) || declared && request.CmpInt64(int64(gpus)) != 0 {
-			return pool{}, fmt.Errorf("worker %s requires a positive integer nvidia.com/gpu limit and matching request", component.ComponentName)
-		}
-		p, err := inv.resolvePool(ctx, &component.PodTemplate.Spec, int64(gpus))
+		p, err := inv.resolvePool(ctx, &component.PodTemplate.Spec, gpus)
 		if errors.Is(err, ErrNoFabric) {
 			withoutFabric = true
 			continue
@@ -317,6 +344,22 @@ func (inv *inventory) graphPool(ctx context.Context, dgd *v1beta1.DynamoGraphDep
 		return pool{}, fmt.Errorf("high-speed requires both prefill and decode workers")
 	}
 	return selected, nil
+}
+
+// workerGPUCount validates the scalar per-host GPU budget. component must be non-nil.
+func workerGPUCount(component *v1beta1.DynamoComponentDeploymentSharedSpec) (int64, error) {
+	main := dynamo.GetMainContainer(component)
+	if main == nil || len(component.Roles) != 0 || component.Experimental != nil && (component.Experimental.GPUMemoryService != nil || component.Experimental.Checkpoint != nil && component.Experimental.Checkpoint.Enabled) {
+		return 0, fmt.Errorf("worker %s requires one shared Pod template with main, without GPU sharing or checkpointing", component.ComponentName)
+	}
+
+	// Only standard scalar GPUs have a tested sizing rule here.
+	gpus, err := dra.ExtractGPUCountFromResourceRequirements(main.Resources)
+	request, declared := main.Resources.Requests[gpu]
+	if err != nil || gpus <= 0 || main.Resources.Limits.Name(gpu, "").Value() != int64(gpus) || declared && request.CmpInt64(int64(gpus)) != 0 {
+		return 0, fmt.Errorf("worker %s requires a positive integer nvidia.com/gpu limit and matching request", component.ComponentName)
+	}
+	return int64(gpus), nil
 }
 
 // confinedToClique requires a hard constraint on all graph-local peers. graph must be non-nil.

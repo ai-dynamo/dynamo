@@ -28,12 +28,19 @@ runs:
     - name: Tester
       shell: bash
       working-directory: ./deploy/${{ inputs.component }}
+      env:
+        COMPONENT: ${{ inputs.component }}
       run: |
+        contexts=()
+        if [[ "$COMPONENT" == operator ]]; then
+          contexts+=(--build-context portable-recipe=../../recipes/qwen3-0.6b/vllm/disagg)
+        fi
         docker buildx build \
           --platform ${{ inputs.platform }} \
           --target tester \
           --progress=plain \
           --build-context operator-chart=../helm/charts/platform/components/operator \
+          "${contexts[@]}" \
           .
 
     - name: Set up Go

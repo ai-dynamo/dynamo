@@ -6626,43 +6626,61 @@ This operator configuration is unversioned by DGD hub/spoke conversion.
 **Kind:** `type`
 **Appears in:** [OperatorConfiguration](#operatorconfiguration)
 
-<ParamField path="name" type="string">
+<ParamField path="name" type="string" required={true}>
+**Validation:** Required: \&#123;\&#125;
 </ParamField>
 
-<ParamField path="className" type="string">
+<ParamField path="className" type="string" required={true}>
+**Validation:** Required: \&#123;\&#125;
 </ParamField>
 
-<ParamField path="nodeSelector" type="object (keys:string, values:string)">
+<ParamField path="nodeSelector" type="object (keys:string, values:string)" required={true}>
+**Validation:** Required: \&#123;\&#125;
 </ParamField>
 
-<ParamField path="transport" type="string">
+<ParamField path="transport" type="string" required={true}>
+**Validation:** Required: \&#123;\&#125;
 </ParamField>
 
 <ParamField path="resourceName" type="string">
+**Validation:** Optional: \&#123;\&#125;
 </ParamField>
 
 <ParamField path="deviceClassName" type="string">
+**Validation:** Optional: \&#123;\&#125;
 </ParamField>
 
 <ParamField path="driver" type="string">
+**Validation:** Optional: \&#123;\&#125;
 </ParamField>
 
 <ParamField path="networks" type="string array">
+**Validation:** Optional: \&#123;\&#125;
 </ParamField>
 
 <ParamField path="devicesPerPod" type="integer">
+**Validation:** Optional: \&#123;\&#125;
 </ParamField>
 
 <ParamField path="gidIndex" type="integer">
+**Validation:** Optional: \&#123;\&#125;
 </ParamField>
 
 <ParamField path="interfaces" type="string array">
+**Validation:** Optional: \&#123;\&#125;
 </ParamField>
 
 <ParamField path="workerImage" type="string">
+**Validation:** Optional: \&#123;\&#125;
 </ParamField>
 
 <ParamField path="computeDomainName" type="string">
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="verifiedIMEX" type="boolean">
+VerifiedIMEX attests that GPU policy grants a common IMEX channel on the selected clique.
+**Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
 

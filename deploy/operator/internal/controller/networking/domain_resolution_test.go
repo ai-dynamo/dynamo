@@ -17,10 +17,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/yaml"
@@ -175,7 +173,7 @@ func TestResolveRDMAKVAndNVLinkDecodeCollectives(t *testing.T) {
 	decode.Multinode = &v1beta1.MultinodeSpec{NodeCount: 2}
 	decode.PodTemplate.Spec.NodeSelector = map[string]string{resolverClique: resolverRack}
 	decode.PodTemplate.Spec.ResourceClaims = []corev1.PodResourceClaim{
-		{Name: computeDomainClaimAlias, ResourceClaimTemplateName: ptr.To(resolverRCT)},
+		{Name: computeDomainClaimAlias, ResourceClaimTemplateName: new(resolverRCT)},
 	}
 	main := dynamo.GetMainContainer(decode)
 	main.Resources.Claims = []corev1.ResourceClaim{{Name: computeDomainClaimAlias}}
@@ -267,10 +265,10 @@ func domainResolverFixture(t *testing.T, namespace, pool string, nvlink, pinCliq
 		node.Labels[testPoolLabel] = pool
 		node.Status.Allocatable[gke+"rdma-2.IP"] = resource.MustParse("1")
 		profile.Networks = []string{"rdma-0", "rdma-1", "rdma-2", "rdma-3"}
-		profile.GIDIndex = ptr.To(int32(3))
+		profile.GIDIndex = new(int32(3))
 	case "rubin":
 		node := &corev1.Node{
-			ObjectMeta: metav1.ObjectMeta{Name: "rubin", Labels: map[string]string{testPoolLabel: "rubin", product: "NVIDIA-Rubin"}},
+			Name: "rubin", Labels: map[string]string{testPoolLabel: "rubin", product: "NVIDIA-Rubin"},
 			Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
 				gpu: resource.MustParse("4"), sharedIB: resource.MustParse("63"),
 			}},
@@ -295,7 +293,7 @@ func domainResolverFixture(t *testing.T, namespace, pool string, nvlink, pinCliq
 			second := item.DeepCopy()
 			second.Name += "-2"
 			second.Spec.Pool.Name += "-2"
-			second.Spec.NodeName = ptr.To(*item.Spec.NodeName + "-2")
+			second.Spec.NodeName = new(*item.Spec.NodeName + "-2")
 			objects = append(objects, second)
 		}
 	}
@@ -310,17 +308,17 @@ func domainResolverFixture(t *testing.T, namespace, pool string, nvlink, pinCliq
 			"status":     map[string]any{"status": "Ready"},
 		}},
 		&resourcev1.ResourceClaimTemplate{
-			ObjectMeta: metav1.ObjectMeta{Name: resolverRCT, Namespace: namespace},
+			Name: resolverRCT, Namespace: namespace,
 			Spec: resourcev1.ResourceClaimTemplateSpec{Spec: resourcev1.ResourceClaimSpec{Devices: resourcev1.DeviceClaim{
 				Requests: []resourcev1.DeviceRequest{{Name: "channel", Exactly: &resourcev1.ExactDeviceRequest{DeviceClassName: computeDomainClass}}},
 				Config: []resourcev1.DeviceClaimConfiguration{{
 					Requests: []string{"channel"},
-					DeviceConfiguration: resourcev1.DeviceConfiguration{Opaque: &resourcev1.OpaqueDeviceConfiguration{
+					Opaque: &resourcev1.OpaqueDeviceConfiguration{
 						Driver: computeDomainDriver,
 						Parameters: runtime.RawExtension{Raw: []byte(
 							`{"kind":"ComputeDomainChannelConfig","apiVersion":"resource.nvidia.com/v1beta1","domainID":"rack-domain","allocationMode":"Single"}`,
 						)},
-					}},
+					},
 				}},
 			}}},
 		},
