@@ -154,6 +154,7 @@ def _snapshot_uses_instrumented_scheduler(vllm_config: VllmConfig) -> bool:
 # Must outlast the executor's TP-worker shutdown (5 s, then SIGTERM and 4 s more)
 # plus EngineCore's own teardown. vLLM uses the same value on ROCm.
 _ENGINE_CLEANUP_WINDOW_S = 15.0
+_DRAIN_POLL_INTERVAL_S = 0.5
 
 
 def _engine_shutdown_timeout(vllm_config: VllmConfig) -> float:
@@ -1786,6 +1787,15 @@ class WorkerFactory:
         self.setup_fpm_relay = setup_fpm_relay_fn
         self.setup_metrics_collection = setup_metrics_collection_fn
         self.state_agent_lifecycle = state_agent_lifecycle or StateAgentLifecycle()
+        # Engines this factory set up, for the shutdown drain.
+        self.engine_clients: list[AsyncLLM] = []
+
+    async def drain_in_flight_requests(self) -> None:
+        """Return once no engine this factory set up has unfinished requests."""
+        started = _time.monotonic()
+        while any(e.get_num_unfinished_requests() for e in self.engine_clients):
+            await asyncio.sleep(_DRAIN_POLL_INTERVAL_S)
+        logger.info("In-flight requests drained in %.1fs", _time.monotonic() - started)
 
     async def _setup_kv_routing(
         self,
@@ -1933,6 +1943,7 @@ class WorkerFactory:
                 factory,
                 fpm_worker_id=fpm_worker_id,
             )
+        self.engine_clients.append(engine_client)
         await configure_kv_event_block_size(engine_client, vllm_config)
         _, dp_size = get_dp_range_for_worker(vllm_config)
         num_gpu_blocks = per_rank_kv_blocks(
@@ -2187,6 +2198,7 @@ class WorkerFactory:
                 stat_logger_factory,
                 fpm_worker_id=fpm_worker_id,
             )
+        self.engine_clients.append(engine_client)
         _, dp_size = get_dp_range_for_worker(vllm_config)
         stat_logger_factory.set_num_gpu_blocks_all(
             per_rank_kv_blocks(vllm_config.cache_config.num_gpu_blocks, dp_size) or 0
@@ -2309,6 +2321,7 @@ class WorkerFactory:
             engine_cleanup_resource,
             _component_gauges,
         ) = self.setup_vllm_engine(config, factory, fpm_worker_id=fpm_worker_id)
+        self.engine_clients.append(engine_client)
         configure_vllm_media_connector(vllm_config.model_config)
 
         handler = EmbeddingWorkerHandler(
@@ -2397,6 +2410,7 @@ class WorkerFactory:
             _prometheus_temp_dir,
             _component_gauges,
         ) = self.setup_vllm_engine(config, factory, fpm_worker_id=fpm_worker_id)
+        self.engine_clients.append(engine_client)
 
         handler = ClassifyWorkerHandler(
             runtime=runtime,
@@ -2594,6 +2608,7 @@ class WorkerFactory:
             ) = self.setup_vllm_engine(config, factory, fpm_worker_id=fpm_worker_id)
         # Sync after the lifecycle owns the engine, so a failure shuts it down.
         lifecycle.engine_client = engine_client
+        self.engine_clients.append(engine_client)
         lifecycle.vllm_config = vllm_config
         if snapshot_engine is not None:
             await _sync_fpm_worker_id(engine_client, vllm_config, fpm_worker_id)
@@ -2885,6 +2900,7 @@ class WorkerFactory:
         # Owned only after the snapshot sync, which shuts the engine down itself
         # on failure; from here on any exit shuts it down through the lifecycle.
         lifecycle.engine_client = engine_client
+        self.engine_clients.append(engine_client)
         lifecycle.vllm_config = vllm_config
         await configure_kv_event_block_size(engine_client, vllm_config)
 
