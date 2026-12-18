@@ -12,11 +12,39 @@ use dynamo_global_router::Pool;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PoolSnapshot {
     pools: Vec<Pool>,
+    unavailable_models: BTreeSet<String>,
 }
 
 impl PoolSnapshot {
     pub fn new(pools: Vec<Pool>) -> Self {
-        Self { pools }
+        Self::with_discovered_pools(pools, &[])
+    }
+
+    pub(crate) fn with_discovered_pools(pools: Vec<Pool>, discovered: &[Pool]) -> Self {
+        let available_models = pools
+            .iter()
+            .filter(|pool| !pool.frontends.is_empty())
+            .map(|pool| pool.model.as_str())
+            .collect::<BTreeSet<_>>();
+        let unavailable_models = discovered
+            .iter()
+            .chain(&pools)
+            .map(|pool| pool.model.as_str())
+            .filter(|model| !available_models.contains(model))
+            .map(str::to_owned)
+            .collect();
+        Self {
+            pools,
+            unavailable_models,
+        }
+    }
+
+    pub(crate) fn is_ready(&self) -> bool {
+        !self.pools.is_empty() && self.unavailable_models.is_empty()
+    }
+
+    pub(crate) fn is_model_unavailable(&self, model: &str) -> bool {
+        self.unavailable_models.contains(model)
     }
 
     pub fn pools(&self) -> &[Pool] {
