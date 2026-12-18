@@ -1,8 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
+import functools
 import logging
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import numpy as np
@@ -301,7 +306,13 @@ async def test_decode_video_bytes_routes_h264_to_nvdec(monkeypatch):
 async def test_decode_video_bytes_routes_royalty_free_to_software(monkeypatch):
     loader = VideoLoader()
     frames = np.zeros((1, 2, 2, 3), dtype=np.uint8)
-    monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda b: "vp9")
+    probe_calls = []
+
+    def probe(content):
+        probe_calls.append(content)
+        return "vp9"
+
+    monkeypatch.setattr(video_loader_module, "probe_video_codec", probe)
     monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: False)
     called = {"decode": False}
 
@@ -316,6 +327,7 @@ async def test_decode_video_bytes_routes_royalty_free_to_software(monkeypatch):
     assert result is media_io.result  # VP9 stays on the software path
     assert called["decode"] is False  # NVDEC not invoked
     assert media_io.calls == [b"vp9-bytes"]
+    assert probe_calls == [b"vp9-bytes"]
 
 
 @pytest.mark.asyncio
@@ -335,6 +347,153 @@ async def test_decode_video_bytes_falls_back_on_nvdec_failure(monkeypatch):
 
     assert result is media_io.result  # NVDEC failure falls back, never raises
     assert media_io.calls == [b"hevc-bytes"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("cancelled", [True, False])
+async def test_batch_cancellation_prevents_fallback_after_nvdec_failure(
+    monkeypatch, cancelled
+):
+    loader = VideoLoader()
+    media_io = _RecordingMediaIO(np.zeros((10, 2, 2, 3), dtype=np.uint8))
+    loop = asyncio.get_running_loop()
+    opened = asyncio.Event()
+    release = threading.Event()
+    monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda b: "h264")
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: True)
+
+    def decode(*args, **kwargs):
+        loop.call_soon_threadsafe(opened.set)
+        if not release.wait(timeout=5):
+            raise TimeoutError("Test did not release NVDEC")
+        raise RuntimeError("NVDEC open failed")
+
+    async def load(*args, **kwargs):
+        return await loader._decode_video_bytes(b"h264-bytes", media_io)
+
+    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", decode)
+    monkeypatch.setattr(loader, "_load_video_with_vllm", load)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+
+        async def to_thread(func, *args, **kwargs):
+            return await loop.run_in_executor(
+                executor, functools.partial(func, *args, **kwargs)
+            )
+
+        monkeypatch.setattr(video_loader_module.asyncio, "to_thread", to_thread)
+        task = asyncio.create_task(
+            loader.load_video_batch([{"Url": "data:video/mp4;base64,eA=="}])
+        )
+        try:
+            await asyncio.wait_for(opened.wait(), timeout=5)
+            if cancelled:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            release.set()
+            # Wait behind the decode job so an in-thread fallback would have finished.
+            await asyncio.to_thread(lambda: None)
+            if cancelled:
+                assert media_io.calls == []
+            else:
+                [(frames, _)] = await asyncio.wait_for(task, timeout=5)
+                assert frames.shape[0] == 10
+                assert media_io.calls == [b"h264-bytes"]
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_nvdec", [True, False])
+@pytest.mark.parametrize(
+    "fixture,cut_marker,expected_codec",
+    [
+        ("240p_10_h264_frag.mp4", b"moof", "h264"),
+        ("240p_10_h265_frag.mp4", b"hvc1", None),
+    ],
+    ids=["h264-before-fragments", "hevc-cut-moov-before-codec"],
+)
+async def test_decode_video_bytes_refuses_truncated_mp4_before_any_decoder(
+    monkeypatch,
+    fixture,
+    cut_marker,
+    expected_codec,
+    use_nvdec,
+):
+    # vLLM's software fallback can itself be PyNvVideoCodec
+    # (VLLM_VIDEO_LOADER_BACKEND=pynvvideocodec), which kills the process
+    # opening these bytes, so neither decoder may see them.
+    media = Path(__file__).resolve().parents[6] / "lib/frontend/llm/tests/data/media"
+    data = (media / fixture).read_bytes()
+    truncated = data[: data.index(cut_marker) - 4]
+    assert video_loader_module.probe_video_codec(truncated) == expected_codec
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: use_nvdec)
+
+    nvdec_calls = []
+
+    def _nvdec(*a, **k):
+        nvdec_calls.append(a)
+        raise AssertionError("NVDEC must not open a truncated MP4")
+
+    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", _nvdec)
+    media_io = _RecordingMediaIO(np.zeros((1, 2, 2, 3), dtype=np.uint8))
+
+    with pytest.raises(ValueError, match="truncated"):
+        await VideoLoader()._decode_video_bytes(truncated, media_io)
+    assert media_io.calls == []
+    assert nvdec_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_nvdec", [True, False])
+@pytest.mark.parametrize(
+    "fixture",
+    ["triangle_240p_10.mp4", "triangle_240p_10_h264.mp4", "triangle_240p_10_h265.mp4"],
+)
+async def test_decode_video_bytes_accepts_cut_optional_metadata(
+    monkeypatch, fixture, use_nvdec
+):
+    media = Path(__file__).resolve().parents[6] / "lib/frontend/llm/tests/data/media"
+    data = (media / fixture).read_bytes()
+    data = data[: data.index(b"udta")]
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: use_nvdec)
+    media_io = _RecordingMediaIO(np.zeros((10, 2, 2, 3), dtype=np.uint8))
+    nvdec_calls = []
+
+    def decode(content, **kwargs):
+        nvdec_calls.append(content)
+        return media_io.result
+
+    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", decode)
+    result = await VideoLoader()._decode_video_bytes(data, media_io)
+    assert result is media_io.result
+    assert nvdec_calls == ([data] if use_nvdec else [])
+    assert media_io.calls == ([] if use_nvdec else [data])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"\x00\x00\x00\x14ftypavif\x00\x00\x00\x00mif1",
+        b"\x00\x00\x00\x0cjP  \r\n\x87\n\x00\x00\x00\x14ftypjp2 \x00\x00\x00\x00jp2 ",
+    ],
+    ids=["avif", "jp2"],
+)
+async def test_decode_video_bytes_keeps_still_images_on_the_fallback_path(
+    data, monkeypatch
+):
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: False)
+    media_io = _RecordingMediaIO(np.zeros((1, 2, 2, 3), dtype=np.uint8))
+
+    result = await VideoLoader()._decode_video_bytes(data, media_io)
+
+    assert result is media_io.result
+    assert media_io.calls == [data]
 
 
 class _RecordingMediaIO:
@@ -448,13 +607,16 @@ async def test_undetected_codec_is_client_unsupported_media(monkeypatch, media_i
     assert exc_info.value.message == "Unsupported video media"
 
 
-# ISO-BMFF with an MPEG-4 Part 2 brand. No H.264/HEVC/AV1/VP8/VP9 marker.
-_MP4V_CONTAINER = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 8
+# A complete MP4; the tests below simulate an unidentified codec.
+_MP4_CONTAINER = (
+    Path(__file__).resolve().parents[6]
+    / "lib/frontend/llm/tests/data/media/240p_10.mp4"
+).read_bytes()
 # FLV v1 and the ASF header GUID. The probe names neither flv1 nor WMV2.
 _FLV_CONTAINER = b"FLV\x01" + b"\x00" * 8
 _ASF_CONTAINER = bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c") + b"\x00" * 8
 _UNNAMED_CONTAINERS = [
-    pytest.param(_MP4V_CONTAINER, id="mp4"),
+    pytest.param(_MP4_CONTAINER, id="mp4"),
     pytest.param(_FLV_CONTAINER, id="flv"),
     pytest.param(_ASF_CONTAINER, id="asf"),
 ]
