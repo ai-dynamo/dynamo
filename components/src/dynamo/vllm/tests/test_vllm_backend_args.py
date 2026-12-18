@@ -776,16 +776,19 @@ class TestEmbeddingWorkerProcesses:
         ):
             config._validate_embedding_worker_processes()
 
+    # prometheus_mp: dynamo_nixl_telemetry switches to it while vLLM builds the
+    # engine arguments, before this validation runs.
+    @pytest.mark.parametrize("exporter", ["prometheus", "prometheus_mp"])
     @pytest.mark.parametrize(
         ("system_port", "nixl_port", "reserved_port"),
         [("19089", "19090", "19090"), ("9090", None, "9090")],
     )
     def test_nixl_port_collision_is_rejected(
-        self, monkeypatch, system_port, nixl_port, reserved_port
+        self, monkeypatch, system_port, nixl_port, reserved_port, exporter
     ):
         monkeypatch.setenv("DYN_SYSTEM_PORT", system_port)
         monkeypatch.setenv("NIXL_TELEMETRY_ENABLE", "y")
-        monkeypatch.setenv("NIXL_TELEMETRY_EXPORTER", "prometheus")
+        monkeypatch.setenv("NIXL_TELEMETRY_EXPORTER", exporter)
         if nixl_port is not None:
             monkeypatch.setenv("NIXL_TELEMETRY_PROMETHEUS_PORT", nixl_port)
         config = create_config()

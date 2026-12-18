@@ -42,6 +42,8 @@ use dynamo_scheduler::host::{SelectionCore, SelectionHost};
 use dynamo_session_affinity::{SessionAffinityConfig, SessionAffinityMode};
 
 pub struct SelectionServiceBuilder {
+    #[cfg(feature = "ingest-zmq")]
+    zmq_ingress: Option<Arc<ZmqDirectIngress>>,
     kv_router_config: KvRouterConfig,
     indexer_threads: usize,
     #[cfg(all(feature = "ingest-zmq", feature = "peer-recovery"))]
@@ -87,7 +89,11 @@ impl SelectionServiceBuilder {
         worker_type: WorkerType,
         plugin_registry: RouterPluginRegistry,
     ) -> Self {
+        #[cfg(feature = "ingest-zmq")]
+        let zmq_ingress = Arc::new(ZmqDirectIngress::default());
         Self {
+            #[cfg(feature = "ingest-zmq")]
+            zmq_ingress: Some(zmq_ingress.clone()),
             kv_router_config,
             indexer_threads: 4,
             #[cfg(all(feature = "ingest-zmq", feature = "peer-recovery"))]
@@ -105,7 +111,7 @@ impl SelectionServiceBuilder {
             #[cfg(feature = "ingest-zmq")]
             host: SelectionHost {
                 cache: HostCache {
-                    index: KvIndexSource::Owned(Arc::new(ZmqDirectIngress::default())),
+                    index: KvIndexSource::Owned(zmq_ingress),
                     ..HostCache::default()
                 },
                 ..SelectionHost::default()
@@ -133,6 +139,10 @@ impl SelectionServiceBuilder {
     /// What the embedding host supplies to every partition this service creates.
     pub fn host(mut self, host: SelectionHost) -> Self {
         self.host = host;
+        #[cfg(feature = "ingest-zmq")]
+        {
+            self.zmq_ingress = None;
+        }
         self
     }
 
@@ -284,12 +294,24 @@ impl SelectionServiceBuilder {
 
         #[cfg(all(feature = "ingest-zmq", feature = "peer-recovery"))]
         if !self.indexer_peers.is_empty() {
-            match crate::services::indexer::recovery::recover_from_peers(
-                &self.indexer_peers,
-                core.index_registry(),
-            )
-            .await
+            let recovered = if let Some(listeners) = self
+                .zmq_ingress
+                .as_ref()
+                .and_then(|ingress| ingress.listeners())
             {
+                crate::services::indexer::recovery::recover_raw_from_peers(
+                    &self.indexer_peers,
+                    listeners,
+                )
+                .await
+            } else {
+                crate::services::indexer::recovery::recover_from_peers(
+                    &self.indexer_peers,
+                    core.index_registry(),
+                )
+                .await
+            };
+            match recovered {
                 Ok(true) => tracing::info!("Selection indexer recovery completed"),
                 Ok(false) => {
                     tracing::warn!(
@@ -329,6 +351,8 @@ impl SelectionServiceBuilder {
 
         startup_guard.disarm();
         Ok(SelectionService {
+            #[cfg(feature = "ingest-zmq")]
+            zmq_ingress: self.zmq_ingress,
             core,
             session_binding_rx,
             #[cfg(feature = "replica-sync-zmq")]
@@ -472,6 +496,12 @@ impl Drop for StartupGuard {
 }
 
 pub struct SelectionService {
+    #[cfg(feature = "ingest-zmq")]
+    #[cfg_attr(
+        not(any(feature = "http", feature = "peer-recovery")),
+        allow(dead_code)
+    )]
+    zmq_ingress: Option<Arc<ZmqDirectIngress>>,
     core: Arc<SelectionCore>,
     /// `None` when replication is disabled; the inner `None` once taken.
     session_binding_rx: Option<Mutex<Option<mpsc::Receiver<AffinityBindingEvent>>>>,
@@ -548,7 +578,9 @@ impl SelectionService {
         indexer_threads: usize,
     ) -> Self {
         let cancel_token = CancellationToken::new();
+        let zmq_ingress = Arc::new(ZmqDirectIngress::default());
         Self {
+            zmq_ingress: Some(zmq_ingress.clone()),
             session_binding_rx: None,
             core: Arc::new(
                 local_selection_core_with_host(
@@ -564,7 +596,7 @@ impl SelectionService {
                     }),
                     SelectionHost {
                         cache: HostCache {
-                            index: KvIndexSource::Owned(Arc::new(ZmqDirectIngress::default())),
+                            index: KvIndexSource::Owned(zmq_ingress),
                             ..HostCache::default()
                         },
                         ..SelectionHost::default()
@@ -788,12 +820,30 @@ impl SelectionService {
     /// The registry in the HTTP dump format the peer-recovery endpoint serves.
     #[cfg(all(feature = "http", feature = "ingest-zmq"))]
     pub async fn indexer_snapshot(&self) -> serde_json::Value {
+        if let Some(listeners) = self
+            .zmq_ingress
+            .as_ref()
+            .and_then(|ingress| ingress.listeners())
+        {
+            return listeners
+                .dump_with_normalization()
+                .await
+                .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()}));
+        }
         crate::services::indexer::server::dump_registry(self.core.index_registry()).await
     }
 
     /// Replay `peers`' indexer state into this service's index.
     #[cfg(all(feature = "ingest-zmq", feature = "peer-recovery"))]
     pub async fn recover_indexer_from_peers(&self, peers: &[String]) -> anyhow::Result<bool> {
+        if let Some(listeners) = self
+            .zmq_ingress
+            .as_ref()
+            .and_then(|ingress| ingress.listeners())
+        {
+            return crate::services::indexer::recovery::recover_raw_from_peers(peers, listeners)
+                .await;
+        }
         crate::services::indexer::recovery::recover_from_peers(peers, self.core.index_registry())
             .await
     }

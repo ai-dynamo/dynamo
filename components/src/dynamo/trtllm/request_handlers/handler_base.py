@@ -56,7 +56,7 @@ from dynamo.common.utils.token_ids import (
     token_ids_to_list,
 )
 from dynamo.health_check import HEALTH_CHECK_KEY
-from dynamo.llm.exceptions import EngineShutdown, InvalidArgument
+from dynamo.llm.exceptions import EngineShutdown, HttpError, InvalidArgument
 from dynamo.logits_processing.examples import HelloWorldLogitsProcessor
 from dynamo.nixl_connect import Connector
 from dynamo.runtime import DistributedRuntime
@@ -69,7 +69,10 @@ from dynamo.trtllm.conversation_affinity import (
 )
 from dynamo.trtllm.engine import TensorRTLLMEngine
 from dynamo.trtllm.engine_monitor import exit_worker_on_fatal_error
-from dynamo.trtllm.errors import guided_decoding_error_to_invalid_argument
+from dynamo.trtllm.errors import (
+    guided_decoding_error_to_invalid_argument,
+    reports_engine_death,
+)
 from dynamo.trtllm.health_check import HEALTH_CHECK_CACHE_SALT
 from dynamo.trtllm.logits_processing.adapter import create_trtllm_adapters
 from dynamo.trtllm.metrics import AdditionalMetricsCollector
@@ -389,6 +392,7 @@ class HandlerBase(BaseGenerativeHandler):
         self._no_inflight_requests.set()
         self._pause_controller = TRTLLMEnginePauseController(config.engine)
         self._reject_new_requests = False
+        self._engine_death_shutdown: Optional[asyncio.Task] = None
 
     def check_error(self, result: dict) -> bool:
         """
@@ -1073,6 +1077,27 @@ class HandlerBase(BaseGenerativeHandler):
         logging.warning(f"Initiating graceful shutdown due to: {error}")
         await asyncio.to_thread(exit_worker_on_fatal_error, self.engine, self.runtime)
 
+    def _end_request_on_engine_death(
+        self, request_id: str, error: Exception
+    ) -> EngineShutdown:
+        """Start the worker exit and return the error that ends this request.
+
+        EngineShutdown lets the frontend migrate the request. The exit runs in
+        the background because it ends in os._exit(), which would stop the
+        error from reaching the client.
+        """
+        logging.error(
+            "Request %s: engine failed (%s): %s",
+            request_id,
+            type(error).__name__,
+            error,
+        )
+        if self._engine_death_shutdown is None:
+            self._engine_death_shutdown = asyncio.create_task(
+                self._initiate_shutdown(error)
+            )
+        return EngineShutdown(f"Engine failed during generation: {error}")
+
     async def generate_locally(
         self,
         request: dict,
@@ -1452,10 +1477,22 @@ class HandlerBase(BaseGenerativeHandler):
             try:
                 generation_result = generate_async(**generate_kwargs)
             except RequestError as e:
+                if (
+                    self._engine_death_shutdown is not None
+                    or reports_engine_death(e)
+                    or self.engine.get_health_check_fatal_error() is not None
+                ):
+                    raise self._end_request_on_engine_death(context.id(), e) from e
                 # The engine owns request validation, including its token budget.
                 # Surface pre-submission rejections as 400 without copying its rules.
                 raise InvalidArgument(str(e)) from e
             except (ValueError, TypeError, NotImplementedError) as e:
+                if (
+                    self._engine_death_shutdown is not None
+                    or reports_engine_death(e)
+                    or self.engine.get_health_check_fatal_error() is not None
+                ):
+                    raise self._end_request_on_engine_death(context.id(), e) from e
                 # TRT-LLM performs request validation and preprocessing synchronously in
                 # `generate_async()`, before executor submission. A TypeError can also mean
                 # Dynamo called an incompatible TRT-LLM API, so only treat it as request-local
@@ -1473,11 +1510,10 @@ class HandlerBase(BaseGenerativeHandler):
                     type(e).__name__,
                     error_msg,
                 )
-                yield {
-                    "finish_reason": {"error": error_msg},
-                    "token_ids": [],
-                }
-                return
+                # Surface as HTTP 400 while keeping arbitrary Python exception
+                # text private to server logs (unlike InvalidArgument, HttpError
+                # diagnostics are not echoed to clients unless allowlisted).
+                raise HttpError(400, error_msg) from e
 
             # Log the Dynamo-to-engine request-ID mapping exactly once per
             # request, immediately after submission. This is the only place the
@@ -1796,8 +1832,15 @@ class HandlerBase(BaseGenerativeHandler):
                 logging.debug("Additional metrics (request abort): %s", e)
             return  # Just stop, no error response
 
-        # 2. Per-request errors - send to client, don't shutdown
+        # 2. Per-request errors - send to client, don't shutdown, unless the
+        #    engine itself died: then end the request so it can migrate
         except RequestError as e:
+            if (
+                self._engine_death_shutdown is not None
+                or reports_engine_death(e)
+                or self.engine.get_health_check_fatal_error() is not None
+            ):
+                raise self._end_request_on_engine_death(context.id(), e) from e
             error_msg = str(e)
             logging.warning("Request %s error: %s", request_id, error_msg)
             if not output_tokens_per_choice:
@@ -1810,11 +1853,17 @@ class HandlerBase(BaseGenerativeHandler):
             }
 
         # 3. Typed errors - let the Rust bridge preserve their error codes
-        except (EngineShutdown, InvalidArgument):
+        except (EngineShutdown, HttpError, InvalidArgument):
             raise
 
         # 4. ALL OTHER ERRORS - graceful shutdown
         except Exception as e:
+            if (
+                self._engine_death_shutdown is not None
+                or reports_engine_death(e)
+                or self.engine.get_health_check_fatal_error() is not None
+            ):
+                raise self._end_request_on_engine_death(context.id(), e) from e
             error_type = type(e).__name__
             error_msg = str(e)
             logging.error(

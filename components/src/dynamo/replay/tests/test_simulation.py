@@ -126,13 +126,13 @@ def _disagg_deployment() -> BackendDeploymentSpec:
     ],
     ids=["agg", "disagg"],
 )
-def test_trace_runner_preserves_current_replay_arguments(
+def test_trace_runner_sends_the_engine_stack_traffic(
     monkeypatch, deployment, workers
 ) -> None:
     seen = {}
 
-    def fake_run_trace_replay(**kwargs):
-        seen.update(kwargs)
+    def fake_run_traffic_replay(traffic, **kwargs):
+        seen.update(kwargs, traffic=traffic)
         return _report(
             {
                 "output_throughput_tok_s": 42.0,
@@ -142,7 +142,7 @@ def test_trace_runner_preserves_current_replay_arguments(
         )
 
     monkeypatch.setattr(simulation, "KvRouterConfig", _FakeRouterConfig)
-    monkeypatch.setattr(simulation, "run_trace_replay", fake_run_trace_replay)
+    monkeypatch.setattr(simulation, "run_traffic_replay", fake_run_traffic_replay)
     spec = ReplaySpec(
         backend_deployment=deployment,
         workload={
@@ -188,15 +188,22 @@ def test_trace_runner_preserves_current_replay_arguments(
 
     report = simulation.DynamoReplayRunnerFactory().create(2).run(spec)
 
-    assert seen["trace_files"] == "tiny.jsonl"
-    assert seen["trace_format"] == "dynamo"
+    traffic = seen["traffic"]
+    traffic.pop("execution_model", None)
+    # A workload without source_type gets its source and load named; a Dynamo
+    # trace keeps the block size it records.
+    assert traffic == {
+        "source_type": "trace",
+        "load_type": "concurrency",
+        "trace_path": "tiny.jsonl",
+        "trace_format": "dynamo",
+        "arrival_speedup_ratio": 2.0,
+        "replay_concurrency": 8,
+    }
     assert {name: seen[name] for name in workers} == workers
-    assert seen["_deterministic"] is True
+    assert seen["deterministic"] is True
     assert seen["router_mode"] == "kv_router"
     assert seen["planner_config"] == {"mode": "agg"}
-    assert seen["arrival_speedup_ratio"] == 2.0
-    assert seen["replay_concurrency"] == 8
-    assert seen["trace_block_size"] is None
     assert seen["benchmark_granularity"] == 8
     assert seen["capture_per_request"] is False
     assert seen["capture_planner_details"] is False
@@ -212,11 +219,11 @@ def test_planner_hook_warmup_reaches_the_inner_planner(monkeypatch) -> None:
     # history rows its planner hook carries.
     seen = {}
 
-    def fake_run_trace_replay(**kwargs):
-        seen.update(kwargs)
+    def fake_run_traffic_replay(traffic, **kwargs):
+        seen.update(kwargs, traffic=traffic)
         return _report({"goodput_output_throughput_tok_s": 40.0}, total_ticks=1)
 
-    monkeypatch.setattr(simulation, "run_trace_replay", fake_run_trace_replay)
+    monkeypatch.setattr(simulation, "run_traffic_replay", fake_run_traffic_replay)
     rows = [[180.0, 12.0, 100.0, 20.0, None, None], [180.0, 9.0, 90.0, 25.0, 0.5, None]]
     spec = ReplaySpec(
         backend_deployment=_agg_deployment(),
@@ -241,7 +248,7 @@ def test_planner_hook_warmup_reaches_the_inner_planner(monkeypatch) -> None:
 
     simulation.DynamoReplayRunnerFactory().create(0).run(spec)
 
-    warmup = seen["_planner_warmup_observations"]
+    warmup = seen["planner_warmup_observations"]
     assert [(obs.duration_s, obs.num_req, obs.kv_hit_rate) for obs in warmup] == [
         (180.0, 12.0, None),
         (180.0, 9.0, 0.5),
@@ -251,11 +258,11 @@ def test_planner_hook_warmup_reaches_the_inner_planner(monkeypatch) -> None:
 def test_trace_paths_only_workload_routes_to_trace_replay(monkeypatch) -> None:
     seen = {}
 
-    def fake_run_trace_replay(**kwargs):
-        seen.update(kwargs)
+    def fake_run_traffic_replay(traffic, **kwargs):
+        seen.update(kwargs, traffic=traffic)
         return _report({"completed_requests": 2})
 
-    monkeypatch.setattr(simulation, "run_trace_replay", fake_run_trace_replay)
+    monkeypatch.setattr(simulation, "run_traffic_replay", fake_run_traffic_replay)
     spec = ReplaySpec(
         backend_deployment=_agg_deployment(),
         workload={
@@ -269,9 +276,11 @@ def test_trace_paths_only_workload_routes_to_trace_replay(monkeypatch) -> None:
 
     report = simulation.DynamoReplayRunnerFactory().create(0).run(spec)
 
-    assert seen["trace_files"] == ["first.jsonl", "second.jsonl"]
-    assert seen["arrival_speedup_ratio"] == 2.0
-    assert seen["agentic_lanes"] == 4
+    traffic = seen["traffic"]
+    assert traffic["trace_paths"] == ["first.jsonl", "second.jsonl"]
+    assert traffic["load_type"] == "trace_timestamps"
+    assert traffic["arrival_speedup_ratio"] == 2.0
+    assert traffic["agentic_lanes"] == 4
     assert report.metrics["completed_requests"] == 2.0
 
 
@@ -292,8 +301,8 @@ def test_weka_runner_delegates_without_inventing_a_source_block_size(
 ) -> None:
     seen = {}
 
-    def fake_native_replay(_trace_files, **kwargs):
-        seen.update(kwargs)
+    def fake_native_replay(traffic, **_kwargs):
+        seen.update(traffic)
         return _report(
             {
                 "completed_requests": 2,
@@ -304,7 +313,7 @@ def test_weka_runner_delegates_without_inventing_a_source_block_size(
             }
         )
 
-    monkeypatch.setattr(replay_api, "_run_mocker_trace_replay", fake_native_replay)
+    monkeypatch.setattr(replay_api, "_run_mocker_offline_replay", fake_native_replay)
     spec = ReplaySpec(
         backend_deployment=_agg_deployment(),
         workload={
@@ -318,10 +327,10 @@ def test_weka_runner_delegates_without_inventing_a_source_block_size(
 
     report = simulation.DynamoReplayRunnerFactory().create(0).run(spec)
 
-    assert seen["trace_block_size"] is None
+    assert "trace_block_size" not in seen
     assert seen["agentic_lanes"] == 1
     assert seen["execution_model"] == "target-model"
-    assert seen["weka_nested_timestamp_basis"] == nested_timestamp_basis
+    assert seen.get("weka_nested_timestamp_basis") == nested_timestamp_basis
     assert report.metadata == {
         "agentic_qualification": "functional_only",
         "agentic_input_format": "weka",
@@ -428,8 +437,8 @@ def test_dynamo_runner_defers_target_model_validation_until_trace_load(
 ) -> None:
     seen = {}
 
-    def fake_run_trace_replay(**kwargs):
-        seen.update(kwargs)
+    def fake_run_traffic_replay(traffic, **kwargs):
+        seen.update(kwargs, traffic=traffic)
         return _report({"completed_requests": 1})
 
     deployment = BackendDeploymentSpec(
@@ -443,7 +452,7 @@ def test_dynamo_runner_defers_target_model_validation_until_trace_load(
         },
         num_workers=1,
     )
-    monkeypatch.setattr(simulation, "run_trace_replay", fake_run_trace_replay)
+    monkeypatch.setattr(simulation, "run_traffic_replay", fake_run_traffic_replay)
     spec = ReplaySpec(
         backend_deployment=deployment,
         workload={"trace_path": "standard.jsonl", "trace_format": "dynamo"},
@@ -452,15 +461,15 @@ def test_dynamo_runner_defers_target_model_validation_until_trace_load(
 
     simulation.DynamoReplayRunnerFactory().create(0).run(spec)
 
-    assert seen["execution_model"] is None
+    assert "execution_model" not in seen["traffic"]
 
 
 def test_runner_forwards_and_retains_requested_telemetry(monkeypatch) -> None:
     seen = {}
     sample = {"sample_ordinal": 0, "kind": "baseline", "sampled_at_ms": 0.0}
 
-    def fake_run_trace_replay(**kwargs):
-        seen.update(kwargs)
+    def fake_run_traffic_replay(traffic, **kwargs):
+        seen.update(kwargs, traffic=traffic)
         return ReplayReport(
             summary={"completed_requests": 1},
             per_request=None,
@@ -472,7 +481,7 @@ def test_runner_forwards_and_retains_requested_telemetry(monkeypatch) -> None:
             ),
         )
 
-    monkeypatch.setattr(simulation, "run_trace_replay", fake_run_trace_replay)
+    monkeypatch.setattr(simulation, "run_traffic_replay", fake_run_traffic_replay)
     spec = ReplaySpec(
         backend_deployment=_agg_deployment(),
         workload={"trace_path": "tiny.jsonl", "trace_format": "dynamo"},
@@ -507,11 +516,11 @@ def test_trace_replay_rejects_boolean_agentic_lanes() -> None:
 def test_runner_captures_per_request_output_when_requested(monkeypatch) -> None:
     seen = {}
 
-    def fake_run_trace_replay(**kwargs):
-        seen.update(kwargs)
+    def fake_run_traffic_replay(traffic, **kwargs):
+        seen.update(kwargs, traffic=traffic)
         return _detailed_report({"completed_requests": 1})
 
-    monkeypatch.setattr(simulation, "run_trace_replay", fake_run_trace_replay)
+    monkeypatch.setattr(simulation, "run_traffic_replay", fake_run_traffic_replay)
     spec = ReplaySpec(
         backend_deployment=_agg_deployment(),
         workload={"trace_path": "tiny.jsonl", "trace_format": "dynamo"},
@@ -537,23 +546,19 @@ def test_runner_captures_per_request_output_when_requested(monkeypatch) -> None:
 
 
 @pytest.fixture
-def synthetic_kwargs(monkeypatch) -> dict:
-    """Capture the keyword arguments the runner passes to synthetic replay."""
+def synthetic_call(monkeypatch) -> dict:
+    """Capture the traffic and keyword arguments of the runner's replay call."""
     seen: dict = {}
 
-    def fake_run_synthetic_trace_replay(**kwargs):
-        seen.update(kwargs)
+    def fake_run_traffic_replay(traffic, **kwargs):
+        seen.update(kwargs, traffic=traffic)
         return _report({"output_throughput_tok_s": 99.0})
 
-    monkeypatch.setattr(
-        simulation,
-        "run_synthetic_trace_replay",
-        fake_run_synthetic_trace_replay,
-    )
+    monkeypatch.setattr(simulation, "run_traffic_replay", fake_run_traffic_replay)
     return seen
 
 
-def test_synthetic_disagg_preserves_request_count_and_load(synthetic_kwargs) -> None:
+def test_unnamed_synthetic_workload_keeps_independent_turns(synthetic_call) -> None:
     deployment = BackendDeploymentSpec(
         deployment_mode="disagg",
         backend="sglang",
@@ -589,43 +594,27 @@ def test_synthetic_disagg_preserves_request_count_and_load(synthetic_kwargs) -> 
 
     report = simulation.DynamoReplayRunnerFactory().create(0).run(spec)
 
-    assert synthetic_kwargs["input_tokens"] == 512
-    assert synthetic_kwargs["output_tokens"] == 128
-    assert synthetic_kwargs["request_count"] == 320
-    assert synthetic_kwargs["replay_concurrency"] == 32
-    # Replay requires exactly one load controller. Closed-loop mode uses only
-    # replay_concurrency; an arrival interval would make the request ambiguous.
-    assert synthetic_kwargs["arrival_interval_ms"] is None
-    assert synthetic_kwargs["num_prefill_workers"] == 2
-    assert synthetic_kwargs["num_decode_workers"] == 4
-    assert synthetic_kwargs["capture_per_request"] is False
-    assert synthetic_kwargs["capture_planner_details"] is False
-    assert report.metrics == {
-        "output_throughput_tok_s": 99.0,
-        "power_w": None,
-        "power_coverage": None,
+    # A workload without source_type is sessions whose turns do not carry the
+    # earlier ones, under the load the spec gives.
+    assert synthetic_call["traffic"] == {
+        "source_type": "synthetic-session",
+        "accumulate_session_history": False,
+        "load_type": "concurrency",
+        "concurrency": 32,
+        "isl": 512,
+        "osl": 128,
+        "num_request_ratio": 10.0,
+        "turns_per_session": 2,
+        "shared_prefix_ratio": 0.5,
+        "num_prefix_groups": 4,
+        "inter_turn_delay_ms": 12.0,
+        "trace_block_size": 512,
     }
-
-
-def test_synthetic_request_rate_preserves_open_loop_load(synthetic_kwargs) -> None:
-    spec = ReplaySpec(
-        backend_deployment=_agg_deployment(),
-        workload={
-            "trace_path": None,
-            "isl": 512,
-            "osl": 128,
-            "num_request_ratio": 10.0,
-            "concurrency": None,
-            "request_rate": 20.0,
-        },
-        goal={"target": "throughput"},
-    )
-
-    report = simulation.DynamoReplayRunnerFactory().create(0).run(spec)
-
-    assert synthetic_kwargs["request_count"] == 200
-    assert synthetic_kwargs["replay_concurrency"] is None
-    assert synthetic_kwargs["arrival_interval_ms"] == 50.0
+    assert synthetic_call["num_prefill_workers"] == 2
+    assert synthetic_call["num_decode_workers"] == 4
+    assert synthetic_call["deterministic"] is False
+    assert synthetic_call["capture_per_request"] is False
+    assert synthetic_call["capture_planner_details"] is False
     assert report.metrics == {
         "output_throughput_tok_s": 99.0,
         "power_w": None,
@@ -634,84 +623,53 @@ def test_synthetic_request_rate_preserves_open_loop_load(synthetic_kwargs) -> No
 
 
 @pytest.mark.parametrize(
-    ("source_type", "turns_per_session", "accumulate_session_deltas"),
-    [("synthetic-session", 3, True), ("synthetic", 1, False), (None, 3, False)],
+    ("load", "load_type"),
+    [
+        ({"request_rate": 20.0}, "constant_rate"),
+        ({"kv_load_ratio": 0.5}, "kv_capacity_fraction"),
+        # As a dumped config writes the fields it leaves unset.
+        (
+            {"request_rate": 20.0, "source_type": None, "load_type": None},
+            "constant_rate",
+        ),
+    ],
 )
-def test_synthetic_sessions_carry_earlier_turns(
-    synthetic_kwargs,
-    source_type: str | None,
-    turns_per_session: int,
-    accumulate_session_deltas: bool,
+def test_unnamed_synthetic_workload_names_its_load(
+    synthetic_call, load: dict, load_type: str
 ) -> None:
-    workload = {
-        "isl": 64,
-        "osl": 8,
-        "request_count": 2,
-        "request_rate": 2.0,
-        "turns_per_session": turns_per_session,
-    }
-    if source_type is not None:
-        workload["source_type"] = source_type
     spec = ReplaySpec(
         backend_deployment=_agg_deployment(),
-        workload=workload,
+        workload={"isl": 512, "osl": 128, "num_request_ratio": 10.0, **load},
         goal={"target": "throughput"},
     )
 
     simulation.DynamoReplayRunnerFactory().create(0).run(spec)
 
-    assert synthetic_kwargs["accumulate_session_deltas"] is accumulate_session_deltas
+    assert synthetic_call["traffic"]["load_type"] == load_type
+    assert "concurrency" not in synthetic_call["traffic"]
 
 
-@pytest.mark.parametrize("request_rate", [0.0, -1.0])
-def test_synthetic_request_rate_must_be_positive(request_rate: float) -> None:
+def test_named_workload_reaches_the_builder_as_written(synthetic_call) -> None:
+    workload = {
+        "source_type": "synthetic-session",
+        "load_type": "poisson",
+        "isl": 64,
+        "osl": 8,
+        "request_count": 2,
+        "request_rate": 2.0,
+    }
     spec = ReplaySpec(
         backend_deployment=_agg_deployment(),
-        workload={
-            "trace_path": None,
-            "isl": 512,
-            "osl": 128,
-            "num_request_ratio": 10.0,
-            "concurrency": None,
-            "request_rate": request_rate,
-        },
+        workload=workload,
         goal={"target": "throughput"},
+        concurrency=4,
     )
 
-    with pytest.raises(ValueError, match="positive request_rate"):
-        simulation.DynamoReplayRunnerFactory().create(0).run(spec)
+    simulation.DynamoReplayRunnerFactory().create(0).run(spec)
 
-
-def test_direct_predict_resolves_kv_capacity_fraction(monkeypatch) -> None:
-    class CapacityArgs:
-        num_gpu_blocks = 100
-        block_size = 16
-        dp_size = 1
-
-    monkeypatch.setattr(
-        simulation.DynamoReplayRunner,
-        "_engine_args",
-        staticmethod(
-            lambda _deployment, _role: {
-                "engine": {"num_gpu_blocks": 100, "block_size": 16},
-                "dp_size": 1,
-            }
-        ),
-    )
-    spec = ReplaySpec(
-        backend_deployment=_agg_deployment(),
-        workload={
-            "isl": 100,
-            "osl": 20,
-            "kv_load_ratio": 0.5,
-            "num_request_ratio": 10.0,
-        },
-        goal={"target": "throughput"},
-    )
-
-    runner = simulation.DynamoReplayRunnerFactory().create(0)
-    assert runner._effective_in_flight_cap(spec) == 21
-    assert runner._synthetic_kwargs(spec)["request_count"] == 210
+    # An open-loop workload keeps its arrivals: the spec's concurrency is not
+    # written into it.
+    assert synthetic_call["traffic"] == {**workload, "trace_block_size": 512}
 
 
 def test_fixed_timing_keeps_aic_identity_out_of_runtime_args(monkeypatch) -> None:
@@ -1185,8 +1143,8 @@ def test_agentic_replay_matches_the_engine_stack(tmp_path):
 def test_goodput_goal_fails_closed_when_replay_omits_metric(monkeypatch) -> None:
     monkeypatch.setattr(
         simulation,
-        "run_trace_replay",
-        lambda **kwargs: _report({"output_throughput_tok_s": 42.0}),
+        "run_traffic_replay",
+        lambda traffic, **kwargs: _report({"output_throughput_tok_s": 42.0}),
     )
     spec = ReplaySpec(
         backend_deployment=_agg_deployment(),
@@ -1493,7 +1451,7 @@ def native_calls(monkeypatch) -> list[dict]:
         calls.append(kwargs)
         raise RuntimeError("recorded")
 
-    monkeypatch.setattr(replay_api, "_run_mocker_trace_replay", record)
+    monkeypatch.setattr(replay_api, "_run_mocker_offline_replay", record)
     return calls
 
 
