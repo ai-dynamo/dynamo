@@ -1,0 +1,362 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# DeepSeek-V4.1-Flash on vLLM with the Dynamo sidecar, disaggregated, on GB300 NVL72.
+# Seven DEP2 prefill workers (one Pod each) and one DEP16 decode worker across four
+# Pods: 30 GPUs.
+#
+# Engine settings are the InferenceX AgentX point
+# dsv41flash-fp4-gb300-dynamo-vllm-agentic-dspark-disagg, c6600
+# (benchmarks/multi_node/srt-slurm-recipes/dsv41flash/vllm/gb300-fp4/agentx/
+# disagg-variants.yaml, override_7p1d_dep2_dep16_c6600), translated from srt-slurm
+# to a DynamoGraphDeployment. The engine is the stock vLLM image InferenceX
+# measured; Dynamo runs beside it as a sidecar and talks to vLLM's gRPC server.
+#
+# Sidecar layout: each worker Pod runs `vllm serve --grpc-port 30001` (Rust frontend) as the
+# `main` container and the Dynamo sidecar as a native sidecar container (an init
+# container with restartPolicy Always) that reaches the engine on loopback.
+# Decode uses hybrid load-balanced data parallelism: every decode Pod runs the same
+# `vllm serve`, serves its 4 local DP ranks, and has its own sidecar. vLLM derives a
+# Pod's ranks from --node-rank, which the operator supplies as DYNAMO_RANK.
+#
+# KV moves over the NVLink fabric (NIXL, UCX cuda_ipc with MNNVL); no RDMA NICs are
+# claimed, so every worker must sit in one NVLink domain.
+#
+# ComputeDomain channels: the NVIDIA DRA driver gives each node one IMEX channel,
+# and a per-Pod claim template places one channel Pod per node. As written, the
+# seven prefill Pods therefore use seven nodes (11 nodes in total). InferenceX packs
+# two prefill workers per node (8 nodes); to do the same, split PrefillWorker per
+# node in a cluster Kustomization and give each pair one shared, named ResourceClaim.
+#
+# Requirements: Dynamo operator 1.7.0 or later (multinode sidecar roles), NVIDIA DRA
+# driver with ComputeDomain support, and a ReadWriteMany `shared-model-cache` PVC
+# that holds deepseek-ai/DeepSeek-V4.1-Flash.
+# Sidecar model cards carry no router settings, so the frontend sets both stages:
+# prefill gets KV routing with session affinity (frontend flags), decode gets
+# least-loaded selection. cache_threshold 1.0 is never exceeded, so the cache tier
+# never applies and the load tier picks the decode DP rank.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dsv41-flash-vllm-gb300-disagg-agentic-router-policy
+data:
+  router_policy_config.yaml: |
+    worker_selection:
+      decode: decode-least-loaded
+      instances:
+      - name: decode-least-loaded
+        type: dynamo-two-tier-cost-fn
+        parameters:
+          cache_threshold: 1.0
+---
+apiVersion: resource.nvidia.com/v1beta1
+kind: ComputeDomain
+metadata:
+  name: dsv41-flash-vllm-gb300-disagg-agentic-compute-domain
+spec:
+  # numNodes 0 lets the driver size the domain from the Pods that claim it.
+  numNodes: 0
+  channel:
+    allocationMode: Single
+    resourceClaimTemplate:
+      name: dsv41-flash-vllm-gb300-disagg-agentic-compute-domain-channel
+---
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: dsv41-flash-vllm-gb300-disagg-agentic
+spec:
+  backendFramework: vllm
+  components:
+  - name: Frontend
+    type: frontend
+    replicas: 1
+    podTemplate:
+      spec:
+        containers:
+        - name: main
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.8.0
+          imagePullPolicy: IfNotPresent
+          command: [python3]
+          args:
+          - -m
+          - dynamo.frontend
+          - --http-port=8000
+          - --router-session-affinity-ttl-secs=14400
+          # Keep prefill off the lockstep decode ranks: None disables each busy check.
+          - --active-decode-blocks-threshold=None
+          - --active-prefill-tokens-threshold=None
+          - --active-prefill-tokens-threshold-frac=None
+          - --no-kv-events
+          - --router-policy-config=/etc/dynamo-router/router_policy_config.yaml
+          env:
+          - {name: HF_HUB_OFFLINE, value: "1"}
+          - {name: TRANSFORMERS_OFFLINE, value: "1"}
+          - {name: DYN_ROUTER_MODE, value: kv}
+          # Per-request logs at info cost frontend CPU at this concurrency.
+          - {name: DYN_LOG, value: warn}
+          # A session may move off its prefill worker when that worker is loaded.
+          - {name: DYN_ROUTER_SESSION_AFFINITY_MODE, value: soft}
+          # Agentic requests run longer than the 300 s default lease.
+          - {name: DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS, value: "3600"}
+          # Each active request on a worker costs as much as 10M KV blocks, so the
+          # default selector follows request count (InferenceX's setting).
+          - {name: DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT, value: "10000000"}
+          - {name: DYN_TOKENIZER, value: fastokens}
+          # The default budget comes from the cgroup memory limit; this Pod sets none.
+          - {name: DYN_TOKENIZER_CACHE_BYTES, value: "8000000000"}
+          # As InferenceX: a shallower per-connection request queue than the 1024 default.
+          - {name: DYN_TCP_CHANNEL_BUFFER, value: "128"}
+          # Requests reach a worker after a queue at this load; 5 s is too short.
+          - {name: DYN_TCP_REQUEST_TIMEOUT, value: "60"}
+          ports:
+          - {name: http, containerPort: 8000, protocol: TCP}
+          # No CPU limit, so the frontend can burst into idle cores.
+          resources:
+            requests: {cpu: "16", memory: 128Gi}
+          volumeMounts:
+          - {name: router-policy, mountPath: /etc/dynamo-router, readOnly: true}
+        volumes:
+        - name: router-policy
+          configMap: {name: dsv41-flash-vllm-gb300-disagg-agentic-router-policy}
+
+  - name: PrefillWorker
+    type: prefill
+    replicas: 7
+    sharedMemorySize: 96Gi  # NCCL and DP-attention host buffers for every local rank
+    podTemplate:
+      spec:
+        resourceClaims:
+        - name: compute-domain-channel
+          resourceClaimTemplateName: dsv41-flash-vllm-gb300-disagg-agentic-compute-domain-channel
+        terminationGracePeriodSeconds: 60
+        volumes:
+        - name: shared-model-cache
+          persistentVolumeClaim: {claimName: shared-model-cache}
+        initContainers:
+        - name: runtime
+          image: &sidecar-image nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:1.8.0
+          imagePullPolicy: IfNotPresent
+          restartPolicy: Always
+          command: [dynamo-vllm-sidecar]
+          args:
+          - --grpc-endpoint=127.0.0.1:30001
+          - --disaggregation-mode=prefill
+          - --grpc-startup-deadline-secs=3600
+          # The Dynamo frontend parses reasoning and tool calls.
+          - --dyn-tool-call-parser=deepseek_v41
+          - --dyn-reasoning-parser=deepseek_v41
+          env: &sidecar-env
+          - {name: HF_HOME, value: /shared-model-cache}
+          - {name: HF_HUB_OFFLINE, value: "1"}
+          - {name: TRANSFORMERS_OFFLINE, value: "1"}
+          - {name: DYN_TCP_REQUEST_TIMEOUT, value: "60"}
+          resources: &sidecar-resources
+            requests: {cpu: "4", memory: 16Gi}
+          volumeMounts: &model-cache
+          - {name: shared-model-cache, mountPath: /shared-model-cache}
+        containers:
+        - name: main
+          image: &vllm-image vllm/vllm-openai:cu134-nightly-aarch64-01fba62-1111d@sha256:9aa51d63c0f9e408a6a38df5aaeac2794da5de766d7398035a380bdf3d41389a
+          imagePullPolicy: IfNotPresent
+          command: [vllm, serve, deepseek-ai/DeepSeek-V4.1-Flash]
+          args:
+          - --served-model-name=deepseek-ai/DeepSeek-V4.1-Flash
+          - --host=0.0.0.0
+          - --grpc-port=30001
+          # vLLM's parser gates tool and structured-output grammars on the end of
+          # reasoning, using the gate the Dynamo sidecar sends (vllm-proto >= 0.6).
+          - --reasoning-parser=deepseek_v41
+          - --max-model-len=1048576
+          - --language-model-only
+          - --tokenizer-mode=deepseek_v41
+          - --kv-cache-dtype=fp8
+          - --tensor-parallel-size=1
+          - --data-parallel-size=2
+          - --enable-expert-parallel
+          - --enable-cumem-allocator
+          - --enable-ep-weight-filter
+          - --enable-eplb
+          - '--eplb-config={"communicator":"symm_mem","num_redundant_experts":2,"window_size":1000,"step_interval":2000,"use_async":true,"log_balancedness":false,"log_balancedness_interval":1000}'
+          - '--attention-config={"backend":"FLASHMLA_MEGA_ATTN_DSV41","indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}'
+          # The 14 prefill ranks split Engram rows over their HBM and meet once, at
+          # startup, through this file. vLLM needs a fresh file per launch and no
+          # engine can rejoin alone (InferenceX uses the job's new log directory):
+          # delete it and restart every prefill Pod together.
+          - '--engram-config={"cpu_offload":false,"embedding_across_dp":true,"use_thp":false,"peer_group_size":14,"peer_group_store":"/shared-model-cache/.dsv41-flash-vllm-gb300-engram-peers"}'
+          # For a throughput benchmark at InferenceX's acceptance length, use this
+          # line instead, on both prefill and decode workers: see
+          # recipes/deepseek-v4.1-flash/perf/README.md.
+          # - '--speculative-config={"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","enable_adaptive_verification":false,"disable_eagle_block_drop":true,"rejection_sample_method":"synthetic","synthetic_acceptance_length":3.51}'
+          - '--speculative-config={"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","enable_adaptive_verification":false,"disable_eagle_block_drop":true}'
+          - '--kernel-config={"enable_flashinfer_autotune":true,"moe_backend":"deep_gemm_mega_moe","sparse_indexer_topk_backend":"deep_select","linear_backend_per_quant":{"mxfp8":"torch"}}'
+          - '--compilation-config={"mode":"VLLM_COMPILE","cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[6,12,18,24,30,36,48,60,72,96,120,144,192,240,288,384,480,576,768,1020,1536,2046],"decoder_replay_cudagraph_capture_sizes":[6,12,18,24,30,36,48,60,72,96,120,144,192,240,288,384,480,576,768,1020,1536,2048],"max_cudagraph_capture_size":2046}'
+          - --gpu-memory-utilization=0.92
+          - --max-num-seqs=64
+          - --max-num-batched-tokens=32768
+          - --long-prefill-token-threshold=8192
+          - --prefix-cache-retention-interval=32768
+          - --safetensors-load-strategy=prefetch
+          # NIXL push to decode, plus a host-DRAM prefix tier (170 GiB).
+          - '--kv-transfer-config={"kv_connector":"MultiConnector","kv_role":"kv_both","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_buffer_device":"cuda","kv_connector_extra_config":{"transfer_mode":"push","backends":["UCX"],"enforce_handshake_compat":false,"kv_lease_duration":120}},{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":182536110080,"lazy_offload":true}}]}}'
+          # Published as InferenceX does; the frontend runs with --no-kv-events
+          # and predicts cache state from its own routing decisions.
+          - '--kv-events-config={"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:20080","enable_kv_cache_events":true}'
+          - --numa-bind
+          env: &engine-env
+          # `vllm serve --grpc-port` runs vLLM's Rust frontend, which serves the sidecar's
+          # gRPC; srt-slurm sets this on the same launcher.
+          - {name: VLLM_USE_RUST_FRONTEND, value: "1"}
+          - {name: HF_HOME, value: /shared-model-cache}
+          - {name: HF_HUB_OFFLINE, value: "1"}
+          - {name: TRANSFORMERS_OFFLINE, value: "1"}
+          # Weight load plus DeepGEMM and FlashInfer autotuning exceeds the 600 s default.
+          - {name: VLLM_ENGINE_READY_TIMEOUT_S, value: "3600"}
+          # As InferenceX: EPLB's symm_mem communicator owns symmetric memory, so all-reduce
+          # does not use it.
+          - {name: VLLM_ALLREDUCE_USE_SYMM_MEM, value: "0"}
+          # Idle DP ranks run dummy batches with random tokens, so MoE routing during
+          # lockstep steps matches real traffic.
+          - {name: VLLM_RANDOMIZE_DP_DUMMY_INPUTS, value: "1"}
+          # NIXL moves KV over MNNVL: UCX cuda_ipc across the NVLink fabric, no RDMA.
+          - {name: UCX_TLS, value: "cuda_copy,cuda_ipc,tcp"}
+          - {name: UCX_CUDA_IPC_ENABLE_MNNVL, value: "y"}
+          - {name: UCX_MEMTYPE_CACHE, value: "n"}
+          - {name: UCX_MEMTYPE_REG_WHOLE, value: "n"}
+          - {name: UCX_RNDV_PIPELINE_ERROR_HANDLING, value: "y"}
+          # The image has both NIXL CUDA 12 and 13 wheels, each with its own UCX; load
+          # the CUDA 13 build's transports.
+          - {name: UCX_MODULE_DIR, value: /usr/local/lib/python3.12/dist-packages/nixl_cu13.libs/ucx}
+          - {name: NIXL_UCX_SGL_ENABLE, value: "1"}
+          # NIXL's handshake listens on the Pod IP.
+          - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+            valueFrom: {fieldRef: {fieldPath: status.podIP}}
+          securityContext: &engine-security
+            runAsUser: 0
+            runAsGroup: 0
+            capabilities: {add: [IPC_LOCK, SYS_PTRACE, SYS_RESOURCE]}
+          # With a sidecar, the operator probes `runtime` and leaves `main` as
+          # written, so probe vLLM's own gRPC health here. Startup allows 2 h
+          # (720 x 10 s) for weight load and kernel autotuning.
+          startupProbe: &startup-probe
+            grpc: {port: 30001, service: ""}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 720
+          readinessProbe: &readiness-probe
+            grpc: {port: 30001, service: ""}
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe: &liveness-probe
+            grpc: {port: 30001, service: ""}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            claims: &cd-channel-use
+            - name: compute-domain-channel
+            limits: {nvidia.com/gpu: "2"}
+            # Above the default: host memory holds the 170 GiB offload tier per DP rank.
+            requests: {nvidia.com/gpu: "2", cpu: "48", memory: 400Gi, ephemeral-storage: 64Gi}
+          volumeMounts: *model-cache
+
+  - name: DecodeWorker
+    type: decode
+    replicas: 1
+    sharedMemorySize: 96Gi  # NCCL and DP-attention host buffers for every local rank
+    multinode:
+      nodeCount: 4  # DEP16 = 4 Pods x 4 GPUs
+    # Leader and worker run the same Pod: hybrid-LB data parallelism has no
+    # headless followers, and every Pod has its own sidecar.
+    roles:
+    - name: leader
+      podTemplate: &decode-pod
+        spec:
+          resourceClaims:
+          - name: compute-domain-channel
+            resourceClaimTemplateName: dsv41-flash-vllm-gb300-disagg-agentic-compute-domain-channel
+          terminationGracePeriodSeconds: 60
+          volumes:
+          - name: shared-model-cache
+            persistentVolumeClaim: {claimName: shared-model-cache}
+          initContainers:
+          - name: runtime
+            image: *sidecar-image
+            imagePullPolicy: IfNotPresent
+            restartPolicy: Always
+            command: [dynamo-vllm-sidecar]
+            args:
+            - --grpc-endpoint=127.0.0.1:30001
+            - --disaggregation-mode=decode
+            - --grpc-startup-deadline-secs=3600
+            - --dyn-tool-call-parser=deepseek_v41
+            - --dyn-reasoning-parser=deepseek_v41
+            env: *sidecar-env
+            resources: *sidecar-resources
+            volumeMounts: *model-cache
+          containers:
+          - name: main
+            image: *vllm-image
+            imagePullPolicy: IfNotPresent
+            command: [vllm, serve, deepseek-ai/DeepSeek-V4.1-Flash]
+            args:
+            - --served-model-name=deepseek-ai/DeepSeek-V4.1-Flash
+            - --host=0.0.0.0
+            - --grpc-port=30001
+            - --reasoning-parser=deepseek_v41
+            - --max-model-len=1048576
+            - --language-model-only
+            - --tokenizer-mode=deepseek_v41
+            - --kv-cache-dtype=fp8
+            - --tensor-parallel-size=1
+            # 4 local ranks per Pod, starting at 4 x node rank; rendezvous at the
+            # leader. The operator injects DYNAMO_RANK and DYNAMO_LEADER_ADDRESS.
+            - --data-parallel-size=16
+            - --data-parallel-size-local=4
+            - --data-parallel-hybrid-lb
+            - --nnodes=4
+            - --node-rank=$(DYNAMO_RANK)
+            - --data-parallel-address=$(DYNAMO_LEADER_ADDRESS)
+            - --data-parallel-rpc-port=13445
+            # With --nnodes, the 16 ranks' torch rendezvous uses --master-addr, which
+            # defaults to 127.0.0.1.
+            - --master-addr=$(DYNAMO_LEADER_ADDRESS)
+            - --enable-expert-parallel
+            - --enable-cumem-allocator
+            - --enable-ep-weight-filter
+            - --enable-eplb
+            - '--eplb-config={"communicator":"symm_mem","num_redundant_experts":16,"window_size":1000,"step_interval":3000,"use_async":true,"log_balancedness":false,"log_balancedness_interval":3000}'
+            - '--attention-config={"backend":"FLASHMLA_MEGA_ATTN_DSV41","indexer_kv_dtype":"mxfp4","indexer_sparse_logits":true}'
+            - '--engram-config={"cpu_offload":false,"embedding_across_dp":true,"use_thp":false}'
+            - '--additional-config={"dspark_fused_markov":true}'
+            # - '--speculative-config={"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","enable_adaptive_verification":false,"disable_eagle_block_drop":true,"rejection_sample_method":"synthetic","synthetic_acceptance_length":3.51}'
+            - '--speculative-config={"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","enable_adaptive_verification":false,"disable_eagle_block_drop":true}'
+            - '--kernel-config={"enable_flashinfer_autotune":true,"moe_backend":"deep_gemm_mega_moe","sparse_indexer_topk_backend":"deep_select"}'
+            - '--compilation-config={"cudagraph_mode":"FULL_DECODE_ONLY","max_cudagraph_capture_size":768,"cudagraph_capture_sizes":[6,12,18,24,30,36,42,48,54,60,66,72,78,84,90,96,102,108,114,120,126,132,138,144,150,156,162,168,174,180,186,192,198,204,210,216,222,228,234,240,246,252,258,264,270,276,282,288,294,300,306,312,318,324,330,336,342,348,354,360,366,372,378,384,390,396,402,408,414,420,426,432,438,444,450,456,462,468,474,480,486,492,498,504,510,516,522,528,534,540,546,552,558,564,570,576,582,588,594,600,606,612,618,624,630,636,642,648,654,660,666,672,678,684,690,696,702,708,714,720,726,732,738,744,750,756,762,768]}'
+            - --gpu-memory-utilization=0.92
+            - --max-num-seqs=128
+            - --max-num-batched-tokens=1280
+            - --max-num-inflight-kv-loads=128
+            - --max-async-kv-loads-per-step=3
+            - --no-enable-prefix-caching
+            - '--kv-transfer-config={"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail","kv_buffer_device":"cuda","kv_connector_extra_config":{"transfer_mode":"push","backends":["UCX"],"enforce_handshake_compat":false,"kv_lease_duration":120}}'
+            - --numa-bind
+            - --numa-bind-nodes
+            - "0"
+            - "0"
+            - "1"
+            - "1"
+            env: *engine-env
+            securityContext: *engine-security
+            startupProbe: *startup-probe
+            readinessProbe: *readiness-probe
+            livenessProbe: *liveness-probe
+            resources:
+              claims: *cd-channel-use
+              limits: {nvidia.com/gpu: "4"}
+              # Above the default: four engine processes, each with its own host-side state.
+              requests: {nvidia.com/gpu: "4", cpu: "120", memory: 600Gi, ephemeral-storage: 64Gi}
+            volumeMounts: *model-cache
+    - name: worker
+      podTemplate: *decode-pod
