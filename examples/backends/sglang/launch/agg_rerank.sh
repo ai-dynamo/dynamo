@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Dedicated text cross-encoder reranking. Upgrade the frontend before starting this worker.
+# Dedicated text reranking. Upgrade the frontend before starting this worker.
 # GPUs: 1
 
 set -e
@@ -28,6 +28,10 @@ while [[ $# -gt 0 ]]; do
             echo "Options:"
             echo "  --model-path <name>  Specify model (default: $MODEL)"
             echo "  -h, --help           Show this help message"
+            echo ""
+            echo "For Qwen3 decoder reranking, run from the repository root with:"
+            echo "  --model-path Qwen/Qwen3-Reranker-0.6B --rerank-worker-mode decoder \\"
+            echo "  --chat-template examples/backends/sglang/qwen3_reranker.jinja"
             echo ""
             echo "Note: System metrics are enabled by default on port 8081 (worker)"
             exit 0
