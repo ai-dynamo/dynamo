@@ -22,6 +22,11 @@ use validator::Validate;
 // [gluo TODO] nvext is LLM specific, we really only use the annotation field
 pub use crate::nvext::{NvExt, NvExtProvider};
 
+/// Internal context key for the requested KServe model version. An empty value
+/// selects the backend default. Presence also signals that the frontend accepts
+/// the response version field. The slash keeps the key out of client headers.
+pub const TENSOR_MODEL_VERSION_METADATA_KEY: &str = "dynamo/tensor/model-version";
+
 #[derive(Debug, Serialize, Clone, PartialEq, Deserialize)]
 // Self-describing encoding removes ambiguity between signed/unsigned and width variants.
 #[serde(tag = "data_type", content = "values")]
@@ -176,6 +181,10 @@ pub struct NvCreateTensorResponse {
 
     /// ID of the model.
     pub model: String,
+
+    /// Version used by the backend, sent only to frontends that requested it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_version: Option<String>,
 
     /// Output tensors.
     #[validate(nested)]

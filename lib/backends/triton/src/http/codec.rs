@@ -539,7 +539,7 @@ mod tests {
             parameter(ParameterChoice::StringParam("kept".to_string()))
         );
 
-        let dynamo = crate::convert::from_triton_response(response).unwrap();
+        let dynamo = crate::convert::from_triton_response(response, false).unwrap();
         assert_eq!(
             dynamo.tensors[0].data,
             dynamo_frontend_protocols::tensor::FlattenTensor::Int32(vec![3, 4])
