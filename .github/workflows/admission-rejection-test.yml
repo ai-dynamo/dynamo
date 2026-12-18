@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Checks that steps with `if: always()` or `if: failure()` do not run when the
+# runner's job admission script rejects the job. prod-default-small-v2 does not
+# admit pull_request events, so its job is rejected while it sets up and no step
+# should run. The markers below must be missing from that job's log.
+name: Admission rejection test
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/admission-rejection-test.yml
+
+jobs:
+  rejected:
+    runs-on: prod-default-small-v2
+    steps:
+      - name: Normal step
+        run: echo "MARKER normal step ran"
+      - name: Always step
+        if: always()
+        run: echo "MARKER always step ran"
+      - name: Failure step
+        if: failure()
+        run: echo "MARKER failure step ran"
+      - name: Cancelled step
+        if: cancelled()
+        run: echo "MARKER cancelled step ran"
+
+  # A downstream job on a GitHub-hosted runner does run with `if: always()`,
+  # and reports the rejected job as failed.
+  report:
+    needs: rejected
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Report result
+        run: echo "rejected job result is ${{ needs.rejected.result }}"
