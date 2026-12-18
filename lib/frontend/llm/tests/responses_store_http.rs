@@ -436,3 +436,192 @@ async fn a_response_the_store_refuses_is_returned_with_store_false() {
     })
     .await;
 }
+
+async fn get(svc: &HarnessService, path: &str) -> reqwest::Response {
+    svc.client
+        .get(format!("{}{path}", svc.base_url))
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("GET {path} failed: {error}"))
+}
+
+async fn delete(svc: &HarnessService, path: &str) -> reqwest::Response {
+    svc.client
+        .delete(format!("{}{path}", svc.base_url))
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("DELETE {path} failed: {error}"))
+}
+
+/// GET a path that must succeed and return its JSON body.
+async fn fetch(svc: &HarnessService, path: &str) -> Value {
+    let response = get(svc, path).await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK, "{path}");
+    response.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn stored_response_routes_are_absent_without_storage() {
+    temp_env::async_with_vars(ENV, async {
+        let svc = HarnessService::start([]).await;
+        for response in [
+            get(&svc, "/v1/responses/resp_x").await,
+            delete(&svc, "/v1/responses/resp_x").await,
+            get(&svc, "/v1/responses/resp_x/input_items").await,
+        ] {
+            assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+            let error: Value = response.json().await.unwrap();
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Route not found"),
+                "{error}"
+            );
+        }
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stored_response_is_retrieved_and_deleted() {
+    temp_env::async_with_vars(ENV, async {
+        let svc = HarnessService::start_with_store(text_scripts(3).await, memory_store()).await;
+        let first = respond(&svc, json!({"model": MODEL, "input": "ping"})).await;
+        let second = respond(
+            &svc,
+            json!({"model": MODEL, "input": "again", "previous_response_id": id_of(&first)}),
+        )
+        .await;
+        let (first_path, second_path) = (
+            format!("/v1/responses/{}", id_of(&first)),
+            format!("/v1/responses/{}", id_of(&second)),
+        );
+
+        // A stored response reads back exactly as it was returned.
+        assert_eq!(fetch(&svc, &first_path).await, first);
+        assert_eq!(fetch(&svc, &second_path).await, second);
+
+        let deleted = delete(&svc, &first_path).await;
+        assert_eq!(deleted.status(), reqwest::StatusCode::OK);
+        let deleted: Value = deleted.json().await.unwrap();
+        assert_eq!(
+            deleted,
+            json!({"id": first["id"], "object": "response", "deleted": true})
+        );
+
+        // The deleted response is gone from every route.
+        for response in [
+            get(&svc, &first_path).await,
+            delete(&svc, &first_path).await,
+            get(&svc, &format!("{first_path}/input_items")).await,
+            post_responses(
+                &svc,
+                &json!({"model": MODEL, "input": "x", "previous_response_id": first["id"]}),
+            )
+            .await,
+        ] {
+            assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+            let error: Value = response.json().await.unwrap();
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(first["id"].as_str().unwrap()),
+                "{error}"
+            );
+        }
+
+        // The response that continued it holds the conversation itself.
+        assert_eq!(fetch(&svc, &second_path).await, second);
+        respond(
+            &svc,
+            json!({"model": MODEL, "input": "third", "previous_response_id": id_of(&second)}),
+        )
+        .await;
+        let requests = svc.engine.take_requests().await;
+        assert_eq!(requests.len(), 3);
+        let messages = &requests[2].inner.messages;
+        assert_eq!(messages.len(), 5, "{messages:#?}");
+        assert_eq!(user_text(&messages[0]), "ping");
+        assert_eq!(user_text(&messages[4]), "third");
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn input_items_list_the_conversation_a_response_was_generated_from() {
+    temp_env::async_with_vars(ENV, async {
+        let svc = HarnessService::start_with_store(text_scripts(2).await, memory_store()).await;
+        let first = respond(&svc, json!({"model": MODEL, "input": "ping"})).await;
+        let second = respond(
+            &svc,
+            json!({"model": MODEL, "input": "again", "previous_response_id": id_of(&first)}),
+        )
+        .await;
+        let items_path = format!("/v1/responses/{}/input_items", id_of(&second));
+
+        // Newest first by default: this turn's input, then the conversation it continued.
+        let listed = fetch(&svc, &items_path).await;
+        assert_eq!(listed["object"], "list");
+        assert_eq!(listed["has_more"], false);
+        let data = listed["data"].as_array().unwrap();
+        assert_eq!(data.len(), 3, "{listed}");
+        // A message the client sent as a bare string is listed as a typed
+        // message with content parts and an id.
+        let user_message = |text: &str, id: &Value| {
+            json!({
+                "id": id,
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": text}],
+            })
+        };
+        assert_eq!(data[0], user_message("again", &data[0]["id"]));
+        assert_eq!(data[1], first["output"][0]);
+        assert_eq!(data[2], user_message("ping", &data[2]["id"]));
+        for item in data {
+            assert!(
+                item["id"].as_str().is_some_and(|id| !id.is_empty()),
+                "{item}"
+            );
+        }
+        assert_ne!(data[0]["id"], data[2]["id"]);
+        assert_eq!(listed["first_id"], data[0]["id"]);
+        assert_eq!(listed["last_id"], data[2]["id"]);
+
+        // An item keeps its id on a second read and under the response that started the conversation.
+        assert_eq!(fetch(&svc, &items_path).await, listed);
+        let under_first = fetch(
+            &svc,
+            &format!("/v1/responses/{}/input_items", id_of(&first)),
+        )
+        .await;
+        assert_eq!(under_first["data"], json!([data[2]]));
+
+        // Oldest first, two per page.
+        let page = fetch(&svc, &format!("{items_path}?order=asc&limit=2")).await;
+        assert_eq!(page["data"], json!([data[2], data[1]]));
+        assert_eq!(page["has_more"], true);
+        assert_eq!(page["last_id"], data[1]["id"]);
+        let rest = fetch(
+            &svc,
+            &format!(
+                "{items_path}?order=asc&limit=2&after={}",
+                page["last_id"].as_str().unwrap()
+            ),
+        )
+        .await;
+        assert_eq!(rest["data"], json!([data[0]]));
+        assert_eq!(rest["has_more"], false);
+
+        for bad in ["?order=sideways", "?after=msg_unknown"] {
+            let response = get(&svc, &format!("{items_path}{bad}")).await;
+            assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST, "{bad}");
+        }
+        svc.shutdown().await;
+    })
+    .await;
+}
