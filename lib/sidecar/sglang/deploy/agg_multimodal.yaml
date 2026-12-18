@@ -4,8 +4,6 @@
 # Qwen3-VL image and video requests with a 128 MiB message limit.
 # Replace <tag> on both Dynamo images with a release supporting DYN_MAX_REQUEST_SIZE_MB.
 # Each hop counts its serialized payload. The separate per-data-URL limit still applies.
-# The large_multimodal_request.py example sends six ~12.3 MiB data URLs (~74 MiB
-# total), so it fits the default 16 MiB per-URL cap without increasing that cap.
 
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
