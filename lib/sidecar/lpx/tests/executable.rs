@@ -6,6 +6,8 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use dynamo_lpx_sidecar::args::NO_SUBCOMMAND_DEPRECATION;
+
 fn sidecar() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dynamo-lpx-sidecar"));
     for (key, _) in std::env::vars().filter(|(key, _)| {
@@ -17,21 +19,49 @@ fn sidecar() -> Command {
     command
 }
 
+/// The standard output of the sidecar with these arguments, which must
+/// succeed.
+fn help(arguments: &[&str]) -> String {
+    let output = sidecar()
+        .args(arguments)
+        .output()
+        .expect("run dynamo-lpx-sidecar");
+    assert!(
+        output.status.success(),
+        "{arguments:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("help output is UTF-8")
+}
+
 /// `--served-model-name` also reads `DYN_SERVED_MODEL_NAME`. Every other flag
 /// and variable this sidecar adds is exercised by a behaviour test.
 #[test]
 fn help_names_dyn_served_model_name() {
-    let output = sidecar()
-        .arg("--help")
-        .output()
-        .expect("run dynamo-lpx-sidecar --help");
-    assert!(
-        output.status.success(),
-        "--help failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8(output.stdout).expect("help output is UTF-8");
-    assert!(stdout.contains("DYN_SERVED_MODEL_NAME"), "{stdout}");
+    for arguments in [
+        &["serve", "--help"][..],
+        &["draft-session", "--help"],
+        &["draft-prefill", "--help"],
+    ] {
+        let stdout = help(arguments);
+        assert!(stdout.contains("DYN_SERVED_MODEL_NAME"), "{stdout}");
+    }
+}
+
+/// The help text of the top level names the three modes and says that a
+/// start with no subcommand is deprecated.
+#[test]
+fn help_names_the_subcommands_and_the_deprecated_start() {
+    let stdout = help(&["--help"]);
+    for mode in ["serve", "draft-session", "draft-prefill"] {
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.trim_start().starts_with(mode)),
+            "{mode}: {stdout}"
+        );
+    }
+    assert!(stdout.contains(NO_SUBCOMMAND_DEPRECATION), "{stdout}");
 }
 
 /// Unsupported roles and flags fail before the runtime is configured;
@@ -66,7 +96,7 @@ fn unsupported_arguments_fail_before_runtime_configuration() {
         (&["--model-path", " "][..], "model-path must not be empty"),
     ] {
         let output = sidecar()
-            .args(["--grpc-endpoint", "http://127.0.0.1:1"])
+            .args(["serve", "--grpc-endpoint", "http://127.0.0.1:1"])
             .args(extra)
             .env("DYN_RUNTIME_NUM_WORKER_THREADS", "0")
             .output()
@@ -152,6 +182,7 @@ fn a_nonzero_node_rank_stands_by() {
     let mut child = Sidecar(
         sidecar()
             .args([
+                "serve",
                 "--grpc-endpoint",
                 &format!("http://{peer_address}"),
                 "--model-path",
@@ -290,12 +321,74 @@ fn a_nonzero_node_rank_of_the_session_adapter_stands_by() {
     }
 }
 
+/// A start with no subcommand is `serve`, for one release. The sidecar logs
+/// the deprecation, then does what `serve` does: here, it stands by on a rank
+/// that is not 0.
+#[test]
+fn a_start_with_no_subcommand_runs_serve_and_logs_the_deprecation() {
+    let logs = tempfile::NamedTempFile::new().expect("log file");
+    let mut child = Sidecar(
+        sidecar()
+            .args([
+                "--grpc-endpoint",
+                "http://127.0.0.1:1",
+                "--model-path",
+                "model-source",
+                "--node-rank",
+                "1",
+            ])
+            .env("DYN_SYSTEM_HOST", "127.0.0.1")
+            .env("DYN_SYSTEM_PORT", "0")
+            .env("DYN_LOG", "info")
+            .env("DYN_LOGGING_CONSOLE_FORMAT", "jsonl")
+            .stderr(logs.reopen().expect("reopen the log file"))
+            .spawn()
+            .expect("start the sidecar"),
+    );
+    let event = wait_for_log(&mut child, logs.path(), NO_SUBCOMMAND_DEPRECATION);
+    assert_eq!(event["level"], "WARN", "{event}");
+    wait_for_log(
+        &mut child,
+        logs.path(),
+        "Sidecar standing by; only rank 0 serves",
+    );
+}
+
+/// The environment of `serve` does not apply to a draft mode. A draft prefill
+/// server is one Pod with no rank: an empty `DYNAMO_RANK` there is no error,
+/// and the start goes on to the runtime configuration.
+#[test]
+fn draft_prefill_does_not_read_the_rank() {
+    let output = sidecar()
+        .args([
+            "draft-prefill",
+            "--served-model-name",
+            "target-draft",
+            "--server-url",
+            "http://127.0.0.1:1",
+            "--kv-events-endpoint",
+            "tcp://127.0.0.1:1",
+        ])
+        .env("DYNAMO_RANK", "")
+        .env("DYN_RUNTIME_NUM_WORKER_THREADS", "0")
+        .output()
+        .expect("run the sidecar");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("--node-rank"), "{stderr}");
+    assert!(
+        stderr.contains("num_worker_threads: Validation error"),
+        "{stderr}"
+    );
+}
+
 /// Kubernetes resolves a rank bound to a missing Pod label to an empty value.
 /// That must fail at startup, not serve as a second rank 0.
 #[test]
 fn an_empty_node_rank_fails() {
     let output = sidecar()
         .args([
+            "serve",
             "--grpc-endpoint",
             "http://127.0.0.1:1",
             "--model-path",

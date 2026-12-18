@@ -3,8 +3,11 @@
 
 //! Command-line arguments for the LPX sidecar.
 
+use std::ffi::OsString;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
+use clap::{CommandFactory as _, FromArgMatches as _, Parser as _};
 use dynamo_backend_common::{CommonArgs, WorkerConfig};
 use dynamo_lpx::{DraftPrefillOptions, DraftSessionOptions, LpxEngineOptions};
 use dynamo_sidecar_common::SidecarArgs;
@@ -13,15 +16,146 @@ use dynamo_sidecar_common::SidecarArgs;
 /// servers. It is not an argument, so that the key shows in no command line.
 const DRAFT_PREFILL_API_KEY_ENV: &str = "LPU_RIFT_API_KEY";
 
+/// The name of the executable.
+const EXECUTABLE: &str = "dynamo-lpx-sidecar";
+/// The name of the subcommand that a start with no subcommand runs.
+const SERVE: &str = "serve";
+
+/// The deprecation of a start with no subcommand: the line of the help text
+/// and of the log.
+pub const NO_SUBCOMMAND_DEPRECATION: &str = "A start with no subcommand is deprecated. It \
+    runs `serve`. The next release removes it: use `dynamo-lpx-sidecar serve`.";
+
+/// The command line of the sidecar: its command, and how the command line
+/// selects it.
+#[derive(Clone, Debug)]
+pub struct Cli {
+    pub command: Command,
+    pub selection: Selection,
+}
+
+impl Cli {
+    /// Parses the command line. `argv` starts with the name of the
+    /// executable.
+    ///
+    /// One parser has a subcommand for each mode. A command line with no
+    /// subcommand is deprecated and stays for one release: the parser then
+    /// reads each argument as an argument of `serve`.
+    pub fn try_parse_from<I, T>(argv: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString> + Clone,
+    {
+        let line = CommandLine::try_parse_from(argv)?;
+        if let Some(command) = line.command {
+            return Ok(Self {
+                command,
+                selection: Selection::Subcommand,
+            });
+        }
+        // The first argument is `serve`, thus the parser gives that
+        // subcommand or an error.
+        let serve = [EXECUTABLE, SERVE]
+            .map(OsString::from)
+            .into_iter()
+            .chain(line.serve_arguments);
+        let mut parser = CommandLine::command();
+        let mut matches = parser.try_get_matches_from_mut(serve)?;
+        let command = Command::from_arg_matches_mut(&mut matches)
+            .map_err(|error| error.format(&mut parser))?;
+        Ok(Self {
+            command,
+            selection: Selection::NoSubcommand,
+        })
+    }
+}
+
+/// The parser of the command line.
 #[derive(clap::Parser, Clone, Debug)]
 #[command(
-    name = "dynamo-lpx-sidecar",
-    about = "Run a Dynamo worker against an LPX engine's OpenEngine gRPC server",
-    after_help = "The first argument `draft-session` or `draft-prefill` selects a different \
-                  mode. See `dynamo-lpx-sidecar draft-session --help` and \
-                  `dynamo-lpx-sidecar draft-prefill --help`."
+    name = EXECUTABLE,
+    about = "Run a Dynamo sidecar for an LPX engine",
+    after_help = NO_SUBCOMMAND_DEPRECATION
 )]
-pub struct Args {
+struct CommandLine {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// Deprecated. The arguments of a start with no subcommand: the
+    /// arguments of `serve`. The parser takes them without a check, and
+    /// [`Cli::try_parse_from`] parses them again as `serve`.
+    #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    serve_arguments: Vec<OsString>,
+}
+
+/// How the command line selects its command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selection {
+    /// The command line has the subcommand.
+    Subcommand,
+    /// The command line has no subcommand, thus the command is `serve`.
+    /// Deprecated.
+    NoSubcommand,
+}
+
+/// The modes of the sidecar. The text of each mode is its help text.
+#[derive(clap::Subcommand, Clone, Debug)]
+pub enum Command {
+    /// Run a Dynamo worker against an LPX engine's OpenEngine gRPC server
+    #[command(name = SERVE)]
+    Serve(ServeArgs),
+
+    /// Run the session adapter of a draft decoder for disaggregated
+    /// speculative decoding
+    ///
+    /// The adapter uses no OpenEngine server. It registers as a decode worker
+    /// of the draft model, thus `--disaggregation-mode` has no effect.
+    ///
+    /// The adapter runs in each Pod of the draft decoder, with the same
+    /// arguments. Only the adapter of rank 0 registers and serves sessions.
+    /// Its draft decoder is in its Pod.
+    ///
+    /// The session descriptor has the prompt digest as `prompt_sha256_v2`.
+    /// Each target decoder that works with this adapter must have
+    /// `LPU_FAST_PREPARED_DIGEST=1` in its environment. Without it, the
+    /// target decoder refuses each session.
+    ///
+    /// The adapter has no list of draft prefill servers. Each request names
+    /// the server that the frontend selected for the session. When the
+    /// session ends, the adapter releases the mirror of its prompt at that
+    /// server. The API key of the servers comes from the environment.
+    DraftSession(DraftSessionArgs),
+
+    /// Register a draft prefill server as a prefill worker of the draft model
+    ///
+    /// The mode uses no OpenEngine server. It registers a prefill worker of
+    /// the draft model, thus `--disaggregation-mode` has no effect. The
+    /// worker serves no request.
+    ///
+    /// The sidecar runs in the Pod of its draft prefill server.
+    DraftPrefill(DraftPrefillArgs),
+}
+
+impl Command {
+    /// The rank of a Pod that stands by: a `--node-rank` that is not 0.
+    ///
+    /// The caller decides this before it checks any other argument, so a
+    /// standby never depends on the serving configuration. `draft-prefill`
+    /// has no rank: each draft prefill server is one Pod.
+    pub fn standby_rank(&self) -> Option<NonZeroU32> {
+        let node_rank = match self {
+            Self::Serve(args) => args.node_rank,
+            Self::DraftSession(args) => args.node_rank,
+            Self::DraftPrefill(_) => return None,
+        };
+        NonZeroU32::new(node_rank)
+    }
+}
+
+/// Arguments of `serve`: a Dynamo worker for the OpenEngine gRPC server of
+/// one LPX engine.
+#[derive(clap::Args, Clone, Debug)]
+pub struct ServeArgs {
     #[command(flatten)]
     pub sidecar: SidecarArgs,
 
@@ -48,7 +182,7 @@ pub struct Args {
     pub node_rank: u32,
 }
 
-impl Args {
+impl ServeArgs {
     /// The engine options these arguments describe. `--node-rank` is the
     /// sidecar's, not the engine's.
     pub fn engine_options(self) -> LpxEngineOptions {
@@ -69,37 +203,12 @@ impl Args {
     }
 }
 
-/// Arguments of the `draft-session` mode: the session adapter of a draft
-/// decoder in disaggregated speculative decoding.
-///
-/// The adapter uses no OpenEngine server. It registers as a decode worker of
-/// the draft model, thus `--disaggregation-mode` has no effect.
-///
-/// The adapter runs in each Pod of the draft decoder, with the same
-/// arguments. Only the adapter of rank 0 registers and serves sessions. Its
-/// draft decoder is in its Pod.
-///
-/// The session descriptor has the prompt digest as `prompt_sha256_v2`. Each
-/// target decoder that works with this adapter must have
-/// `LPU_FAST_PREPARED_DIGEST=1` in its environment. Without it, the target
-/// decoder refuses each session.
-///
-/// The adapter has no list of draft prefill servers. Each request names the
-/// server that the frontend selected for the session. When the session ends,
-/// the adapter releases the mirror of its prompt at that server. The API key
-/// of the servers comes from the environment.
-#[derive(clap::Parser, Clone, Debug)]
-#[command(
-    name = "dynamo-lpx-sidecar draft-session",
-    bin_name = "dynamo-lpx-sidecar draft-session",
-    about = "Run the session adapter of a draft decoder for disaggregated speculative decoding"
-)]
-pub struct DraftSessionArgs {
-    #[command(flatten)]
-    pub common: CommonArgs,
-
-    /// The name of the draft model. The adapter registers as a decode worker
-    /// of this model.
+/// The model of a draft worker: the arguments that `draft-session` and
+/// `draft-prefill` share.
+#[derive(clap::Args, Clone, Debug)]
+pub struct DraftModelArgs {
+    /// The name of the draft model. `draft-session` registers a decode worker
+    /// of this model, and `draft-prefill` registers a prefill worker of it.
     #[arg(long, env = "DYN_SERVED_MODEL_NAME")]
     pub served_model_name: String,
 
@@ -107,6 +216,18 @@ pub struct DraftSessionArgs {
     /// template of the model card. Without it, the card has the name only.
     #[arg(long)]
     pub model_path: Option<String>,
+}
+
+/// Arguments of `draft-session`: the session adapter of a draft decoder in
+/// disaggregated speculative decoding. [`Command::DraftSession`] has the
+/// description of the mode.
+#[derive(clap::Args, Clone, Debug)]
+pub struct DraftSessionArgs {
+    #[command(flatten)]
+    pub common: CommonArgs,
+
+    #[command(flatten)]
+    pub model: DraftModelArgs,
 
     /// The address at which the adapter reaches the draft decoder. The draft
     /// decoder is in the Pod of the adapter, thus the default is the loopback
@@ -203,8 +324,8 @@ impl DraftSessionArgs {
     /// The adapter options these arguments describe.
     pub fn options(self) -> DraftSessionOptions {
         DraftSessionOptions {
-            served_model_name: self.served_model_name,
-            model_path: self.model_path,
+            served_model_name: self.model.served_model_name,
+            model_path: self.model.model_path,
             quasar_host: self.quasar_host,
             session_port: self.quasar_session_port,
             status_port: self.quasar_status_port,
@@ -225,33 +346,16 @@ impl DraftSessionArgs {
     }
 }
 
-/// Arguments of the `draft-prefill` mode: the registration of one draft
-/// prefill server in disaggregated speculative decoding.
-///
-/// The mode uses no OpenEngine server. It registers a prefill worker of the
-/// draft model, thus `--disaggregation-mode` has no effect. The worker
-/// serves no request.
-///
-/// The sidecar runs in the Pod of its draft prefill server.
-#[derive(clap::Parser, Clone, Debug)]
-#[command(
-    name = "dynamo-lpx-sidecar draft-prefill",
-    bin_name = "dynamo-lpx-sidecar draft-prefill",
-    about = "Register a draft prefill server as a prefill worker of the draft model"
-)]
+/// Arguments of `draft-prefill`: the registration of one draft prefill
+/// server in disaggregated speculative decoding. [`Command::DraftPrefill`]
+/// has the description of the mode.
+#[derive(clap::Args, Clone, Debug)]
 pub struct DraftPrefillArgs {
     #[command(flatten)]
     pub common: CommonArgs,
 
-    /// The name of the draft model. The server registers as a prefill worker
-    /// of this model.
-    #[arg(long, env = "DYN_SERVED_MODEL_NAME")]
-    pub served_model_name: String,
-
-    /// Hugging Face model ID or local path for the tokenizer and the chat
-    /// template of the model card. Without it, the card has the name only.
-    #[arg(long)]
-    pub model_path: Option<String>,
+    #[command(flatten)]
+    pub model: DraftModelArgs,
 
     /// The base URL of the server: scheme, address and port, no path, for
     /// example `http://$(POD_IP):18481`. The address is the address of the
@@ -285,8 +389,8 @@ impl DraftPrefillArgs {
     /// The registration options these arguments describe.
     pub fn options(self) -> DraftPrefillOptions {
         DraftPrefillOptions {
-            served_model_name: self.served_model_name,
-            model_path: self.model_path,
+            served_model_name: self.model.served_model_name,
+            model_path: self.model.model_path,
             server_url: self.server_url,
             kv_events_endpoint: self.kv_events_endpoint,
             kv_events_topic: self.kv_events_topic,
@@ -301,48 +405,93 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    use clap::Parser;
-
     use super::*;
+
+    /// Parses the arguments that follow the name of the executable.
+    fn parse<'a>(arguments: impl IntoIterator<Item = &'a str>) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("sidecar").chain(arguments))
+    }
+
+    /// The text of the error that the parser gives for the arguments.
+    fn refusal<'a>(arguments: impl IntoIterator<Item = &'a str>) -> String {
+        parse(arguments).unwrap_err().to_string()
+    }
+
+    /// The command of a command line that has its subcommand.
+    fn subcommand<'a>(arguments: impl IntoIterator<Item = &'a str>) -> Command {
+        let cli = parse(arguments).unwrap();
+        assert_eq!(cli.selection, Selection::Subcommand);
+        cli.command
+    }
+
+    fn serve<'a>(arguments: impl IntoIterator<Item = &'a str>) -> ServeArgs {
+        match subcommand(std::iter::once("serve").chain(arguments)) {
+            Command::Serve(args) => args,
+            command => panic!("`serve` gave {command:?}"),
+        }
+    }
+
+    fn draft_session<'a>(arguments: impl IntoIterator<Item = &'a str>) -> DraftSessionArgs {
+        match subcommand(std::iter::once("draft-session").chain(arguments)) {
+            Command::DraftSession(args) => args,
+            command => panic!("`draft-session` gave {command:?}"),
+        }
+    }
+
+    fn draft_prefill<'a>(arguments: impl IntoIterator<Item = &'a str>) -> DraftPrefillArgs {
+        match subcommand(std::iter::once("draft-prefill").chain(arguments)) {
+            Command::DraftPrefill(args) => args,
+            command => panic!("`draft-prefill` gave {command:?}"),
+        }
+    }
+
+    const SERVE_ARGUMENTS: [&str; 4] = [
+        "--grpc-endpoint",
+        "worker.example:50051",
+        "--model-path",
+        "model-source",
+    ];
+    const DRAFT_SESSION: [&str; 12] = [
+        "--served-model-name",
+        "target-draft",
+        "--namespace",
+        "test-namespace",
+        "--quasar-session-port",
+        "49121",
+        "--sessions",
+        "24",
+        "--pairing",
+        "group-0",
+        "--pod-address",
+        "adapter.example",
+    ];
+    const DRAFT_PREFILL: [&str; 6] = [
+        "--served-model-name",
+        "target-draft",
+        "--server-url",
+        "http://192.0.2.7:18481",
+        "--kv-events-endpoint",
+        "tcp://127.0.0.1:5557",
+    ];
 
     #[test]
     fn draft_session_mode_needs_no_engine_endpoint_and_no_model_path() {
-        let arguments = [
-            "sidecar",
-            "--served-model-name",
-            "target-draft",
-            "--namespace",
-            "test-namespace",
-            "--quasar-session-port",
-            "49121",
-            "--sessions",
-            "24",
-            "--pairing",
-            "group-0",
-            "--pod-address",
-            "adapter.example",
-        ];
-        let options = DraftSessionArgs::try_parse_from(arguments.into_iter().chain([
+        let arguments = DRAFT_SESSION.into_iter();
+        let options = draft_session(arguments.clone().chain([
             "--draft-cache-salt",
             "--session-release-timeout-secs",
             "700",
         ]))
-        .unwrap()
         .options();
         assert!(options.cache_salt);
         assert_eq!(options.release_timeout, Duration::from_secs(700));
 
-        let options = DraftSessionArgs::try_parse_from(
-            arguments.into_iter().chain(["--session-requests", "36"]),
-        )
-        .unwrap()
-        .options();
+        let options =
+            draft_session(arguments.clone().chain(["--session-requests", "36"])).options();
         assert_eq!(options.sessions, 24);
         assert_eq!(options.session_requests, 36);
 
-        let options = DraftSessionArgs::try_parse_from(arguments)
-            .unwrap()
-            .options();
+        let options = draft_session(arguments).options();
         assert!(!options.cache_salt);
         assert_eq!(options.release_timeout, Duration::from_secs(660));
         assert_eq!(options.served_model_name, "target-draft");
@@ -362,17 +511,7 @@ mod tests {
 
     #[test]
     fn draft_prefill_mode_needs_no_engine_endpoint_and_no_model_path() {
-        let options = DraftPrefillArgs::try_parse_from([
-            "sidecar",
-            "--served-model-name",
-            "target-draft",
-            "--server-url",
-            "http://192.0.2.7:18481",
-            "--kv-events-endpoint",
-            "tcp://127.0.0.1:5557",
-        ])
-        .unwrap()
-        .options();
+        let options = draft_prefill(DRAFT_PREFILL).options();
         assert_eq!(options.served_model_name, "target-draft");
         assert_eq!(options.model_path, None);
         assert_eq!(options.server_url, "http://192.0.2.7:18481");
@@ -381,10 +520,111 @@ mod tests {
         assert_eq!(options.kv_cache_block_size, 32);
     }
 
+    /// The two draft modes take the model from the same arguments.
+    #[test]
+    fn draft_modes_share_the_model_arguments() {
+        let model = ["--model-path", "draft-source"];
+        let session = draft_session(DRAFT_SESSION.into_iter().chain(model));
+        let prefill = draft_prefill(DRAFT_PREFILL.into_iter().chain(model));
+        for model in [session.model, prefill.model] {
+            assert_eq!(model.served_model_name, "target-draft");
+            assert_eq!(model.model_path.as_deref(), Some("draft-source"));
+        }
+    }
+
+    /// A command line with no subcommand is `serve`, with the same arguments.
+    /// The parser reports the form, so that the sidecar can log its
+    /// deprecation.
+    #[test]
+    fn start_with_no_subcommand_is_serve() {
+        let arguments = SERVE_ARGUMENTS.into_iter().chain([
+            "--served-model-name",
+            "serve",
+            "--namespace",
+            "ns",
+        ]);
+        let cli = parse(arguments.clone()).unwrap();
+        assert_eq!(cli.selection, Selection::NoSubcommand);
+        let Command::Serve(implied) = cli.command else {
+            panic!("no subcommand gave {:?}", cli.command);
+        };
+        assert_eq!(format!("{implied:?}"), format!("{:?}", serve(arguments)));
+        assert_eq!(implied.model_path, "model-source");
+        // The name of a subcommand as the value of an argument is a value.
+        assert_eq!(implied.served_model_name.as_deref(), Some("serve"));
+
+        // The help text of the top level has the deprecation and no argument
+        // of `serve`.
+        let help = CommandLine::command().render_long_help().to_string();
+        assert!(help.contains(NO_SUBCOMMAND_DEPRECATION), "{help}");
+        assert!(
+            help.contains("Usage: dynamo-lpx-sidecar [COMMAND]"),
+            "{help}"
+        );
+        assert!(!help.contains("--model-path"), "{help}");
+
+        // With no subcommand, the required arguments of `serve` are required.
+        // The error shows the form with the subcommand.
+        let missing = refusal(["--model-path", "model-source"]);
+        assert!(missing.contains("--grpc-endpoint"), "{missing}");
+        assert!(missing.contains("dynamo-lpx-sidecar serve"), "{missing}");
+        // An argument of `serve` before a subcommand is the form with no
+        // subcommand, and `serve` has no such argument.
+        let mixed = SERVE_ARGUMENTS
+            .into_iter()
+            .chain(["draft-prefill"])
+            .chain(DRAFT_PREFILL);
+        assert!(refusal(mixed).contains("draft-prefill"));
+        // A name that is not a subcommand is an error.
+        let unknown = refusal(["draft-decoder"].into_iter().chain(SERVE_ARGUMENTS));
+        assert!(unknown.contains("draft-decoder"), "{unknown}");
+    }
+
+    /// `--node-rank` selects the standby before the serving arguments are
+    /// checked: a standby starts with arguments that rank 0 refuses.
+    #[test]
+    fn node_rank_selects_the_standby_before_the_serving_arguments_are_checked() {
+        let refused = SERVE_ARGUMENTS
+            .into_iter()
+            .chain(["--disaggregation-mode", "prefill"]);
+        let rank_0 = serve(refused.clone());
+        assert_eq!(Command::Serve(rank_0.clone()).standby_rank(), None);
+        assert!(rank_0.engine_options().validate().is_err());
+
+        let rank_1 = serve(refused.clone().chain(["--node-rank", "1"]));
+        assert_eq!(
+            Command::Serve(rank_1).standby_rank(),
+            NonZeroU32::new(1),
+            "the standby does not depend on the serving arguments"
+        );
+        // The form with no subcommand has the same rule.
+        let implied = parse(refused.chain(["--node-rank", "3"])).unwrap();
+        assert_eq!(implied.command.standby_rank(), NonZeroU32::new(3));
+
+        let adapter = DRAFT_SESSION.into_iter();
+        let rank_2 = draft_session(adapter.clone().chain(["--node-rank", "2"]));
+        assert_eq!(
+            Command::DraftSession(rank_2).standby_rank(),
+            NonZeroU32::new(2)
+        );
+        let rank_0 = draft_session(adapter);
+        assert_eq!(Command::DraftSession(rank_0).standby_rank(), None);
+        // A draft prefill server is one Pod: it has no rank.
+        let prefill = draft_prefill(DRAFT_PREFILL);
+        assert_eq!(Command::DraftPrefill(prefill).standby_rank(), None);
+        assert!(
+            parse(
+                ["draft-prefill", "--node-rank", "1"]
+                    .into_iter()
+                    .chain(DRAFT_PREFILL)
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn engine_options_carry_every_argument() {
-        let options = Args::try_parse_from([
-            "sidecar",
+        let options = serve([
             "--grpc-endpoint",
             "worker.example:50051",
             "--grpc-connections",
@@ -423,7 +663,6 @@ mod tests {
             "--route-to-encoder",
             "--enable-rl",
         ])
-        .unwrap()
         .engine_options();
 
         assert_eq!(options.endpoint.as_str(), "http://worker.example:50051");
@@ -460,15 +699,7 @@ mod tests {
 
     #[test]
     fn structural_tags_are_off_when_the_flag_is_absent() {
-        let options = Args::try_parse_from([
-            "sidecar",
-            "--grpc-endpoint",
-            "worker.example:50051",
-            "--model-path",
-            "model-source",
-        ])
-        .unwrap()
-        .engine_options();
+        let options = serve(SERVE_ARGUMENTS).engine_options();
         assert!(options.worker.structural_tag.is_none());
     }
 }
