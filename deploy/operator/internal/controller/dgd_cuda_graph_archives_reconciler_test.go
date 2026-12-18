@@ -76,6 +76,42 @@ func listCaptureJobs(t *testing.T, kubeClient client.Client) []batchv1.Job {
 	return jobs.Items
 }
 
+func TestCUDAGraphArchiveCaptureJobsKeepNixlRoles(t *testing.T) {
+	reconciler, kubeClient := newTestCUDAGraphArchivesReconciler(t)
+	dgd := archivedVLLMGraph()
+
+	t.Log("Share a single archive claim between a prefill producer and a decode consumer")
+	prefill := dgd.Spec.Components[0].DeepCopy()
+	prefill.ComponentName = "prefill"
+	prefill.ComponentType = v1beta1.ComponentTypePrefill
+	dgd.Spec.Components = append(dgd.Spec.Components, *prefill)
+	transfers := map[string]string{
+		"prefill": `{"kv_connector":"NixlConnector","kv_role":"kv_producer"}`,
+		"decode":  `{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}`,
+	}
+	for i := range dgd.Spec.Components {
+		component := &dgd.Spec.Components[i]
+		engine := &component.PodTemplate.Spec.Containers[0]
+		engine.Args = append(engine.Args, "--disaggregation-mode", component.ComponentName,
+			"--kv-transfer-config", transfers[component.ComponentName])
+	}
+
+	t.Log("Each capture Job must start with its own worker's transfer configuration")
+	require.NoError(t, reconciler.Reconcile(t.Context(), dgd))
+	jobs := listCaptureJobs(t, kubeClient)
+	require.Len(t, jobs, 2)
+	for _, job := range jobs {
+		name := job.Labels[commonconsts.KubeLabelDynamoComponent]
+		require.Contains(t, transfers, name)
+		require.Len(t, job.Spec.Template.Spec.Containers, 1)
+		args := strings.Join(job.Spec.Template.Spec.Containers[0].Args, " ")
+		require.Contains(t, args, "--disaggregation-mode "+name)
+		require.Contains(t, args, "--kv-transfer-config "+transfers[name])
+		delete(transfers, name)
+	}
+	require.Empty(t, transfers)
+}
+
 func TestCUDAGraphArchiveCaptureJobRunsTheWorkerEngineInSaveMode(t *testing.T) {
 	reconciler, kubeClient := newTestCUDAGraphArchivesReconciler(t)
 	dgd := archivedVLLMGraph()
