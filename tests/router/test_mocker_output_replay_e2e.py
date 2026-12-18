@@ -173,7 +173,7 @@ async def _run_multi_turn_replay(
     )
 
 
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(120, func_only=True)
 @pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
 def test_mocker_output_replay_generate_from_request_multi_turn(
     request,

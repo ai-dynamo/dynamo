@@ -1181,7 +1181,7 @@ def test_the_former_waiting_limit_name_configures_the_waiting_limit(
 ######################### DP RANKS #########################
 
 
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(120, func_only=True)
 def test_ranks_admit_and_queue_independently_and_share_the_aggregate(
     request,
     predownload_tokenizers,
@@ -1287,7 +1287,7 @@ def test_ranks_admit_and_queue_independently_and_share_the_aggregate(
         _run(dynamo_dynamic_ports.frontend_port, deployment, scenario, dp_size=2)
 
 
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(120, func_only=True)
 def test_a_full_rank_refuses_for_itself_and_its_idle_sibling_is_admitted_at_once(
     request,
     predownload_tokenizers,
@@ -1401,7 +1401,7 @@ async def _scraped_worker_ids(
     }
 
 
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(120, func_only=True)
 def test_workers_in_one_process_admit_through_their_own_gates(
     request,
     predownload_tokenizers,
