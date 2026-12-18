@@ -20,7 +20,7 @@ from dynamo.sglang.health_check import (
     SglangHealthCheckPayload,
     VideoGenerationHealthCheckPayload,
 )
-from dynamo.sglang.init_llm import _run_custom_warmups
+from dynamo.sglang.init_llm import _gpu_metrics_endpoints, _run_custom_warmups
 from dynamo.sglang.publisher import (
     finish_worker_teardown,
     handle_non_leader_node,
@@ -81,7 +81,13 @@ async def init_llm_diffusion(
     assert publisher is not None, "setup_sgl_metrics returned None on chat path"
 
     if server_args.node_rank >= 1:
-        await handle_non_leader_node(runtime, engine, publisher, metrics_task)
+        await handle_non_leader_node(
+            runtime,
+            engine,
+            publisher,
+            metrics_task,
+            diagnostics=lambda: _gpu_metrics_endpoints(runtime, config),
+        )
         return
 
     ready_event = asyncio.Event()
@@ -102,6 +108,7 @@ async def init_llm_diffusion(
     body_failed = True
     try:
         await asyncio.gather(
+            *_gpu_metrics_endpoints(runtime, config),
             generate_endpoint.serve_endpoint(
                 handler.generate,
                 graceful_shutdown=True,

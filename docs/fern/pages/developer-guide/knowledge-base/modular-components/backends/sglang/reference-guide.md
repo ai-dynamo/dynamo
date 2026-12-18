@@ -43,6 +43,7 @@ These arguments are added by Dynamo on top of SGLang's native arguments. For the
 | `--custom-jinja-template` | `DYN_CUSTOM_JINJA_TEMPLATE` | `None` | Custom chat template path (incompatible with `--use-sglang-tokenizer`) |
 | `--embedding-worker` | `DYN_SGL_EMBEDDING_WORKER` | `false` | Run as embedding worker (also sets SGLang's `--is-embedding`) |
 | `--enable-multimodal` | `DYN_SGL_ENABLE_MULTIMODAL` | `false` | Allow [multimodal](../multimodal.mdx) inputs on this worker |
+| `--enable-worker-gpu-metrics` | `DYN_SGL_ENABLE_WORKER_GPU_METRICS` | `false` | Enable [on-demand GPU utilization](#on-demand-gpu-utilization) for SGLang LLM workers |
 | `--dedicated-mm-encoder` | `DYN_SGL_DEDICATED_MM_ENCODER` | `false` | Select the internal encode-worker topology for multimodal PD/P/D workers |
 | `--frontend-decoding` | `DYN_SGL_FRONTEND_DECODING` | `false` | Decode images and supported videos in the Rust frontend and transfer pixels through NIXL. Use it on aggregated/native workers or the frontend-facing encode worker, not internal multimodal workers. |
 | `--image-diffusion-worker` | `DYN_SGL_IMAGE_DIFFUSION_WORKER` | `false` | Run as [image diffusion](../../../../../use-cases/diffusion/workflows/text-to-image.md#sglang) worker |
@@ -145,6 +146,50 @@ walkthrough, see [Metrics and Dashboards](../../../../../cli/operations/observab
 When configured with `--kv-events-config`, workers publish KV cache events (block creation/deletion) for the [KV-aware router](../../router/overview.md). Events are published via ZMQ from SGLang's scheduler and relayed through Dynamo's event plane.
 
 For DP attention mode (`--enable-dp-attention`), the publisher handles multiple DP ranks per node, each with its own KV event stream.
+
+### On-demand GPU utilization
+
+To inspect GPU activity for one model, enable the diagnostic on each SGLang LLM worker
+and load the [Python route extension](../../frontend/python-route-extensions.md) on the HTTP frontend.
+The worker needs the NVIDIA driver and the `nvidia-ml-py` package. Both the worker
+endpoint and the HTTP route are disabled by default. Restrict access to trusted
+callers because the response includes worker instance IDs and GPU UUIDs.
+
+```bash
+# Run the worker and frontend in separate terminals with the same discovery settings.
+python -m dynamo.sglang --model-path Qwen/Qwen3-0.6B --enable-worker-gpu-metrics
+python -m dynamo.frontend --frontend-route-extension dynamo.sglang.gpu_metrics_route:routes
+
+curl -G http://localhost:8000/metrics/workers --data-urlencode 'model=Qwen/Qwen3-0.6B'
+```
+
+Use the served name or an alias. If the frontend sees the model in several
+namespaces, add `--data-urlencode 'namespace=my-deployment'`. The route returns
+400 for a missing or ambiguous selection, 404 for an unknown model or deployment,
+and 503 if no enabled worker responds.
+
+Each node reads GPU utilization from the NVIDIA Management Library (NVML) on
+demand. A request can share a read that started before it arrived. Each request
+waits up to one second for the read. If it times out, the node reports
+`gpu_read_timeout` with no samples and the read continues for other callers.
+
+`workers` is keyed by diagnostic instance ID. Each device reports its
+CUDA ordinal, physical UUID, `value` in percent and `sampled_at_unix_seconds`.
+GPU utilization measures activity across the entire device, including other
+processes. It does not measure KV cache occupancy or per-request usage.
+
+`gpu_utilization.roles` reports the mean for each of `aggregated`, `prefill` and
+`decode` present in the response. Each physical GPU counts once using its newest
+valid sample. The oldest and newest sample timestamps bound the source time
+range of the mean. Devices shared across roles and conflicting values at the
+same latest timestamp are excluded from the means. Missing samples, future
+timestamps and samples older than five seconds yield a null value. A role with
+no usable samples has a null mean.
+
+Check `complete` and `errors` even on HTTP 200. Missing ranks in a reported
+multi-node group, failed reads, shared devices, conflicting values and RPC
+failures make the result partial. Coverage is limited to discovered, opted-in
+workers. The route cannot detect workers that never registered a diagnostic endpoint.
 
 ## Engine Routes
 

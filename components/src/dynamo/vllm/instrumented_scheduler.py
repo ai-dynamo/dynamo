@@ -89,7 +89,6 @@ Inject via:
 
 from __future__ import annotations
 
-import ctypes
 import enum
 import hashlib
 import inspect
@@ -146,6 +145,7 @@ except ImportError:
     FullAttentionSpec = SlidingWindowSpec = None
 from vllm.v1.request import Request, RequestStatus
 
+from dynamo.common.cuda_device import cuda_device_uuid as _bench_cuda_device_uuid
 from dynamo.common.forward_pass_metrics import (
     ForwardPassMetrics,
     QueuedRequestMetrics,
@@ -835,27 +835,6 @@ def _bench_power_device_ids(parallel_config: Any, visible: str | None) -> list[i
     if any(device not in visible_ids for device in physical):
         raise _BenchPowerUnavailable("gpu_mapping_unavailable")
     return [visible_ids.index(device) for device in physical]
-
-
-def _bench_cuda_device_uuid(ordinal: int) -> str:
-    """NVML-format UUID of CUDA device ``ordinal`` in this process.
-
-    Reads the driver API directly: ``cuInit`` and ``cuDeviceGetUuid`` create
-    no CUDA context and allocate no device memory.
-    """
-    cuda = ctypes.CDLL("libcuda.so.1")
-    device = ctypes.c_int()
-    raw = (ctypes.c_ubyte * 16)()
-    for call, args in (
-        ("cuInit", (0,)),
-        ("cuDeviceGet", (ctypes.byref(device), int(ordinal))),
-        ("cuDeviceGetUuid_v2", (raw, device)),
-    ):
-        status = getattr(cuda, call)(*args)
-        if status != 0:
-            raise RuntimeError(f"{call} returned CUDA error {status}")
-    value = bytes(raw).hex()
-    return f"GPU-{value[:8]}-{value[8:12]}-{value[12:16]}-{value[16:20]}-{value[20:]}"
 
 
 def _bench_open_power_gpus(ordinals: Sequence[int]) -> list[tuple[str, Any]]:
