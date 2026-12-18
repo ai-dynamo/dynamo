@@ -289,7 +289,9 @@ def convert_tools(
     return sglang_tools
 
 
-def _materialize_messages(messages: list[Any]) -> list[dict[str, Any]]:
+def _materialize_messages(
+    messages: list[Any], *, normalize_tool_arguments: bool = True
+) -> list[dict[str, Any]]:
     """Convert message objects to plain dicts for apply_chat_template.
 
     Returns deep-copied dicts so subsequent in-place normalization (e.g.
@@ -305,7 +307,8 @@ def _materialize_messages(messages: list[Any]) -> list[dict[str, Any]]:
             normalized.append(copy.deepcopy(msg))
         else:
             normalized.append(copy.deepcopy(dict(msg)))
-    _normalize_assistant_tool_call_arguments(normalized)
+    if normalize_tool_arguments:
+        _normalize_assistant_tool_call_arguments(normalized)
     return normalized
 
 
@@ -910,7 +913,9 @@ def preprocess_chat_request(
         if positional_tool_history is not None
         else request.get("messages", [])
     )
-    messages = _materialize_messages(history)
+    messages = _materialize_messages(
+        history, normalize_tool_arguments=not kimi_k3_bridge
+    )
     # Phases use assistant ordinals because materialization may split media.
     recipients = responses_history_recipients(request.get("responses_history_phases"))
     for index, message in enumerate(

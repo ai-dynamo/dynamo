@@ -117,6 +117,43 @@ pub(super) fn escape_tool_output_nuls(messages: &mut serde_json::Value) -> Resul
     Ok(changed)
 }
 
+/// Object-only renderers (`glm47` or `tool_call_arguments_format: json_object`)
+/// cannot render non-object arguments. Reject them before the renderer's
+/// normalization substitutes `{}` for arrays or scalars.
+pub(crate) fn validate_object_only_tool_call_arguments(
+    messages_json: &serde_json::Value,
+) -> Result<()> {
+    let Some(messages) = messages_json.as_array() else {
+        return Ok(());
+    };
+    for message in messages {
+        let Some(tool_calls) = message.get("tool_calls").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for tc in tool_calls {
+            let Some(args_str) = tc.pointer("/function/arguments").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if args_str.trim().is_empty() {
+                continue;
+            }
+            let parsed: serde_json::Value = serde_json::from_str(args_str).map_err(|error| {
+                anyhow::anyhow!(
+                    "tool_call arguments are not valid JSON (len={}): {error}",
+                    args_str.len()
+                )
+            })?;
+            if !parsed.is_object() {
+                anyhow::bail!(
+                    "tool_call arguments must be a JSON object string (len={})",
+                    args_str.len()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 impl MediaRequestExt for NvCreateChatCompletionRequest {
     fn media_io_kwargs(&self) -> Option<&serde_json::Value> {
         self.media_io_kwargs.as_ref()
@@ -403,6 +440,33 @@ mod tests {
                 let wire = serde_json::to_value(request).unwrap();
                 assert_eq!(wire["tools"][0]["function"]["defer_loading"], json!(true));
             }
+        }
+    }
+
+    #[test]
+    fn object_only_tool_call_arguments_reject_non_objects() {
+        let messages = |args: &str| {
+            serde_json::json!([{
+                "role": "assistant",
+                "tool_calls": [{"function": {"name": "f", "arguments": args}}]
+            }])
+        };
+
+        for args in [r#"{"a": 1}"#, "", "   \n"] {
+            super::validate_object_only_tool_call_arguments(&messages(args)).unwrap();
+        }
+        for args in [
+            "[1, 2, 3]",
+            "42",
+            r#""raw""#,
+            "true",
+            "null",
+            "not-valid-json{",
+        ] {
+            assert!(
+                super::validate_object_only_tool_call_arguments(&messages(args)).is_err(),
+                "expected rejection for {args:?}"
+            );
         }
     }
 
