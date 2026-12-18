@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Protocol
 
 from dynamo.planner.config.defaults import SubComponentType
+from dynamo.planner.core.types import PrefillKVAllocation, PrefillKVLayout
 from dynamo.planner.monitoring.worker_info import (
     WorkerInfo,
     build_worker_info_from_defaults,
@@ -113,6 +114,31 @@ def _parse_speculative_nextn(runtime_cfg: dict) -> Optional[int]:
     return nextn if nextn > 0 else None
 
 
+def _parse_prefill_kv_allocation(runtime_cfg: dict) -> Optional[PrefillKVLayout]:
+    data = runtime_cfg.get("runtime_data")
+    allocation = data.get("prefill_kv_allocation") if isinstance(data, dict) else None
+    if allocation == "unsupported":
+        return "unsupported"
+    if not isinstance(allocation, dict) or "max_admission_blocks" not in allocation:
+        return None
+    size = allocation.get("block_size")
+    cap = allocation["max_admission_blocks"]
+    if type(size) is not int or size < 1:
+        return None
+    if cap is not None and (type(cap) is not int or cap < 1):
+        return None
+    reserved = allocation.get("reserved_blocks", 0)
+    if type(reserved) is not int or reserved < 0:
+        return None
+    lookahead = allocation.get("lookahead_tokens", 0)
+    if type(lookahead) is not int or lookahead < 0:
+        return None
+    watermark = allocation.get("watermark", 0.0)
+    if type(watermark) not in (int, float) or not 0 <= watermark < 1:
+        return None
+    return PrefillKVAllocation(size, cap, reserved, lookahead, watermark)
+
+
 def worker_info_from_mdc(
     entry: MdcEntry,
     sub_component_type: SubComponentType,
@@ -132,6 +158,18 @@ def worker_info_from_mdc(
     runtime_cfg = card.get("runtime_config")
     if not isinstance(runtime_cfg, dict):
         runtime_cfg = {}
+
+    runtime_data = runtime_cfg.get("runtime_data")
+    sglang_data = (
+        runtime_data if backend == "sglang" and isinstance(runtime_data, dict) else {}
+    )
+    mixed_chunk = sglang_data.get("enable_mixed_chunk")
+    chunk_size = sglang_data.get("prefill_chunk_size")
+    if type(chunk_size) is not int or chunk_size < 0:
+        chunk_size = None
+    page_size = sglang_data.get("prefill_page_size")
+    if type(page_size) is not int or page_size <= 0:
+        page_size = None
 
     component_name = entry.component or defaults.component_name
     endpoint = entry.endpoint or defaults.endpoint
@@ -159,8 +197,14 @@ def worker_info_from_mdc(
         model_name=model_name,
         total_kv_blocks=runtime_cfg.get("total_kv_blocks"),
         kv_cache_block_size=card.get("kv_cache_block_size"),
+        prefill_kv_allocation=_parse_prefill_kv_allocation(runtime_cfg)
+        if backend == "vllm"
+        else None,
         max_num_seqs=runtime_cfg.get("max_num_seqs"),
         max_num_batched_tokens=runtime_cfg.get("max_num_batched_tokens"),
         context_length=context_length,
         speculative_nextn=_parse_speculative_nextn(runtime_cfg),
+        sglang_mixed_chunk=mixed_chunk if isinstance(mixed_chunk, bool) else None,
+        sglang_prefill_chunk_size=chunk_size,
+        sglang_prefill_page_size=page_size,
     )
