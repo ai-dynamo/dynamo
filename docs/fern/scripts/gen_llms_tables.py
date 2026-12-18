@@ -642,6 +642,8 @@ def render_compatibility(data: dict) -> str:
         ]
     )
     for rel in data["RELEASES"]:
+        if rel.get("partial"):
+            continue
         pins = rel.get("pins") or {}
         pin_rows.append(
             [
@@ -758,7 +760,8 @@ def newest_release_per_base(data: dict) -> dict[str, str]:
     """
     newest: dict[str, str] = {}
     for rel in data["RELEASES"]:
-        if rel.get("kind") not in SUPPORT_MATRIX_KINDS:
+        # A partial patch need not publish backend images under its tag.
+        if rel.get("kind") not in SUPPORT_MATRIX_KINDS or rel.get("partial"):
             continue
         bare = rel["version"].removeprefix("v")
         newest.setdefault(post_train_base(bare), bare)

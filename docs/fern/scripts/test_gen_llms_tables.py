@@ -173,6 +173,14 @@ class TestPostTrainInheritance:
         assert "0.8.1.post3" in table
         assert "0.8.1.post2" not in table
 
+    def test_partial_post_train_does_not_replace_its_runtime_base(self) -> None:
+        fixture = data([], ["2.0.0.post1", "2.0.0", "1.0.0.post1", "1.0.0"])
+        fixture["RELEASES"][0]["partial"] = True
+        assert gen.newest_release_per_base(fixture) == {
+            "2.0.0": "2.0.0",
+            "1.0.0": "1.0.0.post1",
+        }
+
     def test_a_base_without_post_trains_is_left_alone(self):
         table = gen.driver_floor_table(
             data(
@@ -189,6 +197,30 @@ class TestAgainstRealData:
         table = gen.driver_floor_table(real)
         assert table.startswith("| Driver |")
         assert "TensorRT-LLM" in table
+
+    def test_compatibility_table_excludes_partial_release_rows(self) -> None:
+        real = gen.parse_data_module(gen.DATA_TS)
+        table = gen.render_compatibility(real)
+        assert "| v1.7.1 | patch |" in table
+        for release in real["RELEASES"]:
+            if release.get("partial"):
+                assert f"| {release['version']} |" not in table
+
+    def test_frontend_only_post_release_precedes_its_base(self) -> None:
+        real = gen.parse_data_module(gen.DATA_TS)
+        versions = [r["version"] for r in real["RELEASES"]]
+        assert versions.index("v1.7.1.post1") < versions.index("v1.7.1")
+
+    def test_frontend_only_post_release_keeps_base_runtime_artifacts(self) -> None:
+        real = gen.parse_data_module(gen.DATA_TS)
+        releases = {r["version"]: r for r in real["RELEASES"]}
+        base = releases["v1.7.1"]
+        post = releases["v1.7.1.post1"]
+        assert post["partial"]
+        assert "enterprise" not in post
+        assert post["pins"] == base["pins"]
+        assert post["wheel"] == base["version"].removeprefix("v")
+        assert "1.7.1.post1" not in gen.driver_floor_table(real)
 
 
 class TestEnterpriseArtifacts:
