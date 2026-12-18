@@ -155,7 +155,8 @@ you'd rather avoid the dependency — you can run on TCP request plane + ZMQ
 event plane only. Add to both Frontend and worker:
 
 ```yaml
-mainContainer:
+# Under podTemplate.spec.containers:
+- name: main
   env:
     - name: DYN_EVENT_PLANE
       value: zmq
