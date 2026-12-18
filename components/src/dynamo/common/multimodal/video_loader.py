@@ -227,7 +227,7 @@ class VideoLoader:
         ):
             logger.warning(
                 "NVDEC samples H.264 and H.265 clips uniformly for the %s video "
-                "sampler; set DYN_DISABLE_NVDEC=1 to use the sampler for them too",
+                "sampler; other codecs use the sampler, as vllm serve does",
                 self._video_backend,
             )
         self._enable_frontend_decoding = enable_frontend_decoding
