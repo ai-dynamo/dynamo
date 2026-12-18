@@ -11,6 +11,7 @@ supplies the marker registrations.
 
 import json
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -192,6 +193,19 @@ class TestPostTrainInheritance:
 
 
 class TestAgainstRealData:
+    def test_main_sidecar_protocol_versions_match_workspace(self) -> None:
+        manifest = gen.SCRIPT_DIR.parents[2] / "Cargo.toml"
+        pins = tomllib.loads(manifest.read_text())["workspace"]["dependencies"]
+        page = (gen.REFERENCE_DIR / "compatibility.mdx").read_text()
+        row = next(
+            line
+            for line in page.splitlines()
+            if line.startswith("| main (ToT) | `vllm-proto`")
+        )
+        for crate in ("vllm-proto", "sglang-api-types", "openengine"):
+            version = pins[crate]["version"].removeprefix("=")
+            assert f"`{crate}` {version} " in row
+
     def test_renders_from_the_checked_in_module(self):
         real = gen.parse_data_module(gen.DATA_TS)
         table = gen.driver_floor_table(real)
@@ -279,6 +293,14 @@ class TestEnterpriseArtifacts:
         assert body.count("-enterprise") == len(artifacts) - excluded
         assert (f"dynamo-sidecar-enterprise:{tag}`" in body) == has_sidecar
         assert "{tag}" not in body
+
+    def test_v180_enterprise_images_and_chart(self) -> None:
+        data = gen.parse_data_module(gen.DATA_TS)
+        data["RELEASES"] = [r for r in data["RELEASES"] if r["version"] == "v1.8.0"]
+        body = gen.render_enterprise_artifacts(data)
+        assert body.count("-enterprise:1.8.0`") == 6
+        assert "dynamo-sidecar-enterprise:1.8.0`" in body
+        assert body.count("-enterprise-1.8.0.tgz`") == 1
 
     def test_json_gives_enterprise_dates_an_iso_twin(self):
         real = gen.parse_data_module(gen.DATA_TS)
