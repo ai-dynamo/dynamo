@@ -915,6 +915,10 @@ impl ModelWatcher {
                 };
             }
 
+            let serving_session_affinity = role_routing::serving_set_session_affinity(
+                &router_config,
+                card.effective_worker_type(),
+            );
             let preprocessed_routing = if needs_preprocessed_routing {
                 Some(
                     build_preprocessed_routing_with_session_affinity_mode(
@@ -928,8 +932,9 @@ impl ModelWatcher {
                         prefill_chooser.clone(),
                         encoder_chooser.clone(),
                         uses_multimodal_cache_routing(card),
-                        router_config.session_affinity_ttl_secs,
-                        router_config.session_affinity_mode,
+                        serving_session_affinity.map(|(ttl, _)| ttl),
+                        serving_session_affinity
+                            .map_or(router_config.session_affinity_mode, |(_, mode)| mode),
                     )
                     .await
                     .context("build_preprocessed_routing")?,
