@@ -9,10 +9,14 @@ to <think> blocks in the content field before chat template rendering.
 """
 
 import copy
+from unittest.mock import MagicMock
 
 import pytest
 
-from dynamo.common.utils.input_params import _inject_reasoning_content
+from dynamo.common.utils.input_params import (
+    InputParamManager,
+    _inject_reasoning_content,
+)
 
 # Total runtime ~0.04s — no need for parallel marker.
 pytestmark = [
@@ -183,15 +187,11 @@ class TestInputParamManagerReasoningInjection:
 
     def test_injects_when_template_ignores_reasoning(self):
         """Templates without reasoning_content get injection."""
-        from unittest.mock import MagicMock
-
         tokenizer = MagicMock()
         tokenizer.chat_template = (
             "{% for m in messages %}{{ m.role }}: {{ m.content }}{% endfor %}"
         )
         tokenizer.apply_chat_template = MagicMock(return_value="rendered")
-
-        from dynamo.common.utils.input_params import InputParamManager
 
         mgr = InputParamManager(tokenizer)
         request = {
@@ -213,8 +213,6 @@ class TestInputParamManagerReasoningInjection:
 
     def test_skips_injection_when_template_handles_reasoning(self):
         """Templates with reasoning_content are left alone."""
-        from unittest.mock import MagicMock
-
         tokenizer = MagicMock()
         tokenizer.chat_template = (
             "{% for m in messages %}"
@@ -222,8 +220,6 @@ class TestInputParamManagerReasoningInjection:
             "{{ m.role }}: {{ m.content }}{% endfor %}"
         )
         tokenizer.apply_chat_template = MagicMock(return_value="rendered")
-
-        from dynamo.common.utils.input_params import InputParamManager
 
         mgr = InputParamManager(tokenizer)
         request = {
@@ -242,3 +238,20 @@ class TestInputParamManagerReasoningInjection:
         called_messages = tokenizer.apply_chat_template.call_args[0][0]
         assert called_messages[0]["reasoning_content"] == "thinking..."
         assert called_messages[0]["content"] == "Hi."
+
+
+class TestInputParamManagerNullTemplateKwargs:
+    """A null chat_template_kwargs / chat_template_args means "not set"."""
+
+    @pytest.mark.parametrize("key", ["chat_template_kwargs", "chat_template_args"])
+    def test_null_template_kwargs_are_ignored(self, key):
+        tokenizer = MagicMock()
+        tokenizer.chat_template = ""
+        tokenizer.apply_chat_template = MagicMock(return_value="rendered")
+
+        mgr = InputParamManager(tokenizer)
+        request = {"messages": [{"role": "user", "content": "Hi"}], key: None}
+
+        assert mgr.get_input_param(request, use_tokenizer=True) == "rendered"
+        extra = tokenizer.apply_chat_template.call_args[1]
+        assert extra == {"tokenize": False, "add_generation_prompt": True}
