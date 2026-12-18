@@ -86,6 +86,7 @@
 
 # === agents  (@ai-dynamo/dynamo-agents-codeowners) ===
 /examples/agents/                                                                                       @ai-dynamo/dynamo-agents-codeowners
+/components/src/dynamo/cpu_scheduler/                                                                   @ai-dynamo/dynamo-agents-codeowners
 
 # === router  (@ai-dynamo/dynamo-router-codeowners) ===
 /lib/router/                                                                                            @ai-dynamo/dynamo-router-codeowners
