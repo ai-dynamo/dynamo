@@ -494,7 +494,8 @@ impl ModelRuntimeConfig {
 
     pub fn responses_emit_raw_reasoning(&self) -> bool {
         use crate::parser_family::{
-            GLM47_UNIFIED_FAMILY, KIMI_K3_UNIFIED_FAMILY, canonical_family,
+            DEEPSEEK_V4_UNIFIED_FAMILY, DEEPSEEK_V41_UNIFIED_FAMILY, GLM47_UNIFIED_FAMILY,
+            KIMI_K3_UNIFIED_FAMILY, canonical_family,
         };
 
         if let Some(enabled) = self.responses_raw_reasoning_override() {
@@ -508,7 +509,12 @@ impl ModelRuntimeConfig {
                 .as_deref()
                 .or(self.tool_call_parser.as_deref())
                 .and_then(canonical_family),
-            Some(KIMI_K3_UNIFIED_FAMILY | GLM47_UNIFIED_FAMILY)
+            Some(
+                KIMI_K3_UNIFIED_FAMILY
+                    | GLM47_UNIFIED_FAMILY
+                    | DEEPSEEK_V4_UNIFIED_FAMILY
+                    | DEEPSEEK_V41_UNIFIED_FAMILY
+            )
         )
     }
 
@@ -955,6 +961,25 @@ mod tests {
         assert!(!config.responses_emit_raw_reasoning());
         config.runtime_data.clear();
         assert!(config.responses_emit_raw_reasoning());
+
+        for parser in ["deepseek_v41", "deepseek_v4", "deepseek-v4"] {
+            let mut ds_config = ModelRuntimeConfig {
+                reasoning_parser: Some(parser.into()),
+                ..Default::default()
+            };
+            assert!(
+                ds_config.responses_emit_raw_reasoning(),
+                "expected {parser} to emit raw reasoning by default"
+            );
+            ds_config.runtime_data.insert(
+                RESPONSES_EMIT_RAW_REASONING_RUNTIME_KEY.into(),
+                serde_json::Value::Bool(false),
+            );
+            assert!(
+                !ds_config.responses_emit_raw_reasoning(),
+                "expected explicit override=false to disable raw reasoning for {parser}"
+            );
+        }
     }
 
     #[test]
