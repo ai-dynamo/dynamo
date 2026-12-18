@@ -537,19 +537,14 @@ pub fn create_stored_blocks(
     image_token_id: Option<u32>,
     video_token_id: Option<u32>,
 ) -> Vec<KvCacheStoredBlockData> {
-    let mut blocks: Vec<KvCacheStoredBlockData> = Vec::new();
-
-    let mut token_offset: usize = 0;
+    let stride = kv_block_size as usize;
     let append = lookahead_tokens.unwrap_or(0) as usize;
-    let requires_exact_mm_mapping = video_token_id.is_some();
-
-    for (block_idx, (num_tokens_it, block_hash_it)) in
-        num_block_tokens.iter().zip(block_hashes.iter()).enumerate()
-    {
-        if *num_tokens_it != kv_block_size as u64 {
+    let mut published = 0;
+    for num_tokens_it in num_block_tokens.iter().take(block_hashes.len()) {
+        if stride == 0 || *num_tokens_it != kv_block_size as u64 {
             if warning_count.fetch_add(1, Ordering::Relaxed) < 3 {
                 tracing::warn!(
-                    "Block not published. Block size must be {} tokens to be published. Block size is: {}",
+                    "Block not published. Expected a positive block size matching kv_block_size={}, got {}",
                     kv_block_size,
                     *num_tokens_it
                 );
@@ -557,7 +552,7 @@ pub fn create_stored_blocks(
             break;
         }
 
-        let end = token_offset + append + *num_tokens_it as usize;
+        let end = (published + 1) * stride + append;
         if end > token_ids.len() {
             if warning_count.fetch_add(1, Ordering::Relaxed) < 3 {
                 tracing::warn!(
@@ -569,7 +564,37 @@ pub fn create_stored_blocks(
             break;
         }
 
-        let tokens = &token_ids[token_offset..end];
+        published += 1;
+    }
+
+    let block_hashes = &block_hashes[..published];
+    if published > 1 && block_mm_infos.is_none() && !tracing::enabled!(tracing::Level::TRACE) {
+        let local_hashes = compute_block_hash_for_seq(
+            &token_ids[..published * stride + append],
+            kv_block_size,
+            BlockHashOptions {
+                lora_name,
+                cache_namespace,
+                lookahead_tokens,
+                ..Default::default()
+            },
+        );
+        return block_hashes
+            .iter()
+            .zip(local_hashes)
+            .map(|(&external, tokens_hash)| KvCacheStoredBlockData {
+                block_hash: ExternalSequenceBlockHash::from(external),
+                tokens_hash,
+                mm_extra_info: None,
+            })
+            .collect();
+    }
+
+    let mut blocks = Vec::with_capacity(published);
+    let requires_exact_mm_mapping = video_token_id.is_some();
+    for (block_idx, block_hash_it) in block_hashes.iter().enumerate() {
+        let start = block_idx * stride;
+        let tokens = &token_ids[start..start + stride + append];
         let mm_extra_info = block_mm_infos
             .and_then(|infos| infos.get(block_idx))
             .and_then(|opt| opt.clone());
@@ -588,7 +613,6 @@ pub fn create_stored_blocks(
             },
             requires_exact_mm_mapping,
         ));
-        token_offset += *num_tokens_it as usize;
     }
 
     blocks
@@ -599,6 +623,69 @@ mod normalize_tests {
     use super::*;
     use dynamo_kv_hashing::multimodal::BlockMmObjectInfo;
     use dynamo_kv_hashing::multimodal::pad_value_for_mm_hash;
+
+    #[test]
+    fn zero_block_size_stops_publication_before_hashing() {
+        let warnings = Arc::new(AtomicU32::new(0));
+        let blocks = create_stored_blocks(
+            0,
+            &[],
+            &[0, 0],
+            &[11, 12],
+            None,
+            None,
+            &warnings,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(blocks.is_empty());
+        assert_eq!(warnings.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn metadata_free_store_preserves_salted_lookahead_hashes_and_prefix() {
+        let tokens = [1, 2, 3, 4, 5, 6, 7, 8];
+        let external = [11, 12, 13, 14];
+        for (sizes, token_count, expected_blocks, expected_warnings) in [
+            (&[2, 2, 2, 2][..], 7, 3, 1), // Missing lookahead for the fourth block.
+            (&[2, 2, 1, 2], 8, 2, 1),     // Nonuniform block sizes stop publication.
+            (&[2, 2], 8, 2, 0),           // Surplus hashes and tokens are ignored.
+        ] {
+            let warnings = Arc::new(AtomicU32::new(0));
+            let blocks = create_stored_blocks(
+                2,
+                &tokens[..token_count],
+                sizes,
+                &external,
+                Some("adapter"),
+                Some("namespace"),
+                &warnings,
+                None,
+                Some(1),
+                None,
+                None,
+            );
+            let expected: Vec<_> = (0..expected_blocks)
+                .map(|i| {
+                    create_stored_block_from_parts(
+                        2,
+                        external[i],
+                        &tokens[2 * i..2 * i + 3],
+                        StoredBlockOptions {
+                            lora_name: Some("adapter"),
+                            cache_namespace: Some("namespace"),
+                            lookahead_tokens: Some(1),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            assert_eq!(blocks, expected);
+            assert_eq!(warnings.load(Ordering::Relaxed), expected_warnings);
+        }
+    }
 
     /// The in-place check for short stores and the set for long ones agree:
     /// a repeat is found wherever it is, and so is a hash equal to the parent.
