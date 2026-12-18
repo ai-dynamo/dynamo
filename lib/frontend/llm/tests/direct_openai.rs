@@ -18,8 +18,7 @@ use dynamo_discovery::ModelWatcher;
 use dynamo_llm::http::service::service_v2::HttpService;
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::{
-    endpoint_type::EndpointType, frontend_config::FrontendApiConfig, model_type::ModelType,
-    router_config::RouterConfig,
+    endpoint_type::EndpointType, model_type::ModelType, router_config::RouterConfig,
 };
 use dynamo_runtime::{
     DistributedRuntime, Runtime, distributed::DistributedConfig, namespace::NamespaceFilter,
@@ -70,13 +69,7 @@ async fn with_frontend<const N: usize>(replicas: [Router; N], test: impl AsyncFn
             .unwrap();
 
         let (listener, port) = ports::bind_random_port().await;
-        let mut config = FrontendApiConfig::default();
-        config.enable_openai_relay();
-        let service = HttpService::builder()
-            .port(port)
-            .frontend_api_config(config)
-            .build()
-            .unwrap();
+        let service = HttpService::builder().port(port).build().unwrap();
         for endpoint in [EndpointType::Audios, EndpointType::Realtime] {
             service.enable_model_endpoint(endpoint, true).unwrap();
         }

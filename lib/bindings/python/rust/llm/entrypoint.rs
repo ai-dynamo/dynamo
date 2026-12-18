@@ -736,10 +736,14 @@ impl EntrypointArgs {
             let factory = resolve_direct_backend(&backend).map_err(PyValueError::new_err)?;
             let specs = direct_engine_specs(&backend, &engine_urls.unwrap_or_default())
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
-            if matches!(engine_type, EngineType::Dynamic) && backend == "openai" {
-                frontend_api_config
-                    .get_or_insert_with(FrontendApiConfig::default)
-                    .enable_openai_relay();
+            if backend == "openai"
+                && frontend_api_config
+                    .as_ref()
+                    .is_some_and(|config| config.media_rejection().enabled())
+            {
+                return Err(PyValueError::new_err(
+                    "The OpenAI relay cannot enforce media rejection",
+                ));
             }
             Some(DirectEngines {
                 backend: factory,

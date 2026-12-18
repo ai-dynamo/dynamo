@@ -1888,8 +1888,6 @@ impl HttpServiceConfigBuilder {
             endpoint_routes.insert(EndpointType::Generate, (generate_docs, generate_route));
         }
 
-        super::apply_endpoint_overrides(&state.frontend_api_config, &state, &mut endpoint_routes)?;
-
         for endpoint_type in EndpointType::all() {
             let state_route = state.clone();
             if !endpoint_routes.contains_key(&endpoint_type) {

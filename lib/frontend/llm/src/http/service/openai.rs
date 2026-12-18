@@ -7542,8 +7542,9 @@ pub fn audios_router(
         .route(&path, post(handler_audio_speech))
         .layer(middleware::from_fn(smart_json_error_middleware))
         .layer(axum::extract::DefaultBodyLimit::max(get_body_limit()))
-        .with_state(state);
-    (vec![doc], router)
+        .with_state(state.clone());
+    let (stream_doc, stream) = super::websocket::native::speech_router(state);
+    (vec![doc, stream_doc], router.merge(stream))
 }
 
 #[cfg(test)]

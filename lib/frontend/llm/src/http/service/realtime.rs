@@ -3,6 +3,12 @@
 
 //! WebSocket endpoint at `/v1/realtime` for the OpenAI Realtime API.
 //!
+//! Native frame models relay the upstream protocol, including binary messages.
+//! The frontend selects them before upgrading, using the query model or the
+//! only native realtime model when there is no typed engine.
+//!
+//! Typed sessions follow the workflow below.
+//!
 //! Wire shape: client sends a sequence of `Message::Text` frames each containing a
 //! JSON-encoded [`DynamoRealtimeClientEvent`]; server forwards each frame onto an
 //! engine-bound stream and forwards engine [`RealtimeServerEvent`] chunks back as
@@ -36,10 +42,10 @@ use std::time::Duration;
 use axum::{
     Router,
     extract::{
-        State,
+        Query, RawQuery, State,
         ws::{Message, Utf8Bytes, WebSocketUpgrade, close_code},
     },
-    http::Method,
+    http::{HeaderMap, Method},
     response::Response,
     routing::get,
 };
@@ -65,7 +71,11 @@ const REQUEST_CHANNEL_CAPACITY: usize = 64;
 use super::websocket::{
     self, CLOSE_DRAIN_TIMEOUT, SOCKET_WRITE_TIMEOUT, StopGeneration, close_message,
 };
-use super::{RouteDoc, service_v2};
+use super::{
+    RouteDoc,
+    openai::{ErrorMessage, ErrorResponse},
+    service_v2,
+};
 use dynamo_discovery::ModelManagerError;
 use dynamo_discovery::types::RealtimeBidirectionalEngine;
 use dynamo_error::http::SanitizedError;
@@ -91,14 +101,29 @@ pub fn realtime_router(
 
 async fn realtime_ws_handler(
     State(state): State<Arc<service_v2::State>>,
+    RawQuery(query): RawQuery,
+    Query(session): Query<websocket::native::SessionQuery>,
+    headers: HeaderMap,
     upgrade: WebSocketUpgrade,
-) -> Response {
-    websocket::upgrade(upgrade, state, |writer, reader, state| {
-        Box::pin(async move {
-            let close = handle_socket(writer, reader, state).await;
-            Some(close.unwrap_or_else(|| close_message(close_code::NORMAL, "stream complete")))
-        })
-    })
+) -> Result<Response, ErrorResponse> {
+    if let Some(selected) = state
+        .manager()
+        .select_realtime_frame_engine(session.model.as_deref())
+        .map_err(|err| ErrorMessage::from_model_error(&err))?
+    {
+        return websocket::native::open(state, "/v1/realtime", selected, query, headers, upgrade)
+            .await;
+    }
+    Ok(websocket::upgrade(
+        upgrade,
+        state,
+        |writer, reader, state| {
+            Box::pin(async move {
+                let close = handle_socket(writer, reader, state).await;
+                Some(close.unwrap_or_else(|| close_message(close_code::NORMAL, "stream complete")))
+            })
+        },
+    ))
 }
 
 async fn handle_socket(
