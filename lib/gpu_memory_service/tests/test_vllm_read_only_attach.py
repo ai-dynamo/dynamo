@@ -195,6 +195,7 @@ def test_read_mode_rebuilds_host_scales_after_the_attach(monkeypatch):
     def attach(client, model, *, device_index):
         for name in ("_k_scale", "_v_scale", "_q_scale", "_prob_scale"):
             model[0]._buffers[name] = writer._buffers[name].clone()
+        return []
 
     monkeypatch.setattr(
         vllm_loader_utils,
@@ -203,20 +204,93 @@ def test_read_mode_rebuilds_host_scales_after_the_attach(monkeypatch):
             _kv_layer(_KV_METHODS["compressed_tensors"]())
         ),
     )
-    monkeypatch.setattr(model_loader, "materialize_module_from_gms", attach)
-    monkeypatch.setattr(model_loader, "get_mx_load_context", lambda *args: None)
-    monkeypatch.setattr(model_loader, "_last_imported_weights_bytes", 0)
-    monkeypatch.setattr(model_loader, "_last_model_memory_usage_offset_bytes", 0)
-    config = SimpleNamespace(
-        dtype=torch.float32,
-        quantization=None,
-        word_embeddings_untied_by_checkpoint=False,
-    )
+    _patch_read_mode(monkeypatch, attach)
     client = SimpleNamespace(total_bytes=0, close=lambda: None)
 
-    reader = model_loader._load_read_mode(client, SimpleNamespace(), config, 0)
+    reader = model_loader._load_read_mode(client, SimpleNamespace(), _CONFIG, 0)
 
     assert (reader[0]._k_scale_float, reader[0]._v_scale_float) == (0.5, 0.25)
+
+
+_CONFIG = SimpleNamespace(
+    dtype=torch.float32,
+    quantization=None,
+    word_embeddings_untied_by_checkpoint=False,
+)
+
+
+def _patch_read_mode(monkeypatch, attach) -> None:
+    monkeypatch.setattr(model_loader, "materialize_module_from_gms", attach)
+    monkeypatch.setattr(model_loader, "get_mx_load_context", lambda *args: None)
+    monkeypatch.setattr(
+        model_loader, "get_vmm_device_type", lambda: SimpleNamespace(value="cpu")
+    )
+    monkeypatch.setattr(model_loader, "_last_imported_weights_bytes", 0)
+    monkeypatch.setattr(model_loader, "_last_model_memory_usage_offset_bytes", 0)
+
+
+class _HoldsDerivedState(QuantizeMethodBase):
+    """Builds a tensor in post-processing that the writer does not register."""
+
+    def create_weights(self, *args, **kwargs):
+        pass
+
+    def apply(self, *args, **kwargs):
+        pass
+
+    def process_weights_after_loading(self, layer):
+        self.swizzled = torch.empty_like(layer.weight)
+        self.workspace = torch.empty_like(layer.weight[:0])
+
+
+def _layer_with(method: QuantizeMethodBase) -> torch.nn.Module:
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(torch.empty(4, 4), requires_grad=False)
+    layer.quant_method = method
+    return layer
+
+
+def _attach_weight(client, model, *, device_index):
+    layer = model[0]
+    old = layer._parameters["weight"]
+    new = layer._parameters["weight"] = torch.nn.Parameter(
+        torch.ones(4, 4), requires_grad=False
+    )
+    return [(old, new)]
+
+
+def test_read_mode_refuses_state_left_on_meta(monkeypatch):
+    """Post-processing on meta built the tensor on meta: an engine serving
+    with it would crash on it or read it through a null pointer."""
+    monkeypatch.setattr(
+        vllm_loader_utils,
+        "initialize_model",
+        lambda **kwargs: torch.nn.Sequential(_layer_with(_HoldsDerivedState())),
+    )
+    _patch_read_mode(monkeypatch, _attach_weight)
+    closed = []
+    client = SimpleNamespace(total_bytes=0, close=lambda: closed.append(True))
+
+    with pytest.raises(RuntimeError, match=r"0\|quant_method\.swizzled"):
+        model_loader._load_read_mode(client, SimpleNamespace(), _CONFIG, 0)
+
+    assert closed == [True]
+
+
+def test_read_mode_attaches_a_model_with_no_state_left_on_meta(monkeypatch):
+    method = _Recorder()
+    monkeypatch.setattr(
+        vllm_loader_utils,
+        "initialize_model",
+        lambda **kwargs: torch.nn.Sequential(_layer_with(method)),
+    )
+    _patch_read_mode(monkeypatch, _attach_weight)
+    client = SimpleNamespace(total_bytes=0, close=lambda: None)
+
+    reader = model_loader._load_read_mode(client, SimpleNamespace(), _CONFIG, 0)
+
+    assert method.processed == 1
+    assert not reader[0].weight.is_meta
 
 
 def test_per_head_kv_cache_scales_fail_closed():
