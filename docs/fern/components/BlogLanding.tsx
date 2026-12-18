@@ -9,7 +9,7 @@ const ARTICLES = [
     description:
       "Run vLLM, SGLang, or TensorRT-LLM unmodified in its own container, connected to Dynamo by a small Rust sidecar over the engine's gRPC API.",
     href: "/dynamo/dev/digest/modular-dynamo-sidecar",
-    date: "December 2026",
+    date: "December 18, 2026",
     readTime: "1 min read",
     category: "Architecture",
     art: "stack",

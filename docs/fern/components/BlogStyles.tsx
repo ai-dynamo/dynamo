@@ -614,7 +614,7 @@ article:has(.dynamo-blog-article) pre {
 
 /* Date-first archive labels, inspired by editorial blog indexes. */
 body:has(.dynamo-blog-home) #fern-sidebar .fern-sidebar-group-level-1 a[href$="/modular-dynamo-sidecar"]::before,
-body:has(.dynamo-blog-article) #fern-sidebar .fern-sidebar-group-level-1 a[href$="/modular-dynamo-sidecar"]::before { content: "DEC 2026"; }
+body:has(.dynamo-blog-article) #fern-sidebar .fern-sidebar-group-level-1 a[href$="/modular-dynamo-sidecar"]::before { content: "DEC 18"; }
 body:has(.dynamo-blog-home) #fern-sidebar .fern-sidebar-group-level-1 a[href$="/build-tool-calling-parsers-in-rust-with-ai-agents"]::before,
 body:has(.dynamo-blog-article) #fern-sidebar .fern-sidebar-group-level-1 a[href$="/build-tool-calling-parsers-in-rust-with-ai-agents"]::before { content: "NOV 19"; }
 body:has(.dynamo-blog-home) #fern-sidebar .fern-sidebar-group-level-1 a[href$="/planner-retune"]::before,
@@ -1003,7 +1003,7 @@ body:has(.dynamo-blog-article) #fern-sidebar a[href*="/digest/"]::before {
 }
 
 body:has(.dynamo-blog-home) #fern-sidebar a[href$="/modular-dynamo-sidecar"] .fern-sidebar-link-title-inner::before,
-body:has(.dynamo-blog-article) #fern-sidebar a[href$="/modular-dynamo-sidecar"] .fern-sidebar-link-title-inner::before { content: "DEC 2026"; }
+body:has(.dynamo-blog-article) #fern-sidebar a[href$="/modular-dynamo-sidecar"] .fern-sidebar-link-title-inner::before { content: "DEC 18"; }
 body:has(.dynamo-blog-home) #fern-sidebar a[href$="/build-tool-calling-parsers-in-rust-with-ai-agents"] .fern-sidebar-link-title-inner::before,
 body:has(.dynamo-blog-article) #fern-sidebar a[href$="/build-tool-calling-parsers-in-rust-with-ai-agents"] .fern-sidebar-link-title-inner::before { content: "NOV 19"; }
 body:has(.dynamo-blog-home) #fern-sidebar a[href$="/planner-retune"] .fern-sidebar-link-title-inner::before,
