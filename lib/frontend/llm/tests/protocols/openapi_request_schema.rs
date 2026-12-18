@@ -143,3 +143,52 @@ fn chat_only_fields_are_exported_without_advertising_them_for_completions() {
     assert!(shared["properties"].get("add_generation_prompt").is_none());
     assert!(shared["properties"].get("continue_final_message").is_none());
 }
+
+#[test]
+fn watermarking_is_exported_as_optional_root_boolean() {
+    use dynamo_llm::http::service::{
+        OpenApiRouteKind, RouteDoc, openapi_docs::generate_openapi_spec,
+    };
+    use serde_json::{Value, json};
+    let routes = [
+        RouteDoc::new(axum::http::Method::POST, "/v1/chat/completions")
+            .with_openapi_kind(OpenApiRouteKind::ChatCompletions),
+        RouteDoc::new(axum::http::Method::POST, "/v1/completions")
+            .with_openapi_kind(OpenApiRouteKind::Completions),
+    ];
+    let spec = generate_openapi_spec(&routes).unwrap();
+    /// Follow `$ref` and `allOf` from a request root to a property schema,
+    /// asserting the property is never listed as required on the way.
+    fn find_property<'a>(spec: &'a Value, node: &'a Value, field: &str) -> Option<&'a Value> {
+        if let Some(reference) = node.get("$ref").and_then(Value::as_str) {
+            let target = spec.pointer(reference.strip_prefix('#').unwrap()).unwrap();
+            return find_property(spec, target, field);
+        }
+        if let Some(required) = node.get("required").and_then(Value::as_array) {
+            assert!(
+                !required.contains(&json!(field)),
+                "{field} must be optional"
+            );
+        }
+        if let Some(schema) = node.get("properties").and_then(|p| p.get(field)) {
+            return Some(schema);
+        }
+        node.get("allOf")
+            .and_then(Value::as_array)?
+            .iter()
+            .find_map(|part| find_property(spec, part, field))
+    }
+    for path in ["/v1/chat/completions", "/v1/completions"] {
+        let root =
+            &spec["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"];
+        let schema = find_property(&spec, root, "watermarking")
+            .unwrap_or_else(|| panic!("{path} does not export watermarking"));
+        assert_eq!(schema["type"], json!(["boolean", "null"]), "{path}");
+        // The field lives at the request root, not in the nvext envelope.
+        let nvext = find_property(&spec, root, "nvext").expect("nvext is exported");
+        assert!(
+            find_property(&spec, nvext, "watermarking").is_none(),
+            "{path}"
+        );
+    }
+}
