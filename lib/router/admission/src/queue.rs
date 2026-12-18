@@ -682,6 +682,14 @@ impl<T> PolicyClassQueue<T> {
                     self.shared_heads.remove(&old_head);
                     self.shared_heads.insert(new_head);
                     self.shared_blocked.insert(key, new_head);
+                    if let Some(stand_in) = self.promoted_shared
+                        && new_head
+                            > LaneHead::new(stand_in, lane_root(&self.ready_by_lane, stand_in))
+                    {
+                        // The group already has a stand-in among the candidates: promote this
+                        // better head so the stand-in cannot dispatch ahead of it.
+                        self.promote_shared_head();
+                    }
                 }
             }
         } else {
@@ -1119,14 +1127,15 @@ impl<T> PolicyClassQueue<T> {
                 self.fallback_heads.remove(&head);
                 let entry = ready.pop().expect("expiring root vanished");
                 let next_head = ready.peek().map(|entry| LaneHead::new(key, entry));
+                // The shared group's stand-in expired without dispatching: hand the role on
+                // whether or not this lane has another entry, so a worse successor cannot
+                // dispatch ahead of a blocked lane in the group.
+                self.stand_in_left(key, None);
                 if let Some(next_head) = next_head {
                     self.candidate_lane_heads.insert(next_head);
                 } else {
                     self.ready_by_lane.remove(&key);
                     self.affinity_lanes.remove(&key);
-                    // The shared group's stand-in expired without dispatching: hand the role
-                    // on, or the room it stood for waits for the next capacity change.
-                    self.stand_in_left(key, None);
                 }
                 entry
             }
@@ -2020,6 +2029,12 @@ impl<T> PolicyQueue<T> {
                 .collect::<BTreeSet<_>>();
             assert_eq!(roots, class.expiring_roots);
             assert!(self.expiry_queued || (roots.is_empty() && indexed.is_empty()));
+            if let Some(stand_in) = class.promoted_shared {
+                let stand_in_head =
+                    LaneHead::new(stand_in, lane_root(&class.ready_by_lane, stand_in));
+                assert!(!class.is_blocked(stand_in));
+                assert!(class.candidate_lane_heads.contains(&stand_in_head));
+            }
         }
         assert_eq!(self.pending_count(), queued);
     }
