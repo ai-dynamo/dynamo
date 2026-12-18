@@ -231,16 +231,6 @@ mod tests {
     }
 
     #[test]
-    fn test_valid_endpoint_parse() {
-        let input = "namespace3/component3/endpoint3";
-        let endpoint: EndpointId = input.parse().unwrap();
-
-        assert_eq!(endpoint.namespace, "namespace3");
-        assert_eq!(endpoint.component, "component3");
-        assert_eq!(endpoint.name, "endpoint3");
-    }
-
-    #[test]
     fn test_endpoint_from() {
         let result = EndpointId::from("component");
         assert_eq!(

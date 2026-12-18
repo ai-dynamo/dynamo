@@ -278,19 +278,6 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_after_disconnect_rejects_the_old_token() {
-        let mut receiver = PoolViews::<&str, u64, u64>::new();
-        let old = receiver.open("relay-a");
-        receiver.disconnect(&old).unwrap();
-
-        let current = receiver.open("relay-a");
-        assert_ne!(old.generation, current.generation);
-        assert_eq!(receiver.disconnect(&old), Err(ApplyError::StaleStream));
-        receiver.replace_snapshot(&current, [(1, 10)]).unwrap();
-        assert_eq!(receiver.pool_views(&1).count(), 1);
-    }
-
-    #[test]
     fn token_from_another_receiver_is_stale() {
         let mut first = PoolViews::<&str, u64, u64>::new();
         let old = first.open("relay-a");

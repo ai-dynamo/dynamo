@@ -998,36 +998,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lower_tier_events_are_buffered_without_touching_primary_index() {
-        let indexer = LocalKvIndexer::new(
-            CancellationToken::new(),
-            4,
-            Arc::new(KvIndexerMetrics::new_unregistered()),
-            16,
-        );
-        let event = lower_tier_store_event(7, 0, 1, 900, 11, 101, StorageTier::HostPinned);
-
-        indexer
-            .apply_event_with_buffer(event.clone())
-            .await
-            .unwrap();
-        let _ = indexer.flush().await;
-
-        assert_eq!(indexer.get_all_events_in_buffer(), vec![event]);
-        assert_eq!(indexer.lower_tier_indexers.lock().unwrap().len(), 1);
-        assert_eq!(
-            lower_tier_hits(&indexer, StorageTier::HostPinned, 7, 0, 900, 11),
-            1
-        );
-
-        let overlap = indexer
-            .find_matches(vec![LocalBlockHash(11)])
-            .await
-            .unwrap();
-        assert!(overlap.scores.is_empty());
-    }
-
-    #[tokio::test]
     async fn lower_tier_events_are_partitioned_by_storage_tier() {
         let indexer = LocalKvIndexer::new(
             CancellationToken::new(),
@@ -1067,6 +1037,12 @@ mod tests {
             .unwrap();
         let _ = indexer.flush().await;
         assert_eq!(indexer.lower_tier_indexers.lock().unwrap().len(), 2);
+        assert_eq!(indexer.get_all_events_in_buffer().len(), 2);
+        let overlap = indexer
+            .find_matches(vec![LocalBlockHash(31)])
+            .await
+            .unwrap();
+        assert!(overlap.scores.is_empty());
 
         assert_eq!(
             lower_tier_hits(&indexer, StorageTier::HostPinned, 19, 0, 1000, 31),

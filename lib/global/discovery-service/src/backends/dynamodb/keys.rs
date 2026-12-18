@@ -114,13 +114,6 @@ mod tests {
     }
 
     #[test]
-    fn a_key_without_separators_is_written_as_it_is() {
-        let pool = key("aws-west", "dynamo", "mocker-west-1");
-        assert_eq!(sort_key(&pool), "aws-west#dynamo#mocker-west-1");
-        assert_eq!(parse_sort_key("aws-west#dynamo#mocker-west-1"), Ok(pool));
-    }
-
-    #[test]
     fn separators_and_escapes_round_trip_in_every_part() {
         let awkward = [
             "#", "\\", "a#b", "a\\b", "#a", "a#", "\\#", "#\\", "##", "\\\\", "a\\#b",

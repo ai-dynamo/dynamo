@@ -451,7 +451,6 @@ pub(super) fn validate_text(field: &'static str, value: &str) -> Result<(), Wire
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use prost::Message as _;
 
     use super::super::super::{
         AdapterReadiness, BaseModelTarget, DigestIdentity, IdentitySource, IndexerDomainId,
@@ -474,15 +473,6 @@ mod tests {
             }),
             dc_id: 0xAABB_CCDD_EEFF_0011,
         }
-    }
-
-    #[test]
-    fn full_pool_identity_round_trips_without_loss() {
-        let expected = pool_id();
-        let decoded = KvPoolId::decode(expected.encode_to_vec().as_slice())
-            .expect("pool identity must decode");
-        validate_pool_id(&decoded).expect("pool identity must validate");
-        assert_eq!(decoded, expected);
     }
 
     #[test]

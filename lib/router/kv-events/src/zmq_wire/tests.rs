@@ -1035,6 +1035,7 @@ fn test_deserialize_sequence_accepts_missing_group_idx() {
         let event: RawKvEvent = from_slice(&sequence_with_group_idx(event_kind, None)).unwrap();
 
         assert_event_metadata(&event, None, None, None);
+        assert_eq!(event.locality(), None);
         assert_parsed_event_kind(event, event_kind);
     }
 }
@@ -2407,21 +2408,6 @@ fn test_deserialize_map_block_events_locality_symmetrically() {
             };
             assert_eq!(locality, expected);
         }
-    }
-}
-
-/// Legacy positional (tuple) events predate the locality field, so they must
-/// decode with `locality == None` (byte-compat lock).
-#[test]
-fn test_deserialize_legacy_sequences_have_unspecified_locality() {
-    for event_kind in [TestEventKind::BlockStored, TestEventKind::BlockRemoved] {
-        let event: RawKvEvent = from_slice(&sequence_with_group_idx(event_kind, None)).unwrap();
-        let locality = match event {
-            RawKvEvent::BlockStored { locality, .. }
-            | RawKvEvent::BlockRemoved { locality, .. } => locality,
-            other => panic!("expected block event, got {other:?}"),
-        };
-        assert_eq!(locality, None);
     }
 }
 
