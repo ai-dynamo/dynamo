@@ -4,7 +4,7 @@
 //! Synchronous adapter for direct selection and deterministic replay.
 
 use dynamo_kv_router::plugins::worker_selection::*;
-use dynamo_router_policies::default_policy_with_rng;
+use dynamo_router_policies::{default_policy_with_rng, default_role_policy_with_rng};
 use dynamo_scheduler::host::WorkerSelectionInput;
 use dynamo_scheduler::host::WorkerSelector;
 use dynamo_scheduler::host::{KvSchedulerError, WorkerConfigLike, WorkerSelectionResult};
@@ -22,39 +22,47 @@ pub struct DefaultWorkerSelector {
     worker_type: &'static str,
     policy: Arc<Mutex<WorkerSelectionPolicy>>,
     rng: Option<Arc<Mutex<fastrand::Rng>>>,
+    /// Worker role Dynamo's default is resolved for; `None` uses the startup parameters as is.
+    role: Option<WorkerType>,
     /// Factory and worker role of a configured policy; `None` runs Dynamo's default.
     configured: Option<(WorkerSelectionPolicyFactory, WorkerType)>,
 }
 impl DefaultWorkerSelector {
+    /// Dynamo's default on the startup parameters as they are, with no role resolution.
+    #[cfg(test)]
     pub fn new(config: Option<SelectionConfig>, worker_type: &'static str) -> Self {
-        Self::with_rng(config.unwrap_or_default(), worker_type, None)
+        Self::with_rng(config.unwrap_or_default(), worker_type, None, None)
     }
-    /// Construct a reproducible selector. Clones share its random stream.
-    pub fn new_seeded(
-        config: Option<SelectionConfig>,
+    /// Dynamo's default resolved for the `role` pool as the live router resolves it, so a plain
+    /// decode pool gets the default request weight. `seed` makes the selection reproducible;
+    /// clones share its random stream.
+    pub fn for_role(
+        config: SelectionConfig,
         worker_type: &'static str,
-        seed: u64,
+        role: WorkerType,
+        seed: Option<u64>,
     ) -> Self {
-        Self::with_rng(
-            config.unwrap_or_default(),
-            worker_type,
-            Some(Arc::new(Mutex::new(fastrand::Rng::with_seed(seed)))),
-        )
+        let rng = seed.map(|seed| Arc::new(Mutex::new(fastrand::Rng::with_seed(seed))));
+        Self::with_rng(config, worker_type, Some(role), rng)
     }
     fn with_rng(
         config: SelectionConfig,
         worker_type: &'static str,
+        role: Option<WorkerType>,
         rng: Option<Arc<Mutex<fastrand::Rng>>>,
     ) -> Self {
+        let policy = match role {
+            Some(role) => {
+                default_role_policy_with_rng(config.clone(), role, worker_type, rng.clone())
+            }
+            None => default_policy_with_rng(config.clone(), worker_type, rng.clone()),
+        };
         Self {
-            policy: Arc::new(Mutex::new(default_policy_with_rng(
-                config.clone(),
-                worker_type,
-                rng.clone(),
-            ))),
+            policy: Arc::new(Mutex::new(policy)),
             kv_router_config: config,
             worker_type,
             rng,
+            role,
             configured: None,
         }
     }
@@ -74,6 +82,7 @@ impl DefaultWorkerSelector {
             kv_router_config: config,
             worker_type,
             rng: None,
+            role: Some(role),
             configured: Some((factory, role)),
         }
     }
@@ -118,6 +127,7 @@ impl Clone for DefaultWorkerSelector {
             None => Self::with_rng(
                 self.kv_router_config.clone(),
                 self.worker_type,
+                self.role,
                 self.rng.clone(),
             ),
         }

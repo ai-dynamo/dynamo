@@ -13,7 +13,7 @@ pub const KVCR_POLICY_TYPE: &str = "kvcr";
 
 #[derive(Default, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct Parameters {
+pub(super) struct Parameters {
     overlap_score_credit: Option<f64>,
     overlap_score_credit_decay: Option<f64>,
     prefill_load_scale: Option<f64>,
@@ -35,6 +35,11 @@ pub(super) struct PolicyParameters {
     pub(super) disk_cache_hit_weight: f64,
     pub(super) shared_cache_multiplier: f64,
     pub(super) router_temperature: f64,
+    /// Whether `decode_active_request_weight` was configured rather than defaulted: set in
+    /// the policy parameters, or nonzero in the startup configuration. Plain decode
+    /// replaces an unconfigured weight with its own default.
+    #[serde(skip)]
+    pub(super) decode_active_request_weight_configured: bool,
 }
 
 impl From<&SelectionConfig> for PolicyParameters {
@@ -70,7 +75,7 @@ impl Parameters {
         Ok(())
     }
 
-    fn resolve(&self, config: &SelectionConfig) -> PolicyParameters {
+    pub(super) fn resolve(&self, config: &SelectionConfig) -> PolicyParameters {
         let overlap_score_credit = self
             .overlap_score_credit
             .unwrap_or(config.overlap_score_credit());
@@ -111,6 +116,8 @@ impl Parameters {
             router_temperature: self
                 .router_temperature
                 .unwrap_or(config.router_temperature()),
+            decode_active_request_weight_configured: self.decode_active_request_weight.is_some()
+                || config.decode_active_request_weight() != 0.0,
         }
     }
 }
