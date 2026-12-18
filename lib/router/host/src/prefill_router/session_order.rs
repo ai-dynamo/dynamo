@@ -10,7 +10,8 @@
 //!
 //! For each request, [`PrefillRouter`] does these steps:
 //!
-//! 1. Make `seed` and `max_tokens` explicit. The adapter and the target decoder hash them.
+//! 1. Make `seed` and `max_tokens` explicit. The draft decoder and the target decoder must
+//!    sample with the same values, thus the two get the values of this request.
 //! 2. Wait for a free session of an adapter. A request with a cache salt uses only an
 //!    adapter that keeps the caches of two salts apart. The count of this step can be ahead
 //!    of the draft decoder, which releases a session some time after the stop of a request.
@@ -245,7 +246,10 @@ impl SessionOrder {
         }
     }
 
-    /// Make `seed` and `max_tokens` explicit before the legs start.
+    /// Make `seed` and `max_tokens` explicit before the legs start. The draft decoder and the
+    /// target decoder must sample with the same values. Without this step, the target decoder
+    /// would use defaults of its own, and the draft decoder has no default: the adapter
+    /// refuses a request that has no seed or no `max_tokens`.
     pub(super) fn make_explicit(&self, request: &mut PreprocessedRequest) {
         let prompt_len = request.token_ids.len() as u32;
         request

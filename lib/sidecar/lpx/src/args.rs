@@ -111,11 +111,6 @@ pub enum Command {
     /// arguments. Only the adapter of rank 0 registers and serves sessions.
     /// Its draft decoder is in its Pod.
     ///
-    /// The session descriptor has the prompt digest as `prompt_sha256_v2`.
-    /// Each target decoder that works with this adapter must have
-    /// `LPU_FAST_PREPARED_DIGEST=1` in its environment. Without it, the
-    /// target decoder refuses each session.
-    ///
     /// The adapter has no list of draft prefill servers. Each request names
     /// the server that the frontend selected for the session, and the adapter
     /// gives that name to the draft decoder. The adapter sends no request to

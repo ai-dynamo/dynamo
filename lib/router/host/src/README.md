@@ -174,7 +174,10 @@ trait that the model manager implements. It gets the decode endpoint of the draf
 `DraftPrefillSelector`. The selector has one operation: the selection of step 3. The session
 order thus cannot use the prefill router of the draft model for a different purpose.
 
-1. Make `seed` and `max_tokens` explicit. The adapter and the target decoder hash them.
+1. Make `seed` and `max_tokens` explicit. The draft decoder and the target decoder must
+   sample with the same values, thus the two get the values of this request. The draft
+   decoder needs the two values in each session. The default of `max_tokens` comes from the
+   context length of the target model, which only the frontend knows.
 2. Wait for a free session of an adapter that has a paired target decoder. Each adapter has
    at most `sessions` open requests. This count can be ahead of the draft decoder, which
    releases a session some time after the stop of a request. The adapter has the exact
@@ -201,9 +204,8 @@ order thus cannot use the prefill router of the draft model for a different purp
 6. When the decode stream ends or the client drops it, stop the adapter request. The session
    count of step 2 is free when the stream of the adapter request ends.
 
-The descriptor has the prompt digest in the key `prompt_sha256_v2`. The target decoder accepts
-this key only with `LPU_FAST_PREPARED_DIGEST=1` in its environment, thus each decode worker of
-the target model must have this setting.
+The descriptor has `request_id`, the ID of the session on the draft decoder, and the two
+addresses `prefilled_relay` and `draft_api`. The session order does not read it.
 
 The first frame of the adapter has a time limit of 30 s. The limit includes the wait in the
 adapter for a free session and each new try of the open step there. A failure of the adapter

@@ -30,9 +30,8 @@ async-trait = { workspace = true }
 futures = { workspace = true }
 # The status port of a draft decoder is HTTP.
 reqwest = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
-# The prompt digest of a draft session.
-sha2 = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tonic-v14 = { workspace = true }
