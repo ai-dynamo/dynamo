@@ -96,48 +96,38 @@ Every Dynamo process reads its own environment at startup, so set these on each 
   For a walkthrough with a DGD snippet, see [Exposing Custom Component Metrics](../../developer-guide/knowledge-base/modular-components/backends/observability.mdx#exposing-custom-component-metrics).
 </ParamField>
 
-<ParamField path="NIXL_TELEMETRY_ENABLE" type="string" default="n">
+<ParamField path="NIXL_TELEMETRY_ENABLE" type="string">
   Enables [NIXL](https://github.com/ai-dynamo/nixl) telemetry. NIXL metrics track KV cache and embedding data transfers and are populated only during disaggregated serving or multimodal embedding transfers.
 
   In vLLM model workers with the `ai-dynamo` wheel installed, the `dynamo_nixl_telemetry` plugin unsets a false `NIXL_TELEMETRY_ENABLE`, sets `NIXL_TELEMETRY_EXPORTER` to `NOP`, and unsets `NIXL_TELEMETRY_DIR`. NIXL collects transfer statistics in-process without exporting them. An unset or true enable value is left unchanged, but the plugin can change the exporter; see `NIXL_TELEMETRY_EXPORTER`.
 
-  If you set `VLLM_PLUGINS`, include `dynamo_nixl_telemetry`. Without it, Ray model actors keep the inherited false value. With NIXL 1.4, this can cause disaggregated inference to fail after a KV transfer.
+  If you set `VLLM_PLUGINS`, include `dynamo_nixl_telemetry`. Without it, Ray model actors can inherit a false value from the manifest or the default on workloads created by older operators. With NIXL 1.4, this can cause disaggregated inference to fail after a KV transfer.
 
-  This variable alone does not produce a scrapeable endpoint: set `NIXL_TELEMETRY_EXPORTER` as well. `NIXL_TELEMETRY_PROMETHEUS_PORT` then chooses the port, and while it is optional, leaving it unset lands the exporter on a port the operator already uses. Both are described below.
+  To expose metrics, set the exporter and its port as shown in [Enable NIXL Telemetry](../../kubernetes/operations/observability.mdx#enable-nixl-telemetry).
 
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>y</Badge> <Badge intent="note" minimal>1</Badge> <Badge intent="note" minimal>yes</Badge> <Badge intent="note" minimal>on</Badge> <Badge intent="note" minimal>true</Badge> <Badge intent="note" minimal>enable</Badge> <Badge intent="note" minimal>n</Badge> <Badge intent="note" minimal>0</Badge> <Badge intent="note" minimal>no</Badge> <Badge intent="note" minimal>off</Badge> <Badge intent="note" minimal>false</Badge> <Badge intent="note" minimal>disable</Badge></span>
 
   NIXL compares the value case-insensitively but does not trim whitespace, so `Y` and `TRUE` are accepted while ` y` and `y ` are errors. Any other value is also an error.
 
-  For SGLang operator port declarations, use `y` (case-insensitive). Other literal truthy values retain their existing port declarations to avoid rolling unchanged workloads on operator upgrade. Changing the custom resource value to `y` opts in to the additional rank ports and rolls the workload. Runtime telemetry still accepts all the truthy values listed above.
-
-  **Operator preset:** `n` on worker, prefill, and decode pods.
+  **Operator preset:** Unset for workloads created by operator 1.9.0 or later. The engine decides whether to collect transfer statistics. Earlier or unknown origins retain `n` where the engine and runtime share a container.
 </ParamField>
 
 <ParamField path="NIXL_TELEMETRY_EXPORTER" type="string">
   NIXL telemetry exporter to use, e.g. `prometheus`.
 
-  Required for a Prometheus endpoint, with the exact lowercase value `prometheus`. NIXL has no default exporter: when this variable is unset, telemetry is collected in-process without opening a Prometheus port. Other valid exporters, such as `doca`, use their own configuration; an exporter that NIXL cannot load makes agent construction fail.
+  Set `prometheus` to expose metrics. Leaving the exporter unset lets the engine collect statistics without opening a Prometheus port. See the [NIXL Telemetry Guide](https://docs.nvidia.com/nixl/user-guide/telemetry-guide/) for other exporters.
 
-  In vLLM workers, the `dynamo_nixl_telemetry` plugin replaces this value with `NOP` when `NIXL_TELEMETRY_ENABLE` is false. See the `NIXL_TELEMETRY_ENABLE` entry above.
+  In vLLM workers, the `dynamo_nixl_telemetry` plugin selects `NOP` when telemetry is explicitly disabled. Otherwise, it switches `prometheus` to `prometheus_mp` on NIXL 1.5.0 or later when the histogram has at most 32 bounds. This lets ranks on a node share one port. Without that switch, multiple ranks can compete for the same port and lose transfer statistics.
 
-  When `NIXL_TELEMETRY_ENABLE` is true or unset, the plugin replaces `prometheus` with `prometheus_mp`, NIXL's multi-process exporter (NIXL 1.5.0 or later). Each vLLM rank builds its own NIXL agent. With `prometheus`, every rank tries to bind `NIXL_TELEMETRY_PROMETHEUS_PORT`, and NIXL runs each rank that loses the bind without telemetry, so vLLM fails every KV transfer on that rank. With `prometheus_mp`, one rank on each node binds the port and serves the metrics of every rank on that node, and each series carries a `pid` label for the process that wrote it. The ranks on a node share a directory; see `NIXL_TELEMETRY_MULTIPROC_DIR`. With an older NIXL, or when `NIXL_TELEMETRY_HISTOGRAM_BUCKETS_US` lists more than 32 bounds (the most a `prometheus_mp` store holds), the plugin leaves `prometheus` unchanged.
-
-  **Operator preset:** `prometheus` on worker, prefill, and decode pods.
+  **Operator preset:** Unset for workloads created by operator 1.9.0 or later. Earlier or unknown origins retain `prometheus` where the engine and runtime share a container.
 </ParamField>
 
 <ParamField path="NIXL_TELEMETRY_PROMETHEUS_PORT" type="integer" default="9090 (NIXL fallback)">
-  Port for NIXL's Prometheus exporter — a separate port from the Dynamo metrics port. With the `prometheus` exporter, each NIXL agent binds its own exporter, so every agent needs a port of its own; two agents pointed at the same port leave the second exporter unable to bind. With `prometheus_mp`, the agents that share a `NIXL_TELEMETRY_MULTIPROC_DIR` share this port.
+  Set this port explicitly to avoid a conflict with `DYN_SYSTEM_PORT=9090`. For the `dynamo-worker` PodMonitor, declare the same port as `nixl` on the engine container.
 
-  Give each worker a non-overlapping value when workers share a network namespace. Because each value is the base of an eight-port range (see below), `19090` for the prefill worker leaves `19098` as the next free base for the decode worker.
+  SGLang uses the base port plus the node-local rank. Declare additional ports as `nixl-1`, `nixl-2`, and so on. For example, an eight-rank worker with base `19090` uses ports `19090` through `19097`. Choose a separate range for other workers sharing its network namespace.
 
-  Within a single worker, treat this as the **base** of a range rather than one port. SGLang runs one scheduler process per node-local GPU and each builds its own NIXL agent, so Dynamo gives node-local rank *i* the port `base + i` and the operator declares the whole range on the pod as `nixl`, `nixl-1`, … so Prometheus scrapes every rank. Leave room for as many consecutive ports as the pod has GPUs (up to 8). With NIXL 1.5.0 or later, a vLLM worker uses this one port for all of its ranks on a node, through `prometheus_mp` (see `NIXL_TELEMETRY_EXPORTER`).
-
-  Optional: with the exporter selected, NIXL binds a listener whether or not this is set. `19090` is Dynamo's convention rather than a NIXL default, and with this variable unset the exporter falls back to its own built-in `9090` — which is the `DYN_SYSTEM_PORT` operator preset, so set it explicitly to keep the two apart. A malformed or out-of-range value is not a fallback. NIXL 1.3.2 logs the exporter creation failure and continues without an exporter; NIXL 1.4.0 raises an error during agent construction. Dynamo's own port validation rejects these values before worker startup, independently of that version-specific NIXL behavior. NIXL accepts `0` as an ephemeral port, but Dynamo rejects it because that port cannot be declared or configured as a scrape target.
-
-  Set a literal port between 1 and 65535, in decimal or hexadecimal (for example, `0x4a92` for `19090`). When reserving SGLang Prometheus rank ports, the operator rejects a value taken from `valueFrom`: it cannot resolve that value to declare the range as container ports.
-
-  **Operator preset:** `19090` on worker, prefill, and decode pods.
+  **Operator preset:** Unset for workloads created by operator 1.9.0 or later. Earlier or unknown origins retain `19090` where the engine and runtime share a container, along with SGLang port validation and automatic rank ports for `NIXL_TELEMETRY_ENABLE=y`.
 </ParamField>
 
 <ParamField path="NIXL_TELEMETRY_MULTIPROC_DIR" type="string">
