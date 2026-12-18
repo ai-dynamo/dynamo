@@ -35,6 +35,7 @@ one or more sinks. For the capture and replay workflow, see
 | `DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_TOPIC` | `agent-tool-events` | ZMQ topic | First-frame topic filter. |
 | `DYN_REQUEST_TRACE_HTTP_HEADER_CAPTURE_LIST` | unset | Header names | Comma- or whitespace-separated allowlist captured only on `request_payload` rows. Values are unredacted. Does not filter `agent_context.agent_headers` on `request_end` rows. |
 | `DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K` | `16` | Non-negative integer | Lowest-cost candidates kept per `router_selection` row. `0` keeps every scored candidate. The selected worker is always kept. |
+| `DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO` | `1.0` | Number in `[0.0, 1.0]` | Fraction of eligible requests that emit a `request_payload` row, whenever `request_payload` capture is enabled (including through `DYN_AUDIT_FORCE_LOGGING`). The keep decision is a deterministic hash of the request ID. Invalid values keep every request and log a warning. Other record types are not sampled. |
 
 Legacy `jsonl` and `jsonl_gz` sink values, `DYN_REQUEST_TRACE_OUTPUT_PATH`, and
 `DYN_REQUEST_TRACE_JSONL_*` remain migration aliases. `DYN_AUDIT_*` variables are migration shims,
@@ -124,6 +125,16 @@ Requests with recognized session identity also include captured raw headers in `
 Contains the OpenAI `/v1/chat/completions` client request and, when available, its response. Dynamo
 emits one row per eligible request. Canceled or failed requests omit `payload.response`. Oversized
 OTLP bodies use `payload_complete=false` and `payload_drop_reason`.
+
+Set `DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO` to keep payload rows for only a fraction of requests.
+The ratio applies whenever `request_payload` capture is enabled, including through the legacy
+`DYN_AUDIT_FORCE_LOGGING` alias. A request that is not kept is not copied or serialized, and its
+allowlisted headers are not collected, so the ratio bounds frontend work as well as
+sink volume. Sampling does not affect the `request_end`, `tool`, and `router_selection` rows selected by
+`DYN_REQUEST_TRACE_RECORDS`.
+Rows do not record the ratio. Consumers that need true request rates can read it from the
+`payload_sample_ratio` field of the frontend's `Request trace initialized` startup log, or from the
+deployment configuration.
 
 Allowlisted headers appear at `payload.http_request_headers`. Matching is case-insensitive. Empty,
 non-UTF-8, and unlisted values are omitted. Because values are not redacted, do not capture
