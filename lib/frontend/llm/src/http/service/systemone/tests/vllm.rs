@@ -189,8 +189,13 @@ async fn mixed_profiles_route_the_whole_request_before_admission() {
                     if sglang_live { 255 } else { 26 }
                 );
             }
-            let response =
-                super::super::handle_request(state.clone(), "mixed-profiles".into(), request).await;
+            let response = super::super::handle_request(
+                state.clone(),
+                "mixed-profiles".into(),
+                request,
+                Default::default(),
+            )
+            .await;
             assert_eq!(
                 response.status(),
                 expected,
@@ -267,8 +272,34 @@ async fn candidate_limit_is_reported_and_rejected_before_admission() {
         )
         .unwrap();
         request.dialect = dialect;
-        let response =
-            super::super::handle_request(state.clone(), "candidate-limit".into(), request).await;
+        let response = super::super::handle_request(
+            state.clone(),
+            "candidate-limit".into(),
+            request,
+            Default::default(),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(
+            (admission.available_permits(), preflight.available_permits()),
+            before
+        );
+        assert!(engine.observations.lock().unwrap().is_empty());
+    }
+    for (dialect, status) in [
+        (dynamo_decisions::Dialect::Jev, 422),
+        (dynamo_decisions::Dialect::OpenAi, 400),
+    ] {
+        let mut request = canonical_request(1).as_ref().clone();
+        request.model = "test-model".into();
+        request.dialect = dialect;
+        let response = super::super::handle_request(
+            state.clone(),
+            "native-options".into(),
+            request,
+            serde_json::from_value(json!({"framework_option":true})).unwrap(),
+        )
+        .await;
         assert_eq!(response.status().as_u16(), status);
         assert_eq!(
             (admission.available_permits(), preflight.available_permits()),

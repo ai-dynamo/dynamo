@@ -13,6 +13,7 @@ from unittest.mock import ANY, AsyncMock, Mock, patch
 import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 
+from dynamo.common.utils import graceful_shutdown as shutdown_utils
 from dynamo.common.utils.endpoint_types import parse_endpoint_types
 from dynamo.llm import ModelInput, ModelType, WorkerType
 from dynamo.vllm.args import Config
@@ -338,7 +339,9 @@ async def test_custom_encoder_shutdown_engine_on_startup_failure(
     vllm_config = SimpleNamespace(
         additional_config={},
         cache_config=SimpleNamespace(num_gpu_blocks=1),
-        model_config=SimpleNamespace(max_model_len=1024),
+        model_config=SimpleNamespace(
+            max_model_len=1024, architecture="Qwen3ForCausalLM"
+        ),
         shutdown_timeout=5.0,
     )
     engine_setup: EngineSetupResult = (
@@ -1631,7 +1634,9 @@ def restore_path_stubs(monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         monkeypatch.setattr(
             f"dynamo.vllm.worker_factory.{handler_cls}",
-            Mock(return_value=Mock(embedding_cache_manager=None)),
+            Mock(
+                return_value=Mock(embedding_cache_manager=None, _decision_worker=None)
+            ),
         )
     for payload_cls in ("VllmHealthCheckPayload", "VllmPrefillHealthCheckPayload"):
         monkeypatch.setattr(
@@ -1675,6 +1680,7 @@ async def test_fpm_relay_starts_only_after_shadow_election(
     )
     handler = Mock(
         embedding_cache_manager=None,
+        _decision_worker=None,
         _pause_controller=SimpleNamespace(pause=AsyncMock()),
     )
     handler_cls = "DecodeWorkerHandler" if path == "decode" else "PrefillWorkerHandler"
@@ -2542,7 +2548,9 @@ def _decode_benchmark_factory(monkeypatch, tmp_path, register_fn):
             "benchmark": {"output_path": str(tmp_path / "bench.json"), "timeout": 1}
         },
         cache_config=SimpleNamespace(num_gpu_blocks=1),
-        model_config=SimpleNamespace(max_model_len=1024),
+        model_config=SimpleNamespace(
+            max_model_len=1024, architecture="Qwen3ForCausalLM"
+        ),
         shutdown_timeout=5.0,
     )
     engine_setup: EngineSetupResult = (
@@ -2579,7 +2587,7 @@ def _decode_benchmark_factory(monkeypatch, tmp_path, register_fn):
     )
     monkeypatch.setattr(
         "dynamo.vllm.worker_factory.DecodeWorkerHandler",
-        Mock(return_value=Mock(embedding_cache_manager=None)),
+        Mock(return_value=Mock(embedding_cache_manager=None, _decision_worker=None)),
     )
     runtime = Mock()
     runtime.endpoint.return_value = Mock(connection_id=Mock(return_value="worker-id"))
@@ -2604,6 +2612,84 @@ def _decode_benchmark_factory(monkeypatch, tmp_path, register_fn):
         custom_jinja_template=None,
     )
     return factory, runtime, config, engine_client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "native, failure",
+    [(False, None), (True, None), (True, "construct"), (True, "canary")],
+)
+async def test_decision_worker_initialization_precedes_registration(
+    monkeypatch, tmp_path, native, failure
+):
+    register = AsyncMock(side_effect=_ReachedRegistration)
+    factory, runtime, config, engine_client = _decode_benchmark_factory(
+        monkeypatch, tmp_path, register
+    )
+    vllm_config = factory.setup_vllm_engine.return_value[1]
+    vllm_config.additional_config = {}
+    vllm_config.model_config.architecture = "TestDecisionModel"
+    select = Mock(return_value=native)
+    validate = Mock()
+    monkeypatch.setattr("dynamo.vllm.worker_factory.native_decision_model", select)
+    monkeypatch.setattr(
+        "dynamo.vllm.worker_factory.validate_native_decision_config", validate
+    )
+    runtime.endpoint.return_value.first_token_source = AsyncMock(return_value=None)
+    shutdown = asyncio.Event()
+
+    async def initialize(event):
+        assert event is shutdown
+        register.assert_not_awaited()
+        if failure == "canary":
+            raise RuntimeError("native startup canary failed")
+
+    capabilities = {"max_questions": 8}
+    executor = SimpleNamespace(
+        initialize=AsyncMock(side_effect=initialize),
+        capabilities=Mock(return_value=capabilities),
+    )
+    handler = Mock(embedding_cache_manager=None, _decision_worker=None)
+    monkeypatch.setattr(
+        "dynamo.vllm.worker_factory.DecodeWorkerHandler", Mock(return_value=handler)
+    )
+
+    def construct(engine):
+        assert engine is engine_client
+        validate.assert_called_once_with(vllm_config, config)
+        register.assert_not_awaited()
+        if failure == "construct":
+            raise RuntimeError("native worker construction failed")
+        return executor
+
+    constructor = Mock(side_effect=construct)
+    monkeypatch.setattr("dynamo.vllm.decision_worker.DecisionWorker", constructor)
+
+    with pytest.raises(RuntimeError if failure else _ReachedRegistration):
+        await factory._create_decode_worker(runtime, config, shutdown, [])
+
+    select.assert_called_once_with(vllm_config.model_config)
+    if native:
+        constructor.assert_called_once_with(engine_client)
+    else:
+        constructor.assert_not_called()
+        validate.assert_not_called()
+    if native and failure != "construct":
+        assert handler._decision_worker is executor
+        executor.initialize.assert_awaited_once_with(shutdown)
+    else:
+        assert handler._decision_worker is None
+        executor.initialize.assert_not_awaited()
+    if failure:
+        register.assert_not_awaited()
+    else:
+        register.assert_awaited_once()
+        assert register.await_args.kwargs["worker_decision_capabilities"] == (
+            capabilities if native else None
+        )
+    assert shutdown.is_set()
+    handler.cleanup.assert_called_once()
+    engine_client.shutdown.assert_called_once_with(timeout=5.0)
 
 
 @pytest.mark.asyncio
@@ -5271,3 +5357,157 @@ async def test_transcription_worker_publishes_metrics_and_cleans_up(
     factory.setup_metrics_collection.assert_called_once_with(config, endpoint, ANY)
     handler.cleanup.assert_called_once()
     prometheus_temp_dir.cleanup.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown_source", ["decision_failure", "signal"])
+async def test_decision_shutdown_withdraws_endpoints_and_exits_worker_lifecycle(
+    monkeypatch, tmp_path, shutdown_source
+):
+    monkeypatch.setattr(shutdown_utils, "_shutdown_started", asyncio.Event())
+    calls = []
+    shutdown = asyncio.Event()
+    stopped = asyncio.Event()
+    serving = [asyncio.Event() for _ in range(3)]
+    factory, runtime, config, engine = _decode_benchmark_factory(
+        monkeypatch, tmp_path, AsyncMock()
+    )
+    factory.setup_vllm_engine.return_value[1].additional_config = {}
+    config.endpoint_types = "none"
+    factory.state_agent_lifecycle = SimpleNamespace(
+        close=AsyncMock(side_effect=lambda: calls.append("state-agent"))
+    )
+    runtime.shutdown.side_effect = lambda: (calls.append("runtime"), stopped.set())
+    engine.shutdown.side_effect = lambda **kwargs: calls.append("engine")
+    handler = Mock(embedding_cache_manager=None, _decision_worker=None)
+    handler.cleanup.side_effect = lambda: calls.append("handler")
+    monkeypatch.setattr(
+        "dynamo.vllm.worker_factory.DecodeWorkerHandler", Mock(return_value=handler)
+    )
+    monkeypatch.setattr(
+        "dynamo.vllm.worker_factory.native_decision_model", lambda _: True
+    )
+    monkeypatch.setattr(
+        "dynamo.vllm.worker_factory.validate_native_decision_config", lambda *_: None
+    )
+    executor = SimpleNamespace(
+        initialize=AsyncMock(), capabilities=lambda: {}, health_check_payload=lambda: {}
+    )
+    monkeypatch.setattr(
+        "dynamo.vllm.decision_worker.DecisionWorker", Mock(return_value=executor)
+    )
+    endpoints = []
+
+    def endpoint(name):
+        index = len(endpoints)
+
+        async def serve(*args, **kwargs):
+            serving[index].set()
+            await stopped.wait()
+
+        result = Mock(
+            connection_id=lambda: "decision-worker",
+            first_token_source=AsyncMock(return_value=None),
+            serve_endpoint=serve,
+            unregister_endpoint_instance=AsyncMock(
+                side_effect=lambda: calls.append("unregister")
+            ),
+        )
+        endpoints.append(result)
+        return result
+
+    runtime.endpoint.side_effect = endpoint
+    shutdown_endpoints = []
+    task = asyncio.create_task(
+        factory._create_decode_worker(runtime, config, shutdown, shutdown_endpoints)
+    )
+    try:
+        await asyncio.wait_for(asyncio.gather(*(s.wait() for s in serving)), 1)
+        if shutdown_source == "decision_failure":
+            shutdown.set()
+        else:
+            await shutdown_utils.graceful_shutdown_with_discovery(
+                runtime,
+                shutdown_endpoints,
+                shutdown_event=shutdown,
+                grace_period_s=0,
+                pre_shutdown_callback=factory.state_agent_lifecycle.close,
+            )
+        await asyncio.wait_for(task, 1)
+        assert len(endpoints) == 3
+        for endpoint in endpoints:
+            endpoint.unregister_endpoint_instance.assert_awaited_once()
+        runtime.shutdown.assert_called_once()
+        handler.cleanup.assert_called_once()
+        engine.shutdown.assert_called_once_with(timeout=5.0)
+        assert calls[:3] == ["unregister"] * 3
+        assert calls.index("state-agent") < calls.index("runtime")
+        assert calls.index("runtime") < calls.index("handler") < calls.index("engine")
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["complete", "error", "cancel"])
+async def test_decision_serving_owns_shutdown_watcher_and_endpoint_tasks(
+    monkeypatch, outcome
+):
+    factory = _make_factory()
+    watcher_started = asyncio.Event()
+    watcher_stopped = asyncio.Event()
+    endpoint_stopped = asyncio.Event()
+    sibling_started = asyncio.Event()
+    sibling_stopped = asyncio.Event()
+    release = asyncio.Event()
+    shutdown = asyncio.Event()
+
+    async def watch():
+        watcher_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            watcher_stopped.set()
+
+    async def serve():
+        try:
+            await watcher_started.wait()
+            await sibling_started.wait()
+            if outcome == "complete":
+                release.set()
+            if outcome == "error":
+                raise RuntimeError("endpoint failed")
+            if outcome == "cancel":
+                await release.wait()
+        finally:
+            endpoint_stopped.set()
+
+    async def sibling():
+        sibling_started.set()
+        try:
+            await release.wait()
+        finally:
+            sibling_stopped.set()
+
+    monkeypatch.setattr(shutdown, "wait", watch)
+    task = asyncio.create_task(
+        factory._serve_decision_worker(Mock(), shutdown, [], [serve(), sibling()])
+    )
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(watcher_started.wait(), sibling_started.wait()), 1
+        )
+        if outcome == "cancel":
+            task.cancel()
+        if outcome == "complete":
+            await asyncio.wait_for(task, 1)
+        else:
+            with pytest.raises(
+                RuntimeError if outcome == "error" else asyncio.CancelledError
+            ):
+                await asyncio.wait_for(task, 1)
+        assert watcher_stopped.is_set()
+        assert endpoint_stopped.is_set() and sibling_stopped.is_set()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

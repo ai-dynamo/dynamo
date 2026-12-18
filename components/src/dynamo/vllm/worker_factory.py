@@ -10,7 +10,7 @@ import logging
 import math
 import os
 import time as _time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -25,6 +25,7 @@ from dynamo.common.model_taints import register_model_taint_route
 from dynamo.common.rl import first_endpoint_response, register_rl_routes
 from dynamo.common.snapshot.lifecycle import elect_and_wake
 from dynamo.common.utils.endpoint_types import parse_endpoint_types
+from dynamo.common.utils.graceful_shutdown import graceful_shutdown_with_discovery
 from dynamo.common.utils.prometheus import (
     LLMBackendMetrics,
     register_embedding_cache_metrics,
@@ -38,6 +39,7 @@ from .args import Config
 from .cache_info import configure_kv_event_block_size
 from .capacity import per_rank_kv_blocks
 from .constants import DisaggregationMode
+from .decision_execution import native_decision_model, validate_native_decision_config
 from .dp_topology import get_dp_range_for_worker
 from .handlers import (
     BaseWorkerHandler,
@@ -2510,6 +2512,38 @@ class WorkerFactory:
             finally:
                 await self.state_agent_lifecycle.close()
 
+    async def _serve_decision_worker(
+        self,
+        runtime: DistributedRuntime,
+        shutdown_event: asyncio.Event,
+        shutdown_endpoints: list,
+        serve_tasks: Iterable[Awaitable[Any]],
+    ) -> None:
+        async def shutdown_on_event():
+            await shutdown_event.wait()
+            await graceful_shutdown_with_discovery(
+                runtime,
+                shutdown_endpoints,
+                shutdown_event=shutdown_event,
+                grace_period_s=0,
+                pre_shutdown_callback=self.state_agent_lifecycle.close,
+            )
+
+        tasks = [asyncio.ensure_future(serve) for serve in serve_tasks]
+        serving = asyncio.gather(*tasks)
+        shutdown = asyncio.create_task(shutdown_on_event())
+        try:
+            done, _ = await asyncio.wait(
+                (serving, shutdown), return_when=asyncio.FIRST_COMPLETED
+            )
+            if shutdown in done:
+                await shutdown
+            await serving
+        finally:
+            for task in [shutdown, *tasks]:
+                task.cancel()
+            await asyncio.gather(serving, shutdown, *tasks, return_exceptions=True)
+
     async def _run_decode_worker(
         self,
         runtime: DistributedRuntime,
@@ -2615,6 +2649,10 @@ class WorkerFactory:
             runtime, config
         )
 
+        is_native_decision = native_decision_model(vllm_config.model_config)
+        if is_native_decision:
+            validate_native_decision_config(vllm_config, config)
+
         handler = DecodeWorkerHandler(
             runtime,
             config,
@@ -2707,6 +2745,13 @@ class WorkerFactory:
             worker_type
         )
 
+        if is_native_decision:
+            # Keep the native decision SDK optional for ordinary generation workers.
+            from .decision_worker import DecisionWorker
+
+            handler._decision_worker = DecisionWorker(engine_client)
+            await handler._decision_worker.initialize(shutdown_event)
+
         await self.register_vllm_model(
             model_input,
             model_type,
@@ -2716,6 +2761,11 @@ class WorkerFactory:
             vllm_config,
             worker_type=worker_type,
             needs=needs,
+            worker_decision_capabilities=(
+                handler._decision_worker.capabilities()
+                if handler._decision_worker is not None
+                else None
+            ),
         )
         # Serving now: a failover that got here succeeded. Gated on was_failover
         # (same as the attempt) so bootup isn't counted and success pairs with attempt.
@@ -2724,9 +2774,12 @@ class WorkerFactory:
             if was_failover:
                 failover_metrics.record_switch_success()
 
-        health_check_payload = VllmHealthCheckPayload(
-            engine_client, use_text_input=config.use_vllm_tokenizer
-        ).to_dict()
+        if handler._decision_worker is not None:
+            health_check_payload = handler._decision_worker.health_check_payload()
+        else:
+            health_check_payload = VllmHealthCheckPayload(
+                engine_client, use_text_input=config.use_vllm_tokenizer
+            ).to_dict()
 
         perf_endpoint = runtime.endpoint(
             f"{config.namespace}.{config.component}.get_perf_metrics"
@@ -2792,7 +2845,12 @@ class WorkerFactory:
                     ]
                 )
 
-            await asyncio.gather(*serve_tasks)
+            if handler._decision_worker is not None:
+                await self._serve_decision_worker(
+                    runtime, shutdown_event, shutdown_endpoints, serve_tasks
+                )
+            else:
+                await asyncio.gather(*serve_tasks)
             logger.debug("serve_endpoint completed for decode worker")
         except Exception as e:
             logger.error(f"Failed to serve endpoints: {e}")

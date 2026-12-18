@@ -2129,6 +2129,7 @@ mod tests {
             protocol: CanonicalDecisionProtocol::V1,
             request: Arc::new(request),
             max_input_tokens: 1024,
+            read_kwargs: Default::default(),
         }
     }
 
