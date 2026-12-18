@@ -18,6 +18,7 @@ import (
 	resourcev1 "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 const (
@@ -25,6 +26,32 @@ const (
 	interfaces       = "networking.gke.io/interfaces"
 	defaultInterface = "networking.gke.io/default-interface"
 )
+
+// domainName keeps a stable channel across replica changes. dgd must be non-nil and persisted.
+func domainName(dgd *v1beta1.DynamoGraphDeployment) string {
+	hash := sha256.Sum256([]byte(dgd.UID))
+	return fmt.Sprintf("dynamo-nvlink-%x", hash[:10])
+}
+
+// renderDomain isolates recreated DGDs. dgd must be non-nil and persisted.
+func renderDomain(dgd *v1beta1.DynamoGraphDeployment, clique string) *unstructured.Unstructured {
+	// The driver owns the channel template. Kubernetes collects the domain with its graph.
+	name := domainName(dgd)
+	domain := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": computeDomainAPIVersion, "kind": computeDomainKind,
+		"metadata": map[string]any{"namespace": dgd.Namespace, "name": name},
+		"spec": map[string]any{
+			"numNodes": int64(0),
+			"channel": map[string]any{
+				"allocationMode":        "Single",
+				"resourceClaimTemplate": map[string]any{"name": name + "-channel"},
+			},
+		},
+	}}
+	domain.SetAnnotations(map[string]string{domainClique: clique})
+	domain.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(dgd, v1beta1.DynamoGraphDeploymentGVK)})
+	return domain
+}
 
 // renderTemplate gives immutable requests distinct names across rollouts. The
 // template is shared, but Kubernetes creates a separate claim per Pod. dgd must be non-nil.

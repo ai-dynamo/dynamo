@@ -41,8 +41,7 @@ import (
 
 const (
 	gb300NVLink          = "dedicated-roce-nvlink"
-	testDomainName       = "trial-domain"
-	testChannelName      = "trial-channel"
+	testChannelClass     = "compute-domain-default-channel.nvidia.com"
 	testClique           = "trial-clique"
 	testSharedIBImage    = "nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0-mistral-large-4-dev.1"
 	testGKEPrefix        = "networking.gke.io.networks/"
@@ -54,7 +53,7 @@ const (
 type portablePoolCase struct {
 	name, provider, product, scalar, class, driver, expression string
 	gpus, devices, want                                        int
-	clique                                                     string
+	clique, channel                                            string
 	paired                                                     bool
 }
 
@@ -102,12 +101,8 @@ func TestPortableNetworking(t *testing.T) {
 			}
 			node := tc.publishHosts(t, c, cfg)
 			if tc.name == gb300NVLink {
-				t.Log("Simulate the driver issuing a channel for a Ready domain shared by both hosts")
-				installTestComputeDomain(t, env.RESTConfig(), c, env.Namespace())
-				cfg.NetworkProfiles = []config.NetworkProfile{{
-					Name: tc.name, ClassName: "high-speed", Transport: "ucx-roce", DeviceClassName: tc.class, Driver: tc.driver,
-					NodeSelector: map[string]string{"nvidia.com/gpu.clique": tc.clique}, ComputeDomainName: testDomainName,
-				}}
+				t.Log("Install the simulated NVIDIA driver API without a pre-existing domain")
+				installTestComputeDomain(t, env.RESTConfig(), c)
 			}
 
 			t.Log("Start production graph and component controllers and admit the portable sample")
@@ -125,6 +120,10 @@ func TestPortableNetworking(t *testing.T) {
 			dgd.Namespace = env.Namespace()
 			require.NoError(t, c.Create(ctx, dgd))
 			submitted := dgd.DeepCopy()
+			if tc.name == gb300NVLink {
+				t.Log("Wait for Dynamo to create the domain, then simulate only the driver channel")
+				tc.channel = publishTestChannel(t, c, dgd)
+			}
 			key := client.ObjectKeyFromObject(dgd)
 			var deployments appsv1.DeploymentList
 			require.Eventuallyf(t, func() bool {
@@ -267,6 +266,13 @@ func (tc portablePoolCase) publishHosts(t *testing.T, c client.Client, cfg *conf
 	require.NoError(t, c.Create(ctx, second))
 	t.Cleanup(func() { require.NoError(t, c.Delete(context.Background(), second)) })
 	for _, host := range []*corev1.Node{node, second} {
+		// envtest has no node controller to clear the initial not-ready taint.
+		if tc.name == gb300NVLink {
+			t.Logf("Simulate a ready host for NVLink placement on %s", host.Name)
+			host.Spec.Taints = nil
+			require.NoError(t, c.Update(ctx, host))
+			host.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
+		}
 		host.Status.Capacity = resources.DeepCopy()
 		host.Status.Allocatable = resources.DeepCopy()
 		require.NoError(t, c.Status().Update(ctx, host))
@@ -345,7 +351,7 @@ func (tc portablePoolCase) checkDeployments(t *testing.T, c client.Client, dgd *
 			workerClaims := template.Spec.ResourceClaims
 			if tc.name == gb300NVLink {
 				require.Len(t, workerClaims, 2)
-				require.Equal(t, testChannelName, *workerClaims[0].ResourceClaimTemplateName)
+				require.Equal(t, tc.channel, *workerClaims[0].ResourceClaimTemplateName)
 				require.Contains(t, main.Resources.Claims, corev1.ResourceClaim{Name: workerClaims[0].Name})
 				require.Len(t, main.Resources.Claims, 2)
 				require.NotContains(t, envs, "NCCL_MNNVL_ENABLE")
@@ -475,14 +481,7 @@ func checkPortablePairedClaim(t *testing.T, claim resourcev1.DeviceClaim, count 
 	require.Empty(t, unpaired)
 }
 
-func testDomainSpec() map[string]any {
-	return map[string]any{
-		"numNodes": int64(2),
-		"channel":  map[string]any{"allocationMode": "Single", "resourceClaimTemplate": map[string]any{"name": testChannelName}},
-	}
-}
-
-func installTestComputeDomain(t *testing.T, cfg *rest.Config, c client.Client, namespace string) {
+func installTestComputeDomain(t *testing.T, cfg *rest.Config, c client.Client) {
 	t.Helper()
 	// Keep the synthetic driver API inside the local controller test.
 	require.True(t, strings.HasPrefix(cfg.Host, "https://127.0.0.1:") || strings.HasPrefix(cfg.Host, "https://localhost:"))
@@ -503,21 +502,38 @@ func installTestComputeDomain(t *testing.T, cfg *rest.Config, c client.Client, n
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, envtest.UninstallCRDs(cfg, options)) })
 
-	// Model the existing domain and the UID binding normally created by the driver.
-	domain := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "resource.nvidia.com/v1beta1", "kind": "ComputeDomain",
-		"metadata": map[string]any{"name": testDomainName, "namespace": namespace},
-		"spec":     testDomainSpec(), "status": map[string]any{"status": "Ready"},
-	}}
-	require.NoError(t, c.Create(t.Context(), domain))
-	t.Cleanup(func() { require.NoError(t, c.Delete(context.Background(), domain)) })
-	const channelClass = "compute-domain-default-channel.nvidia.com"
-	class := &resourcev1.DeviceClass{Name: channelClass}
+	class := &resourcev1.DeviceClass{Name: testChannelClass}
 	class.Spec.Selectors = []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == "compute-domain.nvidia.com"`}}}
 	require.NoError(t, c.Create(t.Context(), class))
 	t.Cleanup(func() { require.NoError(t, c.Delete(context.Background(), class)) })
-	channel := &resourcev1.ResourceClaimTemplate{Name: testChannelName, Namespace: namespace}
-	channel.Spec.Spec.Devices.Requests = []resourcev1.DeviceRequest{{Name: "channel", Exactly: &resourcev1.ExactDeviceRequest{DeviceClassName: channelClass, Count: 1, AllocationMode: resourcev1.DeviceAllocationModeExactCount}}}
+}
+
+// publishTestChannel models NVIDIA channel publication with no global Ready signal.
+// t, c and graph must be non-nil.
+func publishTestChannel(t *testing.T, c client.Client, graph *v1beta1.DynamoGraphDeployment) string {
+	t.Helper()
+	ctx := t.Context()
+	domains := &unstructured.UnstructuredList{}
+	domains.SetAPIVersion("resource.nvidia.com/v1beta1")
+	domains.SetKind("ComputeDomainList")
+	require.Eventually(t, func() bool {
+		return c.List(ctx, domains, client.InNamespace(graph.Namespace)) == nil && len(domains.Items) == 1
+	}, 15*time.Second, 100*time.Millisecond)
+	domain := &domains.Items[0]
+	t.Cleanup(func() { require.NoError(t, c.Delete(context.Background(), domain)) })
+	require.True(t, metav1.IsControlledBy(domain, graph))
+	nodes, found, err := unstructured.NestedInt64(domain.Object, "spec", "numNodes")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Zero(t, nodes)
+	name, found, err := unstructured.NestedString(domain.Object, "spec", "channel", "resourceClaimTemplate", "name")
+	require.NoError(t, err)
+	require.True(t, found)
+	t.Logf("Operator created ComputeDomain %s with numNodes=%d for %s", domain.GetName(), nodes, graph.Name)
+
+	// Bind the claim to the real UID assigned by the isolated API server.
+	channel := &resourcev1.ResourceClaimTemplate{Name: name, Namespace: graph.Namespace}
+	channel.Spec.Spec.Devices.Requests = []resourcev1.DeviceRequest{{Name: "channel", Exactly: &resourcev1.ExactDeviceRequest{DeviceClassName: testChannelClass, Count: 1, AllocationMode: resourcev1.DeviceAllocationModeExactCount}}}
 	channel.Spec.Spec.Devices.Config = []resourcev1.DeviceClaimConfiguration{{
 		Requests: []string{"channel"},
 		Opaque: &resourcev1.OpaqueDeviceConfiguration{
@@ -527,4 +543,5 @@ func installTestComputeDomain(t *testing.T, cfg *rest.Config, c client.Client, n
 	}}
 	require.NoError(t, c.Create(t.Context(), channel))
 	t.Cleanup(func() { require.NoError(t, c.Delete(context.Background(), channel)) })
+	return name
 }

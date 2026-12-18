@@ -4771,6 +4771,7 @@ _Appears in:_
 | `interfaces` _string array_ |  |  | Optional: \{\} <br /> |
 | `workerImage` _string_ |  |  | Optional: \{\} <br /> |
 | `computeDomainName` _string_ |  |  | Optional: \{\} <br /> |
+| `createComputeDomain` _boolean_ | CreateComputeDomain enables a Dynamo-owned domain per eligible graph. |  | Optional: \{\} <br /> |
 | `verifiedIMEX` _boolean_ | VerifiedIMEX attests that GPU policy grants a common IMEX channel on the selected clique. |  | Optional: \{\} <br /> |
 
 

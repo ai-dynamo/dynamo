@@ -141,8 +141,25 @@ locality guarantee. For a manually paired claim, use `className: disabled`,
 supply the image and transport settings, and omit the scalar GPU request
 to avoid allocating GPUs twice.
 
-When a ComputeDomain becomes ready, the operator can replace the initial RDMA
-workers to enable NVLink. Reserve enough free GPUs and devices for the rollout
+With DRA enabled, the built-in AWS GB300 and GKE GB200 profiles prefer NVLink
+when one GPU clique can fit all workers and the NVIDIA driver exposes a
+ComputeDomain channel class. Otherwise, the workers use RoCE. On GKE, Dynamo
+adds worker tolerations for the standard GPU and ARM64 taints when present.
+
+The NVIDIA DRA driver must support elastic ComputeDomains and use
+`IMEXDaemonsWithDNSNames=true`. If you configure your own `ucx-roce` profile,
+set `createComputeDomain: true` and pin its `nodeSelector` to one
+`nvidia.com/gpu.clique`. Leave `computeDomainName` and `verifiedIMEX` unset.
+
+Dynamo creates one elastic domain per graph. When the driver generates its
+channel template, Dynamo attaches the channel to both workers. Each worker
+waits for its local IMEX daemon, then discovers its peers before transferring
+KV data. The same domain serves the graph as replicas scale. Kubernetes
+cleans up the domain when you delete its owning graph.
+
+To use a domain you manage, set `computeDomainName`. With a static domain,
+Dynamo can replace the initial RDMA workers to enable NVLink after the
+domain reports Ready. Reserve enough free GPUs and devices for the rollout
 or use a rollout strategy that releases the old workers first.
 
 For a benchmark with a fixed count, set the graph class to `high-speed`.
@@ -156,7 +173,7 @@ experimental:
 ```
 
 Keep any explicit device requests and transport settings consistent with the
-selected allocation. To keep bulk KV transfer on RDMA while using a
-ComputeDomain, set `UCX_CUDA_IPC_ENABLE_MNNVL=n` on both workers. To use
+selected allocation. To keep bulk KV transfer on RDMA, set
+`UCX_CUDA_IPC_ENABLE_MNNVL=n` on both workers. To use
 ordinary networking, set the graph class to `disabled` and remove worker
 count overrides.

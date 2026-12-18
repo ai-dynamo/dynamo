@@ -19,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
@@ -85,6 +86,12 @@ func (r *workloadProgramResult) resolveNetworking(ctx context.Context, dgd *v1be
 		r.RequeueAfter = 0
 		rendered = networking.OrdinaryWorkers(dgd)
 		rollout.primary = dgd
+	} else if errors.Is(err, networking.ErrDomainPending) {
+		// A driver-managed channel can appear after its domain. Keep the current workers during that gap.
+		condition.Status = metav1.ConditionUnknown
+		condition.Reason = "ComputeDomainPending"
+		condition.Message = err.Error()
+		r.RequeueAfter = 5 * time.Second
 	} else if err != nil {
 		condition.Status = metav1.ConditionFalse
 		condition.Reason = "NetworkingUnresolved"
@@ -98,7 +105,10 @@ func (r *workloadProgramResult) resolveNetworking(ctx context.Context, dgd *v1be
 	if !explicit {
 		condition.Reason = "Auto" + condition.Reason
 	}
-	meta.SetStatusCondition(&r.Status.Conditions, condition)
+	// Report changes once, including the first driver channel wait, without logging user arguments.
+	if meta.SetStatusCondition(&r.Status.Conditions, condition) && (err == nil || errors.Is(err, networking.ErrDomainPending)) {
+		log.FromContext(ctx).Info("Worker networking decision", "graph", client.ObjectKeyFromObject(dgd), "reason", condition.Reason, "decision", condition.Message)
+	}
 	return rendered
 }
 

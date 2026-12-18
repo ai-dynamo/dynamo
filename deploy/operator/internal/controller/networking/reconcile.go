@@ -139,8 +139,16 @@ func (r Reconciler) Reconcile(ctx context.Context, dgd *v1beta1.DynamoGraphDeplo
 	if err != nil {
 		return nil, "", err
 	}
-	profile := selected.profile
+	// Domain placement and channel bindings belong only to the rendered workers.
 	graph := dgd.DeepCopy()
+	if len(r.Profiles) == 0 && selected.profile.Name == "gke-roce" {
+		applyGKEWorkerTolerations(graph, nodes.Items, selected.profile.NodeSelector)
+	}
+	selected, err = r.reconcileDomain(ctx, &inv, graph, selected)
+	if err != nil {
+		return nil, "", err
+	}
+	profile := selected.profile
 	nvlink, domainStatus, err := r.prepareKVDomain(ctx, graph, profile)
 	if err != nil {
 		return nil, "", err
@@ -236,6 +244,8 @@ func (r Reconciler) prepareKVDomain(ctx context.Context, graph *v1beta1.DynamoGr
 		if !ready {
 			domainStatus = ", ComputeDomain " + profile.ComputeDomainName + " pending"
 		}
+	} else if profile.CreateComputeDomain {
+		domainStatus = ", elastic ComputeDomain " + domainName(graph)
 	} else if profile.VerifiedIMEX {
 		domainStatus = ", administrator-verified IMEX"
 	}
@@ -278,7 +288,7 @@ func (r Reconciler) ensureTemplates(ctx context.Context, dgd *v1beta1.DynamoGrap
 // collectiveDomain checks the channel of one multinode group independently of KV peers.
 // component must be non-nil and have a shared Pod template.
 func (inv *inventory) collectiveDomain(ctx context.Context, namespace string, component *v1beta1.DynamoComponentDeploymentSharedSpec, profile config.NetworkProfile) (bool, error) {
-	if profile.VerifiedIMEX {
+	if profile.VerifiedIMEX || profile.CreateComputeDomain {
 		return true, nil
 	}
 	template, uid, err := computeDomainChannel(ctx, inv.reader, namespace, component)

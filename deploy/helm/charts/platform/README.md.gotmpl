@@ -1244,9 +1244,19 @@ The worker image alias `runtime.dynamo.invalid/vllm:1.8.0` resolves to the profi
 other pools. Shared InfiniBand requires a compatible `workerImage` unless discovery confirms
 H200 on amd64. The operator leaves literal image references unchanged.
 
-For NVLink KV transfer, pin all peers to one `nvidia.com/gpu.clique`. Set `computeDomainName`
-to the name of an existing ComputeDomain in the DGD namespace. The operator attaches its channel
-while the nodes join and keeps full RDMA capacity until the domain reports Ready.
+With automatic networking enabled, the built-in AWS GB300 and GKE GB200 RoCE profiles
+prefer NVLink when one clique can fit all peers. Dynamo creates a ComputeDomain in the
+DGD namespace. If no common clique is available at first deployment, Dynamo uses RoCE.
+
+For an explicit RoCE profile, set `createComputeDomain: true` and pin the peers to one
+`nvidia.com/gpu.clique` with DRA enabled. Managed domains use `numNodes: 0` and require
+an NVIDIA DRA driver with elastic ComputeDomains and `IMEXDaemonsWithDNSNames` enabled.
+Dynamo waits for the driver to publish a channel template, then attaches it to the
+workers. The driver's per-node startup controls when each worker can start.
+
+Set `computeDomainName` to reuse an existing ComputeDomain in the DGD namespace.
+Use only one of `createComputeDomain`, `computeDomainName`, and `verifiedIMEX`
+in a profile.
 
 For a pool with `rdma/shared_ib` and no DRA, set `verifiedIMEX: true` only after you confirm
 that GPU policy supplies a common IMEX channel to each worker. Set `nvidia.com/gpu.clique` in

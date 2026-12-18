@@ -34,12 +34,13 @@ const (
 
 // inventory caches class observations for the duration of one reconciliation.
 type inventory struct {
-	reader      client.Reader
-	nodes       []corev1.Node
-	profiles    []config.NetworkProfile
-	dra         bool
-	requestedIB string
-	counts      map[string]map[string]deviceInventory
+	reader          client.Reader
+	nodes           []corev1.Node
+	profiles        []config.NetworkProfile
+	dra             bool
+	preferredClique string
+	requestedIB     string
+	counts          map[string]map[string]deviceInventory
 }
 
 type pool struct {
@@ -90,6 +91,11 @@ func builtinProfile(node *corev1.Node, dedicatedIBRequested bool) (config.Networ
 		matches++
 	}
 	if gcp && strings.Contains(sku, "GB200") {
+		// Identical GB200 pools may span separate cliques. Keep the hardware constraint
+		// and let the graph select its clique after validating each host's capacity.
+		if selector["cloud.google.com/gke-accelerator"] != "" {
+			delete(selector, "cloud.google.com/gke-nodepool")
+		}
 		profile.Name, profile.Transport, profile.Networks = "gke-roce", transportRoCE, []string{"rdma-0", "rdma-1", "rdma-2", "rdma-3"}
 		matches++
 	}
@@ -292,6 +298,9 @@ func validateProfiles(profiles []config.NetworkProfile) error {
 			return fmt.Errorf("network profile %q requires a unique name, className high-speed, nodeSelector and nonnegative sizing", p.Name)
 		}
 		names[p.Name] = true
+		if p.CreateComputeDomain && (p.ComputeDomainName != "" || p.VerifiedIMEX || p.Transport != transportRoCE || p.NodeSelector["nvidia.com/gpu.clique"] == "") {
+			return fmt.Errorf("profile %q requires ucx-roce, one nvidia.com/gpu.clique and no computeDomainName or verifiedIMEX for createComputeDomain", p.Name)
+		}
 		if p.VerifiedIMEX && (p.ComputeDomainName != "" || p.ResourceName != sharedIB || p.NodeSelector["nvidia.com/gpu.clique"] == "") {
 			return fmt.Errorf("profile %q requires one nvidia.com/gpu.clique and rdma/shared_ib without a ComputeDomain for verifiedIMEX", p.Name)
 		}

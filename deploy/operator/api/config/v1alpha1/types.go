@@ -136,6 +136,9 @@ type NetworkProfile struct {
 	WorkerImage string `json:"workerImage,omitempty"`
 	// +optional
 	ComputeDomainName string `json:"computeDomainName,omitempty"`
+	// CreateComputeDomain enables a Dynamo-owned domain per eligible graph.
+	// +optional
+	CreateComputeDomain bool `json:"createComputeDomain,omitempty"`
 	// VerifiedIMEX attests that GPU policy grants a common IMEX channel on the selected clique.
 	// +optional
 	VerifiedIMEX bool `json:"verifiedIMEX,omitempty"`

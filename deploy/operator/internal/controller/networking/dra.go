@@ -358,7 +358,8 @@ func sharedKVDomain(ctx context.Context, reader client.Reader, dgd *v1beta1.Dyna
 	if disabled || len(workers) == 0 {
 		return false, nil
 	}
-	if profile.VerifiedIMEX {
+	// Elastic domains have no global readiness barrier. DRA starts each Pod after its local IMEX daemon.
+	if profile.VerifiedIMEX || profile.CreateComputeDomain {
 		return true, nil
 	}
 
@@ -427,6 +428,12 @@ func applyDomain(ctx context.Context, reader client.Reader, graph *v1beta1.Dynam
 	if err := reader.Get(ctx, key, domain); err != nil {
 		return false, fmt.Errorf("read ComputeDomain %q: %w", key, err)
 	}
+	return bindDomain(ctx, reader, graph, domain)
+}
+
+// bindDomain validates the driver's UID binding before attaching it to a private graph copy.
+// reader, graph and domain must be non-nil.
+func bindDomain(ctx context.Context, reader client.Reader, graph *v1beta1.DynamoGraphDeployment, domain *unstructured.Unstructured) (bool, error) {
 	templateName, ready, err := domainTemplate(domain)
 	if err != nil {
 		return false, err
@@ -434,7 +441,7 @@ func applyDomain(ctx context.Context, reader client.Reader, graph *v1beta1.Dynam
 
 	// The selected channel must exist and refer to the live ComputeDomain UID.
 	var template resourcev1.ResourceClaimTemplate
-	key.Name = templateName
+	key := client.ObjectKey{Namespace: graph.Namespace, Name: templateName}
 	if err := reader.Get(ctx, key, &template); err != nil {
 		return false, fmt.Errorf("read ComputeDomain channel template %q: %w", key, err)
 	}
