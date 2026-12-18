@@ -56,6 +56,12 @@ to image content: it keeps every block from the first such value on out of
 its index, and every image prompt here holds one in its first block. The
 SGLang tests skip on those builds; the skip reason names the change that
 restores exact routing.
+
+vLLM builds without the Python ``Glm5NextMultiModalProcessor`` (0.35.0 and
+later) expand GLM-5-Next images only through the Rust frontend, and their
+processor refuses media in the in-process ``dynamo.vllm`` worker even with
+``VLLM_USE_RUST_FRONTEND=1``. The vLLM tests skip on those builds; the skip
+reason names the issue that restores them.
 """
 
 from __future__ import annotations
@@ -72,6 +78,12 @@ from typing import Any, Generator
 import pytest
 import requests
 from huggingface_hub import snapshot_download
+
+try:
+    from vllm.models.glm5next.common import multimodal as glm5next_mm
+except ImportError:
+    # SGLang images have no vLLM; the vLLM tests skip there.
+    glm5next_mm = None
 
 from dynamo.prometheus_names import frontend_service, name_prefix
 from tests.mm_router.utils import COMMON_PROCESS_KWARGS, make_png_bytes
@@ -402,6 +414,16 @@ def start_glm_mm_services(
         if sglang_has_wide_mm_pad_values():
             # The router drops image blocks from wide-pad sources (#17126).
             pytest.skip("exact SGLang image routing needs #17082")
+    elif backend == "vllm":
+        if glm5next_mm is None:
+            pytest.skip("vLLM with GLM-5-Next support is not installed")
+        if not hasattr(glm5next_mm, "Glm5NextMultiModalProcessor"):
+            # vLLM 0.35.0 replaced the Python processor with one that
+            # refuses media unless the Rust frontend renders it.
+            pytest.skip(
+                "vLLM's GLM-5-Next image processing is Rust-only; "
+                "the in-process worker needs #20337"
+            )
 
     namespace = f"router-rust-mm-glm-{backend}"
     with reserved_ports(count=4, start_port=12000) as ports:
