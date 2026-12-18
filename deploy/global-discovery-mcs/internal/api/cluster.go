@@ -6,11 +6,13 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 
+	mcsapi "github.com/ai-dynamo/dynamo/deploy/global-discovery-mcs/api"
 	mcsv1 "github.com/ai-dynamo/dynamo/deploy/global-discovery-mcs/api/gen/go/dynamo/mcs/v1"
 	"github.com/ai-dynamo/dynamo/deploy/global-discovery-mcs/internal/convert"
 	"github.com/ai-dynamo/dynamo/deploy/global-discovery-mcs/internal/registry"
@@ -34,6 +36,7 @@ func (s *Server) RegisterCluster(ctx context.Context, req *mcsv1.RegisterCluster
 	v.maxLen("provider", req.GetProvider(), 63)
 	v.maxLen("agent_id", req.GetAgentId(), maxNameBytes)
 	v.maxLen("agent_version", req.GetAgentVersion(), maxNameBytes)
+	v.maxLen("instance_id", req.GetInstanceId(), maxNameBytes)
 	if len(req.GetZones()) > maxZones {
 		v.add("zones", "has more than %d entries", maxZones)
 	}
@@ -51,8 +54,17 @@ func (s *Server) RegisterCluster(ctx context.Context, req *mcsv1.RegisterCluster
 		Labels:       req.GetLabels(),
 		AgentID:      req.GetAgentId(),
 		AgentVersion: req.GetAgentVersion(),
+		InstanceID:   req.GetInstanceId(),
 		Lease:        store.Lease{TTL: ttl},
 	}, now)
+	if errors.Is(err, store.ErrClusterIDInUse) {
+		s.log.Warn("cluster registration refused: another cluster instance holds the lease of the cluster id",
+			zap.String("clusterset", key.ClusterSet), zap.String("cluster", key.Cluster),
+			zap.String("instance_id", req.GetInstanceId()), zap.String("agent_id", req.GetAgentId()))
+		return nil, apiError(codes.AlreadyExists, mcsapi.ReasonClusterIDInUse,
+			fmt.Sprintf("cluster %q of clusterset %q is registered by another cluster instance whose lease is active; "+
+				"check the cluster id, or wait for the lease to expire or delete the cluster", key.Cluster, key.ClusterSet), nil)
+	}
 	if err != nil {
 		return nil, s.storeError(err, "register cluster")
 	}
@@ -94,8 +106,25 @@ func (s *Server) HeartbeatCluster(ctx context.Context, req *mcsv1.HeartbeatClust
 func (s *Server) DeregisterCluster(ctx context.Context, req *mcsv1.DeregisterClusterRequest) (*mcsv1.DeregisterClusterResponse, error) {
 	var v validator
 	key := validateClusterKey(&v, req.GetClusterset(), req.GetCluster())
+	v.maxLen("instance_id", req.GetInstanceId(), maxNameBytes)
 	if err := v.err(); err != nil {
 		return nil, err
+	}
+	if id := req.GetInstanceId(); id != "" {
+		stored, err := s.store.GetCluster(ctx, key)
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			return &mcsv1.DeregisterClusterResponse{}, nil
+		case err != nil:
+			return nil, s.storeError(err, "deregister cluster")
+		case stored.InstanceID != "" && stored.InstanceID != id:
+			s.log.Warn("cluster deregistration refused: another cluster instance registered the cluster id",
+				zap.String("clusterset", key.ClusterSet), zap.String("cluster", key.Cluster),
+				zap.String("instance_id", id), zap.String("registered_instance_id", stored.InstanceID))
+			return nil, apiError(codes.AlreadyExists, mcsapi.ReasonClusterIDInUse,
+				fmt.Sprintf("cluster %q of clusterset %q is registered by another cluster instance; it was not deregistered",
+					key.Cluster, key.ClusterSet), nil)
+		}
 	}
 	if err := s.store.DeleteCluster(ctx, key); err != nil {
 		return nil, s.storeError(err, "deregister cluster")

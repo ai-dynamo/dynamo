@@ -41,14 +41,19 @@ type ClusterServiceClient interface {
 	// RegisterCluster creates or replaces the registration of a cluster and
 	// mints a new lease epoch. It is idempotent: a restarted controller
 	// registers again and keeps its exports. lease_ttl is clamped to
-	// [10 s, 5 m] and defaults to 30 s.
+	// [10 s, 5 m] and defaults to 30 s. While the lease is active, a
+	// registration with another non-empty instance_id fails with
+	// ALREADY_EXISTS and reason CLUSTER_ID_IN_USE: two clusters run with the
+	// same cluster id.
 	RegisterCluster(ctx context.Context, in *RegisterClusterRequest, opts ...grpc.CallOption) (*RegisterClusterResponse, error)
 	// HeartbeatCluster renews the lease. The epoch must be the current one;
 	// otherwise the call fails with ABORTED and reason LEASE_EPOCH_MISMATCH and
 	// the caller registers again. Controllers heartbeat every ttl/3.
 	HeartbeatCluster(ctx context.Context, in *HeartbeatClusterRequest, opts ...grpc.CallOption) (*HeartbeatClusterResponse, error)
 	// DeregisterCluster removes the cluster and cascades to its exports and
-	// endpoint sets. Deleting an unknown cluster succeeds.
+	// endpoint sets. Deleting an unknown cluster succeeds. A request whose
+	// non-empty instance_id differs from that of the registration fails with
+	// ALREADY_EXISTS and reason CLUSTER_ID_IN_USE, and deletes nothing.
 	DeregisterCluster(ctx context.Context, in *DeregisterClusterRequest, opts ...grpc.CallOption) (*DeregisterClusterResponse, error)
 	// GetCluster returns one cluster with its lease evaluated now.
 	GetCluster(ctx context.Context, in *GetClusterRequest, opts ...grpc.CallOption) (*GetClusterResponse, error)
@@ -158,14 +163,19 @@ type ClusterServiceServer interface {
 	// RegisterCluster creates or replaces the registration of a cluster and
 	// mints a new lease epoch. It is idempotent: a restarted controller
 	// registers again and keeps its exports. lease_ttl is clamped to
-	// [10 s, 5 m] and defaults to 30 s.
+	// [10 s, 5 m] and defaults to 30 s. While the lease is active, a
+	// registration with another non-empty instance_id fails with
+	// ALREADY_EXISTS and reason CLUSTER_ID_IN_USE: two clusters run with the
+	// same cluster id.
 	RegisterCluster(context.Context, *RegisterClusterRequest) (*RegisterClusterResponse, error)
 	// HeartbeatCluster renews the lease. The epoch must be the current one;
 	// otherwise the call fails with ABORTED and reason LEASE_EPOCH_MISMATCH and
 	// the caller registers again. Controllers heartbeat every ttl/3.
 	HeartbeatCluster(context.Context, *HeartbeatClusterRequest) (*HeartbeatClusterResponse, error)
 	// DeregisterCluster removes the cluster and cascades to its exports and
-	// endpoint sets. Deleting an unknown cluster succeeds.
+	// endpoint sets. Deleting an unknown cluster succeeds. A request whose
+	// non-empty instance_id differs from that of the registration fails with
+	// ALREADY_EXISTS and reason CLUSTER_ID_IN_USE, and deletes nothing.
 	DeregisterCluster(context.Context, *DeregisterClusterRequest) (*DeregisterClusterResponse, error)
 	// GetCluster returns one cluster with its lease evaluated now.
 	GetCluster(context.Context, *GetClusterRequest) (*GetClusterResponse, error)

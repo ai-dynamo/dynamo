@@ -148,6 +148,65 @@ func endpoints(ready ...bool) []*mcsv1.Endpoint {
 
 var httpPort = &mcsv1.ServicePort{Name: "http", Port: 80}
 
+// A registration of another cluster instance is refused while the lease is
+// active and accepted once it expired.
+func TestClusterIDInUse(t *testing.T) {
+	e := newEnv(t, view.HubOptions{})
+	reg := func(instance string) (*mcsv1.RegisterClusterResponse, error) {
+		return e.clusters.RegisterCluster(ctx(t), &mcsv1.RegisterClusterRequest{
+			Clusterset: cs, Cluster: "a", InstanceId: instance, LeaseTtl: durationpb.New(10 * time.Second),
+		})
+	}
+	first, err := reg("uid-1")
+	require.NoError(t, err)
+	assert.Equal(t, "uid-1", first.GetCluster().GetInstanceId())
+	e.clock.Advance(5 * time.Second)
+	_, err = reg("uid-2")
+	requireError(t, err, codes.AlreadyExists, mcsapi.ReasonClusterIDInUse)
+	got, err := e.clusters.GetCluster(ctx(t), &mcsv1.GetClusterRequest{Clusterset: cs, Cluster: "a"})
+	require.NoError(t, err)
+	assert.Equal(t, first.GetCluster().GetLease().GetEpoch(), got.GetCluster().GetLease().GetEpoch(), "the lease is untouched")
+	assert.Equal(t, "uid-1", got.GetCluster().GetInstanceId())
+	_, err = reg("uid-1")
+	require.NoError(t, err)
+
+	e.clock.Advance(11 * time.Second)
+	took, err := reg("uid-2")
+	require.NoError(t, err)
+	assert.Equal(t, "uid-2", took.GetCluster().GetInstanceId())
+}
+
+// A deregistration from another cluster instance deletes nothing, even after
+// the lease expired: the registration is not the caller's.
+func TestDeregisterOfAnotherInstanceIsRefused(t *testing.T) {
+	e := newEnv(t, view.HubOptions{})
+	_, err := e.clusters.RegisterCluster(ctx(t), &mcsv1.RegisterClusterRequest{
+		Clusterset: cs, Cluster: "a", InstanceId: "uid-1", LeaseTtl: durationpb.New(10 * time.Second),
+	})
+	require.NoError(t, err)
+	dereg := func(instance string) error {
+		_, err := e.clusters.DeregisterCluster(ctx(t), &mcsv1.DeregisterClusterRequest{Clusterset: cs, Cluster: "a", InstanceId: instance})
+		return err
+	}
+	get := func() error {
+		_, err := e.clusters.GetCluster(ctx(t), &mcsv1.GetClusterRequest{Clusterset: cs, Cluster: "a"})
+		return err
+	}
+
+	e.clock.Advance(time.Hour)
+	requireError(t, dereg("uid-2"), codes.AlreadyExists, mcsapi.ReasonClusterIDInUse)
+	require.NoError(t, get(), "the registration is kept")
+
+	require.NoError(t, dereg("uid-1"))
+	requireError(t, get(), codes.NotFound, mcsapi.ReasonClusterNotRegistered)
+	require.NoError(t, dereg("uid-2"), "deleting an unknown cluster succeeds")
+
+	_, err = e.clusters.RegisterCluster(ctx(t), &mcsv1.RegisterClusterRequest{Clusterset: cs, Cluster: "a", InstanceId: "uid-1"})
+	require.NoError(t, err)
+	require.NoError(t, dereg(""), "an empty instance_id skips the check")
+	requireError(t, get(), codes.NotFound, mcsapi.ReasonClusterNotRegistered)
+}
+
 func TestClusterFlow(t *testing.T) {
 	e := newEnv(t, view.HubOptions{})
 	resp, err := e.clusters.RegisterCluster(ctx(t), &mcsv1.RegisterClusterRequest{

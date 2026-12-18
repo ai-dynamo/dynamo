@@ -306,5 +306,6 @@ func ClusterToProto(r store.ClusterRecord, state registry.LeaseState) *mcsv1.Clu
 		Generation:   r.Generation,
 		RegisteredAt: Timestamp(r.RegisteredAt),
 		UpdatedAt:    Timestamp(r.UpdatedAt),
+		InstanceId:   r.InstanceID,
 	}
 }
