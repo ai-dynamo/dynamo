@@ -1,0 +1,194 @@
+#  SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#  SPDX-License-Identifier: Apache-2.0
+
+"""Regression tests for guided-JSON content decoding in SglangStreamingPostProcessor.
+
+When a request asks for guided JSON as the answer content (``json_object`` /
+``json_schema`` without ``require_reasoning``), the post-processor drops the
+tool-call and reasoning parsers because there is nothing left to parse: the
+model's answer is already structured JSON. The Inkling framing markers around
+that JSON (``<|message_model|>`` ... ``<|end_message|>``) are special tokens,
+so they must be skipped at decode time, or the raw framing leaks into the API
+response and the client receives invalid JSON. See ai-dynamo/dynamo#18951.
+
+These tests use a synthetic tokenizer that models HF ``decode`` semantics
+faithfully for this purpose: ids that spell special tokens are dropped when
+``skip_special_tokens=True``, while ordinary tokens -- including a literal
+marker spelling inside a JSON string value -- are kept.
+"""
+
+import json
+
+import pytest
+from sglang.srt.function_call.json_array_parser import JsonArrayParser
+from sglang.srt.parser.reasoning_parser import GptOssDetector, ReasoningParser
+
+from dynamo.frontend.sglang_prepost import SglangStreamingPostProcessor
+
+# Needs sglang packages (gpu_1 container), but does not allocate GPU VRAM.
+pytestmark = [
+    pytest.mark.unit,
+    pytest.mark.sglang,
+    pytest.mark.gpu_0,
+    pytest.mark.core,
+    pytest.mark.pre_merge,
+    pytest.mark.profiled_vram_gib(0),
+]
+
+# Token ids and their decoded pieces. Ids 0, 1, 3, 4 are the Inkling framing
+# special tokens; ids 2, 5, 6, 7 are ordinary tokens. Note id 6 spells a
+# marker literally, but as ordinary text inside a JSON string value.
+FRAMED_IDS = [0, 1, 2, 3, 4]
+FRAMED_LITERAL_IDS = [0, 1, 5, 6, 7, 3, 4]
+BARE_IDS = [2]
+
+
+class _SyntheticTokenizer:
+    """Minimal tokenizer with HF-like skip_special_tokens semantics."""
+
+    _pieces = {
+        0: "<|message_model|>",
+        1: "<|content_text|>",
+        2: '{"value":123}',
+        3: "<|end_message|>",
+        4: "<|content_model_end_sampling|>",
+        5: '{"text": "a ',
+        6: "<|end_message|>",
+        7: ' b"}',
+    }
+    _special_ids = {0, 1, 3, 4}
+
+    def decode(self, token_ids, skip_special_tokens=True):
+        return "".join(
+            self._pieces[token_id]
+            for token_id in token_ids
+            if not skip_special_tokens or token_id not in self._special_ids
+        )
+
+
+def _reasoning_parser(model_type="qwen3"):
+    return ReasoningParser(model_type=model_type, stream_reasoning=True)
+
+
+def _stream_content(post, token_ids, batch_size):
+    """Feed token ids through the post-processor in batches, return content."""
+    parts = []
+    for i in range(0, len(token_ids), batch_size):
+        batch = token_ids[i : i + batch_size]
+        choice = post.process_output(
+            {
+                "token_ids": batch,
+                "finish_reason": "stop" if i + batch_size >= len(token_ids) else None,
+            }
+        )
+        if choice:
+            parts.append(choice["delta"].get("content") or "")
+    return "".join(parts)
+
+
+class TestGuidedJsonFraming:
+    """Guided JSON as answer content must decode to clean JSON (#18951)."""
+
+    def test_framed_json_decodes_to_valid_json(self):
+        post = SglangStreamingPostProcessor(
+            tokenizer=_SyntheticTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+        )
+        assert post.reasoning_parser is None
+        assert post._fast_plain_text is True
+        assert post._skip_special_tokens is True
+
+        content = _stream_content(post, FRAMED_IDS, batch_size=len(FRAMED_IDS))
+        assert content == '{"value":123}'
+        assert json.loads(content) == {"value": 123}
+
+    def test_framed_json_streamed_in_small_batches(self):
+        post = SglangStreamingPostProcessor(
+            tokenizer=_SyntheticTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+        )
+        content = _stream_content(post, FRAMED_IDS, batch_size=2)
+        assert content == '{"value":123}'
+        assert json.loads(content) == {"value": 123}
+
+    def test_literal_marker_spelling_inside_json_string_survives(self):
+        # The marker spelling here is ordinary text inside a string value,
+        # not a special token, so token-level skipping must keep it.
+        post = SglangStreamingPostProcessor(
+            tokenizer=_SyntheticTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+        )
+        content = _stream_content(post, FRAMED_LITERAL_IDS, batch_size=3)
+        assert content == '{"text": "a <|end_message|> b"}'
+        assert json.loads(content) == {"text": "a <|end_message|> b"}
+
+    def test_bare_json_passes_through(self):
+        post = SglangStreamingPostProcessor(
+            tokenizer=_SyntheticTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+        )
+        content = _stream_content(post, BARE_IDS, batch_size=1)
+        assert content == '{"value":123}'
+
+
+class TestGuidedJsonKeepsParsers:
+    """The parser drop only applies to the guided-JSON content case."""
+
+    def test_non_guided_keeps_reasoning_parser(self):
+        parser = _reasoning_parser()
+        post = SglangStreamingPostProcessor(
+            tokenizer=_SyntheticTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=parser,
+            guided_json_is_content=False,
+        )
+        assert post.reasoning_parser is parser
+        assert post._fast_plain_text is False
+        assert post._skip_special_tokens is False
+
+    def test_guided_json_keeps_gpt_oss_reasoning_parser(self):
+        # GPT-OSS still uses Harmony channels without the reasoning gate.
+        parser = _reasoning_parser(model_type="gpt-oss")
+        assert isinstance(parser.detector, GptOssDetector)
+        post = SglangStreamingPostProcessor(
+            tokenizer=_SyntheticTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=parser,
+            guided_json_is_content=True,
+        )
+        assert post.reasoning_parser is parser
+        assert post._fast_plain_text is False
+        assert post._skip_special_tokens is False
+
+    def test_guided_json_keeps_json_array_tool_parser(self):
+        # Forced tool-call JSON arrays are still parsed, not plain content.
+        parser = JsonArrayParser()
+        post = SglangStreamingPostProcessor(
+            tokenizer=_SyntheticTokenizer(),
+            tool_call_parser=parser,
+            reasoning_parser=None,
+            guided_json_is_content=True,
+        )
+        assert post.tool_call_parser is parser
+        assert post._fast_plain_text is False
+        assert post._skip_special_tokens is False
+
+    def test_explicit_skip_special_tokens_false_is_honored(self):
+        # An explicit caller opt-out still wins, per resolve_skip_special_tokens.
+        post = SglangStreamingPostProcessor(
+            tokenizer=_SyntheticTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+            skip_special_tokens=False,
+        )
+        assert post.reasoning_parser is None
+        assert post._skip_special_tokens is False
