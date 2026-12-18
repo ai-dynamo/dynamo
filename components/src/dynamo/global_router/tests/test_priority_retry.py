@@ -3,6 +3,7 @@
 
 """Tests for priority retry forwarding in the global router handler."""
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -345,3 +346,52 @@ async def test_agg_handler_measures_packed_token_ids_by_count(tmp_path):
 
     assert outputs == [{"pool": "agg-short"}]
     assert short.requests[0]["token_ids"] == [1] * 4096
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_do_not_share_retry_progress(tmp_path, caplog):
+    handler = _handler(_write_config(tmp_path, _disagg_config()))
+    reached_mid = asyncio.Event()
+    release_mid = asyncio.Event()
+    seen: list[tuple[str, int]] = []
+
+    class Client:
+        def __init__(self, name: str):
+            self.name = name
+
+        async def generate(self, request, context=None):
+            seq = request["seq"]
+            seen.append((self.name, seq))
+            if self.name == "slow":
+                raise RuntimeError("slow failed")
+            if self.name == "mid" and seq == 1:
+                reached_mid.set()
+                await asyncio.wait_for(release_mid.wait(), timeout=10)
+                raise RuntimeError("mid failed")
+
+            async def stream():
+                yield {"pool": self.name}
+
+            return stream()
+
+    handler.prefill_clients = {
+        f"prefill-{name}": Client(name) for name in ("slow", "mid", "fast")
+    }
+    caplog.set_level("INFO", logger="dynamo.global_router.handler")
+    first = asyncio.create_task(
+        _collect_outputs(handler.handle_prefill({"token_ids": [1], "seq": 1}))
+    )
+    try:
+        await asyncio.wait_for(reached_mid.wait(), timeout=5)
+        second = await asyncio.wait_for(
+            _collect_outputs(handler.handle_prefill({"token_ids": [2], "seq": 2})),
+            timeout=5,
+        )
+    finally:
+        release_mid.set()
+        result = await asyncio.wait_for(first, timeout=5)
+
+    assert result == [{"pool": "fast"}]
+    assert second == [{"pool": "mid"}]
+    assert seen == [("slow", 1), ("mid", 1), ("slow", 2), ("mid", 2), ("fast", 1)]
+    assert caplog.text.count("retry_order=[2, 1, 0]") == 2

@@ -17,6 +17,7 @@ Both modes support optional priority-based pool overrides from agent hints.
 
 import json
 import logging
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, List, Optional, cast
@@ -77,6 +78,47 @@ def _validate_pool_priorities(
     return list(configured_priorities)
 
 
+@dataclass(frozen=True, slots=True)
+class PriorityRetryOrder:
+    """One selection and a suffix of the pool group's shared priority order."""
+
+    selected_pool: int
+    ranked_pools: tuple[int, ...] = ()
+    first_faster: int = 0
+
+    def __iter__(self) -> Iterator[int]:
+        # Keep the cursor on the request. The same order can serve concurrent
+        # streams and be logged without consuming either stream's next retry.
+        yield self.selected_pool
+        for index in range(self.first_faster, len(self.ranked_pools)):
+            yield self.ranked_pools[index]
+
+    def __str__(self) -> str:
+        # Preserve the list in routing logs, but only build it when formatted.
+        return str(list(self))
+
+
+def build_priority_retry_orders(
+    pool_priorities: List[int], enable_priority_retry: bool
+) -> tuple[PriorityRetryOrder, ...]:
+    """Compile a static pool group's retry orders in O(n) space.
+
+    Lower numbers are faster. A stable descending sort keeps configuration
+    order within each tier. The last entry for each priority points just past
+    the tier, so a selected pool never retries a peer of the same priority.
+    """
+    pool_ids = range(len(pool_priorities))
+    if not enable_priority_retry:
+        return tuple(PriorityRetryOrder(i) for i in pool_ids)
+
+    ranked = tuple(sorted(pool_ids, key=pool_priorities.__getitem__, reverse=True))
+    first_faster = {pool_priorities[pool]: i + 1 for i, pool in enumerate(ranked)}
+    return tuple(
+        PriorityRetryOrder(i, ranked, first_faster[priority])
+        for i, priority in enumerate(pool_priorities)
+    )
+
+
 def get_priority_retry_order(
     selected_pool: int,
     pool_priorities: List[int],
@@ -97,20 +139,7 @@ def get_priority_retry_order(
             f"{len(pool_priorities)} pool priorities"
         )
 
-    selected_priority = pool_priorities[selected_pool]
-    faster_priorities = sorted(
-        {priority for priority in pool_priorities if priority < selected_priority},
-        reverse=True,
-    )
-
-    retry_order = [selected_pool]
-    for priority in faster_priorities:
-        retry_order.extend(
-            pool_idx
-            for pool_idx, pool_priority in enumerate(pool_priorities)
-            if pool_priority == priority
-        )
-    return retry_order
+    return list(build_priority_retry_orders(pool_priorities, True)[selected_pool])
 
 
 def _apply_priority_overrides(
