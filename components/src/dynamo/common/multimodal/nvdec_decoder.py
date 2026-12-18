@@ -270,12 +270,14 @@ def decode_video_nvdec(
     ``fps <= 0`` (the default) leaves sampling to ``num_frames`` alone.
 
     ``select_indices(total_frames, source_fps)``, when given, replaces that
-    uniform choice with a model's own sampler; ``num_frames`` and ``fps`` are
-    then unused. Each chosen frame is read once, in order, as vLLM's OpenCV
-    reader reads it.
+    uniform choice with a model's own sampler. Each chosen frame is read once,
+    in order, as vLLM's OpenCV reader reads it. If the sampler picks no frame
+    or fails on the clip's length (GLM-4V and Qwen2-VL do on very short
+    clips), the uniform choice is used instead.
 
-    ``pad_to_even`` repeats the last frame when the count is odd, as GLM-GA's
-    ``load_bytes`` does; ``frames_indices`` stays unpadded, as in vLLM.
+    ``pad_to_even`` repeats the last frame of a sampler's odd count, as
+    GLM-GA's ``load_bytes`` does; ``frames_indices`` stays unpadded, as in
+    vLLM.
 
     ``max_decoded_bytes``, when positive, bounds the RGB bytes of the returned
     frames. The first frame gives the size; ``DecodedVideoTooLargeError`` is
@@ -303,20 +305,31 @@ def decode_video_nvdec(
         if total <= 0:
             raise RuntimeError("NVDEC decode produced no frames")
         source_fps = _source_fps(decoder)
+        indices = np.empty(0, dtype=int)
         if select_indices is not None:
-            indices = np.unique(
-                np.asarray(select_indices(total, source_fps), dtype=int)
-            )
-            if indices.size == 0 or indices.min() < 0 or indices.max() >= total:
+            try:
+                indices = np.unique(
+                    np.asarray(select_indices(total, source_fps), dtype=int)
+                )
+            except (ArithmeticError, ValueError) as exc:
+                logger.warning(
+                    "Video sampler failed on a %d-frame clip (%s); sampling "
+                    "uniformly",
+                    total,
+                    exc,
+                )
+            if indices.size and (indices.min() < 0 or indices.max() >= total):
                 raise RuntimeError(
                     f"video sampler chose frames outside 0..{total - 1}: "
                     f"{indices.tolist()}"
                 )
-        else:
+        model_sampled = indices.size > 0
+        if not model_sampled:
             n = _compute_num_frames(num_frames, fps, total, source_fps)
             indices = np.unique(np.linspace(0, total - 1, n).astype(int))
+        pad = pad_to_even and model_sampled and len(indices) & 1
         first = _frame_to_rgb_hwc(decoder[int(indices[0])])
-        count = len(indices) + int(pad_to_even and len(indices) & 1)
+        count = len(indices) + int(pad)
         if max_decoded_bytes is not None and 0 < max_decoded_bytes < (
             count * first.nbytes
         ):
@@ -327,7 +340,7 @@ def decode_video_nvdec(
             )
         frames = [first]
         frames.extend(_frame_to_rgb_hwc(decoder[int(i)]) for i in indices[1:])
-        if pad_to_even and len(frames) & 1:
+        if pad:
             frames.append(frames[-1])
 
     stacked = np.ascontiguousarray(np.stack(frames)).astype(np.uint8, copy=False)

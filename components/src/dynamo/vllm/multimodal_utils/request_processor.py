@@ -452,7 +452,8 @@ class VllmMultimodalRequestProcessor:
 
         ``model_video_sampler=False`` keeps the uniform 32-frame video default.
         Disaggregated workers use it: prefill and decode each load the video,
-        and the handoff does not carry which frames prefill chose.
+        and the handoff does not carry which frames prefill chose. Workers
+        without multimodal input skip the lookup, which can read the Hub.
         """
         self.model = model
         self.engine_client = engine_client
@@ -475,7 +476,9 @@ class VllmMultimodalRequestProcessor:
         self.video_loader = video_loader or VideoLoader(
             enable_frontend_decoding=enable_frontend_decoding,
             video_backend=(
-                _model_video_backend(model_config) if model_video_sampler else None
+                _model_video_backend(model_config)
+                if model_video_sampler and enable_multimodal
+                else None
             ),
             max_decoded_bytes=vllm_envs.VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES,
         )

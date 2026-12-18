@@ -717,14 +717,14 @@ class _ModelConfig:
     pass
 
 
-def _video_processor(monkeypatch, *, model_video_sampler=True):
+def _video_processor(monkeypatch, *, model_video_sampler=True, enabled=True):
     monkeypatch.setattr(mod, "ModelConfig", _ModelConfig)
     return mod.VllmMultimodalRequestProcessor(
         model="Qwen/Qwen3-VL-2B-Instruct",
         engine_client=SimpleNamespace(
             vllm_config=SimpleNamespace(model_config=_ModelConfig())
         ),
-        enable_multimodal=True,
+        enable_multimodal=enabled,
         model_video_sampler=model_video_sampler,
     )
 
@@ -755,19 +755,30 @@ def test_video_loader_gets_the_model_video_sampler(
     processor = _video_processor(monkeypatch)
 
     assert processor.video_loader._video_backend == expected
+    media_io = processor.video_loader._create_vllm_video_io()
+    assert type(media_io.video_loader).__name__ == "Qwen3VLVideoBackend"
     assert processor.video_loader._max_decoded_bytes == 1234
 
 
-def test_disaggregated_workers_keep_the_uniform_video_default(monkeypatch):
-    """Prefill and decode each load the video; neither may follow the model."""
-    monkeypatch.setattr(
-        mod,
-        "get_video_processor_cls_name",
-        lambda model_config: "Qwen3VLVideoProcessor",
-    )
+@pytest.mark.parametrize(
+    "model_video_sampler,enabled",
+    [
+        # Prefill and decode each load the video; neither may follow the model.
+        (False, True),
+        # A text-only worker never loads video, so it skips the lookup.
+        (True, False),
+    ],
+)
+def test_video_sampler_lookup_is_skipped(monkeypatch, model_video_sampler, enabled):
+    def _lookup(model_config):
+        raise AssertionError("looked up the video sampler")
+
+    monkeypatch.setattr(mod, "get_video_processor_cls_name", _lookup)
     monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
 
-    processor = _video_processor(monkeypatch, model_video_sampler=False)
+    processor = _video_processor(
+        monkeypatch, model_video_sampler=model_video_sampler, enabled=enabled
+    )
 
     assert processor.video_loader._video_backend is None
 

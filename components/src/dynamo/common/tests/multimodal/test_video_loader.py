@@ -32,6 +32,12 @@ pytestmark = [
 ]
 
 
+@pytest.fixture
+def vllm_video():
+    """Skip where vLLM is absent, such as the SGLang image."""
+    pytest.importorskip("vllm.multimodal.media")
+
+
 # A presigned URL is a bearer credential for its lifetime: its signature must
 # reach neither the worker log nor the error body returned to the client.
 _SIGNATURE = "0123456789abcdef" * 16
@@ -352,15 +358,14 @@ async def test_decode_video_bytes_falls_back_on_nvdec_failure(monkeypatch):
         # Unset: the model sampler, built as vLLM's fetch_video builds it,
         # with VideoMediaIO's own num_frames default.
         (None, "qwen3_vl", "Qwen3VLVideoBackend", 32),
-        # No registered sampler: vLLM's uniform loader, as before.
         (None, None, "VideoBackend", 32),
         # An operator frame count keeps the uniform sampler, which honors it.
         ("4", "qwen3_vl", "VideoBackend", 4),
-        # An invalid count is ignored, not taken as an operator setting.
         ("0", "qwen3_vl", "Qwen3VLVideoBackend", 32),
         ("abc", "qwen3_vl", "Qwen3VLVideoBackend", 32),
     ],
 )
+@pytest.mark.usefixtures("vllm_video")
 def test_vllm_video_io_uses_model_sampler(
     monkeypatch, env_num_frames, video_backend, expected_loader, expected_num_frames
 ):
@@ -399,12 +404,13 @@ def test_invalid_num_frames_env_does_not_break_import():
 @pytest.mark.vllm
 @pytest.mark.multimodal
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("vllm_video")
 async def test_data_url_decodes_with_model_sampler(monkeypatch):
     monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
     loader = VideoLoader(url_policy=UrlValidationPolicy(), video_backend="qwen3_vl")
     seen = {}
 
-    async def _decode(content, media_io, source_url="", fixed_frame_count=False):
+    async def _decode(content, media_io, source_url="", request_sampling=False):
         seen["loader"] = type(media_io.video_loader).__name__
         return np.zeros((1, 2, 2, 3), dtype=np.uint8), {}
 
@@ -429,6 +435,7 @@ async def test_data_url_decodes_with_model_sampler(monkeypatch):
     ],
 )
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("vllm_video")
 async def test_nvdec_follows_the_model_sampler(
     monkeypatch, video_backend, total, source_fps, model_sampled, expected_frames
 ):
@@ -476,14 +483,17 @@ async def test_nvdec_follows_the_model_sampler(
 @pytest.mark.parametrize(
     "env_num_frames,env_backend,request_kwargs,expected_num_frames",
     [
-        # A request frame count keeps the uniform sampler, which honors it.
+        # A request frame count or frame rate keeps the uniform sampler,
+        # which honors both.
         (None, None, {"num_frames": 4}, 4),
+        (None, None, {"fps": 0.5}, 32),
         # An operator count stays uniform on NVDEC even when the operator
         # pins a model sampler for the software decoder.
         ("4", "qwen3_vl", None, 4),
     ],
 )
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("vllm_video")
 async def test_fixed_frame_count_keeps_nvdec_uniform(
     monkeypatch, env_num_frames, env_backend, request_kwargs, expected_num_frames
 ):
@@ -517,12 +527,26 @@ async def test_fixed_frame_count_keeps_nvdec_uniform(
 
     assert "select_indices" not in requested
     assert requested["num_frames"] == expected_num_frames
+    assert requested["fps"] == (request_kwargs or {}).get("fps", -1)
     assert frames.shape[0] == expected_num_frames
+
+
+@pytest.mark.usefixtures("vllm_video")
+def test_nvdec_selector_ignores_software_decoder_options(monkeypatch):
+    """``seek_mode`` belongs to torchcodec; NVDEC still follows the model."""
+    monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    loader = VideoLoader(video_backend="qwen3_vl")
+    media_io = loader._create_vllm_video_io({"seek_mode": "exact"})
+
+    select = loader._model_frame_selector(media_io)
+
+    assert len(select(600, 30.0)) == 40
 
 
 @pytest.mark.vllm
 @pytest.mark.multimodal
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("vllm_video")
 async def test_model_sampled_video_over_the_byte_limit_is_413(monkeypatch):
     monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
     loader = VideoLoader(video_backend="qwen3_vl", max_decoded_bytes=1000)

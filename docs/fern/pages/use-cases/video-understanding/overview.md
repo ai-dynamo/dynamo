@@ -119,7 +119,8 @@ sampler when vLLM registers one, as `vllm serve` does, and 32 frames otherwise.
 For example, Qwen3-VL samples about 2 frames per second. Disaggregated prefill
 and decode workers keep 32 frames, because each loads the clip and they must
 choose the same frames. A request that sets a positive
-`media_io_kwargs.video.num_frames` gets that many frames, sampled uniformly.
+`media_io_kwargs.video.num_frames` or `fps` gets frames sampled uniformly
+under those limits.
 
 Video URLs are fetched under the same default-deny policy as images: `https://`
 and `data:` sources pass, and internal or plain `http://` hosts need
