@@ -170,7 +170,12 @@ fn build_http_service(host: &mut InputHost) -> anyhow::Result<HostedHttpService>
     let system_routes = host
         .take_system_routes()
         .ok_or_else(|| anyhow::anyhow!("HTTP input requires embedded system routes"))?;
-    builder.build_hosted(host.frontend(), host.tls_acceptor(), system_routes)
+    builder.build_hosted(
+        host.frontend(),
+        host.tls_acceptor(),
+        system_routes,
+        host.models_are_discovered(),
+    )
 }
 
 #[cfg(test)]
