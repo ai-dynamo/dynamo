@@ -359,7 +359,6 @@ async def test_decode_video_bytes_falls_back_on_nvdec_failure(monkeypatch):
         # with VideoMediaIO's own num_frames default.
         (None, "qwen3_vl", "Qwen3VLVideoBackend", 32),
         (None, None, "VideoBackend", 32),
-        # An operator frame count keeps the uniform sampler, which honors it.
         ("4", "qwen3_vl", "VideoBackend", 4),
         ("0", "qwen3_vl", "Qwen3VLVideoBackend", 32),
         ("abc", "qwen3_vl", "Qwen3VLVideoBackend", 32),
@@ -483,8 +482,6 @@ async def test_nvdec_follows_the_model_sampler(
 @pytest.mark.parametrize(
     "env_num_frames,env_backend,request_kwargs,expected_num_frames",
     [
-        # A request frame count or frame rate keeps the uniform sampler,
-        # which honors both.
         (None, None, {"num_frames": 4}, 4),
         (None, None, {"fps": 0.5}, 32),
         # An operator count stays uniform on NVDEC even when the operator

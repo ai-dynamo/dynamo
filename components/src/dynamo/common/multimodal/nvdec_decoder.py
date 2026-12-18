@@ -305,7 +305,7 @@ def decode_video_nvdec(
         if total <= 0:
             raise RuntimeError("NVDEC decode produced no frames")
         source_fps = _source_fps(decoder)
-        indices = np.empty(0, dtype=int)
+        indices: np.ndarray = np.empty(0, dtype=int)
         if select_indices is not None:
             try:
                 indices = np.unique(
