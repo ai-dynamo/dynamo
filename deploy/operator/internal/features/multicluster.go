@@ -6,8 +6,13 @@ package features
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -34,11 +39,11 @@ var serviceExportVersions = []string{"v1beta1", "v1alpha1"}
 // the operator can read, most preferred first.
 var clusterPropertyVersions = []string{"v1beta1", "v1alpha1"}
 
-// resolveMultiClusterExport returns the most preferred versions at which the
-// cluster serves ServiceExports and, where it does, ClusterProperties: "" for
-// one it does not serve. The deprecated setting multiCluster.mcsImplementation,
-// when set, requires ServiceExports. A nil config retains the native
-// discovery-unavailable error.
+// resolveMultiClusterExport returns the most preferred versions of ServiceExport
+// and, where the cluster serves that, of ClusterProperty, among the versions its
+// group index advertises: "" for an API it does not serve. The deprecated setting
+// multiCluster.mcsImplementation, when set, requires ServiceExports. A nil config
+// returns the discovery-unavailable error.
 func resolveMultiClusterExport(
 	ctx context.Context,
 	config *rest.Config,
@@ -51,8 +56,21 @@ func resolveMultiClusterExport(
 			"mcsImplementation", implementation)
 	}
 
+	// One discovery client reads the group index once, for both APIs.
+	if config == nil {
+		return "", "", errors.New("API detection failed, no discovery client available")
+	}
+	client, err := discovery.NewDiscoveryClientForConfig(config)
+	if err != nil {
+		return "", "", fmt.Errorf("create API discovery client: %w", err)
+	}
+	groups, err := client.ServerGroupsWithContext(ctx)
+	if err != nil {
+		return "", "", fmt.Errorf("list server API groups: %w", err)
+	}
+
 	// Every MCS implementation reads the SIG Multicluster ServiceExport, at a version the cluster serves.
-	serviceExport, err = servedVersion(ctx, config, "multicluster.x-k8s.io", "serviceexports", serviceExportVersions)
+	serviceExport, err = servedVersion(ctx, client, groups, "multicluster.x-k8s.io", "serviceexports", serviceExportVersions)
 	if err != nil {
 		return "", "", err
 	}
@@ -67,24 +85,50 @@ func resolveMultiClusterExport(
 	}
 
 	// The About API's ClusterProperty holds the cluster's ID in its ClusterSet, where it has one.
-	clusterProperty, err = servedVersion(ctx, config, "about.k8s.io", "clusterproperties", clusterPropertyVersions)
+	clusterProperty, err = servedVersion(ctx, client, groups, "about.k8s.io", "clusterproperties", clusterPropertyVersions)
 	if err != nil {
 		return "", "", err
 	}
 	return serviceExport, clusterProperty, nil
 }
 
-// servedVersion returns the first of versions at which the cluster serves
-// resource in group, or "" when it serves it at none.
-func servedVersion(ctx context.Context, config *rest.Config, group, resource string, versions []string) (string, error) {
+// servedVersion returns the first of versions that groups advertises for group
+// and whose discovery lists resource, or "" for none. It never asks about a
+// version that groups does not advertise: some clusters refuse that with 403
+// Forbidden, because authorization runs before the server finds no such API.
+func servedVersion(
+	ctx context.Context,
+	client discovery.ServerResourcesInterfaceWithContext,
+	groups *metav1.APIGroupList,
+	group, resource string,
+	versions []string,
+) (string, error) {
+	served := ""
 	for _, version := range versions {
-		available, err := detectAPIAvailability(ctx, config, group, version, resource)
-		if err != nil {
-			return "", err
+		// Only a version that the group index advertises is asked about.
+		if !apiGroupServesVersion(groups, group, version) {
+			continue
 		}
-		if available {
-			return version, nil
+
+		// An advertised version that is gone by the time it is read is not served.
+		groupVersion := group + "/" + version
+		list, err := client.ServerResourcesForGroupVersionWithContext(ctx, groupVersion)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("discover %s API resources: %w", groupVersion, err)
+		}
+
+		// A version can serve other resources of the group without this one.
+		if slices.ContainsFunc(list.APIResources, func(candidate metav1.APIResource) bool {
+			return candidate.Name == resource
+		}) {
+			served = version
+			break
 		}
 	}
-	return "", nil
+	log.FromContext(ctx).Info("API availability detected",
+		"group", group, "resource", resource, "available", served != "", "version", served)
+	return served, nil
 }
