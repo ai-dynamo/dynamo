@@ -41,7 +41,7 @@ use pythonize::{depythonize, pythonize};
 
 use crate::ModelInput;
 use crate::context::Context as PyContext;
-use crate::errors::{http_like_error_to_dynamo, py_exception_to_backend_error};
+use crate::errors::{dynamo_exception_to_error, http_like_error_to_dynamo};
 use crate::llm::kv::KvEventPublisher as PyKvEventPublisher;
 use crate::llm::preprocessor::{MediaDecoder, MediaFetcher};
 use crate::to_pyerr;
@@ -1699,19 +1699,14 @@ where
     Ok(Some(attr.extract::<T>().map_err(Into::into)?))
 }
 
-/// Map a Python exception to a `BackendError` variant. `DynamoException`
-/// subclasses go through the shared mapping table; built-in Python
-/// exceptions fall back to the closest category.
+/// Classify a Python worker exception for transport to its caller.
+///
+/// Preserve an explicit pre-KV-receiver rejection from the worker. Built-in
+/// Python exceptions use the closest backend category without that marker.
 fn py_err_to_dynamo(err: PyErr) -> DynamoError {
     Python::attach(|py| {
-        if let Some((backend, message)) = py_exception_to_backend_error(py, &err) {
-            let mut builder = DynamoError::builder()
-                .error_type(ErrorType::Backend(backend))
-                .message(message.clone());
-            if backend == BackendError::InvalidArgument {
-                builder = builder.public_message(message);
-            }
-            return builder.build();
+        if let Some(error) = dynamo_exception_to_error(py, &err) {
+            return error;
         }
 
         if let Some(error) = http_like_error_to_dynamo(py, &err) {
