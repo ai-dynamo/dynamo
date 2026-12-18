@@ -13,6 +13,7 @@ from unittest.mock import ANY, AsyncMock, Mock, patch
 import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 
+from dynamo.common.utils import graceful_shutdown as shutdown_utils
 from dynamo.common.utils.endpoint_types import parse_endpoint_types
 from dynamo.llm import ModelInput, ModelType, WorkerType
 from dynamo.vllm.args import Config
@@ -5356,3 +5357,157 @@ async def test_transcription_worker_publishes_metrics_and_cleans_up(
     factory.setup_metrics_collection.assert_called_once_with(config, endpoint, ANY)
     handler.cleanup.assert_called_once()
     prometheus_temp_dir.cleanup.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown_source", ["decision_failure", "signal"])
+async def test_decision_shutdown_withdraws_endpoints_and_exits_worker_lifecycle(
+    monkeypatch, tmp_path, shutdown_source
+):
+    monkeypatch.setattr(shutdown_utils, "_shutdown_started", asyncio.Event())
+    calls = []
+    shutdown = asyncio.Event()
+    stopped = asyncio.Event()
+    serving = [asyncio.Event() for _ in range(3)]
+    factory, runtime, config, engine = _decode_benchmark_factory(
+        monkeypatch, tmp_path, AsyncMock()
+    )
+    factory.setup_vllm_engine.return_value[1].additional_config = {}
+    config.endpoint_types = "none"
+    factory.state_agent_lifecycle = SimpleNamespace(
+        close=AsyncMock(side_effect=lambda: calls.append("state-agent"))
+    )
+    runtime.shutdown.side_effect = lambda: (calls.append("runtime"), stopped.set())
+    engine.shutdown.side_effect = lambda **kwargs: calls.append("engine")
+    handler = Mock(embedding_cache_manager=None, _decision_worker=None)
+    handler.cleanup.side_effect = lambda: calls.append("handler")
+    monkeypatch.setattr(
+        "dynamo.vllm.worker_factory.DecodeWorkerHandler", Mock(return_value=handler)
+    )
+    monkeypatch.setattr(
+        "dynamo.vllm.worker_factory.native_decision_model", lambda _: True
+    )
+    monkeypatch.setattr(
+        "dynamo.vllm.worker_factory.validate_native_decision_config", lambda *_: None
+    )
+    executor = SimpleNamespace(
+        initialize=AsyncMock(), capabilities=lambda: {}, health_check_payload=lambda: {}
+    )
+    monkeypatch.setattr(
+        "dynamo.vllm.decision_worker.DecisionWorker", Mock(return_value=executor)
+    )
+    endpoints = []
+
+    def endpoint(name):
+        index = len(endpoints)
+
+        async def serve(*args, **kwargs):
+            serving[index].set()
+            await stopped.wait()
+
+        result = Mock(
+            connection_id=lambda: "decision-worker",
+            first_token_source=AsyncMock(return_value=None),
+            serve_endpoint=serve,
+            unregister_endpoint_instance=AsyncMock(
+                side_effect=lambda: calls.append("unregister")
+            ),
+        )
+        endpoints.append(result)
+        return result
+
+    runtime.endpoint.side_effect = endpoint
+    shutdown_endpoints = []
+    task = asyncio.create_task(
+        factory._create_decode_worker(runtime, config, shutdown, shutdown_endpoints)
+    )
+    try:
+        await asyncio.wait_for(asyncio.gather(*(s.wait() for s in serving)), 1)
+        if shutdown_source == "decision_failure":
+            shutdown.set()
+        else:
+            await shutdown_utils.graceful_shutdown_with_discovery(
+                runtime,
+                shutdown_endpoints,
+                shutdown_event=shutdown,
+                grace_period_s=0,
+                pre_shutdown_callback=factory.state_agent_lifecycle.close,
+            )
+        await asyncio.wait_for(task, 1)
+        assert len(endpoints) == 3
+        for endpoint in endpoints:
+            endpoint.unregister_endpoint_instance.assert_awaited_once()
+        runtime.shutdown.assert_called_once()
+        handler.cleanup.assert_called_once()
+        engine.shutdown.assert_called_once_with(timeout=5.0)
+        assert calls[:3] == ["unregister"] * 3
+        assert calls.index("state-agent") < calls.index("runtime")
+        assert calls.index("runtime") < calls.index("handler") < calls.index("engine")
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["complete", "error", "cancel"])
+async def test_decision_serving_owns_shutdown_watcher_and_endpoint_tasks(
+    monkeypatch, outcome
+):
+    factory = _make_factory()
+    watcher_started = asyncio.Event()
+    watcher_stopped = asyncio.Event()
+    endpoint_stopped = asyncio.Event()
+    sibling_started = asyncio.Event()
+    sibling_stopped = asyncio.Event()
+    release = asyncio.Event()
+    shutdown = asyncio.Event()
+
+    async def watch():
+        watcher_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            watcher_stopped.set()
+
+    async def serve():
+        try:
+            await watcher_started.wait()
+            await sibling_started.wait()
+            if outcome == "complete":
+                release.set()
+            if outcome == "error":
+                raise RuntimeError("endpoint failed")
+            if outcome == "cancel":
+                await release.wait()
+        finally:
+            endpoint_stopped.set()
+
+    async def sibling():
+        sibling_started.set()
+        try:
+            await release.wait()
+        finally:
+            sibling_stopped.set()
+
+    monkeypatch.setattr(shutdown, "wait", watch)
+    task = asyncio.create_task(
+        factory._serve_decision_worker(Mock(), shutdown, [], [serve(), sibling()])
+    )
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(watcher_started.wait(), sibling_started.wait()), 1
+        )
+        if outcome == "cancel":
+            task.cancel()
+        if outcome == "complete":
+            await asyncio.wait_for(task, 1)
+        else:
+            with pytest.raises(
+                RuntimeError if outcome == "error" else asyncio.CancelledError
+            ):
+                await asyncio.wait_for(task, 1)
+        assert watcher_stopped.is_set()
+        assert endpoint_stopped.is_set() and sibling_stopped.is_set()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

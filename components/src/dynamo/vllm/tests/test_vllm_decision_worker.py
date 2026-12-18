@@ -921,3 +921,27 @@ async def test_invalid_native_read_options_do_not_submit_engine_work(options):
     with pytest.raises(InvalidArgument, match="JSON object"):
         await instance.execute(request, context(), None)
     assert not instance.engine.calls
+
+
+@pytest.mark.asyncio
+async def test_abort_failure_closes_decision_admission_and_requests_shutdown():
+    instance = worker(concurrency=1)
+    instance.engine.release = asyncio.Event()
+    instance.engine.abort.side_effect = RuntimeError("abort failed")
+    cancelled = asyncio.Event()
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(
+        instance.execute(envelope(), context(cancelled=cancelled), shutdown)
+    )
+    try:
+        await asyncio.wait_for(instance.engine.entered.wait(), 1)
+        cancelled.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 1)
+        assert shutdown.is_set() and instance._unsettled
+        instance.engine.abort.assert_awaited_once()
+        with pytest.raises(WorkerOverloaded):
+            await instance.execute(envelope(), context("later"), None)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

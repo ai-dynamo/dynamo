@@ -10,7 +10,7 @@ import logging
 import math
 import os
 import time as _time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -25,6 +25,7 @@ from dynamo.common.model_taints import register_model_taint_route
 from dynamo.common.rl import first_endpoint_response, register_rl_routes
 from dynamo.common.snapshot.lifecycle import elect_and_wake
 from dynamo.common.utils.endpoint_types import parse_endpoint_types
+from dynamo.common.utils.graceful_shutdown import graceful_shutdown_with_discovery
 from dynamo.common.utils.prometheus import (
     LLMBackendMetrics,
     register_embedding_cache_metrics,
@@ -2511,6 +2512,38 @@ class WorkerFactory:
             finally:
                 await self.state_agent_lifecycle.close()
 
+    async def _serve_decision_worker(
+        self,
+        runtime: DistributedRuntime,
+        shutdown_event: asyncio.Event,
+        shutdown_endpoints: list,
+        serve_tasks: Iterable[Awaitable[Any]],
+    ) -> None:
+        async def shutdown_on_event():
+            await shutdown_event.wait()
+            await graceful_shutdown_with_discovery(
+                runtime,
+                shutdown_endpoints,
+                shutdown_event=shutdown_event,
+                grace_period_s=0,
+                pre_shutdown_callback=self.state_agent_lifecycle.close,
+            )
+
+        tasks = [asyncio.ensure_future(serve) for serve in serve_tasks]
+        serving = asyncio.gather(*tasks)
+        shutdown = asyncio.create_task(shutdown_on_event())
+        try:
+            done, _ = await asyncio.wait(
+                (serving, shutdown), return_when=asyncio.FIRST_COMPLETED
+            )
+            if shutdown in done:
+                await shutdown
+            await serving
+        finally:
+            for task in [shutdown, *tasks]:
+                task.cancel()
+            await asyncio.gather(serving, shutdown, *tasks, return_exceptions=True)
+
     async def _run_decode_worker(
         self,
         runtime: DistributedRuntime,
@@ -2812,7 +2845,12 @@ class WorkerFactory:
                     ]
                 )
 
-            await asyncio.gather(*serve_tasks)
+            if handler._decision_worker is not None:
+                await self._serve_decision_worker(
+                    runtime, shutdown_event, shutdown_endpoints, serve_tasks
+                )
+            else:
+                await asyncio.gather(*serve_tasks)
             logger.debug("serve_endpoint completed for decode worker")
         except Exception as e:
             logger.error(f"Failed to serve endpoints: {e}")
