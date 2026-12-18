@@ -632,6 +632,7 @@ class TestImageDiffusionWorkerHandler:
         """
         handler.generator.generate = Mock()
         monkeypatch.setenv("DYN_MM_ALLOW_INTERNAL", "1")
+        monkeypatch.setenv("DYN_MM_ALLOW_REMOTE_URLS", "1")
         url = "http://127.0.0.1/" + "u" * 5000
 
         async def fake_fetch(u, timeout, *, policy=None, max_bytes=None):
