@@ -20,25 +20,28 @@ Each field is both a CLI flag and an environment variable. The CLI flag takes pr
 <Card>
 <Tabs>
   <Tab title="Kubernetes">
-    Set flags in the worker container's `args` and environment variables in its `env`, under the SGLang worker service of a [DynamoGraphDeployment](../kubernetes-api/dynamo-graph-deployment.mdx) (DGD). The operator passes both through to the process without validation.
+    Set flags in the worker container's `args` and environment variables in its `env`, under the SGLang worker component of a [DynamoGraphDeployment](../kubernetes-api/dynamo-graph-deployment.mdx) (DGD). The operator passes both through to the process without validation.
 
     ```yaml
     spec:
-      services:
-        SGLangDecodeWorker:
-          extraPodSpec:
-            mainContainer:
-              command:
-                - python3
-                - -m
-                - dynamo.sglang
-              args:
-                - --model-path
-                - Qwen/Qwen3-32B
-                - --enable-multimodal
-              env:
-                - name: DYN_SGL_EMBEDDING_TRANSFER_MODE
-                  value: nixl-read
+      components:
+        - name: SGLangDecodeWorker
+          type: worker
+          podTemplate:
+            spec:
+              containers:
+                - name: main
+                  command:
+                    - python3
+                    - -m
+                    - dynamo.sglang
+                  args:
+                    - --model-path
+                    - Qwen/Qwen3-32B
+                    - --enable-multimodal
+                  env:
+                    - name: DYN_SGL_EMBEDDING_TRANSFER_MODE
+                      value: nixl-read
     ```
   </Tab>
   <Tab title="Local">
