@@ -391,6 +391,15 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 	}
 
 	allErrs = append(allErrs, dynamo.ValidateComponentSidecarConfiguration(spec, fldPath)...)
+	checkpointPath := fldPath.Child("experimental", "checkpoint")
+	mainPath := fldPath.Child("podTemplate", "spec", "containers")
+	if v.runtimeVersionSource == runtimeVersionSourceV1Alpha1 {
+		checkpointPath = options.sourcePath.Child("checkpoint")
+		mainPath = options.sourcePath.Child("extraPodSpec", "mainContainer")
+	} else if index := mainContainerIndex(podTemplateContainers(spec.PodTemplate)); index >= 0 {
+		mainPath = mainPath.Index(index)
+	}
+	allErrs = append(allErrs, dynamo.ValidateSidecarCheckpoint(spec, checkpointPath, mainPath, dynamo.BackendFramework(options.backendFramework))...)
 
 	allErrs = append(allErrs, v.validateSharedExperimentalSpec(spec, fldPath, options.sourcePath, options.grovePathway)...)
 

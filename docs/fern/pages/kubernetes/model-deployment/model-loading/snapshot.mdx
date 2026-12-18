@@ -359,7 +359,14 @@ kubectl delete "podsnapshot/${OLD_SNAPSHOT:?Choose a verified snapshot}" -n "$NA
 
 ## Use a Custom Worker Entrypoint
 
-Restore admission accepts a worker container only if it directly runs
+For a single-node vLLM worker with a native Dynamo sidecar, use
+[`vllm serve` with automatic capture](../../../reference/kubernetes-api/dynamo-component-deployment.mdx#dynamo-sidecar-mode).
+Snapshot's NRI proxy handles restore for the engine, and the runtime sidecar
+starts fresh in each Pod.
+
+### Python workers
+
+Restore admission accepts a Python worker container only if it directly runs
 `python -m <module>`. The Dynamo modules `dynamo.vllm`, `dynamo.sglang`, and
 `dynamo.trtllm` put the Pod into restore standby before they initialize the
 engine. A worker that wraps Dynamo in its own `python -m <module>` entrypoint is
@@ -422,7 +429,7 @@ spec:
               command: ["python3", "-m", "my_worker"]
 ```
 
-- The container must directly invoke `python -m <module>` with a non-empty module
+- The Python worker must directly invoke `python -m <module>` with a non-empty module
   name. Shell wrappers such as `/bin/sh -c ...` and non-Python launchers are
   rejected.
 - The module name is not restricted.

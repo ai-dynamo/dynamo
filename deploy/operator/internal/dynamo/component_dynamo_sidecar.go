@@ -5,8 +5,10 @@ package dynamo
 
 import (
 	"fmt"
+	"path"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
@@ -91,9 +93,6 @@ func ValidateComponentSidecarConfiguration(component *v1beta1.DynamoComponentDep
 	// Existing incompatibilities apply to the component regardless of template source.
 	if component.Experimental != nil {
 		unsupportedDetail := "is not currently supported for " + detail + "; support is planned for a future release"
-		if component.Experimental.Checkpoint != nil && component.Experimental.Checkpoint.Enabled {
-			allErrs = append(allErrs, field.Forbidden(fldPath.Child("experimental", "checkpoint", "enabled"), unsupportedDetail))
-		}
 		if component.Experimental.GPUMemoryService != nil {
 			allErrs = append(allErrs, field.Forbidden(fldPath.Child("experimental", "gpuMemoryService"), unsupportedDetail))
 		}
@@ -102,6 +101,105 @@ func ValidateComponentSidecarConfiguration(component *v1beta1.DynamoComponentDep
 		}
 	}
 	return allErrs
+}
+
+// ValidateSidecarForRender applies the same sidecar rules as admission to stored components.
+func ValidateSidecarForRender(component *v1beta1.DynamoComponentDeploymentSharedSpec, backend BackendFramework, fldPath *field.Path) field.ErrorList {
+	errs := ValidateComponentSidecarConfiguration(component, fldPath)
+	if GetCheckpoint(component) == nil {
+		return errs
+	}
+	mainPath := fldPath.Child("podTemplate", "spec", "containers")
+	if component.PodTemplate != nil {
+		for i, c := range component.PodTemplate.Spec.Containers {
+			if c.Name == commonconsts.MainContainerName {
+				mainPath = mainPath.Index(i)
+				break
+			}
+		}
+	}
+	return append(errs, ValidateSidecarCheckpoint(component, fldPath.Child("experimental", "checkpoint"), mainPath, backend)...)
+}
+
+// ValidateDGDSidecarCheckpointRef applies only to authored DGDs. A generated DCD
+// receives a reference to the automatic snapshot from its parent.
+func ValidateDGDSidecarCheckpointRef(component *v1beta1.DynamoComponentDeploymentSharedSpec, checkpointPath *field.Path) field.ErrorList {
+	cfg := GetCheckpoint(component)
+	if cfg != nil && strings.TrimSpace(ptr.Deref(cfg.CheckpointRef, "")) != "" && GetComponentDynamoSidecar(component) != nil {
+		return field.ErrorList{field.Forbidden(checkpointPath.Child("checkpointRef"), "native sidecar checkpointing requires a DGD-managed automatic checkpoint")}
+	}
+	return nil
+}
+
+// ValidateSidecarCheckpoint checks the converted component at the submitted field paths.
+// The alpha API exposes main directly, while beta stores it in the containers list.
+func ValidateSidecarCheckpoint(component *v1beta1.DynamoComponentDeploymentSharedSpec, checkpointPath, mainPath *field.Path, backend BackendFramework) field.ErrorList {
+	cfg := GetCheckpoint(component)
+	if cfg == nil || GetComponentDynamoSidecar(component) == nil {
+		return nil
+	}
+	var errs field.ErrorList
+	if backend != BackendFrameworkVLLM || component.ComponentType != v1beta1.ComponentTypeWorker || component.Multinode != nil {
+		errs = append(errs, field.Forbidden(checkpointPath.Child("enabled"), "native sidecar checkpointing requires a single-node vLLM worker"))
+	}
+	if cfg.TargetContainerName != "" && cfg.TargetContainerName != commonconsts.MainContainerName {
+		errs = append(errs, field.Forbidden(checkpointPath.Child("targetContainerName"), "native sidecar checkpointing targets main"))
+	}
+	engine := GetMainContainer(component)
+	if engine == nil {
+		return errs // The sidecar template check reports a missing main container.
+	}
+	if !IsVLLMServe(engine) {
+		errs = append(errs, field.Forbidden(mainPath.Child("command"), "native sidecar checkpointing requires main to directly invoke vllm serve"))
+	}
+	for _, entry := range []struct {
+		name string
+		args []string
+	}{{"command", engine.Command}, {"args", engine.Args}} {
+		if slices.Contains(normalizeVLLMFlags(entry.args), checkpointPrepareFlag) {
+			errs = append(errs, field.Forbidden(mainPath.Child(entry.name), checkpointPrepareFlag+" belongs only on the operator-generated capture Pod"))
+		}
+	}
+	if vllmCheckpointPort(engine) == nil {
+		errs = append(errs, field.Required(mainPath.Child("ports"), fmt.Sprintf("native sidecar checkpointing requires a TCP container port named %q on main", commonconsts.DynamoContainerPortName)))
+	}
+	return errs
+}
+
+// IsVLLMServe reports whether main directly launches the upstream vLLM server.
+func IsVLLMServe(engine *corev1.Container) bool {
+	if engine == nil || len(engine.Command) == 0 || path.Base(engine.Command[0]) != "vllm" {
+		return false
+	}
+	argv := slices.Concat(engine.Command, engine.Args)
+	return len(argv) >= 2 && argv[1] == "serve"
+}
+
+func vllmCheckpointPort(engine *corev1.Container) *corev1.ContainerPort {
+	port := findContainerPort(engine, commonconsts.DynamoContainerPortName)
+	if port == nil || (port.Protocol != "" && port.Protocol != corev1.ProtocolTCP) {
+		return nil
+	}
+	return port
+}
+
+// PrepareVLLMSidecarCapture keeps the restored process compatible with the fresh
+// runtime. Check the merged job overrides before adding capture-only arguments.
+func PrepareVLLMSidecarCapture(engine, serving *corev1.Container) error {
+	if !IsVLLMServe(engine) || serving == nil || engine.Image != serving.Image ||
+		!slices.Equal(slices.Concat(engine.Command, engine.Args), slices.Concat(serving.Command, serving.Args)) {
+		return fmt.Errorf("native vLLM capture must preserve the serving image, command and args")
+	}
+	capturePort, servingPort := vllmCheckpointPort(engine), vllmCheckpointPort(serving)
+	if capturePort == nil || servingPort == nil || capturePort.ContainerPort != servingPort.ContainerPort {
+		return fmt.Errorf("native vLLM capture must preserve the serving HTTP port")
+	}
+	engine.StartupProbe, engine.LivenessProbe, engine.ReadinessProbe = nil, nil, nil
+	if !slices.Contains(normalizeVLLMFlags(slices.Concat(engine.Command, engine.Args)), enableSleepModeFlag) {
+		engine.Args = append(engine.Args, enableSleepModeFlag)
+	}
+	engine.Args = append(engine.Args, checkpointPrepareFlag)
+	return nil
 }
 
 // dynamoSidecarBaseContainer configures the runtime independently of engine health,
