@@ -1258,7 +1258,7 @@ Kubernetes: `>=1.30.0-0`
 | dynamo-operator.gpuDiscovery | object | `{"enabled":true}` | DEVELOPMENT AND TESTING ONLY: GPU discovery settings for namespace-restricted operators. |
 | dynamo-operator.gpuDiscovery.enabled | bool | `true` | DEVELOPMENT AND TESTING ONLY: Enable GPU discovery in namespace-restricted mode. |
 | dynamo-operator.autoNetworking | bool | `false` | Automatically resolve high-speed networking for new compatible graphs. |
-| dynamo-operator.networkProfiles | list | `[]` | Restrict experimental high-speed networking to these pool profiles. An empty list uses built-in detection. Nscale DRA profiles require interfaces. Shared InfiniBand profiles require workerImage for the portable worker image alias. |
+| dynamo-operator.networkProfiles | list | `[]` | Restrict experimental high-speed networking to these pool profiles. An empty list uses built-in detection. Nscale DRA profiles require interfaces. The portable worker image alias on shared InfiniBand requires workerImage except on H200 amd64. |
 | dynamo-operator.controllerManager.tolerations | list | `[]` | Node tolerations for controller manager pods |
 | dynamo-operator.controllerManager.affinity | object | `{}` | Affinity for controller manager pods |
 | dynamo-operator.controllerManager.leaderElection.id | string | `""` | Leader election ID for cluster-wide coordination. WARNING: All cluster-wide operators must use the SAME ID to prevent split-brain. Different IDs would allow multiple leaders simultaneously. |
@@ -1333,9 +1333,11 @@ Use `dynamo-operator.networkProfiles` to select pools by node labels and specify
 method for each pool. If you omit the list, the operator uses built-in detection. The operator checks
 the advertised devices before it renders the workers.
 
-For dedicated bulk KV transfers, the operator divides the eligible devices per host in
-proportion to each worker's share of that host's GPUs. It rounds down and leaves the remainder
-unused. For a share below one, set an explicit device count or request more GPUs.
+If a host advertises both InfiniBand resources, the built-in policy prefers `rdma/shared_ib`
+over `rdma/ib`. For bulk KV transfer, the operator multiplies the selected resource's
+allocatable units by the fraction of GPUs that the pod requests on that host. It rounds down.
+A pod with four of eight GPUs gets 31 of 63 shared slots or four of eight dedicated devices.
+For a share below one, set an explicit count or request more GPUs.
 
 This example sets a fixed count of four InfiniBand devices per worker pod on Nscale.
 List only the interfaces approved for GPU traffic. The `gpu-legacy.nvidia.com` DeviceClass must map the
@@ -1355,10 +1357,10 @@ dynamo-operator:
       interfaces: [ibs1, ibs2, ibs3, ibs4, ibs5, ibs6, ibs7, ibs8]
 ```
 
-Set `workerImage` when the profile uses `rdma/shared_ib` and the workers use the image alias
-`runtime.dynamo.invalid/vllm:1.8.0`. For other pools, the alias resolves to the profile's
-`workerImage` when set. Otherwise it uses the NVIDIA vLLM runtime tag `1.8.0-efa` for EFA
-and `1.8.0` for the other pools. The operator leaves literal image references unchanged.
+The worker image alias `runtime.dynamo.invalid/vllm:1.8.0` resolves to the profile's
+`workerImage` when set. Otherwise the operator uses `1.8.0-efa` for EFA and `1.8.0` for
+other pools. Shared InfiniBand requires a compatible `workerImage` unless discovery confirms
+H200 on amd64. The operator leaves literal image references unchanged.
 
 For NVLink KV transfer, pin all peers to one `nvidia.com/gpu.clique`. Set `computeDomainName`
 to the name of an existing ComputeDomain in the DGD namespace. The operator attaches its channel

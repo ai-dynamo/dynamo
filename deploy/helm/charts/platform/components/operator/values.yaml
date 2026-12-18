@@ -80,7 +80,7 @@ gpuDiscovery:
   enabled: true
 # -- Automatically resolve high-speed networking for new compatible graphs.
 autoNetworking: false
-# -- Select pools for experimental high-speed networking. Nscale DRA profiles require interfaces. Shared InfiniBand profiles require workerImage for the portable worker image alias.
+# -- Select pools for experimental high-speed networking. Nscale DRA profiles require interfaces. The portable worker image alias on shared InfiniBand requires workerImage except on H200 amd64.
 networkProfiles: []
 controllerManager:
   tolerations: []

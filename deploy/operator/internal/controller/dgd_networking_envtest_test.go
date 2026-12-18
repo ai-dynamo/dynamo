@@ -74,7 +74,7 @@ func TestPortableNetworking(t *testing.T) {
 		{name: "gke-gb200", provider: "gce", gpus: 4, devices: 4, want: 4},
 		dedicatedIB,
 		pairedIB,
-		{name: "shared-ib", product: "NVIDIA-Graphics-Device", scalar: "rdma/shared_ib", gpus: 4, devices: 63, want: 1},
+		{name: "shared-ib", product: "NVIDIA-Graphics-Device", scalar: "rdma/shared_ib", gpus: 4, devices: 63, want: 63},
 	}
 	pools = append(pools, poolCase{name: "shared-ib-imex", product: "NVIDIA-Graphics-Device", scalar: "rdma/shared_ib", gpus: 4, devices: 63, want: 1, clique: "simulated-clique"})
 	// Reuse the bulk RoCE inventory, with one shared domain for the same two workers.

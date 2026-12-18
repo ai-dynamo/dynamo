@@ -28,10 +28,12 @@ existing graphs unchanged.
 
 The worker image `runtime.dynamo.invalid/vllm:1.8.0` is a reserved alias. The
 operator replaces it with the selected profile's `workerImage` when set.
-The built-in image tag is `1.8.0-efa` for AWS Elastic Fabric Adapter (EFA)
-and `1.8.0` for other pools. Shared InfiniBand requires a `workerImage` in
-the profile. If you supply a literal image, choose one that supports the
-pool's architecture and transport. The operator preserves that reference.
+The built-in image tag is `1.8.0-efa` for AWS Elastic Fabric Adapter (EFA).
+The operator uses `1.8.0` for other pools, including shared InfiniBand when
+discovery confirms an H200 pool on amd64. Other shared InfiniBand pools need
+a compatible `workerImage` to resolve the alias. If you supply a literal
+image, choose one that supports the pool's architecture and transport. The
+operator preserves that reference.
 
 ## Deploy and Test
 
@@ -77,6 +79,11 @@ sets no profiles, it uses built-in detection. When multiple pools match, narrow
 worker placement with required node affinity or a node selector, or configure
 one matching administrator profile.
 
+When a host advertises both `rdma/shared_ib` and `rdma/ib`, the built-in
+selection uses `rdma/shared_ib` for InfiniBand. Compatible
+explicit worker allocations and administrator profiles take precedence.
+If EFA also matches, built-in selection remains ambiguous.
+
 On Google Kubernetes Engine (GKE), use a profile like the following when
 automatic discovery cannot select one pool. Replace the pool and network names
 with the values from your cluster. The pool must advertise both the device and
@@ -110,14 +117,14 @@ profile's `devicesPerPod` if set. Otherwise it applies these sizing rules.
 
 | Allocation | Default |
 | --- | --- |
-| Dedicated devices for bulk KV transfer | Round down `requested GPUs per worker × eligible exclusive devices per node ÷ total GPUs per node`. The operator does not split remainders among replicas. If the result is less than one, set an explicit count or request more GPUs. |
-| Shared InfiniBand | Request one shared device per worker. |
+| RDMA resources for bulk KV transfer | Round down `GPUs requested per pod × eligible allocatable units of the selected resource per node ÷ GPU capacity per node`. Units include dedicated devices and shared InfiniBand slots. If the result is less than one, set an explicit count or request more GPUs. |
 | GKE named networks | Request all named networks on a full-node worker. For a partial-node worker, set an explicit count. The operator adds the corresponding IP resource and interface attachment for each selected network. |
-| Dedicated devices with verified multi-node NVLink KV transfer | Keep one device per worker for control traffic after the workers share a ready ComputeDomain and one physical NVLink group. For example, on AWS GB300 the operator keeps one RoCE device. |
+| Verified multi-node NVLink KV transfer | On supported pools, keep one unit of the selected network resource per pod for control traffic. |
 
-For example, a two-GPU worker on an eight-GPU host with 12 eligible devices
-gets three devices. If an administrator restricts the profile to eight
-GPU-facing devices, the same worker gets two.
+A four-GPU worker on an eight-GPU host gets 31 slots when the selected
+shared InfiniBand resource advertises 63 slots. It gets four devices when
+the selected dedicated resource advertises eight. The operator rounds down
+each result without distributing the remainder among replicas.
 
 On Nscale, the administrator must list the approved interfaces in the
 `rdma.nscale.com` profile. On hosts that use `gpu-legacy.nvidia.com` to

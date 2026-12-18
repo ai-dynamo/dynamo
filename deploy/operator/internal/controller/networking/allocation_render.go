@@ -110,11 +110,9 @@ func (p pool) size(component *v1beta1.DynamoComponentDeploymentSharedSpec, gpus,
 		count = int64(p.profile.DevicesPerPod)
 	}
 
-	// Shared rails and named network attachments are not exclusive NICs.
+	// Named networks attach in pairs. Scalar IB capacity counts the selected plugin's units.
 	if count == 0 {
 		switch {
-		case p.profile.ResourceName == sharedIB:
-			count = 1
 		case len(p.profile.Networks) > 0:
 			if gpus != p.gpus {
 				return 0, fmt.Errorf("set devicesPerPod for named networks with %d of %d GPUs in %s", gpus, p.gpus, p.profile.Name)
@@ -132,9 +130,6 @@ func (p pool) size(component *v1beta1.DynamoComponentDeploymentSharedSpec, gpus,
 				return 0, fmt.Errorf("share below one device for %d of %d GPUs and %d eligible devices in %s, set devicesPerPod or request more GPUs", gpus, p.gpus, p.devices, p.profile.Name)
 			}
 		}
-	}
-	if p.profile.ResourceName == sharedIB && count != 1 {
-		return 0, fmt.Errorf("rdma/shared_ib exposes shared rails with exactly one device per Pod")
 	}
 	if count <= 0 || count > p.devices {
 		return 0, fmt.Errorf("requested %d devices per Pod but pool %s advertises %d", count, p.profile.Name, p.devices)

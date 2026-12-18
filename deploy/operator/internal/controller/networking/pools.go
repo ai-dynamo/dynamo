@@ -30,11 +30,12 @@ const (
 
 // inventory caches class observations for the duration of one reconciliation.
 type inventory struct {
-	reader   client.Reader
-	nodes    []corev1.Node
-	profiles []config.NetworkProfile
-	dra      bool
-	counts   map[string]map[string]deviceInventory
+	reader               client.Reader
+	nodes                []corev1.Node
+	profiles             []config.NetworkProfile
+	dra                  bool
+	dedicatedIBRequested bool
+	counts               map[string]map[string]deviceInventory
 }
 
 type pool struct {
@@ -62,7 +63,7 @@ func poolLabels(node *corev1.Node) map[string]string {
 
 // builtinProfile uses the provider as a hint and requires matching advertised devices below.
 // node must be non-nil.
-func builtinProfile(node *corev1.Node) (config.NetworkProfile, error) {
+func builtinProfile(node *corev1.Node, dedicatedIBRequested bool) (config.NetworkProfile, error) {
 	selector := poolLabels(node)
 	provider, _, _ := strings.Cut(strings.ToLower(node.Spec.ProviderID), ":")
 	aws := provider == "aws" || selector["eks.amazonaws.com/nodegroup"] != "" || node.Labels["eks.amazonaws.com/compute-type"] != ""
@@ -88,11 +89,13 @@ func builtinProfile(node *corev1.Node) (config.NetworkProfile, error) {
 		profile.Name, profile.Transport, profile.Networks = "gke-roce", "ucx-roce", []string{"rdma-0", "rdma-1", "rdma-2", "rdma-3"}
 		matches++
 	}
-	if resources.Name(sharedIB, "").Sign() > 0 {
+	// The two IB plugins can expose the same rails. Other fabrics still conflict.
+	shared := resources.Name(sharedIB, "").Sign() > 0
+	dedicated := resources.Name(ib, "").Sign() > 0
+	if shared && !(dedicated && dedicatedIBRequested) {
 		profile.Name, profile.Transport, profile.ResourceName = "shared-ib", "ucx-ib", sharedIB
 		matches++
-	}
-	if resources.Name(ib, "").Sign() > 0 && (provider == "azure" || provider == "nebius" || provider == "nscale" || selector["kubernetes.azure.com/agentpool"] != "") {
+	} else if dedicated {
 		profile.Name, profile.Transport, profile.ResourceName = "infiniband", "ucx-ib", ib
 		matches++
 	}
@@ -131,7 +134,7 @@ func (inv *inventory) resolvePool(ctx context.Context, pod *corev1.PodSpec, gpus
 			if scalarGPUs < gpus {
 				continue
 			}
-			p, err := builtinProfile(node)
+			p, err := builtinProfile(node, inv.dedicatedIBRequested)
 			if err == ErrNoFabric {
 				unsupported = true
 				continue
@@ -162,6 +165,12 @@ func (inv *inventory) resolvePool(ctx context.Context, pod *corev1.PodSpec, gpus
 			if capacity < gpus {
 				continue
 			}
+			// Keep the default shared-IB image confined to the hardware that qualified it.
+			if p.ResourceName == sharedIB && standardSharedIBRuntime(node.Labels) {
+				p.NodeSelector = maps.Clone(p.NodeSelector)
+				p.NodeSelector[product] = node.Labels[product]
+				p.NodeSelector[corev1.LabelArchStable] = node.Labels[corev1.LabelArchStable]
+			}
 			if selected.profile.Name != "" && (selected.profile.Name != p.Name || !maps.Equal(selected.profile.NodeSelector, p.NodeSelector)) {
 				return pool{}, fmt.Errorf("multiple matching GPU pools (%s and %s), narrow the worker nodeSelector or affinity", selected.profile.Name, p.Name)
 			}
@@ -186,6 +195,10 @@ func (inv *inventory) resolvePool(ctx context.Context, pod *corev1.PodSpec, gpus
 		return pool{}, fmt.Errorf("no GPU pool matches required placement, %d GPUs and the configured profiles", gpus)
 	}
 	return selected, nil
+}
+
+func standardSharedIBRuntime(selector map[string]string) bool {
+	return selector[corev1.LabelArchStable] == "amd64" && selector[product] == "NVIDIA-H200"
 }
 
 // capacity reads allocatable resources or proves per-node DRA capacity. node must be non-nil.

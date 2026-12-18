@@ -131,6 +131,18 @@ func (r Reconciler) Reconcile(ctx context.Context, dgd *v1beta1.DynamoGraphDeplo
 		return nil, "", fmt.Errorf("waiting for GPU nodes to establish networking capabilities")
 	}
 	inv := inventory{reader: r.Reader, nodes: nodes.Items, profiles: r.Profiles, dra: r.DRA, counts: map[string]map[string]deviceInventory{}}
+	// An explicit device request on either peer selects dedicated IB for the graph.
+	for i := range dgd.Spec.Components {
+		c := &dgd.Spec.Components[i]
+		if c.ComponentType != v1beta1.ComponentTypePrefill && c.ComponentType != v1beta1.ComponentTypeDecode && !collectiveWorker(c) {
+			continue
+		}
+		main := dynamo.GetMainContainer(c)
+		if main != nil && (main.Resources.Requests.Name(ib, "").Sign() > 0 || main.Resources.Limits.Name(ib, "").Sign() > 0) {
+			inv.dedicatedIBRequested = true
+			break
+		}
+	}
 	// The graph must share one fabric, even when worker placement differs.
 	selected, err := inv.graphPool(ctx, dgd)
 	if err != nil {
@@ -348,12 +360,13 @@ func (inv *inventory) prepareWorker(ctx context.Context, graph *v1beta1.DynamoGr
 	}
 
 	// Resolve only the reserved opt-in alias. An explicit image is never rewritten.
+	standardAllowed := profile.ResourceName != sharedIB || standardSharedIBRuntime(profile.NodeSelector)
 	if main.Image == runtimeAlias {
 		if component.RuntimeVersionOverride != "" {
 			return 0, nil, fmt.Errorf("the pool runtime alias cannot use runtimeVersionOverride")
 		}
 		main.Image = profile.WorkerImage
-		if main.Image == "" && profile.ResourceName != sharedIB {
+		if main.Image == "" && standardAllowed {
 			main.Image = standardRuntime
 			if profile.ResourceName == efa {
 				main.Image += "-efa"
@@ -367,7 +380,7 @@ func (inv *inventory) prepareWorker(ctx context.Context, graph *v1beta1.DynamoGr
 			return 0, nil, err
 		}
 	}
-	if profile.ResourceName == sharedIB && main.Image == standardRuntime {
+	if !standardAllowed && main.Image == standardRuntime {
 		return 0, nil, fmt.Errorf("the default runtime is unverified on shared IB, select a compatible worker image")
 	}
 

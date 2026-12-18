@@ -168,7 +168,7 @@ dynamo-operator:
 
   # -- Automatically resolve high-speed networking for new compatible graphs.
   autoNetworking: false
-  # -- Restrict experimental high-speed networking to these pool profiles. An empty list uses built-in detection. Nscale DRA profiles require interfaces. Shared InfiniBand profiles require workerImage for the portable worker image alias.
+  # -- Restrict experimental high-speed networking to these pool profiles. An empty list uses built-in detection. Nscale DRA profiles require interfaces. The portable worker image alias on shared InfiniBand requires workerImage except on H200 amd64.
   networkProfiles: []
 
   # -- The Dynamo discovery backend to use. Default is "kubernetes" for Kubernetes API service discovery. Set to "etcd" to use ETCD for discovery. --
