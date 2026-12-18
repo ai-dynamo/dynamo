@@ -29,6 +29,7 @@ from dynamo.common.utils.prometheus import (
     LLMBackendMetrics,
     register_embedding_cache_metrics,
     register_image_loader_metrics,
+    register_media_render_metrics,
 )
 from dynamo.frontend.thinking import apply_default_thinking_mode_to_template_kwargs
 from dynamo.llm import ModelInput, ModelType, WorkerType, register_model
@@ -90,6 +91,14 @@ def _register_request_cache_metrics(
         register_image_loader_metrics(
             endpoint=endpoint,
             loader=image_loader,
+            model_name=model_name,
+            component_name=config.component,
+        )
+    media_renderer = getattr(handler, "media_renderer", None)
+    if media_renderer is not None:
+        register_media_render_metrics(
+            endpoint=endpoint,
+            item_counts=media_renderer.item_counts,
             model_name=model_name,
             component_name=config.component,
         )

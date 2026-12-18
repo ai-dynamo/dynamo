@@ -70,6 +70,8 @@ class ImageLoaderMetrics(str, enum.Enum):
     )
 
 
+MEDIA_RENDER_ITEMS_TOTAL = f"{name_prefix.COMPONENT}_media_render_items_total"
+
 _SHARED_IMAGE_CACHE_DURATION_BUCKETS = (
     0.001,
     0.0025,
@@ -823,4 +825,45 @@ def register_image_loader_metrics(
         "Registered image loader metrics (model=%s, component=%s)",
         model_name,
         component_name,
+    )
+
+
+def register_media_render_metrics(
+    endpoint: "Endpoint",
+    item_counts: Mapping[tuple[str, str], int],
+    model_name: str = "",
+    component_name: str = "",
+) -> None:
+    """Register the media items a worker sent to its vllm-rs render server.
+
+    Args:
+        endpoint: Dynamo Endpoint with metrics.register_prometheus_expfmt_callback().
+        item_counts: Monotonic item counts by (modality, source), where source
+            is url, uuid, uuid_only (reused from an earlier render) or
+            uuid_only_refused.
+        model_name: Model name for the 'model' label.
+        component_name: Component name for the 'dynamo_component' label.
+    """
+    from prometheus_client import CollectorRegistry, generate_latest
+    from prometheus_client.core import CounterMetricFamily
+
+    class _Collector:
+        def collect(self):
+            family = CounterMetricFamily(
+                MEDIA_RENDER_ITEMS_TOTAL,
+                "Media items of requests to the worker's render server, by "
+                "modality and source (url, uuid, uuid_only or uuid_only_refused).",
+                labels=[labels.MODEL, labels.COMPONENT, "modality", "source"],
+            )
+            for (modality, source), count in list(item_counts.items()):
+                family.add_metric([model_name, component_name, modality, source], count)
+            yield family
+
+    registry = CollectorRegistry()
+    registry.register(_Collector())
+    endpoint.metrics.register_prometheus_expfmt_callback(
+        lambda: generate_latest(registry).decode("utf-8")
+    )
+    endpoint.metrics.register_prometheus_typed_callback(
+        lambda: get_prometheus_typed(registry)
     )
