@@ -26,6 +26,7 @@ from dynamo.common.protocols.video_protocol import (
     VideoData,
     VideoNvExt,
 )
+from dynamo.llm.exceptions import InvalidArgument
 from dynamo.trtllm.configs.diffusion_config import DiffusionConfig
 from dynamo.trtllm.constants import Modality
 
@@ -865,31 +866,23 @@ class TestVideoHandlerResponseFormats:
         assert results[0]["data"][0]["url"] is not None
 
     @pytest.mark.asyncio
-    async def test_error_response_on_failure(self):
-        """Test that generate() returns error response on engine failure."""
+    async def test_engine_failure_propagates_as_server_error(self):
         handler = self._make_handler()
-        handler.engine.generate = MagicMock(side_effect=RuntimeError("GPU OOM"))
+        engine_error = ValueError("invalid generated video")
+        handler.engine.generate.side_effect = engine_error
 
         request = {
             "prompt": "a test video",
             "model": "test-model",
         }
 
-        results = []
-        async for result in handler.generate(request, MagicMock()):
-            results.append(result)
-
-        assert len(results) == 1
-        response = results[0]
-        assert response["status"] == "failed"
-        assert response["error"] == "GPU OOM"
-        assert response["data"] == []
+        with pytest.raises(RuntimeError, match="Video generation failed") as error:
+            await anext(handler.generate(request, MagicMock()))
+        assert error.value.__cause__ is engine_error
 
     @pytest.mark.asyncio
     async def test_error_response_names_the_rejected_field(self):
-        """The shared request model rejects a non-positive fps, as the
-        frontend does. The failed response names the field and the rule, not
-        the rejected value, and the engine is not reached."""
+        """The worker rejects invalid values forwarded by older frontends."""
         handler = self._make_handler()
         handler.engine.generate = MagicMock()
 
@@ -899,14 +892,13 @@ class TestVideoHandlerResponseFormats:
             "nvext": {"fps": 0},
         }
 
-        results = [result async for result in handler.generate(request, MagicMock())]
+        with pytest.raises(
+            InvalidArgument,
+            match="nvext.fps: Input should be greater than or equal to 1",
+        ):
+            await anext(handler.generate(request, MagicMock()))
 
         handler.engine.generate.assert_not_called()
-        assert results[0]["status"] == "failed"
-        assert (
-            results[0]["error"]
-            == "nvext.fps: Input should be greater than or equal to 1"
-        )
 
 
 # =============================================================================
@@ -948,6 +940,16 @@ class TestVideoHandlerOutputFormat:
         async for r in handler.generate(request, MagicMock()):
             results.append(r)
         return results
+
+    @pytest.mark.asyncio
+    async def test_unsupported_output_format_is_rejected_before_generation(self):
+        handler = self._make_handler()
+        request = {"prompt": "p", "model": "m", "output_format": "avi"}
+
+        with pytest.raises(InvalidArgument, match="output_format must be 'mp4'"):
+            await anext(handler.generate(request, MagicMock()))
+
+        handler.engine.generate.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_default_output_format_is_mp4(self):
