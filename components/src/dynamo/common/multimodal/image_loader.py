@@ -447,19 +447,6 @@ class ImageLoader:
                 )
                 if deadline is not None and deadline - loop.time() <= delay:
                     raise
-                # The text of the error can repeat a signed link, so the log
-                # gets the type or the status, and the link without its query.
-                logger.warning(
-                    "%s loading image: '%s'; trying again (%d of %d tries used)",
-                    (
-                        f"HTTP {e.status}"
-                        if isinstance(e, HttpStatusError)
-                        else type(e).__name__
-                    ),
-                    describe_media_source(image_url),
-                    attempt,
-                    self._fetch_attempts,
-                )
                 await asyncio.sleep(delay)
                 # A busy event loop can end the wait late. A try that starts
                 # with no time left would run with no time limit of its own.
