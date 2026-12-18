@@ -1572,10 +1572,10 @@ async fn raised_message_size_forwards_large_video() {
 
     let mut input = request();
     let uri = format!("data:video/mp4;base64,{}", "A".repeat(64 * 1024 * 1024));
-    input.multi_modal_data = Some(std::collections::HashMap::from([(
+    input.multi_modal_data = Some(Arc::new(std::collections::HashMap::from([(
         "video_url".to_string(),
         vec![MultimodalData::RawUrl(uri.clone())],
-    )]));
+    )])));
     input.output_options.prompt_logprobs = None;
     let outputs = tokio::time::timeout(std::time::Duration::from_secs(15), collect(&engine, input))
         .await
