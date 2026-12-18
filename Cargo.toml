@@ -54,6 +54,7 @@ members = [
     "lib/frontend/generate-format",
     "lib/frontend/generate-format-catalog",
     "lib/backends/sglang",
+    "lib/backends/openai",
     "lib/backends/robot-policy",
     "lib/backends/vllm",
     "lib/backends/trtllm",
@@ -123,6 +124,7 @@ dynamo-trtllm = { path = "lib/backends/trtllm", version = "1.9.0" }
 dynamo-lpx = { path = "lib/backends/lpx", version = "1.9.0" }
 dynamo-triton = { path = "lib/backends/triton", version = "1.9.0" }
 dynamo-robot-policy = { path = "lib/backends/robot-policy", version = "1.9.0" }
+dynamo-openai = { path = "lib/backends/openai", version = "1.9.0" }
 dynamo-rl = { path = "lib/rl", version = "1.9.0" }
 dynamo-tokenizers = { version = "=5.0.0" }
 dynamo-renderer = { version = "=12.0.0" }

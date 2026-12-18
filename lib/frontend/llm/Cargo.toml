@@ -130,6 +130,7 @@ base64 = { version = "0.22" }
 image = { version = "0.25", features = ["serde"] }
 
 [dev-dependencies]
+dynamo-engine-plugins.workspace = true
 dynamo-backend-common = { workspace = true, features = ["testing"] }
 dynamo-generate-format = { workspace = true, features = ["testing"] }
 dynamo-discovery = { workspace = true, features = ["testing"] }

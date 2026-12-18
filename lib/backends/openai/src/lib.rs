@@ -1,0 +1,272 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! A direct-mode engine for one model served by an OpenAI-compatible server.
+
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use dynamo_backend_common::{
+    BackendError, DynamoError, EngineConfig,
+    error::{
+        backend_error, cannot_connect, connection_timeout, engine_shutdown, invalid_argument,
+        stream_incomplete,
+    },
+    experimental::frames::{
+        Frame, FrameEngine, FrameResponse, ModelType, RequestHead, ResponseHead,
+    },
+};
+use dynamo_runtime::pipeline::{
+    AsyncEngineContextProvider, DataStream, ManyIn, ManyOut, ResponseStream,
+};
+use futures::StreamExt;
+use reqwest::{Client, Url};
+use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
+
+pub mod plugin;
+mod session;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Canonical API root, including the trailing slash for relative URL joins.
+pub fn normalize_url(url: &str) -> anyhow::Result<Url> {
+    let mut base = Url::parse(url)?;
+    anyhow::ensure!(
+        matches!(base.scheme(), "http" | "https")
+            && base.has_host()
+            && base.username().is_empty()
+            && base.password().is_none()
+            && base.query().is_none()
+            && base.fragment().is_none()
+            && matches!(base.path(), "/" | "/v1" | "/v1/"),
+        "expected an HTTP(S) server URL with an optional /v1 path and no credentials, query or fragment"
+    );
+    base.set_path("/v1/");
+    Ok(base)
+}
+
+/// Each replica has its own model probe and session lifetime.
+pub struct OpenAiEngine {
+    base: Url,
+    connector: tokio_tungstenite::Connector,
+    closed: CancellationToken,
+    client: Client,
+    model: OnceLock<String>,
+}
+
+#[derive(Deserialize)]
+struct Models {
+    data: Vec<Model>,
+}
+
+#[derive(Deserialize)]
+struct Model {
+    id: String,
+}
+
+impl Models {
+    fn single_id(self, registered: Option<&str>) -> Result<String, DynamoError> {
+        let [model]: [Model; 1] = self
+            .data
+            .try_into()
+            .map_err(|_| invalid_argument("expected exactly one model from /v1/models"))?;
+        if model.id.trim().is_empty() {
+            return Err(invalid_argument("empty model ID from /v1/models"));
+        }
+        if registered.is_some_and(|id| id != model.id) {
+            return Err(invalid_argument("registered model changed in /v1/models"));
+        }
+        Ok(model.id)
+    }
+}
+
+impl OpenAiEngine {
+    pub fn new(url: &str) -> anyhow::Result<Self> {
+        let base = normalize_url(url)?;
+        let client = Client::builder()
+            .connect_timeout(PROBE_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()?;
+        Ok(Self {
+            closed: CancellationToken::new(),
+            connector: session::connector(&base)?,
+            base,
+            client,
+            model: OnceLock::new(),
+        })
+    }
+
+    async fn probe(&self) -> Result<String, DynamoError> {
+        let mut url = self.base.clone();
+        url.set_path("/v1/models");
+        let response = self
+            .client
+            .get(url)
+            .timeout(PROBE_TIMEOUT)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        if !response.status().is_success() {
+            return Err(cannot_connect(format!(
+                "OpenAI /v1/models returned {}",
+                response.status()
+            )));
+        }
+        let models = response.json::<Models>().await.map_err(transport_error)?;
+        models.single_id(self.model.get().map(String::as_str))
+    }
+
+    async fn open(
+        &self,
+        head: &RequestHead,
+        input: DataStream<Frame>,
+    ) -> Result<(ResponseHead, DataStream<FrameResponse>), DynamoError> {
+        let model = self
+            .model
+            .get()
+            .ok_or_else(|| cannot_connect("OpenAI engine has not started"))?;
+        if &head.model != model {
+            return Err(invalid_argument(
+                "request model does not match the OpenAI replica",
+            ));
+        }
+
+        // Use the configured authority even if a caller supplies an absolute URL.
+        let mut url = self.base.clone();
+        url.set_path(&head.path);
+        url.set_query(head.query.as_deref());
+        if !head.websocket
+            || head.method != "GET"
+            || !matches!(
+                head.path.as_str(),
+                "/v1/realtime" | "/v1/audio/speech/stream"
+            )
+        {
+            return Err(invalid_argument("unsupported OpenAI WebSocket endpoint"));
+        }
+        session::connect(url, self.connector.clone(), &head.headers, input).await
+    }
+}
+
+fn transport_error(error: reqwest::Error) -> DynamoError {
+    if error.is_timeout() {
+        connection_timeout("OpenAI upstream timed out")
+    } else if error.is_connect() {
+        cannot_connect("could not connect to OpenAI upstream")
+    } else {
+        stream_incomplete("OpenAI transport failure")
+    }
+}
+
+#[async_trait]
+impl FrameEngine for OpenAiEngine {
+    fn model_type(&self) -> ModelType {
+        // /v1/models lists model IDs without specifying which endpoints each model supports.
+        ModelType::Audios | ModelType::Realtime
+    }
+
+    async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+        let id = self.probe().await?;
+        let model = self.model.get_or_init(|| id).clone();
+        Ok(EngineConfig {
+            model,
+            ..Default::default()
+        })
+    }
+
+    async fn engine_lost(&self) -> DynamoError {
+        loop {
+            tokio::time::sleep(PROBE_INTERVAL).await;
+            if let Err(error) = self.probe().await {
+                return error;
+            }
+        }
+    }
+
+    async fn cleanup(&self) -> Result<(), DynamoError> {
+        self.closed.cancel();
+        Ok(())
+    }
+
+    async fn generate(
+        &self,
+        head: RequestHead,
+        frames: ManyIn<Frame>,
+    ) -> Result<(ResponseHead, ManyOut<FrameResponse>), DynamoError> {
+        let context = frames.context();
+        let input = frames
+            .into_parts()
+            .0
+            .take()
+            .ok_or_else(|| invalid_argument("missing request stream"))?;
+        let (reply, mut body) = tokio::select! {
+            biased;
+            _ = self.closed.cancelled() => return Err(engine_shutdown("OpenAI replica stopped")),
+            _ = context.stopped() => return Err(backend_error(BackendError::Cancelled, "OpenAI request cancelled")),
+            result = self.open(&head, input) => result?,
+        };
+
+        // The returned stream owns the connection. Dropping it cancels upstream I/O.
+        let closed = self.closed.clone();
+        let stop = context.clone();
+        let stream = async_stream::stream! {
+            let withdrawn = closed.cancelled();
+            let stopped = stop.stopped();
+            tokio::pin!(withdrawn, stopped);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut withdrawn => {
+                        yield FrameResponse::from_data(Frame::close(Some(1012), Some("OpenAI replica stopped".into())));
+                        break;
+                    }
+                    _ = &mut stopped => break,
+                    chunk = body.next() => match chunk {
+                        Some(frame) => yield frame,
+                        None => break,
+                    },
+                }
+            }
+        };
+        Ok((reply, ResponseStream::new(Box::pin(stream), context)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_api_root() {
+        let root = normalize_url("https://HOST:443").unwrap();
+        assert_eq!(root.as_str(), "https://host/v1/");
+        assert_eq!(root, normalize_url("https://host/v1").unwrap());
+        for url in [
+            "unix:///tmp/test",
+            "http://host/v1/models",
+            "https://user:pass@host",
+            "http://host?key=value",
+            "http://host/v1/#fragment",
+        ] {
+            assert!(normalize_url(url).is_err());
+        }
+    }
+
+    #[test]
+    fn probes_require_one_stable_model_id() {
+        let models = |ids: &[&str]| Models {
+            data: ids.iter().map(|id| Model { id: (*id).into() }).collect(),
+        };
+        assert_eq!(models(&["a"]).single_id(None).unwrap(), "a");
+        assert_eq!(models(&["a"]).single_id(Some("a")).unwrap(), "a");
+        assert!(models(&["b"]).single_id(Some("a")).is_err());
+        for ids in [&[][..], &[" "], &["a", "b"]] {
+            assert!(models(ids).single_id(None).is_err());
+            assert!(models(ids).single_id(Some("a")).is_err());
+        }
+    }
+}
