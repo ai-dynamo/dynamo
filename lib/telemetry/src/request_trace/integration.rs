@@ -21,6 +21,7 @@ use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 struct RequestTraceRequestEndState {
     request_tracker: Arc<RequestTracker>,
     replay_metrics: Arc<RequestReplayMetrics>,
+    prompt_len: usize,
     model: String,
     x_request_id: Option<String>,
 }
@@ -135,6 +136,7 @@ fn build_request_end_trace_state_for_policy(
     let request = RequestTraceRequestEndState {
         request_tracker,
         replay_metrics,
+        prompt_len: common_request.token_ids.len(),
         model,
         x_request_id,
     };
@@ -148,10 +150,23 @@ fn build_request_end_trace_state_for_policy(
 }
 
 impl RequestEndTraceState {
+    /// Finish an eligible request rejected before the backend returned a stream.
+    pub fn finish_before_stream(mut self) {
+        if let Some(request) = &self.request {
+            request.request_tracker.record_finish_if_missing();
+        }
+        self.emit();
+    }
+
     fn emit(&mut self) {
         let Some(request_state) = self.request.take() else {
             return;
         };
+        // Keep the authoritative backend count when available. A terminal
+        // error frame can arrive before the backend reports any token counts.
+        request_state
+            .request_tracker
+            .record_isl(request_state.prompt_len, None);
         if let Some(agent_state) = self.agent.take() {
             let (agent_context, mut metrics) =
                 super::request_metrics_from_agent_state(agent_state, self.request_id.clone());
@@ -306,6 +321,7 @@ mod tests {
                         input_sequence_hashes: vec![11],
                     }),
                     model: "test-model".to_string(),
+                    prompt_len: 2,
                     x_request_id: None,
                 }),
                 request_id: request_id.to_string(),
@@ -598,6 +614,7 @@ mod tests {
         assert_eq!(request.model.as_deref(), Some("test-model"));
         assert_eq!(request.x_request_id.as_deref(), Some("llm-call-1"));
         assert_eq!(request.output_tokens, Some(9));
+        assert_eq!(request.input_tokens, Some(3));
         assert_eq!(
             request
                 .replay
@@ -609,7 +626,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plain_request_end_carries_x_request_id_and_model() {
+    async fn request_rejected_before_stream_emits_known_input_once() {
         BUS.init(16);
         let mut receiver = BUS.subscribe();
         let tracker = Arc::new(RequestTracker::new());
@@ -620,7 +637,7 @@ mod tests {
             "client-req-1".to_string(),
         );
         let request_id = context.id().to_string();
-        let mut state = build_request_end_trace_state_for_policy(
+        let state = build_request_end_trace_state_for_policy(
             &request,
             &Some(tracker.clone()),
             &context,
@@ -628,14 +645,14 @@ mod tests {
             true,
         )
         .unwrap();
-        tracker.record_finish();
-        state.emit();
+        state.finish_before_stream();
 
         let records = drain_request_records(&mut receiver, &request_id);
         assert_eq!(records.len(), 1);
         let record = &records[0];
         assert!(record.agent_context.is_none());
         let request = record.request.as_ref().expect("request payload");
+        assert_eq!(request.input_tokens, Some(3));
         assert_eq!(request.x_request_id.as_deref(), Some("client-req-1"));
         assert_eq!(request.model.as_deref(), Some("test-model"));
     }
