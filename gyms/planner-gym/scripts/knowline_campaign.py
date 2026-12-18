@@ -38,7 +38,7 @@ TRACE_DIR = Path(
     os.environ.get("PLANNER_TRACE_DIR", GYM / "data/60traces/reproduction/generated")
 ).resolve()
 MODEL = "PelaAI/KnowLine-31B-Gen1"
-REVISION = "8f052a8130e599b53e5324c34f0f5ff90696e1c6"
+REVISION = "7d21f7832d0db289f533cd0c22b2cc604cd925d5"
 MAX_ROUNDS = 16
 # A lane serves the model on two GPUs and replays one trace beside it.
 GPUS_PER_LANE = 2
@@ -345,7 +345,7 @@ def verify_serving_inputs(model):
 
 
 def start_server(lane, cpus, allocation):
-    model = BASE / "models/KnowLine-31B-Gen1-8f052a8"
+    model = BASE / "models/KnowLine-31B-Gen1-7d21f78"
     verify_serving_inputs(model)
     port = 18080 + lane
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": ",".join(map(str, lane_gpus(lane)))}

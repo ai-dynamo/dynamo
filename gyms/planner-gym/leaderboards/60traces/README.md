@@ -219,7 +219,7 @@ the expected case/controller pairs and the resource policy.
 of the saved replays, and it has no planner configuration. A record's
 `configuration` holds the hash of the configuration it ran with, and a
 Dynamo-planner record holds its planner configuration in `runtime.planner_config` of its
-result. A KEDA or Reactive record holds its settings in
+result. A KEDA, Reactive or Dynamo-MPC record holds its settings in
 `runtime.autoscaler_config` of its result.
 The 60 Static records are in `static-latency.json`. During a rerun, unfinished
 Static records remain pending without previous metrics. Every tab uses only
@@ -322,10 +322,10 @@ summary-only explanations are explicitly distinguished from timeline diagnoses.
 The merge is made in a copy of `inputs/`. The live files are replaced only when
 the report, the diagnoses and the trace view of that copy build, so a rejected
 export leaves the previous snapshot as it was. Publishers of one inputs
-directory on a machine take turns. A Dynamo-planner result is replaced only by
-a run with the planner configuration that `configs/60traces/comparison.yaml`
-names for its case; a run with other settings is a separate experiment and is
-rejected.
+directory on a machine take turns. A Dynamo-planner, KEDA, Reactive or
+Dynamo-MPC result is replaced only by a run with the settings that
+`configs/60traces/comparison.yaml` names for its case; a run with other
+settings is a separate experiment and is rejected.
 To refresh queue and worker evidence on the machine holding the raw results, run
 `extract_diagnostics.py --manifest <selected-results.json> --results-root <campaign> --output <diagnostics>`
 (use `--knowline-campaign` for KnowLine). The manifest is a JSON file you write
