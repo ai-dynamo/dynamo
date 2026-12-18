@@ -229,8 +229,8 @@ it replaces that mask with the GPU's NVML CPU mask. Use `0` to preserve a chosen
 Leaving the variable unset with a restricted mask can instead reset affinity to all allowed CPUs.
 To keep native affinity off CPUs reserved for co-located services, list them in
 `TLLM_WORKER_AFFINITY_EXCLUDE_CPUS`, such as `132-175,308-351`; TensorRT-LLM ignores the list if
-fewer than eight CPUs would remain. This describes TensorRT-LLM `1.4.0rc5`; see its
-[CPU affinity guide](https://github.com/NVIDIA/TensorRT-LLM/blob/v1.4.0rc5/docs/source/deployment-guide/configuring-cpu-affinity.md).
+fewer than eight CPUs would remain. This describes TensorRT-LLM `1.4.0rc7`; see its
+[CPU affinity guide](https://github.com/NVIDIA/TensorRT-LLM/blob/v1.4.0rc7/docs/source/deployment-guide/configuring-cpu-affinity.md).
 
 TensorRT-LLM finds each rank's GPU through its entry in `CUDA_VISIBLE_DEVICES`, and only
 understands numeric entries there. Use `nvidia-smi` GPU numbers, not UUIDs, and set
@@ -313,10 +313,15 @@ exec numactl --cpunodebind="${node}" --preferred="${node}" "$@"
 ```
 
 Keep the Open MPI settings above so MPI does not replace the launch mask. Native affinity in
-`1.4.0rc5` covers existing threads on a best-effort basis during initialization; early binding
+`1.4.0rc7` covers existing threads on a best-effort basis during initialization; early binding
 also covers startup work. Compare performance and thread masks rather than assuming the two
 paths are equivalent. For CPU-only placement when libnuma calls are blocked, use `taskset -c`
-with allowed CPU IDs instead. See the [Open MPI affinity settings](https://github.com/NVIDIA/TensorRT-LLM/blob/v1.4.0rc5/docs/source/deployment-guide/configuring-cpu-affinity.md#openmpi).
+with allowed CPU IDs instead. See the [Open MPI affinity settings](https://github.com/NVIDIA/TensorRT-LLM/blob/v1.4.0rc7/docs/source/deployment-guide/configuring-cpu-affinity.md#openmpi).
+
+In `1.4.0rc7`, NIXL transfer-agent threads inherit the native worker mask when native affinity is
+active. With `TLLM_NUMA_AWARE_WORKER_AFFINITY=0`, set `cache_transceiver_config.enable_nixl_numa_affinity`
+to `true` in the Python v2 transceiver configuration to pin its C++ NIXL/UCX initialization threads
+to GPU-local CPUs within the calling thread's mask.
 
 ### NIC Locality
 

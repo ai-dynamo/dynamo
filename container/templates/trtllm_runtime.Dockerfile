@@ -146,6 +146,8 @@ ENV DYNAMO_HOME=/workspace \
 # - Upgrade already-installed OS packages to the current patch releases.
 #   --only-upgrade adds no packages; versions are unpinned so a cache-busted
 #   rebuild picks up the newest patch level.
+# - Restore the OpenSSH copyright if the base stripped it. The server and
+#   SFTP packages link to the client's copy for license attribution.
 #
 # - Restore Triton's default CUDA header/tool paths for SSH-launched ranks that
 #   lack the image ENV (GH-14864). Per-file links inside real directories, so
@@ -214,6 +216,11 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         perl-modules-5.38 \
         zlib1g \
         zlib1g-dev; \
+    if [ ! -s /usr/share/doc/openssh-client/copyright ]; then \
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --reinstall openssh-client; \
+    fi; \
+    test -s /usr/share/doc/openssh-server/copyright; \
+    test -s /usr/share/doc/openssh-sftp-server/copyright; \
     ARCH_ALT=$([ "${TARGETARCH}" = "amd64" ] && echo "x86_64" || echo "aarch64"); \
     printf '%s\n' \
         "/usr/local/tensorrt/lib" \
@@ -467,7 +474,7 @@ RUN --mount=type=bind,from=wheel_builder,source=/usr/local/,target=/tmp/usr/loca
 #   (tests/dependencies/test_system_site_pins.py).
 # - jupyter-server, jupyterlab, notebook, urllib3: the upstream developer stack.
 # - datasets, fsspec, filelock, pyasn1, soupsieve, onnx, multidict, werkzeug:
-#   datasets and fsspec stay on the versions the 1.4.0rc5 base ships, so the
+#   datasets and fsspec stay on the versions the TRT-LLM base ships, so the
 #   refresh cannot downgrade them.
 #   tensorrt-llm declares datasets unversioned; torchtitan caps it below 4.8.0
 #   but tensorrt_llm does not import torchtitan. The filelock floor matches

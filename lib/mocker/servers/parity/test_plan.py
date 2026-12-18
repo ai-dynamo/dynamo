@@ -18,7 +18,7 @@ vllm:
 sglang:
   cuda13.0: {{runtime_image: lmsysorg/sglang, runtime_image_tag: {sglang}}}
 trtllm:
-  cuda13.4: {{runtime_image: nvcr.io/nvidia/tensorrt-llm/release, runtime_image_tag: {trtllm}}}
+  cuda13.5: {{runtime_image: nvcr.io/nvidia/tensorrt-llm/release, runtime_image_tag: {trtllm}}}
 """
 PINS = {"vllm": "v1", "sglang": "s1", "trtllm": "t1"}
 

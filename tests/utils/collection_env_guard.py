@@ -66,6 +66,7 @@ SENSITIVE_PATTERNS = (
 #   PYTORCH_NVML_BASED_CUDA_CHECK -- set by `import vllm` on vLLM 0.35+.
 #   TLLM_LOG_LEVEL / OMPI_MCA_coll_ucc_enable -- set by `import tensorrt_llm`,
 #   which the trtllm test modules import at module scope.
+#   TORCH_DIST_USE_NCCL2 -- defaulted to 0 by the TensorRT-LLM rc7 bootstrap.
 ALLOWED_COLLECTION_ENV_MUTATIONS = frozenset(
     {
         "SGLANG_LOGGING_CONFIG_PATH",
@@ -74,6 +75,7 @@ ALLOWED_COLLECTION_ENV_MUTATIONS = frozenset(
         "PYTORCH_NVML_BASED_CUDA_CHECK",
         "TLLM_LOG_LEVEL",
         "OMPI_MCA_coll_ucc_enable",
+        "TORCH_DIST_USE_NCCL2",
     }
 )
 

@@ -54,7 +54,7 @@ impl fmt::Display for ServerMode {
 }
 
 /// TensorRT-LLM release this mocker matches, checked by `tests/sidecar.rs::parity_with_live_engine`.
-pub const ENGINE_VERSION: &str = "1.4.0rc5";
+pub const ENGINE_VERSION: &str = "1.4.0rc7";
 
 #[derive(Clone, Debug)]
 pub struct MockerServerConfig {

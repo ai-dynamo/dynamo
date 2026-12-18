@@ -98,10 +98,10 @@ REGISTRY ?=
 TAG ?= latest
 
 # CUDA versions used by render.py. Override for non-default builds.
-# Valid values are constrained by container/render.py (currently 13.0 / 13.2 / 13.4).
+# Valid values are constrained by container/render.py (currently 13.0 / 13.2 / 13.5).
 CUDA_VERSION ?= 13.0
 CUDA_VERSION_VLLM ?= 13.2
-CUDA_VERSION_TRTLLM ?= 13.4
+CUDA_VERSION_TRTLLM ?= 13.5
 # CUDA version for the dynamo-framework images (planner, frontend).
 CUDA_VERSION_DYNAMO ?= 13.0
 

@@ -31,11 +31,16 @@ import json
 import pytest
 
 try:
-    from tensorrt_llm.executor.result import Logprob
+    from tensorrt_llm.executor.logprobs import Logprob
 except ImportError as e:
     pytest.skip(f"tensorrt_llm import failed: {e}", allow_module_level=True)
 
-from dynamo.trtllm.utils.disagg_utils import DisaggregatedParamsCodec
+try:
+    from dynamo.trtllm.utils.disagg_utils import DisaggregatedParamsCodec
+except ImportError as e:
+    if not str(e).startswith("libcuda.so.1:"):
+        raise
+    pytest.skip(f"tensorrt_llm import failed: {e}", allow_module_level=True)
 
 
 def _to_asdict_format(logprob_dicts):

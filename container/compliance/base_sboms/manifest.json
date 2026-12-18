@@ -108,23 +108,23 @@
       "platform": "linux/arm64"
     },
     {
-      "baseline_digest": "sha256:f3b53b04cc781ddfe5c6918a95c6a1e1c85c22cbdc99dadd8949f8b10dee8c61",
+      "baseline_digest": "sha256:6499a2168b8aee8e241e647992949f441625d9dcc768933be297f899d23a466e",
       "baseline_image": "nvcr.io/nvidia/tensorrt-llm/release",
-      "baseline_sbom": "release@f3b53b04-amd64.cdx.json",
-      "baseline_tag": "1.4.0rc5",
-      "from_digest": "sha256:f3b53b04cc781ddfe5c6918a95c6a1e1c85c22cbdc99dadd8949f8b10dee8c61",
+      "baseline_sbom": "release@6499a216-amd64.cdx.json",
+      "baseline_tag": "1.4.0rc7",
+      "from_digest": "sha256:6499a2168b8aee8e241e647992949f441625d9dcc768933be297f899d23a466e",
       "from_image": "nvcr.io/nvidia/tensorrt-llm/release",
-      "from_tag": "1.4.0rc5",
+      "from_tag": "1.4.0rc7",
       "platform": "linux/amd64"
     },
     {
-      "baseline_digest": "sha256:f3b53b04cc781ddfe5c6918a95c6a1e1c85c22cbdc99dadd8949f8b10dee8c61",
+      "baseline_digest": "sha256:6499a2168b8aee8e241e647992949f441625d9dcc768933be297f899d23a466e",
       "baseline_image": "nvcr.io/nvidia/tensorrt-llm/release",
-      "baseline_sbom": "release@f3b53b04-arm64.cdx.json",
-      "baseline_tag": "1.4.0rc5",
-      "from_digest": "sha256:f3b53b04cc781ddfe5c6918a95c6a1e1c85c22cbdc99dadd8949f8b10dee8c61",
+      "baseline_sbom": "release@6499a216-arm64.cdx.json",
+      "baseline_tag": "1.4.0rc7",
+      "from_digest": "sha256:6499a2168b8aee8e241e647992949f441625d9dcc768933be297f899d23a466e",
       "from_image": "nvcr.io/nvidia/tensorrt-llm/release",
-      "from_tag": "1.4.0rc5",
+      "from_tag": "1.4.0rc7",
       "platform": "linux/arm64"
     },
     {

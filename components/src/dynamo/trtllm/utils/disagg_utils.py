@@ -17,7 +17,7 @@ import base64
 import dataclasses
 import inspect
 
-from tensorrt_llm.executor.result import Logprob
+from tensorrt_llm.executor.logprobs import Logprob
 from tensorrt_llm.llmapi import DisaggregatedParams
 from tensorrt_llm.llmapi.disagg_utils import (
     get_global_disagg_request_id as _trtllm_get_global_disagg_request_id,
