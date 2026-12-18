@@ -271,3 +271,9 @@ pub extern "C" fn rattle_softmax_index(
     *weighed = picked.weighed;
     picked.row
 }
+
+/// XXH3-64 of `data` with `seed`: the KV block hash.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_xxh3_64(data: &[u8], seed: u64) -> u64 {
+    block_hash::xxh3_64(data, seed)
+}

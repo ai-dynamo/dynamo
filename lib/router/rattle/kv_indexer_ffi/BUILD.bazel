@@ -9,6 +9,7 @@ rattle_library(
     name = "kv_indexer_ffi",
     proved = False,
     deps = [
+        "//block_hash",
         "//kv_indexer",
         "//slot_limits",
         "//worker_cost",

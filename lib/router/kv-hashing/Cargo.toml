@@ -11,7 +11,13 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# Hashes KV blocks with the Rattle XXH3 (lib/router/rattle).
+rattle = ["dep:dynamo-rattle-sys"]
+
 [dependencies]
+dynamo-rattle-sys = { workspace = true, optional = true }
 dynamo-tokens = { workspace = true }
 derive_builder = { workspace = true }
 serde = { workspace = true }

@@ -20,6 +20,9 @@
 //! metadata, the pad and identifier rules, the vLLM extra-key marker) is the [`multimodal`]
 //! module; consumers name it in full, the root re-exports none of it.
 
+#[cfg(feature = "rattle")]
+extern crate dynamo_rattle_sys;
+
 mod block;
 mod block_hash;
 mod compute;

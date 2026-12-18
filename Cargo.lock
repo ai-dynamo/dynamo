@@ -3076,6 +3076,7 @@ version = "1.9.0"
 dependencies = [
  "criterion",
  "derive_builder",
+ "dynamo-rattle-sys",
  "dynamo-tokens",
  "rmp-serde",
  "rstest 0.18.2",

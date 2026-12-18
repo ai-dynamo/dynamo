@@ -11,6 +11,7 @@ language whose contracts are proved in AnTT. Each crate states what its Rust cou
 
 | Crate | Rust counterpart |
 |---|---|
+| `block_hash` | XXH3-64 with a seed, which `dynamo-kv-hashing` hashes every KV block with |
 | `kv_indexer` | the KV indexer's primary tree: stores, removes, clears, matches and dumps per worker rank |
 | `slot_limits` | `BusyThresholds::has_room` and `PrefillLoadSnapshot::active_tokens_at` in `dynamo-slot-tracker` |
 | `worker_cost` | the default policy's per-candidate cost in `dynamo-router-policies` |
@@ -31,12 +32,12 @@ This proves every crate, runs `//kv_indexer:tests`, and copies the shared object
 
 ## Use from Dynamo
 
-The `rattle` Cargo feature of `dynamo-kv-indexer`, `dynamo-slot-tracker`,
+The `rattle` Cargo feature of `dynamo-kv-hashing`, `dynamo-kv-indexer`, `dynamo-slot-tracker`,
 `dynamo-worker-selection`, `dynamo-kv-router`, `dynamo-router-policies` and the Python bindings
 links the shared object. `DYNAMO_RATTLE_KV_INDEXER_DIR` names its folder if it isn't `out/`, and
 tests in dependent crates need it on `LD_LIBRARY_PATH`.
 
-With the feature, the slot limits, prefill decay, worker cost and softmax draw run in Rattle.
+With the feature, block hashing, the slot limits, prefill decay, worker cost and softmax draw run in Rattle.
 The indexer runs in Rattle when `DYN_ROUTER_KV_INDEXER_BACKEND=rattle` is set; without the
 feature that setting logs a warning and keeps the default indexer.
 

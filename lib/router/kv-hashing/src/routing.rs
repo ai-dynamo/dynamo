@@ -13,9 +13,32 @@
 use crate::block_hash::LocalBlockHash;
 use crate::multimodal::BlockExtraInfo;
 use dynamo_tokens::{SequenceHash, compute_hash_v2, compute_next_sequence_hash};
+#[cfg(not(feature = "rattle"))]
 use xxhash_rust::xxh3;
 
 use crate::compute_salt_hash;
+
+/// XXH3-64 of `bytes` with `seed`. With the `rattle` feature, the Rattle XXH3 computes it.
+#[inline]
+fn xxh3_64_with_seed(bytes: &[u8], seed: u64) -> u64 {
+    #[cfg(feature = "rattle")]
+    let hash = rattle::xxh3_64(bytes, seed);
+    #[cfg(not(feature = "rattle"))]
+    let hash = xxh3::xxh3_64_with_seed(bytes, seed);
+    hash
+}
+
+#[cfg(feature = "rattle")]
+mod rattle {
+    unsafe extern "C" {
+        fn rattle_xxh3_64(data: *const u8, data_len: usize, seed: u64) -> u64;
+    }
+
+    pub(super) fn xxh3_64(bytes: &[u8], seed: u64) -> u64 {
+        // SAFETY: the function reads `bytes` and keeps no pointer.
+        unsafe { rattle_xxh3_64(bytes.as_ptr(), bytes.len(), seed) }
+    }
+}
 
 /// Seed for XXH3 hashing, consistent with indexer.rs
 pub const XXH3_SEED: u64 = 1337;
@@ -63,7 +86,7 @@ fn hash_block_no_mm(chunk: &[u32], seed: u64, scratch_bytes: &mut Vec<u8>) -> Lo
         let chunk_bytes = unsafe {
             std::slice::from_raw_parts(chunk.as_ptr().cast::<u8>(), std::mem::size_of_val(chunk))
         };
-        LocalBlockHash(xxh3::xxh3_64_with_seed(chunk_bytes, seed))
+        LocalBlockHash(xxh3_64_with_seed(chunk_bytes, seed))
     }
 
     #[cfg(not(target_endian = "little"))]
@@ -72,7 +95,7 @@ fn hash_block_no_mm(chunk: &[u32], seed: u64, scratch_bytes: &mut Vec<u8>) -> Lo
         for &token in chunk {
             scratch_bytes.extend_from_slice(&token.to_le_bytes());
         }
-        LocalBlockHash(xxh3::xxh3_64_with_seed(scratch_bytes, seed))
+        LocalBlockHash(xxh3_64_with_seed(scratch_bytes, seed))
     }
 }
 
@@ -158,7 +181,7 @@ fn for_each_block_hash_for_seq_with_seed(
                 bytes.extend_from_slice(&mm_hash.to_le_bytes());
             }
 
-            visit(LocalBlockHash(xxh3::xxh3_64_with_seed(&bytes, seed)));
+            visit(LocalBlockHash(xxh3_64_with_seed(&bytes, seed)));
         } else {
             visit(hash_block_no_mm(chunk, seed, &mut bytes));
         }
@@ -226,7 +249,7 @@ fn compute_next_seq_hash_with_seed(
     let mut bytes = [0_u8; 16];
     bytes[..8].copy_from_slice(&parent.to_le_bytes());
     bytes[8..].copy_from_slice(&block.0.to_le_bytes());
-    xxh3::xxh3_64_with_seed(&bytes, seed)
+    xxh3_64_with_seed(&bytes, seed)
 }
 
 fn compute_seq_hash_for_block_with(
@@ -386,6 +409,31 @@ impl TokensWithHashes {
     /// Returns cached seq hashes without computing. Returns None if not yet computed.
     pub fn seq_hashes(&self) -> Option<&[SequenceHash]> {
         self.seq_hashes.as_deref()
+    }
+}
+
+#[cfg(all(test, feature = "rattle"))]
+mod rattle_tests {
+    #[test]
+    fn rattle_xxh3_matches_xxhash_rust() {
+        let mut rng = 0x1234_5678_9abc_def0_u64;
+        let mut data = Vec::new();
+        for _ in 0..2600 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            data.push(rng as u8);
+        }
+        for len in (0..=300).chain([511, 512, 1023, 1024, 1025, 1088, 2048, 2049, 2600]) {
+            for seed in [0, 1, super::XXH3_SEED, u64::MAX, rng] {
+                let bytes = &data[..len];
+                assert_eq!(
+                    super::rattle::xxh3_64(bytes, seed),
+                    xxhash_rust::xxh3::xxh3_64_with_seed(bytes, seed),
+                    "len={len} seed={seed}"
+                );
+            }
+        }
     }
 }
 
