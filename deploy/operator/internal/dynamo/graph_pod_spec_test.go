@@ -259,6 +259,7 @@ func TestGenerateBasePodSpec_PlannerServiceAccount(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Render the component with the planner service account defaults")
 			podSpec, err := GenerateBasePodSpec(
 				betaComponent(t, tt.component),
 				BackendFrameworkSGLang,
@@ -274,6 +275,7 @@ func TestGenerateBasePodSpec_PlannerServiceAccount(t *testing.T) {
 				staticContainerGPUCount(0), // No GPUs needed by this test
 			)
 
+			t.Log("Check rendering succeeds and the service account matches the component type")
 			if err != nil {
 				t.Errorf("GenerateBasePodSpec() error = %v", err)
 				return
@@ -348,6 +350,7 @@ func TestGenerateBasePodSpec_InitContainerPullSecrets(t *testing.T) {
 }
 
 func TestGenerateBasePodSpec_EmptyMainContainerPortsOverrideWorkerDefaults(t *testing.T) {
+	t.Log("Render a worker with an explicitly empty ports list")
 	podSpec, err := GenerateBasePodSpec(
 		&v1beta1.DynamoComponentDeploymentSharedSpec{
 			ComponentName: "worker",
@@ -376,6 +379,7 @@ func TestGenerateBasePodSpec_EmptyMainContainerPortsOverrideWorkerDefaults(t *te
 		staticContainerGPUCount(0),
 	)
 
+	t.Log("Check that the empty authored ports list replaces worker defaults")
 	require.NoError(t, err)
 	require.NotEmpty(t, podSpec.Containers)
 	require.Empty(t, podSpec.Containers[0].Ports)
@@ -529,6 +533,7 @@ func TestGenerateBasePodSpec_DisableImagePullSecretDiscovery(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			controllerConfig := &configv1alpha1.OperatorConfiguration{}
 
+			t.Log("Render the component with the requested image pull secret discovery policy")
 			podSpec, err := GenerateBasePodSpec(
 				betaComponent(t, tt.component),
 				BackendFrameworkNoop,
@@ -544,6 +549,7 @@ func TestGenerateBasePodSpec_DisableImagePullSecretDiscovery(t *testing.T) {
 				staticContainerGPUCount(0), // No GPUs needed by this test
 			)
 
+			t.Log("Check rendering succeeds and the discovered image pull secrets match the policy")
 			if err != nil {
 				t.Errorf("GenerateBasePodSpec() error = %v", err)
 				return
@@ -636,6 +642,7 @@ func TestGenerateBasePodSpec_DiscoverBackend(t *testing.T) {
 	secretsRetriever := &mockSecretsRetriever{}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Render the component with the requested discovery backend")
 			podSpec, err := GenerateBasePodSpec(
 				betaComponent(t, tt.component),
 				BackendFrameworkSGLang,
@@ -651,6 +658,7 @@ func TestGenerateBasePodSpec_DiscoverBackend(t *testing.T) {
 				staticContainerGPUCount(0), // No GPUs needed by this test
 			)
 
+			t.Log("Check rendering succeeds and the discovery backend environment value matches")
 			if !assert.NoError(t, err) {
 				return
 			}
@@ -802,6 +810,7 @@ func TestGenerateBasePodSpec_Worker(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Render the worker with its authored launch settings and namespace")
 			podSpec, err := GenerateBasePodSpec(
 				betaComponent(t, tt.component),
 				BackendFrameworkSGLang,
@@ -817,6 +826,7 @@ func TestGenerateBasePodSpec_Worker(t *testing.T) {
 				staticContainerGPUCount(0), // No GPUs needed by this test
 			)
 
+			t.Log("Check rendering succeeds and the entire worker pod matches the expected settings")
 			if err != nil {
 				t.Errorf("GenerateBasePodSpec() error = %v", err)
 				return
@@ -842,6 +852,7 @@ func TestGenerateBasePodSpec_WorkerPreservesHealthCheckOverride(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Set up the worker with a runtime version and an authored health check setting")
 			component := betaComponent(t, &v1alpha1.DynamoComponentDeploymentSharedSpec{
 				ComponentType:   commonconsts.ComponentTypeWorker,
 				DynamoNamespace: new("default-test-deployment"),
@@ -853,6 +864,7 @@ func TestGenerateBasePodSpec_WorkerPreservesHealthCheckOverride(t *testing.T) {
 				},
 			})
 
+			t.Log("Render the worker with the authored health check setting")
 			podSpec, err := GenerateBasePodSpec(
 				component,
 				BackendFrameworkSGLang,
@@ -869,6 +881,7 @@ func TestGenerateBasePodSpec_WorkerPreservesHealthCheckOverride(t *testing.T) {
 			)
 			require.NoError(t, err)
 
+			t.Log("Check that the authored health check value takes precedence over runtime defaults")
 			for _, env := range podSpec.Containers[0].Env {
 				if env.Name == "DYN_HEALTH_CHECK_ENABLED" {
 					assert.Equal(t, tt.envValue, env.Value)
@@ -990,6 +1003,7 @@ func TestGenerateBasePodSpec_GPUMemoryServiceExtraClientContainers(t *testing.T)
 }
 
 func TestGenerateBasePodSpec_SnapshotUsesGMSV1(t *testing.T) {
+	t.Log("Set up a checkpoint worker with intra-pod GMS")
 	component := betaComponent(t, &v1alpha1.DynamoComponentDeploymentSharedSpec{
 		ComponentType: commonconsts.ComponentTypeWorker,
 		Checkpoint:    &v1alpha1.ServiceCheckpointConfig{Enabled: true},
@@ -1010,6 +1024,7 @@ func TestGenerateBasePodSpec_SnapshotUsesGMSV1(t *testing.T) {
 		},
 	})
 
+	t.Log("Render the checkpoint worker with intra-pod GMS")
 	podSpec, err := GenerateBasePodSpec(
 		component, BackendFrameworkSGLang, &mockSecretsRetriever{},
 		"test-deployment", "default", RoleMain, 1,
@@ -1019,6 +1034,7 @@ func TestGenerateBasePodSpec_SnapshotUsesGMSV1(t *testing.T) {
 	)
 	require.NoError(t, err)
 
+	t.Log("Check that both the worker and GMS server use V1")
 	require.NotEmpty(t, podSpec.Containers)
 	assert.Equal(t, "true", envVarsToMap(podSpec.Containers[0].Env)[gmsruntime.EnvUseV1])
 	server := findInitContainerByName(podSpec, gmsruntime.ServerContainerName)
@@ -1304,6 +1320,7 @@ func TestGenerateBasePodSpec_VolumeMounts(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Render the component with the requested volume mounts")
 			podSpec, err := GenerateBasePodSpec(
 				betaComponent(t, tt.component),
 				BackendFrameworkVLLM,
@@ -1319,6 +1336,7 @@ func TestGenerateBasePodSpec_VolumeMounts(t *testing.T) {
 				staticContainerGPUCount(0), // No GPUs needed by this test
 			)
 
+			t.Log("Check rendering accepts valid mounts and rejects invalid mounts")
 			if tt.expectError {
 				if err == nil {
 					t.Errorf("GenerateBasePodSpec() expected error, got nil")
@@ -1366,6 +1384,8 @@ func TestGenerateBasePodSpec_VolumeMounts(t *testing.T) {
 					t.Errorf("GenerateBasePodSpec() expected volume mount %+v not found", expectedMount)
 				}
 			}
+
+			t.Log("Check that init container mounts are preserved")
 			if tt.expectedInit != nil {
 				require.NotEmpty(t, podSpec.InitContainers)
 				assert.Equal(t, tt.expectedInit, podSpec.InitContainers[0].VolumeMounts)
@@ -1375,6 +1395,7 @@ func TestGenerateBasePodSpec_VolumeMounts(t *testing.T) {
 }
 
 func TestGenerateBasePodSpec_TRTLLMSSHMountUsesSecretVolume(t *testing.T) {
+	t.Log("Set up a TensorRT-LLM worker with the configured MPI SSH secret")
 	sshSecretName := "mpi-run-ssh-secret"
 	component := betaComponent(t, &v1alpha1.DynamoComponentDeploymentSharedSpec{
 		ComponentType: commonconsts.ComponentTypeWorker,
@@ -1389,6 +1410,7 @@ func TestGenerateBasePodSpec_TRTLLMSSHMountUsesSecretVolume(t *testing.T) {
 		},
 	})
 
+	t.Log("Render a multinode TensorRT-LLM leader with an SSH secret")
 	podSpec, err := GenerateBasePodSpec(
 		component,
 		BackendFrameworkTRTLLM,
@@ -1408,6 +1430,7 @@ func TestGenerateBasePodSpec_TRTLLMSSHMountUsesSecretVolume(t *testing.T) {
 
 	require.NoError(t, err)
 
+	t.Log("Check that the SSH volume refers to a secret rather than a PVC")
 	var sshVolumes []corev1.Volume
 	for _, volume := range podSpec.Volumes {
 		if volume.Name == sshSecretName {
@@ -1584,6 +1607,7 @@ func TestGenerateBasePodSpec_ResourceClaims(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Render the worker with the requested resource claims")
 			podSpec, err := GenerateBasePodSpec(
 				betaComponent(t, tt.component),
 				BackendFrameworkTRTLLM,
@@ -1599,6 +1623,7 @@ func TestGenerateBasePodSpec_ResourceClaims(t *testing.T) {
 				staticContainerGPUCount(0), // No GPUs needed by this test
 			)
 
+			t.Log("Check rendering accepts valid resource claims and rejects invalid claims")
 			if tt.expectError {
 				if err == nil {
 					t.Errorf("GenerateBasePodSpec() expected error, got nil")
@@ -1797,6 +1822,7 @@ func TestGenerateBasePodSpec_UseAsCompilationCache_BackendSupport(t *testing.T) 
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Render the compilation cache mount for the selected backend")
 			podSpec, err := GenerateBasePodSpec(
 				betaComponent(t, tt.component),
 				tt.backendFramework,
@@ -1812,6 +1838,7 @@ func TestGenerateBasePodSpec_UseAsCompilationCache_BackendSupport(t *testing.T) 
 				staticContainerGPUCount(0), // No GPUs needed by this test
 			)
 
+			t.Log("Check whether the selected backend accepts the compilation cache mount")
 			if tt.expectError {
 				if err == nil {
 					t.Errorf("GenerateBasePodSpec() expected error, got nil")
@@ -1862,6 +1889,7 @@ func TestGenerateBasePodSpec_UseAsCompilationCache_BackendSupport(t *testing.T) 
 }
 
 func TestGenerateBasePodSpec_ConvertedCompilationCacheMountIsNotDuplicated(t *testing.T) {
+	t.Log("Set up legacy model and compilation cache volume mounts")
 	component := &v1alpha1.DynamoComponentDeploymentSharedSpec{
 		ComponentType: commonconsts.ComponentTypeFrontend,
 		VolumeMounts: []v1alpha1.VolumeMount{
@@ -1879,6 +1907,7 @@ func TestGenerateBasePodSpec_ConvertedCompilationCacheMountIsNotDuplicated(t *te
 		commonconsts.MultinodeDeploymentTypeLWS,
 	} {
 		t.Run(string(deploymentType), func(t *testing.T) {
+			t.Log("Convert and render the compilation cache for the selected deployment type")
 			podSpec, err := GenerateBasePodSpec(
 				betaComponent(t, component),
 				BackendFrameworkVLLM,
@@ -1897,6 +1926,7 @@ func TestGenerateBasePodSpec_ConvertedCompilationCacheMountIsNotDuplicated(t *te
 			require.NoError(t, err)
 			require.NotEmpty(t, podSpec.Containers)
 
+			t.Log("Check that the compilation cache mount appears exactly once")
 			var compilationCacheMounts []corev1.VolumeMount
 			for _, mount := range podSpec.Containers[0].VolumeMounts {
 				if mount.MountPath == "/home/dynamo/.cache/vllm" {
@@ -1973,6 +2003,7 @@ func TestGenerateGrovePodCliqueSet_ConvertedCompilationCacheMountIsNotDuplicated
 }
 
 func TestGenerateBasePodSpec_ConvertedCompilationCacheUsesDefaultMount(t *testing.T) {
+	t.Log("Set up a legacy compilation cache without a mount point")
 	component := &v1alpha1.DynamoComponentDeploymentSharedSpec{
 		ComponentType: commonconsts.ComponentTypeFrontend,
 		VolumeMounts: []v1alpha1.VolumeMount{
@@ -1981,6 +2012,7 @@ func TestGenerateBasePodSpec_ConvertedCompilationCacheUsesDefaultMount(t *testin
 		},
 	}
 
+	t.Log("Convert and render the compilation cache without an explicit mount point")
 	podSpec, err := GenerateBasePodSpec(
 		betaComponent(t, component),
 		BackendFrameworkVLLM,
@@ -1996,6 +2028,7 @@ func TestGenerateBasePodSpec_ConvertedCompilationCacheUsesDefaultMount(t *testin
 		staticContainerGPUCount(0),
 	)
 
+	t.Log("Check rendering succeeds and the cache uses the default vLLM mount point")
 	require.NoError(t, err)
 	require.NotEmpty(t, podSpec.Containers)
 	assert.Contains(t, podSpec.Containers[0].VolumeMounts, corev1.VolumeMount{
@@ -2005,6 +2038,7 @@ func TestGenerateBasePodSpec_ConvertedCompilationCacheUsesDefaultMount(t *testin
 }
 
 func TestApplyCompilationCacheRepairsLegacyMounts(t *testing.T) {
+	t.Log("Set up duplicate legacy cache mounts without mount paths")
 	container := &corev1.Container{
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: "model-cache", MountPath: "/models"},
@@ -2016,6 +2050,7 @@ func TestApplyCompilationCacheRepairsLegacyMounts(t *testing.T) {
 		CompilationCache: &v1beta1.CompilationCacheConfig{PVCName: "compilation-cache"},
 	}
 
+	t.Log("Apply the compilation cache and check that duplicate legacy mounts are repaired")
 	require.NoError(t, applyCompilationCache(container, component, BackendFrameworkVLLM))
 	assert.Equal(t, []corev1.VolumeMount{
 		{Name: "model-cache", MountPath: "/models"},
@@ -2108,8 +2143,10 @@ func TestApplyCompilationCacheVolume(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Set up the existing volumes for the compilation cache")
 			podSpec := &corev1.PodSpec{Volumes: append([]corev1.Volume(nil), tt.volumes...)}
 
+			t.Log("Apply the cache volume and check that invalid volumes remain unchanged")
 			err := applyCompilationCacheVolume(podSpec, cache)
 			if tt.expectedError != "" {
 				require.EqualError(t, err, tt.expectedError)
@@ -2117,6 +2154,7 @@ func TestApplyCompilationCacheVolume(t *testing.T) {
 				return
 			}
 
+			t.Log("Check that the resulting cache volumes match the expected writable PVC")
 			require.NoError(t, err)
 			assert.Equal(t, tt.expectedVolumes, podSpec.Volumes)
 		})
@@ -2177,6 +2215,7 @@ func TestApplyCompilationCacheExistingMount(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Set up existing container mounts and the requested compilation cache")
 			container := &corev1.Container{
 				VolumeMounts: append([]corev1.VolumeMount(nil), tt.mounts...),
 			}
@@ -2187,6 +2226,7 @@ func TestApplyCompilationCacheExistingMount(t *testing.T) {
 				},
 			}
 
+			t.Log("Apply the cache mount and check that invalid mounts remain unchanged")
 			err := applyCompilationCache(container, component, BackendFrameworkVLLM)
 			if tt.expectedError != "" {
 				require.EqualError(t, err, tt.expectedError)
@@ -2194,6 +2234,7 @@ func TestApplyCompilationCacheExistingMount(t *testing.T) {
 				return
 			}
 
+			t.Log("Check that the resulting mounts preserve or add the writable cache mount")
 			require.NoError(t, err)
 			assert.Equal(t, tt.expectedMounts, container.VolumeMounts)
 		})
@@ -2323,6 +2364,7 @@ func TestGenerateBasePodSpec_SecurityContext(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Render the component with the requested security context")
 			podSpec, err := GenerateBasePodSpec(
 				betaComponent(t, tt.component),
 				BackendFrameworkNoop,
@@ -2338,6 +2380,7 @@ func TestGenerateBasePodSpec_SecurityContext(t *testing.T) {
 				staticContainerGPUCount(0), // No GPUs needed by this test
 			)
 
+			t.Log("Check that rendering the requested security context succeeds")
 			if err != nil {
 				t.Errorf("GenerateBasePodSpec() unexpected error: %v", err)
 				return
