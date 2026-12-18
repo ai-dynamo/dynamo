@@ -1532,6 +1532,7 @@ async fn sglang_http_cancellation_and_drop_abort_only_the_target() {
 async fn vllm_generation_controls_preserve_values_over_grpc() {
     bounded("vLLM engine generation controls", async {
         use dynamo_vllm::proto as pb;
+        use pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargs;
         use serde_json::json;
         let controller = Controller::<vllm_fixture::Adapter>::default();
         let mut fixture =
@@ -1592,13 +1593,17 @@ async fn vllm_generation_controls_preserve_values_over_grpc() {
             terminal(outputs, &handle.tokens(), 3, FinishReason::Length);
             let wire = handle.native_request().expect("native request");
             match control {
-                "reasoning_parser_kwargs" => assert_eq!(
-                    wire.engine_reasoning_gate
-                        .as_ref().unwrap()
-                        .chat_template_kwargs.as_ref().unwrap()
-                        .fields["enable_thinking"].kind,
-                    Some(prost_types_v14::value::Kind::BoolValue(false)),
-                ),
+                "reasoning_parser_kwargs" => {
+                    let gate = wire.engine_reasoning_gate.as_ref().unwrap();
+                    let Some(ChatTemplateKwargs(kwargs)) = &gate.chat_template_kwargs_encoding
+                    else {
+                        panic!("missing chat_template_kwargs");
+                    };
+                    assert_eq!(
+                        kwargs.fields["enable_thinking"].kind,
+                        Some(prost_types_v14::value::Kind::BoolValue(false)),
+                    );
+                }
                 "reasoning_ended" => assert_eq!(
                     wire.engine_reasoning_gate.as_ref().unwrap().reasoning_ended,
                     Some(false)

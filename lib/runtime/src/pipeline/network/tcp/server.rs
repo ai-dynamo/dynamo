@@ -1165,12 +1165,9 @@ async fn tcp_listener(
         let (request_tx, request_rx) = data_plane_channel(send_buffer_count);
 
         if connection
-            .send(Ok(crate::pipeline::network::StreamSender {
-                tx: request_tx,
-                // Request streams don't carry a downstream-prologue today; the
-                // upstream may begin sending immediately.
-                prologue: None,
-            }))
+            .send(Ok(crate::pipeline::network::StreamSender::for_request(
+                request_tx,
+            )))
             .is_err()
         {
             return Err(error!(
@@ -3170,7 +3167,7 @@ mod tests {
                             );
                         }
                         worker_context.stopped().await;
-                        sender.tx.closed().await;
+                        sender.closed().await;
                         assert_eq!(
                             worker_context.is_killed(),
                             action != Some(ControlMessage::Stop)
