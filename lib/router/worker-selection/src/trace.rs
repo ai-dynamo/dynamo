@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The bounded, cost-only record of one selection: which candidates were scored and at
-//! what cost. Nothing else leaves the stage.
+//! The bounded record of one selection: which candidates were scored, at what cost, and
+//! the cache and load inputs the scorers read for them. Nothing else leaves the stage.
 
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 
@@ -20,6 +20,12 @@ pub struct SelectionTraceSpec {
 pub struct SelectionTraceRow {
     pub worker: WorkerWithDpRank,
     pub cost: f64,
+    /// Effective cached prefix the router credited to this worker, in blocks, as of the
+    /// selection's overlap lookup. `None` when the policy's scorers read no cache input.
+    pub overlap_blocks: Option<f64>,
+    /// Prefill tokens the router had booked on this worker at selection, before this
+    /// request. `None` when the scorers read no load input or the host had no projection.
+    pub active_prefill_tokens: Option<u64>,
 }
 
 /// Per-candidate costs captured for one worker selection.
