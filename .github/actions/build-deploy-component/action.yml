@@ -409,7 +409,7 @@ runs:
         diff_one() {  # $1 = current CSV, $2 = arch dir name (e.g. linux_amd64)
           local cur="$1" arch_dir="$2"
           local out="${cur%.csv}.diff.csv"
-          local base_csv="" base_arg=()
+          local base_csv="" base_arg=() diff_status=0
           # Pick the baseline's full CSV, skipping its own *.diff.csv sibling
           # (baseline artifacts now ship a diff too, and osrb-*.csv would match it).
           for cand in /tmp/compliance-base/"${arch_dir}"/osrb-*.csv; do
@@ -423,27 +423,32 @@ runs:
             --current "${cur}" \
             "${base_arg[@]}" \
             --baseline-label "${BASE_LABEL}" \
-            --output "${out}"
-          echo "Wrote diff: ${out}"
-          write_baseline_folder "$(dirname "${cur}")" "${base_csv}"
+            --output "${out}" \
+            --check-additions || diff_status=$?
+          if [ -f "${out}" ]; then echo "Wrote diff: ${out}"; fi
+          write_baseline_folder "$(dirname "${cur}")" "${base_csv}" || return 1
+          return "${diff_status}"
         }
         found=0
+        failed=0
         for d in /tmp/compliance/linux_*; do
           [ -d "$d" ] || continue
           for cur in "$d"/osrb-*.csv; do
             [ -f "$cur" ] || continue
             case "$cur" in *.diff.csv) continue;; esac
             found=1
-            diff_one "$cur" "$(basename "$d")"
+            diff_one "$cur" "$(basename "$d")" || failed=1
           done
         done
         if [ "${found}" -eq 0 ]; then  # single-platform: files directly under dest
           for cur in /tmp/compliance/osrb-*.csv; do
             [ -f "$cur" ] || continue
             case "$cur" in *.diff.csv) continue;; esac
-            diff_one "$cur" "."
+            diff_one "$cur" "." || failed=1
           done
         fi
+
+        exit "${failed}"
 
     # /sources/ extraction: opt-in via archive_sources. PR / on-demand leave it
     # false; post-merge-ci.yml sets it true for push to main + release branches.

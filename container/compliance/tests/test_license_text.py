@@ -256,7 +256,7 @@ def test_write_merged_csv_notes_only_for_non_permissive(tmp_path):
     out = tmp_path / "osrb-deps.csv"
     write_merged_csv(comps, exc, out)
     rows = {(r["ecosystem"], r["name"]): r for r in _csv.DictReader(out.open())}
-    # 6-column schema incl. notes
+    # Declared terms remain alongside the selected alternative.
     assert list(next(iter(rows.values())).keys()) == [
         "ecosystem",
         "name",
@@ -264,12 +264,14 @@ def test_write_merged_csv_notes_only_for_non_permissive(tmp_path):
         "spdx",
         "source_url",
         "notes",
+        "chosen_license",
     ]
     assert rows[("dpkg", "libstdc++6")]["notes"].startswith("GNU toolchain")
     assert rows[("python", "nvidia-cublas")]["notes"]
     # Permissive packages carry no note.
     assert rows[("python", "accelerate")]["notes"] == ""
     assert rows[("rust", "serde")]["notes"] == ""
+    assert rows[("rust", "serde")]["chosen_license"] == "MIT"
 
 
 def test_subtract_baseline_normalizes_python_name_separators():
