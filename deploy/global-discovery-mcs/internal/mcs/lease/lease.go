@@ -311,7 +311,13 @@ func (l *Lease) deregister(log logr.Logger) {
 	ctx, cancel := context.WithTimeout(context.Background(), DeregisterTimeout)
 	defer cancel()
 	id := l.opts.Identity
-	_, err := l.opts.Registry.Clusters().Deregister(ctx, &mcsv1.DeregisterClusterRequest{Clusterset: id.ClusterSet, Cluster: id.Cluster})
+	_, err := l.opts.Registry.Clusters().Deregister(ctx, &mcsv1.DeregisterClusterRequest{
+		Clusterset: id.ClusterSet, Cluster: id.Cluster, InstanceId: id.InstanceID,
+	})
+	if client.IsClusterIDInUse(err) {
+		log.Info("Another cluster instance registered the cluster id; the registry kept its registration")
+		return
+	}
 	if err != nil {
 		log.Error(err, "Deregistering the cluster from the registry failed; its lease will expire")
 		return

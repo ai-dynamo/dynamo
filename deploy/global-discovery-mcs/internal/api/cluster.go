@@ -106,8 +106,25 @@ func (s *Server) HeartbeatCluster(ctx context.Context, req *mcsv1.HeartbeatClust
 func (s *Server) DeregisterCluster(ctx context.Context, req *mcsv1.DeregisterClusterRequest) (*mcsv1.DeregisterClusterResponse, error) {
 	var v validator
 	key := validateClusterKey(&v, req.GetClusterset(), req.GetCluster())
+	v.maxLen("instance_id", req.GetInstanceId(), maxNameBytes)
 	if err := v.err(); err != nil {
 		return nil, err
+	}
+	if id := req.GetInstanceId(); id != "" {
+		stored, err := s.store.GetCluster(ctx, key)
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			return &mcsv1.DeregisterClusterResponse{}, nil
+		case err != nil:
+			return nil, s.storeError(err, "deregister cluster")
+		case stored.InstanceID != "" && stored.InstanceID != id:
+			s.log.Warn("cluster deregistration refused: another cluster instance registered the cluster id",
+				zap.String("clusterset", key.ClusterSet), zap.String("cluster", key.Cluster),
+				zap.String("instance_id", id), zap.String("registered_instance_id", stored.InstanceID))
+			return nil, apiError(codes.AlreadyExists, mcsapi.ReasonClusterIDInUse,
+				fmt.Sprintf("cluster %q of clusterset %q is registered by another cluster instance; it was not deregistered",
+					key.Cluster, key.ClusterSet), nil)
+		}
 	}
 	if err := s.store.DeleteCluster(ctx, key); err != nil {
 		return nil, s.storeError(err, "deregister cluster")

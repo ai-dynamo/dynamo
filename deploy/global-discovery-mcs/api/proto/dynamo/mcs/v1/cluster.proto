@@ -43,7 +43,9 @@ service ClusterService
   }
 
   // DeregisterCluster removes the cluster and cascades to its exports and
-  // endpoint sets. Deleting an unknown cluster succeeds.
+  // endpoint sets. Deleting an unknown cluster succeeds. A request whose
+  // non-empty instance_id differs from that of the registration fails with
+  // ALREADY_EXISTS and reason CLUSTER_ID_IN_USE, and deletes nothing.
   rpc DeregisterCluster(DeregisterClusterRequest) returns (DeregisterClusterResponse)
   {
     option (google.api.http) = {
@@ -164,6 +166,10 @@ message DeregisterClusterRequest
 {
   string clusterset = 1;
   string cluster = 2;
+  // The instance_id the caller registered with. When both it and the stored
+  // registration's are set and differ, the registration belongs to another
+  // cluster instance and is kept. Empty skips the check.
+  string instance_id = 3;
 }
 
 message DeregisterClusterResponse {}
