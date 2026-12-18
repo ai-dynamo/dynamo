@@ -622,11 +622,13 @@ func saveSharedHubOnlySpec(src *v1beta1.DynamoComponentDeploymentSharedSpec, con
 	}
 	if experimentalNeedsWholeHubPreservation(src.Experimental) {
 		save.Experimental = src.Experimental.DeepCopy()
-	} else if src.Experimental != nil && (src.Experimental.Grove != nil || src.Experimental.Power != nil) {
+	} else if src.Experimental != nil &&
+		(src.Experimental.Grove != nil || src.Experimental.Power != nil || src.Experimental.CUDAGraphArchive != nil) {
 		// Preserve hub-only fields when the rest of experimental converts to alpha fields.
 		save.Experimental = &v1beta1.ExperimentalSpec{
-			Grove: src.Experimental.Grove.DeepCopy(),
-			Power: src.Experimental.Power.DeepCopy(),
+			Grove:            src.Experimental.Grove.DeepCopy(),
+			Power:            src.Experimental.Power.DeepCopy(),
+			CUDAGraphArchive: src.Experimental.CUDAGraphArchive.DeepCopy(),
 		}
 	}
 	return nil
@@ -1299,10 +1301,6 @@ func ConvertFromFailoverSpec(src *FailoverSpec, dst *v1beta1.FailoverSpec) {
 		Mode:       gmsModeToV1beta1(src.Mode),
 		NumShadows: src.NumShadows,
 	}
-	if src.GraphArchive != nil {
-		dst.GraphArchive = &v1beta1.GraphArchiveSpec{}
-		ConvertFromGraphArchiveSpec(src.GraphArchive, dst.GraphArchive)
-	}
 }
 
 // ConvertToFailoverSpec converts the v1beta1 experimental failover config into
@@ -1312,26 +1310,6 @@ func ConvertToFailoverSpec(src *v1beta1.FailoverSpec, dst *FailoverSpec) {
 		Enabled:    true,
 		Mode:       gmsModeFromV1beta1(src.Mode),
 		NumShadows: src.NumShadows,
-	}
-	if src.GraphArchive != nil {
-		dst.GraphArchive = &GraphArchiveSpec{}
-		ConvertToGraphArchiveSpec(src.GraphArchive, dst.GraphArchive)
-	}
-}
-
-// ConvertFromGraphArchiveSpec converts the failover graph archive config to
-// v1beta1.
-func ConvertFromGraphArchiveSpec(src *GraphArchiveSpec, dst *v1beta1.GraphArchiveSpec) {
-	*dst = v1beta1.GraphArchiveSpec{
-		SizeLimit: src.SizeLimit,
-	}
-}
-
-// ConvertToGraphArchiveSpec converts the failover graph archive config from
-// v1beta1.
-func ConvertToGraphArchiveSpec(src *v1beta1.GraphArchiveSpec, dst *GraphArchiveSpec) {
-	*dst = GraphArchiveSpec{
-		SizeLimit: src.SizeLimit,
 	}
 }
 
@@ -1750,6 +1728,7 @@ func restoreSharedHubOnlyFields(dst, preserved *v1beta1.DynamoComponentDeploymen
 		// Merge hub-only fields into the experimental block rebuilt from alpha fields.
 		dst.Experimental.Grove = preserved.Experimental.Grove.DeepCopy()
 		dst.Experimental.Power = preserved.Experimental.Power.DeepCopy()
+		dst.Experimental.CUDAGraphArchive = preserved.Experimental.CUDAGraphArchive.DeepCopy()
 	}
 	return nil
 }

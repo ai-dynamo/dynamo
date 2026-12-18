@@ -322,6 +322,35 @@ type ExperimentalSpec struct {
 	// power configures the runtime GPU power limit for a worker in a DynamoGraphDeployment.
 	// +optional
 	Power *PowerSpec `json:"power,omitempty"`
+
+	// cudaGraphArchive starts this worker's engine from a CUDA graph archive
+	// instead of capturing its CUDA graphs. vLLM workers only.
+	// +optional
+	CUDAGraphArchive *CUDAGraphArchiveSpec `json:"cudaGraphArchive,omitempty"`
+}
+
+// CUDAGraphArchiveSpec configures CUDA graph reuse for a single-node dynamo.vllm worker.
+// A DynamoGraphDeployment runs a capture Job and mounts its archive read-only
+// in ordinary workers. Standalone components consume existing archives.
+// With intra-pod GMS failover, the first read-only shadow captures in place
+// and replacement engines reuse the archive. No separate Job runs.
+type CUDAGraphArchiveSpec struct {
+	// claimName selects a trusted ReadWriteMany PersistentVolumeClaim in this
+	// namespace. Required for ordinary workers. Omit for a pod-local emptyDir
+	// with intra-pod failover. Failover engines need write access to the store.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	ClaimName string `json:"claimName,omitempty"`
+
+	// subPath selects a relative directory on the claim. Defaults to the volume root.
+	// +optional
+	// +kubebuilder:validation:MaxLength=1024
+	SubPath string `json:"subPath,omitempty"`
+
+	// sizeLimit bounds the pod-local emptyDir. Must be positive when set.
+	// +optional
+	SizeLimit *resource.Quantity `json:"sizeLimit,omitempty"`
 }
 
 // PowerSpec configures runtime GPU power management for a worker component.
@@ -410,29 +439,6 @@ type FailoverSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=1
 	NumShadows int32 `json:"numShadows,omitempty"`
-
-	// graphArchive mounts a pod-local `emptyDir` into both engine containers
-	// and points `dynamo.vllm --gms-graph-archive` at it. The first read-only
-	// shadow engine saves its CUDA graphs there, and later replacement
-	// engines load them. Setting it (even as an empty object,
-	// `graphArchive: {}`) enables the archive, which never outlives the pod.
-	// Supported only for single-node intra-pod cold-start (snapshot-less)
-	// failover with the vLLM backend (enforced by the validation webhook).
-	// See ExperimentalSpec for the stability caveat.
-	// +optional
-	GraphArchive *GraphArchiveSpec `json:"graphArchive,omitempty"`
-}
-
-// GraphArchiveSpec configures the pod-local CUDA graph archive shared by the
-// intra-pod failover engine containers.
-// See ExperimentalSpec for the stability caveat.
-type GraphArchiveSpec struct {
-	// sizeLimit is the `emptyDir` size limit of the archive volume. Must be
-	// greater than zero. When omitted, the volume has no limit of its own.
-	// The archive uses the node's ephemeral storage, and the kubelet evicts
-	// a pod whose archive grows past the limit.
-	// +optional
-	SizeLimit *resource.Quantity `json:"sizeLimit,omitempty"`
 }
 
 // Deprecated: use checkpoint.enabled instead.

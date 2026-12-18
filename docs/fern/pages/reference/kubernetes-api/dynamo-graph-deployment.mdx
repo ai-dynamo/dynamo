@@ -201,6 +201,52 @@ Use `v1beta1` to view, set, or remove the runtime limit. Updates through `v1alph
 
 `PowerCapPropagationReady` reports annotation convergence on observed Pods for the condition's generation. Hardware enforcement is handled separately by Power Agent. The condition is removed when the graph has no remaining runtime power limits.
 
+## CUDA Graph Archives
+
+**Experimental.** Use `spec.components[].experimental.cudaGraphArchive` to reuse CUDA graphs on a single-node `worker`, `prefill`, or `decode` component. The image must run `dynamo.vllm` with vLLM's `--cuda-graph-persistence` interface and a matching Foundry integration (API 1.3 or later for FULL decode). The stock vLLM 0.35.0 image lacks that interface. See the [vLLM archive settings](../backends/vllm-configuration.mdx#other) for supported engine options. In particular, disaggregated workers using KV transfer are unsupported. An ordinary worker starts normally on a cache miss. A capture Job reports an error if it cannot publish a complete archive.
+
+<Warning>
+  Archives contain executable GPU code. Use a trusted volume, restrict who can write it and use a filesystem that supports shared file locks and atomic directory renames.
+</Warning>
+
+### Ordinary Workers
+
+Set a `ReadWriteMany` claim in the same namespace. This fragment shows one component.
+
+```yaml
+name: decode
+type: decode
+experimental:
+  cudaGraphArchive:
+    claimName: cuda-graph-archives
+    subPath: graphs
+```
+
+The Operator starts one Kubernetes Job per component. It uses the worker's engine command and a writable mount, saves the archive, then exits without registering a serving worker. A matching complete archive makes a repeat Job a no-op. Changes to the capture template replace the Job. You can list captures with `kubectl get jobs -l nvidia.com/cuda-graph-archive-capture=true`.
+
+Workers mount the store read-only at `/var/lib/dynamo/cuda-graph-archive`. New workers look up archives by GPU, driver, software and engine settings. Foundry checks the resolved layout before replay. Workers never wait for capture, and completing a capture leaves running workers in place. A standalone DynamoComponentDeployment (DCD) consumes an existing archive. Removing the field deletes the DGD's capture Job and leaves the claim and archives intact.
+
+### Intra-Pod Failover
+
+Use the same field with an existing single-node vLLM GMS failover deployment. Keep the container discovery annotation and the worker's `--load-format gms` and `--num-gpu-blocks-override` arguments. Use a fixed block count that fits the deployment.
+
+```yaml
+experimental:
+  cudaGraphArchive:
+    claimName: cuda-graph-archives
+    subPath: shadows
+  gpuMemoryService:
+    mode: IntraPod
+  failover:
+    mode: IntraPod
+```
+
+An external Job cannot attach to this pod's GMS weights. The first read-only shadow captures while starting, and later compatible engines load the published archive. Both engine containers need write access for coordination. They must run with the same user ID. The initial weight writer starts natively. Ordinary and GMS archives have distinct keys.
+
+For pod-local reuse, replace the archive block with `cudaGraphArchive: {}` or `cudaGraphArchive: {sizeLimit: 8Gi}`. The `emptyDir` survives container restarts and disappears when Kubernetes deletes the pod.
+
+The Operator rejects a simultaneous enabled checkpoint, inter-pod failover and GMS without intra-pod failover. See [component fields](dynamo-component-deployment.mdx#experimentalspec) for the storage options.
+
 ## Change the backend framework
 
 **Experimental.** Available since v1.8.0.
@@ -365,7 +411,7 @@ The operator maintains observed state under `status`.
 </ParamField>
 
 <ParamField path="status.conditions" type="[]metav1.Condition">
-  Latest observed conditions, merged by type. Includes `Available` and `DynamoComponentReady`.
+  Latest observed conditions, merged by type. Includes `Available` and `DynamoComponentReady`. For Grove deployments, `TopologyLevelsAvailable` reflects the applied PodCliqueSet topology. Dynamo clears the condition when the DGD requests no topology and its observed PodCliqueSet has no topology constraints.
 
   <a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/apis/meta/v1#Condition" target="_blank">metav1.Condition</a>
 </ParamField>
@@ -464,6 +510,8 @@ A sparse provider-native fragment, supported only for Grove-backed DGD resources
 <ParamField path="value" type="object" required={true}>
   Sparse fragment of the target schema. `PodCliqueSet` accepts only `spec.template.topologyConstraint`; embedded targets accept `topologyConstraint`. At component scope, `PodCliqueTemplateSpec` also accepts `spec.minAvailable`, and `PodCliqueScalingGroupConfig` accepts `minAvailable`. Component contexts also accept `rollingUpdate.maxUnavailable`, alone or alongside the other fields. Root and role availability overrides and other fields are rejected. See [Configure native minimum availability](#configure-native-minimum-availability).
 </ParamField>
+
+Set native Grove topology constraints when you create the DGD. Grove enforces topology immutability on the existing PodCliqueSet. If Grove rejects a topology edit, the DGD reports the reconciliation error in its `Ready` condition and continues to report topology availability for the applied constraints. Restore the last applied topology in the DGD to recover. To apply a different topology, recreate the DGD. You can update `rollingUpdate.maxUnavailable` independently of topology.
 
 ### Grove rollout budget overrides
 

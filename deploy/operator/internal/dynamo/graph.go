@@ -1682,7 +1682,7 @@ func GenerateBasePodSpec(
 	if err != nil {
 		return nil, err
 	}
-	if err := FinalizePodEnvironment(pod, environment.capture(pod), backendFramework, combinedRuntimeEngineContainerNames(component, nativeSidecar), containerGPUs); err != nil {
+	if err := FinalizePodEnvironment(pod, environment.capture(pod), backendFramework, GetPodTemplateAnnotations(component), combinedRuntimeEngineContainerNames(component, nativeSidecar), containerGPUs); err != nil {
 		return nil, err
 	}
 	return pod, nil
@@ -2005,6 +2005,16 @@ func generateBasePodSpecWithDefaultsAndOwnership(
 		podSpec.ImagePullSecrets = controller_common.AppendUniqueImagePullSecrets(podSpec.ImagePullSecrets, imagePullSecrets)
 	}
 
+	// Mount before cloning main so both failover engines inherit one store.
+	if archive := GetCUDAGraphArchive(component); archive != nil {
+		if errs := ValidateCUDAGraphArchive(archive, field.NewPath("spec", "experimental", "cudaGraphArchive"), component, backendFramework); len(errs) > 0 {
+			return nil, errs.ToAggregate()
+		}
+		if err := mountCUDAGraphArchive(&podSpec, &podSpec.Containers[0], archive, IsIntraPodFailoverEnabled(component), false, environment); err != nil {
+			return nil, err
+		}
+	}
+
 	// Intra-pod GMS: replace nvidia.com/gpu with a shared DRA claim and add the server
 	// sidecar directly into this pod.
 	//
@@ -2060,15 +2070,11 @@ func generateBasePodSpecWithDefaultsAndOwnership(
 	// Select the failover path once, after GMS has attached the shared resources.
 	// Snapshot: vLLM/SGLang restored election. No snapshot: cold-start failover, vLLM with GMS V0 shadow mode.
 	if IsIntraPodFailoverEnabled(component) {
-		graphArchive := component.Experimental.Failover.GraphArchive
 		var err error
-		if !snapshotEnabled {
-			err = buildColdStartFailoverPod(&podSpec, numberOfNodes, backendFramework, graphArchive, environment)
-		} else if graphArchive != nil {
-			// Defend objects that bypassed admission: restored engines already hold their graphs.
-			err = fmt.Errorf("failover.graphArchive is supported only for cold-start (snapshot-less) failover")
-		} else {
+		if snapshotEnabled {
 			err = buildSnapshotFailoverPod(&podSpec, numberOfNodes, backendFramework, environment)
+		} else {
+			err = buildColdStartFailoverPod(&podSpec, numberOfNodes, backendFramework, environment)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("failed to build failover pod: %w", err)
@@ -3351,7 +3357,7 @@ func generatePodSpecForRole(
 			return nil, fmt.Errorf("failed to get GPU count for GMS weight server: %w", err)
 		}
 		gmsPodSpec := gmsWeightServerPodSpec(basePodSpec, r.Rank, int(gpuCount), environment)
-		if err := FinalizePodEnvironment(gmsPodSpec, environment.capture(gmsPodSpec), backendFramework, nil, containerGPUs); err != nil {
+		if err := FinalizePodEnvironment(gmsPodSpec, environment.capture(gmsPodSpec), backendFramework, dynamoDeployment.Annotations, nil, containerGPUs); err != nil {
 			return nil, err
 		}
 		return gmsPodSpec, nil
@@ -3376,7 +3382,7 @@ func generatePodSpecForRole(
 	if isInterPodGMS {
 		augmentEngineForGMS(podSpec, r.Rank, component.IsInterPodFailoverEnabled(), environment)
 	}
-	if err := FinalizePodEnvironment(podSpec, environment.capture(podSpec), backendFramework, combinedRuntimeEngineContainerNames(component, nativeSidecar), containerGPUs); err != nil {
+	if err := FinalizePodEnvironment(podSpec, environment.capture(podSpec), backendFramework, dynamoDeployment.Annotations, combinedRuntimeEngineContainerNames(component, nativeSidecar), containerGPUs); err != nil {
 		return nil, err
 	}
 

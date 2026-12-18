@@ -26,6 +26,7 @@ use tokio_stream::StreamMap;
 use super::super::identity::{CanonicalModelId, PoolCatalogSnapshot};
 use super::super::load::Coverage;
 use super::super::topology::TopologySnapshot;
+use super::roster::Rosters;
 use super::{ModelServingLoad, SOURCE_RETENTION, freshness};
 use dynamo_metrics::load::{FrontendLoadFrame, FrontendModelLoad, RequestGauges, RequestTotals};
 use dynamo_runtime::utils::retry::{Backoff, FailureStreak};
@@ -313,15 +314,16 @@ impl FrontendReports {
     /// serve every namespace's models, so their load of a model the catalog
     /// registers in exactly one other namespace counts there.
     ///
-    /// `registered` holds, per namespace with a known roster, the frontend
-    /// publishers expected besides those with a fresh frame.
+    /// Discovery registrations establish whether a revision has no frontends.
+    /// Normal coverage only expects recent registrations and fresh reports.
     pub(super) fn model_loads(
         &self,
         catalog: &PoolCatalogSnapshot,
         relay_namespace: &str,
-        registered: &HashMap<String, HashSet<u64>>,
+        rosters: &Rosters<String>,
         now: Instant,
     ) -> Vec<ModelServingLoad> {
+        let registered = rosters.recent(FRONTEND_FRESHNESS, now);
         let mut models = BTreeMap::<(&str, &str), ModelAggregate>::new();
         let mut homes = HashMap::<&str, BTreeSet<&str>>::new();
         for pool in catalog.pools() {
@@ -336,6 +338,7 @@ impl FrontendReports {
                 homes.entry(model).or_default().insert(namespace);
             }
         }
+        let mut relay_models = HashSet::new();
         for ((namespace, _), source) in &self.frontends {
             if !source.is_fresh(now) {
                 continue;
@@ -345,24 +348,33 @@ impl FrontendReports {
                     .filter(|&namespace| namespace != relay_namespace)
                     .or_else(|| relay_home(&homes, &model.model, relay_namespace))
                     .unwrap_or(namespace);
+                if namespace == relay_namespace {
+                    relay_models.insert(model.model.as_str());
+                }
                 let aggregate = models.entry((namespace, model.model.as_str())).or_default();
                 aggregate.ready_frontends += u64::from(source.serving_ready && model.is_ready);
                 aggregate.gauges.add(&model.gauges);
             }
         }
         let mut coverage = HashMap::<&str, NamespaceCoverage>::new();
+        let relay_coverage = self.cached_coverage(&mut coverage, relay_namespace, &registered, now);
+        let frontend_namespaces = self
+            .frontends
+            .keys()
+            .map(|(namespace, _)| namespace.as_str())
+            .collect::<HashSet<_>>();
         models
             .into_iter()
             .map(|((namespace, model), aggregate)| {
                 let relay_load = relay_home(&homes, model, relay_namespace) == Some(namespace);
                 let mut model_coverage =
-                    self.cached_coverage(&mut coverage, namespace, registered, now);
+                    self.cached_coverage(&mut coverage, namespace, &registered, now);
                 let mut totals = self.totals(namespace, model);
                 if relay_load {
                     model_coverage = model_coverage.and(self.cached_coverage(
                         &mut coverage,
                         relay_namespace,
-                        registered,
+                        &registered,
                         now,
                     ));
                     totals.add(&self.totals(relay_namespace, model));
@@ -373,6 +385,17 @@ impl FrontendReports {
                     gauges: match model_coverage.status() {
                         Coverage::Complete(()) => Coverage::Complete(aggregate.gauges),
                         Coverage::Partial => Coverage::Partial,
+                        // A separate Relay-namespace entry accounts for shared frontend load.
+                        // Only a known-empty revision roster contributes an authoritative zero.
+                        Coverage::Missing
+                            if namespace != relay_namespace
+                                && rosters.is_known_empty(namespace)
+                                && !frontend_namespaces.contains(namespace)
+                                && relay_models.contains(model)
+                                && matches!(relay_coverage.status(), Coverage::Complete(())) =>
+                        {
+                            Coverage::Complete(aggregate.gauges)
+                        }
                         Coverage::Missing => Coverage::Missing,
                     },
                     totals,
@@ -514,6 +537,7 @@ mod tests {
     };
     use dynamo_runtime::protocols::EndpointId;
 
+    use super::super::roster::RosterEvent;
     use super::*;
     use crate::identity::{
         CanonicalModelId, CanonicalModelRegistration, KvQueryHashFormat, KvQuerySemantics,
@@ -537,10 +561,14 @@ mod tests {
     }
 
     fn event(publisher_id: u64, frame: FrontendLoadFrame) -> FrontendEvent {
+        event_at(publisher_id, frame, Instant::now())
+    }
+
+    fn event_at(publisher_id: u64, frame: FrontendLoadFrame, now: Instant) -> FrontendEvent {
         FrontendEvent {
             publisher_id,
             published_at_ms: frame.sequence,
-            received_at: Instant::now(),
+            received_at: now,
             frame,
         }
     }
@@ -576,11 +604,15 @@ mod tests {
     }
 
     fn pool(namespace: &str, model: &str) -> PoolDescriptor {
+        pool_with_scope(namespace, model, 2)
+    }
+
+    fn pool_with_scope(namespace: &str, model: &str, scope: u8) -> PoolDescriptor {
         let format = DcCkfState::new(CkfConfig::new(32)).unwrap().format();
         let pool_id = PoolId::new(
             IndexerDomainId::new(
                 CacheSemanticsId::new([1; 16], IdentitySource::Explicit),
-                RoutingScopeId::new([2; 16], IdentitySource::Explicit),
+                RoutingScopeId::new([scope; 16], IdentitySource::Explicit),
             ),
             ClusterId::new(3),
         );
@@ -603,12 +635,32 @@ mod tests {
         HashMap::from([(NS.to_string(), publishers.iter().copied().collect())])
     }
 
+    fn rosters(registered: &HashMap<String, HashSet<u64>>) -> Rosters<String> {
+        rosters_at(registered, Instant::now())
+    }
+
+    fn rosters_at(registered: &HashMap<String, HashSet<u64>>, now: Instant) -> Rosters<String> {
+        let mut rosters = Rosters::default();
+        for (namespace, publishers) in registered {
+            rosters.apply(
+                namespace.clone(),
+                RosterEvent::Resync(publishers.clone()),
+                now,
+            );
+        }
+        rosters
+    }
+
     fn only_model(
         reports: &FrontendReports,
         discovered: &HashMap<String, HashSet<u64>>,
     ) -> ModelServingLoad {
-        let mut models =
-            reports.model_loads(&catalog(Vec::new()), RELAY_NS, discovered, Instant::now());
+        let mut models = reports.model_loads(
+            &catalog(Vec::new()),
+            RELAY_NS,
+            &rosters(discovered),
+            Instant::now(),
+        );
         assert_eq!(models.len(), 1);
         models.pop().unwrap()
     }
@@ -792,8 +844,12 @@ mod tests {
         // "other" has a discovered frontend that never published.
         let mut discovered = listed(&[PUBLISHER]);
         discovered.insert("other".to_string(), HashSet::from([2, 3]));
-        let models =
-            reports.model_loads(&catalog(Vec::new()), RELAY_NS, &discovered, Instant::now());
+        let models = reports.model_loads(
+            &catalog(Vec::new()),
+            RELAY_NS,
+            &rosters(&discovered),
+            Instant::now(),
+        );
         let keys = models
             .iter()
             .map(|model| (model.namespace.as_str(), model.model.as_str()))
@@ -819,8 +875,12 @@ mod tests {
         other.is_serving_ready = false;
         record(&mut reports, 2, other);
 
-        let models =
-            reports.model_loads(&catalog(Vec::new()), RELAY_NS, &listed(&[]), Instant::now());
+        let models = reports.model_loads(
+            &catalog(Vec::new()),
+            RELAY_NS,
+            &rosters(&listed(&[])),
+            Instant::now(),
+        );
         let (a, b) = (&models[0], &models[1]);
         assert_eq!(a.observed_frontends, 2);
         assert_eq!(a.ready_frontends, 1);
@@ -845,7 +905,8 @@ mod tests {
     fn catalog_models_without_frontends_are_unavailable_with_zero_totals() {
         let reports = FrontendReports::default();
         let catalog = catalog(vec![pool(NS, "a")]);
-        let models = reports.model_loads(&catalog, RELAY_NS, &listed(&[]), Instant::now());
+        let models =
+            reports.model_loads(&catalog, RELAY_NS, &rosters(&listed(&[])), Instant::now());
         assert_eq!(models.len(), 1);
         assert_eq!(
             (models[0].namespace.as_str(), models[0].model.as_str()),
@@ -872,7 +933,7 @@ mod tests {
             (RELAY_NS.to_string(), HashSet::from([PUBLISHER])),
         ]);
 
-        let models = reports.model_loads(&catalog, RELAY_NS, &registered, Instant::now());
+        let models = reports.model_loads(&catalog, RELAY_NS, &rosters(&registered), Instant::now());
         assert_eq!(models.len(), 1);
         let model = &models[0];
         assert_eq!((model.namespace.as_str(), model.model.as_str()), (NS, "a"));
@@ -880,6 +941,263 @@ mod tests {
         assert_eq!(model.totals.requests_started, 5);
         assert_eq!((model.expected_frontends, model.observed_frontends), (1, 1));
         assert_eq!(model.serving_pools, [catalog.pools()[0].pool_id()]);
+    }
+
+    #[test]
+    fn rollout_namespaces_count_shared_and_local_frontend_load_once() {
+        let now = Instant::now();
+        let mut reports = FrontendReports::default();
+        reports.record(
+            RELAY_NS.to_string(),
+            event_at(PUBLISHER, frame(1, 1, vec![model_load("a", 2, 5)]), now),
+        );
+        let catalog = catalog(vec![pool(NS, "a"), pool_with_scope("ns-next", "a", 3)]);
+        let registered = HashMap::from([
+            (NS.to_string(), HashSet::new()),
+            ("ns-next".to_string(), HashSet::new()),
+            (RELAY_NS.to_string(), HashSet::from([PUBLISHER])),
+        ]);
+        let models = reports.model_loads(&catalog, RELAY_NS, &rosters_at(&registered, now), now);
+        assert_eq!(models.len(), 3);
+        for model in &models {
+            assert_eq!(
+                awaiting(model),
+                Some(if model.namespace == RELAY_NS { 2 } else { 0 })
+            );
+            if model.namespace != RELAY_NS {
+                assert_eq!(model.expected_frontends, 0);
+                assert_eq!(model.observed_frontends, 0);
+                assert_eq!(model.source_observed_ms, 0);
+                assert_eq!(model.serving_pools.len(), 1);
+            }
+        }
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| awaiting(model).unwrap())
+                .sum::<u64>(),
+            2
+        );
+
+        // A revision with its own frontend contributes its load alongside the shared frontend.
+        reports.record(
+            NS.to_string(),
+            event_at(2, frame(1, 1, vec![model_load("a", 3, 7)]), now),
+        );
+        let models = reports.model_loads(&catalog, RELAY_NS, &rosters_at(&registered, now), now);
+        assert_eq!(
+            models
+                .iter()
+                .map(|model| awaiting(model).unwrap())
+                .sum::<u64>(),
+            5
+        );
+    }
+
+    #[test]
+    fn rollout_namespaces_keep_unknown_and_silent_frontends_incomplete() {
+        let now = Instant::now();
+        let mut reports = FrontendReports::default();
+        reports.record(
+            RELAY_NS.to_string(),
+            event_at(PUBLISHER, frame(1, 1, vec![model_load("a", 2, 5)]), now),
+        );
+        let catalog = catalog(vec![pool(NS, "a"), pool_with_scope("ns-next", "a", 3)]);
+        let registered = HashMap::from([
+            (NS.to_string(), HashSet::new()),
+            ("ns-next".to_string(), HashSet::new()),
+            (RELAY_NS.to_string(), HashSet::from([PUBLISHER])),
+        ]);
+        // Unknown discovery and a registered frontend that has not reported remain incomplete.
+        for namespace in [NS, "ns-next"] {
+            let mut unknown = registered.clone();
+            unknown.remove(namespace);
+            let models = reports.model_loads(&catalog, RELAY_NS, &rosters_at(&unknown, now), now);
+            assert_eq!(
+                models
+                    .iter()
+                    .find(|model| model.namespace == namespace)
+                    .unwrap()
+                    .gauges,
+                Coverage::Missing
+            );
+
+            let mut silent = registered.clone();
+            silent.insert(namespace.to_string(), HashSet::from([2]));
+            let models = reports.model_loads(&catalog, RELAY_NS, &rosters_at(&silent, now), now);
+            let model = models
+                .iter()
+                .find(|model| model.namespace == namespace)
+                .unwrap();
+            assert_eq!(model.gauges, Coverage::Missing);
+            assert_eq!(model.expected_frontends, 1);
+        }
+    }
+
+    #[test]
+    fn rollout_namespaces_without_shared_reports_stay_incomplete() {
+        let now = Instant::now();
+        let catalog = catalog(vec![pool(NS, "a"), pool_with_scope("ns-next", "a", 3)]);
+        let registered = HashMap::from([
+            (NS.to_string(), HashSet::new()),
+            ("ns-next".to_string(), HashSet::new()),
+            (RELAY_NS.to_string(), HashSet::from([PUBLISHER])),
+        ]);
+        let silent = FrontendReports::default();
+        let models = silent.model_loads(&catalog, RELAY_NS, &rosters_at(&registered, now), now);
+        assert!(models.iter().all(|model| model.gauges == Coverage::Missing));
+
+        // A catalog entry in the Relay namespace cannot make missing load complete.
+        let silent_catalog = PoolCatalogSnapshot::new(
+            relay(),
+            1,
+            vec![pool(RELAY_NS, "a"), pool_with_scope(NS, "a", 3)],
+        );
+        let empty_rosters = HashMap::from([
+            (NS.to_string(), HashSet::new()),
+            (RELAY_NS.to_string(), HashSet::new()),
+        ]);
+        let models = silent.model_loads(
+            &silent_catalog,
+            RELAY_NS,
+            &rosters_at(&empty_rosters, now),
+            now,
+        );
+        assert_eq!(models.len(), 2);
+        assert!(models.iter().all(|model| model.gauges == Coverage::Missing));
+    }
+
+    #[test]
+    fn aged_revision_frontends_do_not_become_authoritative_zeroes() {
+        let now = Instant::now();
+        let old = now - SOURCE_RETENTION - Duration::from_secs(1);
+        let catalog = catalog(vec![pool(NS, "a"), pool_with_scope("ns-next", "a", 3)]);
+        for (registered, reported) in [(true, false), (true, true), (false, true)] {
+            let mut reports = FrontendReports::default();
+            let mut discovery = Rosters::default();
+            for namespace in [NS, "ns-next", RELAY_NS] {
+                let publishers = if namespace == NS && registered {
+                    HashSet::from([2])
+                } else {
+                    HashSet::new()
+                };
+                discovery.apply(namespace.to_string(), RosterEvent::Resync(publishers), old);
+            }
+            if reported {
+                let stale = event_at(2, frame(1, 1, vec![model_load("a", 3, 7)]), old);
+                reports.record(NS.to_string(), stale);
+            }
+            reports.record(
+                RELAY_NS.to_string(),
+                event_at(PUBLISHER, frame(1, 1, vec![model_load("a", 2, 5)]), now),
+            );
+            // The aged registration has left recent coverage, but still proves presence.
+            assert!(discovery.recent(FRONTEND_FRESHNESS, now)[NS].is_empty());
+            let models = reports.model_loads(&catalog, RELAY_NS, &discovery, now);
+            assert_eq!(
+                models.iter().find(|m| m.namespace == NS).unwrap().gauges,
+                Coverage::Missing
+            );
+            assert_eq!(
+                awaiting(models.iter().find(|m| m.namespace == "ns-next").unwrap()),
+                Some(0)
+            );
+
+            reports.prune(
+                |namespace, publisher| discovery.contains(namespace, publisher),
+                now,
+            );
+            let models = reports.model_loads(&catalog, RELAY_NS, &discovery, now);
+            let revision = models.iter().find(|m| m.namespace == NS).unwrap();
+            assert_eq!(awaiting(revision), if registered { None } else { Some(0) });
+            if registered {
+                assert_eq!(revision.gauges, Coverage::Missing);
+                discovery.apply(NS.to_string(), RosterEvent::Removed(2), now);
+                reports.prune(
+                    |namespace, publisher| discovery.contains(namespace, publisher),
+                    now,
+                );
+                let models = reports.model_loads(&catalog, RELAY_NS, &discovery, now);
+                assert_eq!(
+                    awaiting(models.iter().find(|m| m.namespace == NS).unwrap()),
+                    Some(0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn revision_zeroes_require_complete_shared_frontend_coverage() {
+        let now = Instant::now();
+        let catalog = catalog(vec![
+            pool(NS, "a"),
+            pool_with_scope("ns-next", "a", 3),
+            pool_with_scope(RELAY_NS, "a", 4),
+        ]);
+        for (reported, roster_known) in [(false, true), (true, true), (true, false)] {
+            let mut reports = FrontendReports::default();
+            let mut discovery = rosters_at(
+                &HashMap::from([
+                    (NS.to_string(), HashSet::new()),
+                    ("ns-next".to_string(), HashSet::new()),
+                ]),
+                now,
+            );
+            if roster_known {
+                discovery.apply(
+                    RELAY_NS.to_string(),
+                    RosterEvent::Resync(HashSet::from([PUBLISHER, 2])),
+                    now,
+                );
+            }
+            if reported {
+                reports.record(
+                    RELAY_NS.to_string(),
+                    event_at(PUBLISHER, frame(1, 1, vec![model_load("a", 2, 5)]), now),
+                );
+            }
+            let models = reports.model_loads(&catalog, RELAY_NS, &discovery, now);
+            assert_eq!(models.len(), 3);
+            for model in models {
+                assert_eq!(
+                    model.gauges,
+                    if model.namespace == RELAY_NS && reported {
+                        Coverage::Partial
+                    } else {
+                        Coverage::Missing
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_only_relay_models_do_not_authorize_revision_zeroes() {
+        let now = Instant::now();
+        let mut reports = FrontendReports::default();
+        reports.record(
+            RELAY_NS.to_string(),
+            event_at(PUBLISHER, frame(1, 1, vec![model_load("b", 2, 5)]), now),
+        );
+        let catalog = catalog(vec![pool(NS, "a"), pool_with_scope(RELAY_NS, "a", 3)]);
+        let discovery = rosters_at(
+            &HashMap::from([
+                (NS.to_string(), HashSet::new()),
+                (RELAY_NS.to_string(), HashSet::from([PUBLISHER])),
+            ]),
+            now,
+        );
+
+        let models = reports.model_loads(&catalog, RELAY_NS, &discovery, now);
+        assert_eq!(models.len(), 3);
+        let revision = models.iter().find(|model| model.namespace == NS).unwrap();
+        assert_eq!(revision.model, "a");
+        assert_eq!(revision.gauges, Coverage::Missing);
+        let shared = models
+            .iter()
+            .find(|model| model.namespace == RELAY_NS && model.model == "b")
+            .unwrap();
+        assert_eq!(awaiting(shared), Some(2));
     }
 
     /// One frontend serving a name the wire rejects must not poison the window:

@@ -64,7 +64,10 @@ The DCD spec contains `backendFramework`, general environment defaults in `env`,
   immutable object origin; graph-owned DCDs use inherited PodTemplate origins, including role
   templates. If any role uses semantic ordering, this root-list check applies. Older origins
   retain their previous validation behavior. The root list's OpenAPI merge semantics are unchanged.
+
   See [Environment Variable Order](../../kubernetes/model-deployment/deploy-with-dgd.md#environment-variable-order).
+
+  For workloads created by operator 1.9.0 or later, configure [NIXL telemetry](../../kubernetes/operations/observability.mdx#enable-nixl-telemetry) and scrape ports on the engine container. Earlier or unknown origins retain `NIXL_TELEMETRY_ENABLE=n`, the Prometheus exporter and port `19090` where the engine and runtime share a container.
 
   <a href="https://pkg.go.dev/k8s.io/api/core/v1#EnvVar" target="_blank">core/v1.EnvVar</a>
 </ParamField>
@@ -401,7 +404,7 @@ Multinode sidecar deployments require complete `leader` and `worker` `roles[].po
 
 For DGDs created with operator version 1.6.0 or later, `main` and each declared `runtime` receive `DYNAMO_RANK` and `DYNAMO_LEADER_ADDRESS`. The operator preserves the authored engine configuration in `main` and merges Dynamo defaults into each declared runtime init container. In sidecar mode, main container images are not used to infer Dynamo versions, including for workers without a runtime init container. Deployments that run the engine and Dynamo together in `main` retain shared-template support and generated multinode arguments.
 
-Shared memory, compilation cache, provider startup ordering, and group management retain their existing behavior. See the [SGLang sidecar guide](../../developer-guide/knowledge-base/modular-components/backends/sglang/sidecar.md), the [vLLM sidecar guide](../../developer-guide/knowledge-base/modular-components/backends/vllm/sidecar.md), and the [TensorRT-LLM sidecar guide](../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/sidecar.md) for topology requirements and examples.
+Shared memory, compilation cache, provider startup ordering, and group management retain their existing behavior. See [Sidecar Engines](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx) for each engine's topology requirements and examples.
 
 Set the engine launch configuration and sidecar command for your backend. See the [vLLM](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/vllm/deploy) and [TensorRT-LLM](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/trtllm/deploy) sidecar manifests for complete examples, including `multinode_tp.yaml` and `multinode_dp.yaml`.
 
@@ -445,6 +448,12 @@ The operator maintains observed state under `status`.
 
   For a Deployment-backed component, `Available` is `False` with reason `ContainerCrashLooping` while a not-Ready Pod that the Deployment selects, other than one being deleted, has a container that restarted at least twice and is down after a non-zero exit. During a rollout this includes Pods of the previous template. LeaderWorkerSet-backed components do not report it.
 
+  When the workload cannot render, for example because its `checkpointRef` PodSnapshot was deleted, the operator can lower an owned Deployment or LeaderWorkerSet to an explicit `replicas` target, including an intermediate rolling-update target. The fallback never raises replicas or changes the Pod template. Scale-up requires successful rendering and normal sync. API writes and dependency read failures remain retryable.
+
+  Before changing a workload, the operator reads the live DCD and checks its UID, generation, explicit replica target, and deletion state. A mismatch skips the patches. The DCD can still change between that read and a child patch; each child's `resourceVersion` protects only that child's write.
+
+  If both legacy and bounded LeaderWorkerSet names are owned, a zero target drains both independently. A foreign LeaderWorkerSet at the unused name is left untouched and does not block the drain. With a positive target and both names owned, neither set changes while rendering fails; this overlap can still stall a rolling update. After the zero target is applied or confirmed, `Available` is `False` with reason `ScaledDownWithoutRender`, and its message includes the render error. The existing top-level `status.observedGeneration` advances on success. Replica status copies the native child's observed counts; Deployment `status.replicas` excludes terminating Pods. The DGD checks old workload Pod termination separately before completing the drain. Positive targets keep returning the render error.
+
   <a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/apis/meta/v1#Condition" target="_blank">metav1.Condition</a>
 </ParamField>
 
@@ -462,13 +471,29 @@ Nested struct types referenced by the fields above, broken out here to keep the 
 
 ### ExperimentalSpec
 
-Groups opt-in preview features for a component. Referenced by `experimental`. Nested types (`GMSClientPodSpec`, `GraphArchiveSpec`, `ComponentCheckpointJobConfig`, `DynamoCheckpointIdentity`) are expanded inline under the field that references them.
+Groups opt-in preview features for a component. Referenced by `experimental`. Nested types (`GMSClientPodSpec`, `ComponentCheckpointJobConfig`, `DynamoCheckpointIdentity`) are expanded inline under the field that references them.
 
 <ParamField path="power" type="PowerSpec">
   Configures a runtime GPU power limit for a worker embedded in a DGD. Standalone DCDs reject this field. See [Runtime GPU power limits](dynamo-graph-deployment.mdx#runtime-gpu-power-limits) for examples, supported deployment paths, and annotation conflicts.
 
   <ParamField path="limitWattsPerGPU" type="integer">
     Requested power limit in watts per GPU. Required when `power` is set. Minimum `1`.
+  </ParamField>
+</ParamField>
+
+<ParamField path="cudaGraphArchive" type="CUDAGraphArchiveSpec">
+  Reuses CUDA graphs in single-node `dynamo.vllm` workers. A standalone DCD reads an existing archive. For ordinary workers in a DGD, the Operator runs a capture Job. With intra-pod GMS failover, the first read-only shadow captures in place. Incompatible with enabled checkpoints. See [CUDA Graph Archives](dynamo-graph-deployment.mdx#cuda-graph-archives).
+
+  <ParamField path="claimName" type="string">
+    Name of a trusted `ReadWriteMany` PersistentVolumeClaim in the same namespace. Required for ordinary workers. Intra-pod failover uses a pod-local `emptyDir` when omitted. Ordinary workers mount the claim read-only. Both failover engines need write access.
+  </ParamField>
+
+  <ParamField path="subPath" type="string">
+    Relative directory within the claim, without `..`. Requires `claimName`. Defaults to the volume root.
+  </ParamField>
+
+  <ParamField path="sizeLimit" type="resource.Quantity">
+    Positive storage limit for the pod-local `emptyDir`. Omit when using a claim.
   </ParamField>
 </ParamField>
 
@@ -520,20 +545,6 @@ Groups opt-in preview features for a component. Referenced by `experimental`. Ne
   <ParamField path="numShadows" type="integer" default="1">
     Number of shadow (standby) engine containers per rank. Reserved for future use; the operator currently creates exactly one shadow. Minimum `1`, maximum `1`.
   </ParamField>
-  <ParamField path="graphArchive" type="GraphArchiveSpec">
-    Shares a pod-local CUDA graph archive between the two engine containers. The operator adds an `emptyDir` volume named `gms-graph-archive`, mounts it at `/gms-graph-archive` in `engine-0` and `engine-1` only, and sets `DYN_VLLM_GMS_GRAPH_ARCHIVE=/gms-graph-archive` in both, replacing any authored value. `dynamo.vllm` reads that variable as its `--gms-graph-archive` option: the first read-only shadow engine saves its CUDA graphs there, and later replacement engines load them. The archive is removed with the pod. Setting the field, even as `graphArchive: {}`, enables it.
-
-    The volume name and mount path are reserved: an authored volume named `gms-graph-archive` is replaced, and another volume mounted at `/gms-graph-archive` in the main container fails rendering.
-
-    Supported only for single-node `IntraPod` failover without `checkpoint` (cold-start failover) and the vLLM backend. The validation webhook rejects other combinations.
-  </ParamField>
-  <Indent>
-    <ParamField path="sizeLimit" type="resource.Quantity">
-      Size limit of the archive `emptyDir` volume. Must be greater than zero. When omitted, the volume has no limit of its own. The archive uses the node's ephemeral storage, and the kubelet evicts a pod whose archive grows past the limit, so leave room for one archive: it holds the CUDA graphs of every rank at every capture size, from tens of megabytes for a small model to gigabytes for a large tensor-parallel one.
-
-      <a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/api/resource#Quantity" target="_blank">resource.Quantity</a>
-    </ParamField>
-  </Indent>
 </Indent>
 
 <ParamField path="grove" type="GroveSpec">
