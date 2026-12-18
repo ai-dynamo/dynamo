@@ -1,0 +1,129 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+title: Run Rollouts Across GPU Types
+subtitle: Serve one policy from one Dynamo pool per GPU type and update every pool together
+---
+
+**Experimental.** When a rollout fleet mixes GPU types, such as H100 and GB200 nodes, run one Dynamo pool per GPU type. A pool is one frontend and its vLLM workers, all on one GPU type. Your rollout orchestrator, the part of your RL framework that sends rollout requests and runs weight updates, sends each group of samples to one pool. A policy refresh brings every worker in every pool to the same weight version before any pool serves again. The [GPU type pools example](https://github.com/ai-dynamo/dynamo/tree/main/examples/rl/gpu-type-pools) deploys this pattern on Kubernetes.
+
+## Lay Out One Pool per GPU Type
+
+Give each GPU type its own pool. On Kubernetes, deploy one DynamoGraphDeployment (DGD) for each GPU type. Never put two GPU types behind one frontend: the orchestrator selects a GPU type by selecting a pool's frontend URL.
+
+Configure every pool the same way:
+
+| Setting | Value in every pool |
+|---|---|
+| Model | The same model |
+| Precision | The same `--dtype`, `--quantization`, and `--kv-cache-dtype` values. The example uses BF16 weights |
+| Dynamo and vLLM | The same versions. The example uses Dynamo 1.8.0 images, which include vLLM 0.35.0 |
+| Worker | `python -m dynamo.vllm --enable-rl`, the Python vLLM worker |
+| Frontend environment | `DYN_ENABLE_RL=true` |
+| Worker environment on Kubernetes | `DYN_HEALTH_CHECK_ENABLED=false`, so that Kubernetes does not restart a paused worker. See [Pause every worker](#pause-every-worker) |
+| Checkpoint storage | A path that every worker in every pool can read |
+
+Outside Kubernetes, give each pool its own `DYN_NAMESPACE` value, and set it on that pool's frontend and workers. Also set `DYN_SYSTEM_PORT` on every worker. A frontend whose `DYN_NAMESPACE` is unset or `dynamo` routes requests to the workers of every pool. See [Scope Discovery by Namespace](integration-reference.md#scope-discovery-by-namespace).
+
+## Send Each Group to One Pool
+
+The orchestrator, not Dynamo, chooses a pool for each Group Relative Policy Optimization (GRPO) group, the set of samples drawn for one prompt. Send the whole group to that pool's frontend, either as one request with `n` set to the group size or as several `n=1` requests to the same pool URL. Kernels differ between GPU types, so the same weights can give slightly different log probabilities on each type. A group sent to one pool keeps all its samples on one GPU type.
+
+A request with `n > 1` needs:
+
+- `temperature` greater than `0`, or unset. `nvext.greed_sampling: true` counts as `0`.
+- At most 128 choices.
+- No `completion_token_ids` in `nvext.extra_fields`. That field needs exactly one choice. To read engine token IDs from it, as [Preserve Token Authority](integration-reference.md#preserve-token-authority) recommends, send the group as `n=1` requests.
+
+Set each worker's `--max-num-seqs` to at least the group size, so one worker can run a whole group at once. The experimental `/inference/v1/generate` route rejects an `n` above `--max-num-seqs`.
+
+Request migration is off for `n > 1`. If the worker fails during such a request, the client gets an error, and the orchestrator decides whether to resend the group. See the [request migration limitations](../../kubernetes/fault-tolerance/request-migration.md#known-limitations).
+
+Record the pool, the weight version, and the serving worker with every sample, so the trainer knows which GPU type and which policy produced it. Dynamo does not attach the weight version to responses. Use the version that every worker reported before the pools last resumed. To get the serving worker, add `"worker_id"` to `nvext.extra_fields`.
+
+## Discover Workers in Every Pool
+
+When `DYN_ENABLE_RL=true` is set in a frontend's environment, the frontend serves `GET /v1/rl/workers` on a separate port, `DYN_RL_PORT` (default `8001`). Each worker entry carries the worker's `instance_id` and its `system_url`, which receives the pause, update, version, and resume calls below. An entry has a `system_url` only when the worker runs a system server, which `DYN_SYSTEM_PORT` enables. See [Discover Workers Safely](integration-reference.md#discover-workers-safely) for the response contract.
+
+### Discover Workers on Kubernetes
+
+- **One scope per DGD.** The operator scopes each frontend to its own DGD by setting `DYN_NAMESPACE_PREFIX=<kubernetes-namespace>-<dgd-name>`. Leave `globalDynamoNamespace` unset in every pool. When every DGD in the Kubernetes namespace uses an operator and runtime of 1.6.0 or later, the operator also makes the match strict, so each frontend sees only its own DGD's workers and DGD names only need to be unique. Otherwise, a frontend can match other namespaces that start with its prefix: the frontend of a DGD named `h100` can also match the workers of a DGD named `h100-b` and route rollouts to them. There, give DGDs in one Kubernetes namespace names that are not prefixes of each other.
+- **A Service for the listener.** The operator's frontend Service exposes only port `8000`. Add a Service for port `8001`; the example includes one.
+- **Pod addresses.** The operator sets `DYN_SYSTEM_PORT=9090` on every worker, so each `system_url` is the worker pod's IP with port `9090`. Run the orchestrator inside the cluster. From outside the cluster, port-forward port `9090` of each worker pod, and send each worker's calls to its forwarded port instead of its `system_url`.
+
+## Update Every Pool Together
+
+Treat all pools as one fleet: finish each step on every worker in every pool before you start the next one. The [policy refresh lifecycle](integration-reference.md#coordinate-policy-refresh) gives the fleet-level order, and [Update a vLLM Worker from Disk](weight-updates.md#update-a-vllm-worker-from-disk) shows the calls for one worker. Send each call as a `POST` to `<system_url>/engine/<route>` with a JSON body.
+
+<Warning>
+A worker reports a handler error with HTTP 200 and `"status": "error"` in the body. Check the `status` field of every response, not only the HTTP status code.
+</Warning>
+
+<Steps toc={true}>
+<Step title="Stop sending new groups" id="stop-sending-new-groups">
+Stop dispatching new groups to every pool. Pausing a worker in a later step does not remove it from discovery, so its frontend keeps sending it new requests. With vLLM 0.33 and later, a worker paused in `wait` mode rejects those requests until it resumes; in `keep` mode, vLLM queues them. Only the orchestrator can hold new groups back.
+
+</Step>
+<Step title="Wait for in-flight groups to finish" id="wait-for-in-flight-groups">
+Let every group already sent finish under the current weights.
+
+</Step>
+<Step title="Discover every worker" id="discover-every-worker">
+Query `GET /v1/rl/workers` on the listener of every pool, and combine the lists into the set of workers to update. Do not start the update if any entry has an `error` field, has no `system_url`, or lacks one of these routes: `pause_generation`, `update_weights_from_disk`, `get_weight_version`, and `resume_generation`. Such a worker keeps serving its pool, and you cannot update it.
+
+</Step>
+<Step title="Pause every worker" id="pause-every-worker">
+Call `pause_generation` on every worker in every pool:
+
+```json
+{"mode": "wait", "clear_cache": true}
+```
+
+- `"mode": "wait"` lets any request that is still running finish under the current weights. If you omit `mode`, the worker uses `keep`, which freezes in-flight requests and resumes them under the new weights, so their samples mix two versions.
+- `"clear_cache": true` frees memory for the reload. With vLLM 0.34 and later on CUDA GPUs, the default KV cache leaves little GPU memory free. A cleared cache lets the reload borrow the cache's memory; without it, the reload can fail. The update route clears the prefix cache itself after it loads the weights.
+
+<Warning>
+On Kubernetes, the operator turns on canary health checks, which send a test request to an idle worker. A paused worker rejects that request, so its liveness probe fails and Kubernetes restarts it about 30 seconds into the pause. The restarted worker is no longer paused and serves its startup checkpoint. Set `DYN_HEALTH_CHECK_ENABLED=false` in each worker container's environment, as the example does. Kubernetes then no longer restarts a worker whose engine hangs, so monitor the workers another way.
+</Warning>
+
+</Step>
+<Step title="Load the new checkpoint" id="load-the-new-checkpoint">
+Call `update_weights_from_disk` on every worker. Set `model_path` to the new checkpoint at a path that every worker in every pool can read, and `weight_version` to the new version:
+
+```json
+{"model_path": "/models/checkpoint-42", "weight_version": "step-42"}
+```
+
+</Step>
+<Step title="Verify every worker" id="verify-every-worker">
+Call `get_weight_version` on every worker with an empty body, `{}`. Require this response from each one, with `version` equal to the `weight_version` you sent with the update:
+
+```json
+{"status": "ok", "version": "step-42", "version_declared": true}
+```
+
+See [Read and Declare the Weight Version](integration-reference.md#read-and-declare-the-weight-version) for how a worker tracks its version.
+
+</Step>
+<Step title="Resume every worker" id="resume-every-worker">
+Call `resume_generation` on every worker with `{}`.
+
+</Step>
+<Step title="Probe every worker" id="probe-every-worker">
+Send one short request to each worker through its pool's frontend, with the `x-dynamo-worker-instance-id` header set to the worker's `instance_id`. Send new groups only after every probe succeeds. See [Header Overrides](../../developer-guide/additional-resources/nvidia-request-extensions-nvext.md#header-overrides).
+
+</Step>
+</Steps>
+
+## Recover from a Failed Update
+
+If any worker fails to update, keep every pool paused. Before you retry, query the listener of every pool again. A worker can restart during the update: it comes back unpaused with its startup checkpoint, and on Kubernetes it can keep its `instance_id`. Pause such a worker again. Then retry the update, or roll every worker back by loading the previous checkpoint with its version. Verify every worker again, and resume only when every worker reports the version you loaded last. Never resume with pools on different versions.
+
+See [Handle Partial Failure](weight-updates.md#handle-partial-failure) for other failure cases and [Keep Cache and Version State Correct](weight-updates.md#keep-cache-and-version-state-correct) for choosing a version identity.
+
+## Current Limits
+
+- **No mixed precision.** Mixed precision across pools, such as FP8 on one GPU type and BF16 on another, is out of scope for this page.
+- **No admission by weight version.** The frontend does not check a worker's weight version before sending it a request, so the orchestrator gates dispatch during an update.
+- **No guard against restarted workers.** A worker that restarts rejoins its pool unpaused, serving its startup `--model` checkpoint with `version_declared: false`. Its frontend sends it requests at once. After each round of groups, call `get_weight_version` on every worker. Drop that round's samples from any worker that does not report the current version, and update that worker before the next round.
+- **Python vLLM worker only.** The [vLLM sidecar backend](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx) accepts only `n=1` ([support notes](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/SUPPORT_NOTES.md#vllm)). It updates weights through vLLM's own weight-transfer routes rather than `update_weights_from_disk`, so the steps on this page do not apply to it.
