@@ -225,7 +225,9 @@ def _nvdec_model_sampler(media_io: Any) -> str | None:
 
 
 @functools.lru_cache(maxsize=2)
-def _short_clip_video_backend(backend: Any) -> type:
+def _short_clip_video_backend(name: str) -> type:
+    backend = vllm_video.VIDEO_LOADER_REGISTRY.name2class[name]
+
     def select(cls, source, target, **kwargs):
         try:
             indices = backend.compute_frames_index_to_sample(source, target, **kwargs)
@@ -472,10 +474,12 @@ class VideoLoader:
                     codec,
                     exc,
                 )
-        if _nvdec_model_sampler(media_io) in ("qwen2_vl", "opencv_dynamic"):
-            media_io.video_loader = _short_clip_video_backend(
-                type(media_io.video_loader)
-            )()
+        software_sampler = _nvdec_model_sampler(media_io)
+        if software_sampler is not None and software_sampler in (
+            "qwen2_vl",
+            "opencv_dynamic",
+        ):
+            media_io.video_loader = _short_clip_video_backend(software_sampler)()
         try:
             return await asyncio.to_thread(media_io.load_bytes, content)
         except DecodedVideoTooLargeError:
