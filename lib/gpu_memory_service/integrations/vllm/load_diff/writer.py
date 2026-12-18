@@ -17,7 +17,12 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 from gpu_memory_service.integrations.vllm.load_diff import descriptor
-from gpu_memory_service.integrations.vllm.load_diff.state import _cls, diff, snapshot
+from gpu_memory_service.integrations.vllm.load_diff.state import (
+    Signer,
+    _cls,
+    diff,
+    snapshot,
+)
 
 if TYPE_CHECKING:
     from gpu_memory_service.client.memory_manager import GMSClientMemoryManager
@@ -88,6 +93,25 @@ def forget_load_records(model: torch.nn.Module) -> None:
             module.loaded_shard_ids = {}
 
 
+def unrebuilt_states(model: torch.nn.Module) -> dict:
+    """Signatures of the quant methods a reader cannot rebuild.
+
+    A method without a pre-processed path is not rebuilt on the reader, which
+    keeps its construction state plus what the diff carries; the reader
+    checks it against these. Keyed by the name of the module that holds it.
+    """
+    signer = Signer()
+    states = {}
+    for name, module in model.named_modules():
+        method = vars(module).get("quant_method")
+        if method is None:
+            method = module._modules.get("quant_method")
+        # Not every holder is a quant method; only those that say no count.
+        if getattr(method, "supports_pre_processed_weights", True) is False:
+            states[name] = signer.digest(method)
+    return states
+
+
 def descriptor_allocation(registered: list[RegisteredTensor]) -> str:
     """Use a registered parameter's allocation. Workspace-only mappings can disappear."""
     for entry in registered:
@@ -128,6 +152,7 @@ def publish(
         storage_aliases=storage_aliases,
         final=final,
         changed=changed,
+        unrebuilt=unrebuilt_states(model),
     )
     stored = descriptor.put(manager, descriptor_allocation(registered), body)
     logger.info(

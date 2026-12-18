@@ -631,3 +631,44 @@ To bound how long a restored engine waits for the published weights layout befor
 ```
 
 The default is `null`, which waits indefinitely. Set an integer value to fail after that many milliseconds.
+
+#### vLLM: read-only attach from the writer's load diff (`gms_reconstruction_mode`)
+
+A read-only vLLM engine maps weights that the writer already post-processed, so it cannot run vLLM's
+`process_weights_after_loading` itself. By default it builds the model on the meta device and runs that step on meta
+tensors, which loses any state computed from tensor values: MoE kernel objects, scale floats, backend flags. Models
+that keep such state may then fail to attach, or attach without it.
+
+With `load_diff` mode, the writer records what loading changed and every reader applies it:
+
+```bash
+--model-loader-extra-config '{"gms_reconstruction_mode": "load_diff"}'
+```
+
+Set it on the writer and on every reader. Unset keeps the default path; any other value is an error.
+
+- The **writer** snapshots each module, its `quant_method` and its attention `impl` after construction and
+  again after loading. Both modes register tensors once and use the same publication checks. The load diff
+  records aliases from that registration and stores the changes and an identity fingerprint under reserved
+  `__gms__.` metadata keys before commit.
+- The **reader** checks the model, configuration, kernel settings, package versions, Python sources and parallel
+  rank against the writer. It builds the model on meta and attaches the tensors. Existing parameters share
+  read-only weights. Buffers and tensor attributes use private storage. Parameters created during loading get
+  private copies that the reader verifies against the writer after rebuilding.
+- The reader rebuilds quant methods that support pre-processed weights and applies the recorded changes.
+  For other methods, it checks the resulting state against the writer's digest. If it cannot reproduce the
+  required state or preserve a recorded storage alias, including views in lists or tuples, startup fails.
+  Values such as numbers, flags, enums, dtypes, flat containers and small CPU tensors come from the writer.
+  The reader must construct objects of the expected class itself.
+- **Limits.** Inside an object that a module or its owners hold, only the class is compared; the state below it is
+  the rebuild's (vLLM's pre-processed-weights path's) responsibility. GPU tensors that owners hold outside the GMS
+  layout are compared by shape and dtype, not contents. Attached parameters are plain `torch.nn.Parameter`s without
+  vLLM's parameter attributes, so reloading weights into a reader is not supported. A tensor that construction puts
+  on another device than the writer's is filled in place and stays there; that is logged, not refused. Round-robin
+  expert placement with the DeepEP low-latency backend is refused, because vLLM builds its routing tables on meta
+  in a reader.
+- On success each rank logs a summary, e.g.
+  `[GMS] load diff: applied 79 load-time values, restored 0 CPU tensors, linked 0 objects, deleted 0; nondeterministic 156; conflicts 0, unapplied tokens 0, missing objects 0, tensors 0, owners 0`.
+  "nondeterministic" counts values that differ from the writer's where loading did not change them; they are kept,
+  and the first ones are logged on a second line.
+- Writer and reader must run the same build: a rolling upgrade needs a new writer.
