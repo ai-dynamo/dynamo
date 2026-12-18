@@ -43,6 +43,7 @@ def _attributable(changed: frozenset[str] | None) -> bool:
             "output",
         ),
         (frozenset({"docs/fern/scripts/api_rendering.py"}), True, "generator"),
+        (frozenset({"scripts/generated_output.py"}), True, "shared output helper"),
         (frozenset({"Cargo.toml"}), True, "source matched as an exact file"),
     ],
 )

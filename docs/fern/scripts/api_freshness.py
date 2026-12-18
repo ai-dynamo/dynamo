@@ -15,7 +15,8 @@ trains people to re-run it rather than read it.
 
 ``attributable`` narrows the gate to what a branch controls. Staleness blocks
 only when the branch itself touched something feeding the generator: a source
-root, a generated page, or the generator scripts. Otherwise the drift is
+root, a generated page, the generator scripts, or the shared helper they write
+through. Otherwise the drift is
 reported and the check passes, because main moved and the next regeneration on
 main resolves it.
 
@@ -29,6 +30,9 @@ from __future__ import annotations
 import subprocess
 from collections.abc import Iterable
 from pathlib import Path
+
+# Repo-relative files outside script_dir that every API generator runs.
+SHARED_GENERATOR_PATHS = ("scripts/generated_output.py",)
 
 
 def changed_paths(since: str, repo_root: Path) -> frozenset[str] | None:
@@ -72,7 +76,7 @@ def _attributable(
         return True
     prefixes = (script_dir, *sources)
     for path in changed:
-        if path in output_paths or path in sources:
+        if path in output_paths or path in sources or path in SHARED_GENERATOR_PATHS:
             return True
         if any(path.startswith(f"{prefix}/") for prefix in prefixes):
             return True

@@ -354,3 +354,25 @@ def test_provider_row_closes_on_the_last_chip_line():
 
 def test_committed_outputs_are_current():
     assert gen.main(["--check"]) == 0
+
+
+def test_check_flags_a_crlf_output_and_write_restores_lf(tmp_path, monkeypatch):
+    fern = tmp_path / "docs" / "fern"
+    outputs = {}
+    for name in ("NAV_YML", "OVERVIEW_MDX", "STYLES_TSX", "INDEX_YAML"):
+        source = getattr(gen, name)
+        copy = fern / source.relative_to(gen.FERN_DIR)
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_bytes(source.read_bytes())
+        monkeypatch.setattr(gen, name, copy)
+        outputs[copy] = copy.read_bytes()
+    monkeypatch.setattr(gen, "FERN_DIR", fern)
+    overview = gen.OVERVIEW_MDX
+    outputs[overview] = outputs[overview].replace(b"\n", b"\r\n")
+    overview.write_bytes(outputs[overview])
+
+    assert gen.main(["--check"]) == 1
+    assert {path: path.read_bytes() for path in outputs} == outputs
+
+    assert gen.main([]) == 0
+    assert overview.read_bytes() == outputs[overview].replace(b"\r\n", b"\n")
