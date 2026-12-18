@@ -25,7 +25,7 @@ HTTP_PORT="${HTTP_PORT:-${DYN_HTTP_PORT:-8000}}"
 BLOCK_SIZE="${BLOCK_SIZE:-16}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-4096}"
 NUM_WORKERS="${NUM_WORKERS:-2}"
-SINGLE_GPU="${SINGLE_GPU:-false}"  # pack all workers onto GPU 0 (functional testing)
+SINGLE_GPU="${SINGLE_GPU:-false}"  # single-GPU functional testing
 NATS_SERVER="${NATS_SERVER:-nats://127.0.0.1:4222}"
 ETCD_ENDPOINTS="${ETCD_ENDPOINTS:-http://127.0.0.1:2379}"
 SGLANG_SYSTEM_PORT_BASE="${SGLANG_SYSTEM_PORT_BASE:-18091}"
@@ -46,6 +46,10 @@ while [[ $# -gt 0 ]]; do
         -h|--help)
             cat <<EOF
 Usage: $0 [--model NAME] [--num-workers N] [--single-gpu] [EXTRA_SGLANG_ARGS...]
+
+Single-GPU mode (--single-gpu or SINGLE_GPU=true) requires CUDA_VISIBLE_DEVICES.
+All workers use its first entry; an unset or empty first entry is an error.
+Example: CUDA_VISIBLE_DEVICES=1 $0 --single-gpu
 
 Env vars:
   MODEL                       (default Qwen/Qwen3-VL-2B-Instruct)
@@ -109,6 +113,16 @@ COMMON_ENV=(
     "DYN_MM_ALLOW_INTERNAL=1"
 )
 
+GPU_IDS=()
+for i in $(seq 1 "${NUM_WORKERS}"); do
+    if [[ "${SINGLE_GPU}" == "true" ]]; then
+        GPU_ID=$(inherited_gpu_id)
+    else
+        GPU_ID=$(assigned_gpu_id "$((i - 1))")
+    fi
+    GPU_IDS+=("${GPU_ID}")
+done
+
 GPU_MEM_ARGS=$(build_sglang_gpu_mem_args)
 
 # Per-worker DYN_SYSTEM_PORT{i} and DYN_VLLM_KV_EVENT_PORT{i} come from the test
@@ -124,7 +138,7 @@ for i in $(seq 1 "${NUM_WORKERS}"); do
     WORKER_PORTS+=("${WORKER_PORT}")
     KV_EVENTS_PORT=$(dyn_port DYN_VLLM_KV_EVENT_PORT "$i" $((KV_EVENTS_PORT_BASE + (i - 1))))
     KV_EVENTS_PORTS+=("${KV_EVENTS_PORT}")
-    if [[ "${SINGLE_GPU}" == "true" ]]; then GPU_ID=0; else GPU_ID=$((i - 1)); fi
+    GPU_ID="${GPU_IDS[i-1]}"
 
     KV_EVENTS_CONFIG="{\"publisher\":\"zmq\",\"topic\":\"kv-events\",\"endpoint\":\"tcp://*:${KV_EVENTS_PORT}\"}"
 

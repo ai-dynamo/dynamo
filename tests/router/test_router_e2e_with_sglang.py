@@ -27,7 +27,7 @@ from tests.router.e2e_harness import (
 from tests.router.helper import generate_random_suffix
 from tests.serve.lora_utils import DEFAULT_LORA_NAME, DEFAULT_LORA_REPO
 from tests.utils.constants import DynamoPortRange
-from tests.utils.gpu_args import build_gpu_mem_args
+from tests.utils.gpu_args import build_gpu_mem_args, map_cuda_visible_devices
 from tests.utils.managed_process import ManagedProcess, check_health_ready
 from tests.utils.payloads import SGLangSpecDecodeMetricsPayload
 from tests.utils.port_utils import (
@@ -106,7 +106,7 @@ class SGLangProcess(ManagedEngineProcessMixin):
                 - extra_args: Additional dynamo.sglang CLI flags (optional)
                 - enable_lora: Enable dynamic LoRA loading (default: False)
             num_workers: Number of SGLang worker processes
-            single_gpu: If True, all workers share GPU 0
+            single_gpu: If True, all workers share the first selected visible GPU
             data_parallel_size: If set, enables this many data-parallel ranks per worker process.
             request_plane: Request plane to use ("nats", "tcp"). Defaults to "tcp".
             store_backend: Storage backend to use ("etcd" or "file"). Defaults to "etcd".
@@ -172,20 +172,20 @@ class SGLangProcess(ManagedEngineProcessMixin):
         for worker_idx in range(num_workers):
             # Calculate GPU device for this process
             if single_gpu:
-                # Force all processes to GPU 0 (for single-GPU testing)
-                gpu_device = str(gpu_start_index)
+                logical_devices = [gpu_start_index]
             elif data_parallel_size is not None:
                 # Worker sees dp_rank GPUs (each DP rank gets its own GPU)
                 worker_start_gpu = gpu_start_index + worker_idx * data_parallel_size
-                gpu_device = ",".join(
-                    str(i)
-                    for i in range(
-                        worker_start_gpu, worker_start_gpu + data_parallel_size
-                    )
+                logical_devices = range(
+                    worker_start_gpu, worker_start_gpu + data_parallel_size
                 )
             else:
                 # No DP; worker sees one GPU
-                gpu_device = str(gpu_start_index + worker_idx)
+                logical_devices = [gpu_start_index + worker_idx]
+
+            gpu_device = map_cuda_visible_devices(
+                logical_devices, os.environ.get("CUDA_VISIBLE_DEVICES")
+            )
 
             command = [
                 "python3",

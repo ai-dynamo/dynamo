@@ -70,6 +70,22 @@ if [[ -z "${DEVICE_AFFINITY_ENV:-}" ]]; then
     fi
 fi
 
+if [[ "${DEVICE_PLATFORM,,}" == "cuda" ]]; then
+    PREFILL_GPU_SLOT=1
+    DECODE_GPU_SLOT=2
+    if [[ "$SINGLE_GPU" == "true" ]]; then
+        PREFILL_GPU_SLOT=0
+        DECODE_GPU_SLOT=0
+    fi
+    DYN_ENCODE_WORKER_GPU=${DYN_ENCODE_WORKER_GPU:-$(assigned_gpu_id 0)}
+    DYN_PREFILL_WORKER_GPU=${DYN_PREFILL_WORKER_GPU:-$(assigned_gpu_id "$PREFILL_GPU_SLOT")}
+    DYN_DECODE_WORKER_GPU=${DYN_DECODE_WORKER_GPU:-$(assigned_gpu_id "$DECODE_GPU_SLOT")}
+else
+    DYN_ENCODE_WORKER_GPU=${DYN_ENCODE_WORKER_GPU:-0}
+    DYN_PREFILL_WORKER_GPU=${DYN_PREFILL_WORKER_GPU:-1}
+    DYN_DECODE_WORKER_GPU=${DYN_DECODE_WORKER_GPU:-2}
+fi
+
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
 if [[ "$SINGLE_GPU" == "true" ]]; then
     GPU_LABEL="1 GPU"
@@ -97,11 +113,6 @@ SYSTEM_PORT_DECODE="$(dyn_port DYN_SYSTEM_PORT 3 8083)"
 
 EXTRA_ARGS=""
 PD_EXTRA_ARGS=""
-
-# GPU assignments (override via environment variables)
-DYN_ENCODE_WORKER_GPU=${DYN_ENCODE_WORKER_GPU:-0}
-DYN_PREFILL_WORKER_GPU=${DYN_PREFILL_WORKER_GPU:-1}
-DYN_DECODE_WORKER_GPU=${DYN_DECODE_WORKER_GPU:-2}
 
 # GPU memory utilization for workers.
 # NOTE: --kv-cache-memory-bytes (set below for P/D workers) overrides

@@ -11,7 +11,11 @@ export PYTHONHASHSEED=0
 MODEL="Qwen/Qwen3-0.6B"
 BLOCK_SIZE=64
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+source "$SCRIPT_DIR/../../../common/gpu_utils.sh"
 source "$SCRIPT_DIR/../../../common/launch_utils.sh"
+
+GPU_ID_0=$(assigned_gpu_id 0)
+GPU_ID_1=$(assigned_gpu_id 1)
 
 HTTP_PORT_R1="${DYN_HTTP_PORT_R1:-8000}"
 HTTP_PORT_R2="${DYN_HTTP_PORT_R2:-8001}"
@@ -31,7 +35,7 @@ python -m dynamo.frontend \
 
 # run workers (local indexer is enabled by default, so routers can query on restart)
 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT1:-8081} \
-CUDA_VISIBLE_DEVICES=0 python3 -m dynamo.vllm \
+CUDA_VISIBLE_DEVICES="$GPU_ID_0" python3 -m dynamo.vllm \
     --model $MODEL \
     --block-size $BLOCK_SIZE \
     --enforce-eager \
@@ -39,7 +43,7 @@ CUDA_VISIBLE_DEVICES=0 python3 -m dynamo.vllm \
 
 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT2:-8082} \
 VLLM_NIXL_SIDE_CHANNEL_PORT=20097 \
-CUDA_VISIBLE_DEVICES=1 python3 -m dynamo.vllm \
+CUDA_VISIBLE_DEVICES="$GPU_ID_1" python3 -m dynamo.vllm \
     --model $MODEL \
     --block-size $BLOCK_SIZE \
     --enforce-eager \

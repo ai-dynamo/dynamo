@@ -51,6 +51,8 @@ done
 trap dynamo_exit_trap EXIT
 
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
+CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0}"
+assigned_gpu_id 0 >/dev/null
 
 # Use TCP transport (instead of default NATS)
 # TCP is preferred for multimodal workloads because it overcomes:
@@ -118,7 +120,7 @@ GPU_MEM_ARGS=$(build_vllm_gpu_mem_args)
 # Start vLLM worker with vision model
 # --enforce-eager: Quick deployment (remove for production)
 # Extra args from command line come last to allow overrides
-CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0} \
+CUDA_VISIBLE_DEVICES="$CUDA_VISIBLE_DEVICES" \
 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT:-8081} \
     python -m "$WORKER_MODULE" --enable-multimodal --model "$MODEL_NAME" \
     --max-model-len "$MAX_MODEL_LEN" \

@@ -1192,15 +1192,17 @@ sglang_configs = {
         name="diffusion_llada",
         directory=sglang_dir,
         script_name="diffusion_llada.sh",
-        # diffusion_llada.sh forwards "$@"; 0.4 OOMs the sglang scheduler, 0.7 boots.
+        # 0.4 OOMs the scheduler. SGLang counts whole-device free
+        # memory, so co-tenants shrink the KV pool; profiled_vram_gib bounds them.
         script_args=["--mem-fraction-static", "0.7"],
         marks=[
             # Text diffusion LM (not image/video), so component marker is core.
             pytest.mark.core,
             pytest.mark.gpu_1,
             pytest.mark.h100,
-            pytest.mark.profiled_vram_gib(56.0),
-            pytest.mark.requested_sglang_vram_gib(56.0),
+            # Peak measured on an idle A100 80 GB up to the first forward pass.
+            pytest.mark.profiled_vram_gib(56.5),
+            pytest.mark.requested_sglang_vram_gib(56.5),
             # 32-token H100 smoke runs ~135s; ~4.4x headroom for cold pulls.
             pytest.mark.timeout(600),
             pytest.mark.nightly,
@@ -1249,8 +1251,24 @@ def sglang_config_test(request):
 
 
 @pytest.fixture
-def sglang_config_with_dist_ports(sglang_config_test):
+def sglang_config_with_cuda_assignment(sglang_config_test):
+    """Keep single-GPU multimodal router tests on one device when run alone."""
+    config = sglang_config_test
+    if (
+        config.script_name == "agg_multimodal_router.sh"
+        and "CUDA_VISIBLE_DEVICES" not in os.environ
+        and "CUDA_VISIBLE_DEVICES" not in config.env
+    ):
+        return dataclasses.replace(
+            config, env={**config.env, "CUDA_VISIBLE_DEVICES": "0"}
+        )
+    return config
+
+
+@pytest.fixture
+def sglang_config_with_dist_ports(sglang_config_with_cuda_assignment):
     """Give each DP-attention process a disjoint SGLang port block."""
+    sglang_config_test = sglang_config_with_cuda_assignment
     if sglang_config_test.name != "disaggregated_dp_attention":
         yield sglang_config_test
         return

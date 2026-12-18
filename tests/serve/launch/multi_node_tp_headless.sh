@@ -27,11 +27,16 @@ if [[ -n "$KV_BYTES" ]]; then
     GPU_MEM_ARGS="--kv-cache-memory-bytes $KV_BYTES --gpu-memory-utilization 0.01"
 fi
 
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+source "$SCRIPT_DIR/../../../examples/common/gpu_utils.sh"
+GPU_0=$(assigned_gpu_id 0)
+GPU_1=$(assigned_gpu_id 1)
+
 echo "Starting Dynamo frontend..."
 python3 -m dynamo.frontend &
 
-echo "Starting ${WORKER_MODULE} head node (TP=2, nnodes=2, node-rank=0, GPU 0)..."
-CUDA_VISIBLE_DEVICES=0 python3 -m "${WORKER_MODULE}" \
+echo "Starting ${WORKER_MODULE} head node (TP=2, nnodes=2, node-rank=0, GPU $GPU_0)..."
+CUDA_VISIBLE_DEVICES="$GPU_0" python3 -m "${WORKER_MODULE}" \
   --model "${MODEL}" \
   --tensor-parallel-size 2 \
   --nnodes 2 \
@@ -41,8 +46,8 @@ CUDA_VISIBLE_DEVICES=0 python3 -m "${WORKER_MODULE}" \
   --enforce-eager \
   $GPU_MEM_ARGS &
 
-echo "Starting ${WORKER_MODULE} headless worker (TP=2, nnodes=2, node-rank=1, GPU 1)..."
-CUDA_VISIBLE_DEVICES=1 python3 -m "${WORKER_MODULE}" \
+echo "Starting ${WORKER_MODULE} headless worker (TP=2, nnodes=2, node-rank=1, GPU $GPU_1)..."
+CUDA_VISIBLE_DEVICES="$GPU_1" python3 -m "${WORKER_MODULE}" \
   --model "${MODEL}" \
   --tensor-parallel-size 2 \
   --nnodes 2 \

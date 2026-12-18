@@ -101,8 +101,8 @@ if [[ "$SINGLE_GPU" == "true" ]]; then
     DYN_ENCODE_WORKER_GPU=${DYN_ENCODE_WORKER_GPU:-0}
     DYN_WORKER_GPU=${DYN_WORKER_GPU:-0}
 else
-    DYN_ENCODE_WORKER_GPU=${DYN_ENCODE_WORKER_GPU:-0}
-    DYN_WORKER_GPU=${DYN_WORKER_GPU:-1}
+    DYN_ENCODE_WORKER_GPU=${DYN_ENCODE_WORKER_GPU:-$(assigned_gpu_id 0)}
+    DYN_WORKER_GPU=${DYN_WORKER_GPU:-$(assigned_gpu_id 1)}
 fi
 
 # Per-worker CUDA_VISIBLE_DEVICES pinning. In single-gpu mode, inherit from parent

@@ -89,6 +89,9 @@ export OTEL_EXPORT_ENABLED=1
 export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-http://localhost:4317}
 TRACE_ARGS=(--enable-trace --otlp-traces-endpoint localhost:4317)
 
+GPU_0=$(assigned_gpu_id 0)
+GPU_1=$(assigned_gpu_id 1)
+
 GPU_MEM_ARGS=$(build_sglang_gpu_mem_args)
 
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
@@ -148,18 +151,16 @@ WORKER_COMMON_ARGS=(
   --log-requests-level 1
 )
 
-# Worker 1 on GPU 0
 OTEL_SERVICE_NAME=dynamo-worker-1 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT_WORKER1:-8081} \
-CUDA_VISIBLE_DEVICES=0 python3 -m dynamo.sglang \
+CUDA_VISIBLE_DEVICES="${GPU_0}" python3 -m dynamo.sglang \
   "${WORKER_COMMON_ARGS[@]}" \
   "${KV_EVENTS_ARGS_1[@]}" \
   $GPU_MEM_ARGS \
   "${TRACE_ARGS[@]}" \
   "${EXTRA_ARGS[@]}" &
 
-# Worker 2 on GPU 1
 OTEL_SERVICE_NAME=dynamo-worker-2 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT_WORKER2:-8082} \
-CUDA_VISIBLE_DEVICES=1 python3 -m dynamo.sglang \
+CUDA_VISIBLE_DEVICES="${GPU_1}" python3 -m dynamo.sglang \
   "${WORKER_COMMON_ARGS[@]}" \
   "${KV_EVENTS_ARGS_2[@]}" \
   $GPU_MEM_ARGS \

@@ -49,6 +49,9 @@ MODEL2="$2"
 shift 2
 EXTRA_ARGS=("$@")
 
+GPU_ID_0=$(assigned_gpu_id 0)
+GPU_ID_1=$(assigned_gpu_id 1)
+
 GPU_MEM_ARGS=$(build_vllm_gpu_mem_args)
 
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
@@ -68,8 +71,8 @@ print_curl_footer <<CURL
     -d '{"model": "${MODEL1}", "input": "Hello, world!"}'
 
   # Per-worker metrics:
-  curl http://localhost:${SYSTEM_PORT1}/metrics  # worker on GPU 0 (${MODEL1})
-  curl http://localhost:${SYSTEM_PORT2}/metrics  # worker on GPU 1 (${MODEL2})
+  curl http://localhost:${SYSTEM_PORT1}/metrics  # worker on GPU ${GPU_ID_0} (${MODEL1})
+  curl http://localhost:${SYSTEM_PORT2}/metrics  # worker on GPU ${GPU_ID_1} (${MODEL2})
 CURL
 
 # Frontend — same routing layer as the single-worker case; the name-keyed
@@ -112,7 +115,7 @@ common_worker_args=(
 #
 # Endpoint format is ``namespace.component.endpoint`` (dots, not slashes).
 DYN_SYSTEM_ENABLED=true DYN_SYSTEM_PORT=${SYSTEM_PORT1} \
-CUDA_VISIBLE_DEVICES=0 python3 -m dynamo.vllm \
+CUDA_VISIBLE_DEVICES="$GPU_ID_0" python3 -m dynamo.vllm \
     --model "$MODEL1" \
     --endpoint embed-worker-1.vllm.generate \
     "${common_worker_args[@]}" \
@@ -120,7 +123,7 @@ CUDA_VISIBLE_DEVICES=0 python3 -m dynamo.vllm \
     "${EXTRA_ARGS[@]}" &
 
 DYN_SYSTEM_ENABLED=true DYN_SYSTEM_PORT=${SYSTEM_PORT2} \
-CUDA_VISIBLE_DEVICES=1 python3 -m dynamo.vllm \
+CUDA_VISIBLE_DEVICES="$GPU_ID_1" python3 -m dynamo.vllm \
     --model "$MODEL2" \
     --endpoint embed-worker-2.vllm.generate \
     "${common_worker_args[@]}" \

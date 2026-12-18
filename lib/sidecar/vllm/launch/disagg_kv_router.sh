@@ -42,10 +42,10 @@ while [[ $# -gt 0 ]]; do
             echo "  DYN_SYSTEM_PORT2                   Second decode sidecar port (default: 8082)"
             echo "  DYN_SYSTEM_PORT3                   First prefill sidecar port (default: 8083)"
             echo "  DYN_SYSTEM_PORT4                   Second prefill sidecar port (default: 8084)"
-            echo "  VLLM_DECODE1_GPU                   First decode GPU assignment (default: 0)"
-            echo "  VLLM_DECODE2_GPU                   Second decode GPU assignment (default: 1)"
-            echo "  VLLM_PREFILL1_GPU                  First prefill GPU assignment (default: 2)"
-            echo "  VLLM_PREFILL2_GPU                  Second prefill GPU assignment (default: 3)"
+            echo "  VLLM_DECODE1_GPU                   First decode GPU assignment (default: assigned entry 1; standalone: 0)"
+            echo "  VLLM_DECODE2_GPU                   Second decode GPU assignment (default: assigned entry 2; standalone: 1)"
+            echo "  VLLM_PREFILL1_GPU                  First prefill GPU assignment (default: assigned entry 3; standalone: 2)"
+            echo "  VLLM_PREFILL2_GPU                  Second prefill GPU assignment (default: assigned entry 4; standalone: 3)"
             echo "  VLLM_DECODE1_HTTP_PORT             First decode HTTP port (default: 8100)"
             echo "  VLLM_DECODE1_GRPC_PORT             First decode gRPC port (default: 30001)"
             echo "  VLLM_DECODE1_NIXL_SIDE_CHANNEL_PORT First decode NIXL port (default: 20096)"
@@ -82,10 +82,18 @@ trap dynamo_exit_trap EXIT
 export PYTHONHASHSEED=0
 
 VLLM_HOST="127.0.0.1"
-VLLM_DECODE1_GPU="${VLLM_DECODE1_GPU:-0}"
-VLLM_DECODE2_GPU="${VLLM_DECODE2_GPU:-1}"
-VLLM_PREFILL1_GPU="${VLLM_PREFILL1_GPU:-2}"
-VLLM_PREFILL2_GPU="${VLLM_PREFILL2_GPU:-3}"
+if [[ -z "${VLLM_DECODE1_GPU:-}" ]]; then
+    VLLM_DECODE1_GPU=$(assigned_gpu_id 0)
+fi
+if [[ -z "${VLLM_DECODE2_GPU:-}" ]]; then
+    VLLM_DECODE2_GPU=$(assigned_gpu_id 1)
+fi
+if [[ -z "${VLLM_PREFILL1_GPU:-}" ]]; then
+    VLLM_PREFILL1_GPU=$(assigned_gpu_id 2)
+fi
+if [[ -z "${VLLM_PREFILL2_GPU:-}" ]]; then
+    VLLM_PREFILL2_GPU=$(assigned_gpu_id 3)
+fi
 # Managed ports are indexed like DYN_SYSTEM_PORT{N}: workers 1-2 are decode, 3-4 are prefill.
 dyn_worker_ports VLLM_DECODE1 1 HTTP=8100 GRPC=30001 NIXL_SIDE_CHANNEL=20096
 dyn_worker_ports VLLM_DECODE2 2 HTTP=8110 GRPC=30011 NIXL_SIDE_CHANNEL=20097

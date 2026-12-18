@@ -35,8 +35,8 @@ while [[ $# -gt 0 ]]; do
             echo "Environment overrides:"
             echo "  DYNAMO_SIDECAR_BIN      Require this absolute native binary path (no fallback)"
             echo "  MODEL                       Model to serve (default: Qwen/Qwen3-0.6B)"
-            echo "  VLLM_WORKER1_GPU            First GPU assignment (default: 0)"
-            echo "  VLLM_WORKER2_GPU            Second GPU assignment (default: 1)"
+            echo "  VLLM_WORKER1_GPU            First GPU assignment (default: assigned entry 1; standalone: 0)"
+            echo "  VLLM_WORKER2_GPU            Second GPU assignment (default: assigned entry 2; standalone: 1)"
             echo "  DYN_HTTP_PORT               Dynamo frontend port (default: 8000)"
             echo "  DYN_SYSTEM_PORT             First sidecar system port fallback (default: 8081)"
             echo "  DYN_SYSTEM_PORT1            First sidecar system port override (default: DYN_SYSTEM_PORT)"
@@ -69,8 +69,12 @@ trap dynamo_exit_trap EXIT
 export PYTHONHASHSEED=0
 
 VLLM_HOST="127.0.0.1"
-VLLM_WORKER1_GPU="${VLLM_WORKER1_GPU:-0}"
-VLLM_WORKER2_GPU="${VLLM_WORKER2_GPU:-1}"
+if [[ -z "${VLLM_WORKER1_GPU:-}" ]]; then
+    VLLM_WORKER1_GPU=$(assigned_gpu_id 0)
+fi
+if [[ -z "${VLLM_WORKER2_GPU:-}" ]]; then
+    VLLM_WORKER2_GPU=$(assigned_gpu_id 1)
+fi
 VLLM_WORKER1_HTTP_PORT=$(dyn_port DYN_ENGINE_HTTP_PORT 1 "${VLLM_WORKER1_HTTP_PORT:-8100}")
 VLLM_WORKER1_GRPC_PORT=$(dyn_port DYN_ENGINE_GRPC_PORT 1 "${VLLM_WORKER1_GRPC_PORT:-30001}")
 VLLM_WORKER1_KV_EVENT_PORT=$(dyn_port DYN_VLLM_KV_EVENT_PORT 1 "${VLLM_WORKER1_KV_EVENT_PORT:-20080}")

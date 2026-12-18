@@ -175,6 +175,15 @@ COMMON_ENV=(
     "ETCD_ENDPOINTS=${ETCD_ENDPOINTS}"
 )
 
+WORKER_GPU_IDS=()
+for i in $(seq 1 "${NUM_WORKERS}"); do
+    if [[ "${SINGLE_GPU}" == "true" ]]; then
+        WORKER_GPU_IDS[i - 1]=$(inherited_gpu_id)
+    else
+        WORKER_GPU_IDS[i - 1]=$(assigned_gpu_id "$((i - 1))")
+    fi
+done
+
 # Phase 1: launch all workers in parallel.
 # Under SINGLE_GPU=true, requires the KV-bytes cap (CI sets it via the
 # requested_vllm_kv_cache_bytes marker) — otherwise vLLM's 0.9 default races.
@@ -182,11 +191,7 @@ for i in $(seq 1 "${NUM_WORKERS}"); do
     WORKER_PORT=$(dyn_port DYN_SYSTEM_PORT "$i" $((VLLM_SYSTEM_PORT_BASE + (i - 1) * 2)))
     KV_EVENTS_PORT=$(dyn_port DYN_VLLM_KV_EVENT_PORT "$i" $((KV_EVENTS_PORT_BASE + i - 1)))
 
-    if [[ "${SINGLE_GPU}" == "true" ]]; then
-        GPU_ID=$(inherited_gpu_id)
-    else
-        GPU_ID=$((i - 1))
-    fi
+    GPU_ID="${WORKER_GPU_IDS[i - 1]}"
 
     echo
     echo "=== Starting vLLM backend worker $i (GPU ${GPU_ID}, port ${WORKER_PORT}, kv_events ${KV_EVENTS_PORT}) ==="

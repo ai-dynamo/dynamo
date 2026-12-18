@@ -68,6 +68,27 @@ def test_lanes_take_their_gpus_from_the_allocation(monkeypatch, allocation, pair
         campaign.lane_gpus(2)
 
 
+@pytest.mark.parametrize(
+    ("allocation", "visible", "rejected_lane"),
+    [
+        ("0,,2", [0], 0),
+        ("0,1,,2,3", [0, 1], 1),
+        (",2", [], 0),
+        ("0,-1,2", [0], 0),
+        ("-1,2", [], 0),
+    ],
+)
+def test_lanes_reject_gpus_beyond_the_visible_prefix(
+    monkeypatch, allocation, visible, rejected_lane
+):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", allocation)
+    assert campaign.allocated_gpus() == visible
+    if rejected_lane:
+        assert campaign.lane_gpus(0) == [0, 1]
+    with pytest.raises(RuntimeError, match=f"the allocation lists {len(visible)}"):
+        campaign.lane_gpus(rejected_lane)
+
+
 def model_snapshot(directory, listed=("knowline_server.py", "temperatures.json")):
     for name in ("knowline_server.py", "temperatures.json"):
         (directory / name).write_text(name)

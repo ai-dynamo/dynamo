@@ -140,6 +140,19 @@ fi
 GPUS_PER_WORKER=$((TENSOR_PARALLEL_SIZE * DATA_PARALLEL_SIZE))
 TOTAL_GPUS_NEEDED=$((NUM_WORKERS * GPUS_PER_WORKER))
 LAST_GPU=$((BASE_GPU_OFFSET + TOTAL_GPUS_NEEDED - 1))
+WORKER_GPU_DEVICES=()
+if [ "$USE_MOCKERS" != true ]; then
+    source "$DYNAMO_HOME/examples/common/gpu_utils.sh" || exit 1
+    for ((i = 0; i < NUM_WORKERS; i++)); do
+        GPU_DEVICES=""
+        for ((slot = 0; slot < GPUS_PER_WORKER; slot++)); do
+            GPU_INDEX=$((BASE_GPU_OFFSET + i * GPUS_PER_WORKER + slot))
+            GPU_DEVICE=$(assigned_gpu_id "$GPU_INDEX") || exit 1
+            GPU_DEVICES="${GPU_DEVICES:+$GPU_DEVICES,}$GPU_DEVICE"
+        done
+        WORKER_GPU_DEVICES+=("$GPU_DEVICES")
+    done
+fi
 echo "Configuration:"
 if [ "$USE_MOCKERS" = true ]; then
     ENGINE_TYPE="Mocker"
@@ -156,7 +169,7 @@ echo "  Tensor Parallel Size: $TENSOR_PARALLEL_SIZE"
 echo "  Data Parallel Size: $DATA_PARALLEL_SIZE"
 echo "  GPUs per worker: $GPUS_PER_WORKER"
 echo "  Total GPUs needed: $TOTAL_GPUS_NEEDED"
-echo "  GPU Range: $BASE_GPU_OFFSET-$LAST_GPU"
+echo "  GPU Slot Range: $BASE_GPU_OFFSET-$LAST_GPU"
 echo "  Engine args: ${EXTRA_ARGS[*]}"
 echo ""
 
@@ -212,24 +225,7 @@ else
             MODE_CAPITALIZED=$(echo "$MODE" | sed 's/\(.\)/\U\1/')
             echo "[$MODE_CAPITALIZED Worker-$i] Starting..."
 
-            # Calculate GPU indices for this worker (with base offset)
-            # Each worker needs TP * DP GPUs
-            START_GPU=$(( BASE_GPU_OFFSET + (i - 1) * GPUS_PER_WORKER ))
-            END_GPU=$(( START_GPU + GPUS_PER_WORKER - 1 ))
-
-            # Build CUDA_VISIBLE_DEVICES string for all GPUs (TP * DP)
-            if [ "$GPUS_PER_WORKER" -eq 1 ]; then
-                GPU_DEVICES="$START_GPU"
-            else
-                GPU_DEVICES=""
-                for gpu in $(seq $START_GPU $END_GPU); do
-                    if [ -n "$GPU_DEVICES" ]; then
-                        GPU_DEVICES="${GPU_DEVICES},$gpu"
-                    else
-                        GPU_DEVICES="$gpu"
-                    fi
-                done
-            fi
+            GPU_DEVICES="${WORKER_GPU_DEVICES[i - 1]}"
 
             if [ "$USE_TRTLLM" = true ]; then
                 echo "[$MODE_CAPITALIZED Worker-$i] Using GPUs: $GPU_DEVICES"
@@ -242,7 +238,7 @@ else
                 fi
                 TRTLLM_ARGS+=("${EXTRA_ARGS[@]}")
 
-                exec env CUDA_VISIBLE_DEVICES=$GPU_DEVICES trtllm-llmapi-launch python3 -m dynamo.trtllm \
+                exec env CUDA_VISIBLE_DEVICES="$GPU_DEVICES" trtllm-llmapi-launch python3 -m dynamo.trtllm \
                     "${TRTLLM_ARGS[@]}"
             else
                 echo "[$MODE_CAPITALIZED Worker-$i] Using GPUs: $GPU_DEVICES"
@@ -261,7 +257,7 @@ else
                 VLLM_ARGS+=("${EXTRA_ARGS[@]}")
 
                 VLLM_ARGS+=("--kv-events-config" "{\"publisher\":\"zmq\",\"topic\":\"kv-events\",\"endpoint\":\"tcp://*:$((20080 + i))\",\"enable_kv_cache_events\":true}")
-                exec env PYTHONHASHSEED=0 CUDA_VISIBLE_DEVICES=$GPU_DEVICES VLLM_NIXL_SIDE_CHANNEL_PORT=$((20096 + i)) python3 -m dynamo.vllm \
+                exec env PYTHONHASHSEED=0 CUDA_VISIBLE_DEVICES="$GPU_DEVICES" VLLM_NIXL_SIDE_CHANNEL_PORT=$((20096 + i)) python3 -m dynamo.vllm \
                     "${VLLM_ARGS[@]}"
             fi
         } &
