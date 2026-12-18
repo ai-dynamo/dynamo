@@ -426,16 +426,20 @@ async def _fetch_embeddings(
         # ── 3. Update cache (no-op when cache is None) ──────────────
 
         for (idx, _item, key), group in zip(to_fetch, groups, strict=True):
-            if cache is not None and key is not None:
-                assert group.loaded_embedding is not None
+            results[idx] = group
+            if cache is None or key is None:
+                continue
+            embedding = group.loaded_embedding
+            assert embedding is not None
+            # Evict before allocating storage for the cache-owned copy.
+            if cache.make_room_for(key, embedding.nbytes).admitted:
                 cache.set(
                     key,
                     CachedEmbedding(
-                        tensor=group.loaded_embedding.clone(),
+                        tensor=embedding.clone(memory_format=torch.contiguous_format),
                         image_grid_thw=group.image_grid_thw,
                     ),
                 )
-            results[idx] = group
 
     return [r for r in results if r is not None], pending
 
