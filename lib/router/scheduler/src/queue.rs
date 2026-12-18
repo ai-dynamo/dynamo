@@ -4073,8 +4073,6 @@ mod tests {
         assert_eq!(prepared_queue.prepared_selections(), 3);
     }
 
-    /// Picks the candidate with the most device-cached blocks and records every candidate it
-    /// was offered.
     struct HighestOverlapRecordingCandidates(Arc<StdMutex<Vec<WorkerWithDpRank>>>);
 
     impl dynamo_worker_selection::WorkerPicker for HighestOverlapRecordingCandidates {
