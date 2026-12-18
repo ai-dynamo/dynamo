@@ -1229,7 +1229,7 @@ class TestCreateParsers:  # FRONTEND.2 — tool/reasoning parser dispatch
 
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
-        tool_calls: dict[int, dict[str, str]] = {}
+        tool_calls: dict[int, dict[str, list[str]]] = {}
         finish_reason = None
 
         for start in range(0, len(token_ids), step):
@@ -1247,12 +1247,12 @@ class TestCreateParsers:  # FRONTEND.2 — tool/reasoning parser dispatch
                 reasoning_parts.append(delta["reasoning_content"])
             for tc in delta.get("tool_calls") or []:
                 idx = tc["index"]
-                entry = tool_calls.setdefault(idx, {"name": "", "arguments": ""})
+                entry = tool_calls.setdefault(idx, {"name": [], "arguments": []})
                 fn = tc.get("function", {})
                 if fn.get("name"):
-                    entry["name"] += fn["name"]
+                    entry["name"].append(fn["name"])
                 if fn.get("arguments"):
-                    entry["arguments"] += fn["arguments"]
+                    entry["arguments"].append(fn["arguments"])
             if choice.get("finish_reason") is not None:
                 finish_reason = choice["finish_reason"]
 
@@ -1263,8 +1263,8 @@ class TestCreateParsers:  # FRONTEND.2 — tool/reasoning parser dispatch
         assert "<atem:function_calls>" not in content
         assert "<|start|>" not in content
         assert len(tool_calls) == 1
-        assert tool_calls[0]["name"] == "get_weather"
-        assert json.loads(tool_calls[0]["arguments"]) == {"city": "Paris"}
+        assert "".join(tool_calls[0]["name"]) == "get_weather"
+        assert json.loads("".join(tool_calls[0]["arguments"])) == {"city": "Paris"}
 
     @pytest.mark.parametrize("tool_choice", ["auto", "none"])
     def test_muse_plain_answer_has_no_channel_framing(self, tool_choice):
