@@ -925,11 +925,7 @@ fn select_with_policy<C: WorkerConfigLike>(
     // order, and the policy recounts the best eligible cached prefix from the rows it adopts.
     let prepared = prepared.map(|mut rows| {
         if source.eligibility.skips_full_workers() {
-            let eligibility = &source.eligibility;
-            rows.retain(|row| {
-                !(eligibility.is_worker_full(row.worker.worker_id, u32::from(row.dp_size))
-                    || eligibility.is_rank_full(row.worker))
-            });
+            rows.retain(|row| !source.eligibility.is_rank_full(row.worker));
         }
         rows
     });

@@ -4043,7 +4043,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepared_rows_drop_only_workers_whose_every_rank_is_full() {
+    async fn prepared_rows_drop_full_workers() {
         let prepared_queue = make_prepared_queue_with(2, 2, false, Box::new(LeastLoaded));
         let queue = &prepared_queue.queue;
         *prepared_queue.reject.lock().unwrap() = half_budget_reject();

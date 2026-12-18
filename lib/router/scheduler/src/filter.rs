@@ -74,7 +74,8 @@ impl<'a> RoutingEligibility<'a> {
 
     /// Skip workers whose every rank the request's load projection found past the host's
     /// reject thresholds, exactly like one in the host's overloaded set. The projection pass
-    /// counts full ranks per worker; selection only consults the count.
+    /// counts full ranks per worker. Fresh selection consults the count; prepared rows skip
+    /// each full rank.
     #[inline]
     pub(crate) fn with_full_worker_ranks(mut self, full_ranks: &'a FullRankCounts) -> Self {
         if !full_ranks.is_empty() {
@@ -380,8 +381,8 @@ impl<'a> RoutingEligibility<'a> {
         let ranks = config.data_parallel_start_rank()
             ..config.data_parallel_start_rank() + config.data_parallel_size();
         // A target that names a full rank stops restricting selection, even while another rank
-        // keeps the worker below the reject thresholds. Selection itself still skips only full
-        // workers (see the TODO on `is_worker_full`).
+        // keeps the worker below the reject thresholds. Fresh selection itself still skips only
+        // full workers (see the TODO on `is_worker_full`).
         target.dp_rank.map_or(!ranks.is_empty(), |rank| {
             ranks.contains(&rank)
                 && !self.reject.is_some_and(|check| {

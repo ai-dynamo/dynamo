@@ -9,7 +9,7 @@
 use std::collections::hash_map::Entry;
 use std::ops::Range;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use dynamo_router_protocol::worker::{WorkerCapacity, WorkerId, WorkerWithDpRank};
 
@@ -170,10 +170,9 @@ impl BusyRanksExt for BusyThresholds {
 pub struct FullRankCounts {
     limits: BusyThresholds,
     full_ranks: FxHashMap<WorkerId, u32>,
-    /// The ranks counted in `full_ranks`, so a check can name one rank. A `Vec`, not a set: the
-    /// projection pass adds every full rank, and a lookup scans it only for a worker that
-    /// `full_ranks` counts.
-    full_rank_ids: Vec<WorkerWithDpRank>,
+    /// The ranks counted in `full_ranks`, so a check can name one rank. A set: selection looks
+    /// up each prepared row's rank in it.
+    full_rank_ids: FxHashSet<WorkerWithDpRank>,
 }
 
 impl FullRankCounts {
@@ -200,7 +199,7 @@ impl FullRankCounts {
     ) {
         if !self.limits.has_room(projection, capacity) {
             *self.full_ranks.entry(worker.worker_id).or_insert(0) += 1;
-            self.full_rank_ids.push(worker);
+            self.full_rank_ids.insert(worker);
         }
     }
 
@@ -217,11 +216,9 @@ impl FullRankCounts {
         let is_full = !self.limits.has_room(after, capacity);
         if is_full && !was_full {
             *self.full_ranks.entry(worker.worker_id).or_insert(0) += 1;
-            self.full_rank_ids.push(worker);
+            self.full_rank_ids.insert(worker);
         } else if was_full && !is_full {
-            if let Some(index) = self.full_rank_ids.iter().position(|&full| full == worker) {
-                self.full_rank_ids.swap_remove(index);
-            }
+            self.full_rank_ids.remove(&worker);
             if let Entry::Occupied(mut full) = self.full_ranks.entry(worker.worker_id) {
                 *full.get_mut() -= 1;
                 if *full.get() == 0 {
@@ -246,7 +243,7 @@ impl FullRankCounts {
     /// Whether `worker`'s rank was counted full in this pass.
     #[inline]
     pub fn rank_counted_full(&self, worker: WorkerWithDpRank) -> bool {
-        self.full_ranks.contains_key(&worker.worker_id) && self.full_rank_ids.contains(&worker)
+        self.full_rank_ids.contains(&worker)
     }
 }
 
