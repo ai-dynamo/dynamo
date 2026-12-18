@@ -776,6 +776,13 @@ pub(crate) fn is_weight_file(path: &Path) -> bool {
     )
 }
 
+/// Partial downloads (`*.incomplete`, e.g. `model-00004-of-00048.safetensors.incomplete`
+/// left behind by a retried HF download). They are not model metadata and can be
+/// as large as a weight shard. Callers: same as `is_weight_file`.
+pub(crate) fn is_partial_download(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some("incomplete")
+}
+
 /// Parent directory of a `file://` URI when it resolves to a real local
 /// directory. Returns `None` for any other scheme or unreachable path.
 fn file_uri_parent(uri: &str) -> Option<PathBuf> {
@@ -816,7 +823,7 @@ fn harvest_siblings(
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_file() || is_weight_file(&path) {
+        if !path.is_file() || is_weight_file(&path) || is_partial_download(&path) {
             continue;
         }
         let name = match path.file_name().and_then(|n| n.to_str()) {
@@ -3815,6 +3822,22 @@ mod tests {
         for weight in ["model.safetensors", "pytorch_model.bin", "model.gguf"] {
             assert!(!slug.path().join(weight).exists());
         }
+        Ok(())
+    }
+
+    /// Partial downloads (`*.incomplete`) are not metadata and stay out.
+    #[test]
+    fn harvest_skips_partial_downloads() -> anyhow::Result<()> {
+        let snap = tempfile::tempdir()?;
+        let slug = tempfile::tempdir()?;
+        for name in [
+            "model-00004-of-00048.safetensors.incomplete",
+            "tokenizer.json.incomplete",
+        ] {
+            std::fs::write(snap.path().join(name), b"PARTIAL")?;
+        }
+        super::harvest_siblings(snap.path(), slug.path(), &Default::default())?;
+        assert_eq!(std::fs::read_dir(slug.path())?.count(), 0);
         Ok(())
     }
 
