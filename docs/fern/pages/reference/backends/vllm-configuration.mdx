@@ -257,6 +257,20 @@ These flags control which role this worker plays in a disaggregated deployment. 
   Environment variable: `DYN_ENABLE_RL`
 </ParamField>
 
+<ParamField path="--cuda-graph-archive" type="string" default="null">
+  Experimental. Read CUDA graphs from a trusted directory. Requires a vLLM build with native CUDA graph persistence and a compatible Foundry integration. On a cache miss an ordinary worker captures normally. With `--gms-shadow-mode`, the first read-only shadow captures into the directory. Set `--num-gpu-blocks-override` to the same fixed block count on each failover engine.
+
+  Use a local, single-node generation engine with CUDA graphs enabled. Data or pipeline parallelism, dual batch overlap, KV transfer, sleep mode, speculative decoding, and LoRA are unsupported. The archive manages the vLLM persistence settings. Leave `--cuda-graph-persistence` and its config unset.
+
+  The Operator sets `DYN_VLLM_CUDA_GRAPH_ARCHIVE` from [experimental.cudaGraphArchive](../kubernetes-api/dynamo-graph-deployment.mdx#cuda-graph-archives).
+</ParamField>
+
+<ParamField path="--cuda-graph-archive-save" type="boolean" default="false">
+  Write a complete archive for the current configuration and exit before serving. A repeat run with a matching archive exits without starting an engine. Requires a writable `--cuda-graph-archive` directory. Use only on an ordinary capture Job. GMS shadows save automatically.
+
+  The Operator sets `DYN_VLLM_CUDA_GRAPH_ARCHIVE_SAVE` for capture Jobs.
+</ParamField>
+
 <ParamField path="--gms-shadow-mode" type="boolean" default="false">
   Enable GMS (GPU Memory Service) shadow/standby mode. Shadow engines skip KV cache allocation at startup, automatically pause after initialization, and resume on demand when the active engine dies. Requires `--load-format=gms`.
 

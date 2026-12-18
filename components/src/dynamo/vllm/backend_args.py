@@ -359,6 +359,29 @@ class DynamoVllmArgGroup(ArgGroup):
             "manifests. The vLLM ModelExpress plugin reads its own configuration.",
         )
 
+        add_argument(
+            g,
+            flag_name="--cuda-graph-archive",
+            env_var="DYN_VLLM_CUDA_GRAPH_ARCHIVE",
+            default=None,
+            help=(
+                "Directory of CUDA graph archives, one per GPU model, driver, "
+                "software and engine configuration. The engine restores its CUDA "
+                "graphs from the archive written for it, and captures them "
+                "normally when there is none. Needs Foundry in the image."
+            ),
+        )
+        add_negatable_bool_argument(
+            g,
+            flag_name="--cuda-graph-archive-save",
+            env_var="DYN_VLLM_CUDA_GRAPH_ARCHIVE_SAVE",
+            default=False,
+            help=(
+                "Write this engine's CUDA graph archive into --cuda-graph-archive, "
+                "unless it is already there, then exit without serving."
+            ),
+        )
+
         # GMS (GPU Memory Service) shadow mode
         add_negatable_bool_argument(
             g,
@@ -682,6 +705,9 @@ class DynamoVllmConfig(ConfigBase):
 
     # ModelExpress P2P
     model_express_url: Optional[str] = None
+
+    cuda_graph_archive: Optional[str] = None
+    cuda_graph_archive_save: bool = False
 
     # GMS shadow mode
     gms_shadow_mode: bool = False
