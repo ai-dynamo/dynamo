@@ -15,7 +15,7 @@ These flags configure the in-process worker. A sidecar worker runs a stock SGLan
 
 ## How the config is loaded
 
-Each field is both a CLI flag and an environment variable. The CLI flag takes precedence; the environment variable is the fallback. Boolean fields are negatable — `--enable-multimodal` sets it on, `--no-enable-multimodal` sets it off.
+Each field is both a CLI flag and an environment variable. The CLI flag takes precedence; the environment variable is the fallback. The exception is `--engine-route`: its values are added after the descriptors in `DYN_SGLANG_ENGINE_ROUTES` rather than replacing them. Boolean fields are negatable — `--enable-multimodal` sets it on, `--no-enable-multimodal` sets it off.
 
 <Card>
 <Tabs>
