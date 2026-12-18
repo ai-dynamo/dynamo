@@ -444,6 +444,131 @@ async def test_video_requests_reuse_cached_embeddings(
         assert group["num_mm_tokens"] == 6
 
 
+async def _run_scoped_video_requests(
+    cache_handler: MultimodalEncodeWorkerHandler,
+    monkeypatch,
+    scopes: list[str | None],
+    video_url: str = "https://example.com/clip.mp4",
+) -> tuple[AsyncMock, list[torch.Tensor]]:
+    """Run sequential video generate() requests with distinct per-encode embeddings."""
+    cache_handler._session_scoped_cache = True
+    video_token_id = cache_handler.video_token_id
+    fetch = AsyncMock(return_value=b"video-bytes")
+    monkeypatch.setattr(f"{_HANDLER_MOD}.fetch_bytes", fetch)
+
+    encode_call = 0
+
+    async def _encode_distinct(_items, _modality):
+        nonlocal encode_call
+        encode_call += 1
+        return (
+            torch.tensor([[2, 3, 4]]),
+            torch.full((6, 4), float(encode_call), dtype=torch.float32),
+            {
+                "second_per_grid_ts": [0.5],
+                "video_timestamps": [[0.25, 0.75]],
+            },
+        )
+
+    cache_handler.encoder.encode_mock.side_effect = _encode_distinct
+
+    sent_embeddings: list[torch.Tensor] = []
+
+    class _RecordingEmbeddingSender:
+        async def send_embeddings(self, embeddings):
+            sent_embeddings.append(embeddings.clone())
+            done = asyncio.get_running_loop().create_future()
+            done.set_result(None)
+            return (
+                TransferRequest(
+                    embeddings_shape=list(embeddings.shape),
+                    embedding_dtype_str=str(embeddings.dtype),
+                    serialized_request={"kind": "mock-transfer"},
+                ),
+                done,
+            )
+
+    class _DummyPdWorkerClient:
+        async def round_robin(self, _request_json, context=None):
+            async def _responses():
+                yield json.dumps({"token_ids": [7], "finished": True, "text": ""})
+
+            return _responses()
+
+    cache_handler.embedding_sender = _RecordingEmbeddingSender()
+    cache_handler.pd_worker_client = _DummyPdWorkerClient()
+
+    for scope in scopes:
+        raw_request: dict[str, object] = {
+            "token_ids": [101, video_token_id, 102],
+            "stop_conditions": {"max_tokens": 8},
+            "sampling_options": {"temperature": 0.0},
+            "multi_modal_data": {"video_url": [{"Url": video_url}]},
+        }
+        if scope is not None:
+            raw_request["image_cache_scope"] = scope
+        outputs = [
+            item async for item in cache_handler.generate(raw_request, context=None)
+        ]
+        assert outputs == [{"token_ids": [7]}]
+
+    return fetch, sent_embeddings
+
+
+@pytest.mark.asyncio
+async def test_session_scope_partitions_video_embedding_cache(
+    cache_handler: MultimodalEncodeWorkerHandler,
+    monkeypatch,
+) -> None:
+    """The same video URL in separate sessions must not share cached embeddings."""
+    video_url = "https://example.com/clip.mp4"
+    fetch, sent = await _run_scoped_video_requests(
+        cache_handler, monkeypatch, ["session-a", "session-b"], video_url=video_url
+    )
+
+    assert fetch.await_count == 2
+    assert cache_handler.encoder.encode_mock.await_count == 2
+    assert torch.equal(sent[0], torch.full((6, 4), 1.0))
+    assert torch.equal(sent[1], torch.full((6, 4), 2.0))
+    unscoped_key = cache_handler._media_cache_key(
+        video_url, Modality.VIDEO, cache_handler.encoder
+    )
+    assert cache_handler._embedding_cache.get(unscoped_key) is None
+
+
+@pytest.mark.asyncio
+async def test_session_scoped_video_embedding_cache_reuses_same_scope(
+    cache_handler: MultimodalEncodeWorkerHandler,
+    monkeypatch,
+) -> None:
+    """Repeated video requests within one session still hit the embedding cache."""
+    fetch, sent = await _run_scoped_video_requests(
+        cache_handler, monkeypatch, ["session-a", " session-a "]
+    )
+
+    assert fetch.await_count == 1
+    assert cache_handler.encoder.encode_mock.await_count == 1
+    assert torch.equal(sent[0], torch.full((6, 4), 1.0))
+    assert torch.equal(sent[1], torch.full((6, 4), 1.0))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scopes", [[None, None], ["   ", "   "]])
+async def test_session_scoped_video_embedding_cache_bypasses_without_scope(
+    cache_handler: MultimodalEncodeWorkerHandler,
+    monkeypatch,
+    scopes: list[str | None],
+) -> None:
+    """Missing or blank scope must bypass video embedding cache lookups and inserts."""
+    fetch, sent = await _run_scoped_video_requests(cache_handler, monkeypatch, scopes)
+
+    assert fetch.await_count == 2
+    assert cache_handler.encoder.encode_mock.await_count == 2
+    assert torch.equal(sent[0], torch.full((6, 4), 1.0))
+    assert torch.equal(sent[1], torch.full((6, 4), 2.0))
+    assert cache_handler._embedding_cache.stats["entries"] == 0
+
+
 @pytest.mark.asyncio
 async def test_video_request_skips_cache_key_when_cache_is_disabled(
     cache_handler: MultimodalEncodeWorkerHandler,
