@@ -74,7 +74,8 @@ type OperatorConfiguration struct {
 	// +required
 	Discovery DiscoveryConfiguration `json:"discovery"`
 
-	// MultiCluster configures exporting Global Router pools to other clusters.
+	// MultiCluster holds the deprecated setting that exported Global Router pools to
+	// other clusters.
 	// +optional
 	MultiCluster MultiClusterConfiguration `json:"multiCluster,omitempty"`
 
@@ -516,30 +517,29 @@ type DiscoveryConfiguration struct {
 	Backend DiscoveryBackend `json:"backend"`
 }
 
-// MultiClusterConfiguration configures how the operator exports Global Router
-// pools through the Kubernetes Multi-Cluster Services (MCS) API, for the Global
-// Discovery Service's Kubernetes stores. The operator exports a pool only when
-// MCSImplementation is set and a DynamoPoolRelay with its DGD's name exists.
+// MultiClusterConfiguration holds the deprecated setting that exported Global
+// Router pools before DynamoPoolRelay's spec.export, which now says whether a pool
+// is exported through the Kubernetes Multi-Cluster Services (MCS) API.
 type MultiClusterConfiguration struct {
-	// MCSImplementation is the MCS implementation that imports the exports. Empty,
-	// the default, exports nothing: Global Router pools are then discovered without
-	// Kubernetes. Clearing it leaves earlier exports in place until their
-	// DynamoPoolRelays are deleted.
+	// MCSImplementation, set to either value, exports each DynamoPoolRelay that leaves
+	// spec.export unset, and makes the operator refuse to start in a cluster that serves no
+	// multicluster.x-k8s.io ServiceExport API. Clearing it withdraws those relays' exports.
+	//
+	// Deprecated: set spec.export to ServiceExport on each DynamoPoolRelay instead.
 	// +optional
 	MCSImplementation MCSImplementation `json:"mcsImplementation,omitempty"`
 }
 
-// MCSImplementation identifies an implementation of the Multi-Cluster Services API.
+// MCSImplementation is a value of the deprecated setting
+// multiCluster.mcsImplementation. Both values that it takes do the same.
 type MCSImplementation string
 
 const (
-	// MCSImplementationNone exports nothing.
+	// MCSImplementationNone leaves the setting unset.
 	MCSImplementationNone MCSImplementation = ""
-	// MCSImplementationStandard is an implementation of the SIG Multicluster API that
-	// imports Services into ServiceImports and EndpointSlices with the standard labels.
+	// MCSImplementationStandard is the value that named a standard MCS implementation.
 	MCSImplementationStandard MCSImplementation = "mcs"
-	// MCSImplementationKarmada is Karmada, which reads the same ServiceExport in
-	// member clusters but names imported EndpointSlices after the source cluster.
+	// MCSImplementationKarmada is the value that named Karmada.
 	MCSImplementationKarmada MCSImplementation = "karmada"
 )
 

@@ -46,7 +46,26 @@ type DynamoPoolRelaySpec struct {
 	// names that the "Deploy the Pool Relay" guide lists.
 	// +optional
 	GlobalDiscovery *DynamoPoolRelayGlobalDiscovery `json:"globalDiscovery,omitempty"`
+
+	// Export says how the pool's PoolRelay and frontend Services reach the other clusters
+	// of the ClusterSet. ServiceExport exports each with a multicluster.x-k8s.io ServiceExport,
+	// which the cluster's Multi-Cluster Services (MCS) implementation imports into the others.
+	// None exports nothing and withdraws the exports that the relay controls. Unset, the pool
+	// is exported only while the deprecated operator setting multiCluster.mcsImplementation is set.
+	// +optional
+	Export DynamoPoolRelayExport `json:"export,omitempty"`
 }
+
+// DynamoPoolRelayExport says how a pool is exported to the other clusters of its ClusterSet.
+// +kubebuilder:validation:Enum=None;ServiceExport
+type DynamoPoolRelayExport string
+
+const (
+	// DynamoPoolRelayExportNone exports nothing.
+	DynamoPoolRelayExportNone DynamoPoolRelayExport = "None"
+	// DynamoPoolRelayExportServiceExport exports the pool with multicluster.x-k8s.io ServiceExports.
+	DynamoPoolRelayExportServiceExport DynamoPoolRelayExport = "ServiceExport"
+)
 
 // DynamoPoolRelayGlobalDiscovery says which Global Discovery Service the pool
 // connects to, and where Global Routers send its requests.
@@ -102,14 +121,11 @@ type DynamoPoolRelayStatus struct {
 	// AvailableReplicas is the number of Relay Pods the Deployment reports available.
 	// +optional
 	AvailableReplicas int32 `json:"availableReplicas,omitempty"`
-	// Conditions includes Ready for listener availability, not model or KV readiness.
-	// Its reason is ListenerAvailable, DeploymentProgressing, DGDNotFound,
-	// DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,
-	// InvalidConfiguration, ReconcileFailed, or ResourceOwnershipConflict.
-	// With multi-cluster export configured, Conditions also includes Exported: True
-	// with reason Exported once the pool's Services are exported, or False with
-	// reason Withdrawn, ServiceNotOwned, InvalidServiceName, ServiceNameTooLong,
-	// NoFrontend, ClusterIDMismatch, or ExportFailed.
+	// Conditions includes Ready for listener availability, not model or KV readiness, with reason ListenerAvailable,
+	// DeploymentProgressing, DGDNotFound, DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,
+	// InvalidConfiguration, ReconcileFailed, or ResourceOwnershipConflict. While the pool is to be exported, Exported is
+	// True with reason Exported, or False with reason Withdrawn, ServiceNotOwned, InvalidServiceName,
+	// NoFrontend, ClusterIDMismatch, ServiceExportUnavailable, or ExportFailed; otherwise it is removed once the operator has withdrawn the exports.
 	// +optional
 	// +listType=map
 	// +listMapKey=type

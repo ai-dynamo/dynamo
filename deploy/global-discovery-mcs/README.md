@@ -299,14 +299,14 @@ The Global Discovery Service runs with `--pool-discovery mcs` in a cluster
 where `mcs-controller` imports the clusterset. It does not call the
 registry; it watches the EndpointSlices the controller writes:
 
-- It selects imported slices by the label
-  `multicluster.kubernetes.io/source-cluster` and groups them by
+- It reads each imported slice's cluster from the label
+  `multicluster.kubernetes.io/source-cluster` and groups the slices by
   `multicluster.kubernetes.io/service-name`. The controller writes one set
   of slices per source cluster, the local cluster included, so every
   cluster's endpoints of a Service are told apart. Each slice also carries
   `topology.kubernetes.io/region` when the source cluster registered a
-  region. The service reads it as the pool's region once ai-dynamo/dynamo#17604
-  lands; until then a pool's region is its cluster id.
+  region. The service reads it as the pool's region; without it, the region
+  that `--cluster-region` gives the cluster, or else the cluster id.
 - A pool is a Service named `<DGD name><--pool-service-suffix>` (default
   `-pool-relay`) in a source cluster; the Global Router's replicas are the
   ready endpoints of the Service given by `--router-namespace` and

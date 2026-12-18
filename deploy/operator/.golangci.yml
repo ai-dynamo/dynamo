@@ -100,6 +100,11 @@ linters:
       - linters:
           - staticcheck
         text: 'SA1019:.*\bEPPConfig is deprecated'
+      # The deprecated multiCluster.mcsImplementation setting still exports the
+      # DynamoPoolRelays that leave spec.export unset, for upgrades from 1.8.
+      - linters:
+          - staticcheck
+        text: 'SA1019:.*\bMCSImplementation is deprecated'
       # Legacy minima remain part of conversion, compatibility defaulting, and migration validation.
       - linters:
           - staticcheck

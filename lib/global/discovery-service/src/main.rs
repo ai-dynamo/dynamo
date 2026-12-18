@@ -4,10 +4,10 @@
 //! Global Discovery Service. See `dynamo_global_discovery_service::service`.
 //!
 //! `--pool-discovery` chooses where pools and routers come from: PoolRelays'
-//! registrations (`registrations`), or the EndpointSlices that MCS imports,
-//! with the standard MCS labels (`mcs`) or named the Karmada way (`karmada`).
-//! With registrations, `--registration-storage` keeps them in this process
-//! (`memory`, one replica) or in a shared DynamoDB table (`dynamodb`).
+//! registrations (`registrations`), or the EndpointSlices that MCS imports
+//! (`mcs`), read by the standard MCS labels or by a known implementation's own
+//! names. With registrations, `--registration-storage` keeps them in this
+//! process (`memory`, one replica) or in a shared DynamoDB table (`dynamodb`).
 //!
 //! ```bash
 //! cargo run -p dynamo-global-discovery-service -- \
@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use clap::builder::NonEmptyStringValueParser;
+use clap::builder::{NonEmptyStringValueParser, TypedValueParser};
 use clap::error::ErrorKind;
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
@@ -42,8 +42,7 @@ use dynamo_global_discovery_service::backends::dynamodb::{
     ConnectError, DynamoDbConfig, DynamoDbPoolStore,
 };
 use dynamo_global_discovery_service::backends::kubernetes::{
-    ClusterRegions, ExportedService, FrontendService, KARMADA_MAX_SERVICE_NAME, McsImplementation,
-    McsPoolDirectory, McsReplicaDirectory,
+    ClusterRegions, ExportedService, FrontendService, McsPoolDirectory, McsReplicaDirectory,
 };
 use dynamo_global_discovery_service::backends::memory::{MemoryPoolStore, StaticReplicaDirectory};
 use dynamo_global_discovery_service::backends::routers::RouterStore;
@@ -78,7 +77,7 @@ const _: () = assert!(KUBE_CONNECT_TIMEOUT.as_secs() + KUBE_READ_TIMEOUT.as_secs
 /// values. A flag under the heading of another value fails at startup, rather
 /// than being ignored.
 const WITH_REGISTRATIONS: &str = "With --pool-discovery registrations";
-const WITH_MCS: &str = "With --pool-discovery mcs or karmada";
+const WITH_MCS: &str = "With --pool-discovery mcs";
 /// The `--help` heading for the flags that only `--registration-storage
 /// dynamodb` reads. That storage needs `--pool-discovery registrations`, and
 /// without it such a flag fails at startup.
@@ -216,10 +215,12 @@ struct Args {
         required_if_eq_any = MCS_VALUES
     )]
     router_namespace: Option<String>,
-    /// The Global Router Service, exported through MCS.
+    /// The Global Router Service, exported through MCS. A Service name: 1 to
+    /// 63 lowercase letters, digits or `-`, starting and ending with a letter
+    /// or digit.
     #[arg(
         long,
-        value_parser = NonEmptyStringValueParser::new(),
+        value_parser = NonEmptyStringValueParser::new().try_map(parse_service_name),
         help_heading = WITH_MCS,
         required_if_eq_any = MCS_VALUES
     )]
@@ -234,15 +235,15 @@ struct Args {
     router_port_name: Option<String>,
     /// A pool cluster's region as `<cluster>=<region>`, by the cluster's name in
     /// MCS; repeat it for each cluster. A slice's `topology.kubernetes.io/region`
-    /// label comes first. With `karmada`, a member `Cluster`'s `spec.region` wins
-    /// over this flag, with a warning, so correct a wrong one on the `Cluster`.
-    /// A cluster with no region is listed with its name as the region.
+    /// label comes first. A cluster with neither is listed with its name as the
+    /// region.
     #[arg(long = "cluster-region", value_parser = parse_cluster_region, help_heading = WITH_MCS)]
     cluster_regions: Vec<(String, PoolLocation)>,
 }
 
 /// The `--pool-discovery` values that read MCS, for clap's
-/// `required_if_eq_any`.
+/// `required_if_eq_any`, which compares the values as given, so it needs the
+/// deprecated `karmada` too.
 const MCS_VALUES: [(&str, &str); 2] = [("pool_discovery", "karmada"), ("pool_discovery", "mcs")];
 
 /// Where the pool and router lists come from.
@@ -251,27 +252,32 @@ enum PoolDiscovery {
     /// The pools PoolRelays register (`POST /pools`), while their leases
     /// last. Router replicas come from `--router`.
     Registrations,
-    /// The pools whose PoolRelay Services MCS imports, and the replicas of
-    /// the router Service, from EndpointSlices with the standard
-    /// `multicluster.kubernetes.io` labels. The service takes no registrations.
-    /// A pool's region is its slices' `topology.kubernetes.io/region` label,
-    /// else its cluster's `--cluster-region`, else the cluster's name.
+    /// Pools and router replicas from the EndpointSlices that MCS imports, by
+    /// their standard MCS labels or a known implementation's names, and, once
+    /// an import names this cluster, its routers from the router Service's own;
+    /// no registrations. A pool's region: its `topology.kubernetes.io/region`
+    /// label, else its cluster's `--cluster-region`, else the cluster's name.
     Mcs,
-    /// As `mcs`, from EndpointSlices named the Karmada way instead:
-    /// `imported-<cluster>-<slice>`, of a Service named `derived-<service>`.
-    /// Karmada sets no region label, so a pool's region is its member
-    /// `Cluster`'s `spec.region`, else `--cluster-region`, else the cluster's name.
+    /// Deprecated, and hidden from `--help`: works as `mcs`, which reads the
+    /// slices that Karmada imports too. Kept so that 1.8 settings still work.
+    #[value(hide = true)]
     Karmada,
 }
 
 impl PoolDiscovery {
-    /// How imported EndpointSlices are named, for the values that read MCS.
-    fn mcs(self) -> Option<McsImplementation> {
-        match self {
-            Self::Registrations => None,
-            Self::Karmada => Some(McsImplementation::Karmada),
-            Self::Mcs => Some(McsImplementation::Standard),
-        }
+    fn is_mcs(self) -> bool {
+        matches!(self, Self::Mcs | Self::Karmada)
+    }
+
+    /// The warning that a deprecated value logs at startup.
+    fn deprecation(self) -> Option<&'static str> {
+        (self == Self::Karmada).then_some(
+            "--pool-discovery karmada is deprecated: it works as --pool-discovery mcs, which \
+             reads the EndpointSlices that Karmada imports and those with the standard MCS \
+             labels, and both imports where two implementations import the same Services; \
+             set --pool-discovery mcs instead. Regions come from the slices' \
+             topology.kubernetes.io/region label or --cluster-region",
+        )
     }
 }
 
@@ -337,6 +343,25 @@ fn is_label_value(value: &str) -> bool {
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// A name that a Service can have: a DNS-1123 label, which allows the leading
+/// digit that `RelaxedServiceNameValidation` permits. The router watch selects
+/// slices by this name, and the API server refuses a selector with a name of
+/// over 63 characters, on every retry.
+fn parse_service_name(value: String) -> Result<String, String> {
+    let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let edge = |c: Option<char>| c.is_some_and(allowed);
+    let rule = "a Service name has 1 to 63 lowercase letters, digits or `-`, beginning and \
+                ending with a letter or digit";
+    if value.len() > 63
+        || !edge(value.chars().next())
+        || !edge(value.chars().next_back())
+        || !value.chars().all(|c| allowed(c) || c == '-')
+    {
+        return Err(rule.to_owned());
+    }
+    Ok(value)
 }
 
 fn parse_dynamodb_endpoint(value: &str) -> Result<Url, String> {
@@ -480,22 +505,8 @@ where
             format!("--cluster-region gives cluster {repeated} twice"),
         ));
     }
-    // Karmada imports no Service with a longer name, and the API server
-    // refuses to list one, so the service would never be ready.
-    if let (Some(mcs), Some(service)) = (parsed.pool_discovery.mcs(), &parsed.router_service)
-        && !mcs.can_import(service)
-    {
-        return Err(command.error(
-            ErrorKind::ValueValidation,
-            format!(
-                "--router-service has {} characters, and Karmada imports a Service name of at \
-                 most {KARMADA_MAX_SERVICE_NAME}",
-                service.len()
-            ),
-        ));
-    }
     // A Service name must not match both suffixes.
-    if parsed.pool_discovery.mcs().is_some()
+    if parsed.pool_discovery.is_mcs()
         && let Err(error) = frontend_service(&parsed).check(&parsed.pool_service_suffix)
     {
         return Err(command.error(ErrorKind::ArgumentConflict, error));
@@ -512,10 +523,23 @@ fn frontend_service(args: &Args) -> FrontendService {
     }
 }
 
+/// The Global Router Service that the `--router-*` flags describe, once all
+/// three are given.
+fn router_service(args: &Args) -> Option<ExportedService> {
+    Some(ExportedService {
+        namespace: args.router_namespace.clone()?,
+        name: args.router_service.clone()?,
+        port_name: args.router_port_name.clone()?,
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     dynamo_runtime::logging::init();
     let args = parse_args(std::env::args_os()).unwrap_or_else(|error| error.exit());
+    if let Some(warning) = args.pool_discovery.deprecation() {
+        tracing::warn!("{warning}");
+    }
     // Listen for SIGTERM before building the backend, which may wait for
     // DynamoDB or the Kubernetes API server. As PID 1 in its container, the
     // process would otherwise ignore SIGTERM until then.
@@ -528,9 +552,10 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         backend = async {
-            match args.pool_discovery.mcs() {
-                None => registrations_backend(&args).await,
-                Some(mcs) => mcs_backend(&args, mcs).await,
+            if args.pool_discovery.is_mcs() {
+                mcs_backend(&args).await
+            } else {
+                registrations_backend(&args).await
             }
         } => backend?,
     };
@@ -646,47 +671,35 @@ fn dynamodb_config(args: &Args) -> Result<DynamoDbConfig> {
 /// Pools from what MCS imports: a pool is listed while MCS imports a Ready
 /// PoolRelay endpoint for it. MCS gives the addresses, and [`ClusterRegions`]
 /// the region; routers learn what a pool serves from its PoolRelays' state
-/// streams. Router replicas come from the router Service's imports. The
-/// service takes no registrations.
-async fn mcs_backend(args: &Args, mcs: McsImplementation) -> Result<PoolDiscoveryBackend> {
-    let (Some(namespace), Some(name), Some(port_name)) = (
-        &args.router_namespace,
-        &args.router_service,
-        &args.router_port_name,
-    ) else {
+/// streams. Router replicas come from the router Service's imports, and, once
+/// one names this cluster, from its own slices here. No registrations.
+async fn mcs_backend(args: &Args) -> Result<PoolDiscoveryBackend> {
+    let Some(router) = router_service(args) else {
         bail!(
-            "--pool-discovery mcs and karmada need --router-namespace, --router-service and \
+            "--pool-discovery mcs needs --router-namespace, --router-service and \
              --router-port-name"
         );
     };
     let client = kubernetes_client()
         .await
         .context("create the Kubernetes client")?;
-    // With Karmada, the imports' API server, when it is the control plane,
-    // also has each member's Cluster object.
     let regions = ClusterRegions::new(
         args.cluster_regions
             .iter()
             .cloned()
             .collect::<HashMap<_, _>>(),
-        (mcs == McsImplementation::Karmada).then(|| client.clone()),
     );
     let pools = McsPoolDirectory::new(
         client.clone(),
-        mcs,
         args.pool_service_suffix.clone(),
         frontend_service(args),
         regions,
     )
     .context("check --frontend-service-suffix and --pool-service-suffix")?;
-    let router = ExportedService {
-        namespace: namespace.clone(),
-        name: name.clone(),
-        port_name: port_name.clone(),
-    };
+    let routers = McsReplicaDirectory::new(client, &router);
     Ok(PoolDiscoveryBackend {
         pools: Arc::new(pools),
-        routers: Arc::new(McsReplicaDirectory::new(client, &router, mcs)),
+        routers: Arc::new(routers),
         registrar: None,
         router_registrar: None,
     })
@@ -746,17 +759,17 @@ mod tests {
             RouterDiscovery::Static
         );
         assert!(parse_args(["gds", "--router-discovery", "registrations", ROUTER]).is_err());
-        assert!(parse_args(karmada(&["--router-discovery", "registrations"])).is_err());
+        assert!(parse_args(mcs(&["--router-discovery", "registrations"])).is_err());
     }
 
     const ROUTER: &str = "--router=aws-ohio/global-router-0=http://10.42.0.5:50051";
 
-    /// `--pool-discovery karmada` with the router flags it needs, then `extra`.
-    fn karmada<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+    /// `--pool-discovery mcs` with the router flags it needs, then `extra`.
+    fn mcs<'a>(extra: &[&'a str]) -> Vec<&'a str> {
         let mut args = vec![
             "gds",
             "--pool-discovery",
-            "karmada",
+            "mcs",
             "--router-namespace",
             "global-discovery",
             "--router-service",
@@ -813,7 +826,7 @@ mod tests {
     fn mcs_needs_the_router_service() {
         let error = parse_args(["gds", "--pool-discovery", "mcs"]).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument, "{error}");
-        let all = karmada(&[]);
+        let all = mcs(&[]);
         assert!(parse_args(all.clone()).is_ok());
         for flag in [
             "--router-namespace",
@@ -832,21 +845,21 @@ mod tests {
     #[test]
     fn a_flag_for_another_pool_discovery_fails() {
         assert!(parse_args(["gds", ROUTER]).is_ok());
-        assert_refused(&karmada(&[ROUTER]), "router", "registrations");
+        assert_refused(&mcs(&[ROUTER]), "router", "registrations");
         assert_refused(
             &["gds", "--router-service", "global-router"],
             "router-service",
-            "mcs or karmada",
+            "mcs",
         );
         assert_refused(
             &["gds", "--frontend-service-suffix=-web"],
             "frontend-service-suffix",
-            "mcs or karmada",
+            "mcs",
         );
         assert_refused(
             &["gds", "--cluster-region=east=us-east-2"],
             "cluster-region",
-            "mcs or karmada",
+            "mcs",
         );
         // With MCS the service takes no registrations, so it keeps none.
         for flags in [
@@ -857,16 +870,16 @@ mod tests {
             &["--dynamodb-table", "pools"],
             &["--lease-skew-secs", "3"],
         ] {
-            assert_refused(&karmada(flags), &flags[0][2..], "registrations");
+            assert_refused(&mcs(flags), &flags[0][2..], "registrations");
         }
         // Flags left at their defaults are not refused, whatever their heading.
-        assert!(parse_args(karmada(&[])).is_ok());
+        assert!(parse_args(mcs(&[])).is_ok());
     }
 
     #[test]
     fn cluster_regions_are_checked_when_parsed() {
         let longest = format!("aws-texas={}", "a".repeat(63));
-        let args = parse_args(karmada(&[
+        let args = parse_args(mcs(&[
             "--cluster-region",
             "aws-ohio=us-east-2",
             "--cluster-region=aws-west=us_west.2",
@@ -901,14 +914,14 @@ mod tests {
             "aws-ohio=us-éast-2",
             &too_long,
         ] {
-            let error = parse_args(karmada(&["--cluster-region", value])).unwrap_err();
+            let error = parse_args(mcs(&["--cluster-region", value])).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::ValueValidation, "{value}: {error}");
         }
         let twice = [
             "--cluster-region=aws-ohio=us-east-2",
             "--cluster-region=aws-ohio=us-east-1",
         ];
-        let error = parse_args(karmada(&twice)).unwrap_err();
+        let error = parse_args(mcs(&twice)).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ValueValidation, "{error}");
     }
 
@@ -1103,7 +1116,7 @@ mod tests {
 
     #[test]
     fn service_suffixes_can_start_with_a_hyphen_but_not_be_empty() {
-        let args = parse_args(karmada(&[
+        let args = parse_args(mcs(&[
             "--pool-service-suffix=-pool-gateway",
             "--frontend-service-suffix=-web",
         ]))
@@ -1112,11 +1125,11 @@ mod tests {
         assert_eq!(args.frontend_service_suffix, "-web");
         // An empty suffix would make every imported Service a pool.
         for empty in ["--pool-service-suffix=", "--frontend-service-suffix="] {
-            assert!(parse_args(karmada(&[empty])).is_err());
+            assert!(parse_args(mcs(&[empty])).is_err());
         }
         // A suffix left out fails, rather than taking the next flag.
         for flag in ["--pool-service-suffix", "--frontend-service-suffix"] {
-            let error = parse_args(karmada(&[flag, "--listen=127.0.0.1:18496"])).unwrap_err();
+            let error = parse_args(mcs(&[flag, "--listen=127.0.0.1:18496"])).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidValue, "{flag}: {error}");
         }
     }
@@ -1124,15 +1137,15 @@ mod tests {
     #[test]
     fn the_frontend_and_pool_suffixes_must_differ() {
         // The default PoolRelay suffix, `-pool-relay`, ends with `-relay`.
-        let error = parse_args(karmada(&["--frontend-service-suffix=-relay"])).unwrap_err();
+        let error = parse_args(mcs(&["--frontend-service-suffix=-relay"])).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{error}");
         assert_eq!(error.exit_code(), 2);
-        assert!(parse_args(karmada(&["--frontend-service-suffix=-web"])).is_ok());
+        assert!(parse_args(mcs(&["--frontend-service-suffix=-web"])).is_ok());
     }
 
     #[test]
     fn frontend_port_name_cannot_be_empty() {
-        let error = parse_args(karmada(&["--frontend-port-name="])).unwrap_err();
+        let error = parse_args(mcs(&["--frontend-port-name="])).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidValue, "{error}");
     }
 
@@ -1143,7 +1156,7 @@ mod tests {
             "--router-service",
             "--router-port-name",
         ] {
-            let mut args = karmada(&[]);
+            let mut args = mcs(&[]);
             let at = args.iter().position(|arg| *arg == flag).unwrap();
             args[at + 1] = "";
             let error = parse_args(args).unwrap_err();
@@ -1152,20 +1165,73 @@ mod tests {
     }
 
     #[test]
-    fn karmada_refuses_a_router_service_it_cannot_import() {
-        let name = "r".repeat(KARMADA_MAX_SERVICE_NAME + 1);
-        let mut args = karmada(&[]);
-        let at = args
+    fn the_router_service_must_be_a_name_that_a_service_can_have() {
+        let longest = "r".repeat(63);
+        let longer = "r".repeat(64);
+        // With `=`, so that clap takes `-router` as the value, not a flag.
+        let parsed = |name: &str| {
+            let flag = format!("--router-service={name}");
+            let mut args = mcs(&[]);
+            let at = args
+                .iter()
+                .position(|arg| *arg == "--router-service")
+                .unwrap();
+            args.splice(at..at + 2, [flag.as_str()]);
+            parse_args(args)
+        };
+        for name in ["global-router", "0-router", longest.as_str()] {
+            assert!(parsed(name).is_ok(), "{name}");
+        }
+        for name in [
+            longer.as_str(),
+            "Global-Router",
+            "global_router",
+            "global.router",
+            "-router",
+            "router-",
+        ] {
+            let error = parsed(name).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ValueValidation, "{name}: {error}");
+            assert!(
+                error.to_string().contains("--router-service"),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn karmada_is_a_hidden_deprecated_name_for_mcs() {
+        // Dynamo 1.8 takes `--pool-discovery karmada`, so it still works, as
+        // `mcs`, but `--help` names no MCS implementation.
+        let shown: Vec<String> = PoolDiscovery::value_variants()
             .iter()
-            .position(|arg| *arg == "--router-service")
-            .unwrap();
-        args[at + 1] = &name;
-        let error = parse_args(args.clone()).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::ValueValidation, "{error}");
-        // Standard MCS imports it.
-        let at = args.iter().position(|arg| *arg == "karmada").unwrap();
-        args[at] = "mcs";
-        assert!(parse_args(args).is_ok());
+            .filter_map(ValueEnum::to_possible_value)
+            .filter(|value| !value.is_hide_set())
+            .map(|value| value.get_name().to_owned())
+            .collect();
+        assert_eq!(shown, ["registrations", "mcs"]);
+        let help = Args::command().render_long_help().to_string();
+        assert!(!help.to_lowercase().contains("karmada"), "{help}");
+
+        let mut args = mcs(&[]);
+        let at = args.iter().position(|arg| *arg == "mcs").unwrap();
+        args[at] = "karmada";
+        let parsed = parse_args(args.clone()).unwrap();
+        assert_eq!(parsed.pool_discovery, PoolDiscovery::Karmada);
+        assert!(parsed.pool_discovery.is_mcs());
+        // Only the deprecated value warns, and the warning says that both naming
+        // schemes are read and where regions come from.
+        let warning = PoolDiscovery::Karmada.deprecation().unwrap();
+        assert!(warning.contains("set --pool-discovery mcs"), "{warning}");
+        assert!(warning.contains("both imports"), "{warning}");
+        assert!(warning.contains("--cluster-region"), "{warning}");
+        assert_eq!(PoolDiscovery::Mcs.deprecation(), None);
+        assert_eq!(PoolDiscovery::Registrations.deprecation(), None);
+        // It refuses and needs the flags that `mcs` does.
+        args.push(ROUTER);
+        assert_refused(&args, "router", "registrations");
+        let error = parse_args(["gds", "--pool-discovery", "karmada"]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument, "{error}");
     }
 
     #[test]

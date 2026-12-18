@@ -24,7 +24,7 @@ its default is never refused.
 | `--listen <addr>` | `0.0.0.0:8080` | Address to serve on. Use `[::]:8080` on clusters with IPv6 Pods. |
 | `--tls-cert-path <path>` | Unset | Serve HTTPS with this certificate. Requires `--tls-key-path`. |
 | `--tls-key-path <path>` | Unset | Private key for `--tls-cert-path`. |
-| `--pool-discovery <mode>` | `registrations` | Where the pool and router lists come from: `registrations`, `karmada`, or `mcs`. |
+| `--pool-discovery <mode>` | `registrations` | Where the pool and router lists come from: `registrations` or `mcs`. The deprecated value `karmada` works as `mcs` and logs a warning at startup. |
 
 ### With `--pool-discovery registrations`
 
@@ -36,7 +36,7 @@ its default is never refused.
 | `--router <id>=<url>` | None | A static Global Router replica. Repeat for each replica. IDs must be unique. Conflicts with `--router-discovery registrations`. |
 | `--router-discovery <mode>` | `static` | `static` reads `--router` entries; `registrations` accepts trusted-network router registration using the selected registration store. |
 
-### With `--pool-discovery mcs` or `karmada`
+### With `--pool-discovery mcs`
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
@@ -44,11 +44,46 @@ its default is never refused.
 | `--frontend-service-suffix <suffix>` | `-frontend` | Each frontend Service is named `<DGD name><suffix>`. Must not be empty or overlap the Pool Relay suffix. |
 | `--frontend-port-name <name>` | `http` | The frontend Service's named port for HTTP. Must not be empty. |
 | `--router-namespace <ns>` | Required | Namespace of the Global Router Service. |
-| `--router-service <name>` | Required | The Global Router Service, exported through MCS. |
+| `--router-service <name>` | Required | The Global Router Service, exported through MCS. A Service name: 1 to 63 lowercase letters, digits or `-`, starting and ending with a letter or digit. With Karmada, at most 55 characters: see [How This Mode Lists Pools](#how-this-mode-lists-pools). |
 | `--router-port-name <name>` | Required | The router Service's named port for state streams. |
-| `--cluster-region <cluster>=<region>` | None | A pool cluster's region, by the cluster's name in MCS, for a cluster whose region neither its imported slices nor Karmada give. The region has the format of a Kubernetes label value: 1 to 63 letters, digits, `-`, `_` or `.`, starting and ending with a letter or digit. Repeat for each cluster; each cluster once. |
+| `--cluster-region <cluster>=<region>` | None | A pool cluster's region, by the cluster's name in MCS, for a cluster whose imported slices give no region. The region has the format of a Kubernetes label value: 1 to 63 letters, digits, `-`, `_` or `.`, starting and ending with a letter or digit. Repeat for each cluster; each cluster once. |
 
-These modes list the pools whose Pool Relay Services MCS imports, and take no registrations:
+#### What MCS Must Provide
+
+This mode depends on the Multi-Cluster Services API (KEP-1645), not on one implementation of it, and
+no flag names one. It works with an implementation that does the following:
+
+1. Serves the `multicluster.x-k8s.io` `ServiceExport` API, at `v1beta1` or `v1alpha1`, in each pool
+   cluster and in the router Service's cluster.
+2. Imports each exported Service into the cluster that this service reads, as EndpointSlices with the
+   standard `multicluster.kubernetes.io/service-name` and `multicluster.kubernetes.io/source-cluster`
+   labels. The service also reads the slices that Karmada imports, which have neither label, by
+   Karmada's names. It skips any other slice that has the `service-name` label but no
+   `source-cluster` label, and logs a warning once for each such slice of a Pool Relay, frontend or
+   router Service.
+3. Lists the pods' addresses in those slices, with their `ready` conditions: one address for each Pool
+   Relay, frontend and router replica, not one for each Service. It must do so for ClusterIP Services
+   too, such as the Pool Relay Services that the operator creates. The slices keep the Services' port
+   names, over TCP: the service skips a frontend or router slice without a TCP port of the name that
+   `--frontend-port-name` or `--router-port-name` gives.
+4. Names each source cluster with one name, which each Pool Relay's `--cluster-id` must repeat: the
+   cluster's ID in its ClusterSet with an implementation that follows the About API, or the member
+   cluster name with Karmada.
+
+The network must also let pods reach each other's addresses between clusters, both ways: routers
+reach frontends, and Pool Relays reach routers. The `topology.kubernetes.io/region` label on imported
+slices is optional: `--cluster-region` gives the region of a cluster whose slices have none. The
+service reads EndpointSlices, never `ServiceImport`s: the imported ones, and the router Service's own.
+So with an implementation that imports none, it lists no pools and no router replicas, and only warns
+that the EndpointSlices list nothing. Where an
+implementation cannot meet these needs, as one with its own API group in place of
+`multicluster.x-k8s.io` cannot, use `--pool-discovery registrations`: Pool Relays register their pools
+over HTTP, and routers are listed with `--router` or register themselves with
+`--router-discovery registrations`.
+
+#### How This Mode Lists Pools
+
+This mode lists the pools whose Pool Relay Services MCS imports, and takes no registrations:
 `POST /pools` answers 501, and `GET /routers` tells Pool Relays not to call it. A pool is listed
 while MCS imports a Ready Pool Relay endpoint for it, so any number of replicas can run without shared
 storage. MCS supplies the pool's key, relay identities and frontend addresses; export each pool's
@@ -59,7 +94,7 @@ minutes after that, a Global Router checks that the service lists the stream's p
 once for a pool that it does not. It also checks that the pool's relay identities include the address
 the stream comes from. For a stream from another address, as when a Pool Relay's `--cluster-id` names
 another cluster, it logs a warning once and counts each such check in
-`dynamo_global_frontend_relay_address_mismatches_total`. These modes assume a trusted network on which
+`dynamo_global_frontend_relay_address_mismatches_total`. This mode assumes a trusted network on which
 pod addresses are reachable between clusters. Network address translation or a proxy between Pool
 Relays and routers hides the Pool Relays' addresses, so every stream then gets that warning, and the
 counter keeps rising. On EKS, the VPC
@@ -73,30 +108,47 @@ that connects over IPv6 when its Service is IPv4-only, or the other way round: t
 Relay Services are single-stack.
 
 A pool's region is the `topology.kubernetes.io/region` label of its imported EndpointSlices, when the
-MCS implementation sets it. Otherwise, with `karmada`, it is the `spec.region` of its member `Cluster`
-on the Karmada control plane. A cluster without either takes its `--cluster-region`. A cluster with no
-region is listed with its name as the region, and the service logs a warning once per cluster. When a
-member `Cluster`'s `spec.region` and the cluster's `--cluster-region` differ, `spec.region` wins, and the
-service logs a warning once per cluster. A `spec.region` that cannot be a region, such as one with white
-space around it, counts as none, and the service logs a warning for each such value that differs from the
-last one it logged for the cluster.
+MCS implementation sets it. A cluster whose slices give none takes its `--cluster-region`. A cluster
+with neither is listed with its name as the region, and the service logs a warning once per cluster.
+The rule is the same with every MCS implementation. Karmada sets no region label, so give each member
+cluster's region in `--cluster-region`.
 
-The service needs read access to `endpointslices`, and with `karmada`, to `clusters.cluster.karmada.io`
-for regions; without that access it logs a warning and uses `--cluster-region` or the cluster's name.
-When it reads a member cluster rather than the Karmada control plane, it finds no `Cluster` objects,
-logs that once, and takes every region from `--cluster-region`. It looks again every five minutes, and
-each time the Kubernetes client also logs a warning, `Unsuccessful data error parse`.
-`karmada` reads slices named the Karmada way, and `mcs` reads slices with the standard
-`multicluster.kubernetes.io` labels.
+The service watches the EndpointSlices that the Kubernetes EndpointSlice controllers do not manage,
+with the label selector `endpointslice.kubernetes.io/managed-by notin
+(endpointslice-controller.k8s.io,endpointslicemirroring-controller.k8s.io)`, and reads each slice the
+way it is named. A slice with the standard `multicluster.kubernetes.io/source-cluster` and
+`multicluster.kubernetes.io/service-name` labels is read by them. A slice without the `source-cluster`
+label that Karmada manages, named `imported-<cluster>-<source slice>` for a Service named
+`derived-<service>`, is read by those names. The service also watches the router Service's own
+EndpointSlices in `--router-namespace`, with the label selector
+`kubernetes.io/service-name=<router Service>,endpointslice.kubernetes.io/managed-by=endpointslice-controller.k8s.io`,
+which leaves out slices mirrored from hand-made Endpoints. It ignores every other slice, and needs
+read access to `endpointslices` only.
+Let one MCS implementation import Dynamo's Services into the cluster that the service reads. Where
+two do, as while moving from one implementation to another, the service reads both, so a cluster that
+they name differently has its pools and router replicas listed twice, once under each name. The
+router replicas in the service's own cluster are the exception: it lists them once, under the name
+that sorts first of those their imports have.
+Karmada imports a Service as `derived-<name>`, which must fit a 63-character label value, so it
+imports no Service whose name is longer than 55 characters: with the default `-pool-relay` suffix,
+DGD names up to 44, and a `--router-service` of up to 55. The operator and this service apply no
+implementation's own limit, so a longer name is exported and accepted, and Karmada does not import
+it. The service then lists no such pool, and for the router Service it logs that the EndpointSlices
+list nothing.
+[A Pool Is Missing with Karmada](../../kubernetes/kv-aware-routing/pool-relay.md#a-pool-is-missing-with-karmada)
+shows where Karmada reports the error.
 
-The service sees only what MCS imports into the cluster it reads. With `karmada`, reading a member
+The service sees only what MCS imports into the cluster it reads. With Karmada, reading a member
 cluster, each pool's Pool Relay and frontend Services and the router Service need a `ServiceImport`
 that Karmada propagates to that cluster, for pools in that same cluster too; the Karmada control plane
 holds every exported Service's slices, so reading it needs none. To read the control plane, mount its
 kubeconfig from a Secret, point `KUBECONFIG` at that file, and grant the read access above there.
 Karmada also watches a member's `ServiceExport`s only while it has propagated at least one
-`ServiceExport` there. With `mcs`, check where the implementation imports: some import only into
-namespaces that exist in the cluster, or that they are set to watch.
+`ServiceExport` there. Create each exported Service and its `ServiceExport` in its own cluster, not
+through Karmada: Kubernetes copies a Service's labels onto its EndpointSlices, so for a Service that
+Karmada propagated, deleting its `ServiceExport` can delete the Service's EndpointSlice too, and the
+Service is not imported again until it changes. With other implementations, check where they import:
+some import only into namespaces that exist in the cluster, or that they are set to watch.
 
 An MCS implementation can drop a healthy cluster's imports for a while, as when its registry restarts or
 the cluster's lease lapses, and then import them again one by one; an empty list looks like one whose
@@ -115,9 +167,23 @@ list stays complete. Routers send requests only to pools whose state streams are
 that changed meanwhile, as in a rollout, is not updated until MCS is back, and requests can reach
 whichever pod has the old address by then.
 
-These modes trust what MCS imports: whoever can export a Service named like a Pool Relay, frontend or
+Router replicas in the service's own cluster are listed from the router Service's own EndpointSlices,
+which Kubernetes keeps current without MCS. So a router replica replaced while MCS cannot update its
+imports is listed, and Pool Relays connect to it. For this, the service learns its cluster's name in
+MCS from the imports: an imported router replica at the address of one of its own comes from its own
+cluster. From then on, it lists its own replicas in place of every import from its own cluster, under
+the name their imports have, as `<cluster>/<pod>`, and under the name it last used while no import is
+at the address of one of them. Until it restarts, it leaves out every import under a name it learned,
+even from a cluster that takes that name later. Until it learns a name, it lists the imports alone. So
+a service that restarts while MCS cannot update its imports, after every router
+replica in its cluster was replaced, lists the old ones until MCS imports a new one. A service that
+reads the Karmada control plane has no router replicas of its own, so it lists imports only.
+
+This mode trusts what MCS imports: whoever can export a Service named like a Pool Relay, frontend or
 router Service, or write to an MCS implementation that does not authenticate its clients, can add
-frontends or router replicas.
+frontends or router replicas. An export of the router Service that lists the address of a router
+replica in the service's own cluster also makes the service take the exporting cluster for its own:
+it leaves out that cluster's router replicas, and may list its own under that cluster's name.
 
 ### With `--registration-storage dynamodb`
 
@@ -135,6 +201,23 @@ These flags work only with `--pool-discovery registrations`.
 
 The `--dynamodb-*` flags and `--lease-skew-secs` apply only with `--registration-storage dynamodb`; giving one with the memory store is a startup error.
 
+## Upgrade from `--pool-discovery karmada`
+
+> [!WARNING]
+> **Deprecated.** `--pool-discovery karmada` is deprecated, and stays accepted for at least one more
+> release. It works as `mcs`, which reads the EndpointSlices that Karmada imports as well as those
+> with the standard labels, and the service logs a warning at startup. Set `--pool-discovery mcs`
+> instead.
+
+Upgrade as [the next section](#upgrade-from-a-version-whose-registrations-named-a-model) describes.
+Its step 2 gives `--cluster-region` for each member cluster, since Karmada labels no slice with a
+region. Add the flag in the same change as the new image: Dynamo 1.8.0 does not take it.
+
+To roll back to Dynamo 1.8.0, follow the reverse order at the end of the next section. For the Global
+Discovery Service, set `--pool-discovery karmada` again before you change the image: 1.8.0's `mcs`
+reads only slices with the standard labels, so it would list no pools or router replicas that Karmada
+imports. Also remove `--cluster-region`, which 1.8.0 does not take.
+
 ## Upgrade from a version whose registrations named a model
 
 Routers must learn pools' models from their state streams before the service stops listing them, and
@@ -144,16 +227,19 @@ pools, and its Global Routers take pools only from `--pool`. From 1.7.0, set up 
 deployment.
 
 1. Upgrade the Global Routers.
-2. Upgrade the Global Discovery Service.
-   - With `karmada` or `mcs`, first remove every flag listed above under the `registrations` and
+2. Upgrade the Global Discovery Service. The steps for `mcs` apply to the deprecated `karmada` too.
+   - With `mcs`, first remove every flag listed above under the `registrations` and
      `dynamodb` headings: these now stop the service at startup.
-   - With `karmada` or `mcs`, also set each cluster's region, or its pools are listed under the
-     cluster's name, not the region their Pool Relays registered. A service that reads a member cluster, as
-     [`global-discovery-service.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/container/global-discovery-service.yaml)
-     does, sees no Karmada `Cluster` objects: give it `--cluster-region` for each cluster, unless the
-     MCS implementation labels its slices with the region. One that reads the Karmada control plane
-     takes `Cluster.spec.region`, and needs read access to `clusters.cluster.karmada.io` there.
-   - With `karmada` or `mcs`, replace every replica at once. Older replicas list only registered
+   - With `mcs`, the service now reads both naming schemes: the slices that Karmada imports, and
+     those with the standard labels. 1.8.0 read only the standard ones with `mcs`, and only Karmada's
+     with `karmada`. Where Karmada and another implementation import the same Services into the
+     cluster it reads, see [How This Mode Lists Pools](#how-this-mode-lists-pools).
+   - With `mcs`, also give `--cluster-region` for each cluster, unless the MCS implementation labels
+     its slices with the region, as Karmada does not: otherwise its pools are listed under the
+     cluster's name, not the region their Pool Relays registered. In
+     [`global-discovery-service.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/container/global-discovery-service.yaml),
+     uncomment the example `--cluster-region` and repeat it for each cluster.
+   - With `mcs`, replace every replica at once. Older replicas list only registered
      pools, under the registered regions, so a mix would list different pools from one request to the
      next. With the manifest,
      scale the Deployment to zero, then apply the new manifest, which sets one replica again:
@@ -162,7 +248,7 @@ deployment.
    - With `registrations`, a rolling update works with `memory`. With `dynamodb`, replace every
      replica at once too: older replicas skip the pools that newer ones store, which have no model.
 3. Upgrade the Pool Relays: set the new image in each `DynamoPoolRelay`'s Pod template. Until then,
-   with `karmada` or `mcs`, each older Pool Relay warns once that it cannot register, and once that
+   with `mcs`, each older Pool Relay warns once that it cannot register, and once that
    its registration lapsed, and keeps working.
 
 To roll back, go in the reverse order: Pool Relays, then the Global Discovery Service, then the Global
@@ -171,8 +257,8 @@ registration without one. An older Pool Relay also needs `--routing-pool-region`
 `--routing-pool`. For a Pool Relay that the operator manages, set `region`, and `frontends` with it,
 under `spec.globalDiscovery` of its `DynamoPoolRelay`. Do not set `DYN_RELAY_ROUTING_POOL_REGION` in its
 Pod template: while `globalDiscovery` is set, the operator reserves that name, and a relay that sets it
-is invalid and loses its Deployment and Service. An older service with `karmada` or `mcs` needs back any
-store flags it had.
+is invalid and loses its Deployment and Service. An older service that reads MCS needs back any store
+flags it had.
 
 ## Environment
 
@@ -189,7 +275,7 @@ short plain-text reason, and `GET /healthz` answers with a status and an empty b
 
 | Method and path | Purpose | Success | Errors |
 | --- | --- | --- | --- |
-| `POST /pools` | Register a pool and renew its lease. | 200 with a lease | 501 with `karmada` or `mcs`, which take no registrations; 400 for malformed JSON, 413 for a body over 64 KiB, 415 without `Content-Type: application/json`, 422 for an invalid registration or one the store cannot keep, 503 when the store is unreachable |
+| `POST /pools` | Register a pool and renew its lease. | 200 with a lease | 501 with `mcs`, which takes no registrations; 400 for malformed JSON, 413 for a body over 64 KiB, 415 without `Content-Type: application/json`, 422 for an invalid registration or one the store cannot keep, 503 when the store is unreachable |
 | `GET /pools` | List live pools. | 200 with a pool list | 503 when the backend is unreachable. With `dynamodb`, only before the first read of the table. |
 | `POST /routers` | Register a router incarnation and renew its lease. | 200 with a lease | 501 unless router registration is enabled; 400/413/415 for request errors, 422 for invalid or conflicting identity/endpoint, 503 on storage errors |
 | `GET /routers` | List Global Router replicas, and say whether the service takes pool registrations. | 200 with a router list | 503 when the backend is unreachable |
@@ -222,8 +308,7 @@ Any caller may overwrite any pool: the last registration for a key wins. So the 
 pool must send the same registration, though lists may come in any order. If they differ, the pool's
 listing switches between their versions at every heartbeat, and the service logs a warning that names
 the pool.
-With `karmada` or `mcs`, the service answers 501 with a plain-text reason: these modes take no
-registrations.
+With `mcs`, the service answers 501 with a plain-text reason: this mode takes no registrations.
 
 ### `GET /pools`
 
@@ -244,7 +329,7 @@ registrations.
 | Field | Meaning |
 | --- | --- |
 | `pools[].relay_identities` | The addresses of the pool's Ready Pool Relay pods, such as `ip:10.43.66.175`, as its imported EndpointSlices list them; Submariner's Lighthouse lists the Pool Relay Service's IP instead. A Global Router logs a warning for a state stream for the pool from another address. Empty in `registrations` mode, where routers do not check. |
-| `complete` | `true` when the service believes it lists every live pool; `false` when the list may be missing some. It is not an authoritative inventory: with `dynamodb`, an item that cannot be decoded is logged and left out, and another region's writes arrive by replication. With either store it is `false` until one lease has passed after the service starts: a `memory` store has only the registrations it received, and while a rollout moves the service to a DynamoDB table, Pool Relays may still register with the old replicas. With `dynamodb` it is also `false` while the table cannot be reached, and for one lease after, since Pool Relays could not renew meanwhile; and with a Global Table, while a pool from another region is listed past its lease (see `--dynamodb-replication-grace-secs`). In `karmada` and `mcs` modes, a run of MCS watch errors ends when the watch delivers an EndpointSlice change or finishes a relist, or after three minutes without an error. The list is `false` from the first error of a run that comes a minute or more after the run's first error, until the run ends. It is also `false` for a minute after the list empties or fills again, as after the service starts. A pool that leaves stays listed for a minute. |
+| `complete` | `true` when the service believes it lists every live pool; `false` when the list may be missing some. It is not an authoritative inventory: with `dynamodb`, an item that cannot be decoded is logged and left out, and another region's writes arrive by replication. With either store it is `false` until one lease has passed after the service starts: a `memory` store has only the registrations it received, and while a rollout moves the service to a DynamoDB table, Pool Relays may still register with the old replicas. With `dynamodb` it is also `false` while the table cannot be reached, and for one lease after, since Pool Relays could not renew meanwhile; and with a Global Table, while a pool from another region is listed past its lease (see `--dynamodb-replication-grace-secs`). With `mcs`, a run of MCS watch errors ends when the watch delivers an EndpointSlice change or finishes a relist, or after three minutes without an error. The list is `false` from the first error of a run that comes a minute or more after the run's first error, until the run ends. It is also `false` for a minute after the list empties or fills again, as after the service starts. A pool that leaves stays listed for a minute. |
 
 ### `GET /routers`
 
@@ -257,19 +342,19 @@ registrations.
 ```
 
 With `complete: false`, merge the response with known replicas and retain missing ones. Only a
-complete response removes missing replicas. With `karmada` and `mcs`, a replica that leaves stays
+complete response removes missing replicas. With `mcs`, a replica that leaves stays
 listed for a minute, and a router list is also partial for a minute after it empties or fills again.
 Clients accept older services without this field as complete. Upgrade Pool Relays before enabling router self-registration, because older clients
 ignore `complete`.
 
-`accepts_pool_registrations` is `false` with `karmada` and `mcs`, which take no registrations. A Pool
+`accepts_pool_registrations` is `false` with `mcs`, which takes no registrations. A Pool
 Relay registers its pool only while it is `true`, and reads an older service without the field as
 taking them.
 
 ### `POST /routers`
 
 Available with `--pool-discovery registrations --router-discovery registrations`. The default
-static directory and MCS/Karmada return 501. Request:
+static directory and `mcs` return 501. Request:
 
 ```json
 {"replica": "aws-ohio/pod-uid", "url": "http://10.42.0.5:50051/"}

@@ -10,10 +10,10 @@ subtitle: Full Kubernetes CRD + operator-config API reference, generated from th
 > [!WARNING]
 > **Auto-generated from source.** This page is regenerated from the Dynamo operator CRDs by `docs/fern/scripts/gen_kubernetes_api.py` and covers **every** type across all three API packages: the deprecated `nvidia.com/v1alpha1` surface, the supported `nvidia.com/v1beta1` surface, and the operator's own `operator.config.dynamo.nvidia.com/v1alpha1` configuration. The trimmed [DGD](dynamo-graph-deployment.mdx), [DGDR](dynamo-graph-deployment-request.mdx), and [DCD](dynamo-component-deployment.mdx) references cover only user-facing `v1beta1` fields. To edit the surface, change the Go types under `deploy/operator/api/` and let CI regenerate this page.
 
-Dynamo publishes 4 Kubernetes API packages with 233 typed CRD and config sections.
+Dynamo publishes 4 Kubernetes API packages with 234 typed CRD and config sections.
 
 <CardGroup cols={3}>
-<Card title="nvidia.com/v1alpha1" href="#nvidia-com-v1alpha1">75 types</Card>
+<Card title="nvidia.com/v1alpha1" href="#nvidia-com-v1alpha1">76 types</Card>
 <Card title="nvidia.com/v1beta1" href="#nvidia-com-v1beta1">81 types</Card>
 <Card title="nvidia.com/v1beta2" href="#nvidia-com-v1beta2">45 types</Card>
 <Card title="operator.config.dynamo.nvidia.com/v1alpha1" href="#operator-config-dynamo-nvidia-com-v1alpha1">32 types</Card>
@@ -1417,6 +1417,21 @@ See [DynamoPoolRelayStatus](#dynamopoolrelaystatus).
 </ParamField>
 </Accordion>
 
+<Accordion id="dynamopoolrelayexport" title="DynamoPoolRelayExport">
+DynamoPoolRelayExport says how a pool is exported to the other clusters of its ClusterSet.
+
+
+**Kind:** `enum`
+**Underlying type:** `string`
+**Validation:** Enum: [None ServiceExport]
+**Appears in:** [DynamoPoolRelaySpec](#dynamopoolrelayspec)
+
+**Allowed values**
+
+- <Badge intent="note" minimal>None</Badge> DynamoPoolRelayExportNone exports nothing.
+- <Badge intent="note" minimal>ServiceExport</Badge> DynamoPoolRelayExportServiceExport exports the pool with multicluster.x-k8s.io ServiceExports.
+</Accordion>
+
 <Accordion id="dynamopoolrelayglobaldiscovery" title="DynamoPoolRelayGlobalDiscovery">
 DynamoPoolRelayGlobalDiscovery says which Global Discovery Service the pool
 connects to, and where Global Routers send its requests.
@@ -1469,6 +1484,12 @@ GlobalDiscovery connects the pool, as `<clusterId>/<namespace>/<name>`, to a Glo
 See [DynamoPoolRelayGlobalDiscovery](#dynamopoolrelayglobaldiscovery).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
+
+<ParamField path="export" type="DynamoPoolRelayExport">
+Export says how the pool's PoolRelay and frontend Services reach the other clusters of the ClusterSet. ServiceExport exports each with a multicluster.x-k8s.io ServiceExport, which the cluster's Multi-Cluster Services (MCS) implementation imports into the others. None exports nothing and withdraws the exports that the relay controls. Unset, the pool is exported only while the deprecated operator setting multiCluster.mcsImplementation is set.
+See [DynamoPoolRelayExport](#dynamopoolrelayexport).
+**Validation:** Enum: [None ServiceExport]  Optional: \&#123;\&#125;
+</ParamField>
 </Accordion>
 
 <Accordion id="dynamopoolrelaystatus" title="DynamoPoolRelayStatus">
@@ -1494,7 +1515,7 @@ AvailableReplicas is the number of Relay Pods the Deployment reports available.
 </ParamField>
 
 <ParamField path="conditions" type="Condition array">
-Conditions includes Ready for listener availability, not model or KV readiness. Its reason is ListenerAvailable, DeploymentProgressing, DGDNotFound, DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers, InvalidConfiguration, ReconcileFailed, or ResourceOwnershipConflict. With multi-cluster export configured, Conditions also includes Exported: True with reason Exported once the pool's Services are exported, or False with reason Withdrawn, ServiceNotOwned, InvalidServiceName, ServiceNameTooLong, NoFrontend, ClusterIDMismatch, or ExportFailed.
+Conditions includes Ready for listener availability, not model or KV readiness, with reason ListenerAvailable, DeploymentProgressing, DGDNotFound, DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers, InvalidConfiguration, ReconcileFailed, or ResourceOwnershipConflict. While the pool is to be exported, Exported is True with reason Exported, or False with reason Withdrawn, ServiceNotOwned, InvalidServiceName, NoFrontend, ClusterIDMismatch, ServiceExportUnavailable, or ExportFailed; otherwise it is removed once the operator has withdrawn the exports.
 See [Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#condition-v1-meta).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
@@ -6469,7 +6490,8 @@ Format is the log format (e.g., "json", "text")
 </Accordion>
 
 <Accordion id="mcsimplementation" title="MCSImplementation">
-MCSImplementation identifies an implementation of the Multi-Cluster Services API.
+MCSImplementation is a value of the deprecated setting
+multiCluster.mcsImplementation. Both values that it takes do the same.
 
 
 **Kind:** `enum`
@@ -6478,9 +6500,9 @@ MCSImplementation identifies an implementation of the Multi-Cluster Services API
 
 **Allowed values**
 
-- <Badge intent="note" minimal>``</Badge> MCSImplementationNone exports nothing.
-- <Badge intent="note" minimal>mcs</Badge> MCSImplementationStandard is an implementation of the SIG Multicluster API that imports Services into ServiceImports and EndpointSlices with the standard labels.
-- <Badge intent="note" minimal>karmada</Badge> MCSImplementationKarmada is Karmada, which reads the same ServiceExport in member clusters but names imported EndpointSlices after the source cluster.
+- <Badge intent="note" minimal>``</Badge> MCSImplementationNone leaves the setting unset.
+- <Badge intent="note" minimal>mcs</Badge> MCSImplementationStandard is the value that named a standard MCS implementation.
+- <Badge intent="note" minimal>karmada</Badge> MCSImplementationKarmada is the value that named Karmada.
 </Accordion>
 
 <Accordion id="mpiconfiguration" title="MPIConfiguration">
@@ -6525,17 +6547,16 @@ Secure enables secure serving for the metrics endpoint. nil = default to true (s
 </Accordion>
 
 <Accordion id="multiclusterconfiguration" title="MultiClusterConfiguration">
-MultiClusterConfiguration configures how the operator exports Global Router
-pools through the Kubernetes Multi-Cluster Services (MCS) API, for the Global
-Discovery Service's Kubernetes stores. The operator exports a pool only when
-MCSImplementation is set and a DynamoPoolRelay with its DGD's name exists.
+MultiClusterConfiguration holds the deprecated setting that exported Global
+Router pools before DynamoPoolRelay's spec.export, which now says whether a pool
+is exported through the Kubernetes Multi-Cluster Services (MCS) API.
 
 
 **Kind:** `type`
 **Appears in:** [OperatorConfiguration](#operatorconfiguration)
 
 <ParamField path="mcsImplementation" type="MCSImplementation">
-MCSImplementation is the MCS implementation that imports the exports. Empty, the default, exports nothing: Global Router pools are then discovered without Kubernetes. Clearing it leaves earlier exports in place until their DynamoPoolRelays are deleted.
+MCSImplementation, set to either value, exports each DynamoPoolRelay that leaves spec.export unset, and makes the operator refuse to start in a cluster that serves no multicluster.x-k8s.io ServiceExport API. Clearing it withdraws those relays' exports. Deprecated: set spec.export to ServiceExport on each DynamoPoolRelay instead.
 See [MCSImplementation](#mcsimplementation).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
@@ -6667,7 +6688,7 @@ See [DiscoveryConfiguration](#discoveryconfiguration).
 </ParamField>
 
 <ParamField path="multiCluster" type="MultiClusterConfiguration">
-MultiCluster configures exporting Global Router pools to other clusters.
+MultiCluster holds the deprecated setting that exported Global Router pools to other clusters.
 See [MultiClusterConfiguration](#multiclusterconfiguration).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>

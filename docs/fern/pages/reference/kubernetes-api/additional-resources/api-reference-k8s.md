@@ -780,6 +780,24 @@ uses only lowercase letters, digits, and hyphens, and is at most 52 characters.
 | `status` _[DynamoPoolRelayStatus](#dynamopoolrelaystatus)_ |  |  | Optional: \{\} <br /> |
 
 
+#### DynamoPoolRelayExport
+
+_Underlying type:_ _string_
+
+DynamoPoolRelayExport says how a pool is exported to the other clusters of its ClusterSet.
+
+_Validation:_
+- Enum: [None ServiceExport]
+
+_Appears in:_
+- [DynamoPoolRelaySpec](#dynamopoolrelayspec)
+
+| Field | Description |
+| --- | --- |
+| `None` | DynamoPoolRelayExportNone exports nothing.<br /> |
+| `ServiceExport` | DynamoPoolRelayExportServiceExport exports the pool with multicluster.x-k8s.io ServiceExports.<br /> |
+
+
 #### DynamoPoolRelayGlobalDiscovery
 
 
@@ -816,6 +834,7 @@ _Appears in:_
 | `podTemplate` _[PodTemplateSpec](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#podtemplatespec-v1-core)_ | PodTemplate configures Relay Pods. Its main container needs an image with<br />dynamo.pool_relay and --sources-file support from the operator's revision. The<br />controller sets the main command, listener probes, source volume, service account,<br />and Relay env, with registration env only under globalDiscovery. The main container<br />cannot use envFrom or set those names; the "Deploy the Pool Relay" guide lists them. |  | Required: \{\} <br /> |
 | `replicas` _integer_ | Replicas sets the number of active Relay Pods. Each watches the DGD. | 2 | Minimum: 1 <br />Optional: \{\} <br /> |
 | `globalDiscovery` _[DynamoPoolRelayGlobalDiscovery](#dynamopoolrelayglobaldiscovery)_ | GlobalDiscovery connects the pool, as `<clusterId>/<namespace>/<name>`, to a<br />Global Discovery Service and its Global Routers, so that the routers send it<br />requests. Unset, the operator sets no registration env. Set, it reserves the env<br />names that the "Deploy the Pool Relay" guide lists. |  | Optional: \{\} <br /> |
+| `export` _[DynamoPoolRelayExport](#dynamopoolrelayexport)_ | Export says how the pool's PoolRelay and frontend Services reach the other clusters<br />of the ClusterSet. ServiceExport exports each with a multicluster.x-k8s.io ServiceExport,<br />which the cluster's Multi-Cluster Services (MCS) implementation imports into the others.<br />None exports nothing and withdraws the exports that the relay controls. Unset, the pool<br />is exported only while the deprecated operator setting multiCluster.mcsImplementation is set. |  | Enum: [None ServiceExport] <br />Optional: \{\} <br /> |
 
 
 #### DynamoPoolRelayStatus
@@ -834,7 +853,7 @@ _Appears in:_
 | `observedGeneration` _integer_ | ObservedGeneration is the Relay resource generation last reconciled by the operator. |  | Optional: \{\} <br /> |
 | `endpoint` _string_ | Endpoint is the cluster-local `<dgd>-pool-relay.<namespace>.svc:5561` address.<br />It is empty after withdrawal or a failed reconciliation. |  | Optional: \{\} <br /> |
 | `availableReplicas` _integer_ | AvailableReplicas is the number of Relay Pods the Deployment reports available. |  | Optional: \{\} <br /> |
-| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#condition-v1-meta) array_ | Conditions includes Ready for listener availability, not model or KV readiness.<br />Its reason is ListenerAvailable, DeploymentProgressing, DGDNotFound,<br />DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,<br />InvalidConfiguration, ReconcileFailed, or ResourceOwnershipConflict.<br />With multi-cluster export configured, Conditions also includes Exported: True<br />with reason Exported once the pool's Services are exported, or False with<br />reason Withdrawn, ServiceNotOwned, InvalidServiceName, ServiceNameTooLong,<br />NoFrontend, ClusterIDMismatch, or ExportFailed. |  | Optional: \{\} <br /> |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#condition-v1-meta) array_ | Conditions includes Ready for listener availability, not model or KV readiness, with reason ListenerAvailable,<br />DeploymentProgressing, DGDNotFound, DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,<br />InvalidConfiguration, ReconcileFailed, or ResourceOwnershipConflict. While the pool is to be exported, Exported is<br />True with reason Exported, or False with reason Withdrawn, ServiceNotOwned, InvalidServiceName,<br />NoFrontend, ClusterIDMismatch, ServiceExportUnavailable, or ExportFailed; otherwise it is removed once the operator has withdrawn the exports. |  | Optional: \{\} <br /> |
 
 
 #### EPPConfig
@@ -4608,7 +4627,8 @@ _Appears in:_
 
 _Underlying type:_ _string_
 
-MCSImplementation identifies an implementation of the Multi-Cluster Services API.
+MCSImplementation is a value of the deprecated setting
+multiCluster.mcsImplementation. Both values that it takes do the same.
 
 
 
@@ -4617,9 +4637,9 @@ _Appears in:_
 
 | Field | Description |
 | --- | --- |
-| `` | MCSImplementationNone exports nothing.<br /> |
-| `mcs` | MCSImplementationStandard is an implementation of the SIG Multicluster API that<br />imports Services into ServiceImports and EndpointSlices with the standard labels.<br /> |
-| `karmada` | MCSImplementationKarmada is Karmada, which reads the same ServiceExport in<br />member clusters but names imported EndpointSlices after the source cluster.<br /> |
+| `` | MCSImplementationNone leaves the setting unset.<br /> |
+| `mcs` | MCSImplementationStandard is the value that named a standard MCS implementation.<br /> |
+| `karmada` | MCSImplementationKarmada is the value that named Karmada.<br /> |
 
 
 #### MPIConfiguration
@@ -4661,10 +4681,9 @@ _Appears in:_
 
 
 
-MultiClusterConfiguration configures how the operator exports Global Router
-pools through the Kubernetes Multi-Cluster Services (MCS) API, for the Global
-Discovery Service's Kubernetes stores. The operator exports a pool only when
-MCSImplementation is set and a DynamoPoolRelay with its DGD's name exists.
+MultiClusterConfiguration holds the deprecated setting that exported Global
+Router pools before DynamoPoolRelay's spec.export, which now says whether a pool
+is exported through the Kubernetes Multi-Cluster Services (MCS) API.
 
 
 
@@ -4673,7 +4692,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `mcsImplementation` _[MCSImplementation](#mcsimplementation)_ | MCSImplementation is the MCS implementation that imports the exports. Empty,<br />the default, exports nothing: Global Router pools are then discovered without<br />Kubernetes. Clearing it leaves earlier exports in place until their<br />DynamoPoolRelays are deleted. |  | Optional: \{\} <br /> |
+| `mcsImplementation` _[MCSImplementation](#mcsimplementation)_ | MCSImplementation, set to either value, exports each DynamoPoolRelay that leaves<br />spec.export unset, and makes the operator refuse to start in a cluster that serves no<br />multicluster.x-k8s.io ServiceExport API. Clearing it withdraws those relays' exports.<br />Deprecated: set spec.export to ServiceExport on each DynamoPoolRelay instead. |  | Optional: \{\} <br /> |
 
 
 #### NamespaceConfiguration
@@ -4736,7 +4755,7 @@ OperatorConfiguration is the Schema for the operator configuration.
 | `mpi` _[MPIConfiguration](#mpiconfiguration)_ | MPI SSH secret configuration |  | Required: \{\} <br /> |
 | `checkpoint` _[CheckpointConfiguration](#checkpointconfiguration)_ | Checkpoint/restore configuration |  | Required: \{\} <br /> |
 | `discovery` _[DiscoveryConfiguration](#discoveryconfiguration)_ | Discovery backend configuration |  | Required: \{\} <br /> |
-| `multiCluster` _[MultiClusterConfiguration](#multiclusterconfiguration)_ | MultiCluster configures exporting Global Router pools to other clusters. |  | Optional: \{\} <br /> |
+| `multiCluster` _[MultiClusterConfiguration](#multiclusterconfiguration)_ | MultiCluster holds the deprecated setting that exported Global Router pools to<br />other clusters. |  | Optional: \{\} <br /> |
 | `gpu` _[GPUConfiguration](#gpuconfiguration)_ | GPU discovery configuration |  | Required: \{\} <br /> |
 | `dgdr` _[DGDRConfiguration](#dgdrconfiguration)_ | DGDR configures profiling Jobs created for v1beta1 deployment requests. |  | Optional: \{\} <br /> |
 | `logging` _[LoggingConfiguration](#loggingconfiguration)_ | Logging configuration |  | Required: \{\} <br /> |

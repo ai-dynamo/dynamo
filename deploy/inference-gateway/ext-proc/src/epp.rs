@@ -35,7 +35,6 @@ use dynamo_runtime::namespace::{NamespaceFilter, NamespacePrefixMode};
 use dynamo_runtime::pipeline::RouterMode;
 use dynamo_runtime::{DistributedRuntime, Runtime};
 use dynamo_scheduler::host::{RouterConfigOverride, RoutingConstraints};
-use dynamo_tokenizers::Encoding;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -97,15 +96,6 @@ static TOKENIZE_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
 #[error("tokenization was cancelled: the EPP is shutting down")]
 struct TokenizationCancelled;
 
-/// The encoding's token ids, taking the buffer when the encoder already holds
-/// one, as the frontend's preprocessor does.
-fn into_token_ids(encoding: Encoding) -> Vec<u32> {
-    match encoding {
-        Encoding::Sp(token_ids) => token_ids,
-        encoding => encoding.token_ids().to_vec(),
-    }
-}
-
 /// Render the chat template and tokenize the prompt on the blocking pool, as
 /// the frontend's preprocessor tokenizes: a long prompt takes tens of
 /// milliseconds of CPU, which would otherwise hold an async worker that
@@ -144,7 +134,7 @@ async fn render_and_tokenize(
         };
         // Take the ids here, so a large encoding is freed on this thread
         // rather than on the async worker.
-        encoding.map(|encoding| (into_token_ids(encoding), timings))
+        encoding.map(|encoding| (encoding.into_token_ids(), timings))
     })
     .await
     .map_err(tokenization_join_error)?

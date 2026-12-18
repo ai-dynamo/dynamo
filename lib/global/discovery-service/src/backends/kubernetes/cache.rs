@@ -8,6 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::hash::Hash;
+use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
@@ -19,10 +20,12 @@ use futures::{Stream, StreamExt};
 use k8s_openapi::api::discovery::v1::{Endpoint, EndpointSlice};
 use kube::Api;
 use kube::api::ListParams;
+use kube::core::Selector;
 use kube::runtime::{WatchStreamExt, watcher};
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use super::super::stream::{EVENT_BUFFER, wake_at, watch_stream};
 
@@ -46,7 +49,7 @@ pub(super) const REMOVAL_HOLD: Duration = Duration::from_secs(60);
 /// Each watch asks the server to end it after this long and starts again, so
 /// a server that stops answering fails within the client's read timeout
 /// rather than kube's default of nearly five minutes.
-pub(super) const WATCH_TIMEOUT_SECS: u32 = 50;
+const WATCH_TIMEOUT_SECS: u32 = 50;
 
 /// Slices are keyed by (namespace, name).
 pub(super) type SliceKey = (String, String);
@@ -75,6 +78,12 @@ pub(super) fn tcp_port(slice: &EndpointSlice, name: &str) -> Option<u16> {
         .and_then(|port| port.port)
         .and_then(|port| u16::try_from(port).ok())
         .filter(|port| *port != 0)
+}
+
+/// The HTTP URL of `address`, formatted through `SocketAddr`, so IPv6 gets
+/// brackets.
+pub(super) fn http_url(address: SocketAddr) -> Option<Url> {
+    Url::parse(&format!("http://{address}/")).ok()
 }
 
 /// The slice's Ready endpoints. The EndpointSlice API reads a missing `ready`
@@ -146,6 +155,12 @@ pub(super) trait SliceIndex: Default + Send + Sync + 'static {
 
     /// Whether no item is listed.
     fn is_empty(&self) -> bool;
+
+    /// Whether a relist that lists nothing gets a warning, as one of imports
+    /// does: MCS may import nothing, or under unexpected names.
+    fn warn_when_empty(_rules: &Self::Rules) -> bool {
+        true
+    }
 }
 
 pub(super) struct CacheState<I: SliceIndex> {
@@ -555,35 +570,6 @@ impl<I: SliceIndex> SliceCache<I> {
             .min()
     }
 
-    /// Sends every watcher a `Resync` once `signal` resolves, unless `stop`
-    /// is cancelled first. Called from `Directory` methods, which run in a
-    /// Tokio runtime.
-    pub(super) fn resync_after(
-        self: &Arc<Self>,
-        signal: impl Future<Output = ()> + Send + 'static,
-        stop: CancellationToken,
-    ) {
-        let cache = Arc::clone(self);
-        tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                () = stop.cancelled() => {}
-                () = signal => cache.resync_watchers(),
-            }
-        });
-    }
-
-    /// Sends every watcher a `Resync` if the first list has completed; until
-    /// then, watchers wait for that list.
-    fn resync_watchers(&self) {
-        let now = Instant::now();
-        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        if let Some(event) = state.resync(now) {
-            // No subscribers is not an error.
-            let _ = self.events.send(event);
-        }
-    }
-
     /// A watch stream that starts at the first full listing and ends when
     /// `cancel` (the caller's) or `stop` (the directory's) is cancelled.
     pub(super) fn subscribe(
@@ -629,7 +615,8 @@ impl<I: SliceIndex> SliceCache<I> {
 /// Single consumer of the slice watch, so the cache applies events in order.
 async fn watch_slices<I: SliceIndex>(
     slices: Api<EndpointSlice>,
-    selector: String,
+    selector: Selector,
+    wanted: String,
     cache: Arc<SliceCache<I>>,
     stop: CancellationToken,
 ) {
@@ -640,17 +627,18 @@ async fn watch_slices<I: SliceIndex>(
     let config = watcher::Config {
         page_size: None,
         ..watcher::Config::default()
-            .labels(&selector)
+            .labels_from(&selector)
             .any_semantic()
             .timeout(WATCH_TIMEOUT_SECS)
     };
-    follow(retried(watcher(slices, config)), &selector, &cache, &stop).await;
+    follow(retried(watcher(slices, config)), &wanted, &cache, &stop).await;
 }
 
-/// Applies `events` to `cache` until they end or `stop` is cancelled.
+/// Applies `events` to `cache` until they end or `stop` is cancelled. `wanted`
+/// names what the directory lists, in its logs.
 pub(super) async fn follow<I: SliceIndex>(
     events: impl Stream<Item = watcher::Result<watcher::Event<EndpointSlice>>>,
-    selector: &str,
+    wanted: &str,
     cache: &SliceCache<I>,
     stop: &CancellationToken,
 ) {
@@ -670,9 +658,9 @@ pub(super) async fn follow<I: SliceIndex>(
         };
         match event {
             Some(Ok(event)) => {
-                if cache.apply(event) {
+                if cache.apply(event) && I::warn_when_empty(&cache.rules) {
                     tracing::warn!(
-                        %selector,
+                        wanted,
                         "the EndpointSlices list nothing: check that MCS imports the expected Services into this cluster, under the expected names"
                     );
                 }
@@ -683,11 +671,11 @@ pub(super) async fn follow<I: SliceIndex>(
             Some(Err(error)) => {
                 let failing_for = cache.failed();
                 if failing_for < STALE_AFTER {
-                    tracing::warn!(%error, %selector, "EndpointSlice watch error");
+                    tracing::warn!(%error, wanted, "EndpointSlice watch error");
                 } else {
                     tracing::error!(
                         %error,
-                        %selector,
+                        wanted,
                         ?failing_for,
                         "EndpointSlice watch still failing"
                     );
@@ -704,7 +692,7 @@ pub(super) async fn follow<I: SliceIndex>(
 /// keeps failing would be retried every 800 ms. `Init` is dropped: the cache
 /// starts a relist at its first `InitApply` instead, which works because, with
 /// paging off, a list's objects arrive together.
-pub(super) fn retried<K>(
+fn retried<K>(
     events: impl Stream<Item = watcher::Result<watcher::Event<K>>>,
 ) -> impl Stream<Item = watcher::Result<watcher::Event<K>>> {
     events
@@ -716,17 +704,25 @@ pub(super) fn retried<K>(
 /// first use and stops when the directory is dropped.
 pub(super) struct SliceDirectory<I: SliceIndex> {
     slices: Api<EndpointSlice>,
-    selector: String,
+    selector: Selector,
+    /// What the directory lists, for its logs: every directory may share one selector.
+    wanted: String,
     cache: Arc<SliceCache<I>>,
     watching: OnceLock<()>,
     stop: CancellationToken,
 }
 
 impl<I: SliceIndex> SliceDirectory<I> {
-    pub(super) fn new(slices: Api<EndpointSlice>, selector: String, rules: I::Rules) -> Self {
+    pub(super) fn new(
+        slices: Api<EndpointSlice>,
+        selector: Selector,
+        wanted: String,
+        rules: I::Rules,
+    ) -> Self {
         Self {
             slices,
             selector,
+            wanted,
             cache: Arc::new(SliceCache::new(rules)),
             watching: OnceLock::new(),
             stop: CancellationToken::new(),
@@ -739,23 +735,19 @@ impl<I: SliceIndex> SliceDirectory<I> {
             tokio::spawn(watch_slices(
                 self.slices.clone(),
                 self.selector.clone(),
+                self.wanted.clone(),
                 Arc::clone(&self.cache),
                 self.stop.clone(),
             ));
         });
-    }
-
-    /// Sends every watcher a `Resync` once `signal` resolves, unless the
-    /// directory is dropped first.
-    pub(super) fn resync_after(&self, signal: impl Future<Output = ()> + Send + 'static) {
-        self.cache.resync_after(signal, self.stop.clone());
     }
 }
 
 impl<I: SliceIndex> fmt::Debug for SliceDirectory<I> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SliceDirectory")
-            .field("selector", &self.selector)
+            .field("selector", &self.selector.to_string())
+            .field("wanted", &self.wanted)
             .finish_non_exhaustive()
     }
 }
@@ -778,7 +770,11 @@ impl<I: SliceIndex> Directory<I::Item, I::Key> for SliceDirectory<I> {
         }
         let listed = self
             .slices
-            .list(&ListParams::default().labels(&self.selector).match_any())
+            .list(
+                &ListParams::default()
+                    .labels_from(&self.selector)
+                    .match_any(),
+            )
             .await
             .map_err(unavailable)?;
         let entries = listed
