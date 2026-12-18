@@ -18,6 +18,58 @@ pub struct Inspected {
 }
 use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 
+/// The `message` of an SGLang error or finish reason, or `default` when it has none.
+fn message(value: &Value, default: &str) -> String {
+    value
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+        .unwrap_or(default)
+        .to_string()
+}
+
+/// Whether a finish reason is an `abort` that reports an error. SGLang also
+/// aborts an ordinary cancellation, which carries neither field.
+fn abort_reports_error(finish: &Value) -> bool {
+    finish.get("type").and_then(Value::as_str) == Some("abort")
+        && ["status_code", "err_type"]
+            .iter()
+            .any(|key| finish.get(key).is_some_and(|value| !value.is_null()))
+}
+
+/// The error to answer a unary request with when SGLang aborted it with an
+/// error, or `None` when `response` did not end that way.
+///
+/// SGLang answers such a unary request with the abort's status and message
+/// instead of the response so far. Call this on the joined unary response
+/// only: a stream ends on a normal frame that carries the abort.
+///
+/// A 4xx status is the client's error and keeps SGLang's message. Any other
+/// status is a backend failure, which the frontend reports without detail.
+pub(super) fn unary_abort_error(response: &Value) -> Option<DynamoError> {
+    let finish = response.pointer("/meta_info/finish_reason")?;
+    if !abort_reports_error(finish) {
+        return None;
+    }
+    let status = finish.get("status_code").and_then(Value::as_i64);
+    let reason = message(finish, "SGLang aborted the request with an error");
+    Some(if matches!(status, Some(400..=499)) {
+        backend_error(BackendError::InvalidArgument, reason)
+    } else {
+        backend_error(
+            BackendError::Unknown,
+            format!(
+                "SGLang aborted the request: {reason} (status_code={}, err_type={})",
+                status.map_or_else(|| "unknown".to_string(), |s| s.to_string()),
+                finish
+                    .get("err_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+            ),
+        )
+    })
+}
+
 /// The router counts decode output from `token_ids`; clients get the opaque
 /// response in `engine_data`. Prefill reports no tokens and fails on backend
 /// errors, since decode would never start.
@@ -43,14 +95,6 @@ pub fn inspect(mut response: Value, is_prefill: bool) -> Result<Inspected, Dynam
         });
     let meta = &response["meta_info"];
     let finish = meta.get("finish_reason").filter(|reason| !reason.is_null());
-    let message = |value: &Value, default: &str| {
-        value
-            .get("message")
-            .and_then(Value::as_str)
-            .filter(|message| !message.is_empty())
-            .unwrap_or(default)
-            .to_string()
-    };
     let mut output = match (response.get("error"), finish) {
         (Some(error), _) => LLMEngineOutput::error(message(error, "SGLang generation failed")),
         (None, Some(finish)) if prefill => match finish.get("type").and_then(Value::as_str) {
@@ -77,11 +121,7 @@ pub fn inspect(mut response: Value, is_prefill: bool) -> Result<Inspected, Dynam
         (None, Some(finish)) => match finish.get("type").and_then(Value::as_str) {
             Some("length") => LLMEngineOutput::length(),
             // SGLang also aborts ordinary cancellations, without error metadata.
-            Some("abort")
-                if ["status_code", "err_type"]
-                    .iter()
-                    .any(|key| finish.get(key).is_some_and(|value| !value.is_null())) =>
-            {
+            Some("abort") if abort_reports_error(finish) => {
                 LLMEngineOutput::error(message(finish, "SGLang aborted the request with an error"))
             }
             Some("abort") => LLMEngineOutput::cancelled(),
