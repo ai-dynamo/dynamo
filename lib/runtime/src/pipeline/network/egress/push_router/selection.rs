@@ -147,7 +147,11 @@ where
         let mut best = None;
         let mut best_load = u64::MAX;
         let mut ties = 0usize;
-        for (instance_id, hits) in indexer.workers_with_cache_key_hits(&cache_keys) {
+        let matches = match self.multimodal_cache_scope.and_then(|scope| scope(request)) {
+            Some(scope) => indexer.workers_with_scoped_cache_key_hits(&cache_keys, scope),
+            None => indexer.workers_with_cache_key_hits(&cache_keys),
+        };
+        for (instance_id, hits) in matches {
             if hits < required_hits || !candidates.contains(&instance_id) {
                 continue;
             }

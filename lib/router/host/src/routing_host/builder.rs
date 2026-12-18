@@ -180,7 +180,8 @@ impl RoutingHostBuilder {
                 ..crate::plugins::push_router_options()
             },
         )
-        .await?;
+        .await?
+        .with_multimodal_cache_scope(|request| request.image_cache_scope.as_deref());
         assemble(inner, inputs, affinity)
     }
 }
