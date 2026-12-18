@@ -10,7 +10,8 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use seqlock::SeqLock;
 use std::collections::HashMap;
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::time::Instant;
 
 use super::PrefillTokenDeltas;
@@ -60,6 +61,8 @@ pub type PotentialLoadMaps = (
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct WorkerLoadSnapshot {
     pub(super) active_blocks: usize,
+    pub(super) membership_epoch: u64,
+    pub(super) remaining_bound: Option<usize>,
     pub(super) active_requests: usize,
     /// Requests not yet marked prefill-complete; the rest are decoding.
     pub(super) prefill_requests: usize,
@@ -68,7 +71,9 @@ pub(super) struct WorkerLoadSnapshot {
 
 impl WorkerLoadSnapshot {
     pub(super) fn active_tokens(&self, decay_now: Instant) -> usize {
-        self.prefill.active_tokens_at(decay_now)
+        let native = self.prefill.active_tokens_at(decay_now);
+        self.remaining_bound
+            .map_or(native, |bound| native.min(bound))
     }
 
     /// This rank's load as a request's projection sees it at `decay_now`.
@@ -107,17 +112,29 @@ struct WorkerLoadSlot {
     // In practice this is the same seqlock/READ_ONCE pattern the crate is
     // designed for, while avoiding the per-worker RwLock read on every request.
     load: SeqLock<WorkerLoadSnapshot>,
+    progress_epoch: AtomicU64,
+    progress: parking_lot::RwLock<Option<super::confirmed_progress::ValidatedSnapshot>>,
 }
 
 impl WorkerLoadSlot {
     fn new(load: WorkerLoadSnapshot) -> Self {
         Self {
             load: SeqLock::new(load),
+            progress_epoch: AtomicU64::new(u64::MAX),
+            progress: Default::default(),
         }
     }
 
     fn snapshot(&self) -> WorkerLoadSnapshot {
-        self.load.read()
+        let mut load = self.load.read();
+        // Only try the progress lock for a published matching generation.
+        if self.progress_epoch.load(Ordering::Acquire) == load.membership_epoch
+            && let Some(guard) = self.progress.try_read()
+            && let Some(snapshot) = guard.as_ref()
+        {
+            load.remaining_bound = snapshot.bound(load.membership_epoch);
+        }
+        load
     }
 
     fn replace(&self, load: WorkerLoadSnapshot) {
@@ -268,6 +285,25 @@ impl PromptRegistry {
         }
         drop(loads);
         registry
+    }
+
+    pub(super) fn membership_epoch(&self, worker: WorkerWithDpRank) -> Option<u64> {
+        let table = self.loads.read();
+        let load = table.entries.get(&worker)?.load.read();
+        Some(load.membership_epoch)
+    }
+
+    pub(super) fn record_progress(
+        &self,
+        worker: WorkerWithDpRank,
+        snapshot: super::confirmed_progress::ValidatedSnapshot,
+    ) {
+        let table = self.loads.read();
+        if let Some(slot) = table.entries.get(&worker) {
+            let membership = snapshot.membership;
+            *slot.progress.write() = Some(snapshot);
+            slot.progress_epoch.store(membership, Ordering::Release);
+        }
     }
 
     pub(super) fn replace_worker_load_state(
@@ -655,8 +691,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn worker_load_read_does_not_wait_for_progress_publication() {
+        let slot = std::sync::Arc::new(WorkerLoadSlot::new(worker_load_snapshot(3)));
+        let (done, read) = std::sync::mpsc::channel();
+        slot.progress_epoch
+            .store(slot.load.read().membership_epoch, Ordering::Release);
+        let publishing = slot.progress.write();
+        let reader = std::sync::Arc::clone(&slot);
+        let handle = std::thread::spawn(move || {
+            let _ = done.send(reader.snapshot());
+        });
+        let result = read.recv_timeout(std::time::Duration::from_secs(2));
+        drop(publishing);
+        handle.join().unwrap();
+        let load = result.expect("worker load waited for progress publication");
+        assert_eq!(load.active_blocks, 3);
+        assert_eq!(load.remaining_bound, None);
+    }
+
     fn worker_load_snapshot(active_blocks: usize) -> WorkerLoadSnapshot {
         WorkerLoadSnapshot {
+            membership_epoch: 0,
+            remaining_bound: None,
             active_blocks,
             active_requests: 0,
             prefill_requests: 0,
@@ -672,6 +729,8 @@ mod tests {
         anchored_since: Instant,
     ) -> WorkerLoadSnapshot {
         WorkerLoadSnapshot {
+            membership_epoch: 0,
+            remaining_bound: None,
             active_blocks,
             active_requests: 0,
             prefill_requests: 0,
