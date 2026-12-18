@@ -363,10 +363,15 @@ for each family.
   waits up to `--connect-timeout-secs` (default 5) for each such pool it tries.
 - Set `--upstream-response-header-timeout-secs` to a positive number of seconds
   to bound each upstream attempt from connection setup through response headers.
-  The default leaves this timer off. On expiry Global Frontend returns HTTP 504
-  and ends the request, since the pool may already be doing the work. The timer
-  ends at the response headers, so the body can stream to completion. For
-  non-streaming requests, budget for generation time as well as queuing.
+  The timer is off by default. When enabled, the same cap applies to every
+  policy class, including the pool's default class. A pool can respond before
+  the cap expires if it cannot meet its class deadline. If a pool is still
+  processing the request, the cap can expire before a longer class deadline.
+  On expiry, Global Frontend returns HTTP 504 with the local frontend's
+  deadline error format and ends the request without trying another pool,
+  since the selected pool may already be doing the work. The timer stops at
+  the response headers, so the body can stream to completion. For non-streaming
+  requests, budget for generation time as well as queuing.
 - A client that disconnects closes its connection to the pool, which cancels
   the request there.
 - Requests to other regions go over long-lived connections that sit idle

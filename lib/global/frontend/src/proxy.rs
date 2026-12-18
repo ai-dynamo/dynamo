@@ -398,10 +398,17 @@ async fn forward(
                     // The pool may already be running the request. End this attempt without replay.
                     sending.answered(None);
                     tracing::warn!(pool = %pool.id, ?timeout, "pool frontend response headers timed out");
-                    return error(
-                        StatusCode::GATEWAY_TIMEOUT,
-                        "timed out waiting for pool frontend response headers".to_owned(),
-                    );
+                    let status = StatusCode::GATEWAY_TIMEOUT;
+                    // Match the local frontend's HTTP deadline error body.
+                    return (
+                        status,
+                        Json(json!({
+                            "message": "Request deadline exceeded",
+                            "type": status.canonical_reason(),
+                            "code": status.as_u16(),
+                        })),
+                    )
+                        .into_response();
                 }
             }
         } else {

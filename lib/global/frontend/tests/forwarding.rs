@@ -1327,7 +1327,14 @@ async fn response_header_timeout_ends_the_request_without_failover() {
     let response = request.await.unwrap();
     assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
     let body: Value = response.json().await.unwrap();
-    assert_eq!(body["error"]["code"], 504);
+    assert_eq!(
+        body,
+        json!({
+            "message": "Request deadline exceeded",
+            "type": "Gateway Timeout",
+            "code": 504,
+        })
+    );
     assert_eq!(*received.borrow(), 1);
     assert_eq!(backup_requests.load(Ordering::Relaxed), 0);
     assert_eq!(in_flight.get(&id), 0);
