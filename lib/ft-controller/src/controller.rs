@@ -90,6 +90,7 @@ impl Settings {
                 "policy.recovery_deadline",
                 Some(self.policy.recovery_deadline),
             ),
+            ("policy.pause_deadline", Some(self.policy.pause_deadline)),
             ("round_timeout", self.round_timeout),
             ("remind_every", Some(self.remind_every)),
         ];
@@ -482,9 +483,11 @@ impl Episode {
     /// cleared before any round): the controller lost contact with ranks, or
     /// the survivors never notice a dead peer. Or the only survivors that do
     /// are `stopping`: survivors a pause may have stopped that still report
-    /// `diagnosing`, as their current step has not ended. Before `grace` this
-    /// is the normal start of most incidents (vLLM survivors usually notice
-    /// a dead peer only when a wait on it times out), so it is not an error.
+    /// `diagnosing` (or stopped answering after they did), as their current step has not ended. Each such survivor
+    /// escalates at the pause deadline (see [`Policy::pause_deadline`]), so
+    /// this error comes only before that. Before `grace` this is the normal
+    /// start of most incidents (vLLM survivors usually notice a dead peer
+    /// only when a wait on it times out), so it is not an error.
     /// `unreachable` lists the unreachable members that did not report
     /// `dead`. Returns whether it logged.
     fn alarm_if_stalled(
@@ -517,7 +520,7 @@ impl Episode {
                 unreachable = ?unreachable,
                 paused = ?stopping,
                 elapsed = %self.elapsed(now),
-                "ranks are dead or unreachable, and paused survivors still report diagnosing: their current step has not ended, so neither vLLM's recovery clock nor the recovery deadline has started; waiting for them to report unhealthy"
+                "ranks are dead or unreachable, and paused survivors still report diagnosing, or stopped answering after they did: their current step has not ended, so neither vLLM's recovery clock nor the recovery deadline has started; waiting for them to report unhealthy, and escalating if one still reports diagnosing, or is silent after it did, the pause deadline after its last pause"
             );
         }
         true
@@ -762,16 +765,20 @@ impl Runner {
             })
             .map(|(&rank, _)| rank)
             .collect();
-        // Survivors a pause may have stopped that still report `diagnosing`:
-        // their current step has not ended, so they start no deadline yet.
+        // Survivors a pause may have stopped that still report `diagnosing`,
+        // or stopped answering after they did: their current step has not
+        // ended, so they start no recovery deadline yet.
         let stopping: Vec<u32> = self
             .observations
             .iter()
-            .filter(|&(&rank, observation)| {
-                let Observation::Report(report) = observation else {
-                    return false;
-                };
-                report.status == EngineStatus::Diagnosing && episode.incident.paused(rank)
+            .filter(|&(&rank, observation)| match observation {
+                Observation::Report(report) => {
+                    report.status == EngineStatus::Diagnosing && episode.incident.paused(rank)
+                }
+                Observation::Unreachable { .. } => {
+                    !episode.incident.dead().contains_key(&rank)
+                        && episode.incident.pause_deadline_holds(rank)
+                }
             })
             .map(|(&rank, _)| rank)
             .collect();
@@ -1344,6 +1351,7 @@ mod tests {
                 max_rounds: 3,
                 recovery_deadline: 110 * S,
                 pause_survivors: false,
+                pause_deadline: 75 * S,
             },
             round_timeout: None,
             retry_abort: false,
@@ -1422,7 +1430,8 @@ mod tests {
 
         // Survivors paused in this incident that still report `diagnosing`
         // start no deadline either, so a stall that outlasts the grace is an
-        // error too, which names them.
+        // error too, which names them. In a real run the pause deadline
+        // (75 s) escalates first here.
         let pausing = Policy {
             pause_survivors: true,
             ..policy.clone()
@@ -1557,6 +1566,15 @@ mod tests {
         let mut wake = settings();
         wake.policy.wake_after = Duration::ZERO;
         assert!(wake.validate().unwrap_err().0.contains("policy.wake_after"));
+        let mut pause = settings();
+        pause.policy.pause_deadline = Duration::ZERO;
+        assert!(
+            pause
+                .validate()
+                .unwrap_err()
+                .0
+                .contains("policy.pause_deadline")
+        );
         let mut budget = settings();
         budget.policy.max_rounds = 0;
         assert!(budget.validate().unwrap_err().0.contains("max_rounds"));

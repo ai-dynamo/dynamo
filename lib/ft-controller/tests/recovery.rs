@@ -36,6 +36,26 @@ fn pause_settings(world: &str, pause: bool) -> Settings {
     config
 }
 
+/// [`pause_settings`] for tests that run under `start_patient`. The pause
+/// deadline covers three of its 5 s call timeouts and the recovery deadline
+/// outlasts it, so a slow poll cannot escalate a world that is recovering.
+fn patient_pause_settings(world: &str, pause: bool) -> Settings {
+    let mut config = pause_settings(world, pause);
+    config.policy.pause_deadline = Duration::from_secs(16);
+    config.policy.recovery_deadline = Duration::from_secs(30);
+    config
+}
+
+/// [`Timing`] for tests that run under `start_patient`: the fake's check-in
+/// timeout outlasts its 5 s calls, so a handler delayed after another
+/// survivor checked in cannot fail a correct recovery.
+fn patient_timing() -> Timing {
+    Timing {
+        checkin_timeout: Duration::from_secs(6),
+        ..Timing::default()
+    }
+}
+
 /// The ranks that got a pause, in order.
 fn paused_ranks(fake: &FakeWorld) -> Vec<u32> {
     let mut ranks: Vec<u32> = fake.pauses().iter().map(|pause| pause.rank).collect();
@@ -52,6 +72,16 @@ fn order_ranks(fake: &FakeWorld, request_id: &str) -> Vec<u32> {
         .collect();
     ranks.sort_unstable();
     ranks
+}
+
+/// When the first order of round `request_id` reached a front end.
+fn first_order_at(fake: &FakeWorld, request_id: &str) -> Instant {
+    fake.orders()
+        .iter()
+        .filter(|order| order.request_id == request_id)
+        .map(|order| order.at)
+        .min()
+        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -628,6 +658,8 @@ async fn an_unreachable_rank_escalates(front_end: FrontEnd) {
         let state = tempfile::tempdir().unwrap();
         let config = settings("w-gone");
         let grace = config.policy.unreachable_grace;
+        // Before the controller starts, so before any poll that could fail.
+        let fault_at = Instant::now();
         let mut controller = Running::start(&fake, config, file_store(state.path(), "w-gone"));
         controller.formed().await;
         let escalator = controller.escalator.clone();
@@ -635,7 +667,6 @@ async fn an_unreachable_rank_escalates(front_end: FrontEnd) {
         // The busy survivors report the fault, but nothing proves rank 2
         // dead: no round goes out, and once rank 2 has been unreachable for
         // the grace the controller escalates.
-        let fault_at = Instant::now();
         if gated {
             fake.answer_503(2, Some(RETIRED));
             fake.transient_fault();
@@ -645,9 +676,8 @@ async fn an_unreachable_rank_escalates(front_end: FrontEnd) {
         let Outcome::Escalated(reason) = controller.outcome().await else {
             panic!("gated={gated}: expected an escalation");
         };
-        // A poll that started just before the fault can be the first to fail.
         assert!(
-            fault_at.elapsed() >= grace - ms(20),
+            fault_at.elapsed() >= grace,
             "gated={gated}: escalated {:?} after the fault, before the grace",
             fault_at.elapsed()
         );
@@ -1421,7 +1451,11 @@ async fn dry_run_sends_nothing_writes_nothing_and_keeps_watching() {
         // pause that survivor too.
         fake.engine_dies_between_polls(3).await;
         let (reason, paused) = controller.would_escalate().await;
-        assert!(reason.contains("deadline"), "{case}: {reason}");
+        // A dry run sends no pause, so no pause deadline applies.
+        assert!(
+            reason.contains("recovery deadline") && !reason.contains("pause deadline"),
+            "{case}: {reason}"
+        );
         check_pauses(&paused);
 
         // The supervisor restarts the world; the dry run watches it again.
@@ -1429,7 +1463,10 @@ async fn dry_run_sends_nothing_writes_nothing_and_keeps_watching() {
         controller.cleared().await;
         fake.engine_dies_between_polls(2).await;
         let (again, paused) = controller.would_escalate().await;
-        assert!(again.contains("deadline"), "{case}: {again}");
+        assert!(
+            again.contains("recovery deadline") && !again.contains("pause deadline"),
+            "{case}: {again}"
+        );
         check_pauses(&paused);
 
         assert_eq!(controller.stop().await, Outcome::Stopped);
@@ -1459,7 +1496,7 @@ async fn request_ids_never_repeat(pause: bool) {
     } else {
         FrontEnd::Python034
     };
-    let fake = FakeWorld::start_as(front_end, 4, Timing::default()).await;
+    let fake = FakeWorld::start_as(front_end, 4, patient_timing()).await;
     if pause {
         fake.expect_pauses();
         fake.set_idle(1, true);
@@ -1469,7 +1506,7 @@ async fn request_ids_never_repeat(pause: bool) {
 
     let mut first = Running::start_patient(
         &fake,
-        pause_settings("w-ids", pause),
+        patient_pause_settings("w-ids", pause),
         file_store(state.path(), "w-ids"),
     );
     first.formed().await;
@@ -1484,7 +1521,7 @@ async fn request_ids_never_repeat(pause: bool) {
     // A restarted controller (same state directory) starts a new epoch.
     let mut second = Running::start_patient(
         &fake,
-        pause_settings("w-ids", pause),
+        patient_pause_settings("w-ids", pause),
         file_store(state.path(), "w-ids"),
     );
     second.formed().await;
@@ -1533,7 +1570,7 @@ async fn an_idle_world_is_paused_and_recovers_without_the_backend_timeout() {
     // once and is ready for a round.
     let timing = Timing {
         wake_hang: Duration::from_secs(2),
-        ..Timing::default()
+        ..patient_timing()
     };
     for pause in [true, false] {
         let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, timing).await;
@@ -1546,7 +1583,7 @@ async fn an_idle_world_is_paused_and_recovers_without_the_backend_timeout() {
         let state = tempfile::tempdir().unwrap();
         let mut controller = Running::start_patient(
             &fake,
-            pause_settings("w-pause", pause),
+            patient_pause_settings("w-pause", pause),
             file_store(state.path(), "w-pause"),
         );
         controller.formed().await;
@@ -1614,7 +1651,7 @@ async fn front_ends_that_refuse_pause_get_wakes_instead() {
         (FrontEnd::RustPr69913, [0, 1, 3].as_slice()),
         (FrontEnd::PythonPr65200, [3].as_slice()),
     ] {
-        let fake = FakeWorld::start_as(front_end, 4, Timing::default()).await;
+        let fake = FakeWorld::start_as(front_end, 4, patient_timing()).await;
         fake.expect_pauses();
         fake.refuse_pause(3);
         for rank in [0, 1, 3] {
@@ -1623,7 +1660,7 @@ async fn front_ends_that_refuse_pause_get_wakes_instead() {
         let state = tempfile::tempdir().unwrap();
         let mut controller = Running::start_patient(
             &fake,
-            pause_settings("w-old", true),
+            patient_pause_settings("w-old", true),
             file_store(state.path(), "w-old"),
         );
         controller.formed().await;
@@ -1680,7 +1717,7 @@ async fn a_pause_that_does_not_take_is_sent_again_then_the_rank_is_woken() {
     // pauses, and vLLM records nothing that would tell. A rank still healthy
     // `wake_after` after a pause gets another one, up to 3, and is then
     // woken.
-    let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, Timing::default()).await;
+    let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, patient_timing()).await;
     fake.expect_pauses();
     for rank in [0, 1, 3] {
         fake.set_idle(rank, true);
@@ -1689,7 +1726,7 @@ async fn a_pause_that_does_not_take_is_sent_again_then_the_rank_is_woken() {
     let state = tempfile::tempdir().unwrap();
     let mut controller = Running::start_patient(
         &fake,
-        pause_settings("w-ignored", true),
+        patient_pause_settings("w-ignored", true),
         file_store(state.path(), "w-ignored"),
     );
     controller.formed().await;
@@ -1739,13 +1776,13 @@ async fn a_pause_answered_with_429_is_sent_again_and_pauses_stay_on() {
     // not know `pause`; any other answer counts as a pause that may not
     // have arrived. So rank 3 gets another pause `wake_after` later and no
     // wake, and the next incident is paused too.
-    let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, Timing::default()).await;
+    let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, patient_timing()).await;
     fake.expect_pauses();
     for rank in [0, 1, 3] {
         fake.set_idle(rank, true);
     }
     fake.answer_next_pause_with(3, 429);
-    let mut config = pause_settings("w-429", true);
+    let mut config = patient_pause_settings("w-429", true);
     // The gap checked below runs from when the fake got each pause, so a
     // first pause held up on a busy machine shortens it: leave far more
     // room than such a delay.
@@ -1793,7 +1830,7 @@ async fn a_pause_answered_with_503_is_not_sent_again_and_the_rank_is_woken() {
     // pause may still be on its way and arrive after the round, and vLLM
     // would then stop the recovered engine; a second pause could only add
     // to that. So rank 3 gets wakes, not another pause.
-    let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, Timing::default()).await;
+    let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, patient_timing()).await;
     fake.expect_pauses();
     for rank in [0, 1, 3] {
         fake.set_idle(rank, true);
@@ -1802,7 +1839,7 @@ async fn a_pause_answered_with_503_is_not_sent_again_and_the_rank_is_woken() {
     let state = tempfile::tempdir().unwrap();
     let mut controller = Running::start_patient(
         &fake,
-        pause_settings("w-503", true),
+        patient_pause_settings("w-503", true),
         file_store(state.path(), "w-503"),
     );
     controller.formed().await;
@@ -1833,14 +1870,14 @@ async fn a_pause_that_shows_only_after_a_poll_is_not_sent_again() {
     // pause, and every order, reaches its engine only after one more status
     // poll. The controller must not take that poll for a pause that did not
     // arrive: no second pause, no wake, and then the usual round.
-    let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, Timing::default()).await;
+    let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, patient_timing()).await;
     fake.expect_pauses();
     fake.late_marks();
     for rank in [0, 1, 3] {
         fake.set_idle(rank, true);
     }
     let state = tempfile::tempdir().unwrap();
-    let mut config = pause_settings("w-late-pause", true);
+    let mut config = patient_pause_settings("w-late-pause", true);
     // Far longer than one poll-and-decide step, so a slow step on a busy
     // machine cannot turn the stale `healthy` poll into a second pause.
     config.policy.wake_after = Duration::from_secs(5);
@@ -1874,7 +1911,7 @@ async fn a_restarted_controller_rounds_survivors_a_pause_left_unhealthy() {
     // sees two `unhealthy` survivors, as after any fault, and rank 3 still
     // healthy.
     for pause in [true, false] {
-        let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, Timing::default()).await;
+        let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, patient_timing()).await;
         fake.expect_pauses();
         for rank in [0, 1, 3] {
             fake.set_idle(rank, true);
@@ -1906,7 +1943,7 @@ async fn a_restarted_controller_rounds_survivors_a_pause_left_unhealthy() {
 
         let mut controller = Running::start_patient(
             &fake,
-            pause_settings("w-left", pause),
+            patient_pause_settings("w-left", pause),
             file_store(state.path(), "w-left"),
         );
         let (rounds, recovery) = controller.recovered().await;
@@ -1960,26 +1997,28 @@ async fn a_paused_busy_survivor_starts_the_deadline_at_its_real_fault() {
     let stuck = Duration::from_secs(1);
     let timing = Timing {
         stuck_step: stuck,
-        ..Timing::default()
+        ..patient_timing()
     };
     let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, timing).await;
     fake.expect_pauses();
-    let config = pause_settings("w-stuck", true);
+    let config = patient_pause_settings("w-stuck", true);
     let deadline = config.policy.recovery_deadline;
     let state = tempfile::tempdir().unwrap();
     let mut controller = Running::start_patient(&fake, config, file_store(state.path(), "w-stuck"));
     controller.formed().await;
 
+    let died_at = Instant::now();
     fake.engine_dies(2);
-    let (rounds, recovery) = controller.recovered().await;
+    let (rounds, _recovery) = controller.recovered().await;
     assert_eq!(rounds.len(), 1);
     assert_eq!(rounds[0].removed, [2]);
     assert_eq!(paused_ranks(&fake), [0, 1, 3]);
     assert!(fake.pauses().iter().all(|pause| pause.took));
     assert!(fake.wakes().is_empty());
-    // The round waited for the stuck steps, and the survivors reported their
-    // real fault, not the pause.
-    assert!(recovery.detect >= stuck / 2, "{recovery:?}");
+    // The round waited for the stuck steps, measured from the fault itself,
+    // and the survivors reported their real fault, not the pause.
+    let first_order = first_order_at(&fake, &rounds[0].request_id);
+    assert!(first_order.duration_since(died_at) >= stuck / 2);
     for rank in [0, 1, 3] {
         assert_eq!(fake.fault_info(rank), PEER_FAILURE, "rank {rank}");
     }
@@ -1994,6 +2033,174 @@ async fn a_paused_busy_survivor_starts_the_deadline_at_its_real_fault() {
     );
     assert_clean(&fake);
     assert_eq!(controller.stop().await, Outcome::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_survivor_stuck_past_the_pause_deadline_escalates() {
+    // Busy survivors meet the dead peer in a step that hangs far longer than
+    // the pause deadline (60 s here, as when vLLM's
+    // --cpu-distributed-timeout-seconds is not set). A pause shows
+    // `diagnosing` at once and starts no recovery deadline, so the pause
+    // deadline ends the wait. It does so next to an idle survivor whose
+    // pause took and whose `unhealthy` runs the recovery deadline, and after
+    // another front end refused its pause with 400, which turns pauses off.
+    let timing = Timing {
+        stuck_step: Duration::from_secs(60),
+        ..Timing::default()
+    };
+    for (idle, refuse, named) in [
+        (false, false, "[0, 1, 3]"),
+        (true, false, "[1, 3]"),
+        (false, true, "[0, 1]"),
+    ] {
+        let case = format!("idle={idle} refuse={refuse}");
+        let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, timing).await;
+        fake.expect_pauses();
+        fake.set_idle(0, idle);
+        if idle {
+            // Its pause settles on its own: no poll may show it `diagnosing`.
+            fake.settle_before_status(0);
+        }
+        if refuse {
+            fake.refuse_pause(3);
+        }
+        let state = tempfile::tempdir().unwrap();
+        let mut config = pause_settings("w-overdue", true);
+        config.policy.pause_deadline = Duration::from_secs(1);
+        // Outlasts the pause deadline and a slow patient poll.
+        config.policy.recovery_deadline = Duration::from_secs(16);
+        let pause_deadline = config.policy.pause_deadline;
+        // Before the controller starts, so before any poll that could send a pause.
+        let died = Instant::now();
+        let mut controller =
+            Running::start_patient(&fake, config, file_store(state.path(), "w-overdue"));
+        controller.formed().await;
+        let escalator = controller.escalator.clone();
+
+        fake.engine_dies(2);
+        let Outcome::Escalated(reason) = controller.outcome().await else {
+            panic!("{case}: expected an escalation");
+        };
+        assert!(
+            reason.contains("pause deadline of 1.000s")
+                && reason.contains(&format!("paused survivors {named}"))
+                && !reason.contains("recovery deadline"),
+            "{case}: {reason}"
+        );
+        assert!(
+            died.elapsed() >= pause_deadline,
+            "{case}: escalated after {:?}",
+            died.elapsed()
+        );
+        assert!(fake.orders().is_empty(), "{case}: {:?}", fake.orders());
+        assert_eq!(paused_ranks(&fake), [0, 1, 3], "{case}");
+        for pause in fake.pauses() {
+            let refused = refuse && pause.rank == 3;
+            assert_eq!(pause.refused, refused, "{case}: {pause:?}");
+            assert_eq!(pause.took, !refused, "{case}: {pause:?}");
+        }
+        if !refuse {
+            assert_eq!(fake.wakes_of(3), 0, "{case}");
+        }
+        if idle {
+            assert_eq!(fake.fault_info(0), PAUSED, "{case}");
+        }
+        assert_eq!(escalator.calls.lock().unwrap().len(), 1, "{case}");
+        assert_clean(&fake);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stragglers_within_the_pause_deadline_join_the_round() {
+    // Idle rank 0's pause takes at once, and its `unhealthy` starts the
+    // recovery deadline. Busy ranks 1 and 3 stay `diagnosing` for their 1 s
+    // stuck step, within the pause deadline, then join the round. The pause
+    // deadline covers three of `start_patient`'s 5 s call timeouts, so a slow
+    // poll cannot escalate a world that is recovering.
+    let stuck = Duration::from_secs(1);
+    let timing = Timing {
+        stuck_step: stuck,
+        ..patient_timing()
+    };
+    let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, timing).await;
+    fake.expect_pauses();
+    fake.set_idle(0, true);
+    let state = tempfile::tempdir().unwrap();
+    let mut controller = Running::start_patient(
+        &fake,
+        patient_pause_settings("w-stragglers", true),
+        file_store(state.path(), "w-stragglers"),
+    );
+    controller.formed().await;
+
+    let died_at = Instant::now();
+    fake.engine_dies(2);
+    let (rounds, _recovery) = controller.recovered().await;
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0].removed, [2]);
+    assert_eq!(order_ranks(&fake, &rounds[0].request_id), [0, 1, 3]);
+    // The round waited for the stragglers' stuck steps, measured from the
+    // fault itself and not from when the controller first saw it.
+    let first_order = first_order_at(&fake, &rounds[0].request_id);
+    assert!(first_order.duration_since(died_at) >= stuck / 2);
+    assert_eq!(fake.fault_info(0), PAUSED);
+    for rank in [1, 3] {
+        assert_eq!(fake.fault_info(rank), PEER_FAILURE, "rank {rank}");
+    }
+    assert!(fake.wakes().is_empty(), "{:?}", fake.wakes());
+    assert_clean(&fake);
+    assert_eq!(controller.stop().await, Outcome::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pauses_that_never_show_start_no_pause_deadline() {
+    // Every survivor's front end answers its pauses with 202, but no engine
+    // pauses, and the woken engines then hang in their step for 60 s, so
+    // every survivor keeps answering `healthy`. Nothing shows that a pause
+    // stopped one, so the pause deadline holds none of them, and no survivor
+    // fault starts the recovery deadline: the controller only waits.
+    let timing = Timing {
+        wake_hang: Duration::from_secs(60),
+        ..Timing::default()
+    };
+    let fake = FakeWorld::start_as(FrontEnd::PythonPr65200, 4, timing).await;
+    fake.expect_pauses();
+    for rank in [0, 1, 3] {
+        fake.set_idle(rank, true);
+        fake.ignore_pauses(rank);
+    }
+    let state = tempfile::tempdir().unwrap();
+    let mut config = pause_settings("w-unseen", true);
+    config.policy.pause_deadline = ms(300);
+    // Longer than the pause deadline: until then, polls answer `healthy`
+    // while each pause's mark is still in place.
+    config.policy.wake_after = Duration::from_secs(1);
+    let mut controller =
+        Running::start_patient(&fake, config, file_store(state.path(), "w-unseen"));
+    controller.formed().await;
+    let escalator = controller.escalator.clone();
+
+    fake.engine_dies(2);
+    wait_until(|| {
+        [0, 1, 3]
+            .iter()
+            .all(|&rank| fake.pauses_of(rank).len() == 3 && fake.wakes_of(rank) >= 1)
+    })
+    .await;
+
+    let calls = escalator.calls.lock().unwrap().clone();
+    assert!(calls.is_empty(), "{calls:?}");
+    assert!(fake.orders().is_empty(), "{:?}", fake.orders());
+    let pauses = fake.pauses();
+    assert!(
+        pauses.iter().all(|pause| !pause.took && !pause.refused),
+        "{pauses:?}"
+    );
+    for rank in [0, 1, 3] {
+        assert_eq!(fake.status(rank), Status::Healthy, "rank {rank}");
+    }
+    assert_eq!(controller.stop().await, Outcome::Stopped);
+    assert_clean(&fake);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
