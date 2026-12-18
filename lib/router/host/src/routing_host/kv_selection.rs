@@ -260,24 +260,48 @@ impl RoutingHost {
         let migration_excluded_worker_ids = request
             .migration_state
             .as_ref()
-            .map(|state| state.excluded_worker_ids())
+            .map(|state| state.excluded_worker_ids_for_phase(phase))
             .unwrap_or_default();
         if explicit_pin.is_none() && !migration_excluded_worker_ids.is_empty() {
             let workers = self.kv_router().workers_with_configs.borrow();
             let eligible =
                 allowed_worker_ids.get_or_insert_with(|| workers.keys().copied().collect());
+            if let Some(target) = options.pinned_target
+                && migration_excluded_worker_ids.contains(&target.worker_id)
+                && eligible.contains(&target.worker_id)
+                && workers.get(&target.worker_id).is_some_and(|config| {
+                    routing_constraints.is_compatible_with_worker_taints(&config.taints)
+                })
+                && target.dp_rank.is_none_or(|dp_rank| {
+                    let pinned = WorkerWithDpRank::new(target.worker_id, dp_rank);
+                    RoutingEligibility::new(
+                        Some(eligible),
+                        None,
+                        Some(pinned),
+                        &routing_constraints,
+                    )
+                    .validate_worker_rank(&workers, pinned)
+                    .is_ok()
+                })
+            {
+                return Err(crate::routing_host::exhausted_migration_error(
+                    request, phase,
+                ));
+            }
+            let had_compatible_worker = eligible.iter().any(|worker_id| {
+                workers.get(worker_id).is_some_and(|config| {
+                    routing_constraints.is_compatible_with_worker_taints(&config.taints)
+                })
+            });
             eligible.retain(|worker_id| {
                 workers.get(worker_id).is_some_and(|config| {
                     routing_constraints.is_compatible_with_worker_taints(&config.taints)
                 }) && !migration_excluded_worker_ids.contains(worker_id)
             });
-            if eligible.is_empty()
-                && let Some(error) = request
-                    .migration_state
-                    .as_ref()
-                    .and_then(|state| state.exhausted_error())
-            {
-                return Err(anyhow::anyhow!(error));
+            if eligible.is_empty() && had_compatible_worker {
+                return Err(crate::routing_host::exhausted_migration_error(
+                    request, phase,
+                ));
             }
         }
         let return_routing_hashes =

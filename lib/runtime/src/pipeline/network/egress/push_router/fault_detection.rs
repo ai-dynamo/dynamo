@@ -9,6 +9,7 @@ use tokio_stream::StreamExt;
 
 use super::PushRouter;
 use crate::{
+    component::DispatchCancelSlot,
     engine::{AsyncEngineContextProvider, Data, ResponseStream},
     error::{BackendError, DynamoError, ErrorType, match_error_chain},
     pipeline::{
@@ -26,6 +27,26 @@ use crate::{
 /// pool-wide exhaustion (`capacity.pool_exhausted`), so the reason, not the
 /// legacy type, identifies a worker-scoped overload.
 const WORKER_OVERLOADED_REASON: &str = "capacity.worker_overloaded";
+const DISPATCH_CANCELLED_REASON: &str = "backend.dispatch_cancelled";
+// Tolerate isolated or transient burst cancellations while still quarantining a draining worker.
+const CONSECUTIVE_DISPATCH_CANCEL_INHIBIT_THRESHOLD: u32 = 5;
+
+fn is_dispatch_cancelled(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(error) = current {
+        if let Some(error) = error.downcast_ref::<DynamoError>()
+            && error.reason().as_str() == DISPATCH_CANCELLED_REASON
+        {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
+fn is_caller_cancelled(err: &(dyn std::error::Error + 'static)) -> bool {
+    match_error_chain(err, &[ErrorType::Cancelled], &[])
+}
 
 /// A worker's overload refusal, wherever it appears in an error chain.
 ///
@@ -166,6 +187,7 @@ where
         &self,
         err: &(dyn std::error::Error + 'static),
         instance_id: u64,
+        cancel_slot: Option<&DispatchCancelSlot>,
         route_span: &tracing::Span,
     ) {
         record_route_error(route_span, err);
@@ -176,6 +198,9 @@ where
         // pre-stream `CannotConnect`, which on its own would report a healthy
         // worker down.
         if let Some(refusal) = worker_overload(err) {
+            if let Some(slot) = cancel_slot {
+                slot.reset();
+            }
             match refusal.error_type() {
                 // Backpressure from one DP rank. The worker's other ranks may
                 // still have room, which a lease on the whole worker would
@@ -208,30 +233,85 @@ where
                     self.client.mark_overloaded_immediate(instance_id);
                 }
             }
+        } else if is_dispatch_cancelled(err) {
+            if let Some(slot) = cancel_slot
+                && self.client.is_cancel_slot_current(slot)
+                && let Some(streak) =
+                    slot.record_cancellation(CONSECUTIVE_DISPATCH_CANCEL_INHIBIT_THRESHOLD)
+            {
+                tracing::debug!(
+                    instance_id,
+                    consecutive_cancellations = streak,
+                    "Reporting instance down after consecutive dispatch cancellations"
+                );
+                self.client.report_instance_down_if_incarnation(slot);
+            }
         } else if is_inhibited(err) {
+            if let Some(slot) = cancel_slot {
+                slot.reset();
+            }
             tracing::debug!(
                 instance_id,
                 error_type = ?error_type_from_chain(err),
                 "Reporting instance down due to error"
             );
             self.client.report_instance_down(instance_id);
+        } else if !is_caller_cancelled(err)
+            && let Some(slot) = cancel_slot
+        {
+            slot.reset();
         }
     }
 
-    /// Wrap a dispatched stream with fault detection + inactivity timeout.
-    /// `is_inhibited` errors trigger `report_instance_down`; the timeout
-    /// (driven by `DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS`) yields a synthetic
-    /// `ResponseTimeout` and quarantines the worker.
+    #[cfg(test)]
     pub(super) fn wrap_with_fault_detection(
         &self,
         stream: anyhow::Result<ManyOut<U>>,
         instance_id: u64,
         route_span: tracing::Span,
     ) -> anyhow::Result<ManyOut<U>> {
+        let cancel_slot = self
+            .fault_detection_enabled
+            .then(|| {
+                self.client
+                    .resolve_instance_for_dispatch(instance_id, true)
+                    .and_then(|(_, slot)| slot)
+            })
+            .flatten();
+        self.wrap_with_fault_detection_for_slot(
+            stream,
+            instance_id,
+            cancel_slot.as_deref(),
+            route_span,
+        )
+    }
+
+    /// Wrap a dispatched stream with fault detection + inactivity timeout using the
+    /// incarnation-fenced cancellation slot captured before dispatch began.
+    /// `is_inhibited` errors trigger `report_instance_down`; the timeout
+    /// (driven by `DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS`) yields a synthetic
+    /// `ResponseTimeout` and quarantines the worker.
+    pub(super) fn wrap_with_fault_detection_for_slot(
+        &self,
+        stream: anyhow::Result<ManyOut<U>>,
+        instance_id: u64,
+        cancel_slot: Option<&DispatchCancelSlot>,
+        route_span: tracing::Span,
+    ) -> anyhow::Result<ManyOut<U>> {
         let stream = match stream {
-            Ok(stream) => stream,
+            Ok(stream) => {
+                // Synthetic empty streams returned after caller cancellation/kill do not
+                // prove the worker established a stream; leave the streak untouched.
+                if self.fault_detection_enabled
+                    && !(stream.context().is_stopped() || stream.context().is_killed())
+                    && let Some(slot) = cancel_slot
+                {
+                    slot.reset();
+                }
+                stream
+            }
             Err(err) => {
-                self.handle_pre_stream_error(err.as_ref(), instance_id, &route_span);
+                self.handle_pre_stream_error(err.as_ref(), instance_id, cancel_slot, &route_span);
                 return Err(err);
             }
         };
@@ -672,6 +752,11 @@ mod tests {
                 false,
             ),
             (ErrorType::Conflict, ErrorType::CannotConnect, false),
+            (
+                ErrorType::Backend(BackendError::Cancelled),
+                ErrorType::Unavailable,
+                false,
+            ),
             (ErrorType::NotImplemented, ErrorType::NotImplemented, false),
             (
                 ErrorType::PayloadTooLarge,
@@ -700,5 +785,383 @@ mod tests {
                 "unexpected route classification for {error_type:?}: {error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pre_stream_backend_cancelled_leaves_worker_routable_under_fault_detection() {
+        use crate::pipeline::network::{
+            ResponseStreamPrologue, StreamPrologueError,
+            egress::addressed_router::pre_stream_failure_error,
+        };
+
+        let (client, rt) = super::super::test_support::options_test_client_with_inhibited_duration(
+            "test_pre_stream_backend_cancelled_fault",
+            std::time::Duration::from_secs(60),
+        )
+        .await;
+        let instance_id = client.instance_ids()[0];
+        let router =
+            PushRouter::<u64, TestResponse>::for_test(client.clone(), RouterMode::RoundRobin)
+                .await
+                .unwrap();
+
+        let wire = serde_json::to_vec(&ResponseStreamPrologue {
+            error: Some("Generate Error: Cancelled: Generate: CANCELLED (Cancelled)".to_string()),
+            typed_error: Some(
+                DynamoError::builder()
+                    .error_type(ErrorType::Backend(BackendError::Cancelled))
+                    .message("Generate: CANCELLED (Cancelled)")
+                    .build(),
+            ),
+        })
+        .unwrap();
+        let decoded: ResponseStreamPrologue = serde_json::from_slice(&wire).unwrap();
+        let prologue_err = StreamPrologueError {
+            message: decoded.error.expect("wire error text"),
+            typed_error: decoded.typed_error,
+        };
+        let err = router
+            .wrap_with_fault_detection(
+                Err(pre_stream_failure_error(prologue_err).into()),
+                instance_id,
+                tracing::Span::none(),
+            )
+            .expect_err("dispatch failure propagates");
+        let dynamo_err = err
+            .downcast_ref::<DynamoError>()
+            .expect("returns DynamoError");
+        assert_eq!(dynamo_err.error_type(), ErrorType::Unavailable);
+        assert_eq!(dynamo_err.reason().as_str(), "backend.dispatch_cancelled");
+        assert!(std::error::Error::source(dynamo_err).is_none());
+        assert!(
+            client.instance_ids_avail().contains(&instance_id),
+            "pre-stream backend cancellation must not inhibit a healthy worker"
+        );
+
+        let untyped = StreamPrologueError::from_message("Generate Error: legacy disconnect");
+        let _ = router.wrap_with_fault_detection(
+            Err(pre_stream_failure_error(untyped).into()),
+            instance_id,
+            tracing::Span::none(),
+        );
+        assert!(
+            !client.instance_ids_avail().contains(&instance_id),
+            "an untyped legacy prologue must still inhibit the worker"
+        );
+
+        rt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn consecutive_dispatch_cancellations_quarantine_draining_worker_and_reset_on_success() {
+        use crate::pipeline::network::{
+            StreamPrologueError, egress::addressed_router::pre_stream_failure_error,
+        };
+
+        let (client, rt) = super::super::test_support::options_test_client_with_inhibited_duration(
+            "test_consecutive_dispatch_cancelled_threshold",
+            std::time::Duration::from_secs(60),
+        )
+        .await;
+        let instance_id = client.instance_ids()[0];
+        let router =
+            PushRouter::<u64, TestResponse>::for_test(client.clone(), RouterMode::RoundRobin)
+                .await
+                .unwrap();
+        let cloned = router.clone();
+
+        let dispatch_cancelled = || {
+            pre_stream_failure_error(StreamPrologueError::new(
+                "Generate Error: Cancelled",
+                DynamoError::builder()
+                    .error_type(ErrorType::Backend(BackendError::Cancelled))
+                    .message("Generate: CANCELLED")
+                    .build(),
+            ))
+        };
+
+        for _ in 0..(CONSECUTIVE_DISPATCH_CANCEL_INHIBIT_THRESHOLD - 1) {
+            let _ = router.wrap_with_fault_detection(
+                Err(dispatch_cancelled().into()),
+                instance_id,
+                tracing::Span::none(),
+            );
+            assert!(
+                client.instance_ids_avail().contains(&instance_id),
+                "cancellations below the consecutive threshold must keep the worker routable"
+            );
+        }
+
+        // A successful dispatch clears the consecutive cancellation streak.
+        let ok_stream = ResponseStream::new(
+            Box::pin(tokio_stream::empty::<TestResponse>()),
+            Context::new(()).context(),
+        );
+        let _ = cloned
+            .wrap_with_fault_detection(Ok(ok_stream), instance_id, tracing::Span::none())
+            .unwrap();
+
+        for i in 1..=CONSECUTIVE_DISPATCH_CANCEL_INHIBIT_THRESHOLD {
+            let handle = if i % 2 == 0 { &cloned } else { &router };
+            let _ = handle.wrap_with_fault_detection(
+                Err(dispatch_cancelled().into()),
+                instance_id,
+                tracing::Span::none(),
+            );
+            let still_routable = client.instance_ids_avail().contains(&instance_id);
+            if i < CONSECUTIVE_DISPATCH_CANCEL_INHIBIT_THRESHOLD {
+                assert!(
+                    still_routable,
+                    "worker must stay routable after {i} consecutive cancellations"
+                );
+            } else {
+                assert!(
+                    !still_routable,
+                    "reaching {CONSECUTIVE_DISPATCH_CANCEL_INHIBIT_THRESHOLD} consecutive \
+                     cancellations must report the draining worker down"
+                );
+            }
+        }
+
+        rt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn dispatch_cancellation_streak_retires_across_worker_replacement() {
+        use crate::{
+            discovery::DiscoveryInstance,
+            pipeline::network::{
+                StreamPrologueError, egress::addressed_router::pre_stream_failure_error,
+            },
+            traits::DistributedRuntimeProvider,
+        };
+
+        let (client, rt) = super::super::test_support::options_test_client_with_inhibited_duration(
+            "test_dispatch_cancelled_incarnation_fence",
+            std::time::Duration::from_secs(60),
+        )
+        .await;
+        let instance_id = client.instance_ids()[0];
+        let router =
+            PushRouter::<u64, TestResponse>::for_test(client.clone(), RouterMode::RoundRobin)
+                .await
+                .unwrap();
+
+        let dispatch_cancelled = || {
+            pre_stream_failure_error(StreamPrologueError::new(
+                "Generate Error: Cancelled",
+                DynamoError::builder()
+                    .error_type(ErrorType::Backend(BackendError::Cancelled))
+                    .message("Generate: CANCELLED")
+                    .build(),
+            ))
+        };
+
+        let (_admitted_tx, admitted_rx) = tokio::sync::watch::channel(vec![instance_id]);
+        let admitted_client = client.with_admitted_instances(admitted_rx);
+        admitted_client.wait_for_routable_instances().await.unwrap();
+        let admitted_router =
+            PushRouter::<u64, TestResponse>::for_test(admitted_client.clone(), RouterMode::Random)
+                .await
+                .unwrap();
+
+        let (_, old_slot) = client
+            .resolve_instance_for_dispatch(instance_id, true)
+            .expect("live worker resolves");
+        let old_slot = old_slot.expect("live worker has a cancel slot");
+        let (_, old_admitted_slot) = admitted_client
+            .resolve_instance_for_dispatch(instance_id, true)
+            .expect("admitted worker resolves");
+        let old_admitted_slot = old_admitted_slot.expect("admitted worker has a cancel slot");
+        for _ in 0..(CONSECUTIVE_DISPATCH_CANCEL_INHIBIT_THRESHOLD - 1) {
+            let _ = router.wrap_with_fault_detection_for_slot(
+                Err(dispatch_cancelled().into()),
+                instance_id,
+                Some(&old_slot),
+                tracing::Span::none(),
+            );
+            let _ = admitted_router.wrap_with_fault_detection_for_slot(
+                Err(dispatch_cancelled().into()),
+                instance_id,
+                Some(&old_admitted_slot),
+                tracing::Span::none(),
+            );
+        }
+        assert!(client.instance_ids_avail().contains(&instance_id));
+        assert!(admitted_client.instance_ids_avail().contains(&instance_id));
+
+        // Remove and re-register the same instance ID (as direct engines do on recovery).
+        let endpoint = client.endpoint.clone();
+        let instance = client.instances().into_iter().next().unwrap();
+        endpoint
+            .drt()
+            .discovery()
+            .unregister(DiscoveryInstance::Endpoint(instance))
+            .await
+            .unwrap();
+        assert!(
+            super::super::test_support::poll_until(|| {
+                client.instance_ids_avail().is_empty()
+                    && admitted_client.instance_ids_avail().is_empty()
+            })
+            .await,
+            "removal must reach routing state"
+        );
+        endpoint.register_endpoint_instance().await.unwrap();
+        client.wait_for_routable_instances().await.unwrap();
+        admitted_client.wait_for_routable_instances().await.unwrap();
+
+        // A late cancellation from the retired incarnation must not quarantine the replacement.
+        let _ = router.wrap_with_fault_detection_for_slot(
+            Err(dispatch_cancelled().into()),
+            instance_id,
+            Some(&old_slot),
+            tracing::Span::none(),
+        );
+        let _ = admitted_router.wrap_with_fault_detection_for_slot(
+            Err(dispatch_cancelled().into()),
+            instance_id,
+            Some(&old_admitted_slot),
+            tracing::Span::none(),
+        );
+        assert!(
+            client.instance_ids_avail().contains(&instance_id),
+            "late outcome from previous incarnation must not inhibit replacement"
+        );
+        assert!(
+            admitted_client.instance_ids_avail().contains(&instance_id),
+            "late outcome from previous incarnation must not inhibit replacement on admitted view"
+        );
+
+        // The replacement starts with a fresh streak of zero.
+        for _ in 0..(CONSECUTIVE_DISPATCH_CANCEL_INHIBIT_THRESHOLD - 1) {
+            let _ = router.wrap_with_fault_detection(
+                Err(dispatch_cancelled().into()),
+                instance_id,
+                tracing::Span::none(),
+            );
+            assert!(client.instance_ids_avail().contains(&instance_id));
+        }
+        let _ = router.wrap_with_fault_detection(
+            Err(dispatch_cancelled().into()),
+            instance_id,
+            tracing::Span::none(),
+        );
+        assert!(
+            !client.instance_ids_avail().contains(&instance_id),
+            "replacement still quarantines once its own streak reaches threshold"
+        );
+
+        rt.shutdown();
+    }
+
+    #[tokio::test]
+    async fn abandoned_setup_is_neutral_and_non_cancel_worker_error_resets_streak() {
+        use crate::pipeline::network::{
+            StreamPrologueError, egress::addressed_router::pre_stream_failure_error,
+        };
+
+        let dispatch_cancelled = || {
+            pre_stream_failure_error(StreamPrologueError::new(
+                "Generate Error: Cancelled",
+                DynamoError::builder()
+                    .error_type(ErrorType::Backend(BackendError::Cancelled))
+                    .message("Generate: CANCELLED")
+                    .build(),
+            ))
+        };
+
+        // 1. Abandoned setup (stopped context returning synthetic empty stream) and caller
+        // cancellation must not reset a draining worker's streak.
+        let (client, rt) = super::super::test_support::options_test_client_with_inhibited_duration(
+            "test_abandoned_setup_neutral",
+            std::time::Duration::from_secs(60),
+        )
+        .await;
+        let instance_id = client.instance_ids()[0];
+        let router =
+            PushRouter::<u64, TestResponse>::for_test(client.clone(), RouterMode::RoundRobin)
+                .await
+                .unwrap();
+
+        for _ in 0..(CONSECUTIVE_DISPATCH_CANCEL_INHIBIT_THRESHOLD - 1) {
+            let _ = router.wrap_with_fault_detection(
+                Err(dispatch_cancelled().into()),
+                instance_id,
+                tracing::Span::none(),
+            );
+        }
+        let stopped_ctx = Context::new(()).context();
+        stopped_ctx.stop_generating();
+        let synthetic_empty =
+            ResponseStream::new(Box::pin(tokio_stream::empty::<TestResponse>()), stopped_ctx);
+        let _ = router
+            .wrap_with_fault_detection(Ok(synthetic_empty), instance_id, tracing::Span::none())
+            .unwrap();
+        let caller_cancelled = DynamoError::builder()
+            .error_type(ErrorType::Cancelled)
+            .message("caller cancelled")
+            .build();
+        let _ = router.wrap_with_fault_detection(
+            Err(caller_cancelled.into()),
+            instance_id,
+            tracing::Span::none(),
+        );
+        assert!(client.instance_ids_avail().contains(&instance_id));
+
+        let _ = router.wrap_with_fault_detection(
+            Err(dispatch_cancelled().into()),
+            instance_id,
+            tracing::Span::none(),
+        );
+        assert!(
+            !client.instance_ids_avail().contains(&instance_id),
+            "abandoned setup must not reset the consecutive cancellation streak"
+        );
+        rt.shutdown();
+
+        // 2. A genuine non-cancellation worker refusal resets the streak.
+        let (client, rt) = super::super::test_support::options_test_client_with_inhibited_duration(
+            "test_non_cancel_worker_error_resets",
+            std::time::Duration::from_secs(60),
+        )
+        .await;
+        let instance_id = client.instance_ids()[0];
+        let router =
+            PushRouter::<u64, TestResponse>::for_test(client.clone(), RouterMode::RoundRobin)
+                .await
+                .unwrap();
+
+        for _ in 0..(CONSECUTIVE_DISPATCH_CANCEL_INHIBIT_THRESHOLD - 1) {
+            let _ = router.wrap_with_fault_detection(
+                Err(dispatch_cancelled().into()),
+                instance_id,
+                tracing::Span::none(),
+            );
+        }
+        let invalid_arg = pre_stream_failure_error(StreamPrologueError::new(
+            "Generate Error: InvalidArgument",
+            DynamoError::builder()
+                .error_type(ErrorType::InvalidArgument)
+                .message("bad prompt")
+                .build(),
+        ));
+        let _ = router.wrap_with_fault_detection(
+            Err(invalid_arg.into()),
+            instance_id,
+            tracing::Span::none(),
+        );
+        for _ in 0..(CONSECUTIVE_DISPATCH_CANCEL_INHIBIT_THRESHOLD - 1) {
+            let _ = router.wrap_with_fault_detection(
+                Err(dispatch_cancelled().into()),
+                instance_id,
+                tracing::Span::none(),
+            );
+            assert!(
+                client.instance_ids_avail().contains(&instance_id),
+                "non-cancellation worker error must have reset the streak"
+            );
+        }
+        rt.shutdown();
     }
 }

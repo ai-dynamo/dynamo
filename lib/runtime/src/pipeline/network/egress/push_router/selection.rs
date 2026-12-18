@@ -15,6 +15,37 @@ use crate::{
     routing_policy::{InstanceSelector, OccupancyReservation, RoutingOccupancyState},
 };
 
+/// Marker returned when free workers exist but every candidate is excluded by the caller.
+#[derive(Debug)]
+pub struct NoUntriedInstances;
+
+impl std::fmt::Display for NoUntriedInstances {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no untried eligible worker remains after migration")
+    }
+}
+
+impl std::error::Error for NoUntriedInstances {}
+
+/// Context marking a definitive local routing failure before any transport dispatch is
+/// attempted. It wraps the unchanged `DynamoError` and displays as it, so callers see the
+/// same class, reason, status and message while prefill handoff recognizes that no remote
+/// worker received the request.
+#[derive(Debug)]
+pub struct PreDispatchFailure(DynamoError);
+
+impl PreDispatchFailure {
+    pub fn wrap(error: DynamoError) -> anyhow::Error {
+        anyhow::Error::new(error.clone()).context(Self(error))
+    }
+}
+
+impl std::fmt::Display for PreDispatchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// One instance picked by an [`InstanceSelector`], booked when the selector reads load.
 pub(super) struct SelectedInstance {
     pub(super) instance_id: u64,
@@ -45,14 +76,15 @@ where
                 .build()
                 .into();
         }
-        DynamoError::builder()
-            .error_type(ErrorType::Unavailable)
-            .message(format!(
-                "No workers available for endpoint {}",
-                self.client.endpoint.id()
-            ))
-            .build()
-            .into()
+        PreDispatchFailure::wrap(
+            DynamoError::builder()
+                .error_type(ErrorType::Unavailable)
+                .message(format!(
+                    "No workers available for endpoint {}",
+                    self.client.endpoint.id()
+                ))
+                .build(),
+        )
     }
 
     fn selector(&self, mode: RouterMode) -> anyhow::Result<&dyn InstanceSelector> {
@@ -68,20 +100,39 @@ where
             })
     }
 
-    /// Pick a free instance by `mode`. A selector that reads in-flight counts picks under
-    /// the admission lock, and the pick is booked before the lock is released. `request` is
-    /// `None` for a session, which is placed before its first frame arrives.
-    pub(super) fn select_by(
+    /// Pick a free instance by `mode`, excluding `excluded` workers. A selector that reads
+    /// in-flight counts picks under the admission lock, and the pick is booked before the lock is
+    /// released. `request` is `None` for a session, which is placed before its first frame arrives.
+    pub(super) fn select_by_excluding(
         &self,
         mode: RouterMode,
         request: Option<&T>,
+        excluded: &[u64],
     ) -> anyhow::Result<SelectedInstance> {
         let selector = self.selector(mode)?;
         let routing_instances = self.client.routing_instances();
-        let candidates = routing_instances.free_ids();
-        if candidates.is_empty() {
+        let free_ids = routing_instances.free_ids();
+        if free_ids.is_empty() {
             return Err(self.empty_free_pool_error(&routing_instances));
         }
+        let filtered;
+        let candidates = if excluded.is_empty() {
+            free_ids
+        } else {
+            filtered = free_ids
+                .iter()
+                .copied()
+                .filter(|id| !excluded.contains(id))
+                .collect::<Vec<_>>();
+            if filtered.is_empty() {
+                let err = DynamoError::builder()
+                    .error_type(ErrorType::Unavailable)
+                    .message("no untried eligible worker remains after migration")
+                    .build();
+                return Err(anyhow::Error::new(err).context(NoUntriedInstances));
+            }
+            &filtered
+        };
         let cache_holder =
             request.and_then(|request| self.full_cache_holder(mode, request, candidates));
         if let Some(instance_id) = cache_holder {
@@ -219,14 +270,15 @@ where
         if self.client.is_instance_live(instance_id) {
             return Ok(());
         }
-        Err(DynamoError::builder()
-            .error_type(ErrorType::CannotConnect)
-            .message(format!(
-                "instance_id={instance_id} not found for endpoint {}",
-                self.client.endpoint.id()
-            ))
-            .build()
-            .into())
+        Err(PreDispatchFailure::wrap(
+            DynamoError::builder()
+                .error_type(ErrorType::CannotConnect)
+                .message(format!(
+                    "instance_id={instance_id} not found for endpoint {}",
+                    self.client.endpoint.id()
+                ))
+                .build(),
+        ))
     }
 
     /// Peek the next worker according to the routing mode without incrementing the counter.
@@ -468,7 +520,7 @@ mod tests {
         )
         .await;
         let selected = router
-            .select_by(RouterMode::DeviceAwareWeighted, Some(&42))
+            .select_by_excluding(RouterMode::DeviceAwareWeighted, Some(&42), &[])
             .unwrap();
         assert_eq!(selected.instance_id, worker);
         assert!(
@@ -494,7 +546,7 @@ mod tests {
         .await;
         assert_eq!(router.select_full_cache_holder(&42, &[worker]), None);
         let selected = router
-            .select_by(RouterMode::DeviceAwareWeighted, Some(&42))
+            .select_by_excluding(RouterMode::DeviceAwareWeighted, Some(&42), &[])
             .unwrap();
         assert!(selected.reservation.is_some());
         assert_eq!(router.occupancy_for_test(worker), 1);

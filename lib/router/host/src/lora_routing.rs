@@ -16,6 +16,7 @@ use crate::{
     hosted_request,
     lora_demand::{LoraDemand, LoraDemandLease},
 };
+use dynamo_frontend_protocols::request_state::tracker::RequestPhase;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_state_sync::runtime_configs::RuntimeConfigWatch;
@@ -166,7 +167,9 @@ impl LoraHostedPolicy {
     pub(crate) fn select(
         &self,
         request: &PreprocessedRequest,
+        phase: RequestPhase,
         pin: Option<u64>,
+        migration_excluded: &[u64],
         live: &dyn Fn() -> Vec<u64>,
         free: &dyn Fn() -> Vec<u64>,
     ) -> Result<Option<LoraCandidateSelection>, Error> {
@@ -187,32 +190,127 @@ impl LoraHostedPolicy {
         let constraints = routing
             .and_then(|routing| routing.routing_constraints.as_ref())
             .unwrap_or(&default_constraints);
+        let has_explicit_pin = pin.is_some();
         let pin = pin.filter(|_| policy.requires_candidate_policy());
+        let apply_exclusions = !has_explicit_pin && !migration_excluded.is_empty();
         let candidates: Vec<u64> = if policy.requires_candidate_policy() {
-            policy
-                .restrict_workers(
+            let configs = configs
+                .as_deref()
+                .ok_or_else(RequestPolicy::capability_error)?;
+            let allowed = routing.and_then(|routing| routing.allowed_worker_ids.clone());
+            let live_all: HashSet<u64> = live.into_iter().collect();
+            let selected = if apply_exclusions {
+                let live_untried: HashSet<u64> = live_all
+                    .iter()
+                    .copied()
+                    .filter(|id| !migration_excluded.contains(id))
+                    .collect();
+                match policy.restrict_workers(
                     &self.filter,
                     Some(name),
-                    configs
-                        .as_deref()
-                        .ok_or_else(RequestPolicy::capability_error)?,
-                    &live.into_iter().collect(),
-                    routing.and_then(|routing| routing.allowed_worker_ids.clone()),
+                    configs,
+                    &live_untried,
+                    allowed.clone(),
+                    constraints,
+                    pin.as_slice(),
+                ) {
+                    Ok(workers) => workers,
+                    Err(err) => {
+                        if policy
+                            .restrict_workers(
+                                &self.filter,
+                                Some(name),
+                                configs,
+                                &live_all,
+                                allowed,
+                                constraints,
+                                pin.as_slice(),
+                            )
+                            .is_ok()
+                        {
+                            return Err(crate::routing_host::exhausted_migration_error(
+                                request, phase,
+                            ));
+                        }
+                        return Err(err.into());
+                    }
+                }
+            } else {
+                policy.restrict_workers(
+                    &self.filter,
+                    Some(name),
+                    configs,
+                    &live_all,
+                    allowed,
                     constraints,
                     pin.as_slice(),
                 )?
-                .unwrap_or_default()
-                .into_iter()
-                .collect()
+            };
+            selected.unwrap_or_default().into_iter().collect()
         } else {
-            policy.candidates(
+            let live_for_exhaustion = apply_exclusions.then(|| live.clone());
+            let live_candidates = if apply_exclusions {
+                let had_live = !live.is_empty();
+                let untried: Vec<u64> = live
+                    .into_iter()
+                    .filter(|id| !migration_excluded.contains(id))
+                    .collect();
+                if had_live && untried.is_empty() {
+                    return Err(crate::routing_host::exhausted_migration_error(
+                        request, phase,
+                    ));
+                }
+                untried
+            } else {
+                live
+            };
+            let candidates = match policy.candidates(
                 &self.filter,
                 name,
-                live,
+                live_candidates,
                 None,
                 configs.as_deref(),
                 constraints,
-            )?
+            ) {
+                Ok(candidates) => candidates,
+                Err(err) => {
+                    if let Some(live_all) = live_for_exhaustion
+                        && policy
+                            .candidates(
+                                &self.filter,
+                                name,
+                                live_all,
+                                None,
+                                configs.as_deref(),
+                                constraints,
+                            )
+                            .is_ok_and(|c| !c.is_empty())
+                    {
+                        return Err(crate::routing_host::exhausted_migration_error(
+                            request, phase,
+                        ));
+                    }
+                    return Err(err.into());
+                }
+            };
+            if candidates.is_empty()
+                && let Some(live_all) = live_for_exhaustion
+                && policy
+                    .candidates(
+                        &self.filter,
+                        name,
+                        live_all,
+                        None,
+                        configs.as_deref(),
+                        constraints,
+                    )
+                    .is_ok_and(|c| !c.is_empty())
+            {
+                return Err(crate::routing_host::exhausted_migration_error(
+                    request, phase,
+                ));
+            }
+            candidates
         };
         drop(configs);
         if pin.is_some_and(|worker| !candidates.contains(&worker)) {
@@ -624,7 +722,9 @@ mod tests {
         let result = policy
             .select(
                 &request,
+                RequestPhase::Aggregated,
                 None,
+                &[],
                 &|| panic!("base request must not collect live workers"),
                 &|| panic!("base request must not read free capacity"),
             )
@@ -681,7 +781,14 @@ mod tests {
             ..Default::default()
         });
         let selection = policy
-            .select(&request, None, &|| vec![1], &|| vec![1])
+            .select(
+                &request,
+                RequestPhase::Aggregated,
+                None,
+                &[],
+                &|| vec![1],
+                &|| vec![1],
+            )
             .unwrap()
             .unwrap();
         assert_eq!(selection.worker, 1);
@@ -834,5 +941,192 @@ mod tests {
                 HashSet::from([worker])
             );
         }
+    }
+
+    #[test]
+    fn hosted_lora_applies_migration_exclusions_before_placement_preferences() {
+        use dynamo_frontend_protocols::request_state::migration::MigrationState;
+        use dynamo_lora::routing::table::LoraReplicaConfig;
+        use dynamo_router_protocol::worker::WorkerWithDpRank;
+
+        let routing = LoraRoutingTable::new();
+        let tracker = LoraStateTracker::new();
+        tracker.handle_mdc_addition(
+            WorkerWithDpRank::new(101, 0),
+            &dynamo_lora::LoraInfo {
+                name: "adapter".into(),
+                max_gpu_lora_count: Some(4),
+            },
+        );
+        routing.update_allocation(
+            "adapter".into(),
+            LoraReplicaConfig {
+                lora_name: "adapter".into(),
+                replica_factor: 2,
+                replica_set: vec![WorkerWithDpRank::new(101, 0), WorkerWithDpRank::new(202, 0)],
+                updated_at: std::time::Instant::now(),
+                is_active: true,
+            },
+        );
+        let policy = LoraHostedPolicy::hosted(
+            Arc::new(LoraFilter::new(routing.clone(), tracker)),
+            LoraDemand::new(Arc::new(LoadEstimator::new())),
+            RouterMode::RoundRobin,
+            None,
+        )
+        .unwrap();
+
+        let mut request = PreprocessedRequest::builder()
+            .model("base".to_string())
+            .token_ids(vec![1])
+            .stop_conditions(Default::default())
+            .sampling_options(Default::default())
+            .output_options(Default::default())
+            .build()
+            .unwrap();
+        request.routing = Some(RoutingHints {
+            lora_name: Some("adapter".into()),
+            ..Default::default()
+        });
+        let migration_state = MigrationState::default();
+        migration_state.record_failure(
+            101,
+            Some(
+                dynamo_runtime::error::DynamoError::builder()
+                    .error_type(dynamo_runtime::error::ErrorType::Unavailable)
+                    .message("cancelled")
+                    .build(),
+            ),
+        );
+        request.migration_state = Some(migration_state);
+
+        // Active adapter: worker 101 has it loaded, but excluding 101 must fall back to
+        // eligible replica 202 for lazy loading rather than exhausting migration.
+        let active = policy
+            .select(
+                &request,
+                RequestPhase::Aggregated,
+                None,
+                &[101],
+                &|| vec![101, 202],
+                &|| vec![101, 202],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.worker, 202);
+        assert_eq!(active.fallback, HashSet::from([202]));
+
+        // Inactive adapter (cold-start pin on 101): excluding 101 must fall back to 202.
+        routing.update_allocation(
+            "adapter".into(),
+            LoraReplicaConfig {
+                lora_name: "adapter".into(),
+                replica_factor: 1,
+                replica_set: vec![WorkerWithDpRank::new(101, 0)],
+                updated_at: std::time::Instant::now(),
+                is_active: false,
+            },
+        );
+        let inactive = policy
+            .select(
+                &request,
+                RequestPhase::Aggregated,
+                None,
+                &[101],
+                &|| vec![101, 202],
+                &|| vec![101, 202],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(inactive.worker, 202);
+        assert_eq!(inactive.fallback, HashSet::from([202]));
+
+        // Excluding every live worker returns the typed migration exhaustion refusal.
+        let exhausted = policy
+            .select(
+                &request,
+                RequestPhase::Aggregated,
+                None,
+                &[101, 202],
+                &|| vec![101, 202],
+                &|| vec![101, 202],
+            )
+            .err()
+            .expect("must exhaust when no untried worker remains");
+        assert!(
+            exhausted
+                .downcast_ref::<crate::MigrationExhaustedRefusal>()
+                .is_some()
+        );
+
+        // Registration-only eligibility: worker 101 has "adapter" registered and 202 does not.
+        // Excluding 101 leaves no eligible untried worker and must return MigrationExhaustedRefusal.
+        let reg_tracker = LoraStateTracker::new();
+        reg_tracker.replace_endpoint_projection(HashMap::from([
+            (
+                WorkerWithDpRank::new(101, 0),
+                dynamo_lora::state_tracker::LoraWorkerProjection {
+                    capacity: 4,
+                    loras: vec![dynamo_lora::LoraInfo {
+                        name: "adapter".into(),
+                        max_gpu_lora_count: Some(4),
+                    }],
+                    is_registration_required: true,
+                },
+            ),
+            (
+                WorkerWithDpRank::new(202, 0),
+                dynamo_lora::state_tracker::LoraWorkerProjection {
+                    capacity: 4,
+                    loras: vec![],
+                    is_registration_required: true,
+                },
+            ),
+        ]));
+        let reg_policy = LoraHostedPolicy::hosted(
+            Arc::new(LoraFilter::new(LoraRoutingTable::new(), reg_tracker)),
+            LoraDemand::new(Arc::new(LoadEstimator::new())),
+            RouterMode::RoundRobin,
+            None,
+        )
+        .unwrap();
+        let reg_exhausted = reg_policy
+            .select(
+                &request,
+                RequestPhase::Aggregated,
+                None,
+                &[101],
+                &|| vec![101, 202],
+                &|| vec![101, 202],
+            )
+            .err()
+            .expect("excluding the sole registered worker must exhaust migration");
+        assert!(
+            reg_exhausted
+                .downcast_ref::<crate::MigrationExhaustedRefusal>()
+                .is_some(),
+            "registration-only exhaustion must return typed MigrationExhaustedRefusal, got: {reg_exhausted}"
+        );
+
+        // When no worker had the adapter registered even before exclusions, do not misclassify as
+        // migration exhaustion.
+        let mut missing = request.clone();
+        missing.routing.as_mut().unwrap().lora_name = Some("missing".into());
+        let missing_err = reg_policy
+            .select(
+                &missing,
+                RequestPhase::Aggregated,
+                None,
+                &[101],
+                &|| vec![101, 202],
+                &|| vec![101, 202],
+            )
+            .err()
+            .expect("unregistered adapter must still fail");
+        assert!(
+            missing_err
+                .downcast_ref::<crate::MigrationExhaustedRefusal>()
+                .is_none()
+        );
     }
 }

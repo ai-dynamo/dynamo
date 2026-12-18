@@ -6,10 +6,11 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use dynamo_admission::host::AbortCause;
-use dynamo_error::{DynamoError, ErrorType, match_error_chain};
+use dynamo_error::{DynamoError, ErrorType};
 use dynamo_router_protocol::worker::WorkerId;
 use dynamo_scheduler::host::RequestLifecycle;
 
+use crate::request_state::tracker::RequestPhase;
 use crate::worker::preprocessor::PreprocessedRequest;
 
 /// Rebuilds a request whose engine-native format owns state the canonical
@@ -43,68 +44,164 @@ pub struct MigrationState {
 }
 
 #[derive(Debug, Default)]
-struct MigrationStateInner {
+struct MigrationExclusionBucket {
     excluded_worker_ids: Vec<WorkerId>,
     last_error: Option<DynamoError>,
+}
+
+impl MigrationExclusionBucket {
+    fn record(&mut self, worker_id: WorkerId, error: Option<DynamoError>) {
+        if !self.excluded_worker_ids.contains(&worker_id) {
+            self.excluded_worker_ids.push(worker_id);
+        }
+        if error.is_some() {
+            self.last_error = error;
+        }
+    }
+
+    fn exhausted_error(&self) -> Option<DynamoError> {
+        self.last_error.as_ref().map(build_exhausted_error)
+    }
+}
+
+#[derive(Debug, Default)]
+struct MigrationStateInner {
+    decode_or_aggregated: MigrationExclusionBucket,
+    prefill: MigrationExclusionBucket,
+    encoder: MigrationExclusionBucket,
     request_lifecycle: Option<Box<RequestLifecycle>>,
     prefill_release: Option<Box<dyn PrefillBookingRelease>>,
     stop_for_retry: bool,
 }
 
+impl MigrationStateInner {
+    fn bucket(&self, phase: RequestPhase) -> &MigrationExclusionBucket {
+        match phase {
+            RequestPhase::Prefill => &self.prefill,
+            RequestPhase::Decode | RequestPhase::Aggregated => &self.decode_or_aggregated,
+        }
+    }
+
+    fn bucket_mut(&mut self, phase: RequestPhase) -> &mut MigrationExclusionBucket {
+        match phase {
+            RequestPhase::Prefill => &mut self.prefill,
+            RequestPhase::Decode | RequestPhase::Aggregated => &mut self.decode_or_aggregated,
+        }
+    }
+}
+
+fn is_worker_overloaded_chain(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut found = false;
+    let mut current = Some(err);
+    while let Some(cause) = current {
+        if let Some(error) = cause.downcast_ref::<DynamoError>()
+            && error.class() == ErrorType::CapacityExhausted
+        {
+            match error.reason().as_str() {
+                "capacity.worker_overloaded" => found = true,
+                "capacity.pool_exhausted" | "capacity.exhausted" => return false,
+                _ => {}
+            }
+        }
+        current = cause.source();
+    }
+    found
+}
+
+fn build_exhausted_error(last_error: &DynamoError) -> DynamoError {
+    let (error_type, message) = if is_worker_overloaded_chain(last_error) {
+        (
+            ErrorType::ResourceExhausted,
+            "all eligible workers rejected the request as overloaded",
+        )
+    } else {
+        (
+            ErrorType::Unavailable,
+            "no untried eligible worker remains after migration",
+        )
+    };
+    DynamoError::builder()
+        .error_type(error_type)
+        .message(message)
+        .build()
+}
+
 impl MigrationState {
-    pub fn record_failure(&self, worker_id: WorkerId, error: Option<DynamoError>) {
+    pub fn record_failure_for_phase(
+        &self,
+        phase: RequestPhase,
+        worker_id: WorkerId,
+        error: Option<DynamoError>,
+    ) {
         let mut inner = self
             .inner
             .get_or_init(Default::default)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !inner.excluded_worker_ids.contains(&worker_id) {
-            inner.excluded_worker_ids.push(worker_id);
-        }
-        if error.is_some() {
-            inner.last_error = error;
-        }
+        inner.bucket_mut(phase).record(worker_id, error);
     }
 
-    pub fn excluded_worker_ids(&self) -> Vec<WorkerId> {
+    pub fn excluded_worker_ids_for_phase(&self, phase: RequestPhase) -> Vec<WorkerId> {
         let Some(inner) = self.inner.get() else {
             return Vec::new();
         };
         inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .bucket(phase)
             .excluded_worker_ids
             .clone()
     }
 
-    pub fn exhausted_error(&self) -> Option<DynamoError> {
+    pub fn exhausted_error_for_phase(&self, phase: RequestPhase) -> Option<DynamoError> {
         let inner = self.inner.get()?;
-        let last_error = inner
+        inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .last_error
-            .clone()?;
-        let (error_type, message) = if match_error_chain(
-            &last_error,
-            &[ErrorType::WorkerOverloaded],
-            &[ErrorType::ResourceExhausted],
-        ) {
-            (
-                ErrorType::ResourceExhausted,
-                "all eligible workers rejected the request as overloaded",
-            )
-        } else {
-            (
-                ErrorType::Unavailable,
-                "no untried eligible worker remains after migration",
-            )
+            .bucket(phase)
+            .exhausted_error()
+    }
+
+    pub fn record_failure(&self, worker_id: WorkerId, error: Option<DynamoError>) {
+        self.record_failure_for_phase(RequestPhase::Aggregated, worker_id, error);
+    }
+
+    pub fn excluded_worker_ids(&self) -> Vec<WorkerId> {
+        self.excluded_worker_ids_for_phase(RequestPhase::Aggregated)
+    }
+
+    pub fn exhausted_error(&self) -> Option<DynamoError> {
+        self.exhausted_error_for_phase(RequestPhase::Aggregated)
+    }
+
+    pub fn record_encoder_failure(&self, worker_id: WorkerId, error: Option<DynamoError>) {
+        let mut inner = self
+            .inner
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.encoder.record(worker_id, error);
+    }
+
+    pub fn excluded_encoder_worker_ids(&self) -> Vec<WorkerId> {
+        let Some(inner) = self.inner.get() else {
+            return Vec::new();
         };
-        Some(
-            DynamoError::builder()
-                .error_type(error_type)
-                .message(message)
-                .build(),
-        )
+        inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .encoder
+            .excluded_worker_ids
+            .clone()
+    }
+
+    pub fn encoder_exhausted_error(&self) -> Option<DynamoError> {
+        let inner = self.inner.get()?;
+        inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .encoder
+            .exhausted_error()
     }
 
     pub fn take_request_lifecycle(&self) -> Option<Box<RequestLifecycle>> {
@@ -198,4 +295,83 @@ pub fn owned_abort_error(error: &AbortCause) -> Arc<AbortCause> {
     Arc::new(DynamoError::from(
         error as &(dyn std::error::Error + 'static),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dynamo_error::{BackendError, ErrorReason};
+
+    #[test]
+    fn exhausted_error_preserves_serialized_worker_overload_semantics() {
+        let wire = serde_json::to_vec(
+            &DynamoError::builder()
+                .error_type(ErrorType::WorkerOverloaded)
+                .message("worker queue full")
+                .build(),
+        )
+        .unwrap();
+        let decoded: DynamoError = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(decoded.error_type(), ErrorType::ResourceExhausted);
+        assert_eq!(decoded.reason().as_str(), "capacity.worker_overloaded");
+
+        let state = MigrationState::default();
+        state.record_failure(101, Some(decoded));
+        let exhausted = state.exhausted_error().unwrap();
+        assert_eq!(exhausted.error_type(), ErrorType::ResourceExhausted);
+
+        // Pool-wide exhaustion and dispatch cancellations stay Unavailable.
+        let pool = DynamoError::builder()
+            .error_type(ErrorType::ResourceExhausted)
+            .reason(ErrorReason::new("capacity.pool_exhausted").unwrap())
+            .message("pool exhausted")
+            .build();
+        state.record_failure(202, Some(pool));
+        assert_eq!(
+            state.exhausted_error().unwrap().error_type(),
+            ErrorType::Unavailable
+        );
+
+        let cancelled = DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::Cancelled))
+            .message("cancelled")
+            .build();
+        state.record_encoder_failure(303, Some(cancelled));
+        assert_eq!(
+            state.encoder_exhausted_error().unwrap().error_type(),
+            ErrorType::Unavailable
+        );
+        assert_eq!(state.excluded_encoder_worker_ids(), vec![303]);
+        assert_eq!(state.excluded_worker_ids(), vec![101, 202]);
+
+        // Prefill failures stay isolated from decode/aggregated and encoder buckets.
+        let prefill_overload = DynamoError::builder()
+            .error_type(ErrorType::WorkerOverloaded)
+            .message("prefill worker overloaded")
+            .build();
+        state.record_failure_for_phase(RequestPhase::Prefill, 404, Some(prefill_overload));
+        assert_eq!(
+            state.excluded_worker_ids_for_phase(RequestPhase::Prefill),
+            vec![404]
+        );
+        assert_eq!(
+            state
+                .exhausted_error_for_phase(RequestPhase::Prefill)
+                .unwrap()
+                .error_type(),
+            ErrorType::ResourceExhausted
+        );
+        assert_eq!(
+            state.excluded_worker_ids_for_phase(RequestPhase::Decode),
+            vec![101, 202]
+        );
+        assert_eq!(
+            state
+                .exhausted_error_for_phase(RequestPhase::Decode)
+                .unwrap()
+                .error_type(),
+            ErrorType::Unavailable
+        );
+        assert_eq!(state.excluded_encoder_worker_ids(), vec![303]);
+    }
 }

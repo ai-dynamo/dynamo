@@ -682,6 +682,18 @@ impl std::fmt::Display for UnknownPolicyClassRefusal {
     }
 }
 
+/// Context marking local pre-dispatch exhaustion when migration has excluded every eligible
+/// worker. It wraps the unchanged `DynamoError` and displays as it; the prefill handoff
+/// recognizes this refusal by type to cancel remote prefill that has no decode receiver.
+#[derive(Debug)]
+pub(crate) struct MigrationExhaustedRefusal(DynamoError);
+
+impl std::fmt::Display for MigrationExhaustedRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 fn map_scheduler_error(error: dynamo_scheduler::host::KvSchedulerError) -> anyhow::Error {
     // Keep the two overload cases apart. A single overloaded worker can be
     // retried elsewhere; a pool with no free worker cannot, and migrating it
@@ -690,6 +702,11 @@ fn map_scheduler_error(error: dynamo_scheduler::host::KvSchedulerError) -> anyho
     let unknown_policy_class = matches!(
         error,
         dynamo_scheduler::host::KvSchedulerError::UnknownPolicyClass(_)
+    );
+    let pre_dispatch_unavailable = matches!(
+        error,
+        dynamo_scheduler::host::KvSchedulerError::AllEligibleWorkersFiltered
+            | dynamo_scheduler::host::KvSchedulerError::NoEndpoints
     );
     let (error_type, overloaded) = match error {
         dynamo_scheduler::host::KvSchedulerError::PinnedWorkerOverloaded { .. } => {
@@ -735,6 +752,8 @@ fn map_scheduler_error(error: dynamo_scheduler::host::KvSchedulerError) -> anyho
     } else if unknown_policy_class {
         let error = error.build();
         anyhow::Error::new(error.clone()).context(UnknownPolicyClassRefusal(error))
+    } else if pre_dispatch_unavailable {
+        dynamo_runtime::pipeline::PreDispatchFailure::wrap(error.build())
     } else {
         error.build().into()
     }
@@ -2264,11 +2283,21 @@ mod tests {
             .expect("filtered workers should produce a DynamoError");
 
         assert_eq!(dynamo_error.error_type(), ErrorType::Unavailable);
+        assert!(
+            error
+                .downcast_ref::<dynamo_runtime::pipeline::PreDispatchFailure>()
+                .is_some()
+        );
 
         let error = map_scheduler_error(KvSchedulerError::NoEndpoints);
         let dynamo_error = dynamo_error::http::find_canonical_error_in_chain(error.as_ref())
             .expect("no eligible worker should produce a DynamoError");
         assert_eq!(dynamo_error.error_type(), ErrorType::Unavailable);
+        assert!(
+            error
+                .downcast_ref::<dynamo_runtime::pipeline::PreDispatchFailure>()
+                .is_some()
+        );
         assert_eq!(
             dynamo_error.message(),
             "no endpoints available to route work"

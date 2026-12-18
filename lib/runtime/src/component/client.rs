@@ -3,7 +3,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, LazyLock, Mutex as StdMutex, Weak},
+    sync::{
+        Arc, LazyLock, Mutex as StdMutex, Weak,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -50,6 +53,139 @@ fn inhibited_duration_from_env(mut lookup: impl FnMut(&str) -> Option<String>) -
     Duration::from_secs(seconds)
 }
 
+/// Sentinel streak value indicating this worker incarnation was removed or replaced.
+const CANCEL_SLOT_RETIRED: u32 = u32::MAX;
+
+/// Synthetic/test incarnations start here so they never collide with discovery-assigned incarnations.
+const LOCAL_INCARNATION_BASE: u64 = 1 << 63;
+
+/// Per-worker-incarnation consecutive pre-stream `backend.dispatch_cancelled` counter.
+#[derive(Debug)]
+pub(crate) struct DispatchCancelSlot {
+    instance_id: u64,
+    incarnation: u64,
+    snapshot_generation: u64,
+    streak: AtomicU32,
+}
+
+impl DispatchCancelSlot {
+    fn new(instance_id: u64, incarnation: u64, snapshot_generation: u64) -> Self {
+        Self {
+            instance_id,
+            incarnation,
+            snapshot_generation,
+            streak: AtomicU32::new(0),
+        }
+    }
+
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+
+    pub(crate) fn incarnation(&self) -> u64 {
+        self.incarnation
+    }
+
+    pub(crate) fn snapshot_generation(&self) -> u64 {
+        self.snapshot_generation
+    }
+
+    pub(crate) fn is_from_discovery(&self) -> bool {
+        self.incarnation < LOCAL_INCARNATION_BASE
+    }
+
+    pub(crate) fn reset(&self) {
+        let cur = self.streak.load(Ordering::Relaxed);
+        if cur == 0 || cur == CANCEL_SLOT_RETIRED {
+            return;
+        }
+        let _ = self
+            .streak
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur != 0 && cur != CANCEL_SLOT_RETIRED).then_some(0)
+            });
+    }
+
+    /// Increment the consecutive cancellation streak for this incarnation.
+    /// Returns `Some(streak)` once `threshold` is reached (resetting the streak to 0),
+    /// or `None` when below threshold or after this incarnation has been retired.
+    pub(crate) fn record_cancellation(&self, threshold: u32) -> Option<u32> {
+        let mut reached = None;
+        let _ = self
+            .streak
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur == CANCEL_SLOT_RETIRED {
+                    reached = None;
+                    return None;
+                }
+                let next = cur.saturating_add(1);
+                if next >= threshold {
+                    reached = Some(next);
+                    Some(0)
+                } else {
+                    reached = None;
+                    Some(next)
+                }
+            });
+        reached
+    }
+
+    pub(crate) fn retire(&self) {
+        self.streak.store(CANCEL_SLOT_RETIRED, Ordering::Release);
+    }
+
+    pub(crate) fn is_retired(&self) -> bool {
+        self.streak.load(Ordering::Acquire) == CANCEL_SLOT_RETIRED
+    }
+}
+
+type VersionedMap = FxHashMap<u64, (Arc<Instance>, u64)>;
+
+/// Immutable point-in-time view of `(Instance, incarnation)` pairs with a monotonic
+/// per-stream generation. Instances are shared behind `Arc` so discovery snapshots and
+/// admitted-client views avoid duplicating owned transport metadata.
+#[derive(Clone, Debug, Default)]
+struct VersionedInstances {
+    generation: u64,
+    entries: VersionedMap,
+}
+
+impl VersionedInstances {
+    fn get(&self, instance_id: u64) -> Option<(&Arc<Instance>, u64)> {
+        self.entries
+            .get(&instance_id)
+            .map(|(instance, inc)| (instance, *inc))
+    }
+
+    fn incarnation(&self, instance_id: u64) -> Option<u64> {
+        self.entries.get(&instance_id).map(|(_, inc)| *inc)
+    }
+
+    fn contains_key(&self, instance_id: u64) -> bool {
+        self.entries.contains_key(&instance_id)
+    }
+
+    fn ids(&self) -> Vec<u64> {
+        self.entries.keys().copied().collect()
+    }
+
+    fn to_instances_vec(&self) -> Vec<Instance> {
+        self.entries
+            .values()
+            .map(|(instance, _)| (**instance).clone())
+            .collect()
+    }
+}
+
+fn versioned_entries_eq(a: &VersionedMap, b: &VersionedMap) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(id, (ia, inc_a))| {
+            b.get(id).is_some_and(|(ib, inc_b)| {
+                inc_a == inc_b && (Arc::ptr_eq(ia, ib) || ia.as_ref() == ib.as_ref())
+            })
+        })
+}
+
 /// Shared endpoint discovery state for a single endpoint query.
 ///
 /// This wraps both the coalesced instance snapshot used for routing decisions
@@ -63,22 +199,44 @@ fn inhibited_duration_from_env(mut lookup: impl FnMut(&str) -> Option<String>) -
 #[derive(Debug)]
 pub(crate) struct EndpointDiscoverySource {
     instance_source: tokio::sync::watch::Receiver<Vec<Instance>>,
+    versioned_source: tokio::sync::watch::Receiver<Arc<VersionedInstances>>,
+    versioned: Arc<ArcSwap<VersionedInstances>>,
     _watch_guard: DropGuard,
 }
 
 impl EndpointDiscoverySource {
     fn new(
         instance_source: tokio::sync::watch::Receiver<Vec<Instance>>,
+        versioned_source: tokio::sync::watch::Receiver<Arc<VersionedInstances>>,
+        versioned: Arc<ArcSwap<VersionedInstances>>,
         watch_guard: DropGuard,
     ) -> Self {
         Self {
             instance_source,
+            versioned_source,
+            versioned,
             _watch_guard: watch_guard,
         }
     }
 
     fn instance_receiver(&self) -> tokio::sync::watch::Receiver<Vec<Instance>> {
         self.instance_source.clone()
+    }
+
+    fn versioned_receiver(&self) -> tokio::sync::watch::Receiver<Arc<VersionedInstances>> {
+        self.versioned_source.clone()
+    }
+
+    fn incarnation(&self, instance_id: u64) -> Option<u64> {
+        self.versioned.load().incarnation(instance_id)
+    }
+
+    fn versioned_snapshot(&self) -> arc_swap::Guard<Arc<VersionedInstances>> {
+        self.versioned.load()
+    }
+
+    fn versioned_arc(&self) -> Arc<ArcSwap<VersionedInstances>> {
+        Arc::clone(&self.versioned)
     }
 }
 
@@ -105,6 +263,11 @@ pub(crate) struct RoutingInstances {
     /// Shared with readers, and kept across rebuilds that leave the routable IDs
     /// unchanged, so they can tell one availability snapshot from another by pointer.
     routable_id_set: Arc<HashSet<u64>>,
+    /// Per-worker-incarnation cancellation streak counters, retired on discovery removal
+    /// or incarnation change and shared unchanged across overload/inhibition updates.
+    cancel_slots: Arc<FxHashMap<u64, Arc<DispatchCancelSlot>>>,
+    /// Monotonic generation of the most recently reconciled versioned snapshot.
+    reconciled_generation: u64,
     /// True after this client has observed at least one discovered instance.
     /// Once set, a later empty snapshot is authoritative rather than startup
     /// absence of information.
@@ -112,13 +275,33 @@ pub(crate) struct RoutingInstances {
 }
 
 impl RoutingInstances {
-    fn new(discovered_ids: Vec<u64>) -> Self {
+    fn new(
+        discovered_ids: Vec<u64>,
+        live_versioned: Option<&VersionedInstances>,
+        mut alloc_local_incarnation: impl FnMut() -> u64,
+    ) -> Self {
         let availability_initialized = !discovered_ids.is_empty();
+        let snapshot_generation = live_versioned.map_or(0, |v| v.generation);
+        let mut cancel_slots = FxHashMap::default();
+        for &id in &discovered_ids {
+            let inc = match live_versioned {
+                Some(map) => match map.incarnation(id) {
+                    Some(inc) => inc,
+                    None => continue,
+                },
+                None => alloc_local_incarnation(),
+            };
+            cancel_slots
+                .entry(id)
+                .or_insert_with(|| Arc::new(DispatchCancelSlot::new(id, inc, snapshot_generation)));
+        }
         Self::from_parts(
             discovered_ids.clone(),
             discovered_ids,
             HashSet::new(),
             HashMap::new(),
+            Arc::new(cancel_slots),
+            snapshot_generation,
             availability_initialized,
         )
     }
@@ -128,6 +311,8 @@ impl RoutingInstances {
         mut routable_ids: Vec<u64>,
         monitor_overloaded_ids: HashSet<u64>,
         request_overload_deadlines: HashMap<u64, Instant>,
+        cancel_slots: Arc<FxHashMap<u64, Arc<DispatchCancelSlot>>>,
+        reconciled_generation: u64,
         availability_initialized: bool,
     ) -> Self {
         discovered_ids.sort_unstable();
@@ -148,6 +333,8 @@ impl RoutingInstances {
             overloaded_ids: Arc::new(overloaded_ids),
             free_ids,
             routable_id_set,
+            cancel_slots,
+            reconciled_generation,
             availability_initialized,
         }
     }
@@ -202,7 +389,20 @@ impl RoutingInstances {
         self
     }
 
-    fn reconcile_discovered(&self, discovered_ids: Vec<u64>) -> Self {
+    fn reconcile_discovered(
+        &self,
+        discovered_ids: Vec<u64>,
+        live_versioned: Option<&VersionedInstances>,
+        mut alloc_local_incarnation: impl FnMut() -> u64,
+    ) -> Self {
+        if let Some(live) = live_versioned
+            && live.generation < self.reconciled_generation
+        {
+            return self.clone();
+        }
+        let snapshot_generation = live_versioned.map_or(self.reconciled_generation, |v| {
+            self.reconciled_generation.max(v.generation)
+        });
         let old_discovered_ids = self.discovered_ids.iter().copied().collect::<HashSet<_>>();
         let new_discovered_ids = discovered_ids.iter().copied().collect::<HashSet<_>>();
         let mut monitor_overloaded_ids = self.monitor_overloaded_ids.clone();
@@ -212,17 +412,116 @@ impl RoutingInstances {
         request_overload_deadlines
             .retain(|id, _| !old_discovered_ids.contains(id) || new_discovered_ids.contains(id));
 
+        let mut changed_slots = false;
+        let mut next_slots = FxHashMap::default();
+        for (&id, old_slot) in self.cancel_slots.iter() {
+            if !new_discovered_ids.contains(&id) {
+                if let Some(live) = live_versioned
+                    && old_slot.is_from_discovery()
+                    && !old_slot.is_retired()
+                    && old_slot.snapshot_generation() > live.generation
+                {
+                    next_slots.insert(id, Arc::clone(old_slot));
+                    continue;
+                }
+                old_slot.retire();
+                changed_slots = true;
+                continue;
+            }
+            let keep_existing = match live_versioned {
+                Some(map) => match map.incarnation(id) {
+                    Some(live_inc) => {
+                        !old_slot.is_retired()
+                            && (old_slot.incarnation() == live_inc
+                                || (old_slot.is_from_discovery()
+                                    && old_slot.incarnation() > live_inc))
+                    }
+                    None => !old_slot.is_from_discovery() && !old_slot.is_retired(),
+                },
+                None => !old_slot.is_retired(),
+            };
+            if keep_existing {
+                next_slots.insert(id, Arc::clone(old_slot));
+            } else {
+                old_slot.retire();
+                changed_slots = true;
+            }
+        }
+        for &id in &discovered_ids {
+            if let std::collections::hash_map::Entry::Vacant(entry) = next_slots.entry(id) {
+                let inc = match live_versioned {
+                    Some(map) => match map.incarnation(id) {
+                        Some(inc) => inc,
+                        None => continue,
+                    },
+                    None => alloc_local_incarnation(),
+                };
+                entry.insert(Arc::new(DispatchCancelSlot::new(
+                    id,
+                    inc,
+                    live_versioned.map_or(0, |v| v.generation),
+                )));
+                changed_slots = true;
+            }
+        }
+        let cancel_slots = if changed_slots {
+            Arc::new(next_slots)
+        } else {
+            Arc::clone(&self.cancel_slots)
+        };
+
         let availability_initialized = self.availability_initialized || !discovered_ids.is_empty();
         Self::from_parts(
             discovered_ids.clone(),
             discovered_ids,
             monitor_overloaded_ids,
             request_overload_deadlines,
+            cancel_slots,
+            snapshot_generation,
             availability_initialized,
         )
     }
 
+    fn with_synced_cancel_slot(
+        &self,
+        instance_id: u64,
+        incarnation: u64,
+        snapshot_generation: u64,
+    ) -> (Self, Arc<DispatchCancelSlot>) {
+        if let Some(existing) = self.cancel_slots.get(&instance_id)
+            && existing.incarnation() == incarnation
+            && !existing.is_retired()
+        {
+            return (self.clone(), Arc::clone(existing));
+        }
+        let mut next_slots = (*self.cancel_slots).clone();
+        if let Some(old_slot) = next_slots.remove(&instance_id) {
+            old_slot.retire();
+        }
+        let slot = Arc::new(DispatchCancelSlot::new(
+            instance_id,
+            incarnation,
+            snapshot_generation,
+        ));
+        next_slots.insert(instance_id, Arc::clone(&slot));
+        (
+            Self::from_parts(
+                self.discovered_ids.clone(),
+                self.routable_ids.clone(),
+                self.monitor_overloaded_ids.clone(),
+                self.request_overload_deadlines.clone(),
+                Arc::new(next_slots),
+                self.reconciled_generation,
+                self.availability_initialized,
+            ),
+            slot,
+        )
+    }
+
     fn report_instance_down(&self, instance_id: u64) -> Self {
+        if let Some(slot) = self.cancel_slots.get(&instance_id) {
+            slot.reset();
+        }
         let routable_ids: Vec<u64> = self
             .routable_ids
             .iter()
@@ -235,19 +534,44 @@ impl RoutingInstances {
             routable_ids,
             self.monitor_overloaded_ids.clone(),
             self.request_overload_deadlines.clone(),
+            Arc::clone(&self.cancel_slots),
+            self.reconciled_generation,
             self.availability_initialized,
         )
     }
 
     #[cfg(any(test, feature = "testing"))]
-    fn override_routable_ids(&self, routable_ids: Vec<u64>) -> Self {
+    fn override_routable_ids(
+        &self,
+        routable_ids: Vec<u64>,
+        mut alloc_local_incarnation: impl FnMut() -> u64,
+    ) -> Self {
         // Route through from_parts so `free_ids` is recomputed from the new
         // routable set instead of carrying the stale value forward.
+        let mut next_slots = (*self.cancel_slots).clone();
+        let mut changed_slots = false;
+        for &id in &routable_ids {
+            if let std::collections::hash_map::Entry::Vacant(entry) = next_slots.entry(id) {
+                entry.insert(Arc::new(DispatchCancelSlot::new(
+                    id,
+                    alloc_local_incarnation(),
+                    0,
+                )));
+                changed_slots = true;
+            }
+        }
+        let cancel_slots = if changed_slots {
+            Arc::new(next_slots)
+        } else {
+            Arc::clone(&self.cancel_slots)
+        };
         Self::from_parts(
             self.discovered_ids.clone(),
             routable_ids,
             self.monitor_overloaded_ids.clone(),
             self.request_overload_deadlines.clone(),
+            cancel_slots,
+            self.reconciled_generation,
             self.availability_initialized,
         )
     }
@@ -258,6 +582,8 @@ impl RoutingInstances {
             self.routable_ids.clone(),
             overloaded_ids,
             HashMap::new(),
+            Arc::clone(&self.cancel_slots),
+            self.reconciled_generation,
             self.availability_initialized,
         )
     }
@@ -273,6 +599,8 @@ impl RoutingInstances {
             self.routable_ids.clone(),
             self.monitor_overloaded_ids.clone(),
             request_overload_deadlines,
+            Arc::clone(&self.cancel_slots),
+            self.reconciled_generation,
             self.availability_initialized,
         )
     }
@@ -290,6 +618,8 @@ impl RoutingInstances {
             self.routable_ids.clone(),
             self.monitor_overloaded_ids.clone(),
             request_overload_deadlines,
+            Arc::clone(&self.cancel_slots),
+            self.reconciled_generation,
             self.availability_initialized,
         )
     }
@@ -304,6 +634,8 @@ impl RoutingInstances {
             self.routable_ids.clone(),
             monitor_overloaded_ids,
             request_overload_deadlines,
+            Arc::clone(&self.cancel_slots),
+            self.reconciled_generation,
             self.availability_initialized,
         )
     }
@@ -338,6 +670,18 @@ impl DeviceTypes {
         )
     }
 
+    fn from_versioned(versioned: &VersionedInstances) -> Self {
+        Self(
+            versioned
+                .entries
+                .values()
+                .filter_map(|(instance, _)| {
+                    Some((instance.instance_id, instance.device_type.clone()?))
+                })
+                .collect(),
+        )
+    }
+
     /// The device `instance_id` registered with, or `None` when it reported none or is not
     /// discovered.
     pub fn get(&self, instance_id: u64) -> Option<&DeviceType> {
@@ -349,22 +693,39 @@ impl DeviceTypes {
 struct RoutingInstancesState {
     snapshot: ArcSwap<RoutingInstances>,
     update_lock: StdMutex<()>,
+    next_local_incarnation: AtomicU64,
     instance_avail_tx: tokio::sync::watch::Sender<Vec<u64>>,
 }
 
 impl RoutingInstancesState {
+    #[cfg(test)]
     fn new(discovered_ids: Vec<u64>) -> (Self, tokio::sync::watch::Receiver<Vec<u64>>) {
-        let snapshot = RoutingInstances::new(discovered_ids);
+        Self::with_versioned(discovered_ids, None)
+    }
+
+    fn with_versioned(
+        discovered_ids: Vec<u64>,
+        live_versioned: Option<&VersionedInstances>,
+    ) -> (Self, tokio::sync::watch::Receiver<Vec<u64>>) {
+        let next_local_incarnation = AtomicU64::new(LOCAL_INCARNATION_BASE);
+        let snapshot = RoutingInstances::new(discovered_ids, live_versioned, || {
+            next_local_incarnation.fetch_add(1, Ordering::Relaxed)
+        });
         let (instance_avail_tx, instance_avail_rx) =
             tokio::sync::watch::channel(snapshot.routable_ids().to_vec());
         (
             Self {
                 snapshot: ArcSwap::from_pointee(snapshot),
                 update_lock: StdMutex::new(()),
+                next_local_incarnation,
                 instance_avail_tx,
             },
             instance_avail_rx,
         )
+    }
+
+    fn alloc_local_incarnation(&self) -> u64 {
+        self.next_local_incarnation.fetch_add(1, Ordering::Relaxed)
     }
 
     fn snapshot(&self) -> arc_swap::Guard<Arc<RoutingInstances>> {
@@ -445,6 +806,72 @@ impl RoutingInstancesState {
         self.update(|current| current.report_instance_down(instance_id), true);
     }
 
+    fn report_instance_down_if_incarnation(
+        &self,
+        slot: &DispatchCancelSlot,
+        live_discovery_incarnation: impl FnOnce() -> Option<u64>,
+    ) -> bool {
+        if slot.is_retired() {
+            return false;
+        }
+        let instance_id = slot.instance_id();
+        let _guard = self.update_lock.lock().unwrap();
+        if slot.is_from_discovery() && live_discovery_incarnation() != Some(slot.incarnation()) {
+            slot.retire();
+            return false;
+        }
+        let current = self.snapshot.load();
+        if !current.routable_id_set.contains(&instance_id) {
+            return false;
+        }
+        let still_current = current.cancel_slots.get(&instance_id).is_some_and(|cur| {
+            std::ptr::eq(Arc::as_ptr(cur), slot)
+                && cur.incarnation() == slot.incarnation()
+                && !slot.is_retired()
+        });
+        if !still_current {
+            return false;
+        }
+        let next = Arc::new(
+            current
+                .report_instance_down(instance_id)
+                .sharing_unchanged_sets(&current),
+        );
+        self.snapshot.store(next.clone());
+        self.publish_routable_ids(&next);
+        true
+    }
+
+    fn sync_cancel_slot_if_current(
+        &self,
+        instance_id: u64,
+        incarnation: u64,
+        snapshot_generation: u64,
+        live_discovery_incarnation: impl FnOnce() -> Option<u64>,
+    ) -> Option<Arc<DispatchCancelSlot>> {
+        let _guard = self.update_lock.lock().unwrap();
+        if live_discovery_incarnation() != Some(incarnation) {
+            return None;
+        }
+        let current = self.snapshot.load();
+        if let Some(existing) = current.cancel_slots.get(&instance_id) {
+            if existing.incarnation() == incarnation && !existing.is_retired() {
+                return Some(Arc::clone(existing));
+            }
+            if existing.is_from_discovery()
+                && (existing.incarnation() > incarnation
+                    || existing.snapshot_generation() > snapshot_generation)
+            {
+                return None;
+            }
+        }
+        let (next, slot) =
+            current.with_synced_cancel_slot(instance_id, incarnation, snapshot_generation);
+        let next = Arc::new(next.sharing_unchanged_sets(&current));
+        self.snapshot.store(next);
+        Some(slot)
+    }
+
     fn set_overloaded_instances(&self, overloaded_instance_ids: &[u64]) -> bool {
         let overloaded_ids = overloaded_instance_ids
             .iter()
@@ -499,16 +926,57 @@ impl RoutingInstancesState {
         );
     }
 
-    fn reconcile_discovered(&self, discovered_ids: Vec<u64>) -> Arc<RoutingInstances> {
+    fn reconcile_from_versioned(
+        &self,
+        live_versioned: &ArcSwap<VersionedInstances>,
+        device_types: &ArcSwap<DeviceTypes>,
+        force_same_generation: bool,
+    ) -> Arc<RoutingInstances> {
+        let _guard = self.update_lock.lock().unwrap();
+        let current = self.snapshot.load();
+        let live = live_versioned.load_full();
+        if live.generation < current.reconciled_generation
+            || (!force_same_generation && live.generation == current.reconciled_generation)
+        {
+            return Arc::clone(&current);
+        }
+        device_types.store(Arc::new(DeviceTypes::from_versioned(&live)));
+        let next = Arc::new(
+            current
+                .reconcile_discovered(live.ids(), Some(live.as_ref()), || {
+                    self.alloc_local_incarnation()
+                })
+                .sharing_unchanged_sets(&current),
+        );
+        self.snapshot.store(next.clone());
+        self.publish_routable_ids(&next);
+        next
+    }
+
+    fn reconcile_discovered(
+        &self,
+        discovered_ids: Vec<u64>,
+        live_versioned: Option<&ArcSwap<VersionedInstances>>,
+    ) -> Arc<RoutingInstances> {
         self.update(
-            move |current| current.reconcile_discovered(discovered_ids),
+            move |current| {
+                let live = live_versioned.map(|swap| swap.load());
+                current.reconcile_discovered(
+                    discovered_ids,
+                    live.as_deref().map(Arc::as_ref),
+                    || self.alloc_local_incarnation(),
+                )
+            },
             true,
         )
     }
 
     #[cfg(any(test, feature = "testing"))]
     fn override_routable_ids(&self, ids: Vec<u64>) {
-        self.update(move |current| current.override_routable_ids(ids), true);
+        self.update(
+            move |current| current.override_routable_ids(ids, || self.alloc_local_incarnation()),
+            true,
+        );
     }
 }
 
@@ -520,6 +988,12 @@ pub struct Client {
     endpoint_discovery_source: Arc<EndpointDiscoverySource>,
     // These are the remotes I know about from watching key-value store
     pub instance_source: Arc<tokio::sync::watch::Receiver<Vec<Instance>>>,
+    // Matches `instance_source` unless a test replaces the public field directly.
+    versioned_instance_source: Arc<tokio::sync::watch::Receiver<Vec<Instance>>>,
+    // Atomic `(Instance, incarnation)` snapshot matching `versioned_instance_source`.
+    versioned_instances: Arc<ArcSwap<VersionedInstances>>,
+    // Versioned watch backing chained admitted-client views.
+    versioned_watch: tokio::sync::watch::Receiver<Arc<VersionedInstances>>,
     // Immutable routing snapshot. Free IDs are derived from discovered IDs and overloaded IDs.
     routing_instances: Arc<RoutingInstancesState>,
     // Each discovered instance's registered device, rebuilt by the instance monitor so a
@@ -588,20 +1062,25 @@ impl Client {
             Self::get_or_create_dynamic_discovery_source(&endpoint).await?;
         let instance_source = Arc::new(endpoint_discovery_source.instance_receiver());
 
-        // Seed instance_avail from the current instance_source snapshot so that
+        // Seed instance_avail from the current versioned snapshot so that
         // callers who proceed immediately after wait_for_instances (which reads
         // instance_source directly) will also find instances in instance_avail
         // (which is read by the routing methods like random/round_robin).
-        let (initial_ids, initial_device_types) = {
-            let instances = instance_source.borrow();
-            let ids: Vec<u64> = instances.iter().map(|instance| instance.id()).collect();
-            (ids, DeviceTypes::new(&instances))
-        };
-        let (routing_instances, instance_avail_owner) = RoutingInstancesState::new(initial_ids);
+        let initial_versioned = endpoint_discovery_source.versioned_snapshot();
+        let initial_ids = initial_versioned.ids();
+        let initial_device_types = DeviceTypes::from_versioned(&initial_versioned);
+        let (routing_instances, instance_avail_owner) =
+            RoutingInstancesState::with_versioned(initial_ids, Some(initial_versioned.as_ref()));
+        drop(initial_versioned);
+        let versioned_instances = endpoint_discovery_source.versioned_arc();
+        let versioned_watch = endpoint_discovery_source.versioned_receiver();
         let client = Client {
             endpoint: endpoint.clone(),
             endpoint_discovery_source,
             instance_source: instance_source.clone(),
+            versioned_instance_source: instance_source,
+            versioned_instances,
+            versioned_watch,
             routing_instances: Arc::new(routing_instances),
             device_types: Arc::new(ArcSwap::from_pointee(initial_device_types)),
             instance_avail_owner: Arc::new(instance_avail_owner),
@@ -637,6 +1116,9 @@ impl Client {
     /// Whether the live discovery source (not the asynchronously reconciled
     /// routing snapshot) currently contains this instance.
     pub fn is_instance_live(&self, instance_id: u64) -> bool {
+        if Arc::ptr_eq(&self.instance_source, &self.versioned_instance_source) {
+            return self.versioned_instances.load().contains_key(instance_id);
+        }
         self.instance_source
             .borrow()
             .iter()
@@ -700,49 +1182,150 @@ impl Client {
         mut admitted_ids: tokio::sync::watch::Receiver<Vec<u64>>,
         cancel_token: tokio_util::sync::CancellationToken,
     ) -> Self {
-        let mut endpoint_instances = self.instance_source.as_ref().clone();
-        let initial = Self::filter_admitted_instances(
-            endpoint_instances.borrow().as_slice(),
-            admitted_ids.borrow().as_slice(),
-        );
-        let initial_ids = initial.iter().map(Instance::id).collect::<Vec<_>>();
-        let (instance_tx, instance_rx) = tokio::sync::watch::channel(initial);
         let updater_cancel = cancel_token.clone();
+        let (
+            instance_source,
+            versioned_instance_source,
+            versioned_instances,
+            versioned_watch,
+            routing_instances,
+            instance_avail_owner,
+            initial_device_types,
+        ) = if Arc::ptr_eq(&self.instance_source, &self.versioned_instance_source) {
+            let mut source_versioned = self.versioned_watch.clone();
+            let initial_entries = Self::filter_admitted_entries(
+                source_versioned.borrow().as_ref(),
+                admitted_ids.borrow().as_slice(),
+            );
+            let mut generation: u64 = 0;
+            let mut last_entries = initial_entries.clone();
+            let initial_versioned = Arc::new(VersionedInstances {
+                generation,
+                entries: initial_entries,
+            });
+            let initial_ids = initial_versioned.ids();
+            let initial_device_types = DeviceTypes::from_versioned(&initial_versioned);
+            let initial_instances = initial_versioned.to_instances_vec();
+            let (routing_instances, instance_avail_owner) = RoutingInstancesState::with_versioned(
+                initial_ids,
+                Some(initial_versioned.as_ref()),
+            );
+            let versioned_instances = Arc::new(ArcSwap::from(Arc::clone(&initial_versioned)));
+            let versioned_writer = Arc::clone(&versioned_instances);
+            let (versioned_tx, versioned_rx) =
+                tokio::sync::watch::channel(Arc::clone(&initial_versioned));
+            let (instance_tx, instance_rx) = tokio::sync::watch::channel(initial_instances);
 
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = updater_cancel.cancelled() => break,
-                    _ = instance_tx.closed() => break,
-                    result = endpoint_instances.changed() => {
-                        if result.is_err() {
-                            break;
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = updater_cancel.cancelled() => break,
+                        _ = async {
+                            tokio::join!(instance_tx.closed(), versioned_tx.closed());
+                        } => break,
+                        result = source_versioned.changed() => {
+                            if result.is_err() {
+                                break;
+                            }
+                        }
+                        result = admitted_ids.changed() => {
+                            if result.is_err() {
+                                break;
+                            }
                         }
                     }
-                    result = admitted_ids.changed() => {
-                        if result.is_err() {
-                            break;
+
+                    let next_entries = Self::filter_admitted_entries(
+                        source_versioned.borrow_and_update().as_ref(),
+                        admitted_ids.borrow_and_update().as_slice(),
+                    );
+                    if !versioned_entries_eq(&last_entries, &next_entries) {
+                        generation += 1;
+                        last_entries = next_entries.clone();
+                        let next_versioned = Arc::new(VersionedInstances {
+                            generation,
+                            entries: next_entries,
+                        });
+                        versioned_writer.store(Arc::clone(&next_versioned));
+                        versioned_tx.send_replace(Arc::clone(&next_versioned));
+                        if !instance_tx.is_closed() {
+                            let _ = instance_tx.send(next_versioned.to_instances_vec());
                         }
                     }
                 }
+            });
 
-                let next = Self::filter_admitted_instances(
-                    endpoint_instances.borrow_and_update().as_slice(),
-                    admitted_ids.borrow_and_update().as_slice(),
-                );
-                let changed = *instance_tx.borrow() != next;
-                if changed && instance_tx.send(next).is_err() {
-                    break;
+            let instance_source = Arc::new(instance_rx);
+            (
+                Arc::clone(&instance_source),
+                instance_source,
+                versioned_instances,
+                versioned_rx,
+                routing_instances,
+                instance_avail_owner,
+                initial_device_types,
+            )
+        } else {
+            let mut endpoint_instances = self.instance_source.as_ref().clone();
+            let initial = Self::filter_admitted_instances(
+                endpoint_instances.borrow().as_slice(),
+                admitted_ids.borrow().as_slice(),
+            );
+            let initial_ids = initial.iter().map(Instance::id).collect::<Vec<_>>();
+            let initial_device_types = DeviceTypes::new(&initial);
+            let (instance_tx, instance_rx) = tokio::sync::watch::channel(initial);
+
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = updater_cancel.cancelled() => break,
+                        _ = instance_tx.closed() => break,
+                        result = endpoint_instances.changed() => {
+                            if result.is_err() {
+                                break;
+                            }
+                        }
+                        result = admitted_ids.changed() => {
+                            if result.is_err() {
+                                break;
+                            }
+                        }
+                    }
+
+                    let next = Self::filter_admitted_instances(
+                        endpoint_instances.borrow_and_update().as_slice(),
+                        admitted_ids.borrow_and_update().as_slice(),
+                    );
+                    let changed = *instance_tx.borrow() != next;
+                    if changed && instance_tx.send(next).is_err() {
+                        break;
+                    }
                 }
-            }
-        });
+            });
 
-        let (routing_instances, instance_avail_owner) = RoutingInstancesState::new(initial_ids);
-        let initial_device_types = DeviceTypes::new(&instance_rx.borrow());
+            let initial_versioned = self.endpoint_discovery_source.versioned_snapshot();
+            let (routing_instances, instance_avail_owner) = RoutingInstancesState::with_versioned(
+                initial_ids,
+                Some(initial_versioned.as_ref()),
+            );
+            (
+                Arc::new(instance_rx),
+                Arc::clone(&self.versioned_instance_source),
+                Arc::new(ArcSwap::from_pointee(VersionedInstances::default())),
+                self.versioned_watch.clone(),
+                routing_instances,
+                instance_avail_owner,
+                initial_device_types,
+            )
+        };
+
         let client = Self {
             endpoint: self.endpoint.clone(),
             endpoint_discovery_source: self.endpoint_discovery_source.clone(),
-            instance_source: Arc::new(instance_rx),
+            instance_source,
+            versioned_instance_source,
+            versioned_instances,
+            versioned_watch,
             routing_instances: Arc::new(routing_instances),
             device_types: Arc::new(ArcSwap::from_pointee(initial_device_types)),
             instance_avail_owner: Arc::new(instance_avail_owner),
@@ -750,6 +1333,21 @@ impl Client {
         };
         client.monitor_instance_source_with_cancellation(cancel_token, false);
         client
+    }
+
+    fn filter_admitted_entries(source: &VersionedInstances, admitted_ids: &[u64]) -> VersionedMap {
+        if admitted_ids.is_empty() {
+            return VersionedMap::default();
+        }
+
+        let admitted = admitted_ids.iter().copied().collect::<HashSet<_>>();
+        let mut entries = VersionedMap::default();
+        for (&id, (instance, inc)) in &source.entries {
+            if admitted.contains(&id) {
+                entries.insert(id, (Arc::clone(instance), *inc));
+            }
+        }
+        entries
     }
 
     fn filter_admitted_instances(instances: &[Instance], admitted_ids: &[u64]) -> Vec<Instance> {
@@ -843,6 +1441,113 @@ impl Client {
         );
     }
 
+    /// Resolve an instance and its matching incarnation-fenced cancel slot from one
+    /// atomic versioned snapshot so same-ID replacement cannot pair an old transport
+    /// address with the replacement worker's streak counter.
+    pub(crate) fn resolve_instance_for_dispatch(
+        &self,
+        instance_id: u64,
+        include_cancel_slot: bool,
+    ) -> Option<(Instance, Option<Arc<DispatchCancelSlot>>)> {
+        if Arc::ptr_eq(&self.instance_source, &self.versioned_instance_source) {
+            let versioned = self.versioned_instances.load();
+            let (instance, incarnation) = versioned.get(instance_id)?;
+            let snapshot_generation = versioned.generation;
+            let instance = (**instance).clone();
+            drop(versioned);
+            let slot = if include_cancel_slot {
+                self.cancel_slot_for_incarnation(instance_id, incarnation, snapshot_generation)
+            } else {
+                None
+            };
+            return Some((instance, slot));
+        }
+
+        let instance = self.instance_by_id(instance_id)?;
+        let slot = if include_cancel_slot {
+            self.routing_instances
+                .snapshot()
+                .cancel_slots
+                .get(&instance_id)
+                .filter(|slot| !slot.is_retired())
+                .cloned()
+        } else {
+            None
+        };
+        Some((instance, slot))
+    }
+
+    fn live_incarnation_for_client(&self, instance_id: u64) -> Option<u64> {
+        let upstream = self.endpoint_discovery_source.incarnation(instance_id)?;
+        if Arc::ptr_eq(&self.instance_source, &self.versioned_instance_source)
+            && self.versioned_instances.load().incarnation(instance_id) != Some(upstream)
+        {
+            return None;
+        }
+        Some(upstream)
+    }
+
+    fn cancel_slot_for_incarnation(
+        &self,
+        instance_id: u64,
+        incarnation: u64,
+        snapshot_generation: u64,
+    ) -> Option<Arc<DispatchCancelSlot>> {
+        if self.live_incarnation_for_client(instance_id) != Some(incarnation) {
+            return None;
+        }
+        let snapshot = self.routing_instances.snapshot();
+        if let Some(slot) = snapshot.cancel_slots.get(&instance_id)
+            && slot.incarnation() == incarnation
+            && !slot.is_retired()
+        {
+            return Some(Arc::clone(slot));
+        }
+        drop(snapshot);
+        self.routing_instances.sync_cancel_slot_if_current(
+            instance_id,
+            incarnation,
+            snapshot_generation,
+            || self.live_incarnation_for_client(instance_id),
+        )
+    }
+
+    pub(crate) fn is_cancel_slot_current(&self, slot: &DispatchCancelSlot) -> bool {
+        if slot.is_retired() {
+            return false;
+        }
+        if slot.is_from_discovery()
+            && self.live_incarnation_for_client(slot.instance_id()) != Some(slot.incarnation())
+        {
+            slot.retire();
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn report_instance_down_if_incarnation(&self, slot: &DispatchCancelSlot) {
+        if self.reconcile_interval.is_zero() {
+            tracing::debug!(
+                instance_id = slot.instance_id(),
+                "local worker inhibition is disabled; leaving instance routable"
+            );
+            return;
+        }
+
+        if self
+            .routing_instances
+            .report_instance_down_if_incarnation(slot, || {
+                self.live_incarnation_for_client(slot.instance_id())
+            })
+        {
+            tracing::debug!(
+                instance_id = slot.instance_id(),
+                routing_event = "worker_inhibited",
+                "inhibiting instance"
+            );
+        }
+    }
+
     /// Replace the set of overloaded instances reported by the worker monitor.
     /// Returns true when this changes the effective overloaded set.
     pub fn set_overloaded_instances(&self, overloaded_instance_ids: &[u64]) -> bool {
@@ -911,17 +1616,28 @@ impl Client {
         let routing_instances = self.routing_instances.clone();
         let device_types = self.device_types.clone();
         let instance_source = self.instance_source.clone();
+        let uses_versioned = Arc::ptr_eq(&self.instance_source, &self.versioned_instance_source);
+        let versioned_instances = Arc::clone(&self.versioned_instances);
         let endpoint_id = self.endpoint.id();
         tokio::task::spawn(async move {
             let mut rx = instance_source.as_ref().clone();
+            let mut force_reconcile = false;
             while !cancel_token.is_cancelled() {
-                let instance_ids: Vec<u64> = {
-                    let instances = rx.borrow_and_update();
-                    device_types.store(Arc::new(DeviceTypes::new(&instances)));
-                    instances.iter().map(|instance| instance.id()).collect()
+                let snapshot = if uses_versioned {
+                    let _ = rx.borrow_and_update();
+                    routing_instances.reconcile_from_versioned(
+                        &versioned_instances,
+                        &device_types,
+                        force_reconcile,
+                    )
+                } else {
+                    let instance_ids: Vec<u64> = {
+                        let instances = rx.borrow_and_update();
+                        device_types.store(Arc::new(DeviceTypes::new(&instances)));
+                        instances.iter().map(|instance| instance.id()).collect()
+                    };
+                    routing_instances.reconcile_discovered(instance_ids, None)
                 };
-
-                let snapshot = routing_instances.reconcile_discovered(instance_ids);
 
                 // Clean up stale occupancy counters for instances that no longer exist.
                 if prune_shared_occupancy {
@@ -938,6 +1654,7 @@ impl Client {
                     _ = cancel_token.cancelled() => break,
                     _ = routing_instances.instance_avail_tx.closed() => break,
                     result = rx.changed() => {
+                        force_reconcile = false;
                         if let Err(err) = result {
                             tracing::error!(
                                 "monitor_instance_source: The Sender is dropped: {err}, endpoint={endpoint_id}",
@@ -946,6 +1663,7 @@ impl Client {
                         }
                     }
                     _ = tokio::time::sleep(reconcile_interval), if !reconcile_interval.is_zero() => {
+                        force_reconcile = true;
                         tracing::trace!(
                             "monitor_instance_source: periodic reconciliation for endpoint={endpoint_id}",
                         );
@@ -970,7 +1688,8 @@ impl Client {
 
     #[cfg(any(test, feature = "testing"))]
     fn reconcile_discovered_instances(&self, discovered_ids: Vec<u64>) -> Arc<RoutingInstances> {
-        self.routing_instances.reconcile_discovered(discovered_ids)
+        self.routing_instances
+            .reconcile_discovered(discovered_ids, None)
     }
 
     async fn get_or_create_dynamic_discovery_source(
@@ -1022,8 +1741,13 @@ impl Client {
             .list_and_watch(discovery_query.clone(), Some(cancel_token.clone()))
             .await?;
         let (watch_tx, watch_rx) = tokio::sync::watch::channel(vec![]);
+        let (versioned_tx, versioned_rx) =
+            tokio::sync::watch::channel(Arc::new(VersionedInstances::default()));
+        let versioned_swap = Arc::new(ArcSwap::from_pointee(VersionedInstances::default()));
         let discovery_source = Arc::new(EndpointDiscoverySource::new(
             watch_rx,
+            versioned_rx,
+            Arc::clone(&versioned_swap),
             cancel_token.drop_guard(),
         ));
 
@@ -1031,11 +1755,15 @@ impl Client {
 
         secondary.spawn(async move {
             tracing::trace!("endpoint_watcher: Starting for discovery query: {:?}", discovery_query);
-            let mut map: HashMap<u64, Instance> = HashMap::new();
+            let mut entries = VersionedMap::default();
+            let mut generation: u64 = 0;
+            let mut next_incarnation: u64 = 1;
 
             loop {
                 let discovery_event = tokio::select! {
-                    _ = watch_tx.closed() => {
+                    _ = async {
+                        tokio::join!(watch_tx.closed(), versioned_tx.closed());
+                    } => {
                         break;
                     }
                     discovery_event = discovery_stream.next() => {
@@ -1056,33 +1784,64 @@ impl Client {
 
                 match discovery_event {
                     DiscoveryEvent::Added(DiscoveryInstance::Endpoint(instance)) => {
-                        map.insert(instance.instance_id, instance);
+                        let id = instance.instance_id;
+                        match entries.get(&id) {
+                            Some((prev, _)) if prev.as_ref() == &instance => {}
+                            _ => {
+                                let inc = next_incarnation;
+                                next_incarnation += 1;
+                                entries.insert(id, (Arc::new(instance), inc));
+                            }
+                        }
                     }
                     DiscoveryEvent::Added(_) => {}
                     DiscoveryEvent::ModelTaintsUpdated(_) => {}
                     DiscoveryEvent::Resync(instances) => {
-                        map = instances
-                            .into_iter()
-                            .filter_map(|instance| {
-                                let DiscoveryInstance::Endpoint(instance) = instance else {
-                                    return None;
-                                };
-                                Some((instance.instance_id, instance))
-                            })
-                            .collect();
+                        let mut new_entries = VersionedMap::default();
+                        for instance in instances {
+                            let DiscoveryInstance::Endpoint(instance) = instance else {
+                                continue;
+                            };
+                            let id = instance.instance_id;
+                            let entry = match entries.get(&id) {
+                                Some((prev, inc)) if prev.as_ref() == &instance => {
+                                    (Arc::clone(prev), *inc)
+                                }
+                                _ => {
+                                    let inc = next_incarnation;
+                                    next_incarnation += 1;
+                                    (Arc::new(instance), inc)
+                                }
+                            };
+                            new_entries.insert(id, entry);
+                        }
+                        entries = new_entries;
                     }
                     DiscoveryEvent::Removed(id) => {
                         if let DiscoveryInstanceId::Endpoint(endpoint_id) = id {
-                            map.remove(&endpoint_id.instance_id);
+                            entries.remove(&endpoint_id.instance_id);
                         }
                     }
                 }
 
-                let instances: Vec<Instance> = map.values().cloned().collect();
-                if watch_tx.send(instances).is_err() {
-                    break;
+                generation += 1;
+                let snapshot = Arc::new(VersionedInstances {
+                    generation,
+                    entries: entries.clone(),
+                });
+                versioned_swap.store(Arc::clone(&snapshot));
+                versioned_tx.send_replace(Arc::clone(&snapshot));
+                if !watch_tx.is_closed() {
+                    let _ = watch_tx.send(snapshot.to_instances_vec());
                 }
             }
+            generation += 1;
+            let empty = Arc::new(VersionedInstances {
+                generation,
+                entries: VersionedMap::default(),
+            });
+            versioned_swap.store(Arc::clone(&empty));
+            versioned_tx.send_replace(empty);
             let _ = watch_tx.send(vec![]);
         });
 
@@ -1260,13 +2019,28 @@ mod tests {
             request_plane_codec: None,
         };
         let (source_tx, source_rx) = tokio::sync::watch::channel(vec![instance.clone()]);
-        let source =
-            EndpointDiscoverySource::new(source_rx.clone(), CancellationToken::new().drop_guard());
+        let initial_versioned = Arc::new(VersionedInstances {
+            generation: 1,
+            entries: FxHashMap::from_iter([(1, (Arc::new(instance.clone()), 1))]),
+        });
+        let (_versioned_tx, versioned_rx) =
+            tokio::sync::watch::channel(Arc::clone(&initial_versioned));
+        let versioned_swap = Arc::new(ArcSwap::from(initial_versioned));
+        let source = EndpointDiscoverySource::new(
+            source_rx.clone(),
+            versioned_rx.clone(),
+            Arc::clone(&versioned_swap),
+            CancellationToken::new().drop_guard(),
+        );
         let (routing, available) = RoutingInstancesState::new(vec![]);
+        let instance_source = Arc::new(source_rx);
         let client = Client {
             endpoint,
             endpoint_discovery_source: Arc::new(source),
-            instance_source: Arc::new(source_rx),
+            instance_source: Arc::clone(&instance_source),
+            versioned_instance_source: instance_source,
+            versioned_instances: versioned_swap,
+            versioned_watch: versioned_rx,
             routing_instances: Arc::new(routing),
             device_types: Arc::default(),
             instance_avail_owner: Arc::new(available),
@@ -1281,13 +2055,146 @@ mod tests {
         let ready = client.wait_for_routable_instances();
         tokio::pin!(ready);
         assert!(futures::poll!(ready.as_mut()).is_pending());
-        client.routing_instances.reconcile_discovered(vec![1]);
+        client.routing_instances.reconcile_discovered(vec![1], None);
         assert_eq!(ready.await.unwrap(), vec![instance]);
         assert_eq!(client.instance_ids_avail(), vec![1]);
 
-        client.routing_instances.reconcile_discovered(vec![]);
+        client.routing_instances.reconcile_discovered(vec![], None);
         drop(source_tx);
         assert!(client.wait_for_routable_instances().await.is_err());
+        rt.shutdown();
+    }
+
+    #[test]
+    fn stale_incarnation_sync_and_reconcile_preserve_newer_slot() {
+        let instance = Arc::new(Instance {
+            namespace: "test_stale_slot".into(),
+            component: "backend".into(),
+            endpoint: "generate".into(),
+            instance_id: 7,
+            transport: TransportType::Nats("test.subject".into()),
+            device_type: Some(DeviceType::Cpu),
+            request_plane_codec: None,
+        });
+        let initial = VersionedInstances {
+            generation: 1,
+            entries: VersionedMap::default(),
+        };
+        let (routing, _avail) = RoutingInstancesState::with_versioned(vec![], Some(&initial));
+        let device_types = ArcSwap::from_pointee(DeviceTypes::default());
+
+        // Dispatch observes re-registered worker 7 (gen=3, inc=3) before monitor catches up.
+        let slot3 = routing
+            .sync_cancel_slot_if_current(7, 3, 3, || Some(3))
+            .expect("current incarnation resolves slot");
+        for _ in 0..4 {
+            assert_eq!(slot3.record_cancellation(5), None);
+        }
+
+        // Delayed sync for older incarnation 2 must be rejected and leave slot3 intact.
+        assert!(
+            routing
+                .sync_cancel_slot_if_current(7, 2, 2, || Some(3))
+                .is_none()
+        );
+        assert!(!slot3.is_retired());
+
+        // Delayed removal snapshot from older generation 2 (omitting worker 7) must not retire slot3.
+        let stale_removal = ArcSwap::from_pointee(VersionedInstances {
+            generation: 2,
+            entries: VersionedMap::default(),
+        });
+        routing.reconcile_from_versioned(&stale_removal, &device_types, false);
+        assert!(!slot3.is_retired());
+
+        // Forced reconciliation seeing an older incarnation snapshot with worker 7 present must not downgrade slot3.
+        let mut inc2_entries = VersionedMap::default();
+        inc2_entries.insert(7, (Arc::clone(&instance), 2));
+        let inc2_swap = ArcSwap::from_pointee(VersionedInstances {
+            generation: 2,
+            entries: inc2_entries,
+        });
+        routing.reconcile_from_versioned(&inc2_swap, &device_types, true);
+        assert!(!slot3.is_retired());
+        assert_eq!(slot3.record_cancellation(5), Some(5));
+
+        // Advancing to gen=3 publishes device metadata and routable IDs; a duplicate non-forced
+        // wakeup for gen=3 must not undo worker quarantine, while periodic forced reconciliation does.
+        let mut inc3_entries = VersionedMap::default();
+        inc3_entries.insert(7, (Arc::clone(&instance), 3));
+        let inc3_swap = ArcSwap::from_pointee(VersionedInstances {
+            generation: 3,
+            entries: inc3_entries,
+        });
+        routing.reconcile_from_versioned(&inc3_swap, &device_types, false);
+        assert_eq!(device_types.load().get(7), Some(&DeviceType::Cpu));
+        assert_eq!(routing.routable_ids(), vec![7]);
+        routing.report_instance_down(7);
+        assert!(routing.routable_ids().is_empty());
+        routing.reconcile_from_versioned(&inc3_swap, &device_types, false);
+        assert!(routing.routable_ids().is_empty());
+        routing.reconcile_from_versioned(&inc3_swap, &device_types, true);
+        assert_eq!(routing.routable_ids(), vec![7]);
+
+        // A genuinely newer removal (gen=4 > slot3.snapshot_generation=3) must retire slot3.
+        let real_removal = ArcSwap::from_pointee(VersionedInstances {
+            generation: 4,
+            entries: VersionedMap::default(),
+        });
+        routing.reconcile_from_versioned(&real_removal, &device_types, false);
+        assert!(slot3.is_retired());
+        assert!(device_types.load().get(7).is_none());
+    }
+
+    #[tokio::test]
+    async fn admitted_client_watchers_and_chained_views_survive_owner_drop() {
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("test_admitted_lifecycle".to_string())
+            .unwrap()
+            .component("backend".to_string())
+            .unwrap()
+            .endpoint("generate".to_string());
+        let base = endpoint.client().await.unwrap();
+        endpoint.register_endpoint_instance().await.unwrap();
+        let worker_id = base.wait_for_routable_instances().await.unwrap()[0].id();
+
+        // H1: Dropping an admitted Client while its standalone availability watcher remains alive
+        // must still observe subsequent add -> remove transitions.
+        let (admitted_tx, admitted_rx) = tokio::sync::watch::channel(Vec::<u64>::new());
+        let admitted = base.with_admitted_instances(admitted_rx);
+        let mut avail = admitted.instance_avail_watcher();
+        drop(admitted);
+
+        admitted_tx.send(vec![worker_id]).unwrap();
+        wait_for_watch_state(&mut avail, |ids| ids == [worker_id]).await;
+        admitted_tx.send(vec![]).unwrap();
+        wait_for_watch_state(&mut avail, |ids| ids.is_empty()).await;
+        drop(avail);
+
+        // M1: Chained admitted views must stay live and must not cancel the runtime when the
+        // temporary intermediate Client is dropped.
+        let (first_tx, first_rx) = tokio::sync::watch::channel(vec![worker_id]);
+        let (_second_tx, second_rx) = tokio::sync::watch::channel(vec![worker_id]);
+        let child = base
+            .with_admitted_instances(first_rx)
+            .with_admitted_instances(second_rx);
+        let mut child_avail = child.instance_avail_watcher();
+        wait_for_watch_state(&mut child_avail, |ids| ids == [worker_id]).await;
+        assert!(!drt.primary_token().is_cancelled());
+
+        first_tx.send(vec![]).unwrap();
+        wait_for_watch_state(&mut child_avail, |ids| ids.is_empty()).await;
+        first_tx.send(vec![worker_id]).unwrap();
+        wait_for_watch_state(&mut child_avail, |ids| ids == [worker_id]).await;
+        assert!(!drt.primary_token().is_cancelled());
+
+        drop(child_avail);
+        drop(child);
+        drop(base);
         rt.shutdown();
     }
 
