@@ -20,6 +20,7 @@ dynamo-runtime.workspace = true
 futures.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
+rustls-native-certs = "0.8"
 serde.workspace = true
 tokio.workspace = true
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
@@ -28,3 +29,4 @@ webpki-roots = "1"
 
 [dev-dependencies]
 http.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
