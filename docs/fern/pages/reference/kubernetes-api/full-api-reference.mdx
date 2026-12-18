@@ -10,10 +10,10 @@ subtitle: Full Kubernetes CRD + operator-config API reference, generated from th
 > [!WARNING]
 > **Auto-generated from source.** This page is regenerated from the Dynamo operator CRDs by `docs/fern/scripts/gen_kubernetes_api.py` and covers **every** type across all three API packages: the deprecated `nvidia.com/v1alpha1` surface, the supported `nvidia.com/v1beta1` surface, and the operator's own `operator.config.dynamo.nvidia.com/v1alpha1` configuration. The trimmed [DGD](dynamo-graph-deployment.mdx), [DGDR](dynamo-graph-deployment-request.mdx), and [DCD](dynamo-component-deployment.mdx) references cover only user-facing `v1beta1` fields. To edit the surface, change the Go types under `deploy/operator/api/` and let CI regenerate this page.
 
-Dynamo publishes 4 Kubernetes API packages with 229 typed CRD and config sections.
+Dynamo publishes 4 Kubernetes API packages with 230 typed CRD and config sections.
 
 <CardGroup cols={3}>
-<Card title="nvidia.com/v1alpha1" href="#nvidia-com-v1alpha1">74 types</Card>
+<Card title="nvidia.com/v1alpha1" href="#nvidia-com-v1alpha1">75 types</Card>
 <Card title="nvidia.com/v1beta1" href="#nvidia-com-v1beta1">81 types</Card>
 <Card title="nvidia.com/v1beta2" href="#nvidia-com-v1beta2">42 types</Card>
 <Card title="operator.config.dynamo.nvidia.com/v1alpha1" href="#operator-config-dynamo-nvidia-com-v1alpha1">32 types</Card>
@@ -1417,6 +1417,30 @@ See [DynamoPoolRelayStatus](#dynamopoolrelaystatus).
 </ParamField>
 </Accordion>
 
+<Accordion id="dynamopoolrelayglobaldiscovery" title="DynamoPoolRelayGlobalDiscovery">
+DynamoPoolRelayGlobalDiscovery says where the pool registers and where Global
+Routers send its requests.
+
+
+**Kind:** `type`
+**Appears in:** [DynamoPoolRelaySpec](#dynamopoolrelayspec)
+
+<ParamField path="url" type="string" required={true}>
+URL is the root of the Global Discovery Service: an absolute HTTP(S) URL with a host and no user information, such as credentials, made only of the characters that RFC 3986 allows in a URL.
+**Validation:** MaxLength: 512  Pattern: `^[-A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%]+$`  Required: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="region" type="string" required={true}>
+Region is the region that the pool registers in, in the format of the topology.kubernetes.io/region label value. The Global Discovery Service lists the pool in this region.
+**Validation:** MaxLength: 63  MinLength: 1  Pattern: `^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$`  Required: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="frontends" type="string array">
+Frontends are the HTTP(S) URLs that Global Routers send the pool's requests to, each absolute, with a host and no user information, made only of the characters that RFC 3986 allows in a URL, and with no comma. Only a Global Discovery Service that takes pools from registrations, rather than from MCS, needs them.
+**Validation:** MaxItems: 16  items:MaxLength: 512  items:Pattern: `^[-A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%]+$`  Optional: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
 <Accordion id="dynamopoolrelayspec" title="DynamoPoolRelaySpec">
 DynamoPoolRelaySpec configures Relay Pods for the DGD with the same name and namespace.
 
@@ -1425,12 +1449,12 @@ DynamoPoolRelaySpec configures Relay Pods for the DGD with the same name and nam
 **Appears in:** [DynamoPoolRelay](#dynamopoolrelay)
 
 <ParamField path="clusterId" type="string" required={true}>
-ClusterID is the Relay's stable logical cluster ID across restarts.
-**Validation:** MaxLength: 128  MinLength: 1  Pattern: `^[^[:space:]\p\{Z\}\x85\x1c-\x1f](.*[^[:space:]\p\{Z\}\x85\x1c-\x1f])?$`  Required: \&#123;\&#125;
+ClusterID is the Relay's stable logical cluster ID across restarts. It is a DNS-1123 subdomain, the format of a cluster's ID in its ClusterSet (KEP-2149). With globalDiscovery, it names the pool.
+**Validation:** MaxLength: 128  MinLength: 1  Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`  Required: \&#123;\&#125;
 </ParamField>
 
 <ParamField path="podTemplate" type="PodTemplateSpec" required={true}>
-PodTemplate configures Relay Pods. Its main container needs an image with dynamo.pool_relay and --sources-file support from the operator's revision. The controller sets the main command, listener probes, source volume, service account, and Relay identity and discovery environment variables. Reserved env names: DYN_NAMESPACE, DYN_DISCOVERY_BACKEND, DYN_KUBE_DISCOVERY_MODE, DYN_SYSTEM_PORT, DYN_TCP_RESPONSE_STREAM_HOST, DYN_TCP_RESPONSE_STREAM_PORT, DYN_CLUSTER_ID, DYN_RELAY_BIND, DYN_RELAY_CONNECTION_REVISION, DYN_RELAY_NAMESPACES, DYN_RELAY_WATCH_ALL, DYN_RELAY_ENDPOINT_PREFIXES, POD_NAME, POD_NAMESPACE, and POD_UID. The main container cannot use envFrom because it could override those values.
+PodTemplate configures Relay Pods. Its main container needs an image with dynamo.pool_relay and --sources-file support from the operator's revision. The controller sets the main command, listener probes, source volume, service account, and Relay env, with registration env only under globalDiscovery. The main container cannot use envFrom or set those names; the "Deploy the Pool Relay" guide lists them.
 See [PodTemplateSpec](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#podtemplatespec-v1-core).
 **Validation:** Required: \&#123;\&#125;
 </ParamField>
@@ -1438,6 +1462,12 @@ See [PodTemplateSpec](https://kubernetes.io/docs/reference/generated/kubernetes-
 <ParamField path="replicas" type="integer" default="2">
 Replicas sets the number of active Relay Pods. Each watches the DGD.
 **Validation:** Minimum: 1  Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="globalDiscovery" type="DynamoPoolRelayGlobalDiscovery">
+GlobalDiscovery registers the pool as `<clusterId>/<namespace>/<name>` with a Global Discovery Service, so that Global Routers send it requests. Unset, the operator sets no registration env. Set, it reserves the env names that the "Deploy the Pool Relay" guide lists.
+See [DynamoPoolRelayGlobalDiscovery](#dynamopoolrelayglobaldiscovery).
+**Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
 
