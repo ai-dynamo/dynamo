@@ -11,7 +11,7 @@ use crate::{
     entrypoint::EngineConfig,
     frontend_input::{FrontendInput, InputHost, InputSetup, run_frontend_input},
     http::service::{
-        FrontendRouteExtension,
+        FrontendRouteExtension, openai_relay,
         service_v2::{self, HostedHttpService},
     },
 };
@@ -92,6 +92,9 @@ impl FrontendInput for HttpInput {
             .enable_systemone(config.frontend_api_config().systemone_enabled())
             .enable_chat_engine_factory()
             .embed_system_routes();
+        if config.frontend_api_config().openai_relay() {
+            setup.enable_frame_types(openai_relay::model_types());
+        }
         Ok(())
     }
 

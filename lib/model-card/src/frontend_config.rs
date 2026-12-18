@@ -223,6 +223,7 @@ pub struct FrontendApiConfig {
     reasoning_field: ReasoningField,
     media_rejection: MediaRejectionConfig,
     chat_template_defaults: ChatTemplateDefaults,
+    openai_relay: bool,
 }
 
 impl FrontendApiConfig {
@@ -239,6 +240,7 @@ impl FrontendApiConfig {
             reasoning_field,
             media_rejection: MediaRejectionConfig::default(),
             chat_template_defaults: ChatTemplateDefaults::default(),
+            openai_relay: false,
         }
     }
 
@@ -259,6 +261,7 @@ impl FrontendApiConfig {
             reasoning_field,
             media_rejection: MediaRejectionConfig::default(),
             chat_template_defaults: ChatTemplateDefaults::default(),
+            openai_relay: false,
         }
     }
 
@@ -330,6 +333,14 @@ impl FrontendApiConfig {
         self.media_rejection = media_rejection;
     }
 
+    pub fn openai_relay(&self) -> bool {
+        self.openai_relay
+    }
+
+    pub fn enable_openai_relay(&mut self) {
+        self.openai_relay = true;
+    }
+
     pub fn chat_template_defaults(&self) -> &ChatTemplateDefaults {
         &self.chat_template_defaults
     }
@@ -348,6 +359,7 @@ impl Default for FrontendApiConfig {
             reasoning_field: default_reasoning_field(),
             media_rejection: Default::default(),
             chat_template_defaults: ChatTemplateDefaults::default(),
+            openai_relay: false,
         }
     }
 }

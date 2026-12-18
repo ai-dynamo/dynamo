@@ -49,6 +49,9 @@ use futures::{FutureExt, SinkExt, StreamExt};
 use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::Message;
 
+#[path = "common/ports.rs"]
+mod ports;
+
 const MODEL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/data/sample-models/mock-llama-3.1-8b-instruct"
@@ -656,7 +659,16 @@ impl FrameEngine for EchoFrames {
         head: RequestHead,
         frames: ManyIn<Frame>,
     ) -> Result<(ResponseHead, ManyOut<FrameResponse>), DynamoError> {
-        assert_eq!(head, policy_head("policy"));
+        if self.0 == ModelType::Actions {
+            assert_eq!(head, policy_head("policy"));
+        } else {
+            assert!(head.websocket);
+            assert_eq!(head.model, "policy");
+            assert!(matches!(
+                head.path.as_str(),
+                "/v1/realtime" | "/v1/audio/speech/stream"
+            ));
+        }
         let context = frames.context();
         let (frames, _) = frames.into_parts();
         let frames = frames.take().expect("a session's frames are taken once");
@@ -715,13 +727,9 @@ async fn watch_frame_engines(
     (drt, manager)
 }
 
-/// [`watch_frame_engines`] into a catalog the caller owns, such as an HTTP service's, under
-/// the frontend router settings the caller gives.
-async fn watch_frame_engines_in(
-    manager: Arc<ModelManager>,
+async fn host_frame_engines(
     namespace: &str,
     urls: &[&str],
-    router_config: RouterConfig,
     build: impl Fn(&str) -> Arc<dyn FrameEngine> + Send + Sync + 'static,
 ) -> DistributedRuntime {
     let runtime = Runtime::from_current().unwrap();
@@ -746,6 +754,19 @@ async fn watch_frame_engines_in(
         .await
         .unwrap();
 
+    drt
+}
+
+/// [`watch_frame_engines`] into a catalog the caller owns, such as an HTTP service's, under
+/// the frontend router settings the caller gives.
+async fn watch_frame_engines_in(
+    manager: Arc<ModelManager>,
+    namespace: &str,
+    urls: &[&str],
+    router_config: RouterConfig,
+    build: impl Fn(&str) -> Arc<dyn FrameEngine> + Send + Sync + 'static,
+) -> DistributedRuntime {
+    let drt = host_frame_engines(namespace, urls, build).await;
     let mut watcher = ModelWatcher::new(
         drt.clone(),
         manager,
@@ -788,6 +809,69 @@ async fn open_policy_session(
             .await
             .map(|(_, stream)| stream),
     )
+}
+
+#[tokio::test]
+async fn openai_websockets_discover_one_worker_and_relay_text_and_binary() {
+    use dynamo_llm::entrypoint::{EngineConfig, HttpFrontend};
+    use dynamo_model_card::{frontend_config::FrontendApiConfig, local_model::LocalModelBuilder};
+
+    const NS: &str = "direct-websocket";
+    let drt = host_frame_engines(NS, &[A], |_| {
+        Arc::new(EchoFrames(ModelType::Realtime | ModelType::Audios))
+    })
+    .await;
+    let port = ports::get_random_port().await;
+    let mut config = FrontendApiConfig::default();
+    config.enable_openai_relay();
+    let model = LocalModelBuilder::default()
+        .namespace(Some(NS.into()))
+        .http_host(Some("127.0.0.1".into()))
+        .http_port(port)
+        .frontend_api_config(config)
+        .build()
+        .await
+        .unwrap();
+    let frontend = tokio::spawn(HttpFrontend::default().run(
+        drt.clone(),
+        EngineConfig::Dynamic {
+            model: Box::new(model),
+            chat_engine_factory: None,
+            prefill_load_estimator: None,
+        },
+    ));
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(response) = client
+                .get(format!("{base}/v1/models/policy/ready"))
+                .send()
+                .await
+                && response.status().is_success()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for path in ["/v1/realtime", "/v1/audio/speech/stream"] {
+            let url = format!("ws://127.0.0.1:{port}{path}?model=policy");
+            let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            for frame in [
+                Message::Text("first".into()),
+                Message::Binary(vec![0, 255, 1].into()),
+            ] {
+                socket.send(frame.clone()).await.unwrap();
+                assert_eq!(socket.next().await.unwrap().unwrap(), frame);
+            }
+            socket.close(None).await.unwrap();
+        }
+        drt.shutdown();
+        frontend.await.unwrap().unwrap();
+    })
+    .await
+    .expect("the relay must discover and serve the frame worker");
 }
 
 #[tokio::test]
