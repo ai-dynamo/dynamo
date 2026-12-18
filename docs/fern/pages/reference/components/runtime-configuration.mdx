@@ -18,25 +18,28 @@ Unless a field is marked environment-only, it has both a CLI flag and an environ
 <Card>
 <Tabs>
   <Tab title="Kubernetes">
-    Set flags in **any** component container's `args` and environment variables in its `env`, under a service of a [DynamoGraphDeployment](../kubernetes-api/dynamo-graph-deployment.mdx) (DGD). To set a `DYN_*` variable across **all** components at once, use the graph-level `spec.envs` field.
+    Set flags in **any** component container's `args` and environment variables in its `env`, under a component of a [DynamoGraphDeployment](../kubernetes-api/dynamo-graph-deployment.mdx) (DGD). To set a `DYN_*` variable across **all** components at once, use the graph-level `spec.env` field.
 
     ```yaml
     spec:
       # Graph-level: applies to every component in the deployment
-      envs:
+      env:
         - name: DYN_ENDPOINT_TYPES
           value: chat
 
-      services:
-        worker:
-          extraPodSpec:
-            mainContainer:
-              args:
-                - --dyn-tool-call-parser
-                - llama3_json
-              env:
-                - name: DYN_MULTIMODAL_EMBEDDING_CACHE_CAPACITY_GB
-                  value: "4.0"
+      components:
+        - name: worker
+          type: worker
+          podTemplate:
+            spec:
+              containers:
+                - name: main
+                  args:
+                    - --dyn-tool-call-parser
+                    - llama3_json
+                  env:
+                    - name: DYN_MULTIMODAL_EMBEDDING_CACHE_CAPACITY_GB
+                      value: "4.0"
     ```
 
     On Kubernetes, several of these variables are **auto-injected** by the Dynamo operator into every container — see the individual field notes below.
