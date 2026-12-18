@@ -5,11 +5,15 @@ title: Deploy LMCache MP
 subtitle: Run aggregated vLLM serving with KV cache offloaded to a per-node LMCache MP DaemonSet over cross-Pod CUDA IPC.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 This guide deploys Dynamo aggregated vLLM serving on Kubernetes with KV cache offloaded to a per-node LMCache MP DaemonSet, sharing tensors with the worker via cross-Pod CUDA IPC. It uses the [`v1beta1/agg_lmcache.yaml`](https://github.com/ai-dynamo/dynamo/blob/fc626a5f053cdc4112d752be47eb08a303623311/examples/backends/vllm/deploy/v1beta1/agg_lmcache.yaml) manifest plus an `LMCacheEngine` CR managed by the LMCache operator.
 
 ## Prerequisites
 
-- [cert-manager](https://cert-manager.io/docs/installation/) — the LMCache
+- [cert-manager](https://cert-manager.io/docs/installation/) - the LMCache
   operator's webhook certificates are issued through it:
   ```bash
   kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.21.1/cert-manager.yaml
@@ -95,7 +99,7 @@ spec:
     repository: lmcache/vllm-openai
     tag: my-tag
     pullPolicy: IfNotPresent
-  # L1 (CPU RAM) cache size — bump for production workloads.
+  # L1 (CPU RAM) cache size - bump for production workloads.
   l1:
     sizeGB: 16
 EOF
@@ -187,5 +191,5 @@ kubectl delete namespace dynamo-system
 
 ## Related pages
 
-- [Set up KV Cache Offloading](./overview.mdx) — choose an offloading connector for a DGD worker.
-- [KV Cache Offloading for vLLM](../../developer-guide/knowledge-base/modular-components/backends/vllm/kv-cache-offloading.md) — engine internals and the local-CLI workflow.
+- [Set up KV Cache Offloading](./overview.mdx) - choose an offloading connector for a DGD worker.
+- [KV Cache Offloading for vLLM](../../developer-guide/knowledge-base/modular-components/backends/kv-cache-offloading.mdx) - engine internals and the local-CLI workflow.

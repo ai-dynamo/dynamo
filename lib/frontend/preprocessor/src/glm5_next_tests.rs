@@ -42,10 +42,10 @@ fn glm_routing_matches_shared_layout_and_keeps_delimiters() {
         },
     ];
     let routing = preprocessor
-        .build_mm_exact_routing_info(&entries, &ids, None)
+        .build_mm_exact_routing_info(&entries, &ids)
         .unwrap();
     let single = preprocessor
-        .build_mm_exact_routing_info(&entries[..1], &ids[..5], None)
+        .build_mm_exact_routing_info(&entries[..1], &ids[..5])
         .unwrap();
     assert_eq!(single.expanded_prompt_len, 260);
     assert_eq!(&single.routing_token_ids[..2], &[7, 154830]);
@@ -97,7 +97,7 @@ fn glm_routing_matches_shared_layout_and_keeps_delimiters() {
         entries[1].clone(),
     ];
     let changed = preprocessor
-        .build_mm_exact_routing_info(&other, &ids, None)
+        .build_mm_exact_routing_info(&other, &ids)
         .unwrap();
     assert_ne!(
         &routing.routing_token_ids[2..258],
@@ -121,7 +121,7 @@ fn glm_count_and_layout_failures_disable_exact_routing() {
         }];
         assert!(
             preprocessor
-                .build_mm_exact_routing_info(&entries, &[154854], None)
+                .build_mm_exact_routing_info(&entries, &[154854])
                 .is_none()
         );
     }
@@ -133,7 +133,7 @@ fn glm_count_and_layout_failures_disable_exact_routing() {
     for ids in [vec![], vec![154854, 154854], vec![154854, 154855]] {
         assert!(
             preprocessor
-                .build_mm_exact_routing_info(&entries, &ids, None)
+                .build_mm_exact_routing_info(&entries, &ids)
                 .is_none()
         );
     }
