@@ -9,6 +9,7 @@ import (
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/provideroverride"
+	"k8s.io/utils/ptr"
 )
 
 type dynamoComponentDeploymentSharedSpecDefaultOptions struct {
@@ -17,6 +18,9 @@ type dynamoComponentDeploymentSharedSpecDefaultOptions struct {
 	provider               string
 	providerSelected       bool
 	providerMinimum        bool
+	// storedReplicas is the stored object's replica count for this component on
+	// UPDATE, and nil on CREATE or when the stored object has no count for it.
+	storedReplicas *int32
 }
 
 func defaultDynamoComponentDeploymentSharedSpec(
@@ -32,8 +36,14 @@ func defaultDynamoComponentDeploymentSharedSpec(
 		)
 	}
 
+	// The scaling adapter owns an adapter-managed count, so an UPDATE that omits it
+	// keeps the stored count; every other omitted count defaults to 1.
 	if opts.defaultReplicas && !component.IsLPX() && component.Replicas == nil {
-		component.Replicas = new(int32(1))
+		if component.ScalingAdapter != nil {
+			component.Replicas = new(ptr.Deref(opts.storedReplicas, int32(1)))
+		} else {
+			component.Replicas = new(int32(1))
+		}
 	}
 	if opts.providerSelected && opts.provider == consts.WorkloadProviderGrove &&
 		!opts.providerMinimum && component.MinAvailable == nil {
