@@ -51,7 +51,7 @@ spec:
                   value: "true"
                 - name: DYN_RL_PORT
                   value: "8001"
-    - name: VllmWorker
+    - name: worker
       type: worker
       replicas: ${WORKERS_PER_POOL}
       podTemplate:
