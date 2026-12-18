@@ -38,6 +38,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyModule};
 use pyo3_async_runtimes::TaskLocals;
 use pythonize::{depythonize, pythonize};
+use tracing::Instrument;
 
 use crate::ModelInput;
 use crate::context::Context as PyContext;
@@ -765,6 +766,7 @@ impl PyEngineCore {
         let event_loop = self.event_loop.clone();
         let trace_context = get_distributed_tracing_context();
         let request_id = ctx.id().to_string();
+        let nvtx_key = dynamo_runtime::nvtx::request_key(&request_id);
         self.request_metadata
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -805,8 +807,10 @@ impl PyEngineCore {
 
         // Pythonize the request, call generate(request, context=ctx), and
         // turn the resulting Python async generator into a Rust stream.
-        let stream = tokio::task::spawn_blocking(move || -> PyResult<_> {
-            Python::attach(|py| {
+        // A handler that raises here is classified on the blocking thread too:
+        // classifying the exception reads it under the GIL.
+        let stream = tokio::task::spawn_blocking(move || -> Result<_, DynamoError> {
+            Python::attach(|py| -> PyResult<_> {
                 let py_request = pythonize(py, &request)?;
                 let py_ctx = Py::new(
                     py,
@@ -825,9 +829,12 @@ impl PyEngineCore {
                 let bound = engine.bind(py);
                 let gen_obj = bound.call_method("generate", (py_request,), Some(&kwargs))?;
 
+                // Pulls each item, and tells the end of the stream from a
+                // failure, on a blocking thread rather than a runtime worker.
                 let locals = TaskLocals::new(event_loop.bind(py).clone());
-                pyo3_async_runtimes::tokio::into_stream_with_locals_v1(locals, gen_obj)
+                crate::engine::demand_driven_python_stream(locals, gen_obj, nvtx_key)
             })
+            .map_err(py_err_to_dynamo)
         })
         .await
         .map_err(|e| {
@@ -835,10 +842,9 @@ impl PyEngineCore {
                 .error_type(ErrorType::Backend(BackendError::Unknown))
                 .message(format!("generate offload error: {e}"))
                 .build()
-        })?
-        .map_err(py_err_to_dynamo)?;
+        })??;
 
-        Ok((stream.boxed(), request_state_guard))
+        Ok((forward_python_stream(stream), request_state_guard))
     }
 }
 
@@ -875,6 +881,7 @@ impl PyEngineCore {
                 let locals = TaskLocals::new(event_loop.bind(py).clone());
                 pyo3_async_runtimes::into_future_with_locals(&locals, coroutine)
             })
+            .map_err(py_err_to_dynamo)
         })
         .await
         .map_err(|e| {
@@ -882,57 +889,69 @@ impl PyEngineCore {
                 .error_type(ErrorType::Backend(BackendError::Unknown))
                 .message(format!("start offload error: {e}"))
                 .build()
-        })?
-        .map_err(py_err_to_dynamo)?;
+        })??;
 
-        let result = py_future.await.map_err(py_err_to_dynamo)?;
+        let result = match py_future.await {
+            Ok(result) => result,
+            Err(e) => return Err(py_err_to_dynamo_off_runtime(e, None).await),
+        };
 
-        Python::attach(|py| -> PyResult<RsEngineConfig> {
-            let bound = result.bind(py);
-            // Accept either the Rust EngineConfig pyclass or any Python
-            // object exposing the canonical attribute names (e.g. the
-            // `dynamo.common.backend.EngineConfig` dataclass).
-            if let Ok(cfg) = bound.extract::<EngineConfig>() {
-                return Ok(cfg.inner);
-            }
-            // Token-pipeline metadata lives in the optional `.llm` sub-record
-            // (LlmRegistration). LLMEngines set it; RawEngines leave it None.
-            // Missing attr = the duck-typed default (pre-split / raw engines);
-            // any other getattr error is a real bug → propagate, don't swallow.
-            let llm = match bound.getattr("llm") {
-                Ok(v) if !v.is_none() => Some(RsLlmRegistration {
-                    context_length: opt_attr::<u32>(&v, "context_length")?,
-                    kv_cache_block_size: opt_attr::<u32>(&v, "kv_cache_block_size")?,
-                    total_kv_blocks: opt_attr::<u64>(&v, "total_kv_blocks")?,
-                    max_num_seqs: opt_attr::<u64>(&v, "max_num_seqs")?,
-                    max_num_batched_tokens: opt_attr::<u64>(&v, "max_num_batched_tokens")?,
-                    max_gpu_lora_count: opt_attr::<u32>(&v, "max_gpu_lora_count")?,
-                    data_parallel_size: opt_attr::<u32>(&v, "data_parallel_size")?,
-                    data_parallel_start_rank: opt_attr::<u32>(&v, "data_parallel_start_rank")?,
-                    enable_eagle: opt_attr::<bool>(&v, "enable_eagle")?.unwrap_or(false),
-                    bootstrap_host: opt_attr::<String>(&v, "bootstrap_host")?,
-                    bootstrap_port: opt_attr::<u16>(&v, "bootstrap_port")?,
-                }),
-                Ok(_) => None,
-                Err(e) if e.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => None,
-                Err(e) => return Err(e),
-            };
-            Ok(RsEngineConfig {
-                model: bound.getattr("model")?.extract()?,
-                served_model_name: opt_attr::<String>(bound, "served_model_name")?,
-                model_aliases: opt_attr::<Vec<String>>(bound, "model_aliases")?.unwrap_or_default(),
-                runtime_data: match bound.getattr("runtime_data") {
-                    Ok(value) if !value.is_none() => depythonize(&value).map_err(to_pyerr)?,
-                    Ok(_) => HashMap::new(),
-                    Err(e) if e.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => {
-                        HashMap::new()
-                    }
+        tokio::task::spawn_blocking(move || {
+            Python::attach(|py| -> PyResult<RsEngineConfig> {
+                let bound = result.bind(py);
+                // Accept either the Rust EngineConfig pyclass or any Python
+                // object exposing the canonical attribute names (e.g. the
+                // `dynamo.common.backend.EngineConfig` dataclass).
+                if let Ok(cfg) = bound.extract::<EngineConfig>() {
+                    return Ok(cfg.inner);
+                }
+                // Token-pipeline metadata lives in the optional `.llm` sub-record
+                // (LlmRegistration). LLMEngines set it; RawEngines leave it None.
+                // Missing attr = the duck-typed default (pre-split / raw engines);
+                // any other getattr error is a real bug → propagate, don't swallow.
+                let llm = match bound.getattr("llm") {
+                    Ok(v) if !v.is_none() => Some(RsLlmRegistration {
+                        context_length: opt_attr::<u32>(&v, "context_length")?,
+                        kv_cache_block_size: opt_attr::<u32>(&v, "kv_cache_block_size")?,
+                        total_kv_blocks: opt_attr::<u64>(&v, "total_kv_blocks")?,
+                        max_num_seqs: opt_attr::<u64>(&v, "max_num_seqs")?,
+                        max_num_batched_tokens: opt_attr::<u64>(&v, "max_num_batched_tokens")?,
+                        max_gpu_lora_count: opt_attr::<u32>(&v, "max_gpu_lora_count")?,
+                        data_parallel_size: opt_attr::<u32>(&v, "data_parallel_size")?,
+                        data_parallel_start_rank: opt_attr::<u32>(&v, "data_parallel_start_rank")?,
+                        enable_eagle: opt_attr::<bool>(&v, "enable_eagle")?.unwrap_or(false),
+                        bootstrap_host: opt_attr::<String>(&v, "bootstrap_host")?,
+                        bootstrap_port: opt_attr::<u16>(&v, "bootstrap_port")?,
+                    }),
+                    Ok(_) => None,
+                    Err(e) if e.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => None,
                     Err(e) => return Err(e),
-                },
-                llm,
+                };
+                Ok(RsEngineConfig {
+                    model: bound.getattr("model")?.extract()?,
+                    served_model_name: opt_attr::<String>(bound, "served_model_name")?,
+                    model_aliases: opt_attr::<Vec<String>>(bound, "model_aliases")?
+                        .unwrap_or_default(),
+                    runtime_data: match bound.getattr("runtime_data") {
+                        Ok(value) if !value.is_none() => depythonize(&value).map_err(to_pyerr)?,
+                        Ok(_) => HashMap::new(),
+                        Err(e) if e.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => {
+                            HashMap::new()
+                        }
+                        Err(e) => return Err(e),
+                    },
+                    llm,
+                })
             })
+            .map_err(py_err_to_dynamo)
         })
-        .map_err(py_err_to_dynamo)
+        .await
+        .map_err(|e| {
+            DynamoError::builder()
+                .error_type(ErrorType::Backend(BackendError::Unknown))
+                .message(format!("start response offload error: {e}"))
+                .build()
+        })?
     }
 
     async fn abort(&self, ctx: Arc<dyn AsyncEngineContext>) {
@@ -973,57 +992,81 @@ impl PyEngineCore {
 
         if let Err(e) = res {
             // Aborts are best-effort — log and swallow so cancellation
-            // bookkeeping isn't blocked by a misbehaving engine.
-            tracing::debug!(error = %e, "engine.abort raised; ignoring");
+            // bookkeeping isn't blocked by a misbehaving engine. Formatting
+            // the exception takes the GIL, so log on a blocking thread.
+            let span = tracing::Span::current();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _entered = span.enter();
+                tracing::debug!(error = %e, "engine.abort raised; ignoring");
+            })
+            .await;
         }
     }
 
     async fn is_quiescent(&self) -> Result<Option<bool>, DynamoError> {
-        let py_obj = self
-            .call_method0_async("is_quiescent")
-            .await
-            .map_err(py_err_to_dynamo)?;
-        Python::attach(|py| -> PyResult<Option<bool>> {
-            let bound = py_obj.bind(py);
-            // Python `None` maps to `Ok(None)`; a bool to `Some(bool)`.
-            if bound.is_none() {
-                return Ok(None);
-            }
-            Ok(Some(bound.extract::<bool>()?))
+        let py_obj = match self.call_method0_async("is_quiescent").await {
+            Ok(result) => result,
+            Err(e) => return Err(py_err_to_dynamo_off_runtime(e, None).await),
+        };
+        tokio::task::spawn_blocking(move || {
+            Python::attach(|py| -> PyResult<Option<bool>> {
+                let bound = py_obj.bind(py);
+                // Python `None` maps to `Ok(None)`; a bool to `Some(bool)`.
+                if bound.is_none() {
+                    return Ok(None);
+                }
+                Ok(Some(bound.extract::<bool>()?))
+            })
+            .map_err(py_err_to_dynamo)
         })
-        .map_err(py_err_to_dynamo)
+        .await
+        .map_err(|e| {
+            DynamoError::builder()
+                .error_type(ErrorType::Backend(BackendError::Unknown))
+                .message(format!("is_quiescent response offload error: {e}"))
+                .build()
+        })?
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {
-        self.call_method0_async("cleanup")
-            .await
-            .map_err(py_err_to_dynamo)?;
-        Ok(())
+        match self.call_method0_async("cleanup").await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(py_err_to_dynamo_off_runtime(e, None).await),
+        }
     }
 
     async fn health_check_payload(&self) -> Result<Option<serde_json::Value>, DynamoError> {
-        let py_obj = self
-            .call_method0_async("health_check_payload")
-            .await
-            .map_err(py_err_to_dynamo)?;
-        Python::attach(|py| -> PyResult<Option<serde_json::Value>> {
-            let bound = py_obj.bind(py);
-            if bound.is_none() {
-                return Ok(None);
-            }
-            let value: serde_json::Value = depythonize(bound).map_err(|e| {
-                PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                    "health_check_payload must return a JSON-serializable dict or None: {e}"
-                ))
-            })?;
-            if !value.is_object() {
-                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                    "health_check_payload must return a JSON object (dict) or None",
-                ));
-            }
-            Ok(Some(value))
+        let py_obj = match self.call_method0_async("health_check_payload").await {
+            Ok(result) => result,
+            Err(e) => return Err(py_err_to_dynamo_off_runtime(e, None).await),
+        };
+        tokio::task::spawn_blocking(move || {
+            Python::attach(|py| -> PyResult<Option<serde_json::Value>> {
+                let bound = py_obj.bind(py);
+                if bound.is_none() {
+                    return Ok(None);
+                }
+                let value: serde_json::Value = depythonize(bound).map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                        "health_check_payload must return a JSON-serializable dict or None: {e}"
+                    ))
+                })?;
+                if !value.is_object() {
+                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                        "health_check_payload must return a JSON object (dict) or None",
+                    ));
+                }
+                Ok(Some(value))
+            })
+            .map_err(py_err_to_dynamo)
         })
-        .map_err(py_err_to_dynamo)
+        .await
+        .map_err(|e| {
+            DynamoError::builder()
+                .error_type(ErrorType::Backend(BackendError::Unknown))
+                .message(format!("health_check_payload response offload error: {e}"))
+                .build()
+        })?
     }
 
     async fn setup_metrics(&self, _ctx: MetricsCtx<'_>) -> Result<MetricsBindings, DynamoError> {
@@ -1076,12 +1119,12 @@ impl PyEngineCore {
                 }
                 Ok(controls)
             })
+            .map_err(py_err_to_dynamo)
         })
         .await;
 
         match join {
-            Ok(Ok(v)) => Ok(v),
-            Ok(Err(e)) => Err(py_err_to_dynamo(e)),
+            Ok(result) => result,
             Err(join_err) => Err(DynamoError::builder()
                 .error_type(ErrorType::Backend(BackendError::Unknown))
                 .message(format!(
@@ -1111,6 +1154,7 @@ impl PyEngineCore {
                 let locals = TaskLocals::new(event_loop.bind(py).clone());
                 pyo3_async_runtimes::into_future_with_locals(&locals, coroutine)
             })
+            .map_err(py_err_to_dynamo)
         })
         .await
         .map_err(|e| {
@@ -1118,10 +1162,12 @@ impl PyEngineCore {
                 .error_type(ErrorType::Backend(BackendError::Unknown))
                 .message(format!("engine_control offload error: {e}"))
                 .build()
-        })?
-        .map_err(py_err_to_dynamo)?;
+        })??;
 
-        let py_result = py_future.await.map_err(py_err_to_dynamo)?;
+        let py_result = match py_future.await {
+            Ok(result) => result,
+            Err(e) => return Err(py_err_to_dynamo_off_runtime(e, None).await),
+        };
 
         tokio::task::spawn_blocking(move || {
             Python::attach(|py| {
@@ -1131,6 +1177,7 @@ impl PyEngineCore {
                     ))
                 })
             })
+            .map_err(py_err_to_dynamo)
         })
         .await
         .map_err(|e| {
@@ -1139,7 +1186,6 @@ impl PyEngineCore {
                 .message(format!("engine_control response offload error: {e}"))
                 .build()
         })?
-        .map_err(py_err_to_dynamo)
     }
 
     async fn supported_updates(&self) -> Result<Vec<String>, DynamoError> {
@@ -1153,12 +1199,12 @@ impl PyEngineCore {
                 }
                 Ok(updates)
             })
+            .map_err(py_err_to_dynamo)
         })
         .await;
 
         match join {
-            Ok(Ok(v)) => Ok(v),
-            Ok(Err(e)) => Err(py_err_to_dynamo(e)),
+            Ok(result) => result,
             Err(join_err) => Err(DynamoError::builder()
                 .error_type(ErrorType::Backend(BackendError::Unknown))
                 .message(format!(
@@ -1188,6 +1234,7 @@ impl PyEngineCore {
                 let locals = TaskLocals::new(event_loop.bind(py).clone());
                 pyo3_async_runtimes::into_future_with_locals(&locals, coroutine)
             })
+            .map_err(py_err_to_dynamo)
         })
         .await
         .map_err(|e| {
@@ -1195,10 +1242,12 @@ impl PyEngineCore {
                 .error_type(ErrorType::Backend(BackendError::Unknown))
                 .message(format!("engine_update offload error: {e}"))
                 .build()
-        })?
-        .map_err(py_err_to_dynamo)?;
+        })??;
 
-        let py_result = py_future.await.map_err(py_err_to_dynamo)?;
+        let py_result = match py_future.await {
+            Ok(result) => result,
+            Err(e) => return Err(py_err_to_dynamo_off_runtime(e, None).await),
+        };
 
         tokio::task::spawn_blocking(move || {
             Python::attach(|py| {
@@ -1208,6 +1257,7 @@ impl PyEngineCore {
                     ))
                 })
             })
+            .map_err(py_err_to_dynamo)
         })
         .await
         .map_err(|e| {
@@ -1216,7 +1266,6 @@ impl PyEngineCore {
                 .message(format!("engine_update response offload error: {e}"))
                 .build()
         })?
-        .map_err(py_err_to_dynamo)
     }
 
     async fn on_endpoint_ready(
@@ -1245,6 +1294,7 @@ impl PyEngineCore {
                 let locals = TaskLocals::new(event_loop.bind(py).clone());
                 pyo3_async_runtimes::into_future_with_locals(&locals, coroutine)
             })
+            .map_err(py_err_to_dynamo)
         })
         .await
         .map_err(|e| {
@@ -1252,11 +1302,12 @@ impl PyEngineCore {
                 .error_type(ErrorType::Backend(BackendError::Unknown))
                 .message(format!("on_endpoint_ready offload error: {e}"))
                 .build()
-        })?
-        .map_err(py_err_to_dynamo)?;
+        })??;
 
-        py_future.await.map_err(py_err_to_dynamo)?;
-        Ok(())
+        match py_future.await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(py_err_to_dynamo_off_runtime(e, None).await),
+        }
     }
 }
 
@@ -1277,6 +1328,7 @@ impl PyEngineCore {
                 let locals = TaskLocals::new(event_loop.bind(py).clone());
                 pyo3_async_runtimes::into_future_with_locals(&locals, coroutine)
             })
+            .map_err(py_err_to_dynamo)
         })
         .await
         .map_err(|e| {
@@ -1284,11 +1336,12 @@ impl PyEngineCore {
                 .error_type(ErrorType::Backend(BackendError::Unknown))
                 .message(format!("register_prometheus offload error: {e}"))
                 .build()
-        })?
-        .map_err(py_err_to_dynamo)?;
+        })??;
 
-        py_future.await.map_err(py_err_to_dynamo)?;
-        Ok(())
+        match py_future.await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(py_err_to_dynamo_off_runtime(e, None).await),
+        }
     }
 
     /// Call Python `component_metrics_dp_ranks()` → `Vec<u32>`. Empty list
@@ -1301,11 +1354,11 @@ impl PyEngineCore {
                 let list = result.cast::<pyo3::types::PyList>()?;
                 list.iter().map(|item| item.extract::<u32>()).collect()
             })
+            .map_err(py_err_to_dynamo)
         })
         .await;
         match join {
-            Ok(Ok(v)) => Ok(v),
-            Ok(Err(e)) => Err(py_err_to_dynamo(e)),
+            Ok(result) => result,
             Err(join_err) => Err(DynamoError::builder()
                 .error_type(ErrorType::Backend(BackendError::Unknown))
                 .message(format!(
@@ -1357,7 +1410,7 @@ impl LLMEngine for PyLLMEngine {
                 let py_obj = match item {
                     Ok(obj) => obj,
                     Err(e) => {
-                        yield Err(py_err_to_dynamo(e));
+                        yield Err(py_err_to_dynamo_off_runtime(e, None).await);
                         return;
                     }
                 };
@@ -1386,8 +1439,11 @@ impl LLMEngine for PyLLMEngine {
                 match parsed {
                     Ok(Ok(chunk)) => yield Ok(chunk),
                     Ok(Err(e)) => {
-                        tracing::error!(error = %e, "failed to parse chunk from python engine");
-                        yield Err(py_err_to_dynamo(e));
+                        yield Err(py_err_to_dynamo_off_runtime(
+                            e,
+                            Some("failed to parse chunk from python engine"),
+                        )
+                        .await);
                         return;
                     }
                     Err(e) => {
@@ -1422,21 +1478,29 @@ impl LLMEngine for PyLLMEngine {
     }
 
     async fn kv_event_sources(&self) -> Result<Vec<RsKvEventSource>, DynamoError> {
-        let py_list = self
-            .core
-            .call_method0_async("kv_event_sources")
-            .await
-            .map_err(py_err_to_dynamo)?;
-        Python::attach(|py| -> PyResult<Vec<RsKvEventSource>> {
-            let bound = py_list.bind(py);
-            let list = bound.cast::<pyo3::types::PyList>()?;
-            let mut sources = Vec::with_capacity(list.len());
-            for item in list.iter() {
-                sources.push(depythonize_kv_source(&item)?);
-            }
-            Ok(sources)
+        let py_list = match self.core.call_method0_async("kv_event_sources").await {
+            Ok(result) => result,
+            Err(e) => return Err(py_err_to_dynamo_off_runtime(e, None).await),
+        };
+        tokio::task::spawn_blocking(move || {
+            Python::attach(|py| -> PyResult<Vec<RsKvEventSource>> {
+                let bound = py_list.bind(py);
+                let list = bound.cast::<pyo3::types::PyList>()?;
+                let mut sources = Vec::with_capacity(list.len());
+                for item in list.iter() {
+                    sources.push(depythonize_kv_source(&item)?);
+                }
+                Ok(sources)
+            })
+            .map_err(py_err_to_dynamo)
         })
-        .map_err(py_err_to_dynamo)
+        .await
+        .map_err(|e| {
+            DynamoError::builder()
+                .error_type(ErrorType::Backend(BackendError::Unknown))
+                .message(format!("kv_event_sources response offload error: {e}"))
+                .build()
+        })?
     }
 
     async fn setup_metrics(&self, ctx: MetricsCtx<'_>) -> Result<MetricsBindings, DynamoError> {
@@ -1517,7 +1581,7 @@ impl RawEngine for PyRawEngine {
                 let py_obj = match item {
                     Ok(obj) => obj,
                     Err(e) => {
-                        yield Err(py_err_to_dynamo(e));
+                        yield Err(py_err_to_dynamo_off_runtime(e, None).await);
                         return;
                     }
                 };
@@ -1541,8 +1605,11 @@ impl RawEngine for PyRawEngine {
                 match parsed {
                     Ok(Ok(value)) => yield Ok(value),
                     Ok(Err(e)) => {
-                        tracing::error!(error = %e, "failed to parse chunk from python raw engine");
-                        yield Err(py_err_to_dynamo(e));
+                        yield Err(py_err_to_dynamo_off_runtime(
+                            e,
+                            Some("failed to parse chunk from python raw engine"),
+                        )
+                        .await);
                         return;
                     }
                     Err(e) => {
@@ -1697,6 +1764,61 @@ where
         return Ok(None);
     }
     Ok(Some(attr.extract::<T>().map_err(Into::into)?))
+}
+
+/// Pulls `items` on its own task, one item ahead of the consumer, until the
+/// generator ends or the receiver is dropped, as
+/// `pyo3_async_runtimes::tokio::into_stream_with_locals_v1` does. The generator
+/// keeps running while nobody polls the stream: `EngineAdapter` holds a
+/// cancelled stream unpolled while `abort()` runs, and a handler may only
+/// finish its cleanup on the pull after its last chunk.
+fn forward_python_stream(
+    mut items: crate::engine::PyItemStream,
+) -> BoxStream<'static, PyResult<Py<PyAny>>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(
+        async move {
+            let unsent = loop {
+                let Some(item) = items.next().await else {
+                    break None;
+                };
+                if let Err(tokio::sync::mpsc::error::SendError(item)) = tx.send(item).await {
+                    break Some(item);
+                }
+            };
+            // Drop under the GIL: otherwise pyo3 defers the decref, and a dropped
+            // generator's `finally` waits for the next request.
+            tokio::task::spawn_blocking(move || Python::attach(|_| drop((items, unsent))));
+        }
+        .in_current_span(),
+    );
+    Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))
+}
+
+/// [`py_err_to_dynamo`] on a blocking thread, for errors that end a request
+/// stream or an engine control or update call: classifying (and logging) the
+/// exception reads it under the GIL, which must not park a Tokio runtime
+/// worker. `log`, if set, is logged with the exception at error level.
+async fn py_err_to_dynamo_off_runtime(err: PyErr, log: Option<&'static str>) -> DynamoError {
+    // Keep the request's span on the log from the blocking thread.
+    let span = tracing::Span::current();
+    tokio::task::spawn_blocking(move || {
+        let _entered = span.enter();
+        if let Some(log) = log {
+            tracing::error!(error = %err, "{log}");
+        }
+        py_err_to_dynamo(err)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!(error = %e, "python exception classification offload error");
+        DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::Unknown))
+            .message(format!(
+                "python exception classification offload error: {e}"
+            ))
+            .build()
+    })
 }
 
 /// Map a Python exception to a `BackendError` variant. `DynamoException`

@@ -212,24 +212,30 @@ where
             Ok(res) => Ok(res),
 
             // Inspect the error - if it was an HttpError from Python, extract the code and message
-            // and return the rust version of HttpError
-            Err(e) => {
-                if let Some(py_err) = e.downcast_ref::<PyErr>() {
-                    Python::attach(|py| {
-                        // With the Stable ABI, we can't subclass Python's built-in exceptions in PyO3, so instead we
-                        // implement the exception in Python and assume that it's an HttpError if the code and message
-                        // are present.
-                        if let Ok(HttpError { code, message }) = py_err.value(py).extract() {
-                            // SSE panics if there are carriage returns or newlines
-                            let message = message.replace(['\r', '\n'], "");
-                            return Err(dynamo_error::http::HttpError { code, message })?;
-                        }
-                        Err(error!("Python Error: {}", py_err))
-                    })
-                } else {
-                    Err(e)
-                }
-            }
+            // and return the rust version of HttpError. Reading the exception takes the GIL, so it
+            // runs on a blocking thread rather than a runtime worker.
+            Err(e) => match e.downcast::<PyErr>() {
+                Ok(py_err) => Err(
+                    tokio::task::spawn_blocking(move || python_http_error(py_err))
+                        .await
+                        .unwrap_or_else(|e| error!("python exception offload error: {e}")),
+                ),
+                Err(e) => Err(e),
+            },
         }
     }
+}
+
+fn python_http_error(py_err: PyErr) -> Error {
+    Python::attach(|py| {
+        // With the Stable ABI, we can't subclass Python's built-in exceptions in PyO3, so instead we
+        // implement the exception in Python and assume that it's an HttpError if the code and message
+        // are present.
+        if let Ok(HttpError { code, message }) = py_err.value(py).extract() {
+            // SSE panics if there are carriage returns or newlines
+            let message = message.replace(['\r', '\n'], "");
+            return dynamo_error::http::HttpError { code, message }.into();
+        }
+        error!("Python Error: {}", py_err)
+    })
 }
