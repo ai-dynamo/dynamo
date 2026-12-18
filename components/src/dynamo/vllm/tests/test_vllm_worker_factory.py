@@ -2658,7 +2658,7 @@ async def test_encode_registration_preserves_ngc_identity_across_local_caches(tm
         config.multimodal_embedding_cache_capacity_gb = 0.0
         endpoint = Mock(serve_endpoint=AsyncMock())
         runtime = Mock(endpoint=Mock(return_value=endpoint))
-        handler = Mock(async_init=AsyncMock())
+        handler = Mock(async_init=AsyncMock(), drain_pending_sends=AsyncMock())
         register = AsyncMock()
 
         with (
@@ -2689,7 +2689,7 @@ class TestEncodeWorkerEmbeddingCacheCapacity:
     """
 
     @staticmethod
-    async def _create_encode_worker(capacity_gb):
+    async def _create_encode_worker(capacity_gb, handler=None):
         """Run ``_create_multimodal_encode_worker`` with everything external stubbed.
 
         Returns the patched handler constructor.
@@ -2699,7 +2699,8 @@ class TestEncodeWorkerEmbeddingCacheCapacity:
         runtime = Mock()
         runtime.endpoint = Mock(return_value=endpoint)
 
-        handler = Mock()
+        if handler is None:
+            handler = Mock(drain_pending_sends=AsyncMock())
         handler.async_init = AsyncMock()
 
         config = _make_config(
@@ -2734,6 +2735,20 @@ class TestEncodeWorkerEmbeddingCacheCapacity:
         handler_cls = await self._create_encode_worker(0.0)
 
         assert handler_cls.call_args.kwargs["embedding_cache_capacity_gb"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_encode_worker_drains_pending_sends_before_cleanup() -> None:
+    # Cleanup cancels the waits; a NIXL_READ source must outlive its remote read.
+    order: list[str] = []
+    handler = Mock(
+        drain_pending_sends=AsyncMock(side_effect=lambda: order.append("drain")),
+        cleanup=Mock(side_effect=lambda: order.append("cleanup")),
+    )
+
+    await TestEncodeWorkerEmbeddingCacheCapacity._create_encode_worker(0.0, handler)
+
+    assert order == ["drain", "cleanup"]
 
 
 @pytest.mark.asyncio
