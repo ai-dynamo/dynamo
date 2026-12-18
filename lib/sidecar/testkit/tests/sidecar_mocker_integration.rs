@@ -560,6 +560,11 @@ macro_rules! enroll_baseline {
             }
 
             #[tokio::test]
+            async fn message_size_limit_applies_to_requests() {
+                bounded("message size limit", message_size_limit::<$fixture>()).await;
+            }
+
+            #[tokio::test]
             async fn request_fields_logprobs_and_usage() {
                 bounded("request fields and responses", request_fields::<$fixture>()).await;
             }
@@ -603,6 +608,59 @@ async fn request_fields<F: ProcessFixture>() {
     bounded("wire fields remote drop", handle.wait(Event::Dropped)).await;
     fixture.scheduler_idle().await;
     finish(&mut fixture, &engine).await;
+}
+
+/// A `--grpc-max-message-size-bytes` small enough to fail a large message but
+/// not the startup and health RPCs.
+const SMALL_MESSAGE_CAP: usize = 4 * 1024;
+
+/// A prompt that encodes to about three times [`SMALL_MESSAGE_CAP`]: token IDs of
+/// 2^14 and above take three bytes each in a packed varint field.
+fn oversized_prompt() -> Vec<u32> {
+    vec![100_000; SMALL_MESSAGE_CAP]
+}
+
+/// The sidecar applies its gRPC message cap to the requests it sends: a prompt
+/// over the cap never reaches the engine, and the same prompt succeeds at the
+/// default cap.
+async fn message_size_limit<F: SidecarFixture>() {
+    let prompt = oversized_prompt();
+    for max_message_size in [Some(SMALL_MESSAGE_CAP), None] {
+        let control = Controller::<F::Protocol>::default();
+        let config = FixtureConfig {
+            max_message_size,
+            ..Default::default()
+        };
+        let mut fixture = F::start(control.clone(), config).await;
+        let engine = fixture.engine().await;
+        engine.start(0).await.unwrap();
+        let ctx = mock_context();
+        let handle = control.request(ctx.id(), RequestPlan::default());
+        let outputs = collect(
+            &engine,
+            request("mocker-model", prompt.clone(), 1),
+            GenerateContext::new(ctx, None),
+        )
+        .await;
+        if max_message_size.is_some() {
+            let error = failure(outputs, &[], BackendError::InvalidArgument);
+            assert!(
+                error.to_string().contains("exceeds the 4096-byte limit"),
+                "{error}"
+            );
+            assert!(handle.native_request().is_none(), "{error}");
+        } else {
+            terminal(
+                outputs,
+                &handle.tokens(),
+                prompt.len() as u32,
+                FinishReason::Length,
+            );
+            bounded("large request drop", handle.wait(Event::Dropped)).await;
+        }
+        fixture.scheduler_idle().await;
+        finish(&mut fixture, &engine).await;
+    }
 }
 
 async fn native_rejection<F: WireFixture>(max_tokens: u32) -> DynamoError {
@@ -705,6 +763,62 @@ async fn lpx_teardown_terminates_handlers_with_clients_alive() {
     assert!(error.to_string().contains("Generate"));
 }
 
+/// The vLLM client applies its gRPC message cap to the responses it reads.
+#[tokio::test]
+async fn vllm_message_size_limit_applies_to_responses() {
+    bounded("response message size limit", async {
+        use dynamo_vllm::proto as pb;
+        let tokens = oversized_prompt();
+        for max_message_size in [Some(SMALL_MESSAGE_CAP), None] {
+            let control = Controller::<vllm_fixture::Adapter>::default();
+            let config = FixtureConfig {
+                max_message_size,
+                ..Default::default()
+            };
+            let mut fixture = vllm_fixture::Fixture::start(control.clone(), config).await;
+            let engine = fixture.engine().await;
+            engine.start(0).await.unwrap();
+            let ctx = mock_context();
+            control.request(ctx.id(), RequestPlan::default());
+            fixture.respond(
+                ctx.id(),
+                vec![pb::GenerateResponse {
+                    outputs: Some(pb::SequenceOutput {
+                        token_ids: tokens.clone(),
+                        num_tokens: tokens.len() as u32,
+                        finish_info: Some(pb::FinishInfo {
+                            num_output_tokens: tokens.len() as u32,
+                            finish_reason: pb::finish_info::FinishReason::Length as i32,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+            );
+            let outputs = collect(
+                &engine,
+                request("mocker-model", vec![1, 2, 3], tokens.len() as u32),
+                GenerateContext::new(ctx, None),
+            )
+            .await;
+            if max_message_size.is_some() {
+                let error = failure(outputs, &[], BackendError::Unknown);
+                assert!(
+                    error
+                        .to_string()
+                        .contains("decoded message length too large"),
+                    "{error}"
+                );
+            } else {
+                terminal(outputs, &tokens, 3, FinishReason::Length);
+            }
+            finish(&mut fixture, &engine).await;
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn vllm_malformed_terminal_fails_then_recovers() {
     bounded("malformed terminal and recovery", async {
@@ -779,6 +893,120 @@ async fn vllm_engine_lost_on_not_serving() {
         ErrorType::Backend(BackendError::EngineShutdown)
     );
     assert!(error.to_string().contains("vLLM engine lost"), "{error}");
+    finish(&mut fixture, &engine).await;
+}
+
+/// The engine reports vLLM's `readiness` health service to the worker, and a
+/// withdrawn readiness is not engine loss.
+#[tokio::test]
+async fn vllm_readiness_follows_the_readiness_service() {
+    let mut fixture =
+        vllm_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    let engine = fixture.engine().await;
+    engine.start(0).await.unwrap();
+    let mut readiness = engine.readiness().expect("following readiness");
+    assert!(*readiness.borrow_and_update());
+    let lost = engine.engine_lost();
+    tokio::pin!(lost);
+    for is_ready in [false, true] {
+        fixture.set_readiness(is_ready).await;
+        bounded(
+            "readiness change reaches the worker",
+            readiness.wait_for(|ready| *ready == is_ready),
+        )
+        .await
+        .unwrap();
+    }
+    tokio::time::timeout(std::time::Duration::from_millis(300), &mut lost)
+        .await
+        .expect_err("withdrawn readiness is not engine loss");
+    finish(&mut fixture, &engine).await;
+}
+
+/// While the `readiness` watch cannot be read, readiness is unknown, so the
+/// engine reports it withdrawn until a reopened watch reports SERVING.
+#[tokio::test]
+async fn vllm_unreadable_readiness_withdraws_until_the_watch_reopens() {
+    let mut fixture =
+        vllm_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    let engine = fixture.engine().await;
+    engine.start(0).await.unwrap();
+    let mut readiness = engine.readiness().expect("following readiness");
+    assert!(*readiness.borrow_and_update());
+    // The open watch ends, and reopening it fails while the service is gone.
+    fixture.remove_readiness().await;
+    bounded(
+        "unknown readiness withdraws",
+        readiness.wait_for(|ready| !*ready),
+    )
+    .await
+    .unwrap();
+    fixture.set_readiness(true).await;
+    bounded(
+        "the reopened watch reports readiness",
+        readiness.wait_for(|ready| *ready),
+    )
+    .await
+    .unwrap();
+    finish(&mut fixture, &engine).await;
+}
+
+/// vLLM before 0.34.0 has no `readiness` service: the engine starts and
+/// reports no readiness, so the worker follows nothing.
+#[tokio::test]
+async fn vllm_without_a_readiness_service_reports_none() {
+    let mut fixture =
+        vllm_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    fixture.remove_readiness().await;
+    let engine = fixture.engine().await;
+    engine.start(0).await.unwrap();
+    assert!(engine.readiness().is_none());
+    finish(&mut fixture, &engine).await;
+}
+
+/// A `readiness` check that fails at start is retried, so one transient error
+/// does not fail start.
+#[tokio::test]
+async fn vllm_readiness_check_error_at_start_is_retried() {
+    let mut fixture =
+        vllm_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    let engine = fixture.engine().await;
+    fixture.fail_readiness_checks(1);
+    engine.start(0).await.unwrap();
+    let readiness = engine.readiness().expect("following readiness");
+    assert!(*readiness.borrow());
+    finish(&mut fixture, &engine).await;
+}
+
+/// A failed check is not read as "not ready": once the retry reaches a vLLM
+/// without a `readiness` service, the engine reports none, as without the
+/// failure.
+#[tokio::test]
+async fn vllm_readiness_check_error_without_a_readiness_service_reports_none() {
+    let mut fixture =
+        vllm_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    fixture.remove_readiness().await;
+    let engine = fixture.engine().await;
+    fixture.fail_readiness_checks(1);
+    engine.start(0).await.unwrap();
+    assert!(engine.readiness().is_none());
+    finish(&mut fixture, &engine).await;
+}
+
+/// Start fails only when the `readiness` check still fails at the startup
+/// deadline (5 s in this fixture).
+#[tokio::test]
+async fn vllm_readiness_check_failing_until_the_startup_deadline_fails_start() {
+    let mut fixture =
+        vllm_fixture::Fixture::start(Controller::default(), FixtureConfig::default()).await;
+    let engine = fixture.engine().await;
+    fixture.fail_readiness_checks(usize::MAX);
+    let error = engine.start(0).await.unwrap_err();
+    assert_eq!(
+        error.error_type(),
+        ErrorType::Backend(BackendError::CannotConnect)
+    );
+    assert!(error.to_string().contains("readiness"), "{error}");
     finish(&mut fixture, &engine).await;
 }
 
@@ -1300,6 +1528,34 @@ async fn sglang_stalled_server_info_does_not_hold_up_startup() {
     }
 }
 
+/// The HTTP peer reports `language_only: false`, as an engine without the
+/// encoder handoff does.
+#[tokio::test]
+async fn sglang_route_to_encoder_refuses_an_engine_that_is_not_language_only() {
+    bounded("route-to-encoder startup refusal", async {
+        let mut fixture =
+            sglang_fixture::Fixture::start_http(Controller::default(), FixtureConfig::default())
+                .await;
+        let endpoint =
+            dynamo_backend_common::transport::GrpcEndpoint::parse(&fixture.endpoint(), "test")
+                .unwrap();
+        let mut options = dynamo_sglang::SglangEngineOptions::new(endpoint);
+        options.worker.route_to_encoder = true;
+        let (engine, _) = dynamo_sglang::SglangEngine::connect(options).await.unwrap();
+        let error = engine.start(0).await.unwrap_err();
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+        assert!(
+            error.to_string().contains("--route-to-encoder requires"),
+            "{error}"
+        );
+        finish(&mut fixture, &engine).await;
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn sglang_http_cancellation_and_drop_abort_only_the_target() {
     bounded("HTTP cancellation phases and recovery", async {
@@ -1390,6 +1646,7 @@ async fn sglang_http_cancellation_and_drop_abort_only_the_target() {
 async fn vllm_generation_controls_preserve_values_over_grpc() {
     bounded("vLLM engine generation controls", async {
         use dynamo_vllm::proto as pb;
+        use pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargs;
         use serde_json::json;
         let controller = Controller::<vllm_fixture::Adapter>::default();
         let mut fixture =
@@ -1450,13 +1707,17 @@ async fn vllm_generation_controls_preserve_values_over_grpc() {
             terminal(outputs, &handle.tokens(), 3, FinishReason::Length);
             let wire = handle.native_request().expect("native request");
             match control {
-                "reasoning_parser_kwargs" => assert_eq!(
-                    wire.engine_reasoning_gate
-                        .as_ref().unwrap()
-                        .chat_template_kwargs.as_ref().unwrap()
-                        .fields["enable_thinking"].kind,
-                    Some(prost_types_v14::value::Kind::BoolValue(false)),
-                ),
+                "reasoning_parser_kwargs" => {
+                    let gate = wire.engine_reasoning_gate.as_ref().unwrap();
+                    let Some(ChatTemplateKwargs(kwargs)) = &gate.chat_template_kwargs_encoding
+                    else {
+                        panic!("missing chat_template_kwargs");
+                    };
+                    assert_eq!(
+                        kwargs.fields["enable_thinking"].kind,
+                        Some(prost_types_v14::value::Kind::BoolValue(false)),
+                    );
+                }
                 "reasoning_ended" => assert_eq!(
                     wire.engine_reasoning_gate.as_ref().unwrap().reasoning_ended,
                     Some(false)

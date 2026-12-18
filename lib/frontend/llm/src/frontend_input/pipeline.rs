@@ -169,19 +169,22 @@ mod tests {
         )
         .unwrap();
         card.runtime_config.reasoning_parser = Some("qwen3".into());
-        let hf: tokenizers::Tokenizer = serde_json::from_value(serde_json::json!({
+        let config = serde_json::json!({
             "version": "1.0",
             "decoder": {"type": "Replace", "pattern": {"String": "[THINK]"}, "content": "<think>"},
             "model": {"type": "WordLevel", "unk_token": "<unk>",
                       "vocab": {"<unk>": 0, (opener_piece): 1, "\n": 2, "</think>": 3, "answer": 4, "<think>\n": 5}}
-        })).unwrap();
+        });
+        let tokenizer: Arc<dyn dynamo_tokenizers::traits::Tokenizer> =
+            Arc::new(dynamo_tokenizers::HuggingFaceTokenizer::from_json(config).unwrap());
         assert_eq!(
-            hf.token_to_id("<think>"),
+            tokenizer.token_to_id("<think>").unwrap(),
             (opener_piece == "<think>").then_some(1)
         );
-        assert_eq!(hf.decode(&[1], false).unwrap(), "<think>");
-        let tokenizer: Arc<dyn dynamo_tokenizers::traits::Tokenizer> =
-            Arc::new(dynamo_tokenizers::HuggingFaceTokenizer::from_tokenizer(hf));
+        assert_eq!(
+            String::from(tokenizer.decode(&[1], false).unwrap()),
+            "<think>"
+        );
 
         for (case, chunks, expected) in [
             ("split opener", vec![vec![1], vec![2], vec![3], vec![4]], 2),
