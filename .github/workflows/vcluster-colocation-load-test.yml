@@ -1,11 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Load test for vCluster deploy tests on the aks-ci in-cluster runners.
-# Runs the DGDR deploy suite in VCLUSTERS parallel vClusters, using the images
-# that pr.yaml builds for the same commit. Runs only when the head commit
-# message contains "load-test". Temporary: removed before the runner
-# cutover merges.
+# Load and fault tests for vCluster deploy tests on the aks-ci in-cluster
+# runners, using the images that pr.yaml builds for the same commit.
+#   "load-test" in the head commit message: the DGDR deploy suite in VCLUSTERS
+#     parallel vClusters.
+#   "fault-test" in the head commit message: one vCluster per fault, each fault
+#     injected into resources this run created, with the expected outcome checked.
+# Temporary: removed before the runner cutover merges.
 
 name: vCluster Co-location Load Test
 
@@ -21,12 +23,11 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  RUNNER_LABEL: ai-dynamo-aks-ci-k8s-access-v1
-
 jobs:
   plan:
-    if: contains(github.event.head_commit.message, 'load-test')
+    if: >-
+      contains(github.event.head_commit.message, 'load-test') ||
+      contains(github.event.head_commit.message, 'fault-test')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
@@ -36,6 +37,8 @@ jobs:
       # Load size: parallel vClusters, each running the full DGDR suite.
       VCLUSTERS: 2
     outputs:
+      load: ${{ steps.plan.outputs.load }}
+      fault: ${{ steps.plan.outputs.fault }}
       indexes: ${{ steps.plan.outputs.indexes }}
       operator_tag: ${{ steps.plan.outputs.operator_tag }}
       planner_image_tag: ${{ steps.plan.outputs.planner_image_tag }}
@@ -43,11 +46,27 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           persist-credentials: false
-      - name: Compute matrix and image tags
+      - name: Compute modes, matrix and image tags
         id: plan
         shell: bash
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           set -euo pipefail
+          load=false; fault=false
+          case "${MESSAGE}" in *load-test*) load=true ;; esac
+          case "${MESSAGE}" in *fault-test*) fault=true ;; esac
+          # aks-ci runs other CI. Cap the load, and keep it small during working
+          # hours (08:00-18:00 Pacific, 16:00-02:00 UTC).
+          hour=$((10#$(date -u +%H)))
+          max=20
+          if [ "${hour}" -ge 16 ] || [ "${hour}" -lt 2 ]; then max=2; fi
+          if [ "${load}" = true ] && [ "${VCLUSTERS}" -gt "${max}" ]; then
+            echo "::error::VCLUSTERS=${VCLUSTERS} is above the limit of ${max} at ${hour}:00 UTC"
+            exit 1
+          fi
+          echo "load=${load}" >> "$GITHUB_OUTPUT"
+          echo "fault=${fault}" >> "$GITHUB_OUTPUT"
           echo "indexes=$(jq -cn --argjson n "${VCLUSTERS}" '[range($n)]')" >> "$GITHUB_OUTPUT"
           # Same tags pr.yaml publishes for this commit (shared-build-image.yml, shared-copy.yml).
           DYNAMO_VERSION=$(sed -n \
@@ -88,7 +107,7 @@ jobs:
           done
 
   imds-check:
-    if: contains(github.event.head_commit.message, 'load-test')
+    needs: plan
     runs-on: ai-dynamo-aks-ci-k8s-access-v1
     timeout-minutes: 5
     steps:
@@ -97,15 +116,20 @@ jobs:
         run: |
           if curl -fsS --connect-timeout 3 --max-time 5 -H "Metadata: true" \
               "http://169.254.169.254/metadata/instance?api-version=2021-02-01" >/dev/null; then
-            echo "::warning::Runner pod can reach the node metadata endpoint"
             echo "IMDS: reachable" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "IMDS: blocked" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Runner pod can reach the node metadata endpoint"
+            exit 1
           fi
+          echo "IMDS: blocked" >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Load
+  # ---------------------------------------------------------------------------
 
   dgdr-load:
     name: DGDR load ${{ matrix.index }}
     needs: plan
+    if: needs.plan.outputs.load == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -125,10 +149,10 @@ jobs:
       DOCKERHUB_ACCESS_TOKEN: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
       DD_API_KEY: ${{ secrets.DD_API_KEY }}
 
-  teardown:
-    name: Teardown ${{ matrix.index }}
+  teardown-load:
+    name: Teardown load ${{ matrix.index }}
     needs: [plan, dgdr-load]
-    if: always() && needs.plan.result == 'success'
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.load == 'true'
     runs-on: ai-dynamo-aks-ci-k8s-access-v1
     timeout-minutes: 30
     strategy:
@@ -145,8 +169,238 @@ jobs:
           vcluster_name: ci-${{ github.run_id }}-${{ matrix.index }}
           vcluster_namespace: gh-id-${{ github.run_id }}-lt${{ matrix.index }}-dt
 
+  # ---------------------------------------------------------------------------
+  # Faults. Each fault has its own vCluster: ci-<run>-<fault> in
+  # gh-id-<run>-ft-<fault>-dt. Faults touch only resources this run created.
+  # ---------------------------------------------------------------------------
+
+  # Faults 1 and 2 run the DGDR suite while a side job kills pods under it.
+  dgdr-fault:
+    name: DGDR under fault ${{ matrix.fault }}
+    needs: plan
+    if: needs.plan.outputs.fault == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        fault: [cp-kill, pod-kill]
+    uses: $/.github/workflows/shared-dgdr-deploy-test.yml
+    with:
+      runner: ai-dynamo-aks-ci-k8s-access-v1
+      dd_env: fault-test
+      namespace: gh-id-${{ github.run_id }}-ft-${{ matrix.fault }}-dt
+      vcluster_name: ci-${{ github.run_id }}-${{ matrix.fault }}
+      operator_tag: ${{ needs.plan.outputs.operator_tag }}
+      planner_image_tag: ${{ needs.plan.outputs.planner_image_tag }}
+    secrets:
+      AZURE_ACR_HOSTNAME: ${{ secrets.AZURE_ACR_HOSTNAME }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      DOCKERHUB_LOGIN_USER: ${{ secrets.DOCKERHUB_LOGIN_USER }}
+      DOCKERHUB_ACCESS_TOKEN: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
+      DD_API_KEY: ${{ secrets.DD_API_KEY }}
+
+  fault-cp-kill:
+    name: "Fault: kill vCluster control plane"
+    needs: plan
+    if: needs.plan.outputs.fault == 'true'
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
+    timeout-minutes: 45
+    env:
+      VCLUSTER_NAME: ci-${{ github.run_id }}-cp-kill
+      NAMESPACE: gh-id-${{ github.run_id }}-ft-cp-kill-dt
+    steps:
+      - name: Delete the control-plane pod once DGDR tests are running
+        shell: bash
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + 40 * 60))
+          # Synced pods are named <pod>-x-<vCluster namespace>-x-<vCluster>.
+          until kubectl get pod -n "${NAMESPACE}" -o name 2>/dev/null \
+              | grep -q -- "-x-dgdr-"; do
+            [ "${SECONDS}" -lt "${deadline}" ] || { echo "::error::DGDR pods never appeared"; exit 1; }
+            sleep 15
+          done
+          sleep 60
+          # Delete only this run's control-plane pod.
+          case "${NAMESPACE}" in "gh-id-${GITHUB_RUN_ID}-ft-"*) ;; *) exit 1 ;; esac
+          release=$(kubectl get pod "${VCLUSTER_NAME}-0" -n "${NAMESPACE}" \
+            -o jsonpath='{.metadata.labels.release}')
+          if [ "${release}" != "${VCLUSTER_NAME}" ]; then
+            echo "::error::${VCLUSTER_NAME}-0 is not this run's vCluster pod; not deleting"
+            exit 1
+          fi
+          kubectl delete pod "${VCLUSTER_NAME}-0" -n "${NAMESPACE}" --wait=false
+          echo "cp-kill: deleted ${VCLUSTER_NAME}-0" >> "$GITHUB_STEP_SUMMARY"
+
+  fault-pod-kill:
+    name: "Fault: kill test pods"
+    needs: plan
+    if: needs.plan.outputs.fault == 'true'
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
+    timeout-minutes: 45
+    env:
+      NAMESPACE: gh-id-${{ github.run_id }}-ft-pod-kill-dt
+    steps:
+      - name: Delete the DGDR test pods once they are running
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Synced pods are named <pod>-x-<vCluster namespace>-x-<vCluster>.
+          deadline=$((SECONDS + 40 * 60))
+          while :; do
+            pods=$(kubectl get pod -n "${NAMESPACE}" --field-selector=status.phase=Running \
+              -o name 2>/dev/null | grep -- "-x-dgdr-" || true)
+            [ -z "${pods}" ] || break
+            [ "${SECONDS}" -lt "${deadline}" ] || { echo "::error::DGDR pods never ran"; exit 1; }
+            sleep 15
+          done
+          sleep 60
+          # Delete only pods in this run's namespace.
+          case "${NAMESPACE}" in "gh-id-${GITHUB_RUN_ID}-ft-"*) ;; *) exit 1 ;; esac
+          echo "${pods}" | xargs kubectl delete -n "${NAMESPACE}" --wait=false
+          echo "pod-kill: deleted $(echo "${pods}" | wc -l) pods" >> "$GITHUB_STEP_SUMMARY"
+
+  # Fault 3: the runner pod running the job is deleted after creating its vCluster.
+  fault-runner-kill:
+    name: "Fault: kill the runner mid-job"
+    needs: plan
+    if: needs.plan.outputs.fault == 'true'
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Create vCluster
+        uses: $/.github/actions/setup-dynamo-operator
+        with:
+          vcluster_name: ci-${{ github.run_id }}-runner-kill
+          vcluster_namespace: gh-id-${{ github.run_id }}-ft-runner-kill-dt
+          registry: ${{ secrets.AZURE_ACR_HOSTNAME }}
+          repository: ${{ vars.ACR_REPOSITORY }}
+          operator_tag: ${{ needs.plan.outputs.operator_tag }}
+          hf_token: ${{ secrets.HF_TOKEN }}
+          dockerhub_username: ${{ secrets.DOCKERHUB_LOGIN_USER }}
+          dockerhub_password: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
+      - name: Delete this runner's own pod
+        shell: bash
+        run: |
+          set -euo pipefail
+          ns=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+          pod=$(hostname)
+          # Delete only this pod: its IP must be ours and it must belong to an
+          # EphemeralRunner.
+          pod_ip=$(kubectl get pod "${pod}" -n "${ns}" -o jsonpath='{.status.podIP}')
+          owner=$(kubectl get pod "${pod}" -n "${ns}" -o jsonpath='{.metadata.ownerReferences[0].kind}')
+          if ! hostname -I | tr ' ' '\n' | grep -qx "${pod_ip}" || [ "${owner}" != EphemeralRunner ]; then
+            echo "::error::Pod ${pod} is not this runner (IP ${pod_ip}, owner ${owner}); not deleting"
+            exit 1
+          fi
+          kubectl delete pod "${pod}" -n "${ns}" --grace-period=0 --wait=false
+          sleep 900
+
+  # Fault 4: the job is killed by its timeout partway through vCluster setup.
+  fault-timeout:
+    name: "Fault: job timeout during setup"
+    needs: plan
+    if: needs.plan.outputs.fault == 'true'
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Create vCluster
+        uses: $/.github/actions/setup-dynamo-operator
+        with:
+          vcluster_name: ci-${{ github.run_id }}-timeout
+          vcluster_namespace: gh-id-${{ github.run_id }}-ft-timeout-dt
+          registry: ${{ secrets.AZURE_ACR_HOSTNAME }}
+          repository: ${{ vars.ACR_REPOSITORY }}
+          operator_tag: ${{ needs.plan.outputs.operator_tag }}
+          hf_token: ${{ secrets.HF_TOKEN }}
+          dockerhub_username: ${{ secrets.DOCKERHUB_LOGIN_USER }}
+          dockerhub_password: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
+      - name: Outlast the timeout
+        shell: bash
+        run: sleep 600
+
+  # Fault 5: a job outlives the 1h projected ServiceAccount token.
+  fault-long-job:
+    name: "Fault: job longer than the token lifetime"
+    needs: plan
+    if: needs.plan.outputs.fault == 'true'
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Create vCluster
+        uses: $/.github/actions/setup-dynamo-operator
+        with:
+          vcluster_name: ci-${{ github.run_id }}-long-job
+          vcluster_namespace: gh-id-${{ github.run_id }}-ft-long-job-dt
+          registry: ${{ secrets.AZURE_ACR_HOSTNAME }}
+          repository: ${{ vars.ACR_REPOSITORY }}
+          operator_tag: ${{ needs.plan.outputs.operator_tag }}
+          hf_token: ${{ secrets.HF_TOKEN }}
+          dockerhub_username: ${{ secrets.DOCKERHUB_LOGIN_USER }}
+          dockerhub_password: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
+      - name: Connect to vCluster
+        id: connect
+        uses: $/.github/actions/connect-vcluster
+        with:
+          vcluster_name: ci-${{ github.run_id }}-long-job
+          vcluster_namespace: gh-id-${{ github.run_id }}-ft-long-job-dt
+      - name: Use both APIs after 70 minutes
+        shell: bash
+        env:
+          VCLUSTER_KUBECONFIG_B64: ${{ steps.connect.outputs.kubeconfig_base64 }}
+        run: |
+          set -euo pipefail
+          echo "${VCLUSTER_KUBECONFIG_B64}" | base64 -d > "${RUNNER_TEMP}/vc.kubeconfig"
+          sleep 4200
+          env -u KUBECONFIG kubectl get ns -o name >/dev/null
+          kubectl --kubeconfig "${RUNNER_TEMP}/vc.kubeconfig" get ns -o name >/dev/null
+          echo "long-job: host and vCluster APIs answered after 70 min" >> "$GITHUB_STEP_SUMMARY"
+
+  teardown-fault:
+    name: Teardown fault ${{ matrix.fault }}
+    needs: [plan, dgdr-fault, fault-cp-kill, fault-pod-kill, fault-runner-kill, fault-timeout, fault-long-job]
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.fault == 'true'
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        fault: [cp-kill, pod-kill, runner-kill, timeout, long-job]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Teardown vCluster
+        uses: $/.github/actions/teardown-dynamo-operator
+        with:
+          vcluster_name: ci-${{ github.run_id }}-${{ matrix.fault }}
+          vcluster_namespace: gh-id-${{ github.run_id }}-ft-${{ matrix.fault }}-dt
+
+  # ---------------------------------------------------------------------------
+  # Results
+  # ---------------------------------------------------------------------------
+
   summary:
-    needs: [plan, dgdr-load, teardown]
+    needs:
+      - plan
+      - imds-check
+      - dgdr-load
+      - teardown-load
+      - dgdr-fault
+      - fault-cp-kill
+      - fault-pod-kill
+      - fault-runner-kill
+      - fault-timeout
+      - fault-long-job
+      - teardown-fault
     if: always() && needs.plan.result == 'success'
     runs-on: ai-dynamo-aks-ci-k8s-access-v1
     timeout-minutes: 15
@@ -166,7 +420,7 @@ jobs:
                      ((.started_at | fromdate) - (.created_at | fromdate)),
                      ((.completed_at | fromdate) - (.started_at | fromdate))] | @tsv' > jobs.tsv
           {
-            echo "## Load test: ${{ needs.plan.outputs.indexes }}"
+            echo "## vCluster load and fault test"
             echo
             echo "| Job | Runs | Failed | Queue p50 s | Queue p95 s | Run p50 s | Run p95 s |"
             echo "|---|---|---|---|---|---|---|"
@@ -177,9 +431,59 @@ jobs:
               | def p($a; $f): $a[(($a | length) * $f | floor) | if . >= ($a | length) then ($a | length) - 1 else . end];
               "| \($g[0][0]) | \($g | length) | \($g | map(select(.[1] != "success" and .[1] != "skipped")) | length) | \(p($q; 0.5)) | \(p($q; 0.95)) | \(p($r; 0.5)) | \(p($r; 0.95)) |"'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Check expected outcomes
+        shell: bash
+        env:
+          FAULT: ${{ needs.plan.outputs.fault }}
+          IMDS: ${{ needs.imds-check.result }}
+          TEARDOWN_LOAD: ${{ needs.teardown-load.result }}
+          TEARDOWN_FAULT: ${{ needs.teardown-fault.result }}
+          CP_KILL: ${{ needs.fault-cp-kill.result }}
+          POD_KILL: ${{ needs.fault-pod-kill.result }}
+          RUNNER_KILL: ${{ needs.fault-runner-kill.result }}
+          TIMEOUT: ${{ needs.fault-timeout.result }}
+          LONG_JOB: ${{ needs.fault-long-job.result }}
+          DGDR_FAULT: ${{ needs.dgdr-fault.result }}
+        run: |
+          failed=0
+          check() { # name actual expected...
+            local name=$1 actual=$2; shift 2
+            local ok=no e
+            for e in "$@"; do [ "${actual}" = "${e}" ] && ok=yes; done
+            echo "| ${name} | ${actual} | $* | ${ok} |" >> "$GITHUB_STEP_SUMMARY"
+            [ "${ok}" = yes ] || failed=1
+          }
+          {
+            echo
+            echo "| Check | Result | Expected | OK |"
+            echo "|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          check "IMDS blocked" "${IMDS}" success
+          check "Teardown (load)" "${TEARDOWN_LOAD}" success skipped
+          if [ "${FAULT}" = true ]; then
+            check "Fault injected: control plane" "${CP_KILL}" success
+            check "Fault injected: test pods" "${POD_KILL}" success
+            check "DGDR under faults (recorded)" "${DGDR_FAULT}" success failure
+            check "Runner killed mid-job" "${RUNNER_KILL}" failure cancelled
+            check "Job timeout during setup" "${TIMEOUT}" failure cancelled
+            check "Job longer than token lifetime" "${LONG_JOB}" success
+            check "Teardown (faults)" "${TEARDOWN_FAULT}" success
+          fi
+          exit "${failed}"
       - name: Leftover namespaces
         shell: bash
         run: |
-          left=$(kubectl get ns -o name | grep -c "gh-id-${GITHUB_RUN_ID}-lt" || true)
-          echo "Leftover load-test namespaces: ${left}" >> "$GITHUB_STEP_SUMMARY"
-          kubectl get ns -o name | grep "gh-id-${GITHUB_RUN_ID}-lt" || true
+          # Namespace deletion is asynchronous; allow it five minutes.
+          deadline=$((SECONDS + 300))
+          while :; do
+            left=$(kubectl get ns -o name | grep -E "gh-id-${GITHUB_RUN_ID}-(lt|ft)" || true)
+            count=$(printf '%s' "${left}" | grep -c . || true)
+            [ "${count}" -gt 0 ] && [ "${SECONDS}" -lt "${deadline}" ] || break
+            sleep 15
+          done
+          echo "Leftover namespaces from this run: ${count}" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${count}" -gt 0 ]; then
+            echo "${left}"
+            echo "::error::Namespaces left behind"
+            exit 1
+          fi
