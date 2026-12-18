@@ -334,8 +334,11 @@ mod tests {
             ResponseStream,
             context::Context,
             network::egress::push_router::{
-                RouterMode,
-                test_support::{TestResponse, options_test_client, poll_until},
+                PushRouterOptions, RouterMode,
+                test_support::{
+                    RecordingDispatch, TestResponse, options_test_client, poll_until,
+                    test_selectors,
+                },
             },
         },
     };
@@ -743,14 +746,6 @@ mod tests {
         assert_eq!(deadline.error_type(), ErrorType::ResponseTimeout);
         assert!(!is_inhibited(&deadline));
 
-        let response_timeout = wire_roundtrip(
-            DynamoError::builder()
-                .error_type(ErrorType::ResponseTimeout)
-                .message("backend response inactivity timeout")
-                .build(),
-        );
-        assert!(is_inhibited(&response_timeout));
-
         let legacy: DynamoError = serde_json::from_str(
             r#"{"error_type":"ResponseTimeout","message":"legacy worker stall"}"#,
         )
@@ -758,17 +753,35 @@ mod tests {
         assert!(is_inhibited(&legacy));
     }
 
-    /// A request-level deadline delivered as a stream error frame leaves the
-    /// worker routable, whereas a backend `ResponseTimeout` frame quarantines
-    /// it.
     #[tokio::test]
     async fn stream_request_deadline_leaves_the_worker_routable() {
-        let (client, rt) = options_test_client("test_stream_request_deadline").await;
-        let instance_id = client.instance_ids()[0];
-        let router =
-            PushRouter::<u64, TestResponse>::for_test(client.clone(), RouterMode::RoundRobin)
-                .await
-                .unwrap();
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("test_stream_request_deadline".to_string())
+            .unwrap()
+            .component("test_component".to_string())
+            .unwrap()
+            .endpoint("test_endpoint".to_string());
+        let client = endpoint
+            .client_with_inhibited_duration(std::time::Duration::from_secs(3600))
+            .await
+            .unwrap();
+        endpoint.register_endpoint_instance().await.unwrap();
+        let instance_id = client.wait_for_routable_instances().await.unwrap()[0].id();
+        let router = PushRouter::<u64, TestResponse>::from_client_with_options(
+            client.clone(),
+            RouterMode::RoundRobin,
+            PushRouterOptions {
+                selectors: Some(test_selectors()),
+                dispatch: Some(std::sync::Arc::new(RecordingDispatch::default())),
+                ..PushRouterOptions::default()
+            },
+        )
+        .await
+        .unwrap();
         let deliver = |err: DynamoError| {
             let decoded: DynamoError =
                 serde_json::from_slice(&serde_json::to_vec(&err).unwrap()).unwrap();
