@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strings"
 
+	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
@@ -48,13 +49,15 @@ import (
 
 // DynamoGraphDeploymentValidator validates v1beta1 DynamoGraphDeployment resources.
 type DynamoGraphDeploymentValidator struct {
-	mgr ctrl.Manager
+	mgr            ctrl.Manager
+	operatorConfig *configv1alpha1.OperatorConfiguration
 }
 
 // NewDynamoGraphDeploymentValidator creates a validator for v1beta1 DynamoGraphDeployment.
-// mgr must not be nil.
-func NewDynamoGraphDeploymentValidator(mgr ctrl.Manager) *DynamoGraphDeploymentValidator {
-	return &DynamoGraphDeploymentValidator{mgr: mgr}
+// mgr and operatorConfig must not be nil; operatorConfig renders the restore
+// launch of checkpoint-enabled components.
+func NewDynamoGraphDeploymentValidator(mgr ctrl.Manager, operatorConfig *configv1alpha1.OperatorConfiguration) *DynamoGraphDeploymentValidator {
+	return &DynamoGraphDeploymentValidator{mgr: mgr, operatorConfig: operatorConfig}
 }
 
 // dynamoGraphDeploymentValidation carries DGD-specific request state.
@@ -79,6 +82,8 @@ type dynamoGraphDeploymentSpecValidationOptions struct {
 	orderedEnvironment      bool
 	groveUpdateStrategy     grovev1alpha1.UpdateStrategyType
 	oldGroveUpdateStrategy  grovev1alpha1.UpdateStrategyType
+	dgd                     *nvidiacomv1beta1.DynamoGraphDeployment
+	oldDGD                  *nvidiacomv1beta1.DynamoGraphDeployment
 }
 
 // Validate validates current state on a converted storage-version DynamoGraphDeployment.
@@ -93,6 +98,7 @@ func (v *DynamoGraphDeploymentValidator) Validate(
 	validation := &dynamoGraphDeploymentValidation{
 		ctx:                  ctx,
 		mgr:                  v.mgr,
+		operatorConfig:       v.operatorConfig,
 		runtimeVersionSource: runtimeVersionSource,
 	}
 
@@ -101,6 +107,9 @@ func (v *DynamoGraphDeploymentValidator) Validate(
 		return nil, fmt.Errorf("cannot validate preserved v1alpha1 DynamoGraphDeployment fields: %w", err)
 	}
 	allErrs := validation.validateDynamoGraphDeployment(deployment, nil, alpha.Spec.Services)
+	if err := restoreReadInfrastructureError(validation.restoreReader); err != nil {
+		return validation.warnings, err
+	}
 	allErrs = append(allErrs, validation.validateDynamoGraphDeploymentV1alpha1(alpha, nil)...)
 
 	return validation.warnings, invalidDynamoGraphDeploymentError(deployment, allErrs)
@@ -122,6 +131,7 @@ func (v *DynamoGraphDeploymentValidator) ValidateUpdate(
 	validation := &dynamoGraphDeploymentValidation{
 		ctx:                   ctx,
 		mgr:                   v.mgr,
+		operatorConfig:        v.operatorConfig,
 		runtimeVersionSource:  runtimeVersionSource,
 		ratchetRuntimeVersion: true,
 		userInfo:              userInfo,
@@ -133,6 +143,9 @@ func (v *DynamoGraphDeploymentValidator) ValidateUpdate(
 		return nil, fmt.Errorf("cannot validate preserved v1alpha1 DynamoGraphDeployment fields: %w", err)
 	}
 	allErrs := validation.validateDynamoGraphDeployment(newDGD, oldDGD, newAlpha.Spec.Services)
+	if err := restoreReadInfrastructureError(validation.restoreReader); err != nil {
+		return validation.warnings, err
+	}
 
 	// Alpha source lists retain their complete ordered old values for ratcheting.
 	var oldAlpha *nvidiacomv1alpha1.DynamoGraphDeployment
@@ -181,6 +194,7 @@ func (v *DynamoGraphDeploymentValidator) ValidateTerminatingUpdate(
 	validation := &dynamoGraphDeploymentValidation{
 		ctx:                  ctx,
 		mgr:                  v.mgr,
+		operatorConfig:       v.operatorConfig,
 		runtimeVersionSource: runtimeVersionSourceV1Beta1,
 		userInfo:             userInfo,
 		operatorPrincipal:    operatorPrincipal,
@@ -262,6 +276,8 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 		orderedEnvironment:      compatibility.OrderedEnvironmentVariables.Enabled(dgd.Annotations),
 		groveUpdateStrategy:     k8sptr.Deref(updateStrategy, grovev1alpha1.RollingRecreateStrategy),
 		oldGroveUpdateStrategy:  oldStrategy,
+		dgd:                     dgd,
+		oldDGD:                  oldDGD,
 	}
 	// Preserve the full old list; duplicate-name ratcheting is limited to legacy origins.
 	if oldDGD != nil {
@@ -557,6 +573,8 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 				oldComponent:                      opts.oldComponents[component.ComponentName],
 				groveUpdateStrategy:               opts.groveUpdateStrategy,
 				groveStrategyChanged:              opts.oldGroveUpdateStrategy != opts.groveUpdateStrategy,
+				restoreLaunchDGD:                  opts.dgd,
+				oldRestoreLaunchDGD:               opts.oldDGD,
 			},
 		)...)
 	}
