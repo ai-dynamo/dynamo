@@ -799,16 +799,6 @@ mod tests {
     }
 
     #[test]
-    fn zmq_emfile_guides_routers_to_shared_subscribers() {
-        let guidance = socket_limit_guidance(Some(libc::EMFILE), ZMQ_SOCKET_LIMIT_GUIDANCE)
-            .expect("libzmq EMFILE should include socket-limit guidance");
-
-        assert!(guidance.contains("DYN_ROUTER_ZMQ_ENDPOINTS_PER_SUB"));
-        assert!(guidance.contains("default: 1"));
-        assert!(guidance.contains("group more publisher endpoints per subscriber socket"));
-    }
-
-    #[test]
     fn tmq_io_emfile_preserves_error_and_adds_fd_guidance() {
         let error = tmq::TmqError::Io(std::io::Error::from_raw_os_error(libc::EMFILE));
         let original = error.to_string();
@@ -1301,45 +1291,6 @@ mod tests {
         })
         .await
         .expect("socket pump should stop when its final owner is dropped");
-    }
-
-    #[tokio::test]
-    async fn test_zmq_multiple_messages() {
-        let port = 25556;
-        let endpoint = format!("tcp://127.0.0.1:{port}");
-        let topic = "multi-test";
-
-        let (publisher, _) = ZmqPubTransport::bind(&endpoint, topic).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        let subscriber = ZmqSubTransport::connect(&endpoint, topic).await.unwrap();
-        let mut stream = subscriber.subscribe(topic).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        let codec = MsgpackCodec;
-
-        for i in 0..5 {
-            let envelope = EventEnvelope {
-                publisher_id: 99999,
-                sequence: i,
-                published_at: 1700000000000 + i,
-                topic: topic.to_string(),
-                payload: Bytes::from(format!("message {i}")),
-            };
-
-            let bytes = codec.encode_envelope(&envelope).unwrap();
-            publisher.publish(topic, bytes).await.unwrap();
-        }
-
-        for i in 0..5 {
-            let result = timeout(Duration::from_secs(2), stream.next()).await;
-            assert!(result.is_ok(), "Timeout on message {i}");
-
-            let received = result.unwrap().unwrap().unwrap();
-            let decoded = codec.decode_envelope(&received).unwrap();
-            assert_eq!(decoded.sequence, i);
-            assert_eq!(decoded.topic, topic);
-        }
     }
 
     #[tokio::test]

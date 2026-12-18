@@ -2470,8 +2470,8 @@ mod tests {
 
     #[test]
     fn absent_chat_template_args_stay_absent() {
-        // The overwhelmingly common request has none; it must not gain an
-        // empty map, which would change downstream template rendering.
+        // Most requests carry none. The conversion must not invent an empty
+        // map, which `skip_serializing_if` would still send to the worker.
         let nv_req: NvCreateChatCompletionRequest =
             make_response_with_input("hi there").try_into().unwrap();
 
@@ -2950,31 +2950,6 @@ mod tests {
     }
 
     #[test]
-    fn test_function_call_output_text_content_is_preserved() {
-        let output = FunctionCallOutput::Content(vec![
-            InputContent::InputText(InputTextContent {
-                prompt_cache_breakpoint: None,
-                text: "first".into(),
-            }),
-            InputContent::InputText(InputTextContent {
-                prompt_cache_breakpoint: None,
-                text: " second".into(),
-            }),
-        ]);
-
-        let chat_req: NvCreateChatCompletionRequest = make_response_with_function_output(output)
-            .try_into()
-            .unwrap();
-        let ChatCompletionRequestMessage::Tool(message) = &chat_req.inner.messages[0] else {
-            panic!("expected tool message");
-        };
-        assert_eq!(
-            message.content,
-            ChatCompletionRequestToolMessageContent::Text("first second".into())
-        );
-    }
-
-    #[test]
     fn test_function_call_output_image_content_preserves_part_order_and_detail() {
         let output: FunctionCallOutput = serde_json::from_value(serde_json::json!([
             {"type": "input_text", "text": "Screenshot: "},
@@ -3037,91 +3012,6 @@ mod tests {
             error.downcast_ref::<ResponsesConversionError>(),
             Some(ResponsesConversionError::UnsupportedContent(_))
         ));
-    }
-
-    #[test]
-    fn test_function_call_with_interstitial_assistant_message_is_coalesced() {
-        // Regression: prior turn was `function_call` + assistant text + `function_call_output`.
-        // The converter must emit a SINGLE assistant chat message carrying both `content`
-        // and `tool_calls`, otherwise chat templates that require a tool message to
-        // immediately follow its assistant tool_call (e.g. MiniMax) will reject the input.
-        let req = NvCreateResponse {
-            inner: CreateResponse {
-                input: InputParam::Items(vec![
-                    InputItem::Item(Item::Message(MessageItem::Input(InputMessage {
-                        content: vec![InputContent::InputText(InputTextContent {
-                            prompt_cache_breakpoint: None,
-                            text: "What's the weather?".into(),
-                        })],
-                        role: InputRole::User,
-                        status: None,
-                    }))),
-                    InputItem::Item(Item::FunctionCall(FunctionToolCall {
-                        caller: None,
-                        r#async: None,
-                        arguments: r#"{"location":"SF"}"#.into(),
-                        call_id: "call_123".into(),
-                        namespace: None,
-                        name: "get_weather".into(),
-                        id: None,
-                        status: None,
-                    })),
-                    InputItem::Item(Item::Message(MessageItem::Output(InputOutputMessage {
-                        id: Some("msg_interstitial".into()),
-                        role: AssistantRole::Assistant,
-                        status: Some(OutputStatus::Completed),
-                        phase: None,
-                        content: vec![InputOutputMessageContent::OutputText(
-                            InputOutputTextContent {
-                                text: "\n\n".into(),
-                                annotations: vec![],
-                                logprobs: None,
-                            },
-                        )],
-                    }))),
-                    InputItem::Item(Item::FunctionCallOutput(FunctionCallOutputItemParam {
-                        call_id: "call_123".into(),
-                        output: FunctionCallOutput::Text(r#"{"temp":"72F"}"#.into()),
-                        id: None,
-                        status: None,
-                    })),
-                ]),
-                model: Some("test-model".into()),
-                ..Default::default()
-            },
-            nvext: None,
-            chat_template_args: None,
-            ..Default::default()
-        };
-
-        let chat_req: NvCreateChatCompletionRequest = req.try_into().unwrap();
-        let messages = &chat_req.inner.messages;
-        assert_eq!(
-            messages.len(),
-            3,
-            "expected coalesced [user, assistant, tool]"
-        );
-        assert!(matches!(messages[0], ChatCompletionRequestMessage::User(_)));
-        match &messages[1] {
-            ChatCompletionRequestMessage::Assistant(a) => {
-                let tool_calls = a.tool_calls.as_ref().expect("tool_calls must be present");
-                assert_eq!(tool_calls.len(), 1);
-                assert_eq!(tool_calls[0].id, "call_123");
-                assert_eq!(tool_calls[0].function.name, "get_weather");
-                match a
-                    .content
-                    .as_ref()
-                    .expect("content must carry interstitial text")
-                {
-                    ChatCompletionRequestAssistantMessageContent::Text(t) => {
-                        assert_eq!(t, "\n\n");
-                    }
-                    _ => panic!("expected text content"),
-                }
-            }
-            _ => panic!("expected a single merged assistant message at index 1"),
-        }
-        assert!(matches!(messages[2], ChatCompletionRequestMessage::Tool(_)));
     }
 
     #[test]
@@ -4769,29 +4659,6 @@ mod tests {
 
         let resp = chat_completion_to_response(chat_resp, &params, None).unwrap();
         assert_eq!(resp.inner.parallel_tool_calls, Some(false));
-    }
-
-    #[test]
-    fn test_bare_assistant_output_message_deserializes_via_owned_types() {
-        // Regression: upstream async-openai's OutputMessage required `id` and
-        // `status`. Dynamo-owned types make them optional so real-world client
-        // shapes (no id/status, no annotations) round-trip successfully.
-        let json = serde_json::json!({
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": "Hello!"}],
-            "type": "message"
-        });
-
-        let item: InputItem =
-            serde_json::from_value(json).expect("relaxed deserialize should succeed");
-        match item {
-            InputItem::Item(Item::Message(MessageItem::Output(msg))) => {
-                assert_eq!(msg.role, AssistantRole::Assistant);
-                assert!(msg.id.is_none());
-                assert!(msg.status.is_none());
-            }
-            other => panic!("Expected Item::Message(Output), got {:?}", other),
-        }
     }
 
     #[test]

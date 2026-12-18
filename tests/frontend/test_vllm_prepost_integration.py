@@ -24,6 +24,9 @@ TEST_MODEL = QWEN
 CAPTURE_PATH_ENV = "DYN_VLLM_PREPOST_CAPTURE_PATH"
 # The stub worker's published token budget; ordinary test prompts are far below it.
 TOKEN_BUDGET_LIMIT = 2048
+# A prompt holding one of these makes the stub worker raise when its handler is called.
+ENTRY_INVALID_MARKER = "raise-invalid-at-entry"
+ENTRY_OVERLOAD_MARKER = "raise-overload-at-entry"
 
 SEARCH_TOOL = {
     "type": "function",
@@ -206,7 +209,10 @@ def start_services(
             "--reasoning-parser",
             "qwen3",
         ],
-        extra_env={"DYN_VLLM_STREAM_INTERVAL": "20"},
+        extra_env={
+            "DYN_VLLM_STREAM_INTERVAL": "20",
+            "DYN_HTTP_OVERLOAD_STATUS_CODE": "529",
+        },
         terminate_all_matching_process_names=False,
     ):
         logger.info("Frontend started on port %s", frontend_port)
@@ -481,6 +487,34 @@ def test_vllm_chat_processor_rejects_prompt_over_token_budget(
 
     assert response.status_code == 400
     assert f"maximum context length is {TOKEN_BUDGET_LIMIT} tokens" in response.text
+
+
+@pytest.mark.timeout(180)
+def test_vllm_chat_processor_keeps_worker_error_raised_at_handler_entry(
+    start_services: tuple[int, Path],
+) -> None:
+    """Invalid input goes first because an overload stops routing to the
+    only worker for a second."""
+    frontend_port, _ = start_services
+
+    def post(marker: str) -> requests.Response:
+        return requests.post(
+            f"http://localhost:{frontend_port}/v1/chat/completions",
+            json={
+                "model": TEST_MODEL,
+                "messages": [{"role": "user", "content": marker}],
+                "max_tokens": 8,
+            },
+            timeout=60,
+        )
+
+    invalid = post(ENTRY_INVALID_MARKER)
+    assert invalid.status_code == 400, invalid.text
+    assert "rejected at handler entry" in invalid.text
+
+    overloaded = post(ENTRY_OVERLOAD_MARKER)
+    assert overloaded.status_code == 529, overloaded.text
+    assert "overloaded at handler entry" not in overloaded.text
 
 
 @pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)

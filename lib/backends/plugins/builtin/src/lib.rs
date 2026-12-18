@@ -31,9 +31,15 @@ pub fn engine_plugin_registry() -> &'static EnginePluginRegistry {
         .unwrap_or_else(|| SHIPPED.get_or_init(default_registry))
 }
 
-/// Register the engine types Dynamo ships. A later catalog that reuses one of these names fails
-/// registration rather than replacing it.
+/// Register the engine types Dynamo ships for a host that resolves them by name. A later catalog
+/// that reuses one of these names fails registration rather than replacing it.
+///
+/// An engine type whose only host is its own sidecar (`lpx`, `triton`, `trtllm`, `vllm`) is not
+/// listed: its sidecar calls its plugin's factory itself, and listing it here would link its
+/// engine crate into the frontend, which cannot serve it. List it once it supports
+/// `EngineHost::Direct`.
 pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginRegistryError> {
+    dynamo_robot_policy::plugin::register(registry)?;
     dynamo_sglang::plugin::register(registry)?;
     Ok(())
 }
@@ -57,13 +63,23 @@ mod tests {
             .engine_types()
             .map(str::to_owned)
             .collect();
-        assert_eq!(types, ["sglang"]);
+        assert_eq!(types, ["policy-scheduler", "sglang"]);
     }
 
     #[test]
-    fn sglang_ships_for_the_direct_host_only() {
+    fn shipped_plugins_register_for_their_hosts() {
         let registry = default_registry();
-        assert_eq!(registry.engine_types().collect::<Vec<_>>(), ["sglang"]);
-        assert_eq!(registry.hosts("sglang"), Some(&[EngineHost::Direct][..]));
+        assert_eq!(
+            registry.engine_types().collect::<Vec<_>>(),
+            ["policy-scheduler", "sglang"]
+        );
+        assert_eq!(
+            registry.hosts("policy-scheduler"),
+            Some(&[EngineHost::Direct][..])
+        );
+        assert_eq!(
+            registry.hosts("sglang"),
+            Some(&[EngineHost::Direct, EngineHost::Sidecar][..])
+        );
     }
 }

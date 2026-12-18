@@ -17,7 +17,7 @@ if not HAS_GMS:
 if not HAS_TORCH:
     pytest.skip("torch is required", allow_module_level=True)
 
-pytest.importorskip("vllm")
+pytest.importorskip("vllm.model_executor")
 
 import torch
 import vllm.distributed.parallel_state as parallel_state
