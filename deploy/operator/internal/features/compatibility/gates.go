@@ -83,6 +83,13 @@ var (
 		MinOriginVersion: *semver.MustParse("1.8.0"),
 	}
 
+	// EngineNIXLTelemetry leaves telemetry and exporter ports to new workloads.
+	// Older origins retain their pod templates across operator upgrades.
+	EngineNIXLTelemetry = Gate{
+		Name:             "EngineNIXLTelemetry",
+		MinOriginVersion: *semver.MustParse("1.9.0"),
+	}
+
 	// GraphWideBackendInheritance lets a commandless component inherit the
 	// graph-wide detected framework in Grove and DisaggregatedSet rendering.
 	// Enabled for DGDs created by operator >= 1.8.0 so an upgrade does not

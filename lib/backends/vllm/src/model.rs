@@ -39,6 +39,7 @@ pub(crate) struct DiscoveredModel {
     pub served_name: String,
     pub supports_multimodal: bool,
     identity: ModelIdentity,
+    reads_kv_hint_json: bool,
     server: pb::ServerInfo,
     data_parallel_range: Range<u32>,
 }
@@ -89,6 +90,11 @@ impl DiscoveredModel {
             served_name,
             supports_multimodal: model.supports_multimodal,
             identity,
+            // vLLM 0.34 and 0.35 also report proto 0.7.0 but lack payload_json.
+            reads_kv_hint_json: server
+                .engine_version
+                .parse::<Version>()
+                .is_ok_and(|version| version.only_release() >= Version::new([0, 36])),
             server,
             data_parallel_range,
         })
@@ -144,6 +150,10 @@ impl DiscoveredModel {
             .engine_version
             .parse::<Version>()
             .is_ok_and(|version| version.only_release() >= Version::new([0, 33]))
+    }
+
+    pub(crate) fn reads_kv_hint_json(&self) -> bool {
+        self.reads_kv_hint_json
     }
 
     pub(crate) fn rl_capabilities(&self) -> Option<&pb::RlCapabilities> {
@@ -484,6 +494,19 @@ mod tests {
                 compatible,
                 "{version}"
             );
+        }
+    }
+
+    #[test]
+    fn kv_hint_json_starts_at_vllm_0_36() {
+        // `server_info()` reports vllm-proto 0.7.0, as vLLM 0.35.0 does.
+        for (engine_version, expected) in
+            [("0.35.0", false), ("0.36.0rc0", true), ("test-vllm", false)]
+        {
+            let mut server = server_info();
+            server.engine_version = engine_version.to_string();
+            let model = DiscoveredModel::from_proto(model_info(), server).unwrap();
+            assert_eq!(model.reads_kv_hint_json(), expected, "{engine_version}");
         }
     }
 

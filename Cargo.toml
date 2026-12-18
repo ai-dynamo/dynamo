@@ -16,6 +16,9 @@ members = [
     "lib/global/pool-relay",
     "lib/lora",
     "lib/rl",
+    "lib/pipeline",
+    "lib/transports",
+    "lib/planes",
     "lib/runtime",
     "lib/tokens",
     "lib/truthy",
@@ -107,6 +110,9 @@ dynamo-generate-format-catalog = { path = "lib/frontend/generate-format-catalog"
 aisim-core = { version = "=0.15.0-dev.202612010000000115" }
 
 # Local crates
+dynamo-pipeline = { path = "lib/pipeline", version = "1.9.0" }
+dynamo-transports = { path = "lib/transports", version = "1.9.0" }
+dynamo-planes = { path = "lib/planes", version = "1.9.0" }
 dynamo-runtime = { path = "lib/runtime", version = "1.9.0" }
 dynamo-global-discovery-client = { path = "lib/global/discovery-client", version = "1.9.0" }
 dynamo-llm = { path = "lib/frontend/llm", version = "1.9.0", default-features = false }
@@ -118,8 +124,8 @@ dynamo-lpx = { path = "lib/backends/lpx", version = "1.9.0" }
 dynamo-triton = { path = "lib/backends/triton", version = "1.9.0" }
 dynamo-robot-policy = { path = "lib/backends/robot-policy", version = "1.9.0" }
 dynamo-rl = { path = "lib/rl", version = "1.9.0" }
-dynamo-tokenizers = { version = "=4.5.1" }
-dynamo-renderer = { version = "=11.5.0" }
+dynamo-tokenizers = { version = "=5.0.0" }
+dynamo-renderer = { version = "=12.0.0" }
 dynamo-tokens = { path = "lib/tokens", version = "1.9.0" }
 dynamo-truthy = { path = "lib/truthy", version = "1.9.0" }
 dynamo-env-names = { path = "lib/env-names", version = "1.9.0" }
@@ -290,7 +296,7 @@ prost-v14 = { package = "prost", version = "0.14.3" }
 prost-types-v14 = { package = "prost-types", version = "0.14.3" }
 tonic-v14 = { package = "tonic", version = "0.14.6" }
 tonic-health-v14 = { package = "tonic-health", version = "0.14.6" }
-vllm-proto = { version = "=0.6.0" }
+vllm-proto = { version = "=0.7.0" }
 sglang-api-types = { version = "=0.2.0" }
 openengine = { version = "=0.2.2" }
 kube = { version = "2.0.1", default-features = false, features = ["client", "rustls-tls", "aws-lc-rs", "runtime"] }
@@ -322,4 +328,4 @@ debug = true
 strip = false
 
 [patch.crates-io]
-sglang-api-types = { git = "https://github.com/weireweire/sglang.git", rev = "989dabddbd85a90e07abca887937af51a47c5791" }
+sglang-api-types = { git = "https://github.com/weireweire/sglang.git", rev = "776c013b423b8ab533c01cf9186fb43838b4454f" }

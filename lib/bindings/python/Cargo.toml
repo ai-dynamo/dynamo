@@ -188,4 +188,4 @@ debug = true
 strip = false
 
 [patch.crates-io]
-sglang-api-types = { git = "https://github.com/weireweire/sglang.git", rev = "989dabddbd85a90e07abca887937af51a47c5791" }
+sglang-api-types = { git = "https://github.com/weireweire/sglang.git", rev = "776c013b423b8ab533c01cf9186fb43838b4454f" }
