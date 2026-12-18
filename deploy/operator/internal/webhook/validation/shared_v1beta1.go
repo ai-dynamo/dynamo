@@ -392,7 +392,7 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 
 	allErrs = append(allErrs, dynamo.ValidateComponentSidecarConfiguration(spec, fldPath)...)
 
-	allErrs = append(allErrs, v.validateSharedExperimentalSpec(spec, fldPath, options.sourcePath, options.grovePathway)...)
+	allErrs = append(allErrs, v.validateSharedExperimentalSpec(spec, fldPath, options.sourcePath, options.grovePathway, options.backendFramework)...)
 
 	// Validate the converted runtime contract once, regardless of the submitted version.
 	if !v.ratchetRuntimeVersion && !spec.IsLPX() {
@@ -484,11 +484,13 @@ func (v *sharedValidation) validateRetuneTraceStorageSpec(spec *nvidiacomv1beta1
 
 // validateSharedExperimentalSpec validates converted experimental children for every served version.
 // spec, fldPath, and sourcePath must not be nil; sourcePath selects diagnostics only.
+// explicitBackendFramework is the framework rendering resolves the component against and may be empty.
 func (v *sharedValidation) validateSharedExperimentalSpec(
 	spec *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
 	fldPath *field.Path,
 	sourcePath *field.Path,
 	grovePathway bool,
+	explicitBackendFramework string,
 ) field.ErrorList {
 	if spec.Experimental == nil {
 		return nil
@@ -514,6 +516,23 @@ func (v *sharedValidation) validateSharedExperimentalSpec(
 			experimentalPath.Child("failover"),
 			"cannot be combined with role PodTemplates because this layout requires operator-managed launch wiring",
 		))
+	}
+
+	// Cold-start intra-pod failover renders only for vLLM; resolve the engine as rendering does.
+	// Inter-pod GMS is skipped: validateFailoverSpec requires failover.mode to match gpuMemoryService.mode.
+	if dynamo.IsIntraPodFailoverEnabled(spec) && dynamo.GetCheckpoint(spec) == nil && !spec.IsInterPodGMSEnabled() {
+		backendFramework, err := dynamo.DetermineBackendFrameworkForComponent(spec, explicitBackendFramework)
+		if err != nil {
+			allErrs = append(allErrs, field.Forbidden(
+				failoverPath,
+				"Cold-start intra-pod failover requires a consistent vLLM backend",
+			))
+		} else if backendFramework != dynamo.BackendFrameworkVLLM {
+			allErrs = append(allErrs, field.Forbidden(
+				failoverPath,
+				fmt.Sprintf("Cold-start intra-pod failover supports only vLLM (detected: %s)", detectedBackendFramework(backendFramework)),
+			))
+		}
 	}
 
 	return append(allErrs, v.validateExperimentalSpec(
