@@ -7,6 +7,7 @@ package checkpoint
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -16,6 +17,10 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+// ErrSnapshotCompatibilityMismatch indicates that the referenced snapshot was
+// captured with a different restore target configuration.
+var ErrSnapshotCompatibilityMismatch = errors.New("snapshot compatibility mismatch")
 
 // ResolvedPodSnapshot carries the artifact identity and compatibility-sensitive
 // portion of a PodSnapshot observation from reconciliation to Pod admission.
@@ -156,7 +161,8 @@ func ResolvePodSnapshotForService(
 	compatibilityHash := annotations[consts.SnapshotCompatibilityHashAnnotation]
 	if compatibilityHash != expectedCompatibilityHash {
 		return nil, fmt.Errorf(
-			"referenced PodSnapshot %s/%s compatibility hash %q does not match expected hash %q; compare the target image, command and args, non-restored environment, init containers, mounted volumes (including PVC claim names), accelerator placement and claims, Pod security/runtime settings, backend, and GMS mode/device class",
+			"%w: referenced PodSnapshot %s/%s compatibility hash %q does not match expected hash %q. Compare the target image, command and args, non-restored environment, init containers, mounted volumes (including PVC claim names), accelerator placement and claims, Pod security/runtime settings, backend, and GMS mode/device class",
+			ErrSnapshotCompatibilityMismatch,
 			namespace,
 			snapshotName,
 			compatibilityHash,
