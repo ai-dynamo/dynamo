@@ -337,10 +337,13 @@ impl<
             .then_some(prepared.candidates)
     }
 
-    /// Advance the generation when the configuration changed since the actor
-    /// last looked, so rows prepared against an earlier one are rebuilt.
+    /// Advance the generation and rebuild the cached engine index when the configuration
+    /// changed since the actor last looked, so rows prepared against an earlier one are
+    /// rebuilt and engine membership stays current.
     pub(super) fn refresh_workers_generation(&mut self) {
-        if self.workers_with_configs.borrow_and_update().has_changed() {
+        let configs = self.workers_with_configs.borrow_and_update();
+        if configs.has_changed() {
+            self.engine_index.rebuild(&configs);
             self.workers_generation
                 .fetch_add(1, AtomicOrdering::Release);
         }
