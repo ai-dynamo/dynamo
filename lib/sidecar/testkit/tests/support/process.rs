@@ -61,7 +61,7 @@ impl Environment {
         let root = tempfile::tempdir().unwrap();
         let model = root.path().join("model");
         std::fs::create_dir(&model).unwrap();
-        std::fs::write(model.join("config.json"), r#"{"model_type":"llama","architectures":["LlamaForCausalLM"],"max_position_embeddings":4096,"vocab_size":256,"bos_token_id":1,"eos_token_id":2}"#).unwrap();
+        std::fs::write(model.join("config.json"), r#"{"model_type":"llama","architectures":["LlamaForCausalLM"],"max_position_embeddings":4096,"vocab_size":32000,"bos_token_id":1,"eos_token_id":2}"#).unwrap();
         std::fs::write(model.join("tokenizer.json"), r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"hello":1,"world":2},"unk_token":"[UNK]"}}"#).unwrap();
         std::fs::write(model.join("tokenizer_config.json"), r#"{"tokenizer_class":"PreTrainedTokenizerFast","model_max_length":4096,"bos_token":"hello","eos_token":"world","chat_template":"{{ messages[0]['content'] }}"}"#).unwrap();
         let namespace = format!(

@@ -156,12 +156,16 @@ impl Descriptor {
 }
 
 /// SGLang's `encoder_handoff` for the encoder result of a request.
-pub(crate) fn handoff(result: &Value) -> Result<Value, DynamoError> {
+pub(crate) fn handoff(result: &Value) -> Result<(Value, [bool; 3]), DynamoError> {
     let descriptor = Descriptor::parse(result)?;
-    Ok(serde_json::json!({
-        "encoder_url": descriptor.encoder_url,
-        "parts": descriptor.parts,
-    }))
+    let media = descriptor.counts().map(|count| count > 0);
+    Ok((
+        serde_json::json!({
+            "encoder_url": descriptor.encoder_url,
+            "parts": descriptor.parts,
+        }),
+        media,
+    ))
 }
 
 /// Count original source items as `[images, videos, audios]`. Each source
@@ -905,7 +909,7 @@ mod tests {
     fn sglang_gets_the_encoder_and_parts_without_the_request_id() {
         let parts = json!([{"modality": "video", "items": 1}, {"modality": "image", "items": 2}]);
         assert_eq!(
-            handoff(&descriptor("public", parts.clone())).unwrap(),
+            handoff(&descriptor("public", parts.clone())).unwrap().0,
             json!({"encoder_url": "http://e:30000", "parts": parts})
         );
         assert!(handoff(&json!({"encoder_url": "http://e:30000"})).is_err());
