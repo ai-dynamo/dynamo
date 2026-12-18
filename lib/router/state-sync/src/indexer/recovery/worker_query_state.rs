@@ -195,6 +195,23 @@ impl RankState {
         (events, self.recovery_inflight.then_some(last + 1))
     }
 
+    /// Drain the buffered events contiguous with the cursor after a failed recovery query.
+    ///
+    /// Returns them, and whether live events were seen past a missing ID. Those stay buffered
+    /// and the cursor stays before the gap, as after a failed snapshot, so the next live event
+    /// asks the worker again. Before the first admission every buffered event waits.
+    pub(super) fn drain_contiguous_after_failed_query(&mut self) -> (Vec<RouterEvent>, bool) {
+        let (events, has_gap) = match self.last_admitted_id() {
+            Some(last_admitted_id) => {
+                let (events, missing) = self.drain_contiguous_tail_after(last_admitted_id);
+                (events, missing.is_some())
+            }
+            None => (Vec::new(), !self.pending_live_events.is_empty()),
+        };
+        self.recovery_inflight = false;
+        (events, has_gap)
+    }
+
     /// Drain the buffered suffix after an advisory recovery response.
     ///
     /// Missing IDs do not block the suffix. Worker-query recovery uses this only
