@@ -497,11 +497,11 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
 
 # Compliance: harvest each crate's real LICENSE files from the cargo registry
 # source cache so the rust NOTICES generator can inline upstream license text
-# (the runtime image keeps only the compiled wheel). Keyed "<name>-<version>"
+# (the runtime image keeps only the compiled artifacts). Keyed "<name>-<version>"
 # to match generators/rust.py. Best-effort: unreadable/absent files are skipped
 # and the generator falls back to canonical SPDX text. cargo's registry lives
 # under CARGO_HOME and/or the cache-mounted /root/.cargo — scan both.
-RUN --mount=type=cache,target=/root/.cargo/registry,sharing=shared \
+{% macro harvest_rust_licenses() -%}
     for src in "${CARGO_HOME}/registry/src" /root/.cargo/registry/src; do \
         [ -d "$src" ] || continue; \
         find "$src" -mindepth 2 -maxdepth 2 -type d | while IFS= read -r crate; do \
@@ -514,6 +514,9 @@ RUN --mount=type=cache,target=/root/.cargo/registry,sharing=shared \
     done; \
     echo "rust license harvest: $(find /opt/dynamo/rust-licenses -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l) crates with license files"; \
     true
+{%- endmacro %}
+RUN --mount=type=cache,target=/root/.cargo/registry,sharing=shared \
+    {{ harvest_rust_licenses() }}
 
 # Compliance: bundle the human-readable third-party Rust NOTICES into the
 # maturin wheels themselves (PEP 639 <dist-info>/licenses/), using the harvested
@@ -595,3 +598,31 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
 # Runtime and helper templates COPY Dynamo wheels and build tools from here.
 # XPU and CPU NIXL is built separately in nixl_builder (nixl_source.Dockerfile).
 FROM runtime_wheel_builder AS wheel_builder
+
+{% if sidecar %}
+# Build the standalone executable in parallel with the Python wheels. Use the
+# root workspace's lockfile and release profile, as in lib/sidecar/Dockerfile.
+FROM wheel_builder_base AS sidecar_builder
+WORKDIR /opt/dynamo
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY .cargo/ .cargo/
+COPY lib/ lib/
+COPY examples/router/custom-policy-example/ examples/router/custom-policy-example/
+COPY deploy/inference-gateway/ext-proc/ deploy/inference-gateway/ext-proc/
+COPY deploy/inference-gateway/sidecar/ deploy/inference-gateway/sidecar/
+RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token \
+    --mount=type=secret,id=aws-role-arn,env=AWS_ROLE_ARN \
+    --mount=type=cache,id=dynamo-sidecar-cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=private \
+    --mount=type=cache,id=dynamo-sidecar-cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=private \
+    --mount=type=bind,source=container/compliance/cargo_sbom.py,target=/tmp/cargo_sbom.py \
+    export AWS_WEB_IDENTITY_TOKEN_FILE=/run/secrets/aws-token SCCACHE_S3_KEY_PREFIX=${SCCACHE_S3_KEY_PREFIX:-${TARGETARCH}} && \
+    if [ "$USE_SCCACHE" = "true" ]; then \
+        eval "$(/tmp/use-sccache.sh setup-env)"; \
+    fi && \
+    cargo build --locked --release -p {{ sidecar }} && \
+    install -Ds "${CARGO_TARGET_DIR}/release/{{ sidecar }}" /out/{{ sidecar }} && \
+    ${VIRTUAL_ENV}/bin/python /tmp/cargo_sbom.py --package {{ sidecar }} \
+        --target "$(rustc --print host-tuple)" --output /out/sidecar.cdx.json && \
+    rm -rf "${CARGO_TARGET_DIR}" && \
+    { {{ harvest_rust_licenses() }}; }
+{% endif %}
