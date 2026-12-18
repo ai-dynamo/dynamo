@@ -3590,6 +3590,7 @@ dependencies = [
  "http 1.4.1",
  "reqwest 0.12.28",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "tokio",
  "tokio-tungstenite",

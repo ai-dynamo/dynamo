@@ -8,7 +8,7 @@ use std::sync::Arc;
 use dynamo_backend_common::{ModelInput, error::invalid_argument, plugins::*};
 use futures::FutureExt;
 
-use crate::OpenAiEngine;
+use crate::{OpenAiEngine, Transport};
 
 pub const ENGINE_TYPE: &str = "openai";
 
@@ -18,9 +18,12 @@ pub fn register(registry: &mut EnginePluginRegistry) -> Result<(), EnginePluginR
 
 fn factory(parameters: &EngineParameters) -> Result<EngineFactory, EngineProviderError> {
     parameters.expect_none()?;
-    Ok(Arc::new(|target: EngineTarget| {
+    let transport =
+        Transport::new().map_err(|e| EngineProviderError::new(format!("OpenAI transport: {e}")))?;
+    Ok(Arc::new(move |target: EngineTarget| {
+        let transport = transport.clone();
         async move {
-            let engine = OpenAiEngine::new(&target.url)
+            let engine = OpenAiEngine::new(&target.url, transport)
                 .map_err(|e| invalid_argument(format!("OpenAI engine: {e}")))?;
             let config = WorkerConfig {
                 component: ENGINE_TYPE.into(),

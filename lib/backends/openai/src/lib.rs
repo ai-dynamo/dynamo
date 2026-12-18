@@ -3,7 +3,7 @@
 
 //! A direct-mode engine for one model served by an OpenAI-compatible server.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -24,6 +24,7 @@ use dynamo_runtime::{
 use futures::StreamExt;
 use reqwest::{Client, Response, Url};
 use serde::Deserialize;
+use tokio_tungstenite::Connector;
 use tokio_util::sync::CancellationToken;
 
 pub mod plugin;
@@ -31,6 +32,7 @@ mod session;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_INTERVAL: Duration = Duration::from_secs(10);
+const LOST_AFTER_FAILED_PROBES: u32 = 3;
 
 /// Canonical API root, including the trailing slash for relative URL joins.
 pub fn normalize_url(url: &str) -> anyhow::Result<Url> {
@@ -50,11 +52,10 @@ pub fn normalize_url(url: &str) -> anyhow::Result<Url> {
 }
 
 /// Each replica has its own model probe and session lifetime.
-pub struct OpenAiEngine {
+struct OpenAiEngine {
     base: Url,
-    connector: tokio_tungstenite::Connector,
+    transport: Transport,
     closed: CancellationToken,
-    client: Client,
     model: OnceLock<String>,
 }
 
@@ -84,28 +85,55 @@ impl Models {
     }
 }
 
-impl OpenAiEngine {
-    pub fn new(url: &str) -> anyhow::Result<Self> {
-        let base = normalize_url(url)?;
+/// Probes and WebSockets dial the same server directly and trust the same roots.
+#[derive(Clone)]
+struct Transport {
+    client: Client,
+    connector: Connector,
+}
+
+impl Transport {
+    fn new() -> anyhow::Result<Self> {
+        let mut roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        // Both ring and aws-lc are linked. Select the provider locally.
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
         let client = Client::builder()
+            .no_proxy()
+            .use_preconfigured_tls(tls.clone())
             .connect_timeout(PROBE_TIMEOUT)
             .read_timeout(Duration::from_secs(300))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()?;
         Ok(Self {
-            closed: CancellationToken::new(),
-            connector: session::connector(&base)?,
-            base,
             client,
+            connector: Connector::Rustls(Arc::new(tls)),
+        })
+    }
+}
+
+impl OpenAiEngine {
+    fn new(url: &str, transport: Transport) -> anyhow::Result<Self> {
+        Ok(Self {
+            closed: CancellationToken::new(),
+            base: normalize_url(url)?,
+            transport,
             model: OnceLock::new(),
         })
     }
 
-    async fn probe(&self) -> Result<String, DynamoError> {
+    async fn probe(&self) -> Result<Models, DynamoError> {
         let mut url = self.base.clone();
         url.set_path("/v1/models");
         let response = self
+            .transport
             .client
             .get(url)
             .timeout(PROBE_TIMEOUT)
@@ -118,8 +146,7 @@ impl OpenAiEngine {
                 response.status()
             )));
         }
-        let models = response.json::<Models>().await.map_err(transport_error)?;
-        models.single_id(self.model.get().map(String::as_str))
+        response.json::<Models>().await.map_err(transport_error)
     }
 
     async fn open(
@@ -150,7 +177,8 @@ impl OpenAiEngine {
             {
                 return Err(invalid_argument("unsupported OpenAI WebSocket endpoint"));
             }
-            return session::connect(url, self.connector.clone(), &head.headers, input).await;
+            return session::connect(url, self.transport.connector.clone(), &head.headers, input)
+                .await;
         }
         if head.method != "POST"
             || !matches!(
@@ -163,7 +191,7 @@ impl OpenAiEngine {
         {
             return Err(invalid_argument("unsupported OpenAI HTTP endpoint"));
         }
-        let mut request = self.client.post(url);
+        let mut request = self.transport.client.post(url);
         for (name, value) in &head.headers {
             if ["content-type", "accept", "openai-beta", "x-request-id"]
                 .iter()
@@ -178,6 +206,32 @@ impl OpenAiEngine {
         }));
         let response = request.body(body).send().await.map_err(transport_error)?;
         Ok(http_response(response))
+    }
+}
+
+// Withdrawal ends every live session. Tolerate transient probe errors, but
+// withdraw immediately if the server advertises a different model.
+async fn wait_for_loss<F>(registered: Option<&str>, mut probe: impl FnMut() -> F) -> DynamoError
+where
+    F: Future<Output = Result<Models, DynamoError>>,
+{
+    let mut failures = 0;
+    loop {
+        tokio::time::sleep(PROBE_INTERVAL).await;
+        match probe().await {
+            Ok(models) => {
+                if let Err(error) = models.single_id(registered) {
+                    return error;
+                }
+                failures = 0;
+            }
+            Err(error) => {
+                failures += 1;
+                if failures == LOST_AFTER_FAILED_PROBES {
+                    return error;
+                }
+            }
+        }
     }
 }
 
@@ -231,7 +285,10 @@ impl FrameEngine for OpenAiEngine {
     }
 
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
-        let id = self.probe().await?;
+        let id = self
+            .probe()
+            .await?
+            .single_id(self.model.get().map(String::as_str))?;
         let model = self.model.get_or_init(|| id).clone();
         Ok(EngineConfig {
             model,
@@ -240,12 +297,7 @@ impl FrameEngine for OpenAiEngine {
     }
 
     async fn engine_lost(&self) -> DynamoError {
-        loop {
-            tokio::time::sleep(PROBE_INTERVAL).await;
-            if let Err(error) = self.probe().await {
-                return error;
-            }
-        }
+        wait_for_loss(self.model.get().map(String::as_str), || self.probe()).await
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {
@@ -324,11 +376,39 @@ mod tests {
         }
     }
 
+    fn models(ids: &[&str]) -> Models {
+        Models {
+            data: ids.iter().map(|id| Model { id: (*id).into() }).collect(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_resets_the_probe_failure_count() {
+        let mut serving = [false, false, true].into_iter();
+        let start = tokio::time::Instant::now();
+        wait_for_loss(Some("speech"), || {
+            std::future::ready(if serving.next() == Some(true) {
+                Ok(models(&["speech"]))
+            } else {
+                Err(cannot_connect("unavailable"))
+            })
+        })
+        .await;
+        assert_eq!(
+            start.elapsed(),
+            PROBE_INTERVAL * (3 + LOST_AFTER_FAILED_PROBES)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_model_change_withdraws_the_replica_immediately() {
+        let start = tokio::time::Instant::now();
+        wait_for_loss(Some("speech"), || async { Ok(models(&["other"])) }).await;
+        assert_eq!(start.elapsed(), PROBE_INTERVAL);
+    }
+
     #[test]
     fn probes_require_one_stable_model_id() {
-        let models = |ids: &[&str]| Models {
-            data: ids.iter().map(|id| Model { id: (*id).into() }).collect(),
-        };
         assert_eq!(models(&["a"]).single_id(None).unwrap(), "a");
         assert_eq!(models(&["a"]).single_id(Some("a")).unwrap(), "a");
         assert!(models(&["b"]).single_id(Some("a")).is_err());
