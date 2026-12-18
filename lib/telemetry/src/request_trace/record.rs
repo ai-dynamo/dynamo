@@ -78,7 +78,7 @@ pub(crate) fn emit_request_end(
         request_id,
         x_request_id,
         model: Some(model),
-        input_tokens: tracker.isl_tokens().map(|v| v as u64),
+        input_tokens: tracker.input_tokens().map(|v| v as u64),
         output_tokens: Some(tracker.osl_tokens()),
         cached_tokens: tracker.cached_tokens().map(|v| v as u64),
         request_received_ms: Some(timing.request_received_ms),
@@ -234,6 +234,7 @@ mod tests {
         let mut rx = BUS.subscribe();
         let tracker = RequestTracker::new();
         tracker.record_isl(8, Some(4));
+        tracker.record_worker_prompt_tokens(1786);
         tracker.record_kv_hit(2.0, 4);
         tracker.record_osl(7);
         tracker.record_finish();
@@ -264,7 +265,8 @@ mod tests {
         assert_eq!(request.request_id, "req-1");
         assert_eq!(request.x_request_id.as_deref(), Some("client-1"));
         assert_eq!(request.model.as_deref(), Some("test-model"));
-        assert_eq!(request.input_tokens, Some(8));
+        assert_eq!(request.input_tokens, Some(1786));
+        assert_eq!(tracker.isl_tokens(), Some(8));
         assert_eq!(request.output_tokens, Some(7));
         assert_eq!(request.cached_tokens, Some(4));
         assert_eq!(request.kv_hit_rate, Some(0.5));

@@ -21,6 +21,7 @@ from dynamo.common.utils.install_media_decoders import VALIDATED_SPECS
 from dynamo.common.http.media_reference import DYN_MM_MAX_FILE_SIZE_MB  # isort: skip
 
 try:
+    import vllm.envs as vllm_envs
     from vllm.multimodal.video_decoders import VideoSourceMetadata, VideoTargetMetadata
 except ImportError:  # the vllm-marked tests that use these need vLLM
     VideoSourceMetadata = VideoTargetMetadata = None
@@ -368,6 +369,10 @@ async def test_decode_video_bytes_falls_back_on_nvdec_failure(monkeypatch):
 def test_vllm_video_io_uses_model_sampler(
     monkeypatch, env_num_frames, video_backend, expected_loader, expected_num_frames
 ):
+    getattr_env = vllm_envs.__getattr__
+    monkeypatch.setattr(
+        vllm_envs, "__getattr__", getattr(getattr_env, "__wrapped__", getattr_env)
+    )
     monkeypatch.delenv("VLLM_VIDEO_LOADER_BACKEND", raising=False)
     if env_num_frames is None:
         monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)

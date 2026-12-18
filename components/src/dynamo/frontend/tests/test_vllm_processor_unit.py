@@ -8070,11 +8070,15 @@ async def test_kimi_k3_sparse_result_native_renderer(
 
 
 @pytest.mark.multimodal
+@pytest.mark.parametrize("env_num_frames", [None, "4"])
 @pytest.mark.parametrize("video_kwargs", [{"num_frames": 4}, {"fps": 1}, {"fps": -1}])
 def test_chat_render_preserves_explicit_video_sampling(
-    tokenizer, monkeypatch, video_kwargs
+    tokenizer, monkeypatch, video_kwargs, env_num_frames
 ):
-    monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    if env_num_frames is None:
+        monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    else:
+        monkeypatch.setenv("DYN_MM_VIDEO_NUM_FRAMES", env_num_frames)
     _, _, _, _, params = _prepare_request(
         {**TOOL_REQUEST, "media_io_kwargs": {"video": video_kwargs}},
         tokenizer=tokenizer,

@@ -26,6 +26,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
+from vllm.multimodal.media.video import VideoMediaIO
 from vllm.reasoning import ReasoningParser
 from vllm.reasoning.glm47_moe_reasoning_parser import Glm47MoeParserReasoningAdapter
 from vllm.renderers import ChatParams
@@ -1049,7 +1050,9 @@ def _prepare_request(
     video_kwargs = media_io_kwargs.get("video", {})
     fixed_frames = configured_video_num_frames()
     if fixed_frames is not None:
-        video_kwargs = {"num_frames": fixed_frames, **video_kwargs}
+        video_kwargs = VideoMediaIO.merge_kwargs(
+            {"num_frames": fixed_frames}, video_kwargs
+        )
     if fixed_frames is not None or has_explicit_video_sampling(video_kwargs):
         video_kwargs = {"video_backend": "opencv", **video_kwargs}
     if video_kwargs:
