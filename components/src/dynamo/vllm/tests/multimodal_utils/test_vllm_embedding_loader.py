@@ -3,6 +3,7 @@
 
 """Unit tests for load_multimodal_embeddings in prefill_worker_utils."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -14,8 +15,13 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
     CachedEmbedding,
     MultimodalEmbeddingCacheManager,
 )
+from dynamo.common.multimodal.embedding_transfer import TransferRequest
 from dynamo.vllm.multimodal_utils import prefill_worker_utils as mod
-from dynamo.vllm.multimodal_utils.protocol import MultiModalGroup, MultiModalInput
+from dynamo.vllm.multimodal_utils.protocol import (
+    MultiModalGroup,
+    MultiModalInput,
+    vLLMMultimodalRequest,
+)
 
 pytestmark = [
     pytest.mark.unit,
@@ -388,3 +394,65 @@ class TestMultimodalEmbeddingLoader:
         assert call_args[0][1] == [url_miss]
         expected = torch.cat((cached_tensor, miss_tensor))
         assert torch.equal(mm_data["image"], expected)
+
+    @pytest.mark.asyncio
+    async def test_fetch_from_encode_workers_releases_successful_sibling_receives_on_partial_failure(
+        self,
+    ):
+        class _SingleResponseStream:
+            def __init__(self, payload: bytes):
+                self._payload = payload
+
+            def __aiter__(self):
+                async def _gen():
+                    yield SimpleNamespace(data=lambda: self._payload)
+
+                return _gen()
+
+        def _make_encode_payload(tag: str) -> bytes:
+            req = vLLMMultimodalRequest(
+                engine_prompt=mod.PatchedTokensPrompt(prompt_token_ids=[]),
+                sampling_params=mod.VllmSamplingParams(),
+                request_id=f"req-{tag}",
+                multimodal_inputs=[
+                    MultiModalGroup(
+                        multimodal_input=MultiModalInput(image_url=f"http://{tag}.png"),
+                        serialized_request=TransferRequest(
+                            embeddings_shape=[1, 2, 4],
+                            embedding_dtype_str="float16",
+                            serialized_request=tag,
+                        ),
+                    )
+                ],
+            )
+            return req.model_dump_json().encode("utf-8")
+
+        encode_client = Mock()
+        encode_client.instance_ids.return_value = ["enc-0", "enc-1"]
+        encode_client.round_robin = AsyncMock(
+            side_effect=[
+                _SingleResponseStream(_make_encode_payload("img-fail")),
+                _SingleResponseStream(_make_encode_payload("img-ok")),
+            ]
+        )
+
+        async def _receive(serialized_request: TransferRequest):
+            if serialized_request.serialized_request == "img-fail":
+                raise TimeoutError("simulated NIXL write receive timeout")
+            await asyncio.sleep(0.01)
+            return (42, torch.ones((1, 2, 4), dtype=DTYPE))
+
+        receiver = SimpleNamespace(
+            receive_embeddings=_receive,
+            release_tensor=Mock(),
+        )
+
+        with pytest.raises(TimeoutError, match="simulated NIXL write receive timeout"):
+            await mod._fetch_from_encode_workers(
+                encode_client,
+                ["http://a.png", "http://b.png"],
+                "req-partial",
+                receiver,
+            )
+
+        receiver.release_tensor.assert_called_once_with(42)

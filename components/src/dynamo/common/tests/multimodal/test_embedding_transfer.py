@@ -541,10 +541,12 @@ class _FakeNixlAgent:
         self.fail_release_counts = fail_release_counts or {}
         self.fail_deregister_counts = fail_deregister_counts or {}
         self.fail_get_xfer_descs = False
+        self.get_xfer_descs_error: Exception | None = None
         self.next_reg_id = 1
         self.next_handle_id = 1
         self.init_calls = 0
         self.transfer_calls = 0
+        self.deregister_calls: dict[str, int] = {}
         self.registered = []
         self.deregistered = []
         self.released_handles = []
@@ -563,6 +565,7 @@ class _FakeNixlAgent:
         return reg_desc
 
     def deregister_memory(self, reg_desc):
+        self.deregister_calls[reg_desc] = self.deregister_calls.get(reg_desc, 0) + 1
         remaining = self.fail_deregister_counts.get(reg_desc, 0)
         if remaining > 0:
             self.fail_deregister_counts[reg_desc] = remaining - 1
@@ -570,6 +573,8 @@ class _FakeNixlAgent:
         self.deregistered.append(reg_desc)
 
     def get_xfer_descs(self, arg, mem_type=None):
+        if self.get_xfer_descs_error is not None:
+            raise self.get_xfer_descs_error
         if self.fail_get_xfer_descs:
             raise RuntimeError("mock get_xfer_descs failure")
         return ("desc", arg, mem_type)
@@ -617,7 +622,7 @@ def _encode_handshake(tensor_id: int, byte_size: int, write_done_id: int) -> byt
     return msgspec.msgpack.encode(
         (
             tensor_id,
-            (0x1000 + tensor_id * 0x100, byte_size, -1, "DRAM"),
+            (0x1000 + tensor_id * 0x100, byte_size, 0, "cpu"),
             write_done_id,
             b"receiver-metadata",
         )
@@ -804,6 +809,108 @@ class TestNixlWriteSenderHandleAndRegistrationCleanup:
             assert agent.deregistered == ["reg-1"]
             assert sender.registered_descs == {}
             assert sender.transfer_tracker == {}
+        finally:
+            sender._state_update_task.cancel()
+            await asyncio.gather(sender._state_update_task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.gpu_0
+    async def test_send_embeddings_rollback_deregister_failure_preserves_original_error_and_retries(
+        self, monkeypatch
+    ):
+        agent = _FakeNixlAgent(fail_deregister_counts={"reg-1": 1})
+        sender = self._create_sender(monkeypatch, agent)
+        sender._cleanup_retry_initial_backoff = 0.02
+        try:
+            tensor = torch.ones((2, 4), dtype=torch.float32)
+            agent.get_xfer_descs_error = ValueError("mock descriptor error")
+            with pytest.raises(ValueError, match="mock descriptor error"):
+                await sender.send_embeddings(tensor, stage_embeddings=True)
+
+            # Entry must already be removed from reusable lookup so no 0-count leak persists.
+            assert sender.registered_descs == {}
+            assert agent.deregistered == []
+
+            # A subsequent tensor registers cleanly while failed reg-1 is retried asynchronously.
+            agent.get_xfer_descs_error = None
+            tensor_next = torch.full((2, 4), 2.0, dtype=torch.float32)
+            req_next, fut_next = await sender.send_embeddings(
+                tensor_next, stage_embeddings=True
+            )
+            agent.pending_notifs = {
+                "receiver-1": [
+                    _encode_handshake(
+                        _decode_tensor_id(req_next), tensor_next.nbytes, 1
+                    )
+                ]
+            }
+            await asyncio.wait_for(fut_next, timeout=2.0)
+
+            deadline = time.perf_counter() + 1.0
+            while "reg-1" not in agent.deregistered and time.perf_counter() < deadline:
+                await asyncio.sleep(0.01)
+
+            assert set(agent.deregistered) == {"reg-1", "reg-2"}
+            assert sender._pending_deregistrations == {}
+            assert sender.registered_descs == {}
+        finally:
+            sender._state_update_task.cancel()
+            await asyncio.gather(sender._state_update_task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.gpu_0
+    async def test_failed_cleanup_backs_off_and_rate_limits_warnings(
+        self, monkeypatch, caplog
+    ):
+        agent = _FakeNixlAgent(
+            terminal_state="DONE",
+            fail_deregister_counts={"reg-1": 100},
+        )
+        sender = self._create_sender(monkeypatch, agent)
+        sender._cleanup_retry_initial_backoff = 0.05
+        sender._cleanup_retry_max_backoff = 0.2
+        sender._cleanup_warn_interval = 10.0
+        try:
+            with caplog.at_level(
+                logging.WARNING, logger="dynamo.common.multimodal.embedding_transfer"
+            ):
+                tensor_0 = torch.ones((2, 4), dtype=torch.float32)
+                req_0, _ = await sender.send_embeddings(tensor_0, stage_embeddings=True)
+                agent.pending_notifs = {
+                    "receiver-1": [
+                        _encode_handshake(_decode_tensor_id(req_0), tensor_0.nbytes, 1)
+                    ]
+                }
+                await asyncio.sleep(0.15)
+
+                # Healthy writes must still finish quickly while failing reg-1 backs off.
+                tensor_1 = torch.full((2, 4), 2.0, dtype=torch.float32)
+                req_1, fut_1 = await sender.send_embeddings(
+                    tensor_1, stage_embeddings=True
+                )
+                agent.pending_notifs = {
+                    "receiver-1": [
+                        _encode_handshake(_decode_tensor_id(req_1), tensor_1.nbytes, 2)
+                    ]
+                }
+                await asyncio.wait_for(fut_1, timeout=1.0)
+
+            assert agent.deregister_calls["reg-1"] <= 4
+            dereg_warnings = [
+                rec
+                for rec in caplog.records
+                if "Failed to deregister NIXL memory" in rec.message
+            ]
+            assert len(dereg_warnings) == 1
+            assert set(agent.released_handles) == {"handle-1", "handle-2"}
+            assert agent.deregistered == ["reg-2"]
+
+            # Allow reg-1 cleanup to succeed on the next retry.
+            agent.fail_deregister_counts["reg-1"] = 0
+            deadline = time.perf_counter() + 1.0
+            while "reg-1" not in agent.deregistered and time.perf_counter() < deadline:
+                await asyncio.sleep(0.01)
+            assert set(agent.deregistered) == {"reg-1", "reg-2"}
         finally:
             sender._state_update_task.cancel()
             await asyncio.gather(sender._state_update_task, return_exceptions=True)

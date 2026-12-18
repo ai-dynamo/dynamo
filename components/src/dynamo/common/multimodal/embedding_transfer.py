@@ -437,6 +437,11 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
         self.registered_descs = {}
 
         self.id_counter = MonolithicCounter()
+        self._pending_deregistrations: dict[int, list[Any]] = {}
+        self._pending_dereg_counter = MonolithicCounter()
+        self._cleanup_retry_initial_backoff = 0.05
+        self._cleanup_retry_max_backoff = 5.0
+        self._cleanup_warn_interval = 10.0
 
         # Background transfer task..
         # Create a queue hinting whether the sender is expecting future transfer
@@ -452,7 +457,8 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
     async def _state_update(self):
         """Long-running async task that processes transfer requests."""
         inflight_transfers = {}
-        pending_completions: set[int] = set()
+        failed_release_retries: dict[int, list[float]] = {}
+        pending_completions: dict[int, list[float]] = {}
         scheduled_transfer_task = None
         while True:
             try:
@@ -479,7 +485,12 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
                             # Can't proceed with the transfer without receiver metadata,
                             # mark the transfer as completed to unblock the sender.
                             if not self._complete_transfer(tensor_id):
-                                pending_completions.add(tensor_id)
+                                now_fail = time.perf_counter()
+                                pending_completions[tensor_id] = [
+                                    now_fail + self._cleanup_retry_initial_backoff,
+                                    self._cleanup_retry_initial_backoff,
+                                    now_fail,
+                                ]
                             continue
                         self.remote_agents[
                             remote_agent_id
@@ -521,12 +532,21 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
                             ]
                             continue
                         if not self._complete_transfer(tensor_id):
-                            pending_completions.add(tensor_id)
+                            now_fail = time.perf_counter()
+                            pending_completions[tensor_id] = [
+                                now_fail + self._cleanup_retry_initial_backoff,
+                                self._cleanup_retry_initial_backoff,
+                                now_fail,
+                            ]
                             continue
                         try:
                             scheduled_transfer_task = self.transfer_queue.get_nowait()
                         except asyncio.QueueEmpty:
-                            if not inflight_transfers and not pending_completions:
+                            if (
+                                not inflight_transfers
+                                and not pending_completions
+                                and not self._pending_deregistrations
+                            ):
                                 scheduled_transfer_task = None
                         continue
 
@@ -543,34 +563,68 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
                     xfer_handle,
                     start_time,
                 ) in list(inflight_transfers.items()):
-                    state = self.nixl_agent.check_xfer_state(xfer_handle)
-                    if state == "ERR":
-                        logger.error(f"Transfer failed for tensor_id {tensor_id}")
-                    elif state == "DONE":
-                        logger.debug(
-                            f"Send completed for tensor_id {tensor_id}, total wait time: {now_time - start_time:.2f} seconds"
-                        )
+                    release_retry = failed_release_retries.get(tensor_id)
+                    if release_retry is not None:
+                        if now_time < release_retry[0]:
+                            continue
                     else:
-                        # still in-flight, check again later
-                        if now_time - start_time > self.transfer_timeout:
-                            logger.warning(
-                                f"Transfer for tensor_id {tensor_id} has been in-flight for more than {self.transfer_timeout} seconds, reseting its timer"
+                        state = self.nixl_agent.check_xfer_state(xfer_handle)
+                        if state == "ERR":
+                            logger.error(f"Transfer failed for tensor_id {tensor_id}")
+                        elif state == "DONE":
+                            logger.debug(
+                                f"Send completed for tensor_id {tensor_id}, total wait time: {now_time - start_time:.2f} seconds"
                             )
-                            inflight_transfers[tensor_id][1] = now_time
-                        continue
+                        else:
+                            # still in-flight, check again later
+                            if now_time - start_time > self.transfer_timeout:
+                                logger.warning(
+                                    f"Transfer for tensor_id {tensor_id} has been in-flight for more than {self.transfer_timeout} seconds, reseting its timer"
+                                )
+                                inflight_transfers[tensor_id][1] = now_time
+                            continue
                     # NOTE future is set with result None in "ERR" and "DONE", so the sender will not
                     # be able to distinguish failure with success, we can consider
                     # adding more explicit failure signal in the future if needed.
-                    if not self._release_xfer_handle(xfer_handle):
+                    should_warn = (
+                        release_retry is None
+                        or (now_time - release_retry[2]) >= self._cleanup_warn_interval
+                    )
+                    if not self._release_xfer_handle(
+                        xfer_handle, log_warning=should_warn
+                    ):
+                        if release_retry is None:
+                            failed_release_retries[tensor_id] = [
+                                now_time + self._cleanup_retry_initial_backoff,
+                                self._cleanup_retry_initial_backoff,
+                                now_time,
+                            ]
+                        else:
+                            next_backoff = min(
+                                release_retry[1] * 2, self._cleanup_retry_max_backoff
+                            )
+                            release_retry[0] = now_time + next_backoff
+                            release_retry[1] = next_backoff
+                            if should_warn:
+                                release_retry[2] = now_time
                         continue
+                    failed_release_retries.pop(tensor_id, None)
                     inflight_transfers.pop(tensor_id)
                     if not self._complete_transfer(tensor_id):
-                        pending_completions.add(tensor_id)
+                        pending_completions[tensor_id] = [
+                            now_time + self._cleanup_retry_initial_backoff,
+                            self._cleanup_retry_initial_backoff,
+                            now_time,
+                        ]
                         continue
                     try:
                         scheduled_transfer_task = self.transfer_queue.get_nowait()
                     except asyncio.QueueEmpty:
-                        if inflight_transfers or pending_completions:
+                        if (
+                            inflight_transfers
+                            or pending_completions
+                            or self._pending_deregistrations
+                        ):
                             logger.error(
                                 f"Unexpected no scheduled transfer request, while there are still {len(inflight_transfers)} inflight transfers"
                             )
@@ -580,16 +634,45 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
                         scheduled_transfer_task = None
                         break
 
-                for tensor_id in list(pending_completions):
-                    if not self._complete_transfer(tensor_id):
+                for tensor_id, retry_state in list(pending_completions.items()):
+                    if now_time < retry_state[0]:
                         continue
-                    pending_completions.remove(tensor_id)
+                    should_warn = (
+                        now_time - retry_state[2]
+                    ) >= self._cleanup_warn_interval
+                    if not self._complete_transfer(tensor_id, log_warning=should_warn):
+                        next_backoff = min(
+                            retry_state[1] * 2, self._cleanup_retry_max_backoff
+                        )
+                        retry_state[0] = now_time + next_backoff
+                        retry_state[1] = next_backoff
+                        if should_warn:
+                            retry_state[2] = now_time
+                        continue
+                    pending_completions.pop(tensor_id, None)
                     try:
                         scheduled_transfer_task = self.transfer_queue.get_nowait()
                     except asyncio.QueueEmpty:
-                        if not inflight_transfers and not pending_completions:
+                        if (
+                            not inflight_transfers
+                            and not pending_completions
+                            and not self._pending_deregistrations
+                        ):
                             scheduled_transfer_task = None
                             break
+
+                completed_dereg_count = self._process_pending_deregistrations(now_time)
+                for _ in range(completed_dereg_count):
+                    try:
+                        scheduled_transfer_task = self.transfer_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        if (
+                            not inflight_transfers
+                            and not pending_completions
+                            and not self._pending_deregistrations
+                        ):
+                            scheduled_transfer_task = None
+                        break
 
                 # short pause to yield control and allow cancellation
                 await asyncio.sleep(0.001)
@@ -629,15 +712,54 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
                 )
         return write_requests
 
-    def _release_xfer_handle(self, xfer_handle: Any) -> bool:
+    def _release_xfer_handle(
+        self, xfer_handle: Any, *, log_warning: bool = True
+    ) -> bool:
         try:
             self.nixl_agent.release_xfer_handle(xfer_handle)
             return True
         except self._nixl_error_types as e:
-            logger.warning("Failed to release NIXL xfer handle: %s", e)
+            if log_warning:
+                logger.warning("Failed to release NIXL xfer handle: %s", e)
             return False
 
-    def _complete_transfer(self, tensor_id) -> bool:
+    def _enqueue_failed_deregistration(
+        self, reg_desc: Any, embeddings: torch.Tensor, now_time: float
+    ) -> None:
+        token = self._pending_dereg_counter.get_next_id()
+        self._pending_deregistrations[token] = [
+            reg_desc,
+            embeddings,
+            now_time + self._cleanup_retry_initial_backoff,
+            self._cleanup_retry_initial_backoff,
+            now_time,
+        ]
+        self.transfer_queue.put_nowait("task_indicator")
+
+    def _process_pending_deregistrations(self, now_time: float) -> int:
+        completed = 0
+        for token, entry in list(self._pending_deregistrations.items()):
+            reg_desc, _embeddings, next_retry_at, backoff_s, last_warn_at = entry
+            if now_time < next_retry_at:
+                continue
+            try:
+                self.nixl_agent.deregister_memory(reg_desc)
+            except self._nixl_error_types as e:
+                if (now_time - last_warn_at) >= self._cleanup_warn_interval:
+                    logger.warning(
+                        "Failed to deregister deferred NIXL memory: %s",
+                        e,
+                    )
+                    entry[4] = now_time
+                next_backoff = min(backoff_s * 2, self._cleanup_retry_max_backoff)
+                entry[2] = now_time + next_backoff
+                entry[3] = next_backoff
+            else:
+                self._pending_deregistrations.pop(token, None)
+                completed += 1
+        return completed
+
+    def _complete_transfer(self, tensor_id: Any, *, log_warning: bool = True) -> bool:
         transfer_info = self.transfer_tracker.get(tensor_id)
         if transfer_info is None:
             return True
@@ -650,11 +772,12 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
                 try:
                     self.nixl_agent.deregister_memory(reg_entry[0])
                 except self._nixl_error_types as e:
-                    logger.warning(
-                        "Failed to deregister NIXL memory for tensor_id %s: %s",
-                        tensor_id,
-                        e,
-                    )
+                    if log_warning:
+                        logger.warning(
+                            "Failed to deregister NIXL memory for tensor_id %s: %s",
+                            tensor_id,
+                            e,
+                        )
                     return False
                 del self.registered_descs[desc_key]
             else:
@@ -701,8 +824,17 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
         except Exception:
             self.registered_descs[desc_key][1] -= 1
             if self.registered_descs[desc_key][1] == 0:
-                self.nixl_agent.deregister_memory(self.registered_descs[desc_key][0])
-                del self.registered_descs[desc_key]
+                reg_desc = self.registered_descs.pop(desc_key)[0]
+                try:
+                    self.nixl_agent.deregister_memory(reg_desc)
+                except self._nixl_error_types as dereg_err:
+                    logger.warning(
+                        "Failed to deregister NIXL memory during rollback: %s",
+                        dereg_err,
+                    )
+                    self._enqueue_failed_deregistration(
+                        reg_desc, embeddings, time.perf_counter()
+                    )
             raise
 
         # use tracker to also extend lifecycle of transfer-related objects
