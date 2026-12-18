@@ -1890,6 +1890,7 @@ async def test_generator_forwards_chat_logprobs_count(
                     min_p=None,
                     cache_salt=None,
                     mm_processor_kwargs=None,
+                    response_format=None,
                 ),
                 tool_parser=None,
                 chat_template_kwargs={},
@@ -2012,6 +2013,7 @@ async def test_include_reasoning_false_keeps_response_parser_active(
                     top_logprobs=None,
                     cache_salt=None,
                     mm_processor_kwargs=None,
+                    response_format=None,
                     include_reasoning=False,
                     top_k=None,
                     min_p=None,
@@ -2162,15 +2164,17 @@ async def test_generator_sends_the_sampling_values_vllm_resolved(
     expected_min_p,
 ):
     class RequestForSampling(SimpleNamespace):
-        model_fields = frozenset({"temperature", "top_k", "min_p"})
+        model_fields = frozenset({"temperature", "top_k", "min_p", "watermarking"})
 
     request_for_sampling = RequestForSampling(
+        watermarking=False,
         max_completion_tokens=None,
         max_tokens=1,
         logprobs=None,
         top_logprobs=None,
         cache_salt=None,
         mm_processor_kwargs=None,
+        response_format=None,
         **{"temperature": None, "top_k": None, "min_p": None, **requested},
     )
     monkeypatch.setattr(
@@ -2195,6 +2199,7 @@ async def test_generator_sends_the_sampling_values_vllm_resolved(
     )
 
     def process_inputs(request_id, engine_inputs, sampling_params, supported_tasks):
+        assert sampling_params.watermarking is None
         # InputProcessor.process_inputs clones, which applies the greedy reset.
         return SimpleNamespace(
             sampling_params=sampling_params.clone(), mm_features=None
@@ -2227,12 +2232,17 @@ async def test_generator_sends_the_sampling_values_vllm_resolved(
     monkeypatch.setattr(processor, "_generate_and_stream", capture_generate_and_stream)
 
     async for _ in processor._generator_inner(
-        {"model": "test", "messages": [{"role": "user", "content": "Hello"}]}
+        {
+            "model": "test",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "watermarking": False,
+        }
     ):
         pass
 
     assert captured["sampling_options"]["top_k"] == expected_top_k
     assert captured["sampling_options"]["min_p"] == expected_min_p
+    assert captured["sampling_options"]["watermarking"] is False
     # The worker's own generation-config defaults do not carry these, so a value
     # the config sets reaches it only from here.
     assert captured["sampling_options"]["seed"] == generation_config.get("seed")
@@ -4507,9 +4517,13 @@ class TestControlMarkerStrip:
         reasoning_parser_class=None,
         response_reasoning_ended=None,
         chat_template_kwargs=None,
+        response_format=None,
     ):
         request = json.loads(json.dumps(TOOL_REQUEST))
         request.pop("tools", None)
+        request["tool_choice"] = "none"
+        if response_format is not None:
+            request["response_format"] = response_format
         request, _, _, _, _ = _prepare_request(
             request, tokenizer=tokenizer, tool_parser_class=None
         )
@@ -4538,6 +4552,23 @@ class TestControlMarkerStrip:
         )
         assert choice is not None
         return choice["delta"].get("content")
+
+    @staticmethod
+    def _chunked_content(post, chunks):
+        content = ""
+        for at, text in enumerate(chunks):
+            choice = post.process_output(
+                SimpleNamespace(
+                    index=0,
+                    text=text,
+                    token_ids=[],
+                    finish_reason="stop" if at == len(chunks) - 1 else None,
+                    logprobs=None,
+                )
+            )
+            if choice is not None:
+                content += choice["delta"].get("content") or ""
+        return content
 
     def test_reported_leak_is_removed(self, tokenizer):
         post = self._post(
@@ -4601,6 +4632,82 @@ class TestControlMarkerStrip:
         )
         assert post.reasoning_parser is None
         assert self._content(post, "<|im_end|>408<|im_end|>") == "408"
+
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            ['{"note":"<|im_end|>"}'],
+            ['{"a":"\\', '"<|im_end|>"}'],
+            ['{"note":"', '<|im_end|>"}'],
+        ],
+        ids=["one-chunk", "split-escape", "split-string"],
+    )
+    def test_structured_json_keeps_literal_markers(self, tokenizer, chunks):
+        """A marker inside the leading JSON document's strings is data (#19345)."""
+        post = self._post(
+            tokenizer,
+            reasoning_parser_class=_InactiveReasoningParser,
+            chat_template_kwargs={"enable_thinking": False},
+            response_format={"type": "json_object"},
+        )
+        assert self._chunked_content(post, chunks) == "".join(chunks)
+
+    @pytest.mark.parametrize(
+        "text, expected, response_format",
+        [
+            ('{"a":1}<|im_end|>', '{"a":1}', "json_object"),
+            ("<|im_end|>408", "408", "json_object"),
+            ('{"a":1 <|im_end|>', '{"a":1 ', "json_object"),
+            ('{"note":"<|im_end|>"}', '{"note":""}', "text"),
+        ],
+        ids=["after-document", "not-json", "unquoted-markup", "text-format"],
+    )
+    def test_structured_json_suffix_and_non_json_still_strip(
+        self, tokenizer, text, expected, response_format
+    ):
+        post = self._post(
+            tokenizer,
+            reasoning_parser_class=_InactiveReasoningParser,
+            chat_template_kwargs={"enable_thinking": False},
+            response_format={"type": response_format},
+        )
+        assert self._content(post, text) == expected
+
+    @pytest.mark.parametrize(
+        "tool_choice, expected",
+        [
+            ("auto", '{"note":"<|im_end|>"}'),
+            ("required", '{"note":""}'),
+            (
+                {"type": "function", "function": {"name": "get_weather"}},
+                '{"note":""}',
+            ),
+        ],
+        ids=["auto", "required", "named"],
+    )
+    def test_forced_tool_choice_with_retained_response_format_still_strips(
+        self, tokenizer, tool_choice, expected
+    ):
+        # Some tool parsers leave response_format set even for forced choices.
+        request, _, _, _, _ = _prepare_request(
+            {
+                **TOOL_REQUEST,
+                "tool_choice": tool_choice,
+                "response_format": {"type": "json_object"},
+            },
+            tokenizer=tokenizer,
+            tool_parser_class=None,
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=request,
+            sampling_params=SamplingParams(),
+            prompt_token_ids=[],
+            tool_parser=_PassthroughStreamingToolParser(tokenizer, tools=request.tools),
+            reasoning_parser_class=None,
+            chat_template_kwargs={},
+        )
+        assert self._content(post, '{"note":"<|im_end|>"}<|im_end|>') == expected
 
 
 class _Gemma4ChannelTokenizer:
@@ -6317,6 +6424,7 @@ class TestReasoningTokenAccounting:
             include_reasoning=include_reasoning,
             tool_choice="auto" if tools else "none",
             model_fields=frozenset(),
+            response_format=None,
         )
         return StreamingPostProcessor(
             tokenizer=tokenizer,
@@ -6406,7 +6514,10 @@ class TestReasoningTokenAccounting:
         reports.
         """
         request = SimpleNamespace(
-            include_reasoning=True, tool_choice="none", model_fields=frozenset()
+            include_reasoning=True,
+            tool_choice="none",
+            model_fields=frozenset(),
+            response_format=None,
         )
         post = StreamingPostProcessor(
             tokenizer=tokenizer,
@@ -6429,7 +6540,10 @@ class TestReasoningTokenAccounting:
         from vllm.reasoning import ReasoningParserManager
 
         request = SimpleNamespace(
-            include_reasoning=True, tool_choice="none", model_fields=frozenset()
+            include_reasoning=True,
+            tool_choice="none",
+            model_fields=frozenset(),
+            response_format=None,
         )
         return StreamingPostProcessor(
             tokenizer=tokenizer,
@@ -7519,7 +7633,10 @@ class TestBufferedToolPathReasoningSplit:
         from vllm.tool_parsers.qwen3_engine_tool_parser import Qwen3EngineToolParser
 
         request = SimpleNamespace(
-            include_reasoning=True, tool_choice="auto", model_fields=frozenset()
+            include_reasoning=True,
+            tool_choice="auto",
+            model_fields=frozenset(),
+            response_format=None,
         )
         post = StreamingPostProcessor(
             tokenizer=tokenizer,
@@ -7588,7 +7705,10 @@ class TestBufferedToolPathReasoningSplit:
             (29, ">"),
         ]
         request = SimpleNamespace(
-            include_reasoning=True, tool_choice="auto", model_fields=frozenset()
+            include_reasoning=True,
+            tool_choice="auto",
+            model_fields=frozenset(),
+            response_format=None,
         )
         post = StreamingPostProcessor(
             tokenizer=tokenizer,
@@ -7660,6 +7780,7 @@ class TestBufferedToolPathReasoningSplit:
             parallel_tool_calls=None,
             tools=None,
             model_fields=frozenset(),
+            response_format=None,
         )
         post = StreamingPostProcessor(
             tokenizer=tokenizer,

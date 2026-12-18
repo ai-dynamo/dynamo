@@ -1572,10 +1572,10 @@ async fn raised_message_size_forwards_large_video() {
 
     let mut input = request();
     let uri = format!("data:video/mp4;base64,{}", "A".repeat(64 * 1024 * 1024));
-    input.multi_modal_data = Some(std::collections::HashMap::from([(
+    input.multi_modal_data = Some(Arc::new(std::collections::HashMap::from([(
         "video_url".to_string(),
         vec![MultimodalData::RawUrl(uri.clone())],
-    )]));
+    )])));
     input.output_options.prompt_logprobs = None;
     let outputs = tokio::time::timeout(std::time::Duration::from_secs(15), collect(&engine, input))
         .await
@@ -1596,7 +1596,7 @@ async fn mixed_multimodal_media_is_forwarded_with_image_uuid_only() {
     aggregate.start(0).await.expect("start");
 
     let mut multimodal_request = request();
-    multimodal_request.multi_modal_data = Some(std::collections::HashMap::from([
+    multimodal_request.multi_modal_data = Some(Arc::new(std::collections::HashMap::from([
         (
             "image_url".to_string(),
             vec![MultimodalData::RawUrl(
@@ -1615,7 +1615,7 @@ async fn mixed_multimodal_media_is_forwarded_with_image_uuid_only() {
                 "data:audio/wav;base64,UklGRg==".to_string(),
             )],
         ),
-    ]));
+    ])));
     multimodal_request.output_options.prompt_logprobs = None;
     multimodal_request
         .extra_args
@@ -2981,12 +2981,12 @@ async fn unsupported_features_fail_before_rpc_submission() {
     requests.push(multimodal);
 
     let mut audio_uuid = request();
-    audio_uuid.multi_modal_data = Some(std::collections::HashMap::from([(
+    audio_uuid.multi_modal_data = Some(Arc::new(std::collections::HashMap::from([(
         "audio_url".to_string(),
         vec![MultimodalData::RawUrl(
             "https://example.com/sample.wav".to_string(),
         )],
-    )]));
+    )])));
     audio_uuid.multi_modal_uuids = Some(std::collections::HashMap::from([(
         "audio_url".to_string(),
         vec![Some("audio-cache-id".to_string())],
