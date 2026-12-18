@@ -92,7 +92,7 @@ impl FrontendInput for HttpInput {
             .enable_systemone(config.frontend_api_config().systemone_enabled())
             .enable_chat_engine_factory()
             .embed_system_routes();
-        if !config.frontend_api_config().media_rejection().enabled() {
+        if config.frontend_api_config().native_websockets() {
             setup.enable_frame_types(ModelType::Realtime | ModelType::Audios);
         }
         if config.frontend_api_config().openai_relay() {
@@ -173,12 +173,7 @@ fn build_http_service(host: &mut InputHost) -> anyhow::Result<HostedHttpService>
     let system_routes = host
         .take_system_routes()
         .ok_or_else(|| anyhow::anyhow!("HTTP input requires embedded system routes"))?;
-    builder.build_hosted(
-        host.frontend(),
-        host.tls_acceptor(),
-        system_routes,
-        host.models_are_discovered(),
-    )
+    builder.build_hosted(host.frontend(), host.tls_acceptor(), system_routes)
 }
 
 #[cfg(test)]

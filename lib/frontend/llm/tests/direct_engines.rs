@@ -659,15 +659,7 @@ impl FrameEngine for EchoFrames {
         head: RequestHead,
         frames: ManyIn<Frame>,
     ) -> Result<(ResponseHead, ManyOut<FrameResponse>), DynamoError> {
-        let reply = if self.0 == ModelType::Actions {
-            assert_eq!(head, policy_head("policy"));
-            ResponseHead::switching_protocols()
-        } else if head.websocket {
-            assert_eq!(head.model, "policy");
-            assert!(matches!(
-                head.path.as_str(),
-                "/v1/realtime" | "/v1/audio/speech/stream"
-            ));
+        let reply = if head.websocket {
             ResponseHead::switching_protocols()
         } else {
             assert_eq!(head.path, "/v1/chat/completions");
@@ -676,9 +668,24 @@ impl FrameEngine for EchoFrames {
                 headers: vec![],
             }
         };
+        let greeting = if !head.websocket {
+            None
+        } else if self.0 == ModelType::Actions {
+            assert_eq!(head, policy_head("policy"));
+            None
+        } else {
+            assert_eq!(head.model, "policy");
+            let mut target = head.path;
+            if let Some(query) = head.query {
+                target.push('?');
+                target.push_str(&query);
+            }
+            Some(Frame::text(target))
+        };
         let context = frames.context();
         let (frames, _) = frames.into_parts();
         let frames = frames.take().expect("a session's frames are taken once");
+        let frames = futures::stream::iter(greeting).chain(frames);
         Ok((
             reply,
             ResponseStream::new(Box::pin(frames.map(FrameResponse::from_data)), context),
@@ -828,14 +835,18 @@ async fn openai_websockets_discover_one_worker_and_relay_text_and_binary() {
         Arc::new(EchoFrames(ModelType::Realtime | ModelType::Audios))
     })
     .await;
-    let port = ports::get_random_port().await;
+    let (listener, port) = ports::bind_random_port().await;
+    let mut api = dynamo_model_card::frontend_config::FrontendApiConfig::default();
+    api.enable_native_websockets();
     let model = LocalModelBuilder::default()
+        .frontend_api_config(api)
         .namespace(Some(NS.into()))
         .http_host(Some("127.0.0.1".into()))
         .http_port(port)
         .build()
         .await
         .unwrap();
+    drop(listener);
     let frontend = tokio::spawn(HttpFrontend::default().run(
         drt.clone(),
         EngineConfig::Dynamic {
@@ -849,6 +860,10 @@ async fn openai_websockets_discover_one_worker_and_relay_text_and_binary() {
     let base = format!("http://127.0.0.1:{port}");
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
+            assert!(
+                !frontend.is_finished(),
+                "frontend exited before becoming ready"
+            );
             if let Ok(response) = client
                 .get(format!("{base}/v1/models/policy/ready"))
                 .send()
@@ -867,6 +882,10 @@ async fn openai_websockets_discover_one_worker_and_relay_text_and_binary() {
         ] {
             let url = format!("ws://127.0.0.1:{port}{path}");
             let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            assert_eq!(
+                socket.next().await.unwrap().unwrap(),
+                Message::Text(path.into())
+            );
             for frame in [
                 Message::Text("first".into()),
                 Message::Binary(vec![0, 255, 1].into()),
@@ -876,6 +895,13 @@ async fn openai_websockets_discover_one_worker_and_relay_text_and_binary() {
             }
             socket.close(None).await.unwrap();
         }
+        let missing = format!("ws://127.0.0.1:{port}/v1/realtime?model=unknown");
+        let Err(tokio_tungstenite::tungstenite::Error::Http(reply)) =
+            tokio_tungstenite::connect_async(missing).await
+        else {
+            panic!("unknown models must fail before upgrade");
+        };
+        assert_eq!(reply.status(), axum::http::StatusCode::NOT_FOUND);
         drt.shutdown();
         frontend.await.unwrap().unwrap();
     })
@@ -896,7 +922,7 @@ fn http_relay_preserves_routes_and_drops_only_replaced_schemas() {
         .build()
         .unwrap();
 
-    assert_eq!(typed.route_docs().len(), relay.route_docs().len());
+    assert_eq!(typed.route_docs().len() + 1, relay.route_docs().len());
     assert!(relay.route_docs().iter().any(|doc| {
         doc.method() == axum::http::Method::GET && doc.path() == "/v1/audio/speech/stream"
     }));

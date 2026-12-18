@@ -81,9 +81,6 @@ pub enum ModelManagerError {
     #[error("Model already exists: {0}")]
     ModelAlreadyExists(String),
 
-    #[error("A frontend cannot serve both typed and frame-based realtime models")]
-    ConflictingRealtimeProtocols,
-
     /// The request names no model, and none is registered that could serve it.
     #[error("No model is registered that can serve the request")]
     NoModelRegistered,
@@ -100,12 +97,6 @@ pub enum ModelManagerError {
 /// implausible while keeping the value readable in Grafana dropdowns.
 pub const UNKNOWN_METRIC_MODEL: &str = "unknown_model";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RealtimeProtocol {
-    Typed,
-    Frames,
-}
-
 type DefaultFrameModel = OnceLock<Result<Arc<Model>, ModelManagerError>>;
 
 #[derive(Default)]
@@ -114,7 +105,6 @@ pub struct CommittedCatalog {
     cards: Arc<HashMap<String, Arc<ModelDeploymentCard>>>,
     pub(crate) aliases: Arc<HashMap<String, String>>,
     pub(crate) runtime_lora_groups: Option<Arc<HashSet<String>>>,
-    realtime_protocol: OnceLock<Option<RealtimeProtocol>>,
     action_policies: DefaultFrameModel,
     realtime_frames: DefaultFrameModel,
     speech_frames: DefaultFrameModel,
@@ -125,21 +115,8 @@ impl CommittedCatalog {
         self.aliases.get(name).map_or(name, String::as_str)
     }
 
-    /// Aliases can be queried explicitly, even when their primary is absent.
-    pub fn realtime_protocol(&self) -> Option<RealtimeProtocol> {
-        *self.realtime_protocol.get_or_init(|| {
-            self.models.values().find_map(|model| {
-                if model.has_frame_engine(ModelType::Realtime) {
-                    Some(RealtimeProtocol::Frames)
-                } else if model.has_realtime_engine() {
-                    Some(RealtimeProtocol::Typed)
-                } else {
-                    None
-                }
-            })
-        })
-    }
-
+    // Cache the result per catalog, including missing and ambiguous defaults.
+    // The chosen model still checks live worker readiness on every connection.
     fn default_frame_model(&self, model_type: ModelType) -> Result<&Model, ModelManagerError> {
         let find = || {
             // Unavailable models still count. Never switch models just because one is down.
@@ -162,24 +139,6 @@ impl CommittedCatalog {
             .get_or_init(|| find().cloned())
             .as_deref()
             .map_err(Clone::clone)
-    }
-
-    /// Resolve the model from the same snapshot used for protocol selection.
-    pub fn select_frame_engine(
-        &self,
-        name: Option<&str>,
-        model_type: ModelType,
-    ) -> Result<(String, FrameStreamEngine), ModelManagerError> {
-        let model = if let Some(name) = name {
-            // An alias may be advertised by only a subset of the primary's worker sets.
-            self.models
-                .get(name)
-                .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_owned()))?
-        } else {
-            self.default_frame_model(model_type)?
-        };
-        let engine = model.get_frame_engine(model_type)?;
-        Ok((self.canonical_name(model.name()).to_owned(), engine))
     }
 
     pub(crate) fn get_model(&self, name: &str) -> Option<&Model> {
@@ -366,7 +325,6 @@ impl ModelManager {
             runtime_lora_groups,
             action_policies: OnceLock::new(),
             realtime_frames: OnceLock::new(),
-            realtime_protocol: OnceLock::new(),
             speech_frames: OnceLock::new(),
         }));
     }
@@ -404,7 +362,7 @@ impl ModelManager {
         self.catalog.load().models.get(model_name).cloned()
     }
 
-    /// Pin one catalog generation across related lookups and engine selection.
+    /// Pin one catalog generation across runtime-LoRA resolution and engine selection.
     pub fn catalog_snapshot(&self) -> Arc<CommittedCatalog> {
         self.catalog.load_full()
     }
@@ -456,25 +414,6 @@ impl ModelManager {
         Ok(())
     }
 
-    // Check under reservation_lock before publishing any part of the registration.
-    // The first realtime worker determines the protocol until the last one leaves.
-    fn check_realtime_protocol(&self, workers: &WorkerSet) -> Result<(), ModelManagerError> {
-        let typed = workers.has_realtime_engine();
-        let frames = workers.frame_engine_for(ModelType::Realtime).is_some();
-        let incoming = match (typed, frames) {
-            (false, false) => return Ok(()),
-            (true, true) => return Err(ModelManagerError::ConflictingRealtimeProtocols),
-            (true, false) => RealtimeProtocol::Typed,
-            (false, true) => RealtimeProtocol::Frames,
-        };
-        if let Some(current) = self.catalog.load().realtime_protocol()
-            && incoming != current
-        {
-            return Err(ModelManagerError::ConflictingRealtimeProtocols);
-        }
-        Ok(())
-    }
-
     /// Remove a Model if it has no remaining WorkerSets.
     ///
     /// The caller holds `reservation_lock` and publishes the resulting catalog update.
@@ -491,7 +430,7 @@ impl ModelManager {
 
     /// Add a WorkerSet to a Model under its primary name. Creates the Model if it
     /// doesn't exist. Returns `false` (registering nothing) when `model_name` is
-    /// already reserved as another deployment's alias or the realtime protocol conflicts.
+    /// already reserved as another deployment's alias.
     ///
     /// The names a live deployment holds — its primary plus every alias — are
     /// globally reserved until it is removed, so a later deployment cannot claim
@@ -517,10 +456,6 @@ impl ModelManager {
             );
             return false;
         }
-        if let Err(error) = self.check_realtime_protocol(&worker_set) {
-            tracing::warn!(model_name, %error, "Rejecting realtime worker");
-            return false;
-        }
         let model = self.get_or_create_model(model_name);
         let topology_namespace = worker_set.namespace().to_string();
         model.add_worker_set(namespace.to_string(), Arc::new(worker_set));
@@ -531,7 +466,6 @@ impl ModelManager {
 
     /// Add an already-Arc-wrapped WorkerSet to a Model. Creates the Model if it doesn't exist.
     /// Used to register the same WorkerSet under multiple model names (aliases).
-    /// Rejects a conflicting realtime protocol just like [`Self::add_worker_set`].
     ///
     /// Logs a warning and skips if a *different* primary already owns this name —
     /// this guards against operator misconfiguration where two unrelated models
@@ -563,10 +497,6 @@ impl ModelManager {
             return false;
         }
 
-        if let Err(error) = self.check_realtime_protocol(&worker_set) {
-            tracing::warn!(model_name, %error, "Rejecting realtime worker");
-            return false;
-        }
         let model = self.get_or_create_model(model_name);
         model.add_worker_set(namespace.to_string(), worker_set);
         self.publish_catalog_locked();
@@ -707,7 +637,6 @@ impl ModelManager {
         let representative = representative.clone();
 
         let _reservation = self.reservation_lock.lock();
-        self.check_realtime_protocol(&worker_set)?;
         anyhow::ensure!(
             !self.discovery_groups.contains_key(group_id),
             "discovery group {group_id:?} is already committed"
@@ -894,7 +823,6 @@ impl ModelManager {
             })
             .collect::<HashMap<_, _>>();
         if replacing_worker_set {
-            self.check_realtime_protocol(&worker_set)?;
             let primary_model = self.get_or_create_model(&primary);
             if let Some(displaced_worker_set) = primary_model.get_worker_set(&worker_set_key) {
                 Self::clear_worker_set_targets(&displaced_worker_set);
@@ -1510,7 +1438,18 @@ impl ModelManager {
         name: Option<&str>,
         model_type: ModelType,
     ) -> Result<(String, FrameStreamEngine), ModelManagerError> {
-        self.catalog.load().select_frame_engine(name, model_type)
+        let catalog = self.catalog.load();
+        let model = if let Some(name) = name {
+            // An alias may be advertised by only a subset of the primary's worker sets.
+            catalog
+                .models
+                .get(name)
+                .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_owned()))?
+        } else {
+            catalog.default_frame_model(model_type)?
+        };
+        let engine = model.get_frame_engine(model_type)?;
+        Ok((catalog.canonical_name(model.name()).to_owned(), engine))
     }
 
     pub fn get_realtime_engine(
@@ -2019,6 +1958,10 @@ impl ModelManager {
     ) -> Result<(), ModelManagerError> {
         let _reservation = self.reservation_lock.lock();
         self.ensure_name_not_alias(model)?;
+        let model_entry = self.get_or_create_model(model);
+        if model_entry.has_realtime_engine() {
+            return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
+        }
         let namespace = format!("__local_realtime_{}", model);
         let mut ws = WorkerSet::new(
             namespace.clone(),
@@ -2026,11 +1969,6 @@ impl ModelManager {
             Self::aggregated_local_card(),
         );
         ws.realtime_engine = Some(engine);
-        self.check_realtime_protocol(&ws)?;
-        let model_entry = self.get_or_create_model(model);
-        if model_entry.has_realtime_engine() {
-            return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
-        }
         model_entry.add_worker_set(namespace, Arc::new(ws));
         self.publish_catalog_locked();
         Ok(())
@@ -4260,26 +4198,17 @@ mod tests {
         assert!(names.contains("llama"));
     }
 
-    fn realtime_frame_workers(name: &str) -> (WorkerSet, ModelDeploymentCard) {
-        let mut card = ModelDeploymentCard::with_name_only(name);
-        card.model_type = ModelType::Realtime;
-        card.worker_type = Some(WorkerType::Aggregated);
-        card.enable_frame_input();
-        let mut workers = WorkerSet::new(name.into(), card.mdcsum().to_string(), card.clone());
-        workers.frame_engine = Some(Arc::new(UncalledEngine));
-        (workers, card)
-    }
-
     #[test]
     fn realtime_alias_selects_frames_without_becoming_an_unnamed_candidate() {
         let manager = ModelManager::new();
-        let (workers, _) = realtime_frame_workers("primary");
+        let mut card = ModelDeploymentCard::with_name_only("primary");
+        card.model_type = ModelType::Realtime;
+        card.worker_type = Some(WorkerType::Aggregated);
+        card.enable_frame_input();
+        let mut workers = WorkerSet::new("primary".into(), card.mdcsum().to_string(), card);
+        workers.frame_engine = Some(Arc::new(UncalledEngine));
         assert!(manager.register_alias("alias", "primary"));
         assert!(manager.add_worker_set_arc("alias", "primary", Arc::new(workers)));
-        assert_eq!(
-            manager.catalog_snapshot().realtime_protocol(),
-            Some(RealtimeProtocol::Frames)
-        );
         assert!(
             manager
                 .select_frame_engine(Some("alias"), ModelType::Realtime)
@@ -4289,91 +4218,6 @@ mod tests {
             manager.select_frame_engine(None, ModelType::Realtime),
             Err(ModelManagerError::NoModelRegistered)
         ));
-    }
-
-    #[test]
-    fn realtime_protocol_is_exclusive_until_the_last_model_leaves() {
-        let manager = ModelManager::new();
-        let add_typed = || {
-            manager.add_realtime_model(
-                "typed",
-                "0",
-                Arc::new(crate::engines::EchoBidirectionalEngine),
-            )
-        };
-        let add_native = |name: &str| {
-            let (workers, card) = realtime_frame_workers(name);
-            manager.commit_discovery_group(
-                name,
-                name,
-                workers,
-                vec![(name.to_owned(), card)],
-                vec![],
-            )
-        };
-        add_typed().unwrap();
-        assert!(matches!(
-            add_native("first")
-                .unwrap_err()
-                .downcast_ref::<ModelManagerError>(),
-            Some(ModelManagerError::ConflictingRealtimeProtocols)
-        ));
-        assert_eq!(
-            manager.catalog_snapshot().realtime_protocol(),
-            Some(RealtimeProtocol::Typed)
-        );
-        assert!(manager.get_realtime_engine("typed").is_ok());
-        manager.remove_realtime_model("typed").unwrap();
-
-        add_native("first").unwrap();
-        add_native("second").unwrap();
-        assert!(matches!(
-            manager.select_frame_engine(None, ModelType::Realtime),
-            Err(ModelManagerError::ModelNameRequired)
-        ));
-        let card = ModelDeploymentCard::with_name_only("first");
-        let mut replacement =
-            WorkerSet::new("first".into(), card.mdcsum().to_string(), card.clone());
-        replacement.realtime_engine = Some(Arc::new(crate::engines::EchoBidirectionalEngine));
-        assert!(
-            manager
-                .replace_discovery_group(
-                    "first",
-                    Some(replacement),
-                    vec![("first".into(), card)],
-                    vec![]
-                )
-                .is_err()
-        );
-        assert!(
-            manager
-                .select_frame_engine(Some("first"), ModelType::Realtime)
-                .is_ok()
-        );
-        manager.remove_discovery_group("first").unwrap();
-        assert!(matches!(
-            add_typed(),
-            Err(ModelManagerError::ConflictingRealtimeProtocols)
-        ));
-        assert_eq!(
-            manager.catalog_snapshot().realtime_protocol(),
-            Some(RealtimeProtocol::Frames)
-        );
-        assert_eq!(
-            manager
-                .select_frame_engine(None, ModelType::Realtime)
-                .unwrap()
-                .0,
-            "second"
-        );
-
-        manager.remove_discovery_group("second").unwrap();
-        assert_eq!(manager.catalog_snapshot().realtime_protocol(), None);
-        add_typed().unwrap();
-        assert_eq!(
-            manager.catalog_snapshot().realtime_protocol(),
-            Some(RealtimeProtocol::Typed)
-        );
     }
 
     #[test]

@@ -83,9 +83,11 @@ fn finalize_endpoint_routes(
     }
     // Speech POST and WebSocket input share the Audios endpoint gate.
     // Attach the socket after choosing the POST handler.
-    if let Some((docs, router)) = routes.get_mut(&EndpointType::Audios) {
-        let (doc, stream) = websocket::native::speech_router(state.clone());
-        docs.push(doc);
+    if config.native_websockets()
+        && let Some((docs, router)) = routes.get_mut(&EndpointType::Audios)
+    {
+        let (stream_docs, stream) = websocket::native::speech_router(state.clone());
+        docs.extend(stream_docs);
         *router = std::mem::take(router).merge(stream);
     }
     Ok(())
