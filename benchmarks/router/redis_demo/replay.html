@@ -15,10 +15,11 @@
   svg{display:block;width:100%;height:100%}
   #slide{cursor:pointer}
   #player:not([hidden]){position:absolute;top:79.1%;left:4.55%;right:4.55%;display:flex;align-items:center;gap:1.4cqw;color:var(--muted);font-size:1.38cqw;font-weight:550}
-  #views{display:flex;gap:.25cqw;background:#0a1422;padding:.22cqw;border-radius:.8cqw;border:1px solid #33465c}
-  #views button{height:2.8cqw;background:none;border-color:transparent;color:var(--muted)}
-  #views button[hidden]{display:none}
-  #views button[aria-pressed=true]{background:#1c3940;color:var(--mint);border-color:#38796b}
+  #fairViews{position:absolute;top:7.8%;right:4.55%}
+  .views:not([hidden]){display:flex;gap:.25cqw;background:#0a1422;padding:.22cqw;border-radius:.8cqw;border:1px solid #33465c}
+  .views button{height:2.8cqw;background:none;border-color:transparent;color:var(--muted)}
+  .views button[hidden]{display:none}
+  .views button[aria-pressed=true]{background:#1c3940;color:var(--mint);border-color:#38796b}
   #speed{white-space:nowrap}
   #play{width:8.1cqw;color:var(--mint)}
   #seek{flex:1;min-width:0;accent-color:var(--mint);cursor:pointer}
@@ -53,17 +54,20 @@
   </svg>
   <div id="player" hidden>
     <button id="play" title="Play or pause the replay (P)">▶ Play</button>
-    <div id="views" role="group" aria-label="Replay view">
+    <div id="views" class="views" role="group" aria-label="VIP replay view">
       <button id="all" aria-pressed="true">Full replay</button>
       <button id="pair" aria-pressed="false">Show pair</button>
-      <button id="imbalance" aria-pressed="false">Queue imbalance</button>
     </div>
     <span id="speed">4× replay</span>
     <input type="range" id="seek" min="0" step=".01" value="0" aria-label="Seconds into the measured workload">
     <span id="time"></span>
   </div>
+  <div id="fairViews" class="views" role="group" aria-label="Fairness view" hidden>
+    <button id="overview" aria-pressed="true">Results</button>
+    <button id="imbalance" aria-pressed="false">Queue imbalance</button>
+  </div>
   <nav aria-label="Presentation controls">
-    <div id="steps"><button>Local queues</button><button>Shared queue</button><button>Queue replay</button><button>VIP latency</button></div>
+    <div id="steps"><button>Local queues</button><button>Shared queue</button><button>VIP replay</button><button>VIP latency</button></div>
     <button id="reset" title="Restart (R)" aria-label="Restart"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 4v6h6 M3 10a9 9 0 1 1 2 8"/></svg></button>
     <button id="full" title="Fullscreen (F)" aria-label="Fullscreen"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9V3h6 M15 3h6v6 M3 15v6h6 M15 21h6v-6"/></svg></button>
     <button id="back">← Back</button><button id="next">Next →</button>
@@ -328,11 +332,6 @@ function panel(i,x){
   return out+'<g id="activity'+i+'"></g><g id="flow'+i+'"></g>';
 }
 function replay(){
-  if(view==="imbalance"){
-    return setup()+label(73,202,"A longer local queue gets no extra priority.",36,white,660)+
-      label(1526,201,"Same two standard requests  ·  Sessions pinned to frontends",20,dim,520,"end")+
-      panel(0,73)+panel(1,812);
-  }
   const pair=view==="pair";
   const [a,b]=data.wait_p95, delta=a?Math.round((a-b)/a*100):0;
   const title=pair?"Which request got a worker first?":
@@ -405,7 +404,25 @@ const instant=Math.max(ls.booked,rv.booked);
 let view="all";
 const imbalance=data.fairness?.example;
 $("pair").hidden=!sameBoth||instant>=Math.min(lv.booked,rs.booked,duration);
-$("imbalance").hidden=!imbalance;
+function showFairness(example){
+  $("overview").setAttribute("aria-pressed",String(!example));
+  $("imbalance").setAttribute("aria-pressed",String(example));
+  if(!example){
+    view="all";
+    $("content").innerHTML=fairness();
+    return;
+  }
+  view="imbalance";
+  $("content").innerHTML=setup()+
+    label(73,202,"A longer local queue gets no extra priority.",36,white,660)+
+    label(1526,201,"Same two standard requests  ·  Sessions pinned to frontends",20,dim,520,"end")+
+    panel(0,73)+panel(1,812)+
+    label(800,749,"Redis orders requests across all four frontends in one shared queue.",28,white,550,"middle");
+  // Keep the departing request in the count until the highlighted booking.
+  drawQueues(imbalance.offset_us-1);
+}
+$("overview").onclick=()=>showFairness(false);
+$("imbalance").onclick=()=>showFairness(true);
 function selectView(name){
   view=name;
   for(const button of $("views").children)button.setAttribute("aria-pressed",String(button.id===view));
@@ -417,21 +434,24 @@ for(const button of $("views").children){
   button.onclick=()=>{
     play(false);
     selectView(view===button.id?"all":button.id);
-    // Include the request leaving the short queue. Counts are immediately before booking.
-    cursor=view==="imbalance"?imbalance.offset_us-1:view==="pair"?instant:0;
+    cursor=view==="pair"?instant:0;
     paint();
     if(view==="all")play(true);
   };
 }
 let current=0, frame=0, cursor=0, last=0, painted=-Infinity;
 function clock(t){const sec=Math.floor(t/second);return Math.floor(sec/60)+":"+String(sec%60).padStart(2,"0")}
-function paint(){
+function drawQueues(t,refresh=true){
   for(const [i,x] of [73,812].entries()){
-    if(Math.abs(cursor-painted)>=second/4)activity(i,x,cursor);
-    flow(i,x,cursor);
-    $("marker"+i)?.setAttribute("transform","translate("+axisX(x,cursor)+" 0)");
+    if(refresh)activity(i,x,t);
+    flow(i,x,t);
+    $("marker"+i)?.setAttribute("transform","translate("+axisX(x,t)+" 0)");
   }
-  if(Math.abs(cursor-painted)>=second/4)painted=cursor;
+}
+function paint(){
+  const refresh=Math.abs(cursor-painted)>=second/4;
+  drawQueues(cursor,refresh);
+  if(refresh)painted=cursor;
   $("time").textContent=clock(cursor)+" / "+clock(duration);
   $("seek").value=cursor/second;
 }
@@ -480,6 +500,7 @@ function show(n){
   const page=extra[current-4];
   $("heading").textContent=page?.heading??"Global Priority Scheduling";
   $("player").hidden=current!==2;
+  $("fairViews").hidden=page?.draw!==fairness||!imbalance;
   $("slide").setAttribute("aria-live",current===2?"off":"polite");
   if(current===2){
     selectView("all");
@@ -487,6 +508,8 @@ function show(n){
     painted=-Infinity;
     paint();
     play(!matchMedia("(prefers-reduced-motion: reduce)").matches);
+  }else if(page?.draw===fairness){
+    showFairness(false);
   }else $("content").innerHTML=page?page.draw():current===3?results():diagram(current===1);
   $("slide").setAttribute("aria-label",steps[current].textContent);
   steps.forEach((step,i)=>step.setAttribute("aria-current",String(i===current)));

@@ -52,15 +52,17 @@ python "$demo/replay.py" "$runs/base-10" "$runs/redis-10" -o "$runs/show"
 
 The launcher starts Redis and etcd on loopback. Only discovery uses etcd. The two deployments use separate namespaces. The launcher checks peer visibility, runs one paired workload and shuts down its own processes. Use a new output directory per run. The command above uses ports 20400–20412.
 
-Open the generated show/index.html offline. Advance with a click, Space or the right arrow. Use the left arrow to go back, R to restart and F for full screen. The queue replay loops at 4× speed. Press P to pause or resume, or move the slider to inspect a moment. Space always advances to the next screen. The replay uses every recorded queue entry, booking and release in the measured window, including work still in progress after warmup. Worker tiles show active bookings. The moving lines sample one booking per frontend per second.
+Open the generated show/index.html offline. Advance with a click, Space or the right arrow. Use the left arrow to go back, R to restart and F for full screen. The VIP replay loops at 4× speed. Press P to pause or resume, or move the slider to inspect a moment. Space always advances to the next screen. The replay uses every recorded queue entry, booking and release in the measured window, including work still in progress after warmup. Worker tiles show active bookings. The moving lines sample one booking per frontend per second.
 
 The two charts use the same axes. Each gold line shows one measured VIP. The horizontal position gives its arrival time. The height gives the wait from frontend submission to a worker booking, including the first network hop to Redis. The charts and p95 values include the full wait for requests booked during drain. The moving marker shows the replay time.
 
-Select **Show pair** to pause at the first moment when each deployment has booked one of the highlighted requests. The line on each panel shows which request went first. This control appears only if the same two requests changed order and the recordings share such a moment. Select **Queue imbalance** to freeze the counters immediately before FE 1 books its only request in the local run. FE 2 has 1,469 standard requests waiting. The arrow shows the next local booking. At the same elapsed time in the Redis run, the older FE 2 request had already finished. The wait labels give the full time from submission to booking for that request. The control appears only when the validator finds a qualifying example.
+Select **Show pair** to pause at the first moment when each deployment has booked one of the highlighted requests. The line on each panel shows which request went first. This control appears only if the same two requests changed order and the recordings share such a moment.
 
-**Full replay** restarts playback. **Play** resumes from the current time. You can also drag the slider to leave either snapshot.
+**Full replay** restarts playback. **Play** resumes from the current time. You can also drag the slider to leave the pair view.
 
 ## Frontend fairness
+
+The **Fairness** screen opens on **Results** for the full run. Select **Queue imbalance** to freeze the counters immediately before FE 1 books its only request in the local run. FE 2 has 1,469 standard requests waiting. The arrow shows the next local booking. At the same elapsed time in the Redis run, the older FE 2 request had already finished. The wait labels give the full time from submission to booking for that request. The control appears only when the validator finds a qualifying example. Select **Results** to return to the charts. Both views are on the same screen.
 
 We pinned each AgentX session tree to the same frontend in both deployments. A burst from a single session could therefore build up on one frontend. Workers remained free to serve any frontend. In the local scheduler, a longer queue has no priority over a shorter queue on another frontend. The shared queue orders requests across all four frontends. It does not allocate a fixed share to each frontend.
 
