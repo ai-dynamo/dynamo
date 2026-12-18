@@ -84,6 +84,7 @@ Start with the defaults, then change one setting at a time against representativ
 | Stop busy, cache-rich workers from winning every request | Raise `overlap_score_credit_decay`. |
 | Weigh prompt load against decode load | Change `prefill_load_scale`. |
 | Balance batch size when decode is compute-bound | Raise `decode_active_request_weight` a little. **Experimental.** |
+| Keep multi-turn or agentic sessions on the worker that holds their prefix | Set `prefix_affinity_weight` to `1` to `4`; use a smaller weight for long-context traffic. See [Router Design](router-design.md#cost-calculation). |
 | Credit CPU or disk cache hits | `--router-host-cache-hit-weight`, `--router-disk-cache-hit-weight` |
 | Backend KV events are unreliable | `--no-router-kv-events` |
 | Bursts of requests that share a new prefix | `--router-predicted-ttl-secs 5` |
