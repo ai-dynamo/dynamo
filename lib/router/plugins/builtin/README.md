@@ -11,6 +11,7 @@ SPDX-License-Identifier: Apache-2.0
 |---|---|---|
 | Worker selection | `default`, `dynamo-default-cost-fn`, `kvcr` | `src/default/` |
 | Worker selection | `dynamo-sticky-min-load` | `src/sticky_min_load.rs` |
+| Worker selection | `prefill-buckets` | `src/prefill_buckets.rs` |
 | Worker selection | `dynamo-two-tier-cost-fn` | `src/two_tier_cost_fn.rs` |
 | Worker selection | `random`, `round-robin`, `least-loaded`, `device-aware-weighted` | `src/router_modes/` |
 | Worker selection and request classifier | `thunderagent` | `src/thunderagent/` |

@@ -193,6 +193,16 @@ With the same declaration, call `input.partial_decode_progress(row)` to read the
 
 Apply a freshness limit and account for unknown requests separately. The budget bounds only the observed requests. Both views return `None` when there are no valid observations, the row is invalid, the picker did not declare the input, or the host lacks support, as in the standalone EPP. Each call reads live, frontend-local state. Concurrent updates can change the results between calls to either accessor or `LOAD`.
 
+### Experimental Prefill Rank View
+
+A picker can declare `WorkerInputs::PREFILL_RANKS` and call
+`plugins::experimental::prefill_ranks::prefill_ranks(input)` to inspect compatible
+ranks before transient overload filtering. The view includes registration taints,
+the active Prefill load and advertised token budget when both are known, and GPU
+prefix-hit tokens for the request. Declare `CACHE` to query the KV index.
+The view lasts for the selection call. Return a row from the picker's candidate
+table to select an eligible rank. See [Prefill Buckets](configuration-and-tuning.md#prefill-buckets).
+
 ## Request Classifier
 
 `RequestClassifier::classify(&mut self, request, workers)` returns the request, or an error to reject it. Dynamo reads `required_worker_inputs` once, at install; with the default `WorkerInputs::NONE`, `workers` is empty.

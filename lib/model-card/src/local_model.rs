@@ -765,6 +765,20 @@ impl LocalModel {
         self.card.worker_type = worker_type;
         self.card.needs = needs;
         self.card.lora = lora_info.clone();
+        if worker_type == Some(dynamo_router_protocol::worker_type::WorkerType::Prefill)
+            && let Ok(group) = std::env::var("DYN_PREFILL_GROUP")
+            && !group.trim().is_empty()
+        {
+            // Keep a single group if a caller also supplied a label in its runtime config.
+            self.card
+                .runtime_config
+                .taints
+                .retain(|taint| !taint.starts_with("prefill-group="));
+            self.card
+                .runtime_config
+                .taints
+                .insert(format!("prefill-group={group}"));
+        }
 
         let lora_name = self.card.lora.as_ref().map(|info| info.name.as_str());
         let model_suffix = derive_lora_suffix(lora_name);
