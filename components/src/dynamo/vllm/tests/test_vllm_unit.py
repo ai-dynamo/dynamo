@@ -82,6 +82,12 @@ def _load_vllm_main() -> ModuleType:
     return importlib.import_module("dynamo.vllm.main")
 
 
+def _load_vllm_run_headless():
+    """Load vLLM's ``run_headless()``; its module imports uvloop at module
+    scope, like ``dynamo.vllm.main``."""
+    return importlib.import_module("vllm.entrypoints.cli.serve").run_headless
+
+
 @pytest.mark.parametrize(
     "configured", ["not-json", "{}", "[[1, 0, 1]]", "[[1, 8, 2], [1, 8, 2]]"]
 )
@@ -612,8 +618,6 @@ def test_reject_dynamo_connector_accepts_other_connectors():
 def test_headless_namespace_has_required_fields(mock_vllm_cli):
     """Test that build_headless_namespace produces a Namespace with every
     field the installed vLLM's run_headless() reads as ``args.<field>``."""
-    from vllm.entrypoints.cli.serve import run_headless
-
     mock_vllm_cli(
         "--model",
         "Qwen/Qwen3-0.6B",
@@ -626,7 +630,7 @@ def test_headless_namespace_has_required_fields(mock_vllm_cli):
 
     # Read the field list from vLLM's source so a vLLM upgrade that adds a
     # `vllm serve` command-line-only read fails here, not at multi-node launch.
-    tree = ast.parse(inspect.getsource(run_headless))
+    tree = ast.parse(inspect.getsource(_load_vllm_run_headless()))
     read = {
         node.attr
         for node in ast.walk(tree)
