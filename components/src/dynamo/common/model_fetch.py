@@ -8,6 +8,7 @@ import logging
 import multiprocessing
 import os
 import sys
+from contextlib import suppress
 from multiprocessing.connection import Connection
 
 from dynamo.common.snapshot.lifecycle import (
@@ -52,6 +53,14 @@ def _fetch_model_process_main(
         os._exit(1)
 
 
+def _receive_fetch_result(conn: Connection) -> tuple[str, str] | None:
+    try:
+        return conn.recv()
+    except (EOFError, OSError):
+        # The worker exited before sending a complete result.
+        return None
+
+
 async def fetch_model_in_subprocess(
     remote_name: str,
     ignore_weights: bool = False,
@@ -65,29 +74,46 @@ async def fetch_model_in_subprocess(
         args=(remote_name, ignore_weights, child_conn),
         name="dynamo-model-fetch",
     )
-    proc.start()
-    child_conn.close()
-    try:
-        while proc.is_alive():
-            await asyncio.sleep(SENTINEL_POLL_INTERVAL_SEC)
-        proc.join()
-    finally:
-        if proc.is_alive():
-            proc.terminate()
+    with parent_conn:
+        with child_conn:
+            proc.start()
+
+        receive = None
+        try:
+            # The worker sends before exiting. Waiting for exit first can
+            # deadlock when the diagnostic is larger than the pipe buffer.
+            while not parent_conn.poll():
+                await asyncio.sleep(SENTINEL_POLL_INTERVAL_SEC)
+            # Readability only guarantees part of the frame is available.
+            receive = asyncio.get_running_loop().run_in_executor(
+                None, _receive_fetch_result, parent_conn
+            )
+            result = await asyncio.shield(receive)
+
+            while proc.is_alive():
+                await asyncio.sleep(SENTINEL_POLL_INTERVAL_SEC)
+        finally:
+            if proc.is_alive():
+                proc.terminate()
             proc.join()
+            # Cancellation cannot stop a blocking read. Keep the descriptor
+            # open until the reader finishes, even if cleanup is cancelled again.
+            while receive is not None and not receive.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.shield(receive)
 
     if proc.exitcode != 0:
-        message = parent_conn.recv()[1] if parent_conn.poll() else "unknown error"
+        message = result[1] if result is not None else "no result"
         raise RuntimeError(
             f"Model fetch subprocess failed for {remote_name!r} "
             f"with exit code {proc.exitcode}: {message}"
         )
 
-    if not parent_conn.poll():
+    if result is None:
         raise RuntimeError(
             f"Model fetch subprocess returned no result for {remote_name!r}"
         )
-    status, payload = parent_conn.recv()
+    status, payload = result
     if status != "ok":
         raise RuntimeError(
             f"Model fetch subprocess failed for {remote_name!r}: {payload}"
