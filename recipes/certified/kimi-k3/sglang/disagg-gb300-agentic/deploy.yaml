@@ -452,7 +452,7 @@ spec:
           - --max-running-requests
           - '64'
           - --mem-fraction-static
-          - '0.92'
+          - '0.88'
           - --mamba-full-memory-ratio
           - '0.9'
           - --kv-cache-dtype

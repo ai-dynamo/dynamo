@@ -397,7 +397,7 @@ The benchmark Job reads the trace from the `shared-model-cache` PVC, which the c
 
 ### Certified Performance
 
-NIM Factory measured the certified manifest with real DSpark verification, not synthetic acceptance, in release candidate `01MA1JFZ6KAGTNB9B34HCPJ447` on sglang-runtime-enterprise:1.8.0-rc.9; 2 of 3,541 requests failed.
+NIM Factory measured the certified manifest with real DSpark verification, not synthetic acceptance, in release candidate `01MA1JFZ6KAGTNB9B34HCPJ447` on sglang-runtime-enterprise:1.8.0-rc.9; 2 of 3,541 requests failed. This run set the decode worker's `--mem-fraction-static` to 0.92; the manifest now sets 0.88 (see [Certified Target](#certified-target)).
 
 | Workload | Framework | Recipe | SKU | `CONCURRENCY` | System output tok/s/GPU | User output tok/s (P50) | TTFT P50 (ms) |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: |
@@ -405,15 +405,17 @@ NIM Factory measured the certified manifest with real DSpark verification, not s
 
 ### Certified Accuracy
 
+NIM Factory measured accuracy on sglang-runtime-enterprise:1.8.0-rc.9 with the decode worker at 0.88, release candidate `01MA3PK5YJMXAF4N5F4S2DBFJG`:
+
 | Benchmark | GB300 Certified |
 | --- | ---: |
-| GPQA Diamond, pass@1 (8 runs) | Pending |
-| GPQA Diamond, majority@8 | Pending |
-| OCRBench v2, pass@1 | Pending |
-| OCRBench v2, English | Pending |
-| OCRBench v2, Chinese | Pending |
+| GPQA Diamond, pass@1 (8 runs) | 94.07 |
+| GPQA Diamond, majority@8 | 94.95 |
+| OCRBench v2, pass@1 | 67.76 |
+| OCRBench v2, English | 71.50 |
+| OCRBench v2, Chinese | 62.14 |
 
-The GPQA Diamond and OCRBench v2 runs on release candidate `01MA1JFZ6KAGTNB9B34HCPJ447` are in progress. Video was not certified; the certified target accepts text and image input only.
+Video was not certified; the certified target accepts text and image input only.
 
 </div>
 
@@ -433,8 +435,9 @@ The GPQA Diamond and OCRBench v2 runs on release candidate `01MA1JFZ6KAGTNB9B34H
 
 ## Certified Target
 
-The GB300 Certified target uses the same engine settings as the open-source GB300 disaggregated target and differs in deployment as follows:
+The GB300 Certified target differs from the open-source GB300 disaggregated target as follows:
 
+- Its decode worker sets `--mem-fraction-static` to 0.88 instead of 0.92, the value the GB200 targets use. At 0.92, the decode worker ran out of GPU memory in a DSpark softmax about 4 minutes into the OCRBench v2 run. All other engine settings match.
 - It uses the 1.8.0 enterprise images, which publish on NGC with the Dynamo 1.8.0 release. NIM Factory certified it on 1.8.0-rc.9.
 - It is a single manifest that declares its own ComputeDomain and pins the checkpoint and DSpark draft revisions.
 - Each worker Pod downloads both checkpoints into an `emptyDir` volume, in place of the `shared-model-cache` PVC, so offline mode is off. To download once and reuse the weights across pods, create the `shared-model-cache` PVC from `recipes/kimi-k3/model-cache/model-cache.yaml` with a ReadWriteMany storage class that supports file locking, then replace the `hf-cache` `emptyDir` in every worker with that PVC, mounted at `/hf-cache` with `subPath: hub`.
