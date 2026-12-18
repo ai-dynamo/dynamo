@@ -655,7 +655,8 @@ func TestNamespaceRestrictedRelayControllerFollowsTheClusterID(t *testing.T) {
 	})
 	markRelayListenersAvailable(t, apiClient, relay)
 
-	t.Log("Give the cluster an ID in its ClusterSet that differs from the Relay's clusterId")
+	t.Log("Give the cluster an ID in its ClusterSet that differs from the Relay's clusterId, as if the Relay's " +
+		"manifest came from cluster " + relay.Spec.ClusterID + ", which runs a DGD of the same namespace and name")
 	property := newClusterIDProperty(relay.Spec.ClusterID + "-east")
 	if err := apiClient.Create(ctx, property); err != nil {
 		t.Fatal(err)
@@ -674,12 +675,41 @@ func TestNamespaceRestrictedRelayControllerFollowsTheClusterID(t *testing.T) {
 	t.Log("The cluster-scoped property's event reaches the restricted controller, which reports the mismatch on the Relay")
 	eventually(t, "a ClusterIDMismatch event on the Relay", mismatchWith(relay.Spec.ClusterID+"-east"))
 
+	t.Log("The controller withholds the Relay: its Deployment, Service and exports go, and Ready names the other cluster's pool")
+	waitForRelayService(t, apiClient, relay, false)
+	waitForExports(t, apiClient, relay)
+	waitForDeletion(t, apiClient, &appsv1.Deployment{Name: multicluster.PoolRelayServiceName(relay.Name), Namespace: relay.Namespace})
+	otherPool := fmt.Sprintf("If cluster %q has a pool %s/%s too", relay.Spec.ClusterID, relay.Namespace, relay.Name)
+	eventually(t, "a Ready condition that names "+otherPool, func() (bool, error) {
+		current := &v1alpha1.DynamoPoolRelay{}
+		if err := apiClient.Get(ctx, client.ObjectKeyFromObject(relay), current); err != nil {
+			return false, err
+		}
+		ready := meta.FindStatusCondition(current.Status.Conditions, "Ready")
+		return ready != nil && ready.Status == metav1.ConditionFalse && ready.Reason == reasonClusterIDMismatch &&
+			strings.Contains(ready.Message, otherPool), nil
+	})
+
 	t.Log("Change the cluster's ID: the new mismatch is an event of its own, not a repeat of the old one")
-	property.Object["spec"] = map[string]any{"value": relay.Spec.ClusterID + "-west"}
+	clusterID := relay.Spec.ClusterID + "-west"
+	property.Object["spec"] = map[string]any{"value": clusterID}
 	if err := apiClient.Update(ctx, property); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "a ClusterIDMismatch event with the new ID", mismatchWith(relay.Spec.ClusterID+"-west"))
+	eventually(t, "a ClusterIDMismatch event with the new ID", mismatchWith(clusterID))
+
+	t.Log("Set the Relay's clusterId to the cluster's ID: the controller publishes the Relay and exports the pool again")
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := apiClient.Get(ctx, client.ObjectKeyFromObject(relay), relay); err != nil {
+			return err
+		}
+		relay.Spec.ClusterID = clusterID
+		return apiClient.Update(ctx, relay)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForRelayService(t, apiClient, relay, true)
+	waitForExports(t, apiClient, relay, multicluster.PoolRelayServiceName(relay.Name), relay.Name+"-frontend")
 }
 
 // relayEventNotes returns the notes of the events with reason that regard relay.

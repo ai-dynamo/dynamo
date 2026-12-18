@@ -591,7 +591,7 @@ func TestWithdrawExports(t *testing.T) {
 	t.Log("Withdraw the Relay's exports, as the Relay controller does when it withdraws the Relay")
 	recorder := events.NewFakeRecorder(10)
 	r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationStandard, exportTestVersion)
-	g.Expect(r.withdrawExports(ctx, relay)).To(gomega.Succeed())
+	g.Expect(r.withdrawExports(ctx, relay, nil)).To(gomega.Succeed())
 	g.Expect(eventReasons(drainEvents(recorder))).To(gomega.ConsistOf("DeleteServiceExport", "DeleteServiceExport"))
 	g.Expect(exportNames(listServiceExports(t, fakeClient, exportTestVersion, relay.Namespace))).
 		To(gomega.ConsistOf("green-old", "green-web", "blue-frontend"))
@@ -882,7 +882,7 @@ func TestPoolExportsRetryFailedWrites(t *testing.T) {
 			t.Log("The failure is returned, for controller-runtime to retry with backoff, and is announced")
 			var err error
 			if tc.withdraw {
-				err = r.withdrawExports(ctx, relay)
+				err = r.withdrawExports(ctx, relay, nil)
 			} else {
 				err = r.reconcileExports(ctx, relay, dgd)
 			}
@@ -892,7 +892,7 @@ func TestPoolExportsRetryFailedWrites(t *testing.T) {
 
 			t.Log("The retry runs once the API server answers: the exports converge with no other change")
 			if tc.withdraw {
-				err = r.withdrawExports(ctx, relay)
+				err = r.withdrawExports(ctx, relay, nil)
 			} else {
 				err = r.reconcileExports(ctx, relay, dgd)
 			}
@@ -1114,14 +1114,14 @@ func TestPoolExportsAreWithdrawnOnlyAsTheyWereRead(t *testing.T) {
 			g.Expect(changed.GetUID()).To(gomega.BeEquivalentTo("export-frontend"))
 
 			t.Log("Withdraw from the cache: the stale delete is refused, which is no error, and the Relay's other export is withdrawn")
-			g.Expect(r.withdrawExports(ctx, relay)).To(gomega.Succeed())
+			g.Expect(r.withdrawExports(ctx, relay, nil)).To(gomega.Succeed())
 			g.Expect(drainEvents(recorder)).To(gomega.ConsistOf(
 				corev1.EventTypeNormal + " DeleteServiceExport Withdrew the export of Service green-pool-relay"))
 			g.Expect(exportNames(listServiceExports(t, apiServer, exportTestVersion, relay.Namespace))).To(gomega.ConsistOf("green-frontend"))
 
 			t.Log("Withdraw once the cache has the change: the Relay no longer controls the export, so it stays")
 			r.exports.cache = apiServer
-			g.Expect(r.withdrawExports(ctx, relay)).To(gomega.Succeed())
+			g.Expect(r.withdrawExports(ctx, relay, nil)).To(gomega.Succeed())
 			g.Expect(drainEvents(recorder)).To(gomega.BeEmpty())
 			remaining := listServiceExports(t, apiServer, exportTestVersion, relay.Namespace)
 			g.Expect(remaining).To(gomega.HaveLen(1))
@@ -1144,7 +1144,7 @@ func TestPoolExportsAreWithdrawnOnlyAsTheyWereRead(t *testing.T) {
 		g.Expect(apiServer.Delete(ctx, gone)).To(gomega.Succeed())
 
 		t.Log("Withdraw from the cache: the missing export is no error, and the Relay's other export is withdrawn")
-		g.Expect(r.withdrawExports(ctx, relay)).To(gomega.Succeed())
+		g.Expect(r.withdrawExports(ctx, relay, nil)).To(gomega.Succeed())
 		g.Expect(drainEvents(recorder)).To(gomega.ConsistOf(
 			corev1.EventTypeNormal + " DeleteServiceExport Withdrew the export of Service green-pool-relay"))
 		g.Expect(listServiceExports(t, apiServer, exportTestVersion, relay.Namespace)).To(gomega.BeEmpty())
@@ -1160,7 +1160,7 @@ func newClusterIDProperty(value string) *unstructured.Unstructured {
 	return property
 }
 
-func TestPoolExportsCheckTheClusterID(t *testing.T) {
+func TestRelayControllerChecksTheClusterID(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		// watched says whether the controller watches ClusterProperties, as it does
@@ -1172,10 +1172,17 @@ func TestPoolExportsCheckTheClusterID(t *testing.T) {
 		// emptyProperty adds the property with no value.
 		emptyProperty bool
 		readFails     bool
-		wantMismatch  bool
+		// pending adds a worker without a runtime namespace, and leftoverEnv a
+		// registration setting that globalDiscovery owns: either keeps the Relay as
+		// last published.
+		pending      bool
+		leftoverEnv  bool
+		wantMismatch bool
 	}{
-		{name: "a Relay with the cluster's ID", watched: true, property: "east"},
-		{name: "a Relay with another cluster ID", watched: true, property: "west", wantMismatch: true},
+		{name: "a Relay with the cluster's ID stays published", watched: true, property: "east"},
+		{name: "a Relay with another cluster's ID is withheld", watched: true, property: "west", wantMismatch: true},
+		{name: "a Relay waiting for a worker's runtime namespace is withheld too", watched: true, property: "west", pending: true, wantMismatch: true},
+		{name: "a Relay with a leftover registration setting is withheld too", watched: true, property: "west", leftoverEnv: true, wantMismatch: true},
 		{name: "a cluster without the property", watched: true},
 		{name: "a property without a value gives no cluster ID", watched: true, emptyProperty: true},
 		{name: "without the watch the check is skipped", property: "west"},
@@ -1183,12 +1190,31 @@ func TestPoolExportsCheckTheClusterID(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := gomega.NewGomegaWithT(t)
+			ctx := context.Background()
 
-			t.Log("Create a pool of cluster east, and the cluster's ID property if the case has one")
+			t.Log("Create the published pool inference/green of cluster east, with the pending worker, leftover registration setting and cluster's ID property that the case has")
 			scheme := newExportTestScheme(t)
 			dgd := newExportTestDGD("green", "Frontend")
+			if tc.pending {
+				dgd.Spec.Components = append(dgd.Spec.Components, v1beta1.DynamoComponentDeploymentSharedSpec{
+					ComponentName: "prefill", ComponentType: v1beta1.ComponentTypeWorker,
+				})
+			}
 			relay := newExportTestRelay(dgd)
-			objects := []client.Object{dgd, relay}
+			if tc.leftoverEnv {
+				relay.Spec.GlobalDiscovery = &v1alpha1.DynamoPoolRelayGlobalDiscovery{URL: "http://discovery:8080/"}
+				relay.Spec.PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "DYN_RELAY_ROUTING_POOL", Value: "east/inference/green"}}
+			}
+			name := multicluster.PoolRelayServiceName(relay.Name)
+			deployment := &appsv1.Deployment{Name: name, Namespace: relay.Namespace}
+			if err := controllerutil.SetControllerReference(relay, deployment, scheme); err != nil {
+				t.Fatal(err)
+			}
+			objects := append([]client.Object{
+				dgd, relay, deployment,
+				ownedExport(t, scheme, exportTestVersion, relay, name),
+				ownedExport(t, scheme, exportTestVersion, relay, "green-frontend"),
+			}, poolServices(t, scheme, relay, dgd)...)
 			if tc.property != "" || tc.emptyProperty {
 				objects = append(objects, newClusterIDProperty(tc.property))
 			}
@@ -1202,28 +1228,56 @@ func TestPoolExportsCheckTheClusterID(t *testing.T) {
 				}
 			}
 			fakeClient := newExportTestClient(scheme, exportTestVersion, funcs, objects...)
-			recorder := events.NewFakeRecorder(10)
+			recorder := events.NewFakeRecorder(20)
 			r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationStandard, exportTestVersion)
 			r.exports.clusterPropertyWatched = tc.watched
 
-			t.Log("Reconcile the pool's exports, and look for the mismatch warning")
-			err := r.reconcileExports(context.Background(), relay, dgd)
+			t.Log("Reconcile the Relay")
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(relay)})
 			recorded := drainEvents(recorder)
-			if tc.readFails {
-				g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("denied")))
-				g.Expect(countReasons(recorded, reasonExportFailed)).To(gomega.Equal(1))
-				return
-			}
-			g.Expect(err).NotTo(gomega.HaveOccurred())
+			stored := &v1alpha1.DynamoPoolRelay{}
+			g.Expect(fakeClient.Get(ctx, client.ObjectKeyFromObject(relay), stored)).To(gomega.Succeed())
+			key := client.ObjectKey{Namespace: relay.Namespace, Name: name}
 			if !tc.wantMismatch {
+				t.Log("Without a known mismatch, the Relay's Deployment, Service and exports stay")
+				if tc.readFails {
+					g.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("denied")))
+					g.Expect(stored.Status.Conditions).To(gomega.BeEmpty())
+				} else {
+					g.Expect(err).NotTo(gomega.HaveOccurred())
+					g.Expect(meta.IsStatusConditionTrue(stored.Status.Conditions, conditionExported)).To(gomega.BeTrue())
+				}
+				g.Expect(fakeClient.Get(ctx, key, &corev1.Service{})).To(gomega.Succeed())
+				g.Expect(fakeClient.Get(ctx, key, &appsv1.Deployment{})).To(gomega.Succeed())
+				g.Expect(exportNames(listServiceExports(t, fakeClient, exportTestVersion, relay.Namespace))).
+					To(gomega.ConsistOf(name, "green-frontend"))
 				g.Expect(countReasons(recorded, reasonClusterIDMismatch)).To(gomega.BeZero())
 				return
 			}
+
+			t.Log("With a mismatch, the Relay's Deployment, Service and exports are removed")
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(apierrors.IsNotFound(fakeClient.Get(ctx, key, &corev1.Service{}))).To(gomega.BeTrue())
+			g.Expect(apierrors.IsNotFound(fakeClient.Get(ctx, key, &appsv1.Deployment{}))).To(gomega.BeTrue())
+			g.Expect(listServiceExports(t, fakeClient, exportTestVersion, relay.Namespace)).To(gomega.BeEmpty())
+			g.Expect(stored.Status.Endpoint).To(gomega.BeEmpty())
+
+			t.Log("Both conditions and one Warning name the pool of cluster east that Global Routers would take the Relay's state for")
+			diagnostic := gomega.SatisfyAll(
+				gomega.ContainSubstring(`clusterId "east" differs from the ID "west"`),
+				gomega.ContainSubstring(`If cluster "east" has a pool inference/green too`),
+				gomega.ContainSubstring(`until clusterId is "west"`),
+			)
+			for _, conditionType := range []string{"Ready", conditionExported} {
+				condition := meta.FindStatusCondition(stored.Status.Conditions, conditionType)
+				g.Expect(condition).NotTo(gomega.BeNil(), conditionType)
+				g.Expect(condition.Status).To(gomega.Equal(metav1.ConditionFalse), conditionType)
+				g.Expect(condition.Reason).To(gomega.Equal(reasonClusterIDMismatch), conditionType)
+				g.Expect(condition.Message).To(diagnostic, conditionType)
+			}
+			g.Expect(countReasons(recorded, reasonClusterIDMismatch)).To(gomega.Equal(1))
 			g.Expect(recorded).To(gomega.ContainElement(gomega.SatisfyAll(
-				gomega.HavePrefix(corev1.EventTypeWarning+" "+reasonClusterIDMismatch),
-				gomega.ContainSubstring(`clusterId "east"`),
-				gomega.ContainSubstring(`the ID "west"`),
-			)))
+				gomega.HavePrefix(corev1.EventTypeWarning+" "+reasonClusterIDMismatch), diagnostic)))
 		})
 	}
 }
@@ -1242,7 +1296,7 @@ func TestPoolsFollowTheClusterIDProperty(t *testing.T) {
 	objects = append(objects, poolServices(t, scheme, greenRelay, green)...)
 	objects = append(objects, poolServices(t, scheme, blueRelay, blue)...)
 	fakeClient := newExportTestClient(scheme, exportTestVersion, interceptor.Funcs{}, objects...)
-	recorder := events.NewFakeRecorder(20)
+	recorder := events.NewFakeRecorder(50)
 	r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationStandard, exportTestVersion)
 	r.exports.clusterPropertyWatched = true
 	pools := []ctrl.Request{
@@ -1261,23 +1315,33 @@ func TestPoolsFollowTheClusterIDProperty(t *testing.T) {
 		// creates it again with that value.
 		deleteProperty bool
 		createProperty string
+		// withheld says whether both Relays are withheld after the step.
+		withheld bool
 		// wantMismatches is how many Relays record a mismatch.
 		wantMismatches int
 	}{
-		{description: "Reconcile both pools: their IDs match the property"},
+		{description: "Reconcile both pools: their IDs match the property, so both are published"},
 		{
-			description:    "The cluster is renamed west: users correct both Relays first, and their watch requeues them while the cache still says east",
-			relayClusterID: "west", wantMismatches: 2,
+			description: "The cluster is renamed west: users correct both Relays first, and their watch requeues them " +
+				"while the cache still says east, so both are withheld",
+			relayClusterID: "west", withheld: true, wantMismatches: 2,
 		},
 		{
-			description:   "The cache sees the property's new value: its event requeues both Relays, which no longer report a mismatch",
+			description:   "The cache sees the property's new value: its event requeues both Relays, which are published again",
 			propertyValue: "west",
 		},
-		{description: "The value changes again: both Relays report the mismatch", propertyValue: "south", wantMismatches: 2},
-		{description: "The property is deleted: its event requeues both Relays, which skip the check", deleteProperty: true},
 		{
-			description:    "The property is created again with another value: its event requeues both Relays, which report the mismatch",
-			createProperty: "north", wantMismatches: 2,
+			description:   "The value changes again: both Relays are withheld and report the mismatch",
+			propertyValue: "south", withheld: true, wantMismatches: 2,
+		},
+		{description: "Both Relays are requeued while the mismatch lasts: they stay withheld, and record it only once", withheld: true},
+		{
+			description:    "The property is deleted: its event requeues both Relays, which skip the check and are published again",
+			deleteProperty: true,
+		},
+		{
+			description:    "The property is created again with another value: its event requeues both Relays, which are withheld and report the mismatch",
+			createProperty: "north", withheld: true, wantMismatches: 2,
 		},
 	} {
 		t.Log(step.description)
@@ -1307,11 +1371,13 @@ func TestPoolsFollowTheClusterIDProperty(t *testing.T) {
 			requests = r.mapClusterPropertyToRelays(ctx, created)
 		}
 		for _, request := range requests {
-			relay := &v1alpha1.DynamoPoolRelay{}
-			g.Expect(fakeClient.Get(ctx, request.NamespacedName, relay)).To(gomega.Succeed())
-			dgd := &v1beta1.DynamoGraphDeployment{}
-			g.Expect(fakeClient.Get(ctx, request.NamespacedName, dgd)).To(gomega.Succeed())
-			g.Expect(r.reconcileExports(ctx, relay, dgd)).To(gomega.Succeed())
+			_, err := r.Reconcile(ctx, request)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+		}
+		for _, request := range pools {
+			key := client.ObjectKey{Namespace: request.Namespace, Name: multicluster.PoolRelayServiceName(request.Name)}
+			err := fakeClient.Get(ctx, key, &corev1.Service{})
+			g.Expect(apierrors.IsNotFound(err)).To(gomega.Equal(step.withheld), "Relay %s: %v", request.Name, err)
 		}
 		g.Expect(countReasons(drainEvents(recorder), reasonClusterIDMismatch)).To(gomega.Equal(step.wantMismatches))
 	}
@@ -1321,10 +1387,10 @@ func TestPoolExportsConvergePastAFailedWrite(t *testing.T) {
 	g := gomega.NewGomegaWithT(t)
 	ctx := context.Background()
 
-	t.Log("Create a pool whose frontend was renamed from Frontend to Web, in a cluster whose ID differs from the " +
-		"Relay's, while a quota refuses every new export")
+	t.Log("Create a pool whose frontend was renamed from Frontend to Web, with a frontend whose Service no Service " +
+		"can be named, while a quota refuses every new export")
 	scheme := newExportTestScheme(t)
-	dgd := newExportTestDGD("green", "Web")
+	dgd := newExportTestDGD("green", "Web", strings.Repeat("w", 60))
 	relay := newExportTestRelay(dgd)
 	quota := apierrors.NewForbidden(schema.GroupResource{Group: multicluster.ServiceExportGroupKind.Group, Resource: "serviceexports"},
 		"green-web", errors.New("exceeded quota"))
@@ -1336,52 +1402,50 @@ func TestPoolExportsConvergePastAFailedWrite(t *testing.T) {
 			return c.Create(ctx, obj, opts...)
 		},
 	}, append([]client.Object{
-		relay, dgd, newClusterIDProperty("west"),
+		relay, dgd,
 		ownedExport(t, scheme, exportTestVersion, relay, "green-pool-relay"),
 		ownedExport(t, scheme, exportTestVersion, relay, "green-frontend"),
 	}, poolServices(t, scheme, relay, dgd)...)...)
 	recorder := events.NewFakeRecorder(10)
 	r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationStandard, exportTestVersion)
-	r.exports.clusterPropertyWatched = true
 
 	t.Log("Reconcile: the refused create is returned, but the stale export is withdrawn, which frees the quota, " +
-		"and the mismatch is still reported")
+		"and the invalid name is still reported")
 	g.Expect(r.reconcileExports(ctx, relay, dgd)).To(gomega.MatchError(gomega.ContainSubstring("exceeded quota")))
 	g.Expect(exportNames(listServiceExports(t, fakeClient, exportTestVersion, relay.Namespace))).To(gomega.ConsistOf("green-pool-relay"))
-	g.Expect(eventReasons(drainEvents(recorder))).To(gomega.ConsistOf("DeleteServiceExport", reasonExportFailed, reasonClusterIDMismatch))
+	g.Expect(eventReasons(drainEvents(recorder))).To(gomega.ConsistOf("DeleteServiceExport", reasonExportFailed, reasonInvalidServiceName))
 	condition := meta.FindStatusCondition(relay.Status.Conditions, conditionExported)
 	g.Expect(condition).NotTo(gomega.BeNil())
 	g.Expect(condition.Reason).To(gomega.Equal(reasonExportFailed))
-	g.Expect(condition.Message).To(gomega.And(gomega.ContainSubstring("exceeded quota"), gomega.ContainSubstring(`clusterId "east"`)))
+	g.Expect(condition.Message).To(gomega.And(gomega.ContainSubstring("exceeded quota"), gomega.ContainSubstring("No Service can be named")))
 }
 
 func TestPoolExportProblemsAreReportedPastAFailedWithdrawal(t *testing.T) {
 	g := gomega.NewGomegaWithT(t)
 	ctx := context.Background()
 
-	t.Log("Create a pool whose frontend was renamed from Frontend to Web, in a cluster whose ID differs from the " +
-		"Relay's, while the API server refuses deletes")
+	t.Log("Create a pool whose frontend was renamed from Frontend to Web, with a frontend whose Service no Service " +
+		"can be named, while the API server refuses deletes")
 	scheme := newExportTestScheme(t)
-	dgd := newExportTestDGD("green", "Web")
+	dgd := newExportTestDGD("green", "Web", strings.Repeat("w", 60))
 	relay := newExportTestRelay(dgd)
 	fakeClient := newExportTestClient(scheme, exportTestVersion, interceptor.Funcs{
 		Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
 			return apierrors.NewServiceUnavailable("the API server is restarting")
 		},
 	}, append([]client.Object{
-		relay, dgd, newClusterIDProperty("west"),
+		relay, dgd,
 		ownedExport(t, scheme, exportTestVersion, relay, "green-frontend"),
 	}, poolServices(t, scheme, relay, dgd)...)...)
 	recorder := events.NewFakeRecorder(10)
 	r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationStandard, exportTestVersion)
-	r.exports.clusterPropertyWatched = true
 
-	t.Log("Reconcile: the refused delete is returned, the new exports are created, and the mismatch is still reported")
+	t.Log("Reconcile: the refused delete is returned, the new exports are created, and the invalid name is still reported")
 	g.Expect(r.reconcileExports(ctx, relay, dgd)).To(gomega.MatchError(gomega.ContainSubstring("restarting")))
 	g.Expect(exportNames(listServiceExports(t, fakeClient, exportTestVersion, relay.Namespace))).
 		To(gomega.ConsistOf("green-pool-relay", "green-web", "green-frontend"))
 	g.Expect(eventReasons(drainEvents(recorder))).To(gomega.ConsistOf(
-		"CreateServiceExport", "CreateServiceExport", reasonExportFailed, reasonClusterIDMismatch))
+		"CreateServiceExport", "CreateServiceExport", reasonExportFailed, reasonInvalidServiceName))
 }
 
 func TestPoolExportsSurviveAFailedServiceRead(t *testing.T) {
@@ -1751,28 +1815,25 @@ func TestPoolExportEventsNameTheirObjects(t *testing.T) {
 	g := gomega.NewGomegaWithT(t)
 	ctx := context.Background()
 
-	t.Log("Create a pool with a frontend whose Service no Service can be named, an export to repair and one to " +
-		"withdraw, in a cluster whose ID in its ClusterSet differs from the Relay's")
+	t.Log("Create a pool with a frontend whose Service no Service can be named, an export to repair and one to withdraw")
 	scheme := newExportTestScheme(t)
 	dgd := newExportTestDGD("green", "Frontend", strings.Repeat("w", 60))
 	relay := newExportTestRelay(dgd)
 	unlabeled := ownedExport(t, scheme, exportTestVersion, relay, "green-frontend")
 	unlabeled.SetLabels(nil)
 	fakeClient := newExportTestClient(scheme, exportTestVersion, interceptor.Funcs{}, append([]client.Object{
-		relay, dgd, unlabeled, ownedExport(t, scheme, exportTestVersion, relay, "green-old"), newClusterIDProperty("west"),
+		relay, dgd, unlabeled, ownedExport(t, scheme, exportTestVersion, relay, "green-old"),
 	}, poolServices(t, scheme, relay, dgd)...)...)
 	recorder := &relatedRecorder{}
 	r := newExportTestReconciler(fakeClient, recorder, configv1alpha1.MCSImplementationStandard, exportTestVersion)
-	r.exports.clusterPropertyWatched = true
 
-	t.Log("Reconcile: each event names the export it reports, or the DGD or property that its problem is about")
+	t.Log("Reconcile: each event names the export it reports, or the DGD that its problem is about")
 	g.Expect(r.reconcileExports(ctx, relay, dgd)).To(gomega.Succeed())
 	g.Expect(recorder.recorded).To(gomega.ConsistOf(
 		"CreateServiceExport ServiceExport/green-pool-relay",
 		"RepairServiceExport ServiceExport/green-frontend",
 		"DeleteServiceExport ServiceExport/green-old",
 		"InvalidServiceName DynamoGraphDeployment/green",
-		"ClusterIDMismatch ClusterProperty/"+multicluster.ClusterIDProperty,
 	))
 
 	t.Log("Remove the frontends: the withdrawal names its export, and the missing frontend the DGD")
@@ -1781,7 +1842,6 @@ func TestPoolExportEventsNameTheirObjects(t *testing.T) {
 	g.Expect(recorder.recorded).To(gomega.ConsistOf(
 		"DeleteServiceExport ServiceExport/green-frontend",
 		"NoFrontend DynamoGraphDeployment/green",
-		"ClusterIDMismatch ClusterProperty/"+multicluster.ClusterIDProperty,
 	))
 
 	t.Log("With Karmada, a Service name too long to import names the DGD too")
@@ -1790,4 +1850,13 @@ func TestPoolExportEventsNameTheirObjects(t *testing.T) {
 	long := newExportTestDGD(strings.Repeat("a", 45), "Frontend")
 	g.Expect(r.reconcileExports(ctx, relay, long)).To(gomega.Succeed())
 	g.Expect(recorder.recorded).To(gomega.ContainElement("ServiceNameTooLong DynamoGraphDeployment/" + long.Name))
+
+	t.Log("With MCS, a cluster ID in the ClusterSet that differs from the Relay's withholds the Relay, and its event names the property")
+	recorder.recorded = nil
+	r.exports.config.MultiCluster.MCSImplementation = configv1alpha1.MCSImplementationStandard
+	r.exports.clusterPropertyWatched = true
+	g.Expect(fakeClient.Create(ctx, newClusterIDProperty("west"))).To(gomega.Succeed())
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(relay)})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	g.Expect(recorder.recorded).To(gomega.ConsistOf("ClusterIDMismatch ClusterProperty/" + multicluster.ClusterIDProperty))
 }

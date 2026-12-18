@@ -105,11 +105,11 @@ type DynamoPoolRelayStatus struct {
 	// Conditions includes Ready for listener availability, not model or KV readiness.
 	// Its reason is ListenerAvailable, DeploymentProgressing, DGDNotFound,
 	// DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,
-	// InvalidConfiguration, ReconcileFailed, or ResourceOwnershipConflict.
-	// With multi-cluster export configured, Conditions also includes Exported: True
-	// with reason Exported once the pool's Services are exported, or False with
-	// reason Withdrawn, ServiceNotOwned, InvalidServiceName, ServiceNameTooLong,
-	// NoFrontend, ClusterIDMismatch, or ExportFailed.
+	// InvalidConfiguration, ReconcileFailed, ResourceOwnershipConflict, or
+	// ClusterIDMismatch. With multi-cluster export configured, Conditions also
+	// includes Exported: True with reason Exported once the pool's Services are
+	// exported, or False with reason Withdrawn, ServiceNotOwned, InvalidServiceName,
+	// ServiceNameTooLong, NoFrontend, ClusterIDMismatch, or ExportFailed.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
