@@ -49,6 +49,11 @@ pytestmark = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _default_remote_url_policy(monkeypatch):
+    monkeypatch.delenv("DYN_MM_ALLOW_REMOTE_URLS", raising=False)
+
+
 class _FakeContext:
     def __init__(self, context_id: str, trace_id: str | None = None):
         self.trace_id = trace_id

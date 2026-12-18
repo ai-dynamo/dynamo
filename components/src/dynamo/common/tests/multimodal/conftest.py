@@ -75,6 +75,11 @@ def pytest_ignore_collect(collection_path, config) -> bool | None:
     return None
 
 
+@pytest.fixture(autouse=True)
+def _default_remote_url_policy(monkeypatch):
+    monkeypatch.delenv("DYN_MM_ALLOW_REMOTE_URLS", raising=False)
+
+
 @pytest.fixture
 def carrier_imports(monkeypatch):
     """Mock media-carrier imports while leaving unrelated imports intact."""
