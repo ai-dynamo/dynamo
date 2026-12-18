@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Dynamo's router stages written in Rattle. `./build.sh` builds them; README.md says how."""
+
+module(name = "dynamo_rattle")
+
+bazel_dep(name = "rattle")
+bazel_dep(name = "rules_cc", version = "0.2.18")
+
+# Rattle has no registry yet. build.sh passes --override_module=rattle=$RATTLE_DIR.

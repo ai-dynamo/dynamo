@@ -53,6 +53,9 @@
 //!
 //! This module provides a scalable and efficient way to manage and retrieve data blocks for LLM inference, leveraging a global KV cache to optimize performance.
 
+#[cfg(feature = "rattle")]
+extern crate dynamo_rattle_sys;
+
 mod active_set;
 mod api;
 mod approximate_lru;
@@ -93,6 +96,11 @@ mod positional;
 mod prelude;
 mod pruning;
 mod radix_tree;
+#[cfg(feature = "rattle")]
+pub mod rattle;
+#[cfg(not(feature = "rattle"))]
+#[path = "rattle_unlinked.rs"]
+pub mod rattle;
 mod recording;
 mod registry;
 mod residency;
@@ -148,8 +156,9 @@ pub use approximate_lru::{
     ApproximateLruTask, ApproximateRetentionConfig,
 };
 pub use backend::{
-    Indexer, IndexerPolicy, PrimaryRetention, RemotePrimary, SideIndexer, create_indexer,
-    create_indexer_with_metrics, create_indexer_with_policy,
+    DYN_ROUTER_KV_INDEXER_BACKEND, Indexer, IndexerPolicy, PrimaryRetention, RemotePrimary,
+    SideIndexer, create_indexer, create_indexer_with_metrics, create_indexer_with_policy,
+    create_rattle_indexer, rattle_primary_selected,
 };
 // The deprecated alias stays exported for the pre-split paths in `dynamo-kv-router`'s compat list.
 #[allow(deprecated)]

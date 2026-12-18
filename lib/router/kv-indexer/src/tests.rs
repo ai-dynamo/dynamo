@@ -26,6 +26,7 @@ use crate::testing::{
 // KvIndexerInterface tests - parametrized over all implementations
 // ============================================================================
 
+#[cfg(not(feature = "rattle"))]
 #[template]
 #[rstest]
 // CKF is added selectively through `matching_indexer_template`; this template also drives
@@ -35,10 +36,27 @@ fn indexer_template(
 ) {
 }
 
+#[cfg(feature = "rattle")]
+#[template]
+#[rstest]
+fn indexer_template(
+    #[values("single", "flat", "flat_binary", "concurrent_compressed", "rattle")] variant: &str,
+) {
+}
+
+#[cfg(not(feature = "rattle"))]
 #[template]
 #[rstest]
 fn matching_indexer_template(
     #[values("single", "flat", "flat_binary", "concurrent_compressed")] variant: &str,
+) {
+}
+
+#[cfg(feature = "rattle")]
+#[template]
+#[rstest]
+fn matching_indexer_template(
+    #[values("single", "flat", "flat_binary", "concurrent_compressed", "rattle")] variant: &str,
 ) {
 }
 
@@ -143,6 +161,13 @@ fn make_indexer_with_metrics(
         )),
         "concurrent_compressed" => Box::new(ThreadPoolIndexer::new_with_metrics(
             ConcurrentRadixTreeCompressed::new(),
+            4,
+            kv_block_size,
+            Some(metrics.clone()),
+        )),
+        #[cfg(feature = "rattle")]
+        "rattle" => Box::new(ThreadPoolIndexer::new_with_metrics(
+            crate::rattle::RattleIndexer::new(),
             4,
             kv_block_size,
             Some(metrics.clone()),

@@ -204,6 +204,16 @@ pub async fn build(
         cancellation_token.child_token(),
     );
 
+    if dynamo_kv_indexer::host::rattle_primary_selected() {
+        return Ok(dynamo_kv_indexer::host::create_rattle_indexer(
+            block_size,
+            kv_router_config.router_event_threads as usize,
+            Some(KvIndexerMetrics::from_component(component)),
+            approx,
+            session_prefix_index,
+        ));
+    }
+
     if kv_router_config.router_event_threads > 1 {
         let kv_indexer_metrics = KvIndexerMetrics::from_component(component);
         let primary = Arc::new(ThreadPoolIndexer::new_with_metrics(
@@ -393,7 +403,9 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let (Indexer::Single { approx, .. } | Indexer::Concurrent { approx, .. }) = &indexer
+            let (Indexer::Single { approx, .. }
+            | Indexer::Concurrent { approx, .. }
+            | Indexer::Rattle { approx, .. }) = &indexer
             else {
                 panic!("the frontend builds a local index here");
             };

@@ -12,7 +12,10 @@ pub use crate::approximate_lru::{
     ApproximateAcquireMode, ApproximateLruBlock, ApproximateLruLease, ApproximateLruStats,
     ApproximateRetentionConfig,
 };
-pub use crate::backend::{Indexer, IndexerPolicy, RemotePrimary, SideIndexer};
+pub use crate::backend::{
+    DYN_ROUTER_KV_INDEXER_BACKEND, Indexer, IndexerPolicy, RemotePrimary, SideIndexer,
+    create_rattle_indexer, rattle_primary_selected,
+};
 pub use crate::branch_sharded::BranchShardedIndexer;
 pub use crate::concurrent_radix_tree_compressed::ConcurrentRadixTreeCompressed;
 pub use crate::config::ApproximateCachePolicyKind;

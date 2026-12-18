@@ -1,0 +1,570 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! KV events in, prefix knowledge out: Dynamo's KV indexer, written in Rattle.
+//!
+//! A radix tree over `LocalBlockHash` with one block per node. Each node remembers which
+//! `(worker_id, dp_rank)` ranks hold it, and each rank has a lookup from its
+//! `ExternalSequenceBlockHash`es to nodes, so stores can name a parent and removals can name
+//! blocks. It follows `dynamo_kv_indexer::RadixTree`'s observable behavior, except that
+//! removing a block also takes its rank off every descendant, which no longer follows a
+//! prefix that the rank holds.
+
+#![targets("x86_64-linux")]
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+/// A worker and one of its data-parallel ranks.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Rank {
+    pub worker_id: u64,
+    pub dp_rank: u32,
+}
+
+/// Why an event was not fully applied.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EventError {
+    ParentBlockNotFound,
+    BlockNotFound,
+    InvalidBlockSequence,
+}
+
+/// One stored block: its sequence hash and the hash of its own tokens.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Block {
+    pub external: u64,
+    pub local: u64,
+}
+
+/// A rank's score for a query: how many leading blocks of the query it holds, and the
+/// sequence hash of the last of them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Score {
+    pub rank: Rank,
+    pub depth: usize,
+    pub last: u64,
+}
+
+/// One stored event of a dump. Its blocks are `Dump::blocks[start..end]`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DumpEvent {
+    pub rank: Rank,
+    pub parent: Option<u64>,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The tree as stored events, parents before children.
+#[derive(Drop)]
+pub struct Dump {
+    pub events: Vec<DumpEvent>,
+    pub blocks: Vec<Block>,
+}
+
+impl Dump {
+    pub fn new() -> Dump {
+        Dump { events: Vec::new(), blocks: Vec::new() }
+    }
+}
+
+const ROOT: usize = 0;
+
+#[derive(Drop)]
+struct Node {
+    local: u64,
+    external: u64,
+    parent: usize,
+    children: HashMap<u64, usize>,
+    ranks: HashSet<Rank>,
+    live: bool,
+}
+
+impl Node {
+    fn new(local: u64, external: u64, parent: usize) -> Node {
+        Node {
+            local,
+            external,
+            parent,
+            children: HashMap::new(),
+            ranks: HashSet::new(),
+            live: true,
+        }
+    }
+
+    fn child_list(&self) -> Vec<usize> {
+        let mut children: Vec<usize> = Vec::new();
+        for child in self.children.values() {
+            children.push(*child);
+        }
+        children
+    }
+
+    fn rank_list(&self) -> Vec<Rank> {
+        let mut ranks: Vec<Rank> = Vec::new();
+        for rank in self.ranks.iter() {
+            ranks.push(*rank);
+        }
+        ranks.sort_unstable();
+        ranks
+    }
+
+    fn same_ranks(&self, other: &Node) -> bool {
+        if self.ranks.len() != other.ranks.len() {
+            return false;
+        }
+        for rank in self.ranks.iter() {
+            if !other.ranks.contains(rank) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// The index. Node 0 is the root, which holds no block.
+#[derive(Drop)]
+pub struct Tree {
+    nodes: Vec<Node>,
+    free: Vec<usize>,
+    lookup: HashMap<Rank, HashMap<u64, usize>>,
+}
+
+impl Tree {
+    pub fn new() -> Tree {
+        let mut nodes = Vec::new();
+        nodes.push(Node::new(0, 0, ROOT));
+        Tree { nodes, free: Vec::new(), lookup: HashMap::new() }
+    }
+
+    fn allocate(&mut self, local: u64, external: u64, parent: usize) -> usize {
+        if let Some(index) = self.free.pop() {
+            if let Some(slot) = self.nodes.get_mut(index) {
+                *slot = Node::new(local, external, parent);
+                return index;
+            }
+        }
+        let index = self.nodes.len();
+        self.nodes.push(Node::new(local, external, parent));
+        index
+    }
+
+    fn children_of(&self, index: usize) -> Vec<usize> {
+        match self.nodes.get(index) {
+            Some(node) => node.child_list(),
+            None => Vec::new(),
+        }
+    }
+
+    fn child(&self, index: usize, local: u64) -> Option<usize> {
+        match self.nodes.get(index) {
+            Some(node) => match node.children.get(&local) {
+                Some(child) => Some(*child),
+                None => None,
+            },
+            None => None,
+        }
+    }
+
+    fn take_rank(&mut self, index: usize, rank: Rank) -> bool {
+        match self.nodes.get_mut(index) {
+            Some(node) => node.ranks.remove(&rank),
+            None => false,
+        }
+    }
+
+    /// Unlinks `index` and its ancestors for as long as they hold nothing.
+    fn prune(&mut self, index: usize) {
+        let mut current = index;
+        while current != ROOT {
+            let (parent, local) = match self.nodes.get(current) {
+                Some(node) => {
+                    if !node.live || !node.ranks.is_empty() || !node.children.is_empty() {
+                        return;
+                    }
+                    (node.parent, node.local)
+                }
+                None => return,
+            };
+            if let Some(above) = self.nodes.get_mut(parent) {
+                above.children.remove(&local);
+            }
+            if let Some(node) = self.nodes.get_mut(current) {
+                node.live = false;
+            }
+            self.free.push(current);
+            current = parent;
+        }
+    }
+
+    /// Takes `rank` off the node that its lookup names for `external`, and off every
+    /// descendant that the rank holds, since those no longer follow a prefix it holds.
+    fn release(&mut self, rank: Rank, external: u64) -> bool {
+        let found = match self.lookup.get_mut(&rank) {
+            Some(blocks) => blocks.remove(&external),
+            None => None,
+        };
+        let index = match found {
+            Some(index) => index,
+            None => return false,
+        };
+        self.take_rank(index, rank);
+        let mut released: Vec<usize> = Vec::new();
+        released.push(index);
+        let mut stack = self.children_of(index);
+        while let Some(child) = stack.pop() {
+            if !self.take_rank(child, rank) {
+                continue;
+            }
+            let child_external = match self.nodes.get(child) {
+                Some(node) => node.external,
+                None => continue,
+            };
+            if let Some(blocks) = self.lookup.get_mut(&rank) {
+                if blocks.get(&child_external) == Some(&child) {
+                    blocks.remove(&child_external);
+                }
+            }
+            released.push(child);
+            for grandchild in self.children_of(child) {
+                stack.push(grandchild);
+            }
+        }
+        // Deepest first, so every pruned node's subtree is already settled.
+        while let Some(node) = released.pop() {
+            self.prune(node);
+        }
+        true
+    }
+
+    /// Registers a rank, as every event does before it is applied.
+    pub fn touch(&mut self, rank: Rank) {
+        if !self.lookup.contains_key(&rank) {
+            self.lookup.insert(rank, HashMap::new());
+        }
+    }
+
+    /// Applies a stored event: `blocks` extend the block that `parent` names, or the root.
+    pub fn store(&mut self, rank: Rank, parent: Option<u64>, blocks: &[Block]) -> Result<bool, EventError> {
+        self.touch(rank);
+        let mut current = ROOT;
+        let mut changed = false;
+        if let Some(parent_hash) = parent {
+            for block in blocks {
+                if block.external == parent_hash {
+                    return Err(EventError::InvalidBlockSequence);
+                }
+            }
+            let found = match self.lookup.get(&rank) {
+                Some(held) => match held.get(&parent_hash) {
+                    Some(index) => Some(*index),
+                    None => None,
+                },
+                None => None,
+            };
+            match found {
+                Some(index) => current = index,
+                None => return Err(EventError::ParentBlockNotFound),
+            }
+        }
+        for block in blocks {
+            let child = match self.child(current, block.local) {
+                Some(index) => index,
+                None => {
+                    let index = self.allocate(block.local, block.external, current);
+                    if let Some(node) = self.nodes.get_mut(current) {
+                        node.children.insert(block.local, index);
+                    }
+                    changed = true;
+                    index
+                }
+            };
+            if let Some(node) = self.nodes.get_mut(child) {
+                if node.ranks.insert(rank) {
+                    changed = true;
+                }
+            }
+            let previous = match self.lookup.get_mut(&rank) {
+                Some(held) => held.insert(block.external, child),
+                None => None,
+            };
+            if let Some(old) = previous {
+                if old != child {
+                    self.take_rank(old, rank);
+                    self.prune(old);
+                    changed = true;
+                }
+            }
+            current = child;
+        }
+        Ok(changed)
+    }
+
+    /// Applies a removed event. Every block is tried, and the first miss is reported.
+    pub fn remove(&mut self, rank: Rank, blocks: &[u64]) -> Result<(), EventError> {
+        self.touch(rank);
+        let mut result = Ok(());
+        for external in blocks {
+            if !self.release(rank, *external) {
+                result = Err(EventError::BlockNotFound);
+            }
+        }
+        result
+    }
+
+    /// Drops every block of `rank` and forgets the rank.
+    pub fn drop_rank(&mut self, rank: Rank) {
+        let held = match self.lookup.remove(&rank) {
+            Some(held) => held,
+            None => return,
+        };
+        let mut indices: Vec<usize> = Vec::new();
+        for index in held.values() {
+            if self.take_rank(*index, rank) {
+                indices.push(*index);
+            }
+        }
+        // Prune only after every node has let go, so an ancestor that is still in the list
+        // isn't unlinked under it.
+        for index in indices.iter() {
+            self.prune(*index);
+        }
+    }
+
+    /// Applies a cleared event, which leaves the rank unregistered.
+    pub fn clear(&mut self, rank: Rank) {
+        self.touch(rank);
+        self.drop_rank(rank);
+    }
+
+    fn ranks_of(&self, worker_id: u64) -> Vec<Rank> {
+        let mut ranks: Vec<Rank> = Vec::new();
+        for rank in self.lookup.keys() {
+            if rank.worker_id == worker_id {
+                ranks.push(*rank);
+            }
+        }
+        ranks
+    }
+
+    /// Forgets every rank of a worker.
+    pub fn remove_worker(&mut self, worker_id: u64) {
+        for rank in self.ranks_of(worker_id) {
+            self.drop_rank(rank);
+        }
+    }
+
+    /// Forgets one rank of a worker.
+    pub fn remove_worker_dp_rank(&mut self, worker_id: u64, dp_rank: u32) {
+        self.drop_rank(Rank { worker_id, dp_rank });
+    }
+
+    /// Drops every block of a worker but keeps its ranks registered.
+    pub fn clear_all_blocks(&mut self, worker_id: u64) {
+        for rank in self.ranks_of(worker_id) {
+            self.drop_rank(rank);
+            self.touch(rank);
+        }
+    }
+
+    /// For each rank that holds the query's first block, how many leading blocks it holds.
+    /// With `early_exit`, the walk stops once a single rank is left.
+    pub fn find_matches(&self, sequence: &[u64], early_exit: bool) -> Vec<Score> {
+        let mut scores: Vec<Score> = Vec::new();
+        let mut active: Vec<Rank> = Vec::new();
+        let mut current = ROOT;
+        let mut matched: usize = 0;
+        let mut last: u64 = 0;
+        for (depth, local) in sequence.iter().enumerate() {
+            let node = match self.child(current, *local) {
+                Some(index) => match self.nodes.get(index) {
+                    Some(node) => {
+                        current = index;
+                        node
+                    }
+                    None => break,
+                },
+                None => break,
+            };
+            if depth == 0 {
+                for rank in node.ranks.iter() {
+                    active.push(*rank);
+                }
+            } else {
+                let mut kept: Vec<Rank> = Vec::new();
+                for rank in active.iter() {
+                    if node.ranks.contains(rank) {
+                        kept.push(*rank);
+                    } else {
+                        scores.push(Score { rank: *rank, depth, last });
+                    }
+                }
+                active = kept;
+            }
+            if active.is_empty() {
+                break;
+            }
+            last = node.external;
+            matched = depth.saturating_add(1);
+            if early_exit && active.len() == 1 {
+                break;
+            }
+        }
+        for rank in active.iter() {
+            scores.push(Score { rank: *rank, depth: matched, last });
+        }
+        scores
+    }
+
+    /// The blocks that `find_matches` walks without an early exit, as external hashes in
+    /// order: each one is held by a rank that holds every block before it.
+    pub fn match_path(&self, sequence: &[u64]) -> Vec<u64> {
+        let mut path: Vec<u64> = Vec::new();
+        let mut active: Vec<Rank> = Vec::new();
+        let mut current = ROOT;
+        for (depth, local) in sequence.iter().enumerate() {
+            let node = match self.child(current, *local) {
+                Some(index) => match self.nodes.get(index) {
+                    Some(node) => {
+                        current = index;
+                        node
+                    }
+                    None => break,
+                },
+                None => break,
+            };
+            if depth == 0 {
+                for rank in node.ranks.iter() {
+                    active.push(*rank);
+                }
+            } else {
+                let mut kept: Vec<Rank> = Vec::new();
+                for rank in active.iter() {
+                    if node.ranks.contains(rank) {
+                        kept.push(*rank);
+                    }
+                }
+                active = kept;
+            }
+            if active.is_empty() {
+                break;
+            }
+            path.push(node.external);
+        }
+        path
+    }
+
+    /// The tree as stored events that rebuild it. A run of nodes that each have one child
+    /// held by the same ranks becomes one event per rank.
+    pub fn dump(&self) -> Dump {
+        let mut dump = Dump::new();
+        let mut queue: VecDeque<(usize, Option<u64>)> = VecDeque::new();
+        let mut roots = self.children_of(ROOT);
+        roots.sort_unstable();
+        for index in roots {
+            queue.push_back((index, None));
+        }
+        while let Some((first, parent)) = queue.pop_front() {
+            let start = dump.blocks.len();
+            let mut current = first;
+            loop {
+                let node = match self.nodes.get(current) {
+                    Some(node) => node,
+                    None => break,
+                };
+                dump.blocks.push(Block { external: node.external, local: node.local });
+                if node.children.len() != 1 || node.ranks.is_empty() {
+                    break;
+                }
+                let only = match node.children.values().next() {
+                    Some(child) => *child,
+                    None => break,
+                };
+                match self.nodes.get(only) {
+                    Some(next) => {
+                        if !next.same_ranks(node) {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+                current = only;
+            }
+            let end = dump.blocks.len();
+            let node = match self.nodes.get(current) {
+                Some(node) => node,
+                None => continue,
+            };
+            for rank in node.rank_list() {
+                dump.events.push(DumpEvent { rank, parent, start, end });
+            }
+            let mut children = node.child_list();
+            children.sort_unstable();
+            for child in children {
+                queue.push_back((child, Some(node.external)));
+            }
+        }
+        dump
+    }
+
+    /// Every registered worker id, ascending and without repeats.
+    pub fn workers(&self) -> Vec<u64> {
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut workers: Vec<u64> = Vec::new();
+        for rank in self.lookup.keys() {
+            if seen.insert(rank.worker_id) {
+                workers.push(rank.worker_id);
+            }
+        }
+        workers.sort_unstable();
+        workers
+    }
+
+    /// Every registered rank and how many blocks it holds, by rank.
+    pub fn rank_blocks(&self) -> Vec<(Rank, usize)> {
+        let mut ranks: Vec<Rank> = Vec::new();
+        for rank in self.lookup.keys() {
+            ranks.push(*rank);
+        }
+        ranks.sort_unstable();
+        let mut counts: Vec<(Rank, usize)> = Vec::new();
+        for rank in ranks {
+            let count = match self.lookup.get(&rank) {
+                Some(held) => held.len(),
+                None => 0,
+            };
+            counts.push((rank, count));
+        }
+        counts
+    }
+
+    pub fn rank_count(&self) -> usize {
+        self.lookup.len()
+    }
+
+    /// How many (rank, block) entries the index holds.
+    pub fn current_size(&self) -> usize {
+        let mut total: usize = 0;
+        for held in self.lookup.values() {
+            total = total.saturating_add(held.len());
+        }
+        total
+    }
+
+    /// How many blocks `rank` holds, or `None` for a rank the index doesn't know.
+    pub fn rank_len(&self, rank: Rank) -> Option<usize> {
+        match self.lookup.get(&rank) {
+            Some(held) => Some(held.len()),
+            None => None,
+        }
+    }
+
+    pub fn contains(&self, rank: Rank, external: u64) -> bool {
+        match self.lookup.get(&rank) {
+            Some(held) => held.contains_key(&external),
+            None => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

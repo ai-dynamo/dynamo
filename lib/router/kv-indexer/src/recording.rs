@@ -111,7 +111,7 @@ impl Indexer {
             Self::Concurrent { primary, .. } => {
                 primary.begin_approximate_lru_request(worker, incarnation, attempt_id)?
             }
-            Self::Remote { .. } | Self::None => return None,
+            Self::Rattle { .. } | Self::Remote { .. } | Self::None => return None,
         };
         Some(ApproximateRequestLease {
             lease,
@@ -129,6 +129,9 @@ impl Indexer {
                 approx: Some(side), ..
             }
             | Self::Concurrent {
+                approx: Some(side), ..
+            }
+            | Self::Rattle {
                 approx: Some(side), ..
             } => RouteRecordingTarget::SideOverlay(side),
             Self::Remote {
@@ -157,9 +160,11 @@ impl Indexer {
                 primary_records_routing_decisions: true,
                 ..
             } => RouteRecordingTarget::PrimaryRemote(primary.as_ref()),
-            Self::Single { .. } | Self::Concurrent { .. } | Self::Remote { .. } | Self::None => {
-                RouteRecordingTarget::Disabled
-            }
+            Self::Single { .. }
+            | Self::Concurrent { .. }
+            | Self::Rattle { .. }
+            | Self::Remote { .. }
+            | Self::None => RouteRecordingTarget::Disabled,
         }
     }
 
@@ -185,6 +190,11 @@ impl Indexer {
             ..
         }
         | Self::Concurrent {
+            lower_tier,
+            approx: Some(side),
+            ..
+        }
+        | Self::Rattle {
             lower_tier,
             approx: Some(side),
             ..

@@ -1,0 +1,252 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The C ABI of the Rattle KV indexer, for `dynamo_kv_indexer::rattle`.
+//!
+//! A handle is a `Box<Index>` that C owns. Results that vary in size go through caller-owned
+//! slices: each call returns how many items there are, and fills as many as fit.
+
+use kv_indexer::{Block, Dump, EventError, Rank, Tree};
+use slot_limits::{Limits, Load};
+use worker_cost::{Request, Weights, Worker};
+use std::alloc::Heap;
+
+#[global_allocator]
+static HEAP: Heap = Heap;
+
+pub struct Index {
+    tree: Tree,
+    dump: Dump,
+}
+
+const OK: u32 = 0;
+/// A store that changed nothing: every block was already held where it names.
+const DUPLICATE: u32 = 4;
+
+fn status(result: Result<(), EventError>) -> u32 {
+    match result {
+        Ok(()) => OK,
+        Err(EventError::ParentBlockNotFound) => 1,
+        Err(EventError::BlockNotFound) => 2,
+        Err(EventError::InvalidBlockSequence) => 3,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_new() -> *mut Index {
+    Box::into_raw(Box::new(Index {
+        tree: Tree::new(),
+        dump: Dump::new(),
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_kv_free(index: *mut Index) {
+    drop(unsafe { Box::from_raw(index) });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_store(
+    index: &mut Index,
+    worker_id: u64,
+    dp_rank: u32,
+    has_parent: bool,
+    parent: u64,
+    externals: &[u64],
+    locals: &[u64],
+) -> u32 {
+    if externals.len() != locals.len() {
+        return 3;
+    }
+    let mut blocks: Vec<Block> = Vec::with_capacity(externals.len());
+    for position in 0..externals.len() {
+        blocks.push(Block { external: externals[position], local: locals[position] });
+    }
+    let parent = if has_parent { Some(parent) } else { None };
+    match index.tree.store(Rank { worker_id, dp_rank }, parent, &blocks) {
+        Ok(changed) => {
+            if changed || blocks.is_empty() {
+                OK
+            } else {
+                DUPLICATE
+            }
+        }
+        Err(error) => status(Err(error)),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_remove(index: &mut Index, worker_id: u64, dp_rank: u32, externals: &[u64]) -> u32 {
+    status(index.tree.remove(Rank { worker_id, dp_rank }, externals))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_clear(index: &mut Index, worker_id: u64, dp_rank: u32) {
+    index.tree.clear(Rank { worker_id, dp_rank });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_remove_worker(index: &mut Index, worker_id: u64) {
+    index.tree.remove_worker(worker_id);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_remove_worker_dp_rank(index: &mut Index, worker_id: u64, dp_rank: u32) {
+    index.tree.remove_worker_dp_rank(worker_id, dp_rank);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_clear_all_blocks(index: &mut Index, worker_id: u64) {
+    index.tree.clear_all_blocks(worker_id);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_find_matches(
+    index: &Index,
+    sequence: &[u64],
+    early_exit: bool,
+    worker_ids: &mut [u64],
+    dp_ranks: &mut [u32],
+    depths: &mut [u32],
+    lasts: &mut [u64],
+) -> usize {
+    let scores = index.tree.find_matches(sequence, early_exit);
+    for (position, score) in scores.iter().enumerate() {
+        if position < worker_ids.len()
+            && position < dp_ranks.len()
+            && position < depths.len()
+            && position < lasts.len()
+        {
+            worker_ids[position] = score.rank.worker_id;
+            dp_ranks[position] = score.rank.dp_rank;
+            depths[position] = score.depth as u32;
+            lasts[position] = score.last;
+        }
+    }
+    scores.len()
+}
+
+/// Fills the external hashes of the matched path, and returns how long it is.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_match_path(index: &Index, sequence: &[u64], externals: &mut [u64]) -> usize {
+    let path = index.tree.match_path(sequence);
+    for (position, external) in path.iter().enumerate() {
+        if position < externals.len() {
+            externals[position] = *external;
+        }
+    }
+    path.len()
+}
+
+/// How many blocks a rank holds, or `u64::MAX` for a rank the index doesn't know.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_rank_len(index: &Index, worker_id: u64, dp_rank: u32) -> u64 {
+    match index.tree.rank_len(Rank { worker_id, dp_rank }) {
+        Some(len) => len as u64,
+        None => u64::MAX,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_rank_count(index: &Index) -> usize {
+    index.tree.rank_count()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_current_size(index: &Index) -> usize {
+    index.tree.current_size()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_contains(index: &Index, worker_id: u64, dp_rank: u32, external: u64) -> bool {
+    index.tree.contains(Rank { worker_id, dp_rank }, external)
+}
+
+/// Fills each registered rank and its block count, and returns how many ranks there are.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_rank_blocks(
+    index: &Index,
+    worker_ids: &mut [u64],
+    dp_ranks: &mut [u32],
+    counts: &mut [u64],
+) -> usize {
+    let all = index.tree.rank_blocks();
+    for (position, (rank, count)) in all.iter().enumerate() {
+        if position < worker_ids.len() && position < dp_ranks.len() && position < counts.len() {
+            worker_ids[position] = rank.worker_id;
+            dp_ranks[position] = rank.dp_rank;
+            counts[position] = *count as u64;
+        }
+    }
+    all.len()
+}
+
+/// Takes a dump that `rattle_kv_dump_read` then reads. Returns how many events it has.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_dump_take(index: &mut Index) -> usize {
+    index.dump = index.tree.dump();
+    index.dump.events.len()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_dump_block_count(index: &Index) -> usize {
+    index.dump.blocks.len()
+}
+
+/// Copies the taken dump out, then releases it. Event `i` has blocks `starts[i]..ends[i]`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_dump_read(
+    index: &mut Index,
+    worker_ids: &mut [u64],
+    dp_ranks: &mut [u32],
+    has_parents: &mut [u8],
+    parents: &mut [u64],
+    starts: &mut [u64],
+    ends: &mut [u64],
+    externals: &mut [u64],
+    locals: &mut [u64],
+) {
+    for (position, event) in index.dump.events.iter().enumerate() {
+        if position < worker_ids.len()
+            && position < dp_ranks.len()
+            && position < has_parents.len()
+            && position < parents.len()
+            && position < starts.len()
+            && position < ends.len()
+        {
+            worker_ids[position] = event.rank.worker_id;
+            dp_ranks[position] = event.rank.dp_rank;
+            match event.parent {
+                Some(parent) => {
+                    has_parents[position] = 1;
+                    parents[position] = parent;
+                }
+                None => {
+                    has_parents[position] = 0;
+                    parents[position] = 0;
+                }
+            }
+            starts[position] = event.start as u64;
+            ends[position] = event.end as u64;
+        }
+    }
+    for (position, block) in index.dump.blocks.iter().enumerate() {
+        if position < externals.len() && position < locals.len() {
+            externals[position] = block.external;
+            locals[position] = block.local;
+        }
+    }
+    index.dump = Dump::new();
+}
+
+/// The default worker-selection policy's cost for one candidate. It may be NaN, with any bits.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_worker_cost(weights: &Weights, request: &Request, worker: &Worker) -> f64 {
+    f64::from_bits(worker_cost::cost(weights, request, worker).to_bits())
+}
+
+/// Whether a rank's load is under every limit that is set.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_has_room(limits: &Limits, load: &Load) -> bool {
+    slot_limits::has_room(limits, load)
+}

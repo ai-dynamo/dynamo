@@ -1,0 +1,60 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! When a worker rank is full: `dynamo_slot_tracker::BusyThresholds::has_room`, in Rattle.
+
+#![targets("x86_64-linux")]
+
+use core::num::MaybeNan;
+
+/// Per-rank load limits. A rank is full once its booked load passes any limit that is set.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub has_prefill_tokens: bool,
+    /// Booked prefill tokens above which a rank is full.
+    pub prefill_tokens: u64,
+    pub has_prefill_fraction: bool,
+    /// Fraction of the rank's prefill budget above which it is full.
+    pub prefill_fraction: f64,
+    pub has_decode_fraction: bool,
+    /// Fraction of the rank's KV blocks above which its active requests' blocks make it full.
+    pub decode_fraction: f64,
+}
+
+/// A rank's booked load and what it can hold.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Load {
+    pub active_prefill_tokens: u64,
+    pub active_decode_blocks: u64,
+    /// The rank's `max_num_batched_tokens`, or the default when it reports none.
+    pub prefill_budget: u64,
+    /// The rank's KV blocks, or 0 when it reports none; then the decode limit doesn't apply.
+    pub total_kv_blocks: u64,
+}
+
+fn passes(used: u64, fraction: f64, total: u64) -> bool {
+    MaybeNan::new(used as f64) > MaybeNan::new(fraction) * MaybeNan::new(total as f64)
+}
+
+/// Whether the load is under every limit that is set.
+#[total]
+pub fn has_room(limits: &Limits, load: &Load) -> bool
+    ensures unlimited {
+        limits.has_prefill_tokens ≡ false → limits.has_prefill_fraction ≡ false
+            → limits.has_decode_fraction ≡ false → result ≡ true
+    }
+    ensures absolute {
+        limits.has_prefill_tokens ≡ true → limits.prefill_tokens < load.active_prefill_tokens
+            → result ≡ false
+    }
+{
+    let absolute_full = limits.has_prefill_tokens && load.active_prefill_tokens > limits.prefill_tokens;
+    let fractional_full = limits.has_prefill_fraction
+        && passes(load.active_prefill_tokens, limits.prefill_fraction, load.prefill_budget);
+    let decode_full = limits.has_decode_fraction
+        && load.total_kv_blocks != 0
+        && passes(load.active_decode_blocks, limits.decode_fraction, load.total_kv_blocks);
+    !(absolute_full || fractional_full || decode_full)
+}

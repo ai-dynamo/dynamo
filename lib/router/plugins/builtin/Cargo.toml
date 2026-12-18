@@ -11,6 +11,10 @@ homepage.workspace = true
 repository.workspace = true
 description = "Router plugins shipped with Dynamo"
 
+[features]
+# Computes the default policy's cost with the Rattle worker cost (lib/router/rattle).
+rattle = ["dynamo-kv-router/rattle"]
+
 [dependencies]
 fastrand = "2"
 parking_lot.workspace = true

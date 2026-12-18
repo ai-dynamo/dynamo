@@ -36,6 +36,7 @@ members = [
     "lib/router/kv-indexer",
     "lib/router/kv-router",
     "lib/router/protocol",
+    "lib/router/rattle/sys",
     "lib/router/scheduler",
     "lib/router/session-affinity",
     "lib/router/slot-tracker",
@@ -147,6 +148,7 @@ dynamo-kv-events = { path = "lib/router/kv-events", version = "1.9.0" }
 dynamo-kv-hashing = { path = "lib/router/kv-hashing", version = "1.9.0" }
 dynamo-kv-hints = { path = "lib/router/kv-hints", version = "1.9.0" }
 dynamo-kv-indexer = { path = "lib/router/kv-indexer", version = "1.9.0" }
+dynamo-rattle-sys = { path = "lib/router/rattle/sys", version = "1.9.0" }
 dynamo-global-common = { path = "lib/global/common", version = "1.9.0" }
 dynamo-global-router = { path = "lib/global/router", version = "1.9.0" }
 dynamo-global-router-store-dynamodb = { path = "lib/global/router-store-dynamodb", version = "1.9.0" }

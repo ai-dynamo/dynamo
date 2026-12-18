@@ -2519,6 +2519,7 @@ dependencies = [
  "dashmap",
  "dynamo-kv-events",
  "dynamo-kv-hashing",
+ "dynamo-rattle-sys",
  "dynamo-router-protocol",
  "dynamo-tokens",
  "fastrand",
@@ -3183,6 +3184,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-rattle-sys"
+version = "1.9.0"
+
+[[package]]
 name = "dynamo-renderer"
 version = "12.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3503,6 +3508,7 @@ dependencies = [
  "anyhow",
  "crossbeam-utils",
  "dashmap",
+ "dynamo-rattle-sys",
  "dynamo-router-protocol",
  "dynamo-tokens",
  "fastrand",

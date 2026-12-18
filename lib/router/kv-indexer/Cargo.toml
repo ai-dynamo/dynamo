@@ -19,8 +19,11 @@ default = []
 export = ["dep:prometheus"]
 bench = ["dynamo-router-protocol/bench"]
 testing = ["dynamo-router-protocol/testing"]
+# The KV indexer written in Rattle; links librattle_kv_indexer.so from lib/router/rattle.
+rattle = ["dep:dynamo-rattle-sys"]
 
 [dependencies]
+dynamo-rattle-sys = { workspace = true, optional = true }
 dynamo-kv-events = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
 dynamo-router-protocol = { workspace = true }

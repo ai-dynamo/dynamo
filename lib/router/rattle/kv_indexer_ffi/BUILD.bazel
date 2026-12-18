@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rattle//bazel:rules.bzl", "rattle_exports", "rattle_join", "rattle_library")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+
+# Foreign code calls it, so Rattle can't prove this crate; `kv_indexer` below it is proved.
+rattle_library(
+    name = "kv_indexer_ffi",
+    proved = False,
+    deps = [
+        "//kv_indexer",
+        "//slot_limits",
+        "//worker_cost",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_exports(
+    name = "exports",
+    crate = ":kv_indexer_ffi",
+)
+
+cc_binary(
+    name = "image",
+    linkopts = ["-Wl,-soname,librattle_kv_indexer.so"],
+    linkshared = True,
+    tags = ["manual"],
+    deps = [":exports"],
+)
+
+rattle_join(
+    name = "librattle_kv_indexer.so",
+    crate = ":kv_indexer_ffi",
+    image = ":image",
+    visibility = ["//visibility:public"],
+)

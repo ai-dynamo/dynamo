@@ -5,6 +5,7 @@
 //! from confirmed primary matches, and the predict-on-route side overlay.
 
 use crate::prelude::{LocalBlockHash, OverlapScores, WorkerWithDpRank};
+use crate::rattle::RattleIndexer;
 use crate::{ConcurrentRadixTreeCompressed, ThreadPoolIndexer};
 use crate::{
     KvCacheGroupResidency, KvIndexer, KvRouterError, LowerTierIndexers, LowerTierQueryOptions,
@@ -56,6 +57,7 @@ pub(super) struct LookupPipeline<'a> {
 enum PrimaryLookup<'a> {
     KvIndexer(&'a KvIndexer),
     Concurrent(&'a ThreadPoolIndexer<ConcurrentRadixTreeCompressed>),
+    Rattle(&'a ThreadPoolIndexer<RattleIndexer>),
     Remote(&'a dyn RemotePrimary),
     None,
 }
@@ -81,6 +83,17 @@ impl Indexer {
                 ..
             } => LookupPipeline {
                 primary: PrimaryLookup::Concurrent(primary.as_ref()),
+                lower_tier: Some(lower_tier),
+                side: approx.as_ref(),
+                recurrent_layouts: Some(lower_tier.group_residency()),
+            },
+            Self::Rattle {
+                primary,
+                lower_tier,
+                approx,
+                ..
+            } => LookupPipeline {
+                primary: PrimaryLookup::Rattle(primary.as_ref()),
                 lower_tier: Some(lower_tier),
                 side: approx.as_ref(),
                 recurrent_layouts: Some(lower_tier.group_residency()),
@@ -492,7 +505,9 @@ impl<'a> LookupPipeline<'a> {
         max_blocks: Option<usize>,
     ) -> Result<TieredMatchDetails, KvRouterError> {
         match self.primary {
-            PrimaryLookup::KvIndexer(_) | PrimaryLookup::Concurrent(_) => {
+            PrimaryLookup::KvIndexer(_)
+            | PrimaryLookup::Concurrent(_)
+            | PrimaryLookup::Rattle(_) => {
                 self.local_tiered(sequence, options, max_blocks, true).await
             }
             PrimaryLookup::Remote(primary) => {
@@ -524,7 +539,9 @@ impl<'a> LookupPipeline<'a> {
         max_blocks: Option<usize>,
     ) -> Result<TieredMatchDetails, KvRouterError> {
         match self.primary {
-            PrimaryLookup::KvIndexer(_) | PrimaryLookup::Concurrent(_) => {
+            PrimaryLookup::KvIndexer(_)
+            | PrimaryLookup::Concurrent(_)
+            | PrimaryLookup::Rattle(_) => {
                 self.local_tiered(
                     sequence,
                     LowerTierQueryOptions::default(),
@@ -601,6 +618,14 @@ impl<'a> PrimaryLookup<'a> {
                 );
                 Ok((details, evaluator))
             }
+            Self::Rattle(primary) => {
+                let details = primary.backend().find_match_details_with_observer(
+                    sequence.as_slice(),
+                    retain,
+                    &mut *evaluator,
+                );
+                Ok((details, evaluator))
+            }
             // Only a local primary walks its own tree. A remote one applies
             // the checkpoints on its side and never reaches this.
             Self::Remote(_) | Self::None => Err(KvRouterError::Unsupported(
@@ -622,6 +647,9 @@ impl<'a> PrimaryLookup<'a> {
             Self::Concurrent(primary) => Ok(primary
                 .backend()
                 .find_match_details_impl(sequence.as_slice(), false)),
+            Self::Rattle(primary) => Ok(primary
+                .backend()
+                .find_match_details(sequence.as_slice(), false)),
             Self::Remote(primary) => primary
                 .find_matches_by_tier(sequence.into_owned_at_boundary(), true)
                 .await
@@ -652,6 +680,11 @@ impl<'a> PrimaryLookup<'a> {
                     .await?
             }
             Self::Concurrent(primary) => primary.backend().find_match_details_impl_with_options(
+                sequence.as_slice(),
+                false,
+                retain_kv_transfer_chain,
+            ),
+            Self::Rattle(primary) => primary.backend().find_match_details_with_options(
                 sequence.as_slice(),
                 false,
                 retain_kv_transfer_chain,
@@ -836,6 +869,17 @@ mod tests {
                 }
             }
             Indexer::Concurrent {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                lower_tier.checkpoint_lanes().flush().await.unwrap();
+                primary.flush().await;
+                for indexer in lower_tier.all() {
+                    let _ = indexer.dump_events().await.unwrap();
+                }
+            }
+            Indexer::Rattle {
                 primary,
                 lower_tier,
                 ..

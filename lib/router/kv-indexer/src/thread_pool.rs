@@ -1156,6 +1156,27 @@ impl ThreadPoolIndexer<ConcurrentRadixTreeCompressed> {
         worker: WorkerWithDpRank,
         block_hash: ExternalSequenceBlockHash,
     ) -> Result<bool, KvRouterError> {
+        self.lane_contains_worker_block(worker, block_hash).await
+    }
+}
+
+impl ThreadPoolIndexer<crate::rattle::RattleIndexer> {
+    pub async fn contains_worker_block(
+        &self,
+        worker: WorkerWithDpRank,
+        block_hash: ExternalSequenceBlockHash,
+    ) -> Result<bool, KvRouterError> {
+        self.lane_contains_worker_block(worker, block_hash).await
+    }
+}
+
+impl<T: SyncIndexer> ThreadPoolIndexer<T> {
+    /// Asks the worker's lane, after its queued events, whether the worker holds the block.
+    async fn lane_contains_worker_block(
+        &self,
+        worker: WorkerWithDpRank,
+        block_hash: ExternalSequenceBlockHash,
+    ) -> Result<bool, KvRouterError> {
         let thread_idx = Self::get_or_assign_thread_idx(
             &self.worker_assignments,
             &self.worker_assignment_count,
