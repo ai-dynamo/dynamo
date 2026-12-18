@@ -62,6 +62,7 @@ impl PreparedRequest {
     pub(super) fn new(
         request: pb::GenerateRequest,
         config: &MockerServerConfig,
+        max_num_tokens: Option<usize>,
     ) -> BoxedStatusResult<Self> {
         if request.request_id.is_empty() {
             return Err(Box::new(Status::invalid_argument(
@@ -112,6 +113,19 @@ impl PreparedRequest {
 
         let stopping = request.stopping.unwrap_or_default();
         let max_output_tokens = max_output_tokens(&stopping, config.mode)?;
+        // Only a generation-only request, one carrying a KV session, is exempt
+        // from TensorRT-LLM's max_num_tokens check.
+        if kv.session.is_none()
+            && let Some(max_num_tokens) = max_num_tokens
+            && prompt_tokens.len()
+                > max_num_tokens.saturating_mul(config.context_parallel_size as usize)
+        {
+            // `{:?}` matches Python's float formatting, as in `513.0`.
+            return Err(Box::new(Status::internal(format!(
+                "The prompt length ({:?}) should not exceed max_num_tokens ({max_num_tokens})",
+                prompt_tokens.len() as f64 / f64::from(config.context_parallel_size)
+            ))));
+        }
         if prompt_tokens.len() > config.context_length as usize {
             // TensorRT-LLM reports an overlong prompt as INTERNAL, not INVALID_ARGUMENT.
             return Err(Box::new(Status::internal(format!(

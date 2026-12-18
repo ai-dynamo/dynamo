@@ -72,16 +72,16 @@ fn generation_output_limit_is_one_million_tokens() {
         ..config()
     };
     for max_tokens in [32_769, 1_000_000] {
-        let prepared = PreparedRequest::new(request("req-big", max_tokens), &config).unwrap();
+        let prepared = PreparedRequest::new(request("req-big", max_tokens), &config, None).unwrap();
         assert_eq!(prepared.max_output_tokens, max_tokens as usize);
     }
 
     let mut omitted = request("req-default", 1);
     omitted.stopping.as_mut().unwrap().max_tokens = None;
-    let prepared = PreparedRequest::new(omitted, &config).unwrap();
+    let prepared = PreparedRequest::new(omitted, &config, None).unwrap();
     assert_eq!(prepared.max_output_tokens, 20);
 
-    let error = PreparedRequest::new(request("req-too-big", 1_000_001), &config).unwrap_err();
+    let error = PreparedRequest::new(request("req-too-big", 1_000_001), &config, None).unwrap_err();
     assert_eq!(error.code(), Code::InvalidArgument);
     assert!(
         error.message().contains("Mocker limit of 1000000"),
@@ -134,6 +134,69 @@ async fn output_budget_is_clamped_to_the_remaining_context_window() {
             assert!(error.message().contains("context length"), "{error}");
         }
     }
+}
+
+#[tokio::test]
+async fn max_num_tokens_limits_a_prompt_only_without_chunked_prefill() {
+    let args = |enable_chunked_prefill: bool| {
+        MockerConfig::from_value(serde_json::json!({
+            "engine": {
+                "backend": EngineType::Trtllm,
+                "num_gpu_blocks": 4_096usize,
+                "block_size": 4usize,
+                "speedup_ratio": 0.0,
+                "max_num_batched_tokens": 512usize,
+                "enable_chunked_prefill": enable_chunked_prefill
+            }
+        }))
+        .unwrap()
+    };
+    let prompt = |request_id: &str, prompt_len: usize| {
+        let mut prompt = request(request_id, 1);
+        prompt.input = Some(pb::generate_request::Input::TokenIds(pb::TokenIds {
+            ids: vec![1; prompt_len],
+        }));
+        prompt
+    };
+
+    let unchunked = TrtllmMockerService::new(config(), args(false)).unwrap();
+    drain(&unchunked, prompt("req-at-limit", 512))
+        .await
+        .expect("a prompt of max_num_tokens fits one step");
+    let error = generate_error(&unchunked, prompt("req-over-limit", 513)).await;
+    assert_eq!(error.code(), Code::Internal);
+    assert_eq!(
+        error.message(),
+        "The prompt length (513.0) should not exceed max_num_tokens (512)"
+    );
+
+    let chunked = TrtllmMockerService::new(config(), args(true)).unwrap();
+    drain(&chunked, prompt("req-chunked", 513))
+        .await
+        .expect("chunked prefill lifts the max_num_tokens limit");
+
+    let context_parallel = TrtllmMockerService::new(
+        MockerServerConfig {
+            context_length: 2_048,
+            context_parallel_size: 2,
+            ..config()
+        },
+        args(false),
+    )
+    .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        drain(&context_parallel, prompt("req-cp-at-limit", 1_024)),
+    )
+    .await
+    .expect("a prompt within max_num_tokens per context-parallel rank completes")
+    .expect("a prompt within max_num_tokens per context-parallel rank is served");
+    let error = generate_error(&context_parallel, prompt("req-cp-over-limit", 1_025)).await;
+    assert_eq!(error.code(), Code::Internal);
+    assert_eq!(
+        error.message(),
+        "The prompt length (512.5) should not exceed max_num_tokens (512)"
+    );
 }
 
 /// The sidecar fails the whole request if a single `TokenInfo` is missing its
