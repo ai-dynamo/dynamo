@@ -3343,6 +3343,7 @@ dependencies = [
  "dynamo-trtllm",
  "futures",
  "prost-types 0.14.6",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tokio",
