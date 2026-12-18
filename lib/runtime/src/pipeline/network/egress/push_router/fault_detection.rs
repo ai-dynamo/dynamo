@@ -52,10 +52,32 @@ fn is_worker_overloaded(err: &(dyn std::error::Error + 'static)) -> bool {
     worker_overload(err).is_some()
 }
 
+/// The stable reason of a request-level deadline. On the wire its class,
+/// `DeadlineExceeded`, folds into the legacy type `ResponseTimeout`, which it
+/// shares with a stalled backend (`backend.response_timeout`).
+const REQUEST_DEADLINE_EXCEEDED_REASON: &str = "request.deadline_exceeded";
+
+/// Whether a request-level deadline appears anywhere in an error chain: the
+/// request ran out of time, not the worker that reported it.
+fn is_request_deadline(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(error) = current {
+        if let Some(error) = error.downcast_ref::<DynamoError>()
+            && error.class() == ErrorType::DeadlineExceeded
+            && error.reason().as_str() == REQUEST_DEADLINE_EXCEEDED_REASON
+        {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
 /// Check if an error chain indicates the worker should be reported as down.
 ///
 /// Never for a chain that carries a worker's overload, whatever wraps it: see
-/// [`is_worker_overloaded`].
+/// [`is_worker_overloaded`]. Nor for a request-level deadline: see
+/// [`is_request_deadline`].
 pub(super) fn is_inhibited(err: &(dyn std::error::Error + 'static)) -> bool {
     const INHIBITED: &[ErrorType] = &[
         ErrorType::CannotConnect,
@@ -75,6 +97,7 @@ pub(super) fn is_inhibited(err: &(dyn std::error::Error + 'static)) -> bool {
     // A `Conflict` is a worker refusing a request id it is still serving.
     // `PayloadTooLarge` is a size limit the worker enforced on this request.
     !is_worker_overloaded(err)
+        && !is_request_deadline(err)
         && match_error_chain(
             err,
             INHIBITED,
@@ -700,5 +723,79 @@ mod tests {
                 "unexpected route classification for {error_type:?}: {error}"
             );
         }
+    }
+
+    /// On the wire a request-level deadline shares the legacy type
+    /// `ResponseTimeout` with a stalled backend. Only the stalled backend is a
+    /// worker fault, including from a worker that sends no class or reason.
+    #[test]
+    fn a_request_deadline_is_not_a_stalled_backend() {
+        let wire_roundtrip = |err: DynamoError| -> DynamoError {
+            serde_json::from_slice(&serde_json::to_vec(&err).unwrap()).unwrap()
+        };
+
+        let deadline = wire_roundtrip(
+            DynamoError::builder()
+                .class(ErrorType::DeadlineExceeded)
+                .message("Timeout loading image")
+                .build(),
+        );
+        assert_eq!(deadline.error_type(), ErrorType::ResponseTimeout);
+        assert!(!is_inhibited(&deadline));
+
+        let response_timeout = wire_roundtrip(
+            DynamoError::builder()
+                .error_type(ErrorType::ResponseTimeout)
+                .message("backend response inactivity timeout")
+                .build(),
+        );
+        assert!(is_inhibited(&response_timeout));
+
+        let legacy: DynamoError = serde_json::from_str(
+            r#"{"error_type":"ResponseTimeout","message":"legacy worker stall"}"#,
+        )
+        .unwrap();
+        assert!(is_inhibited(&legacy));
+    }
+
+    /// A request-level deadline delivered as a stream error frame leaves the
+    /// worker routable, whereas a backend `ResponseTimeout` frame quarantines
+    /// it.
+    #[tokio::test]
+    async fn stream_request_deadline_leaves_the_worker_routable() {
+        let (client, rt) = options_test_client("test_stream_request_deadline").await;
+        let instance_id = client.instance_ids()[0];
+        let router =
+            PushRouter::<u64, TestResponse>::for_test(client.clone(), RouterMode::RoundRobin)
+                .await
+                .unwrap();
+        let deliver = |err: DynamoError| {
+            let decoded: DynamoError =
+                serde_json::from_slice(&serde_json::to_vec(&err).unwrap()).unwrap();
+            let input = ResponseStream::new(
+                Box::pin(tokio_stream::iter([TestResponse::from_err(decoded)])),
+                Context::new(()).context(),
+            );
+            router
+                .wrap_with_fault_detection(Ok(input), instance_id, tracing::Span::none())
+                .unwrap()
+        };
+
+        let deadline = DynamoError::builder()
+            .class(ErrorType::DeadlineExceeded)
+            .message("Timeout loading image")
+            .build();
+        let returned = deliver(deadline).next().await.unwrap().err().unwrap();
+        assert_eq!(returned.reason().as_str(), REQUEST_DEADLINE_EXCEEDED_REASON);
+        assert!(client.instance_ids_avail().contains(&instance_id));
+
+        let response_timeout = DynamoError::builder()
+            .error_type(ErrorType::ResponseTimeout)
+            .message("backend response inactivity timeout")
+            .build();
+        deliver(response_timeout).next().await.unwrap();
+        assert!(!client.instance_ids_avail().contains(&instance_id));
+
+        rt.shutdown();
     }
 }
