@@ -105,6 +105,16 @@ pub struct CommittedCatalog {
     pub(crate) runtime_lora_groups: Option<Arc<HashSet<String>>>,
     /// See [`Self::action_policies`].
     action_policies: OnceLock<Vec<Arc<Model>>>,
+    websocket_models: OnceLock<WebSocketModels>,
+}
+
+// Cache model membership for a catalog generation. Worker availability is
+// checked on every upgrade, including when a model was inferred.
+#[derive(Default)]
+struct WebSocketModels {
+    typed_realtime: bool,
+    realtime: Vec<Arc<Model>>,
+    speech: Vec<Arc<Model>>,
 }
 
 impl CommittedCatalog {
@@ -128,6 +138,34 @@ impl CommittedCatalog {
                 .map(|(_, model)| model.clone())
                 .collect()
         })
+    }
+
+    fn websocket_models(&self) -> &WebSocketModels {
+        self.websocket_models.get_or_init(|| {
+            let mut sockets = WebSocketModels::default();
+            for (name, model) in self.models.iter() {
+                sockets.typed_realtime |= model.has_realtime_engine();
+                if self.aliases.contains_key(name) {
+                    continue;
+                }
+                if model.has_frame_engine(ModelType::Realtime) {
+                    sockets.realtime.push(model.clone());
+                }
+                if model.has_frame_engine(ModelType::Audios) {
+                    sockets.speech.push(model.clone());
+                }
+            }
+            sockets
+        })
+    }
+
+    fn cached_frame_models(&self, model_type: ModelType) -> Option<&[Arc<Model>]> {
+        match model_type {
+            ModelType::Actions => Some(self.action_policies()),
+            ModelType::Realtime => Some(&self.websocket_models().realtime),
+            ModelType::Audios => Some(&self.websocket_models().speech),
+            _ => None,
+        }
     }
 
     pub(crate) fn get_model(&self, name: &str) -> Option<&Model> {
@@ -313,6 +351,7 @@ impl ModelManager {
             aliases: Arc::new(aliases),
             runtime_lora_groups,
             action_policies: OnceLock::new(),
+            websocket_models: OnceLock::new(),
         }));
     }
 
@@ -1425,15 +1464,22 @@ impl ModelManager {
         name: Option<&str>,
         model_type: ModelType,
     ) -> Result<(String, FrameStreamEngine), ModelManagerError> {
-        let catalog = self.catalog.load();
+        Self::select_frame_engine_from(&self.catalog.load(), name, model_type)
+    }
+
+    fn select_frame_engine_from(
+        catalog: &CommittedCatalog,
+        name: Option<&str>,
+        model_type: ModelType,
+    ) -> Result<(String, FrameStreamEngine), ModelManagerError> {
         let model = if let Some(name) = name {
             // An alias may be advertised by only a subset of the primary's worker sets.
             catalog
                 .models
                 .get(name)
                 .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_owned()))?
-        } else if model_type == ModelType::Actions {
-            match catalog.action_policies() {
+        } else if let Some(models) = catalog.cached_frame_models(model_type) {
+            match models {
                 [] => return Err(ModelManagerError::NoModelRegistered),
                 [only] => only,
                 _ => return Err(ModelManagerError::ModelNameRequired),
@@ -1452,6 +1498,26 @@ impl ModelManager {
         };
         let engine = model.get_frame_engine(model_type)?;
         Ok((catalog.canonical_name(model.name()).to_owned(), engine))
+    }
+
+    /// Return None when the typed protocol should select its engine later,
+    /// from session.update. A native session needs a model before the upgrade.
+    pub fn select_realtime_frame_engine(
+        &self,
+        name: Option<&str>,
+    ) -> Result<Option<(String, FrameStreamEngine)>, ModelManagerError> {
+        let catalog = self.catalog.load();
+        let sockets = catalog.websocket_models();
+        if sockets.realtime.is_empty() || (name.is_none() && sockets.typed_realtime) {
+            return Ok(None);
+        }
+        if let Some(model) = name.and_then(|name| catalog.models.get(name))
+            && model.has_realtime_engine()
+            && !model.has_frame_engine(ModelType::Realtime)
+        {
+            return Ok(None);
+        }
+        Self::select_frame_engine_from(&catalog, name, ModelType::Realtime).map(Some)
     }
 
     pub fn get_realtime_engine(
@@ -4201,12 +4267,51 @@ mod tests {
     }
 
     #[test]
+    fn unnamed_realtime_selection_tracks_catalog_changes() {
+        let manager = ModelManager::new();
+        let add_native = |name: &str| {
+            let mut card = ModelDeploymentCard::with_name_only(name);
+            card.model_type = ModelType::Realtime;
+            card.worker_type = Some(WorkerType::Aggregated);
+            card.enable_frame_input();
+            let mut workers = WorkerSet::new(name.into(), card.mdcsum().to_string(), card);
+            workers.frame_engine = Some(Arc::new(UncalledEngine));
+            assert!(manager.add_worker_set(name, name, workers));
+        };
+        let select = || manager.select_realtime_frame_engine(None);
+        add_native("first");
+        assert_eq!(select().unwrap().unwrap().0, "first");
+        add_native("second");
+        assert!(matches!(
+            select(),
+            Err(ModelManagerError::ModelNameRequired)
+        ));
+        manager
+            .add_realtime_model(
+                "typed",
+                "0",
+                Arc::new(crate::engines::EchoBidirectionalEngine),
+            )
+            .unwrap();
+        assert!(select().unwrap().is_none());
+        manager.remove_realtime_model("typed").unwrap();
+        manager.remove_worker_set("first", "first").unwrap();
+        assert_eq!(select().unwrap().unwrap().0, "second");
+    }
+
+    #[test]
     fn test_add_get_remove_realtime_model_round_trip() {
         let mm = ModelManager::new();
         let engine = std::sync::Arc::new(crate::engines::EchoBidirectionalEngine);
 
         mm.add_realtime_model("rt-echo", "0", engine.clone())
             .unwrap();
+        // Typed-only clients have always selected the model via session.update.
+        assert!(
+            mm.select_realtime_frame_engine(Some("ignored"))
+                .unwrap()
+                .is_none()
+        );
         assert!(mm.list_realtime_models().contains(&"rt-echo".to_string()));
         assert!(mm.get_realtime_engine("rt-echo").is_ok());
 

@@ -73,13 +73,20 @@ use dynamo_model_card::{
 type EndpointRoutes = HashMap<EndpointType, (Vec<RouteDoc>, axum::Router)>;
 
 // Replace handlers before the service attaches its endpoint gates and middleware.
-fn apply_endpoint_overrides(
+fn finalize_endpoint_routes(
     config: &FrontendApiConfig,
     state: &Arc<service_v2::State>,
     routes: &mut EndpointRoutes,
 ) -> anyhow::Result<()> {
     if config.openai_relay() {
         openai_relay::override_routes(state, routes)?;
+    }
+    // Speech POST and WebSocket input share the Audios endpoint gate.
+    // Attach the socket after choosing the POST handler.
+    if let Some((docs, router)) = routes.get_mut(&EndpointType::Audios) {
+        let (doc, stream) = websocket::native::speech_router(state.clone());
+        docs.push(doc);
+        *router = std::mem::take(router).merge(stream);
     }
     Ok(())
 }
