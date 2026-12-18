@@ -109,7 +109,7 @@ The Rust HTTP server also reads these environment variables, which are not expos
   Maximum HTTP request body size in MiB. Overrides `DYN_MAX_REQUEST_SIZE_MB` for
   HTTP ingress only. The frontend returns HTTP 413 for oversized bodies.
   After preprocessing, a serialized frame can still exceed the TCP limit and
-  return HTTP 400. See [Runtime Configuration](runtime-configuration.mdx#communication-planes)
+  return HTTP 413. See [Runtime Configuration](runtime-configuration.mdx#communication-planes)
   for the shared setting and transport overrides.
 </ParamField>
 
