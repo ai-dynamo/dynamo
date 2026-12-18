@@ -20,7 +20,7 @@ from dynamo.common.http.url_validator import (
 SGLANG_GENERATE_CAPABILITY = "sglang_generate"
 DISAGG_PREFILL_CANCEL_ANYTIME_V1 = "disagg_prefill_cancel_anytime_v1"
 _PAYLOAD_KEY = "sglang_tito"
-_GENERATE_REQUEST_ADAPTER = TypeAdapter(GenerateReqInput)
+_GENERATE_REQUEST_ADAPTER: TypeAdapter[GenerateReqInput] = TypeAdapter(GenerateReqInput)
 _MEDIA_FIELDS = ("image_data", "audio_data", "video_data")
 
 
