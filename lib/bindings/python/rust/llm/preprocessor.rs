@@ -45,6 +45,18 @@ impl MediaDecoder {
         Ok(())
     }
 
+    /// Apply the video stream's quarter-turn display rotation to frontend-decoded frames.
+    /// Enable this for workers whose own loader autorotates the video.
+    #[getter]
+    fn apply_video_rotation(&self) -> bool {
+        self.inner.apply_video_rotation
+    }
+
+    #[setter]
+    fn set_apply_video_rotation(&mut self, enabled: bool) {
+        self.inner.apply_video_rotation = enabled;
+    }
+
     /// Rotate images by their EXIF orientation tag. Off by default; turn it on only for
     /// backends whose own image loader applies EXIF. No XMP or PNG eXIf after IDAT;
     /// files with multiple EXIF segments are not guaranteed to match Pillow.
