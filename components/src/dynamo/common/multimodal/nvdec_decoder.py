@@ -370,12 +370,14 @@ def decode_video_nvdec(
             )
         if charge_decoded_bytes is not None:
             charge_decoded_bytes(count * first.nbytes)
-        frames = [first]
-        frames.extend(_frame_to_rgb_hwc(decoder[int(i)]) for i in indices[1:])
+        stacked = np.empty((count, *first.shape), dtype=np.uint8)
+        stacked[0] = first
+        del first
+        for output_index, source_index in enumerate(indices[1:], start=1):
+            stacked[output_index] = _frame_to_rgb_hwc(decoder[int(source_index)])
         if pad:
-            frames.append(frames[-1])
+            stacked[-1] = stacked[-2]
 
-    stacked = np.ascontiguousarray(np.stack(frames)).astype(np.uint8, copy=False)
     if stacked.ndim != 4 or stacked.shape[-1] != 3:
         raise RuntimeError(
             f"NVDEC frames have unexpected shape {stacked.shape}; expected (T,H,W,3)"

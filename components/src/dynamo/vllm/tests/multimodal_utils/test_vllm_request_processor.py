@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import numpy as np
 import pytest
 import torch
+import vllm.envs as vllm_envs
 from PIL import Image
 from vllm import SamplingParams
 from vllm.multimodal.cache import (
@@ -3592,9 +3593,15 @@ def test_checkpoint_video_frame_limits_reach_loader(monkeypatch):
     assert len(loader._model_frame_selector(overridden)(600, 30)) == 40
 
 
-def test_disaggregated_video_keeps_legacy_startup_policy(monkeypatch):
+@pytest.mark.asyncio
+async def test_disaggregated_video_keeps_legacy_startup_policy(monkeypatch):
     monkeypatch.setattr(mod, "ModelConfig", _ModelConfig)
     monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    getattr_env = vllm_envs.__getattr__
+    monkeypatch.setattr(
+        vllm_envs, "__getattr__", getattr(getattr_env, "__wrapped__", getattr_env)
+    )
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "qwen3_vl")
     config = _ModelConfig()
     config.multimodal_config = SimpleNamespace(media_io_kwargs={"video": {"fps": 1}})
     processor = mod.VllmMultimodalRequestProcessor(
@@ -3607,3 +3614,76 @@ def test_disaggregated_video_keeps_legacy_startup_policy(monkeypatch):
     media_io = processor.video_loader._create_vllm_video_io()
     assert media_io.num_frames == 32
     assert "fps" not in media_io.kwargs
+    monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda _: "h264")
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda _: True)
+
+    def decode(content, num_frames, fps, select_indices=None, **kwargs):
+        indices = select_indices(600, 30) if select_indices else list(range(num_frames))
+        return np.zeros((len(indices), 2, 2, 3), dtype=np.uint8), {}
+
+    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", decode)
+    frames, _ = await processor.video_loader._decode_video_bytes(b"video", media_io)
+    assert frames.shape[0] == 32
+
+
+def test_legacy_vllm_processing_info_keeps_uniform_video_sampling(monkeypatch):
+    monkeypatch.setattr(mod, "ModelConfig", _ModelConfig)
+    monkeypatch.setattr(
+        mod, "get_video_processor_cls_name", lambda _: "Qwen3VLVideoProcessor"
+    )
+    monkeypatch.setattr(
+        mod.MULTIMODAL_REGISTRY, "get_processing_info", lambda _: SimpleNamespace()
+    )
+    monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    processor = mod.VllmMultimodalRequestProcessor(
+        model="Qwen/Qwen3-VL-2B-Instruct",
+        enable_multimodal=True,
+        engine_client=SimpleNamespace(
+            vllm_config=SimpleNamespace(model_config=_ModelConfig())
+        ),
+    )
+    loader = processor.video_loader
+    assert loader._video_backend is None
+    assert loader._model_video_sampler is False
+    assert loader._video_io_defaults == {}
+    assert type(loader._create_vllm_video_io().video_loader).__name__ == "VideoBackend"
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("sampler,total", [("qwen2_vl", 1), ("opencv_dynamic", 6)])
+@pytest.mark.asyncio
+async def test_short_software_video_falls_back_with_budget(monkeypatch, sampler, total):
+    import cv2
+    from vllm.multimodal.video_decoders.opencv import OpenCVVideoBackendMixin
+
+    monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda _: "vp9")
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda _: False)
+    capture = MagicMock()
+    capture.get.side_effect = {
+        cv2.CAP_PROP_FRAME_WIDTH: 2,
+        cv2.CAP_PROP_FRAME_HEIGHT: 2,
+        cv2.CAP_PROP_FRAME_COUNT: total,
+        cv2.CAP_PROP_FPS: 30,
+    }.__getitem__
+    capture.read.side_effect = [(True, np.zeros((2, 2, 3), dtype=np.uint8))] * total
+    capture.retrieve.side_effect = [(True, np.zeros((2, 2, 3), dtype=np.uint8))] * total
+    capture.set.return_value = False
+    monkeypatch.setattr(
+        OpenCVVideoBackendMixin, "open_video_capture", lambda _: capture
+    )
+    loader = VideoLoader(video_backend=sampler, max_decoded_bytes=total * 12)
+    media_io = loader._create_vllm_video_io()
+    frames, metadata = await loader._decode_video_bytes(b"video", media_io)
+    assert frames.shape == (total, 2, 2, 3)
+    assert metadata["frames_indices"] == list(range(total))
+    assert media_io.image_io.decoded_budget.request.used == total * 12
+
+    rejected = VideoLoader(video_backend=sampler, max_decoded_bytes=total * 12 - 1)
+    capture.reset_mock()
+    with pytest.raises(HttpStatusError) as excinfo:
+        await rejected._decode_video_bytes(b"video", rejected._create_vllm_video_io())
+    assert excinfo.value.status == 413
+    capture.read.assert_not_called()
+    capture.grab.assert_not_called()
+    capture.retrieve.assert_not_called()

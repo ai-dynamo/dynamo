@@ -58,6 +58,7 @@ from dynamo.common.http.media_reference import max_media_bytes  # isort: skip
 vllm_video: Any
 vllm_video_decoders: Any
 try:
+    import vllm.envs as vllm_envs
     from vllm.multimodal import video as _vllm_video
     from vllm.multimodal import video_decoders as _vllm_video_decoders
 except ImportError:  # vLLM is optional in the other backend images.
@@ -223,6 +224,30 @@ def _nvdec_model_sampler(media_io: Any) -> str | None:
     return None
 
 
+@functools.lru_cache(maxsize=2)
+def _short_clip_video_backend(backend: Any) -> type:
+    def select(cls, source, target, **kwargs):
+        try:
+            indices = backend.compute_frames_index_to_sample(source, target, **kwargs)
+        except (ArithmeticError, ValueError) as exc:
+            logger.warning("Video sampler failed (%s); sampling uniformly", exc)
+            indices = []
+        if indices:
+            return indices
+        uniform_target = vllm_video_decoders.VideoTargetMetadata(
+            target.num_frames, -1, target.max_duration
+        )
+        return vllm_video.VideoBackend.compute_frames_index_to_sample(
+            source, uniform_target
+        )
+
+    return type(
+        "ShortClipVideoBackend",
+        (backend,),
+        {"compute_frames_index_to_sample": classmethod(select)},
+    )
+
+
 class VideoLoader:
     # Read by the TensorRT-LLM and SGLang workers; the vLLM path reads
     # DYN_MM_VIDEO_NUM_FRAMES per instance.
@@ -239,6 +264,7 @@ class VideoLoader:
         video_backend: str | None = None,
         max_decoded_bytes: int | None = None,
         video_io_defaults: Dict[str, Any] | None = None,
+        model_video_sampler: bool = True,
     ) -> None:
         """``video_backend`` names the model's registered vLLM video sampler.
 
@@ -258,6 +284,7 @@ class VideoLoader:
             num_frames if num_frames is not None else configured_video_num_frames()
         )
         self._video_backend = video_backend if self._num_frames is None else None
+        self._model_video_sampler = model_video_sampler
         self._max_decoded_bytes = max_decoded_bytes
         self._video_io_defaults = dict(video_io_defaults or {})
         if (
@@ -296,10 +323,22 @@ class VideoLoader:
         # Mirror vLLM's MediaConnector.fetch_video: the model sampler, and
         # VideoMediaIO's own num_frames default unless the operator set one.
         defaults: Dict[str, Any] = dict(self._video_io_defaults)
-        if self._num_frames is not None or has_explicit_video_sampling(
-            media_io_kwargs, defaults
+        if (
+            not self._model_video_sampler
+            or self._num_frames is not None
+            or has_explicit_video_sampling(media_io_kwargs, defaults)
         ):
-            defaults["video_backend"] = "opencv"
+            configured = (
+                defaults.get("video_backend") or vllm_envs.VLLM_VIDEO_LOADER_BACKEND
+            )
+            configured_cls = vllm_video.VIDEO_LOADER_REGISTRY.name2class.get(configured)
+            defaults["video_backend"] = (
+                configured
+                if configured_cls is not None
+                and configured_cls.compute_frames_index_to_sample.__func__
+                == vllm_video.VideoBackend.compute_frames_index_to_sample.__func__
+                else "opencv"
+            )
         elif self._video_backend is not None:
             defaults.setdefault("video_backend", self._video_backend)
         if self._num_frames is not None:
@@ -407,7 +446,9 @@ class VideoLoader:
         if should_use_nvdec(codec):
             sampler = (
                 None
-                if request_sampling or self._num_frames is not None
+                if not self._model_video_sampler
+                or request_sampling
+                or self._num_frames is not None
                 else _nvdec_model_sampler(media_io)
             )
             logger.debug(
@@ -431,6 +472,10 @@ class VideoLoader:
                     codec,
                     exc,
                 )
+        if _nvdec_model_sampler(media_io) in ("qwen2_vl", "opencv_dynamic"):
+            media_io.video_loader = _short_clip_video_backend(
+                type(media_io.video_loader)
+            )()
         try:
             return await asyncio.to_thread(media_io.load_bytes, content)
         except DecodedVideoTooLargeError:

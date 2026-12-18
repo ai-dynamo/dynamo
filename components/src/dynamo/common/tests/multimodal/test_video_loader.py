@@ -385,6 +385,22 @@ def test_vllm_video_io_uses_model_sampler(
     assert media_io.num_frames == expected_num_frames
 
 
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.usefixtures("vllm_video")
+def test_fixed_count_preserves_configured_hardware_video_decoder(monkeypatch):
+    getattr_env = vllm_envs.__getattr__
+    monkeypatch.setattr(
+        vllm_envs, "__getattr__", getattr(getattr_env, "__wrapped__", getattr_env)
+    )
+    monkeypatch.setenv("DYN_MM_VIDEO_NUM_FRAMES", "8")
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "pynvvideocodec")
+    loader = VideoLoader(video_backend="qwen3_vl")
+    media_io = loader._create_vllm_video_io()
+    assert type(media_io.video_loader).__name__ == "PyNvVideoCodecVideoBackend"
+    assert media_io.num_frames == 8
+
+
 @pytest.mark.timeout(90)  # the subprocess has 60 s
 def test_invalid_num_frames_env_does_not_break_import():
     """``NUM_FRAMES_DEFAULT`` is read at import; a bad value falls back to 32."""

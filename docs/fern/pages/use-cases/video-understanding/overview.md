@@ -122,6 +122,12 @@ choose the same frames. A request that sets a positive
 `media_io_kwargs.video.num_frames` or `fps` gets frames sampled uniformly
 under those limits.
 
+Workers on vLLM 0.34 keep uniform sampling at 32 frames because that version
+cannot check the model sample's decoded size before allocating frames. This
+includes the Intel XPU runtime. A configured uniform hardware decoder stays
+selected when a frame count is set. Qwen2-VL and GLM-4V clips too short for
+their model sampler use uniform sampling on both hardware and software paths.
+
 Video URLs are fetched under the same default-deny policy as images: `https://`
 and `data:` sources pass, and internal or plain `http://` hosts need
 `DYN_MM_ALLOW_INTERNAL=1`. See

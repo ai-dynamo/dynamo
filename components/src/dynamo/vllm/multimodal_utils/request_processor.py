@@ -491,10 +491,15 @@ class VllmMultimodalRequestProcessor:
         )
         if video_backend is not None:
             try:
-                limits = MULTIMODAL_REGISTRY.get_processing_info(
-                    model_config
-                ).get_video_frame_limits()
-                video_defaults = {**limits, **video_defaults}
+                info = MULTIMODAL_REGISTRY.get_processing_info(model_config)
+                get_limits = getattr(info, "get_video_frame_limits", None)
+                if get_limits is None:
+                    # vLLM 0.34 cannot budget software frames before allocation.
+                    model_video_sampler = False
+                    video_backend = None
+                    video_defaults = {}
+                else:
+                    video_defaults = {**get_limits(), **video_defaults}
             except (OSError, ValueError) as exc:
                 logger.warning("Could not read video frame limits: %s", exc)
         self.video_loader = video_loader or VideoLoader(
@@ -502,6 +507,7 @@ class VllmMultimodalRequestProcessor:
             video_backend=video_backend,
             video_io_defaults=video_defaults,
             max_decoded_bytes=vllm_envs.VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES,
+            model_video_sampler=model_video_sampler,
         )
         self.audio_loader = audio_loader or AudioLoader(
             enable_frontend_decoding=enable_frontend_decoding
