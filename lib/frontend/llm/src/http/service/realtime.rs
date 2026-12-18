@@ -42,10 +42,10 @@ use std::time::Duration;
 use axum::{
     Router,
     extract::{
-        Query, RawQuery, State,
+        State,
         ws::{Message, Utf8Bytes, WebSocketUpgrade, close_code},
     },
-    http::{HeaderMap, Method},
+    http::{HeaderMap, Method, Uri},
     response::Response,
     routing::get,
 };
@@ -71,14 +71,11 @@ const REQUEST_CHANNEL_CAPACITY: usize = 64;
 use super::websocket::{
     self, CLOSE_DRAIN_TIMEOUT, SOCKET_WRITE_TIMEOUT, StopGeneration, close_message,
 };
-use super::{
-    RouteDoc,
-    openai::{ErrorMessage, ErrorResponse},
-    service_v2,
-};
+use super::{RouteDoc, openai::ErrorResponse, service_v2};
 use dynamo_discovery::ModelManagerError;
 use dynamo_discovery::types::RealtimeBidirectionalEngine;
 use dynamo_error::http::SanitizedError;
+use dynamo_model_card::model_type::ModelType;
 use dynamo_protocols::types::realtime::{
     DynamoRealtimeClientEvent, EventType, RealtimeAPIError, RealtimeClientEvent,
     RealtimeClientEventSessionUpdate, RealtimeServerEvent, RealtimeServerEventError,
@@ -101,18 +98,20 @@ pub fn realtime_router(
 
 async fn realtime_ws_handler(
     State(state): State<Arc<service_v2::State>>,
-    RawQuery(query): RawQuery,
-    Query(session): Query<websocket::native::SessionQuery>,
+    uri: Uri,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Result<Response, ErrorResponse> {
-    if let Some(selected) = state
-        .manager()
-        .select_realtime_frame_engine(session.model.as_deref())
-        .map_err(|err| ErrorMessage::from_model_error(&err))?
-    {
-        return websocket::native::open(state, "/v1/realtime", selected, query, headers, upgrade)
-            .await;
+    if state.manager().realtime_uses_frames() {
+        return websocket::native::open(
+            state,
+            "/v1/realtime",
+            ModelType::Realtime,
+            uri,
+            headers,
+            upgrade,
+        )
+        .await;
     }
     Ok(websocket::upgrade(
         upgrade,
