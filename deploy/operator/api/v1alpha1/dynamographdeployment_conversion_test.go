@@ -669,8 +669,9 @@ func TestDGD_RoundTrip_Experimental(t *testing.T) {
 							}},
 						},
 						Failover: &v1beta1.FailoverSpec{
-							Mode:       v1beta1.GMSModeIntraPod,
-							NumShadows: 1,
+							Mode:           v1beta1.GMSModeIntraPod,
+							NumShadows:     1,
+							MaxLostMembers: 1,
 						},
 						Checkpoint: &v1beta1.ComponentCheckpointConfig{
 							Enabled:             true,

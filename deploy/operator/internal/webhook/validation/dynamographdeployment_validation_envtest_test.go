@@ -2725,6 +2725,77 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			wantSchemaErr: "spec.components[1].experimental.failover.numShadows: Invalid value: -1: spec.components[1].experimental.failover.numShadows in body should be greater than or equal to 1",
 		},
 		{
+			name: "inter-pod failover accepts a lost-member tolerance below the engine group size",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				enableBetaContainerDiscovery(dgd)
+				worker := betaWorkerComponent(dgd)
+				enableBetaInterPodGMS(worker)
+				worker.Multinode = &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2}
+				worker.Experimental.Failover = &nvidiacomv1beta1.FailoverSpec{
+					Mode:           nvidiacomv1beta1.GMSModeInterPod,
+					NumShadows:     1,
+					MaxLostMembers: 1,
+				}
+			}),
+		},
+		{
+			name: "inter-pod failover lost-member tolerance must be below the engine group size",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				enableBetaContainerDiscovery(dgd)
+				worker := betaWorkerComponent(dgd)
+				enableBetaInterPodGMS(worker)
+				worker.Multinode = &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2}
+				worker.Experimental.Failover = &nvidiacomv1beta1.FailoverSpec{
+					Mode:           nvidiacomv1beta1.GMSModeInterPod,
+					NumShadows:     1,
+					MaxLostMembers: 2,
+				}
+			}),
+			wantWebhookErrs: []string{
+				"spec.components[1].experimental.failover.maxLostMembers: Invalid value: 2: must be less than multinode.nodeCount (2), the size of an engine group",
+			},
+		},
+		{
+			name: "single-node inter-pod failover has no member to lose",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				enableBetaContainerDiscovery(dgd)
+				worker := betaWorkerComponent(dgd)
+				enableBetaInterPodGMS(worker)
+				worker.Experimental.Failover = &nvidiacomv1beta1.FailoverSpec{
+					Mode:           nvidiacomv1beta1.GMSModeInterPod,
+					NumShadows:     1,
+					MaxLostMembers: 1,
+				}
+			}),
+			wantWebhookErrs: []string{
+				"spec.components[1].experimental.failover.maxLostMembers: Invalid value: 1: must be less than multinode.nodeCount (1), the size of an engine group",
+			},
+		},
+		{
+			name: "intra-pod failover rejects a lost-member tolerance",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				enableBetaContainerDiscovery(dgd)
+				worker := betaWorkerComponent(dgd)
+				enableBetaIntraPodGMS(worker)
+				worker.Experimental.Failover = &nvidiacomv1beta1.FailoverSpec{
+					Mode:           nvidiacomv1beta1.GMSModeIntraPod,
+					MaxLostMembers: 1,
+				}
+			}),
+			wantWebhookErrs: []string{
+				`spec.components[1].experimental.failover.maxLostMembers: Invalid value: 1: is invalid for mode="intraPod": only an inter-pod engine group has members that can be lost`,
+			},
+		},
+		{
+			name: "failover lost-member tolerance minimum is validated by the schema",
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				worker := betaWorkerComponent(dgd)
+				enableBetaInterPodGMS(worker)
+				worker.Experimental.Failover = &nvidiacomv1beta1.FailoverSpec{Mode: nvidiacomv1beta1.GMSModeInterPod, NumShadows: 1, MaxLostMembers: -1}
+			}),
+			wantSchemaErr: "spec.components[1].experimental.failover.maxLostMembers: Invalid value: -1: spec.components[1].experimental.failover.maxLostMembers in body should be greater than or equal to 0",
+		},
+		{
 			name: "inter-pod failover rejects frontend component",
 			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 				dgd.Spec.Components[0].Experimental = &nvidiacomv1beta1.ExperimentalSpec{

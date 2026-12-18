@@ -370,6 +370,20 @@ type FailoverSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +optional
 	NumShadows int32 `json:"numShadows,omitempty"`
+	// MaxLostMembers is the number of member pods of one engine group that
+	// may end before the operator deletes the whole group. An engine group is
+	// the set of pods, one per rank, that form one engine. The default of 0
+	// deletes the group as soon as any member ends. Set a higher value only
+	// when the engine keeps serving without the lost members. It applies to
+	// every engine group of the service, to the primary and to its shadows
+	// alike. It is valid only for mode=interPod and must be less than
+	// multinode.nodeCount. A member counts as lost while its ended pod
+	// exists. Once that pod is deleted and replaced, the member counts as
+	// present again. Changing the value rolls the engine pods.
+	// +kubebuilder:default=0
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxLostMembers int32 `json:"maxLostMembers,omitempty"`
 }
 
 // ScalingAdapter configures whether a service uses the DynamoGraphDeploymentScalingAdapter

@@ -8,6 +8,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strconv"
 
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	corev1 "k8s.io/api/core/v1"
@@ -19,12 +20,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 // Grove labels that together uniquely identify an "engine group" — the set of
 // pods (one per rank in multi-node, or a single pod in single-node) that share
-// the same pod index within a PCSG replica. When any one of them terminates,
-// the whole group must be torn down so Grove can recreate it as a healthy unit.
+// the same pod index within a PCSG replica. When more of them terminate than
+// the group tolerates, the whole group must be torn down so Grove can recreate
+// it as a healthy unit.
 const (
 	groveLabelPCSG             = "grove.io/podcliquescalinggroup"
 	groveLabelPCSGReplicaIndex = "grove.io/podcliquescalinggroup-replica-index"
@@ -32,9 +35,10 @@ const (
 )
 
 // failoverCascadeReconciler watches GMS failover pods (restartPolicy: Never)
-// and cascade-deletes all pods in the same engine group when any member
-// reaches a terminal phase (Failed or Succeeded). This ensures broken
-// distributed inference groups are restarted cleanly by Grove.
+// and cascade-deletes all pods in the same engine group when more members
+// than failover.maxLostMembers are in a terminal phase (Failed or Succeeded).
+// With the default of 0 that is as soon as any member ends. This ensures
+// broken distributed inference groups are restarted cleanly by Grove.
 //
 // Only pods carrying the Dynamo failover engine-group-member label are
 // considered; see failoverCascadePredicate.
@@ -48,6 +52,8 @@ type failoverCascadeReconciler struct {
 // Reconcile is called whenever a failover-eligible pod transitions to a
 // terminal phase (see failoverCascadePredicate).
 //
+// The lost members are counted from the pods that exist now, so the decision
+// does not depend on which member's transition is being reconciled.
 // DeleteAllOf is idempotent, so concurrent reconciles for multiple pods in the
 // same engine group are harmless — the first deletes the group and subsequent
 // calls are no-ops.
@@ -102,6 +108,34 @@ func (r *failoverCascadeReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		groveLabelPodIndex:         podIndex,
 	}
 
+	// Keep the group while no more members have ended than it tolerates.
+	maxLost, err := maxLostMembers(&pod)
+	if err != nil {
+		return ctrl.Result{}, reconcile.TerminalError(err)
+	}
+	var group corev1.PodList
+	if err := r.List(ctx, &group, client.InNamespace(pod.Namespace), groupLabels); err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to list engine group: %w", err)
+	}
+	lost := 0
+	for i := range group.Items {
+		if isTerminalPhase(group.Items[i].Status.Phase) {
+			lost++
+		}
+	}
+	if lost <= maxLost {
+		logger.Info("engine group keeps running without lost members",
+			"trigger", pod.Name,
+			"lostMembers", lost,
+			"maxLostMembers", maxLost,
+		)
+		r.recorder.Eventf(&pod, nil, corev1.EventTypeWarning, "FailoverMemberLost", "Keep",
+			"Pod %s terminated (phase=%s); engine group keeps running with %d of at most %d lost members (pcsg=%s, replica=%s, index=%s)",
+			pod.Name, pod.Status.Phase, lost, maxLost, pcsg, pcsgReplica, podIndex,
+		)
+		return ctrl.Result{}, nil
+	}
+
 	// Force delete (grace=0) intentionally: the distributed inference group is
 	// already broken when we get here, so giving the surviving engines a SIGTERM
 	// window only delays Grove's recreation of the cohort and risks leaving
@@ -136,6 +170,21 @@ func (r *failoverCascadeReconciler) setupWithManager(mgr ctrl.Manager) error {
 
 func isTerminalPhase(phase corev1.PodPhase) bool {
 	return phase == corev1.PodFailed || phase == corev1.PodSucceeded
+}
+
+// maxLostMembers returns failover.maxLostMembers as rendered onto pod. A pod
+// without the annotation belongs to a group that tolerates no lost member.
+func maxLostMembers(pod *corev1.Pod) (int, error) {
+	value, found := pod.Annotations[commonconsts.KubeAnnotationDynamoFailoverMaxLostMembers]
+	if !found {
+		return 0, nil
+	}
+	maxLost, err := strconv.Atoi(value)
+	if err != nil || maxLost < 0 {
+		return 0, fmt.Errorf("pod %s has invalid annotation %s=%q",
+			pod.Name, commonconsts.KubeAnnotationDynamoFailoverMaxLostMembers, value)
+	}
+	return maxLost, nil
 }
 
 // failoverCascadePredicate keeps the reconcile queue minimal by filtering

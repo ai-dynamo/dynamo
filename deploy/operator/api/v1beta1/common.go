@@ -409,6 +409,20 @@ type FailoverSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=1
 	NumShadows int32 `json:"numShadows,omitempty"`
+	// maxLostMembers is the number of member pods of one engine group that
+	// may end before the operator deletes the whole group. An engine group is
+	// the set of pods, one per rank, that form one engine. The default of 0
+	// deletes the group as soon as any member ends. Set a higher value only
+	// when the engine keeps serving without the lost members. It applies to
+	// every engine group of the component, to the primary and to its shadows
+	// alike. It is valid only for mode InterPod and must be less than
+	// `multinode.nodeCount`. A member counts as lost while its ended pod
+	// exists. Once that pod is deleted and replaced, the member counts as
+	// present again. Changing the value rolls the engine pods.
+	// +optional
+	// +kubebuilder:default=0
+	// +kubebuilder:validation:Minimum=0
+	MaxLostMembers int32 `json:"maxLostMembers,omitempty"`
 }
 
 // Deprecated: use checkpoint.enabled instead.

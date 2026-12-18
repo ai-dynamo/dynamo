@@ -11297,6 +11297,22 @@ spec:
                     enabled:
                       description: Enabled activates failover mode.
                       type: boolean
+                    maxLostMembers:
+                      default: 0
+                      description: |-
+                        MaxLostMembers is the number of member pods of one engine group that
+                        may end before the operator deletes the whole group. An engine group is
+                        the set of pods, one per rank, that form one engine. The default of 0
+                        deletes the group as soon as any member ends. Set a higher value only
+                        when the engine keeps serving without the lost members. It applies to
+                        every engine group of the service, to the primary and to its shadows
+                        alike. It is valid only for mode=interPod and must be less than
+                        multinode.nodeCount. A member counts as lost while its ended pod
+                        exists. Once that pod is deleted and replaced, the member counts as
+                        present again. Changing the value rolls the engine pods.
+                      format: int32
+                      minimum: 0
+                      type: integer
                     mode:
                       default: intraPod
                       description: |-
@@ -21555,6 +21571,22 @@ spec:
                         Requires `gpuMemoryService` to also be set, and `failover.mode` must
                         match `gpuMemoryService.mode` (enforced by the validation webhook).
                       properties:
+                        maxLostMembers:
+                          default: 0
+                          description: |-
+                            maxLostMembers is the number of member pods of one engine group that
+                            may end before the operator deletes the whole group. An engine group is
+                            the set of pods, one per rank, that form one engine. The default of 0
+                            deletes the group as soon as any member ends. Set a higher value only
+                            when the engine keeps serving without the lost members. It applies to
+                            every engine group of the component, to the primary and to its shadows
+                            alike. It is valid only for mode InterPod and must be less than
+                            `multinode.nodeCount`. A member counts as lost while its ended pod
+                            exists. Once that pod is deleted and replaced, the member counts as
+                            present again. Changing the value rolls the engine pods.
+                          format: int32
+                          minimum: 0
+                          type: integer
                         mode:
                           default: IntraPod
                           description: |-

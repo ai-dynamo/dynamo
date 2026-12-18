@@ -10090,6 +10090,73 @@ func TestGenerateGrovePodCliqueSet_MinAvailable_FailoverShadowsAreRedundant(t *t
 	assert.True(t, sawEngineClique, "test setup should produce at least one engine (non-GMS) clique")
 }
 
+// TestGenerateGrovePodCliqueSet_FailoverMaxLostMembersAnnotation pins how
+// failover.maxLostMembers reaches the failover cascade controller: as an
+// annotation on engine group member pods, and only when it is above zero so
+// existing deployments keep their Pod templates.
+func TestGenerateGrovePodCliqueSet_FailoverMaxLostMembersAnnotation(t *testing.T) {
+	tests := []struct {
+		name           string
+		maxLostMembers int32
+		wantAnnotation string
+	}{
+		{name: "the default writes no annotation", maxLostMembers: 0},
+		{name: "a tolerance is written on engine pods", maxLostMembers: 1, wantAnnotation: "1"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Render a two-node inter-pod failover component")
+			dgd := &v1alpha1.DynamoGraphDeployment{
+				Name: "test-dgd", Namespace: "test-ns",
+				Spec: v1alpha1.DynamoGraphDeploymentSpec{
+					BackendFramework: "vllm",
+					Services: map[string]*v1alpha1.DynamoComponentDeploymentSharedSpec{
+						"decode": {
+							ComponentType:    commonconsts.ComponentTypeDecode,
+							Replicas:         new(int32(1)),
+							Multinode:        &v1alpha1.MultinodeSpec{NodeCount: 2},
+							Resources:        &v1alpha1.Resources{Limits: &v1alpha1.ResourceItem{GPU: "1"}},
+							GPUMemoryService: &v1alpha1.GPUMemoryServiceSpec{Enabled: true, Mode: v1alpha1.GMSModeInterPod},
+							Failover: &v1alpha1.FailoverSpec{
+								Enabled:        true,
+								Mode:           v1alpha1.GMSModeInterPod,
+								NumShadows:     1,
+								MaxLostMembers: tt.maxLostMembers,
+							},
+						},
+					},
+				},
+			}
+			got, err := GenerateGrovePodCliqueSet(
+				context.Background(),
+				betaDGD(t, dgd), nil,
+				&configv1alpha1.OperatorConfiguration{
+					Discovery:      configv1alpha1.DiscoveryConfiguration{Backend: "kubernetes"},
+					Infrastructure: configv1alpha1.InfrastructureConfiguration{ETCDAddress: "etcd-address", NATSAddress: "nats-address"},
+				},
+				&controller_common.RuntimeConfig{Gate: features.Gates{DRA: true}},
+				nil, nil, nil, nil, false, nil,
+			)
+			require.NoError(t, err)
+
+			t.Log("Verify only engine group members carry the tolerance")
+			var sawEngineClique bool
+			for _, clique := range got.Spec.Template.Cliques {
+				value, found := clique.Annotations[commonconsts.KubeAnnotationDynamoFailoverMaxLostMembers]
+				if clique.Labels[commonconsts.KubeLabelDynamoFailoverEngineGroupMember] != commonconsts.KubeLabelValueTrue {
+					assert.False(t, found, "clique %q is not an engine group member", clique.Name)
+					continue
+				}
+				sawEngineClique = true
+				assert.Equal(t, tt.wantAnnotation != "", found, "clique %q", clique.Name)
+				assert.Equal(t, tt.wantAnnotation, value, "clique %q", clique.Name)
+			}
+			assert.True(t, sawEngineClique, "test setup should produce at least one engine clique")
+		})
+	}
+}
+
 func TestIsWorkerComponent(t *testing.T) {
 	workers := []string{commonconsts.ComponentTypeWorker, commonconsts.ComponentTypePrefill, commonconsts.ComponentTypeDecode}
 	nonWorkers := []string{commonconsts.ComponentTypeFrontend, commonconsts.ComponentTypePlanner, commonconsts.ComponentTypeEPP, "custom", ""}
