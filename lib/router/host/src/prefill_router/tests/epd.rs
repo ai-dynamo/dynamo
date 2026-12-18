@@ -364,12 +364,12 @@ async fn active_prefill_binding_reads_do_not_wait_for_target_publication() {
             for kind in ["text", "media", "handoff"] {
                 let mut request = inference_request();
                 if kind == "media" {
-                    request.multi_modal_data = Some(HashMap::from([(
+                    request.multi_modal_data = Some(Arc::new(HashMap::from([(
                         "image".into(),
                         vec![MultimodalData::RawUrl(
                             "https://example.com/image.png".into(),
                         )],
-                    )]));
+                    )])));
                 } else if kind == "handoff" {
                     request.encoder_result = Some(serde_json::json!({"opaque": "handoff"}));
                 }
@@ -911,12 +911,12 @@ async fn raw_media_bypass_preserves_plain_pd_and_encode_fallback_policy() {
             .set_test_binding(Some(fixture.binding(required)));
         let dispatches = fixture.dispatch.phases.lock().len();
         let mut request = SingleIn::new(inference_request());
-        request.multi_modal_data = Some(HashMap::from([(
+        request.multi_modal_data = Some(Arc::new(HashMap::from([(
             "image".into(),
             vec![MultimodalData::RawUrl(
                 "https://example.com/image.png".into(),
             )],
-        )]));
+        )])));
         if encode_failed {
             request.insert(INLINE_ENCODER_FALLBACK, InlineEncoderFallback);
         }
@@ -1044,12 +1044,12 @@ async fn changed_prefill_binding_after_decode_tracking_aborts_before_dispatch() 
         if encoded {
             request.encoder_result = Some(serde_json::json!({"opaque": "handoff"}));
         } else {
-            request.multi_modal_data = Some(HashMap::from([(
+            request.multi_modal_data = Some(Arc::new(HashMap::from([(
                 "image".into(),
                 vec![MultimodalData::RawUrl(
                     "https://example.com/image.png".into(),
                 )],
-            )]));
+            )])));
         }
         request.ensure_tracker();
         let tracker = request.tracker.as_ref().unwrap().clone();

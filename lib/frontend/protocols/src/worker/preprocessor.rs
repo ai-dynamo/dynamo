@@ -435,10 +435,12 @@ pub struct PreprocessedRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_embeds: Option<String>,
 
-    // Multimodal data
-    #[builder(default)]
+    /// Multimodal data. Behind `Arc`, like `token_ids`, so a clone of the request (each
+    /// migration attempt gets one) shares inline media that can be megabytes; a path that
+    /// changes it uses `Arc::make_mut`.
+    #[builder(default, setter(custom))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub multi_modal_data: Option<MultimodalDataMap>,
+    pub multi_modal_data: Option<Arc<MultimodalDataMap>>,
 
     /// User-provided backend cache identities aligned with `multi_modal_data`.
     #[builder(default)]
@@ -761,10 +763,9 @@ impl std::fmt::Debug for PreprocessedRequest {
 }
 
 impl PreprocessedRequestBuilder {
-    /// Removes the media set on the builder. `build()` clones every field, so a caller that
-    /// owns the builder takes the media out first and moves it into the built request.
-    pub fn take_multi_modal_data(&mut self) -> Option<MultimodalDataMap> {
-        self.multi_modal_data.take().flatten()
+    pub fn multi_modal_data(&mut self, media: Option<MultimodalDataMap>) -> &mut Self {
+        self.multi_modal_data = Some(media.map(Arc::new));
+        self
     }
 }
 
@@ -1218,6 +1219,39 @@ mod tests {
 
         let decoded: PreprocessedRequest = serde_json::from_str(&json).expect("deserializes");
         assert_eq!(decoded.token_ids.as_slice(), &[11, 22, 33]);
+    }
+
+    #[test]
+    fn shared_media_is_compatible_with_legacy_readers_and_writers() {
+        // The request as a peer reads and writes it without the shared field.
+        #[derive(Serialize, Deserialize)]
+        struct Legacy {
+            token_ids: Vec<TokenIdType>,
+            multi_modal_data: Option<MultimodalDataMap>,
+        }
+        const INLINE: &str = "data:image/jpeg;base64,/9j/AA==";
+        let wire = serde_json::json!({"image_url": [{"Url": INLINE}]});
+        let legacy = Legacy {
+            token_ids: vec![1],
+            multi_modal_data: Some(MultimodalDataMap::from([(
+                "image_url".to_string(),
+                vec![MultimodalData::RawUrl(INLINE.to_string())],
+            )])),
+        };
+
+        let json = serde_json::to_vec(&legacy).unwrap();
+        let current: PreprocessedRequest = serde_json::from_slice(&json).unwrap();
+        assert!(current.multi_modal_data.is_some());
+        let back: Legacy = serde_json::from_slice(&serde_json::to_vec(&current).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(&back.multi_modal_data).unwrap(), wire);
+
+        // Named MessagePack is the default request codec.
+        let packed = rmp_serde::to_vec_named(&legacy).unwrap();
+        let current: PreprocessedRequest = rmp_serde::from_slice(&packed).unwrap();
+        assert!(current.multi_modal_data.is_some());
+        let packed = rmp_serde::to_vec_named(&current).unwrap();
+        let back: Legacy = rmp_serde::from_slice(&packed).unwrap();
+        assert_eq!(serde_json::to_value(&back.multi_modal_data).unwrap(), wire);
     }
 
     #[test]
