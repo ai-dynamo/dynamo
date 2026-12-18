@@ -247,6 +247,68 @@ async def test_native_batched_prefill_disables_ordered_cancellation(monkeypatch)
     assert captured_native_request.input_ids == [[1], [2]]
 
 
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize(
+    ("ordered_cancellation", "engine_stream"), [(True, False), (False, True)]
+)
+async def test_native_prefill_runs_finished_only_unary_request_unary(
+    monkeypatch, ordered_cancellation, engine_stream
+):
+    captured_native_request = None
+
+    async def native_results():
+        if False:
+            yield None
+
+    handler = PrefillWorkerHandler.__new__(PrefillWorkerHandler)
+    handler.engine = SimpleNamespace()
+    handler.bootstrap_host = "127.0.0.1"
+    handler.bootstrap_port = 1234
+    handler.enable_trace = False
+    handler._consume_tasks = set()
+    handler._supports_ordered_cancellation = ordered_cancellation
+    handler._generate_bootstrap_room = lambda: 17
+    handler._get_input_param = lambda request: {"input_ids": request["token_ids"]}
+    handler.use_sglang_tokenizer = False
+    handler._resolve_lora = lambda request: None
+    handler._priority_kwargs = lambda priority: {}
+
+    async def skip_consume(_results, _submitted_request_id, _context, **_kwargs):
+        pass
+
+    def capture_native_stream(_engine, request):
+        nonlocal captured_native_request
+        captured_native_request = request
+        return native_results()
+
+    handler._consume_results = skip_consume
+    monkeypatch.setattr(
+        "dynamo.sglang.request_handlers.llm.prefill_handler.native_generate_stream",
+        capture_native_stream,
+    )
+    context = SimpleNamespace(
+        id=lambda: "request-id", trace_id=None, trace_headers=lambda: {}
+    )
+    native_payload = {"stream": False, "return_flat_raw_sampling_mask": True}
+    stream = handler.generate(
+        {
+            "request": {
+                "token_ids": [1, 2],
+                "routing": {},
+                "extra_args": {"sglang_tito": native_payload},
+            },
+            "sampling_params": {},
+        },
+        context,
+    )
+
+    await anext(stream)
+    with pytest.raises(StopAsyncIteration):
+        await anext(stream)
+    assert captured_native_request.stream is engine_stream
+
+
 def _kv_hit_prefill_handler(monkeypatch, responses, *, cancelled):
     async def results():
         for response in responses:

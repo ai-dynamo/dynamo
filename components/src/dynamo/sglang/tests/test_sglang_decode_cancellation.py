@@ -501,6 +501,33 @@ async def test_native_session_request_preserves_session_tree_ids(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(5)
+@pytest.mark.parametrize(
+    ("ordered_cancellation", "session", "engine_stream"),
+    [(True, False, False), (True, True, True), (False, False, True)],
+)
+async def test_finished_only_unary_request_needs_pre_output_cancellation(
+    decode_cancellation_case, ordered_cancellation, session, engine_stream
+):
+    """A unary engine request returns nothing until it finishes, so it runs
+    unary only when cancellation does not wait for a response."""
+    case = decode_cancellation_case
+    case.handler._supports_ordered_cancellation = ordered_cancellation
+    native_payload = {"stream": False, "return_flat_raw_output_top_logprobs": True}
+    if session:
+        native_payload["session_params"] = {"id": "session-1", "rid": "node-1"}
+    case.request["extra_args"] = {"sglang_tito": native_payload}
+    case.finish_without_cancel = True
+    case.allow_registration.set()
+
+    await asyncio.wait_for(
+        _collect(case.handler.generate(case.request, case.context)), timeout=1
+    )
+
+    assert case.native_request.stream is engine_stream
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
 async def test_native_session_cancellation_uses_confirmed_response_id(
     decode_cancellation_case,
 ):
