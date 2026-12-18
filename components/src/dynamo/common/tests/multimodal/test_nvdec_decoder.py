@@ -222,6 +222,7 @@ def test_decode_preserves_frames_when_decoder_reuses_host_buffer(
         "fps": 30.0,
         "frames_indices": expected_indices,
         "total_num_frames": total,
+        "duration": total / 30.0,
         "do_sample_frames": len(expected_indices) == total,
     }
 
@@ -264,6 +265,13 @@ def test_decode_uses_the_given_frame_selector(monkeypatch):
     )
     assert meta["frames_indices"] == [0, 50, 99]
     assert [int(f[0, 0, 0]) for f in frames] == [0, 50, 99]
+
+    # GLM-GA's even count: the last frame repeats, the indices do not.
+    frames, meta = nd.decode_video_nvdec(
+        b"x", num_frames=32, select_indices=lambda t, f: [0, 50, 99], pad_to_even=True
+    )
+    assert meta["frames_indices"] == [0, 50, 99]
+    assert [int(f[0, 0, 0]) for f in frames] == [0, 50, 99, 99]
 
     with pytest.raises(RuntimeError, match="outside"):
         nd.decode_video_nvdec(b"x", num_frames=32, select_indices=lambda t, f: [100])

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
+import os
+import subprocess
 import sys
 from unittest.mock import AsyncMock
 
@@ -369,6 +371,25 @@ def test_vllm_video_io_uses_model_sampler(
     assert media_io.num_frames == expected_num_frames
 
 
+def test_invalid_num_frames_env_does_not_break_import():
+    """``NUM_FRAMES_DEFAULT`` is read at import; a bad value falls back to 32."""
+    env = dict(os.environ, DYN_MM_VIDEO_NUM_FRAMES="abc")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from dynamo.common.multimodal.video_loader import VideoLoader; "
+            "print(VideoLoader.NUM_FRAMES_DEFAULT)",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "32"
+
+
 @pytest.mark.vllm
 @pytest.mark.multimodal
 @pytest.mark.asyncio
@@ -415,12 +436,13 @@ async def test_nvdec_follows_the_model_sampler(
     monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: True)
     selected = {}
 
-    def _decode(content, num_frames, fps, select_indices=None):
+    def _decode(content, num_frames, fps, select_indices=None, pad_to_even=False):
         if select_indices is None:
             indices = list(range(num_frames))
         else:
             indices = selected["indices"] = select_indices(total, source_fps)
-        return np.zeros((len(indices), 2, 2, 3), dtype=np.uint8), {}
+        count = len(indices) + (pad_to_even and len(indices) & 1)
+        return np.zeros((count, 2, 2, 3), dtype=np.uint8), {}
 
     monkeypatch.setattr(video_loader_module, "decode_video_nvdec", _decode)
 

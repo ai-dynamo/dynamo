@@ -250,14 +250,15 @@ def decode_video_nvdec(
     gpu_id: int | None = None,
     fps: float = -1,
     select_indices: Callable[[int, float], list[int]] | None = None,
+    pad_to_even: bool = False,
 ) -> tuple[np.ndarray, dict]:
     """Decode H.264/H.265 (or any NVDEC-supported codec) bytes to sampled frames.
 
     Returns ``(frames, metadata)`` where ``frames`` is host numpy
     ``(num_frames, H, W, 3)`` uint8 RGB C-contiguous, uniformly sampled across the
-    clip, and ``metadata`` has ``fps``/``frames_indices``/``total_num_frames`` --
-    the same contract as ``VideoLoader.load_video``. Raises on decode failure so
-    the caller can fall back.
+    clip, and ``metadata`` has ``fps``/``frames_indices``/``total_num_frames``/
+    ``duration`` -- the same contract as ``VideoLoader.load_video``. Raises on
+    decode failure so the caller can fall back.
 
     ``num_frames`` is a cap, and ``fps`` an optional second one: sample at most
     that many frames per second of source, i.e. ``floor(duration * fps)``.
@@ -267,6 +268,9 @@ def decode_video_nvdec(
     uniform choice with a model's own sampler; ``num_frames`` and ``fps`` are
     then unused. Each chosen frame is read once, in order, as vLLM's OpenCV
     reader reads it.
+
+    ``pad_to_even`` repeats the last frame when the count is odd, as GLM-GA's
+    ``load_bytes`` does; ``frames_indices`` stays unpadded, as in vLLM.
     """
     import PyNvVideoCodec as nvc
 
@@ -303,6 +307,8 @@ def decode_video_nvdec(
             n = _compute_num_frames(num_frames, fps, total, source_fps)
             indices = np.unique(np.linspace(0, total - 1, n).astype(int))
         frames = [_frame_to_rgb_hwc(decoder[int(i)]) for i in indices]
+        if pad_to_even and len(frames) & 1:
+            frames.append(frames[-1])
 
     stacked = np.ascontiguousarray(np.stack(frames)).astype(np.uint8, copy=False)
     if stacked.ndim != 4 or stacked.shape[-1] != 3:
@@ -313,6 +319,9 @@ def decode_video_nvdec(
         "fps": source_fps,
         "frames_indices": indices.tolist(),
         "total_num_frames": int(total),
+        # vLLM's loaders report it; GLM processors that resample fall back to
+        # a rounded estimate without it.
+        "duration": total / source_fps,
         # Whether the consumer may still sample these frames. vLLM's own video
         # loader reports `len(frames_indices) == total_num_frames`: true when the
         # loader handed over every source frame, false when it already picked a

@@ -199,7 +199,7 @@ def _nvdec_model_sampler(media_io: Any) -> str | None:
 class VideoLoader:
     # Read by the TensorRT-LLM and SGLang workers; the vLLM path reads
     # DYN_MM_VIDEO_NUM_FRAMES per instance.
-    NUM_FRAMES_DEFAULT = int(os.environ.get("DYN_MM_VIDEO_NUM_FRAMES", "32"))
+    NUM_FRAMES_DEFAULT = _configured_num_frames() or DEFAULT_FRONTEND_VIDEO_NUM_FRAMES
 
     def __init__(
         self,
@@ -320,16 +320,17 @@ class VideoLoader:
         codec = probe_video_codec(content)
         if should_use_nvdec(codec):
             sampler = _nvdec_model_sampler(media_io)
+            logger.debug(
+                "NVDEC decoding a %s clip with sampler=%s",
+                codec,
+                sampler or "uniform",
+            )
             try:
-                frames, metadata = await asyncio.to_thread(
+                return await asyncio.to_thread(
                     decode_video_nvdec,
                     content,
                     **self._extract_nvdec_args(media_io, sampler),
                 )
-                if sampler is not None and _NVDEC_MODEL_SAMPLERS[sampler]:
-                    if frames.shape[0] & 1:
-                        frames = np.concatenate([frames, frames[-1:]], axis=0)
-                return frames, metadata
             except Exception as exc:  # noqa: BLE001 - fall back to software decode
                 logger.warning(
                     "NVDEC decode failed for a %s clip (%s); using software decode",
@@ -386,6 +387,7 @@ class VideoLoader:
         }
         if sampler is not None:
             args["select_indices"] = self._model_frame_selector(media_io)
+            args["pad_to_even"] = _NVDEC_MODEL_SAMPLERS[sampler]
         return args
 
     @staticmethod
