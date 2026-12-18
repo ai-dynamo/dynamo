@@ -76,6 +76,26 @@ def reset_shutdown_state():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("value", ["nan", "NaN", "inf", "+Infinity", "-inf", "1e309"])
+def test_nonfinite_grace_period_uses_default(monkeypatch, caplog, value):
+    monkeypatch.setenv(_gs._GRACE_PERIOD_ENV, value)
+
+    assert _gs.get_grace_period_seconds() == 5.0
+    assert "Invalid DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, 5.0), ("", 5.0), ("invalid", 5.0), ("-1", 0.0), ("0", 0.0), ("1.5", 1.5)],
+)
+def test_grace_period_parsing(monkeypatch, value, expected):
+    monkeypatch.delenv(_gs._GRACE_PERIOD_ENV, raising=False)
+    if value is not None:
+        monkeypatch.setenv(_gs._GRACE_PERIOD_ENV, value)
+
+    assert _gs.get_grace_period_seconds() == expected
+
+
 def test_drain_callback_called_before_shutdown():
     """Drain callback must be awaited before runtime.shutdown().
 
