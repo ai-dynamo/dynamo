@@ -375,7 +375,7 @@ The B200 and GB200 targets serve the model on TensorRT-LLM with KV-aware routing
 The H200 Certified target is a vLLM port of the open-source H200 target. It keeps BF16 weights, a 16-bit KV cache, two TP4 workers, and no speculative decoding, and differs as follows:
 
 - It uses the 1.8.0 enterprise images, which publish on NGC with the Dynamo 1.8.0 release.
-- Each worker downloads the checkpoint into an `emptyDir` volume, in place of the `shared-model-cache` PVC.
+- Each worker downloads the checkpoint into an `emptyDir` volume, in place of the `shared-model-cache` PVC. To download once and reuse the weights across pods, create the `shared-model-cache` PVC from `recipes/gemma4-31b/model-cache/model-cache.yaml` with a ReadWriteMany storage class that supports file locking, then replace the `hf-cache` `emptyDir` in every worker with that PVC, mounted at `/hf-cache` with `subPath: hub`.
 - Each worker offloads up to 256 GiB of KV cache to CPU memory with vLLM's native offloading, in place of TensorRT-LLM's host cache.
 - It uses FlashInfer attention with 32 maximum sequences and CUDA graphs captured up to batch size 32, and the `gemma4` tool-call and reasoning parsers.
 - It serves text, image, and video requests, sampling 60 frames per video, and raises the request size limits for large media.

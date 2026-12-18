@@ -192,10 +192,18 @@ kubectl port-forward svc/glm53-agg-b200-agentic-frontend 8000:8000 -n ${NAMESPAC
 
 </div>
 
-<div data-sku="b200 b200-certified" data-variant="disagg">
+<div data-sku="b200" data-variant="disagg">
 
 ```bash
 kubectl port-forward svc/glm53-disagg-b200-agentic-frontend 8000:8000 -n ${NAMESPACE}
+```
+
+</div>
+
+<div data-sku="b200-certified" data-variant="disagg">
+
+```bash
+kubectl port-forward svc/glm53-disagg-b200-certified-frontend 8000:8000 -n ${NAMESPACE}
 ```
 
 </div>
@@ -245,11 +253,11 @@ Edit the `env` block in `perf/perf.yaml` to target your deployed DGD — set `EN
 | B200 disaggregated | `glm53-disagg-b200-agentic-frontend:8000` | `500000` | `128` |
 | H200 aggregated | `glm53-agg-h200-agentic-frontend:8000` | `250000` | `32` |
 | H200 disaggregated | `glm53-disagg-h200-agentic-frontend:8000` | `250000` | `24` |
-| B200 Certified disaggregated | `glm53-disagg-b200-agentic-frontend:8000` | `500000` | `128` |
+| B200 Certified disaggregated | `glm53-disagg-b200-certified-frontend:8000` | `500000` | `128` |
 
 <div data-sku="b200-certified" data-variant="disagg">
 
-The benchmark Job reads the trace from and writes artifacts to the `model-cache` PVC, which the certified manifest does not create. Set `storageClassName` in `recipes/glm-5.3/model-cache/model-cache.yaml` to a ReadWriteMany class available on your cluster (`kubectl get storageclass`), then apply it first. The synthetic-acceptance variables are commented on the certified decode worker as well.
+The benchmark Job reads the trace from and writes artifacts to the `model-cache` PVC, which the certified manifest does not create. Set `storageClassName` in `recipes/glm-5.3/model-cache/model-cache.yaml` to a ReadWriteMany class available on your cluster (`kubectl get storageclass`), then apply it first. Set the `podAffinity` DGD name in `perf/perf.yaml` to `glm53-disagg-b200-certified`. The synthetic-acceptance variables are commented on the certified decode worker as well.
 
 </div>
 
@@ -318,7 +326,7 @@ The B200 Certified target has the same 3P1D shape and engine settings as the ope
 - It uses the 1.8.0 enterprise images, which publish on NGC with the Dynamo 1.8.0 release. The SGLang options use the newer spellings in that image: `attn-dp-size` in place of `data-parallel-size` with `enable-dp-attention`, `cuda-graph-max-bs-decode`, and `flashinfer-allreduce-fusion-backend: auto`.
 - The prefill workers use `mem-fraction-static: 0.90` instead of 0.86.
 - The frontend sets `DYN_PARSER_VERSION=1`.
-- Each worker downloads the checkpoint into an `emptyDir` volume, in place of the `model-cache` PVC.
+- Each worker downloads the checkpoint into an `emptyDir` volume, in place of the `model-cache` PVC. To download once and reuse the weights across pods, create the `model-cache` PVC from `recipes/glm-5.3/model-cache/model-cache.yaml` with a ReadWriteMany storage class that supports file locking, then replace the `hf-cache` `emptyDir` in every worker with that PVC, mounted at `/hf-cache` with `subPath: hub`.
 - Workers request RDMA as `rdma/shared_hca`, and the manifest has no node affinity or tolerations; add the ones your cluster needs.
 
 ### Certified Accuracy

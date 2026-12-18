@@ -444,7 +444,7 @@ The GB300 Certified target uses the same engine settings as the open-source GB30
 
 - It uses the 1.8.0 enterprise images, which publish on NGC with the Dynamo 1.8.0 release. NIM Factory certified it on 1.8.0-rc.9.
 - It is a single manifest that declares its own ComputeDomain and pins the checkpoint and DSpark draft revisions.
-- Each worker Pod downloads both checkpoints into an `emptyDir` volume, in place of the `shared-model-cache` PVC, so offline mode is off.
+- Each worker Pod downloads both checkpoints into an `emptyDir` volume, in place of the `shared-model-cache` PVC, so offline mode is off. To download once and reuse the weights across pods, create the `shared-model-cache` PVC from `recipes/kimi-k3/model-cache/model-cache.yaml` with a ReadWriteMany storage class that supports file locking, then replace the `hf-cache` `emptyDir` in every worker with that PVC, mounted at `/hf-cache` with `subPath: hub`.
 - It accepts text and image input only; video is not supported.
 
 ## Workaround: Health Check During Long Prefill

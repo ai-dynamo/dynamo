@@ -32,9 +32,9 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: glm53-disagg-b200-agentic-sglang-config
+  name: glm53-disagg-b200-certified-sglang-config
   labels:
-    app.kubernetes.io/name: glm53-disagg-b200-agentic
+    app.kubernetes.io/name: glm53-disagg-b200-certified
     app.kubernetes.io/part-of: dynamo
 data:
   prefill.yaml: |-
@@ -113,7 +113,7 @@ data:
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 metadata:
-  name: glm53-disagg-b200-agentic
+  name: glm53-disagg-b200-certified
 spec:
   backendFramework: sglang
   components:
@@ -257,7 +257,7 @@ spec:
               emptyDir: {}
             - name: sglang-config
               configMap:
-                name: glm53-disagg-b200-agentic-sglang-config
+                name: glm53-disagg-b200-certified-sglang-config
 
     - name: decode
       type: decode
@@ -370,4 +370,4 @@ spec:
               emptyDir: {}
             - name: sglang-config
               configMap:
-                name: glm53-disagg-b200-agentic-sglang-config
+                name: glm53-disagg-b200-certified-sglang-config
