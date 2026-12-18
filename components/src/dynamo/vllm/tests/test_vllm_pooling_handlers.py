@@ -549,3 +549,198 @@ class TestDefaultTokenizeParams:
 
         assert result is sentinel
         default_params.with_kwargs.assert_called_once_with(truncate_prompt_tokens=8)
+
+
+class TestClassifyWorkerCanonicalDecisions:
+    """Canonical worker decision execution (`worker_canonical_decision_v1`) on
+    ClassifyWorkerHandler."""
+
+    @staticmethod
+    def _make_decision_handler(chunked: bool = False):
+        from dynamo.vllm import pooling_decision as pd
+
+        class _SimpleTokenizer:
+            all_special_tokens = [
+                "<|im_start|>",
+                "<|im_end|>",
+                "<|reserved_special_token_0|>",
+                "<|reserved_special_token_1|>",
+            ]
+
+            def __init__(self) -> None:
+                self._vocab = {t: i + 1 for i, t in enumerate(self.all_special_tokens)}
+
+            def apply_chat_template(
+                self, messages, *, tokenize=False, add_generation_prompt=False, **kwargs
+            ):
+                body = "\n".join(
+                    f"<|im_start|>{m['role']}\n{m['content']}\n<|im_end|>"
+                    for m in messages
+                )
+                return (
+                    f"{body}\n<|im_start|>assistant\n"
+                    if add_generation_prompt
+                    else body
+                )
+
+            def encode(self, text: str, add_special_tokens: bool = False):
+                ids: list[int] = []
+                for piece in text.split():
+                    ids.append(self._vocab.setdefault(piece, len(self._vocab) + 1))
+                return ids
+
+        cfg = pd.PoolingDecisionConfig(
+            template=(
+                pd.JOINT_CHUNKED_READOUT_TEMPLATE
+                if chunked
+                else pd.JOINT_INLINE_READOUT_TEMPLATE
+            ),
+            marker="<|reserved_special_token_0|>",
+            separator="<|reserved_special_token_1|>" if chunked else None,
+            codes=("O0", "O1", "O2", "O3"),
+            temperature=1.0,
+        )
+        executor = pd.PoolingDecisionExecutor(
+            cfg, _SimpleTokenizer(), max_model_len=4096
+        )
+        handler = _make_handler()
+        handler.decision_executor = executor
+        return handler, executor
+
+    @staticmethod
+    def _sample_request(
+        input_value: str = "Checkout returns HTTP 503.",
+    ) -> dict[str, Any]:
+        from dynamo.common.decision import DECISION_WORKER_V1
+
+        return {
+            "type": DECISION_WORKER_V1,
+            "request": {
+                "dialect": "OpenAi",
+                "model": "test-model",
+                "input": input_value,
+                "questions": [
+                    {
+                        "ordinal": 0,
+                        "id": "down",
+                        "kind": "Predicate",
+                        "instructions": "Is checkout broken?",
+                        "candidates": [
+                            {"value": True, "description": None, "label": None},
+                            {"value": False, "description": None, "label": None},
+                        ],
+                    },
+                    {
+                        "ordinal": 1,
+                        "id": "team",
+                        "kind": "Choice",
+                        "instructions": "Which team?",
+                        "candidates": [
+                            {
+                                "value": "billing",
+                                "description": "Charges",
+                                "label": None,
+                            },
+                            {
+                                "value": "infra",
+                                "description": "503 errors",
+                                "label": None,
+                            },
+                        ],
+                    },
+                ],
+                "temperature": 1.0,
+                "prompt_format_version": 1,
+                "chat_template_kwargs": {},
+                "safety_identifier": "opaque-caller-id",
+            },
+            "max_input_tokens": 4096,
+        }
+
+    @staticmethod
+    def _make_live_context():
+        ctx = _make_context()
+        ctx.is_stopped.return_value = False
+        ctx.is_killed.return_value = False
+        return ctx
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(5)
+    async def test_dispatches_v3_and_v4_with_fresh_cache_salt_and_no_activation(self):
+        from dynamo.common.decision import DECISION_WORKER_V1
+
+        for chunked, expected_task in [(False, "token_classify"), (True, "classify")]:
+            handler, executor = self._make_decision_handler(chunked=chunked)
+            recorded: list[tuple[Any, Any]] = []
+
+            async def fake_encode(prompt, pooling_params, request_id):
+                recorded.append((prompt, pooling_params))
+                ids = prompt["prompt_token_ids"]
+                if expected_task == "classify":
+                    tensor = torch.tensor([0.0, 2.0, 4.0, 6.0], dtype=torch.float32)
+                else:
+                    tensor = torch.zeros((len(ids), 4), dtype=torch.float32)
+                    for pos, tok in enumerate(ids):
+                        if tok == executor.marker_id:
+                            tensor[pos] = torch.tensor([0.0, 2.0, 4.0, 6.0])
+                out = _pooling_output(tensor, ids)
+                out.num_cached_tokens = 0
+                yield out
+
+            handler.engine_client.encode = fake_encode
+            req = self._sample_request()
+            results = [
+                item async for item in handler.generate(req, self._make_live_context())
+            ]
+            assert len(results) == 1
+            resp = results[0]
+            assert resp["type"] == DECISION_WORKER_V1
+            assert resp["usage"]["output_tokens"] == 0
+            assert resp["usage"]["cached_tokens"] == 0
+            assert len(resp["outcomes"]) == 2
+            assert resp["outcomes"][0]["outcome"]["Answer"]["probabilities"][0] > 0.88
+
+            # Every call sets use_activation=False, the expected task, and a non-empty salt.
+            assert recorded
+            salts = {prompt["cache_salt"] for prompt, _ in recorded}
+            assert len(salts) == 1
+            salt = next(iter(salts))
+            assert isinstance(salt, str) and len(salt) >= 16
+            assert salt != req["request"]["safety_identifier"]
+            for _, params in recorded:
+                assert params.task == expected_task
+                assert params.use_activation is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(5)
+    async def test_validation_error_raises_invalid_argument_and_cancelled_raises_cancelled(
+        self,
+    ):
+        from dynamo.llm.exceptions import Cancelled, InvalidArgument
+
+        handler, _ = self._make_decision_handler(chunked=False)
+        bad_req = self._sample_request(input_value="bad\x00input")
+        with pytest.raises(InvalidArgument, match="NUL"):
+            [
+                item
+                async for item in handler.generate(bad_req, self._make_live_context())
+            ]
+
+        cancelled_ctx = self._make_live_context()
+        cancelled_ctx.is_killed.return_value = True
+        with pytest.raises(Cancelled):
+            [
+                item
+                async for item in handler.generate(
+                    self._sample_request(), cancelled_ctx
+                )
+            ]
+
+        unconfigured = _make_handler()
+        with pytest.raises(RuntimeError, match="not configured"):
+            [
+                item
+                async for item in unconfigured.generate(
+                    self._sample_request(), self._make_live_context()
+                )
+            ]
