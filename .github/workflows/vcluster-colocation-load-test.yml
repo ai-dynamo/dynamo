@@ -1,0 +1,185 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Load test for vCluster deploy tests on the aks-ci in-cluster runners.
+# Runs the DGDR deploy suite in VCLUSTERS parallel vClusters, using the images
+# that pr.yaml builds for the same commit. Runs only when the head commit
+# message contains "load-test". Temporary: removed before the runner
+# cutover merges.
+
+name: vCluster Co-location Load Test
+
+on:
+  push:
+    branches:
+      - "pull-request/[0-9]+"
+
+concurrency:
+  group: vcluster-load-test-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  RUNNER_LABEL: ai-dynamo-aks-ci-k8s-access-v1
+
+jobs:
+  plan:
+    if: contains(github.event.head_commit.message, 'load-test')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    env:
+      # Load size: parallel vClusters, each running the full DGDR suite.
+      VCLUSTERS: 2
+    outputs:
+      indexes: ${{ steps.plan.outputs.indexes }}
+      operator_tag: ${{ steps.plan.outputs.operator_tag }}
+      planner_image_tag: ${{ steps.plan.outputs.planner_image_tag }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Compute matrix and image tags
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "indexes=$(jq -cn --argjson n "${VCLUSTERS}" '[range($n)]')" >> "$GITHUB_OUTPUT"
+          # Same tags pr.yaml publishes for this commit (shared-build-image.yml, shared-copy.yml).
+          DYNAMO_VERSION=$(sed -n \
+            '/^\[workspace.package\]$/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml)
+          DYNAMO_VERSION=${DYNAMO_VERSION%%[-+]*}
+          echo "operator_tag=${GITHUB_SHA}-operator" >> "$GITHUB_OUTPUT"
+          echo "planner_image_tag=${DYNAMO_VERSION}-ci-${GITHUB_SHA}-dynamo-planner-aisim-data" >> "$GITHUB_OUTPUT"
+      - name: Wait for pr.yaml images
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + 100 * 60))
+          while :; do
+            run_id=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/pr.yaml/runs?head_sha=${GITHUB_SHA}&per_page=1" \
+              --jq '.workflow_runs[0].id // empty')
+            if [ -n "${run_id}" ]; then
+              jobs=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100" \
+                --jq '.jobs[] | select(.name == "Operator" or (.name | test("^planner / Copy to ACR"))) | "\(.name)\t\(.status)\t\(.conclusion)"')
+              echo "${jobs}"
+              ok=$(printf '%s\n' "${jobs}" | awk -F'\t' '$2 == "completed" && $3 == "success"' | wc -l)
+              bad=$(printf '%s\n' "${jobs}" | awk -F'\t' '$2 == "completed" && $3 != "success"' | wc -l)
+              if [ "${bad}" -gt 0 ]; then
+                echo "::error::pr.yaml run ${run_id} did not build the images"
+                exit 1
+              fi
+              if [ "${ok}" -ge 2 ]; then
+                echo "Images ready from pr.yaml run ${run_id}"
+                exit 0
+              fi
+            fi
+            if [ "${SECONDS}" -ge "${deadline}" ]; then
+              echo "::error::Timed out waiting for pr.yaml images"
+              exit 1
+            fi
+            sleep 60
+          done
+
+  imds-check:
+    if: contains(github.event.head_commit.message, 'load-test')
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
+    timeout-minutes: 5
+    steps:
+      - name: Node metadata endpoint is unreachable
+        shell: bash
+        run: |
+          if curl -fsS --connect-timeout 3 --max-time 5 -H "Metadata: true" \
+              "http://169.254.169.254/metadata/instance?api-version=2021-02-01" >/dev/null; then
+            echo "::warning::Runner pod can reach the node metadata endpoint"
+            echo "IMDS: reachable" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "IMDS: blocked" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  dgdr-load:
+    name: DGDR load ${{ matrix.index }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        index: ${{ fromJson(needs.plan.outputs.indexes) }}
+    uses: $/.github/workflows/shared-dgdr-deploy-test.yml
+    with:
+      runner: ai-dynamo-aks-ci-k8s-access-v1
+      dd_env: load-test
+      namespace: gh-id-${{ github.run_id }}-lt${{ matrix.index }}-dt
+      vcluster_name: ci-${{ github.run_id }}-${{ matrix.index }}
+      operator_tag: ${{ needs.plan.outputs.operator_tag }}
+      planner_image_tag: ${{ needs.plan.outputs.planner_image_tag }}
+    secrets:
+      AZURE_ACR_HOSTNAME: ${{ secrets.AZURE_ACR_HOSTNAME }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      DOCKERHUB_LOGIN_USER: ${{ secrets.DOCKERHUB_LOGIN_USER }}
+      DOCKERHUB_ACCESS_TOKEN: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
+      DD_API_KEY: ${{ secrets.DD_API_KEY }}
+
+  teardown:
+    name: Teardown ${{ matrix.index }}
+    needs: [plan, dgdr-load]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        index: ${{ fromJson(needs.plan.outputs.indexes) }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Teardown vCluster
+        uses: $/.github/actions/teardown-dynamo-operator
+        with:
+          vcluster_name: ci-${{ github.run_id }}-${{ matrix.index }}
+          vcluster_namespace: gh-id-${{ github.run_id }}-lt${{ matrix.index }}-dt
+
+  summary:
+    needs: [plan, dgdr-load, teardown]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Job timings
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" \
+            --jq '.jobs[] | select(.completed_at != null and .started_at != null)
+                  | [(.name | sub(" [0-9]+ /"; " /") | sub(" [0-9]+$"; "")), .conclusion,
+                     ((.started_at | fromdate) - (.created_at | fromdate)),
+                     ((.completed_at | fromdate) - (.started_at | fromdate))] | @tsv' > jobs.tsv
+          {
+            echo "## Load test: ${{ needs.plan.outputs.indexes }}"
+            echo
+            echo "| Job | Runs | Failed | Queue p50 s | Queue p95 s | Run p50 s | Run p95 s |"
+            echo "|---|---|---|---|---|---|---|"
+            jq -Rr 'split("\t")' jobs.tsv | jq -rs '
+              group_by(.[0])[] as $g
+              | ($g | map(.[2] | tonumber) | sort) as $q
+              | ($g | map(.[3] | tonumber) | sort) as $r
+              | def p($a; $f): $a[(($a | length) * $f | floor) | if . >= ($a | length) then ($a | length) - 1 else . end];
+              "| \($g[0][0]) | \($g | length) | \($g | map(select(.[1] != "success" and .[1] != "skipped")) | length) | \(p($q; 0.5)) | \(p($q; 0.95)) | \(p($r; 0.5)) | \(p($r; 0.95)) |"'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Leftover namespaces
+        shell: bash
+        run: |
+          left=$(kubectl get ns -o name | grep -c "gh-id-${GITHUB_RUN_ID}-lt" || true)
+          echo "Leftover load-test namespaces: ${left}" >> "$GITHUB_STEP_SUMMARY"
+          kubectl get ns -o name | grep "gh-id-${GITHUB_RUN_ID}-lt" || true

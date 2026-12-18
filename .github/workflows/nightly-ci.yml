@@ -711,7 +711,7 @@ jobs:
   deploy-operator:
     needs: [compute-release-mode, operator-build, resolve-source-sha]
     if: ${{ needs.compute-release-mode.outputs.run_tests == 'true' }}
-    runs-on: prod-deploy-tester-v1
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
     outputs:
       namespace: ${{ steps.setup.outputs.namespace }}
       vcluster_name: ${{ steps.setup.outputs.vcluster_name }}
@@ -766,6 +766,7 @@ jobs:
     if: ${{ needs.compute-release-mode.outputs.run_tests == 'true' }}
     uses: $/.github/workflows/shared-deploy-test.yml
     with:
+      runner: ai-dynamo-aks-ci-k8s-access-v1
       dd_env: nightly
       framework: vllm
       profiles: '["agg", "agg_router_kv_approx"]'
@@ -782,6 +783,7 @@ jobs:
     if: ${{ needs.compute-release-mode.outputs.run_tests == 'true' }}
     uses: $/.github/workflows/shared-deploy-test.yml
     with:
+      runner: ai-dynamo-aks-ci-k8s-access-v1
       dd_env: nightly
       framework: sglang
       profiles: '["agg", "agg_logging", "agg_embed"]'
@@ -798,6 +800,7 @@ jobs:
     if: ${{ needs.compute-release-mode.outputs.run_tests == 'true' }}
     uses: $/.github/workflows/shared-deploy-test.yml
     with:
+      runner: ai-dynamo-aks-ci-k8s-access-v1
       dd_env: nightly
       framework: trtllm
       profiles: '["agg"]'
@@ -825,7 +828,7 @@ jobs:
     name: Nightly Deploy Cleanup
     if: always()
     needs: [deploy-operator, deploy-test-vllm, deploy-test-sglang, deploy-test-trtllm]
-    runs-on: prod-deploy-tester-v1
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:

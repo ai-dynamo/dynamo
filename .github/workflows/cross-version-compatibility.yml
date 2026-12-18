@@ -61,7 +61,7 @@ permissions:
   contents: read
 jobs:
   compatibility:
-    runs-on: prod-deploy-tester-v1
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
@@ -180,7 +180,7 @@ jobs:
   cleanup:
     needs: compatibility
     if: always()
-    runs-on: prod-deploy-tester-v1
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2

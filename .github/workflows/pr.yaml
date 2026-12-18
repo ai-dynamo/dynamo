@@ -1352,7 +1352,7 @@ jobs:
        needs.changed-files.outputs.dgdr == 'true') &&
       needs.operator.result == 'success'
     needs: [changed-files, operator]
-    runs-on: prod-deploy-tester-v1
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
     permissions:
       contents: read
     outputs:
@@ -1392,6 +1392,7 @@ jobs:
        needs.changed-files.outputs.operator == 'true')
     uses: $/.github/workflows/shared-deploy-test.yml
     with:
+      runner: ai-dynamo-aks-ci-k8s-access-v1
       framework: vllm
       profiles: '["agg", "agg_router", "disagg", "disagg_router"]'
       image_tag: ${{ needs.vllm-copy-to-acr.outputs.image_tag }}
@@ -1413,6 +1414,7 @@ jobs:
        needs.changed-files.outputs.operator == 'true')
     uses: $/.github/workflows/shared-deploy-test.yml
     with:
+      runner: ai-dynamo-aks-ci-k8s-access-v1
       framework: sglang
       profiles: '["agg", "agg_router", "agg_embed"]'
       image_tag: ${{ needs.sglang-copy-to-acr.outputs.image_tag }}
@@ -1434,6 +1436,7 @@ jobs:
        needs.changed-files.outputs.operator == 'true')
     uses: $/.github/workflows/shared-deploy-test.yml
     with:
+      runner: ai-dynamo-aks-ci-k8s-access-v1
       framework: trtllm
       profiles: '["agg", "agg_router"]'
       image_tag: ${{ needs.trtllm-copy-to-acr.outputs.image_tag }}
@@ -1454,6 +1457,7 @@ jobs:
        needs.changed-files.outputs.dgdr == 'true')
     uses: $/.github/workflows/shared-dgdr-deploy-test.yml
     with:
+      runner: ai-dynamo-aks-ci-k8s-access-v1
       namespace: ${{ needs.deploy-operator.outputs.namespace }}
       vcluster_name: ${{ needs.deploy-operator.outputs.vcluster_name }}
       operator_tag: ${{ needs.deploy-operator.outputs.operator_tag }}
@@ -1473,7 +1477,7 @@ jobs:
       needs.changed-files.outputs.snapshot_operator == 'true' &&
       needs.operator.result == 'success'
     needs: [changed-files, operator]
-    runs-on: prod-deploy-tester-v1
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
     permissions:
       contents: read
     outputs:
@@ -1509,7 +1513,7 @@ jobs:
       always() && !cancelled() &&
       needs.changed-files.outputs.snapshot_operator == 'true' &&
       needs.deploy-operator-checkpoint-vllm.result == 'success'
-    runs-on: prod-deploy-tester-v1
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
     timeout-minutes: 30
     permissions:
       contents: read
@@ -1564,7 +1568,7 @@ jobs:
       needs.deploy-snapshot-agent-checkpoint-vllm.result == 'success' &&
       needs.vllm-copy-to-acr.result == 'success' &&
       needs.frontend-copy-to-acr.result == 'success'
-    runs-on: prod-deploy-tester-v1
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
     timeout-minutes: 30
     permissions:
       contents: read
@@ -1636,7 +1640,7 @@ jobs:
       always() &&
       needs.changed-files.outputs.snapshot_operator == 'true'
     needs: [changed-files, deploy-operator-checkpoint-vllm, deploy-snapshot-agent-checkpoint-vllm, deploy-test-checkpoint-vllm]
-    runs-on: prod-deploy-tester-v1
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
       - name: Teardown vCluster
@@ -1650,7 +1654,7 @@ jobs:
       needs.changed-files.outputs.run_deploy_tests == 'true' &&
       always()
     needs: [changed-files, deploy-operator, deploy-test-vllm, deploy-test-sglang, deploy-test-trtllm, deploy-test-dgdr]
-    runs-on: prod-deploy-tester-v1
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
