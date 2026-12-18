@@ -1326,6 +1326,43 @@ func TestGenerateGrovePodCliqueSet_AddsTopologyLabelAnnotationToWorkerCliques(t 
 	assert.NotContains(t, cliques["frontend"].Annotations, commonconsts.KubeAnnotationTopologyLabelKey)
 }
 
+func TestGenerateGrovePodCliqueSet_BoundsLongSelectorLabel(t *testing.T) {
+	t.Log("Build the reported repro graph: its worker selector would be 75 bytes, over the 63-byte label limit")
+	dgd := &v1beta1.DynamoGraphDeployment{
+		Name:      "repro-grove-selector-overflow-longname-1",
+		Namespace: "default",
+		Spec: v1beta1.DynamoGraphDeploymentSpec{
+			BackendFramework: "vllm",
+			Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
+				{ComponentName: "Frontend", ComponentType: v1beta1.ComponentTypeFrontend},
+				{ComponentName: "VeryLongPrefillWorkerComponentName", ComponentType: v1beta1.ComponentTypeWorker},
+			},
+		},
+	}
+
+	pcs, err := GenerateGrovePodCliqueSet(
+		context.Background(),
+		dgd, nil,
+		&configv1alpha1.OperatorConfiguration{},
+		&controller_common.RuntimeConfig{},
+		nil, nil, nil, nil, false, nil,
+	)
+	require.NoError(t, err)
+
+	t.Log("Every clique label must pass the label-value validation Grove's PodCliqueSet webhook applies")
+	cliques := make(map[string]*grovev1alpha1.PodCliqueTemplateSpec)
+	for _, clique := range pcs.Spec.Template.Cliques {
+		cliques[clique.Name] = clique
+		for key, value := range clique.Labels {
+			assert.Empty(t, validation.IsValidLabelValue(value), "clique %s label %s=%q", clique.Name, key, value)
+		}
+	}
+	require.Contains(t, cliques, "frontend")
+	require.Contains(t, cliques, "verylongprefillworkercomponentname")
+	assert.Equal(t, "repro-grove-selector-overflow-longname-1-veryl-2d8277441f2b5510", cliques["verylongprefillworkercomponentname"].Labels[commonconsts.KubeLabelDynamoSelector])
+	assert.Equal(t, "repro-grove-selector-overflow-longname-1-frontend", cliques["frontend"].Labels[commonconsts.KubeLabelDynamoSelector])
+}
+
 func TestGenerateGrovePodCliqueSet_ProjectsClusterTopologyDomainsToWorkerCliques(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
