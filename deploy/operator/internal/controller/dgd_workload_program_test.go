@@ -22,6 +22,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
@@ -35,6 +36,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	resourcev1 "k8s.io/api/resource/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -713,7 +715,8 @@ func TestComponentProgram_ReconcileWorkerRollout(t *testing.T) {
 		program := reconciler.newComponentProgram()
 		status := dgd.DeepCopy().Status
 
-		require.NoError(t, program.reconcileWorkerRollout(context.Background(), dgd, &status))
+		_, rolloutErr := program.reconcileWorkerRollout(context.Background(), dgd, &status)
+		require.NoError(t, rolloutErr)
 
 		require.NotNil(t, status.RollingUpdate)
 		assert.Equal(t, nvidiacomv1beta1.RollingUpdatePhasePending, status.RollingUpdate.Phase)
@@ -738,7 +741,8 @@ func TestComponentProgram_ReconcileWorkerRollout(t *testing.T) {
 		program := reconciler.newComponentProgram()
 		status := dgd.DeepCopy().Status
 
-		require.NoError(t, program.reconcileWorkerRollout(context.Background(), dgd, &status))
+		_, rolloutErr := program.reconcileWorkerRollout(context.Background(), dgd, &status)
+		require.NoError(t, rolloutErr)
 
 		assert.Nil(t, status.RollingUpdate)
 		desired, err := desiredWorkerHashes(dgd)
@@ -782,13 +786,15 @@ func TestComponentProgram_ReconcileWorkerRollout(t *testing.T) {
 		status := dgd.DeepCopy().Status
 
 		t.Log("An observed replacement without readiness must not advance the current hash")
-		require.NoError(t, program.reconcileWorkerRollout(context.Background(), dgd, &status))
+		_, rolloutErr := program.reconcileWorkerRollout(context.Background(), dgd, &status)
+		require.NoError(t, rolloutErr)
 		assert.Equal(t, "old-worker-hash", dgd.Annotations[commonconsts.AnnotationCurrentWorkerHashV2])
 
 		t.Log("Reach the DGD's default desired count of one before advancing the hash")
 		targetDCD.Status.Component = &nvidiacomv1beta1.ComponentReplicaStatus{ReadyReplicas: new(int32(1))}
 		require.NoError(t, reconciler.Update(context.Background(), targetDCD))
-		require.NoError(t, program.reconcileWorkerRollout(context.Background(), dgd, &status))
+		_, rolloutErr = program.reconcileWorkerRollout(context.Background(), dgd, &status)
+		require.NoError(t, rolloutErr)
 
 		assert.Nil(t, status.RollingUpdate)
 		assert.Equal(t, desired.v2, dgd.Annotations[commonconsts.AnnotationCurrentWorkerHashV2])
@@ -812,7 +818,8 @@ func TestComponentProgram_ReconcileWorkerRollout(t *testing.T) {
 		status := dgd.DeepCopy().Status
 
 		t.Log("Reconcile: migration must write v2 annotation from spec without starting a rollout")
-		require.NoError(t, program.reconcileWorkerRollout(context.Background(), dgd, &status))
+		_, rolloutErr := program.reconcileWorkerRollout(context.Background(), dgd, &status)
+		require.NoError(t, rolloutErr)
 
 		assert.Equal(t, desired.v2, dgd.Annotations[commonconsts.AnnotationCurrentWorkerHashV2],
 			"v2 annotation must be populated from the current spec")
@@ -823,10 +830,402 @@ func TestComponentProgram_ReconcileWorkerRollout(t *testing.T) {
 	})
 }
 
+func TestDGDReconcileRollingUpdateDeadlineThenRevert(t *testing.T) {
+	ctx := t.Context()
+	const deadlineSeconds = 120
+	const workerVersionEnv = "WORKER_VERSION"
+
+	t.Log("Deploy generation A and observe all four replicas serving")
+	dgd := createTestDGD("deadline-graph", map[string]*nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec{
+		"worker": {
+			ComponentType: commonconsts.ComponentTypeWorker,
+			Replicas:      new(int32(4)),
+			Envs:          []corev1.EnvVar{{Name: workerVersionEnv, Value: "A"}},
+		},
+	})
+	dgd.UID = types.UID("deadline-graph")
+	dgd.Annotations = map[string]string{commonconsts.KubeAnnotationRollingUpdateProgressDeadlineSeconds: "120"}
+	workerA := dgd.Spec.DeepCopy()
+	oldHash, err := dynamo.ComputeDGDWorkersSpecHash(dgd)
+	require.NoError(t, err)
+	reconciler := createTestDGDReconcilerWithStatus(dgd, func(builder *fake.ClientBuilder) {
+		builder.WithStatusSubresource(&nvidiacomv1beta1.DynamoComponentDeployment{})
+	})
+	reconciler.Config.Namespace.Restricted = dgd.Namespace
+	request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(dgd)}
+	_, err = reconciler.Reconcile(ctx, request)
+	require.NoError(t, err)
+	oldKey := client.ObjectKey{Namespace: dgd.Namespace, Name: dynamo.GetDCDResourceName(dgd, "worker", oldHash)}
+	oldWorker := &nvidiacomv1beta1.DynamoComponentDeployment{}
+	require.NoError(t, reconciler.Get(ctx, oldKey, oldWorker))
+	// Model the API server's initial generation, which the fake client leaves at zero.
+	oldWorker.Generation = 1
+	require.NoError(t, reconciler.Update(ctx, oldWorker))
+	oldWorker = observeDeadlineWorkerReplicas(t, reconciler.Client, oldKey, 4)
+	require.Equal(t, int32(4), *oldWorker.Spec.Replicas)
+
+	t.Log("Roll out B and verify the outer controller schedules the opt-in deadline")
+	require.NoError(t, reconciler.Get(ctx, request.NamespacedName, dgd))
+	dgd.Spec.Components[0].PodTemplate.Spec.Containers[0].Env = []corev1.EnvVar{{Name: workerVersionEnv, Value: "B"}}
+	require.NoError(t, reconciler.Update(ctx, dgd))
+	targetHash, err := dynamo.ComputeDGDWorkersSpecHash(dgd)
+	require.NoError(t, err)
+	require.NotEqual(t, oldHash, targetHash)
+	targetKey := client.ObjectKey{Namespace: dgd.Namespace, Name: dynamo.GetDCDResourceName(dgd, "worker", targetHash)}
+	result, err := reconciler.Reconcile(ctx, request)
+	require.NoError(t, err)
+	assert.Equal(t, deadlineSeconds*time.Second, result.RequeueAfter)
+	_, err = reconciler.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.NoError(t, reconciler.Get(ctx, request.NamespacedName, dgd))
+	require.Equal(t, nvidiacomv1beta1.RollingUpdatePhaseInProgress, dgd.Status.RollingUpdate.Phase)
+	assert.Equal(t, oldHash, currentWorkerHashV2(dgd))
+
+	t.Log("Seed a partially scaled B with surge headroom, then age the persisted start time")
+	// The fake client does not advance generation after the rollout scales down A.
+	require.NoError(t, reconciler.Get(ctx, oldKey, oldWorker))
+	oldWorker.Generation++
+	require.NoError(t, reconciler.Update(ctx, oldWorker))
+	oldWorker = observeDeadlineWorkerReplicas(t, reconciler.Client, oldKey, 3)
+	targetWorker := &nvidiacomv1beta1.DynamoComponentDeployment{}
+	require.NoError(t, reconciler.Get(ctx, targetKey, targetWorker))
+	targetWorker.Spec.Replicas = new(int32(1))
+	require.NoError(t, reconciler.Update(ctx, targetWorker))
+	targetWorker = observeDeadlineWorkerReplicas(t, reconciler.Client, targetKey, 1)
+	require.Equal(t, int32(3), *oldWorker.Spec.Replicas)
+	require.Equal(t, int32(1), *targetWorker.Spec.Replicas)
+	failedStart := metav1.NewTime(time.Now().Add(-2 * deadlineSeconds * time.Second).Truncate(time.Second))
+	dgd.Status.RollingUpdate.StartTime = &failedStart
+	setRollingUpdateTargetTracking(dgd, &dgd.Status, targetHash, failedStart.Time, failedStart.Time, deadlineSeconds*time.Second)
+	require.NoError(t, reconciler.Status().Update(ctx, dgd))
+	queue := reconciler.Recorder.(*events.FakeRecorder).Events
+	for len(queue) > 0 {
+		<-queue
+	}
+
+	t.Log("Check that the deadline freezes both DCDs immediately and emits only one persisted warning")
+	for attempt, pass := range []string{"timeout transition", "subsequent failed reconcile"} {
+		t.Logf("Reconcile the %s", pass)
+		result, err = reconciler.Reconcile(ctx, request)
+		require.NoError(t, err)
+		assert.Zero(t, result.RequeueAfter)
+		require.NoError(t, reconciler.Get(ctx, request.NamespacedName, dgd))
+		assert.Equal(t, oldHash, currentWorkerHashV2(dgd))
+		assert.Equal(t, nvidiacomv1beta1.RollingUpdatePhaseFailed, dgd.Status.RollingUpdate.Phase)
+		require.NotNil(t, dgd.Status.RollingUpdate.EndTime)
+		assert.Equal(t, nvidiacomv1beta1.DGDStateFailed, dgd.Status.State)
+		ready := meta.FindStatusCondition(dgd.Status.Conditions, "Ready")
+		require.NotNil(t, ready)
+		assert.Equal(t, metav1.ConditionFalse, ready.Status)
+		assert.Equal(t, string(reasonRollingUpdateDeadlineExceeded), ready.Reason)
+		assert.Equal(t, "Rolling update exceeded its progress deadline", ready.Message)
+		require.NoError(t, reconciler.Get(ctx, oldKey, oldWorker))
+		require.NoError(t, reconciler.Get(ctx, targetKey, targetWorker))
+		assert.Equal(t, int32(3), *oldWorker.Spec.Replicas)
+		assert.Equal(t, int32(1), *targetWorker.Spec.Replicas)
+
+		t.Log("Count only deadline warnings, excluding ordinary resource events")
+		var warnings []string
+		for len(queue) > 0 {
+			if event := <-queue; strings.Contains(event, " RollingUpdateFailed ") {
+				warnings = append(warnings, event)
+			}
+		}
+		if attempt == 0 {
+			require.Len(t, warnings, 1)
+			assert.Contains(t, warnings[0], "Warning RollingUpdateFailed")
+			assert.Contains(t, warnings[0], targetHash)
+			assert.Contains(t, warnings[0], (deadlineSeconds * time.Second).String())
+		} else {
+			assert.Empty(t, warnings)
+		}
+	}
+
+	t.Log("Revert the worker spec to A and restore the active generation while draining B")
+	dgd.Spec = *workerA
+	require.NoError(t, reconciler.Update(ctx, dgd))
+	result, err = reconciler.Reconcile(ctx, request)
+	require.NoError(t, err)
+	assert.Equal(t, deadlineSeconds*time.Second, result.RequeueAfter)
+	require.NoError(t, reconciler.Get(ctx, request.NamespacedName, dgd))
+	assert.Equal(t, nvidiacomv1beta1.RollingUpdatePhaseInProgress, dgd.Status.RollingUpdate.Phase)
+	assert.Nil(t, dgd.Status.RollingUpdate.EndTime)
+	assert.True(t, dgd.Status.RollingUpdate.StartTime.After(failedStart.Time))
+	oldWorker = observeDeadlineWorkerReplicas(t, reconciler.Client, oldKey, 4)
+	targetWorker = observeDeadlineWorkerReplicas(t, reconciler.Client, targetKey, 0)
+	assert.Equal(t, int32(4), *oldWorker.Spec.Replicas)
+	assert.Zero(t, *targetWorker.Spec.Replicas)
+
+	t.Log("Delete drained B, observe its removal, and complete the revert on A")
+	for range 2 {
+		_, err = reconciler.Reconcile(ctx, request)
+		require.NoError(t, err)
+	}
+	require.NoError(t, reconciler.Get(ctx, request.NamespacedName, dgd))
+	assert.Equal(t, nvidiacomv1beta1.RollingUpdatePhaseCompleted, dgd.Status.RollingUpdate.Phase)
+	assert.Equal(t, oldHash, currentWorkerHashV2(dgd))
+	require.NoError(t, reconciler.Get(ctx, oldKey, oldWorker))
+	assert.Equal(t, int32(4), *oldWorker.Spec.Replicas)
+	assert.True(t, apierrors.IsNotFound(reconciler.Get(ctx, targetKey, targetWorker)))
+	assert.True(t, meta.IsStatusConditionTrue(dgd.Status.Conditions, "Ready"))
+}
+
+func TestFailedRolloutFreezesNewWorkerComponent(t *testing.T) {
+	t.Log("Roll out an added worker alongside an existing worker generation")
+	ctx := t.Context()
+	start := time.Unix(1000, 0)
+	now := start
+	dgd := createTestDGD("graph", map[string]*nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec{
+		"worker":     {ComponentType: commonconsts.ComponentTypeWorker, Replicas: new(int32(1))},
+		"new-worker": {ComponentType: commonconsts.ComponentTypeWorker, Replicas: new(int32(1))},
+	})
+	dgd.Annotations = map[string]string{
+		commonconsts.AnnotationCurrentWorkerHashV2:                      testOldWorkerHash,
+		commonconsts.KubeAnnotationRollingUpdateProgressDeadlineSeconds: "1",
+	}
+	oldWorker := deadlineTestWorkerDCD(t, dgd, testOldWorkerHash, 1)
+	rollout := createTestReconcilerWithStatus(dgd, withObjects(oldWorker))
+	rollout.now = func() time.Time { return now }
+	workloads := newTestComponentWorkloadsReconciler(rollout)
+	for range 2 {
+		_, err := rollout.reconcileRollingUpdate(ctx, dgd, &dgd.Status)
+		require.NoError(t, err)
+		_, err = workloads.Reconcile(ctx, dgd, dgd.Status.RollingUpdate.Phase, nil, nil)
+		require.NoError(t, err)
+	}
+	require.Equal(t, nvidiacomv1beta1.RollingUpdatePhaseInProgress, dgd.Status.RollingUpdate.Phase)
+	targetHash := betaDGDWorkersSpecHash(t, dgd)
+	key := client.ObjectKey{Namespace: dgd.Namespace, Name: dynamo.GetDCDResourceName(dgd, "new-worker", targetHash)}
+	newWorker := &nvidiacomv1beta1.DynamoComponentDeployment{}
+	require.NoError(t, rollout.Get(ctx, key, newWorker))
+	require.Equal(t, new(int32(1)), newWorker.Spec.Replicas)
+
+	t.Log("Let the rollout time out before the replacement workers are ready")
+	now = start.Add(time.Second)
+	_, err := rollout.reconcileRollingUpdate(ctx, dgd, &dgd.Status)
+	require.NoError(t, err)
+	require.Equal(t, nvidiacomv1beta1.RollingUpdatePhaseFailed, dgd.Status.RollingUpdate.Phase)
+
+	t.Log("Raise only the added worker's desired replicas and keep its rendered DCD at one")
+	for idx := range dgd.Spec.Components {
+		if dgd.Spec.Components[idx].ComponentName == "new-worker" {
+			dgd.Spec.Components[idx].Replicas = new(int32(3))
+		}
+	}
+	require.Equal(t, targetHash, betaDGDWorkersSpecHash(t, dgd))
+	_, err = rollout.reconcileRollingUpdate(ctx, dgd, &dgd.Status)
+	require.NoError(t, err)
+	require.Equal(t, nvidiacomv1beta1.RollingUpdatePhaseFailed, dgd.Status.RollingUpdate.Phase)
+	_, err = workloads.Reconcile(ctx, dgd, dgd.Status.RollingUpdate.Phase, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, rollout.Get(ctx, key, newWorker))
+	assert.Equal(t, new(int32(1)), newWorker.Spec.Replicas)
+}
+
+func TestFailedRolloutWorkloadsDoNotPatchOldDCDs(t *testing.T) {
+	t.Log("Seed a failed candidate and an old worker whose replica count changes after the first list")
+	dgd := createTestDGD("graph", map[string]*nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec{
+		"worker": {ComponentType: commonconsts.ComponentTypeWorker, Replicas: new(int32(3))},
+	})
+	dgd.Annotations = map[string]string{commonconsts.AnnotationCurrentWorkerHashV2: testOldWorkerHash}
+	old := deadlineTestWorkerDCD(t, dgd, testOldWorkerHash, 2)
+	old.Status.Component = &nvidiacomv1beta1.ComponentReplicaStatus{Replicas: 1, ReadyReplicas: new(int32(1))}
+	target := deadlineTestWorkerDCD(t, dgd, betaDGDWorkersSpecHash(t, dgd), 1)
+	oldKey := client.ObjectKeyFromObject(old)
+	patchedOld := false
+	advanced := false
+	rollout := createTestReconcilerWithStatus(dgd, withObjects(old, target), withInterceptor(interceptor.Funcs{
+		List: func(ctx context.Context, kubeClient client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			// Let the first DCD list see the old count before subsequent reads see the new one.
+			if err := kubeClient.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			if _, isDCDList := list.(*nvidiacomv1beta1.DynamoComponentDeploymentList); !isDCDList || advanced {
+				return nil
+			}
+			advanced = true
+			if err := kubeClient.Get(ctx, oldKey, old); err != nil {
+				return err
+			}
+			old.Spec.Replicas = new(int32(1))
+			return kubeClient.Update(ctx, old)
+		},
+		Patch: func(ctx context.Context, kubeClient client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			// Observe writes to A without interfering with synchronization of B.
+			if _, isDCD := obj.(*nvidiacomv1beta1.DynamoComponentDeployment); isDCD && client.ObjectKeyFromObject(obj) == oldKey {
+				patchedOld = true
+			}
+			return kubeClient.Patch(ctx, obj, patch, opts...)
+		},
+	}))
+
+	t.Log("Render the failed pass without scaling A back up and still report A's ready replica")
+	result, err := newTestComponentWorkloadsReconciler(rollout).Reconcile(t.Context(), dgd, nvidiacomv1beta1.RollingUpdatePhaseFailed, nil, nil)
+	require.NoError(t, err)
+	require.True(t, advanced)
+	assert.False(t, patchedOld)
+	require.NoError(t, rollout.Get(t.Context(), oldKey, old))
+	assert.Equal(t, int32(1), *old.Spec.Replicas)
+	assert.Equal(t, new(int32(1)), result.ComponentStatus["worker"].ReadyReplicas)
+	require.NoError(t, rollout.Get(t.Context(), client.ObjectKeyFromObject(target), target))
+	assert.Equal(t, int32(1), *target.Spec.Replicas)
+}
+
+func TestFailedRolloutWorkloadsPreserveReplacementScale(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		scaleOnWrite bool
+	}{
+		{name: "scale after rollout context read"},
+		{name: "scale after sync observation", scaleOnWrite: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("Seed both worker generations and normalize the replacement spec before injecting a race")
+			dgd := createTestDGD("graph", map[string]*nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec{
+				"worker": {ComponentType: commonconsts.ComponentTypeWorker, Replicas: new(int32(3))},
+			})
+			dgd.Annotations = map[string]string{commonconsts.AnnotationCurrentWorkerHashV2: testOldWorkerHash}
+			old := deadlineTestWorkerDCD(t, dgd, testOldWorkerHash, 2)
+			targetHash := betaDGDWorkersSpecHash(t, dgd)
+			target := deadlineTestWorkerDCD(t, dgd, targetHash, 1)
+			targetKey := client.ObjectKeyFromObject(target)
+			injectScale := false
+			scaleReplacement := func(ctx context.Context, kubeClient client.Client) error {
+				injectScale = false
+				latest := &nvidiacomv1beta1.DynamoComponentDeployment{}
+				if err := kubeClient.Get(ctx, targetKey, latest); err != nil {
+					return err
+				}
+				latest.Spec.Replicas = new(int32(2))
+				return kubeClient.Update(ctx, latest)
+			}
+			rollout := createTestReconcilerWithStatus(dgd, withObjects(old, target), withInterceptor(interceptor.Funcs{
+				Get: func(ctx context.Context, kubeClient client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if err := kubeClient.Get(ctx, key, obj, opts...); err != nil {
+						return err
+					}
+					if _, isDCD := obj.(*nvidiacomv1beta1.DynamoComponentDeployment); isDCD && key == targetKey && injectScale && !test.scaleOnWrite {
+						return scaleReplacement(ctx, kubeClient)
+					}
+					return nil
+				},
+				Update: func(ctx context.Context, kubeClient client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if _, isDCD := obj.(*nvidiacomv1beta1.DynamoComponentDeployment); isDCD && client.ObjectKeyFromObject(obj) == targetKey && injectScale && test.scaleOnWrite {
+						if err := scaleReplacement(ctx, kubeClient); err != nil {
+							return err
+						}
+					}
+					return kubeClient.Update(ctx, obj, opts...)
+				},
+			}))
+			workloads := newTestComponentWorkloadsReconciler(rollout)
+			const failed = nvidiacomv1beta1.RollingUpdatePhaseFailed
+			_, err := workloads.Reconcile(t.Context(), dgd, failed, nil, nil)
+			require.NoError(t, err)
+			require.NoError(t, rollout.Get(t.Context(), targetKey, target))
+			require.Equal(t, new(int32(1)), target.Spec.Replicas)
+			require.Nil(t, target.Spec.ScalingAdapter)
+
+			t.Log("Change autoscaling ownership without changing the worker generation")
+			dgd.Spec.Components[0].ScalingAdapter = &nvidiacomv1beta1.ScalingAdapter{}
+			require.Equal(t, targetHash, betaDGDWorkersSpecHash(t, dgd))
+			injectScale = true
+			_, err = workloads.Reconcile(t.Context(), dgd, failed, nil, nil)
+			require.False(t, injectScale, "expected the concurrent scale-up to run")
+			if test.scaleOnWrite {
+				t.Log("Reject the stale update and leave the committed scale-up untouched")
+				require.True(t, apierrors.IsConflict(err), "expected an update conflict, got %v", err)
+				require.NoError(t, rollout.Get(t.Context(), targetKey, target))
+				require.Equal(t, new(int32(2)), target.Spec.Replicas)
+				require.Nil(t, target.Spec.ScalingAdapter)
+
+				t.Log("Retry from a fresh observation")
+				_, err = workloads.Reconcile(t.Context(), dgd, failed, nil, nil)
+			}
+			require.NoError(t, err)
+
+			t.Log("Verify the replacement receives the unrelated spec change but keeps the new scale")
+			require.NoError(t, rollout.Get(t.Context(), targetKey, target))
+			assert.Equal(t, new(int32(2)), target.Spec.Replicas)
+			assert.NotNil(t, target.Spec.ScalingAdapter)
+		})
+	}
+}
+
+func TestFailedRolloutKeepsReadyReasonOnSharedResourcesError(t *testing.T) {
+	t.Log("Compare later shared-resource errors before and at the rollout deadline")
+	for _, test := range []struct {
+		name    string
+		elapsed time.Duration
+		phase   nvidiacomv1beta1.RollingUpdatePhase
+	}{
+		{name: "before expiry", elapsed: 29 * time.Second, phase: nvidiacomv1beta1.RollingUpdatePhaseInProgress},
+		{name: "at expiry", elapsed: 30 * time.Second, phase: nvidiacomv1beta1.RollingUpdatePhaseFailed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("Configure a timed attempt and a shared RBAC step that will fail after rollout reconciliation")
+			start := time.Unix(1000, 0)
+			dgd := createTestDGD("graph", map[string]*nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec{
+				"worker": {ComponentType: commonconsts.ComponentTypeWorker},
+			})
+			dgd.Annotations = map[string]string{
+				commonconsts.AnnotationCurrentWorkerHashV2:                      testOldWorkerHash,
+				commonconsts.KubeAnnotationRollingUpdateProgressDeadlineSeconds: "30",
+			}
+			dgd.Status.RollingUpdate = &nvidiacomv1beta1.RollingUpdateStatus{
+				Phase: nvidiacomv1beta1.RollingUpdatePhaseInProgress, StartTime: &metav1.Time{Time: start},
+			}
+			program := createTestDGDReconcilerWithStatus(dgd).newComponentProgram()
+			program.rollout.now = func() time.Time { return start.Add(test.elapsed) }
+
+			t.Log("Return the shared-resource error and prefer the deadline reason only on rollout failure")
+			result, err := program.Reconcile(t.Context(), workloadProgramRequest{DGD: dgd})
+			require.ErrorContains(t, err, "planner ClusterRole name is required")
+			require.NotNil(t, result.Status.RollingUpdate)
+			assert.Equal(t, test.phase, result.Status.RollingUpdate.Phase)
+			ready := meta.FindStatusCondition(result.Status.Conditions, "Ready")
+			require.NotNil(t, ready)
+			assert.Equal(t, metav1.ConditionFalse, ready.Status)
+			if test.phase == nvidiacomv1beta1.RollingUpdatePhaseFailed {
+				assert.Equal(t, string(reasonRollingUpdateDeadlineExceeded), ready.Reason)
+			} else {
+				assert.Equal(t, string(reasonFailedToReconcileResources), ready.Reason)
+			}
+			assert.Equal(t, err.Error(), ready.Message)
+		})
+	}
+}
+
+// observeDeadlineWorkerReplicas records observed replica counts as the DCD controller would.
+// Both t and kubeClient must be non-nil.
+func observeDeadlineWorkerReplicas(t *testing.T, kubeClient client.Client, key client.ObjectKey, replicas int32) *nvidiacomv1beta1.DynamoComponentDeployment {
+	t.Helper()
+
+	dcd := &nvidiacomv1beta1.DynamoComponentDeployment{}
+	require.NoError(t, kubeClient.Get(t.Context(), key, dcd))
+	dcd.Status.ObservedGeneration = dcd.Generation
+	dcd.Status.Component = &nvidiacomv1beta1.ComponentReplicaStatus{
+		Replicas:          replicas,
+		ReadyReplicas:     &replicas,
+		AvailableReplicas: &replicas,
+	}
+	meta.SetStatusCondition(&dcd.Status.Conditions, metav1.Condition{
+		Type:               nvidiacomv1beta1.DynamoComponentDeploymentConditionTypeAvailable,
+		Status:             metav1.ConditionTrue,
+		ObservedGeneration: dcd.Generation,
+		Reason:             "ReplicasAvailable",
+	})
+	require.NoError(t, kubeClient.Status().Update(t.Context(), dcd))
+	return dcd
+}
+
 func TestComponentWorkloadsReconciler_PreserveExistingDCDState(t *testing.T) {
 	tests := []struct {
 		name             string
 		dcdName          string
+		componentType    nvidiacomv1beta1.ComponentType
+		rolloutPhase     nvidiacomv1beta1.RollingUpdatePhase
+		exists           bool
 		existingReplicas *int32
 		checkpointInfo   *checkpoint.CheckpointInfo
 		wantFramework    string
@@ -835,6 +1234,9 @@ func TestComponentWorkloadsReconciler_PreserveExistingDCDState(t *testing.T) {
 		{
 			name:             "existing DCD preserves its immutable stored backend",
 			dcdName:          "vllm-disagg-planner-frontend",
+			componentType:    nvidiacomv1beta1.ComponentTypeFrontend,
+			rolloutPhase:     nvidiacomv1beta1.RollingUpdatePhaseFailed,
+			exists:           true,
 			existingReplicas: new(int32(2)),
 			wantFramework:    "",
 			wantReplicas:     new(int32(5)),
@@ -842,6 +1244,8 @@ func TestComponentWorkloadsReconciler_PreserveExistingDCDState(t *testing.T) {
 		{
 			name:             "existing DCD follows automatic wait policy while native capture is pending",
 			dcdName:          "vllm-disagg-planner-decode-2dad72b9",
+			componentType:    nvidiacomv1beta1.ComponentTypeWorker,
+			exists:           true,
 			existingReplicas: new(int32(2)),
 			checkpointInfo: &checkpoint.CheckpointInfo{
 				Enabled:          true,
@@ -855,6 +1259,8 @@ func TestComponentWorkloadsReconciler_PreserveExistingDCDState(t *testing.T) {
 		{
 			name:             "explicit pending snapshot applies wait policy to an existing DCD",
 			dcdName:          "vllm-disagg-planner-decode-explicit",
+			componentType:    nvidiacomv1beta1.ComponentTypeWorker,
+			exists:           true,
 			existingReplicas: new(int32(2)),
 			checkpointInfo: &checkpoint.CheckpointInfo{
 				Enabled:       true,
@@ -875,48 +1281,69 @@ func TestComponentWorkloadsReconciler_PreserveExistingDCDState(t *testing.T) {
 			wantFramework: "vllm",
 			wantReplicas:  new(int32(0)),
 		},
+		{
+			name:             "failed worker keeps observed replicas despite checkpoint gating",
+			dcdName:          "failed-worker",
+			componentType:    nvidiacomv1beta1.ComponentTypeWorker,
+			rolloutPhase:     nvidiacomv1beta1.RollingUpdatePhaseFailed,
+			exists:           true,
+			existingReplicas: new(int32(2)),
+			checkpointInfo: &checkpoint.CheckpointInfo{
+				Enabled:       true,
+				Exists:        true,
+				StartupPolicy: nvidiacomv1alpha1.CheckpointStartupPolicyWaitForCheckpoint,
+			},
+			wantReplicas: new(int32(2)),
+		},
+		{
+			name:          "failed worker keeps unset observed replicas",
+			dcdName:       "failed-worker",
+			componentType: nvidiacomv1beta1.ComponentTypeWorker,
+			rolloutPhase:  nvidiacomv1beta1.RollingUpdatePhaseFailed,
+			exists:        true,
+		},
+		{
+			name:          "missing failed worker starts at zero",
+			dcdName:       "failed-worker",
+			componentType: nvidiacomv1beta1.ComponentTypeWorker,
+			rolloutPhase:  nvidiacomv1beta1.RollingUpdatePhaseFailed,
+			wantFramework: "vllm",
+			wantReplicas:  new(int32(0)),
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Log("Build the desired DCD and any existing immutable API state")
-			objects := []client.Object{}
-			if tt.existingReplicas != nil {
-				objects = append(objects, &nvidiacomv1beta1.DynamoComponentDeployment{
+			var observed *nvidiacomv1beta1.DynamoComponentDeployment
+			if tt.exists {
+				observed = &nvidiacomv1beta1.DynamoComponentDeployment{
 					Name: tt.dcdName, Namespace: "jsm",
 					Spec: nvidiacomv1beta1.DynamoComponentDeploymentSpec{
 						DynamoComponentDeploymentSharedSpec: nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
-							ComponentName: "Frontend",
-							ComponentType: nvidiacomv1beta1.ComponentTypeFrontend,
-							Replicas:      new(*tt.existingReplicas),
+							ComponentType: tt.componentType,
+							Replicas:      tt.existingReplicas,
 						},
 					},
-				})
+				}
 			}
-			workloads := &componentWorkloadsReconciler{
-				syncer: newDGDResourceSyncer(
-					fake.NewClientBuilder().
-						WithScheme(newDynamoGraphDeploymentControllerTestScheme(t)).
-						WithObjects(objects...).
-						Build(),
-					nil,
-				),
-			}
+			workloads := &componentWorkloadsReconciler{}
 			desired := &nvidiacomv1beta1.DynamoComponentDeployment{
 				Name: tt.dcdName, Namespace: "jsm",
 				Spec: nvidiacomv1beta1.DynamoComponentDeploymentSpec{
 					BackendFramework: "vllm",
 					DynamoComponentDeploymentSharedSpec: nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
-						Replicas: new(int32(5)),
+						ComponentType: tt.componentType,
+						Replicas:      new(int32(5)),
 					},
 				},
 			}
 
-			t.Log("Apply checkpoint gating, then preserve immutable state from an existing DCD")
+			t.Log("Apply checkpoint gating, then carry forward the observed state")
 			require.NoError(t, workloads.applyCheckpointStartupPolicy(desired, tt.checkpointInfo))
-			require.NoError(t, workloads.preserveExistingDCDState(context.Background(), desired))
+			preserveExistingDCDState(desired, observed, tt.rolloutPhase)
 
-			t.Log("Verify stored immutable state is preserved without overriding checkpoint policy")
+			t.Log("Verify checkpoint gating only yields to observed replica counts for failed workers")
 			assert.Equal(t, tt.wantFramework, desired.Spec.BackendFramework)
 			assert.Equal(t, tt.wantReplicas, desired.Spec.Replicas)
 		})
@@ -1154,11 +1581,12 @@ func TestComponentWorkloadsReconciler_FirstGenMultinodeStampsWorkerHash(t *testi
 	t.Log("Do not initialize the current hash before any worker DCD is observed")
 	program := &componentProgram{rollout: rollout}
 	status := dgd.DeepCopy().Status
-	require.NoError(t, program.reconcileWorkerRollout(context.Background(), dgd, &status))
+	_, rolloutErr := program.reconcileWorkerRollout(context.Background(), dgd, &status)
+	require.NoError(t, rolloutErr)
 	assert.Empty(t, dgd.Annotations[commonconsts.AnnotationCurrentWorkerHashV2])
 
 	t.Log("Reconcile: every generated worker DCD must carry the computed hash in its label and name")
-	_, err := workloads.Reconcile(context.Background(), dgd, nil, nil)
+	_, err := workloads.Reconcile(context.Background(), dgd, rollingUpdatePhase(dgd.Status.RollingUpdate), nil, nil)
 	require.NoError(t, err)
 
 	dcdList := &nvidiacomv1beta1.DynamoComponentDeploymentList{}
@@ -1181,7 +1609,8 @@ func TestComponentWorkloadsReconciler_FirstGenMultinodeStampsWorkerHash(t *testi
 	}
 
 	t.Log("Initialize the first generation once both DCDs are visible, without requiring readiness")
-	require.NoError(t, program.reconcileWorkerRollout(context.Background(), dgd, &status))
+	_, rolloutErr = program.reconcileWorkerRollout(context.Background(), dgd, &status)
+	require.NoError(t, rolloutErr)
 	assert.Equal(t, expectedHash, dgd.Annotations[commonconsts.AnnotationCurrentWorkerHashV2])
 	assert.Nil(t, status.RollingUpdate)
 }
@@ -1243,7 +1672,7 @@ func TestComponentWorkloadsReconciler_RemovedWorkerComponentDrainedToZero(t *tes
 	workloads := newComponentWorkloadsReconciler(r.Client, r.Recorder, rollout)
 
 	t.Log("Reconcile: the removed decode component must be targeted at zero replicas")
-	_, err := workloads.Reconcile(context.Background(), reducedDGD, nil, nil)
+	_, err := workloads.Reconcile(context.Background(), reducedDGD, rollingUpdatePhase(reducedDGD.Status.RollingUpdate), nil, nil)
 	require.NoError(t, err)
 
 	t.Log("Verify the decode old DCD has been patched to zero replicas so the rollout can drain and complete")

@@ -58,6 +58,9 @@ const (
 	// Accepted values are defined by dynamo.ParseGroveUpdateStrategy.
 	KubeAnnotationGroveUpdateStrategy = "nvidia.com/grove-update-strategy"
 
+	// KubeAnnotationRollingUpdateProgressDeadlineSeconds opts a DGD into a deadline for managed worker rollouts.
+	KubeAnnotationRollingUpdateProgressDeadlineSeconds = "nvidia.com/deployment-rolling-update-progress-deadline-seconds"
+
 	// KubeAnnotationGroveRecreateGroupOnPodRestart opts a DGD into recreating a multi-node
 	// Grove replica when any of its containers restarts.
 	KubeAnnotationGroveRecreateGroupOnPodRestart = "nvidia.com/grove-recreate-group-on-pod-restart"

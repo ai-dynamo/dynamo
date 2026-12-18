@@ -20,8 +20,10 @@ package controller
 import (
 	"context"
 	"fmt"
+	"time"
 
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -104,11 +106,17 @@ func (p *componentProgram) Reconcile(
 		"lwsEnabled", p.lwsEnabled,
 	)
 
+	// Wake up for a quiet rollout's deadline without replacing an earlier requeue.
 	previousRolloutPhase := rollingUpdatePhase(programResult.Status.RollingUpdate)
-	if err := p.reconcileWorkerRollout(ctx, req.DGD, &programResult.Status); err != nil {
+	requeueAfter, err := p.reconcileWorkerRollout(ctx, req.DGD, &programResult.Status)
+	if err != nil {
 		return programResult, err
 	}
+	if requeueAfter > 0 && (programResult.RequeueAfter == 0 || requeueAfter < programResult.RequeueAfter) {
+		programResult.RequeueAfter = requeueAfter
+	}
 	p.recordRollingUpdateTransition(req.DGD, previousRolloutPhase, &programResult)
+
 	checkpoints, err := p.sharedResources.Reconcile(ctx, req.DGD)
 	if checkpoints.Statuses != nil {
 		programResult.Status.Checkpoints = checkpoints.Statuses
@@ -140,6 +148,7 @@ func (p *componentProgram) Reconcile(
 	result, err := p.workloads.Reconcile(
 		ctx,
 		req.DGD,
+		rollingUpdatePhase(programResult.Status.RollingUpdate),
 		restart.State,
 		checkpoints.Infos,
 	)
@@ -162,19 +171,21 @@ func (p *componentProgram) Reconcile(
 	return programResult, nil
 }
 
+// reconcileWorkerRollout selects the provider-specific rollout. dgd and status must be non-nil.
 func (p *componentProgram) reconcileWorkerRollout(
 	ctx context.Context,
 	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
 	status *nvidiacomv1beta1.DynamoGraphDeploymentStatus,
-) error {
+) (time.Duration, error) {
 	if err := p.rollout.migrateCurrentWorkerHashIfNeeded(ctx, dgd); err != nil {
 		log.FromContext(ctx).Error(err, "Failed to migrate worker hash")
-		return failWorkloadProgram(reasonFailedToMigrateWorkerHash, err)
+		return 0, failWorkloadProgram(reasonFailedToMigrateWorkerHash, err)
 	}
+
 	if supportsManagedRollingUpdate(dgd) {
 		return p.reconcileManagedWorkerRollout(ctx, dgd, status)
 	}
-	return p.reconcileMultinodeWorkerRollout(ctx, dgd)
+	return 0, p.reconcileMultinodeWorkerRollout(ctx, dgd)
 }
 
 // reconcileMultinodeWorkerRollout retires drained old DCDs once replacements are ready,
@@ -252,35 +263,40 @@ func supportsManagedRollingUpdate(
 	return !dgd.HasAnyMultinodeComponent()
 }
 
+// reconcileManagedWorkerRollout advances ongoing attempts and detects new targets. dgd and status must be non-nil.
 func (p *componentProgram) reconcileManagedWorkerRollout(
 	ctx context.Context,
 	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
 	status *nvidiacomv1beta1.DynamoGraphDeploymentStatus,
-) error {
+) (time.Duration, error) {
 	logger := log.FromContext(ctx)
 
 	if err := p.rollout.initializeWorkerHashIfNeeded(ctx, dgd); err != nil {
 		logger.Error(err, "Failed to initialize worker hash")
-		return failWorkloadProgram(reasonFailedToInitializeWorkerHash, err)
+		return 0, failWorkloadProgram(reasonFailedToInitializeWorkerHash, err)
 	}
 
-	rollingUpdateInProgress := isRollingUpdateInProgress(status)
+	// Failed rollouts can recover even when the desired hash matches the current generation.
+	reconcilingAttempt := isRollingUpdateInProgress(status) || rollingUpdateFailed(status.RollingUpdate)
 	triggerRollingUpdate := false
-	if !rollingUpdateInProgress {
+	if !reconcilingAttempt {
 		var err error
 		triggerRollingUpdate, err = p.rollout.shouldTriggerRollingUpdate(dgd)
 		if err != nil {
 			logger.Error(err, "Failed to check rolling update trigger")
-			return failWorkloadProgram(reasonRollingUpdateFailed, err)
+			return 0, failWorkloadProgram(reasonRollingUpdateFailed, err)
 		}
 	}
-	if rollingUpdateInProgress || triggerRollingUpdate {
-		if err := p.rollout.reconcileRollingUpdate(ctx, dgd, status); err != nil {
+
+	if reconcilingAttempt || triggerRollingUpdate {
+		requeueAfter, err := p.rollout.reconcileRollingUpdate(ctx, dgd, status)
+		if err != nil {
 			logger.Error(err, "Failed to reconcile rolling update")
-			return failWorkloadProgram(reasonRollingUpdateFailed, err)
+			return 0, failWorkloadProgram(reasonRollingUpdateFailed, err)
 		}
+		return requeueAfter, nil
 	}
-	return nil
+	return 0, nil
 }
 
 func (p *componentProgram) recordRollingUpdateTransition(
@@ -301,6 +317,23 @@ func (p *componentProgram) recordRollingUpdateTransition(
 			"Starting rolling update to worker hash %s",
 			activeWorkerHashForDCDGeneration(dgd, desired),
 		)
+	case current == nvidiacomv1beta1.RollingUpdatePhaseFailed && previous != current:
+		desired, err := desiredWorkerHashes(dgd)
+		if err != nil {
+			return
+		}
+		deadline, _, err := dynamo.ResolveRollingUpdateProgressDeadline(dgd)
+		if err != nil {
+			return
+		}
+		result.Eventf(
+			corev1.EventTypeWarning,
+			"RollingUpdateFailed",
+			"Rolling update to worker hash %s exceeded its progress deadline of %s",
+			activeWorkerHashForDCDGeneration(dgd, desired),
+			deadline,
+		)
+
 	case current == nvidiacomv1beta1.RollingUpdatePhaseCompleted && previous != current:
 		currentHashes := currentWorkerHashes(dgd)
 		workerHash := currentHashes.v2
