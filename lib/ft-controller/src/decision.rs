@@ -78,7 +78,7 @@ pub struct Policy {
     /// round needs every survivor `unhealthy`. It never holds a survivor
     /// whose own fault report started the recovery deadline, so it cannot
     /// fire after a round. Pauses already sent keep it when the host turns
-    /// `pause_survivors` off. Must be positive. Keep it longer than two
+    /// `pause_survivors` off. Must be positive. Keep it longer than three
     /// status call timeouts plus the poll interval, and shorter than
     /// `recovery_deadline`: the binary's command line checks both, and a
     /// host with its own `EngineFt` must check them too.
