@@ -5,7 +5,7 @@
 End-to-end realtime WebSocket test for the vLLM-Omni realtime bridge.
 
 A launched ``dynamo.frontend`` discovers a mock-Omni realtime worker (the real
-``RealtimeOmniHandler`` backed by a fake AsyncOmni that echoes audio) and
+``RealtimeOmniHandler`` backed by a fake DuplexOmni session that echoes audio) and
 installs a typed realtime PushRouter to it. A WebSocket client connects to
 ``/v1/realtime``, drives OpenAI Realtime client events, and asserts the
 spec-shaped server events come back — exercising the full bridge without a GPU
@@ -85,9 +85,11 @@ def realtime_omni_frontend(
     """Launch the frontend + mock-Omni worker; yield the frontend port once discovered.
 
     Uses file-based discovery (the ``file_storage_backend`` fixture sets
-    ``DYN_FILE_KV``), the tcp request plane, and an explicit zmq event plane, so
-    the two processes coordinate without etcd or nats and an ambient
-    ``NATS_SERVER`` never forces a connection. Mirrors ``test_prompt_embeds.py``.
+    ``DYN_FILE_KV``), the tcp request plane, and an explicit zmq event plane in
+    both processes (``--event-plane zmq`` for the frontend, ``event_plane="zmq"``
+    in ``realtime_omni_mock_worker.py``), so they coordinate without etcd or nats
+    and an ambient ``NATS_SERVER`` never forces a connection. Mirrors
+    ``test_prompt_embeds.py``.
     """
     _ = file_storage_backend  # sets DYN_FILE_KV for both subprocesses
     frontend_port = dynamo_dynamic_ports.frontend_port

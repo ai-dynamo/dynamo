@@ -61,8 +61,10 @@ func IsDynamoGraphDeploymentConversionAnnotation(key string) bool {
 // that component converters cannot derive from their local inputs.
 // +kubebuilder:object:generate=false
 type DynamoGraphDeploymentConversionContext struct {
+	// +required
 	IncludeOriginSplits bool
-	SaveHubOrigin       bool
+	// +required
+	SaveHubOrigin bool
 }
 
 // ConvertTo converts this DynamoGraphDeployment (v1alpha1) into the hub
@@ -806,6 +808,7 @@ func ConvertToRollingUpdateStatus(src *v1beta1.RollingUpdateStatus, dst *Rolling
 // v1beta1.
 func ConvertFromServiceReplicaStatus(src *ServiceReplicaStatus, dst *v1beta1.ComponentReplicaStatus) {
 	*dst = v1beta1.ComponentReplicaStatus{
+		Retune:               src.Retune,
 		ComponentKind:        v1beta1.ComponentKind(src.ComponentKind),
 		ComponentNames:       componentNamesToHub(src),
 		RuntimeNamespace:     src.RuntimeNamespace,
@@ -840,6 +843,7 @@ func ConvertToServiceReplicaStatus(src *v1beta1.ComponentReplicaStatus, dst *Ser
 	componentNames := slices.Clone(src.ComponentNames)
 
 	*dst = ServiceReplicaStatus{
+		Retune:               src.Retune,
 		ComponentKind:        ComponentKind(src.ComponentKind),
 		ComponentNames:       componentNames,
 		RuntimeNamespace:     src.RuntimeNamespace,

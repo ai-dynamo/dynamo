@@ -261,10 +261,13 @@ def extract_mm_hashes(request: Dict[str, Any]) -> list[str] | None:
     return mm_hashes
 
 
-def build_disagg_mm_kwargs(request: Dict[str, Any]) -> Dict[str, Any]:
+def build_disagg_mm_kwargs(
+    request: Dict[str, Any], *, routing_labels: bool = False
+) -> Dict[str, Any]:
     """Build media kwargs for a disaggregated worker's ``async_generate`` call.
 
-    All keys are always present (``None`` when absent).
+    Media keys are always present (``None`` when absent). Routing labels are
+    added only when ``routing_labels`` is set and the request supplies them.
     """
     mm_data = _multi_modal_data(request)
     image_data = extract_media_urls(mm_data, IMAGE_URL_KEY)
@@ -281,8 +284,13 @@ def build_disagg_mm_kwargs(request: Dict[str, Any]) -> Dict[str, Any]:
             len(audio_data or []),
             len(video_data or []),
         )
-    return {
+    kwargs = {
         "image_data": image_data,
         "audio_data": audio_data,
         "video_data": video_data,
     }
+    if routing_labels:
+        labels = extract_mm_hashes(request)
+        if labels is not None:
+            kwargs["mm_routing_labels"] = labels
+    return kwargs

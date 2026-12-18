@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-from importlib.metadata import version
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -11,7 +10,6 @@ import pytest
 import pytest_asyncio
 import zmq
 import zmq.asyncio
-from packaging.version import Version
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("vllm.v1.core.kv_cache_manager")
@@ -54,20 +52,13 @@ async def runtime(monkeypatch):
 @pytest.mark.timeout(30)
 async def test_dcp_events_match_configured_block_size(monkeypatch, runtime):
     """Check DCP events use effective block sizes without changing the cache config."""
-    if Version(version("vllm")).release < (0, 31):
-        pytest.skip("Native effective cache-group metadata requires vLLM 0.31+")
-
     from vllm.distributed.kv_events import KVEventBatch
     from vllm.sampling_params import SamplingParams
     from vllm.utils.hashing import sha256
     from vllm.v1.core import kv_cache_utils
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.engine.core import EngineCore
-    from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
-        KVCacheConfig,
-        KVCacheGroupSpec,
-    )
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
     monkeypatch.setenv("VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES", "1")
@@ -78,17 +69,44 @@ async def test_dcp_events_match_configured_block_size(monkeypatch, runtime):
         raising=False,
     )
     kv_cache_utils.init_none_hash(sha256)
+    try:
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+        from vllm.v1.kv_cache_interface import (
+            AttentionSpec,
+            KVCacheGroup,
+            ManagerConfig,
+        )
+
+        group = KVCacheGroup(
+            kv_cache_specs={
+                "full": AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=64,
+                    dtype=torch.float16,
+                    dcp_sharded=True,
+                )
+            },
+            manager_config=ManagerConfig(
+                FullAttentionManager, FullAttentionManager.Params()
+            ),
+            block_size=16,
+            dcp_sharded=True,
+        )
+    except ImportError:
+        # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU); remove once they ship 0.35.
+        from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
+
+        group = KVCacheGroupSpec(
+            layer_names=["full"],
+            kv_cache_spec=FullAttentionSpec(
+                block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+            ),
+        )
     cache_config = KVCacheConfig(
         num_blocks=16,
         kv_cache_tensors=[],
-        kv_cache_groups=[
-            KVCacheGroupSpec(
-                layer_names=["full"],
-                kv_cache_spec=FullAttentionSpec(
-                    block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
-                ),
-            )
-        ],
+        kv_cache_groups=[group],
     )
     manager = KVCacheManager(
         cache_config,

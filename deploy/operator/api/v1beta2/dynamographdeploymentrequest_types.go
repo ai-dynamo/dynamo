@@ -83,6 +83,26 @@ type HardwareSpec struct {
 	// +optional
 	// +kubebuilder:validation:Minimum=1
 	NumGPUsPerNode *int32 `json:"numGpusPerNode,omitempty"`
+
+	// Interconnect describes the links between candidate workers. Like gpu, it makes the
+	// hardware object nonempty, so admission still discovers omitted GPU fields.
+	// +optional
+	Interconnect *InterconnectSpec `json:"interconnect,omitempty"`
+}
+
+// InterconnectSpec describes the links that move data between candidate workers.
+type InterconnectSpec struct {
+	// KVTransferBandwidthGBps is the sustained bandwidth, in decimal gigabytes per second, that
+	// one GPU has for moving KV cache from a prefill worker to a decode worker. It is a per-GPU
+	// value, not the aggregate of a node or of a parallel group. It lowers to AISimulate's
+	// engine.kv_transfer.bandwidth_gb_per_second; AISimulate's KV-transfer documentation
+	// (https://github.com/ai-dynamo/aisimulate/blob/main/docs/replay/engine/kv-transfer.md)
+	// describes how candidates use it, including link sharing. When omitted, no bandwidth is
+	// lowered and AISimulate's default applies, which models the transfer as instantaneous.
+	// +optional
+	// +kubebuilder:validation:ExclusiveMinimum=true
+	// +kubebuilder:validation:Minimum=0
+	KVTransferBandwidthGBps *float64 `json:"kvTransferBandwidthGBps,omitempty"`
 }
 
 // KVCapacityFractionRange defines the searched fraction of a candidate's KV capacity.
@@ -252,14 +272,13 @@ type WorkloadSpec struct {
 	Trace *TraceWorkloadSpec `json:"trace,omitempty"`
 }
 
-// ObjectiveMode selects the optimization mode. Pareto is reserved for a future
-// release and is not admitted until Candidate publication supports Pareto fronts.
-// +kubebuilder:validation:Enum=Optimize
+// ObjectiveMode selects the optimization mode.
+// +kubebuilder:validation:Enum=Optimize;Pareto
 type ObjectiveMode string
 
 const (
 	ObjectiveModeOptimize ObjectiveMode = "Optimize"
-	// ObjectiveModePareto is reserved for the future Pareto API implementation.
+	// ObjectiveModePareto searches for a Pareto front across multiple objectives.
 	ObjectiveModePareto ObjectiveMode = "Pareto"
 )
 
@@ -290,11 +309,14 @@ type ObjectiveSLASpec struct {
 	E2EMs *float64 `json:"e2eMs,omitempty"`
 }
 
-// ObjectiveSpec defines scalar optimization. Pareto fields are reserved for a future release.
-// +kubebuilder:validation:XValidation:rule="!has(self.metrics)",message="metrics is reserved for the future Pareto implementation"
+// ObjectiveSpec defines the optimization objective. Use mode Optimize with a single metric
+// for scalar optimization, or mode Pareto with two metrics for multi-objective search.
 // +kubebuilder:validation:XValidation:rule="!(has(self.metric) && self.metric in ['Goodput', 'GoodputPerGPU']) || (has(self.sla) && (has(self.sla.ttftMs) || has(self.sla.itlMs) || has(self.sla.e2eMs)))",message="Goodput and GoodputPerGPU require at least one SLA bound"
+// +kubebuilder:validation:XValidation:rule="!has(self.mode) || self.mode != 'Pareto' || !has(self.metric)",message="Pareto mode uses metrics, not metric"
+// +kubebuilder:validation:XValidation:rule="!has(self.mode) || self.mode != 'Optimize' || !has(self.metrics)",message="Optimize mode uses metric, not metrics"
 type ObjectiveSpec struct {
-	// Mode selects scalar optimization. Only Optimize is currently supported.
+	// Mode selects the optimization mode: Optimize for a single scalar target,
+	// Pareto for a multi-objective search across two metrics.
 	// +optional
 	Mode ObjectiveMode `json:"mode,omitempty"`
 
@@ -303,7 +325,10 @@ type ObjectiveSpec struct {
 	// +optional
 	Metric *ObjectiveMetric `json:"metric,omitempty"`
 
-	// Metrics is reserved for the future Pareto implementation.
+	// Metrics selects the two objectives for a Pareto search. Ignored when mode is not Pareto.
+	// When omitted in Pareto mode, AISimulate uses its default objectives
+	// [ThroughputPerGPU, ThroughputPerUser]. When set, the pair must be exactly
+	// [ThroughputPerGPU, ThroughputPerUser]; other pairs are unsupported.
 	// +optional
 	// +kubebuilder:validation:MinItems=2
 	// +kubebuilder:validation:MaxItems=2
@@ -323,7 +348,11 @@ type AISimSpec struct {
 	// InputOverrides is an RFC 7386 JSON Merge Patch over the input lowered from
 	// the typed fields. It uses the upstream AISimulate JSON contract, including
 	// snake_case names. Values here take precedence, and null deletes a lowered
-	// field. The dgdr_run member must remain an object, and its operator-owned
+	// field. The exact `{"$null":true}` alias is valid only as an object-field value
+	// outside arrays; all other uses of $null are rejected on every write.
+	// Use the alias with client-side kubectl apply, which removes native nulls;
+	// kubectl create and server-side apply preserve them. A null document supplies
+	// no overrides. The dgdr_run member must remain an object, and its operator-owned
 	// transport, identity, and runtime fields name, max_candidates, snapshot_dir,
 	// runtime_image, runtime_version_override, derive_runtime_images,
 	// num_gpus_per_node, and namespace are operator-owned. Request and Run admission
@@ -345,6 +374,71 @@ type AISimSpec struct {
 	// +kubebuilder:pruning:PreserveUnknownFields
 	// +kubebuilder:validation:Type=object
 	InputOverrides *runtime.RawExtension `json:"inputOverrides,omitempty"`
+
+	// HuggingFaceToken names a Secret key, in the Request namespace, that holds a Hugging Face
+	// token. The Run Job exposes it to the AISimulate container only, as HF_TOKEN. AISimulate sends
+	// it when it downloads the operation data and the model configuration from Hugging Face, which
+	// raises the Hub rate limits and allows gated models. The Secret and key must exist: until they
+	// do, the AISimulate container does not start, and the Run stays in phase Running with
+	// condition reason ContainerWaiting and CreateContainerConfigError in its message. It is not
+	// part of the AISimulate input.
+	// +optional
+	HuggingFaceToken *SecretKeyReference `json:"huggingFaceToken,omitempty"`
+
+	// DataCache names a persistent AISimulate data cache. When omitted, every Run downloads the
+	// operation data into the container's own file system. It is not part of the AISimulate input.
+	// +optional
+	DataCache *AISimDataCacheSpec `json:"dataCache,omitempty"`
+}
+
+// SecretKeyReference names one key of a Secret in the Request namespace.
+type SecretKeyReference struct {
+	// Name is the Secret name.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	Name string `json:"name"`
+
+	// Key is the key within the Secret. It must not be "." or start with "..".
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[-._a-zA-Z0-9]+$`
+	// +kubebuilder:validation:XValidation:rule="self != '.' && !self.startsWith('..')",message="key must not be '.' or start with '..'"
+	Key string `json:"key"`
+}
+
+// AISimDataCacheSpec names where the AISimulate data cache lives.
+type AISimDataCacheSpec struct {
+	// PersistentVolumeClaim holds the cache.
+	// +required
+	PersistentVolumeClaim AISimDataCachePVCSource `json:"persistentVolumeClaim"`
+}
+
+// AISimDataCachePVCSource names a PersistentVolumeClaim, in the Request namespace, that holds the
+// AISimulate data cache. The Run Job mounts the whole claim into the AISimulate container only, at
+// /var/cache/aisim, and sets AISIM_DATA_CACHE to that path. The container runs as UID 1000 and the
+// pod sets no fsGroup, so UID 1000 must be able to read the claim, and to write it unless ReadOnly
+// is set. When the claim does not exist or cannot be mounted, the Run's pod stays Pending and the
+// Run does not finish; the pod's events say why.
+type AISimDataCachePVCSource struct {
+	// ClaimName is the PersistentVolumeClaim that holds the cache.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	ClaimName string `json:"claimName"`
+
+	// ReadOnly mounts the claim read-only and sets AISIM_DATA_OFFLINE=1, so AISimulate downloads no
+	// operation data and fails when the cache lacks operation data it needs. A model whose
+	// configuration is not bundled with AISimulate still needs Hugging Face Hub access to fetch
+	// that configuration. The claim must already hold the operation data that the operator's
+	// configured planner image composes; seed it with that same image. When false, the default,
+	// AISimulate reads what the cache holds, downloads only what it lacks, and writes the result
+	// back for later Runs.
+	// +optional
+	ReadOnly bool `json:"readOnly,omitempty"`
 }
 
 // RecommendationSpec controls bounded projection into DGDC resources.
@@ -356,6 +450,15 @@ type RecommendationSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=100
 	MaxCandidates int32 `json:"maxCandidates,omitempty"`
+}
+
+// RerunSpec records explicit intent to create another Run without changing search inputs.
+type RerunSpec struct {
+	// Reason records why the user requested another Run. Changing this value creates a new
+	// Request generation and the value is frozen into that generation's immutable Run.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	Reason string `json:"reason"`
 }
 
 // OverridesSpec patches the generated deployment independently for every selected Candidate.
@@ -431,6 +534,12 @@ type NativeSearchInput struct {
 	// +optional
 	Recommendation *RecommendationSpec `json:"recommendation,omitempty"`
 
+	// Rerun intentionally creates a new Request generation when the search inputs otherwise
+	// remain unchanged. It starts the normal cancel-and-replace lifecycle; it does not retry
+	// the same immutable Run.
+	// +optional
+	Rerun *RerunSpec `json:"rerun,omitempty"`
+
 	// Overrides customizes the generated DGD without changing AISimulate execution.
 	// +optional
 	Overrides *OverridesSpec `json:"overrides,omitempty"`
@@ -444,7 +553,7 @@ type DynamoGraphDeploymentRequestNativeSpec struct {
 // DynamoGraphDeploymentRequestSpec defines persistent desired search intent.
 // Native v1beta2 fields and the V1Beta1 conversion envelope are mutually exclusive.
 // +kubebuilder:validation:XValidation:rule="has(self.v1beta1) != has(self.model)",message="exactly one of native v1beta2 fields or v1beta1 must be specified"
-// +kubebuilder:validation:XValidation:rule="!has(self.v1beta1) || !(has(self.backends) || has(self.hardware) || has(self.workload) || has(self.objective) || has(self.aisim) || has(self.recommendation) || has(self.overrides))",message="v1beta1 is mutually exclusive with native v1beta2 fields"
+// +kubebuilder:validation:XValidation:rule="!has(self.v1beta1) || !(has(self.backends) || has(self.hardware) || has(self.workload) || has(self.objective) || has(self.aisim) || has(self.recommendation) || has(self.rerun) || has(self.overrides))",message="v1beta1 is mutually exclusive with native v1beta2 fields"
 // +kubebuilder:validation:XValidation:rule="has(self.v1beta1) == has(oldSelf.v1beta1) && (!has(self.v1beta1) || self.v1beta1 == oldSelf.v1beta1)",message="the conversion carrier is immutable"
 type DynamoGraphDeploymentRequestSpec struct {
 	DynamoGraphDeploymentRequestNativeSpec `json:",inline"`
@@ -504,6 +613,7 @@ type DynamoGraphDeploymentRequestStatus struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.status) || !(has(self.status.v1beta1) || has(self.status.observedGeneration) || has(self.status.activeRunRef) || has(self.status.recentRunRefs) || has(self.status.conditions)) || has(self.spec.v1beta1) == has(self.status.v1beta1)",message="nonempty status must use the representation selected by spec"
 
 // DynamoGraphDeploymentRequest is the Schema for simulation-backed deployment searches.
+// Available without a feature gate. This API is not feature complete.
 type DynamoGraphDeploymentRequest struct {
 	metav1.TypeMeta `json:",inline"`
 	// +optional

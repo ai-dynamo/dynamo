@@ -41,6 +41,7 @@ logger = logging.getLogger(__name__)
 
 MODEL_NAME = "silence09/DeepSeek-R1-Small-2layers"
 
+
 pytestmark = [
     pytest.mark.router,
     pytest.mark.sglang,
@@ -201,7 +202,9 @@ class SGLangProcess(ManagedEngineProcessMixin):
             # consume ~7 GB during capture — must also be disabled for
             # multi-worker same-GPU tests to avoid OOM.
             if disable_cuda_graph:
-                command.append("--disable-cuda-graph")
+                command.extend(
+                    ["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"]
+                )
                 command.append("--disable-piecewise-cuda-graph")
 
             # Limit VRAM allocation (required for multi-worker on same GPU).
@@ -247,11 +250,10 @@ class SGLangProcess(ManagedEngineProcessMixin):
                 # Add DP configuration
                 command.extend(
                     [
-                        "--dp-size",
+                        "--attn-dp-size",
                         str(data_parallel_size),
                         "--tp-size",
                         str(data_parallel_size),
-                        "--enable-dp-attention",
                     ]
                 )
 
@@ -498,6 +500,8 @@ def test_router_decisions_sglang_dp(
 
 @pytest.mark.e2e
 @pytest.mark.model(MODEL_NAME)
+# DeepSeek's fused_topk_deepseek kernel is unsupported on the A10G runners.
+@pytest.mark.h100
 @pytest.mark.gpu_2
 @pytest.mark.nightly
 @pytest.mark.parametrize("request_plane", ["nats"], indirect=True)
@@ -509,6 +513,7 @@ def test_router_decisions_sglang_disagg(
     set_ucx_tls_no_mm,
     request_plane,
 ):
+    """Check KV-aware routing across SGLang prefill and decode workers on H100."""
     run_disagg_router_decisions_test(
         engine_process_cls=SGLangProcess,
         engine_args_name="sglang_args",

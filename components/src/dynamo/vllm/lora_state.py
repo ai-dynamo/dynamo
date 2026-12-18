@@ -8,6 +8,7 @@ import weakref
 from vllm.lora.request import LoRARequest
 
 from dynamo.common.lora.manager import LoRAInfo
+from dynamo.llm.exceptions import InvalidArgument
 
 
 class LoRAState:
@@ -25,6 +26,8 @@ class LoRAState:
         self.lora_load_locks_guard = threading.Lock()
         self.active_requests: dict[str, int] = {}
         self.request_drained: dict[str, asyncio.Event] = {}
+        # Drain events of running requests whose adapter path was replaced in place.
+        self.stale_path_drained: dict[str, asyncio.Event] = {}
 
     def resolve_request(
         self,
@@ -36,8 +39,8 @@ class LoRAState:
         """Resolve a model name to a loaded LoRA request.
 
         Returns None for missing model name, base-model aliases, and uncommitted
-        placeholder reservations (id=-1). Raises ValueError for unknown non-base
-        names when LoRA is enabled.
+        placeholder reservations (id=-1). Raises InvalidArgument for unknown
+        non-base names when LoRA is enabled.
         """
         if not model_name or model_name in base_model_names:
             return None
@@ -49,7 +52,9 @@ class LoRAState:
             if lora.id == -1:
                 if lora_enabled:
                     # Treat as loading/unknown during the reservation window
-                    raise ValueError(f"unknown model or LoRA adapter: '{model_name}'")
+                    raise InvalidArgument(
+                        f"unknown model or LoRA adapter: '{model_name}'"
+                    )
                 return None
 
             return LoRARequest(
@@ -59,7 +64,7 @@ class LoRAState:
             )
 
         if lora_enabled:
-            raise ValueError(f"unknown model or LoRA adapter: '{model_name}'")
+            raise InvalidArgument(f"unknown model or LoRA adapter: '{model_name}'")
 
         return None
 
@@ -93,6 +98,21 @@ class LoRAState:
             return
         del self.active_requests[lora_name]
         self.request_drained.pop(lora_name).set()
+
+    def mark_stale_path_requests(self, lora_name: str) -> None:
+        """Mark the adapter's running requests as carrying a path replaced in place."""
+        drained = self.request_drained.get(lora_name)
+        if drained is not None:
+            self.stale_path_drained[lora_name] = drained
+
+    def has_stale_path_requests(self) -> bool:
+        """Return whether a request carrying a path replaced in place is still running."""
+        self.stale_path_drained = {
+            name: drained
+            for name, drained in self.stale_path_drained.items()
+            if not drained.is_set()
+        }
+        return bool(self.stale_path_drained)
 
     async def wait_until_idle(self, lora_name: str) -> None:
         """Wait until all tracked requests for an adapter have ended."""
