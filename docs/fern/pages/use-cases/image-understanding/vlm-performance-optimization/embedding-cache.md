@@ -61,9 +61,9 @@ If your workload consists entirely of unique multimodal content, the cache provi
 Set `--multimodal-embedding-cache-capacity-gb` based on your expected working set of unique multimodal content. A larger cache holds more embeddings but consumes more host memory.
 
 <Note>
-If one image URL can return different content for different sessions, enable
+If one media URL can return different content for different sessions, enable
 session-scoped caching as described in [Shared image cache](./shared-image-cache.md).
-Dynamo then partitions its image embedding caches by affinity scope and
+Dynamo then partitions its multimodal embedding caches by affinity scope and
 bypasses them when a request has no valid scope.
 </Note>
 

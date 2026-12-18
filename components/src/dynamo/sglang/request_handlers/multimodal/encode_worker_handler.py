@@ -1067,20 +1067,25 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
         )
         self._validate_token_ids(preprocessed_request.token_ids, allowed_oov_ids)
 
+        cache_scope = image_cache_scope_from_request(raw_request)
         (
             image_inputs,
             image_cache_keys,
             image_prechecked_entries,
         ) = await self._prepare_image_inputs(
             image_items,
-            cache_scope=image_cache_scope_from_request(raw_request),
+            cache_scope=cache_scope,
         )
         video_cache_keys: list[Optional[str]]
         if self._embedding_cache is None:
             video_cache_keys = [None] * len(video_urls)
         else:
             video_cache_keys = [
-                self._media_cache_key(url, Modality.VIDEO, self.encoder)
+                scope_image_cache_key(
+                    self._media_cache_key(url, Modality.VIDEO, self.encoder),
+                    cache_scope,
+                    session_scoped_cache=self._session_scoped_cache,
+                )
                 for url in video_urls
             ]
 
