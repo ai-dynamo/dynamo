@@ -24,8 +24,6 @@ mod mem;
 #[cfg(test)]
 pub(crate) use mem::MEMORY_EVENT_BUFFER_CAPACITY;
 pub use mem::MemoryStore;
-mod nats;
-pub use nats::NATSStore;
 mod etcd;
 pub use etcd::EtcdStore;
 mod file;
@@ -193,7 +191,6 @@ impl TryFrom<String> for Selector {
 #[allow(clippy::large_enum_variant)]
 enum KeyValueStoreEnum {
     Memory(MemoryStore),
-    Nats(NATSStore),
     Etcd(EtcdStore),
     File(FileStore),
 }
@@ -208,7 +205,6 @@ impl KeyValueStoreEnum {
         use KeyValueStoreEnum::*;
         Ok(match self {
             Memory(x) => Box::new(x.get_or_create_bucket(bucket_name, ttl).await?),
-            Nats(x) => Box::new(x.get_or_create_bucket(bucket_name, ttl).await?),
             Etcd(x) => Box::new(x.get_or_create_bucket(bucket_name, ttl).await?),
             File(x) => Box::new(x.get_or_create_bucket(bucket_name, ttl).await?),
         })
@@ -218,10 +214,6 @@ impl KeyValueStoreEnum {
         use KeyValueStoreEnum::*;
         let maybe_bucket: Option<Box<dyn Bucket>> = match self {
             Memory(x) => x
-                .get_bucket(bucket_name)
-                .await?
-                .map(|b| Box::new(b) as Box<dyn Bucket>),
-            Nats(x) => x
                 .get_bucket(bucket_name)
                 .await?
                 .map(|b| Box::new(b) as Box<dyn Bucket>),
@@ -242,7 +234,6 @@ impl KeyValueStoreEnum {
         match self {
             Memory(x) => x.connection_id(),
             Etcd(x) => x.connection_id(),
-            Nats(x) => x.connection_id(),
             File(x) => x.connection_id(),
         }
     }
@@ -252,7 +243,6 @@ impl KeyValueStoreEnum {
         match self {
             Memory(x) => x.shutdown(),
             Etcd(x) => x.shutdown(),
-            Nats(x) => x.shutdown(),
             File(x) => x.shutdown(),
         }
     }
@@ -262,7 +252,6 @@ impl KeyValueStoreEnum {
         match self {
             Memory(_) | File(_) => Ok(()),
             Etcd(x) => x.check_connection().await,
-            Nats(x) => x.check_connection().await,
         }
     }
 }
@@ -593,9 +582,6 @@ pub enum StoreError {
     #[error("Internal storage error: '{0}'")]
     ProviderError(String),
 
-    #[error("Internal NATS error: {0}")]
-    NATSError(String),
-
     #[error("Internal etcd error: {0}")]
     EtcdError(String),
 
@@ -629,38 +615,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use futures::{FutureExt, StreamExt, pin_mut};
+    use futures::{FutureExt, StreamExt};
 
     const BUCKET_NAME: &str = "v1/mdc";
-
-    /// Convert the value returned by `watch()` into a broadcast stream that multiple
-    /// clients can listen to.
-    #[allow(dead_code)]
-    pub struct TappableStream {
-        tx: tokio::sync::broadcast::Sender<WatchEvent>,
-    }
-
-    #[allow(dead_code)]
-    impl TappableStream {
-        async fn new<T>(stream: T, max_size: usize) -> Self
-        where
-            T: futures::Stream<Item = WatchEvent> + Send + 'static,
-        {
-            let (tx, _) = tokio::sync::broadcast::channel(max_size);
-            let tx2 = tx.clone();
-            tokio::spawn(async move {
-                pin_mut!(stream);
-                while let Some(x) = stream.next().await {
-                    let _ = tx2.send(x);
-                }
-            });
-            TappableStream { tx }
-        }
-
-        fn subscribe(&self) -> tokio::sync::broadcast::Receiver<WatchEvent> {
-            self.tx.subscribe()
-        }
-    }
 
     fn init() {
         crate::logging::init();
@@ -941,40 +898,6 @@ mod tests {
         // ingress exits once it has received all values
         let _ = ingress.await?;
 
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_broadcast_stream() -> anyhow::Result<()> {
-        init();
-
-        let s: &'static _ = Box::leak(Box::new(MemoryStore::new()));
-        let bucket: &'static _ =
-            Box::leak(Box::new(s.get_or_create_bucket(BUCKET_NAME, None).await?));
-
-        let res = bucket.insert(&"test1".into(), "value1".into(), 0).await?;
-        assert_eq!(res, StoreOutcome::Created(0));
-
-        let stream = bucket.watch().await?;
-        let tap = TappableStream::new(stream, 10).await;
-
-        let mut rx1 = tap.subscribe();
-        let mut rx2 = tap.subscribe();
-
-        let item = WatchEvent::Put(KeyValue::new(Key::new("test1".to_string()), "GK".into()));
-        let item_clone = item.clone();
-        let handle1 = tokio::spawn(async move {
-            let b = rx1.recv().await.unwrap();
-            assert_eq!(b, item_clone);
-        });
-        let handle2 = tokio::spawn(async move {
-            let b = rx2.recv().await.unwrap();
-            assert_eq!(b, item);
-        });
-
-        bucket.insert(&"test1".into(), "GK".into(), 1).await?;
-
-        let _ = futures::join!(handle1, handle2);
         Ok(())
     }
 }

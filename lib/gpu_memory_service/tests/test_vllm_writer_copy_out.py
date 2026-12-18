@@ -93,8 +93,7 @@ def write_with(monkeypatch):
 
     ``allocations=2`` gives ``build`` a second storage, in its own allocation.
     """
-    monkeypatch.setattr(model_loader, "_pending_gms_client", None)
-    monkeypatch.setattr(model_loader, "_pending_retained_gms_tensors", [])
+    monkeypatch.setattr(model_loader, "_pending_write", None)
     monkeypatch.setattr(model_loader, "_last_imported_weights_bytes", 0)
     monkeypatch.setattr(model_loader, "_last_model_memory_usage_offset_bytes", 0)
     monkeypatch.setattr(model_loader, "_published_gms_tensor_owners", [], raising=False)
@@ -113,7 +112,11 @@ def write_with(monkeypatch):
         manager = _Manager(*storages)
 
         class Pool:
-            pass
+            def snapshot(self):
+                return [
+                    {"blocks": [{"address": va, "state": "active_allocated"}]}
+                    for va in manager.mappings
+                ]
 
         monkeypatch.setattr(
             allocator,
@@ -220,7 +223,209 @@ def test_parameter_held_outside_the_module_tree_fails_the_write(write_with):
 
     with pytest.raises(RuntimeError, match="keeps 1 allocation"):
         write_with(build, allocations=2)
-    assert model_loader._pending_gms_client is None
+    assert model_loader._pending_write is None
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_writer_ignores_unregistered_cpu_parameters(write_with, monkeypatch, sparse):
+    """Only the simulated pool weights should participate in ownership checks."""
+    extra = torch.nn.Parameter(torch.eye(2), requires_grad=False)
+    if sparse:
+        extra = torch.nn.Parameter(extra.to_sparse(), requires_grad=False)
+    else:
+        exported = torch.from_dlpack(extra)
+    monkeypatch.setattr(module, "_is_accelerator_tensor", lambda t: t is not extra)
+
+    def build(storage):
+        model = torch.nn.Module()
+        model.weight = torch.nn.Parameter(_view(storage, torch.float32, 0, (4,)))
+        model.tied = model.weight
+        model.extra = extra
+        return model
+
+    manager, model, _ = write_with(build)
+    assert set(manager.metadata) == {"weight", "tied"}
+    assert model.extra is extra
+    if not sparse:
+        assert exported.data_ptr() == extra.data_ptr()
+
+
+@pytest.mark.parametrize(
+    "transpose,retry", [(False, False), (True, False), (False, True)]
+)
+def test_mx_exports_keep_registered_addresses(
+    write_with, monkeypatch, transpose, retry
+):
+    """MX reuses these exact tensors for NIXL registration after wake."""
+    ctx = SimpleNamespace(p2p_enabled=True, tensors={})
+    registered = {}
+
+    def build(storage):
+        model = torch.nn.Module()
+        weight = _view(storage, torch.float32, 0, (64, 128))
+        model.weight = torch.nn.Parameter(weight.t() if transpose else weight)
+        model.row = _view(storage, torch.float32, 0, (128,))
+        model.register_buffer("counts", _view(storage, torch.int32, 0x9000, (4,)))
+        return model
+
+    def register(model, ctx):
+        if retry:
+            # MX clears a partially loaded module and continues with a fresh one.
+            replacement = build(model.weight.untyped_storage())
+            model.__dict__.clear()
+            model = replacement
+        # MX exports contiguous weights directly and strided ones as raw bytes.
+        if transpose:
+            ctx.tensors["weight.__storage"] = torch.empty(0, dtype=torch.uint8).set_(
+                model.weight.untyped_storage()
+            )
+        else:
+            ctx.tensors["weight"] = model.weight.data
+        ctx.tensors["counts"] = model.counts.data
+        registered.update({name: t.data_ptr() for name, t in ctx.tensors.items()})
+        return model
+
+    monkeypatch.setattr(model_loader, "get_mx_load_context", lambda *args: ctx)
+    monkeypatch.setattr(
+        model_loader, "LoadStrategyChain", SimpleNamespace(run=register), raising=False
+    )
+    manager, model, _ = write_with(build)
+
+    assert {k: t.data_ptr() for k, t in ctx.tensors.items()} == registered
+    assert all(manager.in_gms(t) for t in ctx.tensors.values())
+    assert not manager.in_gms(model.row)
+    assert not manager.in_gms(model.counts)
+    # Only the writable row and counter are copied, even for a full byte export.
+    assert model_loader.get_model_memory_usage_offset_bytes() == (128 + 4) * 4
+    model.row.fill_(1)
+    model.counts.fill_(2)
+    assert not model.weight.count_nonzero()
+    assert not ctx.tensors["counts"].count_nonzero()
+
+
+@pytest.mark.parametrize("grad", [True, False])
+@pytest.mark.parametrize("export", [False, True])
+def test_weight_view_with_autograd_and_dlpack(write_with, grad, export):
+    """A gradient accumulator and a DLPack export can each add one reference."""
+    capsules = []
+
+    def build(storage):
+        model = torch.nn.Linear(8, 4, bias=False).eval()
+        model.weight = torch.nn.Parameter(_view(storage, torch.float32, 0, (4, 8)))
+        with torch.set_grad_enabled(grad):
+            model.rows = model.weight[:1]
+        if export:
+            capsules.append(torch.utils.dlpack.to_dlpack(model.weight))
+        return model
+
+    if export:
+        with pytest.raises(RuntimeError, match="DLPack exports"):
+            write_with(build)
+        assert not model_loader.has_pending_gms_write()
+        return
+
+    manager, model, _ = write_with(build)
+    assert manager.in_gms(model.weight)
+    assert not manager.in_gms(model.rows)
+    with torch.no_grad():
+        model.rows.fill_(1)
+    assert not model.weight.count_nonzero()
+
+
+def test_derived_weights_do_not_retain_a_training_graph(write_with):
+    def build(storage):
+        model = torch.nn.Module()
+        model.weight = torch.nn.Parameter(_view(storage, torch.float32, 0, (4, 8)))
+        model.register_buffer("scales", model.weight.norm(dim=1))
+        model.cache = model.weight.T.contiguous()
+        return model
+
+    with torch.enable_grad():
+        manager, model, _ = write_with(build)
+        assert torch.is_grad_enabled()
+    assert manager.in_gms(model.weight)
+    assert model.scales.grad_fn is None and model.cache.grad_fn is None
+
+
+@pytest.mark.parametrize("export", [False, True])
+def test_complex_rotary_cache_and_hidden_export(write_with, export):
+    """Llama 4 vision builds its rotary cache with view_as_complex."""
+    capsules = []
+
+    def build(storage):
+        model = torch.nn.Module()
+        pairs = _view(storage, torch.float32, 0, (8, 2))
+        pairs.copy_(torch.tensor([1.0, 2.0]))
+        model.register_buffer("cache", torch.view_as_complex(pairs))
+        if export:
+            capsules.append(torch.utils.dlpack.to_dlpack(pairs))
+        return model
+
+    if export:
+        with pytest.raises(RuntimeError, match="DLPack exports"):
+            write_with(build)
+        return
+    manager, model, _ = write_with(build)
+    assert not manager.in_gms(model.cache)
+    assert model.cache.tolist() == [1 + 2j] * 8
+
+
+def test_frozen_buffer_owns_an_anonymous_view_base(write_with):
+    def build(storage):
+        model = torch.nn.Module()
+        values = _view(storage, torch.float32, 0, (32,))
+        model.register_buffer("table", values.view(4, 8))
+        gc.freeze()
+        return model
+
+    try:
+        manager, model, _ = write_with(build)
+    finally:
+        gc.unfreeze()
+    assert not manager.in_gms(model.table)
+    assert not manager.in_gms(model.table._base)
+    model.table.fill_(1)
+    assert model.table._base.sum().item() == 32
+
+
+@pytest.mark.parametrize(
+    "kind", ["buffer", "replacement", "dlpack", "dropped_view", "parameter"]
+)
+def test_alias_created_during_profiling(write_with, monkeypatch, kind):
+    def build(storage):
+        model = torch.nn.Module()
+        model.weight = torch.nn.Parameter(_view(storage, torch.float32, 0, (4, 8)))
+        if kind == "dropped_view":
+            model.rows = model.weight[1:]
+        return model
+
+    committed = []
+    monkeypatch.setattr(model_loader, "publish_gms_write", committed.append)
+    manager, model, _ = write_with(build)
+    if kind == "parameter":
+        model.weight = torch.nn.Parameter(model.weight.detach())
+        assert model_loader.publish_pending_gms_write()
+        assert committed == [manager]
+        assert model_loader._pending_write is None
+        return
+
+    if kind == "dlpack":
+        model.capsule = torch.utils.dlpack.to_dlpack(model.weight)
+    elif kind == "dropped_view":
+        # The net TensorImpl count stays unchanged, and the exporter itself
+        # switches storage. The capsule still has the registered address.
+        del model.rows
+        model.capsule = torch.utils.dlpack.to_dlpack(model.weight)
+        model.weight.data = torch.zeros_like(model.weight)
+    else:
+        model.register_buffer("scratch", model.weight.detach()[1:])
+        if kind == "replacement":
+            model.weight = torch.nn.Parameter(torch.zeros_like(model.weight))
+    with pytest.raises(RuntimeError, match="during profiling"):
+        model_loader.publish_pending_gms_write()
+    assert not committed
+    assert not model_loader.has_pending_gms_write()
+    assert model_loader._pending_write is None
 
 
 def test_module_buffers_frozen_by_gc_still_leave_gms(write_with):
@@ -234,6 +439,8 @@ def test_module_buffers_frozen_by_gc_still_leave_gms(write_with):
         )
         model.register_buffer("_k_scale", _view(storage, torch.float32, 0x2000, (1,)))
         model.scales = [_view(storage, torch.float32, 0x2100, (4,))]
+        model.tail = model.scales[0][1:]
+        model.last = model.scales[0][-1:]
         gc.freeze()
         return model
 
@@ -245,6 +452,62 @@ def test_module_buffers_frozen_by_gc_still_leave_gms(write_with):
     assert manager.in_gms(model.weight)
     assert not manager.in_gms(model._k_scale)
     assert not manager.in_gms(model.scales[0])
+    model.scales[0].fill_(7)
+    assert model.tail.tolist() == [7, 7, 7]
+    assert model.last.item() == 7
+
+
+def test_writer_refuses_to_split_aliases_across_storages(write_with):
+    external = []
+
+    def build(storage):
+        model = torch.nn.Module()
+        model.weight = torch.nn.Parameter(_view(storage, torch.float32, 0, (4,)))
+        model.register_buffer("counts", _view(storage, torch.float32, 128, (8,)))
+        external.append(torch.from_dlpack(model.counts[1:]))
+        return model
+
+    with pytest.raises(RuntimeError, match="distinct storages"):
+        write_with(build)
+    assert not model_loader.has_pending_gms_write()
+
+
+def test_ownership_is_captured_when_the_property_is_registered(write_with):
+    values = []
+
+    class Layer(torch.nn.Module):
+        @property
+        def initial(self):
+            return values.pop() if values else None
+
+    def build(weight, buffer):
+        model = Layer()
+        model.weight = torch.nn.Parameter(_view(weight, torch.float32, 0, (4,)))
+        values.append(_view(buffer, torch.float32, 0, (4,)))
+        return model
+
+    manager, _, _ = write_with(build, allocations=2)
+    assert set(manager.metadata) == {"weight", "initial"}
+    assert len(model_loader._pending_write.owners) == len(manager.mappings) == 2
+
+
+def test_eval_failure_releases_the_writer(write_with, monkeypatch):
+    closed = []
+    monkeypatch.setattr(_Manager, "close", lambda self, **kw: closed.append(self))
+
+    class BrokenLayer(torch.nn.Module):
+        def eval(self):
+            raise RuntimeError("eval failed")
+
+    def build(storage):
+        model = BrokenLayer()
+        model.weight = torch.nn.Parameter(_view(storage, torch.float32, 0, (4,)))
+        return model
+
+    with pytest.raises(RuntimeError, match="eval failed"):
+        write_with(build)
+    assert not model_loader.has_pending_gms_write()
+    assert len(closed) == 1
 
 
 def test_one_tensor_under_many_names_stays_one_copy(write_with):

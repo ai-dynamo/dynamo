@@ -1499,6 +1499,10 @@ pub(super) fn mocker_config_from_json(py: Python<'_>, json: &str) -> PyResult<Mo
         && let Some(config) = timing.get_mut("config")
     {
         *config = normalize_ais_perf_config(py, &pythonize(py, config)?)?;
+        let resolved = py
+            .import("dynamo._internal.ais")?
+            .call_method1("resolve_config_systems_paths", (pythonize(py, config)?,))?;
+        *config = pythonize::depythonize(&resolved)?;
     }
     MockerConfig::from_value(value).map_err(|error| PyValueError::new_err(format!("{error:#}")))
 }
