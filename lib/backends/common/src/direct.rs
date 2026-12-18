@@ -16,8 +16,8 @@
 //! The host drives any [`EngineKind`] it can dispatch to: an [`LLMEngine`](crate::LLMEngine)
 //! through the token pipeline, and an experimental
 //! [`FrameEngine`](crate::experimental::frames::FrameEngine) through
-//! one bidirectional stream of opaque frames per session. A [`RawEngine`](crate::RawEngine)
-//! is not served in direct mode yet.
+//! a bidirectional stream with a head followed by opaque frames in each direction.
+//! A [`RawEngine`](crate::RawEngine) is not served in direct mode yet.
 //!
 //! An engine that stops serving ([`EngineKind`]'s `engine_lost`) leaves
 //! discovery and is probed again until it serves, then registered again. An
@@ -56,7 +56,9 @@ use crate::adapter::EngineAdapter;
 use crate::disagg::DisaggregationMode;
 use crate::engine::{EngineConfig, KvEventSource};
 use crate::error::{BackendError, DynamoError, ErrorType};
-use crate::experimental::frames::{Frame, FrameEngine, FrameResponse};
+use crate::experimental::frames::{
+    FrameEngine, RequestItem, ResponseItem, join_response, split_request,
+};
 use crate::plugins::EngineBuild;
 use crate::worker::{
     EngineKind, WorkerConfig, build_local_model, resolve_model_type, resolve_worker_type_and_needs,
@@ -235,11 +237,11 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Dire
 }
 
 #[async_trait]
-impl StreamingDispatch<Frame, FrameResponse> for DirectDispatch {
+impl StreamingDispatch<RequestItem, ResponseItem> for DirectDispatch {
     async fn generate(
         &self,
-        _request: SingleIn<AddressedRequest<Frame>>,
-    ) -> Result<ManyOut<FrameResponse>, Error> {
+        _request: SingleIn<AddressedRequest<RequestItem>>,
+    ) -> Result<ManyOut<ResponseItem>, Error> {
         Err(error(
             ErrorType::Backend(BackendError::InvalidArgument),
             "frame engines require streaming dispatch",
@@ -251,8 +253,8 @@ impl StreamingDispatch<Frame, FrameResponse> for DirectDispatch {
         &self,
         instance: Instance,
         _address: String,
-        input: ManyIn<Frame>,
-    ) -> Result<ManyOut<FrameResponse>, Error> {
+        input: ManyIn<RequestItem>,
+    ) -> Result<ManyOut<ResponseItem>, Error> {
         let instance_id = instance.id();
         let engine = self
             .frames
@@ -269,8 +271,9 @@ impl StreamingDispatch<Frame, FrameResponse> for DirectDispatch {
         // the client went away ends without an error. Any other failure
         // reaches the router as the fault it acts on.
         let session = input.context();
-        match engine.generate(input).await {
-            Ok(stream) => Ok(stream),
+        let (head, frames) = split_request(input).await?;
+        match engine.generate(head, frames).await {
+            Ok((reply, stream)) => Ok(join_response(reply, stream)),
             Err(_) if session.is_stopped() || session.is_killed() => Ok(ResponseStream::new(
                 Box::pin(futures::stream::empty()),
                 session,
@@ -356,7 +359,7 @@ async fn serve_engines(
     drt.register_direct_dispatch::<PreprocessedRequest, Annotated<LLMEngineOutput>>(
         dispatch.clone(),
     )
-    .and_then(|()| drt.register_direct_dispatch::<Frame, FrameResponse>(dispatch.clone()))
+    .and_then(|()| drt.register_direct_dispatch::<RequestItem, ResponseItem>(dispatch.clone()))
     .map_err(|register_error| {
         error(
             ErrorType::Backend(BackendError::InvalidArgument),
@@ -957,6 +960,9 @@ mod tests {
 
     use super::*;
     use crate::engine::{GenerateContext, LLMEngine, LlmRegistration, chunk};
+    use crate::experimental::frames::{
+        Frame, FrameResponse, RequestHead, ResponseHead, join_request, split_response,
+    };
 
     const MODEL: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -1617,17 +1623,20 @@ mod tests {
 
         async fn generate(
             &self,
+            head: RequestHead,
             frames: ManyIn<Frame>,
-        ) -> Result<ManyOut<FrameResponse>, DynamoError> {
+        ) -> Result<(ResponseHead, ManyOut<FrameResponse>), DynamoError> {
+            assert!(head.websocket);
+            assert_eq!(head.model, "policy");
             if let Some(refusal) = &self.refusal {
                 return Err(refusal.clone());
             }
             let context = frames.context();
             let (frames, _) = frames.into_parts();
             let frames = frames.take().expect("a session's frames are taken once");
-            Ok(ResponseStream::new(
-                Box::pin(frames.map(FrameResponse::from_data)),
-                context,
+            Ok((
+                ResponseHead::switching_protocols(),
+                ResponseStream::new(Box::pin(frames.map(FrameResponse::from_data)), context),
             ))
         }
 
@@ -1654,7 +1663,7 @@ mod tests {
     async fn open_frame_session(
         dispatch: &DirectDispatch,
         input: ManyIn<Frame>,
-    ) -> Result<ManyOut<FrameResponse>, Error> {
+    ) -> Result<ManyOut<ResponseItem>, Error> {
         let config = WorkerConfig::default();
         let instance = Instance {
             namespace: config.namespace,
@@ -1665,11 +1674,11 @@ mod tests {
             device_type: None,
             request_plane_codec: None,
         };
-        StreamingDispatch::<Frame, FrameResponse>::generate_bidirectional(
+        StreamingDispatch::<RequestItem, ResponseItem>::generate_bidirectional(
             dispatch,
             instance,
             String::new(),
-            input,
+            join_request(RequestHead::websocket("/v1/realtime", "policy"), input)?,
         )
         .await
     }
@@ -1678,7 +1687,8 @@ mod tests {
         dispatch: &DirectDispatch,
         frames: Vec<Frame>,
     ) -> Result<Vec<Frame>, Error> {
-        let responses = open_frame_session(dispatch, action_frames(frames)).await?;
+        let output = open_frame_session(dispatch, action_frames(frames)).await?;
+        let (_, responses) = split_response(output).await?;
         Ok(responses
             .map(|response| response.0.data.expect("an echoed frame"))
             .collect()
@@ -1702,11 +1712,14 @@ mod tests {
         let input = Context::new(dynamo_runtime::pipeline::RequestStream::new(Box::pin(
             futures::stream::once(async { receive.await.unwrap() }),
         )));
-        let mut output =
-            tokio::time::timeout(Duration::from_secs(2), open_frame_session(&dispatch, input))
-                .await
-                .expect("dispatch waited for client input")
-                .unwrap();
+        let (reply, mut output) = tokio::time::timeout(Duration::from_secs(2), async {
+            let stream = open_frame_session(&dispatch, input).await?;
+            split_response(stream).await
+        })
+        .await
+        .expect("dispatch waited for client input")
+        .unwrap();
+        assert_eq!(reply, ResponseHead::switching_protocols());
         let first = Frame::binary(vec![0, 0xff]);
         send.send(first.clone()).unwrap();
         let echoed = tokio::time::timeout(Duration::from_secs(2), output.next())

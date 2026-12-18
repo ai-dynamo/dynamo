@@ -5,8 +5,10 @@
 
 use dynamo_runtime::pipeline::BidirectionalStreamingEngine;
 
-pub use dynamo_frontend_protocols::types::experimental::frames::{Frame, FrameKind, FrameResponse};
+pub use dynamo_frontend_protocols::types::experimental::frames::{
+    Frame, FrameKind, FrameResponse, RequestItem, ResponseItem,
+};
 
 /// The frontend exchanges frames with this engine for the lifetime of a request
 /// or session. The engine can route a whole session or individual messages.
-pub type FrameStreamEngine = BidirectionalStreamingEngine<Frame, FrameResponse>;
+pub type FrameStreamEngine = BidirectionalStreamingEngine<RequestItem, ResponseItem>;

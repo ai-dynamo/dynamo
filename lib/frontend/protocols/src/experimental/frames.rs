@@ -4,8 +4,105 @@
 //! Opaque messages for a routed request or session.
 
 use bytes::Bytes;
-use dynamo_error::{Annotated, DynamoError, ErrorType, MaybeError};
+use dynamo_error::{
+    Annotated, DynamoError, ErrorType, MaybeError, http::error_class_for_http_status,
+};
 use serde::{Deserialize, Serialize};
+
+/// Metadata sent once, before the first body chunk or WebSocket message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestHead {
+    pub method: String,
+    pub path: String,
+    pub query: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub model: String,
+    pub websocket: bool,
+}
+
+impl RequestHead {
+    pub fn websocket(path: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            method: "GET".into(),
+            path: path.into(),
+            query: None,
+            headers: Vec::new(),
+            model: model.into(),
+            websocket: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResponseHead {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+}
+
+impl ResponseHead {
+    pub fn switching_protocols() -> Self {
+        Self {
+            status: 101,
+            headers: Vec::new(),
+        }
+    }
+}
+
+/// Each direction of a routed call starts with one head. The plugin receives
+/// that head separately, so a payload can never be mistaken for setup.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamItem<H> {
+    Head(H),
+    Frame(Frame),
+}
+
+pub type RequestItem = StreamItem<RequestHead>;
+
+/// Keep the annotation outside the envelope, as on the Python request plane.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ResponseItem(pub Annotated<StreamItem<ResponseHead>>);
+
+impl ResponseItem {
+    pub fn head(head: ResponseHead) -> Self {
+        Self(Annotated::from_data(StreamItem::Head(head)))
+    }
+
+    pub fn frame(frame: FrameResponse) -> Self {
+        Self(frame.0.map_data(|frame| Ok(StreamItem::Frame(frame))))
+    }
+
+    pub fn into_frame(self) -> FrameResponse {
+        FrameResponse(self.0.map_data(|item| match item {
+            StreamItem::Frame(frame) => Ok(frame),
+            StreamItem::Head(_) => Err("duplicate frame response head".into()),
+        }))
+    }
+}
+
+impl MaybeError for ResponseItem {
+    fn from_err(error: impl std::error::Error + 'static) -> Self {
+        Self(Annotated::from_err(error))
+    }
+
+    fn err(&self) -> Option<DynamoError> {
+        if let Some(error) = &self.0.error {
+            return Some(error.clone());
+        }
+        self.0.err().or_else(|| match self.0.data.as_ref()? {
+            // Report the refusal to the router without consuming the upstream reply.
+            StreamItem::Head(head) if (400..600).contains(&head.status) => Some(
+                DynamoError::builder()
+                    .class(error_class_for_http_status(head.status))
+                    .message(format!("upstream returned HTTP {}", head.status))
+                    .build(),
+            ),
+            StreamItem::Head(_) => None,
+            StreamItem::Frame(frame) => frame.close_error(),
+        })
+    }
+}
 
 /// What one [`Frame`] carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,14 +277,16 @@ impl MaybeError for FrameResponse {
     }
 
     fn err(&self) -> Option<DynamoError> {
-        if let Some(error) = self.0.err() {
-            return Some(error);
-        }
-        let frame = self.0.data.as_ref()?;
-        if frame.kind != FrameKind::Close {
+        self.0.err().or_else(|| self.0.data.as_ref()?.close_error())
+    }
+}
+
+impl Frame {
+    fn close_error(&self) -> Option<DynamoError> {
+        if self.kind != FrameKind::Close {
             return None;
         }
-        let kind = match frame.code? {
+        let kind = match self.code? {
             1002 | 1003 | 1007 | 1008 => ErrorType::InvalidRequest,
             1009 => ErrorType::PayloadTooLarge,
             1010 | 1014 => ErrorType::BackendProtocol,
@@ -209,6 +308,30 @@ impl MaybeError for FrameResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routed_heads_round_trip_and_close_errors_reach_the_router() {
+        let head = RequestHead::websocket("/v1/realtime", "asr");
+        let wire = rmp_serde::to_vec_named(&RequestItem::Head(head.clone())).unwrap();
+        let RequestItem::Head(decoded) = rmp_serde::from_slice(&wire).unwrap() else {
+            panic!("expected request head")
+        };
+        assert_eq!(decoded, head);
+        let reply = ResponseItem::head(ResponseHead::switching_protocols());
+        let worker =
+            Annotated::from_data(serde_json::json!({"head": {"status": 101, "headers": []}}));
+        assert_eq!(
+            serde_json::to_value(reply).unwrap(),
+            serde_json::to_value(worker).unwrap()
+        );
+        let close = ResponseItem::frame(FrameResponse::from_data(Frame::close(Some(1012), None)));
+        let wire = rmp_serde::to_vec_named(&close).unwrap();
+        let received: ResponseItem = rmp_serde::from_slice(&wire).unwrap();
+        assert_eq!(
+            received.err().unwrap().error_type(),
+            ErrorType::WorkerUnavailable
+        );
+    }
 
     #[test]
     fn close_code_reports_policy_error_without_changing_the_wire() {

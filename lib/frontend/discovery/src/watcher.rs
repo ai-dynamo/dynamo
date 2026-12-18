@@ -23,7 +23,7 @@ use dynamo_runtime::{
 use dynamo_scheduler::host::PrefillLoadEstimator;
 
 use crate::WorkerSet;
-use crate::types::experimental::frames::{Frame, FrameResponse, FrameStreamEngine};
+use crate::types::experimental::frames::{FrameStreamEngine, RequestItem, ResponseItem};
 use crate::types::generic::realtime::{DynamoRealtimeClientEvent, RealtimeServerEvent};
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
@@ -1346,7 +1346,7 @@ async fn build_frame_router(
     client: dynamo_runtime::component::Client,
     mode: RouterMode,
 ) -> anyhow::Result<FrameStreamEngine> {
-    let router = PushRouter::<Frame, FrameResponse>::from_client_with_options(
+    let router = PushRouter::<RequestItem, ResponseItem>::from_client_with_options(
         client,
         mode,
         dynamo_router_host::plugins::push_router_options(),
@@ -1421,7 +1421,10 @@ impl ControllerHost for ModelWatcher {
         if uses_frame_input && card.model_type != ModelType::Actions {
             anyhow::ensure!(
                 self.drt.discovery_is_process_local()
-                    && self.drt.direct_dispatch::<Frame, FrameResponse>().is_some(),
+                    && self
+                        .drt
+                        .direct_dispatch::<RequestItem, ResponseItem>()
+                        .is_some(),
                 "model '{}': frame input requires a direct frame host",
                 card.name()
             );

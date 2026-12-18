@@ -4,6 +4,8 @@
 //! Relay opaque WebSocket messages over one routed frame stream.
 
 use axum::extract::ws::{Message, Utf8Bytes, close_code};
+use axum::http::StatusCode;
+use dynamo_backend_common::experimental::frames::{RequestHead, call};
 use dynamo_discovery::types::experimental::frames::{
     Frame, FrameKind, FrameResponse, FrameStreamEngine,
 };
@@ -23,6 +25,7 @@ pub(in crate::http::service) async fn relay<S, T>(
     ws_rx: &mut S,
     ws_tx: &mut T,
     engine: FrameStreamEngine,
+    head: RequestHead,
 ) -> Option<Message>
 where
     S: futures::Stream<Item = Result<Message, axum::Error>> + Unpin,
@@ -34,7 +37,16 @@ where
     // Dropping this on any exit tells the worker the client is gone.
     let stop = StopGeneration(input.context());
 
-    pump(ws_rx, ws_tx, req_tx, stop, engine.generate(input)).await
+    let open = async {
+        let (reply, stream) = call(&engine, head, input).await?;
+        anyhow::ensure!(
+            reply.status == StatusCode::SWITCHING_PROTOCOLS,
+            "worker refused WebSocket upgrade with status {}",
+            reply.status
+        );
+        Ok(stream)
+    };
+    pump(ws_rx, ws_tx, req_tx, stop, open).await
 }
 
 /// The caller can open the upstream stream after the client WebSocket upgrade
@@ -248,16 +260,24 @@ mod tests {
     use std::time::Duration;
 
     use async_stream::stream;
+    use dynamo_backend_common::experimental::frames::{
+        RequestItem, ResponseHead, ResponseItem, join_response, split_request,
+    };
     use dynamo_runtime::engine::{AsyncEngine, ResponseStream, async_trait};
     use dynamo_runtime::pipeline::{ManyIn, ManyOut};
     use dynamo_runtime::protocols::annotated::Annotated;
 
     use super::*;
 
+    fn request_head() -> RequestHead {
+        RequestHead::websocket("/test", "policy")
+    }
+
     /// A scripted policy worker: sends a handshake, echoes every binary frame, and
     /// reacts to text commands (`close` closes with a code, `fail` errors, `bye`
     /// ends the stream).
     struct ScriptedWorker {
+        reply: ResponseHead,
         contexts: Mutex<Vec<dynamo_runtime::engine::Context>>,
         client_close: Arc<Mutex<Option<Frame>>>,
         finished: Arc<AtomicBool>,
@@ -265,7 +285,12 @@ mod tests {
 
     impl ScriptedWorker {
         fn new() -> Arc<Self> {
+            Self::with_reply(ResponseHead::switching_protocols())
+        }
+
+        fn with_reply(reply: ResponseHead) -> Arc<Self> {
             Arc::new(Self {
+                reply,
                 contexts: Mutex::new(Vec::new()),
                 client_close: Default::default(),
                 finished: Default::default(),
@@ -274,8 +299,13 @@ mod tests {
     }
 
     #[async_trait]
-    impl AsyncEngine<ManyIn<Frame>, ManyOut<FrameResponse>, anyhow::Error> for ScriptedWorker {
-        async fn generate(&self, input: ManyIn<Frame>) -> anyhow::Result<ManyOut<FrameResponse>> {
+    impl AsyncEngine<ManyIn<RequestItem>, ManyOut<ResponseItem>, anyhow::Error> for ScriptedWorker {
+        async fn generate(
+            &self,
+            input: ManyIn<RequestItem>,
+        ) -> anyhow::Result<ManyOut<ResponseItem>> {
+            let (head, input) = split_request(input).await?;
+            assert_eq!(head, request_head());
             let context = input.context();
             self.contexts.lock().unwrap().push(context.clone());
             let (requests, _) = input.into_parts();
@@ -323,7 +353,10 @@ mod tests {
                     }
                 }
             };
-            Ok(ResponseStream::new(Box::pin(output), context))
+            Ok(join_response(
+                self.reply.clone(),
+                ResponseStream::new(Box::pin(output), context),
+            ))
         }
     }
 
@@ -354,10 +387,10 @@ mod tests {
         let close = with_relay_timeout(async {
             if then_close {
                 let mut incoming = scripted;
-                relay(&mut incoming, &mut outgoing, engine).await
+                relay(&mut incoming, &mut outgoing, engine, request_head()).await
             } else {
                 let mut incoming = scripted.chain(futures::stream::pending());
-                relay(&mut incoming, &mut outgoing, engine).await
+                relay(&mut incoming, &mut outgoing, engine, request_head()).await
             }
         })
         .await;
@@ -405,6 +438,17 @@ mod tests {
                 Message::Binary(b"echo:".to_vec().into()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn rejected_upgrade_never_reaches_the_client_as_session_data() {
+        let reply = ResponseHead {
+            status: 403,
+            headers: vec![],
+        };
+        let (close, written) = run_relay(ScriptedWorker::with_reply(reply), vec![], false).await;
+        assert!(written.is_empty());
+        assert_eq!(close_parts(close).unwrap().0, close_code::ERROR);
     }
 
     #[tokio::test]
@@ -473,8 +517,13 @@ mod tests {
             futures::stream::once(async move { Err::<Message, _>(oversize) })
                 .chain(futures::stream::pending()),
         );
-        let close =
-            with_relay_timeout(relay(&mut incoming, &mut outgoing, ScriptedWorker::new())).await;
+        let close = with_relay_timeout(relay(
+            &mut incoming,
+            &mut outgoing,
+            ScriptedWorker::new(),
+            request_head(),
+        ))
+        .await;
         assert_eq!(
             close_parts(close),
             Some((
@@ -516,8 +565,11 @@ mod tests {
     }
 
     #[async_trait]
-    impl AsyncEngine<ManyIn<Frame>, ManyOut<FrameResponse>, anyhow::Error> for StalledWorker {
-        async fn generate(&self, input: ManyIn<Frame>) -> anyhow::Result<ManyOut<FrameResponse>> {
+    impl AsyncEngine<ManyIn<RequestItem>, ManyOut<ResponseItem>, anyhow::Error> for StalledWorker {
+        async fn generate(
+            &self,
+            input: ManyIn<RequestItem>,
+        ) -> anyhow::Result<ManyOut<ResponseItem>> {
             if matches!(self, Self::Connecting) {
                 std::future::pending::<()>().await;
             }
@@ -530,7 +582,10 @@ mod tests {
                 .boxed(),
                 _ => futures::stream::pending().boxed(),
             };
-            Ok(ResponseStream::new(stream, context))
+            Ok(join_response(
+                ResponseHead::switching_protocols(),
+                ResponseStream::new(stream, context),
+            ))
         }
     }
 
