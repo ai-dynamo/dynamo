@@ -563,6 +563,25 @@ The integration uses a custom worker class (`GMSWorker`) that:
   - `kv_cache`: separate RW-only tag for mutable KV-cache memory
 - Routes both weight and KV-cache allocation through a `CUDAPluggableAllocator` backed by the appropriate GMS tag
 
+##### vLLM writer storage and native extensions
+
+The writer registers the initial model tensors once. It moves writable PyTorch
+buffers and workspaces to private storage before profiling, preserving aliases
+between them. It retains the original storage for readers. After profiling it
+checks the backing storage and outstanding references again before mapping the
+published allocations read-only in every engine, including the writer.
+
+- Treat shared weights and registered ModelExpress exports as immutable.
+  Keep mutable state in separate buffers. Do not create writable aliases of
+  published weights during profiling or serving.
+- Allocate native writable workspaces outside the weight pool. A raw device
+  address can outlive the tensor that supplied it without adding a PyTorch
+  reference. GMS cannot discover or relocate that pointer. Acquire pointers
+  to private buffers after the writer moves them.
+- Release borrowed handles such as DLPack capsules before returning from
+  loading. The writer can reject publication when it cannot account for a
+  reference, even if the holder only reads the tensor.
+
 #### SGLang
 
 ```bash
@@ -628,18 +647,19 @@ With `load_diff` mode, the writer records what loading changed and every reader 
 
 Set it on the writer and on every reader. Unset keeps the default path; any other value is an error.
 
-- **Writer:** snapshots each module, its `quant_method` and its attention `impl` after construction and again after
-  loading, and stores the difference with an identity fingerprint in GMS metadata before the layout is committed.
-  Keys under `__gms__.` are reserved for this and are not tensors.
-- **Reader:** checks that it runs the same model, configuration (including the attention backend and the vLLM
-  environment variables that select kernels, such as `VLLM_USE_DEEP_GEMM` or `VLLM_BATCH_INVARIANT`), package
-  versions, Python sources and parallel rank as the writer, builds the model on meta, attaches the tensors
-  (parameters share the read-only weights; buffers and tensor attributes are private copies), rebuilds kernel objects
-  with each quant method in vLLM's pre-processed-weights mode, and applies the difference.
-- **Failure is closed.** If the reader cannot reproduce something the writer's loading created, the load fails and
-  the engine does not start; the error names the attributes. Values (numbers, flags, enums, dtypes, flat containers,
-  small CPU tensors) are copied from the writer. Objects are not copied: the reader's rebuild must create an object
-  of the same class, or the load fails. A quant method that does not support pre-processed weights is refused.
+- The **writer** snapshots each module, its `quant_method` and its attention `impl` after construction and
+  again after loading. Both modes register tensors once and use the same publication checks. The load diff
+  records aliases from that registration and stores the changes and an identity fingerprint under reserved
+  `__gms__.` metadata keys before commit.
+- The **reader** checks the model, configuration, kernel settings, package versions, Python sources and parallel
+  rank against the writer. It builds the model on meta and attaches the tensors. Existing parameters share
+  read-only weights. Buffers and tensor attributes use private storage. Parameters created during loading get
+  private copies that the reader verifies against the writer after rebuilding.
+- The reader rebuilds quant methods that support pre-processed weights and applies the recorded changes.
+  For other methods, it checks the resulting state against the writer's digest. If it cannot reproduce the
+  required state or preserve a recorded storage alias, including views in lists or tuples, startup fails.
+  Values such as numbers, flags, enums, dtypes, flat containers and small CPU tensors come from the writer.
+  The reader must construct objects of the expected class itself.
 - **Limits.** Inside an object that a module or its owners hold, only the class is compared; the state below it is
   the rebuild's (vLLM's pre-processed-weights path's) responsibility. GPU tensors that owners hold outside the GMS
   layout are compared by shape and dtype, not contents. Attached parameters are plain `torch.nn.Parameter`s without

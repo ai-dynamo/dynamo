@@ -236,8 +236,6 @@ def _attach(
 def _check_storage_aliases(model: torch.nn.Module, published: dict) -> None:
     for name, (canonical, offset) in published["storage_aliases"].items():
         a, b = _resolve_module_attr(model, name), _resolve_module_attr(model, canonical)
-        if isinstance(a[0], (list, tuple)) or isinstance(b[0], (list, tuple)):
-            continue  # list elements are attached one by one
         if _current(*a).data_ptr() - _current(*b).data_ptr() != offset:
             raise RuntimeError(f"Load-diff private storage alias mismatch: {name}")
 

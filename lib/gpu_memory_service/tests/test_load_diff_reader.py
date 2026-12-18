@@ -248,6 +248,35 @@ def _spec(kind, source):
     )
 
 
+@pytest.mark.parametrize("container", [list, tuple])
+def test_attach_refuses_split_overlapping_views_in_containers(monkeypatch, container):
+    source = torch.arange(5.0)
+    specs = {
+        "windows.0": _spec("tensor_attr", source[:4]),
+        "windows.1": _spec("tensor_attr", source[1:]),
+    }
+    monkeypatch.setattr(reader.GMSTensorSpec, "load_all", lambda manager: specs)
+    published = {
+        "aliases": {name: name for name in specs},
+        "storage_aliases": {
+            "windows.0": ["windows.0", 0],
+            "windows.1": ["windows.0", source.element_size()],
+        },
+    }
+    model = torch.nn.Module()
+    base = torch.empty(5, device="meta")
+    model.windows = container((base[:4], base[1:]))
+    with pytest.raises(RuntimeError, match=r"storage alias mismatch: windows\.1"):
+        reader._attach(SimpleNamespace(), model, published, 0)
+
+    # If construction preserved the views, both names must still see each write.
+    base = torch.empty(5)
+    model.windows = container((base[:4], base[1:]))
+    reader._attach(SimpleNamespace(), model, published, 0)
+    model.windows[0][1] = 42
+    assert model.windows[1][0] == 42
+
+
 def test_parameters_loading_registered_attach_as_private_copies(monkeypatch):
     """vLLM 0.34 refills such parameters in place during the rebuild; on a
     read-only GMS mapping that write fails."""

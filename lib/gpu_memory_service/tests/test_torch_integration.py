@@ -10,6 +10,7 @@ materialization from committed GMS-backed weights.
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import threading
 import time
@@ -42,17 +43,11 @@ if HAS_XPU:
     def _synchronize():
         torch.xpu.synchronize()
 
-    def _empty_cache():
-        torch.xpu.empty_cache()
-
 else:
     _DEVICE = "cuda"
 
     def _synchronize():
         torch.cuda.synchronize()
-
-    def _empty_cache():
-        torch.cuda.empty_cache()
 
 
 from gpu_memory_service.client.memory_manager import GMSClientMemoryManager
@@ -170,6 +165,9 @@ def running_gms(tmp_path):
         if os.path.exists(socket_path):
             os.unlink(socket_path)
         _reset_vmm_singleton()
+        # Drain delayed callbacks before another test can reuse a released VA.
+        gc.collect()
+        torch.accelerator.empty_cache()
 
 
 def _make_gms_tensor(
@@ -476,8 +474,7 @@ def test_vllm_writer_publishes_from_a_released_pool(running_gms, monkeypatch):
         weight_ptr = model.linear.weight.data_ptr()
         allocated_bytes = writer.total_bytes
 
-        register_module_tensors(writer, model)
-        stats, copied_bytes, owners = model_loader._copy_out_and_release_pool(
+        stats, copied_bytes, owners = model_loader._register_and_release_pool(
             writer, model
         )
 
@@ -506,7 +503,8 @@ def test_vllm_writer_publishes_from_a_released_pool(running_gms, monkeypatch):
         model.linear.weight = torch.nn.Parameter(torch.zeros(4, 8, device=_DEVICE))
         del owners
         _synchronize()
-        _empty_cache()
+        # GMS patches the backend-specific empty_cache to skip live mappings.
+        torch.accelerator.empty_cache()
         gms_allocator.raise_if_gms_allocator_failed(writer)
         assert len(writer.mappings) == mapping_count
         writer.unmap_all_vas()
@@ -533,6 +531,200 @@ def test_vllm_writer_publishes_from_a_released_pool(running_gms, monkeypatch):
         reader.close()
 
 
+def test_vllm_writer_keeps_weights_replaced_during_profiling(running_gms, monkeypatch):
+    """Replacing a weight before commit must not free its registered allocation."""
+    if _allocator_ext is None:
+        pytest.skip("GMS allocator extension is not built")
+    monkeypatch.setattr(common_utils, "get_socket_path", lambda *_: running_gms)
+    writer = gms_allocator.get_or_create_gms_client_memory_manager(
+        running_gms, 0, RequestedLockType.RW, tag="weights"
+    )
+    try:
+        with gms_allocator.gms_use_mem_pool("weights", torch.device(_DEVICE, 0)):
+            model = torch.nn.Module()
+            model.small = torch.nn.Parameter(torch.ones(4, device=_DEVICE))
+            model.large = torch.nn.Parameter(
+                torch.ones(16 << 20, dtype=torch.float32, device=_DEVICE)
+            )
+        _, _, owners = model_loader._register_and_release_pool(writer, model)
+        assert len(writer.mappings) == 2
+        model.large = torch.nn.Parameter(torch.zeros_like(model.large))
+        _synchronize()
+        torch.accelerator.empty_cache()
+        publish_gms_write(writer)
+        del owners
+    finally:
+        model = None
+        writer.close()
+
+    reader = GMSClientMemoryManager(running_gms, device=0)
+    reader.connect(RequestedLockType.RO)
+    try:
+        assert set(reader.metadata_list()) == {"small", "large"}
+        materialized = torch.nn.Module()
+        materialize_module_from_gms(reader, materialized, device_index=0)
+        assert torch.all(materialized.large == 1)
+    finally:
+        materialized = None
+        reader.close()
+
+
+def test_vllm_writer_rejects_resized_storage_before_commit(running_gms, monkeypatch):
+    """Even an owned StorageImpl can lose its allocation during profiling."""
+    if _allocator_ext is None:
+        pytest.skip("GMS allocator extension is not built")
+    monkeypatch.setattr(model_loader, "_pending_write", None)
+    monkeypatch.setattr(model_loader, "_last_imported_weights_bytes", 0)
+    monkeypatch.setattr(model_loader, "_last_model_memory_usage_offset_bytes", 0)
+    writer = gms_allocator.get_or_create_gms_client_memory_manager(
+        running_gms, 0, RequestedLockType.RW, tag="weights"
+    )
+    try:
+        with gms_allocator.gms_use_mem_pool("weights", torch.device(_DEVICE, 0)):
+            model = torch.nn.Linear(8, 4, bias=False, device=_DEVICE)
+        stats, copied, owners = model_loader._register_and_release_pool(writer, model)
+        model_loader._store_pending_gms_write(writer, stats, copied, owners, model)
+        model.weight.untyped_storage().resize_(0)
+        _synchronize()
+        torch.accelerator.empty_cache()
+        with pytest.raises(RuntimeError, match="Registered storage changed"):
+            model_loader.publish_pending_gms_write()
+        assert not model_loader.has_pending_gms_write()
+        assert not writer.is_connected
+    finally:
+        model = None
+        writer.close()
+
+
+@pytest.mark.parametrize("peer_table", [True, False])
+def test_vllm_native_blocks_in_weight_pool(running_gms, monkeypatch, peer_table):
+    """Only rendezvous may allocate its native pointer tables outside GMS."""
+    if _DEVICE != "cuda" or _allocator_ext is None:
+        pytest.skip("Requires the CUDA allocator extension")
+    c10d = getattr(torch._C, "_distributed_c10d", None)
+    if not hasattr(c10d, "_SymmetricMemory"):
+        pytest.skip("Torch has no symmetric memory")
+
+    # Match the native allocation made by GLM's ShardQ workspace without
+    # needing a process group. No Python tensor owns the device pointer.
+    def allocate():
+        return torch.cuda.caching_allocator_alloc(32)
+
+    symm = c10d._SymmetricMemory
+    monkeypatch.setattr(symm, "rendezvous", staticmethod(allocate))
+    writer = gms_allocator.get_or_create_gms_client_memory_manager(
+        running_gms, 0, RequestedLockType.RW, tag="weights"
+    )
+    device = torch.device("cuda", 0)
+    ptr = None
+    try:
+        with gms_allocator.gms_use_mem_pool("weights", device):
+            with model_loader._private_peer_tables(device):
+                ptr = symm.rendezvous() if peer_table else allocate()
+                model = torch.nn.Linear(8, 4, bias=False, device=device)
+        assert symm.rendezvous is allocate
+        assert _in_gms(writer, model.weight)
+        if not peer_table:
+            with pytest.raises(RuntimeError, match="unregistered live block"):
+                model_loader._register_and_release_pool(writer, model)
+            return
+        assert all(
+            not va <= ptr < va + m.aligned_size for va, m in writer.mappings.items()
+        )
+        _, _, owners = model_loader._register_and_release_pool(writer, model)
+        publish_gms_write(writer)
+        del owners
+    finally:
+        if ptr is not None:
+            torch.cuda.caching_allocator_delete(ptr)
+        model = None
+        writer.close()
+
+
+@pytest.mark.parametrize("native_block", [False, True])
+def test_vllm_writer_interior_dlpack_weight(running_gms, native_block):
+    """The registered storage starts four bytes into its allocator block."""
+    if _DEVICE != "cuda" or _allocator_ext is None:
+        pytest.skip("Requires the CUDA allocator extension")
+    writer = gms_allocator.get_or_create_gms_client_memory_manager(
+        running_gms, 0, RequestedLockType.RW, tag="weights"
+    )
+    ptr = None
+    try:
+        with gms_allocator.gms_use_mem_pool("weights", torch.device("cuda", 0)):
+            model = torch.nn.Module()
+            model.weight = torch.nn.Parameter(
+                torch.from_dlpack(
+                    torch.ones(65, device="cuda", dtype=torch.float32)[1:]
+                )
+            )
+            if native_block:
+                ptr = torch.cuda.caching_allocator_alloc(32)
+        assert len(writer.mappings) == 1
+        base, mapping = next(iter(writer.mappings.items()))
+        assert model.weight.untyped_storage().data_ptr() == base + 4
+        if ptr is not None:
+            assert base < ptr < base + mapping.aligned_size
+        with pytest.raises(RuntimeError, match="does not start at a live pool block"):
+            model_loader._register_and_release_pool(writer, model)
+    finally:
+        if ptr is not None:
+            torch.cuda.caching_allocator_delete(ptr)
+        model = None
+        writer.close()
+
+
+@pytest.mark.parametrize(
+    "kind,reason",
+    [
+        ("block", "unregistered live block"),
+        ("view", "live alias"),
+        ("dlpack", "DLPack exports"),
+        ("dlpack_weight", "DLPack exports"),
+        ("import_buffer", "non-resizable storage"),
+        ("import_weight", "non-resizable storage"),
+    ],
+)
+def test_vllm_writer_rejects_frozen_external_counter(running_gms, kind, reason):
+    """A frozen DLPack alias has a separate StorageImpl for the same bytes."""
+    if _allocator_ext is None:
+        pytest.skip("GMS allocator extension is not built")
+    writer = gms_allocator.get_or_create_gms_client_memory_manager(
+        running_gms, 0, RequestedLockType.RW, tag="weights"
+    )
+    try:
+        with gms_allocator.gms_use_mem_pool("weights", torch.device(_DEVICE, 0)):
+            model = torch.nn.Linear(8, 4, bias=False, device=_DEVICE)
+            model.register_buffer("counts", torch.zeros(4, device=_DEVICE))
+            if kind == "block":
+                counter = torch.zeros(3, device=_DEVICE)
+            elif kind == "view":
+                counter = model.counts[1:]
+            elif kind == "dlpack":
+                counter = torch.from_dlpack(model.counts)
+            elif kind == "dlpack_weight":
+                counter = torch.from_dlpack(model.weight.requires_grad_(False))
+            elif kind == "import_buffer":
+                counter = model.counts
+                model.counts = torch.from_dlpack(counter)
+            else:
+                counter = torch.zeros_like(model.weight)
+                model.weight = torch.nn.Parameter(
+                    torch.from_dlpack(counter), requires_grad=False
+                )
+        assert len(writer.mappings) == 1
+        assert _in_gms(writer, counter)
+        gc.freeze()
+        try:
+            with pytest.raises(RuntimeError, match=reason):
+                model_loader._register_and_release_pool(writer, model)
+        finally:
+            gc.unfreeze()
+    finally:
+        model = counter = None
+        writer.close()
+
+
 def test_vllm_writer_refuses_an_allocation_no_registered_tensor_is_in(running_gms):
     """A Parameter held outside the module tree is not copied out, so it keeps
     its allocation through the pool release, and nothing registers it. A
@@ -550,13 +742,10 @@ def test_vllm_writer_refuses_an_allocation_no_registered_tensor_is_in(running_gm
                 torch.zeros(64 << 20, dtype=torch.uint8, device=_DEVICE),
                 requires_grad=False,
             )
-        referenced = register_module_tensors(writer, model)
-        stats, _, owners = model_loader._copy_out_and_release_pool(writer, model)
-        assert _in_gms(writer, external) and stats.pruned_count == 0
-        assert len(writer.mappings) == 2 and len(referenced) == 1
         with pytest.raises(RuntimeError, match="keeps 1 allocation"):
-            model_loader._raise_if_unreferenced_allocations(writer, referenced)
-        del owners
+            model_loader._register_and_release_pool(writer, model)
+        assert _in_gms(writer, external) and len(writer.mappings) == 2
+        assert len({writer.metadata_get(k)[0] for k in writer.metadata_list()}) == 1
     finally:
         model = external = None
         writer.close()
@@ -589,9 +778,7 @@ def test_vllm_writer_commits_no_allocation_a_reader_cannot_reference(
             model.load_state_dict(baseline.state_dict())
             workspace = torch.zeros(64 << 20, dtype=torch.uint8, device=_DEVICE)
         assert len(writer.mappings) == 2
-        referenced = register_module_tensors(writer, model)
-        stats, _, owners = model_loader._copy_out_and_release_pool(writer, model)
-        model_loader._raise_if_unreferenced_allocations(writer, referenced)
+        stats, _, owners = model_loader._register_and_release_pool(writer, model)
         assert not _in_gms(writer, workspace)
         assert stats.pruned_count == 1 and stats.pruned_bytes >= 64 << 20
         publish_gms_write(writer)
@@ -624,11 +811,15 @@ def test_vllm_writer_commits_no_allocation_a_reader_cannot_reference(
 def test_load_diff_descriptor_outlives_the_writer_pool_release(
     running_gms, monkeypatch
 ):
-    """The vLLM writer releases allocations that held only storage it copied
-    out, and GMS drops their metadata with them. The first allocation here is
+    """The vLLM writer releases allocations used only by unregistered workspaces,
+    and GMS drops their metadata with them. The first allocation here is
     one: the descriptor must still reach a reader."""
     if _allocator_ext is None:
         pytest.skip("GMS allocator extension is not built")
+    monkeypatch.setattr(model_loader, "_pending_write", None)
+    monkeypatch.setattr(model_loader, "_published_gms_tensor_owners", [])
+    monkeypatch.setattr(model_loader, "_last_imported_weights_bytes", 0)
+    monkeypatch.setattr(model_loader, "_last_model_memory_usage_offset_bytes", 0)
     socket_path = running_gms
     monkeypatch.setattr(common_utils, "get_socket_path", lambda *_: socket_path)
     writer = gms_allocator.get_or_create_gms_client_memory_manager(
@@ -643,13 +834,15 @@ def test_load_diff_descriptor_outlives_the_writer_pool_release(
         # What loading leaves behind: a value, and a tied second name.
         model.loaded_scale = 0.5
         model.tied = model.linear.weight
-        register_module_tensors(writer, model)
-        load_diff_writer.publish(writer, model, construct, {"model": "tiny"})
-        _, _, owners = model_loader._copy_out_and_release_pool(writer, model)
+        stats, copied, owners = model_loader._register_and_release_pool(
+            writer,
+            model,
+            load_diff=load_diff_writer.LoadDiff(construct, {"model": "tiny"}),
+        )
+        model_loader._store_pending_gms_write(writer, stats, copied, owners, model)
         assert not _in_gms(writer, workspace)
         assert first not in {m.allocation_id for m in writer.mappings.values()}
-        publish_gms_write(writer)
-        del owners
+        assert model_loader.publish_pending_gms_write()
     finally:
         model = workspace = None
         writer.close()
