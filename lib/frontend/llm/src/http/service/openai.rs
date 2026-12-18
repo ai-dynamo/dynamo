@@ -3373,14 +3373,14 @@ fn unsupported_media_type_error() -> ErrorResponse {
 /// Returns the standard error response for a request body that exceeds the
 /// configured size limit.
 pub(super) fn payload_too_large_error() -> ErrorResponse {
+    let (limit, setting) = dynamo_runtime::config::env_config::http_body_limit_with_setting();
     ErrorMessage::from_http_error(
         ErrorClass::PayloadTooLarge,
         HttpError {
             code: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
             message: format!(
-                "Request body exceeds the limit of {} MB set by {}",
-                get_body_limit() / (1024 * 1024),
-                env_llm::DYN_HTTP_BODY_LIMIT_MB
+                "Request body exceeds the limit of {} MB set by {setting}",
+                limit / (1024 * 1024),
             ),
         },
     )
@@ -10304,6 +10304,21 @@ mod tests {
                     .contains("secret")
             );
         }
+    }
+
+    #[test]
+    fn tcp_message_size_error_returns_413_with_public_message() {
+        use dynamo_runtime::pipeline::network::egress::tcp_client::{
+            MAX_MESSAGE_SIZE_USER_MESSAGE, max_message_size_error,
+        };
+
+        let err = max_message_size_error(std::io::Error::other("7315 bytes (max: 4096 bytes)"));
+        let response = ErrorMessage::from_anyhow(err.into(), BACKUP_ERROR_MESSAGE);
+
+        assert_eq!(response.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(response.1.code, StatusCode::PAYLOAD_TOO_LARGE.as_u16());
+        assert_eq!(response.1.message, MAX_MESSAGE_SIZE_USER_MESSAGE);
+        assert!(!response.1.message.contains("7315"));
     }
 
     #[test]

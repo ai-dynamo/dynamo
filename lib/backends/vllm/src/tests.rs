@@ -649,7 +649,7 @@ impl FakeServer {
                 .add_service(
                     pb::inference_server::InferenceServer::new(inference_service)
                         .max_encoding_message_size(64 * 1024 * 1024)
-                        .max_decoding_message_size(64 * 1024 * 1024),
+                        .max_decoding_message_size(80 * 1024 * 1024),
                 )
                 .add_service(pb::control_server::ControlServer::new(control_service))
                 .add_service(health_service)
@@ -1556,6 +1556,34 @@ async fn sleep_status_remains_advertised_without_sleep_mode() {
     assert!(controls.contains("is_sleeping"));
     assert!(!controls.contains("sleep"));
     assert!(!controls.contains("wake_up"));
+}
+
+/// Exercise the real prompt codec after preprocessing, independently of the HTTP media policy.
+#[tokio::test]
+async fn raised_message_size_forwards_large_video() {
+    let service = FakeVllm::default();
+    *service.model_info_override.lock().await = Some(multimodal_model_info());
+    let server = FakeServer::start(service).await;
+    let mut opts = options(&server.endpoint);
+    opts.transport.max_message_size_bytes = NonZeroUsize::new(72 * 1024 * 1024).unwrap();
+    opts.transport.connections = NonZeroUsize::MIN;
+    let (engine, _) = VllmEngine::connect(opts).await.unwrap();
+    engine.start(0).await.unwrap();
+
+    let mut input = request();
+    let uri = format!("data:video/mp4;base64,{}", "A".repeat(64 * 1024 * 1024));
+    input.multi_modal_data = Some(std::collections::HashMap::from([(
+        "video_url".to_string(),
+        vec![MultimodalData::RawUrl(uri.clone())],
+    )]));
+    input.output_options.prompt_logprobs = None;
+    let outputs = tokio::time::timeout(std::time::Duration::from_secs(15), collect(&engine, input))
+        .await
+        .expect("large video generation timed out");
+    assert_eq!(outputs[0].finish_reason, Some(FinishReason::Stop));
+    let requests = server.service.requests.lock().await;
+    assert!(matches!(&requests[0].media[0].source,
+        Some(pb::media_item::Source::DataUri(received)) if received == &uri));
 }
 
 #[tokio::test]

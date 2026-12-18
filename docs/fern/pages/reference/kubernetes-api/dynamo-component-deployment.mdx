@@ -64,7 +64,10 @@ The DCD spec contains `backendFramework`, general environment defaults in `env`,
   immutable object origin; graph-owned DCDs use inherited PodTemplate origins, including role
   templates. If any role uses semantic ordering, this root-list check applies. Older origins
   retain their previous validation behavior. The root list's OpenAPI merge semantics are unchanged.
+
   See [Environment Variable Order](../../kubernetes/model-deployment/deploy-with-dgd.md#environment-variable-order).
+
+  For workloads created by operator 1.9.0 or later, configure [NIXL telemetry](../../kubernetes/operations/observability.mdx#enable-nixl-telemetry) and scrape ports on the engine container. Earlier or unknown origins retain `NIXL_TELEMETRY_ENABLE=n`, the Prometheus exporter and port `19090` where the engine and runtime share a container.
 
   <a href="https://pkg.go.dev/k8s.io/api/core/v1#EnvVar" target="_blank">core/v1.EnvVar</a>
 </ParamField>
