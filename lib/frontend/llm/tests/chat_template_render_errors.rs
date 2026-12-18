@@ -248,20 +248,26 @@ impl TestService {
             .expect("POST /v1/chat/completions failed")
     }
 
-    async fn post_conflicting_guided_decoding(&self, stream: bool) -> reqwest::Response {
+    async fn post_guided_decoding(
+        &self,
+        stream: bool,
+        guided: serde_json::Value,
+    ) -> reqwest::Response {
+        let mut body = serde_json::json!({
+            "model": ACCEPTING_MODEL,
+            "stream": stream,
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(guided.as_object().unwrap().clone());
         self.client
             .post(format!(
                 "http://127.0.0.1:{}/v1/chat/completions",
                 self.port
             ))
-            .json(&serde_json::json!({
-                "model": ACCEPTING_MODEL,
-                "stream": stream,
-                "max_tokens": 1,
-                "messages": [{"role": "user", "content": "hi"}],
-                "guided_json": {"type": "object"},
-                "guided_regex": "a+"
-            }))
+            .json(&body)
             .send()
             .await
             .expect("POST /v1/chat/completions failed")
@@ -274,6 +280,32 @@ impl TestService {
             .expect("HTTP service task panicked")
             .expect("HTTP service returned an error");
     }
+}
+
+#[tokio::test]
+async fn empty_guided_choice_returns_400_json_not_sse() {
+    let service = TestService::start().await;
+
+    // An empty choice list used to be dropped as "no constraint" and served as free text.
+    for stream in [false, true] {
+        let response = service
+            .post_guided_decoding(stream, serde_json::json!({"guided_choice": []}))
+            .await;
+
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "stream={stream}"
+        );
+        let body: serde_json::Value = response.json().await.expect("error body was not JSON");
+        assert_eq!(body["code"], 400, "stream={stream}");
+        assert_eq!(
+            body["message"], "Validation: `guided_choice` must contain at least one choice",
+            "stream={stream}, body={body}"
+        );
+    }
+
+    service.shutdown().await;
 }
 
 #[tokio::test]
@@ -382,7 +414,12 @@ async fn guided_decoding_conflict_returns_400_json_not_sse() {
     // The model's template accepts this message list, so the only thing that can fail is
     // the guided-decoding conflict, raised while the preprocessor builds sampling options.
     for stream in [false, true] {
-        let response = service.post_conflicting_guided_decoding(stream).await;
+        let response = service
+            .post_guided_decoding(
+                stream,
+                serde_json::json!({"guided_json": {"type": "object"}, "guided_regex": "a+"}),
+            )
+            .await;
 
         assert_eq!(
             response.status(),
