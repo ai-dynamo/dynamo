@@ -16,6 +16,7 @@ from dynamo.common.snapshot.constants import (
 )
 from dynamo.common.snapshot.restore_context import (
     apply_snapshot_restore_env,
+    parse_snapshot_restore_runtime_config,
     refresh_snapshot_restore_config,
 )
 
@@ -172,6 +173,28 @@ async def test_refresh_snapshot_restore_config_reparses_runtime_fields(
     # Preserve the existing backend/engine config object; only runtime fields
     # are refreshed from the parser.
     assert config.engine_args.enable_sleep_mode is True
+
+
+@pytest.mark.parametrize("destination_plane", ["quic", None])
+async def test_refresh_snapshot_restore_config_refreshes_response_plane(
+    monkeypatch, tmp_path, destination_plane
+):
+    """The destination response plane replaces the captured one, or clears it."""
+    destination_env = {}
+    if destination_plane is not None:
+        destination_env["DYN_RESPONSE_PLANE"] = destination_plane
+    write_restore_environment(monkeypatch, tmp_path, destination_env)
+    # Capture-time state after `--response-plane velo`: validate() exported it.
+    monkeypatch.setenv("DYN_RESPONSE_PLANE", "velo")
+    config = SimpleNamespace(response_plane="velo")
+
+    def parse_config():
+        assert os.environ.get("DYN_RESPONSE_PLANE") == destination_plane
+        return parse_snapshot_restore_runtime_config([])
+
+    await refresh_snapshot_restore_config(config, parse_config)
+
+    assert config.response_plane == destination_plane
 
 
 async def test_refresh_snapshot_restore_config_supports_async_parser(
