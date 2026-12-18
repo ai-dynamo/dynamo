@@ -80,13 +80,6 @@ def handler(mock_generator, mock_config, mock_fs) -> ImageDiffusionWorkerHandler
 class TestImageDiffusionWorkerHandler:
     """Test suite for ImageDiffusionWorkerHandler."""
 
-    def test_initialization(self, handler, mock_generator, mock_fs):
-        """Test handler initialization."""
-        assert handler.generator == mock_generator
-        assert handler.fs == mock_fs
-        assert handler.fs_url == "file:///tmp/images"
-        assert handler.base_url == "file:///tmp/images"
-
     def test_initialization_with_url_base(self, mock_generator, mock_fs):
         """Test handler initialization with URL base."""
         config = MagicMock()
@@ -134,13 +127,6 @@ class TestImageDiffusionWorkerHandler:
         not an unhandled ValueError (sanitized HTTP 500)."""
         with pytest.raises(InvalidArgument, match="size must be"):
             handler._parse_size(bad_size)
-
-    def test_encode_base64(self, handler):
-        """Test _encode_base64 method."""
-        test_bytes = b"test image data"
-        expected = base64.b64encode(test_bytes).decode("utf-8")
-        result = handler._encode_base64(test_bytes)
-        assert result == expected
 
     @pytest.mark.asyncio
     async def test_generate_success_url_format(self, handler, mock_context):

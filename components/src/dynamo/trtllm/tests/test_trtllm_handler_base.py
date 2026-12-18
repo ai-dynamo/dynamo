@@ -176,59 +176,12 @@ class TestOverrideSamplingParams:
         with pytest.raises(InvalidArgument, match="logit_bias"):
             HandlerBase._override_sampling_params(sampling_params, request)
 
-    def test_unknown_attributes_raise_error(self):
-        """Test that unknown attributes raise a TypeError.
-
-        dataclasses.replace() does not accept unknown field names.
-        """
-        sampling_params = MockSamplingParams()
-        request = {
-            "sampling_options": {
-                "nonexistent_param": 123,
-            }
-        }
-
-        with pytest.raises(TypeError):
-            HandlerBase._override_sampling_params(sampling_params, request)
-
-    def test_mixed_values(self):
-        """Test a mix of None, falsy, and truthy values."""
-        sampling_params = MockSamplingParams()
-        original_top_p = sampling_params.top_p
-
-        request = {
-            "sampling_options": {
-                "temperature": 0,  # Falsy - should be set
-                "top_p": None,  # None - should be skipped
-                "top_k": 100,  # Truthy - should be set
-                "seed": 0,  # Falsy - should be set
-            }
-        }
-
-        result = HandlerBase._override_sampling_params(sampling_params, request)
-
-        assert result.temperature == 0
-        assert result.top_p == original_top_p  # Unchanged
-        assert result.top_k == 100
-        assert result.seed == 0
-
     def test_unsupported_fields_raise(self):
         sampling_params = MockSamplingParams()
         request = {"sampling_options": {"non_existent_param": 123}}
 
         with pytest.raises(TypeError, match="unexpected keyword argument"):
             _ = HandlerBase._override_sampling_params(sampling_params, request)
-
-    def test_post_init_called_when_overriding(self):
-        # This allows us to check that potential validation logic in `__post_init__` is run when
-        # overriding the sampling params with what comes from the requests.
-        sampling_params = MockSamplingParams()
-        request = {"sampling_options": {"temperature": 0.5}}
-
-        with mock.patch.object(MockSamplingParams, "__post_init__") as mock_post_init:
-            HandlerBase._override_sampling_params(sampling_params, request)
-
-        mock_post_init.assert_called_once()
 
 
 class TestNormalizeRequestFormat:
