@@ -19,6 +19,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::checkpoint_lanes::CheckpointLanes;
 use crate::kv_hints::{KvTransferCandidateSource, KvTransferCandidates};
+use crate::lower_tier::{RestoreChecks, TierObserver};
 use crate::prelude::{
     ExternalSequenceBlockHash, KvCacheEvent, KvCacheEventData, KvCacheEventError, LocalBlockHash,
     ResidencyProjection, ResidencyRoutingSnapshot, RouterEvent, StorageTier, WorkerId,
@@ -592,38 +593,45 @@ pub(crate) fn query_lower_tiers_with_hybrid(
 /// a prefix share this evidence. Never substitute one branch's parent for
 /// another when the same position was reached with different hashes.
 struct HostRestoreTrace<'a> {
-    inner: Option<&'a mut dyn crate::MatchObserver>,
+    inner: Option<&'a mut dyn TierObserver>,
     snapshot: &'a ResidencyRoutingSnapshot,
     stride: usize,
-    hashes: FxHashMap<usize, Option<ExternalSequenceBlockHash>>,
+    // Separate local and hint-only branches at the same depth. A divergent
+    // hint branch cannot change a rank's anchor.
+    hashes: FxHashMap<(usize, bool), Option<ExternalSequenceBlockHash>>,
 }
 
-impl crate::MatchObserver for HostRestoreTrace<'_> {
-    fn observe_worker(&mut self, worker: WorkerWithDpRank) {
+impl TierObserver for HostRestoreTrace<'_> {
+    fn on_worker(&mut self, worker: WorkerWithDpRank) {
         if let Some(inner) = &mut self.inner {
-            inner.observe_worker(worker);
+            inner.on_worker(worker);
         }
         self.note_rank(worker);
     }
 
-    fn observe_cache_owner(&mut self, owner: crate::ResidencyOwnerKey) {
+    fn on_owner(&mut self, owner: crate::ResidencyOwnerKey) {
         if let Some(inner) = &mut self.inner {
-            inner.observe_cache_owner(owner);
+            inner.on_owner(owner);
         }
         if let Some(worker) = self.snapshot.projection().project_key(owner) {
             self.note_rank(worker);
         }
     }
 
-    fn observe_block(&mut self, position: usize, hash: ExternalSequenceBlockHash) {
+    fn on_block(
+        &mut self,
+        position: usize,
+        hash: ExternalSequenceBlockHash,
+        active: Option<&dyn Fn(&WorkerWithDpRank) -> bool>,
+    ) {
         if let Some(inner) = &mut self.inner {
-            inner.observe_block(position, hash);
+            inner.on_block(position, hash, active);
         }
         if self.stride == 0 || !position.is_multiple_of(self.stride) {
             return;
         }
         self.hashes
-            .entry(position)
+            .entry((position, active.is_some()))
             .and_modify(|old| {
                 if *old != Some(hash) {
                     *old = None;
@@ -658,7 +666,8 @@ impl HostRestoreTrace<'_> {
                 .get(&worker)
                 .map(|blocks| end - end % blocks.get())
         };
-        let mut ambiguous = FxHashMap::<usize, FxHashMap<_, _>>::default();
+        let mut ambiguous = FxHashMap::default();
+        let mut checks = RestoreChecks::default();
         for (&worker, next) in &mut host.next_continuations {
             let Some(end) = boundary(worker, next.start_pos) else {
                 continue;
@@ -671,10 +680,11 @@ impl HostRestoreTrace<'_> {
             let Some(&start) = starts.get(&worker) else {
                 continue;
             };
-            *next = match self.hashes.get(&end) {
+            *next = match self.hashes.get(&(end, true)) {
                 Some(Some(hash)) if end > start.start_pos => LowerTierContinuation::new(end, *hash),
                 Some(None) if end > start.start_pos => {
-                    ambiguous.entry(end).or_default().insert(worker, start);
+                    ambiguous.insert(worker, start);
+                    checks.entry(end).or_default().push((worker, None));
                     start
                 }
                 _ => start,
@@ -682,20 +692,24 @@ impl HostRestoreTrace<'_> {
             host.hits.insert(worker, next.start_pos - start.start_pos);
         }
 
-        // A hint-only owner can walk a different branch at the same
-        // position. Recheck ambiguous anchors grouped by boundary, without
-        // hints, and accept only workers reaching it from their own parent.
-        for (end, group) in ambiguous {
-            let checked = indexer.query_match_details_with_options_and_snapshot(
-                &sequence[..end],
-                &group,
+        // Distinct ranks may need different depths on the same branch.
+        // Recheck that branch once without hint sources and bind each hash
+        // only while the rank still follows its own validated parent chain.
+        if let Some(&last) = checks.keys().max() {
+            indexer.query_match_details_observed(
+                &sequence[..last],
+                &ambiguous,
                 false,
                 self.snapshot,
+                Some(&mut checks),
             );
-            for (worker, next) in checked.next_continuations {
-                if next.start_pos == end {
-                    host.hits.insert(worker, end - group[&worker].start_pos);
-                    host.next_continuations.insert(worker, next);
+            for (end, targets) in checks {
+                for (worker, hash) in targets {
+                    if let Some(hash) = hash {
+                        host.hits.insert(worker, end - ambiguous[&worker].start_pos);
+                        host.next_continuations
+                            .insert(worker, LowerTierContinuation::new(end, hash));
+                    }
                 }
             }
         }
@@ -734,8 +748,13 @@ impl HostRestoreTrace<'_> {
                 source_worker(interval.source).and_then(|worker| boundary(worker, interval.end))
             {
                 // A suffix source can be independent of every local walk.
-                if !matches!(self.hashes.get(&end), Some(Some(_))) {
-                    return false;
+                match (
+                    self.hashes.get(&(end, true)),
+                    self.hashes.get(&(end, false)),
+                ) {
+                    (Some(Some(a)), Some(Some(b))) if a == b => {}
+                    (Some(Some(_)), None) | (None, Some(Some(_))) => {}
+                    _ => return false,
                 }
                 interval.end = end;
             }
@@ -783,10 +802,8 @@ fn query_lower_tiers_inner<'a>(
         if let Some(evaluator) = evaluator.as_mut() {
             evaluator.on_tier(storage_tier);
         }
-        let observer = evaluator
-            .as_deref_mut()
-            .map(|e| e as &mut dyn super::MatchObserver);
-        let query = |observer: Option<&mut dyn super::MatchObserver>| {
+        let observer = evaluator.as_deref_mut().map(|e| e as &mut dyn TierObserver);
+        let query = |observer: Option<&mut dyn TierObserver>| {
             indexer.query_match_details_observed(
                 sequence,
                 &continuations,
@@ -1983,6 +2000,55 @@ mod tests {
             );
             assert_eq!(result[&HostPinned].hits[&worker], 2);
             assert_eq!(result[&Disk].hits[&worker], 1);
+        }
+    }
+
+    #[test]
+    fn divergent_branches_resolve_each_ranks_own_host_boundary() {
+        let mut index = InlineLowerTierIndexers::new();
+        let mut snapshot = ResidencyRoutingSnapshot::default();
+        let mut device = MatchDetails::default();
+        let local = (2..=65).collect::<Vec<_>>();
+        // Ranks 0..32 share all 64 host edges but need 32 different
+        // endpoints. The last rank takes another branch at the same depths.
+        let ranks = (0..=32).map(|rank| {
+            let base = if rank == 32 { 200 } else { 100 };
+            (
+                WorkerWithDpRank::new(7, rank),
+                base,
+                33 + rank as usize % 32,
+            )
+        });
+        for (worker, base, size) in ranks.clone() {
+            snapshot = snapshot.with_host_restore_blocks(worker, size.try_into().unwrap());
+            device.overlap_scores.scores.insert(worker, 1);
+            device
+                .last_matched_hashes
+                .insert(worker, ExternalSequenceBlockHash(base + 1));
+            let hashes = (base + 2..=base + 65).collect::<Vec<_>>();
+            let mut event = store_event(7, worker.dp_rank, 1, Some(base + 1), &local, &hashes);
+            event.storage_tier = StorageTier::HostPinned;
+            index.apply_event(event).unwrap();
+        }
+        index.set_residency_routing_snapshot(snapshot);
+        let sequence = local_hashes(&(1..=65).collect::<Vec<_>>());
+        for retain_kv_transfer_chain in [false, true] {
+            let result = index.query(
+                &sequence,
+                &device,
+                LowerTierQueryOptions {
+                    retain_kv_transfer_chain,
+                },
+            );
+            let host = &result[&StorageTier::HostPinned];
+            for (worker, base, end) in ranks.clone() {
+                assert_eq!(host.hits[&worker], end - 1);
+                let hash = ExternalSequenceBlockHash(base + end as u64);
+                assert_eq!(
+                    host.next_continuations[&worker],
+                    LowerTierContinuation::new(end, hash)
+                );
+            }
         }
     }
 }

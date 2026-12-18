@@ -152,6 +152,8 @@ struct LowerQuery {
     asker: Asker,
     end: usize,
     floor: usize,
+    /// Host objects must end on this absolute boundary. Other tiers use 1.
+    stride: usize,
     /// The checkpoint, once settled; `ZERO` if the owner holds none.
     point: Checkpoint,
     settled: bool,
@@ -163,11 +165,16 @@ struct LowerQuery {
 }
 
 impl LowerQuery {
+    fn can_restore_at(&self, position: usize) -> bool {
+        self.stride == 1 || position.is_multiple_of(self.stride)
+    }
+
     fn new(asker: Asker, end: usize, floor: usize) -> Self {
         Self {
             asker,
             end,
             floor,
+            stride: 1,
             point: Checkpoint::ZERO,
             settled: false,
             opens_with: NO_QUERY,
@@ -303,6 +310,7 @@ impl HybridPrefixEvaluator {
         tier: StorageTier,
         end: usize,
         floor: usize,
+        stride: usize,
     ) -> Option<Checkpoint> {
         let end = end.min(self.max_blocks);
         if tier == StorageTier::Device {
@@ -323,7 +331,7 @@ impl HybridPrefixEvaluator {
             return Some(self.lower_queries[index][slot as usize].point);
         }
         self.is_hybrid(owner)
-            .then(|| self.settle_alone(owner, tier, end, floor))
+            .then(|| self.settle_alone(owner, tier, end, floor, stride))
     }
 
     /// The asker that stands for `owner` in a query: any worker, and a cache
@@ -453,12 +461,14 @@ impl HybridPrefixEvaluator {
         tier: StorageTier,
         end: usize,
         floor: usize,
+        stride: usize,
     ) -> Checkpoint {
         if !self.view.tier_has_checkpoints(tier) {
             return Checkpoint::ZERO;
         }
         let visited = &self.visited[tier_index(tier)];
         let mut position = end.min(visited.first.len().saturating_sub(1));
+        position -= position % stride;
         while position > floor {
             for hash in visited.at(position) {
                 let mut held = false;
@@ -468,7 +478,7 @@ impl HybridPrefixEvaluator {
                     return Checkpoint { position, hash };
                 }
             }
-            position -= 1;
+            position -= stride;
         }
         Checkpoint::ZERO
     }
@@ -541,7 +551,10 @@ impl HybridPrefixEvaluator {
                                 let query = &mut queries[next as usize];
                                 next = query.same_asker;
                                 // Open: not settled, opened, and above its floor.
-                                if !query.settled && query.end >= position && query.floor < position
+                                if !query.settled
+                                    && query.end >= position
+                                    && query.floor < position
+                                    && query.can_restore_at(position)
                                 {
                                     query.point = Checkpoint { position, hash };
                                     query.settled = true;
@@ -559,7 +572,9 @@ impl HybridPrefixEvaluator {
                             if query.settled || query.floor >= position {
                                 return false;
                             }
-                            if owners.contains(&self.asker_owner(query.asker)) {
+                            if query.can_restore_at(position)
+                                && owners.contains(&self.asker_owner(query.asker))
+                            {
                                 query.point = Checkpoint { position, hash };
                                 query.settled = true;
                                 blocks[query.floor].1 -= 1;
@@ -772,6 +787,18 @@ impl HybridPrefixEvaluator {
             // their ranges until the tier is trimmed below.
             let workers = queries.len();
             self.add_hint_queries(*tier, details, &mut queries);
+            // A checkpoint inside a host object cannot end a restore. Resolve
+            // the projected rank once per query, outside the shard read guard.
+            if *tier == StorageTier::HostPinned && !snapshot.host_restore_blocks.is_empty() {
+                for query in &mut queries {
+                    let owner = self.asker_owner(query.asker);
+                    if let Some(worker) = snapshot.projection().project(owner)
+                        && let Some(blocks) = snapshot.host_restore_blocks.get(&worker)
+                    {
+                        query.stride = blocks.get();
+                    }
+                }
+            }
             self.settle_lower(*tier, &mut queries);
             for query in &queries[..workers] {
                 // Each of these queries was made for a worker.
@@ -927,35 +954,34 @@ impl HybridPrefixEvaluator {
         tier: StorageTier,
         floor: usize,
     ) -> Option<usize> {
-        let (checkpoint, route_cap, device_prefix) = match source {
+        let (owner, worker) = match source {
             KvTransferCandidateSource::Worker(worker) => {
-                let state = self.workers.get(&worker);
-                let checkpoint = if tier == StorageTier::Device {
-                    match state {
-                        Some(state) => state.checkpoint(end.min(self.max_blocks), floor),
-                        None => self.checkpoint(ResidencyOwner::worker(worker), tier, end, floor),
-                    }
-                } else {
-                    self.checkpoint(ResidencyOwner::worker(worker), tier, end, floor)
-                };
-                (
-                    checkpoint,
-                    state.and_then(|state| state.resume_cap),
-                    state.map(|state| state.checkpoint.position).unwrap_or(0),
-                )
+                (Some(ResidencyOwner::worker(worker)), Some(worker))
             }
             KvTransferCandidateSource::CacheOwner(key) => (
-                // The view answers only for a hybrid cache owner it tracks.
-                self.view
-                    .hybrid_cache_owner(key)
-                    .and_then(|owner| self.checkpoint(owner, tier, end, floor)),
-                snapshot
-                    .and_then(|snapshot| snapshot.projection().project_key(key))
-                    .and_then(|worker| self.workers.get(&worker))
-                    .and_then(|state| state.resume_cap),
-                0,
+                self.view.hybrid_cache_owner(key),
+                snapshot.and_then(|snapshot| snapshot.projection().project_key(key)),
             ),
         };
+        let state = worker.and_then(|worker| self.workers.get(&worker));
+        let route_cap = state.and_then(|state| state.resume_cap);
+        // Only the worker itself can serve its Device prefix.
+        let device_prefix = match source {
+            KvTransferCandidateSource::Worker(_) => state.map_or(0, |s| s.checkpoint.position),
+            KvTransferCandidateSource::CacheOwner(_) => 0,
+        };
+        let stride = snapshot
+            .filter(|_| tier == StorageTier::HostPinned)
+            .and_then(|s| s.host_restore_blocks.get(&worker?))
+            .map_or(1, |blocks| blocks.get());
+        // A projected worker's route can stop inside an object, e.g. at a
+        // Device checkpoint. Find a real checkpoint within that bound.
+        let end = if stride > 1 && matches!(source, KvTransferCandidateSource::CacheOwner(_)) {
+            end.min(route_cap.unwrap_or(end))
+        } else {
+            end
+        };
+        let checkpoint = owner.and_then(|owner| self.checkpoint(owner, tier, end, floor, stride));
         match (checkpoint, route_cap) {
             (Some(point), route_cap) => Some(
                 point
@@ -1371,13 +1397,20 @@ mod tests {
         use crate::LowerTierContinuation;
         let worker = WorkerWithDpRank::new(7, 0);
         let hash = ExternalSequenceBlockHash;
-        // The Device checkpoint is at block 2, and the host walk continues over
-        // blocks 3 and 4. Host credit ends at the deepest host checkpoint among
-        // those two; one at block 2 or above is outside the walk. The
-        // continuation ends there too, with the hash of the block it names.
-        for (host_checkpoints, expected_hits) in
-            [(&[3, 4][..], 2), (&[3][..], 1), (&[2][..], 0), (&[][..], 0)]
-        {
+        // The device checkpoint is at 2. The host walk has already been
+        // capped at its last complete object, but a checkpoint inside that
+        // object must not displace an earlier eligible checkpoint.
+        for (host_checkpoints, end, size, expected_hits) in [
+            (&[3, 4][..], 4, 1usize, 2),
+            (&[3][..], 4, 1, 1),
+            (&[2][..], 4, 1, 0),
+            (&[][..], 4, 1, 0),
+            (&[3][..], 4, 4, 0),
+            (&[4][..], 4, 4, 2),
+            (&[4, 6][..], 8, 4, 2),
+        ] {
+            let snapshot = ResidencyRoutingSnapshot::default()
+                .with_host_restore_blocks(worker, size.try_into().unwrap());
             let residency = KvCacheGroupResidency::new();
             residency.declare_layout(ResidencyOwner::worker(worker));
             store_device_checkpoint(&residency, worker, 2);
@@ -1399,21 +1432,27 @@ mod tests {
             evaluator.prepare_device(&raw);
             evaluator.on_tier(StorageTier::HostPinned);
             evaluator.observe_worker(worker);
-            for position in 3..=4 {
+            for position in 3..=end {
                 evaluator.observe_block(position, hash(position as u64));
             }
             let mut lower = HashMap::from([(
                 StorageTier::HostPinned,
                 LowerTierMatchDetails {
-                    hits: FxHashMap::from_iter([(worker, 2)]),
+                    hits: FxHashMap::from_iter([(worker, end - 2)]),
                     next_continuations: FxHashMap::from_iter([(
                         worker,
-                        LowerTierContinuation::new(4, hash(4)),
+                        LowerTierContinuation::new(end, hash(end as u64)),
                     )]),
+                    kv_transfer_candidates: Some(KvTransferCandidates {
+                        block_hashes: (1..=end as u64).map(hash).collect(),
+                        owner_prefix_blocks: vec![(worker.into(), end)],
+                        routing_snapshot: Some(std::sync::Arc::new(snapshot.clone())),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
             )]);
-            evaluator.finish(&mut raw, &mut lower, &Default::default());
+            evaluator.finish(&mut raw, &mut lower, &snapshot);
 
             let context = format!("host checkpoints {host_checkpoints:?}");
             let host = &lower[&StorageTier::HostPinned];
@@ -1429,6 +1468,12 @@ mod tests {
                 "{context}"
             );
             assert_eq!(raw.overlap_scores.scores[&worker], 2, "{context}");
+            let hints = host.kv_transfer_candidates.as_ref().unwrap();
+            assert_eq!(
+                hints.owner_prefix_blocks,
+                vec![(worker.into(), 2 + expected_hits)]
+            );
+            assert_eq!(hints.block_hashes.len(), 2 + expected_hits);
         }
     }
 
@@ -1825,6 +1870,40 @@ mod tests {
             ),
             Some(0)
         );
+    }
+
+    #[test]
+    fn projected_host_hint_needs_a_checkpoint_inside_the_route_cap() {
+        use crate::prelude::{ResidencyOwnerKeyExt, ResidencyProjection, RouterEvent};
+        let worker = WorkerWithDpRank::new(7, 0);
+        let owner = crate::testing::cache_owner();
+        let key = ResidencyOwner::cache_owner(owner).compact_key();
+        let snapshot = ResidencyRoutingSnapshot::from_projection(
+            ResidencyProjection::new([(owner, worker)]).unwrap(),
+        )
+        .with_host_restore_blocks(worker, 4usize.try_into().unwrap());
+        let table = KvCacheGroupResidency::new();
+        let tier = StorageTier::HostPinned;
+        for pos in [4, 6] {
+            let stored = crate::testing::recurrent_store(worker, tier, pos);
+            let mut event = RouterEvent::with_cache_owner(7, stored.event, tier, owner);
+            event.kv_cache_group = stored.kv_cache_group;
+            table.apply(&event);
+        }
+        let mut evaluator = HybridPrefixEvaluator::new(&table, None);
+        evaluator.on_tier(tier);
+        evaluator.observe_cache_owner(key);
+        for pos in 1..=8 {
+            evaluator.observe_block(pos, ExternalSequenceBlockHash(pos as u64));
+        }
+        let source = KvTransferCandidateSource::CacheOwner(key);
+        for (cap, expected) in [(8, 4), (6, 4), (2, 0)] {
+            evaluator.worker_state(worker).resume_cap = Some(cap);
+            assert_eq!(
+                evaluator.source_cap(source, Some(&snapshot), 8, tier, 0),
+                Some(expected)
+            );
+        }
     }
 
     #[test]
