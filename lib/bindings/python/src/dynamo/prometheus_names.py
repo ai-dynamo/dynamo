@@ -99,7 +99,7 @@ class frontend_service:
     ROUTER_WORKER_STATE = "router_worker_state"
     # Total number of LLM requests processed
     REQUESTS_TOTAL = "requests_total"
-    # Total number of LLM requests accepted by the frontend handler
+    # Total number of LLM requests accepted by the frontend, including readiness and disabled-endpoint rejections
     REQUESTS_STARTED_TOTAL = "requests_started_total"
     # Admitted requests that have not produced an output token.
     AWAITING_FIRST_TOKEN_REQUESTS = "awaiting_first_token_requests"

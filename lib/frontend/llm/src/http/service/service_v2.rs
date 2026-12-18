@@ -1964,9 +1964,13 @@ impl HttpServiceConfigBuilder {
     }
 }
 
-fn metrics_endpoint_for(endpoint_type: EndpointType) -> Option<dynamo_metrics::request::Endpoint> {
+fn record_disabled_endpoint_rejection(
+    state: &Arc<State>,
+    endpoint_type: EndpointType,
+    headers: &axum::http::HeaderMap,
+) {
     use dynamo_metrics::request::Endpoint as MetricsEndpoint;
-    Some(match endpoint_type {
+    let endpoint = match endpoint_type {
         EndpointType::Chat => MetricsEndpoint::ChatCompletions,
         EndpointType::Completion => MetricsEndpoint::Completions,
         EndpointType::Embedding => MetricsEndpoint::Embeddings,
@@ -1981,17 +1985,8 @@ fn metrics_endpoint_for(endpoint_type: EndpointType) -> Option<dynamo_metrics::r
         EndpointType::AnthropicMessages => MetricsEndpoint::AnthropicMessages,
         EndpointType::Generate => MetricsEndpoint::Generate,
         EndpointType::SystemOne => MetricsEndpoint::SystemOne,
-        EndpointType::Realtime | EndpointType::Batch | EndpointType::Actions => return None,
-    })
-}
-
-fn record_disabled_endpoint_rejection(
-    state: &Arc<State>,
-    endpoint_type: EndpointType,
-    headers: &axum::http::HeaderMap,
-) {
-    let Some(endpoint) = metrics_endpoint_for(endpoint_type) else {
-        return;
+        // No request metrics for these endpoints.
+        EndpointType::Realtime | EndpointType::Batch | EndpointType::Actions => return,
     };
     let request_id = super::openai::get_or_create_request_id(headers);
     // This gate runs before the body is read, so streaming requests are
@@ -2817,7 +2812,6 @@ mod tests {
             response.json::<serde_json::Value>().await.unwrap()["reason"],
             "model HTTP inference routes are not ready"
         );
-        // Model readiness must not change process-level health or liveness.
         for path in ["/health", "/live"] {
             assert_eq!(
                 client
@@ -2895,10 +2889,6 @@ mod tests {
             .enable_model_endpoint(EndpointType::Chat, true)
             .unwrap();
 
-        // One not-ready request per tracked inference route, plus a streaming
-        // chat request and the video-stream route so both request types are
-        // covered. Every request must hit the readiness-gate 503 and be
-        // recorded exactly once under the requested model.
         let cases = [
             (
                 EndpointType::Chat,
@@ -2975,7 +2965,6 @@ mod tests {
                 "{path}"
             );
         }
-        // Transcriptions takes multipart with a non-empty `file` part.
         control
             .enable_model_endpoint(EndpointType::Transcriptions, true)
             .unwrap();
