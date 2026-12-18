@@ -129,7 +129,7 @@ securityContext:
 
 ### NIXL Plugin ABI Mismatch on Decode Multinode
 
-When running multinode decode, the decode leader launches workers via `mpirun -> mgmn_worker_node`, which loads TRT-LLM's bundled NIXL rather than the system `nixl_cu13`. The container's default `NIXL_PLUGIN_DIR` points to system plugins that are ABI-incompatible with TRT-LLM's bundled NIXL. Override this **on the decode service only**:
+When running multinode decode, the decode leader launches workers via `mpirun -> mgmn_worker_node`, which loads TRT-LLM's bundled NIXL rather than the system `nixl_cu13`. The container's default `NIXL_PLUGIN_DIR` points to system plugins that are ABI-incompatible with TRT-LLM's bundled NIXL. Override this **on the decode component only**:
 
 ```yaml
 env:
@@ -155,16 +155,19 @@ spec:
       name: my-compute-domain-channel
 ```
 
-Both prefill and decode services must include ResourceClaims:
+Both prefill and decode components must include ResourceClaims:
 
 ```yaml
-resources:
-  claims:
-    - name: compute-domain-channel
-extraPodSpec:
-  resourceClaims:
-    - name: compute-domain-channel
-      resourceClaimTemplateName: my-compute-domain-channel
+podTemplate:
+  spec:
+    resourceClaims:
+      - name: compute-domain-channel
+        resourceClaimTemplateName: my-compute-domain-channel
+    containers:
+    - name: main
+      resources:
+        claims:
+          - name: compute-domain-channel
 ```
 
 Required NCCL environment variables for GB200:

@@ -278,8 +278,8 @@ Directly PATCHes the DGD resource to update replica counts. The operator watches
 **Design decisions:**
 
 - Uses `DYN_PARENT_DGD_K8S_NAME` to find its parent DGD (injected by operator)
-- Resolves services by `subComponentType` field (prefill/decode), with fallback to legacy component names
-- Validates deployment structure on startup: checks that prefill and decode services exist and model names match
+- Resolves components by `type` (`prefill`/`decode`); for decode it falls back to the sole `type: worker` component (aggregated graphs), then to the configured component name if that component is untyped or `type: worker`
+- Validates deployment structure on startup: checks that prefill and decode components exist and model names match
 
 ### VirtualConnector
 
