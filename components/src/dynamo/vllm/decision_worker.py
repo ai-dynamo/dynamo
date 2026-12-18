@@ -40,6 +40,7 @@ from dynamo.runtime import Context
 
 logger = logging.getLogger(__name__)
 _CLEANUP_TIMEOUT = 5
+_STARTUP_TIMEOUT = 30
 _MAX_TOKENIZATION_BYTES = 16 * 1024 * 1024
 _MAX_TOKENIZATION_TOKENS = 1_048_576
 _request_scope: ContextVar["_ReadScope"] = ContextVar("decision_read_scope")
@@ -382,33 +383,32 @@ class DecisionWorker:
         )
 
     async def initialize(self, shutdown_event):
-        native = _EngineClient(self.engine)
-        renderer = OnlineRenderer(
-            self.engine.model_config,
-            native.renderer,
-            request_logger=None,
-            chat_template=None,
-            chat_template_content_format="auto",
-        )
-        strategy = select_read_strategy(
-            self.engine.model_config, await self.engine.get_supported_tasks()
-        )
-        self.strategy = strategy(
-            ReadContext(
-                native,
-                renderer,
-                None,
-                "auto",
-                {},
-                prepare=_prepare,
-                validate_prompts=lambda prompts: _request_scope.get().validate_prompts(
-                    prompts, self.engine.model_config.max_model_len
-                ),
+        async with asyncio.timeout(_STARTUP_TIMEOUT):
+            native = _EngineClient(self.engine)
+            renderer = OnlineRenderer(
+                self.engine.model_config,
+                native.renderer,
+                request_logger=None,
+                chat_template=None,
+                chat_template_content_format="auto",
             )
-        )
-        await asyncio.wait_for(
-            self.execute(self.health_check_payload(), Context(), shutdown_event), 30
-        )
+            strategy = select_read_strategy(
+                self.engine.model_config, await self.engine.get_supported_tasks()
+            )
+            self.strategy = strategy(
+                ReadContext(
+                    native,
+                    renderer,
+                    None,
+                    "auto",
+                    {},
+                    prepare=_prepare,
+                    validate_prompts=lambda prompts: _request_scope.get().validate_prompts(
+                        prompts, self.engine.model_config.max_model_len
+                    ),
+                )
+            )
+            await self.execute(self.health_check_payload(), Context(), shutdown_event)
 
     async def handle(self, request, context, shutdown_event):
         if (

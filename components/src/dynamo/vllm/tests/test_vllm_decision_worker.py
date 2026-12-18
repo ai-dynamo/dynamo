@@ -924,6 +924,37 @@ async def test_invalid_native_read_options_do_not_submit_engine_work(options):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", ["discovery", "canary"])
+async def test_initialization_deadline_covers_discovery_and_canary(
+    monkeypatch, blocked
+):
+    instance = worker()
+    budget = asyncio.timeout(0)
+
+    async def stalled(*args):
+        await asyncio.Event().wait()
+
+    instance.engine.get_supported_tasks = AsyncMock(
+        side_effect=stalled if blocked == "discovery" else None,
+        return_value=("generate",),
+    )
+    instance.execute = AsyncMock(side_effect=stalled)
+    monkeypatch.setattr(decisions, "OnlineRenderer", Mock())
+    monkeypatch.setattr(decisions, "ReadContext", Mock())
+    monkeypatch.setattr(
+        decisions,
+        "select_read_strategy",
+        Mock(return_value=Mock(return_value=instance.strategy)),
+    )
+    monkeypatch.setattr(decisions.asyncio, "timeout", lambda _seconds: budget)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(instance.initialize(asyncio.Event()), 1)
+    assert budget.expired()
+    instance.engine.get_supported_tasks.assert_awaited_once()
+    assert instance.execute.await_count == (blocked == "canary")
+
+
+@pytest.mark.asyncio
 async def test_abort_failure_closes_decision_admission_and_requests_shutdown():
     instance = worker(concurrency=1)
     instance.engine.release = asyncio.Event()
