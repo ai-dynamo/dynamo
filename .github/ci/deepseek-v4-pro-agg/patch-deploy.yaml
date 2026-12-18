@@ -13,8 +13,17 @@ spec:
   services:
     Frontend:
       extraPodMetadata:
+        labels:
+          tags.datadoghq.com/service: dsv4-pro-agg-nightly
         annotations:
           nvidia.com/disable-image-pull-secret-discovery: "true"
+          ad.datadoghq.com/tags: '{"inference_engine": "vllm"}'
+          ad.datadoghq.com/main.checks: |-
+            {
+              "dynamo": {
+                "instances": [{"openmetrics_endpoint": "http://%%host%%:8000/metrics"}]
+              }
+            }
       volumeMounts:
       - name: shared-model-cache
         mountPoint: /opt/models
@@ -46,8 +55,24 @@ spec:
                   values: [customer-gpu-o7v, customer-gpu-w0e]
     worker:
       extraPodMetadata:
+        labels:
+          tags.datadoghq.com/service: dsv4-pro-agg-nightly
         annotations:
           nvidia.com/disable-image-pull-secret-discovery: "true"
+          ad.datadoghq.com/tags: '{"inference_engine": "vllm"}'
+          ad.datadoghq.com/main.checks: |-
+            {
+              "dynamo": {
+                "instances": [{"openmetrics_endpoint": "http://%%host%%:9090/metrics"}]
+              },
+              "vllm": {
+                "instances": [{
+                  "openmetrics_endpoint": "http://%%host%%:9090/metrics",
+                  "histogram_buckets_as_distributions": true,
+                  "collect_counters_with_distributions": true
+                }]
+              }
+            }
       envs:
       # Allow long prefills and cold JIT before marking workers unhealthy.
       - name: DYN_HEALTH_CHECK_REQUEST_TIMEOUT
