@@ -73,14 +73,16 @@ def poisson_arrivals(
     """Sample arrival timestamps (ms, sorted) from a time-varying Poisson process.
 
     Each ``bin_s`` window draws a Poisson count from λ(t)·bin_s and scatters
-    those arrivals uniformly within the bin.
+    those arrivals uniformly within the bin; the last window is clipped to
+    duration_s.
     """
     out: List[float] = []
     t = 0.0
     while t < duration_s:
-        n = _poisson(rng, max(0.0, rate_fn(t)) * bin_s)
+        width_s = min(bin_s, duration_s - t)
+        n = _poisson(rng, max(0.0, rate_fn(t)) * width_s)
         for _ in range(n):
-            out.append((t + rng.random() * bin_s) * 1000.0)
+            out.append((t + rng.random() * width_s) * 1000.0)
         t += bin_s
     out.sort()
     return out
