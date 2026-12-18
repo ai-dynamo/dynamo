@@ -38,15 +38,15 @@ const fn default_track_prefill_tokens() -> bool {
 
 pub const DYN_ROUTER_MIN_INITIAL_WORKERS: &str = "DYN_ROUTER_MIN_INITIAL_WORKERS";
 
-/// Selects a configured custom worker-selection policy instance.
+/// Selects a registered worker-selection policy type, with default parameters.
 ///
 /// The reserved value `default` selects Dynamo's built-in worker selector.
 pub const DYN_ROUTER_WORKER_SELECTION_POLICY: &str = "DYN_ROUTER_WORKER_SELECTION_POLICY";
 
-/// Selects a configured custom worker-selection policy instance for prefill workers.
+/// Selects a registered worker-selection policy type, or `default`, for prefill workers.
 pub const DYN_ROUTER_PREFILL_POLICY: &str = "DYN_ROUTER_PREFILL_POLICY";
 
-/// Selects a configured custom worker-selection policy instance for decode workers.
+/// Selects a registered worker-selection policy type, or `default`, for decode workers.
 pub const DYN_ROUTER_DECODE_POLICY: &str = "DYN_ROUTER_DECODE_POLICY";
 
 /// Selects the process-local retention policy for a primary approximate indexer.
@@ -547,13 +547,13 @@ pub struct KvRouterConfig {
     #[serde(skip)]
     pub disable_queueing: bool,
 
-    /// Optional prefill worker-selection instance override.
+    /// Optional prefill worker-selection policy override: a registered policy type, or `default`.
     ///
     /// This process-local value is not serialized into worker model cards.
     #[serde(skip)]
     pub router_prefill_policy: Option<String>,
 
-    /// Optional decode worker-selection instance override.
+    /// Optional decode worker-selection policy override: a registered policy type, or `default`.
     ///
     /// This process-local value is not serialized into worker model cards.
     #[serde(skip)]
@@ -1038,8 +1038,8 @@ impl KvRouterConfig {
         &self,
         selected: Result<Option<String>, VarError>,
     ) -> Result<WorkerSelectionPolicySelections, WorkerSelectionPolicyConfigError> {
-        /// A CLI or environment override names a policy: the reserved `default`, a registered
-        /// type, or (deprecated) an `instances:` entry. Blank values fall through.
+        /// A CLI or environment override names a policy: the reserved `default` or a registered
+        /// type. Blank values fall through.
         fn named(value: Option<&str>) -> Option<WorkerSelectionPolicySelection> {
             value
                 .map(str::trim)

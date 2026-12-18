@@ -284,6 +284,26 @@ worker_selection:
 
 `type` names a registered provider and `parameters` is the mapping it validates; a bare type name works when the provider accepts empty parameters. An omitted role uses the built-in policy. Role rules and override order are in [Worker Selection](../../../../reference/components/frontend-configuration.mdx#worker-selection).
 
+v1.9 removed the pre-v1.8 form, a `worker_selection.instances` list of named `{type, parameters}` entries referenced by name from each role. A policy file that still has `instances` fails at startup with an unknown-field error. Move each entry's `type` and `parameters` under the role that named it:
+
+```yaml
+# Before
+worker_selection:
+  prefill: busy-prefill
+  instances:
+    - name: busy-prefill
+      type: least-busy
+      parameters:
+        min_device_overlap_blocks: 1
+
+# After
+worker_selection:
+  prefill:
+    type: least-busy
+    parameters:
+      min_device_overlap_blocks: 1
+```
+
 ### Test the Policy
 
 ```bash

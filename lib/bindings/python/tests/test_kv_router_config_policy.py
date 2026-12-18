@@ -102,18 +102,16 @@ def test_policy_parameters_resolve_every_worker_type() -> None:
 
 
 def test_policy_parameters_rejects_a_selected_policy_instance(tmp_path, monkeypatch):
-    # A selected instance's own parameters (credit 3.0 here) are not resolved,
+    # A selected inline policy's own parameters (credit 3.0 here) are not resolved,
     # so the startup map is not reported for the role it serves.
     monkeypatch.delenv("DYN_ROUTER_WORKER_SELECTION_POLICY", raising=False)
     policy = tmp_path / "router_policy.yaml"
     policy.write_text(
         "worker_selection:\n"
-        "  aggregated: tuned\n"
-        "  instances:\n"
-        "    - name: tuned\n"
-        "      type: dynamo-default-cost-fn\n"
-        "      parameters:\n"
-        "        overlap_score_credit: 3.0\n",
+        "  aggregated:\n"
+        "    type: dynamo-default-cost-fn\n"
+        "    parameters:\n"
+        "      overlap_score_credit: 3.0\n",
         encoding="utf-8",
     )
     config = KvRouterConfig(router_policy_config=str(policy))
@@ -124,6 +122,6 @@ def test_policy_parameters_rejects_a_selected_policy_instance(tmp_path, monkeypa
         "prefill"
     )
 
-    monkeypatch.setenv("DYN_ROUTER_WORKER_SELECTION_POLICY", "tuned")
+    monkeypatch.setenv("DYN_ROUTER_WORKER_SELECTION_POLICY", "dynamo-default-cost-fn")
     with pytest.raises(ValueError, match="selects worker-selection policy instance"):
         KvRouterConfig().policy_parameters("decode")

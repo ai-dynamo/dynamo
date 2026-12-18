@@ -49,6 +49,35 @@ worker_selection:
   decode: dynamo-two-tier-cost-fn
 ```
 
+> [!NOTE]
+> Before v1.8, the YAML listed `instances` (each with a `name`, a `type`, and `parameters`) and each
+> role referenced an instance by name. v1.9 removed that form: a policy file that still has
+> `instances` fails at startup with an unknown-field error. Move each instance's `type` and
+> `parameters` under the role that selected it:
+>
+> ```yaml
+> # Before
+> worker_selection:
+>   decode: tuned
+>   instances:
+>     - name: tuned
+>       type: dynamo-default-cost-fn
+>       parameters:
+>         router_temperature: 0.5
+>
+> # After
+> worker_selection:
+>   decode:
+>     type: dynamo-default-cost-fn
+>     parameters:
+>       router_temperature: 0.5
+> ```
+>
+> `DYN_ROUTER_WORKER_SELECTION_POLICY`, `DYN_ROUTER_PREFILL_POLICY`, `DYN_ROUTER_DECODE_POLICY`, and
+> the matching flags take `default` or a policy type, not an instance name. They cannot carry
+> parameters, so if one named a tuned instance, unset it and write the tuned policy inline for that
+> role.
+
 ```bash
 python3 -m dynamo.frontend --router-policy-config worker-selection.yaml
 ```
