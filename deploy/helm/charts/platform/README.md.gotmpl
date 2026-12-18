@@ -129,6 +129,26 @@ Enable experimental live retune per deployment with `retune.executor: dgdr` in t
 
 #### CRD and admission breaking changes
 
+##### DynamoPoolRelay cluster IDs are DNS-1123 subdomains
+
+**Change:** A `DynamoPoolRelay`'s `spec.clusterId` must be a DNS-1123 subdomain of at most 128
+characters: lowercase letters, digits, `-` and `.`, starting and ending with a letter or digit.
+This is the format of a cluster's ID in its ClusterSet, which the operator compares `clusterId`
+with. Earlier operators accepted any value of 1 to 128 characters without surrounding white space.
+
+**Affected:** Relays whose `clusterId` has another character, such as an uppercase letter, `_`,
+`/`, or a space.
+
+**Action:** Give such a relay a `clusterId` in the format before you create it again or set
+`globalDiscovery` on it. Changing `clusterId` restarts the relay's Pods.
+
+**Existing deployments:** Installing the CRDs does not rewrite stored relays, and the operator
+keeps running such a relay. The API server accepts other updates to it while `clusterId` is
+unchanged, through CRD validation ratcheting: the `CRDValidationRatcheting` feature gate, on by
+default from Kubernetes 1.30 and always on from 1.33. The platform's CRDs need that feature;
+without it, the API server rejects the `DynamoGraphDeployment` CRD. The API server still rejects
+`globalDiscovery` on such a relay until its `clusterId` has the format.
+
 ##### Reserved DGDR null-deletion directives
 
 **Affected:** Existing DGDR v1beta2 Requests and Runs whose
@@ -150,6 +170,21 @@ Valid stored override documents are not rewritten and serving workloads are not
 rolled by this change.
 
 #### Operator behavior breaking changes
+
+##### PoolRelay Deployments drop fields that their spec no longer sets
+
+**Change:** The operator now removes a field from a `DynamoPoolRelay`'s Deployment once the
+relay's spec stops setting it. Earlier operators kept every field that the Deployment was created
+with.
+
+**Affected:** A relay whose spec changed since its Deployment was created, so that the Deployment
+kept a field the spec no longer sets: for example, an env entry removed from `podTemplate`,
+narrowed resources, or an image moved off `:latest`, which kept `imagePullPolicy: Always`. The
+first reconcile after the upgrade removes that field, and the relay's Pods restart once. Relays
+whose Deployments match their spec do not restart.
+
+**Action:** None. To see beforehand which relays restart, compare each relay's `podTemplate` with
+its `<name>-pool-relay` Deployment.
 
 ##### LPX units-only deployment contract
 

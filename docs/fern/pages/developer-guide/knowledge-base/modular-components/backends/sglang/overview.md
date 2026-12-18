@@ -13,9 +13,9 @@ We recommend using the [latest stable release](https://github.com/ai-dynamo/dyna
 
 Dynamo SGLang integrates [SGLang](https://github.com/sgl-project/sglang) engines into Dynamo's distributed runtime, enabling disaggregated serving, KV-aware routing, and request cancellation while maintaining full compatibility with SGLang's native engine arguments. It supports LLM inference, embedding models, multimodal vision models, and diffusion-based generation (LLM, image, video).
 
-## Experimental Sidecar
+## Sidecar
 
-The experimental sidecar path runs the Dynamo worker outside SGLang and
+The sidecar path runs the Dynamo worker outside SGLang and
 connects to SGLang's Rust server (`SGLANG_RUST_SERVER=1`) over native gRPC. It
 keeps SGLang's argument surface while separating Dynamo and engine dependencies. See
 [SGLang Sidecar](sidecar.md) for current readiness and launch examples.
@@ -159,7 +159,7 @@ SGLang is optimized for high-throughput serving with fast primitives, providing 
 | **Speculative Decoding** | ✅ | ✅ | — | — | ✅ | — | 🚧 | ✅ | — |
 
 > **Notes:**
-> 1. **Multimodal + KV-Aware Routing**: Media-aware routing requires compatible SGLang cache identities. Builds without hash-forwarding support and [wide-token SGLang builds](multimodal.md#wide-token-sglang-builds) use text-prefix routing. Requests still run with this routing fallback. See [SGLang Multimodal KV Routing](multimodal.md#multimodal-kv-routing) for build requirements and supported models.
+> 1. **Multimodal + KV-Aware Routing**: Media-aware routing requires matching legacy routing tokens or the [routing-label and request-namespace prerequisites](multimodal.md#routing-labels). Wide-token builds lacking the complete interface exclude media blocks from predicted overlap; on engines that scope the whole request by media, the leading text cannot match either. Requests still run with this routing fallback. See [SGLang Multimodal KV Routing](multimodal.md#multimodal-kv-routing) for build requirements and supported models.
 > 2. **Multimodal Patterns**: Supports simple Aggregated **EPD**, **E/PD**, and **E/P/D** patterns. Traditional Disagg **EP/D** is not supported. ([Source](multimodal.md))
 > 3. **Request Cancellation**: Cancellation during the remote prefill phase is not supported in disaggregated mode. ([Source](../../../concepts/fault-tolerance/request-cancellation-architecture.md))
 > 4. **LoRA**: Dynamic adapter loading, discovery, and aggregated inference have pre-merge end-to-end coverage. Unloading is implemented but not exercised by an end-to-end test. Prefill/decode registration has unit coverage, but disaggregated LoRA and feature pairings such as KV-aware routing have not been validated end to end. ([Source](../../../../../cli/operations/lora-adapters.md))

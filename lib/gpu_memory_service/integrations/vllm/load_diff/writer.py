@@ -13,20 +13,25 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
-from gpu_memory_service.client.torch.module import _iter_module_tensors
 from gpu_memory_service.integrations.vllm.load_diff import descriptor
 from gpu_memory_service.integrations.vllm.load_diff.state import _cls, diff, snapshot
 
 if TYPE_CHECKING:
     from gpu_memory_service.client.memory_manager import GMSClientMemoryManager
+    from gpu_memory_service.client.torch.module import RegisteredTensor
 
 logger = logging.getLogger(__name__)
 
 OPTION = "gms_reconstruction_mode"
 MODE = "load_diff"
+
+
+class LoadDiff(NamedTuple):
+    construct: dict
+    identity: dict
 
 
 def selected(vllm_config) -> bool:
@@ -56,11 +61,17 @@ def routing_digest(module: torch.nn.Module) -> dict | None:
     expert_map = module._buffers.get("_expert_map")
     if expert_map is None or expert_map.is_meta:
         return None
-    raw = expert_map.detach().contiguous().reshape(-1).view(torch.uint8).cpu()
+    raw = (
+        expert_map.detach()
+        .contiguous()
+        .reshape(-1)
+        .view(torch.uint8)
+        .to("cpu", copy=True)
+    )
     return {
         "shape": list(expert_map.shape),
         "dtype": str(expert_map.dtype),
-        "sha256": hashlib.sha256(raw.numpy().tobytes()).hexdigest(),
+        "sha256": hashlib.sha256(raw.numpy()).hexdigest(),
     }
 
 
@@ -77,29 +88,19 @@ def forget_load_records(model: torch.nn.Module) -> None:
             module.loaded_shard_ids = {}
 
 
-def descriptor_allocation(manager: "GMSClientMemoryManager", model) -> str:
-    """An allocation that outlives the write: one a parameter lives in.
-
-    The writer releases allocations that hold only non-parameter storage once
-    it has copied that storage out, and GMS drops an allocation's metadata
-    with it. The first mapping can be such an allocation.
-    """
-    spans = [
-        (va, va + m.aligned_size, m.allocation_id) for va, m in manager.mappings.items()
-    ]
-    for param in model.parameters():
-        ptr = param.data_ptr()
-        for start, end, allocation_id in spans:
-            if start <= ptr < end:
-                return allocation_id
+def descriptor_allocation(registered: list[RegisteredTensor]) -> str:
+    """Use a registered parameter's allocation. Workspace-only mappings can disappear."""
+    for entry in registered:
+        if entry.kind == "parameter":
+            return entry.allocation_id
     raise RuntimeError("Load diff needs a model parameter in GMS memory")
 
 
 def publish(
     manager: "GMSClientMemoryManager",
     model: torch.nn.Module,
-    construct: dict,
-    identity: dict,
+    load_diff: LoadDiff,
+    registered: list[RegisteredTensor],
 ) -> None:
     """Publish the load diff of ``model`` against its ``construct`` snapshot.
 
@@ -108,16 +109,10 @@ def publish(
     """
     forget_load_records(model)
     final = snapshot(model)
-    changed = diff(construct, final)
-    registered = set(manager.metadata_list())
+    changed = diff(load_diff.construct, final)
     aliases, storage_aliases = {}, {}
     objects, storages = {}, {}
-    # Hold every tensor until the walk ends: properties can return new
-    # tensors, whose ids would otherwise be reused by later ones.
-    tensors = list(_iter_module_tensors(model))
-    for name, tensor, kind in tensors:
-        if name not in registered:
-            continue
+    for name, tensor, kind, _ in registered:
         # Names that were one tensor object stay one tensor on the reader.
         aliases[name] = objects.setdefault(int(tensor._cdata), name)
         if kind != "parameter":
@@ -126,7 +121,7 @@ def publish(
             )
             storage_aliases[name] = [canonical, tensor.data_ptr() - base]
     body = dict(
-        identity=identity,
+        identity=load_diff.identity,
         sources=descriptor.source_hashes(descriptor.source_modules(model, final)),
         modules={name: module_row(m) for name, m in model.named_modules()},
         aliases=aliases,
@@ -134,7 +129,7 @@ def publish(
         final=final,
         changed=changed,
     )
-    stored = descriptor.put(manager, descriptor_allocation(manager, model), body)
+    stored = descriptor.put(manager, descriptor_allocation(registered), body)
     logger.info(
         "[GMS] load diff published: %d modules, %d attributes changed by loading "
         "in %d owners, %d source modules, %.1f KiB compressed",

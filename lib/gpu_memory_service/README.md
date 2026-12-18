@@ -563,6 +563,25 @@ The integration uses a custom worker class (`GMSWorker`) that:
   - `kv_cache`: separate RW-only tag for mutable KV-cache memory
 - Routes both weight and KV-cache allocation through a `CUDAPluggableAllocator` backed by the appropriate GMS tag
 
+##### vLLM writer storage and native extensions
+
+The writer registers the initial model tensors once. It moves writable PyTorch
+buffers and workspaces to private storage before profiling, preserving aliases
+between them. It retains the original storage for readers. After profiling it
+checks the backing storage and outstanding references again before mapping the
+published allocations read-only in every engine, including the writer.
+
+- Treat shared weights and registered ModelExpress exports as immutable.
+  Keep mutable state in separate buffers. Do not create writable aliases of
+  published weights during profiling or serving.
+- Allocate native writable workspaces outside the weight pool. A raw device
+  address can outlive the tensor that supplied it without adding a PyTorch
+  reference. GMS cannot discover or relocate that pointer. Acquire pointers
+  to private buffers after the writer moves them.
+- Release borrowed handles such as DLPack capsules before returning from
+  loading. The writer can reject publication when it cannot account for a
+  reference, even if the holder only reads the tensor.
+
 #### SGLang
 
 ```bash

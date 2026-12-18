@@ -12,6 +12,7 @@ if not HAS_GMS or not HAS_TORCH:
     pytest.skip("GMS and Torch are required", allow_module_level=True)
 
 import torch
+from gpu_memory_service.client.torch.module import RegisteredTensor
 from gpu_memory_service.integrations.vllm.load_diff import writer
 
 pytestmark = [
@@ -35,20 +36,13 @@ def test_option_selects_load_diff_and_rejects_unknown_modes():
 
 
 def test_descriptor_goes_on_an_allocation_a_parameter_lives_in():
-    model = torch.nn.Linear(2, 2)
-    workspace = torch.zeros(64)
-    mappings = {
-        workspace.data_ptr(): SimpleNamespace(
-            aligned_size=workspace.nbytes, allocation_id="workspace"
-        ),
-        model.weight.data_ptr(): SimpleNamespace(
-            aligned_size=model.weight.nbytes, allocation_id="weight"
-        ),
-    }
-    manager = SimpleNamespace(mappings=mappings)
-    assert writer.descriptor_allocation(manager, model) == "weight"
+    buffer = RegisteredTensor("scale", torch.ones(1), "buffer", "scales")
+    weight = RegisteredTensor(
+        "w", torch.nn.Parameter(torch.ones(2)), "parameter", "weights"
+    )
+    assert writer.descriptor_allocation([buffer, weight]) == "weights"
     with pytest.raises(RuntimeError, match="parameter in GMS memory"):
-        writer.descriptor_allocation(SimpleNamespace(mappings={}), model)
+        writer.descriptor_allocation([buffer])
 
 
 def test_vllm_shard_records_are_cleared_before_the_final_snapshot():

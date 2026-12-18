@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
 use dashmap::DashMap;
@@ -16,14 +16,17 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use dynamo_kv_events::residency::ResidencyOwner;
 use dynamo_kv_indexer::KvIndexerMetrics;
 use dynamo_router_protocol::identity::RoutingPartitionId;
 use dynamo_router_protocol::worker::WorkerId;
+use dynamo_router_protocol::worker::WorkerWithDpRank;
 
 use super::backend::Indexer;
 #[cfg(test)]
 use super::listener::BatchGate;
-use super::listener::spawn_zmq_listener;
+use super::listener::{ListenerIngestState, spawn_zmq_listener};
+use super::snapshot::ListenerSnapshot;
 
 pub use dynamo_kv_indexer::{IndexClaimError, IndexRegistry, IndexerEntry, LifecycleGuard};
 
@@ -96,6 +99,7 @@ pub enum WorkerSource {
 pub struct ListenerInfo {
     endpoint: String,
     engine_owned_mm_identity: bool,
+    mm_request_cache_scope: bool,
     idempotent_stores: bool,
     status: ListenerStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -149,13 +153,16 @@ struct ListenerRuntime {
 }
 
 pub struct ListenerRecord {
-    endpoint: String,
+    pub(super) endpoint: String,
     replay_endpoint: Option<String>,
-    engine_owned_mm_identity: bool,
-    idempotent_stores: bool,
-    block_size: u32,
+    pub(super) engine_owned_mm_identity: bool,
+    pub(super) mm_request_cache_scope: bool,
+    pub(super) checkpoint_block_ids: AtomicBool,
+    pub(super) idempotent_stores: bool,
+    pub(super) block_size: u32,
     indexer: Indexer,
-    watermark: Arc<AtomicU64>,
+    pub(super) watermark: Arc<AtomicU64>,
+    pub(super) ingest: Arc<tokio::sync::Mutex<ListenerIngestState>>,
     runtime: Mutex<ListenerRuntime>,
     /// Cancelled by deregistration, which drops every attempt at its next await point.
     /// Pausing cancels only the attempt's own token, which lets a batch finish. Read and
@@ -167,10 +174,12 @@ pub struct ListenerRecord {
 }
 
 impl ListenerRecord {
+    #[expect(clippy::too_many_arguments)]
     fn new(
         endpoint: String,
         replay_endpoint: Option<String>,
         engine_owned_mm_identity: bool,
+        mm_request_cache_scope: bool,
         idempotent_stores: bool,
         block_size: u32,
         indexer: Indexer,
@@ -180,10 +189,17 @@ impl ListenerRecord {
             endpoint,
             replay_endpoint,
             engine_owned_mm_identity,
+            mm_request_cache_scope,
+            checkpoint_block_ids: AtomicBool::new(mm_request_cache_scope),
             idempotent_stores,
             block_size,
             indexer,
             watermark,
+            ingest: Arc::new(tokio::sync::Mutex::new(ListenerIngestState::new(
+                block_size,
+                engine_owned_mm_identity,
+                mm_request_cache_scope,
+            ))),
             runtime: Mutex::new(ListenerRuntime {
                 status: ListenerStatus::Pending,
                 last_error: None,
@@ -210,16 +226,12 @@ impl ListenerRecord {
         self.replay_endpoint.as_deref()
     }
 
-    pub(super) fn engine_owned_mm_identity(&self) -> bool {
-        self.engine_owned_mm_identity
-    }
-
     pub(super) fn idempotent_stores(&self) -> bool {
         self.idempotent_stores
     }
 
-    pub(super) fn block_size(&self) -> u32 {
-        self.block_size
+    pub(super) fn ingest(&self) -> Arc<tokio::sync::Mutex<ListenerIngestState>> {
+        self.ingest.clone()
     }
 
     pub(super) fn indexer(&self) -> Indexer {
@@ -385,6 +397,7 @@ impl ListenerRecord {
         ListenerInfo {
             endpoint: self.endpoint.clone(),
             engine_owned_mm_identity: self.engine_owned_mm_identity,
+            mm_request_cache_scope: self.mm_request_cache_scope,
             idempotent_stores: self.idempotent_stores,
             status: runtime.status,
             last_error: runtime.last_error.clone(),
@@ -398,8 +411,37 @@ impl ListenerRecord {
 }
 
 pub struct WorkerEntry {
-    key: RoutingPartitionId,
-    listeners: HashMap<u32, Arc<ListenerRecord>>,
+    pub(super) key: RoutingPartitionId,
+    pub(super) listeners: HashMap<u32, Arc<ListenerRecord>>,
+}
+
+#[derive(Default)]
+struct WorkerGate {
+    lock: Arc<tokio::sync::Mutex<()>>,
+    retiring_partition: Mutex<Option<RoutingPartitionId>>,
+}
+
+type WorkerOperations = DashMap<WorkerId, Arc<WorkerGate>>;
+
+/// Keep same-worker registration behind queued removals without blocking other
+/// workers. The map entry lives only while operations hold or await its gate.
+struct WorkerOperation {
+    operations: Arc<WorkerOperations>,
+    worker_id: WorkerId,
+    gate: Arc<WorkerGate>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for WorkerOperation {
+    fn drop(&mut self) {
+        if self.guard.is_some() {
+            self.gate.retiring_partition.lock().take();
+        }
+        drop(self.guard.take());
+        self.operations.remove_if(&self.worker_id, |_, gate| {
+            Arc::ptr_eq(gate, &self.gate) && Arc::strong_count(gate) == 2
+        });
+    }
 }
 
 /// A retired listener's task, by dp_rank.
@@ -410,20 +452,11 @@ enum Removal {
     DpRank(u32),
 }
 
-/// Workers sharing a slot also wait on each other's removals.
-const WORKER_LOCK_SLOTS: usize = 256;
-
-/// Held by every registration and removal of one worker, until its removal call returns.
-type WorkerLockGuard = tokio::sync::OwnedMutexGuard<()>;
-
-/// Joins the listeners, then removes behind everything they sent.
-///
-/// Both run in a task of their own: the worker has already left the registry, so a
-/// caller dropped in between (a client gone from `/unregister`) must not leave it indexed.
-/// The task also keeps `worker_lock` until the removal call returns, so a new registration
-/// of this worker cannot index blocks the removal would then delete.
+/// Wait for retired listeners to finish, then remove the blocks they published.
+/// The task owns the worker's lock through removal, even if the caller disconnects.
+/// A replacement can start publishing after the old residency and aliases are cleared.
 async fn join_then_remove(
-    worker_lock: WorkerLockGuard,
+    worker_lock: WorkerOperation,
     worker_id: WorkerId,
     tasks: Vec<ListenerTask>,
     indexer: Option<Indexer>,
@@ -439,9 +472,16 @@ async fn join_then_remove(
         let Some(indexer) = indexer else {
             return;
         };
-        match removal {
-            Removal::Worker => indexer.remove_worker(worker_id).await,
-            Removal::DpRank(dp_rank) => indexer.remove_worker_dp_rank(worker_id, dp_rank).await,
+        let result = match removal {
+            Removal::Worker => indexer.remove_worker_and_wait(worker_id).await,
+            Removal::DpRank(dp_rank) => {
+                indexer
+                    .remove_worker_dp_rank_and_wait(worker_id, dp_rank)
+                    .await
+            }
+        };
+        if let Err(error) = result {
+            tracing::error!(worker_id, %error, "Failed to retire KV source");
         }
     });
     if let Err(error) = task.await {
@@ -450,13 +490,17 @@ async fn join_then_remove(
 }
 
 pub struct WorkerRegistry {
-    workers: DashMap<WorkerId, WorkerEntry>,
+    pub(super) workers: DashMap<WorkerId, WorkerEntry>,
+    worker_operations: Arc<WorkerOperations>,
     watermarks: DashMap<(WorkerId, u32), Arc<AtomicU64>>,
     peers: DashMap<String, ()>,
     root_cancel_token: CancellationToken,
     /// The per-partition indexers these listeners feed; shared with whoever reads them.
-    index: Arc<IndexRegistry>,
-    worker_locks: [Arc<tokio::sync::Mutex<()>>; WORKER_LOCK_SLOTS],
+    pub(super) index: Arc<IndexRegistry>,
+    pub(super) recovered:
+        Mutex<HashMap<(RoutingPartitionId, WorkerWithDpRank), Arc<ListenerSnapshot>>>,
+    // Sources recovered without a listener checkpoint, and whether their dump used routing IDs.
+    pub(super) legacy_recovered: Mutex<HashMap<(RoutingPartitionId, ResidencyOwner), bool>>,
 }
 
 impl WorkerRegistry {
@@ -496,23 +540,115 @@ impl WorkerRegistry {
     pub fn with_index(index: Arc<IndexRegistry>, root_cancel_token: CancellationToken) -> Self {
         Self {
             workers: DashMap::new(),
+            worker_operations: Arc::new(DashMap::new()),
             watermarks: DashMap::new(),
             peers: DashMap::new(),
             root_cancel_token,
             index,
-            worker_locks: std::array::from_fn(|_| Arc::default()),
+            recovered: Mutex::new(HashMap::new()),
+            legacy_recovered: Mutex::new(HashMap::new()),
         }
-    }
-
-    /// Serializes registrations and removals of one worker. Take it before the index
-    /// lifecycle lock, and never hold two: two workers may share a slot.
-    async fn lock_worker(&self, worker_id: WorkerId) -> WorkerLockGuard {
-        let slot = (worker_id % WORKER_LOCK_SLOTS as WorkerId) as usize;
-        self.worker_locks[slot].clone().lock_owned().await
     }
 
     pub fn index(&self) -> &Arc<IndexRegistry> {
         &self.index
+    }
+
+    async fn lock_worker_operation(&self, worker_id: WorkerId) -> WorkerOperation {
+        let gate = self.worker_operations.entry(worker_id).or_default().clone();
+        // Construct before awaiting so cancellation also cleans up the map.
+        let mut operation = WorkerOperation {
+            operations: self.worker_operations.clone(),
+            worker_id,
+            gate,
+            guard: None,
+        };
+        operation.guard = Some(operation.gate.lock.clone().lock_owned().await);
+        operation
+    }
+
+    #[cfg(feature = "peer-recovery")]
+    pub(super) fn has_worker_operations(&self) -> bool {
+        !self.worker_operations.is_empty()
+    }
+
+    /// Native listeners that have not admitted a batch can adopt canonical IDs
+    /// together. Lock them between batches so the first native store cannot race the switch.
+    pub(super) async fn prepare_scoped_partition(
+        &self,
+        key: &RoutingPartitionId,
+        indexer: &Indexer,
+        incoming: WorkerWithDpRank,
+    ) -> Result<()> {
+        let already_native = || {
+            anyhow::anyhow!(
+                "cannot enable scoped SGLang block IDs for model={} routing_group={} while native sources share the index. Drain them or use a separate routing_group",
+                key.model_name,
+                key.routing_group
+            )
+        };
+        // Deregistration unpublishes its listener before joining it. Its last
+        // native batch can still reach this index until retirement is acknowledged.
+        if self
+            .worker_operations
+            .iter()
+            .any(|gate| gate.retiring_partition.lock().as_ref() == Some(key))
+        {
+            return Err(already_native());
+        }
+        let mut recovered_native: Vec<_> = self
+            .legacy_recovered
+            .lock()
+            .iter()
+            .filter(|((partition, _), translated)| partition == key && !**translated)
+            // Independent cache owners have no raw listener to retire.
+            .map(|((_, owner), _)| owner.as_worker().ok_or_else(already_native))
+            .collect::<Result<_>>()?;
+        if recovered_native.iter().any(|worker| {
+            self.workers.get(&worker.worker_id).is_some_and(|entry| {
+                &entry.key == key && entry.listeners.contains_key(&worker.dp_rank)
+            })
+        }) {
+            return Err(already_native());
+        }
+        let mut native = Vec::new();
+        for entry in self.workers.iter().filter(|entry| &entry.key == key) {
+            for record in entry.listeners.values() {
+                if !record.checkpoint_block_ids.load(Ordering::Acquire) {
+                    native.push(record.clone());
+                }
+            }
+        }
+        let mut guards = Vec::with_capacity(native.len());
+        for record in &native {
+            let guard = record.ingest.clone().lock_owned().await;
+            if record.watermark.load(Ordering::Acquire) != u64::MAX {
+                return Err(already_native());
+            }
+            guards.push(guard);
+        }
+        // A fresh scoped listener also retires any incarnation left by a cancelled removal.
+        if !recovered_native.contains(&incoming) {
+            recovered_native.push(incoming);
+        }
+        // Registration holds lifecycle. Keep each marker until every tier
+        // acknowledges its removal before admitting canonical stores.
+        for worker in recovered_native {
+            indexer
+                .remove_worker_dp_rank_and_wait(worker.worker_id, worker.dp_rank)
+                .await?;
+            self.legacy_recovered
+                .lock()
+                .remove(&(key.clone(), ResidencyOwner::Worker(worker)));
+        }
+        if !indexer.enable_routing_block_ids_after_retirement() {
+            return Err(already_native());
+        }
+        for (record, mut guard) in native.iter().zip(guards) {
+            guard.normalizer.translate_native_block_ids();
+            record.checkpoint_block_ids.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     pub fn signal_ready(&self) {
@@ -561,10 +697,11 @@ impl WorkerRegistry {
         block_size: u32,
         replay_endpoint: Option<String>,
         engine_owned_mm_identity: bool,
+        mm_request_cache_scope: bool,
         idempotent_stores: bool,
     ) -> Result<()> {
+        let _worker = self.lock_worker_operation(instance_id).await;
         let key = RoutingPartitionId::new(model_name, routing_group);
-        let _worker_lock = self.lock_worker(instance_id).await;
         let registration = self.index.lock_lifecycle().await;
 
         if let Some(entry) = self.workers.get(&instance_id) {
@@ -582,23 +719,20 @@ impl WorkerRegistry {
         }
 
         let indexer = self.index.claim(&registration, &key, block_size)?;
-        let bs = block_size;
-
-        let watermark = self
-            .watermarks
-            .entry((instance_id, dp_rank))
-            .or_insert_with(|| Arc::new(AtomicU64::new(u64::MAX)))
-            .clone();
-
         let record = Arc::new(ListenerRecord::new(
             endpoint,
             replay_endpoint,
             engine_owned_mm_identity,
+            mm_request_cache_scope,
             idempotent_stores,
-            bs,
+            block_size,
             indexer,
-            watermark,
+            Arc::new(AtomicU64::new(u64::MAX)),
         ));
+        self.restore_listener(&key, instance_id, dp_rank, &record)
+            .await?;
+        self.watermarks
+            .insert((instance_id, dp_rank), record.watermark());
         // Start before the record is visible in the map, so a deregistration that finds the
         // record also finds its task.
         record.start(
@@ -629,8 +763,9 @@ impl WorkerRegistry {
         model_name: &str,
         routing_group: &str,
     ) -> Result<()> {
+        let worker_lock = self.lock_worker_operation(instance_id).await;
+        let lifecycle = self.index.lock_lifecycle().await;
         let key = RoutingPartitionId::new(model_name, routing_group);
-        let worker_lock = self.lock_worker(instance_id).await;
 
         let entry = match self.workers.entry(instance_id) {
             Entry::Occupied(entry) if entry.get().key == key => entry.remove(),
@@ -645,7 +780,7 @@ impl WorkerRegistry {
             Entry::Vacant(_) => bail!("instance {instance_id} not found"),
         };
 
-        self.remove_worker_entry(worker_lock, instance_id, entry)
+        self.remove_worker_entry(worker_lock, lifecycle, instance_id, entry)
             .await;
         Ok(())
     }
@@ -654,11 +789,13 @@ impl WorkerRegistry {
     /// from the indexer. The maps change before the first await.
     async fn remove_worker_entry(
         &self,
-        worker_lock: WorkerLockGuard,
+        worker_lock: WorkerOperation,
+        lifecycle: LifecycleGuard<'_>,
         instance_id: WorkerId,
         entry: WorkerEntry,
     ) {
         let WorkerEntry { key, listeners } = entry;
+        *worker_lock.gate.retiring_partition.lock() = Some(key.clone());
         for &dp_rank in listeners.keys() {
             self.watermarks.remove(&(instance_id, dp_rank));
         }
@@ -669,6 +806,8 @@ impl WorkerRegistry {
             .into_iter()
             .filter_map(|(dp_rank, record)| record.retire().map(|task| (dp_rank, task)))
             .collect();
+        self.forget_recovered_source(&key, instance_id, None);
+        drop(lifecycle);
         join_then_remove(worker_lock, instance_id, tasks, indexer, Removal::Worker).await;
         self.release_indexer_if_unused(&key).await;
     }
@@ -680,8 +819,9 @@ impl WorkerRegistry {
         model_name: &str,
         routing_group: &str,
     ) -> Result<()> {
+        let worker_lock = self.lock_worker_operation(instance_id).await;
+        let lifecycle = self.index.lock_lifecycle().await;
         let key = RoutingPartitionId::new(model_name, routing_group);
-        let worker_lock = self.lock_worker(instance_id).await;
 
         let (record, is_last_rank) = {
             let mut entry = self
@@ -717,6 +857,18 @@ impl WorkerRegistry {
                 .remove_if(&instance_id, |_, entry| entry.listeners.is_empty())
                 .is_some();
 
+        self.forget_recovered_source(
+            &key,
+            instance_id,
+            if remove_whole_worker {
+                None
+            } else {
+                Some(dp_rank)
+            },
+        );
+        *worker_lock.gate.retiring_partition.lock() = Some(key.clone());
+        drop(lifecycle);
+
         let removal = if remove_whole_worker {
             Removal::Worker
         } else {
@@ -742,7 +894,8 @@ impl WorkerRegistry {
         instance_id: WorkerId,
         model_name: &str,
     ) -> Result<()> {
-        let worker_lock = self.lock_worker(instance_id).await;
+        let worker_lock = self.lock_worker_operation(instance_id).await;
+        let lifecycle = self.index.lock_lifecycle().await;
         let entry = match self.workers.entry(instance_id) {
             Entry::Occupied(entry) if entry.get().key.model_name == model_name => entry.remove(),
             Entry::Occupied(entry) => {
@@ -756,7 +909,7 @@ impl WorkerRegistry {
             Entry::Vacant(_) => bail!("instance {instance_id} not found"),
         };
 
-        self.remove_worker_entry(worker_lock, instance_id, entry)
+        self.remove_worker_entry(worker_lock, lifecycle, instance_id, entry)
             .await;
         Ok(())
     }
@@ -787,6 +940,7 @@ impl WorkerRegistry {
         instance_id: WorkerId,
         dp_rank: u32,
     ) -> std::result::Result<(), ListenerControlError> {
+        let _worker = self.lock_worker_operation(instance_id).await;
         let record = if let Some(entry) = self.workers.get(&instance_id) {
             entry.listeners.get(&dp_rank).cloned().ok_or(
                 ListenerControlError::ListenerNotFound {
@@ -829,22 +983,33 @@ impl WorkerRegistry {
         dp_rank: u32,
         key: &RoutingPartitionId,
     ) {
-        let _worker_lock = self.lock_worker(worker_id).await;
-        // Clone the handle so the shard guard drops before the await.
-        let indexer = self.index.indexer(key);
-        if let Some(indexer) = indexer {
-            indexer.remove_worker_dp_rank(worker_id, dp_rank).await;
+        let worker = self.lock_worker_operation(worker_id).await;
+        let lifecycle = self.index.lock_lifecycle().await;
+        // A replacement listener can register before a cancelled removal is
+        // retried. Its state must not be erased by that older cleanup.
+        if self.has_listener(worker_id, dp_rank) {
+            return;
         }
+        self.forget_recovered_source(key, worker_id, Some(dp_rank));
+        *worker.gate.retiring_partition.lock() = Some(key.clone());
+        let indexer = self.index.indexer(key);
+        drop(lifecycle);
+        join_then_remove(worker, worker_id, vec![], indexer, Removal::DpRank(dp_rank)).await;
     }
 
     /// Drop what a worker with no listener here fed into the index, after a removal
     /// of this worker still in flight.
     pub async fn remove_worker_blocks(&self, worker_id: WorkerId, key: &RoutingPartitionId) {
-        let _worker_lock = self.lock_worker(worker_id).await;
-        let indexer = self.index.indexer(key);
-        if let Some(indexer) = indexer {
-            indexer.remove_worker(worker_id).await;
+        let worker = self.lock_worker_operation(worker_id).await;
+        let lifecycle = self.index.lock_lifecycle().await;
+        if self.has_worker(worker_id) {
+            return;
         }
+        self.forget_recovered_source(key, worker_id, None);
+        *worker.gate.retiring_partition.lock() = Some(key.clone());
+        let indexer = self.index.indexer(key);
+        drop(lifecycle);
+        join_then_remove(worker, worker_id, vec![], indexer, Removal::Worker).await;
     }
 
     pub fn list(&self) -> Vec<WorkerInfo> {
@@ -960,15 +1125,84 @@ impl WorkerRegistry {
         })
     }
 
-    /// Drop the partition's indexer once no registered worker names it (unless the
-    /// index retains empty indexers); the check runs under the index lifecycle lock.
+    /// Drop the partition's indexer once no registered or recovered source names it.
     async fn release_indexer_if_unused(&self, key: &RoutingPartitionId) {
         self.index
             .release_if_unused(key, || {
                 self.workers.iter().any(|entry| entry.value().key == *key)
+                    || self
+                        .recovered
+                        .lock()
+                        .keys()
+                        .any(|(recovered_key, _)| recovered_key == key)
+                    || self
+                        .legacy_recovered
+                        .lock()
+                        .keys()
+                        .any(|(recovered_key, _)| recovered_key == key)
             })
             .await;
     }
+}
+
+/// A test registration: rank 0 of `model:default`, block size 4, idempotent stores.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct TestSource {
+    pub(crate) worker_id: WorkerId,
+    pub(crate) dp_rank: u32,
+    pub(crate) model: &'static str,
+    pub(crate) group: &'static str,
+    pub(crate) block_size: u32,
+    pub(crate) engine_owned: bool,
+    pub(crate) translated: bool,
+}
+
+#[cfg(test)]
+impl TestSource {
+    /// `translated` sets both the engine-owned and request-scoped MM identity flags.
+    pub(crate) fn new(worker_id: WorkerId, translated: bool) -> Self {
+        Self {
+            worker_id,
+            dp_rank: 0,
+            model: "model",
+            group: "default",
+            block_size: 4,
+            engine_owned: translated,
+            translated,
+        }
+    }
+}
+
+#[cfg(test)]
+impl WorkerRegistry {
+    pub(crate) async fn register_test_source(
+        &self,
+        endpoint: &str,
+        source: TestSource,
+    ) -> Result<()> {
+        self.register(
+            source.worker_id,
+            endpoint.into(),
+            source.dp_rank,
+            source.model.into(),
+            source.group.into(),
+            source.block_size,
+            None,
+            source.engine_owned,
+            source.translated,
+            true,
+        )
+        .await
+    }
+}
+
+/// Polls `future` once with a no-op waker.
+#[cfg(test)]
+pub(crate) fn poll_once<F: std::future::Future>(
+    future: std::pin::Pin<&mut F>,
+) -> std::task::Poll<F::Output> {
+    future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
 }
 
 #[cfg(test)]
@@ -978,9 +1212,7 @@ mod tests {
     use dynamo_kv_hashing::LocalBlockHash;
     use dynamo_kv_indexer::testing::store_event;
     use dynamo_router_protocol::worker::WorkerWithDpRank;
-    use std::future::Future;
     use std::sync::atomic::Ordering;
-    use std::task::{Context, Poll, Waker};
     use std::time::Duration;
     use tokio::sync::oneshot;
 
@@ -1005,6 +1237,7 @@ mod tests {
                 "default".into(),
                 1,
                 None,
+                false,
                 false,
                 false,
             )
@@ -1033,12 +1266,7 @@ mod tests {
             }
         };
         tokio::pin!(removal);
-        assert!(matches!(
-            removal
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Pending
-        ));
+        assert!(poll_once(removal.as_mut()).is_pending());
         // A nonblocking probe makes the regression fail instead of deadlocking the test.
         assert!(registry.index().contains(&key));
         assert!(registry.index().shard_is_writable(&key));
@@ -1051,6 +1279,7 @@ mod tests {
                 "default".into(),
                 1,
                 None,
+                false,
                 false,
                 false,
             )
@@ -1085,6 +1314,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
             )
             .await
             .unwrap();
@@ -1101,14 +1331,10 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         tokio::pin!(registration);
-        assert!(matches!(
-            registration
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Pending
-        ));
+        assert!(poll_once(registration.as_mut()).is_pending());
 
         let removal = async {
             match removal {
@@ -1127,14 +1353,9 @@ mod tests {
             }
         };
         tokio::pin!(removal);
-        assert!(matches!(
-            removal
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Pending
-        ));
-        assert!(registry.workers.is_empty());
-        assert!(!registry.watermarks.contains_key(&(1, 0)));
+        assert!(poll_once(removal.as_mut()).is_pending());
+        assert!(registry.workers.contains_key(&1));
+        assert!(registry.watermarks.contains_key(&(1, 0)));
         assert!(registry.get_indexer(&key).is_some());
         drop(lifecycle);
         registration.await.unwrap();
@@ -1165,7 +1386,9 @@ mod tests {
     #[tokio::test]
     async fn register_records_engine_owned_mm_identity_per_listener() {
         let registry = test_registry();
-        for (dp_rank, engine_owned) in [(0, false), (1, true)] {
+        for (dp_rank, engine_owned, scoped) in
+            [(0, false, false), (1, true, false), (2, true, true)]
+        {
             registry
                 .register(
                     1,
@@ -1176,6 +1399,7 @@ mod tests {
                     1,
                     None,
                     engine_owned,
+                    scoped,
                     false,
                 )
                 .await
@@ -1183,8 +1407,10 @@ mod tests {
         }
 
         let entry = registry.workers.get(&1).unwrap();
-        assert!(!entry.listeners[&0].engine_owned_mm_identity());
-        assert!(entry.listeners[&1].engine_owned_mm_identity());
+        assert!(!entry.listeners[&0].engine_owned_mm_identity);
+        assert!(entry.listeners[&1].engine_owned_mm_identity);
+        assert!(!entry.listeners[&1].mm_request_cache_scope);
+        assert!(entry.listeners[&2].mm_request_cache_scope);
         drop(entry);
         let listed = serde_json::to_value(registry.list()).unwrap();
         assert_eq!(
@@ -1208,6 +1434,7 @@ mod tests {
                     1,
                     None,
                     false,
+                    false,
                     idempotent_stores,
                 )
                 .await
@@ -1217,7 +1444,7 @@ mod tests {
         let entry = registry.workers.get(&1).unwrap();
         assert!(!entry.listeners[&0].idempotent_stores());
         assert!(entry.listeners[&1].idempotent_stores());
-        assert!(!entry.listeners[&1].engine_owned_mm_identity());
+        assert!(!entry.listeners[&1].engine_owned_mm_identity);
         drop(entry);
         let listed = serde_json::to_value(registry.list()).unwrap();
         assert_eq!(listed[0]["listeners"]["0"]["idempotent_stores"], false);
@@ -1241,6 +1468,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
             )
             .await
             .unwrap();
@@ -1254,6 +1482,7 @@ mod tests {
                 "default".to_string(),
                 1,
                 None,
+                false,
                 false,
                 false,
             )
@@ -1294,6 +1523,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
             )
             .await
             .unwrap();
@@ -1317,6 +1547,7 @@ mod tests {
                 "default".to_string(),
                 1,
                 None,
+                false,
                 false,
                 false,
             )
@@ -1352,6 +1583,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
             )
             .await
             .unwrap();
@@ -1385,6 +1617,7 @@ mod tests {
                 None,
                 false,
                 false,
+                false,
             )
             .await
             .unwrap();
@@ -1398,6 +1631,7 @@ mod tests {
                 "other-group".to_string(),
                 8,
                 None,
+                false,
                 false,
                 false,
             )
@@ -1604,6 +1838,7 @@ mod tests {
                 replay_endpoint,
                 false,
                 false,
+                false,
             )
             .await
             .unwrap();
@@ -1729,6 +1964,8 @@ mod tests {
         let rank0 = TestPublisher::bind();
         let (registry, indexer, mut gate, _others) =
             registry_with_parked_listener(threads, sibling_rank, &rank0, None).await;
+        // The retired source's recurrent layout must disappear with its attention rows.
+        indexer.declare_recurrent_layout(WorkerWithDpRank::new(1, 0));
         if matches!(before, Before::Pause | Before::PauseResume) {
             registry.pause_listener(1, 0).unwrap();
         }
@@ -1831,9 +2068,7 @@ mod tests {
         {
             let deregistration = registry.deregister(1, "test-model", "default");
             tokio::pin!(deregistration);
-            let _ = deregistration
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()));
+            let _ = poll_once(deregistration.as_mut());
         }
         gate.release_and_wait_for_exit().await;
 
@@ -1846,10 +2081,6 @@ mod tests {
         .expect("worker stayed indexed after its deregistration was dropped");
         assert!(!registry.has_worker(1));
         registry.root_cancel_token.cancel();
-    }
-
-    fn poll_once<F: Future>(future: std::pin::Pin<&mut F>) -> Poll<F::Output> {
-        future.poll(&mut Context::from_waker(Waker::noop()))
     }
 
     /// A re-registration of the worker waits until its removal call returns, so the removal
