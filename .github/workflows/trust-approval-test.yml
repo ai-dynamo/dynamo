@@ -1,0 +1,128 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# TEST ONLY. Delete before merging.
+#
+# Runs the trust approval flow from a push to the test branch, so it can be
+# tested without merging trust-approval.yml to main. The pull request is found
+# from the pushed commit, so open the PR before pushing. It must come from
+# this repository, not a fork.
+#
+# SIMULATED_HEAD_REPOSITORY below classifies the PR as if it came from that
+# fork, to get an untrusted result. Set it to the empty string to use the real
+# head repository. Edit it between commits. The approval still uses the real
+# head repository.
+name: Trust approval (test)
+
+on:
+  push:
+    branches: [dcullinan/untrusted-ci-build-test]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: trust-approval-test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  approve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      REPOSITORY: ${{ github.repository }}
+      HEAD_SHA: ${{ github.sha }}
+      SIMULATED_HEAD_REPOSITORY: ''
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        timeout-minutes: 3
+        with:
+          sparse-checkout: |
+            .github/scripts
+            contributors.yaml
+          persist-credentials: false
+      - name: Find the pull request
+        id: pr
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The pull_request run may start before the pull request lists the commit.
+          for attempt in 1 2 3 4 5 6; do
+            pr="$(gh api "repos/${REPOSITORY}/commits/${HEAD_SHA}/pulls" \
+              --jq "[.[] | select(.state == \"open\" and .head.sha == \"${HEAD_SHA}\")][0] // empty")"
+            [[ -n "${pr}" ]] && break
+            sleep 10
+          done
+          if [[ -z "${pr}" ]]; then
+            echo "::error::no open pull request has head ${HEAD_SHA}"
+            exit 1
+          fi
+          {
+            echo "number=$(jq -r .number <<<"${pr}")"
+            echo "author=$(jq -r .user.login <<<"${pr}")"
+            echo "head_repository=$(jq -r .head.repo.full_name <<<"${pr}")"
+          } >> "$GITHUB_OUTPUT"
+      - name: Check out governance
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        timeout-minutes: 3
+        with:
+          repository: ai-dynamo/governance
+          token: ${{ secrets.TRUST_APPROVER_TOKEN }}
+          path: governance
+          persist-credentials: false
+      - name: Install governance
+        timeout-minutes: 3
+        run: python3 -m pip install --quiet ./governance
+      - name: Collect verification facts
+        timeout-minutes: 3
+        id: facts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVER_TOKEN: ${{ secrets.TRUST_APPROVER_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          states="$(gh api --paginate "repos/${REPOSITORY}/pulls/${PR_NUMBER}/commits?per_page=100" \
+            --jq '.[].commit.verification.verified' | sort -u | tr '\n' ' ')"
+          if [[ "${states}" == "true " ]]; then
+            echo 'verified_commits=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'verified_commits=false' >> "$GITHUB_OUTPUT"
+          fi
+          if ! GH_TOKEN="${APPROVER_TOKEN}" gh api --paginate "orgs/${REPOSITORY%%/*}/members?per_page=100" \
+            --jq '.[].login' > org-members.txt; then
+            echo "::warning::could not read org members; none will count as trusted"
+            : > org-members.txt
+          fi
+      - name: Decide trust
+        timeout-minutes: 2
+        id: decide
+        env:
+          PR_AUTHOR: ${{ steps.pr.outputs.author }}
+          HEAD_REPOSITORY: ${{ env.SIMULATED_HEAD_REPOSITORY || steps.pr.outputs.head_repository }}
+          VERIFIED_COMMITS: ${{ steps.facts.outputs.verified_commits }}
+        run: |
+          decision=reject
+          if result="$(governance contributors classify-trust \
+            --event-name pull_request --repository "${REPOSITORY}" \
+            --head-repository "${HEAD_REPOSITORY}" --author "${PR_AUTHOR}" \
+            --verified-commits "${VERIFIED_COMMITS}" \
+            --base-ref HEAD --repo-dir . --org-members-file org-members.txt \
+            --format json)"; then
+            echo "${result}"
+            decision="$(jq -r 'if .untrusted == false then "trusted"
+              elif .untrusted == true then "untrusted" else "reject" end' <<<"${result}" || echo reject)"
+          else
+            echo "::warning::governance classification failed"
+          fi
+          echo "decision=${decision}" >> "$GITHUB_OUTPUT"
+      - name: Approve the matching environment
+        if: ${{ !cancelled() && steps.pr.outputs.number != '' }}
+        env:
+          APPROVER_TOKEN: ${{ secrets.TRUST_APPROVER_TOKEN }}
+          PR_AUTHOR: ${{ steps.pr.outputs.author }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_REPOSITORY: ${{ steps.pr.outputs.head_repository }}
+          TRUST_DECISION: ${{ steps.decide.outputs.decision || 'reject' }}
+        run: python3 .github/scripts/approve_trust_environment.py
