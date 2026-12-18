@@ -28,17 +28,24 @@ impl HostedOccupancy {
         Ok(Self { state })
     }
 
-    /// Book `pinned_worker` when given. Otherwise take a full embedding-cache holder, unbooked,
-    /// when the routing mode has one, or the picker's choice, booked.
+    /// Book `pinned_worker` when given (honoring locally inhibited workers while discovered),
+    /// or `preferred_worker` when it remains routable. Otherwise take a full embedding-cache
+    /// holder, unbooked, when the routing mode has one, or the picker's choice, booked.
     pub(crate) fn select_and_reserve(
         &self,
         router: &PushRouter<PreprocessedRequest, Annotated<LLMEngineOutput>>,
         picker: &HostedWorkerPicker,
         request: &PreprocessedRequest,
         pinned_worker: Option<u64>,
+        preferred_worker: Option<u64>,
     ) -> Result<HostedOccupancySelection> {
         if let Some(worker_id) = pinned_worker {
-            router.ensure_routable(worker_id)?;
+            router.ensure_discovered(worker_id)?;
+        }
+        let target_worker = pinned_worker.or_else(|| {
+            preferred_worker.filter(|&worker_id| router.ensure_routable(worker_id).is_ok())
+        });
+        if let Some(worker_id) = target_worker {
             let reservation = self.state.reserve(worker_id);
             return Ok(HostedOccupancySelection {
                 worker_id,
