@@ -1205,44 +1205,63 @@ navigation:
         slug: development
   - tab: reference
     layout:
+      # Compatibility lives in Getting Started on both deployment paths. This
+      # hidden entry keeps it in the shared Reference nav that the publish
+      # workflow copies into released versions, so their sidebars keep it.
       - page: Compatibility
-        icon: shield-halved
         path: ../pages-dev/reference/general/compatibility.mdx
-        slug: compatibility
+        hidden: true
       - section: Releases
         icon: tag
-        slug: releases
-        path: ../pages-dev/reference/general/releases/release-history.mdx
-        collapsed: true
+        skip-slug: true
+        collapsed: open-by-default
         contents:
-          - page: Dynamo v1.7.0
-            path: ../pages-dev/reference/general/releases/dynamo-v1-7-0.mdx
-            slug: v1-7-0
-          - page: Dynamo v1.6.0
-            path: ../pages-dev/reference/general/releases/dynamo-v1-6-0.mdx
-            slug: v1-6-0
-          - page: Dynamo v1.5.0
-            path: ../pages-dev/reference/general/releases/dynamo-v1-5-0.mdx
-            slug: v1-5-0
-          - page: Dynamo v1.4.0
-            path: ../pages-dev/reference/general/releases/dynamo-v1-4-0.mdx
-            slug: v1-4-0
-          - page: Dynamo v1.3.0
-            path: ../pages-dev/reference/general/releases/dynamo-v1-3-0.mdx
-            slug: v1-3-0
-          - page: Dynamo v1.2.0
-            path: ../pages-dev/reference/general/releases/dynamo-v1-2-0.mdx
-            slug: v1-2-0
-          - page: Dynamo v1.1.0
-            path: ../pages-dev/reference/general/releases/dynamo-v1-1-0.mdx
-            slug: v1-1-0
-          - page: Dynamo v1.0.0
-            path: ../pages-dev/reference/general/releases/dynamo-v1-0-0.mdx
-            slug: v1-0-0
+          - page: Release Notes
+            path: ../pages-dev/reference/general/releases/release-history.mdx
+            slug: releases
+          - section: All Versions
+            slug: releases
+            collapsed: true
+            contents:
+              - page: Dynamo v1.7.0
+                path: ../pages-dev/reference/general/releases/dynamo-v1-7-0.mdx
+                slug: v1-7-0
+              - page: Dynamo v1.6.0
+                path: ../pages-dev/reference/general/releases/dynamo-v1-6-0.mdx
+                slug: v1-6-0
+              - page: Dynamo v1.5.0
+                path: ../pages-dev/reference/general/releases/dynamo-v1-5-0.mdx
+                slug: v1-5-0
+              - page: Dynamo v1.4.0
+                path: ../pages-dev/reference/general/releases/dynamo-v1-4-0.mdx
+                slug: v1-4-0
+              - page: Dynamo v1.3.0
+                path: ../pages-dev/reference/general/releases/dynamo-v1-3-0.mdx
+                slug: v1-3-0
+              - page: Dynamo v1.2.0
+                path: ../pages-dev/reference/general/releases/dynamo-v1-2-0.mdx
+                slug: v1-2-0
+              - page: Dynamo v1.1.0
+                path: ../pages-dev/reference/general/releases/dynamo-v1-1-0.mdx
+                slug: v1-1-0
+              - page: Dynamo v1.0.0
+                path: ../pages-dev/reference/general/releases/dynamo-v1-0-0.mdx
+                slug: v1-0-0
           - page: Known Issues
             path: ../pages-dev/reference/general/releases/known-issues.mdx
+            slug: releases/known-issues
           - page: Deprecations
             path: ../pages-dev/reference/general/releases/deprecations.mdx
+            slug: releases/deprecations
+          - page: Release Artifacts
+            path: ../pages-dev/reference/general/release-artifacts.mdx
+            slug: release-artifacts
+          - page: Nightly Releases
+            path: ../pages-dev/reference/general/nightly-releases.md
+            slug: nightly-releases
+          - page: Model Early Access Builds
+            path: ../pages-dev/reference/general/model-early-access-builds.mdx
+            slug: model-early-access-builds
       # Machine-readable mirror of releases.data.ts for agents; reachable
       # by URL and llms indexes, not the sidebar.
       - page: Releases (machine-readable)
@@ -1250,18 +1269,10 @@ navigation:
         path: ../pages-dev/reference/general/releases-machine-readable.mdx
         slug: releases-data
         hidden: true
-      - page: Release Artifacts
-        icon: download
-        path: ../pages-dev/reference/general/release-artifacts.mdx
-        slug: release-artifacts
-      - page: Nightly Releases
-        icon: moon
-        path: ../pages-dev/reference/general/nightly-releases.md
-        slug: nightly-releases
-      - page: Model Early Access Builds
-        icon: microchip
-        path: ../pages-dev/reference/general/model-early-access-builds.mdx
-        slug: model-early-access-builds
+      - page: Glossary
+        icon: book-open
+        path: ../pages-dev/reference/general/glossary.md
+        slug: glossary
       - page: Examples
         icon: file-code
         path: ../pages-v1.8.0/reference/general/examples.md
@@ -1466,10 +1477,6 @@ navigation:
           - page: Scope Boundaries
             path: ../pages-v1.8.0/enterprise/scope-boundaries.mdx
             slug: scope-boundaries
-      - page: Glossary
-        icon: book-open
-        path: ../pages-dev/reference/general/glossary.md
-        slug: glossary
   - tab: blog
     layout:
       # Three siblings at the top of the tab: the partner list, the papers, and
