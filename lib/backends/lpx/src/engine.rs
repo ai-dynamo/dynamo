@@ -292,6 +292,7 @@ impl LLMEngine for LpxEngine {
         let shutdown = self.cancel.child_token();
         let mut shutdown_cancellation = Box::pin(async move { shutdown.cancelled().await });
 
+        ctx.nvtx_stages().engine_start(None);
         let dispatched = tokio::select! {
             biased;
             _ = &mut request_cancellation, if !needs_handoff_dispatch => None,

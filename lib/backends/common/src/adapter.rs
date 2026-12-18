@@ -34,6 +34,7 @@ use crate::disagg::DisaggregationMode;
 use crate::engine::{FinishReason, FirstTokenNotifier, GenerateContext, LLMEngine, RawEngine};
 use crate::error::{BackendError, DynamoError, ErrorType};
 use crate::first_token::FirstTokenSource;
+use crate::nvtx_stages::StagesOwner;
 
 const ABORT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -275,6 +276,13 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                 .build()
                 .into());
         }
+        // NVTX `worker.handler.prepare:<role>` opens here. It ends when the engine marks its
+        // submit, or when `engine.generate` returns, and `first_output` then runs until the
+        // first chunk with tokens, the terminal chunk or an error. An engine whose stream
+        // submits on its first poll ends prepare itself, and `first_output` opens at that
+        // poll. Dropping `stages` (setup error, stream end or drop) closes both. Empty while
+        // `DYN_NVTX` is off.
+        let stages = StagesOwner::begin(self.mode, ctx.id());
 
         // Per-request worker-side span. Nests under `handle_payload` (set up
         // by the runtime's NATS ingress) so the trace tree has a contiguous
@@ -370,7 +378,8 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             ctx.clone(),
             first_token.clone(),
             handle.metadata().clone(),
-        );
+        )
+        .with_nvtx_stages(stages.stages().clone());
         // `.instrument()` the setup call so a setup-time error lands on the
         // same span as the streaming body.
         let chunks = self
@@ -389,6 +398,9 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                 );
                 Error::from(e)
             })?;
+        // Opens first_output unless the engine marked its submit, or deferred it to the
+        // stream's first poll.
+        stages.stages().generate_returned();
         let request_start = Instant::now();
 
         let (drop_tx, mut drop_rx) = oneshot::channel();
@@ -479,6 +491,9 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         let engine_cleanup = self.engine_cleanup.clone();
         let mapped = async_stream::stream! {
             let finalizer = StreamSpanFinalizer::new(finalizer_span);
+            let stages = stages;
+            // First poll: a lazy stream submits now. No-op if first_output already opened.
+            stages.stages().engine_start(None);
             let mut inner = guard;
             let mut chunk_count: usize = 0;
             let mut output_token_count: usize = 0;
@@ -529,6 +544,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                             if let Some(notifier) = &first_token {
                                 notifier.notify();
                             }
+                            stages.stages().finish();
                             if let Some(link) = &worker_trace_link {
                                 chunk.worker_trace_link = Some(Box::new(link.clone()));
                             }
@@ -546,6 +562,10 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                             output_token_count += chunk.token_ids.len();
                         }
                         let is_terminal = chunk.finish_reason.is_some();
+                        if is_terminal {
+                            // A prefill or encode terminal carries no tokens.
+                            stages.stages().finish();
+                        }
                         if should_record_attrs && is_terminal {
                             stream_span.record("output_tokens", output_token_count);
                             if let Some(reason) = chunk.finish_reason.as_ref() {
@@ -594,6 +614,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                             // correlated log stream.
                             stream_span.set_status(Status::error(error_kind));
                         }
+                        stages.stages().finish();
                         yield Annotated::from_err(dynamo_err);
                         finalizer.mark_completed();
                         break;
@@ -2409,6 +2430,248 @@ mod tests {
                 );
                 assert_eq!(abort_ct.load(Ordering::SeqCst), 1);
             }
+        }
+    }
+
+    mod nvtx_stages {
+        use super::*;
+        use crate::engine::HandlerStages;
+        use crate::nvtx_stages::ForceStages;
+        use tokio::sync::mpsc;
+
+        /// What the probe engine does with its stages inside `generate`.
+        #[derive(Clone, Copy)]
+        enum Marks {
+            /// Nothing: the adapter's fallback places the boundary.
+            None,
+            /// `engine_start` with this engine id, as an engine that submits in `generate`.
+            EngineStart(&'static str),
+            /// `end_prepare` with this engine id, as an engine whose stream submits lazily.
+            EndPrepare(&'static str),
+            /// Fail setup after touching nothing.
+            SetupError,
+        }
+
+        type Snapshot = Option<(bool, bool, Option<String>)>;
+        type EngineItem = Result<LLMEngineOutput, DynamoError>;
+
+        /// Captures the request's stages and their state on entry and on return from
+        /// `generate`, then streams whatever the test sends.
+        struct ProbeEngine {
+            marks: Marks,
+            chunks: parking_lot::Mutex<Option<mpsc::UnboundedReceiver<EngineItem>>>,
+            stages: parking_lot::Mutex<Option<HandlerStages>>,
+            on_entry: parking_lot::Mutex<Snapshot>,
+            on_return: parking_lot::Mutex<Snapshot>,
+        }
+
+        impl ProbeEngine {
+            fn new(marks: Marks) -> (Arc<Self>, mpsc::UnboundedSender<EngineItem>) {
+                let (tx, rx) = mpsc::unbounded_channel();
+                let engine = Arc::new(Self {
+                    marks,
+                    chunks: parking_lot::Mutex::new(Some(rx)),
+                    stages: parking_lot::Mutex::new(None),
+                    on_entry: parking_lot::Mutex::new(None),
+                    on_return: parking_lot::Mutex::new(None),
+                });
+                (engine, tx)
+            }
+
+            fn now(&self) -> Snapshot {
+                self.stages
+                    .lock()
+                    .as_ref()
+                    .and_then(HandlerStages::snapshot)
+            }
+        }
+
+        #[async_trait]
+        impl LLMEngine for ProbeEngine {
+            async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+                Ok(EngineConfig::default())
+            }
+
+            async fn generate(
+                &self,
+                _request: PreprocessedRequest,
+                ctx: GenerateContext,
+            ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError>
+            {
+                let stages = ctx.nvtx_stages().clone();
+                *self.on_entry.lock() = stages.snapshot();
+                *self.stages.lock() = Some(stages.clone());
+                match self.marks {
+                    Marks::None => {}
+                    Marks::EngineStart(engine_rid) => stages.engine_start(Some(engine_rid)),
+                    Marks::EndPrepare(engine_rid) => stages.end_prepare(Some(engine_rid)),
+                    Marks::SetupError => {
+                        return Err(DynamoError::builder()
+                            .error_type(ErrorType::Backend(BackendError::InvalidArgument))
+                            .message("probe setup error")
+                            .build());
+                    }
+                }
+                *self.on_return.lock() = stages.snapshot();
+                let mut rx = self.chunks.lock().take().expect("one request per probe");
+                Ok(Box::pin(async_stream::stream! {
+                    while let Some(item) = rx.recv().await {
+                        yield item;
+                    }
+                }))
+            }
+
+            async fn cleanup(&self) -> Result<(), DynamoError> {
+                Ok(())
+            }
+        }
+
+        /// Stages after `generate` returns, and after the stream's first poll.
+        struct Boundaries {
+            after_generate: Snapshot,
+            after_first_poll: Snapshot,
+        }
+
+        /// Run one request through the adapter, checking the stages at each boundary.
+        async fn run(marks: Marks, mode: DisaggregationMode) -> (Arc<ProbeEngine>, Boundaries) {
+            let _force = ForceStages::new();
+            let (engine, tx) = ProbeEngine::new(marks);
+            let adapter = EngineAdapter::new(engine.clone(), mode);
+            let mut stream = adapter
+                .generate(Context::new(make_request(vec![1, 2, 3])))
+                .await
+                .unwrap();
+            let after_generate = engine.now();
+
+            // A token-less chunk (SGLang's bootstrap handshake) is not the first output.
+            tx.send(Ok(LLMEngineOutput::default())).unwrap();
+            stream.next().await.unwrap();
+            let after_first_poll = engine.now();
+            assert_eq!(after_first_poll.as_ref().map(|(_, f, _)| *f), Some(true));
+
+            tx.send(Ok(chunk::token(7))).unwrap();
+            stream.next().await.unwrap();
+            assert_eq!(engine.now().map(|(p, f, _)| (p, f)), Some((false, false)));
+
+            tx.send(Ok(LLMEngineOutput::length().with_tokens(vec![8])))
+                .unwrap();
+            assert!(stream.next().await.unwrap().data.is_some());
+            assert!(stream.next().await.is_none());
+            (
+                engine,
+                Boundaries {
+                    after_generate,
+                    after_first_poll,
+                },
+            )
+        }
+
+        #[tokio::test]
+        async fn adapter_opens_first_output_when_generate_returns() {
+            let (engine, at) = run(Marks::None, DisaggregationMode::Aggregated).await;
+            assert_eq!(*engine.on_entry.lock(), Some((true, false, None)));
+            assert_eq!(*engine.on_return.lock(), Some((true, false, None)));
+            assert_eq!(at.after_generate, Some((false, true, None)));
+            assert_eq!(at.after_first_poll, at.after_generate);
+        }
+
+        #[tokio::test]
+        async fn engine_start_in_generate_moves_the_boundary_and_names_the_engine_rid() {
+            let (engine, at) =
+                run(Marks::EngineStart("engine-7"), DisaggregationMode::Decode).await;
+            let named = Some("engine-7".to_owned());
+            assert_eq!(*engine.on_return.lock(), Some((false, true, named.clone())));
+            // The adapter's own calls after `generate` keep the engine's range.
+            assert_eq!(at.after_generate, Some((false, true, named)));
+            assert_eq!(at.after_first_poll, at.after_generate);
+        }
+
+        #[tokio::test]
+        async fn end_prepare_defers_first_output_to_the_first_poll_and_names_the_engine_rid() {
+            let (engine, at) = run(Marks::EndPrepare("rid-1f"), DisaggregationMode::Prefill).await;
+            let named = Some("rid-1f".to_owned());
+            assert_eq!(
+                *engine.on_return.lock(),
+                Some((false, false, named.clone()))
+            );
+            // Between `generate` returning and the first poll (the ingress's prologue send),
+            // neither range is open.
+            assert_eq!(at.after_generate, Some((false, false, named.clone())));
+            assert_eq!(at.after_first_poll, Some((false, true, named)));
+        }
+
+        /// Start a request and poll its stream once, so first_output is open.
+        async fn started(
+            mode: DisaggregationMode,
+        ) -> (
+            Arc<ProbeEngine>,
+            mpsc::UnboundedSender<EngineItem>,
+            ManyOut<Annotated<LLMEngineOutput>>,
+        ) {
+            let (engine, tx) = ProbeEngine::new(Marks::None);
+            let adapter = EngineAdapter::new(engine.clone(), mode);
+            let mut stream = adapter
+                .generate(Context::new(make_request(vec![1])))
+                .await
+                .unwrap();
+            tx.send(Ok(LLMEngineOutput::default())).unwrap();
+            stream.next().await.unwrap();
+            assert_eq!(engine.now(), Some((false, true, None)));
+            (engine, tx, stream)
+        }
+
+        #[tokio::test]
+        async fn a_token_less_terminal_ends_first_output() {
+            let _force = ForceStages::new();
+            // A prefill terminal carries its handoff, not tokens.
+            let (engine, tx, mut stream) = started(DisaggregationMode::Prefill).await;
+            tx.send(Ok(LLMEngineOutput::length())).unwrap();
+            assert!(stream.next().await.unwrap().data.is_some());
+            // Closed before the consumer polls again, not when the stream is dropped.
+            assert_eq!(engine.now(), Some((false, false, None)));
+        }
+
+        #[tokio::test]
+        async fn an_error_ends_first_output_before_it_is_yielded() {
+            let _force = ForceStages::new();
+            let (engine, tx, mut stream) = started(DisaggregationMode::Decode).await;
+            tx.send(Err(DynamoError::builder()
+                .error_type(ErrorType::Backend(BackendError::InvalidArgument))
+                .message("probe stream error")
+                .build()))
+                .unwrap();
+            assert!(stream.next().await.unwrap().is_error());
+            assert_eq!(engine.now(), Some((false, false, None)));
+        }
+
+        #[tokio::test]
+        async fn setup_error_closes_prepare() {
+            let _force = ForceStages::new();
+            let (engine, _tx) = ProbeEngine::new(Marks::SetupError);
+            let adapter = EngineAdapter::new(engine.clone(), DisaggregationMode::Aggregated);
+            assert!(
+                adapter
+                    .generate(Context::new(make_request(vec![1])))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(*engine.on_entry.lock(), Some((true, false, None)));
+            assert_eq!(engine.now(), Some((false, false, None)));
+        }
+
+        #[tokio::test]
+        async fn dropping_the_stream_closes_first_output() {
+            let _force = ForceStages::new();
+            let (engine, _tx) = ProbeEngine::new(Marks::None);
+            let adapter = EngineAdapter::new(engine.clone(), DisaggregationMode::Decode);
+            let stream = adapter
+                .generate(Context::new(make_request(vec![1])))
+                .await
+                .unwrap();
+            assert_eq!(engine.now(), Some((false, true, None)));
+            drop(stream);
+            // The probe still holds a clone; the adapter's owner closed the ranges.
+            assert_eq!(engine.now(), Some((false, false, None)));
         }
     }
 }
