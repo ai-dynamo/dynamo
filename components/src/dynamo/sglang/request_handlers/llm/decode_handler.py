@@ -67,6 +67,7 @@ from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
     reject_unconsumed_media,
 )
 from dynamo.sglang.request_handlers.multimodal.nvdec_video_decoder import (
+    NvdecVideoDecoder,
     engine_model_type,
     install_load_video_passthrough,
     resolve_sglang_video_inputs,
@@ -1056,7 +1057,12 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 mm_data = request.get("multi_modal_data", {})
                 audio_data = extract_media_urls(mm_data, AUDIO_URL_KEY)
                 image_data: list[str] | list[PILImage] | None
-                video_data: list[Any] | None
+                video_data: (
+                    list[str]
+                    | list[FrontendDecodedVideo]
+                    | list[str | bytes | NvdecVideoDecoder]
+                    | None
+                )
                 if self._enable_frontend_decoding:
                     # Invariant from __init__: _image_loader is non-None iff
                     # _enable_frontend_decoding is True. Assert narrows the

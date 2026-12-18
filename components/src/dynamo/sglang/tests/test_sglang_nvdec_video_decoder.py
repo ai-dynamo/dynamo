@@ -260,6 +260,7 @@ def fake_sglang_modules(monkeypatch):
 
     encoder = make("sglang.srt.disaggregation.encoder.preprocessor")
     make("sglang.srt.multimodal.processors.base_processor")
+    make("sglang.srt.multimodal.processors.custom_model")
     make("sglang.srt.utils")
     make("sglang.srt.utils.common")
     video_decoder = make("sglang.srt.utils.video_decoder", with_load_video=False)
@@ -289,6 +290,7 @@ def test_install_load_video_passthrough_patches_each_binding(
     for name in (
         "sglang.srt.disaggregation.encoder.preprocessor",
         "sglang.srt.multimodal.processors.base_processor",
+        "sglang.srt.multimodal.processors.custom_model",
         "sglang.srt.utils",
         "sglang.srt.utils.common",
     ):
@@ -383,7 +385,11 @@ def resolver_env(monkeypatch):
     class _FakeNvdec:
         def __init__(self, content):
             self.content = content
+            self.closed = False
             constructed.append(self)
+
+        def close(self) -> None:
+            self.closed = True
 
     monkeypatch.setattr(mod, "NvdecVideoDecoder", _FakeNvdec)
     return SimpleNamespace(constructed=constructed, FakeNvdec=_FakeNvdec)
@@ -392,14 +398,35 @@ def resolver_env(monkeypatch):
 @pytest.mark.asyncio
 async def test_resolve_hw_codec_returns_nvdec_decoder(resolver_env) -> None:
     out = await mod.resolve_sglang_video_inputs(
-        ["https://example.com/a.mp4", "data:video/mp4;base64,AAAA", 123]
+        ["https://example.com/a.mp4", "data:video/mp4;base64,AAAA", b"already-bytes"]
     )
+    assert out is not None
     assert len(out) == 3
     assert isinstance(out[0], resolver_env.FakeNvdec)
     assert isinstance(out[1], resolver_env.FakeNvdec)
     # Non-string items pass through untouched.
-    assert out[2] == 123
+    assert out[2] == b"already-bytes"
     assert len(resolver_env.constructed) == 2
+
+
+@pytest.mark.asyncio
+async def test_resolve_closes_prior_decoders_on_error(
+    resolver_env, monkeypatch
+) -> None:
+    """If a later video fails in a multi-video request, close earlier decoders."""
+
+    async def _validate(url, policy):
+        if "bad" in url:
+            raise ValueError("blocked URL")
+        return url
+
+    monkeypatch.setattr(mod, "validate_media_url", _validate)
+    with pytest.raises(ValueError, match="blocked URL"):
+        await mod.resolve_sglang_video_inputs(
+            ["https://example.com/ok.mp4", "https://example.com/bad.mp4"]
+        )
+    assert len(resolver_env.constructed) == 1
+    assert resolver_env.constructed[0].closed is True
 
 
 @pytest.mark.asyncio

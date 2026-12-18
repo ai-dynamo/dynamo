@@ -43,6 +43,7 @@ import asyncio
 import importlib
 import logging
 import os
+import sys
 import tempfile
 from typing import Any
 from urllib.parse import urlparse
@@ -366,6 +367,16 @@ def install_load_video_passthrough(
             modules.append(importlib.import_module(module_path))
         except (ImportError, OSError):
             continue
+    seen_names = {module.__name__ for module in modules}
+    for name, module in list(sys.modules.items()):
+        if (
+            module is not None
+            and name not in seen_names
+            and name.startswith("sglang.srt.multimodal.processors.")
+            and getattr(module, "load_video", None) is not None
+        ):
+            modules.append(module)
+            seen_names.add(name)
 
     patched: list[str] = []
     for module in modules:
@@ -401,7 +412,9 @@ def install_load_video_passthrough(
     logger.debug("load_video passthrough installed on: %s", patched)
 
 
-async def resolve_nvdec_video_input(url: str, url_policy: UrlValidationPolicy) -> Any:
+async def resolve_nvdec_video_input(
+    url: str, url_policy: UrlValidationPolicy
+) -> NvdecVideoDecoder | bytes | None:
     """Resolve one video URL to what SGLang should decode.
 
     Mirrors the encode worker's ``_maybe_nvdec_decoder``: validate and fetch
@@ -459,11 +472,11 @@ async def resolve_nvdec_video_input(url: str, url_policy: UrlValidationPolicy) -
 
 
 async def resolve_sglang_video_inputs(
-    video_urls: list[Any] | None,
+    video_urls: list[str] | list[str | bytes | NvdecVideoDecoder] | None,
     *,
     url_policy: UrlValidationPolicy | None = None,
     model_type: str = "",
-) -> list[Any] | None:
+) -> list[str] | list[str | bytes | NvdecVideoDecoder] | None:
     """Map video URLs to ``NvdecVideoDecoder``/bytes for the SGLang engine.
 
     Used by the disaggregated and aggregated LLM paths that hand ``video_data``
@@ -477,11 +490,19 @@ async def resolve_sglang_video_inputs(
     if not nvdec_video_enabled(model_type):
         return video_urls
     policy = url_policy if url_policy is not None else UrlValidationPolicy.from_env()
-    resolved: list[Any] = []
-    for item in video_urls:
-        if not isinstance(item, str):
-            resolved.append(item)
-            continue
-        resolved_item = await resolve_nvdec_video_input(item, policy)
-        resolved.append(resolved_item if resolved_item is not None else item)
+    resolved: list[str | bytes | NvdecVideoDecoder] = []
+    created_decoders: list[NvdecVideoDecoder] = []
+    try:
+        for item in video_urls:
+            if not isinstance(item, str):
+                resolved.append(item)
+                continue
+            resolved_item = await resolve_nvdec_video_input(item, policy)
+            if isinstance(resolved_item, NvdecVideoDecoder):
+                created_decoders.append(resolved_item)
+            resolved.append(resolved_item if resolved_item is not None else item)
+    except BaseException:
+        for decoder in created_decoders:
+            decoder.close()
+        raise
     return resolved
