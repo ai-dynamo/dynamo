@@ -236,7 +236,8 @@ reads `/health`.
   (`_ROUND_CHECKIN_TIMEOUT_SEC`).
 - vLLM never deletes check-in keys, so a request id is never reused. Ids
   are `<world>-e<epoch>-r<seq>-<8 random hex>`: the epoch grows each time the
-  controller starts, the sequence number with each round.
+  controller starts, the sequence number with each order (a round, or a
+  batch of pauses).
 - Orders are accepted only by engines whose status is `unhealthy`. A refusal
   shows in the status: `ft_state` `failed`, the reason in `ft_error` (for
   example `status is HEALTHY`). A second order while one is in flight at the
@@ -318,8 +319,9 @@ on GPUs: only the fake front end of the tests drives it.
   option.
 - **Not a round.** A pause is not recorded in the state directory and does
   not count toward `--max-rounds`. Its request id is
-  `<world>-e<epoch>-p<n>-<8 random hex>`, with its own counter, so no id is
-  sent twice and pauses use up no round numbers. vLLM answers 202 before it
+  `<world>-e<epoch>-p<seq>-<8 random hex>`. Pauses and rounds take their
+  numbers from one sequence, so each order of an epoch is numbered above
+  every earlier one, and no id is sent twice. vLLM answers 202 before it
   handles a pause, and records nothing about it, so the controller learns
   only from status polls whether a pause took.
 - **Again, then a wake.** vLLM shows an accepted pause a moment after its
@@ -342,9 +344,14 @@ on GPUs: only the fake front end of the tests drives it.
   never sends a second pause after one that got no answer, and it reaches
   each rank directly, with no proxy and no redirects (see vLLM
   prerequisites). It still needs nothing between it and a rank that holds
-  a request and sends it on later. The real fix belongs in vLLM: a pause
-  should carry a recovery epoch, and an engine should refuse a pause from
-  before its last recovery.
+  a request and sends it on later. The fix belongs in vLLM: each order
+  should carry the controller's epoch and its number, and an engine should
+  refuse an order below the highest (epoch, number) it has taken. Pauses
+  and rounds share one sequence, so the round that recovers an engine is
+  numbered above any pause sent before it, and the engine would refuse
+  that pause. The check cannot help an engine that has taken no later
+  order: after a fault that clears before any round is sent, or after the
+  engine restarts, a late pause is still the highest number it has seen.
 - **A refusal turns pauses off.** A front end without #65200 answers 400
   `Invalid instruction: 'pause'.`. After the first HTTP 400 answer to a
   pause, whatever its body, the controller sends no pause to any rank for
