@@ -35,9 +35,10 @@ use crate::shared_cache::SharedKvCache;
 use crate::tracking_hash::{TrackingHashContext, TrackingHashScope};
 use crate::types::{PotentialLoad, RejectThresholdsProvider, SessionContext};
 use crate::{
-    KvSchedulerError, LocalScheduler, OverlapAnalysis, OverlapSignals, OverloadedWorkerProvider,
-    PrefillLoadEstimator, ScheduleMode, ScheduleRequest, TieredOverlapRefresher,
-    WorkerAvailabilityProvider, effective_prefill_tokens, prefill_load_hint_from_effective_tokens,
+    KvSchedulerError, LocalScheduler, OverlapAnalysis, OverlapSignals, OverloadedRankProvider,
+    OverloadedWorkerProvider, PrefillLoadEstimator, ScheduleMode, ScheduleRequest,
+    TieredOverlapRefresher, WorkerAvailabilityProvider, effective_prefill_tokens,
+    prefill_load_hint_from_effective_tokens,
 };
 use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_kv_indexer::IndexRegistry;
@@ -200,6 +201,8 @@ pub struct HostLoad {
     pub prefill_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
     /// Workers to shed from selection (the host's overload detector).
     pub overloaded_workers: Option<OverloadedWorkerProvider>,
+    /// Individual DP ranks under a bounded request-path overload lease.
+    pub overloaded_ranks: Option<OverloadedRankProvider>,
     /// Workers the host can currently reach; others are never selected.
     pub available_workers: Option<WorkerAvailabilityProvider>,
     /// Live per-rank limits past which workers are shed from selection.

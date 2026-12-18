@@ -9,8 +9,9 @@ use std::{
 
 use anyhow::Result;
 use arc_swap::ArcSwap;
+use dynamo_router_protocol::worker::WorkerWithDpRank;
 use futures::StreamExt;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
@@ -98,6 +99,9 @@ pub(crate) struct RoutingInstances {
     monitor_overloaded_ids: HashSet<u64>,
     request_overload_deadlines: HashMap<u64, Instant>,
     next_request_overload_expiry: Option<Instant>,
+    request_rank_overload_deadlines: HashMap<WorkerWithDpRank, Instant>,
+    next_rank_overload_expiry: Option<Instant>,
+    overloaded_ranks: Arc<FxHashSet<WorkerWithDpRank>>,
     /// Shared with readers, and kept across rebuilds that leave it unchanged, so they
     /// can tell one overload snapshot from another by pointer.
     overloaded_ids: Arc<HashSet<u64>>,
@@ -119,6 +123,7 @@ impl RoutingInstances {
             discovered_ids,
             HashSet::new(),
             HashMap::new(),
+            HashMap::new(),
             availability_initialized,
         )
     }
@@ -128,6 +133,7 @@ impl RoutingInstances {
         mut routable_ids: Vec<u64>,
         monitor_overloaded_ids: HashSet<u64>,
         request_overload_deadlines: HashMap<u64, Instant>,
+        request_rank_overload_deadlines: HashMap<WorkerWithDpRank, Instant>,
         availability_initialized: bool,
     ) -> Self {
         discovered_ids.sort_unstable();
@@ -136,6 +142,8 @@ impl RoutingInstances {
         routable_ids.dedup();
         let mut overloaded_ids = monitor_overloaded_ids.clone();
         let next_request_overload_expiry = request_overload_deadlines.values().min().copied();
+        let next_rank_overload_expiry = request_rank_overload_deadlines.values().min().copied();
+        let overloaded_ranks = Arc::new(request_rank_overload_deadlines.keys().copied().collect());
         overloaded_ids.extend(request_overload_deadlines.keys().copied());
         let free_ids = Self::derive_free_ids(&routable_ids, &overloaded_ids);
         let routable_id_set = Arc::new(routable_ids.iter().copied().collect());
@@ -145,6 +153,9 @@ impl RoutingInstances {
             monitor_overloaded_ids,
             request_overload_deadlines,
             next_request_overload_expiry,
+            request_rank_overload_deadlines,
+            next_rank_overload_expiry,
+            overloaded_ranks,
             overloaded_ids: Arc::new(overloaded_ids),
             free_ids,
             routable_id_set,
@@ -199,6 +210,9 @@ impl RoutingInstances {
         if self.routable_ids == previous.routable_ids {
             self.routable_id_set = Arc::clone(&previous.routable_id_set);
         }
+        if self.overloaded_ranks == previous.overloaded_ranks {
+            self.overloaded_ranks = Arc::clone(&previous.overloaded_ranks);
+        }
         self
     }
 
@@ -211,6 +225,11 @@ impl RoutingInstances {
         let mut request_overload_deadlines = self.request_overload_deadlines.clone();
         request_overload_deadlines
             .retain(|id, _| !old_discovered_ids.contains(id) || new_discovered_ids.contains(id));
+        let mut request_rank_overload_deadlines = self.request_rank_overload_deadlines.clone();
+        request_rank_overload_deadlines.retain(|worker, _| {
+            !old_discovered_ids.contains(&worker.worker_id)
+                || new_discovered_ids.contains(&worker.worker_id)
+        });
 
         let availability_initialized = self.availability_initialized || !discovered_ids.is_empty();
         Self::from_parts(
@@ -218,6 +237,7 @@ impl RoutingInstances {
             discovered_ids,
             monitor_overloaded_ids,
             request_overload_deadlines,
+            request_rank_overload_deadlines,
             availability_initialized,
         )
     }
@@ -235,6 +255,7 @@ impl RoutingInstances {
             routable_ids,
             self.monitor_overloaded_ids.clone(),
             self.request_overload_deadlines.clone(),
+            self.request_rank_overload_deadlines.clone(),
             self.availability_initialized,
         )
     }
@@ -248,6 +269,7 @@ impl RoutingInstances {
             routable_ids,
             self.monitor_overloaded_ids.clone(),
             self.request_overload_deadlines.clone(),
+            self.request_rank_overload_deadlines.clone(),
             self.availability_initialized,
         )
     }
@@ -258,6 +280,7 @@ impl RoutingInstances {
             self.routable_ids.clone(),
             overloaded_ids,
             HashMap::new(),
+            self.request_rank_overload_deadlines.clone(),
             self.availability_initialized,
         )
     }
@@ -273,6 +296,27 @@ impl RoutingInstances {
             self.routable_ids.clone(),
             self.monitor_overloaded_ids.clone(),
             request_overload_deadlines,
+            self.request_rank_overload_deadlines.clone(),
+            self.availability_initialized,
+        )
+    }
+
+    fn mark_rank_overloaded_until(&self, worker: WorkerWithDpRank, deadline: Instant) -> Self {
+        if self
+            .discovered_ids
+            .binary_search(&worker.worker_id)
+            .is_err()
+        {
+            return self.clone();
+        }
+        let mut request_rank_overload_deadlines = self.request_rank_overload_deadlines.clone();
+        request_rank_overload_deadlines.insert(worker, deadline);
+        Self::from_parts(
+            self.discovered_ids.clone(),
+            self.routable_ids.clone(),
+            self.monitor_overloaded_ids.clone(),
+            self.request_overload_deadlines.clone(),
+            request_rank_overload_deadlines,
             self.availability_initialized,
         )
     }
@@ -280,16 +324,22 @@ impl RoutingInstances {
     fn has_expired_request_overload(&self, now: Instant) -> bool {
         self.next_request_overload_expiry
             .is_some_and(|deadline| deadline <= now)
+            || self
+                .next_rank_overload_expiry
+                .is_some_and(|deadline| deadline <= now)
     }
 
     fn clear_expired_request_overloads(&self, now: Instant) -> Self {
         let mut request_overload_deadlines = self.request_overload_deadlines.clone();
         request_overload_deadlines.retain(|_, deadline| *deadline > now);
+        let mut request_rank_overload_deadlines = self.request_rank_overload_deadlines.clone();
+        request_rank_overload_deadlines.retain(|_, deadline| *deadline > now);
         Self::from_parts(
             self.discovered_ids.clone(),
             self.routable_ids.clone(),
             self.monitor_overloaded_ids.clone(),
             request_overload_deadlines,
+            request_rank_overload_deadlines,
             self.availability_initialized,
         )
     }
@@ -299,11 +349,15 @@ impl RoutingInstances {
         monitor_overloaded_ids.retain(|id| !removed_ids.contains(id));
         let mut request_overload_deadlines = self.request_overload_deadlines.clone();
         request_overload_deadlines.retain(|id, _| !removed_ids.contains(id));
+        let mut request_rank_overload_deadlines = self.request_rank_overload_deadlines.clone();
+        request_rank_overload_deadlines
+            .retain(|worker, _| !removed_ids.contains(&worker.worker_id));
         Self::from_parts(
             self.discovered_ids.clone(),
             self.routable_ids.clone(),
             monitor_overloaded_ids,
             request_overload_deadlines,
+            request_rank_overload_deadlines,
             self.availability_initialized,
         )
     }
@@ -435,6 +489,12 @@ impl RoutingInstancesState {
         self.snapshot().overloaded_ids()
     }
 
+    fn overloaded_rank_snapshot(&self) -> Option<(Arc<FxHashSet<WorkerWithDpRank>>, Instant)> {
+        let snapshot = self.snapshot();
+        let next_expiry = snapshot.next_rank_overload_expiry?;
+        Some((Arc::clone(&snapshot.overloaded_ranks), next_expiry))
+    }
+
     fn report_instance_down(&self, instance_id: u64) {
         // Streams that fail together on one instance each report it. Only the first report
         // changes the routable set. The others would rebuild the snapshot and wake every
@@ -478,6 +538,18 @@ impl RoutingInstancesState {
         let next = Arc::new(
             current
                 .mark_overloaded_until(instance_id, deadline)
+                .sharing_unchanged_sets(&current),
+        );
+        self.snapshot.store(next);
+    }
+
+    fn mark_rank_overloaded_immediate(&self, worker: WorkerWithDpRank) {
+        let deadline = Instant::now() + REQUEST_PATH_OVERLOAD_COOLDOWN;
+        let _guard = self.update_lock.lock().unwrap();
+        let current = self.snapshot.load();
+        let next = Arc::new(
+            current
+                .mark_rank_overloaded_until(worker, deadline)
                 .sharing_unchanged_sets(&current),
         );
         self.snapshot.store(next);
@@ -850,8 +922,8 @@ impl Client {
             .set_overloaded_instances(overloaded_instance_ids)
     }
 
-    /// Whether an unexpired request-path overload lease remains after the
-    /// monitor's most recent metric publication.
+    /// Whether an unexpired whole-worker request-path overload lease remains
+    /// after the monitor's most recent metric publication.
     pub fn overload_reconciliation_needed(&self) -> bool {
         self.routing_instances.overload_reconciliation_needed()
     }
@@ -868,6 +940,25 @@ impl Client {
             routing_event = "worker_overloaded",
             "marking instance overloaded with a bounded backpressure lease"
         );
+    }
+
+    /// Lease one selected DP rank after that rank rejects a request as overloaded.
+    /// The worker remains eligible through its sibling ranks.
+    pub fn mark_rank_overloaded_immediate(&self, worker: WorkerWithDpRank) {
+        self.routing_instances
+            .mark_rank_overloaded_immediate(worker);
+        tracing::debug!(
+            worker_id = worker.worker_id,
+            dp_rank = worker.dp_rank,
+            routing_event = "rank_overloaded",
+            "marking DP rank overloaded with a bounded backpressure lease"
+        );
+    }
+
+    /// Current rank leases and the earliest time their membership can shrink.
+    /// The set's allocation is stable while membership is unchanged.
+    pub fn overloaded_rank_snapshot(&self) -> Option<(Arc<FxHashSet<WorkerWithDpRank>>, Instant)> {
+        self.routing_instances.overloaded_rank_snapshot()
     }
 
     pub fn clear_overloaded_instances_for_removed(&self, removed_instance_ids: &[u64]) {
@@ -1661,6 +1752,36 @@ mod tests {
 
         state.report_instance_down(3);
         assert_eq!(*state.available_ids().unwrap(), HashSet::from([1, 2]));
+    }
+
+    #[test]
+    fn rank_overload_leases_share_snapshots_expire_and_prune_with_discovery() {
+        let (state, _rx) = RoutingInstancesState::new(vec![1, 2]);
+        let now = Instant::now();
+        let rank = WorkerWithDpRank::new(1, 3);
+        state.update(
+            |current| current.mark_rank_overloaded_until(rank, now + Duration::from_secs(1)),
+            false,
+        );
+        let (before, expiry) = state.overloaded_rank_snapshot().unwrap();
+        assert_eq!(*before, FxHashSet::from_iter([rank]));
+        assert_eq!(expiry, now + Duration::from_secs(1));
+        assert!(!state.overload_reconciliation_needed());
+
+        // A whole-worker monitor publication does not erase rank-specific evidence.
+        assert!(state.set_overloaded_instances(&[2]));
+        let (after_monitor, _) = state.overloaded_rank_snapshot().unwrap();
+        assert!(Arc::ptr_eq(&before, &after_monitor));
+
+        state.reconcile_expired_request_overloads(now + Duration::from_secs(1));
+        assert!(state.overloaded_rank_snapshot().is_none());
+
+        state.update(
+            |current| current.mark_rank_overloaded_until(rank, now + Duration::from_secs(2)),
+            false,
+        );
+        state.reconcile_discovered(vec![2]);
+        assert!(state.overloaded_rank_snapshot().is_none());
     }
 
     #[tokio::test(start_paused = true)]
