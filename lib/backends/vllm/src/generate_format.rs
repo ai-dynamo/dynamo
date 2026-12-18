@@ -362,10 +362,9 @@ impl ContentMedia {
         let mut uuids = MultimodalUuidMap::new();
         let mut order = Vec::with_capacity(parts.len());
         for part in parts {
-            let uuid = part.uuid.or_else(|| {
-                let url = part.url.as_deref()?;
-                data_url_identity(url)
-            });
+            // Only identities the client supplied. Without one the worker uses
+            // the same identity the chat path gives that image.
+            let uuid = part.uuid;
             let slots = data.entry(part.kind.clone()).or_default();
             order.push(MultimodalItemRef {
                 modality: part.kind.clone(),
@@ -419,17 +418,6 @@ fn content_parts_image_routing(
         }
     }
     image_routing.project(token_ids, &data_urls)
-}
-
-/// Content-addressed identity for inline media. Remote URLs may change,
-/// so the worker hashes their decoded content.
-fn data_url_identity(url: &str) -> Option<String> {
-    url.starts_with("data:").then(|| {
-        format!(
-            "xxh3-128:{:032x}",
-            xxhash_rust::xxh3::xxh3_128(url.as_bytes())
-        )
-    })
 }
 
 fn preprocessed_from_generate(

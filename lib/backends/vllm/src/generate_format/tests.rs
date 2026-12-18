@@ -703,11 +703,7 @@ fn content_parts_become_the_workers_multimodal_input() {
         preprocessed.multi_modal_uuids,
         Some(std::collections::HashMap::from([(
             "image_url".to_string(),
-            vec![
-                data_url_identity(screenshot),
-                Some("seen-before".to_string()),
-                None,
-            ],
+            vec![None, Some("seen-before".to_string()), None],
         )]))
     );
 
@@ -841,10 +837,6 @@ fn content_parts_routing_matches_worker_events_and_preserves_execution_payload()
         );
     }
 
-    let image_identity = format!(
-        "xxh3-128:{:032x}",
-        xxhash_rust::xxh3::xxh3_128(image_a.as_bytes())
-    );
     let mixed = project(
         &json!({
             "token_ids": [10, 99, 11, 99],
@@ -857,14 +849,8 @@ fn content_parts_routing_matches_worker_events_and_preserves_execution_payload()
         &worker,
     );
     assert!(mixed.mm_routing_info.is_none());
-    assert_eq!(
-        mixed.multi_modal_uuids.as_ref().unwrap()["image_url"],
-        vec![Some(image_identity.clone()), None]
-    );
-    assert_eq!(
-        unrouted.multi_modal_uuids.as_ref().unwrap()["image_url"][0],
-        Some(image_identity)
-    );
+    assert!(mixed.multi_modal_uuids.is_none());
+    assert!(unrouted.multi_modal_uuids.is_none());
 
     // These keep token-only routing.
     let remote = "https://example.com/a.png";
@@ -953,13 +939,16 @@ fn content_parts_routing_matches_worker_events_and_preserves_execution_payload()
         4,
         dynamo_kv_hashing::routing::BlockHashOptions::default(),
     )[0];
-    for request in [&unrouted, &mixed] {
-        let uuid = request.multi_modal_uuids.as_ref().unwrap()["image_url"][0]
-            .as_ref()
-            .unwrap();
+    for identity in [
+        "0123456789abcdef00112233445566778899aabbccddeefffedcba9876543210",
+        "uuid:seen",
+    ] {
         let mm_extra_info =
             dynamo_kv_events::zmq_wire::extra_keys_to_block_mm_infos(Some(vec![Some(vec![
-                dynamo_kv_events::zmq_wire::ExtraKeyItem::HashWithUnsignedOffset((uuid.clone(), 0)),
+                dynamo_kv_events::zmq_wire::ExtraKeyItem::HashWithUnsignedOffset((
+                    identity.to_string(),
+                    0,
+                )),
             ])]))
             .and_then(|infos| infos.into_iter().next().flatten());
         let event_block = dynamo_kv_events::zmq_wire::create_stored_block_from_parts(

@@ -75,6 +75,9 @@ class EngineGenerateInput:
     sampling_params: SamplingParams
     priority: int
     return_token_ids: bool = False
+    # max_tokens was omitted and the prompt's images are not expanded yet, so
+    # the handler resolves it from the rendered prompt length.
+    max_tokens_after_render: bool = False
 
 
 def response_mm_placeholders(prompt: Any) -> dict[str, list[dict]] | None:
@@ -201,6 +204,28 @@ def _image_features(
     )
 
 
+def default_max_tokens(
+    vllm_config: Any,
+    default_sampling_params: dict[str, Any],
+    input_length: int,
+    max_output_tokens: int | None = None,
+) -> int:
+    """vLLM Generate's max_tokens when the client omits it."""
+    from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
+
+    model_config = vllm_config.model_config
+    return get_max_tokens(
+        max_model_len=model_config.max_model_len,
+        max_tokens=None,
+        input_length=input_length,
+        default_sampling_params=default_sampling_params,
+        override_max_tokens=cap_output_tokens(
+            explicit_generation_max_tokens(model_config, default_sampling_params),
+            max_output_tokens,
+        ),
+    )
+
+
 def explicit_generation_max_tokens(
     model_config: Any, default_sampling_params: dict[str, Any]
 ) -> int | None:
@@ -296,20 +321,16 @@ def adapt_engine_generate_request(
             "sampling_params.n must be at most the server's max_num_seqs "
             f"({max_num_seqs}), got {sampling_params.n}."
         )
+    max_tokens_after_render = False
     if not native_request.is_sampling_param_provided("max_tokens"):
-        from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
-
-        model_config = vllm_config.model_config
-        sampling_params.max_tokens = get_max_tokens(
-            max_model_len=model_config.max_model_len,
-            max_tokens=None,
-            input_length=len(token_ids),
-            default_sampling_params=default_sampling_params,
-            override_max_tokens=cap_output_tokens(
-                explicit_generation_max_tokens(model_config, default_sampling_params),
-                max_output_tokens,
-            ),
-        )
+        # Like vLLM's Generate, count the prompt the engine runs. Raw media
+        # still has to expand into image tokens, which the handler renders.
+        if request.get("multi_modal_data") is None:
+            sampling_params.max_tokens = default_max_tokens(
+                vllm_config, default_sampling_params, len(token_ids), max_output_tokens
+            )
+        else:
+            max_tokens_after_render = True
     sampling_params.max_tokens = cap_output_tokens(
         sampling_params.max_tokens, max_output_tokens, sampling_params.min_tokens
     )
@@ -349,4 +370,5 @@ def adapt_engine_generate_request(
             else -int(routing_priority)
         ),
         return_token_ids=bool(envelope.get("return_token_ids")),
+        max_tokens_after_render=max_tokens_after_render,
     )

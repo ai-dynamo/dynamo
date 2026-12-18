@@ -914,8 +914,8 @@ async def test_per_call_to_rgb_bypasses_the_in_process_cache(
     assert mock_fetch.call_count == 2
 
 
-async def test_per_call_to_rgb_bypasses_the_data_url_cache() -> None:
-    """A request-specific conversion neither reads nor fills the inline-image cache."""
+async def test_per_call_to_rgb_applies_to_data_urls() -> None:
+    """Each inline image uses its own request-specific conversion."""
     loader = ImageLoader(cache_size=4, session_scoped_cache=False)
     reference = f"data:image/png;base64,{base64.b64encode(_rgba_png_bytes()).decode()}"
     custom = Image.new("RGB", (2, 1), (255, 0, 0))
@@ -927,7 +927,8 @@ async def test_per_call_to_rgb_bypasses_the_data_url_cache() -> None:
     assert before is custom
     assert default is not custom
     assert after is custom
-    assert await loader.load_image(reference) is default
+    assert await loader.load_image(reference) is not default
+    assert loader.cache_entries == 0
 
 
 async def test_to_rgb_runs_on_shared_cache_hit(monkeypatch) -> None:
@@ -1701,16 +1702,20 @@ async def test_load_image_failure_keeps_signed_url_out(
     assert "bucket.s3.amazonaws.com/img.png" in str(exc_info.value)
 
 
-# --- Inline data URL cache ---
+# --- Inline data URLs ---
 
 
-async def test_repeated_data_url_is_decoded_once() -> None:
-    """Screenshots resent on every turn reuse the first decode."""
-    loader = ImageLoader(cache_size=4, session_scoped_cache=False)
+async def test_data_urls_stay_out_of_the_image_cache() -> None:
+    """Inline images are decoded per call and never evict HTTP(S) entries."""
+    loader = ImageLoader(cache_size=1, session_scoped_cache=False)
+    remote = Image.new("RGB", (2, 2))
+    loader._image_cache["https://example.com/img.png"] = remote
     reference = f"data:image/png;base64,{base64.b64encode(PNG_BYTES).decode()}"
 
     first = await loader.load_image(reference)
-    assert await loader.load_image(reference) is first
+    assert await loader.load_image(reference) is not first
+    assert loader.cache_entries == 1
+    assert loader._image_cache["https://example.com/img.png"] is remote
 
 
 def _noise_png_data_url(side: int) -> str:
@@ -1722,32 +1727,23 @@ def _noise_png_data_url(side: int) -> str:
 
 
 async def test_data_url_leaves_the_loop_only_when_large() -> None:
-    """Hashing and decoding a large data: URL on the event loop stalls it, so
-    both run on the data-URL threads, not on asyncio's default executor. A
-    short one is quicker to handle in place."""
+    """Large data URL decoding runs on the dedicated data URL threads."""
     caller_thread = threading.current_thread().name
-    seen: dict[str, list[str]] = {"hash": [], "decode": []}
-    real_hash, real_decode = il_mod.sha256_hex, il_mod.decode_data_uri
-
-    def _recording_hash(url):
-        seen["hash"].append(threading.current_thread().name)
-        return real_hash(url)
+    seen: list[str] = []
+    real_decode = il_mod.decode_data_uri
 
     def _recording_decode(url, max_bytes=None):
-        seen["decode"].append(threading.current_thread().name)
+        seen.append(threading.current_thread().name)
         return real_decode(url, max_bytes=max_bytes)
 
     small, large = _noise_png_data_url(8), _noise_png_data_url(160)
     assert len(small) <= media_source._INLINE_DATA_URL_CHARS < len(large)
     loader = ImageLoader(cache_size=4, session_scoped_cache=False)
 
-    with (
-        patch.object(il_mod, "sha256_hex", side_effect=_recording_hash),
-        patch.object(il_mod, "decode_data_uri", side_effect=_recording_decode),
-    ):
+    with patch.object(il_mod, "decode_data_uri", side_effect=_recording_decode):
         assert (await loader.load_image(small)).size == (8, 8)
         assert (await loader.load_image(large)).size == (160, 160)
 
-    for small_thread, large_thread in seen.values():
-        assert small_thread == caller_thread
-        assert large_thread.startswith("mm-data-url")
+    small_thread, large_thread = seen
+    assert small_thread == caller_thread
+    assert large_thread.startswith("mm-data-url")
