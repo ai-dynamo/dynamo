@@ -152,6 +152,13 @@ def _make_handler(
     return handler
 
 
+def _make_active_context():
+    context = MagicMock()
+    context.is_stopped.return_value = False
+    context.is_killed.return_value = False
+    return context
+
+
 def _make_raw_frontend_request(image_urls: list[str] | None = None) -> dict:
     """Build a raw dict that mimics what the Rust frontend sends."""
     mm_data = None
@@ -939,7 +946,7 @@ async def test_engine_data_uses_effective_engine_prompt(
     chunks = [
         chunk
         async for chunk in handler._generate_token_mode(
-            request, MagicMock(), "req-engine-prompt"
+            request, _make_active_context(), "req-engine-prompt"
         )
     ]
     assert [chunk["token_ids"] for chunk in chunks] == [[11], [12]]
@@ -1035,7 +1042,12 @@ async def test_tito_images_take_the_multimodal_path():
         yield {"token_ids": [12], "finish_reason": "stop"}
 
     handler.generate_tokens = generate_tokens
-    chunks = [c async for c in handler._generate_token_mode(request, MagicMock(), "r")]
+    chunks = [
+        c
+        async for c in handler._generate_token_mode(
+            request, _make_active_context(), "r"
+        )
+    ]
 
     # The token-only TITO prompt would drop the images.
     prepare_input.assert_awaited_once()
@@ -1103,7 +1115,7 @@ async def test_generate_engine_failure_status(case):
         )
 
     handler.engine_client = SimpleNamespace(generate=fake_generate, tokenizer=None)
-    generate = handler.generate(request, MagicMock())
+    generate = handler.generate(request, _make_active_context())
     if case == "engine_error":
         chunks = [chunk async for chunk in generate]
         assert chunks[-1]["finish_reason"] == "error"
@@ -1180,7 +1192,7 @@ async def test_generate_captures_artifact_without_emitting_raw_routes(monkeypatc
         )
 
     handler.engine_client = SimpleNamespace(generate=fake_generate, tokenizer=None)
-    context = MagicMock()
+    context = _make_active_context()
     context.id.return_value = "artifact-request"
     chunks = [chunk async for chunk in handler.generate(request, context)]
 
@@ -1320,7 +1332,7 @@ async def test_artifact_terminal_delivery_only_on_success(
             )
 
     handler.engine_client = SimpleNamespace(generate=fake_generate, tokenizer=None)
-    context = MagicMock()
+    context = _make_active_context()
     context.id.return_value = "artifact-request"
 
     chunks = [chunk async for chunk in handler.generate(request, context)]
@@ -1418,7 +1430,7 @@ async def test_artifact_logprobs_do_not_widen_client_output(
             return sampling
 
         monkeypatch.setattr(mod, "build_sampling_params", with_route_start)
-    context = MagicMock()
+    context = _make_active_context()
     context.id.return_value = "artifact-request"
 
     chunks = [chunk async for chunk in handler.generate(request, context)]
