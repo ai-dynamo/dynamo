@@ -372,7 +372,7 @@ Four optional fields gate the decisions above. Each is off by default, works on 
 
 In this section, `G` is the GPU count of the ready fleet across the pools of the mode, and `g` is the GPU count of one replica of the pool being decided. A pool is idle when every fresh FPM observation of the pool is idle, which is the condition of the SLA-mode idle scale-down; under any other `optimization_target` no pool counts as idle for the gates.
 
-The gates judge the target that a pool would get. A request is a reduction when it removes ready replicas, or when it is at or below the ready count while replicas of the pool are still starting: that target gives the starting replicas up. Both kinds meet the gates.
+The gates judge the target that a pool would get. A request is a reduction when it removes ready replicas, or when it is at or below the ready count while replicas of the pool are still starting: that target gives the starting replicas up. Both kinds meet the gates. A request that gives starting replicas up meets them once: after it is emitted, load-based scaling repeats it on the following ticks without the spacing, the hold, and the cooldown, so the environment can confirm and apply it, until the ready or starting replica counts change, the pool requests anything else, or the in-flight veto holds it. While it repeats, the other pool keeps counting its hold.
 
 A reduction of a pool is checked in this order. The first gate that applies holds the pool and sets the decision reason:
 
