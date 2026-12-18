@@ -78,9 +78,9 @@ pub fn validate_tool_request_mode(
     Ok(())
 }
 
-/// Whether a parser selector names the Beam family.
-pub fn is_beam_parser(parser_name: Option<&str>) -> bool {
-    parser_name
+/// Whether the selected generation and parser pair use whole-turn guidance.
+pub fn is_beam_parser(tool_call_parser: Option<&str>, reasoning_parser: Option<&str>) -> bool {
+    super::unified_parser::selected_family(tool_call_parser, reasoning_parser)
         .and_then(super::unified_parser::registration)
         .is_some_and(|entry| entry.descriptor.guidance.whole_turn)
 }

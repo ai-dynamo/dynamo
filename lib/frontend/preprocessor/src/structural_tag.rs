@@ -139,13 +139,10 @@ fn validate_forced_tool_choice(
         })
 }
 
-/// Guidance the selected parser registration declares.
-fn registered_guidance(parser_name: Option<&str>) -> Option<dynamo_parsers_v2::Guidance> {
-    let parser_name = parser_name?;
-    unified_parser::registration(parser_name)
-        .filter(|entry| {
-            unified_parser::selected_family(Some(parser_name), None).is_some() || !entry.is_vendor()
-        })
+/// Guidance from the family already selected for the generation and both selectors.
+fn registered_guidance(unified_family: Option<&str>) -> Option<dynamo_parsers_v2::Guidance> {
+    unified_family
+        .and_then(unified_parser::registration)
         .map(|entry| entry.descriptor.guidance)
 }
 
@@ -167,15 +164,12 @@ fn accepts_reasoning_selector(parser_name: Option<&str>) -> bool {
     registered_guidance(parser_name).is_some_and(|guidance| guidance.from_reasoning_selector)
 }
 
-pub(crate) fn requires_native_tag(parser_name: Option<&str>, tool_choice: &ToolChoice) -> bool {
-    parser_name
-        .and_then(|parser| unified_parser::selected_family(Some(parser), None))
-        .is_some_and(|family| {
-            forced_choice_is_named(tool_choice).is_some_and(|named| {
-                forced_tool_guidance(Some(family))
-                    .is_some_and(|guidance| guidance.requires_tag(named))
-            })
+pub(crate) fn requires_native_tag(unified_family: Option<&str>, tool_choice: &ToolChoice) -> bool {
+    unified_family.is_some_and(|family| {
+        forced_choice_is_named(tool_choice).is_some_and(|named| {
+            forced_tool_guidance(Some(family)).is_some_and(|guidance| guidance.requires_tag(named))
         })
+    })
 }
 
 pub(crate) fn native_tag_error(label: &str, problem: impl std::fmt::Display) -> DynamoError {
@@ -200,14 +194,23 @@ fn structural_tag_parser<'a>(tool: Option<&'a str>, reasoning: Option<&'a str>) 
     unified_parser::selected_family(tool, reasoning)
         .filter(|family| tool.is_some() || accepts_reasoning_selector(Some(family)))
         .or(tool)
-        .or_else(|| reasoning.filter(|parser| accepts_reasoning_selector(Some(parser))))
 }
 
-fn requires_intrinsic_structural_tag(parser_name: Option<&str>, tool_choice: &ToolChoice) -> bool {
+fn requires_intrinsic_structural_tag(
+    parser_name: Option<&str>,
+    unified_family: Option<&str>,
+    tool_choice: &ToolChoice,
+) -> bool {
     // Native, marker-delimited forced formats cannot use the generic JSON-schema fallback, so
     // their structural tags are not an operator opt-in. K3 required stays on prompt-level XTML.
     forced_choice_is_named(tool_choice).is_some_and(|named| {
-        forced_tool_guidance(parser_name).is_some_and(|guidance| guidance.prefers_tag(named))
+        if unified_family.is_some() {
+            forced_tool_guidance(unified_family).is_some_and(|guidance| guidance.prefers_tag(named))
+        } else {
+            // TODO(parser removal): preserve V1 Kimi intrinsic tags until the V1 route is removed.
+            parser_name == Some("kimi_k2")
+                || (named && matches!(parser_name, Some("kimi_k3" | "kimi-k3")))
+        }
     })
 }
 
@@ -220,8 +223,18 @@ fn requires_intrinsic_structural_tag(parser_name: Option<&str>, tool_choice: &To
 // Forced choices therefore stay on the parser path; the preprocessor installs a regex
 // over the native wire instead (see `tool_choice.rs`), which keeps the analysis channel
 // and still forces the call header of an allowed tool.
-pub(super) fn requires_native_tool_call_format(
+#[cfg(test)]
+fn requires_native_tool_call_format(parser_name: Option<&str>, tool_choice: &ToolChoice) -> bool {
+    requires_native_tool_call_format_for_model(
+        parser_name,
+        unified_parser::selected_family(parser_name, None),
+        tool_choice,
+    )
+}
+
+pub(super) fn requires_native_tool_call_format_for_model(
     parser_name: Option<&str>,
+    unified_family: Option<&str>,
     tool_choice: &ToolChoice,
 ) -> bool {
     // The generic forced-tool JSON grammar describes a different wire format
@@ -231,8 +244,13 @@ pub(super) fn requires_native_tool_call_format(
     // path when structural guidance is off.
     let forced = matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_));
     forced
-        && forced_tool_guidance(parser_name)
-            .is_some_and(|guidance| guidance != ForcedToolGuidance::Generic)
+        && if unified_family.is_some() {
+            forced_tool_guidance(unified_family)
+                .is_some_and(|guidance| guidance != ForcedToolGuidance::Generic)
+        } else {
+            // TODO(parser removal): keep V1 Kimi arguments on their native wire.
+            matches!(parser_name, Some("kimi_k2" | "kimi_k3" | "kimi-k3"))
+        }
 }
 
 fn should_skip_tool_call_ban(exclude_tools_when_none: bool, tool_choice: &ToolChoice) -> bool {
@@ -621,7 +639,9 @@ pub(crate) fn structural_tag_decision(
         return Ok(StructuralTagDecision::NotApplicable);
     }
 
-    if config.is_none() && !requires_intrinsic_structural_tag(parser_name, tool_choice) {
+    if config.is_none()
+        && !requires_intrinsic_structural_tag(parser_name, selected_family, tool_choice)
+    {
         return Ok(StructuralTagDecision::NotApplicable);
     }
 
@@ -666,7 +686,7 @@ pub(crate) fn structural_tag_decision(
             .flatten()
             .map(SelectedStructuralTagBuilder::V1)
     }) else {
-        if requires_native_tag(Some(parser_name), tool_choice) {
+        if requires_native_tag(selected_family, tool_choice) {
             return Err(native_tag_error(
                 &format!("'{parser_name}'"),
                 "the parser has no structural-tag builder",
@@ -756,10 +776,8 @@ impl OpenAIPreprocessor {
         let explicit_config = self.runtime_config.structural_tag.as_ref();
 
         let config = explicit_config.cloned().unwrap_or_default();
-        let reasoning_boundary = self.effective_structural_tag_reasoning_boundary(
-            parser_name,
-            preprocessed_request.require_reasoning,
-        );
+        let reasoning_boundary = self
+            .effective_structural_tag_reasoning_boundary(preprocessed_request.require_reasoning);
         let StructuralTagDecision::Required(builder) = structural_tag_decision(
             (
                 self.tool_call_parser.as_deref(),
@@ -809,7 +827,11 @@ impl OpenAIPreprocessor {
 
         // Without its native tag a tag-required forced choice runs unconstrained and ends
         // with no tool call, so it cannot fall back to prompting.
-        let requires_tag = requires_native_tag(Some(parser_name), tool_choice);
+        let selected_family = unified_parser::selected_family(
+            self.tool_call_parser.as_deref(),
+            self.runtime_config.reasoning_parser.as_deref(),
+        );
+        let requires_tag = requires_native_tag(selected_family, tool_choice);
         let built_tag = if requires_tag && !self.backend_enforces_structural_tags() {
             Err(anyhow::anyhow!(
                 "this model's backend does not enforce structural tags"
@@ -853,7 +875,7 @@ impl OpenAIPreprocessor {
                 .get_or_insert_default()
                 .json = None;
         }
-        if applied && owns_reasoning_boundary(Some(parser_name)) {
+        if applied && owns_reasoning_boundary(selected_family) {
             preprocessed_request.require_reasoning = false;
         } else if applied
             && prompt_injected_reasoning
@@ -889,7 +911,6 @@ impl OpenAIPreprocessor {
 
     pub(super) fn effective_structural_tag_reasoning_boundary(
         &self,
-        parser_name: Option<&str>,
         require_reasoning: bool,
     ) -> ResolvedReasoningBoundary {
         let configured_boundary = self
@@ -899,7 +920,10 @@ impl OpenAIPreprocessor {
             .map_or(StructuralTagReasoningBoundary::default(), |config| {
                 config.reasoning_boundary
             });
-        if owns_reasoning_boundary(parser_name) {
+        if owns_reasoning_boundary(unified_parser::selected_family(
+            self.tool_call_parser.as_deref(),
+            self.runtime_config.reasoning_parser.as_deref(),
+        )) {
             // Muse's backend reasoner may not leave reasoning until a tool has
             // already been selected. The native grammar must own the entire
             // generation to enforce required/named choice. Setting require_reasoning
@@ -1058,7 +1082,10 @@ pub(super) fn validate_runtime_config(
         runtime_config.tool_call_parser.as_deref(),
         runtime_config.reasoning_parser.as_deref(),
     );
-    if owns_reasoning_boundary(parser_name) {
+    if owns_reasoning_boundary(unified_parser::selected_family(
+        runtime_config.tool_call_parser.as_deref(),
+        runtime_config.reasoning_parser.as_deref(),
+    )) {
         anyhow::ensure!(
             !backend_excludes_reasoning
                 && configured_boundary != StructuralTagReasoningBoundary::Backend,
