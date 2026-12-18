@@ -10,6 +10,7 @@ import tempfile
 import time
 import uuid
 from abc import ABC, abstractmethod
+from pathlib import Path
 from queue import Queue
 from typing import Any, Awaitable, List, Optional
 
@@ -240,8 +241,7 @@ class LocalEmbeddingReceiver(AbstractEmbeddingReceiver):
             tensor_id: The ID of the tensor to release.
         """
         if tensor_id in self.received_tensors:
-            file_path = self.received_tensors[tensor_id]
-            os.remove(file_path)  # Clean up the local file
+            Path(self.received_tensors[tensor_id]).unlink(missing_ok=True)
             del self.received_tensors[tensor_id]
 
 

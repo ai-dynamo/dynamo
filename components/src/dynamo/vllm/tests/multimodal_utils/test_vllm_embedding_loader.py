@@ -3,16 +3,25 @@
 
 """Unit tests for load_multimodal_embeddings in prefill_worker_utils."""
 
+import asyncio
+import gc
 import json
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from dynamo.common.memory.multimodal_embedding_cache_manager import (
     CachedEmbedding,
     MultimodalEmbeddingCacheManager,
+)
+from dynamo.common.multimodal.embedding_transfer import (
+    LocalEmbeddingReceiver,
+    LocalEmbeddingSender,
 )
 from dynamo.vllm.multimodal_utils import prefill_worker_utils as mod
 from dynamo.vllm.multimodal_utils.protocol import MultiModalGroup, MultiModalInput
@@ -135,6 +144,7 @@ async def test_encode_worker_request_carries_image_cache_scope():
     assert len(groups) == 1
     assert pending is not None
     assert json.loads(captured_payloads[0])["image_cache_scope"] == "session-42"
+    receiver.release_tensor.assert_not_called()
     pending.release_all()
     receiver.release_tensor.assert_called_once_with(7)
 
@@ -388,3 +398,166 @@ class TestMultimodalEmbeddingLoader:
         assert call_args[0][1] == [url_miss]
         expected = torch.cat((cached_tensor, miss_tensor))
         assert torch.equal(mm_data["image"], expected)
+
+
+def _embedding_transfer_client(transfer_requests, group_shapes):
+    async def _round_robin(payload, *, context=None):
+        response = json.loads(payload)
+        groups = response["multimodal_inputs"]
+        for i, transfer_request in enumerate(transfer_requests):
+            groups[i]["serialized_request"] = transfer_request
+        for group, shape in zip(groups, group_shapes, strict=True):
+            group["embeddings_shape"] = shape
+        encoded = json.dumps(response)
+
+        async def _stream():
+            yield SimpleNamespace(data=lambda: encoded)
+
+        return _stream()
+
+    client = Mock()
+    client.instance_ids.return_value = ["encode-0"]
+    client.round_robin = AsyncMock(side_effect=_round_robin)
+    items = [f"https://example.com/{i}.png" for i in range(len(group_shapes))]
+    return client, items
+
+
+async def _local_image_batch(tmp_path, monkeypatch, count):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    sender = LocalEmbeddingSender()
+    receiver = LocalEmbeddingReceiver()
+    images = [torch.full((1, 3, 4), i, dtype=DTYPE) for i in range(count)]
+    requests = []
+    for image in images:
+        request, finished = await sender.send_embeddings(image)
+        await finished
+        requests.append(request)
+    paths = [Path(request.serialized_request) for request in requests]
+    assert all(path.is_file() for path in paths)
+
+    client, items = _embedding_transfer_client(
+        [request.model_dump() for request in requests],
+        [list(image.shape) for image in images],
+    )
+    loader = mod.MultiModalEmbeddingLoader(client, receiver, session_scoped_cache=False)
+    return loader, receiver, items, images, paths
+
+
+@pytest.mark.asyncio
+async def test_loader_releases_all_local_image_transfers(tmp_path, monkeypatch):
+    loader, receiver, items, images, paths = await _local_image_batch(
+        tmp_path, monkeypatch, 3
+    )
+    result = await loader.load_multimodal_embeddings(items, "local-images", model=MODEL)
+
+    assert not any(path.exists() for path in paths)
+    assert receiver.received_tensors == {}
+    torch.testing.assert_close(result["image"], torch.cat(images))
+
+
+@pytest.mark.asyncio
+async def test_loader_releases_completed_sibling_on_receive_error(
+    tmp_path, monkeypatch
+):
+    loader, receiver, items, _, paths = await _local_image_batch(
+        tmp_path, monkeypatch, 2
+    )
+    paths[1].unlink()
+    first_loaded = asyncio.Event()
+    receive = receiver.receive_embeddings
+
+    async def receive_in_order(request):
+        if request.serialized_request == str(paths[1]):
+            await asyncio.wait_for(first_loaded.wait(), timeout=5)
+        result = await receive(request)
+        first_loaded.set()
+        return result
+
+    monkeypatch.setattr(receiver, "receive_embeddings", receive_in_order)
+    with pytest.raises(FileNotFoundError):
+        await loader.load_multimodal_embeddings(items, "missing-image", model=MODEL)
+
+    assert first_loaded.is_set()
+    assert not paths[0].exists()
+    assert receiver.received_tensors == {}
+
+
+@pytest.mark.asyncio
+async def test_loader_tolerates_already_removed_local_file(tmp_path, monkeypatch):
+    loader, receiver, items, images, paths = await _local_image_batch(
+        tmp_path, monkeypatch, 2
+    )
+    release = receiver.release_tensor
+
+    def remove_before_release(tensor_id):
+        if tensor_id == 0:
+            Path(receiver.received_tensors[tensor_id]).unlink()
+        release(tensor_id)
+
+    monkeypatch.setattr(receiver, "release_tensor", remove_before_release)
+    result = await loader.load_multimodal_embeddings(
+        items, "unlinked-image", model=MODEL
+    )
+    assert not any(path.exists() for path in paths)
+    assert receiver.received_tensors == {}
+    torch.testing.assert_close(result["image"], torch.cat(images))
+
+
+def _local_transfer_fixture(tmp_path, *, coalesced=False, invalid_shape=False):
+    expected = torch.arange(12, dtype=torch.float32).reshape(1, 3, 4)
+    path = tmp_path / "embedding.safetensors"
+    save_file({"ec_cache": expected}, path)
+    receiver = LocalEmbeddingReceiver()
+    group_shapes = (
+        [[1, 2, 4], [1, 2 if invalid_shape else 1, 4]]
+        if coalesced
+        else [list(expected.shape)]
+    )
+    client, items = _embedding_transfer_client(
+        [
+            {
+                "embeddings_shape": list(expected.shape),
+                "embedding_dtype_str": "float32",
+                "serialized_request": str(path),
+            }
+        ],
+        group_shapes,
+    )
+    return client, receiver, items, path, expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("coalesced", [False, True])
+async def test_completed_local_transfers_release_files_and_preserve_tensors(
+    tmp_path, coalesced
+):
+    client, receiver, items, path, expected = _local_transfer_fixture(
+        tmp_path, coalesced=coalesced
+    )
+    groups, pending = await mod._fetch_from_encode_workers(
+        client, items, "local-success", receiver
+    )
+
+    assert pending is None
+    assert not path.exists()
+    assert receiver.received_tensors == {}
+    del receiver
+    gc.collect()
+    actual = torch.cat([group.loaded_embedding for group in groups], dim=1)
+    torch.testing.assert_close(actual, expected)
+    if coalesced:
+        assert groups[0].loaded_embedding.untyped_storage().data_ptr() == (
+            groups[1].loaded_embedding.untyped_storage().data_ptr()
+        )
+
+
+@pytest.mark.asyncio
+async def test_local_transfer_attachment_error_releases_completed_file(tmp_path):
+    client, receiver, items, path, _ = _local_transfer_fixture(
+        tmp_path, coalesced=True, invalid_shape=True
+    )
+    with pytest.raises(RuntimeError, match="token count"):
+        await mod._fetch_from_encode_workers(client, items, "local-invalid", receiver)
+
+    assert not path.exists()
+    assert receiver.received_tensors == {}
