@@ -118,8 +118,8 @@ fn base_runtime_config_watch(
 /// Spawns a background task that recomputes the joined state whenever either source changes.
 /// The returned `watch::Receiver` always contains the latest joined snapshot.
 ///
-/// `lifecycle` bounds `Source 2`'s `base_runtime_config_watch` task directly, and this
-/// function's own join task below. `Source 1`'s `Client` already scopes its own
+/// `lifecycle` bounds the config discovery watch, its base task, and the join task.
+/// `Source 1`'s `Client` already scopes its own
 /// `monitor_instance_source` task to the lifetime of its last `instance_avail_watcher`
 /// receiver, so it needs no token here — dropping this function's receivers already
 /// stops it. A caller scoped to something narrower than the process, such as a monitor
@@ -147,7 +147,7 @@ pub async fn runtime_config_watch(
                 component: eid.component.clone(),
                 endpoint: eid.name.clone(),
             },
-            Some(cancel_token.clone()),
+            Some(lifecycle.clone()),
         )
         .await?;
     let mut configs_rx = base_runtime_config_watch(stream, lifecycle.clone());
