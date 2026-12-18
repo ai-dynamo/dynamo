@@ -146,6 +146,11 @@ pub fn source_region(slice: &EndpointSlice) -> Option<&str> {
 /// [`Import::from_slice`] calls this adapter, so removing it changes no other
 /// production code.
 pub mod karmada {
+    // TODO(karmada-io/karmada#8197): Remove this adapter once the minimum
+    // supported Karmada version sets both KEP-1645 MCS labels on imported
+    // EndpointSlices. Before that, check that `--pool-discovery mcs` on Karmada
+    // lists both the pools and the router replicas through the standard labels.
+
     use std::collections::BTreeMap;
 
     use k8s_openapi::api::discovery::v1::EndpointSlice;
