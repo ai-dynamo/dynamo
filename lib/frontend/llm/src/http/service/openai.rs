@@ -10319,6 +10319,39 @@ mod tests {
         assert_eq!(response.1.code, StatusCode::PAYLOAD_TOO_LARGE.as_u16());
         assert_eq!(response.1.message, MAX_MESSAGE_SIZE_USER_MESSAGE);
         assert!(!response.1.message.contains("7315"));
+
+        use dynamo_runtime::pipeline::network::{
+            RequestPlanePayloadCodec,
+            codec::{TcpRequestMessage, check_tcp_request_max_message_size},
+        };
+
+        let request: dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest =
+            serde_json::from_value(serde_json::json!({
+                "token_ids": [1],
+                "multi_modal_data": {
+                    "image_url": [{"Url": format!("data:image/png;base64,{}", "AAAA".repeat(256))}]
+                }
+            }))
+            .unwrap();
+        for codec in [
+            RequestPlanePayloadCodec::Json,
+            RequestPlanePayloadCodec::Msgpack,
+        ] {
+            let payload = bytes::Bytes::from(codec.encode(&request).unwrap());
+            let frame = TcpRequestMessage::new("generate".to_string(), payload)
+                .encode()
+                .unwrap();
+            let cause =
+                check_tcp_request_max_message_size(frame.len(), frame.len() - 1).unwrap_err();
+            let response = ErrorMessage::from_anyhow(
+                max_message_size_error(cause).into(),
+                BACKUP_ERROR_MESSAGE,
+            );
+            assert_eq!(response.0, StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(response.1.code, StatusCode::PAYLOAD_TOO_LARGE.as_u16());
+            assert_eq!(response.1.message, MAX_MESSAGE_SIZE_USER_MESSAGE);
+            assert!(!response.1.message.contains("data:image"));
+        }
     }
 
     #[test]
