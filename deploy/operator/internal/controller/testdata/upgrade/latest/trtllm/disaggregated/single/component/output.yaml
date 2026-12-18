@@ -541,11 +541,13 @@ status:
   conditions:
   - lastTransitionTime: $ignore
     message: $ignore
+    observedGeneration: 1
     reason: $ignore
     status: 'False'
     type: Available
   - lastTransitionTime: $ignore
     message: DynamoComponent is not ready
+    observedGeneration: 1
     reason: ComponentNotReady
     status: 'False'
     type: DynamoComponentReady
@@ -604,11 +606,13 @@ status:
   conditions:
   - lastTransitionTime: $ignore
     message: $ignore
+    observedGeneration: 1
     reason: $ignore
     status: 'False'
     type: Available
   - lastTransitionTime: $ignore
     message: DynamoComponent is not ready
+    observedGeneration: 1
     reason: ComponentNotReady
     status: 'False'
     type: DynamoComponentReady
@@ -679,11 +683,13 @@ status:
   conditions:
   - lastTransitionTime: $ignore
     message: $ignore
+    observedGeneration: 1
     reason: $ignore
     status: 'False'
     type: Available
   - lastTransitionTime: $ignore
     message: DynamoComponent is not ready
+    observedGeneration: 1
     reason: ComponentNotReady
     status: 'False'
     type: DynamoComponentReady

@@ -834,11 +834,13 @@ status:
   conditions:
   - lastTransitionTime: $ignore
     message: LeaderWorkerSet is not ready
+    observedGeneration: 1
     reason: LeaderWorkerSetNotReady
     status: 'False'
     type: Available
   - lastTransitionTime: $ignore
     message: DynamoComponent is not ready
+    observedGeneration: 1
     reason: ComponentNotReady
     status: 'False'
     type: DynamoComponentReady
@@ -902,11 +904,13 @@ status:
   conditions:
   - lastTransitionTime: $ignore
     message: Deployment is not ready
+    observedGeneration: 1
     reason: DeploymentNotReady
     status: 'False'
     type: Available
   - lastTransitionTime: $ignore
     message: DynamoComponent is not ready
+    observedGeneration: 1
     reason: ComponentNotReady
     status: 'False'
     type: DynamoComponentReady
@@ -983,11 +987,13 @@ status:
   conditions:
   - lastTransitionTime: $ignore
     message: LeaderWorkerSet is not ready
+    observedGeneration: 1
     reason: LeaderWorkerSetNotReady
     status: 'False'
     type: Available
   - lastTransitionTime: $ignore
     message: DynamoComponent is not ready
+    observedGeneration: 1
     reason: ComponentNotReady
     status: 'False'
     type: DynamoComponentReady
