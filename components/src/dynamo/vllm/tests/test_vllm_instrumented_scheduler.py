@@ -923,6 +923,68 @@ def test_benchmark_synchronizer_aligns_point_and_shares_run_id():
         rank0.close()
 
 
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    ("point_type", "sample_reasons", "expected_error"),
+    [
+        pytest.param(
+            "prefill",
+            [],
+            instrumented_scheduler_module._BenchPointScheduleMismatch,
+            id="generated-prefill",
+        ),
+        pytest.param("prefill", ["explicit"], RuntimeError, id="explicit-prefill"),
+        pytest.param("decode", [], RuntimeError, id="decode"),
+    ],
+)
+def test_benchmark_synchronizer_skips_a_mismatched_prefill_point_on_every_rank(
+    point_type, sample_reasons, expected_error
+):
+    endpoint = f"inproc://benchmark-sync-{uuid.uuid4().hex}"
+    synchronizer = instrumented_scheduler_module._BenchmarkSynchronizer
+    mismatch = instrumented_scheduler_module._BenchPointScheduleMismatch
+    kwargs = dict(dp_size=2, master_ip="unused", port=0, timeout=1, endpoint=endpoint)
+    rank0 = synchronizer(dp_rank=0, **kwargs)
+    rank1 = synchronizer(dp_rank=1, **kwargs)
+    point = BenchmarkPoint(
+        point_type=point_type,
+        benchmark_id=33,
+        total_prefill_tokens=16 if point_type == "prefill" else 0,
+        total_kv_read_tokens=64,
+        batch_size=2,
+        sample_reasons=sample_reasons,
+    )
+    next_point = replace(point, benchmark_id=34)
+    follower_errors = []
+    follower_run_ids = []
+
+    def synchronize_follower():
+        try:
+            rank1.synchronize(point, {"scheduled": 1}, "rank 1 mismatch")
+        except (mismatch, RuntimeError) as error:
+            follower_errors.append(error)
+            if isinstance(error, mismatch):
+                follower_run_ids.append(rank1.synchronize(next_point))
+
+    follower = threading.Thread(target=synchronize_follower)
+    follower.start()
+    try:
+        with pytest.raises(expected_error, match="rank 1 mismatch"):
+            rank0.synchronize(point, {"scheduled": 2})
+        if expected_error is mismatch:
+            run_id = rank0.synchronize(next_point)
+    finally:
+        follower.join(timeout=2)
+        rank1.close()
+        rank0.close()
+    assert not follower.is_alive()
+    (error,) = follower_errors
+    assert isinstance(error, expected_error)
+    assert "rank 1 mismatch" in str(error)
+    if expected_error is mismatch:
+        assert follower_run_ids == [run_id]
+
+
 def test_benchmark_synchronizer_negotiates_minimum_capacity_and_grid():
     endpoint = f"inproc://benchmark-sync-{uuid.uuid4().hex}"
     rank0 = instrumented_scheduler_module._BenchmarkSynchronizer(
@@ -1608,9 +1670,9 @@ def test_benchmark_synchronizer_rejects_different_points():
         timeout=1,
         endpoint=endpoint,
     )
-    coordinator_point = BenchmarkPoint(point_type="decode", benchmark_id=1)
+    coordinator_point = BenchmarkPoint(point_type="prefill", benchmark_id=1)
     follower_point = BenchmarkPoint(
-        point_type="decode", benchmark_id=1, total_kv_read_tokens=16
+        point_type="prefill", benchmark_id=1, total_kv_read_tokens=16
     )
     follower_error = {}
 
@@ -3528,6 +3590,23 @@ def test_prefill_kv_read_ladder_is_total_block_aligned():
         assert max(per_request) - min(per_request) <= stub._bench_hash_block_size
 
 
+@pytest.mark.parametrize(
+    ("num_gpu_blocks", "max_model_len", "infeasible_kv"),
+    [(5, 32, 8), (6, 40, 24)],
+    ids=["below-full-hit", "above-full-hit"],
+)
+def test_prefill_kv_read_search_crosses_infeasible_partial_hit(
+    num_gpu_blocks, max_model_len, infeasible_kv
+):
+    stub = _prefill_grid_stub(block_size=16, num_gpu_blocks=num_gpu_blocks)
+    stub._bench_hash_block_size = 8
+    stub.max_model_len = max_model_len
+
+    assert not stub._bench_prefill_point_feasible(9, 1, infeasible_kv)
+    assert stub._bench_prefill_point_feasible(9, 1, 16)
+    assert stub._bench_max_prefill_kv_read_tokens(9, 1) == 16
+
+
 def test_prefill_kv_read_ladder_is_uniformly_limited_with_endpoints():
     stub = _prefill_grid_stub(block_size=8)
     stub._bench_config.prefill_max_kv_read_token_samples = 4
@@ -3709,17 +3788,69 @@ def test_prefill_eagle_partial_hash_hit_uses_hash_drop_granularity():
 
 def test_prefill_fake_seed_feasibility_uses_uncapped_allocation():
     stub = _prefill_grid_stub(block_size=8)
-    stub._bench_prefill_blocks_per_req = MagicMock(return_value=1)
     stub._bench_blocks_per_req = MagicMock(return_value=1)
     stub._bench_usable_blocks = MagicMock(return_value=8)
 
     assert InstrumentedScheduler._bench_prefill_point_feasible(stub, 8, 1, 8)
 
-    stub._bench_blocks_per_req.assert_called_once_with(
+    stub._bench_blocks_per_req.assert_any_call(
         8,
         has_cache_hit=False,
         apply_admission_cap=False,
     )
+
+
+def test_blocks_per_req_counts_only_blocks_beyond_a_cache_hit():
+    stub = _prefill_grid_stub(block_size=8)
+
+    assert InstrumentedScheduler._bench_blocks_per_req(stub, 100) == 13
+    assert InstrumentedScheduler._bench_blocks_per_req(stub, 100, cached_tokens=64) == 5
+    # Only whole cached blocks are shared.
+    assert InstrumentedScheduler._bench_blocks_per_req(stub, 100, cached_tokens=60) == 6
+
+
+def test_prefill_hit_point_fits_cached_seeds_new_blocks_and_reserve():
+    stub = _prefill_grid_stub(block_size=8, num_gpu_blocks=31)
+    stub.num_lookahead_tokens = 1
+    stub.kv_cache_manager.coordinator = SimpleNamespace(
+        single_type_managers=[
+            SimpleNamespace(block_size=8),
+            SimpleNamespace(block_size=8, mamba_cache_mode="align"),
+        ]
+    )
+
+    # 30 usable blocks. Each request needs 8 seed blocks, 4 new blocks
+    # (two attention and two recurrent state), and 3 reserve blocks.
+    assert InstrumentedScheduler._bench_prefill_point_feasible(stub, 16, 2, 96)
+    assert not InstrumentedScheduler._bench_prefill_point_feasible(stub, 16, 2, 104)
+
+
+def test_prefill_schedule_mismatch_retires_requests_and_waits_for_frees():
+    stub = _prefill_grid_stub()
+    point = BenchmarkPoint(point_type="prefill", total_prefill_tokens=8, batch_size=2)
+    stub._bench_current_point = point
+    stub._bench_sync_pending = True
+    stub._bench_skipped_points = []
+    stub._bench_cleanup_requests = MagicMock()
+    stub._bench_frees_pending = MagicMock(return_value=True)
+    scheduled = instrumented_scheduler_module.ScheduledRequestMetrics(
+        num_prefill_requests=1, sum_prefill_tokens=8
+    )
+    stub._extract_scheduled = MagicMock(return_value=scheduled)
+
+    stub._bench_synchronize_output(SimpleNamespace(total_num_scheduled_tokens=8))
+
+    assert not stub._bench_sync_pending
+    assert not stub._bench_should_record_scheduled(scheduled)
+    assert stub._bench_step_prefill() is None
+    assert stub._bench_skipped_points == [
+        SkippedBenchmarkPoint(point=point, reason="prefill_schedule_mismatch")
+    ]
+    stub._bench_cleanup_requests.assert_called_once()
+    assert stub._bench_current_point is None
+    assert stub._bench_step_prefill() is None
+    stub._bench_cleanup_requests.assert_called_once()
+    assert stub._bench_drain_pending
 
 
 def test_mamba_connector_uses_scheduler_per_group_cache_lookup():
