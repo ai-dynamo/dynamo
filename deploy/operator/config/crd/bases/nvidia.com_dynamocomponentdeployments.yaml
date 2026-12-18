@@ -21658,6 +21658,19 @@ spec:
                             Immutable after creation.
                           type: boolean
                       type: object
+                    networking:
+                      description: |-
+                        networking overrides the device count for a prefill or decode worker
+                        when the parent graph requests a networking class.
+                      properties:
+                        devicesPerPod:
+                          description: devicesPerPod is the number of network devices to request for each worker pod.
+                          format: int32
+                          minimum: 1
+                          type: integer
+                      required:
+                        - devicesPerPod
+                      type: object
                     power:
                       description: power configures the runtime GPU power limit for a worker in a DynamoGraphDeployment.
                       properties:

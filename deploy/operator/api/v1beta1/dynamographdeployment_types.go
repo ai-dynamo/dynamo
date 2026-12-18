@@ -106,6 +106,19 @@ type DynamoGraphDeploymentExperimentalSpec struct {
 	// transfers between prefill and decode workers.
 	// +optional
 	KvTransferPolicy *KvTransferPolicy `json:"kvTransferPolicy,omitempty"`
+
+	// networking selects high-speed networking for prefill and decode workers
+	// or disables automatic networking for this graph.
+	// +optional
+	Networking *NetworkingSpec `json:"networking,omitempty"`
+}
+
+// NetworkingSpec selects a networking class for prefill and decode workers.
+type NetworkingSpec struct {
+	// className requests high-speed networking or disables automatic networking.
+	// +kubebuilder:validation:Enum=high-speed;disabled
+	// +required
+	ClassName string `json:"className"`
 }
 
 // DynamoGraphDeploymentStatus defines the observed state of a DynamoGraphDeployment.

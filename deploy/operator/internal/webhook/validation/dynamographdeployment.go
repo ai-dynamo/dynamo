@@ -421,6 +421,12 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 		component := &spec.Components[i]
 		componentPath := componentsPath.Index(i)
 
+		// Device counts need a graph-wide class to define what each device represents.
+		if component.Experimental != nil && component.Experimental.Networking != nil &&
+			(spec.Experimental == nil || spec.Experimental.Networking == nil || spec.Experimental.Networking.ClassName != "high-speed") {
+			allErrs = append(allErrs, field.Forbidden(componentPath.Child("experimental", "networking"), "requires spec.experimental.networking.className set to high-speed"))
+		}
+
 		// Ordinary Planners also attempt cleanup against the graph's Retune Leases.
 		if component.Retune != nil && component.Retune.Enabled {
 			retunePath := componentPath.Child("retune")
@@ -826,14 +832,29 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentExperimen
 	grovePathway bool,
 	grovePathwayRequirement string,
 ) field.ErrorList {
+	var allErrs field.ErrorList
 	if experimental.KvTransferPolicy != nil {
-		return v.validateKvTransferPolicy(
+		allErrs = append(allErrs, v.validateKvTransferPolicy(
 			experimental.KvTransferPolicy,
 			fldPath.Child("kvTransferPolicy"),
 			generation,
 			grovePathway,
 			grovePathwayRequirement,
-		)
+		)...)
+	}
+	if experimental.Networking != nil {
+		allErrs = append(allErrs, v.validateNetworkingSpec(experimental.Networking, fldPath.Child("networking"))...)
+	}
+	return allErrs
+}
+
+// validateNetworkingSpec validates the graph class. networking and fldPath must not be nil.
+func (v *dynamoGraphDeploymentValidation) validateNetworkingSpec(networking *nvidiacomv1beta1.NetworkingSpec, fldPath *field.Path) field.ErrorList {
+	if networking.ClassName == "" {
+		return field.ErrorList{field.Required(fldPath.Child("className"), "select a networking class")}
+	}
+	if networking.ClassName != "high-speed" && networking.ClassName != "disabled" {
+		return field.ErrorList{field.NotSupported(fldPath.Child("className"), networking.ClassName, []string{"high-speed", "disabled"})}
 	}
 	return nil
 }

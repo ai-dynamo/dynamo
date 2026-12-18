@@ -1835,6 +1835,22 @@ _Appears in:_
 | `LeaderWorkerSet` |  |
 
 
+#### ComponentNetworkingSpec
+
+
+
+ComponentNetworkingSpec sets the device count for a worker.
+
+
+
+_Appears in:_
+- [ExperimentalSpec](#experimentalspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `devicesPerPod` _integer_ | devicesPerPod is the number of network devices to request for each worker pod. |  | Minimum: 1 <br />Required: \{\} <br /> |
+
+
 #### ComponentReplicaStatus
 
 
@@ -2162,6 +2178,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `kvTransferPolicy` _[KvTransferPolicy](#kvtransferpolicy)_ | kvTransferPolicy configures topology-aware routing for KV-cache<br />transfers between prefill and decode workers. |  | Optional: \{\} <br /> |
+| `networking` _[NetworkingSpec](#networkingspec)_ | networking selects high-speed networking for prefill and decode workers<br />or disables automatic networking for this graph. |  | Optional: \{\} <br /> |
 
 
 #### v1beta1 DynamoGraphDeploymentRequest
@@ -2460,6 +2477,7 @@ _Appears in:_
 | `grove` _[GroveSpec](#grovespec)_ | grove groups Grove-specific rendering options. |  | Optional: \{\} <br /> |
 | `checkpoint` _[ComponentCheckpointConfig](#componentcheckpointconfig)_ | checkpoint configures container-image snapshotting and restore for<br />this component. Set `checkpoint.enabled: true` to opt in. Without<br />checkpointRef, the DGD controller creates a DGD-scoped SnapshotJob and<br />later restores pods in the same DGD generation from its PodSnapshot.<br />With checkpointRef, the DGD restores from the named<br />PodSnapshot in the same namespace. The user-facing shape of this field is<br />still settling, which is why it lives under `experimental` in v1beta1<br />instead of at the top level. |  | Optional: \{\} <br /> |
 | `power` _[PowerSpec](#powerspec)_ | power configures the runtime GPU power limit for a worker in a DynamoGraphDeployment. |  | Optional: \{\} <br /> |
+| `networking` _[ComponentNetworkingSpec](#componentnetworkingspec)_ | networking overrides the device count for a prefill or decode worker<br />when the parent graph requests a networking class. |  | Optional: \{\} <br /> |
 
 
 #### FailoverSpec
@@ -2838,6 +2856,22 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `nodeCount` _integer_ | nodeCount is the number of nodes to deploy for the multinode component.<br />Total GPUs used is `nodeCount * container GPU request`. The value is<br />immutable after creation. | 2 | Minimum: 2 <br />Optional: \{\} <br /> |
+
+
+#### NetworkingSpec
+
+
+
+NetworkingSpec selects a networking class for prefill and decode workers.
+
+
+
+_Appears in:_
+- [DynamoGraphDeploymentExperimentalSpec](#dynamographdeploymentexperimentalspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `className` _string_ | className requests high-speed networking or disables automatic networking. |  | Enum: [high-speed disabled] <br />Required: \{\} <br /> |
 
 
 #### OptimizationType
@@ -4710,6 +4744,37 @@ _Appears in:_
 | `leaseRenewInterval` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#duration-v1-meta)_ | LeaseRenewInterval is the interval for renewing namespace scope marker lease | 10s | Optional: \{\} <br /> |
 
 
+#### NetworkProfile
+
+
+
+NetworkProfile maps a class and node selector to one allocation mechanism.
+This operator configuration is unversioned by DGD hub/spoke conversion.
+
+
+
+_Appears in:_
+- [OperatorConfiguration](#operatorconfiguration)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ |  |  | Required: \{\} <br /> |
+| `className` _string_ |  |  | Required: \{\} <br /> |
+| `nodeSelector` _object (keys:string, values:string)_ |  |  | Required: \{\} <br /> |
+| `transport` _string_ |  |  | Required: \{\} <br /> |
+| `resourceName` _string_ |  |  | Optional: \{\} <br /> |
+| `deviceClassName` _string_ |  |  | Optional: \{\} <br /> |
+| `driver` _string_ |  |  | Optional: \{\} <br /> |
+| `networks` _string array_ |  |  | Optional: \{\} <br /> |
+| `devicesPerPod` _integer_ |  |  | Optional: \{\} <br /> |
+| `gidIndex` _integer_ |  |  | Optional: \{\} <br /> |
+| `interfaces` _string array_ |  |  | Optional: \{\} <br /> |
+| `workerImage` _string_ |  |  | Optional: \{\} <br /> |
+| `computeDomainName` _string_ |  |  | Optional: \{\} <br /> |
+| `createComputeDomain` _boolean_ | CreateComputeDomain enables a Dynamo-owned domain per eligible graph. |  | Optional: \{\} <br /> |
+| `verifiedIMEX` _boolean_ | VerifiedIMEX attests that GPU policy grants a common IMEX channel on the selected clique. |  | Optional: \{\} <br /> |
+
+
 #### OperatorConfiguration
 
 
@@ -4729,6 +4794,8 @@ OperatorConfiguration is the Schema for the operator configuration.
 | `namespace` _[NamespaceConfiguration](#namespaceconfiguration)_ | Namespace configuration (restricted vs cluster-wide) |  | Required: \{\} <br /> |
 | `orchestrators` _[OrchestratorConfiguration](#orchestratorconfiguration)_ | Orchestrator configuration with optional overrides |  | Required: \{\} <br /> |
 | `dra` _[DRAConfiguration](#draconfiguration)_ | DRA (Dynamic Resource Allocation) settings with optional override |  | Optional: \{\} <br /> |
+| `autoNetworking` _boolean_ | AutoNetworking resolves high-speed networking for new graphs with compatible workers. |  | Optional: \{\} <br /> |
+| `networkProfiles` _[NetworkProfile](#networkprofile) array_ | NetworkProfiles restrict high-speed networking to administrator-selected pools. |  | Optional: \{\} <br /> |
 | `infrastructure` _[InfrastructureConfiguration](#infrastructureconfiguration)_ | Service mesh and infrastructure addresses |  | Required: \{\} <br /> |
 | `ingress` _[IngressConfiguration](#ingressconfiguration)_ | Ingress configuration |  | Required: \{\} <br /> |
 | `serviceMesh` _[ServiceMeshConfiguration](#servicemeshconfiguration)_ | ServiceMesh configures automatic generation of service-mesh resources<br />(e.g., Istio DestinationRules) for EPP components. |  | Required: \{\} <br /> |

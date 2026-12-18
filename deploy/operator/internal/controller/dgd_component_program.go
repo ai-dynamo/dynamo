@@ -22,6 +22,7 @@ import (
 	"fmt"
 
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/networking"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -29,6 +30,7 @@ import (
 )
 
 type componentProgram struct {
+	network         networking.Reconciler
 	sharedResources *dgdSharedResourcesReconciler
 	rollout         *dgdWorkerRolloutReconciler
 	restart         *dgdRestartReconciler
@@ -42,6 +44,7 @@ type componentProgram struct {
 func (r *DynamoGraphDeploymentReconciler) newComponentProgram() *componentProgram {
 	rollout := newDGDWorkerRolloutReconciler(r.Client, r.Recorder)
 	return &componentProgram{
+		network: r.networkReconciler(),
 		sharedResources: newDGDSharedResourcesReconciler(
 			r.Client,
 			r.Recorder,
@@ -68,8 +71,6 @@ func (p *componentProgram) Reconcile(
 	req workloadProgramRequest,
 ) (programResult workloadProgramResult, retErr error) {
 	programResult = newWorkloadProgramResult(req.DGD)
-	clearComponentGPUShapes(programResult.Status.Components)
-	clearComponentRuntimeStatuses(programResult.Status.Components)
 
 	// Admission prevents this combination; guard previously stored or admission-bypassed objects.
 	for i := range req.DGD.Spec.Components {
@@ -85,6 +86,15 @@ func (p *componentProgram) Reconcile(
 		programResult.Fail(req.DGD.Generation, "UnsupportedComponent", err)
 		return programResult, reconcile.TerminalError(err)
 	}
+
+	// Resolve the complete graph before computing worker hashes or changing shared resources.
+	req.DGD = programResult.resolveNetworking(ctx, req.DGD, p.network, p.rollout)
+	if req.DGD == nil {
+		return programResult, nil
+	}
+
+	clearComponentGPUShapes(programResult.Status.Components)
+	clearComponentRuntimeStatuses(programResult.Status.Components)
 
 	// Classify failures from normal component reconciliation.
 	defer func() {

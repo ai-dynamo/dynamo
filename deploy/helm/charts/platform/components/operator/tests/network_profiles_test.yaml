@@ -1,0 +1,116 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: high-speed network profile configuration
+templates:
+  - templates/operator-config.yaml
+  - templates/gpu-discovery-rbac.yaml
+tests:
+  - it: omits networking configuration by default
+    template: templates/operator-config.yaml
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^(autoNetworking|networkProfiles):'
+
+  - it: enables automatic networking in operator configuration
+    template: templates/operator-config.yaml
+    set:
+      autoNetworking: true
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^autoNetworking: true$'
+
+  - it: renders Nscale pool placement, sizing, and allowed interfaces
+    template: templates/operator-config.yaml
+    set:
+      networkProfiles:
+        - name: dedicated-ib
+          className: high-speed
+          nodeSelector:
+            dynamo.example.com/network-pool: dedicated-ib
+          transport: ucx-ib
+          deviceClassName: rdma.nscale.com
+          devicesPerPod: 4
+          interfaces: [ibs1, ibs2, ibs3, ibs4, ibs5, ibs6, ibs7, ibs8]
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^networkProfiles:\n  - className: high-speed\n    deviceClassName: rdma\.nscale\.com\n    devicesPerPod: 4\n    interfaces:\n(?:    - ibs[1-8]\n){8}    name: dedicated-ib\n    nodeSelector:\n      dynamo\.example\.com/network-pool: dedicated-ib\n    transport: ucx-ib$'
+
+  - it: renders a shared InfiniBand image binding and ComputeDomain reference
+    template: templates/operator-config.yaml
+    set:
+      networkProfiles:
+        - name: shared-ib
+          className: high-speed
+          nodeSelector:
+            dynamo.example.com/network-pool: shared-ib
+          transport: ucx-ib
+          resourceName: rdma/shared_ib
+          computeDomainName: imex-for-workers
+          workerImage: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0-ib
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^    computeDomainName: imex-for-workers$'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^    workerImage: nvcr\.io/nvidia/ai-dynamo/vllm-runtime:1\.8\.0-ib$'
+
+  - it: enables per-graph ComputeDomain creation on a RoCE profile
+    template: templates/operator-config.yaml
+    set:
+      networkProfiles:
+        - name: nvlink-roce
+          className: high-speed
+          nodeSelector:
+            nvidia.com/gpu.clique: rack-a
+          transport: ucx-roce
+          deviceClassName: roce.networking.k8s.aws
+          createComputeDomain: true
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^    createComputeDomain: true$'
+
+  - it: renders an administrator-confirmed shared IMEX channel without DRA
+    template: templates/operator-config.yaml
+    set:
+      networkProfiles:
+        - name: shared-ib
+          className: high-speed
+          nodeSelector:
+            nvidia.com/gpu.clique: rack-a
+          transport: ucx-ib
+          resourceName: rdma/shared_ib
+          verifiedIMEX: true
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^    verifiedIMEX: true$'
+
+  - it: grants namespace-restricted operators read access to ResourceSlices during discovery
+    template: templates/gpu-discovery-rbac.yaml
+    set:
+      namespaceRestriction.enabled: true
+      upgradeCRD: false
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [resource.k8s.io]
+            resources: [resourceslices]
+            verbs: [list, watch]
+        documentIndex: 0
+
+  - it: omits the discovery role when discovery is disabled
+    template: templates/gpu-discovery-rbac.yaml
+    set:
+      namespaceRestriction.enabled: true
+      upgradeCRD: false
+      gpuDiscovery.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0

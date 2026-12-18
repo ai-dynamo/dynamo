@@ -15,7 +15,7 @@
 
 {{- if .Values.gpuDiscovery.enabled }}
 ---
-# Grants the operator read-only node access for GPU hardware discovery.
+# Grants the operator read access for GPU hardware and network discovery.
 # Nodes are cluster-scoped resources that cannot be granted via a namespace-scoped Role,
 # so they are always provided as a dedicated ClusterRole when GPU discovery is enabled.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -31,6 +31,11 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list"]
+  {{- if .Values.namespaceRestriction.enabled }}
+  - apiGroups: ["resource.k8s.io"]
+    resources: ["resourceslices"]
+    verbs: ["list", "watch"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

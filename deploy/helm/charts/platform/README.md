@@ -1257,6 +1257,8 @@ Kubernetes: `>=1.30.0-0`
 | dynamo-operator.namespaceRestriction.lease.renewInterval | string | `"10s"` | DEVELOPMENT AND TESTING ONLY: Namespace ownership Lease renewal interval. |
 | dynamo-operator.gpuDiscovery | object | `{"enabled":true}` | DEVELOPMENT AND TESTING ONLY: GPU discovery settings for namespace-restricted operators. |
 | dynamo-operator.gpuDiscovery.enabled | bool | `true` | DEVELOPMENT AND TESTING ONLY: Enable GPU discovery in namespace-restricted mode. |
+| dynamo-operator.autoNetworking | bool | `false` | Automatically resolve high-speed networking for new compatible graphs. |
+| dynamo-operator.networkProfiles | list | `[]` | Restrict experimental high-speed networking to these pool profiles. An empty list uses built-in detection. Nscale DRA profiles require interfaces. The portable worker image alias on shared InfiniBand requires workerImage except on H200 amd64. |
 | dynamo-operator.controllerManager.tolerations | list | `[]` | Node tolerations for controller manager pods |
 | dynamo-operator.controllerManager.affinity | object | `{}` | Affinity for controller manager pods |
 | dynamo-operator.controllerManager.leaderElection.id | string | `""` | Leader election ID for cluster-wide coordination. WARNING: All cluster-wide operators must use the SAME ID to prevent split-brain. Different IDs would allow multiple leaders simultaneously. |
@@ -1318,6 +1320,67 @@ Kubernetes: `>=1.30.0-0`
 | kaiQueueWait.affinity | object | `{}` | Affinity for the wait Job. Tolerations are inherited from kai-scheduler.global.tolerations. |
 | kaiQueueWait.podSecurityContext | object | `nil` | Full replacement of the wait pod security context. Null defaults to runAsNonRoot=true, runAsUser=65532 and seccompProfile.type=RuntimeDefault. On OpenShift, supply a context without runAsUser for admission to assign it. |
 | etcd.image.repository | string | `"bitnamilegacy/etcd"` | following bitnami announcement for brownout - https://github.com/bitnami/charts/tree/main/bitnami/etcd#%EF%B8%8F-important-notice-upcoming-changes-to-the-bitnami-catalog, we need to use the legacy repository until we migrate to the new "secure" repository |
+
+### Experimental high-speed worker networking
+
+Set `dynamo-operator.autoNetworking: true` to resolve high-speed networking for new compatible
+graphs. The setting defaults to `false` and leaves existing workers in place. A new graph keeps
+ordinary networking if the operator finds no eligible fabric. A graph can request high-speed
+networking explicitly with `spec.experimental.networking.className: high-speed` or opt out with
+`className: disabled`. The operator does not change the submitted graph spec.
+
+Use `dynamo-operator.networkProfiles` to select pools by node labels and specify an allocation
+method for each pool. If you omit the list, the operator uses built-in detection. The operator checks
+the advertised devices before it renders the workers.
+
+If a host advertises both InfiniBand resources, the built-in policy prefers `rdma/shared_ib`
+over `rdma/ib`. For bulk KV transfer, the operator multiplies the selected resource's
+allocatable units by the fraction of GPUs that the pod requests on that host. It rounds down.
+A pod with four of eight GPUs gets 31 of 63 shared slots or four of eight dedicated devices.
+For a share below one, set an explicit count or request more GPUs.
+
+This example sets a fixed count of four InfiniBand devices per worker pod on Nscale.
+List only the interfaces approved for GPU traffic. The `gpu-legacy.nvidia.com` DeviceClass must map the
+`nvidia.com/gpu` extended resource. With one approved NIC per GPU and complete matching PCIe
+roots, the operator can request a joint claim for workers without existing claims.
+
+```yaml
+dynamo-operator:
+  networkProfiles:
+    - name: dedicated-ib
+      className: high-speed
+      nodeSelector:
+        dynamo.example.com/network-pool: dedicated-ib
+      transport: ucx-ib
+      deviceClassName: rdma.nscale.com
+      devicesPerPod: 4
+      interfaces: [ibs1, ibs2, ibs3, ibs4, ibs5, ibs6, ibs7, ibs8]
+```
+
+The worker image alias `runtime.dynamo.invalid/vllm:1.8.0` resolves to the profile's
+`workerImage` when set. Otherwise the operator uses `1.8.0-efa` for EFA and `1.8.0` for
+other pools. Shared InfiniBand requires a compatible `workerImage` unless discovery confirms
+H200 on amd64. The operator leaves literal image references unchanged.
+
+With automatic networking enabled, the built-in AWS GB300 and GKE GB200 RoCE profiles
+prefer NVLink when one clique can fit all peers. Dynamo creates a ComputeDomain in the
+DGD namespace. If no common clique is available at first deployment, Dynamo uses RoCE.
+
+For an explicit RoCE profile, set `createComputeDomain: true` and pin the peers to one
+`nvidia.com/gpu.clique` with DRA enabled. Managed domains use `numNodes: 0` and require
+an NVIDIA DRA driver with elastic ComputeDomains and `IMEXDaemonsWithDNSNames` enabled.
+Dynamo waits for the driver to publish a channel template, then attaches it to the
+workers. The driver's per-node startup controls when each worker can start.
+
+Set `computeDomainName` to reuse an existing ComputeDomain in the DGD namespace.
+Use only one of `createComputeDomain`, `computeDomainName`, and `verifiedIMEX`
+in a profile.
+
+For a pool with `rdma/shared_ib` and no DRA, set `verifiedIMEX: true` only after you confirm
+that GPU policy supplies a common IMEX channel to each worker. Set `nvidia.com/gpu.clique` in
+the profile's `nodeSelector` and omit `computeDomainName`. The operator grants no device access
+to IMEX. It evaluates NCCL collectives within each multi-node worker group separately from KV
+traffic between prefill and decode. Local collectives alone never reduce the RDMA allocation.
 
 ### DGDR Output-Copier Image
 

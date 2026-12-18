@@ -45,6 +45,14 @@ type OperatorConfiguration struct {
 	// +optional
 	DRA DRAConfiguration `json:"dra,omitempty"`
 
+	// AutoNetworking resolves high-speed networking for new graphs with compatible workers.
+	// +optional
+	AutoNetworking bool `json:"autoNetworking,omitempty"`
+
+	// NetworkProfiles restrict high-speed networking to administrator-selected pools.
+	// +optional
+	NetworkProfiles []NetworkProfile `json:"networkProfiles,omitempty"`
+
 	// Service mesh and infrastructure addresses
 	// +required
 	Infrastructure InfrastructureConfiguration `json:"infrastructure"`
@@ -97,6 +105,43 @@ type OperatorConfiguration struct {
 	// LPX scheduler integration and model-registry configuration.
 	// +required
 	LPX LPXConfiguration `json:"lpx"`
+}
+
+// NetworkProfile maps a class and node selector to one allocation mechanism.
+// This operator configuration is unversioned by DGD hub/spoke conversion.
+type NetworkProfile struct {
+	// +required
+	Name string `json:"name"`
+	// +required
+	ClassName string `json:"className"`
+	// +required
+	NodeSelector map[string]string `json:"nodeSelector"`
+	// +required
+	Transport string `json:"transport"`
+	// +optional
+	ResourceName string `json:"resourceName,omitempty"`
+	// +optional
+	DeviceClassName string `json:"deviceClassName,omitempty"`
+	// +optional
+	Driver string `json:"driver,omitempty"`
+	// +optional
+	Networks []string `json:"networks,omitempty"`
+	// +optional
+	DevicesPerPod int32 `json:"devicesPerPod,omitempty"`
+	// +optional
+	GIDIndex *int32 `json:"gidIndex,omitempty"`
+	// +optional
+	Interfaces []string `json:"interfaces,omitempty"`
+	// +optional
+	WorkerImage string `json:"workerImage,omitempty"`
+	// +optional
+	ComputeDomainName string `json:"computeDomainName,omitempty"`
+	// CreateComputeDomain enables a Dynamo-owned domain per eligible graph.
+	// +optional
+	CreateComputeDomain bool `json:"createComputeDomain,omitempty"`
+	// VerifiedIMEX attests that GPU policy grants a common IMEX channel on the selected clique.
+	// +optional
+	VerifiedIMEX bool `json:"verifiedIMEX,omitempty"`
 }
 
 // DefaultDGDROutputCopierImage is used when no output-copier image is configured.

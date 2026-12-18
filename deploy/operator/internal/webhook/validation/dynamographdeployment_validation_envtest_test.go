@@ -165,7 +165,53 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 	repairedBetaEPP := legacyBetaEPP.DeepCopy()
 	betaWorkerComponent(repairedBetaEPP).EPPConfig.Config = nil
 
+	t.Log("Build source-version fixtures for the networking preview")
+	networked := func(class string, devices int32) *nvidiacomv1beta1.DynamoGraphDeployment {
+		return betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			dgd.Spec.Experimental = &nvidiacomv1beta1.DynamoGraphDeploymentExperimentalSpec{
+				Networking: &nvidiacomv1beta1.NetworkingSpec{ClassName: class},
+			}
+			worker := betaWorkerComponent(dgd)
+			worker.ComponentType = nvidiacomv1beta1.ComponentTypePrefill
+			worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{
+				Networking: &nvidiacomv1beta1.ComponentNetworkingSpec{DevicesPerPod: devices},
+			}
+		})
+	}
+	alphaNetworking := alphaDGDForAdmission(nil)
+	if err := alphaNetworking.ConvertFrom(networked("unknown", -1)); err != nil {
+		t.Fatal(err)
+	}
+	alphaNetworking.TypeMeta = metav1.TypeMeta{APIVersion: nvidiacomv1alpha1.GroupVersion.String(), Kind: "DynamoGraphDeployment"}
+	networkingWithoutClass := networked("high-speed", 2)
+	networkingWithoutClass.Spec.Experimental = nil
+	optedOut := networked("disabled", 2)
+	betaWorkerComponent(optedOut).Experimental = nil
+	networkingOnAggregate := networked("high-speed", 2)
+	betaWorkerComponent(networkingOnAggregate).ComponentType = nvidiacomv1beta1.ComponentTypeWorker
+	const componentNetworkingPath = "spec.components[1].experimental.networking"
+	const classNamePath = "spec.experimental.networking.className"
+
 	tests := []dgdAdmissionTestCase{
+		// Preview fields are structurally validated on create and update.
+		{name: "networking preview is admitted", deployment: networked("high-speed", 2)},
+		{name: "networking opt-out is admitted", deployment: optedOut},
+		{name: "networking device count must be positive", deployment: networked("high-speed", 0),
+			wantSchemaErr: componentNetworkingPath + ".devicesPerPod: Invalid value: 0: " +
+				componentNetworkingPath + ".devicesPerPod in body should be greater than or equal to 1"},
+		{name: "networking overrides require the graph opt-in", deployment: networkingWithoutClass, oldDeployment: networked("high-speed", 2),
+			wantWebhookErrs: []string{componentNetworkingPath + ": Forbidden: requires spec.experimental.networking.className set to high-speed"}},
+		{name: "networking overrides conflict with explicit opt-out", deployment: networked("disabled", 2),
+			wantWebhookErrs: []string{componentNetworkingPath + ": Forbidden: requires spec.experimental.networking.className set to high-speed"}},
+		{name: "networking overrides exclude aggregate workers", deployment: networkingOnAggregate,
+			wantWebhookErrs: []string{componentNetworkingPath + ": Forbidden: networking overrides require a prefill or decode component"}},
+		{name: "networking restored from alpha uses shared validators", deployment: alphaNetworking,
+			wantWebhookErrs: []string{
+				componentNetworkingPath + ": Forbidden: requires spec.experimental.networking.className set to high-speed",
+				componentNetworkingPath + ".devicesPerPod: Invalid value: -1: must be greater than zero",
+				classNamePath + `: Unsupported value: "unknown": supported values: "high-speed", "disabled"`,
+			}},
+
 		// Runtime power uses the same schema and webhook chain as other component fields.
 		{name: "runtime power is added", oldDeployment: betaDGDForAdmission(nil), deployment: powered(300)},
 		{name: "runtime power is changed", oldDeployment: powered(300), deployment: powered(350)},

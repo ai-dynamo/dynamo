@@ -21982,6 +21982,19 @@ spec:
                                   Immutable after creation.
                                 type: boolean
                             type: object
+                          networking:
+                            description: |-
+                              networking overrides the device count for a prefill or decode worker
+                              when the parent graph requests a networking class.
+                            properties:
+                              devicesPerPod:
+                                description: devicesPerPod is the number of network devices to request for each worker pod.
+                                format: int32
+                                minimum: 1
+                                type: integer
+                            required:
+                              - devicesPerPod
+                            type: object
                           power:
                             description: power configures the runtime GPU power limit for a worker in a DynamoGraphDeployment.
                             properties:
@@ -39672,6 +39685,20 @@ spec:
                           rule: '!has(self.enforcement) || self.enforcement != ''preferred'' || has(self.preferredWeight)'
                         - message: preferredWeight may only be set when enforcement is preferred
                           rule: '!has(self.preferredWeight) || (has(self.enforcement) && self.enforcement == ''preferred'')'
+                    networking:
+                      description: |-
+                        networking selects high-speed networking for prefill and decode workers
+                        or disables automatic networking for this graph.
+                      properties:
+                        className:
+                          description: className requests high-speed networking or disables automatic networking.
+                          enum:
+                            - high-speed
+                            - disabled
+                          type: string
+                      required:
+                        - className
+                      type: object
                   type: object
                 labels:
                   additionalProperties:

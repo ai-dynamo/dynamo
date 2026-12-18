@@ -1033,6 +1033,9 @@ func (v *sharedValidation) validateExperimentalSpec(
 	if experimental.Power != nil {
 		allErrs = append(allErrs, v.validatePowerSpec(experimental.Power, fldPath.Child("power"))...)
 	}
+	if experimental.Networking != nil {
+		allErrs = append(allErrs, v.validateComponentNetworkingSpec(experimental.Networking, fldPath.Child("networking"), options.componentType)...)
+	}
 
 	for _, err := range checkpoint.ValidateCheckpointCompatibility(experimental) {
 		allErrs = append(allErrs, field.Forbidden(
@@ -1049,6 +1052,22 @@ func (v *sharedValidation) validatePowerSpec(power *nvidiacomv1beta1.PowerSpec, 
 		return field.ErrorList{field.Invalid(fldPath.Child("limitWattsPerGPU"), power.LimitWattsPerGPU, "must be greater than zero")}
 	}
 	return nil
+}
+
+// validateComponentNetworkingSpec validates the worker override. networking and fldPath must not be nil.
+func (v *sharedValidation) validateComponentNetworkingSpec(
+	networking *nvidiacomv1beta1.ComponentNetworkingSpec,
+	fldPath *field.Path,
+	componentType nvidiacomv1beta1.ComponentType,
+) field.ErrorList {
+	var allErrs field.ErrorList
+	if componentType != nvidiacomv1beta1.ComponentTypePrefill && componentType != nvidiacomv1beta1.ComponentTypeDecode {
+		allErrs = append(allErrs, field.Forbidden(fldPath, "networking overrides require a prefill or decode component"))
+	}
+	if networking.DevicesPerPod < 1 {
+		allErrs = append(allErrs, field.Invalid(fldPath.Child("devicesPerPod"), networking.DevicesPerPod, "must be greater than zero"))
+	}
+	return allErrs
 }
 
 // validateGPUMemoryServiceSpec validates gpuMemoryService. gpuMemoryService and fldPath must not be nil.

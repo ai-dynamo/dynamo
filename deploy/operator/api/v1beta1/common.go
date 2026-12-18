@@ -321,6 +321,19 @@ type ExperimentalSpec struct {
 	// power configures the runtime GPU power limit for a worker in a DynamoGraphDeployment.
 	// +optional
 	Power *PowerSpec `json:"power,omitempty"`
+
+	// networking overrides the device count for a prefill or decode worker
+	// when the parent graph requests a networking class.
+	// +optional
+	Networking *ComponentNetworkingSpec `json:"networking,omitempty"`
+}
+
+// ComponentNetworkingSpec sets the device count for a worker.
+type ComponentNetworkingSpec struct {
+	// devicesPerPod is the number of network devices to request for each worker pod.
+	// +kubebuilder:validation:Minimum=1
+	// +required
+	DevicesPerPod int32 `json:"devicesPerPod"`
 }
 
 // PowerSpec configures runtime GPU power management for a worker component.
