@@ -109,10 +109,12 @@ Public matrix variants are the documented exception: commit their generated over
 
 Use this workflow when repository users need multiple maintained public provider
 or network variants of one deployment shape. Every selected Component must target
-the base manifest's API and field paths. The existing public provider matrix
-examples use the legacy alpha shape: their static and template-generated
-Components target `spec.services` and cannot convert or patch a beta
-`spec.components` base. The cluster-owned [beta cluster
+the base manifest's API and field paths. The public provider matrix examples and
+the shared Components under `kustomize/components/` and `kustomize/templates/`
+target beta `spec.components` (strategic merge by component and container name,
+using the generated OpenAPI Component). A Kustomize Component does not convert a
+DGD API, so an alpha `spec.services` base needs its own alpha-targeted patches.
+The cluster-owned [beta cluster
 starter](templates/kustomize/README.md) targets beta `spec.components`: its
 structural Components use guarded JSON 6902 patches against canonical component
 positions, its networking Components and hook patches use strategic merge

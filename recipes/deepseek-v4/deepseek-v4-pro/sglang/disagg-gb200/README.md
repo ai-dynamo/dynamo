@@ -40,32 +40,35 @@ The base `deploy.yaml` is generic. Each cluster type requires additional configu
 
 ### GKE (GCP GB200)
 
-**RDMA annotations** — Add to both decode and prefill services:
+**RDMA annotations** — Add to both `decode` and `prefill` components:
 
 ```yaml
-# In spec.services.decode and spec.services.prefill:
-annotations:
-  networking.gke.io/default-interface: eth0
-  networking.gke.io/interfaces: |
-    [
-      {"interfaceName":"eth0","network":"default"},
-      {"interfaceName":"rdma0","network":"rdma-0"},
-      {"interfaceName":"rdma1","network":"rdma-1"},
-      {"interfaceName":"rdma2","network":"rdma-2"},
-      {"interfaceName":"rdma3","network":"rdma-3"}
-    ]
-resources:
-  limits:
-    custom:
-      networking.gke.io.networks/rdma-0: "1"
-      networking.gke.io.networks/rdma-1: "1"
-      networking.gke.io.networks/rdma-2: "1"
-      networking.gke.io.networks/rdma-3: "1"
+# Under spec.components[name=decode|prefill].podTemplate:
+metadata:
+  annotations:
+    networking.gke.io/default-interface: eth0
+    networking.gke.io/interfaces: |
+      [
+        {"interfaceName":"eth0","network":"default"},
+        {"interfaceName":"rdma0","network":"rdma-0"},
+        {"interfaceName":"rdma1","network":"rdma-1"},
+        {"interfaceName":"rdma2","network":"rdma-2"},
+        {"interfaceName":"rdma3","network":"rdma-3"}
+      ]
+spec:
+  containers:
+    - name: main
+      resources:
+        limits:
+          networking.gke.io.networks/rdma-0: "1"
+          networking.gke.io.networks/rdma-1: "1"
+          networking.gke.io.networks/rdma-2: "1"
+          networking.gke.io.networks/rdma-3: "1"
 ```
 
-**NATS workaround** — GCP clusters may isolate `system-cpu` and `customer-gpu` pod networks. If the dynamo-system NATS is unreachable, deploy a namespace-local NATS on a `customer-cpu` node and override `NATS_SERVER` in `spec.envs`.
+**NATS workaround** — GCP clusters may isolate `system-cpu` and `customer-gpu` pod networks. If the dynamo-system NATS is unreachable, deploy a namespace-local NATS on a `customer-cpu` node and override `NATS_SERVER` in `spec.env`.
 
-**Tolerations** — GCP GPU nodes have taints. Add to all services:
+**Tolerations** — GCP GPU nodes have taints. Add under `podTemplate.spec.tolerations` for all components:
 
 ```yaml
 tolerations:
