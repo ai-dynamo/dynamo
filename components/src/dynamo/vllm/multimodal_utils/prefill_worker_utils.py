@@ -361,6 +361,11 @@ async def _fetch_from_encode_workers(
                 pending.track(tensor_id)
             pending.release_all()
         raise
+    finally:
+        if is_local:
+            # The loaded tensors and their views keep their storage after unlink.
+            for tensor_id, _ in loaded:
+                receiver.release_tensor(tensor_id)
 
     return multimodal_groups, pending
 
