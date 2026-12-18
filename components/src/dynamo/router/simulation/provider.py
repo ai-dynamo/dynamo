@@ -219,6 +219,8 @@ def _ais_perf_config_from_prediction(
         pp=parallel.get("pipeline", 1),
         attention_dp=parallel.get("attention_data", 1),
     )
+    if (dcp := parallel.get("decode_context")) is not None:
+        config["dcp"] = dcp
     moe_tp, moe_ep = parallel.get("moe_tensor", 1), parallel.get("moe_expert", 1)
     if moe_tp * moe_ep > 1:
         config.update(moe_tp_size=moe_tp, moe_ep_size=moe_ep)
