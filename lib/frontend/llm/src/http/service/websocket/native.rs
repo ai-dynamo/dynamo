@@ -7,13 +7,12 @@ use std::{future::ready, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{Query, RawQuery, State, ws::WebSocketUpgrade},
-    http::{HeaderMap, Method, StatusCode},
+    extract::{Query, State, ws::WebSocketUpgrade},
+    http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::get,
 };
 use dynamo_backend_common::experimental::frames::{RequestHead, call};
-use dynamo_discovery::types::experimental::frames::FrameStreamEngine;
 use dynamo_model_card::model_type::ModelType;
 use dynamo_runtime::pipeline::{AsyncEngineContextProvider, RequestStream};
 use tokio::{sync::mpsc, time::timeout};
@@ -35,35 +34,43 @@ pub(in crate::http::service) fn speech_router(service: Arc<ServiceState>) -> (Ro
 }
 
 #[derive(serde::Deserialize)]
-pub(in crate::http::service) struct SessionQuery {
-    pub(in crate::http::service) model: Option<String>,
+struct SessionQuery {
+    model: Option<String>,
 }
 
 async fn speech(
     State(service): State<Arc<ServiceState>>,
-    RawQuery(query): RawQuery,
-    Query(session): Query<SessionQuery>,
+    uri: Uri,
     headers: HeaderMap,
     client: WebSocketUpgrade,
 ) -> Result<Response, ErrorResponse> {
-    let selected = service
-        .manager()
-        .select_frame_engine(session.model.as_deref(), ModelType::Audios)
-        .map_err(|error| ErrorMessage::from_model_error(&error))?;
-    open(service, SPEECH_PATH, selected, query, headers, client).await
+    open(
+        service,
+        SPEECH_PATH,
+        ModelType::Audios,
+        uri,
+        headers,
+        client,
+    )
+    .await
 }
 
 pub(in crate::http::service) async fn open(
     service: Arc<ServiceState>,
     path: &'static str,
-    (model, engine): (String, FrameStreamEngine),
-    query: Option<String>,
+    model_type: ModelType,
+    uri: Uri,
     headers: HeaderMap,
     client: WebSocketUpgrade,
 ) -> Result<Response, ErrorResponse> {
+    let session = Query::<SessionQuery>::try_from_uri(&uri).map_err(ErrorMessage::bad_request)?;
+    let (model, engine) = service
+        .manager()
+        .select_frame_engine(session.model.as_deref(), model_type)
+        .map_err(|error| ErrorMessage::from_model_error(&error))?;
     openai::check_ready(&service)?;
     let head = RequestHead {
-        query,
+        query: uri.query().map(str::to_owned),
         headers: headers
             .get("openai-beta")
             .and_then(|v| v.to_str().ok())

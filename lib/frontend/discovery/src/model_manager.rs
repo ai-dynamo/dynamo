@@ -81,6 +81,9 @@ pub enum ModelManagerError {
     #[error("Model already exists: {0}")]
     ModelAlreadyExists(String),
 
+    #[error("A frontend cannot serve both typed and frame-based realtime models")]
+    ConflictingRealtimeProtocols,
+
     /// The request names no model, and none is registered that could serve it.
     #[error("No model is registered that can serve the request")]
     NoModelRegistered,
@@ -103,18 +106,11 @@ pub struct CommittedCatalog {
     cards: Arc<HashMap<String, Arc<ModelDeploymentCard>>>,
     pub(crate) aliases: Arc<HashMap<String, String>>,
     pub(crate) runtime_lora_groups: Option<Arc<HashSet<String>>>,
-    /// See [`Self::action_policies`].
+    // Cache primary candidates per snapshot. Selection still checks live worker readiness.
     action_policies: OnceLock<Vec<Arc<Model>>>,
-    websocket_models: OnceLock<WebSocketModels>,
-}
-
-// Cache model membership for a catalog generation. Worker availability is
-// checked on every upgrade, including when a model was inferred.
-#[derive(Default)]
-struct WebSocketModels {
-    typed_realtime: bool,
-    realtime: Vec<Arc<Model>>,
-    speech: Vec<Arc<Model>>,
+    realtime_frames: OnceLock<Vec<Arc<Model>>>,
+    realtime_uses_frames: OnceLock<bool>,
+    speech_frames: OnceLock<Vec<Arc<Model>>>,
 }
 
 impl CommittedCatalog {
@@ -122,50 +118,24 @@ impl CommittedCatalog {
         self.aliases.get(name).map_or(name, String::as_str)
     }
 
-    /// The primary models with an action engine: what a session that names no policy
-    /// chooses among. Finding them walks the whole catalog, so the first such session
-    /// does it and the catalog keeps the result; a committed catalog does not change. A
-    /// frontend with no such session never pays for it.
-    fn action_policies(&self) -> &[Arc<Model>] {
-        self.action_policies.get_or_init(|| {
-            // The engine test first: it is false for nearly every entry, and the
-            // alias lookup hashes the name.
+    // Scan only on first use of a type in this catalog. Check the engine before
+    // hashing the name since most models do not serve this type.
+    fn cached_frame_models(&self, model_type: ModelType) -> Option<&[Arc<Model>]> {
+        let cache = match model_type {
+            ModelType::Actions => &self.action_policies,
+            ModelType::Realtime => &self.realtime_frames,
+            ModelType::Audios => &self.speech_frames,
+            _ => return None,
+        };
+        Some(cache.get_or_init(|| {
             self.models
                 .iter()
                 .filter(|(name, model)| {
-                    model.has_action_engine() && !self.aliases.contains_key(*name)
+                    model.has_frame_engine(model_type) && !self.aliases.contains_key(*name)
                 })
                 .map(|(_, model)| model.clone())
                 .collect()
-        })
-    }
-
-    fn websocket_models(&self) -> &WebSocketModels {
-        self.websocket_models.get_or_init(|| {
-            let mut sockets = WebSocketModels::default();
-            for (name, model) in self.models.iter() {
-                sockets.typed_realtime |= model.has_realtime_engine();
-                if self.aliases.contains_key(name) {
-                    continue;
-                }
-                if model.has_frame_engine(ModelType::Realtime) {
-                    sockets.realtime.push(model.clone());
-                }
-                if model.has_frame_engine(ModelType::Audios) {
-                    sockets.speech.push(model.clone());
-                }
-            }
-            sockets
-        })
-    }
-
-    fn cached_frame_models(&self, model_type: ModelType) -> Option<&[Arc<Model>]> {
-        match model_type {
-            ModelType::Actions => Some(self.action_policies()),
-            ModelType::Realtime => Some(&self.websocket_models().realtime),
-            ModelType::Audios => Some(&self.websocket_models().speech),
-            _ => None,
-        }
+        }))
     }
 
     pub(crate) fn get_model(&self, name: &str) -> Option<&Model> {
@@ -351,7 +321,9 @@ impl ModelManager {
             aliases: Arc::new(aliases),
             runtime_lora_groups,
             action_policies: OnceLock::new(),
-            websocket_models: OnceLock::new(),
+            realtime_frames: OnceLock::new(),
+            realtime_uses_frames: OnceLock::new(),
+            speech_frames: OnceLock::new(),
         }));
     }
 
@@ -440,6 +412,28 @@ impl ModelManager {
         Ok(())
     }
 
+    // Check under reservation_lock before publishing any part of the registration.
+    // The first realtime worker determines the protocol until the last one leaves.
+    fn check_realtime_protocol(&self, workers: &WorkerSet) -> Result<(), ModelManagerError> {
+        let typed = workers.has_realtime_engine();
+        let frames = workers.frame_engine_for(ModelType::Realtime).is_some();
+        let conflict = match (typed, frames) {
+            (false, false) => return Ok(()),
+            (true, true) => true,
+            (true, false) => self.realtime_uses_frames(),
+            (false, true) => self
+                .catalog
+                .load()
+                .models
+                .values()
+                .any(|m| m.has_realtime_engine()),
+        };
+        if conflict {
+            return Err(ModelManagerError::ConflictingRealtimeProtocols);
+        }
+        Ok(())
+    }
+
     /// Remove a Model if it has no remaining WorkerSets.
     ///
     /// The caller holds `reservation_lock` and publishes the resulting catalog update.
@@ -456,7 +450,7 @@ impl ModelManager {
 
     /// Add a WorkerSet to a Model under its primary name. Creates the Model if it
     /// doesn't exist. Returns `false` (registering nothing) when `model_name` is
-    /// already reserved as another deployment's alias.
+    /// already reserved as another deployment's alias or the realtime protocol conflicts.
     ///
     /// The names a live deployment holds — its primary plus every alias — are
     /// globally reserved until it is removed, so a later deployment cannot claim
@@ -482,6 +476,10 @@ impl ModelManager {
             );
             return false;
         }
+        if let Err(error) = self.check_realtime_protocol(&worker_set) {
+            tracing::warn!(model_name, %error, "Rejecting realtime worker");
+            return false;
+        }
         let model = self.get_or_create_model(model_name);
         let topology_namespace = worker_set.namespace().to_string();
         model.add_worker_set(namespace.to_string(), Arc::new(worker_set));
@@ -492,6 +490,7 @@ impl ModelManager {
 
     /// Add an already-Arc-wrapped WorkerSet to a Model. Creates the Model if it doesn't exist.
     /// Used to register the same WorkerSet under multiple model names (aliases).
+    /// Rejects a conflicting realtime protocol just like [`Self::add_worker_set`].
     ///
     /// Logs a warning and skips if a *different* primary already owns this name —
     /// this guards against operator misconfiguration where two unrelated models
@@ -523,6 +522,10 @@ impl ModelManager {
             return false;
         }
 
+        if let Err(error) = self.check_realtime_protocol(&worker_set) {
+            tracing::warn!(model_name, %error, "Rejecting realtime worker");
+            return false;
+        }
         let model = self.get_or_create_model(model_name);
         model.add_worker_set(namespace.to_string(), worker_set);
         self.publish_catalog_locked();
@@ -663,6 +666,7 @@ impl ModelManager {
         let representative = representative.clone();
 
         let _reservation = self.reservation_lock.lock();
+        self.check_realtime_protocol(&worker_set)?;
         anyhow::ensure!(
             !self.discovery_groups.contains_key(group_id),
             "discovery group {group_id:?} is already committed"
@@ -849,6 +853,7 @@ impl ModelManager {
             })
             .collect::<HashMap<_, _>>();
         if replacing_worker_set {
+            self.check_realtime_protocol(&worker_set)?;
             let primary_model = self.get_or_create_model(&primary);
             if let Some(displaced_worker_set) = primary_model.get_worker_set(&worker_set_key) {
                 Self::clear_worker_set_targets(&displaced_worker_set);
@@ -1464,14 +1469,7 @@ impl ModelManager {
         name: Option<&str>,
         model_type: ModelType,
     ) -> Result<(String, FrameStreamEngine), ModelManagerError> {
-        Self::select_frame_engine_from(&self.catalog.load(), name, model_type)
-    }
-
-    fn select_frame_engine_from(
-        catalog: &CommittedCatalog,
-        name: Option<&str>,
-        model_type: ModelType,
-    ) -> Result<(String, FrameStreamEngine), ModelManagerError> {
+        let catalog = self.catalog.load();
         let model = if let Some(name) = name {
             // An alias may be advertised by only a subset of the primary's worker sets.
             catalog
@@ -1500,24 +1498,17 @@ impl ModelManager {
         Ok((catalog.canonical_name(model.name()).to_owned(), engine))
     }
 
-    /// Return None when the typed protocol should select its engine later,
-    /// from session.update. A native session needs a model before the upgrade.
-    pub fn select_realtime_frame_engine(
-        &self,
-        name: Option<&str>,
-    ) -> Result<Option<(String, FrameStreamEngine)>, ModelManagerError> {
+    /// The frontend uses one realtime protocol across all registered models.
+    pub fn realtime_uses_frames(&self) -> bool {
         let catalog = self.catalog.load();
-        let sockets = catalog.websocket_models();
-        if sockets.realtime.is_empty() || (name.is_none() && sockets.typed_realtime) {
-            return Ok(None);
-        }
-        if let Some(model) = name.and_then(|name| catalog.models.get(name))
-            && model.has_realtime_engine()
-            && !model.has_frame_engine(ModelType::Realtime)
-        {
-            return Ok(None);
-        }
-        Self::select_frame_engine_from(&catalog, name, ModelType::Realtime).map(Some)
+        // An explicitly named alias also selects the protocol, even if its primary
+        // is absent from the list of candidates for unnamed sessions.
+        *catalog.realtime_uses_frames.get_or_init(|| {
+            catalog
+                .models
+                .values()
+                .any(|model| model.has_frame_engine(ModelType::Realtime))
+        })
     }
 
     pub fn get_realtime_engine(
@@ -2026,10 +2017,6 @@ impl ModelManager {
     ) -> Result<(), ModelManagerError> {
         let _reservation = self.reservation_lock.lock();
         self.ensure_name_not_alias(model)?;
-        let model_entry = self.get_or_create_model(model);
-        if model_entry.has_realtime_engine() {
-            return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
-        }
         let namespace = format!("__local_realtime_{}", model);
         let mut ws = WorkerSet::new(
             namespace.clone(),
@@ -2037,6 +2024,11 @@ impl ModelManager {
             Self::aggregated_local_card(),
         );
         ws.realtime_engine = Some(engine);
+        self.check_realtime_protocol(&ws)?;
+        let model_entry = self.get_or_create_model(model);
+        if model_entry.has_realtime_engine() {
+            return Err(ModelManagerError::ModelAlreadyExists(model.to_string()));
+        }
         model_entry.add_worker_set(namespace, Arc::new(ws));
         self.publish_catalog_locked();
         Ok(())
@@ -4266,37 +4258,107 @@ mod tests {
         assert!(names.contains("llama"));
     }
 
+    fn realtime_frame_workers(name: &str) -> (WorkerSet, ModelDeploymentCard) {
+        let mut card = ModelDeploymentCard::with_name_only(name);
+        card.model_type = ModelType::Realtime;
+        card.worker_type = Some(WorkerType::Aggregated);
+        card.enable_frame_input();
+        let mut workers = WorkerSet::new(name.into(), card.mdcsum().to_string(), card.clone());
+        workers.frame_engine = Some(Arc::new(UncalledEngine));
+        (workers, card)
+    }
+
     #[test]
-    fn unnamed_realtime_selection_tracks_catalog_changes() {
+    fn realtime_alias_selects_frames_without_becoming_an_unnamed_candidate() {
         let manager = ModelManager::new();
-        let add_native = |name: &str| {
-            let mut card = ModelDeploymentCard::with_name_only(name);
-            card.model_type = ModelType::Realtime;
-            card.worker_type = Some(WorkerType::Aggregated);
-            card.enable_frame_input();
-            let mut workers = WorkerSet::new(name.into(), card.mdcsum().to_string(), card);
-            workers.frame_engine = Some(Arc::new(UncalledEngine));
-            assert!(manager.add_worker_set(name, name, workers));
-        };
-        let select = || manager.select_realtime_frame_engine(None);
-        add_native("first");
-        assert_eq!(select().unwrap().unwrap().0, "first");
-        add_native("second");
+        let (workers, _) = realtime_frame_workers("primary");
+        assert!(manager.register_alias("alias", "primary"));
+        assert!(manager.add_worker_set_arc("alias", "primary", Arc::new(workers)));
+        assert!(manager.realtime_uses_frames());
+        assert!(
+            manager
+                .select_frame_engine(Some("alias"), ModelType::Realtime)
+                .is_ok()
+        );
         assert!(matches!(
-            select(),
-            Err(ModelManagerError::ModelNameRequired)
+            manager.select_frame_engine(None, ModelType::Realtime),
+            Err(ModelManagerError::NoModelRegistered)
         ));
-        manager
-            .add_realtime_model(
+    }
+
+    #[test]
+    fn realtime_protocol_is_exclusive_until_the_last_model_leaves() {
+        let manager = ModelManager::new();
+        let add_typed = || {
+            manager.add_realtime_model(
                 "typed",
                 "0",
                 Arc::new(crate::engines::EchoBidirectionalEngine),
             )
-            .unwrap();
-        assert!(select().unwrap().is_none());
+        };
+        let add_native = |name: &str| {
+            let (workers, card) = realtime_frame_workers(name);
+            manager.commit_discovery_group(
+                name,
+                name,
+                workers,
+                vec![(name.to_owned(), card)],
+                vec![],
+            )
+        };
+        add_typed().unwrap();
+        assert!(matches!(
+            add_native("first")
+                .unwrap_err()
+                .downcast_ref::<ModelManagerError>(),
+            Some(ModelManagerError::ConflictingRealtimeProtocols)
+        ));
+        assert!(!manager.realtime_uses_frames());
+        assert!(manager.get_realtime_engine("typed").is_ok());
         manager.remove_realtime_model("typed").unwrap();
-        manager.remove_worker_set("first", "first").unwrap();
-        assert_eq!(select().unwrap().unwrap().0, "second");
+
+        add_native("first").unwrap();
+        add_native("second").unwrap();
+        assert!(matches!(
+            manager.select_frame_engine(None, ModelType::Realtime),
+            Err(ModelManagerError::ModelNameRequired)
+        ));
+        let card = ModelDeploymentCard::with_name_only("first");
+        let mut replacement =
+            WorkerSet::new("first".into(), card.mdcsum().to_string(), card.clone());
+        replacement.realtime_engine = Some(Arc::new(crate::engines::EchoBidirectionalEngine));
+        assert!(
+            manager
+                .replace_discovery_group(
+                    "first",
+                    Some(replacement),
+                    vec![("first".into(), card)],
+                    vec![]
+                )
+                .is_err()
+        );
+        assert!(
+            manager
+                .select_frame_engine(Some("first"), ModelType::Realtime)
+                .is_ok()
+        );
+        manager.remove_discovery_group("first").unwrap();
+        assert!(matches!(
+            add_typed(),
+            Err(ModelManagerError::ConflictingRealtimeProtocols)
+        ));
+        assert!(manager.realtime_uses_frames());
+        assert_eq!(
+            manager
+                .select_frame_engine(None, ModelType::Realtime)
+                .unwrap()
+                .0,
+            "second"
+        );
+
+        manager.remove_discovery_group("second").unwrap();
+        add_typed().unwrap();
+        assert!(!manager.realtime_uses_frames());
     }
 
     #[test]
@@ -4306,12 +4368,6 @@ mod tests {
 
         mm.add_realtime_model("rt-echo", "0", engine.clone())
             .unwrap();
-        // Typed-only clients have always selected the model via session.update.
-        assert!(
-            mm.select_realtime_frame_engine(Some("ignored"))
-                .unwrap()
-                .is_none()
-        );
         assert!(mm.list_realtime_models().contains(&"rt-echo".to_string()));
         assert!(mm.get_realtime_engine("rt-echo").is_ok());
 
