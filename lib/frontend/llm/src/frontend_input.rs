@@ -603,8 +603,10 @@ async fn host_and_run(
                     inflight_requests = drain_ctrl.inflight_count(),
                     "Timed out waiting for inflight inference requests to drain"
                 );
+                drain_ctrl.expire_drain()
+            } else {
+                shutdown_timeout.saturating_sub(drain_started.elapsed())
             }
-            shutdown_timeout.saturating_sub(drain_started.elapsed())
         } else {
             Duration::ZERO
         };

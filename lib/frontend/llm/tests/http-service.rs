@@ -1083,6 +1083,81 @@ async fn wait_for_service_ready(port: u16) {
 }
 
 #[tokio::test]
+async fn test_chat_stream_reports_shutdown_deadline_as_sse_error() {
+    use std::time::Duration;
+
+    use scripted_chat_engine::ScriptedChatEngine;
+    use serde_json::{Value, json};
+
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .port(port)
+        .enable_chat_endpoints(true)
+        .build()
+        .unwrap();
+    let request = json!({
+        "model": "drain-model", "stream": true,
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let chat: NvCreateChatCompletionRequest = serde_json::from_value(request.clone()).unwrap();
+    let mut generator = chat.response_generator("drain-test".to_string());
+    let chunks = ["first chunk", "unreleased chunk"].map(|text| {
+        Annotated::from_data(generator.create_choice(0, Some(text.into()), None, None))
+    });
+    let (engine, _gate) = ScriptedChatEngine::with_gated_tail(chunks.into(), 1);
+    let engine = Arc::new(engine);
+    let card = ModelDeploymentCard::with_name_only("drain-model");
+    service
+        .model_manager()
+        .add_chat_completions_model("drain-model", card.mdcsum(), engine.clone())
+        .unwrap();
+
+    let cancel = CancellationToken::new();
+    let task = tokio_util::task::AbortOnDropHandle::new(
+        service.spawn_with_listener(cancel.clone(), listener).await,
+    );
+    let drain_timeout = dynamo_runtime::config::http_graceful_shutdown_timeout();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .http1_only()
+        .timeout(drain_timeout + Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let mut response = client
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut first = Vec::new();
+    while !first.ends_with(b"\n\n") || !String::from_utf8_lossy(&first).contains("first chunk") {
+        first.extend_from_slice(
+            &response
+                .chunk()
+                .await
+                .unwrap()
+                .expect("missing first chunk"),
+        );
+    }
+
+    cancel.cancel();
+    let rest = response.text().await.expect("incomplete HTTP response");
+    let mut data = rest.lines().filter_map(|line| line.strip_prefix("data: "));
+    let event: Value = serde_json::from_str(data.next().expect("missing SSE error")).unwrap();
+    assert_eq!(event["error"]["type"], "frontend_shutdown_timeout");
+    assert_eq!(event["error"]["code"], 504);
+    assert_eq!(data.next(), Some("[DONE]"));
+    assert_eq!(data.next(), None);
+    timeout(Duration::from_secs(1), task)
+        .await
+        .expect("frontend did not stop after sending the SSE error")
+        .unwrap()
+        .unwrap();
+    assert!(engine.take_contexts().await[0].is_killed());
+}
+
+#[tokio::test]
 async fn test_draining_http1_rejection_closes_keepalive_without_cutting_admitted_stream() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

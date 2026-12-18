@@ -292,6 +292,7 @@ impl HttpServer {
                     inflight_requests = state.inflight_count(),
                     "Timed out waiting for inflight inference requests to drain"
                 );
+                return state.expire_drain();
             }
             shutdown_timeout.saturating_sub(drain_started.elapsed())
         };
