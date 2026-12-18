@@ -3,12 +3,6 @@
 
 //! WebSocket endpoint at `/v1/realtime` for the OpenAI Realtime API.
 //!
-//! Native frame models relay the upstream protocol, including binary messages.
-//! The frontend selects them before upgrading, using the query model or the
-//! only native realtime model. Each frontend serves one realtime protocol.
-//!
-//! Typed sessions follow the workflow below.
-//!
 //! Wire shape: client sends a sequence of `Message::Text` frames each containing a
 //! JSON-encoded [`DynamoRealtimeClientEvent`]; server forwards each frame onto an
 //! engine-bound stream and forwards engine [`RealtimeServerEvent`] chunks back as
@@ -42,7 +36,7 @@ use std::time::Duration;
 use axum::{
     Router,
     extract::{
-        Request, State,
+        State,
         ws::{Message, Utf8Bytes, WebSocketUpgrade, close_code},
     },
     http::Method,
@@ -71,15 +65,10 @@ const REQUEST_CHANNEL_CAPACITY: usize = 64;
 use super::websocket::{
     self, CLOSE_DRAIN_TIMEOUT, SOCKET_WRITE_TIMEOUT, StopGeneration, close_message,
 };
-use super::{
-    RouteDoc,
-    openai::{ErrorMessage, ErrorResponse},
-    service_v2,
-};
+use super::{RouteDoc, service_v2};
+use dynamo_discovery::ModelManagerError;
 use dynamo_discovery::types::RealtimeBidirectionalEngine;
-use dynamo_discovery::{ModelManagerError, RealtimeProtocol};
 use dynamo_error::http::SanitizedError;
-use dynamo_model_card::model_type::ModelType;
 use dynamo_protocols::types::realtime::{
     DynamoRealtimeClientEvent, EventType, RealtimeAPIError, RealtimeClientEvent,
     RealtimeClientEventSessionUpdate, RealtimeServerEvent, RealtimeServerEventError,
@@ -103,35 +92,13 @@ pub fn realtime_router(
 async fn realtime_ws_handler(
     State(state): State<Arc<service_v2::State>>,
     upgrade: WebSocketUpgrade,
-    request: Request,
-) -> Result<Response, ErrorResponse> {
-    let catalog = state.manager().catalog_snapshot();
-    match catalog.realtime_protocol() {
-        Some(RealtimeProtocol::Frames) => {
-            return websocket::native::open(
-                state,
-                catalog,
-                "/v1/realtime",
-                ModelType::Realtime,
-                upgrade,
-                request,
-            )
-            .await;
-        }
-        // Discovery can withdraw the last model before the endpoint gate closes.
-        None if state.models_are_discovered => return Err(ErrorMessage::model_not_found()),
-        Some(RealtimeProtocol::Typed) | None => {}
-    }
-    Ok(websocket::upgrade(
-        upgrade,
-        state,
-        |writer, reader, state| {
-            Box::pin(async move {
-                let close = handle_socket(writer, reader, state).await;
-                Some(close.unwrap_or_else(|| close_message(close_code::NORMAL, "stream complete")))
-            })
-        },
-    ))
+) -> Response {
+    websocket::upgrade(upgrade, state, |writer, reader, state| {
+        Box::pin(async move {
+            let close = handle_socket(writer, reader, state).await;
+            Some(close.unwrap_or_else(|| close_message(close_code::NORMAL, "stream complete")))
+        })
+    })
 }
 
 async fn handle_socket(

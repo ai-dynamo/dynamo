@@ -154,7 +154,7 @@ mod websocket {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::{
         connect_async,
-        tungstenite::{Error, Message},
+        tungstenite::{Error, Message, client::IntoClientRequest},
     };
 
     #[tokio::test]
@@ -164,7 +164,10 @@ mod websocket {
             Router::new().route(
                 "/v1/realtime",
                 get(
-                    move |ws: WebSocketUpgrade, RawQuery(query): RawQuery| async move {
+                    move |ws: WebSocketUpgrade,
+                          RawQuery(query): RawQuery,
+                          headers: axum::http::HeaderMap| async move {
+                        assert_eq!(headers["openai-beta"], "realtime=v1");
                         assert_eq!(query.as_deref(), Some(QUERY));
                         ws.on_upgrade(move |mut socket| async move {
                             let greeting = json!({"type":"session.created","replica":id});
@@ -185,7 +188,11 @@ mod websocket {
             let url = format!("ws://127.0.0.1:{port}/v1/realtime?{QUERY}");
             let mut ids = Vec::new();
             for _ in 0..2 {
-                let (mut client, _) = connect_async(&url).await.unwrap();
+                let mut request = url.as_str().into_client_request().unwrap();
+                request
+                    .headers_mut()
+                    .insert("openai-beta", "realtime=v1".parse().unwrap());
+                let (mut client, _) = connect_async(request).await.unwrap();
                 let first = client.next().await.unwrap().unwrap().into_text().unwrap();
                 let event: serde_json::Value = serde_json::from_str(&first).unwrap();
                 assert_eq!(event["type"], "session.created");
