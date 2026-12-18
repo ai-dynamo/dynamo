@@ -34,6 +34,7 @@ from dynamo.sglang.request_handlers.multimodal.encode_worker_handler import (
     MultimodalEncodeWorkerHandler,
     _install_load_video_passthrough,
 )
+from dynamo.sglang.tests.conftest import FakeMMEncoder
 
 pytestmark = [
     pytest.mark.unit,
@@ -86,17 +87,15 @@ def cache_handler(monkeypatch) -> MultimodalEncodeWorkerHandler:
 
     monkeypatch.setattr(f"{_HANDLER_MOD}.fetch_bytes", _no_network)
 
-    class _DummyEncoder:
+    class _DummyEncoder(FakeMMEncoder):
         def __init__(self) -> None:
-            self.encode_mock = AsyncMock()
+            super().__init__(AsyncMock())
+            self.encode_mock = self.encode
             self.model_type = "test_video_model"
             self.vision_config = {
                 "video": {"fps": 2.0, "max_frames": 768, "min_frames": 4}
             }
             self.video_processor = SimpleNamespace(temporal_patch_size=2)
-
-        async def _encode(self, mm_items, modality):
-            return await self.encode_mock(mm_items, modality)
 
     handler = MultimodalEncodeWorkerHandler.__new__(MultimodalEncodeWorkerHandler)
 

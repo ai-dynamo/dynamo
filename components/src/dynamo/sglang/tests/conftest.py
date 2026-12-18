@@ -8,6 +8,7 @@ framework is not installed in the current container.
 
 import importlib.util
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -41,3 +42,27 @@ def make_cli_args_fixture(module_name: str):
         return set_args
 
     return mock_cli_args
+
+
+class FakeMMEncoder:
+    """Stand-in for SGLang's ``MMEncoder``, which needs a model on the GPU.
+
+    Implements the encode API that ``_compat.mm_encode`` calls. ``encode`` is an
+    async callable ``(mm_items, modality) -> (grid_thw, embeddings, aux_data)``.
+    """
+
+    def __init__(self, encode):
+        self.encode = encode
+
+    async def _prepare_encode_context(self, requests, modality, *, use_global_cache):
+        grid_thw, embeddings, aux_data = await self.encode(
+            requests[0]["mm_items"], modality
+        )
+        return SimpleNamespace(
+            preprocess_result=SimpleNamespace(grid_thw=grid_thw),
+            aux_data=aux_data,
+            embeddings=embeddings,
+        )
+
+    async def _compute_embedding(self, context, *, keep_on_gpu):
+        return context.embeddings

@@ -4,35 +4,11 @@ Dynamo's SGLang backend wraps SGLang's inference engine (`sgl.Engine`) and diffu
 generator (`DiffGenerator`) behind Dynamo's distributed runtime. It handles model
 registration, request routing, metrics, and disaggregated serving.
 
-## SGLang Backwards Compatibility
+## SGLang Version
 
-SGLang is pre-1.0 and regularly moves/renames internal APIs between releases. We
-support the current version plus 1 version back (N and N-1). The pattern:
-
-1. **Only SGLang imports that have actually broken across a version upgrade go through
-   `_compat.py`.** Do not preemptively route every `sglang.*` import through the shim --
-   import directly until a real breakage is observed. When an upgrade breaks an import,
-   move that specific symbol into `_compat.py` and replace direct imports in component
-   code with the shim.
-2. `_compat.py` uses try/except ImportError: new path first, old path fallback.
-3. When SGLang introduces a new class/function that doesn't exist in older versions
-   (e.g., `NetworkAddress`), add a minimal polyfill in the except branch -- just
-   enough surface area to cover what Dynamo actually calls.
-4. Each fallback branch in `_compat.py` MUST have a comment noting which SGLang
-   version it supports and when it can be removed, e.g.:
-   `# Fallback for sglang 0.5.20. Remove when min supported version is 0.5.21+`
-5. When a new SGLang version is released and the old N-1 falls outside the support
-   window, delete the corresponding fallback branches and polyfills from `_compat.py`.
-   If `_compat.py` becomes trivial re-exports, inline the imports and delete the file.
-
-The CUDA support window is the current release plus one version back. The
-separately pinned XPU image may be older; retain only the fallbacks it needs
-until that pin is upgraded.
-
-**When you encounter a new SGLang API breakage**: add the affected imports to
-`_compat.py` following the existing pattern. Do not scatter try/except blocks across
-component files. Do not version-check with `sglang.__version__` -- import probing is
-more reliable since SGLang's internal layout doesn't always match the version string.
+Dynamo supports one SGLang release: the one it pins. A bump deletes code that only
+served the old release. The XPU image may lag; its fallbacks are inline and marked
+"XPU only: keep until the XPU SGLang version is bumped to 1.0.0".
 
 **When you bump SGLang**: the frontend joins native `/generate` responses (streamed
 chunks into one unary response, prefill's prompt-side outputs into decode's) with rules
@@ -50,13 +26,11 @@ response field or request flag, and on a migration field SGLang no longer has.
 has no `generate_request`, so the leader (node rank 0) does not serve. Instead it publishes
 the launch data with SGLang's shared-memory contract (`write_data_for_multi_tokenizer`) and
 spawns N children, `python -m dynamo.sglang <same argv>` with `DYN_SGLANG_GATEWAY_PARENT_PID`
-and `DYN_SGLANG_GATEWAY_CHILD_INDEX` set. A child builds a `TokenizerWorker` registered with
-the router (`build_gateway_engine`), wraps it in `GatewayEngine` (what the handlers use of an
-`sgl.Engine`: `tokenizer_manager`, `server_args`, `port_args`, `async_generate`, scheduler
-info) and runs the ordinary `init_decode`/`init_prefill` path as its own endpoint instance
-(`attached_engine=`, distinct from `snapshot_engine=`), so the router sees N instances per
-engine. If SGLang exposes `Engine.attach_tokenizer_worker`, children use it instead of the
-facade.
+and `DYN_SGLANG_GATEWAY_CHILD_INDEX` set. A child joins the engine through
+`Engine.attach_tokenizer_worker` (`build_gateway_engine`), which registers a
+`TokenizerWorker` with the router, and runs the ordinary `init_decode`/`init_prefill` path
+as its own endpoint instance (`attached_engine=`, distinct from `snapshot_engine=`), so the
+router sees N instances per engine.
 
 Configuration (`effective_gateway_workers`, `validate_gateway_mode`, applied in `main.py`
 before snapshot preparation and runtime creation): `--gateway-workers N` sets the raw
@@ -70,8 +44,6 @@ non-serving leader's identity) and in snapshot mode.
 Ports and metrics: the leader gives `DYN_SYSTEM_PORT` to child 0 and runs without a system
 status server; the other children bind a random system port (`DYN_SYSTEM_PORT=0`, logged by the
 runtime), because any fixed offset can collide with another worker group's configured port.
-Engine-target `--engine-routes` need `Engine.attach_tokenizer_worker`; the facade only exposes
-the tokenizer manager.
 The schedulers push KV metrics to one PULL socket: child 0 (`owns_engine_metrics()`) binds it
 and re-publishes every `KvMetrics` on an ipc PUB (`metrics_fanout_endpoint()`) that the other
 children subscribe to, so every gateway identity reports the engine's real KV usage. Every
@@ -330,7 +302,7 @@ fills candidate text. Clients of the engine-native `/generate` passthrough can s
 **Streaming behavior** (`_extract_logprobs`):
 
 Dynamo forces `stream_output=True` (args.py:374), making `output_ids` disjoint per chunk.
-The pinned SGLang release and its N-1 predecessor align
+The pinned SGLang release aligns
 `meta_info["output_token_logprobs"]` and `meta_info["output_top_logprobs"]`
 with those incremental chunks, so the handler forwards each array directly.
 
@@ -453,7 +425,7 @@ Checklist for adding a new worker (e.g., a new modality or serving mode):
 
 ```text
 sglang/
-  _compat.py               # SGLang version compat shim (signature probing for async_generate kwargs)
+  _compat.py               # SGLang API adapters for the pinned release + async_generate kwarg probing
   agent_session.py         # agent_context session ids -> async_generate kwargs
   __main__.py              # Entry point
   main.py                  # Worker dispatch

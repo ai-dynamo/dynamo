@@ -176,19 +176,6 @@ def test_forward_pass_metrics_gateway_guidance(not_a_child, monkeypatch, port):
     )
 
 
-def test_validate_engine_routes_need_attach_api(monkeypatch):
-    monkeypatch.delenv("DYN_SNAPSHOT_CONTROL_DIR", raising=False)
-    monkeypatch.setattr(
-        gateway.sgl.Engine, "attach_tokenizer_worker", None, raising=False
-    )
-    routes = ["flush_cache", "abort=abort_request:tm"]
-    gateway.validate_gateway_mode(_server_args(4), _dyn(engine_routes=routes[1:]), 4)
-    with pytest.raises(ValueError, match="attach_tokenizer_worker"):
-        gateway.validate_gateway_mode(_server_args(4), _dyn(engine_routes=routes), 4)
-    monkeypatch.setattr(gateway.sgl.Engine, "attach_tokenizer_worker", lambda pid: None)
-    gateway.validate_gateway_mode(_server_args(4), _dyn(engine_routes=routes), 4)
-
-
 def test_child_index_decides_metrics_ownership_and_fanout(monkeypatch):
     monkeypatch.delenv(gateway.ENV_PARENT_PID, raising=False)
     monkeypatch.delenv(gateway.ENV_CHILD_INDEX, raising=False)
@@ -272,7 +259,7 @@ def _child_env(monkeypatch, parent_pid="4321"):
     monkeypatch.setattr(gateway, "start_parent_watchdog", lambda pid: None)
 
 
-def test_build_gateway_engine_prefers_attach_api(monkeypatch):
+def test_build_gateway_engine_attaches_to_parent(monkeypatch):
     _child_env(monkeypatch)
     seen = {}
 
@@ -286,74 +273,6 @@ def test_build_gateway_engine_prefers_attach_api(monkeypatch):
     engine = gateway.build_gateway_engine()
     assert seen["pid"] == 4321
     assert engine.port_args.metrics_ipc_name == "ipc:///p"
-
-
-def test_build_gateway_engine_falls_back_to_facade(monkeypatch):
-    import sglang.srt.managers.multi_tokenizer_mixin as mixin
-    import sglang.srt.runtime_context as runtime_context
-
-    from dynamo.sglang import _compat as sglang_compat
-
-    _child_env(monkeypatch)
-    monkeypatch.setattr(
-        gateway.sgl.Engine, "attach_tokenizer_worker", None, raising=False
-    )
-    port_args = SimpleNamespace(
-        metrics_ipc_name="ipc:///p", tokenizer_ipc_name="ipc:///t"
-    )
-    server_args = SimpleNamespace(tokenizer_worker_num=2)
-    info = {"max_req_input_len": 64, "startup_time": {"t": 1}}
-    created = {}
-
-    class FakeWorker:
-        def __init__(self, sa, pa):
-            created["port_args"] = pa
-
-        def set_startup_time(self, t):
-            created["startup_time"] = t
-
-    monkeypatch.setattr(
-        mixin, "read_from_shared_memory", lambda name: (port_args, server_args, info)
-    )
-    monkeypatch.setattr(
-        sglang_compat, "get_tokenizer_worker_class", lambda sa: FakeWorker
-    )
-    monkeypatch.setattr(
-        runtime_context, "publish", lambda sa, role: created.setdefault("role", role)
-    )
-
-    engine = gateway.build_gateway_engine()
-    assert isinstance(engine, gateway.GatewayEngine)
-    assert created["role"] == "tokenizer"
-    assert created["startup_time"] == {"t": 1}
-    assert created["port_args"].tokenizer_ipc_name != "ipc:///t"
-    assert engine.port_args.metrics_ipc_name == "ipc:///p"
-    assert engine.tokenizer_manager.max_req_input_len == 64
-
-
-def test_gateway_engine_facade_generates_through_tokenizer_manager():
-    seen = {}
-
-    class FakeTokenizerManager:
-        async def generate_request(self, obj, request):
-            seen["obj"] = obj
-            yield {"text": "ok"}
-
-    facade = gateway.GatewayEngine(
-        FakeTokenizerManager(),
-        server_args=SimpleNamespace(),
-        port_args=SimpleNamespace(metrics_ipc_name="ipc:///tmp/x"),
-        scheduler_info={"max_req_input_len": 4},
-    )
-    assert facade._scheduler_init_result.scheduler_infos[0]["max_req_input_len"] == 4
-
-    async def run():
-        gen = await facade.async_generate(input_ids=[1, 2, 3], stream=True)
-        return [chunk async for chunk in gen]
-
-    assert asyncio.run(run()) == [{"text": "ok"}]
-    assert seen["obj"].input_ids == [1, 2, 3]
-    facade.shutdown()
 
 
 class FakeProc:
