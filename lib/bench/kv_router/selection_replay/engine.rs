@@ -1173,7 +1173,7 @@ async fn admit(shared: Arc<Shared>, index: usize, tokens: Vec<u32>, prompt: Prom
     let request_id = format!("req-{index}");
     let request = PromptRequest {
         token_ids: Some(tokens),
-        is_eagle: Some(false),
+        lookahead_tokens: Some(0),
         ..PromptRequest::default()
     };
     let run = Box::pin(

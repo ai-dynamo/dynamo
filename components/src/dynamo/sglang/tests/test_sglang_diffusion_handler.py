@@ -36,15 +36,17 @@ async def test_diffusion_rejects_thinking_budget_before_engine_generation(budget
 
 
 @pytest.mark.asyncio
-async def test_diffusion_without_budget_keeps_existing_generation():
+@pytest.mark.parametrize(("n", "expected_choices"), [(2, 2), (None, 1)])
+async def test_diffusion_without_budget_keeps_existing_generation(n, expected_choices):
     handler = object.__new__(DiffusionWorkerHandler)
     handler.engine = SimpleNamespace(async_generate=AsyncMock(return_value=object()))
     handler.enable_trace = False
     handler.use_sglang_tokenizer = False
     handler._get_input_param = Mock(return_value={"input_ids": [1]})
-    handler._build_sampling_params = Mock(return_value={"max_new_tokens": 8})
+    handler._build_sampling_params = Mock(return_value={"max_new_tokens": 8, "n": n})
 
-    async def stream(generator, context, **kwargs):
+    async def stream(generator, context, *, num_choices, nvtx_stages):
+        assert num_choices == expected_choices
         yield {"token_ids": [2]}
 
     handler._process_token_stream = stream

@@ -10,6 +10,9 @@ use dynamo_backend_common::{
     LLMEngine, OutputOptions, PrefillResult, PreprocessedRequest, SamplingOptions, StopConditions,
 };
 use dynamo_mocker::common::protocols::{EngineType, MockerConfig};
+use dynamo_model_card::local_model::runtime_config::{
+    GENERATE_ENGINE_INFO_RUNTIME_KEY, SGLANG_GENERATE_CAPABILITY,
+};
 use dynamo_sglang::{
     GrpcEndpoint, GrpcTransportConfig, SglangEngine, SglangEngineOptions,
     proto::sglang_service_server::SglangServiceServer,
@@ -404,7 +407,7 @@ async fn parity_with_live_engine() {
     engine_registration["runtime_data"]
         .as_array_mut()
         .unwrap()
-        .retain(|key| key != "sglang_generate");
+        .retain(|key| key != SGLANG_GENERATE_CAPABILITY && key != GENERATE_ENGINE_INFO_RUNTIME_KEY);
     assert_eq!(parity::registration(&mocker_config), engine_registration);
     parity::assert_same(
         &parity::aggregated(

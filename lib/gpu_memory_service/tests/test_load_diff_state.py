@@ -526,6 +526,13 @@ def test_container_state_that_cannot_travel_must_be_rebuilt():
     assert not _apply(published, rebuilt).fatal
 
 
+def test_snapshot_preserves_resizable_cpu_storage():
+    model = torch.nn.Module()
+    model.scale = torch.ones(4)
+    state.snapshot(model)
+    assert model.scale.untyped_storage().resizable()
+
+
 def test_cpu_tensors_travel_bit_exact_and_large_ones_by_digest():
     def build():
         model = Model()

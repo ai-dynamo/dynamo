@@ -847,6 +847,21 @@ def build_response_format_guided_decoding(
     return {"json": schema}
 
 
+def resolve_responses_template(tokenizer: Any, request: dict[str, Any]) -> str | None:
+    """Return the template that selects the Responses native-tools view, or None.
+
+    SGLang loads checkpoints that ship tekken.json without tokenizer.json as a
+    mistral-common tokenizer, which renders natively and raises from
+    get_chat_template; those requests keep the function-tool view.
+    """
+    try:
+        return tokenizer.get_chat_template(
+            chat_template=request.get("chat_template"), tools=request.get("tools")
+        )
+    except NotImplementedError:
+        return None
+
+
 def preprocess_chat_request(
     request: dict[str, Any],
     *,
@@ -875,9 +890,7 @@ def preprocess_chat_request(
     if request.get("responses_native_tools") and not (
         exclude_tools_when_tool_choice_none and request.get("tool_choice") == "none"
     ):
-        resolved_responses_template = tokenizer.get_chat_template(
-            chat_template=request.get("chat_template"), tools=request.get("tools")
-        )
+        resolved_responses_template = resolve_responses_template(tokenizer, request)
         request = responses_tools_request(request, resolved_responses_template)
     request = _with_thinking_template_kwargs(request, default_thinking_mode)
     legacy_guidance = legacy_guided_decoding(request)

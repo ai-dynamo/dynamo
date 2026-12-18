@@ -28,3 +28,15 @@ pytestmark = [
 def test_kernel_env_names_are_vllm_env_vars():
     """A variable vLLM renames or removes must not stay in the list unnoticed."""
     assert set(descriptor._KERNEL_ENV) <= set(envs.environment_variables)
+
+
+def test_version_specific_kernel_controls_are_checked(monkeypatch):
+    for name in (
+        "VLLM_XPU_FORCE_N_CONTIG_WEIGHT",
+        "VLLM_RESIDUAL_SP_MIN_TOKENS",
+        "VLLM_STRICT_QUANT_SCHEME",
+        "VLLM_XPU_SUPPORT_FP8_QUERY",
+    ):
+        if name in envs.environment_variables:
+            monkeypatch.setenv(name, "1")
+            assert descriptor.kernel_env()[name] == "1"

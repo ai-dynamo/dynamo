@@ -1,19 +1,22 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
+use std::{future::Future, hash::Hash, sync::Arc};
 
 use serde::{Deserialize, Serialize};
+use tokio_stream::StreamExt as _;
 
 use super::MultimodalCacheIndex;
 use crate::{
     component::Endpoint,
-    discovery::EndpointInstanceId,
+    discovery::{DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId, DiscoveryQuery},
     engine::Data,
     pipeline::StreamingDispatch,
     protocols::{EndpointId, maybe_error::MaybeError},
     traits::DistributedRuntimeProvider,
 };
+
+const RECONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// At most one `list_and_watch` per endpoint, across all `PushRouter`
 /// instances. Entry removed on watcher exit so a later router can re-arm.
@@ -40,6 +43,102 @@ static ENDPOINT_CACHE_INDEXER_WATCHER_ACTIVE: std::sync::OnceLock<
     dashmap::DashMap<RuntimeEndpointId, ()>,
 > = std::sync::OnceLock::new();
 
+/// Releases a watcher dedup entry on every exit path, including panic.
+struct GuardRelease<K: Eq + Hash + 'static> {
+    map: &'static std::sync::OnceLock<dashmap::DashMap<K, ()>>,
+    key: K,
+}
+
+impl<K: Eq + Hash + 'static> Drop for GuardRelease<K> {
+    fn drop(&mut self) {
+        if let Some(map) = self.map.get() {
+            map.remove(&self.key);
+        }
+    }
+}
+
+fn spawn_endpoint_watcher<K, F, Fut>(
+    active_map: &'static std::sync::OnceLock<dashmap::DashMap<K, ()>>,
+    key: K,
+    endpoint: Endpoint,
+    cancel_token: tokio_util::sync::CancellationToken,
+    label: &'static str,
+    reconnect_on_err: bool,
+    on_event: F,
+) where
+    K: Clone + Eq + Hash + std::fmt::Debug + Send + Sync + 'static,
+    F: Fn(DiscoveryEvent) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send,
+{
+    let guard = active_map.get_or_init(dashmap::DashMap::new);
+    if guard.insert(key.clone(), ()).is_some() {
+        tracing::debug!(?key, "{label} already running, skipping");
+        return;
+    }
+
+    let endpoint_name = endpoint.name().to_string();
+    let namespace = endpoint.component().namespace().name();
+    let component = endpoint.component().name().to_string();
+
+    tokio::spawn(async move {
+        let _release = GuardRelease {
+            map: active_map,
+            key,
+        };
+
+        'reconnect: loop {
+            let query = DiscoveryQuery::Endpoint {
+                namespace: namespace.clone(),
+                component: component.clone(),
+                endpoint: endpoint_name.clone(),
+            };
+
+            let mut stream = match endpoint.drt().discovery().list_and_watch(query, None).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    tracing::warn!(
+                        endpoint = %endpoint_name,
+                        "Failed to start {label} (will retry): {error}"
+                    );
+                    tokio::select! {
+                        () = tokio::time::sleep(RECONNECT_BACKOFF) => continue 'reconnect,
+                        () = cancel_token.cancelled() => break 'reconnect,
+                    }
+                }
+            };
+
+            loop {
+                tokio::select! {
+                    event = stream.next() => {
+                        match event {
+                            Some(Ok(event)) => on_event(event).await,
+                            Some(Err(error)) => {
+                                tracing::warn!(
+                                    endpoint = %endpoint_name,
+                                    "{label} stream error: {error}"
+                                );
+                                if reconnect_on_err {
+                                    continue 'reconnect;
+                                }
+                            }
+                            None => {
+                                tracing::warn!(
+                                    endpoint = %endpoint_name,
+                                    "{label} stream ended; reconnecting"
+                                );
+                                continue 'reconnect;
+                            }
+                        }
+                    }
+                    () = cancel_token.cancelled() => break 'reconnect,
+                }
+            }
+        }
+
+        tracing::debug!(endpoint = %endpoint_name, "{label} exiting");
+    });
+}
+
 /// Watch discovery for instance removals and cancel pending response-stream
 /// registrations on the removed instance, unblocking queued requests with
 /// a migratable `Disconnected` error. Uses raw `list_and_watch` events
@@ -53,103 +152,33 @@ pub(super) fn spawn_instance_removal_watcher<T, U>(
     T: Data + Serialize + 'static,
     U: Data + for<'de> Deserialize<'de> + MaybeError + 'static,
 {
-    use crate::discovery::{
-        DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId, DiscoveryQuery,
-    };
-    use tokio_stream::StreamExt as _;
-
-    // One watcher per endpoint: if one is already running, skip.
-    let guard = ENDPOINT_WATCHER_ACTIVE.get_or_init(dashmap::DashMap::new);
-    let endpoint_id = endpoint.id();
-    if guard.insert(endpoint_id.clone(), ()).is_some() {
-        tracing::debug!(
-            ?endpoint_id,
-            "Instance removal watcher already running for this endpoint, skipping"
-        );
-        return;
-    }
-
-    let endpoint_name = endpoint.name().to_string();
-
-    tokio::spawn(async move {
-        // Release on every exit path (including panic); a leaked entry
-        // silently disables removal cancellation until process restart.
-        struct GuardRelease(EndpointId);
-        impl Drop for GuardRelease {
-            fn drop(&mut self) {
-                if let Some(map) = ENDPOINT_WATCHER_ACTIVE.get() {
-                    map.remove(&self.0);
+    let key = endpoint.id();
+    spawn_endpoint_watcher(
+        &ENDPOINT_WATCHER_ACTIVE,
+        key,
+        endpoint,
+        cancel_token,
+        "Instance removal watcher",
+        false,
+        move |event| {
+            let dispatch = dispatch.clone();
+            async move {
+                match event {
+                    DiscoveryEvent::Removed(DiscoveryInstanceId::Endpoint(eid)) => {
+                        dispatch.on_instance_removed(&eid).await;
+                    }
+                    DiscoveryEvent::Added(DiscoveryInstance::Endpoint(inst)) => {
+                        let eid = inst.endpoint_instance_id();
+                        dispatch.on_instance_added(&eid).await;
+                    }
+                    DiscoveryEvent::Added(_)
+                    | DiscoveryEvent::Removed(_)
+                    | DiscoveryEvent::ModelTaintsUpdated(_)
+                    | DiscoveryEvent::Resync(_) => {}
                 }
             }
-        }
-        let _release = GuardRelease(endpoint_id);
-
-        let namespace = endpoint.component().namespace().name();
-        let component = endpoint.component().name().to_string();
-
-        // Reconnect on transient discovery failure; cancel-aware backoff.
-        const RECONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
-        'reconnect: loop {
-            let query = DiscoveryQuery::Endpoint {
-                namespace: namespace.clone(),
-                component: component.clone(),
-                endpoint: endpoint_name.clone(),
-            };
-
-            let mut stream = match endpoint.drt().discovery().list_and_watch(query, None).await {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(
-                        endpoint = %endpoint_name,
-                        "Failed to start instance removal watcher (will retry): {e}"
-                    );
-                    tokio::select! {
-                        _ = tokio::time::sleep(RECONNECT_BACKOFF) => continue 'reconnect,
-                        _ = cancel_token.cancelled() => break 'reconnect,
-                    }
-                }
-            };
-
-            loop {
-                tokio::select! {
-                    event = stream.next() => {
-                        match event {
-                            Some(Ok(DiscoveryEvent::Removed(id))) => {
-                                if let DiscoveryInstanceId::Endpoint(eid) = &id {
-                                    dispatch.on_instance_removed(eid).await;
-                                }
-                            }
-                            Some(Ok(DiscoveryEvent::Added(DiscoveryInstance::Endpoint(inst)))) => {
-                                let eid: EndpointInstanceId = inst.endpoint_instance_id();
-                                dispatch.on_instance_added(&eid).await;
-                            }
-                            Some(Ok(DiscoveryEvent::Added(_)))
-                            | Some(Ok(DiscoveryEvent::ModelTaintsUpdated(_)))
-                            | Some(Ok(DiscoveryEvent::Resync(_))) => {}
-                            Some(Err(e)) => {
-                                tracing::warn!(
-                                    endpoint = %endpoint_name,
-                                    "Instance removal watcher stream error: {e}"
-                                );
-                            }
-                            None => {
-                                tracing::warn!(
-                                    endpoint = %endpoint_name,
-                                    "Instance removal watcher stream ended; reconnecting"
-                                );
-                                continue 'reconnect;
-                            }
-                        }
-                    }
-                    _ = cancel_token.cancelled() => {
-                        break 'reconnect;
-                    }
-                }
-            }
-        }
-
-        tracing::debug!(endpoint = %endpoint_name, "Instance removal watcher exiting");
-    });
+        },
+    );
 }
 
 /// Watch discovery removals for cache-aware routers and drop stale worker cache entries.
@@ -158,91 +187,23 @@ pub(super) fn spawn_multimodal_cache_cleanup_watcher(
     indexer: Arc<dyn MultimodalCacheIndex>,
     cancel_token: tokio_util::sync::CancellationToken,
 ) {
-    use crate::discovery::{DiscoveryEvent, DiscoveryInstanceId, DiscoveryQuery};
-    use tokio_stream::StreamExt as _;
-
-    let guard = ENDPOINT_CACHE_INDEXER_WATCHER_ACTIVE.get_or_init(dashmap::DashMap::new);
-    let watcher_id = RuntimeEndpointId::for_endpoint(&endpoint);
-    if guard.insert(watcher_id.clone(), ()).is_some() {
-        tracing::debug!(
-            connection_id = watcher_id.connection_id,
-            ?watcher_id.endpoint_id,
-            "Multimodal cache cleanup watcher already running for this runtime endpoint, skipping"
-        );
-        return;
-    }
-
-    let endpoint_name = endpoint.name().to_string();
-    let namespace = endpoint.component().namespace().name();
-    let component = endpoint.component().name().to_string();
-
-    tokio::spawn(async move {
-        struct GuardRelease(RuntimeEndpointId);
-        impl Drop for GuardRelease {
-            fn drop(&mut self) {
-                if let Some(map) = ENDPOINT_CACHE_INDEXER_WATCHER_ACTIVE.get() {
-                    map.remove(&self.0);
+    let key = RuntimeEndpointId::for_endpoint(&endpoint);
+    spawn_endpoint_watcher(
+        &ENDPOINT_CACHE_INDEXER_WATCHER_ACTIVE,
+        key,
+        endpoint,
+        cancel_token,
+        "Multimodal cache cleanup watcher",
+        true,
+        move |event| {
+            let indexer = indexer.clone();
+            async move {
+                if let DiscoveryEvent::Removed(DiscoveryInstanceId::Endpoint(eid)) = event {
+                    indexer.remove_worker(eid.instance_id);
                 }
             }
-        }
-        let _release = GuardRelease(watcher_id);
-
-        const RECONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
-        'reconnect: loop {
-            let query = DiscoveryQuery::Endpoint {
-                namespace: namespace.clone(),
-                component: component.clone(),
-                endpoint: endpoint_name.clone(),
-            };
-
-            let mut stream = match endpoint.drt().discovery().list_and_watch(query, None).await {
-                Ok(stream) => stream,
-                Err(error) => {
-                    tracing::warn!(
-                        endpoint = %endpoint_name,
-                        "Failed to start multimodal cache cleanup watcher (will retry): {error}"
-                    );
-                    tokio::select! {
-                        _ = tokio::time::sleep(RECONNECT_BACKOFF) => continue 'reconnect,
-                        _ = cancel_token.cancelled() => break 'reconnect,
-                    }
-                }
-            };
-
-            loop {
-                tokio::select! {
-                    event = stream.next() => {
-                        match event {
-                            Some(Ok(DiscoveryEvent::Removed(DiscoveryInstanceId::Endpoint(eid)))) => {
-                                indexer.remove_worker(eid.instance_id);
-                            }
-                            Some(Ok(DiscoveryEvent::Added(_)))
-                            | Some(Ok(DiscoveryEvent::ModelTaintsUpdated(_)))
-                            | Some(Ok(DiscoveryEvent::Removed(_)))
-                            | Some(Ok(DiscoveryEvent::Resync(_))) => {}
-                            Some(Err(error)) => {
-                                tracing::warn!(
-                                    endpoint = %endpoint_name,
-                                    "Multimodal cache cleanup watcher stream error: {error}"
-                                );
-                                continue 'reconnect;
-                            }
-                            None => {
-                                tracing::warn!(
-                                    endpoint = %endpoint_name,
-                                    "Multimodal cache cleanup watcher stream ended; reconnecting"
-                                );
-                                continue 'reconnect;
-                            }
-                        }
-                    }
-                    _ = cancel_token.cancelled() => break 'reconnect,
-                }
-            }
-        }
-
-        tracing::debug!(endpoint = %endpoint_name, "Multimodal cache cleanup watcher exiting");
-    });
+        },
+    );
 }
 
 #[cfg(test)]
@@ -275,16 +236,10 @@ mod tests {
 
         let endpoint_id_clone = endpoint_id.clone();
         let join = tokio::spawn(async move {
-            // Same shape as in spawn_instance_removal_watcher.
-            struct GuardRelease(EndpointId);
-            impl Drop for GuardRelease {
-                fn drop(&mut self) {
-                    if let Some(map) = ENDPOINT_WATCHER_ACTIVE.get() {
-                        map.remove(&self.0);
-                    }
-                }
-            }
-            let _release = GuardRelease(endpoint_id_clone);
+            let _release = GuardRelease {
+                map: &ENDPOINT_WATCHER_ACTIVE,
+                key: endpoint_id_clone,
+            };
             panic!("simulated watcher-task panic");
         });
 
@@ -312,16 +267,10 @@ mod tests {
 
         let endpoint_id_clone = endpoint_id.clone();
         tokio::spawn(async move {
-            struct GuardRelease(EndpointId);
-            impl Drop for GuardRelease {
-                fn drop(&mut self) {
-                    if let Some(map) = ENDPOINT_WATCHER_ACTIVE.get() {
-                        map.remove(&self.0);
-                    }
-                }
-            }
-            let _release = GuardRelease(endpoint_id_clone);
-            // task body returns normally
+            let _release = GuardRelease {
+                map: &ENDPOINT_WATCHER_ACTIVE,
+                key: endpoint_id_clone,
+            };
         })
         .await
         .unwrap();

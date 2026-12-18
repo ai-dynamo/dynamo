@@ -200,7 +200,7 @@ Proto version built into each Dynamo sidecar:
 
 The sidecars check the engine's version where a feature depends on it. The vLLM sidecar serves multinode DP only from an engine on `vllm-proto` 0.3.0 or later, and sends the reasoning gate, `max_thinking_tokens`, forbidden token sequences, and explicit zero sampling values only to an engine that reports `vllm-proto` 0.6.0 or later. The TensorRT-LLM sidecar reads the engine's `ServerInfo.schema_release` before it enables encoder routing.
 
-Nightly CI tests each sidecar against the engine versions pinned below.
+Nightly CI tests each sidecar against the engine versions pinned above.
 
 To move a deployment from in-process workers to sidecars, see [Migrate to Sidecar Backends](../../kubernetes/model-deployment/migrate-to-sidecar-backends.md).
 
@@ -213,7 +213,7 @@ Current stable release: v1.7.1 (container tag `1.7.1`, wheel version `1.7.1`).
 
 | Dynamo | Type | SGLang | TensorRT-LLM | vLLM | NIXL (SGL / TRT / vLLM) | UCX |
 | --- | --- | --- | --- | --- | --- | --- |
-| main (ToT) | development head | 1.0.0 | 1.4.0rc5 | 0.34.0 | 1.5.2 / 1.5.2 / 1.5.2 | - |
+| main (ToT) | development head | 1.0.0 | 1.4.0rc5 | 0.35.0 | 1.5.2 / 1.5.2 / 1.5.2 | - |
 | v1.7.1 | patch | 0.5.23 | 1.4.0rc2 | 0.33.0 | 1.5.2 / 1.5.2 / 1.5.0 | 1.22.x |
 | v1.7.0 | stable | 0.5.23 | 1.4.0rc2 | 0.33.0 | 1.5.2 / 1.5.2 / 1.5.0 | 1.22.x |
 | v1.6.2 | patch | 0.5.21 | 1.3.0rc29 | 0.31.0 | 1.5.0 / 1.3.1 / 1.4.1 | 1.21.x |

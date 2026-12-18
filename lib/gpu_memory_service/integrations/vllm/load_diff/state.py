@@ -61,7 +61,7 @@ def _cls(value) -> str:
     return type(value).__module__ + "." + type(value).__qualname__
 
 
-def _digest(data: bytes) -> str:
+def _digest(data: bytes | memoryview) -> str:
     return hashlib.blake2b(data, digest_size=16).hexdigest()
 
 
@@ -93,7 +93,14 @@ def _describe_tensor(value: torch.Tensor) -> dict:
     ):
         desc["opaque"] = True
         return desc
-    raw = value.detach().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+    # NumPy marks its source storage non-resizable, even for a read-only digest.
+    raw = memoryview(
+        value.detach()
+        .clone(memory_format=torch.contiguous_format)
+        .reshape(-1)
+        .view(torch.uint8)
+        .numpy()
+    )
     desc["sha"] = _digest(raw)
     if value.numel() <= _MAX_CPU_VALUES:
         desc["data"] = base64.b64encode(raw).decode()

@@ -6,6 +6,11 @@
 Provides a model loader that loads weights via GMS for cross-process sharing.
 The loader uses RW_OR_RO mode: first process loads from disk (RW), subsequent
 processes import from GMS metadata (RO).
+
+The writer can relocate PyTorch tensors and check references held through
+their storage or TensorImpl. A cached raw device pointer has neither link.
+Native code must allocate writable workspaces outside the weight pool and
+must not keep raw pointers to buffers across copy-out or publication.
 """
 
 from __future__ import annotations
@@ -13,8 +18,12 @@ from __future__ import annotations
 import gc
 import logging
 import os
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterator
+import threading
+import weakref
+from collections import Counter, defaultdict
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Iterable, Iterator, NamedTuple, Sequence
 
 import torch
 from gpu_memory_service.client.torch.allocator import (
@@ -24,7 +33,7 @@ from gpu_memory_service.client.torch.allocator import (
     release_gms_mem_pool,
 )
 from gpu_memory_service.client.torch.module import (
-    _iter_module_tensors,
+    RegisteredTensor,
     materialize_module_from_gms,
     register_module_tensors,
 )
@@ -73,12 +82,86 @@ logger = logging.getLogger(__name__)
 _last_imported_weights_bytes: int = 0
 _last_model_memory_usage_offset_bytes: int = 0
 
-# First writer's GMS client awaiting publication after vLLM memory profiling.
-# Storage owners preserve the immutable initial values used by reader metadata.
-# They must outlive publication independently of the mutable TensorImpls.
-_pending_gms_client: "GMSClientMemoryManager | None" = None
-_pending_retained_gms_tensors: list[torch.UntypedStorage] = []
-_published_gms_tensor_owners: list[torch.UntypedStorage] = []
+
+class _ReadOnlyTensor(NamedTuple):
+    tensor: torch.Tensor
+    views: list[weakref.ReferenceType[torch.Tensor]]
+
+
+@dataclass(frozen=True)
+class _RegisteredStorage:
+    """Retaining the storage prevents a free on replacement, but not on resize_."""
+
+    storage: torch.UntypedStorage
+    ptr: int
+    nbytes: int
+    # Hold the validated read-only TensorImpls only until commit so that
+    # replacing a weight cannot mask an additional writable alias.
+    pending: list[_ReadOnlyTensor] = field(default_factory=list)
+
+    def check_backing(self) -> None:
+        if self.storage.data_ptr() != self.ptr or self.storage.nbytes() != self.nbytes:
+            raise RuntimeError("[GMS] Registered storage changed before publication")
+
+    def unaccounted_users(self) -> int:
+        self.check_backing()
+        users = 1  # retained storage wrapper
+        for tensor, refs in self.pending:
+            # A view dropped during profiling must not offset a new DLPack
+            # export. Recheck even if the exporter has since replaced .data.
+            live = [view for ref in refs if (view := ref()) is not None]
+            if _has_unexpected_reference(tensor, live):
+                raise RuntimeError("[GMS] New tensor export during profiling")
+            if tensor.untyped_storage()._cdata == self.storage._cdata:
+                users += 1
+        return torch._C._storage_Use_Count(self.storage._cdata) - users
+
+
+def _check_profiled_storage(
+    retained: list[_RegisteredStorage], model: torch.nn.Module
+) -> None:
+    """Check for aliases created after copy-out without another heap scan."""
+    extra = {
+        owner.storage._cdata: count
+        for owner in retained
+        if (count := owner.unaccounted_users()) > 0
+    }
+    if extra:
+        # Profiling can re-wrap weights in new, read-only Parameters. Count
+        # only distinct replacements with no outstanding native references.
+        known = {t._cdata for owner in retained for t, _ in owner.pending}
+        devices = {owner.storage.device for owner in retained}
+        for param in model.parameters():
+            if (
+                param._cdata not in known
+                and param.device in devices
+                and param.layout == torch.strided
+                and not torch.nn.parameter.is_lazy(param)
+                and param._use_count() == 1
+            ):
+                key = param.untyped_storage()._cdata
+                if key in extra:
+                    extra[key] -= 1
+                    known.add(param._cdata)
+    if any(count > 0 for count in extra.values()):
+        raise RuntimeError("[GMS] New storage alias during profiling")
+    for owner in retained:
+        owner.pending.clear()
+
+
+@dataclass(frozen=True)
+class _PendingWrite:
+    """Keep the lease, profiled model and registered backing together until commit."""
+
+    client: GMSClientMemoryManager
+    model: torch.nn.Module
+    owners: list[_RegisteredStorage]
+    committed_bytes: int
+
+
+_pending_write: _PendingWrite | None = None
+# The original storage must outlive commit even if the model replaces a tensor.
+_published_gms_tensor_owners: list[_RegisteredStorage] = []
 
 
 @dataclass(frozen=True)
@@ -101,33 +184,31 @@ def get_model_memory_usage_offset_bytes() -> int:
 
 def has_pending_gms_write() -> bool:
     """Return whether this process still owns an unpublished GMS write."""
-    return _pending_gms_client is not None
+    return _pending_write is not None
 
 
 def _store_pending_gms_write(
     gms_client: "GMSClientMemoryManager",
     stats: GMSCommittedMemoryStats,
     rebound_bytes: int,
-    retained_gms_tensors: list[torch.UntypedStorage],
+    owners: list[_RegisteredStorage],
+    model: torch.nn.Module,
 ) -> None:
     global _last_imported_weights_bytes, _last_model_memory_usage_offset_bytes
-    global _pending_gms_client, _pending_retained_gms_tensors
+    global _pending_write
 
-    if _pending_gms_client is not None:
+    if has_pending_gms_write():
         raise RuntimeError("A GMS write is already awaiting publication")
-    _pending_gms_client = gms_client
-    _pending_retained_gms_tensors = retained_gms_tensors
+    _pending_write = _PendingWrite(gms_client, model, owners, stats.committed_bytes)
     _last_imported_weights_bytes = stats.committed_bytes
     _last_model_memory_usage_offset_bytes = stats.pruned_bytes + rebound_bytes
 
 
-def _take_pending_gms_write() -> "GMSClientMemoryManager | None":
-    global _pending_gms_client, _pending_retained_gms_tensors
+def _take_pending_gms_write() -> _PendingWrite | None:
+    global _pending_write
 
-    gms_client = _pending_gms_client
-    _pending_gms_client = None
-    _pending_retained_gms_tensors = []
-    return gms_client
+    pending, _pending_write = _pending_write, None
+    return pending
 
 
 def publish_pending_gms_write() -> bool:
@@ -137,16 +218,21 @@ def publish_pending_gms_write() -> bool:
     original error propagates; the engine cannot serve without published
     weights, and process teardown lets GMS clear the aborted layout.
     """
-    retained = list(_pending_retained_gms_tensors)
-    gms_client = _take_pending_gms_write()
-    if gms_client is None:
+    pending = _take_pending_gms_write()
+    if pending is None:
         return False
+    gms_client = pending.client
 
     try:
         # Profiling can release live pool storage after preparation's check.
         raise_if_gms_allocator_failed(gms_client)
+        _check_profiled_storage(pending.owners, pending.model)
+        # After pool release no new allocations can replace a successful
+        # free. Check the layout too, as a delayed free may reuse a VA.
+        if gms_client.total_bytes != pending.committed_bytes:
+            raise RuntimeError("[GMS] Weight allocation changed during profiling")
         publish_gms_write(gms_client)
-        _published_gms_tensor_owners.extend(retained)
+        _published_gms_tensor_owners.extend(pending.owners)
     except BaseException:
         try:
             gms_client.close(best_effort=True)
@@ -157,7 +243,7 @@ def publish_pending_gms_write() -> bool:
     logger.info(
         "[GMS] Published %.2f GiB after vLLM memory profiling and switched "
         "to read mode",
-        _last_imported_weights_bytes / (1 << 30),
+        pending.committed_bytes / (1 << 30),
     )
     return True
 
@@ -169,9 +255,10 @@ def abort_pending_gms_write() -> bool:
     run with CUDA in an error state where a normal close synchronizes and
     calls os._exit.
     """
-    gms_client = _take_pending_gms_write()
-    if gms_client is None:
+    pending = _take_pending_gms_write()
+    if pending is None:
         return False
+    gms_client = pending.client
     gms_client.close(best_effort=True)
     return True
 
@@ -346,12 +433,48 @@ def _load_write_mode(
         # Release the RW lease of a write that never became pending, without
         # CUDA cleanup (as abort_pending_gms_write); a pending write belongs
         # to publish/abort.
-        if _pending_gms_client is None:
+        if _pending_write is None or _pending_write.client is not gms_client:
             try:
                 gms_client.close(best_effort=True)
             except BaseException:
                 logger.exception("[GMS] Failed to release a failed write")
         raise
+
+
+@contextmanager
+def _private_peer_tables(device: torch.device) -> Iterator[None]:
+    """Keep native symmetric-memory peer addresses out of published weights.
+
+    As in GMS V1, Torch's rendezvous allocates device pointer tables from
+    the current pool. No Python tensor owns them, so copy-out cannot move
+    them. Only redirect calls on the writer thread while loading weights.
+    """
+    c10d = getattr(torch._C, "_distributed_c10d", None)
+    symm = getattr(c10d, "_SymmetricMemory", None)
+    if device.type != "cuda" or symm is None:
+        yield
+        return
+
+    writer = threading.get_ident()
+    original = vars(symm)["rendezvous"]
+    rendezvous = symm.rendezvous
+    pool = None
+
+    def private_rendezvous(*args, **kwargs):
+        nonlocal pool
+        if threading.get_ident() != writer:
+            return rendezvous(*args, **kwargs)
+        with torch.cuda.device(device):
+            if pool is None:
+                pool = torch.cuda.MemPool()
+            with torch.cuda.use_mem_pool(pool, device=device):
+                return rendezvous(*args, **kwargs)
+
+    symm.rendezvous = staticmethod(private_rendezvous)
+    try:
+        yield
+    finally:
+        symm.rendezvous = original
 
 
 def _prepare_write(
@@ -361,7 +484,7 @@ def _prepare_write(
     default_loader,
     target_device: torch.device,
 ) -> torch.nn.Module:
-    if _pending_gms_client is not None:
+    if has_pending_gms_write():
         raise RuntimeError("A GMS write is already awaiting publication")
 
     from vllm.model_executor.model_loader.utils import (
@@ -371,41 +494,50 @@ def _prepare_write(
     from vllm.utils.torch_utils import set_default_torch_dtype
 
     mx_ctx = get_mx_load_context(vllm_config, model_config)
-    publish_load_diff = load_diff_writer.selected(vllm_config)
     # Readers check identity before they construct; construction can change
     # the HF config.
     load_diff_identity = (
         load_diff_descriptor.identity(vllm_config, model_config)
-        if publish_load_diff
+        if load_diff_writer.selected(vllm_config)
         else None
     )
 
-    # Allocate model tensors using GMS memory pool
-    with set_default_torch_dtype(model_config.dtype):
-        with gms_use_mem_pool("weights", target_device):
+    # Loading is for inference. Recording a graph for derived weights (casts,
+    # clones, scales) can retain tensors that look like external exports.
+    with torch.no_grad(), set_default_torch_dtype(model_config.dtype):
+        with gms_use_mem_pool("weights", target_device), _private_peer_tables(
+            target_device
+        ):
             with target_device:
                 model = initialize_model(
                     vllm_config=vllm_config, model_config=model_config
                 )
-            construct = load_diff_snapshot(model) if publish_load_diff else None
+            load_diff = (
+                load_diff_writer.LoadDiff(load_diff_snapshot(model), load_diff_identity)
+                if load_diff_identity is not None
+                else None
+            )
 
             if mx_ctx is not None:
-                # Full MX load strategy chain: RDMA -> ModelStreamer -> GDS -> Default
-                LoadStrategyChain.run(model, mx_ctx)
+                # On a partial load MX may discard this module and retry with
+                # a fresh one. Publish the model it actually registered.
+                model = LoadStrategyChain.run(model, mx_ctx)
             else:
                 default_loader.load_weights(model, model_config)
                 process_weights_after_loading(model, model_config, target_device)
 
             torch_device().empty_cache()
 
-    referenced = register_module_tensors(gms_client, model)
-    if publish_load_diff:
-        load_diff_writer.publish(gms_client, model, construct, load_diff_identity)
-    stats, rebound_bytes, retained_gms_tensors = _copy_out_and_release_pool(
-        gms_client, model
+    model = model.eval()
+    stats, rebound_bytes, owners = _register_and_release_pool(
+        gms_client,
+        model,
+        mx_exports=(
+            mx_ctx.tensors.values() if mx_ctx is not None and mx_ctx.p2p_enabled else ()
+        ),
+        load_diff=load_diff,
     )
-    _raise_if_unreferenced_allocations(gms_client, referenced)
-    _store_pending_gms_write(gms_client, stats, rebound_bytes, retained_gms_tensors)
+    _store_pending_gms_write(gms_client, stats, rebound_bytes, owners, model)
 
     logger.info(
         "[GMS] Write mode: prepared %.2f GiB for publication after profiling "
@@ -413,60 +545,95 @@ def _prepare_write(
         _last_imported_weights_bytes / (1 << 30),
         _last_model_memory_usage_offset_bytes / (1 << 30),
     )
-    return model.eval()
-
-
-def _registered_non_parameters(
-    gms_client: "GMSClientMemoryManager", model: torch.nn.Module
-) -> tuple[list[torch.UntypedStorage], set[int]]:
-    """GMS storages behind registered non-Parameter metadata, and tensor ids.
-
-    The metadata references the initial values, so one owner per storage must
-    outlive the rebinding of the live tensors, including after commit.
-    Returning also drops tensors that properties created during the walk,
-    before the heap scan could mistake them for live ones.
-    """
-    retained: list[torch.UntypedStorage] = []
-    seen: set[int] = set()
-    in_tree: set[int] = set()
-    for _, tensor, kind in _iter_module_tensors(model):
-        if kind == "parameter":
-            continue
-        in_tree.add(int(tensor._cdata))
-        storage = tensor.untyped_storage()
-        if int(storage._cdata) in seen:
-            continue
-        if not any(
-            va <= tensor.data_ptr() < va + m.aligned_size
-            for va, m in gms_client.mappings.items()
-        ):
-            continue
-        seen.add(int(storage._cdata))
-        retained.append(storage)
-    return retained, in_tree
+    return model
 
 
 def _held_non_parameters(model: torch.nn.Module) -> Iterator[torch.Tensor]:
-    """Non-Parameter tensors that modules hold directly."""
+    """Include view bases even when gc.freeze() hides them from the scan."""
     for module in model.modules():
         for value in (*module._buffers.values(), *vars(module).values()):
             for item in value if isinstance(value, (list, tuple)) else (value,):
                 if torch.is_tensor(item) and not isinstance(item, torch.nn.Parameter):
                     yield item
+                    # A reshape of a temporary still holds its base after
+                    # set_(). Move both just as the ordinary heap scan does.
+                    if (base := item._base) is not None:
+                        yield base
 
 
-def _copy_out_and_release_pool(
-    gms_client: "GMSClientMemoryManager", model: torch.nn.Module
-) -> tuple[GMSCommittedMemoryStats, int, list[torch.UntypedStorage]]:
-    """Move live non-Parameters to private memory, then drop the weight pool.
+def _has_unexpected_reference(
+    tensor: torch.Tensor, views: Sequence[torch.Tensor]
+) -> bool:
+    """Account for references owned by PyTorch views and their gradient graph."""
+    expected = 1 + len(views)
+    if tensor._use_count() <= expected:
+        return False
+    if not views:
+        return True
 
-    Runs after registration. Returns the committed/pruned stats, the bytes
-    copied out, and the GMS storages that back registered non-Parameter
-    metadata (they must outlive publication).
-    """
+    with torch.inference_mode(False), torch.no_grad():
+        # A view can itself retain more than one reference (e.g. Llama 4
+        # vision's view_as_complex). Replay on a distinct TensorImpl sharing
+        # the bytes. Never sum replay counts across potentially shared paths.
+        if len(views) == 1:
+            probe = tensor.detach()
+            replay = views[0]._view_func(probe)
+            expected = probe._use_count()
+            del replay
+        # Pin the leaf's gradient accumulator while counting. If there was
+        # none, creating it adds a reference, so an export cannot use its slot.
+        edge = None
+        if tensor.requires_grad and tensor.is_leaf:
+            edge = torch.autograd.graph.get_gradient_edge(tensor)
+            expected += 1
+        count = tensor._use_count()
+        del edge
+    return count > expected
+
+
+def _register_and_release_pool(
+    gms_client: "GMSClientMemoryManager",
+    model: torch.nn.Module,
+    *,
+    mx_exports: Iterable[torch.Tensor] = (),
+    load_diff: load_diff_writer.LoadDiff | None = None,
+) -> tuple[GMSCommittedMemoryStats, int, list[_RegisteredStorage]]:
+    """Register once, move writable tensors out and release the weight pool."""
+    owners: dict[int, _RegisteredStorage] = {}
+    read_only: dict[int, torch.Tensor] = {}
+    in_tree: set[int] = set()
+    registered: list[RegisteredTensor] = []
+
+    def retain(entry: RegisteredTensor) -> None:
+        # A second module walk may see a different tensor from a property.
+        if load_diff is not None:
+            registered.append(entry)
+        tensor = entry.tensor
+        if entry.kind == "parameter":
+            # Count tied weights once and exclude parameters outside GMS.
+            read_only[tensor._cdata] = tensor
+        else:
+            in_tree.add(int(tensor._cdata))
+        storage = tensor.untyped_storage()
+        if storage._cdata not in owners:
+            owners[storage._cdata] = _RegisteredStorage(
+                storage, storage.data_ptr(), storage.nbytes()
+            )
+
+    referenced = register_module_tensors(gms_client, model, on_register=retain)
+    if load_diff is not None:
+        load_diff_writer.publish(gms_client, model, load_diff, registered)
+        # Drop temporary property views before checking for live aliases.
+        registered.clear()
+    # MX keeps param.data and raw storage views for NIXL re-registration on
+    # wake. Preserve those exact TensorImpls at their registered addresses.
+    # Other aliases, including the model's writable buffers, still move.
+    for export in mx_exports:
+        if export._cdata not in in_tree and export.untyped_storage()._cdata in owners:
+            read_only[export._cdata] = export
+
     before_bytes = gms_client.total_bytes
     before_count = len(gms_client.mappings)
-    retained_gms_tensors, in_tree = _registered_non_parameters(gms_client, model)
     torch_device().synchronize(gms_client.device)
     # One full collection serves both steps: the heap scan must not find dead
     # cyclic tensors, and their blocks must be free when the pool is dropped.
@@ -480,24 +647,72 @@ def _copy_out_and_release_pool(
         ),
         collect_garbage=False,
         copied=copied,
-        # The heap scan cannot see tensors frozen by gc.freeze(). Frozen
-        # tensors held outside the module tree stay in GMS memory.
+        read_only_tensor_ids=read_only.keys(),
+        reject_cross_storage_aliases=True,
+        # The heap scan cannot see tensors frozen by gc.freeze(). Check for
+        # missed blocks outside the module tree before releasing the pool.
         known_tensors=_held_non_parameters(model),
     )
     torch_device().synchronize(gms_client.device)
-    # Dropping the pool after the copy makes Torch release the blocks the copy
-    # freed together with the ones that were never used, so every allocation
-    # left holds live storage. empty_cache() cannot do this: GMS workers patch
-    # it to do nothing while mappings are live. An allocation that stayed
-    # committed with no tensor referencing it would fail a reader's remap.
-    release_gms_mem_pool(gms_client, collect_garbage=False)
+    # Block accounting alone cannot detect a frozen view sharing a registered
+    # storage. Only the retained storage wrapper, distinct Parameters and
+    # read-only MX exports should still own it after copy-out.
+    retained_counts = Counter(t.untyped_storage()._cdata for t in read_only.values())
+    for key, owner in owners.items():
+        owner.check_backing()
+        if torch._C._storage_Use_Count(key) > 1 + retained_counts[key]:
+            raise RuntimeError(
+                "[GMS] A live alias still shares registered storage after copy-out. "
+                "Check for tensors hidden by gc.freeze()"
+            )
+
+    # empty_cache() is patched out while GMS mappings are live. Dropping
+    # the pool frees cached segments, including those emptied by copy-out.
+    release_gms_mem_pool(
+        gms_client,
+        collect_garbage=False,
+        registered_storage_ptrs={owner.ptr for owner in owners.values()},
+    )
+    _raise_if_unreferenced_allocations(gms_client, referenced)
+
+    # A DLPack import borrows the exporter's bytes through non-resizable
+    # storage. Even a matching block start cannot prove ownership when
+    # gc.freeze() hides the exporter from the overlap scan.
+    if any(not owner.storage.resizable() for owner in owners.values()):
+        raise RuntimeError(
+            "[GMS] Cannot publish non-resizable storage in the weight pool. "
+            "Check for borrowed buffers or weights imported through DLPack"
+        )
+
+    # DLPack can retain the exporting TensorImpl without taking another
+    # reference to its storage. A frozen import then escapes both the heap
+    # scan and the storage check above. Account for ordinary views, which
+    # also hold their base TensorImpl alive, even after set_().
+    tensors = [t for _, group in copied for t in group]
+    tensors.extend(read_only.values())
+    views: dict[int, list[torch.Tensor]] = defaultdict(list)
+    for tensor in tensors:
+        if (base := tensor._base) is not None:
+            views[base._cdata].append(tensor)
+    for tensor in tensors:
+        if _has_unexpected_reference(tensor, views.get(tensor._cdata, ())):
+            raise RuntimeError(
+                "[GMS] An unexpected reference to a weight-pool tensor may "
+                "keep a live alias after copy-out. "
+                "Check for DLPack exports hidden by gc.freeze()"
+            )
+
+    for key, tensor in read_only.items():
+        owner = owners[tensor.untyped_storage()._cdata]
+        refs = [weakref.ref(v) for v in views.get(key, ())]
+        owner.pending.append(_ReadOnlyTensor(tensor, refs))
     stats = GMSCommittedMemoryStats(
         committed_bytes=gms_client.total_bytes,
         pruned_bytes=before_bytes - gms_client.total_bytes,
         pruned_count=before_count - len(gms_client.mappings),
     )
     _log_copy_out(copied, in_tree, stats)
-    return stats, rebound_bytes, retained_gms_tensors
+    return stats, rebound_bytes, list(owners.values())
 
 
 def _raise_if_unreferenced_allocations(
@@ -511,6 +726,13 @@ def _raise_if_unreferenced_allocations(
     module tree (only non-Parameters are copied out), or a tensor the
     copy-out could not find.
     """
+    missing = referenced.difference(
+        m.allocation_id for m in gms_client.mappings.values()
+    )
+    if missing:
+        raise RuntimeError(
+            f"[GMS] Lost {len(missing)} registered allocation(s) during pool release"
+        )
     unreferenced = [
         mapping
         for mapping in gms_client.mappings.values()

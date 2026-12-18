@@ -46,7 +46,7 @@ _PACKAGES = ("torch", "vllm", "transformers", "flashinfer-python", "gpu-memory-s
 # remote code live under ``transformers_modules``.
 _SOURCE_PACKAGES = ("vllm", "flashinfer", "gpu_memory_service", "transformers_modules")
 # vLLM environment variables that choose kernels, weight layouts or numerics
-# on the devices GMS supports (CUDA and XPU), as of vLLM 0.33. vLLM's own
+# on the devices GMS supports (CUDA and XPU). vLLM's own
 # list, envs.compile_factors(), also hashes ports, timeouts and the DP rank,
 # which legitimately differ between a writer and its readers, so it would
 # refuse every attach.
@@ -82,7 +82,6 @@ _KERNEL_ENV = (
     "VLLM_STEP5_SHARD_SP_SHARED_EXPERT",
     "VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT",
     "VLLM_GDN_DECODE_KERNEL",
-    "VLLM_XPU_FORCE_N_CONTIG_WEIGHT",
     "VLLM_XPU_INC_WNA16_BACKEND",
 )
 
@@ -92,6 +91,18 @@ def _version(package: str) -> str | None:
         return importlib.metadata.version(package)
     except importlib.metadata.PackageNotFoundError:
         return None
+
+
+# The XPU weight layout flag was removed in 0.35. Keep the 0.34 check
+# intact and compare the new controls on builds that understand them.
+if (_version("vllm") or "").startswith(("0.33.", "0.34.")):
+    _KERNEL_ENV += ("VLLM_XPU_FORCE_N_CONTIG_WEIGHT",)
+else:
+    _KERNEL_ENV += (
+        "VLLM_RESIDUAL_SP_MIN_TOKENS",
+        "VLLM_STRICT_QUANT_SCHEME",
+        "VLLM_XPU_SUPPORT_FP8_QUERY",
+    )
 
 
 def kernel_env() -> dict:
