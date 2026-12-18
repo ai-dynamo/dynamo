@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# EXPERIMENTAL: multinode TensorRT-LLM attention data parallelism (attention-DP) with explicit leader and worker templates.
+# Multinode TensorRT-LLM attention data parallelism (attention-DP) with explicit leader and worker templates.
 # One engine group spans two Pods with four attention-DP ranks. The leader
 # launches every MPI rank with mpirun over SSH and serves all four ranks. The
 # worker runs sshd and a Dynamo sidecar that relays its node-local KV events.
@@ -44,7 +44,7 @@ spec:
       spec:
         containers:
         - name: main
-          # Same nightly as the sidecar below. Only this pairing was tested.
+          # Match the Dynamo release tag used on the sidecar below.
           image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<tag>
           env:
           - name: DYN_ROUTER_MODE
