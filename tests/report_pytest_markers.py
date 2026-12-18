@@ -350,6 +350,8 @@ STUB_MODULES = [
     "vllm.v1.metrics.loggers",
     "vllm.v1.metrics.stats",
     "vllm.v1.kv_cache_interface",
+    "vllm.v1.kv_offload",
+    "vllm.v1.kv_offload.base",
     "vllm.v1.kv_hints",
     "vllm.v1.outputs",
     "vllm.v1.worker",

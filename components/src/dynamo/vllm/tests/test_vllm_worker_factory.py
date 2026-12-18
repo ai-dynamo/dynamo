@@ -11,7 +11,10 @@ from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import pytest
+from vllm.distributed import kv_transfer
+from vllm.v1 import serial_utils
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.kv_offload.base import OffloadingWorker
 
 from dynamo.common.utils.endpoint_types import parse_endpoint_types
 from dynamo.llm import ModelInput, ModelType, WorkerType
@@ -24,6 +27,7 @@ from dynamo.vllm.instrumented_scheduler import (
     InstrumentedScheduler,
     benchmark_content_point_key,
 )
+from dynamo.vllm.worker_extension import DynamoWorkerExtension
 from dynamo.vllm.worker_factory import (
     CUDAGRAPH_METRICS_RESTORE_TIMEOUT_SECONDS,
     ENGINE_PROBE_TIMEOUT_SECONDS,
@@ -43,6 +47,7 @@ from dynamo.vllm.worker_factory import (
     _sync_fpm_worker_id_or_shutdown,
     _wait_and_load_benchmark,
     _WorkerLifecycle,
+    wait_for_kv_connector_ready,
 )
 
 pytestmark = [
@@ -5271,3 +5276,98 @@ async def test_transcription_worker_publishes_metrics_and_cleans_up(
     factory.setup_metrics_collection.assert_called_once_with(config, endpoint, ANY)
     handler.cleanup.assert_called_once()
     prometheus_temp_dir.cleanup.assert_called_once()
+
+
+def _engine_answering(rpc: AsyncMock) -> Mock:
+    """An engine client whose engines answer the readiness RPC through rpc."""
+    return Mock(engine_core=Mock(call_utility_all_async=rpc))
+
+
+@pytest.mark.parametrize(
+    "timeout, answers, polls",
+    [
+        ("", [[[False]]], 0),
+        ("60", [[[False, True]], [[True, True]]], 2),
+        ("60", [[[True], [False]], [[True], [True]]], 2),
+    ],
+    ids=["disabled", "one-engine", "second-engine-not-ready"],
+)
+def test_registration_waits_for_every_rank_kv_connector(
+    monkeypatch, timeout, answers, polls
+):
+    monkeypatch.setenv("DYN_VLLM_KV_CONNECTOR_READY_TIMEOUT_SECS", timeout)
+    monkeypatch.setattr("dynamo.vllm.worker_factory.asyncio.sleep", AsyncMock())
+    rpc = AsyncMock(side_effect=answers)
+    asyncio.run(wait_for_kv_connector_ready(_engine_answering(rpc)))
+    assert rpc.await_count == polls
+
+
+def test_registration_wait_rpc_encodes_without_insecure_serialization(monkeypatch):
+    """vLLM's engine-core client sends the readiness RPC with msgpack, which
+    refuses a Python callable unless VLLM_ALLOW_INSECURE_SERIALIZATION is set."""
+    monkeypatch.delenv("VLLM_ALLOW_INSECURE_SERIALIZATION", raising=False)
+    monkeypatch.setenv("DYN_VLLM_KV_CONNECTOR_READY_TIMEOUT_SECS", "60")
+    rpc = AsyncMock(return_value=[[True]])
+    asyncio.run(wait_for_kv_connector_ready(_engine_answering(rpc)))
+    utility, *utility_args = rpc.await_args.args
+    # AsyncMPClient's utility request: (client index, call id, name, args).
+    serial_utils.MsgpackEncoder().encode((0, 0, utility, tuple(utility_args)))
+
+
+def _connector_with(*tiers):
+    """A MultiConnector whose children hold the given offloading tiers."""
+    children = [
+        SimpleNamespace(connector_worker=SimpleNamespace(worker=t)) for t in tiers
+    ]
+    return SimpleNamespace(_connectors=children)
+
+
+def _rank_ready(monkeypatch, group) -> bool:
+    """Runs the rank-side readiness probe against a stand-in transfer group."""
+    monkeypatch.setattr(kv_transfer, "has_kv_transfer_group", lambda: group is not None)
+    monkeypatch.setattr(kv_transfer, "get_kv_transfer_group", lambda: group)
+    return DynamoWorkerExtension().dynamo_kv_connector_ready()
+
+
+@pytest.mark.parametrize(
+    "group, ready",
+    [
+        (None, True),
+        (SimpleNamespace(), True),
+        (_connector_with(Mock(is_ready=Mock(return_value=True))), True),
+        (_connector_with(Mock(is_ready=Mock(return_value=False))), False),
+        (
+            _connector_with(
+                Mock(is_ready=Mock(return_value=True)),
+                Mock(is_ready=Mock(return_value=False)),
+            ),
+            False,
+        ),
+    ],
+    ids=["no-group", "no-tier", "tier-ready", "tier-not-ready", "multi-one-not-ready"],
+)
+def test_rank_kv_connector_ready(monkeypatch, group, ready):
+    """A rank is ready once every deferred tier is; other connectors count ready."""
+    assert _rank_ready(monkeypatch, group) is ready
+
+
+def test_rank_kv_connector_ready_on_installed_vllm_tier(monkeypatch):
+    """The installed vLLM's offloading tier counts ready whether or not it has is_ready()."""
+    assert _rank_ready(monkeypatch, _connector_with(Mock(spec=OffloadingWorker)))
+
+
+async def _never_answer(*_args):
+    await asyncio.sleep(3600)
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize(
+    "rpc",
+    [AsyncMock(return_value=[[False, True]]), AsyncMock(side_effect=_never_answer)],
+    ids=["rank-not-ready", "rank-not-answering"],
+)
+def test_worker_fails_when_a_rank_kv_connector_is_not_ready(monkeypatch, rpc):
+    """A rank whose tier is not set up in time, or that hangs, fails the worker."""
+    monkeypatch.setenv("DYN_VLLM_KV_CONNECTOR_READY_TIMEOUT_SECS", "0.05")
+    with pytest.raises(RuntimeError, match="not ready on every rank"):
+        asyncio.run(wait_for_kv_connector_ready(_engine_answering(rpc)))

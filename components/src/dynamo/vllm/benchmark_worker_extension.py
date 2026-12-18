@@ -18,8 +18,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from dynamo.vllm.worker_extension import DynamoWorkerExtension
 
-class FpmBenchmarkWorkerExtension:
+
+class FpmBenchmarkWorkerExtension(DynamoWorkerExtension):
     """vLLM worker extension for the launcher's post-benchmark worker calls."""
 
     # Set by vLLM's WorkerBase. A bare annotation adds no class attribute, so it
