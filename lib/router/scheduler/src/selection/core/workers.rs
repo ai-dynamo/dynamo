@@ -6,10 +6,15 @@
 
 use std::collections::HashSet;
 
-use super::hint::hint_capable_partition;
 use super::reservations::{ReservationIndexObserver, spawn_reservation_index_sweep};
 use super::*;
-use dynamo_slot_tracker::topology::MAX_DATA_PARALLEL_RANKS_PER_WORKER;
+use crate::hint_policy::RoleHintPolicies;
+use crate::kv_hints::hint_capable_partition;
+use crate::resolve::resolve_role;
+use dynamo_kv_indexer::Indexer;
+use dynamo_kv_indexer::ResidentBlockCountsHandle;
+use dynamo_slot_tracker::MAX_DATA_PARALLEL_RANKS_PER_WORKER;
+use dynamo_worker_selection::WorkerSelectionPolicyContext;
 
 impl SelectionCore {
     pub async fn upsert_worker(
@@ -232,7 +237,11 @@ impl SelectionCore {
         let block_size = record
             .block_size
             .ok_or_else(|| SelectionError::BadRequest("block_size is required".to_string()))?;
-        self.ensure_entry_for(record.key(), block_size, record.is_eagle.unwrap_or(false))
+        self.ensure_entry_for(
+            record.key(),
+            block_size,
+            record.lookahead_tokens.unwrap_or(0),
+        )
     }
 
     /// Create the partition scheduler and indexer for `key` before any worker
@@ -243,7 +252,7 @@ impl SelectionCore {
         &self,
         key: RoutingPartitionId,
         block_size: u32,
-        is_eagle: bool,
+        lookahead_tokens: u32,
     ) -> Result<SelectionPartition, SelectionError> {
         self.ensure_running()?;
         if block_size == 0 {
@@ -251,7 +260,7 @@ impl SelectionCore {
                 "block_size must be greater than 0".to_string(),
             ));
         }
-        self.ensure_entry_for(key, block_size, is_eagle)
+        self.ensure_entry_for(key, block_size, lookahead_tokens)
             .map(SelectionPartition)
     }
 
@@ -259,7 +268,7 @@ impl SelectionCore {
         &self,
         key: RoutingPartitionId,
         block_size: u32,
-        is_eagle: bool,
+        lookahead_tokens: u32,
     ) -> Result<Arc<SelectionEntry>, SelectionError> {
         self.reservation_sweep_started.get_or_init(|| {
             spawn_reservation_index_sweep(
@@ -279,6 +288,26 @@ impl SelectionCore {
         });
         let entry = entry_cell
             .get_or_try_init(|| -> Result<Arc<SelectionEntry>, SelectionError> {
+                // Fail before starting tasks or opening the indexer: a failed init reruns on every
+                // later upsert to this partition.
+                let selector =
+                    (self.worker_selection_policy_factory)(WorkerSelectionPolicyContext::new(
+                        &self.config.selection,
+                        self.worker_type,
+                        key.as_ref(),
+                    ));
+                // Checked per partition, since the factory may build a different policy for each.
+                let inputs =
+                    WorkerSelector::<SelectionWorkerConfig>::required_worker_inputs(&selector);
+                if inputs.contains(WorkerInputs::RESIDENT_BLOCKS)
+                    && !inputs.contains(WorkerInputs::CACHE)
+                {
+                    return Err(SelectionError::BadRequest(format!(
+                        "RESIDENT_BLOCKS requires the worker-selection policy for {key} to declare WorkerInputs::CACHE"
+                    )));
+                }
+                let profile = (self.config.profiles)(Some(&key.model_name))
+                    .map_err(|error| SelectionError::BadRequest(error.to_string()))?;
                 let (workers_tx, workers_rx) = watch::channel(HashMap::new());
                 let host_replica = self
                     .host
@@ -292,6 +321,15 @@ impl SelectionCore {
                     block_size,
                     host_replica,
                 );
+                // Instantiate and check the plugins before any partition task starts, so a
+                // rejected configuration leaves nothing but the partition's index.
+                let KvIndexSource::Owned(ingress) = &self.host.cache.index;
+                let indexer = ingress.open(&self.index_registry, &key, block_size);
+                let responsibilities = self.partition_responsibilities(
+                    &key,
+                    &selector,
+                    indexer.supports_kv_transfer_chain_retention(),
+                )?;
                 let worker_label = self.worker_type.as_str();
                 let slots = Arc::new(ActiveSequencesMultiWorker::new_with_options(
                     scoped_replica_sync
@@ -327,8 +365,6 @@ impl SelectionCore {
                     );
                 }
 
-                let KvIndexSource::Owned(ingress) = &self.host.cache.index;
-                let indexer = ingress.open(&self.index_registry, &key, block_size);
                 let overlap_refresh = indexer.supports_overlap_refresh().then(|| {
                     Arc::new(TieredOverlapRefresher::new(
                         indexer.clone(),
@@ -336,16 +372,7 @@ impl SelectionCore {
                         block_size,
                     ))
                 });
-                let selector = (self.worker_selection_policy_factory)(
-                    &self.config.selection,
-                    self.worker_type,
-                    key.as_ref(),
-                );
-                let scores_kv_transfer =
-                    WorkerSelector::<SelectionWorkerConfig>::required_worker_inputs(&selector)
-                        .contains(WorkerInputs::KV_TRANSFER);
-                let profile = (self.config.profiles)(Some(&key.model_name))
-                    .map_err(|error| SelectionError::BadRequest(error.to_string()))?;
+                let resident_blocks = track_resident_blocks(&key, inputs, &indexer);
                 let scheduler = LocalScheduler::new(
                     slots,
                     workers_rx,
@@ -365,14 +392,18 @@ impl SelectionCore {
                     worker_label,
                     true,
                 );
+                if let Some(counts) = resident_blocks {
+                    scheduler.set_resident_block_counts(counts);
+                }
                 Ok(Arc::new(SelectionEntry {
                     key: key.clone(),
                     block_size,
-                    is_eagle,
+                    lookahead_tokens,
                     indexer,
                     workers_tx,
                     hint_capable_workers: AtomicBool::new(false),
-                    scores_kv_transfer,
+                    responsibilities,
+                    copy_sources_warning: std::sync::Once::new(),
                     scheduler,
                     replica_inbox,
                     affinity: OnceCell::new(),
@@ -387,10 +418,10 @@ impl SelectionCore {
                 entry.block_size
             )));
         }
-        if entry.is_eagle != is_eagle {
+        if entry.lookahead_tokens != lookahead_tokens {
             return Err(SelectionError::Conflict(format!(
-                "is_eagle mismatch for {key}: existing={} requested={is_eagle}",
-                entry.is_eagle
+                "lookahead_tokens mismatch for {key}: existing={} requested={lookahead_tokens}",
+                entry.lookahead_tokens
             )));
         }
         if let Some(config) = self.session_affinity {
@@ -408,6 +439,29 @@ impl SelectionCore {
     async fn cleanup_indexer_registration(&self, record: &WorkerCatalogRecord) {
         let KvIndexSource::Owned(ingress) = &self.host.cache.index;
         ingress.detach(record).await;
+    }
+
+    /// Construct this partition's hint policies and resolve its role's responsibilities with its
+    /// worker-selection policy.
+    fn partition_responsibilities(
+        &self,
+        key: &RoutingPartitionId,
+        selector: &WorkerSelectionPolicy,
+        kv_chain_retention: bool,
+    ) -> Result<RouterResponsibilities, SelectionError> {
+        let hint_policies = match &self.host.hints.policies {
+            Some(factory) => {
+                factory.instances(&self.config.selection, self.worker_type, key.as_ref())
+            }
+            None => RoleHintPolicies::none(),
+        };
+        resolve_role(
+            self.worker_type,
+            selector,
+            hint_policies,
+            kv_chain_retention,
+        )
+        .map_err(|error| SelectionError::Internal(error.to_string()))
     }
 
     pub(super) fn publish_scheduler_config(&self, key: &RoutingPartitionId) {
@@ -435,4 +489,24 @@ impl SelectionCore {
             self.publish_count.fetch_add(1, Ordering::SeqCst);
         }
     }
+}
+
+/// Starts live resident block counts for a policy that reads them. Warns when the partition has
+/// no local indexer, since those components can only ever read `None`.
+pub(super) fn track_resident_blocks(
+    key: &RoutingPartitionId,
+    inputs: WorkerInputs,
+    indexer: &Indexer,
+) -> Option<ResidentBlockCountsHandle> {
+    if !inputs.contains(WorkerInputs::RESIDENT_BLOCKS) {
+        return None;
+    }
+    let counts = indexer.track_resident_blocks();
+    if counts.is_none() {
+        tracing::warn!(
+            partition = %key,
+            "Worker-selection policy reads resident block counts, but the partition has no local indexer; components will read None"
+        );
+    }
+    counts
 }

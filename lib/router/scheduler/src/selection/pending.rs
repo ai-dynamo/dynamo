@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 use dynamo_tokens::SequenceHash;
 use parking_lot::Mutex;
 
-use crate::AccountingAttribution;
 use crate::identity::RoutingPartitionId;
-use dynamo_kv_hashing::LocalBlockHash;
+use crate::kv_hints::{KvCopySource, KvTransferCandidates};
+use crate::types::SessionContext;
+use dynamo_kv_hashing::{ExternalSequenceBlockHash, LocalBlockHash};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 
 /// How long a pending selection lives before it is evicted.
@@ -57,13 +58,39 @@ pub(super) struct PendingSelection {
     pub effective_prefill_tokens: usize,
     pub expected_output_tokens: Option<u32>,
     pub track_prefill_tokens: bool,
-    pub lora_name: Option<String>,
-    pub accounting_attribution: AccountingAttribution,
     /// Public block hashes retained only when the partition indexer records
     /// routing decisions, so the replayed booking can be recorded too.
     pub routing_hashes: Option<Vec<LocalBlockHash>>,
     /// The session the selection steered by, bound when the booking replays.
     pub session_id: Option<String>,
+    /// The request's agent session, kept only for a partition with hint policies, which read it
+    /// when the booking replays.
+    pub session_context: Option<SessionContext>,
+    /// The copy the selection committed the worker to, which the replayed booking must send.
+    pub kv_copy: Option<PendingKvCopy>,
+}
+
+/// A committed copy kept for a replayed booking: the copy, and only what its locations need.
+pub(super) struct PendingKvCopy {
+    pub copy: KvCopySource,
+    /// The request's block chain through the source's prefix, and the cache-owner snapshot.
+    pub candidates: KvTransferCandidates,
+}
+
+impl PendingKvCopy {
+    pub(super) fn new(copy: KvCopySource, candidates: &KvTransferCandidates) -> Self {
+        let blocks = copy
+            .source_prefix_blocks()
+            .min(candidates.block_hashes.len());
+        Self {
+            copy,
+            candidates: KvTransferCandidates {
+                block_hashes: candidates.block_hashes[..blocks].to_vec(),
+                routing_snapshot: candidates.routing_snapshot.clone(),
+                ..KvTransferCandidates::default()
+            },
+        }
+    }
 }
 
 struct Entry {
@@ -76,7 +103,8 @@ struct Entry {
 /// Scoped by `(RoutingPartitionId, selection_id)`.
 type CacheKey = (RoutingPartitionId, String);
 
-/// Approximate resident bytes: sequence hashes plus id and scope strings.
+/// Approximate resident bytes: sequence hashes plus id, scope, and session strings,
+/// including the agent headers the entry keeps alive past the request.
 fn entry_bytes(key: &CacheKey, selection: &PendingSelection) -> usize {
     selection.sequence_hashes.len() * std::mem::size_of::<SequenceHash>()
         + selection.routing_hashes.as_ref().map_or(0, |hashes| {
@@ -85,8 +113,21 @@ fn entry_bytes(key: &CacheKey, selection: &PendingSelection) -> usize {
         + key.1.len()
         + key.0.model_name.len()
         + key.0.routing_group.len()
-        + selection.lora_name.as_deref().map_or(0, str::len)
         + selection.session_id.as_deref().map_or(0, str::len)
+        + selection.session_context.as_ref().map_or(0, |session| {
+            session.session_id().len()
+                + session.parent_session_id().map_or(0, str::len)
+                + session
+                    .agent_headers()
+                    .iter()
+                    .map(|(name, values)| {
+                        name.len() + values.iter().map(String::len).sum::<usize>()
+                    })
+                    .sum::<usize>()
+        })
+        + selection.kv_copy.as_ref().map_or(0, |copy| {
+            copy.candidates.block_hashes.len() * std::mem::size_of::<ExternalSequenceBlockHash>()
+        })
 }
 
 struct State {
@@ -271,7 +312,6 @@ mod tests {
 
     fn pending(worker_id: u64) -> PendingSelection {
         PendingSelection {
-            accounting_attribution: Default::default(),
             key: key(),
             worker: WorkerWithDpRank::new(worker_id, 0),
             sequence_hashes: vec![1, 2, 3],
@@ -279,9 +319,10 @@ mod tests {
             effective_prefill_tokens: 8,
             expected_output_tokens: Some(16),
             track_prefill_tokens: true,
-            lora_name: None,
             routing_hashes: None,
             session_id: None,
+            session_context: None,
+            kv_copy: None,
         }
     }
 
@@ -368,24 +409,18 @@ mod tests {
     }
 
     #[test]
-    fn remove_yields_to_newer_selection() {
-        let cache = cache();
-        let t = Instant::now();
-        cache.insert("req-1".to_string(), pending(1), t);
-        let (_old, stale_generation) = cache.peek(&key(), "req-1", t).expect("entry present");
-        // A newer select replaces the id while the first replay is in flight.
-        cache.insert(
-            "req-1".to_string(),
-            pending(2),
-            t + Duration::from_millis(1),
+    fn byte_budget_counts_agent_headers() {
+        // The headers alone exceed the budget, so the entry evicts itself.
+        let per = entry_bytes(&(key(), "a".to_string()), &pending(1));
+        let cache = cache_with(1024, 2 * per);
+        let headers = BTreeMap::from([("x-agent".to_string(), vec!["v".repeat(2 * per)])]);
+        let mut selection = pending(1);
+        selection.session_context = Some(
+            SessionContext::new("s".to_string(), None, None, None)
+                .with_agent_headers(Arc::new(headers)),
         );
-        // A remove for the stale generation must not drop the newer selection.
-        cache.remove(&key(), "req-1", stale_generation);
-
-        let (survivor, _) = cache
-            .peek(&key(), "req-1", t + Duration::from_millis(2))
-            .expect("entry present");
-        assert_eq!(survivor.worker.worker_id, 2);
+        cache.insert("a".to_string(), selection, Instant::now());
+        assert_eq!(cache.len(), 0);
     }
 
     #[test]

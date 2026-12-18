@@ -17,7 +17,7 @@ These tests assert that:
   3. Different images on the same prompt produce strictly less overlap
      than identical-image repeats.
 
-The fallback path (model unsupported by the image-processor registry or image-token
+The fallback path (model family without a Rust image counter, or image-token
 unresolvable) is unit-tested via `image_token::tests` and the
 graceful-degrade branches in `gather_mm_exact_routing_info`; reproducing
 it e2e would require a model whose loading is heavy and whose worker
@@ -40,6 +40,8 @@ import requests
 
 from tests.mm_router.utils import (
     COMMON_PROCESS_KWARGS,
+    MM_KV_CACHE_BYTES,
+    MM_PROFILED_VRAM_GIB,
     build_vllm_gpu_mem_args,
     make_png_bytes,
 )
@@ -62,12 +64,8 @@ pytestmark = [
     pytest.mark.multimodal,
     pytest.mark.gpu_1,
     pytest.mark.model(VLLM_MM_MODEL),
-    pytest.mark.requested_vllm_kv_cache_bytes(1_719_075_000),
-    # Measured solo peak, which is what profiled_vram_gib means. The KV cap
-    # above pins the footprint, so this matches test_vllm_mm_router_e2e.py --
-    # same model, same cap, same 7.6 GiB. The previous 18.7 exceeded the
-    # multi-process budget, which made every test in this file exclusive.
-    pytest.mark.profiled_vram_gib(7.6),
+    pytest.mark.requested_vllm_kv_cache_bytes(MM_KV_CACHE_BYTES),
+    pytest.mark.profiled_vram_gib(MM_PROFILED_VRAM_GIB),
 ]
 
 
@@ -77,7 +75,7 @@ def _make_process_env(
         "dynamo_scheduler=debug,"
         "dynamo_admission=debug,"
         "dynamo_worker_selection=debug,"
-        "dynamo_llm::kv_router=debug"
+        "dynamo_state_sync=debug,dynamo_router_host=debug,dynamo_discovery::shared_cache=debug,dynamo_backend_common::kv_publisher=debug,dynamo_kv_state_agent=debug"
     ),
     **extra,
 ) -> dict[str, str]:
