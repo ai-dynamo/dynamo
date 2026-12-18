@@ -9,6 +9,82 @@ use dynamo_backend_common::{MultimodalData, MultimodalItemRef};
 
 use super::*;
 
+/// Run with TRTLLM_E2E_ENDPOINT and TRTLLM_E2E_MODEL (a local metadata directory).
+#[tokio::test]
+#[ignore = "requires a live OpenEngine server advertising model metadata sources"]
+async fn e2e_real_model_source_discovery() {
+    use crate::TrtllmEngineOptions;
+    use dynamo_model_card::model_card::ModelDeploymentCard;
+
+    let endpoint = GrpcEndpoint::parse(
+        &std::env::var("TRTLLM_E2E_ENDPOINT").expect("set TRTLLM_E2E_ENDPOINT"),
+        "--grpc-endpoint",
+    )
+    .unwrap();
+    let explicit_path = std::env::var("TRTLLM_E2E_MODEL").expect("set TRTLLM_E2E_MODEL");
+    let (discovered, discovered_worker) =
+        TrtllmEngine::connect(TrtllmEngineOptions::new(endpoint.clone(), String::new()))
+            .await
+            .unwrap();
+    let (explicit, explicit_worker) =
+        TrtllmEngine::connect(TrtllmEngineOptions::new(endpoint, explicit_path))
+            .await
+            .unwrap();
+    let mut discovered_card =
+        ModelDeploymentCard::load_from_disk(&discovered_worker.model_name, None).unwrap();
+    let mut explicit_card =
+        ModelDeploymentCard::load_from_disk(&explicit_worker.model_name, None).unwrap();
+    let discovered_config = discovered.start(0).await.unwrap();
+    let explicit_config = explicit.start(1).await.unwrap();
+    assert_eq!(
+        discovered_config.served_model_name,
+        explicit_config.served_model_name
+    );
+    discovered_card.set_name(discovered_config.served_model_name.as_deref().unwrap());
+    explicit_card.set_name(explicit_config.served_model_name.as_deref().unwrap());
+    assert_eq!(discovered_card.mdcsum(), explicit_card.mdcsum());
+    let prompt = "Hello, my name is";
+    let discovered_encoding = discovered_card.tokenizer().unwrap().encode(prompt).unwrap();
+    let explicit_encoding = explicit_card.tokenizer().unwrap().encode(prompt).unwrap();
+    assert_eq!(
+        discovered_encoding.token_ids(),
+        explicit_encoding.token_ids()
+    );
+
+    let request = PreprocessedRequest::builder()
+        .model(discovered_config.served_model_name.unwrap())
+        .token_ids(discovered_encoding.token_ids().to_vec())
+        .stop_conditions(StopConditions {
+            max_tokens: Some(8),
+            ..Default::default()
+        })
+        .sampling_options(SamplingOptions {
+            temperature: Some(0.0),
+            ..Default::default()
+        })
+        .output_options(OutputOptions::default())
+        .build()
+        .unwrap();
+    let automatic = collect(&discovered, request.clone()).await;
+    let configured = collect(&explicit, request).await;
+    for outputs in [&automatic, &configured] {
+        assert!(outputs.iter().any(|output| output.finish_reason.is_some()));
+        assert!(outputs.iter().any(|output| !output.token_ids.is_empty()));
+    }
+    assert_eq!(
+        automatic
+            .iter()
+            .flat_map(|output| output.token_ids.iter())
+            .collect::<Vec<_>>(),
+        configured
+            .iter()
+            .flat_map(|output| output.token_ids.iter())
+            .collect::<Vec<_>>(),
+    );
+    discovered.cleanup().await.unwrap();
+    explicit.cleanup().await.unwrap();
+}
+
 /// Drives a real disaggregated prefill -> decode handoff against two live
 /// OpenEngine servers, each backed by a TensorRT-LLM engine with a KV cache
 /// transceiver. Ignored by default; run explicitly with both endpoints:

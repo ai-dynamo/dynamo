@@ -74,6 +74,10 @@ Request migration can retry a stream that closes early without an error. See the
 
 ## TensorRT-LLM
 
+The sidecar discovers model and tokenizer metadata when the engine advertises `GetModelInfo.extra.trtllm_model_source` version 1. Mount the reported model and tokenizer directories into `runtime` at the same paths, including any pinned Hugging Face snapshot directories. A separate tokenizer and the loaded tokenizer's default chat template are supported. Discovery never downloads weights and does not make engine-private files accessible.
+
+Use `--model-path` to override discovery or connect to an older engine that does not advertise these sources. Supply matching model, tokenizer and template artifacts; the served-model name can be an alias and is not a metadata path. The deployment examples retain the explicit argument for compatibility with older engine images. In-memory tokenizers without a reproducible metadata directory and tokenizers with multiple named chat templates require an explicit override. Changes to advertised sources between discovery and registration fail startup; after an engine replacement, restart the sidecar to discover its new metadata.
+
 The standard generation path requires one completion per request (`n=1`). It accepts images, video, and audio when the engine reports support for them. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend. The sidecar returns output logprobs (token log probabilities). It does not return prompt logprobs.
 
 Compatible encoder-handoff builds support experimental image E+PD and E+P+D at TP/PP/CP=1.

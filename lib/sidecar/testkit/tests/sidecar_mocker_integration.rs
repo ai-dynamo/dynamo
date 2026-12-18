@@ -2059,3 +2059,123 @@ async fn lpx_visible_stop_tokens_preserve_tool_delimiters() {
     })
     .await;
 }
+
+/// Discovery must select the effective artifacts before the Worker gets its
+/// config, independently of a public alias and without copying engine weights.
+#[tokio::test]
+async fn trtllm_model_source_discovery_precedes_worker_registration() {
+    use dynamo_backend_common::transport::json_to_struct_v14;
+    use dynamo_trtllm::TrtllmEngine;
+    use dynamo_trtllm::proto as pb;
+    use prost_types_v14 as prost_types;
+    let model = tempfile::tempdir().unwrap();
+    let tokenizer = tempfile::tempdir().unwrap();
+    std::fs::write(model.path().join("config.json"), "model-config").unwrap();
+    std::fs::write(
+        model.path().join("generation_config.json"),
+        "model-generation",
+    )
+    .unwrap();
+    std::fs::write(model.path().join("model.safetensors"), "weights").unwrap();
+    std::fs::write(tokenizer.path().join("config.json"), "wrong-config").unwrap();
+    std::fs::write(
+        tokenizer.path().join("tokenizer.json"),
+        "effective-tokenizer",
+    )
+    .unwrap();
+    let reported = prost_types::Value {
+        kind: Some(prost_types::value::Kind::StructValue(
+            json_to_struct_v14(
+                json!({
+                    "version": 1,
+                    "model_path": model.path(),
+                    "tokenizer_path": tokenizer.path(),
+                    "chat_template": "effective-template",
+                }),
+                "model source",
+            )
+            .unwrap(),
+        )),
+    };
+    let control = Controller::default();
+    let fixture = support::trtllm::Fixture::start(
+        control.clone(),
+        FixtureConfig {
+            model: "served-model".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut info = pb::ModelInfo {
+        model_id: "public-model-alias".into(),
+        served_model_name: "served-model".into(),
+        max_context_length: Some(4096),
+        supports_multimodal: Some(false),
+        extra: Some(prost_types::Struct {
+            fields: [("trtllm_model_source".into(), reported.clone())].into(),
+        }),
+        ..Default::default()
+    };
+    *fixture.discovery.model_info.lock().unwrap() = Some(info.clone());
+    let options = || {
+        let mut options = fixture.engine_options(None, &[]);
+        options.model_path.clear();
+        options
+    };
+    let (engine, worker) = TrtllmEngine::connect(options()).await.unwrap();
+    let metadata = std::path::Path::new(&worker.model_name);
+    assert_eq!(
+        std::fs::read_to_string(metadata.join("config.json")).unwrap(),
+        "model-config"
+    );
+    assert_eq!(
+        std::fs::read_to_string(metadata.join("generation_config.json")).unwrap(),
+        "model-generation"
+    );
+    assert_eq!(
+        std::fs::read_to_string(metadata.join("tokenizer.json")).unwrap(),
+        "effective-tokenizer"
+    );
+    assert_eq!(
+        std::fs::read_to_string(metadata.join("chat_template.jinja")).unwrap(),
+        "effective-template"
+    );
+    assert!(!metadata.join("model.safetensors").exists());
+    let config = engine.start(0).await.unwrap();
+    assert_eq!(config.served_model_name.as_deref(), Some("served-model"));
+    healthy(&fixture, &engine, &control).await;
+
+    let (stale, _) = TrtllmEngine::connect(options()).await.unwrap();
+    info.extra = None;
+    *fixture.discovery.model_info.lock().unwrap() = Some(info.clone());
+    let error = stale.start(1).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("changed between discovery and registration"),
+        "{error}"
+    );
+    // Do not retain a stale worker after an engine replacement.
+    assert!(TrtllmEngine::connect(options()).await.is_err());
+
+    // Old engines remain usable with an explicit source; an alias is not
+    // silently guessed to be a downloadable Hugging Face model.
+    let mut explicit = options();
+    explicit.model_path = "org/explicit-model".into();
+    let (_, config) = TrtllmEngine::connect(explicit).await.unwrap();
+    assert_eq!(config.model_name, "org/explicit-model");
+
+    // Restore the advertisement but remove access to the engine's files.
+    info.extra = Some(prost_types::Struct {
+        fields: [("trtllm_model_source".into(), reported)].into(),
+    });
+    *fixture.discovery.model_info.lock().unwrap() = Some(info);
+    std::fs::remove_dir_all(tokenizer.path()).unwrap();
+    let error = TrtllmEngine::connect(options())
+        .await
+        .err()
+        .expect("missing mount must fail");
+    assert!(error.to_string().contains("tokenizer_path"), "{error}");
+    assert!(error.to_string().contains("runtime"), "{error}");
+    engine.cleanup().await.unwrap();
+}
