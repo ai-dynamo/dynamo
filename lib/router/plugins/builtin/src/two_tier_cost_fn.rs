@@ -214,6 +214,9 @@ fn provider(
                 parameters: parameters.resolve(context.selection_config()),
             }),
         )
+        // The picker never reads the soft affinity target, so let the host restrict
+        // selection to it while it is eligible, as the built-in selector does.
+        .with_exclusive_affinity(true)
     }))
 }
 
