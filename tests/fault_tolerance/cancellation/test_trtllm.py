@@ -290,10 +290,14 @@ def test_request_cancellation_trtllm_decode_cancel(
                     match_type="contains",
                 )
 
-                # Verify same request ID reached decode worker (after prefill completes)
+                # Verify same request ID reached decode worker. Decode admission
+                # follows prefill completion, and prefill alone can exceed
+                # poll_for_pattern's 500 ms default on a loaded GPU.
                 _, decode_log_offset = poll_for_pattern(
                     process=decode_worker,
                     pattern=f"Decode Request ID: {request_id}",
+                    max_wait_ms=30_000,
+                    cancellable_request=cancellable_req,
                 )
 
                 # Read 5 streaming responses (decode phase)
