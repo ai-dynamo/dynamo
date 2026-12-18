@@ -125,8 +125,8 @@ _INLINE_DATA_URL_CHARS: Final = 64 * 1024
 
 # Its own small pool, so that a burst of inline media cannot fill asyncio's
 # default executor, which the Pillow decodes and other to_thread callers share.
-# Two threads suffice for images: hashing and decoding one takes a small
-# fraction of the time of the Pillow decode that follows.
+# Two threads suffice for images and videos: hashing and decoding one takes a
+# small fraction of the time of the Pillow or codec decode that follows.
 _DATA_URL_EXECUTOR: Final = ThreadPoolExecutor(
     max_workers=2, thread_name_prefix="mm-data-url"
 )
@@ -166,7 +166,7 @@ async def read_local_media_bytes(url: str, policy: UrlValidationPolicy) -> bytes
     """
     scheme = urlparse(url).scheme
     if scheme == "data":
-        return decode_data_uri(url)
+        return await off_loop_if_large(decode_data_uri, url)
     if scheme != "file":
         raise UrlValidationError(f"Unsupported local media scheme: {scheme!r}")
 

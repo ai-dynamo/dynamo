@@ -1,16 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import base64
 import logging
 import sys
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
 
 from dynamo.common.http import HttpConfigurationError, HttpStatusError
 from dynamo.common.http.url_validator import UrlValidationError, UrlValidationPolicy
-from dynamo.common.multimodal import codec_errors
+from dynamo.common.multimodal import codec_errors, media_source
 from dynamo.common.multimodal import video_loader as video_loader_module
 from dynamo.common.multimodal.codec_errors import MissingMediaDecoderError
 from dynamo.common.multimodal.video_loader import VideoLoader
@@ -81,6 +82,39 @@ async def test_load_video_preserves_client_error(client_error):
         await loader.load_video("https://example.com/x.mp4")
 
     assert exc_info.value is client_error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("can't start new thread"),
+        OSError("Resource temporarily unavailable"),
+        MemoryError("Out of memory"),
+    ],
+    ids=["thread-start", "os-resource", "memory"],
+)
+async def test_video_data_uri_executor_failure_is_a_server_error(
+    error, monkeypatch, caplog
+):
+    loader = VideoLoader(url_policy=UrlValidationPolicy())
+    monkeypatch.setattr(loader, "_create_vllm_video_io", lambda kwargs: object())
+    uri = "data:video/mp4;base64," + base64.b64encode(b"x" * (64 * 1024)).decode()
+    submit = MagicMock(side_effect=error)
+    monkeypatch.setattr(media_source._DATA_URL_EXECUTOR, "submit", submit)
+
+    with pytest.raises(HttpStatusError) as excinfo:
+        await loader.load_video_batch([{"Url": uri}])
+
+    submit.assert_called_once()
+    assert excinfo.value.status == 500
+    assert excinfo.value.__cause__ is error
+    assert str(error) in str(excinfo.value)
+    assert uri not in str(excinfo.value)
+    assert "Server error loading video" in caplog.text
+    assert "URL rejected loading video" not in caplog.text
+    assert str(error) in caplog.text
+    assert uri not in caplog.text
 
 
 @pytest.mark.asyncio

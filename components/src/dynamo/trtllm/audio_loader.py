@@ -20,7 +20,11 @@ from dynamo.common.http.url_validator import (
     validate_media_url,
 )
 from dynamo.common.multimodal.codec_errors import SOUNDFILE_HOST_ERROR_CODES
-from dynamo.common.multimodal.media_source import decode_data_uri, describe_media_source
+from dynamo.common.multimodal.media_source import (
+    decode_data_uri,
+    describe_media_source,
+    off_loop_if_large,
+)
 
 
 class AudioLoader:
@@ -60,7 +64,9 @@ class AudioLoader:
             normalized_url = await validate_media_url(url, self._url_policy)
             scheme = urlparse(normalized_url).scheme
             if scheme == "data":
-                content = decode_data_uri(normalized_url, max_bytes=self._max_bytes)
+                content = await off_loop_if_large(
+                    decode_data_uri, normalized_url, max_bytes=self._max_bytes
+                )
             elif scheme in ("http", "https"):
                 content = await fetch_bytes(
                     normalized_url,

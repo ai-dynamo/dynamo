@@ -262,3 +262,30 @@ async def test_off_loop_if_large_leaves_the_loop_only_for_a_long_url() -> None:
     assert await off_loop_if_large(thread_name, "x" * limit, suffix="!") == caller + "!"
     on_thread = await off_loop_if_large(thread_name, "x" * (limit + 1), suffix="!")
     assert on_thread.startswith("mm-data-url") and on_thread.endswith("!")
+
+
+async def test_reads_a_long_data_uri_off_the_event_loop(monkeypatch) -> None:
+    """A long inline video decoded on the event loop stalls every other
+    request on it, so the reader decodes it on a data-URL thread. A short one
+    stays inline."""
+    seen: list[str] = []
+    real_decode = media_source_module.decode_data_uri
+
+    def _recording_decode(url: str, max_bytes: int | None = None) -> bytes:
+        seen.append(threading.current_thread().name)
+        return real_decode(url, max_bytes=max_bytes)
+
+    monkeypatch.setattr(media_source_module, "decode_data_uri", _recording_decode)
+    limit = media_source_module._INLINE_DATA_URL_CHARS
+    raw = random.Random(0).randbytes(64 * 1024)
+    small = "data:video/mp4;base64," + base64.b64encode(PAYLOAD).decode()
+    large = "data:video/mp4;base64," + base64.b64encode(raw).decode()
+    assert len(small) <= limit < len(large)
+    policy = UrlValidationPolicy()
+
+    assert await read_local_media_bytes(small, policy) == PAYLOAD
+    assert await read_local_media_bytes(large, policy) == raw
+    assert seen[0] == threading.current_thread().name
+    assert seen[1].startswith("mm-data-url")
+    with pytest.raises(UrlValidationError, match="Malformed base64"):
+        await read_local_media_bytes(large + "!", policy)
