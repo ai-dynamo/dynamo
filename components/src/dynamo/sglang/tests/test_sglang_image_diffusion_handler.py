@@ -12,7 +12,7 @@ import pytest
 from PIL import Image
 
 from dynamo.common.constants import IMAGE_FETCH_ERROR_MESSAGES
-from dynamo.common.http.base import HttpStatusError
+from dynamo.common.http.base import HttpStatusError, HttpTimeoutError
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.sglang.request_handlers.image_diffusion.image_diffusion_handler import (
     ImageDiffusionWorkerHandler,
@@ -619,11 +619,11 @@ class TestImageDiffusionWorkerHandler:
         handler.generator.generate.assert_not_called()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("status", [403, 404, 415])
-    async def test_generate_i2i_maps_a_4xx_fetch_to_invalid_argument(
+    @pytest.mark.parametrize("status", [403, 404, 415, 429, 500, 503])
+    async def test_generate_i2i_maps_a_fetch_status_to_invalid_argument(
         self, handler, mock_context, monkeypatch, status
     ):
-        """A 4xx from the origin the client chose is the client's problem.
+        """Any status from the origin the client chose is the client's problem.
 
         Everything that is not an InvalidArgument becomes a sanitized 500, so
         without this the caller is told nothing about their own dead URL. The
@@ -656,6 +656,33 @@ class TestImageDiffusionWorkerHandler:
             IMAGE_FETCH_ERROR_MESSAGES.get(status)
             or f"input_reference could not be fetched (HTTP {status})"
         )
+        handler.generator.generate.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_generate_i2i_maps_a_fetch_timeout_to_invalid_argument(
+        self, handler, mock_context, monkeypatch
+    ):
+        """A slow origin is the client's URL problem too, not a 500."""
+        handler.generator.generate = Mock()
+        monkeypatch.setenv("DYN_MM_ALLOW_INTERNAL", "1")
+
+        async def fake_fetch(u, timeout, *, policy=None, max_bytes=None):
+            raise HttpTimeoutError(f"Timed out: {u}")
+
+        monkeypatch.setattr("dynamo.common.http.fetch_bytes", fake_fetch)
+        request = {
+            "prompt": "x",
+            "model": "test-model",
+            "size": "256x256",
+            "response_format": "b64_json",
+            "input_reference": "http://127.0.0.1/slow.png",
+        }
+
+        with pytest.raises(InvalidArgument) as excinfo:
+            async for _ in handler.generate(request, mock_context):
+                pass
+
+        assert str(excinfo.value) == "input_reference could not be fetched"
         handler.generator.generate.assert_not_called()
 
     @pytest.mark.asyncio
