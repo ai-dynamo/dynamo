@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
-import os
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -395,12 +394,11 @@ class MultimodalTransferError(RuntimeError):
 def _model_video_backend(model_config: Any) -> Optional[str]:
     """The video sampler ``vllm serve`` registers for this model, if any.
 
-    ``None`` keeps vLLM's default loader: no model config, no registered
-    sampler, a failed lookup, or an operator-pinned VLLM_VIDEO_LOADER_BACKEND.
+    Like ``vllm serve``, it wins over VLLM_VIDEO_LOADER_BACKEND. ``None``
+    keeps vLLM's default loader: no model config, no registered sampler, or a
+    failed lookup.
     """
-    if not isinstance(model_config, ModelConfig) or os.environ.get(
-        "VLLM_VIDEO_LOADER_BACKEND"
-    ):
+    if not isinstance(model_config, ModelConfig):
         return None
     try:
         from vllm.multimodal.video import get_video_loader_backend_for_processor

@@ -337,6 +337,8 @@ async def test_decode_video_bytes_falls_back_on_nvdec_failure(monkeypatch):
     assert media_io.calls == [b"hevc-bytes"]
 
 
+@pytest.mark.vllm
+@pytest.mark.multimodal
 @pytest.mark.parametrize(
     "env_num_frames,video_backend,expected_loader,expected_num_frames",
     [
@@ -347,6 +349,9 @@ async def test_decode_video_bytes_falls_back_on_nvdec_failure(monkeypatch):
         (None, None, "VideoBackend", 32),
         # An operator frame count keeps the uniform sampler, which honors it.
         ("4", "qwen3_vl", "VideoBackend", 4),
+        # An invalid count is ignored, not taken as an operator setting.
+        ("0", "qwen3_vl", "Qwen3VLVideoBackend", 32),
+        ("abc", "qwen3_vl", "Qwen3VLVideoBackend", 32),
     ],
 )
 def test_vllm_video_io_uses_model_sampler(
@@ -364,6 +369,8 @@ def test_vllm_video_io_uses_model_sampler(
     assert media_io.num_frames == expected_num_frames
 
 
+@pytest.mark.vllm
+@pytest.mark.multimodal
 @pytest.mark.asyncio
 async def test_data_url_decodes_with_model_sampler(monkeypatch):
     monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
@@ -381,33 +388,54 @@ async def test_data_url_decodes_with_model_sampler(monkeypatch):
     assert seen["loader"] == "Qwen3VLVideoBackend"
 
 
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.parametrize(
+    "video_backend,total,source_fps,model_sampled,expected_frames",
+    [
+        # A 20 s, 30 fps clip: Qwen3-VL samples at 2 fps, 40 frames, not 32.
+        ("qwen3_vl", 600, 30.0, True, 40),
+        # GLM-GA picks 3 frames of this clip; its load_bytes repeats the last.
+        ("glmga", 38, 24.0, True, 4),
+        # EmbeddingGemma2 reworks frames in load_bytes: NVDEC stays uniform.
+        ("embedding_gemma2", 600, 30.0, False, 32),
+    ],
+)
 @pytest.mark.asyncio
-async def test_nvdec_picks_the_model_sampler_indices(monkeypatch):
-    """H.264/H.265 on NVDEC get the frames the model sampler would pick."""
-    from vllm.multimodal.video import Qwen3VLVideoBackend
+async def test_nvdec_follows_the_model_sampler(
+    monkeypatch, video_backend, total, source_fps, model_sampled, expected_frames
+):
+    """H.264/H.265 on NVDEC get the frames the model sampler would feed."""
     from vllm.multimodal.video_decoders import VideoSourceMetadata, VideoTargetMetadata
 
     monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
-    loader = VideoLoader(video_backend="qwen3_vl")
+    loader = VideoLoader(video_backend=video_backend)
+    media_io = loader._create_vllm_video_io()
     monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda b: "h264")
     monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: True)
     selected = {}
 
-    def _decode(content, num_frames, fps, select_indices):
-        # A 20 s clip at 30 fps: 600 source frames.
-        selected["indices"] = select_indices(600, 30.0)
-        return np.zeros((1, 2, 2, 3), dtype=np.uint8), {}
+    def _decode(content, num_frames, fps, select_indices=None):
+        if select_indices is None:
+            indices = list(range(num_frames))
+        else:
+            indices = selected["indices"] = select_indices(total, source_fps)
+        return np.zeros((len(indices), 2, 2, 3), dtype=np.uint8), {}
 
     monkeypatch.setattr(video_loader_module, "decode_video_nvdec", _decode)
 
-    await loader._decode_video_bytes(b"h264-bytes", loader._create_vllm_video_io())
+    frames, _ = await loader._decode_video_bytes(b"h264-bytes", media_io)
 
-    # Qwen3-VL samples at 2 fps: 40 frames, not a uniform 32.
-    expected = Qwen3VLVideoBackend.compute_frames_index_to_sample(
-        VideoSourceMetadata(600, 30.0, 20.0), VideoTargetMetadata(32, 2, 300)
-    )
-    assert len(expected) == 40
-    assert selected["indices"] == expected
+    if model_sampled:
+        # Both samplers default to 2 fps.
+        expected = type(media_io.video_loader).compute_frames_index_to_sample(
+            VideoSourceMetadata(total, source_fps, total / source_fps),
+            VideoTargetMetadata(32, 2, 300),
+        )
+        assert selected["indices"] == expected
+    else:
+        assert "indices" not in selected
+    assert frames.shape[0] == expected_frames
 
 
 class _RecordingMediaIO:

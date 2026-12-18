@@ -48,7 +48,6 @@ from dynamo.common.multimodal.nvdec_decoder import (
 from dynamo.common.utils.media_decoder import (
     DEFAULT_FRONTEND_VIDEO_NUM_FRAMES,
     DYN_MM_VIDEO_NUM_FRAMES,
-    _video_num_frames,
 )
 from dynamo.common.utils.runtime import run_async
 
@@ -145,13 +144,63 @@ def _require_vllm_video_media() -> tuple[Any, Any, Any]:
 
 
 def _configured_num_frames() -> int | None:
-    """``DYN_MM_VIDEO_NUM_FRAMES`` when the operator set it, else ``None``."""
-    if not os.getenv(DYN_MM_VIDEO_NUM_FRAMES, "").strip():
+    """A positive ``DYN_MM_VIDEO_NUM_FRAMES``, else ``None``."""
+    raw = os.getenv(DYN_MM_VIDEO_NUM_FRAMES, "").strip()
+    if not raw:
         return None
-    return _video_num_frames()
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        logger.warning(
+            "Ignoring %s=%r: not a positive integer; sampling video frames as "
+            "if it were unset",
+            DYN_MM_VIDEO_NUM_FRAMES,
+            raw,
+        )
+        return None
+    return value
+
+
+# vLLM samplers whose ``load_bytes`` returns the frames that their
+# ``compute_frames_index_to_sample`` picks, each read once and in order as
+# vLLM's OpenCV reader reads them, so NVDEC can decode those same indices. The
+# value is True when ``load_bytes`` then repeats the last frame to make an odd
+# count even. The other samplers change frames or metadata in ``load_bytes``
+# (``embedding_gemma2``, ``molmo2``, ``nemotron_vl``, ``openpangu``,
+# ``clef_omni``, ``minimax_m3_vl``), so NVDEC keeps its uniform choice for
+# them. Checked against vLLM 0.34.0.
+_NVDEC_MODEL_SAMPLERS: Final[dict[str, bool]] = {
+    "qwen3_vl": False,
+    "qwen2_vl": False,
+    "opencv_dynamic": False,
+    "glm46v": False,
+    "glm5next": False,
+    "llava_onevision2": False,
+    "muse_spark": False,
+    "glmga": True,
+}
+
+
+def _nvdec_model_sampler(media_io: Any) -> str | None:
+    """The registry name of ``media_io``'s sampler if NVDEC can follow it."""
+    loader = getattr(media_io, "video_loader", None)
+    if loader is None:
+        return None
+    from vllm.multimodal.video import VIDEO_LOADER_REGISTRY
+
+    for name, cls in VIDEO_LOADER_REGISTRY.name2class.items():
+        if type(loader) is cls:
+            return name if name in _NVDEC_MODEL_SAMPLERS else None
+    return None
 
 
 class VideoLoader:
+    # Read by the TensorRT-LLM and SGLang workers; the vLLM path reads
+    # DYN_MM_VIDEO_NUM_FRAMES per instance.
+    NUM_FRAMES_DEFAULT = int(os.environ.get("DYN_MM_VIDEO_NUM_FRAMES", "32"))
+
     def __init__(
         self,
         http_timeout: float = 60.0,
@@ -172,6 +221,15 @@ class VideoLoader:
             num_frames if num_frames is not None else _configured_num_frames()
         )
         self._video_backend = video_backend if self._num_frames is None else None
+        if (
+            self._video_backend is not None
+            and self._video_backend not in _NVDEC_MODEL_SAMPLERS
+        ):
+            logger.warning(
+                "NVDEC samples H.264 and H.265 clips uniformly for the %s video "
+                "sampler; set DYN_DISABLE_NVDEC=1 to use the sampler for them too",
+                self._video_backend,
+            )
         self._enable_frontend_decoding = enable_frontend_decoding
         self._url_policy = url_policy or UrlValidationPolicy.from_env()
         self._nixl_connector = None
@@ -251,9 +309,9 @@ class VideoLoader:
         codec, or a known container, stays a missing-decoder error.
 
         The NVDEC path honors the two ``media_io_kwargs`` that decide *which*
-        frames come back -- ``num_frames`` and ``fps``. Without a model
-        sampler it samples uniformly just as vLLM does; with one, the sampler
-        picks the indices NVDEC decodes. Decoder keys (``backend``,
+        frames come back -- ``num_frames`` and ``fps``. It samples uniformly
+        just as vLLM does, unless ``_NVDEC_MODEL_SAMPLERS`` lists the model
+        sampler; then that sampler picks the indices NVDEC decodes. Decoder keys (``backend``,
         ``seek_mode``, ...) name decoders NVDEC is not and are ignored for
         H.264/H.265. Only vLLM's video backend owns the full
         ``media_io_kwargs`` contract, so it is reached for royalty-free codecs,
@@ -261,12 +319,17 @@ class VideoLoader:
         """
         codec = probe_video_codec(content)
         if should_use_nvdec(codec):
+            sampler = _nvdec_model_sampler(media_io)
             try:
-                return await asyncio.to_thread(
+                frames, metadata = await asyncio.to_thread(
                     decode_video_nvdec,
                     content,
-                    **self._extract_nvdec_args(media_io),
+                    **self._extract_nvdec_args(media_io, sampler),
                 )
+                if sampler is not None and _NVDEC_MODEL_SAMPLERS[sampler]:
+                    if frames.shape[0] & 1:
+                        frames = np.concatenate([frames, frames[-1:]], axis=0)
+                return frames, metadata
             except Exception as exc:  # noqa: BLE001 - fall back to software decode
                 logger.warning(
                     "NVDEC decode failed for a %s clip (%s); using software decode",
@@ -302,7 +365,9 @@ class VideoLoader:
                 cause=str(exc),
             ) from exc
 
-    def _extract_nvdec_args(self, media_io: Any) -> dict[str, Any]:
+    def _extract_nvdec_args(
+        self, media_io: Any, sampler: str | None = None
+    ) -> dict[str, Any]:
         fallback = self._num_frames or DEFAULT_FRONTEND_VIDEO_NUM_FRAMES
         num_frames = getattr(media_io, "num_frames", fallback)
         if not isinstance(num_frames, int) or num_frames < 1:
@@ -319,7 +384,7 @@ class VideoLoader:
             "num_frames": num_frames,
             "fps": fps,
         }
-        if self._video_backend is not None:
+        if sampler is not None:
             args["select_indices"] = self._model_frame_selector(media_io)
         return args
 

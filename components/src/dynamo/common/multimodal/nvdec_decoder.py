@@ -265,7 +265,8 @@ def decode_video_nvdec(
 
     ``select_indices(total_frames, source_fps)``, when given, replaces that
     uniform choice with a model's own sampler; ``num_frames`` and ``fps`` are
-    then unused.
+    then unused. Each chosen frame is read once, in order, as vLLM's OpenCV
+    reader reads it.
     """
     import PyNvVideoCodec as nvc
 
@@ -290,7 +291,9 @@ def decode_video_nvdec(
             raise RuntimeError("NVDEC decode produced no frames")
         source_fps = _source_fps(decoder)
         if select_indices is not None:
-            indices = np.asarray(select_indices(total, source_fps), dtype=int)
+            indices = np.unique(
+                np.asarray(select_indices(total, source_fps), dtype=int)
+            )
             if indices.size == 0 or indices.min() < 0 or indices.max() >= total:
                 raise RuntimeError(
                     f"video sampler chose frames outside 0..{total - 1}: "

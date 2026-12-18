@@ -714,7 +714,7 @@ async def test_worker_video_media_io_kwargs_control_nvdec_decode(
 
 
 @pytest.mark.parametrize(
-    "pinned_backend,expected", [(None, "qwen3_vl"), ("opencv", None)]
+    "pinned_backend,expected", [(None, "qwen3_vl"), ("opencv", "qwen3_vl")]
 )
 def test_video_loader_gets_the_model_video_sampler(
     monkeypatch, pinned_backend, expected
@@ -722,7 +722,7 @@ def test_video_loader_gets_the_model_video_sampler(
     """Qwen3-VL resolves to vLLM's registered ``qwen3_vl`` sampler.
 
     The HF config lookup is stubbed; the processor-to-sampler registry is
-    vLLM's own. An operator-pinned VLLM_VIDEO_LOADER_BACKEND is left alone.
+    vLLM's own. As in ``vllm serve``, it wins over VLLM_VIDEO_LOADER_BACKEND.
     """
     import vllm.transformers_utils.processor as vllm_processor
 
