@@ -383,7 +383,7 @@ class ManagedDGDR:
         return await retry_vcluster_api_async(
             operation,
             partial(request, *args, **kwargs),
-            (aiohttp.ClientConnectionError,),
+            (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError),
             logger,
         )
 
@@ -794,7 +794,11 @@ class ManagedDGDR:
                     dgd_name,
                 )
                 logger.error("DGD failure diagnostics:\n%s", json.dumps(dgd, indent=2))
-            except (exceptions.ApiException, aiohttp.ClientConnectionError) as error:
+            except (
+                exceptions.ApiException,
+                aiohttp.ClientConnectionError,
+                aiohttp.ClientPayloadError,
+            ) as error:
                 logger.warning(
                     "Could not read DGD %s/%s: %s",
                     self.config.namespace,
@@ -814,7 +818,11 @@ class ManagedDGDR:
                 self.config.namespace,
             )
             logger.error("Profiling Job failure diagnostics:\n%s", job.to_str())
-        except (exceptions.ApiException, aiohttp.ClientConnectionError) as error:
+        except (
+            exceptions.ApiException,
+            aiohttp.ClientConnectionError,
+            aiohttp.ClientPayloadError,
+        ) as error:
             logger.warning(
                 "Could not read profiling Job %s/%s: %s",
                 self.config.namespace,
@@ -833,7 +841,11 @@ class ManagedDGDR:
                 self.config.namespace,
                 label_selector=label_selector,
             )
-        except (exceptions.ApiException, aiohttp.ClientConnectionError) as error:
+        except (
+            exceptions.ApiException,
+            aiohttp.ClientConnectionError,
+            aiohttp.ClientPayloadError,
+        ) as error:
             logger.warning(
                 "Could not list pods in %s matching %s: %s",
                 self.config.namespace,
@@ -867,6 +879,7 @@ class ManagedDGDR:
                 except (
                     exceptions.ApiException,
                     aiohttp.ClientConnectionError,
+                    aiohttp.ClientPayloadError,
                 ) as error:
                     logger.warning(
                         "Could not read logs for %s/%s: %s",
