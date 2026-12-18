@@ -33,6 +33,9 @@ MAX_CAPACITY_SEARCH_CANDIDATES = 128
 MAX_KV_HIT_RATE_DISCOUNT = 0.95
 _U32_MAX = (1 << 32) - 1
 _DURATION_EXCLUSIVE_MAX_SECONDS = float(1 << 64)
+# AISimulate clamps a fit that extrapolates to zero or below to 1e-6 ms. No real
+# forward pass is this fast, so a smaller estimate means the fit crosses zero.
+_MIN_RELIABLE_FORWARD_PASS_SECONDS = 1e-6
 
 WorkerType = Literal["prefill", "decode", "aggregated"]
 
@@ -556,8 +559,8 @@ class AISCoreEnginePerfModel:
             )
             if ttft_s is None:
                 return None
-            if ttft_s == 0:
-                continue
+            if ttft_s < _MIN_RELIABLE_FORWARD_PASS_SECONDS:
+                return None
             capacity = EngineCapacity(
                 rps=self._attention_dp_size * batch_size / ttft_s,
                 ttft_s=ttft_s,
@@ -587,9 +590,9 @@ class AISCoreEnginePerfModel:
             forward_s = self._decode_time_for_batch(batch_size, context_length)
             if forward_s is None:
                 return None
+            if forward_s < _MIN_RELIABLE_FORWARD_PASS_SECONDS:
+                return None
             itl_s = forward_s / accept_length
-            if itl_s == 0:
-                continue
             capacity = EngineCapacity(
                 rps=self._attention_dp_size * batch_size / (request.osl * itl_s),
                 itl_s=itl_s,
@@ -642,9 +645,9 @@ class AISCoreEnginePerfModel:
             forward_s = self._mixed_time(prefill_per_iteration, batch_size, decode_kv)
             if forward_s is None:
                 return None
+            if forward_s < _MIN_RELIABLE_FORWARD_PASS_SECONDS:
+                return None
             itl_s = forward_s / accept_length
-            if itl_s == 0:
-                continue
 
             ttft_s = self._aggregated_ttft(
                 min(_U32_MAX, prefill_per_iteration + prefill_isl),
@@ -676,12 +679,16 @@ class AISCoreEnginePerfModel:
         return best
 
     def _prefill_time_for_tokens(self, tokens: int) -> Optional[float]:
-        return self._prefill_chunk_time(
-            tokens,
-            lambda chunk: self._estimate_forward_pass_seconds(
+        # Check each chunk: many clamped chunks can sum above the bound.
+        def estimate_chunk(chunk: int) -> Optional[float]:
+            duration_s = self._estimate_forward_pass_seconds(
                 _synthetic_prefill_by_rank(chunk, self._attention_dp_size)
-            ),
-        )
+            )
+            if duration_s is None or duration_s < _MIN_RELIABLE_FORWARD_PASS_SECONDS:
+                return None
+            return duration_s
+
+        return self._prefill_chunk_time(tokens, estimate_chunk)
 
     def _decode_time_for_batch(
         self, batch_size: int, context_length: int
