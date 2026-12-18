@@ -7,7 +7,13 @@
 //! vLLM never deletes a round's check-in keys, so a reused request id could
 //! see stale check-ins. Ids are therefore `<world>-e<epoch>-r<seq>-<8 hex>`:
 //! the epoch grows every time the controller starts, the sequence number
-//! every round, and the random suffix guards against a lost state directory.
+//! with every order, and the random suffix guards against a lost state
+//! directory.
+//!
+//! A pause (vllm#65200) is no round and is never recorded. Its id,
+//! `<world>-e<epoch>-p<seq>-<8 hex>`, takes the next number of the same
+//! sequence. So within an epoch each order, pause or round, is numbered
+//! above every order sent before it, and no id is sent twice.
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
@@ -32,6 +38,8 @@ use crate::protocol::Instruction;
 pub struct RoundRecord {
     pub world: String,
     pub epoch: u64,
+    /// This round's number in its epoch. Pause batches take numbers from the
+    /// same sequence, so this is not a count of rounds.
     pub seq: u64,
     pub request_id: String,
     pub instruction: Instruction,
@@ -61,9 +69,15 @@ pub struct RoundRecord {
     pub recovered: bool,
 }
 
-/// A request id that no other round of any controller epoch uses.
+/// The request id of the round numbered `seq` in a controller epoch.
 pub fn request_id(world: &str, epoch: u64, seq: u64) -> String {
     format!("{world}-e{epoch}-r{seq}-{:08x}", rand::random::<u32>())
+}
+
+/// The request id of the batch of pauses numbered `seq` in a controller
+/// epoch. Pauses and rounds share one sequence.
+pub fn pause_id(world: &str, epoch: u64, seq: u64) -> String {
+    format!("{world}-e{epoch}-p{seq}-{:08x}", rand::random::<u32>())
 }
 
 /// RFC 3339 UTC timestamp with millisecond precision.
@@ -302,6 +316,17 @@ mod tests {
         let suffix = id.strip_prefix("world-a-e3-r12-").expect(&id);
         assert_eq!(suffix.len(), 8);
         assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn pause_ids_are_unlike_round_ids() {
+        let id = pause_id("world-a", 3, 7);
+        let suffix = id.strip_prefix("world-a-e3-p7-").expect(&id);
+        assert_eq!(suffix.len(), 8);
+        assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()));
+        // Within an epoch a pause and a round never share a number; the
+        // letter still tells them apart, in logs and if an epoch is reused.
+        assert!(request_id("world-a", 3, 7).starts_with("world-a-e3-r7-"));
     }
 
     #[test]

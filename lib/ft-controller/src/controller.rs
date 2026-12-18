@@ -32,8 +32,8 @@ use crate::decision::{
 };
 use crate::engine::{ApplyError, EngineFt};
 use crate::escalate::Escalator;
-use crate::protocol::{ApplyRequest, Instruction, round_params};
-use crate::round::{RoundRecord, RoundStore, request_id, timestamp};
+use crate::protocol::{ApplyRequest, EngineStatus, Instruction, pause_order, round_params};
+use crate::round::{RoundRecord, RoundStore, pause_id, request_id, timestamp};
 
 /// Exit code of the binary after an escalation.
 pub const ESCALATED_EXIT_CODE: u8 = 3;
@@ -65,12 +65,12 @@ pub struct Settings {
     pub retry_abort: bool,
     /// Port of the first store rebuild; each rebuild takes the next one.
     pub store_port_base: u16,
-    /// Log decisions only: send no wake or order, run no escalation command
-    /// and write no state.
+    /// Log decisions only: send no wake, pause or order, run no escalation
+    /// command and write no state.
     pub dry_run: bool,
     /// How often a standing problem is logged again: ranks that have not
     /// answered while forming, and ranks that are dead or unreachable while
-    /// no survivor reports a fault.
+    /// no survivor's fault has started the recovery deadline.
     pub remind_every: Duration,
 }
 
@@ -131,6 +131,11 @@ pub enum Event {
     StillForming { silent: Vec<u32>, waited: Duration },
     /// Wakes were sent to these ranks.
     Woke(Vec<u32>),
+    /// Pauses were sent to these ranks, with one request id. Front ends that
+    /// do not know `pause` may have refused them.
+    Paused(Vec<u32>),
+    /// Dry run only: the controller would have sent pauses to these ranks.
+    WouldPause(Vec<u32>),
     /// Every rank is healthy again without a round: the fault cleared by
     /// itself or, in a dry run, the world was restarted. The controller
     /// watches again.
@@ -286,6 +291,7 @@ impl Controller {
             events: self.events,
             epoch,
             seq: 0,
+            pause_refused: false,
             store,
             unconfirmed,
             observations: BTreeMap::new(),
@@ -442,7 +448,9 @@ struct Episode {
     /// The last wait reason logged, so each is logged once.
     last_note: Option<String>,
     /// Rate limit of the error logged while ranks are dead or unreachable but
-    /// no survivor reports a fault (none has yet, or the last one cleared).
+    /// no survivor's fault has started the recovery deadline (none reports
+    /// one, the last one cleared, or only paused survivors still report
+    /// `diagnosing`).
     stalled: Reminder,
 }
 
@@ -468,16 +476,24 @@ impl Episode {
     }
 
     /// Logs an error, at a bounded rate, while ranks are dead or unreachable
-    /// but no survivor reports a fault (none has yet, or a survivor fault
-    /// cleared before any round), once the incident has lasted `grace`,
-    /// counted from its first evidence: the controller lost contact with
-    /// ranks, or the survivors never notice a dead peer. Before that this is
-    /// the normal start of every
-    /// incident (vLLM survivors notice a dead peer only after a collective
-    /// timeout, 30 s in 0.34.0), so it is not an error. `unreachable` lists
-    /// the unreachable members that did not report `dead`. Returns whether it
-    /// logged.
-    fn alarm_if_stalled(&mut self, now: Instant, grace: Duration, unreachable: &[u32]) -> bool {
+    /// but no survivor's fault has started the recovery deadline, once the
+    /// incident has lasted `grace`, counted from its first evidence. Either
+    /// no survivor reports a fault (none has yet, or a survivor fault
+    /// cleared before any round): the controller lost contact with ranks, or
+    /// the survivors never notice a dead peer. Or the only survivors that do
+    /// are `stopping`: survivors a pause may have stopped that still report
+    /// `diagnosing`, as their current step has not ended. Before `grace` this
+    /// is the normal start of most incidents (vLLM survivors usually notice
+    /// a dead peer only when a wait on it times out), so it is not an error.
+    /// `unreachable` lists the unreachable members that did not report
+    /// `dead`. Returns whether it logged.
+    fn alarm_if_stalled(
+        &mut self,
+        now: Instant,
+        grace: Duration,
+        unreachable: &[u32],
+        stopping: &[u32],
+    ) -> bool {
         if self.incident.faulted_at().is_some()
             || (self.incident.dead().is_empty() && unreachable.is_empty())
             || now.saturating_duration_since(self.incident.started()) < grace
@@ -486,13 +502,24 @@ impl Episode {
             return false;
         }
         let dead: Vec<u32> = self.incident.dead().keys().copied().collect();
-        error!(
-            phase = "detect",
-            dead = ?dead,
-            unreachable = ?unreachable,
-            elapsed = %self.elapsed(now),
-            "ranks are dead or unreachable, but no survivor reports a fault; acting only once a survivor faults, when vLLM's recovery clock and the recovery deadline start"
-        );
+        if stopping.is_empty() {
+            error!(
+                phase = "detect",
+                dead = ?dead,
+                unreachable = ?unreachable,
+                elapsed = %self.elapsed(now),
+                "ranks are dead or unreachable, but no survivor reports a fault; acting only once a survivor faults, when vLLM's recovery clock and the recovery deadline start"
+            );
+        } else {
+            error!(
+                phase = "detect",
+                dead = ?dead,
+                unreachable = ?unreachable,
+                paused = ?stopping,
+                elapsed = %self.elapsed(now),
+                "ranks are dead or unreachable, and paused survivors still report diagnosing: their current step has not ended, so neither vLLM's recovery clock nor the recovery deadline has started; waiting for them to report unhealthy"
+            );
+        }
         true
     }
 }
@@ -521,7 +548,13 @@ struct Runner {
     escalator: Arc<dyn Escalator>,
     events: Option<UnboundedSender<Event>>,
     epoch: u64,
+    /// Orders numbered in this epoch, pause batches and rounds alike,
+    /// including a round that escalated before it went out. It numbers their
+    /// request ids, so each order is numbered above every earlier one.
     seq: u64,
+    /// A front end refused a pause with HTTP 400: it does not know `pause`.
+    /// No rank gets one for the rest of the run.
+    pause_refused: bool,
     store: StoreState,
     /// Set until every member is healthy: the engines may still count the
     /// ranks that round removed as members, so no round can safely follow.
@@ -538,21 +571,34 @@ struct Runner {
     wakes: JoinSet<()>,
 }
 
+/// What one batch of pauses learned about each rank.
+#[derive(Debug, Default)]
+struct PauseAnswers {
+    /// Ranks this pause certainly missed: every rank in a dry run, and each
+    /// rank whose front end, or something in between, declined it (any HTTP
+    /// 4xx, the 400 included). Their `diagnosing` stays their own fault
+    /// report.
+    missed: Vec<u32>,
+    /// Ranks whose pause got no usable answer (none, a timeout or a 5xx).
+    /// It may have arrived, or may still arrive.
+    unanswered: Vec<u32>,
+}
+
 impl Runner {
     async fn step(&mut self) -> Result<ControlFlow<Outcome>, ConfigError> {
         self.reap_wakes();
-        self.poll().await?;
+        let polled_at = self.poll().await?;
         let now = Instant::now();
         let phase = std::mem::replace(&mut self.phase, Phase::Forming);
         let next = match phase {
             Phase::Forming => match self.forming(now) {
                 // Decide on the poll that completed formation before the next
                 // poll replaces it, so a `dead` answer in it is not lost.
-                Phase::Watching => self.watching(now).await,
+                Phase::Watching => self.watching(polled_at, now).await,
                 phase => ControlFlow::Continue(phase),
             },
-            Phase::Watching => self.watching(now).await,
-            Phase::Deciding(episode) => self.deciding(episode, now).await,
+            Phase::Watching => self.watching(polled_at, now).await,
+            Phase::Deciding(episode) => self.deciding(episode, polled_at, now).await,
             Phase::InRound(episode, round) => self.in_round(episode, *round, now).await,
             Phase::Parked => ControlFlow::Continue(self.parked()),
         };
@@ -565,10 +611,10 @@ impl Runner {
         })
     }
 
-    /// Polls every member, or only the survivors while a round is in flight.
-    /// A front end that serves another rank's engine is a configuration
-    /// error.
-    async fn poll(&mut self) -> Result<(), ConfigError> {
+    /// Polls every member, or only the survivors while a round is in flight,
+    /// and returns when the poll was sent. A front end that serves another
+    /// rank's engine is a configuration error.
+    async fn poll(&mut self) -> Result<Instant, ConfigError> {
         let targets: Vec<u32> = match &self.phase {
             Phase::InRound(_, round) => round.survivors.iter().copied().collect(),
             _ => self.members.keys().copied().collect(),
@@ -609,7 +655,7 @@ impl Runner {
             }
             self.observations.insert(rank, observation);
         }
-        Ok(())
+        Ok(started)
     }
 
     fn forming(&mut self, now: Instant) -> Phase {
@@ -641,7 +687,7 @@ impl Runner {
         Phase::Forming
     }
 
-    async fn watching(&mut self, now: Instant) -> ControlFlow<Outcome, Phase> {
+    async fn watching(&mut self, polled_at: Instant, now: Instant) -> ControlFlow<Outcome, Phase> {
         if decision::all_healthy(self.observations.values()) {
             self.confirm_last_round();
             return ControlFlow::Continue(Phase::Watching);
@@ -664,20 +710,32 @@ impl Runner {
             })
             .fold(now, Instant::min);
         let episode = Episode::new(started, self.settings.remind_every);
-        self.deciding(episode, now).await
+        self.deciding(episode, polled_at, now).await
     }
 
     async fn deciding(
         &mut self,
         mut episode: Episode,
+        polled_at: Instant,
         now: Instant,
     ) -> ControlFlow<Outcome, Phase> {
         let dead_before = episode.incident.dead().clone();
+        // No pause while no round can follow: an unconfirmed removal turns
+        // every round into an escalation below. And none once a front end
+        // has refused one: a round waits for every survivor, so pausing only
+        // some of them would only start the recovery clocks early.
+        let policy = Policy {
+            pause_survivors: self.settings.policy.pause_survivors
+                && self.unconfirmed.is_none()
+                && !self.pause_refused,
+            ..self.settings.policy.clone()
+        };
         let next = decision::decide(
             &self.observations,
             &self.store,
             &mut episode.incident,
-            &self.settings.policy,
+            &policy,
+            polled_at,
             now,
         );
         // The engines may still count the ranks of an unconfirmed removal as
@@ -704,19 +762,47 @@ impl Runner {
             })
             .map(|(&rank, _)| rank)
             .collect();
+        // Survivors a pause may have stopped that still report `diagnosing`:
+        // their current step has not ended, so they start no deadline yet.
+        let stopping: Vec<u32> = self
+            .observations
+            .iter()
+            .filter(|&(&rank, observation)| {
+                let Observation::Report(report) = observation else {
+                    return false;
+                };
+                report.status == EngineStatus::Diagnosing && episode.incident.paused(rank)
+            })
+            .map(|(&rank, _)| rank)
+            .collect();
         // A stall that outlasts a whole recovery's budget is no longer the
         // normal wait for the survivors' collective timeouts.
         let stall_grace = self.settings.policy.recovery_deadline;
         match next {
             Decision::Wait(why) => {
-                episode.alarm_if_stalled(now, stall_grace, &unreachable);
+                episode.alarm_if_stalled(now, stall_grace, &unreachable, &stopping);
                 episode.note(why, now);
                 ControlFlow::Continue(Phase::Deciding(episode))
             }
             Decision::Wake(ranks) => {
-                episode.alarm_if_stalled(now, stall_grace, &unreachable);
+                episode.alarm_if_stalled(now, stall_grace, &unreachable, &stopping);
                 self.wake(&ranks, &episode, now);
                 episode.incident.record_wakes(&ranks, now);
+                ControlFlow::Continue(Phase::Deciding(episode))
+            }
+            Decision::Pause(ranks) => {
+                episode.alarm_if_stalled(now, stall_grace, &unreachable, &stopping);
+                let answers = self.pause(&ranks, &episode, now).await;
+                // A dry run records the pauses it would send too, so it logs
+                // at most 3 per rank and incident, then the wakes. The pauses
+                // count from when their answers were in: a front end shows an
+                // accepted pause only a moment after its 202.
+                episode.incident.record_pauses(
+                    &ranks,
+                    &answers.missed,
+                    &answers.unanswered,
+                    Instant::now(),
+                );
                 ControlFlow::Continue(Phase::Deciding(episode))
             }
             Decision::Cleared => {
@@ -782,6 +868,83 @@ impl Runner {
             );
         }
         self.emit(Event::Woke(ranks.to_vec()));
+    }
+
+    /// Sends vLLM's `pause` order to `ranks`, all at once with one request
+    /// id, and waits for the answers, each for at most the call timeout. A
+    /// rank still healthy `wake_after` later gets another pause if it has
+    /// had fewer than 3, each of them got an answer, and pausing is still
+    /// allowed (for example, no HTTP 400 so far and every survivor
+    /// answering); otherwise it is woken. A pause that got no answer may
+    /// still arrive after the round has recovered the engine, which it would
+    /// then stop: vLLM's `pause` checks neither the request id nor the
+    /// engine's recoveries. A second pause could only add to that. An HTTP
+    /// 400 means that the front end does not know `pause`: then no rank gets
+    /// a pause for the rest of the run. Any other answer, such as a 408 or
+    /// 429 from something in between, or none, leaves pausing on. A dry run
+    /// sends nothing.
+    async fn pause(&mut self, ranks: &[u32], episode: &Episode, now: Instant) -> PauseAnswers {
+        if self.settings.dry_run {
+            info!(phase = "pause", ranks = ?ranks, elapsed = %episode.elapsed(now), "dry run: would pause healthy survivors");
+            self.emit(Event::WouldPause(ranks.to_vec()));
+            return PauseAnswers {
+                missed: ranks.to_vec(),
+                unanswered: Vec::new(),
+            };
+        }
+        self.seq += 1;
+        let order = pause_order(pause_id(&self.settings.world, self.epoch, self.seq));
+        let request_id = &order.request_id;
+        info!(
+            phase = "pause",
+            %request_id,
+            ranks = ?ranks,
+            elapsed = %episode.elapsed(now),
+            "pausing healthy survivors so they stop now and wait for a round"
+        );
+        let order = &order;
+        let sends = ranks.iter().filter_map(|&rank| {
+            let engine = self.members.get(&rank)?.engine.clone();
+            Some(async move { (rank, engine.apply(order).await) })
+        });
+        let mut refused = false;
+        let mut answers = PauseAnswers::default();
+        for (rank, answer) in join_all(sends).await {
+            match answer {
+                Ok(()) => debug!(rank, %request_id, "pause accepted"),
+                Err(error @ ApplyError::Refused { status: 400, .. }) => {
+                    warn!(
+                        rank,
+                        %request_id,
+                        %error,
+                        "front end does not know pause (it needs vllm#65200); waking survivors instead for the rest of the run"
+                    );
+                    refused = true;
+                    answers.missed.push(rank);
+                }
+                Err(error @ ApplyError::Refused { .. }) => {
+                    warn!(
+                        rank,
+                        %request_id,
+                        %error,
+                        "pause declined; a rank still healthy wake_after later gets another pause (at most 3, none while pausing is off) or a wake"
+                    );
+                    answers.missed.push(rank);
+                }
+                Err(error @ ApplyError::NoAnswer(_)) => {
+                    warn!(
+                        rank,
+                        %request_id,
+                        %error,
+                        "pause may not have arrived, and may still arrive late; this rank gets no further pause in this incident, only wakes"
+                    );
+                    answers.unanswered.push(rank);
+                }
+            }
+        }
+        self.pause_refused |= refused;
+        self.emit(Event::Paused(ranks.to_vec()));
+        answers
     }
 
     async fn start_round(
@@ -898,7 +1061,7 @@ impl Runner {
 
         // Each survivor gets the order exactly once, all at the same time.
         let order = ApplyRequest {
-            instruction,
+            instruction: instruction.into(),
             params,
             request_id: request_id.clone(),
         };
@@ -1180,6 +1343,7 @@ mod tests {
                 wake_max_gap: 30 * S,
                 max_rounds: 3,
                 recovery_deadline: 110 * S,
+                pause_survivors: false,
             },
             round_timeout: None,
             retry_abort: false,
@@ -1208,7 +1372,7 @@ mod tests {
 
     #[test]
     fn stall_alarm_waits_until_the_incident_outlasts_the_grace() {
-        use crate::protocol::{EngineReport, EngineStatus};
+        use crate::protocol::EngineReport;
 
         let t0 = Instant::now();
         let policy = settings().policy;
@@ -1233,27 +1397,76 @@ mod tests {
         .collect();
         let mut episode = Episode::new(t0, 30 * S);
         // No rank is dead or unreachable yet: nothing to alarm about.
-        assert!(!episode.alarm_if_stalled(t0 + 200 * S, grace, &[]));
+        assert!(!episode.alarm_if_stalled(t0 + 200 * S, grace, &[], &[]));
 
-        decision::decide(&observations, &store, &mut episode.incident, &policy, t0);
+        decision::decide(
+            &observations,
+            &store,
+            &mut episode.incident,
+            &policy,
+            t0,
+            t0,
+        );
         assert_eq!(
             episode.incident.dead().keys().copied().collect::<Vec<_>>(),
             [1]
         );
-        // Survivors notice a dead peer only after a collective timeout (30 s
-        // in vLLM 0.34.0): an error then would fire on every recovery.
-        assert!(!episode.alarm_if_stalled(t0, grace, &[]));
-        assert!(!episode.alarm_if_stalled(t0 + 60 * S, grace, &[]));
+        // Survivors usually notice a dead peer only when a wait on it times
+        // out: an error then would fire on most recoveries.
+        assert!(!episode.alarm_if_stalled(t0, grace, &[], &[]));
+        assert!(!episode.alarm_if_stalled(t0 + 60 * S, grace, &[], &[]));
         // A stall that outlasts the grace is an error, repeated every 30 s.
-        assert!(episode.alarm_if_stalled(t0 + grace, grace, &[]));
-        assert!(!episode.alarm_if_stalled(t0 + grace + 29 * S, grace, &[]));
-        assert!(episode.alarm_if_stalled(t0 + grace + 30 * S, grace, &[]));
+        assert!(episode.alarm_if_stalled(t0 + grace, grace, &[], &[]));
+        assert!(!episode.alarm_if_stalled(t0 + grace + 29 * S, grace, &[], &[]));
+        assert!(episode.alarm_if_stalled(t0 + grace + 30 * S, grace, &[], &[]));
+
+        // Survivors paused in this incident that still report `diagnosing`
+        // start no deadline either, so a stall that outlasts the grace is an
+        // error too, which names them.
+        let pausing = Policy {
+            pause_survivors: true,
+            ..policy.clone()
+        };
+        let mut paused = Episode::new(t0, 30 * S);
+        let first = decision::decide(
+            &observations,
+            &store,
+            &mut paused.incident,
+            &pausing,
+            t0,
+            t0,
+        );
+        assert_eq!(first, Decision::Pause(vec![0, 2]));
+        paused.incident.record_pauses(&[0, 2], &[], &[], t0);
+        let diagnosing =
+            || Observation::Report(EngineReport::with_status(EngineStatus::Diagnosing));
+        let stopping: BTreeMap<u32, Observation> = [
+            (0, diagnosing()),
+            (
+                1,
+                Observation::Report(EngineReport::with_status(EngineStatus::Dead)),
+            ),
+            (2, diagnosing()),
+        ]
+        .into_iter()
+        .collect();
+        decision::decide(
+            &stopping,
+            &store,
+            &mut paused.incident,
+            &pausing,
+            t0 + S,
+            t0 + S,
+        );
+        assert_eq!(paused.incident.faulted_at(), None);
+        assert!(!paused.alarm_if_stalled(t0 + 60 * S, grace, &[], &[0, 2]));
+        assert!(paused.alarm_if_stalled(t0 + grace, grace, &[], &[0, 2]));
 
         // An unreachable rank never counts as dead, but a stall that
         // outlasts the grace with no survivor fault is an error too.
         let mut lost_contact = Episode::new(t0, 30 * S);
-        assert!(!lost_contact.alarm_if_stalled(t0 + 60 * S, grace, &[1]));
-        assert!(lost_contact.alarm_if_stalled(t0 + grace, grace, &[1]));
+        assert!(!lost_contact.alarm_if_stalled(t0 + 60 * S, grace, &[1], &[]));
+        assert!(lost_contact.alarm_if_stalled(t0 + grace, grace, &[1], &[]));
 
         // A survivor fault keeps it quiet; once that fault clears before any
         // round while rank 2 stays unreachable, it alarms again, by the
@@ -1283,18 +1496,20 @@ mod tests {
             &mut recovered.incident,
             &policy,
             t0 + 5 * S,
+            t0 + 5 * S,
         );
-        assert!(!recovered.alarm_if_stalled(t0 + grace, grace, &[2]));
+        assert!(!recovered.alarm_if_stalled(t0 + grace, grace, &[2], &[]));
         decision::decide(
             &cleared,
             &store,
             &mut recovered.incident,
             &policy,
             t0 + 20 * S,
+            t0 + 20 * S,
         );
         assert_eq!(recovered.incident.faulted_at(), None);
-        assert!(!recovered.alarm_if_stalled(t0 + 60 * S, grace, &[2]));
-        assert!(recovered.alarm_if_stalled(t0 + grace, grace, &[2]));
+        assert!(!recovered.alarm_if_stalled(t0 + 60 * S, grace, &[2], &[]));
+        assert!(recovered.alarm_if_stalled(t0 + grace, grace, &[2], &[]));
     }
 
     #[test]
