@@ -300,7 +300,7 @@ jobs:
 
   deploy-operator:
     needs: [operator]
-    runs-on: prod-deploy-tester-v1
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
     outputs:
       namespace: ${{ steps.setup.outputs.namespace }}
       vcluster_name: ${{ steps.setup.outputs.vcluster_name }}
@@ -330,6 +330,7 @@ jobs:
     needs: [deploy-operator, vllm-copy-to-acr]
     uses: $/.github/workflows/shared-deploy-test.yml
     with:
+      runner: ai-dynamo-aks-ci-k8s-access-v1
       dd_env: enterprise
       framework: vllm
       profiles: '["agg", "agg_router", "disagg", "disagg_router"]'
@@ -343,6 +344,7 @@ jobs:
     needs: [deploy-operator, sglang-copy-to-acr]
     uses: $/.github/workflows/shared-deploy-test.yml
     with:
+      runner: ai-dynamo-aks-ci-k8s-access-v1
       dd_env: enterprise
       framework: sglang
       profiles: '["agg", "agg_logging", "agg_router"]'
@@ -355,7 +357,7 @@ jobs:
   deploy-cleanup:
     if: always()
     needs: [deploy-operator, deploy-test-vllm, deploy-test-sglang]
-    runs-on: prod-deploy-tester-v1
+    runs-on: ai-dynamo-aks-ci-k8s-access-v1
     steps:
     - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
       with:
