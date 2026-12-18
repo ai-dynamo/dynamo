@@ -171,7 +171,8 @@ pub struct FullRankCounts {
     limits: BusyThresholds,
     full_ranks: FxHashMap<WorkerId, u32>,
     /// The ranks counted in `full_ranks`, so a check can name one rank. A `Vec`, not a set: the
-    /// projection pass adds every full rank, but only a soft target that names a rank reads it.
+    /// projection pass adds every full rank, and a lookup scans it only for a worker that
+    /// `full_ranks` counts.
     full_rank_ids: Vec<WorkerWithDpRank>,
 }
 
@@ -245,7 +246,7 @@ impl FullRankCounts {
     /// Whether `worker`'s rank was counted full in this pass.
     #[inline]
     pub fn rank_counted_full(&self, worker: WorkerWithDpRank) -> bool {
-        self.full_rank_ids.contains(&worker)
+        self.full_ranks.contains_key(&worker.worker_id) && self.full_rank_ids.contains(&worker)
     }
 }
 

@@ -4073,6 +4073,74 @@ mod tests {
         assert_eq!(prepared_queue.prepared_selections(), 3);
     }
 
+    /// Picks the candidate with the most device-cached blocks and records every candidate it
+    /// was offered.
+    struct HighestOverlapRecordingCandidates(Arc<StdMutex<Vec<WorkerWithDpRank>>>);
+
+    impl dynamo_worker_selection::WorkerPicker for HighestOverlapRecordingCandidates {
+        fn required_worker_inputs(&self) -> WorkerInputs {
+            WorkerInputs::CACHE
+        }
+
+        fn pick(
+            &self,
+            _request: &dynamo_worker_selection::WorkerSelectionRequest<'_>,
+            input: dynamo_worker_selection::WorkerInputView<'_>,
+        ) -> Result<usize, dynamo_worker_selection::WorkerSelectionPolicyError> {
+            self.0.lock().unwrap().extend(
+                input
+                    .candidates()
+                    .iter()
+                    .map(|candidate| candidate.worker()),
+            );
+            Ok(input
+                .cache()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .max_by(|(_, left), (_, right)| {
+                    left.device_overlap_blocks()
+                        .total_cmp(&right.device_overlap_blocks())
+                })
+                .map(|(row, _)| row)
+                .unwrap())
+        }
+    }
+
+    /// A full rank's prepared row never reaches the policy, even when it caches the longest
+    /// prefix and another rank of its worker has room.
+    #[tokio::test]
+    async fn prepared_rows_drop_a_full_rank_of_a_worker_with_room() {
+        let offered = Arc::new(StdMutex::new(Vec::new()));
+        let prepared_queue = make_prepared_queue_with(
+            2,
+            2,
+            false,
+            Box::new(HighestOverlapRecordingCandidates(Arc::clone(&offered))),
+        );
+        let queue = &prepared_queue.queue;
+        *prepared_queue.reject.lock().unwrap() = half_budget_reject();
+        let full_rank = WorkerWithDpRank::new(0, 0);
+        hold_prefill(queue, "held", full_rank, 48).await;
+        offered.lock().unwrap().clear();
+
+        let (mut request, rx) = make_request("request", 16);
+        request.overlap.tier_overlap_blocks.device =
+            FxHashMap::from_iter([(full_rank, 3), (WorkerWithDpRank::new(0, 1), 1)]);
+        let prepared = queue.prepare_candidates(&request, None);
+        enqueue_prepared(queue, request, prepared).await;
+        let selected = rx.await.unwrap().unwrap().response.best_worker;
+
+        let offered = offered.lock().unwrap();
+        assert!(!offered.contains(&full_rank), "offered {offered:?}");
+        assert!(
+            offered.contains(&WorkerWithDpRank::new(0, 1)),
+            "offered {offered:?}"
+        );
+        assert_eq!(selected, WorkerWithDpRank::new(0, 1));
+        assert_eq!(prepared_queue.prepared_selections(), 1);
+    }
+
     #[tokio::test]
     async fn prepared_full_ranks_count_a_rank_the_actor_filled_after_preparation() {
         let prepared_queue = make_prepared_queue_with(32, 1, false, Box::new(LeastLoaded));

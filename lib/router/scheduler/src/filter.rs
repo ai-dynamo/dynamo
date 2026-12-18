@@ -84,16 +84,23 @@ impl<'a> RoutingEligibility<'a> {
     }
 
     /// Whether every one of the worker's `dp_size` ranks is past the reject thresholds.
-    // TODO: Look into rank granularity: the projection pass already judges every rank, so
-    // selection could skip a full rank instead of a worker whose every rank is full.
+    // TODO: Look into rank granularity: prepared rows already skip a full rank, but fresh
+    // selection and `validate_worker_rank` still skip only a worker whose every rank is full.
     #[inline]
     pub(crate) fn is_worker_full(&self, worker_id: WorkerId, dp_size: u32) -> bool {
         self.reject
             .is_some_and(|check| check.full_ranks.worker_is_full(worker_id, dp_size))
     }
 
+    /// Whether the request's load projection found this rank past the reject thresholds.
+    #[inline]
+    pub(crate) fn is_rank_full(&self, worker: WorkerWithDpRank) -> bool {
+        self.reject
+            .is_some_and(|check| check.full_ranks.rank_counted_full(worker))
+    }
+
     /// Whether some worker has a rank past the reject thresholds, so selection skips any
-    /// worker whose every rank is.
+    /// worker whose every rank is, and prepared rows skip each full rank.
     #[inline]
     pub(crate) fn skips_full_workers(&self) -> bool {
         self.reject.is_some()
