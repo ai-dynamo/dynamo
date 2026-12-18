@@ -40,49 +40,25 @@ ENV PATH=/usr/local/bin/etcd:$PATH
 # anything not already installed while keeping both operations in one layer.
 # libjemalloc2 lets CPython and C code opt into jemalloc via
 # LD_PRELOAD; it is not preloaded by default.
-RUN apt-get update && \
+RUN --mount=type=bind,source=./container/deps/os-upgrade-packages.txt,target=/tmp/os-upgrade-packages.txt,readonly \
+    apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         libturbojpeg \
         libjemalloc2 && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --only-upgrade \
-        apt \
-        apt-utils \
+        $(sed -e 's/#.*//' /tmp/os-upgrade-packages.txt) \
         dbus \
         dbus-bin \
         dbus-daemon \
         dbus-session-bus-common \
         dbus-system-bus-common \
-        dirmngr \
-        gnupg \
-        gnupg-utils \
-        gnupg2 \
-        gpg \
-        gpg-agent \
-        gpgconf \
-        gpgsm \
-        gpgv \
-        keyboxd \
-        libapt-pkg6.0t64 \
         libbrotli1 \
         libc-bin \
         libc-dev-bin \
         libc6 \
         libc6-dev \
         libdbus-1-3 \
-        libglib2.0-0t64 \
-        libgnutls30t64 \
-        libperl5.38t64 \
-        libssl3t64 \
-        locales \
-        openssh-client \
-        openssh-server \
-        openssh-sftp-server \
-        openssl \
-        perl \
-        perl-base \
-        perl-modules-5.38 \
-        zlib1g \
-        zlib1g-dev && \
+        locales && \
     rm -rf /var/lib/apt/lists/* && \
     ldconfig && \
     ldconfig -p | grep -q 'libturbojpeg.so.0'
