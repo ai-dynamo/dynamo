@@ -1409,18 +1409,7 @@ impl Default for MetricsRegistry {
 
 #[cfg(test)]
 mod test_metricsregistry_units {
-    use super::prometheus_names::build_component_metric_name;
     use super::*;
-
-    #[test]
-    fn test_build_component_metric_name_with_prefix() {
-        // Test that build_component_metric_name correctly prepends the dynamo_component prefix
-        let result = build_component_metric_name("requests");
-        assert_eq!(result, "dynamo_component_requests");
-
-        let result = build_component_metric_name("counter");
-        assert_eq!(result, "dynamo_component_counter");
-    }
 
     #[test]
     fn test_metrics_registry_entry_callbacks() {

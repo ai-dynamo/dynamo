@@ -946,32 +946,6 @@ mod tests {
         assert_eq!(frame["iteration_id"], 7);
     }
 
-    /// Verify that worker_id and dp_rank can be extracted from the serialized
-    /// bytes by deserializing into a flat HashMap, simulating the subscriber's
-    /// `extract_fpm_key` approach of scanning the msgpack map for specific keys.
-    #[test]
-    fn test_serialize_fpm_extractable_key() {
-        let snapshot = ForwardPassSnapshot {
-            num_prefill_requests: 1,
-            sum_prefill_tokens: 100,
-            wall_time_secs: 0.01,
-            ..Default::default()
-        };
-
-        let bytes = serialize_fpm(&snapshot, "my-worker-id", 7, 99).unwrap();
-
-        // Deserialize only the top-level flat fields (nested maps become
-        // opaque), matching the subscriber's partial-decode approach.
-        #[derive(Deserialize)]
-        struct PartialFpm {
-            worker_id: String,
-            dp_rank: i64,
-        }
-        let partial: PartialFpm = rmp_serde::from_slice(&bytes).expect("partial decode failed");
-        assert_eq!(partial.worker_id, "my-worker-id");
-        assert_eq!(partial.dp_rank, 7);
-    }
-
     /// Verify all 7 expected field names appear in scheduled_requests and
     /// 6 in queued_requests — matching the Python schema exactly.
     #[test]

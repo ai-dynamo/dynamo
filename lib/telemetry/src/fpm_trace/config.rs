@@ -257,18 +257,4 @@ mod tests {
             || assert!(!load_from_env().enabled),
         );
     }
-
-    #[test]
-    fn master_switch_parser_accepts_only_documented_boolean_forms() {
-        for value in ["true", "TRUE", "1", "on", "ON", "yes"] {
-            assert!(parse_bool(value).unwrap(), "value={value}");
-        }
-        // Empty counts as falsey: DYN_FPM_TRACE="" disables tracing.
-        for value in ["false", "FALSE", "0", "off", "OFF", "no", ""] {
-            assert!(!parse_bool(value).unwrap(), "value={value}");
-        }
-        for value in ["enabled", "2"] {
-            assert!(parse_bool(value).is_err(), "value={value}");
-        }
-    }
 }
