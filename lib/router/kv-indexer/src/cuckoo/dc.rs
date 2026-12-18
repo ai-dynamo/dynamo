@@ -1303,8 +1303,8 @@ fn prepare_store(
     let mut previous = parent;
     for block in &store.blocks {
         let canonical = previous.map_or_else(
-            || CanonicalSequenceBlockHash::root(block.tokens_hash),
-            |parent| parent.child(block.tokens_hash),
+            || CanonicalSequenceBlockHash::root(block.routing_tokens_hash()),
+            |parent| parent.child(block.routing_tokens_hash()),
         );
         previous = Some(canonical);
 
@@ -1423,6 +1423,7 @@ mod tests {
                     block_hash: external(hash),
                     tokens_hash: LocalBlockHash(hash),
                     mm_extra_info: None,
+                    lookahead_tokens_hash: None,
                 })
                 .collect(),
         }
@@ -1475,6 +1476,7 @@ mod tests {
                             block_hash,
                             tokens_hash,
                             mm_extra_info: None,
+                            lookahead_tokens_hash: None,
                         })
                         .collect(),
                 }),
@@ -2165,6 +2167,7 @@ mod tests {
                 block_hash: root_external,
                 tokens_hash: LocalBlockHash(31),
                 mm_extra_info: None,
+                lookahead_tokens_hash: None,
             }],
         };
         let child_store = KvCacheStoreData {
@@ -2174,6 +2177,7 @@ mod tests {
                 block_hash: child_external,
                 tokens_hash: LocalBlockHash(32),
                 mm_extra_info: None,
+                lookahead_tokens_hash: None,
             }],
         };
         let canonical = canonical_chain(&[31, 32]);
@@ -2219,6 +2223,7 @@ mod tests {
                 block_hash: ExternalSequenceBlockHash(6002),
                 tokens_hash: LocalBlockHash(2),
                 mm_extra_info: None,
+                lookahead_tokens_hash: None,
             }],
         };
         let orphan_positional = KvCacheStoreData {
@@ -2228,6 +2233,7 @@ mod tests {
                 block_hash: ExternalSequenceBlockHash(6003),
                 tokens_hash: LocalBlockHash(3),
                 mm_extra_info: None,
+                lookahead_tokens_hash: None,
             }],
         };
         let mut replacement = DcCkfRankReplacement::new();

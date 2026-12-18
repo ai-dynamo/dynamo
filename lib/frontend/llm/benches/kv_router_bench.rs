@@ -576,6 +576,7 @@ fn sequence_to_router_event(sequence: &SequenceData, event_id: u64) -> RouterEve
                     block_hash: *ext,
                     tokens_hash: *local,
                     mm_extra_info: None,
+                    lookahead_tokens_hash: None,
                 })
                 .collect(),
         }),

@@ -2050,6 +2050,7 @@ mod tests {
                         block_hash: ExternalSequenceBlockHash(block),
                         tokens_hash: LocalBlockHash(local),
                         mm_extra_info: None,
+                        lookahead_tokens_hash: None,
                     }],
                 }),
                 dp_rank: worker.dp_rank,
@@ -2068,6 +2069,7 @@ mod tests {
                 block_hash: ExternalSequenceBlockHash(block),
                 tokens_hash: LocalBlockHash(block),
                 mm_extra_info: None,
+                lookahead_tokens_hash: None,
             })
             .collect();
         event

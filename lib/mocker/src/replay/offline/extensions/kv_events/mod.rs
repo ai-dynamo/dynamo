@@ -103,7 +103,7 @@ impl ReplayEngineObservation for RouterEventObservation {
                 dynamo_kv_events::event::KvCacheEventData::Removed(_)
                 | dynamo_kv_events::event::KvCacheEventData::Cleared => &[],
             })
-            .map(|block| block.tokens_hash.0)
+            .map(|block| block.routing_tokens_hash().0)
             .collect()
     }
 
@@ -163,7 +163,7 @@ fn encode_events(
                 encoder.add_blocks(stored.blocks.len(), "stored KV block count")?;
                 for block in &stored.blocks {
                     encoder.put_u64(block.block_hash.0);
-                    encoder.put_u64(block.tokens_hash.0);
+                    encoder.put_u64(block.routing_tokens_hash().0);
                     match &block.mm_extra_info {
                         Some(extra) => {
                             encoder.put_u8(1);

@@ -2065,6 +2065,7 @@ impl KvCacheGroupResidency {
                             block_hash: ExternalSequenceBlockHash(hash),
                             tokens_hash: LocalBlockHash(0),
                             mm_extra_info: None,
+                            lookahead_tokens_hash: None,
                         });
                     }
                 }
@@ -2218,6 +2219,7 @@ mod tests {
                         block_hash: ExternalSequenceBlockHash(hash),
                         tokens_hash: LocalBlockHash(0),
                         mm_extra_info: None,
+                        lookahead_tokens_hash: None,
                     }],
                 }),
             },
@@ -2355,6 +2357,7 @@ mod tests {
                     block_hash: ExternalSequenceBlockHash(hash),
                     tokens_hash: LocalBlockHash(0),
                     mm_extra_info: None,
+                    lookahead_tokens_hash: None,
                 }));
         }
         assert!(table.apply(&stored));
@@ -3434,6 +3437,7 @@ mod tests {
                 block_hash: ExternalSequenceBlockHash(hash_of(index)),
                 tokens_hash: LocalBlockHash(0),
                 mm_extra_info: None,
+                lookahead_tokens_hash: None,
             })
             .collect();
         assert!(table.apply(&event));

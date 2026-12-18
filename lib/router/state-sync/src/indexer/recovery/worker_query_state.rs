@@ -262,6 +262,7 @@ mod tests {
                         block_hash: ExternalSequenceBlockHash(event_id),
                         tokens_hash: LocalBlockHash(event_id),
                         mm_extra_info: None,
+                        lookahead_tokens_hash: None,
                     }],
                 }),
                 dp_rank: 0,

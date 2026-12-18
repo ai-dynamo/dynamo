@@ -961,7 +961,7 @@ impl LowerTierIndexer {
         let worker_map = &mut owner_state.blocks;
 
         for block in store_data.blocks {
-            let key = TransitionKey::new(parent_hash, block.tokens_hash);
+            let key = TransitionKey::new(parent_hash, block.routing_tokens_hash());
 
             // If this worker already has a different parent/local for the same
             // block_hash, or if the shared edge is owned by a conflicting
@@ -1178,6 +1178,7 @@ impl LowerTierIndexer {
                                 block_hash: *block_hash,
                                 tokens_hash: key.local_hash,
                                 mm_extra_info: None,
+                                lookahead_tokens_hash: None,
                             }],
                         }),
                         dp_rank,

@@ -538,6 +538,7 @@ mod tests {
                         block_hash: source_external(worker, dp_rank, *hash),
                         tokens_hash: LocalBlockHash(*hash),
                         mm_extra_info: None,
+                        lookahead_tokens_hash: None,
                     })
                     .collect(),
             }),

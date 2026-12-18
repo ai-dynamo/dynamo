@@ -563,6 +563,7 @@ fn resident_blocks_write(c: &mut Criterion) {
                         block_hash: hashes[i],
                         tokens_hash: local[i],
                         mm_extra_info: None,
+                        lookahead_tokens_hash: None,
                     }],
                 };
                 kv_event(worker, i as u64, KvCacheEventData::Stored(store))

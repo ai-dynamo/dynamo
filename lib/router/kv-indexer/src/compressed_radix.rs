@@ -20,6 +20,7 @@ pub(crate) fn append_dump_events(
             block_hash,
             tokens_hash,
             mm_extra_info: None,
+            lookahead_tokens_hash: None,
         })
         .collect::<Vec<_>>();
 
@@ -89,7 +90,7 @@ impl NodeState {
     pub(crate) fn for_blocks(blocks: &[KvCacheStoredBlockData], worker: WorkerWithDpRank) -> Self {
         let edge = blocks
             .iter()
-            .map(|block| (block.tokens_hash, block.block_hash))
+            .map(|block| (block.routing_tokens_hash(), block.block_hash))
             .collect::<Vec<_>>();
         let mut full_edge_workers = FxHashSet::with_capacity_and_hasher(1, FxBuildHasher);
         full_edge_workers.insert(worker);
@@ -204,7 +205,7 @@ impl NodeState {
             .iter()
             .zip(blocks)
             .all(|(&(local_hash, block_hash), block)| {
-                local_hash == block.tokens_hash && block_hash == block.block_hash
+                local_hash == block.routing_tokens_hash() && block_hash == block.block_hash
             })
     }
 
@@ -221,7 +222,7 @@ impl NodeState {
             .iter()
             .zip(blocks)
             .all(|(&(local_hash, block_hash), block)| {
-                local_hash == block.tokens_hash && block_hash == block.block_hash
+                local_hash == block.routing_tokens_hash() && block_hash == block.block_hash
             })
         {
             return None;
@@ -253,7 +254,7 @@ impl NodeState {
         self.edge.extend(
             blocks
                 .iter()
-                .map(|block| (block.tokens_hash, block.block_hash)),
+                .map(|block| (block.routing_tokens_hash(), block.block_hash)),
         );
         self.edge_index.extend(&self.edge, old_len);
     }
@@ -302,6 +303,7 @@ mod tests {
             tokens_hash: LocalBlockHash(hash),
             block_hash: ExternalSequenceBlockHash(hash),
             mm_extra_info: None,
+            lookahead_tokens_hash: None,
         }
     }
 

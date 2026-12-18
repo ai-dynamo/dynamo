@@ -592,6 +592,7 @@ fn stored_event(
                     block_hash: ExternalSequenceBlockHash(sequence_hash ^ EXTERNAL_MASK),
                     tokens_hash: local_hash,
                     mm_extra_info: None,
+                    lookahead_tokens_hash: None,
                 }],
             }),
             dp_rank: member.dp_rank,
