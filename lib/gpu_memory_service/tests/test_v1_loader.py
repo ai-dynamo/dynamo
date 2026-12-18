@@ -23,6 +23,7 @@ if not HAS_GMS:
     )
 
 from gpu_memory_service.cli import snapshot as per_device
+from gpu_memory_service.common.locks import RequestedLockType
 from gpu_memory_service.snapshot.backends import mx
 from gpu_memory_service.snapshot.transfer import (
     FileTransferSource,
@@ -265,7 +266,9 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
     session = SimpleNamespace(close=lambda: events.append("close session"))
     monkeypatch.setattr(torch.cuda, "set_device", lambda _device: None)
     monkeypatch.setattr(mx_source, "get_vmm", lambda: vmm)
-    monkeypatch.setattr(mx_source, "_GMSClientSession", lambda *_args: session)
+    monkeypatch.setattr(
+        mx_source, "_GMSClientSession", lambda *_args, **_kwargs: session
+    )
     monkeypatch.setattr(mx_source, "_verify_session_device", lambda *_args: None)
     monkeypatch.setattr(
         mx_source,
@@ -301,6 +304,45 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
         "unmap",
         "close session",
     ]
+
+
+def test_mx_source_waits_for_the_commit(monkeypatch):
+    import threading
+
+    session = object()
+    attempts = []
+
+    def connect(path, lock_type, *, admission_timeout):
+        attempts.append((path, lock_type, admission_timeout))
+        if len(attempts) < 3:
+            raise ConnectionError(
+                "Timed out waiting for GMS handshake or lock admission"
+            )
+        return session
+
+    monkeypatch.setattr(mx_source, "_GMSClientSession", connect)
+
+    assert (
+        mx_source._wait_for_committed_weights("/tmp/gms.sock", threading.Event())
+        is session
+    )
+    assert (
+        attempts
+        == [("/tmp/gms.sock", RequestedLockType.RO, mx_source._COMMIT_POLL_SECS)] * 3
+    )
+
+
+def test_stopped_mx_source_stops_waiting(monkeypatch):
+    import threading
+
+    def connect(*_args, **_kwargs):
+        raise ConnectionError("Timed out waiting for GMS sidecar socket")
+
+    monkeypatch.setattr(mx_source, "_GMSClientSession", connect)
+    stop = threading.Event()
+    stop.set()
+
+    assert mx_source._wait_for_committed_weights("/tmp/gms.sock", stop) is None
 
 
 @pytest.mark.skipif(
