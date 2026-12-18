@@ -219,6 +219,74 @@ async def test_the_upstream_arrival_stamp_reaches_the_kv_router(agent_context):
     assert sent["elapsed_since_arrival_ms"] == 1500.0
 
 
+def unread_request_fields() -> dict[str, Any]:
+    """PreprocessedRequest fields this router never reads, under their wire names
+    (``is_probe`` travels as ``_HEALTH_CHECK``). Each call returns new objects, so
+    one copy can stay as the expected result."""
+    return {
+        "multi_modal_data": {"image_url": [{"Url": "https://example.com/cat.png"}]},
+        "multi_modal_uuids": {"image_url": ["cat"]},
+        "multi_modal_order": [{"modality": "image_url", "index": 0}],
+        "mm_routing_info": {
+            "routing_token_ids": [1, 2, 3],
+            "block_mm_infos": [None],
+            "expanded_prompt_len": 3,
+        },
+        "prompt_embeds": "base64-encoded tensor",
+        "encoder_result": {"embeddings": "handle"},
+        "media_io_kwargs": {"video": {"num_frames": 8}},
+        "image_cache_scope": "tenant-a",
+        "mdc_sum": "abc123",
+        "kv_hint": {"protocol_version": "0.1", "message_id": "m1", "actions": []},
+        "require_reasoning": True,
+        "router": {"ttft_target": 200.0},
+        "migration_link": {
+            "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+            "span_id": "00f067aa0ba902b7",
+        },
+        "_HEALTH_CHECK": True,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "agent_context", [{"session_id": "p1"}, None], ids=["program", "passthrough"]
+)
+async def test_fields_the_router_does_not_read_reach_the_kv_router(agent_context):
+    """The request goes on whole, as in dynamo.router. A fixed field list dropped
+    these, so an image request reached the worker without its image."""
+    handler = make_handler()
+    handler._scheduler = FakeScheduler(replica_hint=(7, 3))  # type: ignore[assignment]
+    handler._kv_router = FakeKvRouter()  # type: ignore[assignment]
+
+    # A separate copy, so an in-place change to the request does not change it too.
+    expected = unread_request_fields()
+    request: dict[str, Any] = {"token_ids": [1, 2, 3], **unread_request_fields()}
+    if agent_context is not None:
+        request["agent_context"] = agent_context
+    async for _ in handler.generate(request):
+        pass
+
+    sent = handler._kv_router.sent
+    assert sent is not None
+    assert [key for key in expected if key not in sent] == []
+    assert {key: sent[key] for key in expected} == expected
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_top_level_dp_rank_becomes_a_routing_hint():
+    handler = make_handler()
+    handler._scheduler = FakeScheduler(replica_hint=None)  # type: ignore[assignment]
+    handler._kv_router = FakeKvRouter()  # type: ignore[assignment]
+
+    async for _ in handler.generate({"token_ids": [1, 2, 3], "dp_rank": 2}):
+        pass
+
+    sent = handler._kv_router.sent
+    assert sent is not None
+    assert sent["routing"] == {"dp_rank": 2}
+
+
 @pytest.mark.asyncio
 async def test_an_unplaced_program_back_fills_the_replica_from_the_first_chunk():
     handler = make_handler()
