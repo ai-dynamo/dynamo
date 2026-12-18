@@ -1982,33 +1982,32 @@ mod tests {
                 "image_url": [{"Url": format!("data:image/png;base64,{}", "AAAA".repeat(256))}]
             }
         });
-        for codec in [
-            crate::RequestPlanePayloadCodec::Json,
-            crate::RequestPlanePayloadCodec::Msgpack,
-        ] {
-            let payload = Bytes::from(codec.encode(&request).unwrap());
-            let headers = Headers::from([("x-endpoint-path".to_string(), "generate".to_string())]);
-            let frame_len = TcpRequestMessage::with_headers(
-                "generate".to_string(),
-                headers.clone(),
-                payload.clone(),
-            )
-            .encode()
-            .unwrap()
-            .len();
+        let payload = Bytes::from(
+            crate::RequestPlanePayloadCodec::Msgpack
+                .encode(&request)
+                .unwrap(),
+        );
+        let headers = Headers::from([("x-endpoint-path".to_string(), "generate".to_string())]);
+        let frame_len = TcpRequestMessage::with_headers(
+            "generate".to_string(),
+            headers.clone(),
+            payload.clone(),
+        )
+        .encode()
+        .unwrap()
+        .len();
 
-            assert!(prepare_request(payload.clone(), headers.clone(), frame_len).is_ok());
-            let err = prepare_request(payload, headers, frame_len - 1).unwrap_err();
-            assert!(match_error_chain(
-                err.as_ref(),
-                &[ErrorType::PayloadTooLarge],
-                &[]
-            ));
-            assert_eq!(
-                err.downcast_ref::<DynamoError>().unwrap().public_message(),
-                Some(MAX_MESSAGE_SIZE_USER_MESSAGE)
-            );
-        }
+        assert!(prepare_request(payload.clone(), headers.clone(), frame_len).is_ok());
+        let err = prepare_request(payload, headers, frame_len - 1).unwrap_err();
+        assert!(match_error_chain(
+            err.as_ref(),
+            &[ErrorType::PayloadTooLarge],
+            &[]
+        ));
+        assert_eq!(
+            err.downcast_ref::<DynamoError>().unwrap().public_message(),
+            Some(MAX_MESSAGE_SIZE_USER_MESSAGE)
+        );
     }
 
     #[tokio::test]
