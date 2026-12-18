@@ -2000,15 +2000,19 @@ struct QwenXmlStreamState {
     lexical_state: QwenNativeLexicalState,
     /// Buffered text whose interpretation is unresolved, rather than a source position.
     pending_opener: String,
-    /// Must follow recovered opener text on mismatch and precede completed call events.
-    deferred_reasoning: Vec<String>,
+}
+
+/// Source responses live in ChoiceRecord. These positions keep them separate
+/// from parser-generated reasoning during coalescing and projection.
+#[derive(Default)]
+struct DeferredReasoning {
+    pending: usize,
+    finished: bool,
     /// Logprobs of chunks generated after the latest deferred reasoning, held until it
     /// is released.
-    deferred_logprobs: Option<ChatChoiceLogprobs>,
-    /// Entries in event/output lists, not XML character offsets: these preserve
-    /// deferred reasoning's original response metadata through projection.
-    deferred_reasoning_event_indices: HashSet<usize>,
-    deferred_reasoning_choice_indices: HashSet<usize>,
+    logprobs: Option<ChatChoiceLogprobs>,
+    event_indices: HashSet<usize>,
+    choice_indices: HashSet<usize>,
 }
 
 #[derive(Default)]
@@ -2465,6 +2469,7 @@ impl QuotedControlMarkerProbe {
 /// request, which is what gives per-stream isolation by construction.
 pub struct ChoiceState {
     native_grammar_state: NativeGrammarState,
+    deferred: Option<Box<DeferredReasoning>>,
     incomplete_native_call: bool,
     family: String,
     message_boundaries: Vec<Option<super::MessageBoundary>>,
@@ -2659,6 +2664,7 @@ impl ChoiceState {
             );
         }
         Ok(Self {
+            deferred: None,
             native_grammar_state: if matches!(&tool_output_mode, UnifiedToolOutputMode::Native) {
                 if uses_qwen_xml_grammar(family) {
                     NativeGrammarState::QwenXml(QwenXmlStreamState::default())
@@ -2747,7 +2753,7 @@ impl ChoiceState {
             && qwen.lexical_state.mode == QwenNativeLexicalMode::OutsideBlock
         {
             let held = std::mem::take(&mut qwen.pending_opener);
-            if !qwen.deferred_reasoning.is_empty() && !held.is_empty() {
+            if !held.is_empty() && self.deferred.as_ref().is_some_and(|d| d.pending != 0) {
                 if let Some((_resolution_end, opener_completed)) =
                     qwen_opener_resolution(&held, text)
                 {
@@ -2796,9 +2802,10 @@ impl ChoiceState {
                 && !qwen.pending_opener.is_empty())
     }
 
-    fn is_deferred_qwen_xml_reasoning_choice(&self, index: usize) -> bool {
-        matches!(&self.native_grammar_state, NativeGrammarState::QwenXml(qwen)
-            if qwen.deferred_reasoning_choice_indices.contains(&index))
+    fn is_deferred_reasoning_choice(&self, index: usize) -> bool {
+        self.deferred
+            .as_ref()
+            .is_some_and(|d| d.choice_indices.contains(&index))
     }
 
     fn parse_segment(&mut self, text: &str) -> Vec<UnifiedParserEvent> {
@@ -2836,16 +2843,10 @@ impl ChoiceState {
 
     /// Scores held since the previous queued reasoning were generated before this
     /// one, so they lead its source envelope's `logprobs`.
-    fn queue_qwen_opener_reasoning(
-        &mut self,
-        reasoning: String,
-        source_logprobs: &mut Option<ChatChoiceLogprobs>,
-    ) {
-        let NativeGrammarState::QwenXml(qwen) = &mut self.native_grammar_state else {
-            return;
-        };
-        qwen.deferred_reasoning.push(reasoning);
-        if let Some(mut held) = qwen.deferred_logprobs.take() {
+    fn queue_reasoning(&mut self, source_logprobs: &mut Option<ChatChoiceLogprobs>) {
+        let deferred = self.deferred.get_or_insert_default();
+        deferred.pending += 1;
+        if let Some(mut held) = deferred.logprobs.take() {
             if let Some(source) = source_logprobs.take() {
                 extend_logprobs(&mut held, source);
             }
@@ -2854,30 +2855,25 @@ impl ChoiceState {
     }
 
     fn prepend_pending_qwen_reasoning(&mut self, events: &mut Vec<UnifiedParserEvent>) {
-        let NativeGrammarState::QwenXml(qwen) = &mut self.native_grammar_state else {
-            return;
-        };
-        let mut reasoning = std::mem::take(&mut qwen.deferred_reasoning)
-            .into_iter()
-            .map(UnifiedParserEvent::Reasoning)
-            .collect::<Vec<_>>();
-        qwen.deferred_reasoning_event_indices
-            .extend(0..reasoning.len());
-        reasoning.append(events);
-        *events = reasoning;
+        let mut ordered = Vec::new();
+        self.append_pending_reasoning(&mut ordered);
+        ordered.append(events);
+        *events = ordered;
     }
 
-    fn append_pending_qwen_reasoning(&mut self, events: &mut Vec<UnifiedParserEvent>) {
-        let NativeGrammarState::QwenXml(qwen) = &mut self.native_grammar_state else {
+    fn append_pending_reasoning(&mut self, events: &mut Vec<UnifiedParserEvent>) {
+        let Some(deferred) = &mut self.deferred else {
             return;
         };
-        qwen.deferred_reasoning_event_indices
-            .extend(events.len()..events.len() + qwen.deferred_reasoning.len());
-        events.extend(
-            std::mem::take(&mut qwen.deferred_reasoning)
-                .into_iter()
-                .map(UnifiedParserEvent::Reasoning),
-        );
+        // The source owns the text and scores. Empty placeholders preserve order
+        // without taking token scores from the resolving chunk.
+        let count = std::mem::take(&mut deferred.pending);
+        deferred
+            .event_indices
+            .extend(events.len()..events.len() + count);
+        events.resize_with(events.len() + count, || {
+            UnifiedParserEvent::Reasoning(String::new())
+        });
     }
 
     fn insert_pending_qwen_reasoning_after_recovered_opener(
@@ -2885,10 +2881,6 @@ impl ChoiceState {
         held: &str,
         events: &mut Vec<UnifiedParserEvent>,
     ) {
-        let NativeGrammarState::QwenXml(qwen) = &mut self.native_grammar_state else {
-            return;
-        };
-        let pending = std::mem::take(&mut qwen.deferred_reasoning);
         let mut ordered = Vec::new();
         let mut inserted = false;
         for event in std::mem::take(events) {
@@ -2899,9 +2891,7 @@ impl ChoiceState {
                 if !held.is_empty() {
                     ordered.push(UnifiedParserEvent::Text(held.to_string()));
                 }
-                qwen.deferred_reasoning_event_indices
-                    .extend(ordered.len()..ordered.len() + pending.len());
-                ordered.extend(pending.iter().cloned().map(UnifiedParserEvent::Reasoning));
+                self.append_pending_reasoning(&mut ordered);
                 if !remainder.is_empty() {
                     ordered.push(UnifiedParserEvent::Text(remainder.to_string()));
                 }
@@ -2914,9 +2904,7 @@ impl ChoiceState {
             // TODO(frontend-crates): parser 0.7.17 malformed-call recovery still needs
             // a source-order barrier. Recovered text can span this thought at EOF;
             // matching a repeated opener cannot recover its original position.
-            qwen.deferred_reasoning_event_indices
-                .extend(ordered.len()..ordered.len() + pending.len());
-            ordered.extend(pending.into_iter().map(UnifiedParserEvent::Reasoning));
+            self.append_pending_reasoning(&mut ordered);
         }
         *events = ordered;
     }
@@ -2954,6 +2942,9 @@ impl ChoiceState {
             let mut events = self.push(&document.held);
             events.extend(self.finish_with_eos(confirmed_eos));
             return events;
+        }
+        if let Some(deferred) = &mut self.deferred {
+            deferred.finished = true;
         }
         if self.failed {
             return Vec::new();
@@ -2993,7 +2984,9 @@ impl ChoiceState {
                 self.give_up("")
             }
         });
-        self.append_pending_qwen_reasoning(&mut events);
+        if matches!(self.native_grammar_state, NativeGrammarState::QwenXml(_)) {
+            self.append_pending_reasoning(&mut events);
+        }
         events
     }
 
@@ -3188,16 +3181,17 @@ impl ChoiceState {
         let terminal_tool_call_delta = finish_reason_closes_tool_calls(finish_reason.as_ref());
         // Queued reasoning belongs to its earlier source response. Coalescing it
         // with parser reasoning would erase the source envelope's event boundary.
-        let source_positions = match &mut self.native_grammar_state {
-            NativeGrammarState::QwenXml(qwen) => {
-                let indices = std::mem::take(&mut qwen.deferred_reasoning_event_indices);
-                qwen.deferred_reasoning_choice_indices.clear();
-                indices
-            }
-            _ => HashSet::new(),
-        };
+        let source_positions = self
+            .deferred
+            .as_mut()
+            .map(|deferred| {
+                deferred.choice_indices.clear();
+                std::mem::take(&mut deferred.event_indices)
+            })
+            .unwrap_or_default();
         let mut run = Vec::new();
         let mut projected = Vec::new();
+        let mut after_kimi_sources = None;
         for (position, delta) in deltas.into_iter().enumerate() {
             // Muse Spark boundaries feed the Responses API through the sidecar.
             // Other families must not create empty chunks for optional metadata.
@@ -3215,20 +3209,30 @@ impl ChoiceState {
             }
             if source_positions.contains(&position) {
                 projected.extend(coalesce(std::mem::take(&mut run)));
-                if let NativeGrammarState::QwenXml(qwen) = &mut self.native_grammar_state {
-                    qwen.deferred_reasoning_choice_indices
-                        .insert(projected.len());
+                if let Some(deferred) = &mut self.deferred {
+                    deferred.choice_indices.insert(projected.len());
                 }
                 projected.push(delta);
+                if self.family == KIMI_K3_UNIFIED_FAMILY {
+                    after_kimi_sources = Some(projected.len());
+                }
             } else {
                 run.push(delta);
             }
         }
         projected.extend(coalesce(run));
-        let deltas = projected;
-        let envelope_position = (0..deltas.len())
-            .find(|position| !self.is_deferred_qwen_xml_reasoning_choice(*position));
+        let envelope_position =
+            (0..projected.len()).find(|position| !self.is_deferred_reasoning_choice(*position));
         let mut original = original.clone();
+        // The completed call keeps the envelope, but reasoning on its closing
+        // chunk was generated after the queued sources.
+        if let Some(after) = after_kimi_sources
+            && envelope_position.is_some_and(|position| position < after)
+            && let Some(reasoning) = original.delta.reasoning_content.take()
+        {
+            projected.insert(after, UnifiedParserEvent::Reasoning(reasoning));
+        }
+        let deltas = projected;
         if let Some(original_calls) = original.delta.tool_calls.as_mut() {
             for call in original_calls {
                 let tool_index = normalize_passthrough_tool_call(
@@ -3278,7 +3282,7 @@ impl ChoiceState {
                     choice.delta.tool_calls = Some(original_calls);
                 }
             }
-            if position + 1 == count && !self.is_deferred_qwen_xml_reasoning_choice(position) {
+            if position + 1 == count && !self.is_deferred_reasoning_choice(position) {
                 choice.finish_reason = self.normalize_finish_reason(finish_reason);
             }
             choices.push(choice);
@@ -3286,8 +3290,7 @@ impl ChoiceState {
 
         if !choices.is_empty()
             && (envelope_position.is_none()
-                || (finish_reason.is_some()
-                    && self.is_deferred_qwen_xml_reasoning_choice(count - 1)))
+                || (finish_reason.is_some() && self.is_deferred_reasoning_choice(count - 1)))
         {
             let mut choice = empty_choice(index);
             if envelope_position.is_none() {
@@ -3333,30 +3336,34 @@ impl ChoiceState {
         // Queued reasoning arrived before this chunk, so this chunk's logprobs must
         // not ride ahead of it: hold them while it is queued, then follow it.
         let mut logprobs = original.logprobs.take();
-        if let NativeGrammarState::QwenXml(qwen) = &mut self.native_grammar_state {
-            if let Some(mut held) = qwen.deferred_logprobs.take() {
+        if let Some(deferred) = &mut self.deferred {
+            if let Some(mut held) = deferred.logprobs.take() {
                 if let Some(source) = logprobs.take() {
                     extend_logprobs(&mut held, source);
                 }
                 logprobs = Some(held);
             }
-            if !qwen.deferred_reasoning.is_empty() {
-                qwen.deferred_logprobs = logprobs.take();
+            if deferred.pending != 0 {
+                deferred.logprobs = logprobs.take();
             }
         }
         if let Some(logprobs) = logprobs {
             let last_is_queued = choices
                 .len()
                 .checked_sub(1)
-                .is_some_and(|last| self.is_deferred_qwen_xml_reasoning_choice(last));
+                .is_some_and(|last| self.is_deferred_reasoning_choice(last));
             if choices.is_empty() || last_is_queued {
                 choices.push(empty_choice(index));
             }
             // A chunk that fans out into several choices gives each one the scores
             // of its own tokens when the token texts tile the chunk; otherwise the
             // whole record stays on the last choice.
+            // Splitting across a Kimi source would move the closing chunk's
+            // prefix scores onto the call, ahead of the earlier source scores.
             let raw = match original.delta.content.as_ref() {
-                Some(ChatCompletionMessageContent::Text(text)) if !last_is_queued => {
+                Some(ChatCompletionMessageContent::Text(text))
+                    if !last_is_queued && after_kimi_sources.is_none() =>
+                {
                     Some(text.as_str())
                 }
                 _ => None,
@@ -3414,6 +3421,9 @@ impl ChoiceState {
                 UnifiedParserEvent::ToolCall(call) => call,
                 UnifiedParserEvent::ToolCallAbandoned { tool_index } => {
                     self.abandon_kimi_native_tool_call(tool_index);
+                    if self.pending_kimi_native_tool_calls.is_empty() {
+                        self.append_pending_reasoning(&mut ready);
+                    }
                     continue;
                 }
                 other => {
@@ -3454,7 +3464,16 @@ impl ChoiceState {
                 self.abandoned_kimi_parser_indices
                     .retain(|abandoned_index| *abandoned_index > completed_parser_index);
                 ready.push(UnifiedParserEvent::ToolCall(call));
+                // Release before a later sibling in this same parser batch.
+                if self.pending_kimi_native_tool_calls.is_empty() {
+                    self.append_pending_reasoning(&mut ready);
+                }
             }
+        }
+        // EOF can discard a partial call without an abandonment event. Keep
+        // the buffer as truncation evidence, but release its reasoning.
+        if self.deferred.as_ref().is_some_and(|d| d.finished) {
+            self.append_pending_reasoning(&mut ready);
         }
         ready
     }
@@ -3950,8 +3969,8 @@ struct ChoiceRecord {
     /// Leading whitespace held until a Reasoning-prefill guided request reveals
     /// whether generation starts with reasoning prose or bare guided JSON.
     pending_guided_prefill_whitespace: String,
-    /// Source envelopes for Qwen reasoning held until a split native opener resolves.
-    deferred_qwen_xml_reasoning_responses: VecDeque<DeferredQwenXmlReasoningResponse>,
+    /// Source envelopes held behind a split Qwen opener or a buffered Kimi call.
+    deferred_reasoning_responses: VecDeque<DeferredReasoningResponse>,
     tool_emitted: bool,
     finished: bool,
     /// Whether an already-parsed chunk has EVER interrupted this choice. An
@@ -3965,7 +3984,7 @@ struct ChoiceRecord {
     detoured: bool,
 }
 
-struct DeferredQwenXmlReasoningResponse {
+struct DeferredReasoningResponse {
     text: String,
     choice: ChatChoiceStream,
     response: Annotated<NvCreateChatCompletionStreamResponse>,
@@ -4147,11 +4166,11 @@ fn extend_logprobs(held: &mut ChatChoiceLogprobs, later: ChatChoiceLogprobs) {
     }
 }
 
-fn take_qwen_reasoning_response(
+fn take_reasoning_response(
     record: &mut ChoiceRecord,
 ) -> Annotated<Box<NvCreateChatCompletionStreamResponse>> {
     let pending = record
-        .deferred_qwen_xml_reasoning_responses
+        .deferred_reasoning_responses
         .pop_front()
         .expect("queued reasoning event must have a source response");
     let mut response = pending.response;
@@ -4176,8 +4195,8 @@ fn stream_chunks_for_choices(
         .into_iter()
         .enumerate()
         .map(|(position, choice)| {
-            if state.is_deferred_qwen_xml_reasoning_choice(position) {
-                FinishedStreamChunk::Source(take_qwen_reasoning_response(record))
+            if state.is_deferred_reasoning_choice(position) {
+                FinishedStreamChunk::Source(take_reasoning_response(record))
             } else if let Some(boundary) = state.message_boundaries.get(position).cloned().flatten()
             {
                 FinishedStreamChunk::Boundary(choice, boundary)
@@ -4283,7 +4302,7 @@ fn finish_unterminated_choices(
                 state.resolve_complete_parsed_tool_calls_at_eof();
                 if let Some(reason) = state.unterminated_finish_reason() {
                     if let Some(last_position) = flushed.len().checked_sub(1) {
-                        if state.is_deferred_qwen_xml_reasoning_choice(last_position) {
+                        if state.is_deferred_reasoning_choice(last_position) {
                             let mut terminal = empty_choice(index);
                             terminal.finish_reason = Some(reason);
                             flushed.push(terminal);
@@ -4304,10 +4323,8 @@ fn finish_unterminated_choices(
                     choice.delta.reasoning_content = Some(pending_whitespace);
                     chunks.push(FinishedStreamChunk::Choice(choice));
                 }
-                while !record.deferred_qwen_xml_reasoning_responses.is_empty() {
-                    chunks.push(FinishedStreamChunk::Source(take_qwen_reasoning_response(
-                        record,
-                    )));
+                while !record.deferred_reasoning_responses.is_empty() {
+                    chunks.push(FinishedStreamChunk::Source(take_reasoning_response(record)));
                 }
                 resolve_complete_parsed_tool_calls_at_eof(
                     &mut record.pending_parsed_tool_calls,
@@ -4803,8 +4820,8 @@ where
             let originals = std::mem::take(&mut chat.inner.choices);
             let mut emitted: Vec<ChatChoiceStream> = Vec::new();
             let mut phase_boundaries = HashMap::new();
-            let mut deferred_qwen_responses = Vec::new();
-            let mut qwen_source_metadata_deferred = false;
+            let mut deferred_responses = Vec::new();
+            let mut source_metadata_deferred = false;
             for mut original in originals {
                 if already_parsed(&original) {
                     if let Some(prefix) = undecided_guided_prefix.remove(&original.index)
@@ -4861,7 +4878,7 @@ where
                                     return;
                                 }
                                 FinishedStreamChunk::Source(response) => {
-                                    deferred_qwen_responses.push((emitted.len(), response));
+                                    deferred_responses.push((emitted.len(), response));
                                 }
                                 FinishedStreamChunk::Boundary(choice, boundary) => {
                                     phase_boundaries.insert(emitted.len(), boundary);
@@ -4941,21 +4958,21 @@ where
                         && states
                             .get(&original.index)
                             .is_some_and(ChoiceState::should_preserve_reasoning_only_state);
-                    let queue_qwen_opener_reasoning = preserve_reasoning_only_state
+                    let queue_reasoning = preserve_reasoning_only_state
                         && original
                             .delta
                             .reasoning_content
                             .as_ref()
                             .is_some_and(|reasoning| !reasoning.is_empty())
-                        && uses_qwen_xml_grammar(family)
-                        && states.get(&original.index).is_some_and(ChoiceState::has_pending_qwen_xml_opener);
+                        && (has_buffered_native_kimi_call
+                            || states.get(&original.index).is_some_and(ChoiceState::has_pending_qwen_xml_opener));
                     if preserve_reasoning_only_state {
                         // Reasoning is an ordered event between generated bytes, not a
                         // replacement parser input. Keep the parser state alive so a
                         // later raw chunk can finish the same native call or guided
                         // argument object. Kimi may still be buffering an open JSON
                         // string before its first tool-call event.
-                        if queue_qwen_opener_reasoning {
+                        if queue_reasoning {
                             let reasoning = original
                                 .delta
                                 .reasoning_content
@@ -4964,22 +4981,19 @@ where
                             states
                                 .get_mut(&original.index)
                                 .expect("preserved parser state must still exist")
-                                .queue_qwen_opener_reasoning(
-                                    reasoning.clone(),
-                                    &mut original.logprobs,
-                                );
+                                .queue_reasoning(&mut original.logprobs);
                             let mut source_data = chat.clone();
                             source_data.inner.choices.clear();
-                            let keep_source_metadata = !qwen_source_metadata_deferred;
-                            qwen_source_metadata_deferred = true;
+                            let keep_source_metadata = !source_metadata_deferred;
+                            source_metadata_deferred = true;
                             if !keep_source_metadata {
                                 source_data.tool_call_completion.clear();
                                 source_data.inner.usage = None;
                                 source_data.nvext = None;
                                 source_data.llm_metrics = None;
                             }
-                            record.deferred_qwen_xml_reasoning_responses.push_back(
-                                DeferredQwenXmlReasoningResponse {
+                            record.deferred_reasoning_responses.push_back(
+                                DeferredReasoningResponse {
                                     text: reasoning,
                                     choice: original.clone(),
                                     response: Annotated {
@@ -5073,7 +5087,7 @@ where
                             match output {
                             FinishedStreamChunk::Error(error) => { yield Annotated::from_error(error.to_string()); return; }
                                 FinishedStreamChunk::Source(response) => {
-                                    deferred_qwen_responses.push((emitted.len(), response));
+                                    deferred_responses.push((emitted.len(), response));
                                 }
                                 FinishedStreamChunk::Boundary(choice, boundary) => {
                                     phase_boundaries.insert(emitted.len(), boundary);
@@ -5088,7 +5102,7 @@ where
                     if original.finish_reason.is_some() {
                         record.finished = true;
                     }
-                    if !queue_qwen_opener_reasoning {
+                    if !queue_reasoning {
                         emitted.push(original);
                     }
                     continue;
@@ -5138,7 +5152,7 @@ where
                             match output {
                             FinishedStreamChunk::Error(error) => { yield Annotated::from_error(error.to_string()); return; }
                                 FinishedStreamChunk::Source(response) => {
-                                    deferred_qwen_responses.push((emitted.len(), response));
+                                    deferred_responses.push((emitted.len(), response));
                                 }
                                 FinishedStreamChunk::Boundary(choice, boundary) => {
                                     phase_boundaries.insert(emitted.len(), boundary);
@@ -5417,7 +5431,7 @@ where
                     match output {
                             FinishedStreamChunk::Error(error) => { yield Annotated::from_error(error.to_string()); return; }
                         FinishedStreamChunk::Source(response) => {
-                            deferred_qwen_responses.push((emitted.len() + parsed.len(), response));
+                            deferred_responses.push((emitted.len() + parsed.len(), response));
                         }
                         FinishedStreamChunk::Boundary(choice, boundary) => {
                             phase_boundaries.insert(emitted.len() + parsed.len(), boundary);
@@ -5435,7 +5449,7 @@ where
                 emitted.extend(parsed);
             }
 
-            if qwen_source_metadata_deferred {
+            if source_metadata_deferred {
                 chat.tool_call_completion.clear();
                 chat.inner.usage = None;
                 chat.nvext = None;
@@ -5446,7 +5460,7 @@ where
                 response.error = None;
             }
 
-            if emitted.is_empty() && deferred_qwen_responses.is_empty() {
+            if emitted.is_empty() && deferred_responses.is_empty() {
                 continue;
             }
 
@@ -5456,15 +5470,15 @@ where
             // source chunk's classification without counting it twice.
             let last = emitted.len().checked_sub(1);
             let llm_metrics_position = fanout_llm_metrics_position(&emitted);
-            let mut deferred_qwen_responses = deferred_qwen_responses.into_iter().peekable();
+            let mut deferred_responses = deferred_responses.into_iter().peekable();
             for position in 0..=emitted.len() {
-                while deferred_qwen_responses
+                while deferred_responses
                     .peek()
                     .is_some_and(|(deferred_position, _)| *deferred_position == position)
                 {
-                    let (_, response) = deferred_qwen_responses
+                    let (_, response) = deferred_responses
                         .next()
-                        .expect("peeked Qwen response should be present");
+                        .expect("peeked source response should be present");
                     yield normalized_source_response(response, &states, &records);
                 }
                 let Some(choice) = emitted.get(position).cloned() else {
@@ -7508,6 +7522,334 @@ pub(crate) mod tests {
         assert_eq!(retry.unterminated_finish_reason(), None);
     }
 
+    fn reasoning_source(text: &str) -> Annotated<NvCreateChatCompletionStreamResponse> {
+        let mut source = chunk("", false);
+        source.id = Some(text.into());
+        let choice = &mut source.data.as_mut().unwrap().inner.choices[0];
+        choice.delta.content = None;
+        choice.delta.reasoning_content = Some(text.into());
+        source
+    }
+
+    const KIMI_PARIS_PREFIX: &str = concat!(
+        "<|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|>",
+        "<|open|>argument key=\"city\" type=\"string\"<|sep|>Pa",
+    );
+
+    const KIMI_PARIS_TAIL: &str = "ris<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>";
+
+    #[tokio::test]
+    async fn kimi_resolving_chunk_keeps_mixed_reasoning_after_deferred_sources() {
+        let mut tail = chunk(KIMI_PARIS_TAIL, true);
+        tail.data.as_mut().unwrap().inner.choices[0]
+            .delta
+            .reasoning_content = Some("second".into());
+        let responses = apply_stream_with_kimi_native_tool_call_streaming(
+            stream::iter([
+                chunk(KIMI_PARIS_PREFIX, false),
+                reasoning_source("first"),
+                tail,
+            ]),
+            Some(weather_tools()),
+            GuidedToolConstraint::None,
+            UnifiedParserStartingState::Response,
+            KIMI_K3_UNIFIED_FAMILY,
+            true,
+            false,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let choices = collect_choices(&responses);
+        let ordered = choices
+            .iter()
+            .flat_map(|c| {
+                [
+                    c.delta.tool_calls.as_ref().map(|_| "call"),
+                    c.delta.reasoning_content.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ordered, ["call", "first", "second"]);
+        let call = choices
+            .iter()
+            .find(|c| c.delta.tool_calls.is_some())
+            .unwrap();
+        assert_eq!(call.delta.role, Some(Role::Assistant));
+        let aggregate = super::super::aggregator::DeltaAggregator::apply(
+            stream::iter(responses),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let choice = &aggregate.inner.choices[0];
+        assert_eq!(
+            choice.message.reasoning_content.as_deref(),
+            Some("firstsecond")
+        );
+        assert_eq!(choice.finish_reason, Some(FinishReason::ToolCalls));
+    }
+
+    #[tokio::test]
+    async fn kimi_resolving_chunk_keeps_scores_after_deferred_sources() {
+        let prefix = concat!(
+            "ris<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>",
+            "<|open|>response<|sep|>",
+        );
+        let tail = scored_tokens(chunk(&format!("{prefix}answer"), true), &[prefix, "answer"]);
+        let responses = apply_stream_with_kimi_native_tool_call_streaming(
+            stream::iter([
+                chunk(KIMI_PARIS_PREFIX, false),
+                scored_tokens(reasoning_source("first"), &["first"]),
+                tail,
+            ]),
+            Some(weather_tools()),
+            GuidedToolConstraint::None,
+            UnifiedParserStartingState::Response,
+            KIMI_K3_UNIFIED_FAMILY,
+            true,
+            false,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let choices = collect_choices(&responses);
+        assert!(choices.iter().any(|c| matches!(&c.delta.content, Some(ChatCompletionMessageContent::Text(t)) if t == "answer")));
+        let tokens = choices
+            .iter()
+            .flat_map(|c| choice_tokens(c))
+            .collect::<Vec<_>>();
+        assert_eq!(tokens, ["first", prefix, "answer"]);
+    }
+
+    #[tokio::test]
+    async fn kimi_native_buffer_keeps_reasoning_detour_after_the_earlier_call() {
+        use crate::openai::responses::{ResponseParams, stream_converter::ResponseStreamConverter};
+        use axum::response::IntoResponse;
+
+        let mut thought = reasoning_source("thought");
+        let data = thought.data.as_mut().unwrap();
+        data.llm_metrics = Some(crate::annotations::LLMMetricAnnotation {
+            chunk_tokens: 7,
+            ..Default::default()
+        });
+        data.inner.choices[0].logprobs = Some(
+            serde_json::from_value(serde_json::json!({
+                "content": [{"token":"thought","logprob":-0.5,"bytes":[],"top_logprobs":[]}]
+            }))
+            .unwrap(),
+        );
+        let responses = apply_stream_with_kimi_native_tool_call_streaming(
+            stream::iter([
+                chunk(KIMI_PARIS_PREFIX, false),
+                thought,
+                reasoning_source(" again"),
+                chunk(KIMI_PARIS_TAIL, true),
+            ]),
+            Some(weather_tools()),
+            GuidedToolConstraint::None,
+            UnifiedParserStartingState::Response,
+            KIMI_K3_UNIFIED_FAMILY,
+            true,
+            false,
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert!(responses.iter().all(|response| !response.is_error()));
+        let choices = collect_choices(&responses);
+        let ordered = choices
+            .iter()
+            .filter_map(|choice| {
+                if choice.delta.tool_calls.is_some() {
+                    Some("call")
+                } else {
+                    choice.delta.reasoning_content.as_deref()
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ordered, ["call", "thought", " again"]);
+        assert_eq!(
+            responses
+                .iter()
+                .filter_map(|r| r.id.as_deref())
+                .collect::<Vec<_>>(),
+            ["thought", " again"]
+        );
+        assert_eq!(
+            choices
+                .iter()
+                .filter_map(|c| c.finish_reason)
+                .collect::<Vec<_>>(),
+            [FinishReason::ToolCalls]
+        );
+        let scored = responses
+            .iter()
+            .filter_map(|r| {
+                let data = r.data.as_ref()?;
+                let choice = &data.inner.choices[0];
+                (choice.logprobs.is_some() || data.llm_metrics.is_some()).then_some((
+                    r.id.as_deref(),
+                    choice,
+                    data,
+                ))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(scored.len(), 1);
+        let (id, choice, data) = scored[0];
+        assert_eq!(id, Some("thought"));
+        assert_eq!(
+            choice.logprobs.as_ref().unwrap().content.as_ref().unwrap()[0].token,
+            "thought"
+        );
+        assert_eq!(data.llm_metrics.as_ref().unwrap().chunk_tokens, 7);
+
+        let mut converter = ResponseStreamConverter::new(
+            "kimi".into(),
+            ResponseParams {
+                reasoning: Some(
+                    serde_json::from_value(serde_json::json!({"summary":"auto"})).unwrap(),
+                ),
+                ..Default::default()
+            },
+        );
+        let mut events = converter.emit_start_events();
+        for response in &responses {
+            events.extend(converter.process_chunk(response.data.as_ref().unwrap()));
+        }
+        events.extend(converter.emit_end_events());
+        let body = axum::response::Sse::new(stream::iter(events))
+            .into_response()
+            .into_body();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let last = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let completed: serde_json::Value = serde_json::from_str(last).unwrap();
+        let output = completed["response"]["output"].as_array().unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0]["type"], "function_call");
+        assert_eq!(output[1]["type"], "reasoning");
+
+        let aggregate = super::super::aggregator::DeltaAggregator::apply(
+            stream::iter(responses),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let choice = &aggregate.inner.choices[0];
+        assert_eq!(choice.finish_reason, Some(FinishReason::ToolCalls));
+        assert_eq!(
+            choice.message.reasoning_content.as_deref(),
+            Some("thought again")
+        );
+        let calls = choice.message.tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.arguments, r#"{"city":"Paris"}"#);
+    }
+
+    #[tokio::test]
+    async fn kimi_truncation_releases_reasoning_without_a_call() {
+        for terminal in [false, true] {
+            let mut inputs = vec![chunk(KIMI_PARIS_PREFIX, false), reasoning_source("thought")];
+            if terminal {
+                inputs.push(chunk("", true));
+            }
+            let responses = apply_stream_with_kimi_native_tool_call_streaming(
+                stream::iter(inputs),
+                Some(weather_tools()),
+                GuidedToolConstraint::None,
+                UnifiedParserStartingState::Response,
+                KIMI_K3_UNIFIED_FAMILY,
+                true,
+                false,
+            )
+            .collect::<Vec<_>>()
+            .await;
+            let choices = collect_choices(&responses);
+            assert!(streamed_calls(&choices).is_empty());
+            assert_eq!(
+                choices
+                    .iter()
+                    .filter_map(|c| c.delta.reasoning_content.as_deref())
+                    .collect::<Vec<_>>(),
+                ["thought"]
+            );
+            assert_eq!(
+                choices
+                    .iter()
+                    .filter_map(|c| c.finish_reason)
+                    .collect::<Vec<_>>(),
+                [FinishReason::Length]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn kimi_raw_json_detour_respects_streaming_mode_and_sibling_order() {
+        let first = concat!(
+            "<|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|>",
+            "<|open|>json type=\"object\"<|sep|>{\"city\":\"Pa",
+        );
+        let tail = concat!(
+            "<|close|>call<|sep|>ris\"}<|close|>json<|sep|><|close|>call<|sep|>",
+            "<|open|>call tool=\"get_weather\" index=\"2\"<|sep|>",
+            "<|open|>json type=\"object\"<|sep|>{\"city\":\"Tokyo\"}<|close|>json<|sep|>",
+            "<|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>",
+        );
+        for streaming in [false, true] {
+            for split in [0, 4, 18, 39, tail.len()] {
+                let responses = apply_stream_with_kimi_native_tool_call_streaming(
+                    stream::iter([
+                        chunk(first, false),
+                        reasoning_source("thought"),
+                        chunk(&tail[..split], false),
+                        chunk(&tail[split..], true),
+                    ]),
+                    Some(weather_tools()),
+                    GuidedToolConstraint::None,
+                    UnifiedParserStartingState::Response,
+                    KIMI_K3_UNIFIED_FAMILY,
+                    true,
+                    streaming,
+                )
+                .collect::<Vec<_>>()
+                .await;
+                let choices = collect_choices(&responses);
+                let calls = streamed_calls(&choices);
+                assert_eq!(calls.len(), 2);
+                assert_eq!(calls[0].1, r#"{"city":"Pa<|close|>call<|sep|>ris"}"#);
+                assert_eq!(calls[1].1, r#"{"city":"Tokyo"}"#);
+                let thought = choices
+                    .iter()
+                    .position(|c| c.delta.reasoning_content.as_deref() == Some("thought"))
+                    .unwrap();
+                let indices = |slice: &[&ChatChoiceStream]| {
+                    slice
+                        .iter()
+                        .filter_map(|c| c.delta.tool_calls.as_ref())
+                        .flatten()
+                        .map(|c| c.index)
+                        .collect::<Vec<_>>()
+                };
+                let before = indices(&choices[..thought]);
+                let after = indices(&choices[thought + 1..]);
+                assert!(before.contains(&0) && !before.contains(&1));
+                assert_eq!(after.contains(&0), streaming);
+                assert!(after.contains(&1));
+                assert_eq!(
+                    choices
+                        .iter()
+                        .filter_map(|c| c.finish_reason)
+                        .collect::<Vec<_>>(),
+                    [FinishReason::ToolCalls]
+                );
+            }
+        }
+    }
+
     #[test]
     fn native_kimi_calls_wait_for_completion_and_receive_compact_public_indices() {
         let mut state = ChoiceState::new(
@@ -7899,7 +8241,11 @@ pub(crate) mod tests {
 
         for streaming in [false, true] {
             let responses = apply_stream_with_kimi_native_tool_call_streaming(
-                stream::iter([chunk(first, false), chunk(retry, true)]),
+                stream::iter([
+                    chunk(first, false),
+                    reasoning_source("thought"),
+                    chunk(retry, true),
+                ]),
                 None,
                 GuidedToolConstraint::None,
                 UnifiedParserStartingState::None,
@@ -7910,6 +8256,28 @@ pub(crate) mod tests {
             .collect::<Vec<_>>()
             .await;
             let choices = collect_choices(&responses);
+            if !streaming {
+                let ordered = choices
+                    .iter()
+                    .filter_map(|choice| {
+                        choice
+                            .delta
+                            .reasoning_content
+                            .as_deref()
+                            .or_else(|| choice.delta.tool_calls.as_ref().map(|_| "retry"))
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(ordered, ["thought", "retry"]);
+                assert_eq!(streamed_calls(&choices).len(), 1);
+                assert_eq!(
+                    choices
+                        .iter()
+                        .find_map(|c| c.delta.tool_calls.as_ref())
+                        .unwrap()[0]
+                        .index,
+                    0
+                );
+            }
             let calls: Vec<_> = choices
                 .iter()
                 .filter_map(|choice| choice.delta.tool_calls.as_ref())
@@ -8224,9 +8592,7 @@ pub(crate) mod tests {
                     ) => {
                         assert!(qwen.lexical_state.mode == QwenNativeLexicalMode::OutsideBlock);
                         assert!(qwen.pending_opener.is_empty());
-                        assert!(qwen.deferred_reasoning.is_empty());
-                        assert!(qwen.deferred_reasoning_event_indices.is_empty());
-                        assert!(qwen.deferred_reasoning_choice_indices.is_empty());
+                        assert!(state.deferred.is_none());
                     }
                     (
                         NativeGrammarState::Glm(glm),
@@ -8244,7 +8610,7 @@ pub(crate) mod tests {
                     ) => {}
                     _ => panic!("wrong adapter grammar state for {family} / {mode:?}"),
                 }
-                assert!(!state.is_deferred_qwen_xml_reasoning_choice(0));
+                assert!(!state.is_deferred_reasoning_choice(0));
             }
         }
     }
@@ -12782,6 +13148,7 @@ pub(crate) mod tests {
     fn a_failed_push_keeps_committed_events_before_recovered_bytes() {
         let mut state = ChoiceState {
             message_boundaries: Vec::new(),
+            deferred: None,
             native_grammar_state: NativeGrammarState::None,
             incomplete_native_call: false,
             family: "test".to_string(),
@@ -13533,13 +13900,11 @@ pub(crate) mod tests {
                 let mut records = HashMap::from([(
                     0,
                     ChoiceRecord {
-                        deferred_qwen_xml_reasoning_responses: VecDeque::from([
-                            DeferredQwenXmlReasoningResponse {
-                                text: "detour".into(),
-                                choice: expected.clone(),
-                                response: source.clone(),
-                            },
-                        ]),
+                        deferred_reasoning_responses: VecDeque::from([DeferredReasoningResponse {
+                            text: "detour".into(),
+                            choice: expected.clone(),
+                            response: source.clone(),
+                        }]),
                         ..ChoiceRecord::default()
                     },
                 )]);
