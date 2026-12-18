@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import asyncio
 import gc
 import logging
 import os
@@ -16,6 +15,7 @@ from dynamo.common.snapshot.lifecycle import (
 )
 
 from .args import Config
+from .constants import MX_LOAD_FORMATS
 from .handlers import VllmEnginePauseController
 from .publisher import StatLoggerFactory
 from .worker_factory import EngineSetupResult, SnapshotEngineSetupResult
@@ -26,38 +26,24 @@ logger = logging.getLogger(__name__)
 class _ReleaseOnlyKvCache:
     """Engine client that discards only the KV cache before a snapshot.
 
-    Snapshot captures the weights on the GPU, so they need no host copy.
+    Snapshot captures the weights on the GPU, so they need no host copy. Only
+    for vLLM 0.33 (enterprise image), whose checkpoint_prepare expects a
+    released KV cache; remove once it ships 0.34.
     """
 
     def __init__(self, engine_client: Any):
         self._engine_client = engine_client
-        # vLLM 0.33 (enterprise image) has no checkpoint_state, and its
-        # checkpoint_prepare expects a released KV cache; remove once it ships 0.34.
-        self._has_checkpoint_state = hasattr(engine_client, "checkpoint_state")
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._engine_client, name)
 
     async def sleep(self, *_args: object) -> None:
-        # From vLLM 0.34, checkpoint_prepare releases the KV cache itself and
-        # refuses an engine that is already asleep.
-        if not self._has_checkpoint_state:
-            await self._engine_client.release_kv_cache_memory()
+        await self._engine_client.release_kv_cache_memory()
 
     async def checkpoint_prepare(self) -> None:
         refusal = await self._engine_client.checkpoint_prepare()
         if refusal is not None:
             raise RuntimeError(f"vLLM refused to prepare for a checkpoint: {refusal}")
-        if not self._has_checkpoint_state:
-            return
-        state, error = await self._engine_client.checkpoint_state()
-        while state == "preparing":
-            await asyncio.sleep(0.05)
-            state, error = await self._engine_client.checkpoint_state()
-        if state != "prepared":
-            raise RuntimeError(
-                f"vLLM failed to prepare for a checkpoint ({state}): {error}"
-            )
 
 
 class _GmsCheckpoint:
@@ -65,7 +51,8 @@ class _GmsCheckpoint:
 
     GMS restores weights outside the checkpoint, so they are released by
     sleeping. vLLM 0.34's checkpoint_prepare refuses a sleeping engine, so run
-    the worker step that 0.33's checkpoint_prepare ran.
+    the worker step that 0.33's checkpoint_prepare ran. GMS V1 on vLLM 0.34
+    releases them in checkpoint_prepare instead and does not need this.
     """
 
     def __init__(self, engine_client: Any):
@@ -79,6 +66,36 @@ class _GmsCheckpoint:
 
     async def checkpoint_restore(self) -> None:
         await self._engine_client.collective_rpc("checkpoint_restore")
+
+
+def _snapshot_engine_client(config: Config, engine_client: Any) -> tuple[Any, bool]:
+    """Pick how the engine is paused for a snapshot.
+
+    Returns the engine client for the pause controller and whether vLLM's
+    process checkpoint lifecycle does the whole pause and resume.
+    """
+    load_format = getattr(config.engine_args, "load_format", None)
+    gms_v1 = os.environ.get("DYN_GMS_USE_V1") == "true"
+    # vLLM 0.33 (enterprise image) has no checkpoint_state; from 0.34 its
+    # checkpoint_prepare drains the engine and releases the KV cache itself.
+    has_lifecycle = hasattr(engine_client, "checkpoint_state")
+    # The lifecycle releases memory only through the sleep-mode backend's
+    # discard(). These engines still sleep, as before: the legacy GMS worker
+    # unmaps its weights in sleep(); with a ModelExpress load format, vLLM
+    # builds that have the loader sleep hook withdraw the publication there;
+    # and --enable-nccl-comm-suspend releases communicator memory in sleep().
+    needs_sleep = load_format == "gms" or (
+        gms_v1
+        and (
+            load_format in MX_LOAD_FORMATS
+            or getattr(config.engine_args, "enable_nccl_comm_suspend", False)
+        )
+    )
+    if has_lifecycle and not needs_sleep:
+        return engine_client, True
+    if load_format == "gms" or gms_v1:
+        return _GmsCheckpoint(engine_client), False
+    return _ReleaseOnlyKvCache(engine_client), False
 
 
 def apply_restore_served_model_name(config: Config) -> None:
@@ -116,14 +133,7 @@ async def prepare_snapshot_engine(
         embedding_worker=config.embedding_worker,
     )
     engine = setup_vllm_engine(config, stat_logger_factory)
-    engine_client: _ReleaseOnlyKvCache | _GmsCheckpoint
-    if (
-        getattr(config.engine_args, "load_format", None) != "gms"
-        and os.environ.get("DYN_GMS_USE_V1") != "true"
-    ):
-        engine_client = _ReleaseOnlyKvCache(engine[0])
-    else:
-        engine_client = _GmsCheckpoint(engine[0])
+    engine_client, checkpoint_lifecycle = _snapshot_engine_client(config, engine[0])
 
     gc.collect()
     snapshot_controller = EngineSnapshotController(
@@ -131,6 +141,7 @@ async def prepare_snapshot_engine(
         pause_controller=VllmEnginePauseController(
             engine_client,
             prepare_for_process_checkpoint=True,
+            checkpoint_lifecycle=checkpoint_lifecycle,
         ),
         snapshot_config=snapshot_config,
         pause_args=(None,),
