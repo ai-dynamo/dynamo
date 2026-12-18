@@ -186,6 +186,7 @@ def _run_collect_only_with_import_mutation(
     )
 
     env = os.environ.copy()
+    env["PYTEST_ADDOPTS"] = ""
     env.pop(_REGRESSION_ENV_VAR, None)
     if guard_disabled:
         env[COLLECTION_ENV_GUARD_DISABLE_ENV] = "1"
