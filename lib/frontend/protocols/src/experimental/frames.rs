@@ -4,7 +4,9 @@
 //! Opaque messages for a routed request or session.
 
 use bytes::Bytes;
-use dynamo_error::{Annotated, DynamoError, ErrorType, MaybeError};
+use dynamo_error::{
+    Annotated, DynamoError, ErrorType, MaybeError, http::error_class_for_http_status,
+};
 use serde::{Deserialize, Serialize};
 
 /// Metadata sent once, before the first body chunk or WebSocket message.
@@ -85,7 +87,17 @@ impl MaybeError for ResponseItem {
     }
 
     fn err(&self) -> Option<DynamoError> {
+        if let Some(error) = &self.0.error {
+            return Some(error.clone());
+        }
         self.0.err().or_else(|| match self.0.data.as_ref()? {
+            // Report the refusal to the router without consuming the upstream reply.
+            StreamItem::Head(head) if (400..600).contains(&head.status) => Some(
+                DynamoError::builder()
+                    .class(error_class_for_http_status(head.status))
+                    .message(format!("upstream returned HTTP {}", head.status))
+                    .build(),
+            ),
             StreamItem::Head(_) => None,
             StreamItem::Frame(frame) => frame.close_error(),
         })
