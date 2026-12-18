@@ -80,13 +80,25 @@ pub trait PrefillEndpointProvider: Send + Sync {
         &self,
         args: PrefillKvRouterArgs,
     ) -> anyhow::Result<Arc<KvRouter>>;
+
+    /// The value of `key` in the `runtime_data` of the card of one worker. The lookup answers
+    /// only for endpoints that have a runtime-config watch.
+    fn worker_runtime_data(
+        &self,
+        _endpoint_id: &EndpointId,
+        _worker_id: WorkerId,
+        _key: &str,
+    ) -> Option<serde_json::Value> {
+        None
+    }
 }
 
 /// A test provider backed by the endpoint runtime-config watch, without shared cache or LoRA.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestEndpointProvider {
-    configs: parking_lot::Mutex<std::collections::HashMap<EndpointId, RuntimeConfigWatch>>,
+    pub(crate) configs:
+        parking_lot::Mutex<std::collections::HashMap<EndpointId, RuntimeConfigWatch>>,
 }
 
 #[cfg(test)]
@@ -183,5 +195,16 @@ impl PrefillEndpointProvider for TestEndpointProvider {
         )
         .await?;
         Ok(Arc::new(router))
+    }
+
+    fn worker_runtime_data(
+        &self,
+        endpoint: &EndpointId,
+        worker: WorkerId,
+        key: &str,
+    ) -> Option<serde_json::Value> {
+        let configs = self.configs.lock().get(endpoint).cloned()?;
+        let configs = configs.borrow();
+        configs.get(&worker)?.runtime_data.get(key).cloned()
     }
 }

@@ -37,7 +37,7 @@ use dynamo_model_card::{decision::DecisionExecution, model_card::ModelDeployment
 use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 use dynamo_router_host::{
     EncoderRouter,
-    prefill_router::PrefillRouterLifecycle,
+    prefill_router::{DraftPrefillSelector, PrefillRouterLifecycle},
     worker_set_target::{CommittedWorkerSetTarget, RouterTargetState, WorkerSetTarget},
 };
 use dynamo_state_sync::{
@@ -244,6 +244,10 @@ pub struct WorkerSet {
     /// deactivate it when all prefill workers die, and reactivate when they rejoin.
     pub(crate) prefill_router: Option<Arc<dyn PrefillRouterLifecycle>>,
 
+    /// The prefill router of this set, as the selection of a prefill worker. The session
+    /// order of speculative decoding uses it when this set has the adapters of a draft model.
+    pub(crate) draft_prefill: Option<Arc<dyn DraftPrefillSelector>>,
+
     /// Optional multimodal encoder hop. Stored for discovery-driven
     /// deactivation/reactivation when Encode workers leave or rejoin.
     pub(crate) encoder_router: Option<Arc<EncoderRouter>>,
@@ -307,6 +311,7 @@ impl WorkerSet {
             load_context: None,
             load_thresholds: None,
             prefill_router: None,
+            draft_prefill: None,
             encoder_router: None,
             instance_count_rx: None,
             runtime_configs: None,
@@ -788,6 +793,7 @@ impl WorkerSet {
             load_context: self.load_context.clone(),
             load_thresholds: self.load_thresholds.clone(),
             prefill_router: self.prefill_router.clone(),
+            draft_prefill: self.draft_prefill.clone(),
             encoder_router: self.encoder_router.clone(),
             instance_count_rx: self.instance_count_rx.clone(),
             runtime_configs: self.runtime_configs.clone(),

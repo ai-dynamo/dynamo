@@ -768,6 +768,14 @@ impl ModelWatcher {
                 None
             };
 
+            let session_draft_model = dynamo_router_host::prefill_router::session_draft_model(card);
+            if session_draft_model.is_some() {
+                // Refuse the model here, at configuration time, and not each request.
+                dynamo_router_host::prefill_router::check_session_order_router_mode(
+                    router_config.router_mode,
+                )?;
+            }
+
             // Create the KV router whenever any routed pipeline will be built.
             // Python chat factories receive a Rust-routed engine, so they also
             // need the shared chooser in KV mode.
@@ -790,6 +798,9 @@ impl ModelWatcher {
             let kv_chooser =
                 if router_config.router_mode == RouterMode::KV && needs_preprocessed_routing {
                     let mut chooser_config = router_config.kv_router_config.clone();
+                    // The session order of speculative decoding keeps the cache term on
+                    // the decode leg. Decode has that term only with this setting.
+                    chooser_config.conditional_disagg_enabled |= session_draft_model.is_some();
                     let chooser_plugins = if is_decode_set {
                         decode_set_chooser(&mut chooser_config, &self.plugins)
                     } else {
@@ -853,6 +864,20 @@ impl ModelWatcher {
             } else {
                 None
             };
+            if let (Some(prefill_chooser), Some(draft_model)) =
+                (&prefill_chooser, session_draft_model)
+            {
+                prefill_chooser.set_session_order(
+                    dynamo_router_host::prefill_router::SessionOrder::new(
+                        draft_model,
+                        self.manager.clone(),
+                        self.manager
+                            .get_or_create_runtime_config_watcher(&endpoint)
+                            .await?,
+                        card.effective_context_length(),
+                    ),
+                );
+            }
 
             let encoder_chooser = if needs_preprocessed_routing {
                 Some(EncoderRouter::new_with_task_guard(
@@ -869,6 +894,9 @@ impl ModelWatcher {
                 needs_preprocessed_routing.then_some(load_thresholds.clone());
             worker_set.prefill_router = prefill_chooser.clone().map(|router| {
                 router as Arc<dyn dynamo_router_host::prefill_router::PrefillRouterLifecycle>
+            });
+            worker_set.draft_prefill = prefill_chooser.clone().map(|router| {
+                router as Arc<dyn dynamo_router_host::prefill_router::DraftPrefillSelector>
             });
             worker_set.encoder_router = encoder_chooser.clone();
 

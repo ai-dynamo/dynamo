@@ -23,6 +23,7 @@ use dynamo_runtime::{
 use dynamo_scheduler::host::{PrefillLoadEstimator, RouterConfigOverride, RoutingConstraints};
 use dynamo_worker_selection::host::ConditionalDisaggPolicy;
 use futures::{StreamExt, stream};
+use tracing::Instrument;
 
 use crate::{
     RoutingHost, SelectionPolicySource,
@@ -56,10 +57,15 @@ mod conditional_bypass;
 mod handoff;
 mod provider;
 mod query;
+mod session_order;
 use activation::ActivationSnapshot;
 use handoff::PrefillTask;
 pub use provider::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo};
 pub use query::PrefillReservation;
+pub use session_order::{
+    DISAGG_SPEC_DECODE, DraftModelPools, DraftModelProvider, DraftPrefillSelection,
+    DraftPrefillSelector, SessionOrder, check_session_order_router_mode, session_draft_model,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -293,6 +299,9 @@ pub struct PrefillRouter {
     /// Decode routing owns conditional-disagg planning and dispatch. This is
     /// installed after the frontend constructs its one decode `RoutingHost`.
     decode_routing_host: OnceLock<Arc<RoutingHost>>,
+    /// The session order of speculative decoding. Set only for a model whose decode workers
+    /// ask for it.
+    session_order: OnceLock<SessionOrder>,
     selection_policy: Option<SelectionPolicySource>,
     plugins: Option<crate::plugins::RouterPluginBuilder>,
     /// The frontend configures a request classifier or request queueing. In a decode set only
@@ -527,6 +536,8 @@ impl
 
         let passthrough_phase = req.phase();
         if self.conditional_disagg_policy.is_enabled()
+            // The session order always needs the prefill leg and the draft session.
+            && self.session_order.get().is_none()
             && handoff != EncoderHandoff::MustConsume
             && !requires_prefill
             && !(req.encoder_result.is_some() && engine_ctx.is_stopped())
@@ -646,11 +657,29 @@ impl PrefillRouter {
                 .build()
                 .into());
         }
+        if self.session_order.get().is_some() && !self.is_query_only(request) {
+            return Err(DynamoError::builder()
+                .class(ErrorClass::Unavailable)
+                .message(format!(
+                    "The session order of model {} needs a prefill worker",
+                    self.model_name
+                ))
+                .build()
+                .into());
+        }
         Ok(())
     }
 
     pub fn conditional_disagg_enabled(&self) -> bool {
         self.conditional_disagg_policy.is_enabled()
+    }
+
+    /// Install the session order of speculative decoding. The frontend calls this one time,
+    /// when the card of the decode workers asks for the session order.
+    pub fn set_session_order(&self, session_order: SessionOrder) {
+        if self.session_order.set(session_order).is_err() {
+            tracing::warn!(model = %self.model_name, "PrefillRouter already has a session order");
+        }
     }
 
     pub fn set_decode_routing_host(&self, routing_host: Arc<RoutingHost>) -> Result<()> {
@@ -801,6 +830,26 @@ struct RemotePrefill {
     completion: Option<PrefillTask>,
     backend_priority: Option<i32>,
     policy_class: Option<String>,
+}
+
+/// Why the prefill leg and the adapter request of the session order gave no decode request.
+enum LegFailure {
+    /// The prefill leg failed, and the adapter request did not fail before it.
+    Prefill(anyhow::Error),
+    /// The adapter request failed. `prefilled` is the result of a prefill leg that ended.
+    Session {
+        error: anyhow::Error,
+        prefilled: Option<Box<RemotePrefill>>,
+    },
+}
+
+impl LegFailure {
+    /// The error of the client request.
+    fn error(&self) -> &anyhow::Error {
+        match self {
+            Self::Prefill(error) | Self::Session { error, .. } => error,
+        }
+    }
 }
 
 /// `migration_state` is the request's, or `None` when the request may not be replayed.
@@ -998,6 +1047,10 @@ impl PrefillRouter {
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
         let (mut req, mut context) = request.into_parts();
         let engine_ctx = context.context();
+        let session_order = self.session_order.get();
+        if let Some(session_order) = session_order {
+            session_order.make_explicit(&mut req);
+        }
         let original_max_tokens = req.stop_conditions.max_tokens;
         let tracker = req.ensure_tracker().clone();
         let prefill_phase_barrier = tracker.set_phase(RequestPhase::Prefill).await;
@@ -1035,6 +1088,10 @@ impl PrefillRouter {
                  Expected prefill_worker_id to be set via x-dynamo-prefill-instance-id header by external router (e.g., EPP)."
             );
         }
+        let mut session = match session_order {
+            Some(session_order) => Some(session_order.open(self, &req, &context).await?),
+            None => None,
+        };
 
         // Only a binding whose router has the classifier classifies the request, so only
         // such a binding starts a lifecycle for it and reports its prefill worker. A
@@ -1067,7 +1124,10 @@ impl PrefillRouter {
         }
 
         let mut selected_prefill_worker = None;
-        let prefill_result = async {
+        // True when the prefill leg can stop at any time: the stock rule for a client that
+        // stops. Only the dispatch knows the prefill worker, thus the value comes from there.
+        let prefill_can_stop = AtomicBool::new(false);
+        let prefill = async {
             let dispatched = self
                 .dispatch_prefill(
                     prefill_context,
@@ -1077,6 +1137,12 @@ impl PrefillRouter {
                     &mut selected_prefill_worker,
                 )
                 .await?;
+            prefill_can_stop.store(
+                handoff != EncoderHandoff::MustConsume
+                    && dispatched.metadata.supports_cancel_anytime
+                    && self.decode_supports_prefill_cancellation,
+                Ordering::Relaxed,
+            );
             // A lifecycle resumed on a binding without the classifier keeps the classified
             // attempt's worker.
             if binding.owns_request_classifier
@@ -1087,24 +1153,86 @@ impl PrefillRouter {
             }
             self.finish_prefill_dispatch(&req, dispatched, prefill_phase_barrier)
                 .await
-        }
-        .await;
-        let RemotePrefill {
-            outcome,
-            topology_constraints,
-            completion,
-            backend_priority,
-            policy_class,
-        } = match prefill_result {
-            Ok(remote) => remote,
-            Err(error) => {
+        };
+        let joined = match session.as_mut() {
+            // The session order runs the prefill leg and the adapter request at the same
+            // time.
+            Some(session) => {
+                let first_frame = session.first_frame();
+                tokio::pin!(prefill, first_frame);
+                let mut prefilled = None;
+                let mut descriptor = None;
+                let mut session_error = None;
+                loop {
+                    tokio::select! {
+                        // The prefill leg is first: a prefill result that is ready is not
+                        // lost when the adapter request fails at the same time.
+                        biased;
+                        result = &mut prefill, if prefilled.is_none() => match result {
+                            Ok(result) => prefilled = Some(result),
+                            // The error of the adapter request came first: it is the
+                            // error of the client request.
+                            Err(error) => break Err(match session_error.take() {
+                                Some(session_error) => {
+                                    log_prefill_failure(&error);
+                                    LegFailure::Session {
+                                        error: session_error,
+                                        prefilled: None,
+                                    }
+                                }
+                                None => LegFailure::Prefill(error),
+                            }),
+                        },
+                        result = &mut first_frame,
+                            if descriptor.is_none() && session_error.is_none() => match result
+                        {
+                            Ok(value) => descriptor = Some(value),
+                            Err(error) => {
+                                // The client request has no draft session, thus it fails.
+                                // The prefill leg can still complete its transfer, and a
+                                // completed transfer needs a release. Wait for the end of
+                                // the prefill leg: only its result shows if the transfer
+                                // completed. Stop the leg only when the workers permit a
+                                // stop at any time. A stop of a different prefill worker
+                                // can leave the blocks of a transfer that completed at
+                                // the same time, with no result to show it.
+                                if prefill_can_stop.load(Ordering::Relaxed) {
+                                    prefill_engine_ctx.stop_generating();
+                                }
+                                session_error = Some(error);
+                            }
+                        },
+                    }
+                    if prefilled.is_some() {
+                        if let Some(error) = session_error.take() {
+                            break Err(LegFailure::Session {
+                                error,
+                                prefilled: prefilled.map(Box::new),
+                            });
+                        }
+                        if descriptor.is_some() {
+                            break Ok((prefilled.take(), descriptor.take()));
+                        }
+                    }
+                }
+            }
+            None => match prefill.await {
+                Ok(remote_prefill) => Ok((Some(remote_prefill), None)),
+                Err(error) => Err(LegFailure::Prefill(error)),
+            },
+        };
+        let (remote_prefill, descriptor) = match joined {
+            Ok((Some(remote_prefill), descriptor)) => (remote_prefill, descriptor),
+            Ok((None, _)) => unreachable!("the join ends only with a prefill result"),
+            Err(failure) => {
                 if let Some(mut lc) = request_lifecycle.take() {
+                    let error = failure.error();
                     if binding.owns_request_classifier
                         && let Some(worker) = selected_prefill_worker
                     {
                         lc.selected(worker);
                     }
-                    if let Some(classifier_error) = classification_failure(&error) {
+                    if let Some(classifier_error) = classification_failure(error) {
                         lc.abort(Some(classifier_abort_error(classifier_error)));
                         return Err(classifier_failure_response(
                             engine_ctx.id(),
@@ -1117,10 +1245,28 @@ impl PrefillRouter {
                         Some(error.as_ref()),
                     );
                 }
-                log_prefill_failure(&error);
-                return Err(error);
+                return Err(match failure {
+                    LegFailure::Prefill(error) => {
+                        log_prefill_failure(&error);
+                        error
+                    }
+                    LegFailure::Session { error, prefilled } => {
+                        if let (Some(prefilled), Some(session)) = (prefilled, session.as_mut()) {
+                            self.release_staged_transfer(req, *prefilled, session, &context, next)
+                                .await;
+                        }
+                        error
+                    }
+                });
             }
         };
+        let RemotePrefill {
+            outcome,
+            topology_constraints,
+            completion,
+            backend_priority,
+            policy_class,
+        } = remote_prefill;
 
         let outcome = match outcome {
             PrefillOutcome::Terminal { output } => {
@@ -1168,6 +1314,7 @@ impl PrefillRouter {
         {
             let _decode_permit = tracker.set_phase(RequestPhase::Decode).await;
         }
+        let transfer_completed = matches!(outcome, PrefillOutcome::Completed { .. });
         let mut decode_req = into_decode_request(req, outcome);
         if let Some(priority) = backend_priority {
             decode_req.routing_mut().priority = Some(priority);
@@ -1185,8 +1332,24 @@ impl PrefillRouter {
         let existing_override = decode_req.router_config_override.take();
         decode_req.router_config_override = Some(build_decode_router_override(
             existing_override,
-            self.conditional_disagg_policy.is_enabled(),
+            self.conditional_disagg_policy.is_enabled() || session.is_some(),
         ));
+        if let (Some(session), Some(descriptor)) = (&session, descriptor)
+            && let Err(error) = session.prepare_decode(&mut decode_req, descriptor)
+        {
+            // No decoder of the pair is left for the request. The transfer of the prefill
+            // leg completed, thus its blocks need a release.
+            if transfer_completed {
+                self.send_release(decode_req, session, &context, next);
+            }
+            let error = anyhow::Error::from(error);
+            park_or_abort_lifecycle(
+                request_lifecycle,
+                lifecycle_retry_state.as_ref(),
+                Some(error.as_ref()),
+            );
+            return Err(error);
+        }
         let annotated = |name| decode_req.annotations.iter().any(|a| a == name);
         let output = match (
             annotated(PREFILL_OUTPUT_ANNOTATION),
@@ -1212,7 +1375,90 @@ impl PrefillRouter {
             }
             None => decode.await,
         };
-        drive_lifecycle(decode_result, request_lifecycle, lifecycle_retry_state)
+        let response = drive_lifecycle(decode_result, request_lifecycle, lifecycle_retry_state);
+        match session {
+            Some(session) => Ok(session.guard(response?)),
+            None => response,
+        }
+    }
+
+    /// Release the blocks of a completed prefill transfer when the draft session failed.
+    ///
+    /// Only a decoder frees the blocks of a completed transfer: it receives them. The client
+    /// request has no draft session, thus its decode request must not start. A release
+    /// request goes out in its place: see [`Self::send_release`].
+    async fn release_staged_transfer(
+        &self,
+        req: PreprocessedRequest,
+        prefilled: RemotePrefill,
+        // Not a shared reference: the session is not `Sync`, and this future must be `Send`.
+        session: &mut session_order::Session,
+        source: &Context<()>,
+        next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
+    ) {
+        let RemotePrefill {
+            outcome,
+            topology_constraints,
+            ..
+        } = prefilled;
+        if !matches!(outcome, PrefillOutcome::Completed { .. }) {
+            return;
+        }
+        let tracker = req.tracker.clone();
+        let mut release = into_decode_request(req, outcome);
+        if let Some(topology_constraints) = topology_constraints {
+            merge_decode_topology_constraints(&mut release, topology_constraints);
+        }
+        let existing_override = release.router_config_override.take();
+        release.router_config_override =
+            Some(build_decode_router_override(existing_override, true));
+        if let Some(tracker) = tracker {
+            let _decode_permit = tracker.set_phase(RequestPhase::Decode).await;
+        }
+        self.send_release(release, session, source, next);
+    }
+
+    /// Send a release request in the place of the decode request `release`, which has the
+    /// result of a completed prefill transfer.
+    ///
+    /// The release request is a decode request of one token with a stopped context and
+    /// without a descriptor. It goes only to a target decoder that can do a release and that
+    /// the request permits. The decode backend ends such a request when the transfer
+    /// completed. Without such a decoder, the blocks stay until the time limit of the
+    /// prefill worker.
+    fn send_release(
+        &self,
+        mut release: PreprocessedRequest,
+        session: &session_order::Session,
+        source: &Context<()>,
+        next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
+    ) {
+        let request_id = source.id().to_string();
+        release.stop_conditions.max_tokens = Some(1);
+        if !session.prepare_release(&mut release) {
+            tracing::warn!(
+                request_id,
+                "The draft session failed after the prefill transfer completed, and no \
+                 permitted target decoder can do a release. The blocks of the transfer stay \
+                 until the time limit of the prefill worker."
+            );
+            return;
+        }
+        // The release does not depend on the client. Its context is stopped from the start:
+        // routing still delivers a decode request that has staged blocks.
+        let release = Context::with_id_and_metadata(release, request_id, source.metadata().clone());
+        release.context().stop_generating();
+        tokio::spawn(
+            async move {
+                match next.generate(release).await {
+                    Ok(mut stream) => while stream.next().await.is_some() {},
+                    Err(error) => {
+                        tracing::warn!(%error, "The release of a completed prefill transfer failed")
+                    }
+                }
+            }
+            .instrument(tracing::Span::current()),
+        );
     }
 
     async fn dispatch_prefill(
@@ -1355,6 +1601,7 @@ pub(crate) use tests::epd::reject_stale_media_plan;
 mod tests {
     pub(super) mod classifier;
     pub(super) mod epd;
+    mod session_order;
 
     use super::*;
     use dynamo_kv_router::config::KvRouterConfig;
