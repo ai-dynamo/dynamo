@@ -629,6 +629,41 @@ func TestInferHardwareSystem(t *testing.T) {
 			input:    "B200 SXM",
 			expected: nvidiacomv1beta1.GPUSKUTypeB200SXM,
 		},
+		{
+			name:     "RTX PRO 6000 Blackwell Server Edition",
+			input:    "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+			expected: nvidiacomv1beta1.GPUSKUTypeRTXPRO6000Server,
+		},
+		{
+			name:     "RTX PRO 6000 Blackwell Workstation Edition",
+			input:    "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+			expected: nvidiacomv1beta1.GPUSKUTypeRTXPRO6000Server,
+		},
+		{
+			name:     "RTX PRO 6000 bare",
+			input:    "RTX PRO 6000",
+			expected: nvidiacomv1beta1.GPUSKUTypeRTXPRO6000Server,
+		},
+		{
+			name:     "RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+			input:    "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+			expected: nvidiacomv1beta1.GPUSKUTypeRTXPRO6000Server,
+		},
+		{
+			name:     "RTX PRO 6000 GPU Feature Discovery label",
+			input:    "NVIDIA-RTX-PRO-6000-Blackwell-Server-Edition",
+			expected: nvidiacomv1beta1.GPUSKUTypeRTXPRO6000Server,
+		},
+		{
+			name:     "RTX PRO 6000D should not match RTX PRO 6000",
+			input:    "NVIDIA RTX PRO 6000D",
+			expected: "",
+		},
+		{
+			name:     "RTX PRO 60000 should not match RTX PRO 6000",
+			input:    "NVIDIA RTX PRO 60000",
+			expected: "",
+		},
 
 		// --- Hopper ---
 		{
@@ -802,6 +837,7 @@ func TestInferHardwareSystem(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Log("inferring the SKU from the product string")
 			result := InferHardwareSystem(tt.input)
 			if result != tt.expected {
 				t.Errorf("InferHardwareSystem(%q) = %v, want %v",
