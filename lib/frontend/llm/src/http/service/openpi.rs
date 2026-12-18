@@ -20,8 +20,8 @@ use axum::{
     routing::get,
 };
 use dynamo_discovery::ModelManagerError;
-use dynamo_discovery::types::experimental::actions::{
-    ActionBidirectionalEngine, ActionFrame, ActionFrameKind, ActionResponse,
+use dynamo_discovery::types::experimental::frames::{
+    Frame, FrameKind, FrameResponse, FrameStreamEngine,
 };
 use dynamo_protocols::experimental::openpi;
 use dynamo_runtime::engine::AsyncEngineContextProvider;
@@ -95,17 +95,13 @@ async fn handle_socket(
     Some(close_message(close_code::NORMAL, ""))
 }
 
-async fn relay<S, T>(
-    ws_rx: &mut S,
-    ws_tx: &mut T,
-    engine: ActionBidirectionalEngine,
-) -> Option<Message>
+async fn relay<S, T>(ws_rx: &mut S, ws_tx: &mut T, engine: FrameStreamEngine) -> Option<Message>
 where
     S: futures::Stream<Item = Result<Message, axum::Error>> + Unpin,
     T: futures::Sink<Message, Error = axum::Error> + Unpin,
 {
     // Apply backpressure after one queued observation. Each may contain several images.
-    let (req_tx, req_rx) = mpsc::channel::<ActionFrame>(1);
+    let (req_tx, req_rx) = mpsc::channel::<Frame>(1);
     let input = Context::new(RequestStream::new(Box::pin(ReceiverStream::new(req_rx))));
     // Dropping this on any exit tells the worker the client is gone.
     let stop = StopGeneration(input.context());
@@ -170,14 +166,14 @@ where
 }
 
 enum RelayEnd {
-    ClientClose(mpsc::Sender<ActionFrame>, ActionFrame),
+    ClientClose(mpsc::Sender<Frame>, Frame),
     /// The client's connection ended without a Close frame.
     ClientGone,
     WorkerClose(Message),
     Done(Option<Message>),
 }
 
-async fn forward_client<S>(reader: &mut S, requests: mpsc::Sender<ActionFrame>) -> RelayEnd
+async fn forward_client<S>(reader: &mut S, requests: mpsc::Sender<Frame>) -> RelayEnd
 where
     S: futures::Stream<Item = Result<Message, axum::Error>> + Unpin,
 {
@@ -196,12 +192,12 @@ where
             msg = reader.next() => msg,
         };
         let frame = match msg {
-            Some(Ok(Message::Binary(data))) => ActionFrame::binary(data),
-            Some(Ok(Message::Text(text))) => ActionFrame::text(text),
+            Some(Ok(Message::Binary(data))) => Frame::binary(data),
+            Some(Ok(Message::Text(text))) => Frame::text(text),
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
             Some(Ok(Message::Close(close))) => {
                 let (code, reason) = close.map(|c| (c.code, c.reason.to_string())).unzip();
-                return RelayEnd::ClientClose(requests.clone(), ActionFrame::close(code, reason));
+                return RelayEnd::ClientClose(requests.clone(), Frame::close(code, reason));
             }
             Some(Err(error)) => {
                 tracing::debug!(%error, "robot OpenPI client socket error");
@@ -246,17 +242,17 @@ where
     }
 }
 
-async fn forward_responses<T>(responses: &mut ManyOut<ActionResponse>, writer: &mut T) -> RelayEnd
+async fn forward_responses<T>(responses: &mut ManyOut<FrameResponse>, writer: &mut T) -> RelayEnd
 where
     T: futures::Sink<Message, Error = axum::Error> + Unpin,
 {
-    while let Some(ActionResponse(annotated)) = responses.next().await {
+    while let Some(FrameResponse(annotated)) = responses.next().await {
         // A failing policy can supply its original Close alongside a typed route error.
         if (annotated.error.is_some() || annotated.is_error())
             && !annotated
                 .data
                 .as_ref()
-                .is_some_and(|frame| frame.kind == ActionFrameKind::Close)
+                .is_some_and(|frame| frame.kind == FrameKind::Close)
         {
             tracing::warn!(error = ?annotated.error, "robot OpenPI worker stream failed");
             return RelayEnd::WorkerClose(close_message(close_code::ERROR, "worker stream failed"));
@@ -265,8 +261,8 @@ where
             continue;
         };
         let message = match frame.kind {
-            ActionFrameKind::Binary => Message::Binary(frame.data),
-            ActionFrameKind::Text => match Utf8Bytes::try_from(frame.data) {
+            FrameKind::Binary => Message::Binary(frame.data),
+            FrameKind::Text => match Utf8Bytes::try_from(frame.data) {
                 Ok(text) => Message::Text(text),
                 Err(_) => {
                     tracing::warn!("robot OpenPI worker sent a non-UTF-8 text frame");
@@ -276,7 +272,7 @@ where
                     ));
                 }
             },
-            ActionFrameKind::Close => {
+            FrameKind::Close => {
                 return RelayEnd::WorkerClose(match frame.code {
                     Some(code) => close_message(code, frame.reason.as_deref().unwrap_or("")),
                     None => Message::Close(None),
@@ -293,7 +289,7 @@ where
     RelayEnd::Done(Some(close_message(close_code::NORMAL, "")))
 }
 
-async fn drain_responses(responses: &mut ManyOut<ActionResponse>) {
+async fn drain_responses(responses: &mut ManyOut<FrameResponse>) {
     while responses.next().await.is_some() {
         tokio::task::consume_budget().await;
     }
@@ -319,7 +315,7 @@ mod tests {
     /// ends the stream).
     struct ScriptedWorker {
         contexts: Mutex<Vec<dynamo_runtime::engine::Context>>,
-        client_close: Arc<Mutex<Option<ActionFrame>>>,
+        client_close: Arc<Mutex<Option<Frame>>>,
         finished: Arc<AtomicBool>,
     }
 
@@ -334,11 +330,8 @@ mod tests {
     }
 
     #[async_trait]
-    impl AsyncEngine<ManyIn<ActionFrame>, ManyOut<ActionResponse>, anyhow::Error> for ScriptedWorker {
-        async fn generate(
-            &self,
-            input: ManyIn<ActionFrame>,
-        ) -> anyhow::Result<ManyOut<ActionResponse>> {
+    impl AsyncEngine<ManyIn<Frame>, ManyOut<FrameResponse>, anyhow::Error> for ScriptedWorker {
+        async fn generate(&self, input: ManyIn<Frame>) -> anyhow::Result<ManyOut<FrameResponse>> {
             let context = input.context();
             self.contexts.lock().unwrap().push(context.clone());
             let (requests, _) = input.into_parts();
@@ -347,35 +340,35 @@ mod tests {
             let finished = self.finished.clone();
             let worker_context = context.clone();
             let output = stream! {
-                yield ActionResponse::from_data(ActionFrame::binary(b"handshake".to_vec()));
+                yield FrameResponse::from_data(Frame::binary(b"handshake".to_vec()));
                 while let Some(frame) = requests.next().await {
-                    match (frame.kind, frame.data.as_ref()) {
-                        (ActionFrameKind::Binary, data) => {
+                    match (&frame.kind, frame.data.as_ref()) {
+                        (FrameKind::Binary, data) => {
                             let mut reply = b"echo:".to_vec();
                             reply.extend_from_slice(data);
-                            yield ActionResponse::from_data(ActionFrame::binary(reply));
+                            yield FrameResponse::from_data(Frame::binary(reply));
                         }
-                        (ActionFrameKind::Text, b"close") => {
+                        (FrameKind::Text, b"close") => {
                             let mut terminal = Annotated::from_error("policy failure");
-                            terminal.data = Some(ActionFrame {
-                                kind: ActionFrameKind::Close,
+                            terminal.data = Some(Frame {
+                                kind: FrameKind::Close,
                                 data: Default::default(),
                                 code: Some(4000),
                                 reason: Some("policy closed".to_string()),
                             });
-                            yield ActionResponse(terminal);
+                            yield FrameResponse(terminal);
                             finished.store(true, Ordering::SeqCst);
                             return;
                         }
-                        (ActionFrameKind::Text, b"fail") => {
-                            yield ActionResponse(Annotated::from_error("worker failure"));
+                        (FrameKind::Text, b"fail") => {
+                            yield FrameResponse(Annotated::from_error("worker failure"));
                             return;
                         }
-                        (ActionFrameKind::Text, b"bye") => return,
-                        (ActionFrameKind::Text, data) => {
-                            yield ActionResponse::from_data(ActionFrame::text(data.to_vec()));
+                        (FrameKind::Text, b"bye") => return,
+                        (FrameKind::Text, data) => {
+                            yield FrameResponse::from_data(Frame::text(data.to_vec()));
                         }
-                        (ActionFrameKind::Close, _) => {
+                        (FrameKind::Close, _) => {
                             assert!(worker_context.is_client_disconnected());
                             assert!(!worker_context.is_stopped());
                             *client_close.lock().unwrap() = Some(frame);
@@ -399,7 +392,7 @@ mod tests {
     /// Run `relay` over scripted client messages; the socket stays open after them
     /// unless `then_close` ends it. Returns the close frame and what was written.
     async fn run_relay(
-        engine: ActionBidirectionalEngine,
+        engine: FrameStreamEngine,
         client: Vec<Message>,
         then_close: bool,
     ) -> (Option<Message>, Vec<Message>) {
@@ -549,10 +542,10 @@ mod tests {
 
     #[test]
     fn shared_payload_keeps_worker_msgpack_wire_format() {
-        let frame = ActionFrame::binary(vec![0, 255]);
+        let frame = Frame::binary(vec![0, 255]);
         let wire = b"\x82\xa4kind\xa6binary\xa4data\xc4\x02\x00\xff";
         assert_eq!(rmp_serde::to_vec_named(&frame).unwrap(), wire);
-        assert_eq!(rmp_serde::from_slice::<ActionFrame>(wire).unwrap(), frame);
+        assert_eq!(rmp_serde::from_slice::<Frame>(wire).unwrap(), frame);
     }
 
     #[tokio::test]
@@ -566,7 +559,7 @@ mod tests {
         .await;
         assert!(reply.is_none()); // The socket acknowledges the client's Close automatically.
         let close = worker.client_close.lock().unwrap().take().unwrap();
-        assert_eq!(close.kind, ActionFrameKind::Close);
+        assert_eq!(close.kind, FrameKind::Close);
         assert_eq!(close.code, Some(4001));
         assert_eq!(close.reason.as_deref(), Some("operator stopped"));
         assert!(worker.finished.load(Ordering::SeqCst));
@@ -579,11 +572,8 @@ mod tests {
     }
 
     #[async_trait]
-    impl AsyncEngine<ManyIn<ActionFrame>, ManyOut<ActionResponse>, anyhow::Error> for StalledWorker {
-        async fn generate(
-            &self,
-            input: ManyIn<ActionFrame>,
-        ) -> anyhow::Result<ManyOut<ActionResponse>> {
+    impl AsyncEngine<ManyIn<Frame>, ManyOut<FrameResponse>, anyhow::Error> for StalledWorker {
+        async fn generate(&self, input: ManyIn<Frame>) -> anyhow::Result<ManyOut<FrameResponse>> {
             if matches!(self, Self::Connecting) {
                 std::future::pending::<()>().await;
             }
