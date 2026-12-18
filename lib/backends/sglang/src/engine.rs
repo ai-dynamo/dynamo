@@ -18,7 +18,8 @@ use dynamo_backend_common::{
     PreprocessedRequest, WorkerConfig, usage,
 };
 use dynamo_model_card::local_model::runtime_config::{
-    TOKEN_BUDGET_RUNTIME_KEY, TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
+    DISAGG_PREFILL_CANCEL_ANYTIME_V1, TOKEN_BUDGET_RUNTIME_KEY,
+    TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
 };
 use futures::stream::BoxStream;
 use serde_json::Value;
@@ -39,6 +40,8 @@ pub struct SglangEngine {
     endpoint: GrpcEndpoint,
     transport: GrpcTransportConfig,
     disaggregation_mode: DisaggregationMode,
+    decode_allocation_policy: String,
+    defer_decode_handoff: bool,
     bootstrap_host: Option<String>,
     service: NativeService,
     /// Media requests must carry an encoder result, which SGLang then consumes.
@@ -269,6 +272,8 @@ impl SglangEngine {
                 endpoint,
                 transport,
                 disaggregation_mode,
+                decode_allocation_policy: "early".to_string(),
+                defer_decode_handoff: false,
                 bootstrap_host: None,
                 service: NativeService::Encoder(Box::new(service)),
                 route_to_encoder: false,
@@ -298,6 +303,9 @@ impl SglangEngine {
             worker,
         } = options;
         let disaggregation_mode = discovery.disaggregation_mode;
+        let decode_allocation_policy = discovery.normalized_decode_allocation_policy().to_string();
+        let defer_decode_handoff =
+            disaggregation_mode.is_prefill() && discovery.defers_decode_handoff();
         let route_to_encoder = worker.route_to_encoder;
         if route_to_encoder && disaggregation_mode != DisaggregationMode::Aggregated {
             return Err(client::invalid_argument(
@@ -321,6 +329,7 @@ impl SglangEngine {
         tracing::info!(
             %endpoint,
             mode = ?disaggregation_mode,
+            defer_decode_handoff,
             model = %discovery.model_path,
             listeners = discovery.table.len(),
             "sglang sidecar bootstrapped native gRPC discovery"
@@ -350,6 +359,8 @@ impl SglangEngine {
                 endpoint,
                 transport,
                 disaggregation_mode,
+                decode_allocation_policy,
+                defer_decode_handoff,
                 bootstrap_host,
                 service: NativeService::Language(discovery.table),
                 route_to_encoder,
@@ -397,6 +408,15 @@ impl SglangEngine {
                 return Err(client::invalid_argument(format!(
                     "SGLang role changed since bootstrap: registered as {:?}, now reports {:?}",
                     self.disaggregation_mode, info.disaggregation_mode
+                )));
+            }
+            if self.disaggregation_mode.is_prefill()
+                && info.normalized_decode_allocation_policy() != self.decode_allocation_policy
+            {
+                return Err(client::invalid_argument(format!(
+                    "SGLang decode allocation policy changed since bootstrap: was {:?}, now reports {:?}",
+                    self.decode_allocation_policy,
+                    info.normalized_decode_allocation_policy()
                 )));
             }
             if info.dp_rank != dp_rank || info.table.listeners != table.listeners {
@@ -661,6 +681,7 @@ impl LLMEngine for SglangEngine {
         let (grpc_request, rendezvous) =
             build_generate_request(&request, dispatched.rid(), mode, target)?;
         let is_prefill = mode.is_prefill();
+        let defer_decode_handoff = self.defer_decode_handoff;
         let mut prefill_handoff = if is_prefill { rendezvous } else { None };
         let cancel = self.cancel.child_token();
         let mut converter = ResponseConverter::new(
@@ -698,18 +719,19 @@ impl LLMEngine for SglangEngine {
                 }
             };
             if is_prefill {
-                let Some(handoff) = prefill_handoff.take() else {
+                if prefill_handoff.is_none() {
                     yield Err(client::protocol_error(
                         "SGLang gRPC prefill request is missing disaggregated params",
                     ));
                     return;
-                };
-                // Publish the handoff only after the gRPC transport opens the
-                // response stream so decode can rendezvous while prefill runs.
-                yield Ok(LLMEngineOutput {
-                    disaggregated_params: Some(Box::new(handoff)),
-                    ..Default::default()
-                });
+                }
+                if !defer_decode_handoff
+                    && let Some(output) = take_handoff_output(&mut prefill_handoff)
+                {
+                    // Publish the handoff only after the gRPC transport opens the
+                    // response stream so decode can rendezvous while prefill runs.
+                    yield Ok(output);
+                }
             }
 
             loop {
@@ -739,11 +761,24 @@ impl LLMEngine for SglangEngine {
                             }
                         };
                         match item.item {
+                            Some(pb::generate_stream_item::Item::PrefillStarted(_)) => {
+                                if is_prefill
+                                    && let Some(output) = take_handoff_output(&mut prefill_handoff)
+                                {
+                                    yield Ok(output);
+                                }
+                            }
                             Some(pb::generate_stream_item::Item::Frame(frame)) => {
                                 match converter.frame(frame) {
                                     Ok(FrameOutput::Skip) => {}
                                     Ok(FrameOutput::Delta(output)) => yield Ok(output),
                                     Ok(FrameOutput::Terminal(output)) => {
+                                        if is_prefill
+                                            && let Some(handoff_output) =
+                                                take_handoff_output(&mut prefill_handoff)
+                                        {
+                                            yield Ok(handoff_output);
+                                        }
                                         yield Ok(output);
                                         break;
                                     }
@@ -1094,6 +1129,12 @@ fn build_engine_config(
             serde_json::to_value(token_budget).expect("token budget is serializable"),
         );
     }
+    if mode.is_prefill() || mode.is_decode() {
+        runtime_data.insert(
+            DISAGG_PREFILL_CANCEL_ANYTIME_V1.to_string(),
+            Value::Bool(true),
+        );
+    }
 
     Ok(EngineConfig {
         model: discovery.model_path.clone(),
@@ -1111,12 +1152,21 @@ fn build_engine_config(
             data_parallel_start_rank: Some(node.start_rank),
             enable_eagle,
             bootstrap_host: mode.is_prefill().then_some(bootstrap_host).flatten(),
-            // With several DP ranks, register no port: the frontend then takes
-            // the bootstrap address from the prefill's first response.
-            bootstrap_port: (mode.is_prefill() && node.global_dp_size <= 1)
-                .then_some(bootstrap_port)
-                .flatten(),
+            // With several DP ranks or deferred decode handoff, register no port:
+            // the frontend then takes the bootstrap address from the prefill stream.
+            bootstrap_port: (mode.is_prefill()
+                && node.global_dp_size <= 1
+                && !discovery.defers_decode_handoff())
+            .then_some(bootstrap_port)
+            .flatten(),
         }),
+    })
+}
+
+fn take_handoff_output(prefill_handoff: &mut Option<Value>) -> Option<LLMEngineOutput> {
+    prefill_handoff.take().map(|handoff| LLMEngineOutput {
+        disaggregated_params: Some(Box::new(handoff)),
+        ..Default::default()
     })
 }
 
@@ -2172,5 +2222,378 @@ mod tests {
             capacity("DeepseekV4ForCausalLM", Some(16640)),
             Some(json!({"total_tokens": 16640}))
         );
+    }
+
+    #[test]
+    fn deferred_decode_handoff_omits_dp1_bootstrap_port_and_advertises_cancel_anytime() {
+        for (policy, expected_port) in [
+            (None, Some(8998)),
+            (Some("early"), Some(8998)),
+            (Some("prefill_start"), None),
+            (Some("prefill_complete"), Some(8998)),
+        ] {
+            let info = discovery(|reported| {
+                reported.deployment.disaggregation_decode_allocation_policy =
+                    policy.map(str::to_string);
+            });
+            let config = build_engine_config(
+                &info,
+                DisaggregationMode::Prefill,
+                Some("prefill.example".into()),
+                Some(8998),
+            )
+            .unwrap();
+            assert_eq!(
+                config.llm.as_ref().unwrap().bootstrap_port,
+                expected_port,
+                "policy={policy:?}"
+            );
+            assert_eq!(
+                config
+                    .runtime_data
+                    .get(super::DISAGG_PREFILL_CANCEL_ANYTIME_V1),
+                Some(&json!(true)),
+                "policy={policy:?}"
+            );
+        }
+
+        let decode =
+            build_engine_config(&discovery(|_| {}), DisaggregationMode::Decode, None, None)
+                .unwrap();
+        assert_eq!(
+            decode
+                .runtime_data
+                .get(super::DISAGG_PREFILL_CANCEL_ANYTIME_V1),
+            Some(&json!(true))
+        );
+
+        let agg = build_engine_config(
+            &discovery(|_| {}),
+            DisaggregationMode::Aggregated,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !agg.runtime_data
+                .contains_key(super::DISAGG_PREFILL_CANCEL_ANYTIME_V1)
+        );
+    }
+
+    struct DeferredPrefillServer {
+        items:
+            std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<pb::GenerateStreamItem>>>,
+        started_tx: tokio::sync::mpsc::UnboundedSender<String>,
+        aborts_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    }
+
+    dynamo_sglang_mocker::impl_sglang_service! {
+        impl DeferredPrefillServer {
+            type GenerateStream = futures::stream::BoxStream<
+                'static,
+                Result<pb::GenerateStreamItem, tonic_v14::Status>,
+            >;
+
+            async fn generate(
+                &self,
+                request: tonic_v14::Request<pb::GenerateRequest>,
+            ) -> Result<tonic_v14::Response<Self::GenerateStream>, tonic_v14::Status> {
+                let rid = match request.into_inner().rid.and_then(|r| r.value) {
+                    Some(pb::string_or_list::Value::One(rid)) => rid,
+                    _ => String::new(),
+                };
+                let _ = self.started_tx.send(rid);
+                let mut rx = self.items.lock().unwrap().take().expect("one stream");
+                Ok(tonic_v14::Response::new(Box::pin(async_stream::stream! {
+                    while let Some(item) = rx.recv().await {
+                        yield Ok(item);
+                    }
+                })))
+            }
+
+            async fn health_check(
+                &self,
+                _: tonic_v14::Request<pb::HealthCheckRequest>,
+            ) -> Result<tonic_v14::Response<pb::HealthCheckResponse>, tonic_v14::Status> {
+                Ok(tonic_v14::Response::new(pb::HealthCheckResponse {
+                    healthy: true,
+                }))
+            }
+
+            async fn get_model_info(
+                &self,
+                _: tonic_v14::Request<pb::GetModelInfoRequest>,
+            ) -> Result<tonic_v14::Response<pb::GetModelInfoResponse>, tonic_v14::Status> {
+                Ok(tonic_v14::Response::new(pb::GetModelInfoResponse {
+                    model_path: "model".into(),
+                    tokenizer_path: "tokenizer".into(),
+                    ..Default::default()
+                }))
+            }
+
+            async fn get_server_info(
+                &self,
+                _: tonic_v14::Request<pb::GetServerInfoRequest>,
+            ) -> Result<tonic_v14::Response<pb::GetServerInfoResponse>, tonic_v14::Status> {
+                Ok(tonic_v14::Response::new(pb::GetServerInfoResponse {
+                    incremental_streaming_output: true,
+                    disaggregation_mode: "prefill".into(),
+                    host: "10.0.0.1".into(),
+                    deployment_info: Some(pb::DeploymentInfo {
+                        nnodes: 1,
+                        dp_size: 1,
+                        dcp_size: 1,
+                        disaggregation_bootstrap_port: Some(8998),
+                        disaggregation_decode_allocation_policy: Some("prefill_start".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }))
+            }
+
+            async fn list_models(
+                &self,
+                _: tonic_v14::Request<pb::ListModelsRequest>,
+            ) -> Result<tonic_v14::Response<pb::ListModelsResponse>, tonic_v14::Status> {
+                Ok(tonic_v14::Response::new(pb::ListModelsResponse::default()))
+            }
+
+            async fn abort(
+                &self,
+                request: tonic_v14::Request<pb::AbortRequest>,
+            ) -> Result<tonic_v14::Response<pb::AbortResponse>, tonic_v14::Status> {
+                let _ = self.aborts_tx.send(request.into_inner().rid);
+                Ok(tonic_v14::Response::new(pb::AbortResponse { success: true }))
+            }
+
+            async fn detokenize(
+                &self,
+                _: tonic_v14::Request<pb::DetokenizeRequest>,
+            ) -> Result<tonic_v14::Response<pb::DetokenizeResponse>, tonic_v14::Status> {
+                Err(tonic_v14::Status::unimplemented("Detokenize"))
+            }
+
+            async fn get_hi_cache_storage(
+                &self,
+                _: tonic_v14::Request<pb::GetHiCacheStorageRequest>,
+            ) -> Result<tonic_v14::Response<pb::HiCacheStatus>, tonic_v14::Status> {
+                Err(tonic_v14::Status::unimplemented("GetHiCacheStorage"))
+            }
+
+            async fn attach_hi_cache_storage(
+                &self,
+                _: tonic_v14::Request<pb::AttachHiCacheStorageRequest>,
+            ) -> Result<tonic_v14::Response<pb::HiCacheStorageResponse>, tonic_v14::Status> {
+                Err(tonic_v14::Status::unimplemented("AttachHiCacheStorage"))
+            }
+
+            async fn detach_hi_cache_storage(
+                &self,
+                _: tonic_v14::Request<pb::DetachHiCacheStorageRequest>,
+            ) -> Result<tonic_v14::Response<pb::HiCacheStorageResponse>, tonic_v14::Status> {
+                Err(tonic_v14::Status::unimplemented("DetachHiCacheStorage"))
+            }
+
+            async fn clear_hi_cache_storage(
+                &self,
+                _: tonic_v14::Request<pb::ClearHiCacheStorageRequest>,
+            ) -> Result<tonic_v14::Response<pb::HiCacheStorageResponse>, tonic_v14::Status> {
+                Err(tonic_v14::Status::unimplemented("ClearHiCacheStorage"))
+            }
+        }
+    }
+
+    async fn start_deferred_prefill_engine() -> (
+        SglangEngine,
+        tokio::sync::mpsc::UnboundedSender<pb::GenerateStreamItem>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use dynamo_backend_common::LLMEngine;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (items_tx, items_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (started_tx, started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (aborts_tx, aborts_rx) = tokio::sync::mpsc::unbounded_channel();
+        let incoming = async_stream::stream! {
+            loop {
+                yield listener.accept().await.map(|(socket, _)| socket);
+            }
+        };
+        let server_task = tokio::spawn(async move {
+            let _ = tonic_v14::transport::Server::builder()
+                .add_service(pb::sglang_service_server::SglangServiceServer::new(
+                    DeferredPrefillServer {
+                        items: std::sync::Mutex::new(Some(items_rx)),
+                        started_tx,
+                        aborts_tx,
+                    },
+                ))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let endpoint = GrpcEndpoint::parse(&format!("127.0.0.1:{}", addr.port()), "test").unwrap();
+        let mut opts = SglangEngineOptions::new(endpoint);
+        opts.bootstrap_host = Some("10.0.0.1".into());
+        opts.transport.startup_deadline = Duration::from_secs(5);
+        let (engine, _) = SglangEngine::connect(opts).await.unwrap();
+        let engine_config = engine.start(1).await.unwrap();
+        assert_eq!(engine_config.llm.unwrap().bootstrap_port, None);
+        (engine, items_tx, started_rx, aborts_rx, server_task)
+    }
+
+    fn prefill_request() -> dynamo_backend_common::PreprocessedRequest {
+        dynamo_backend_common::PreprocessedRequest::builder()
+            .model("model".to_string())
+            .token_ids(vec![1, 2, 3, 4])
+            .stop_conditions(dynamo_frontend_protocols::worker::StopConditions {
+                max_tokens: Some(1),
+                ..Default::default()
+            })
+            .sampling_options(Default::default())
+            .output_options(Default::default())
+            .build()
+            .unwrap()
+    }
+
+    fn prefill_started_item() -> pb::GenerateStreamItem {
+        pb::GenerateStreamItem {
+            item: Some(pb::generate_stream_item::Item::PrefillStarted(
+                pb::PrefillStarted {},
+            )),
+        }
+    }
+
+    fn terminal_frame() -> pb::GenerateStreamItem {
+        pb::GenerateStreamItem {
+            item: Some(pb::generate_stream_item::Item::Frame(
+                pb::GenerateResponse {
+                    output_ids: Some(pb::TokenIds { ids: vec![42] }),
+                    meta_info: Some(pb::GenerateMetaInfo {
+                        finish_reason: Some(pb::FinishReason {
+                            kind: Some(pb::finish_reason::Kind::Length(pb::FinishLength {
+                                length: Some(1),
+                                ignored_stop: None,
+                            })),
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )),
+        }
+    }
+
+    async fn await_rpc_started<F>(
+        started_rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+        mut next_fut: std::pin::Pin<&mut F>,
+    ) -> String
+    where
+        F: Future<Output = Option<Result<dynamo_backend_common::LLMEngineOutput, DynamoError>>>,
+    {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                rid = started_rx.recv() => rid.unwrap(),
+                item = &mut next_fut => panic!("handoff must not be yielded before RPC starts: {item:?}"),
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn recv_output<F>(fut: F) -> dynamo_backend_common::LLMEngineOutput
+    where
+        F: Future<Output = Option<Result<dynamo_backend_common::LLMEngineOutput, DynamoError>>>,
+    {
+        tokio::time::timeout(Duration::from_secs(2), fut)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn deferred_prefill_releases_handoff_once_on_prefill_started() {
+        use dynamo_backend_common::{GenerateContext, LLMEngine};
+        use futures::StreamExt;
+
+        let (engine, items_tx, mut started_rx, _aborts_rx, server_task) =
+            start_deferred_prefill_engine().await;
+        let ctx = GenerateContext::new(dynamo_backend_common::testing::mock_context(), None);
+        let mut stream = engine.generate(prefill_request(), ctx).await.unwrap();
+
+        let next_fut = stream.next();
+        tokio::pin!(next_fut);
+        assert!(
+            !await_rpc_started(&mut started_rx, next_fut.as_mut())
+                .await
+                .is_empty()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut next_fut)
+                .await
+                .is_err(),
+            "handoff must not be yielded before PrefillStarted"
+        );
+
+        items_tx.send(prefill_started_item()).unwrap();
+        let params = recv_output(&mut next_fut)
+            .await
+            .disaggregated_params
+            .expect("PrefillStarted must release disaggregated_params");
+        assert_eq!(params["bootstrap_host"], "10.0.0.1");
+        assert_eq!(params["bootstrap_port"], 8998);
+        assert!(params["bootstrap_room"].is_u64());
+
+        // Duplicate PrefillStarted must be idempotent (no second handoff).
+        items_tx.send(prefill_started_item()).unwrap();
+        items_tx.send(terminal_frame()).unwrap();
+        drop(items_tx);
+
+        let terminal = recv_output(stream.next()).await;
+        assert!(terminal.disaggregated_params.is_none());
+        assert_eq!(
+            terminal.finish_reason,
+            Some(dynamo_frontend_protocols::worker::FinishReason::Length)
+        );
+        assert!(stream.next().await.is_none());
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn deferred_prefill_cancellation_before_prefill_started_aborts_without_handoff() {
+        use dynamo_backend_common::{GenerateContext, LLMEngine};
+        use futures::StreamExt;
+
+        let (engine, _items_tx, mut started_rx, mut aborts_rx, server_task) =
+            start_deferred_prefill_engine().await;
+        let inner_ctx = dynamo_backend_common::testing::mock_context();
+        let ctx = GenerateContext::new(inner_ctx.clone(), None);
+        let mut stream = engine.generate(prefill_request(), ctx).await.unwrap();
+
+        let next_fut = stream.next();
+        tokio::pin!(next_fut);
+        let rid = await_rpc_started(&mut started_rx, next_fut.as_mut()).await;
+
+        inner_ctx.stop_generating();
+        engine.abort(inner_ctx).await;
+
+        let output = recv_output(&mut next_fut).await;
+        assert!(output.disaggregated_params.is_none());
+        assert_eq!(
+            output.finish_reason,
+            Some(dynamo_frontend_protocols::worker::FinishReason::Cancelled)
+        );
+        assert!(stream.next().await.is_none());
+
+        let aborted_rid = tokio::time::timeout(Duration::from_secs(2), aborts_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(aborted_rid, rid);
+        server_task.abort();
     }
 }

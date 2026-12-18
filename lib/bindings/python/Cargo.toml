@@ -186,3 +186,6 @@ tikv-jemalloc-ctl = { version = "0.6", default-features = false }
 inherits = "release"
 debug = true
 strip = false
+
+[patch.crates-io]
+sglang-api-types = { git = "https://github.com/weireweire/sglang.git", rev = "776c013b423b8ab533c01cf9186fb43838b4454f" }

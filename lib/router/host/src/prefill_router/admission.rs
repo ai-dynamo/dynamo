@@ -8,6 +8,7 @@ use futures::StreamExt;
 use tokio::sync::OwnedSemaphorePermit;
 
 use dynamo_runtime::{
+    engine::AsyncEngineContext,
     pipeline::{AsyncEngineContextProvider, ManyOut},
     protocols::{annotated::Annotated, maybe_error::MaybeError},
 };
@@ -20,11 +21,37 @@ use dynamo_frontend_protocols::{
 
 impl PrefillRouter {
     pub(super) async fn consume_prefill_stream(
-        mut prefill_response: ManyOut<Annotated<LLMEngineOutput>>,
+        prefill_response: ManyOut<Annotated<LLMEngineOutput>>,
         tracker: Option<Arc<RequestTracker>>,
         task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
     ) -> Result<PrefillCompletion, PrefillError> {
-        let Some(first_output) = prefill_response.next().await else {
+        Self::consume_prefill_stream_with_cancel(prefill_response, tracker, task_guard, None).await
+    }
+
+    pub(super) async fn consume_prefill_stream_with_cancel(
+        mut prefill_response: ManyOut<Annotated<LLMEngineOutput>>,
+        tracker: Option<Arc<RequestTracker>>,
+        task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
+        pre_handoff_cancel: Option<Arc<dyn AsyncEngineContext>>,
+    ) -> Result<PrefillCompletion, PrefillError> {
+        let first_output = if let Some(client) = pre_handoff_cancel {
+            tokio::select! {
+                biased;
+                _ = client.stopped() => {
+                    let prefill_ctx = prefill_response.context();
+                    if client.is_killed() {
+                        prefill_ctx.kill();
+                    } else {
+                        prefill_ctx.stop();
+                    }
+                    return Err(PrefillError::Cancelled);
+                }
+                item = prefill_response.next() => item,
+            }
+        } else {
+            prefill_response.next().await
+        };
+        let Some(first_output) = first_output else {
             // The egress ends the response stream as soon as the request context is
             // stopped, before the worker's final item can arrive. Once a decode
             // rejection has stopped this prefill, an empty stream is that cancellation.
@@ -594,5 +621,33 @@ mod tests {
                     if message.contains("no usable ctx_request_id")
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn pre_handoff_client_disconnect_cancels_prefill_without_handoff() {
+        let client = Context::new(()).context();
+        let prefill = Arc::new(Controller::default());
+        let response = ResponseStream::new(Box::pin(stream::pending()), prefill.clone());
+
+        let task = tokio::spawn(PrefillRouter::consume_prefill_stream_with_cancel(
+            response,
+            None,
+            None,
+            Some(client.clone()),
+        ));
+        tokio::task::yield_now().await;
+        assert!(!prefill.is_stopped());
+
+        client.stop_generating();
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .expect("consume_prefill_stream did not react to client disconnect")
+            .unwrap();
+        assert!(matches!(result, Err(PrefillError::Cancelled)));
+        assert!(
+            prefill.is_stopped(),
+            "prefill context must be stopped when client disconnects before handoff"
+        );
     }
 }
