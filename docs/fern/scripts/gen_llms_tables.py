@@ -642,9 +642,11 @@ def render_compatibility(data: dict) -> str:
         ]
     )
     for rel in data["RELEASES"]:
-        if rel.get("partial"):
-            continue
         pins = rel.get("pins") or {}
+        if rel.get("frontendOnly") or not any(
+            pins.get(k) for k in ("sglang", "trtllm", "vllm")
+        ):
+            continue
         pin_rows.append(
             [
                 rel["version"],

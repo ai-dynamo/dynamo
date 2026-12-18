@@ -6,15 +6,16 @@ subtitle: Dynamo-side settings, the Model Express settings a Dynamo deployment u
 sidebar-title: Configuration Reference
 ---
 
-This page lists every setting Dynamo reads for Model Express, the Model Express client and server settings that matter in a Dynamo deployment, and options that were removed. The Model Express project's [configuration reference](https://github.com/ai-dynamo/modelexpress/blob/v0.7.0/docs/CONFIGURATION.md) is the complete list for the library.
+This page lists every setting Dynamo reads for Model Express, the Model Express client and server settings that matter in a Dynamo deployment, and options that were removed. The Model Express project's [configuration reference](https://github.com/ai-dynamo/modelexpress/blob/v0.8.0/docs/CONFIGURATION.md) is the complete list for the library.
 
 ## Versions
 
-| Item | Version on Dynamo `main` | Where it is set |
+| Item | Version | Where it is set |
 |---|---|---|
-| Model Express Rust client (model downloads in every Dynamo component) | 0.7.0 | `modelexpress-client` and `modelexpress-common` in `Cargo.toml` |
-| Model Express Python package in the vLLM and SGLang runtime images | 0.7.0 | `modelexpress_version` in `container/context.yaml` |
+| Model Express Rust client on Dynamo `main` (model downloads in every Dynamo component) | 0.8.0 | `modelexpress-client` and `modelexpress-common` in `Cargo.toml` |
+| Model Express Python package in the vLLM and SGLang runtime images on `main` | 0.8.0 | `modelexpress_version` in `container/context.yaml` |
 | Model Express in the TensorRT-LLM runtime image | Not installed | |
+| Model Express on `release/1.8.0` | 0.9.0 | Rust client and Python runtime package |
 | Model Express in Dynamo 1.7.0 release images | 0.8.0 | |
 
 Run a server whose version matches the client: the server image is `nvcr.io/nvidia/ai-dynamo/modelexpress-server:<version>`, and the Helm chart's default image tag is its own version. Model Express documentation on its `main` branch can describe features newer than the version Dynamo pins; read the docs at the matching tag.
@@ -54,7 +55,7 @@ A `MODEL_EXPRESS_URL` in a DGD's `spec.env` or in a container's `env` overrides 
 
 ## Model Express Client Settings
 
-Set these on workers that use the Model Express loader. Defaults are for Model Express 0.7.0.
+Set these on workers that use the Model Express loader. Defaults are for Model Express 0.8.0.
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -105,5 +106,5 @@ The `MODEL_EXPRESS_URL` environment variable is not removed: Dynamo's model down
 
 - [How Model Express Works](how-model-express-works.md)
 - [vLLM Configuration](../../../../reference/backends/vllm-configuration.mdx)
-- [Model Express configuration reference](https://github.com/ai-dynamo/modelexpress/blob/v0.7.0/docs/CONFIGURATION.md)
-- [Model Express Helm chart values](https://github.com/ai-dynamo/modelexpress/blob/v0.7.0/helm/README.md)
+- [Model Express configuration reference](https://github.com/ai-dynamo/modelexpress/blob/v0.8.0/docs/CONFIGURATION.md)
+- [Model Express Helm chart values](https://github.com/ai-dynamo/modelexpress/blob/v0.8.0/helm/README.md)
