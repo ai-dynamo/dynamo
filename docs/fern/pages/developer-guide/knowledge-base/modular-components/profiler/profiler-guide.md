@@ -713,7 +713,17 @@ The profiler generates plots to visualize performance data:
 
 SGLang and vLLM workers expose profiling endpoints for runtime performance
 analysis. SGLang accepts `output_dir`, `start_step`, and `num_steps`; vLLM
-accepts the optional `profile_prefix` field instead:
+accepts the optional `profile_prefix` field instead.
+
+vLLM workers expose these endpoints only when started with `--profiler-config`,
+as `vllm serve` does; without it, both routes return 404. For example:
+
+```bash
+python -m dynamo.vllm --model Qwen/Qwen3-0.6B \
+  --profiler-config '{"profiler": "torch", "torch_profiler_dir": "/tmp/vllm-profile"}'
+```
+
+For SGLang:
 
 ```bash
 # Start profiling
