@@ -92,6 +92,9 @@ impl FrontendInput for HttpInput {
             .enable_systemone(config.frontend_api_config().systemone_enabled())
             .enable_chat_engine_factory()
             .embed_system_routes();
+        if !config.frontend_api_config().media_rejection().enabled() {
+            setup.enable_frame_types(ModelType::Realtime | ModelType::Audios);
+        }
         if config.frontend_api_config().openai_relay() {
             setup.enable_frame_types(openai_relay::model_types());
         }
