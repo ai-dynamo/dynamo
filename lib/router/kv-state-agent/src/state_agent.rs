@@ -1839,7 +1839,6 @@ fn normalize_raw_batch(
                 | ZmqEventFilterReason::UnscopedMultimodalRequest
                 | ZmqEventFilterReason::CheckpointUnchanged
                 | ZmqEventFilterReason::RecurrentPlaceholder
-                | ZmqEventFilterReason::RecurrentBlockSize
                 | ZmqEventFilterReason::RecurrentDuplicateHash,
             ) => continue,
             Err(reason) if ownership == KvEventOwnership::Kvcr => {

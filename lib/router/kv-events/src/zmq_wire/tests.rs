@@ -1236,6 +1236,15 @@ fn test_normalizer_keeps_map_serialized_mamba_kind() {
 }
 
 fn recurrent_store(group_idx: u32, hashes: &[u64], medium: Option<&str>) -> RawKvEvent {
+    recurrent_store_sized(group_idx, hashes, medium, 2)
+}
+
+fn recurrent_store_sized(
+    group_idx: u32,
+    hashes: &[u64],
+    medium: Option<&str>,
+    block_size: usize,
+) -> RawKvEvent {
     RawKvEvent::BlockStored {
         block_hashes: hashes
             .iter()
@@ -1243,7 +1252,7 @@ fn recurrent_store(group_idx: u32, hashes: &[u64], medium: Option<&str>) -> RawK
             .collect(),
         parent_block_hash: None,
         token_ids: Vec::new(),
-        block_size: 2,
+        block_size,
         medium: medium.map(str::to_string),
         lora_name: None,
         cache_namespace: None,
@@ -1444,11 +1453,11 @@ fn recurrent_join_keeps_only_the_hashes_whose_checkpoint_changed() {
     );
 }
 
-/// A declared recurrent group's store is judged by its own block size, apart
-/// from the worker's full-block history, which is about the routed attention
+/// A declared recurrent group's store is not judged by the indexer block size
+/// or by the worker's full-block history, which is about the routed attention
 /// group.
 #[test]
-fn recurrent_stores_have_their_own_size_checks_and_leave_the_block_history_alone() {
+fn recurrent_stores_skip_the_indexer_size_check_and_leave_the_block_history_alone() {
     let worker = WorkerWithDpRank::new(3, 0);
     let mut normalizer = ZmqEventNormalizer::new(2).with_recurrent_groups(Some(vec![0, 1]));
     let sized = |block_size: usize| {
@@ -1469,30 +1478,20 @@ fn recurrent_stores_have_their_own_size_checks_and_leave_the_block_history_alone
         normalizer.preprocess_with_reason(sized(0), worker).err(),
         Some(ZmqEventFilterReason::RecurrentPlaceholder)
     );
-    // Another size than the indexer's block names no checkpoint, whether or
-    // not the worker has stored a full attention block yet.
-    for block_size in [1, 4] {
+    // Any other size reaches the join; one group of two completes nothing.
+    // None of them proves the worker's attention block size.
+    for block_size in [1, 2, 4] {
         assert_eq!(
             normalizer
                 .preprocess_with_reason(sized(block_size), worker)
                 .err(),
-            Some(ZmqEventFilterReason::RecurrentBlockSize)
+            Some(ZmqEventFilterReason::CheckpointUnchanged)
         );
     }
-    // A full recurrent store does not prove the worker's attention block
-    // size.
-    assert_eq!(
-        normalizer.preprocess_with_reason(sized(2), worker).err(),
-        Some(ZmqEventFilterReason::CheckpointUnchanged)
-    );
     assert!(normalizer.full_block_workers.is_empty());
     assert_eq!(
         ZmqEventFilterReason::RecurrentPlaceholder.as_label(),
         "recurrent_placeholder"
-    );
-    assert_eq!(
-        ZmqEventFilterReason::RecurrentBlockSize.as_label(),
-        "recurrent_block_size"
     );
 }
 
@@ -2285,6 +2284,51 @@ fn partial_tail_block_is_filtered_after_a_full_block_from_the_same_worker() {
 
     let next_full = gpu_block_stored(&[3], &[16, 17, 18, 19], 4);
     assert!(normalizer.preprocess_with_reason(next_full, worker).is_ok());
+}
+
+/// Context-parallel hybrid layouts (for example Kimi-style KDA + MLA with
+/// decode context parallelism) scale only the attention block: the recurrent
+/// groups publish blocks several times smaller than the indexer block. Those
+/// stores are checkpoints, not partial tails of the attention chain, so they
+/// still reach the join after the worker has published full attention blocks.
+#[test]
+fn smaller_recurrent_blocks_are_not_filtered_as_partial_tails() {
+    let mut normalizer = ZmqEventNormalizer::new(8).with_recurrent_groups(Some(vec![0, 1, 2]));
+    let worker = WorkerWithDpRank::new(7, 0);
+
+    let attention = gpu_block_stored(&[21], &[0, 1, 2, 3, 4, 5, 6, 7], 8);
+    assert!(normalizer.preprocess_with_reason(attention, worker).is_ok());
+
+    // An attention tail at the hash unit is still a partial tail.
+    let partial_tail = gpu_block_stored(&[22], &[8], 1);
+    assert_eq!(
+        normalizer
+            .preprocess_with_reason(partial_tail, worker)
+            .err(),
+        Some(ZmqEventFilterReason::PartialBlock)
+    );
+
+    // Recurrent groups at one eighth of the attention block: the checkpoint
+    // ending where attention block 21 ends is published once all are resident.
+    let unchanged = Err(ZmqEventFilterReason::CheckpointUnchanged);
+    for group_idx in [0, 1] {
+        assert_eq!(
+            checkpoint_change(
+                &mut normalizer,
+                recurrent_store_sized(group_idx, &[21], None, 1),
+                worker,
+            ),
+            unchanged
+        );
+    }
+    assert_eq!(
+        checkpoint_change(
+            &mut normalizer,
+            recurrent_store_sized(2, &[21], None, 1),
+            worker,
+        ),
+        Ok((true, vec![21], StorageTier::Device))
+    );
 }
 
 /// An undersized block from a worker that has never published a full block is

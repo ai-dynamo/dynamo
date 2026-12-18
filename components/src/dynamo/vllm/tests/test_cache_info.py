@@ -101,8 +101,8 @@ def test_known_cpu_offloading_geometry_is_supported():
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("prefix_match_unit", 16),
         ("prefix_match_unit", 1152),
+        ("prefix_match_unit", 0),
         ("prefix_match_unit", "576"),
         ("enable_prefix_caching", False),
         ("mamba_cache_mode", "none"),
@@ -124,14 +124,48 @@ def test_recurrent_kv_layout_accepts_vllm_035_without_mamba_cache_mode():
         recurrent_kv_layout(config, enabled=True)
 
 
-@pytest.mark.parametrize(
-    "field", ["decode_context_parallel_size", "prefill_context_parallel_size"]
-)
-def test_context_parallel_geometry_requires_separate_support(field):
+def test_prefill_context_parallel_geometry_requires_separate_support():
     config = _config()
-    setattr(config.parallel_config, field, 2)
-    with pytest.raises(ValueError, match="context parallelism"):
+    config.parallel_config.prefill_context_parallel_size = 2
+    with pytest.raises(ValueError, match="prefill context parallelism"):
         recurrent_kv_layout(config, enabled=True)
+
+
+def _kda_mla_config(recurrent_block, dcp, prefix_match_unit):
+    """KDA linear attention (vLLM Mamba-kind groups) plus MLA under decode
+    context parallelism: the MLA block is DCP-scaled, the KDA blocks are not."""
+    attention_block = recurrent_block * dcp
+    config = _config(attention_block)
+    config.cache_config.block_size = recurrent_block
+    config.cache_config.prefix_match_unit = prefix_match_unit
+    config.parallel_config.decode_context_parallel_size = dcp
+    config.additional_config[DYNAMO_KV_CACHE_GROUPS_KEY] = [
+        {"group_idx": 0, "kind": "mamba", "block_size": recurrent_block},
+        {"group_idx": 1, "kind": "mamba", "block_size": recurrent_block},
+        {"group_idx": 2, "kind": "mamba", "block_size": recurrent_block},
+        {"group_idx": 3, "kind": "mla_attention", "block_size": attention_block},
+    ]
+    return config
+
+
+@pytest.mark.parametrize(
+    "recurrent_block,dcp,prefix_match_unit",
+    [
+        # Hash unit finer than every block.
+        (1152, 8, 128),
+        # Hash unit equal to the recurrent block, finer than the attention block.
+        (1408, 8, 1408),
+        # No override: the hash unit is the GCD of the group block sizes.
+        (1152, 8, None),
+    ],
+)
+def test_context_parallel_hybrid_with_smaller_recurrent_blocks_is_supported(
+    recurrent_block, dcp, prefix_match_unit
+):
+    config = _kda_mla_config(recurrent_block, dcp, prefix_match_unit)
+    layout = recurrent_kv_layout(config, enabled=True)
+    assert layout is not None
+    assert layout.runtime_metadata() == {"recurrent_groups": [0, 1, 2]}
 
 
 def test_speculative_checkpoint_rules_require_separate_support():
@@ -174,17 +208,25 @@ def test_invalid_physical_group_size_is_rejected(size):
         recurrent_kv_layout(config, enabled=True)
 
 
-def test_mixed_group_sizes_are_not_reduced_to_an_unverified_lcm():
+def test_mixed_group_sizes_on_one_hash_unit_are_supported():
     config = _config(16)
+    # Groups end together only every 48 tokens: every third attention block.
     config.additional_config[DYNAMO_KV_CACHE_GROUPS_KEY][0]["block_size"] = 24
-    with pytest.raises(ValueError, match="one common block size"):
+    assert recurrent_kv_layout(config, enabled=True).recurrent_groups == [0, 1]
+
+
+def test_group_size_off_the_hash_unit_is_rejected():
+    config = _config(16)
+    config.cache_config.prefix_match_unit = 16
+    config.additional_config[DYNAMO_KV_CACHE_GROUPS_KEY][0]["block_size"] = 24
+    with pytest.raises(ValueError, match="multiple of the prefix-match unit"):
         recurrent_kv_layout(config, enabled=True)
 
 
 def test_different_indexer_unit_is_rejected():
     config = _config()
     config.additional_config[DYNAMO_KV_EVENT_BLOCK_SIZE_KEY] = 16
-    with pytest.raises(ValueError, match="one common block size"):
+    with pytest.raises(ValueError, match="indexer block size"):
         recurrent_kv_layout(config, enabled=True)
 
 
