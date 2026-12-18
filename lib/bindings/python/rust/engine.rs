@@ -318,8 +318,14 @@ impl
                         .map_err(|error| {
                             pyo3::exceptions::PyValueError::new_err(error.to_string())
                         })?;
-                    if let Some(history) = positional_history {
+                    if let Some((history, result_indices)) = positional_history {
                         dict.set_item("positional_tool_history", pythonize(py, &history)?)?;
+                        if !result_indices.is_empty() {
+                            dict.set_item(
+                                "positional_tool_result_indices",
+                                pythonize(py, &result_indices)?,
+                            )?;
+                        }
                     }
                     for (key, value) in request.passthrough_extra_fields() {
                         dict.set_item(key, pythonize(py, value)?)?;

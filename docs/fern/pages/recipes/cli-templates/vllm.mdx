@@ -1174,7 +1174,7 @@ The default model is `Qwen/Qwen3-VL-2B-Instruct`.
 | `NAMESPACE` | `dynamo` | Dynamo discovery namespace used by the frontend and workers. |
 | `HTTP_PORT` | `${DYN_HTTP_PORT:-8000}` | Port used by the corresponding service or worker. |
 | `DYN_HTTP_PORT` | `8000` | HTTP port exposed by the Dynamo frontend. |
-| `BLOCK_SIZE` | `16` | KV-cache block size; it must match the backend block size for KV routing. |
+| `BLOCK_SIZE` | `64` | KV-cache block size; it must match the backend block size for KV routing. |
 | `GPU_MEMORY_UTILIZATION` | `0.40` | Fraction of GPU memory available to each backend worker. |
 | `MAX_MODEL_LEN` | `4096` | Maximum model context length. |
 | `NUM_WORKERS` | `2` | Number of backend workers launched by the script. |
@@ -1218,7 +1218,7 @@ The default model is `Qwen/Qwen3-VL-2B-Instruct`.
 | `NAMESPACE` | `mm-router` | Dynamo discovery namespace used by the frontend and workers. |
 | `HTTP_PORT` | `${DYN_HTTP_PORT:-8000}` | Port used by the corresponding service or worker. |
 | `DYN_HTTP_PORT` | `8000` | HTTP port exposed by the Dynamo frontend. |
-| `BLOCK_SIZE` | `16` | KV-cache block size; it must match the backend block size for KV routing. |
+| `BLOCK_SIZE` | `64` | KV-cache block size; it must match the backend block size for KV routing. |
 | `GPU_MEMORY_UTILIZATION` | `0.20` | Fraction of GPU memory available to each backend worker. |
 | `MAX_MODEL_LEN` | `4096` | Maximum model context length. |
 | `NUM_WORKERS` | `2` | Number of backend workers launched by the script. |
