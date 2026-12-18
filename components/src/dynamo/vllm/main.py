@@ -68,6 +68,7 @@ from dynamo.llm import (
 )
 from dynamo.runtime import Endpoint
 from dynamo.runtime.logging import configure_dynamo_logging
+from dynamo.vllm.benchmark_additional_config import BenchmarkAdditionalConfig
 from dynamo.vllm.kv_connector_protocols import MULTI_CONNECTOR_WRAPPERS
 from dynamo.vllm.kv_hints import kvcr_host_capacity_blocks, publish_kv_hint_capabilities
 from dynamo.vllm.nixl_telemetry import allow_nixl_telemetry_capture
@@ -957,7 +958,9 @@ def setup_vllm_engine(
             os.environ[
                 ENV_FPM_BENCHMARK_OUTPUT_PATH
             ] = f"/tmp/benchmark_results_{short_id}.json"
-        vllm_config.additional_config["benchmark"] = bench
+        vllm_config.additional_config = BenchmarkAdditionalConfig(
+            vllm_config.additional_config or {}, bench
+        )
         logger.info("Benchmark config injected into additional_config")
 
     factory = []

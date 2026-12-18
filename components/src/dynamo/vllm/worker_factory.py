@@ -35,6 +35,7 @@ from dynamo.llm import ModelInput, ModelType, WorkerType, register_model
 from dynamo.runtime import DistributedRuntime, Endpoint
 
 from .args import Config
+from .benchmark_additional_config import get_benchmark_config
 from .cache_info import configure_kv_event_block_size
 from .capacity import per_rank_kv_blocks
 from .constants import DisaggregationMode
@@ -2681,7 +2682,7 @@ class WorkerFactory:
             handler.fpm_relays = fpm_relays
 
         # Wait for self-benchmark to complete before registering.
-        bench_cfg = vllm_config.additional_config.get("benchmark")
+        bench_cfg = get_benchmark_config(vllm_config.additional_config)
         if bench_cfg:
             handler._benchmark_results = await _await_benchmark_then_restore_workers(
                 bench_cfg, vllm_config, handler.engine_client
@@ -2951,7 +2952,7 @@ class WorkerFactory:
             handler.fpm_relays = fpm_relays
 
         # Wait for self-benchmark to complete before registering.
-        bench_cfg = vllm_config.additional_config.get("benchmark")
+        bench_cfg = get_benchmark_config(vllm_config.additional_config)
         if bench_cfg:
             handler._benchmark_results = await _await_benchmark_then_restore_workers(
                 bench_cfg, vllm_config, handler.engine_client
