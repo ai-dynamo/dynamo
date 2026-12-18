@@ -67,12 +67,23 @@ async def _prepare(function, *args):
 @dataclass
 class _ReadScope:
     input_limit: int
+    context: Context
     bytes_left: int = _MAX_TOKENIZATION_BYTES
     tokens_left: int = _MAX_TOKENIZATION_TOKENS
     input_tokens: int = 0
     request_ids: set[str] = field(default_factory=set)
     iterators: set = field(default_factory=set)
     cleanup_errors: list[BaseException] = field(default_factory=list)
+
+    def warn_cleanup(self, message, *, exc_info=None):
+        logger.warning(
+            "%s x_request_id=%s trace_id=%s span_id=%s",
+            message,
+            self.context.id(),
+            self.context.trace_id,
+            self.context.span_id,
+            exc_info=exc_info,
+        )
 
     def validate_prompts(self, prompts, context_length):
         if any(len(ids) > context_length for ids in prompts):
@@ -189,7 +200,7 @@ class _EngineClient:
                 # _join can re-raise caller cancellation after a successful close.
                 if close.cancelled() or close.exception() is not None:
                     scope.cleanup_errors.append(cause)
-                    logger.warning(
+                    scope.warn_cleanup(
                         "Native decision iterator cleanup failed", exc_info=True
                     )
                 else:
@@ -450,6 +461,7 @@ class DecisionWorker:
         await self.admission.acquire()
         scope = _ReadScope(
             limit,
+            context,
             tokens_left=_MAX_TOKENIZATION_TOKENS,
         )
         token = _request_scope.set(scope)
@@ -472,10 +484,8 @@ class DecisionWorker:
                         shutdown_event.set()
                 self.admission.release()
                 if not task.cancelled() and task.exception() is not None:
-                    logger.warning(
-                        "Decision cleanup failed for %s",
-                        context.id(),
-                        exc_info=task.exception(),
+                    scope.warn_cleanup(
+                        "Decision cleanup failed", exc_info=task.exception()
                     )
 
             cleanup.add_done_callback(complete)
@@ -496,7 +506,7 @@ class DecisionWorker:
                 self._unsettled = True
                 if shutdown_event is not None:
                     shutdown_event.set()
-                logger.warning("Decision cleanup did not settle for %s", context.id())
+                scope.warn_cleanup("Decision cleanup did not settle")
                 if not failed and not interrupted:
                     raise HttpError(503, "decision cleanup did not settle")
             if interrupted and not failed:

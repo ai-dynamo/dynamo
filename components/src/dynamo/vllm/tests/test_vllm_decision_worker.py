@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import logging
 import threading
 from collections import UserDict
 from types import SimpleNamespace
@@ -63,6 +64,8 @@ def context(name="request", cancelled=None):
     cancelled = cancelled or asyncio.Event()
     return SimpleNamespace(
         id=lambda: name,
+        trace_id=None,
+        span_id=None,
         is_killed=cancelled.is_set,
         is_stopped=lambda: False,
         trace_headers=lambda: {},
@@ -541,7 +544,7 @@ async def test_cleanup_timeout_quarantines_worker_and_retains_admission(monkeypa
 
 def test_chat_template_and_encode_share_the_tokenization_budget():
     wrapped = decisions._Tokenizer(Tokenizer())
-    scope = decisions._ReadScope(20, tokens_left=5)
+    scope = decisions._ReadScope(20, context(), tokens_left=5)
     token = decisions._request_scope.set(scope)
     try:
         wrapped.encode("ab")
@@ -556,7 +559,7 @@ def test_callable_tokenizer_preserves_batch_output_and_enforces_budget(budget):
     wrapped = decisions._Tokenizer(Tokenizer())
     assert wrapped(["ab", "c"])["input_ids"] == [[0, 1], [0]]
     scope = decisions._ReadScope(
-        20, bytes_left=20 if budget == "bytes" else 100, tokens_left=3
+        20, context(), bytes_left=20 if budget == "bytes" else 100, tokens_left=3
     )
     token = decisions._request_scope.set(scope)
     try:
@@ -708,7 +711,7 @@ async def test_cancellation_during_successful_iterator_close_is_not_cleanup_fail
     engine = Engine()
     engine.generate = lambda *args, **kwargs: Iterator()
     client = decisions._EngineClient(engine)
-    scope = decisions._ReadScope(100)
+    scope = decisions._ReadScope(100, context())
     token = decisions._request_scope.set(scope)
 
     async def consume():
@@ -737,7 +740,10 @@ async def test_cancellation_during_successful_iterator_close_is_not_cleanup_fail
 
 
 @pytest.mark.asyncio
-async def test_iterator_cleanup_failure_preserves_primary_error_and_quarantines_worker():
+@pytest.mark.parametrize("traced", [False, True])
+async def test_iterator_cleanup_failure_preserves_primary_error_and_quarantines_worker(
+    caplog, traced
+):
     instance = worker()
     primary = WorkerOverloaded("native queue full")
 
@@ -753,9 +759,24 @@ async def test_iterator_cleanup_failure_preserves_primary_error_and_quarantines_
 
     instance.engine.generate = lambda *args, **kwargs: FailedIterator()
     shutdown = asyncio.Event()
-    with pytest.raises(WorkerOverloaded, match="native queue full"):
-        await instance.execute(envelope(), context(), shutdown)
+    request_context = context("cleanup-request")
+    if traced:
+        request_context.trace_id = "a" * 32
+        request_context.span_id = "b" * 16
+    with caplog.at_level(logging.WARNING, logger=decisions.__name__):
+        with pytest.raises(WorkerOverloaded, match="native queue full"):
+            await instance.execute(envelope(), request_context, shutdown)
     assert shutdown.is_set() and instance._unsettled
+    warnings = [r.getMessage() for r in caplog.records if r.name == decisions.__name__]
+    assert {message.split(" x_request_id=")[0] for message in warnings} == {
+        "Native decision iterator cleanup failed",
+        "Decision cleanup failed",
+        "Decision cleanup did not settle",
+    }
+    for message in warnings:
+        assert "x_request_id=cleanup-request" in message
+        assert f"trace_id={request_context.trace_id}" in message
+        assert f"span_id={request_context.span_id}" in message
 
 
 @pytest.mark.asyncio
