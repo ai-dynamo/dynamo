@@ -762,6 +762,71 @@ fn decode_requires_and_preserves_valid_handoff_metadata() {
 }
 
 #[test]
+fn decode_passes_session_descriptor_to_vllm_as_compact_json_string() {
+    let descriptor = json!({
+        "request_id": 9007199254740993_u64,
+        "prefilled_relay": "adapter:9000",
+    });
+    let mut request = decode_request();
+    request.extra_args =
+        Some(json!({"disagg_spec_decode": {"version": 1, "descriptor": descriptor}}));
+    let wire = build_generate_request(request.clone(), "decode".into(), DisaggregationMode::Decode)
+        .unwrap();
+    let Some(KvTransferParams(kv_struct)) = wire.kv.unwrap().kv_transfer_params_encoding else {
+        panic!("missing kv_transfer_params");
+    };
+    let params = struct_to_json_v14(kv_struct, PEER, KV_TRANSFER_PARAMS).unwrap();
+    let text = params[DISAGG_SPEC_DECODE].as_str().unwrap();
+    // Compact: no white space. The string keeps the integer `request_id`.
+    assert!(!text.contains(char::is_whitespace));
+    assert!(text.contains(r#""request_id":9007199254740993"#));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(text).unwrap(),
+        descriptor
+    );
+
+    // Only decode mode accepts the block.
+    request.prefill_result = None;
+    let error =
+        build_generate_request(request, "prefill".into(), DisaggregationMode::Prefill).unwrap_err();
+    assert!(error.to_string().contains("extra_args.disagg_spec_decode"));
+    assert_invalid(error);
+}
+
+#[test]
+fn decode_passes_release_request_to_vllm_without_descriptor() {
+    let mut request = decode_request();
+    request.extra_args = Some(json!({"disagg_spec_decode": {"version": 1, "release_only": true}}));
+    let wire = build_generate_request(
+        request.clone(),
+        "release".into(),
+        DisaggregationMode::Decode,
+    )
+    .unwrap();
+    let Some(KvTransferParams(kv_struct)) = wire.kv.unwrap().kv_transfer_params_encoding else {
+        panic!("missing kv_transfer_params");
+    };
+    let params = struct_to_json_v14(kv_struct, PEER, KV_TRANSFER_PARAMS).unwrap();
+    assert_eq!(
+        params[DISAGG_SPEC_DECODE].as_str(),
+        Some(r#"{"release_only":true}"#)
+    );
+
+    // A block is a session or a release, not the two.
+    for block in [
+        json!({"version": 1}),
+        json!({"version": 1, "release_only": false}),
+        json!({"version": 1, "release_only": true, "descriptor": {"request_id": 1}}),
+    ] {
+        request.extra_args = Some(json!({ "disagg_spec_decode": block }));
+        assert_invalid(
+            build_generate_request(request.clone(), "bad".into(), DisaggregationMode::Decode)
+                .unwrap_err(),
+        );
+    }
+}
+
+#[test]
 fn canonical_sampling_and_stopping_fields_are_preserved() {
     let mut request = minimal_request();
     request.sampling_options = SamplingOptions {

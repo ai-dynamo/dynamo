@@ -545,6 +545,8 @@ impl WorkerConfig {
                 rl_metadata: None,
                 media_decoder: media_decoder.map(|decoder| decoder.inner),
                 media_fetcher: media_fetcher.map(|fetcher| fetcher.inner),
+                // A Python engine gives its `runtime_data` in `EngineConfig`.
+                runtime_data: Default::default(),
             },
         })
     }

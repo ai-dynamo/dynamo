@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use dynamo_backend_common::WorkerConfig;
+use dynamo_backend_common::args::RuntimeDataEntry;
 use dynamo_backend_common::transport::HttpEndpoint;
 use dynamo_sidecar_common::SidecarArgs;
 use dynamo_vllm::VllmEngineOptions;
@@ -33,6 +35,11 @@ pub struct Args {
     /// The value includes tensor, pipeline, prefill-context, and data parallelism.
     #[arg(long, env = "DYN_VLLM_RL_WORLD_SIZE")]
     pub vllm_rl_world_size: Option<NonZeroU32>,
+
+    /// Add one key to `runtime_data` of the model card of this worker. The value is JSON.
+    /// Repeat the argument for more keys.
+    #[arg(long = "runtime-data", value_name = "KEY=JSON")]
+    pub runtime_data: Vec<RuntimeDataEntry>,
 }
 
 impl Args {
@@ -45,7 +52,14 @@ impl Args {
             http_endpoint: self.vllm_http_endpoint,
             rl_world_size: self.vllm_rl_world_size,
             structural_tag: common.dyn_structural_tag.take(),
-            worker: common.worker_config(),
+            worker: WorkerConfig {
+                runtime_data: self
+                    .runtime_data
+                    .into_iter()
+                    .map(|entry| (entry.key, entry.value))
+                    .collect(),
+                ..common.worker_config()
+            },
         }
     }
 }
@@ -102,6 +116,10 @@ mod tests {
             "decode",
             "--route-to-encoder",
             "--enable-rl",
+            "--runtime-data",
+            r#"draft_model="target-draft""#,
+            "--runtime-data",
+            r#"disagg_spec_decode={"version":1,"order":"session","pairing":"pair-a"}"#,
         ])
         .unwrap()
         .engine_options();
@@ -139,6 +157,11 @@ mod tests {
         assert!(worker.disaggregation_mode.is_decode());
         assert!(worker.route_to_encoder);
         assert!(worker.enable_rl);
+        assert_eq!(worker.runtime_data["draft_model"], "target-draft");
+        assert_eq!(
+            worker.runtime_data["disagg_spec_decode"],
+            serde_json::json!({"version": 1, "order": "session", "pairing": "pair-a"})
+        );
     }
 
     #[test]
