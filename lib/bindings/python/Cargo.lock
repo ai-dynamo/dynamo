@@ -2642,6 +2642,7 @@ dependencies = [
  "http-body-util",
  "image",
  "mime",
+ "moka",
  "oneshot",
  "parking_lot",
  "prometheus",
