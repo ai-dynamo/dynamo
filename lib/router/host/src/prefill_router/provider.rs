@@ -50,15 +50,6 @@ pub struct PrefillKvRouterArgs {
     pub cancellation_token: CancellationToken,
 }
 
-/// The worker sets of a draft model, for the session order of speculative decoding.
-#[derive(Clone)]
-pub struct DraftModelPools {
-    /// The decode endpoint of the draft model. Its workers are the adapters.
-    pub adapters: Endpoint,
-    /// The prefill router of the draft model. It selects the draft prefill server.
-    pub prefill: Option<Arc<super::PrefillRouter>>,
-}
-
 /// The per-endpoint state a prefill worker set shares with every other router of its endpoint,
 /// as far as [`PrefillRouter`](super::PrefillRouter) needs it: the runtime configs its workers
 /// publish, and the `KvRouter` built on them.
@@ -90,12 +81,6 @@ pub trait PrefillEndpointProvider: Send + Sync {
         args: PrefillKvRouterArgs,
     ) -> anyhow::Result<Arc<KvRouter>>;
 
-    /// The worker sets of the draft model `model`. `None` when the model has no decode worker
-    /// set. Only the session order of speculative decoding uses this.
-    fn draft_model_pools(&self, _model: &str) -> Option<DraftModelPools> {
-        None
-    }
-
     /// The value of `key` in the `runtime_data` of the card of one worker. The lookup answers
     /// only for endpoints that have a runtime-config watch.
     fn worker_runtime_data(
@@ -114,7 +99,6 @@ pub trait PrefillEndpointProvider: Send + Sync {
 pub(crate) struct TestEndpointProvider {
     pub(crate) configs:
         parking_lot::Mutex<std::collections::HashMap<EndpointId, RuntimeConfigWatch>>,
-    pub(crate) draft_pools: parking_lot::Mutex<Option<DraftModelPools>>,
 }
 
 #[cfg(test)]
@@ -211,10 +195,6 @@ impl PrefillEndpointProvider for TestEndpointProvider {
         )
         .await?;
         Ok(Arc::new(router))
-    }
-
-    fn draft_model_pools(&self, _model: &str) -> Option<DraftModelPools> {
-        self.draft_pools.lock().clone()
     }
 
     fn worker_runtime_data(

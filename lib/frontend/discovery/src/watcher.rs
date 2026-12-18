@@ -769,6 +769,7 @@ impl ModelWatcher {
                 prefill_chooser.set_session_order(
                     dynamo_router_host::prefill_router::SessionOrder::new(
                         draft_model,
+                        self.manager.clone(),
                         self.manager
                             .get_or_create_runtime_config_watcher(&endpoint)
                             .await?,
@@ -792,6 +793,9 @@ impl ModelWatcher {
                 needs_preprocessed_routing.then_some(load_thresholds.clone());
             worker_set.prefill_router = prefill_chooser.clone().map(|router| {
                 router as Arc<dyn dynamo_router_host::prefill_router::PrefillRouterLifecycle>
+            });
+            worker_set.draft_prefill = prefill_chooser.clone().map(|router| {
+                router as Arc<dyn dynamo_router_host::prefill_router::DraftPrefillSelector>
             });
             worker_set.encoder_router = encoder_chooser.clone();
 

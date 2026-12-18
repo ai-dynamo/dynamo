@@ -141,6 +141,15 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
     }
 }
 
+/// The worker sets of the one draft model of a test.
+struct DraftModel(DraftModelPools);
+
+impl DraftModelProvider for DraftModel {
+    fn draft_model_pools(&self, _model: &str) -> Option<DraftModelPools> {
+        Some(self.0.clone())
+    }
+}
+
 fn card_block(block: serde_json::Value) -> ModelRuntimeConfig {
     let mut config = ModelRuntimeConfig::default();
     config
@@ -297,13 +306,18 @@ impl Rig {
 
         let draft_prefill_router = router(provider.clone());
         draft_prefill_router.set_test_binding(Some(binding(2, None).await));
-        *provider.draft_pools.lock() = Some(DraftModelPools {
+        let draft_model = DraftModel(DraftModelPools {
             adapters: adapter_endpoint,
             prefill: Some(draft_prefill_router),
         });
         let target_router = router(provider);
         target_router.set_test_binding(Some(binding(0, Some(prefill_worker.clone())).await));
-        let mut session_order = SessionOrder::new("draft".to_string(), decoder_cards, 4096);
+        let mut session_order = SessionOrder::new(
+            "draft".to_string(),
+            Arc::new(draft_model),
+            decoder_cards,
+            4096,
+        );
         session_order.dispatch = Some(adapter.clone() as crate::LlmDispatch);
         target_router.set_session_order(session_order);
 
@@ -833,10 +847,11 @@ async fn draft_prefill_choice_keeps_two_cache_salts_apart() {
         .unwrap()
         .endpoint("generate");
     let client = endpoint.client().await.unwrap();
-    let (_cards, cards) = watch::channel(HashMap::from([
-        (7, ModelRuntimeConfig::default()),
-        (8, ModelRuntimeConfig::default()),
-    ]));
+    // The selection gives only a worker whose card has the URL of its server.
+    let card = || card_block(json!({"version": 1, "url": DRAFT_PREFILL_URL}));
+    let (_cards, cards) = watch::channel(HashMap::from([(7, card()), (8, card())]));
+    let provider = Arc::new(TestEndpointProvider::default());
+    provider.configs.lock().insert(endpoint.id(), cards.clone());
     let config = KvRouterConfig {
         router_temperature: 0.0,
         use_kv_events: false,
@@ -868,7 +883,7 @@ async fn draft_prefill_choice_keeps_two_cache_salts_apart() {
         .build()
         .await
         .unwrap();
-    let draft_prefill = router(Arc::new(TestEndpointProvider::default()));
+    let draft_prefill = router(provider);
     draft_prefill.set_test_binding(Some(Arc::new(PrefillBinding {
         target_id: WorkerSetTargetId::Legacy(endpoint.id()),
         endpoint_id: endpoint.id(),
@@ -879,10 +894,11 @@ async fn draft_prefill_choice_keeps_two_cache_salts_apart() {
 
     // Four blocks of 16 tokens.
     let tokens: Vec<u32> = (0..64).collect();
-    let (reservation, _) = draft_prefill
-        .reserve_producer("request-a", &tokens, Some("tenant-a"))
-        .await;
-    let first = reservation.as_ref().unwrap().worker();
+    let selection = draft_prefill
+        .select_draft_prefill("request-a", &tokens, Some("tenant-a"))
+        .await
+        .unwrap();
+    let first = selection.reservation.worker();
     let hits = |worker, salt: Option<&'static str>| {
         let (chooser, tokens) = (chooser.clone(), tokens.clone());
         async move {
@@ -897,10 +913,11 @@ async fn draft_prefill_choice_keeps_two_cache_salts_apart() {
     assert_eq!(hits(first, None).await, 0);
 
     // The second salt has its own record.
-    let (reservation, _) = draft_prefill
-        .reserve_producer("request-b", &tokens, Some("tenant-b"))
-        .await;
-    let second = reservation.as_ref().unwrap().worker();
+    let selection = draft_prefill
+        .select_draft_prefill("request-b", &tokens, Some("tenant-b"))
+        .await
+        .unwrap();
+    let second = selection.reservation.worker();
     assert_eq!(hits(second, Some("tenant-b")).await, 4);
     assert_eq!(hits(second, None).await, 0);
     // The record of the first salt did not change.

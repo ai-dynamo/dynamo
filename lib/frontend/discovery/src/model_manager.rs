@@ -70,7 +70,8 @@ use dynamo_model_card::{
 use dynamo_router_host::{
     KvRouter, SelectionPolicySource,
     prefill_router::{
-        DraftModelPools, PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo,
+        DraftModelPools, DraftModelProvider, PrefillEndpointProvider, PrefillKvRouterArgs,
+        PrefillWorkerInfo,
     },
     worker_set_target::WorkerSetTarget,
 };
@@ -3118,21 +3119,6 @@ impl PrefillEndpointProvider for ModelManager {
         .await
     }
 
-    fn draft_model_pools(&self, model: &str) -> Option<DraftModelPools> {
-        // Only the decode worker set of a model has a prefill router. The workers of that set
-        // are the adapters.
-        self.get_model(model)?
-            .worker_sets()
-            .into_iter()
-            .find_map(|worker_set| {
-                let prefill = worker_set.prefill_router.clone()?;
-                Some(DraftModelPools {
-                    adapters: worker_set.topology_target()?.endpoint.clone(),
-                    prefill: prefill.as_prefill_router(),
-                })
-            })
-    }
-
     fn worker_runtime_data(
         &self,
         endpoint_id: &EndpointId,
@@ -3142,6 +3128,25 @@ impl PrefillEndpointProvider for ModelManager {
         let configs = self.runtime_configs.get(endpoint_id)?;
         let configs = configs.borrow();
         configs.get(&worker_id)?.runtime_data.get(key).cloned()
+    }
+}
+
+/// The session order of speculative decoding finds the worker sets of its draft model through
+/// this manager.
+impl DraftModelProvider for ModelManager {
+    fn draft_model_pools(&self, model: &str) -> Option<DraftModelPools> {
+        // Only the decode worker set of a model has a prefill router. The workers of that set
+        // are the adapters.
+        self.get_model(model)?
+            .worker_sets()
+            .into_iter()
+            .find_map(|worker_set| {
+                worker_set.prefill_router.as_ref()?;
+                Some(DraftModelPools {
+                    adapters: worker_set.topology_target()?.endpoint.clone(),
+                    prefill: worker_set.draft_prefill.clone(),
+                })
+            })
     }
 }
 

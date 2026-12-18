@@ -41,11 +41,12 @@ use dynamo_model_card::{
 };
 use dynamo_router_protocol::worker::WorkerId;
 use dynamo_runtime::{
+    component::Endpoint,
     engine::AsyncEngineContext,
     error::{DynamoError, ErrorClass},
     pipeline::{
         AsyncEngineContextProvider, Context, ManyOut, PushRouter, PushRouterOptions,
-        ResponseStream, RouterMode,
+        ResponseStream, RouterMode, async_trait,
     },
     protocols::{EndpointId, annotated::Annotated, maybe_error::MaybeError},
 };
@@ -56,7 +57,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::{DraftModelPools, PrefillReservation, PrefillRouter};
+use super::{PrefillReservation, PrefillRouter};
 use crate::{LlmDispatch, routing_host::cancelled_error};
 use dynamo_frontend_protocols::worker::llm_backend::{LLMEngineOutput, PreprocessedRequest};
 
@@ -78,6 +79,48 @@ const CACHE_SALT: &str = "cache_salt";
 const FIRST_FRAME_LIMIT: Duration = Duration::from_secs(30);
 
 type LlmStream = ManyOut<Annotated<LLMEngineOutput>>;
+
+/// The worker sets of a draft model.
+#[derive(Clone)]
+pub struct DraftModelPools {
+    /// The decode endpoint of the draft model. Its workers are the adapters.
+    pub adapters: Endpoint,
+    /// The selection of a prefill worker of the draft model. `None` when the decode worker
+    /// set of the draft model has no such selection.
+    pub prefill: Option<Arc<dyn DraftPrefillSelector>>,
+}
+
+/// What the session order needs from the owner of the models: the worker sets of a draft
+/// model. The model manager implements this trait.
+pub trait DraftModelProvider: Send + Sync {
+    /// The worker sets of the draft model `model`. `None` when the model has no decode worker
+    /// set.
+    fn draft_model_pools(&self, model: &str) -> Option<DraftModelPools>;
+}
+
+/// The prefill worker of the draft model that a selection gave.
+pub struct DraftPrefillSelection {
+    /// The booking of the worker. The drop of this value releases it.
+    pub reservation: PrefillReservation,
+    /// `url` of the card of the worker: the base URL of its draft prefill server.
+    pub url: String,
+}
+
+/// The one operation that the session order needs from the prefill router of the draft
+/// model.
+#[async_trait]
+pub trait DraftPrefillSelector: Send + Sync {
+    /// Select a prefill worker of the draft model for the tokens: the KV-aware choice. No
+    /// request goes to the worker. The cache salt of the request is the namespace of the
+    /// choice and of its record: two salts do not share a predicted prefix. Return `None`
+    /// when the selection gives no worker, or when the card of the worker has no URL.
+    async fn select_draft_prefill(
+        &self,
+        request_id: &str,
+        token_ids: &[u32],
+        cache_salt: Option<&str>,
+    ) -> Option<DraftPrefillSelection>;
+}
 
 /// Refuse the session order for a router mode that is not the KV mode. Only KV routing
 /// applies `allowed_worker_ids`. In a different mode, a decode request can go to a decoder
@@ -171,6 +214,8 @@ struct Adapters {
 /// [`PrefillRouter::set_session_order`].
 pub struct SessionOrder {
     draft_model: String,
+    /// Finds the worker sets of the draft model.
+    draft_models: Arc<dyn DraftModelProvider>,
     /// Cards of the target decoders. Each card has the pairing tag of its decoder.
     decoders: RuntimeConfigWatch,
     /// Context length of the target model, for the default of `max_tokens`.
@@ -183,9 +228,15 @@ pub struct SessionOrder {
 }
 
 impl SessionOrder {
-    pub fn new(draft_model: String, decoders: RuntimeConfigWatch, context_length: u32) -> Self {
+    pub fn new(
+        draft_model: String,
+        draft_models: Arc<dyn DraftModelProvider>,
+        decoders: RuntimeConfigWatch,
+        context_length: u32,
+    ) -> Self {
         Self {
             draft_model,
+            draft_models,
             decoders,
             context_length,
             sessions: Mutex::new(HashMap::new()),
@@ -251,7 +302,7 @@ impl SessionOrder {
         source: &Context<()>,
     ) -> Result<Session> {
         let client = source.context();
-        let Some(pools) = router.provider.draft_model_pools(&self.draft_model) else {
+        let Some(pools) = self.draft_models.draft_model_pools(&self.draft_model) else {
             return Err(
                 draft_error(format!("draft model {} has no adapter", self.draft_model)).into(),
             );
@@ -355,20 +406,20 @@ impl SessionOrder {
 
         let (reservation, draft_prefill_url) = match &pools.prefill {
             Some(prefill) => {
-                let (reservation, url) = prefill
-                    .reserve_producer(source.id(), &request.token_ids, cache_salt)
+                let selection = prefill
+                    .select_draft_prefill(source.id(), &request.token_ids, cache_salt)
                     .await;
                 // The draft decoder cannot prepare a session of this configuration without
                 // the URL. Fail here, before the two legs start: no target prefill then
                 // runs for a session that cannot open.
-                if url.is_none() {
+                let Some(DraftPrefillSelection { reservation, url }) = selection else {
                     return Err(draft_error(format!(
                         "draft model {} has no draft prefill server with a URL for this request",
                         self.draft_model
                     ))
                     .into());
-                }
-                (reservation, url)
+                };
+                (Some(reservation), Some(url))
             }
             None => (None, None),
         };
@@ -400,17 +451,16 @@ impl SessionOrder {
     }
 }
 
-impl PrefillRouter {
-    /// Select a prefill worker of this model for the tokens: the KV-aware choice. No request
-    /// goes to the worker. Return the booking and the `url` of the card of the worker: the
-    /// base URL of its draft prefill server. The cache salt of the request is the namespace
-    /// of the choice and of its record: two salts do not share a predicted prefix.
-    pub(super) async fn reserve_producer(
+#[async_trait]
+impl DraftPrefillSelector for PrefillRouter {
+    /// The booking is the stock one of this router. The URL is `url` in the block of the
+    /// card of the selected worker.
+    async fn select_draft_prefill(
         &self,
         request_id: &str,
         token_ids: &[u32],
         cache_salt: Option<&str>,
-    ) -> (Option<PrefillReservation>, Option<String>) {
+    ) -> Option<DraftPrefillSelection> {
         let reservation = match self
             .reserve_prefill_worker(
                 request_id,
@@ -429,7 +479,7 @@ impl PrefillRouter {
             Ok(reservation) => reservation,
             Err(error) => {
                 tracing::warn!(request_id, %error, "Session order found no draft prefill server");
-                return (None, None);
+                return None;
             }
         };
         // The booking sends no request through the routing step that writes a choice to the
@@ -462,7 +512,15 @@ impl PrefillRouter {
                 )
             })
             .and_then(|block| Some(block.get("url")?.as_str()?.to_string()));
-        (Some(reservation), url)
+        let Some(url) = url else {
+            tracing::warn!(
+                request_id,
+                worker_id = reservation.worker_id(),
+                "The card of the selected draft prefill worker has no URL"
+            );
+            return None;
+        };
+        Some(DraftPrefillSelection { reservation, url })
     }
 }
 

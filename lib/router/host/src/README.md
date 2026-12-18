@@ -169,6 +169,11 @@ that set and gives the decode `KvRouter` the cache term. Other sets do not chang
 The adapters are the decode workers of the draft model. One request to an adapter is one draft
 session. The prefill workers of the draft model stand for the draft prefill servers.
 
+The session order finds the worker sets of the draft model through `DraftModelProvider`, a
+trait that the model manager implements. It gets the decode endpoint of the draft model and a
+`DraftPrefillSelector`. The selector has one operation: the selection of step 3. The session
+order thus cannot use the prefill router of the draft model for a different purpose.
+
 1. Make `seed` and `max_tokens` explicit. The adapter and the target decoder hash them.
 2. Wait for a free session of an adapter that has a paired target decoder. Each adapter has
    at most `sessions` open requests. This count can be ahead of the draft decoder, which
@@ -178,7 +183,7 @@ session. The prefill workers of the draft model stand for the draft prefill serv
    session. The session order thus sends the adapter request one time. A request with `nvext.cache_salt` uses only an adapter whose card block has
    `"cache_salt": true`: its draft side keeps the prefix caches of two salts apart. When no
    adapter has this key, the request fails with a client error.
-3. Select a prefill worker of the draft model (`reserve_prefill_worker`, no request) and read
+3. Select a prefill worker of the draft model (`select_draft_prefill`, no request) and read
    `url` from the `disagg_spec_decode` block of its card: the base URL of its draft prefill
    server. The cache salt is the namespace of this selection and of its record in the
    predicted cache state, as on the standard prefill path. When the draft model has prefill

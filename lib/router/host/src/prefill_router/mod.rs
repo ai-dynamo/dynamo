@@ -54,12 +54,11 @@ mod query;
 mod session_order;
 use activation::ActivationSnapshot;
 use handoff::PrefillTask;
-pub use provider::{
-    DraftModelPools, PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo,
-};
+pub use provider::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo};
 pub use query::PrefillReservation;
 pub use session_order::{
-    DISAGG_SPEC_DECODE, SessionOrder, check_session_order_router_mode, session_draft_model,
+    DISAGG_SPEC_DECODE, DraftModelPools, DraftModelProvider, DraftPrefillSelection,
+    DraftPrefillSelector, SessionOrder, check_session_order_router_mode, session_draft_model,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,21 +353,11 @@ pub trait PrefillRouterLifecycle: Send + Sync {
         group_id: &str,
         endpoint: &EndpointId,
     ) -> Option<std::collections::HashSet<u64>>;
-
-    /// The prefill router behind this handle. The session order of speculative decoding uses
-    /// it to select a prefill worker of the draft model.
-    fn as_prefill_router(self: Arc<Self>) -> Option<Arc<PrefillRouter>> {
-        None
-    }
 }
 
 impl PrefillRouterLifecycle for PrefillRouter {
     fn set_target(&self, target: Option<WorkerSetTarget>) {
         self.set_target(target);
-    }
-
-    fn as_prefill_router(self: Arc<Self>) -> Option<Arc<PrefillRouter>> {
-        Some(self)
     }
 
     fn inspect_target(&self, inspect: &dyn Fn(RouterTargetState<'_>) -> bool) -> bool {
