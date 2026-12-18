@@ -58,15 +58,19 @@ def _processor(
     frontend_decoding: bool = False,
     media_limits: dict[str, int] | None = None,
     real_image_loader: bool = False,
+    server_media_io_kwargs: dict | None = None,
 ) -> mod.VllmMultimodalRequestProcessor:
     engine_client = None
-    if media_limits is not None:
+    if media_limits is not None or server_media_io_kwargs is not None:
         from vllm.config.multimodal import MultiModalConfig
 
         engine_client = SimpleNamespace(
             vllm_config=SimpleNamespace(
                 model_config=SimpleNamespace(
-                    multimodal_config=MultiModalConfig(limit_per_prompt=media_limits)
+                    multimodal_config=MultiModalConfig(
+                        limit_per_prompt=media_limits or {},
+                        media_io_kwargs=server_media_io_kwargs or {},
+                    )
                 )
             )
         )
@@ -421,15 +425,22 @@ def _pixels(image: Image.Image) -> tuple[str, tuple[int, int], bytes]:
 
 
 def _vllm_pixels(
-    content: bytes, image_kwargs: dict | None = None
+    content: bytes,
+    image_kwargs: dict | None = None,
+    server_image_kwargs: dict | None = None,
 ) -> tuple[str, tuple[int, int], bytes]:
-    image_io = ImageMediaIO(image_mode="RGB", **(image_kwargs or {}))
+    merged = ImageMediaIO.merge_kwargs(server_image_kwargs, image_kwargs)
+    image_io = ImageMediaIO(image_mode="RGB", **merged)
     return _pixels(image_io.load_bytes(content).media)
 
 
 def _red_background() -> dict:
     # A new dict on each call, so a test cannot change another test's options.
     return {"rgba_background_color": [255, 0, 0]}
+
+
+def _white_background() -> dict:
+    return {"rgba_background_color": [255, 255, 255]}
 
 
 @pytest.mark.asyncio
@@ -465,12 +476,27 @@ _TRANSPARENT_IMAGES = (
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "build_options", [None, _red_background], ids=["default", "red_background"]
+    "build_server_options",
+    [None, _red_background],
+    ids=["server_default", "server_red"],
+)
+@pytest.mark.parametrize(
+    "build_options",
+    [None, _red_background, _white_background],
+    ids=["default", "red_background", "white_background"],
 )
 @pytest.mark.parametrize("build_image", _TRANSPARENT_IMAGES)
-async def test_worker_image_matches_vllm_loader(build_image, build_options):
+async def test_worker_image_matches_vllm_loader(
+    build_image, build_options, build_server_options
+):
     content = build_image()
-    processor = _processor(real_image_loader=True)
+    server_options = None if build_server_options is None else build_server_options()
+    processor = _processor(
+        real_image_loader=True,
+        server_media_io_kwargs=None
+        if server_options is None
+        else {"image": server_options},
+    )
     request = _image_request(content)
     if build_options is not None:
         request["media_io_kwargs"] = {"image": build_options()}
@@ -478,7 +504,7 @@ async def test_worker_image_matches_vllm_loader(build_image, build_options):
     result = await processor.extract_multimodal_data(request, "request-1", None)
 
     options = None if build_options is None else build_options()
-    assert _pixels(result["image"]) == _vllm_pixels(content, options)
+    assert _pixels(result["image"]) == _vllm_pixels(content, options, server_options)
 
 
 @pytest.mark.asyncio
@@ -494,8 +520,17 @@ async def test_worker_image_matches_vllm_loader(build_image, build_options):
         pytest.param({"decoded_budget": None}, id="loader_argument"),
     ],
 )
-async def test_worker_rejects_malformed_image_media_io_kwargs(image_kwargs):
-    processor = _processor(real_image_loader=True)
+@pytest.mark.parametrize(
+    "server_media_io_kwargs",
+    [None, {"image": _red_background()}],
+    ids=["server_default", "server_red"],
+)
+async def test_worker_rejects_malformed_image_media_io_kwargs(
+    image_kwargs, server_media_io_kwargs
+):
+    processor = _processor(
+        real_image_loader=True, server_media_io_kwargs=server_media_io_kwargs
+    )
     request = {
         **_image_request(_rgba_ink_png()),
         "media_io_kwargs": {"image": image_kwargs},
@@ -505,12 +540,31 @@ async def test_worker_rejects_malformed_image_media_io_kwargs(image_kwargs):
         await processor.extract_multimodal_data(request, "request-1", None)
 
 
+@pytest.mark.parametrize(
+    "image_kwargs",
+    [
+        pytest.param({"rgba_background_color": [256, 0, 0]}, id="out_of_range"),
+        pytest.param({"image_mode": "RGBA"}, id="keep_alpha"),
+    ],
+)
+def test_worker_rejects_malformed_server_image_media_io_kwargs(image_kwargs):
+    """A bad --media-io-kwargs fails at startup, not as a client error per request."""
+    with pytest.raises(ValueError, match="--media-io-kwargs") as excinfo:
+        _processor(
+            real_image_loader=True, server_media_io_kwargs={"image": image_kwargs}
+        )
+    assert not isinstance(excinfo.value, mod.InvalidArgument)
+
+
 @pytest.mark.asyncio
 async def test_worker_prompt_keys_vllm_cache_on_background():
     """With frontend hashes, vLLM's cache key must still change with the background."""
-    processor = _processor()
+    white_server = _processor()
+    red_server = _processor(server_media_io_kwargs={"image": _red_background()})
 
-    async def vllm_hash(media_io_kwargs: dict | None) -> list[str]:
+    async def vllm_hash(
+        media_io_kwargs: dict | None, processor=white_server
+    ) -> list[str]:
         request = {
             **_image_request(_rgba_ink_png()),
             "token_ids": [1, 2, 3],
@@ -532,24 +586,40 @@ async def test_worker_prompt_keys_vllm_cache_on_background():
         return inputs.get_mm_hashes("test-model", "blake3")["image"]
 
     white = await vllm_hash(None)
-    assert (
-        await vllm_hash({"image": {"rgba_background_color": [255, 255, 255]}}) == white
-    )
-    assert await vllm_hash({"image": _red_background()}) != white
+    red = await vllm_hash({"image": _red_background()})
+    assert await vllm_hash({"image": _white_background()}) == white
+    assert red != white
+    assert await vllm_hash(None, red_server) == red
+    assert await vllm_hash({"image": _white_background()}, red_server) == white
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bare_url", [False, True], ids=["url_variant", "bare_url"])
-async def test_worker_loads_image_itself_when_request_sets_image_options(bare_url):
+@pytest.mark.parametrize(
+    "server_image_kwargs, request_image_kwargs",
+    [
+        (None, _red_background()),
+        (_red_background(), None),
+        (_red_background(), _white_background()),
+    ],
+    ids=["request_red", "server_red", "request_white_over_server_red"],
+)
+async def test_worker_loads_image_itself_when_request_sets_image_options(
+    bare_url, server_image_kwargs, request_image_kwargs
+):
     """The encode worker gets no media_io_kwargs, so the worker loads such an image itself."""
-    processor = _processor(real_image_loader=True)
+    processor = _processor(
+        real_image_loader=True,
+        server_media_io_kwargs=None
+        if server_image_kwargs is None
+        else {"image": server_image_kwargs},
+    )
     processor.embedding_loader = SimpleNamespace(
         load_multimodal_embeddings=AsyncMock(return_value={"image": object()})
     )
-    request = {
-        **_image_request(_rgba_ink_png()),
-        "media_io_kwargs": {"image": _red_background()},
-    }
+    request = _image_request(_rgba_ink_png())
+    if request_image_kwargs is not None:
+        request["media_io_kwargs"] = {"image": request_image_kwargs}
     if bare_url:
         # The encoder path also takes an image item as a bare URL string.
         items = request["multi_modal_data"]["image_url"]
@@ -558,7 +628,9 @@ async def test_worker_loads_image_itself_when_request_sets_image_options(bare_ur
     result = await processor.extract_multimodal_data(request, "request-1", None)
 
     processor.embedding_loader.load_multimodal_embeddings.assert_not_awaited()
-    assert _pixels(result["image"]) == _vllm_pixels(_rgba_ink_png(), _red_background())
+    assert _pixels(result["image"]) == _vllm_pixels(
+        _rgba_ink_png(), request_image_kwargs, server_image_kwargs
+    )
 
 
 @pytest.mark.asyncio
@@ -3298,6 +3370,7 @@ def _inkling2_processor(
     *,
     model_type: str = "inkling2_loop",
     real_image_loader: bool = False,
+    server_media_io_kwargs: dict | None = None,
 ) -> tuple[mod.VllmMultimodalRequestProcessor, MagicMock]:
     def _encode(text: str, add_special_tokens: bool = False) -> list[int]:
         mapping = {
@@ -3310,7 +3383,10 @@ def _inkling2_processor(
     engine_client = SimpleNamespace(
         vllm_config=SimpleNamespace(
             model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(model_type=model_type)
+                hf_config=SimpleNamespace(model_type=model_type),
+                multimodal_config=SimpleNamespace(
+                    media_io_kwargs=server_media_io_kwargs or {}
+                ),
             )
         ),
         get_tokenizer=MagicMock(return_value=tokenizer),
@@ -3414,3 +3490,31 @@ async def test_inkling2_image_loader_composites_transparency_on_checkerboard():
         (120 * 128 + 153 * 127 + 127) // 255,
         (230 * 128 + 153 * 127 + 127) // 255,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server_image_kwargs",
+    [_red_background(), _white_background()],
+    ids=["red", "white"],
+)
+async def test_inkling2_image_loader_composites_transparency_on_server_colour(
+    server_image_kwargs,
+):
+    """A configured --media-io-kwargs colour replaces the checkerboard, as in the connector."""
+    processor, _ = _inkling2_processor(
+        real_image_loader=True,
+        server_media_io_kwargs={"image": server_image_kwargs},
+    )
+    content = _rgba_ink_png()
+    data_url = f"data:image/png;base64,{base64.b64encode(content).decode()}"
+
+    loaded = await processor.image_loader.load_image(data_url)
+
+    assert _pixels(loaded) == _vllm_pixels(content, server_image_kwargs)
+
+    request = {**_image_request(content), "token_ids": [_INKLING2_MARKER_ID]}
+    result = await processor.extract_multimodal_data(request, "request-1", None)
+    assert _pixels(result["image"]) == _vllm_pixels(content, server_image_kwargs)
+    prompt = await _build_prompt(processor, request, result, None)
+    assert prompt["media_io_kwargs"] == {"image": server_image_kwargs}
