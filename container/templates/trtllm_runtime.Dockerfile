@@ -178,6 +178,11 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         apt \
         apt-utils \
         ca-certificates \
+        dbus \
+        dbus-bin \
+        dbus-daemon \
+        dbus-session-bus-common \
+        dbus-system-bus-common \
         dirmngr \
         gnupg \
         gnupg-utils \
@@ -190,10 +195,16 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         keyboxd \
         libapt-pkg6.0t64 \
         libbrotli1 \
+        libc-bin \
+        libc-dev-bin \
+        libc6 \
+        libc6-dev \
+        libdbus-1-3 \
         libglib2.0-0t64 \
         libgnutls30t64 \
         libperl5.38t64 \
         libssl3t64 \
+        locales \
         openssh-client \
         openssh-server \
         openssh-sftp-server \
@@ -315,7 +326,6 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
     # Dynamo's own wheels — --no-deps preserves upstream's solve.
     uv pip install --no-deps /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl && \
     uv pip install --no-deps /opt/dynamo/wheelhouse/ai_dynamo*any.whl && \
-    uv pip install --no-deps /opt/dynamo/wheelhouse/aisim-*.whl && \
     \
     # Third-party deps Dynamo wheels declare but upstream lacks. The
     # requirements.trtllm.txt file itself carries a `--no-binary imageio-ffmpeg`
@@ -352,13 +362,15 @@ ENV IMAGEIO_FFMPEG_EXE=/usr/local/bin/ffmpeg
 #
 # - Replace the base's PyNvVideoCodec with the version requirements.trtllm.txt
 #   pins. Uninstall first, then remove leftovers: the wheel's RECORD also covers
-#   the FFmpeg source tarball under /usr/local/external/ffmpeg. 2.2.x links
-#   libavcodec into libavformat, so a filename test is blind; check_pynvvideocodec
-#   asserts the version, the bundled libraries against codec_policy.yaml and a
-#   single source tarball, and the enumeration reads what the libraries register
-#   ("0 decoders, 0 encoders" is correct for 2.2.x; the probe fails closed if
-#   av_codec_iterate is missing). The venv cross-check reads dist-info directly,
-#   since the --system-site-packages venv would resolve the system copy. No
+#   the FFmpeg source tarball under /usr/local/external/ffmpeg. 2.2.x and 3.0.0
+#   link libavcodec into libavformat, so a filename test is blind;
+#   check_pynvvideocodec asserts the version, the bundled libraries against
+#   codec_policy.yaml and that no source tarball survives beyond what the RECORD
+#   declares (3.0.0 ships none), and the enumeration reads what the libraries
+#   register ("0 decoders, 0 encoders" is correct for 2.2.x and 3.0.0; the probe
+#   fails closed if av_codec_iterate is missing). The venv cross-check reads
+#   dist-info directly, since the --system-site-packages venv would resolve the
+#   system copy. No
 #   import smoke test: it dlopens libnvcuvid, which the builder lacks. Drop the
 #   replacement once the base ships the pin or newer.
 #
@@ -396,8 +408,8 @@ RUN --mount=type=bind,from=wheel_builder,source=/usr/local/,target=/tmp/usr/loca
         /usr/local/lib/python3.12/dist-packages/pynvvideocodec* \
         /usr/local/external/ffmpeg; \
     /usr/bin/python3 -m pip install --break-system-packages --no-cache-dir \
-        'PyNvVideoCodec==2.2.4'; \
-    PYTHONPATH=/tmp/compliance /usr/bin/python3 -m compliance.check_pynvvideocodec --pinned 2.2.4; \
+        'PyNvVideoCodec==3.0.0'; \
+    PYTHONPATH=/tmp/compliance /usr/bin/python3 -m compliance.check_pynvvideocodec --pinned 3.0.0; \
     v=$(/usr/bin/python3 -c 'import importlib.metadata as m; print(m.version("pynvvideocodec"))'); \
     echo "PyNvVideoCodec version: $v"; \
     examined=0; \
@@ -532,6 +544,12 @@ RUN --mount=type=bind,from=workspace_files,source=/workspace_src,target=/tmp/wor
     echo 'cat /opt/dynamo/.launch_screen' >> /etc/bash.bashrc
 
 WORKDIR /workspace
+
+{% if target not in ("dev", "local-dev") %}
+{% set aisim_python = "python3" %}
+{% set aisim_installer = "python3 -m pip install --no-cache-dir" %}
+{% include "templates/aisim_install.Dockerfile" %}
+{% endif %}
 
 USER dynamo
 

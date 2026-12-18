@@ -65,6 +65,7 @@ pub(crate) fn server_info() -> pb::ServerInfo {
         max_batched_tokens: 2048,
         max_loras: 4,
         effective_attention_block_size: None,
+        num_hash_lookahead_tokens: None,
         rl_capabilities: Some(pb::RlCapabilities {
             weight_transfer_enabled: true,
             weight_transfer_backend: "nccl".to_string(),
@@ -112,6 +113,7 @@ pub(crate) fn sequence_response(
                 kv_transfer_params,
                 ec_transfer_params: None,
                 num_cached_tokens: None,
+                ..Default::default()
             }),
             ..Default::default()
         }),
@@ -163,6 +165,7 @@ pub(crate) fn encode_response(
                 kv_transfer_params: None,
                 ec_transfer_params,
                 num_cached_tokens: None,
+                ..Default::default()
             }),
             ..Default::default()
         }),
@@ -225,12 +228,12 @@ const VIDEO_URL: &str = "https://example.com/sample.mp4";
 pub(crate) fn epd_request(media: Vec<(&str, Vec<MultimodalData>)>) -> PreprocessedRequest {
     let mut request = request();
     request.output_options.prompt_logprobs = None;
-    request.multi_modal_data = Some(
+    request.multi_modal_data = Some(std::sync::Arc::new(
         media
             .into_iter()
             .map(|(key, items)| (key.to_string(), items))
             .collect(),
-    );
+    ));
     request
 }
 
@@ -382,6 +385,7 @@ pub(crate) fn prompt_logprob_response(
                     .collect(),
             })
             .collect(),
+        ..Default::default()
     });
     response
 }
