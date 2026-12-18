@@ -37,7 +37,7 @@ NAMESPACE="${NAMESPACE:-dynamo}"
 # Honor DYN_HTTP_PORT (set by the tests/serve harness for dynamic
 # port allocation) when HTTP_PORT isn't explicitly given.
 HTTP_PORT="${HTTP_PORT:-${DYN_HTTP_PORT:-8000}}"
-BLOCK_SIZE="${BLOCK_SIZE:-16}"            # Must match vLLM backend KV block size
+BLOCK_SIZE="${BLOCK_SIZE:-64}"            # Must match vLLM backend KV block size; XPU FlashAttention needs a multiple of 64
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.40}"  # Split GPU between 2 workers
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-4096}"   # Reduced for 2 workers on 1 GPU
 NUM_WORKERS="${NUM_WORKERS:-2}"          # Number of backend workers
