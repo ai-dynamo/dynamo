@@ -519,6 +519,7 @@ async fn dump_events(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 #[serde(untagged)]
 pub(crate) enum PartitionDump {
     Events {
+        partition: RoutingPartitionId,
         block_size: u32,
         events: Vec<dynamo_kv_events::event::RouterEvent>,
     },
@@ -527,9 +528,17 @@ pub(crate) enum PartitionDump {
     },
 }
 
-pub(crate) async fn capture_partition(indexer: &Indexer, block_size: u32) -> PartitionDump {
+pub(crate) async fn capture_partition(
+    partition: RoutingPartitionId,
+    indexer: &Indexer,
+    block_size: u32,
+) -> PartitionDump {
     match indexer.dump_events().await {
-        Ok(events) => PartitionDump::Events { block_size, events },
+        Ok(events) => PartitionDump::Events {
+            partition,
+            block_size,
+            events,
+        },
         Err(error) => PartitionDump::Error {
             error: error.to_string(),
         },
@@ -540,22 +549,31 @@ pub(crate) async fn dump_registry(registry: &IndexRegistry) -> serde_json::Value
     let mut handles = Vec::new();
     for (key, indexer, block_size) in registry.all_indexers_with_block_size() {
         handles.push(tokio::spawn(async move {
-            (key, capture_partition(&indexer, block_size).await)
+            let partition = capture_partition(key.clone(), &indexer, block_size).await;
+            (key, partition)
         }));
     }
-    let mut result = HashMap::new();
+    let mut result: HashMap<String, PartitionDump> = HashMap::new();
     for handle in handles {
         match handle.await {
             Ok((key, partition)) => {
-                result.insert(
-                    format!("{}:{}", key.model_name, key.routing_group),
-                    partition,
-                );
+                let map_key = dump_map_key(&key, |name| result.contains_key(name));
+                result.insert(map_key, partition);
             }
             Err(error) => tracing::warn!("dump task join error: {error}"),
         }
     }
     serde_json::json!(result)
+}
+
+/// The `/dump` map key for `key`, `model:routing_group`. Two partitions can join to one
+/// key when a name contains ':', so a key `taken` by another partition gets more ':'.
+pub(crate) fn dump_map_key(key: &RoutingPartitionId, taken: impl Fn(&str) -> bool) -> String {
+    let mut map_key = format!("{}:{}", key.model_name, key.routing_group);
+    while taken(&map_key) {
+        map_key.push(':');
+    }
+    map_key
 }
 
 async fn handle_health() -> StatusCode {

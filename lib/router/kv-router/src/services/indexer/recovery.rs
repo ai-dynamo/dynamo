@@ -16,6 +16,8 @@ use dynamo_router_protocol::worker::WorkerWithDpRank;
 
 #[derive(Deserialize)]
 struct DumpEntry {
+    /// `None` in dumps from older peers, which name the partition only in the map key.
+    partition: Option<RoutingPartitionId>,
     block_size: u32,
     events: Vec<RouterEvent>,
     #[serde(default)]
@@ -130,11 +132,17 @@ async fn apply_dump_inner(
     // Parse every partition before creating indexers or importing any peer state.
     let dump = dump
         .into_iter()
-        .map(|(map_key, entry)| {
-            let (model_name, routing_group) = map_key
-                .split_once(':')
-                .ok_or_else(|| anyhow::anyhow!("invalid dump key format: {map_key}"))?;
-            let key = RoutingPartitionId::new(model_name, routing_group);
+        .map(|(map_key, mut entry)| {
+            let key = match entry.partition.take() {
+                Some(key) => key,
+                // Ambiguous when either name contains ':'.
+                None => {
+                    let (model_name, routing_group) = map_key
+                        .split_once(':')
+                        .ok_or_else(|| anyhow::anyhow!("invalid dump key format: {map_key}"))?;
+                    RoutingPartitionId::new(model_name, routing_group)
+                }
+            };
             Ok((key, entry))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -245,6 +253,7 @@ mod tests {
         events: Vec<RouterEvent>,
     ) -> HashMap<String, DumpEntry> {
         let entry = |events| DumpEntry {
+            partition: None,
             block_size,
             events,
             normalization_state: vec![],
