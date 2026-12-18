@@ -62,9 +62,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
         topologies={
             "agg": TopologyConfig(
                 marks=[
-                    pytest.mark.skip(
-                        reason="vLLM XPU v0.29.0 lacks paged decode kernel 8,128,16,false,false,false; see #15417"
-                    ),
                     pytest.mark.post_merge,
                     pytest.mark.xpu_1,
                 ],
@@ -73,8 +70,18 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                 timeout_s=300,
                 tests=[
                     # Vanilla / baseline single-XPU multimodal smoke
-                    # (HTTP-URL image, no frontend decoding).
-                    MmCase(payload=make_image_payload(["green"])),
+                    # (HTTP-URL image, no frontend decoding). The one multimodal
+                    # case the XPU PR lane runs (xpu_pre_merge, see pr-xpu.yaml).
+                    # It asserts on model output, so per tests/README.md "Flaky
+                    # Tests" it uses seed=0 with temperature=0 and in-process retry.
+                    MmCase(
+                        payload=make_image_payload(["green"], seed=0, max_attempts=3),
+                        marks=[
+                            pytest.mark.post_merge,
+                            pytest.mark.xpu_1,
+                            pytest.mark.xpu_pre_merge,
+                        ],
+                    ),
                     # Vanilla inline base64 path (no Rust frontend decode).
                     MmCase(
                         suffix="b64",
@@ -123,9 +130,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
             "agg_router": TopologyConfig(
                 health_check_workers=True,
                 marks=[
-                    pytest.mark.skip(
-                        reason="vLLM XPU v0.29.0 lacks paged decode kernel 8,128,16,false,false,false; see #15417"
-                    ),
                     pytest.mark.pre_merge,
                     pytest.mark.xpu_2,
                 ],
@@ -148,9 +152,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
             "agg_router_chat_processor": TopologyConfig(
                 health_check_workers=True,
                 marks=[
-                    pytest.mark.skip(
-                        reason="vLLM XPU v0.29.0 lacks paged decode kernel 8,128,16,false,false,false; see #15417"
-                    ),
                     pytest.mark.post_merge,
                     pytest.mark.xpu_2,
                 ],
@@ -172,9 +173,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
             # tests/mm_router/test_router_rust_mm_frontend_decode_e2e.py.
             "agg_router_frontend_decode": TopologyConfig(
                 marks=[
-                    pytest.mark.skip(
-                        reason="vLLM XPU v0.29.0 lacks paged decode kernel 8,128,16,false,false,false; see #15417"
-                    ),
                     pytest.mark.post_merge,
                     pytest.mark.xpu_2,
                 ],
@@ -189,7 +187,7 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
                 tests=[MmCase(payload=make_image_payload(["green"]))],
             ),
         },
-        extra_vllm_args=["--block-size", "16"],
+        extra_vllm_args=["--block-size", "64"],
     ),
     # VLM coverage on `agg_router` (Rust-frontend
     # MM-aware routing path). Each profile below adds the same smoke test
@@ -205,9 +203,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
             "agg_router": TopologyConfig(
                 health_check_workers=True,
                 marks=[
-                    pytest.mark.skip(
-                        reason="vLLM XPU v0.29.0 lacks paged decode kernel 8,128,16,false,false,false; see #15417"
-                    ),
                     pytest.mark.post_merge,
                 ],
                 timeout_s=500,
@@ -226,9 +221,6 @@ VLLM_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
             "agg_router": TopologyConfig(
                 health_check_workers=True,
                 marks=[
-                    pytest.mark.skip(
-                        reason="vLLM XPU v0.29.0 lacks paged decode kernel 8,128,16,false,false,false; see #15417"
-                    ),
                     pytest.mark.post_merge,
                 ],
                 timeout_s=500,

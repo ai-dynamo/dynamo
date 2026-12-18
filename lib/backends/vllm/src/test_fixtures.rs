@@ -228,12 +228,12 @@ const VIDEO_URL: &str = "https://example.com/sample.mp4";
 pub(crate) fn epd_request(media: Vec<(&str, Vec<MultimodalData>)>) -> PreprocessedRequest {
     let mut request = request();
     request.output_options.prompt_logprobs = None;
-    request.multi_modal_data = Some(
+    request.multi_modal_data = Some(std::sync::Arc::new(
         media
             .into_iter()
             .map(|(key, items)| (key.to_string(), items))
             .collect(),
-    );
+    ));
     request
 }
 

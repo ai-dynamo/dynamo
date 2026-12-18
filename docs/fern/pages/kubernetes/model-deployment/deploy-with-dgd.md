@@ -605,7 +605,7 @@ shell syntax such as `$NAME` is not a Kubernetes reference. ConfigMap/Secret val
 and provider-injected variables remain runtime inputs; the operator does not fetch or expand them
 for ordering.
 
-For SGLang's NIXL exporter-port lookup, the operator replays the final ordered list without changing
+For workloads with a 1.8.x operator origin, SGLang's NIXL exporter-port lookup replays the final ordered list without changing
 the manifest. Earlier known values are substituted once, including Kubernetes dollar escaping;
 a later definition does not retroactively change an earlier expansion. Values from `valueFrom`,
 `envFrom`, or providers such as Grove remain unknown. An unresolved value alone does not cause
@@ -613,7 +613,7 @@ rendering to fail. Replay also leaves values unknown if their expansion exceeds 
 1 MiB output budget. For example, the lookup can resolve
 `NIXL_TELEMETRY_PROMETHEUS_PORT: "$(BASE_PORT)"` when `BASE_PORT` is known earlier in the final list.
 If the base port is unknown, the operator retains existing port declarations; automatic scrape-port
-alignment is not guaranteed. A known invalid port still fails rendering.
+alignment is not guaranteed. A known invalid port still fails rendering. Starting with origin 1.9.0, the operator skips this lookup. [Configure the exporter and ports on the engine container](../operations/observability.mdx#enable-nixl-telemetry).
 
 Use unique names within the DGD's root `spec.env` list (`spec.envs` in `v1alpha1`), regardless
 of origin. For origins 1.8.0 and later, admission rejects duplicates even when an update leaves

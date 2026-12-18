@@ -37,7 +37,7 @@ func isPythonCommand(cmd string) bool {
 }
 
 func (b *SGLangBackend) UpdateContainer(container *corev1.Container, numberOfNodes int32, role Role, component *v1beta1.DynamoComponentDeploymentSharedSpec, serviceName string, multinodeDeployer MultinodeDeployer, containerGPUCount ContainerGPUCount) error {
-	// Older origins keep their port declarations; semantic origins read the final env.
+	// Only pre-1.8 origins lack ordered environments. Later origins use FinalizePodEnvironment.
 	if b.environment == nil {
 		if err := reserveNixlExporterPorts(container, containerGPUCount, nil); err != nil {
 			return err
