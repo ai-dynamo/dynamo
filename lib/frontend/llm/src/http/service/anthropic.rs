@@ -798,10 +798,12 @@ async fn anthropic_messages(
                 dynamo_error::REQUEST_DEADLINE_EXCEEDED_MESSAGE,
             );
         }
-        if dynamo_error::request_was_rejected(e.as_ref()) {
+        if dynamo_metrics::request::request_rejection_is_counted(e.as_ref()) {
             state
                 .metrics_clone()
                 .inc_rejection(&model, dynamo_metrics::request::Endpoint::AnthropicMessages);
+        }
+        if dynamo_error::request_was_rejected(e.as_ref()) {
             return AnthropicHandlerError::sanitized(
                 SanitizedError::Overloaded,
                 format!("{e:#}"),
