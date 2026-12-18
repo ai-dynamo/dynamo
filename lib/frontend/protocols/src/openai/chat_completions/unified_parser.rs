@@ -16093,7 +16093,7 @@ pub(crate) mod tests {
             "/../llm/tests/data/sample-models/mock-mistral-tekken/tekken.json"
         ))
         .unwrap();
-        let pre_v11: tokenizers::Tokenizer = serde_json::from_value(serde_json::json!({
+        let pre_v11 = dynamo_tokenizers::HuggingFaceTokenizer::from_json(serde_json::json!({
             "version": "1.0", "truncation": null, "padding": null,
             "added_tokens": [{"id": 1, "content": "[TOOL_CALLS]", "special": true,
                 "single_word": false, "lstrip": false, "rstrip": false, "normalized": false}],
@@ -16101,7 +16101,6 @@ pub(crate) mod tests {
             "model": {"type": "BPE", "vocab": {"a": 0, "[TOOL_CALLS]": 1}, "merges": []}
         }))
         .unwrap();
-        let pre_v11 = dynamo_tokenizers::HuggingFaceTokenizer::from_tokenizer(pre_v11);
 
         for (tool, reasoning) in [
             (Some("mistral"), Some("mistral")),

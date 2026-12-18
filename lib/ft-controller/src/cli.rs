@@ -8,12 +8,13 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use clap::{Parser, ValueEnum};
 use reqwest::Url;
 
 use crate::controller::{MAX_DURATION, Settings};
 use crate::decision::Policy;
+use crate::escalate::{check_world_name, render};
 
 /// How often a standing problem (ranks that never answer while forming, and
 /// ranks that are dead or unreachable while no survivor reports a fault) is
@@ -116,8 +117,11 @@ pub struct Cli {
     #[arg(long, required_unless_present = "dry_run")]
     pub state_dir: Option<PathBuf>,
 
-    /// Command run through `sh -c` when escalating. {world} and {reason}
-    /// become single-quoted shell words.
+    /// Command run through `sh -c` when escalating, with the world name in
+    /// FT_CONTROLLER_WORLD and the reason in FT_CONTROLLER_REASON. {world}
+    /// becomes the world name in single quotes. Read the reason as
+    /// "$FT_CONTROLLER_REASON": a template with {reason} is refused, since the reason can carry text
+    /// from a front end.
     #[arg(long, value_name = "TEMPLATE")]
     pub escalate_cmd: Option<String>,
 
@@ -153,7 +157,7 @@ pub struct Member {
 impl Cli {
     /// Checks the arguments together and returns the members by rank.
     pub fn members(&self) -> Result<BTreeMap<u32, Member>> {
-        check_world_name(&self.world)?;
+        check_world_name(&self.world).map_err(|reason| anyhow!("--world {reason}"))?;
         let mut members = BTreeMap::new();
         for (rank, url) in &self.ranks {
             let member = Member {
@@ -228,6 +232,9 @@ impl Cli {
             humantime::format_duration(one_slow_poll)
         );
         ensure!(self.max_rounds >= 1, "--max-rounds must be at least 1");
+        if let Some(template) = &self.escalate_cmd {
+            render(template, &self.world).map_err(|why| anyhow!("--escalate-cmd: {why}"))?;
+        }
         Ok(members)
     }
 
@@ -257,25 +264,6 @@ fn check_bounded(flag: &str, value: Duration) -> Result<()> {
         value <= MAX_DURATION,
         "{flag} must be at most {}",
         humantime::format_duration(MAX_DURATION)
-    );
-    Ok(())
-}
-
-/// World names go into request ids and file names.
-fn check_world_name(world: &str) -> Result<()> {
-    ensure!(
-        !world.is_empty() && world.len() <= 64,
-        "--world must be 1 to 64 characters"
-    );
-    ensure!(
-        world
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
-        "--world {world:?} may only use ASCII letters, digits, '-', '_' and '.'"
-    );
-    ensure!(
-        world.starts_with(|c: char| c.is_ascii_alphanumeric()),
-        "--world {world:?} must start with a letter or digit"
     );
     Ok(())
 }
@@ -507,6 +495,28 @@ mod tests {
         ])
         .unwrap();
         assert!(scaled.members().is_ok());
+    }
+
+    #[test]
+    fn an_escalation_command_with_the_reason_placeholder_is_refused_at_start() {
+        let fine = parse(&[
+            "--rank",
+            "0=http://a:1",
+            "--escalate-cmd",
+            r#"kubectl delete pod -l world={world}; notify "$FT_CONTROLLER_REASON""#,
+        ])
+        .unwrap();
+        assert!(fine.members().is_ok());
+        let refused = members_error(&[
+            "--rank",
+            "0=http://a:1",
+            "--escalate-cmd",
+            "notify {reason}",
+        ]);
+        assert!(
+            refused.starts_with("--escalate-cmd: {reason} is not supported"),
+            "{refused}"
+        );
     }
 
     #[test]
