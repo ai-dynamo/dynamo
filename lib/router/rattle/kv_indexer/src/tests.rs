@@ -121,3 +121,49 @@ fn match_path_follows_the_deepest_surviving_rank() {
     assert!(tree.match_path(&[1, 2, 3, 4]) == vec![101, 102, 103]);
     assert!(tree.match_path(&[9]).is_empty());
 }
+
+#[test]
+fn an_anchor_heads_a_subtree_that_root_matches_skip() {
+    let mut tree = Tree::new();
+    tree.anchor(rank(1), 500, 50, true);
+    assert!(tree.store(rank(1), Some(500), &blocks(&[1, 2])).is_ok());
+    tree.anchor(rank(2), 500, 50, true);
+    assert!(tree.store(rank(2), Some(500), &blocks(&[1])).is_ok());
+    // A match from the root never reaches the anchor's subtree.
+    assert!(score(&tree, &[50, 1, 2], 1).is_none());
+    let mut matcher = Matcher::new();
+    tree.find_anchored_into(500, &[50, 1, 2, 3], false, &mut matcher);
+    let mut depths: Vec<(u64, usize)> = Vec::new();
+    for found in matcher.scores() {
+        depths.push((found.rank.worker_id, found.depth));
+    }
+    depths.sort_unstable();
+    assert!(depths == vec![(1, 3), (2, 2)]);
+    // The dump names the anchor as the parent of its subtree.
+    let dump = tree.dump();
+    assert!(dump.events.len() == 3);
+    for event in dump.events.iter() {
+        assert!(event.parent == Some(500) || event.parent == Some(101));
+    }
+    tree.remove_worker(1);
+    tree.remove_worker(2);
+    let mut after = Matcher::new();
+    tree.find_anchored_into(500, &[50, 1], false, &mut after);
+    assert!(after.scores().is_empty());
+}
+
+#[test]
+fn an_anchor_never_grows_as_a_leaf() {
+    let mut tree = Tree::new();
+    tree.anchor(rank(1), 500, 50, true);
+    assert!(tree.store(rank(1), Some(500), &blocks(&[1])).is_ok());
+    tree.anchor(rank(2), 500, 50, true);
+    let mut matcher = Matcher::new();
+    tree.find_anchored_into(500, &[50, 1], false, &mut matcher);
+    let mut depths: Vec<(u64, usize)> = Vec::new();
+    for found in matcher.scores() {
+        depths.push((found.rank.worker_id, found.depth));
+    }
+    depths.sort_unstable();
+    assert!(depths == vec![(1, 2), (2, 1)]);
+}

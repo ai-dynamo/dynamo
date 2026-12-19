@@ -161,6 +161,31 @@ pub extern "C" fn rattle_kv_remove_worker_dp_rank(index: &mut Index, worker_id: 
     index.tree.remove_worker_dp_rank(worker_id, dp_rank);
 }
 
+/// Installs the structural anchor `id` for the rank; see `Tree::anchor`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_anchor(
+    index: &mut Index,
+    worker_id: u64,
+    dp_rank: u32,
+    id: u64,
+    local: u64,
+    mapped: bool,
+) {
+    index.tree.anchor(Rank { worker_id, dp_rank }, id, local, mapped);
+}
+
+/// Adds the scores for `sequence`, whose first block is the anchor `id`, to `matcher`'s.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_matcher_find_anchored(
+    index: &Index,
+    matcher: &mut Matcher,
+    id: u64,
+    sequence: &[u64],
+    early_exit: bool,
+) {
+    index.tree.find_anchored_into(id, sequence, early_exit, matcher);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rattle_kv_clear_all_blocks(index: &mut Index, worker_id: u64) {
     index.tree.clear_all_blocks(worker_id);

@@ -20,8 +20,8 @@ use std::collections::hash_map::Entry as MapEntry;
 use crate::approximate_lru::ApproximateLruLane;
 use crate::prelude::*;
 use crate::{
-    ApproximateLruTask, KvIndexerMetrics, KvRouterError, MatchDetails, MatchObserver,
-    ResidentBlockTracker, SyncIndexer, WorkerLookupStats, WorkerTask,
+    AnchorCapableSyncIndexer, AnchorRef, ApproximateLruTask, KvIndexerMetrics, KvRouterError,
+    MatchDetails, MatchObserver, ResidentBlockTracker, SyncIndexer, WorkerLookupStats, WorkerTask,
 };
 
 /// Whether this build links the Rattle KV indexer.
@@ -80,6 +80,22 @@ mod ffi {
         pub fn rattle_kv_remove_worker(index: *mut c_void, worker_id: u64);
         pub fn rattle_kv_remove_worker_dp_rank(index: *mut c_void, worker_id: u64, dp_rank: u32);
         pub fn rattle_kv_clear_all_blocks(index: *mut c_void, worker_id: u64);
+        pub fn rattle_kv_anchor(
+            index: *mut c_void,
+            worker_id: u64,
+            dp_rank: u32,
+            id: u64,
+            local: u64,
+            mapped: bool,
+        );
+        pub fn rattle_kv_matcher_find_anchored(
+            index: *const c_void,
+            matcher: *mut c_void,
+            id: u64,
+            sequence: *const u64,
+            sequence_len: usize,
+            early_exit: bool,
+        );
         pub fn rattle_kv_matcher_new() -> *mut c_void;
         pub fn rattle_kv_matcher_free(matcher: *mut c_void);
         pub fn rattle_kv_matcher_clear(matcher: *mut c_void);
@@ -375,6 +391,13 @@ enum Entry {
     },
     RemoveWorker(WorkerId),
     RemoveRank(WorkerId, u32),
+    /// A structural anchor `id`, with local hash `local`, given to the rank.
+    Anchor {
+        worker_id: WorkerId,
+        dp_rank: u32,
+        id: u64,
+        local: u64,
+    },
 }
 
 /// The changes a write made to a primary tree, which its mirror has yet to replay.
@@ -757,6 +780,12 @@ impl RattleTree {
             }
             Entry::RemoveWorker(worker_id) => self.remove_worker(worker_id),
             Entry::RemoveRank(worker_id, dp_rank) => self.remove_worker_dp_rank(worker_id, dp_rank),
+            Entry::Anchor {
+                worker_id,
+                dp_rank,
+                id,
+                local,
+            } => self.anchor(worker_id, dp_rank, id, local, false),
         }
     }
 
@@ -910,6 +939,29 @@ impl RattleTree {
                 query.as_ptr(),
                 query.len(),
                 early_exit,
+            )
+        }
+    }
+
+    /// Installs the structural anchor `id` for the rank. `mapped` keeps the tree's block
+    /// lookups, which only a primary copy has.
+    fn anchor(&mut self, worker_id: WorkerId, dp_rank: u32, id: u64, local: u64, mapped: bool) {
+        // SAFETY: The tree is borrowed mutably.
+        unsafe { ffi::rattle_kv_anchor(self.write(), worker_id, dp_rank, id, local, mapped) }
+    }
+
+    /// Adds this tree's scores for `query`, whose first block is the anchor `id`, to
+    /// `matcher`'s.
+    fn search_anchored(&self, matcher: *mut c_void, id: u64, query: &[u64]) {
+        // SAFETY: Read-only on the tree; `matcher` is the caller's, and `query` is live.
+        unsafe {
+            ffi::rattle_kv_matcher_find_anchored(
+                self.read(),
+                matcher,
+                id,
+                query.as_ptr(),
+                query.len(),
+                false,
             )
         }
     }
@@ -1334,6 +1386,33 @@ impl SyncIndexer for RattleIndexer {
         self.overlap_scores(sequence, early_exit)
     }
 
+    fn find_matches_from_anchor(
+        &self,
+        anchor: AnchorRef,
+        suffix: &[LocalBlockHash],
+    ) -> Result<OverlapScores, KvRouterError> {
+        let mut query = Vec::with_capacity(suffix.len() + 1);
+        query.push(anchor.anchor_local_hash.0);
+        query.extend_from_slice(words(suffix));
+        let mut scores = OverlapScores::new();
+        gather(
+            |matcher| {
+                for shard in self.live_shards() {
+                    shard.read(|tree| tree.search_anchored(matcher, anchor.anchor_id.0, &query));
+                }
+            },
+            |scratch, count| fill_scores(scratch, count, &mut scores.scores, None),
+        );
+        // The anchor stands for the prefix above it, which this index doesn't hold.
+        let above = anchor.anchor_depth.saturating_sub(1) as u32;
+        if above > 0 {
+            for score in scores.scores.values_mut() {
+                *score += above;
+            }
+        }
+        Ok(scores)
+    }
+
     fn dump_events(&self) -> Option<Vec<RouterEvent>> {
         let mut events = Vec::new();
         for shard in self.live_shards() {
@@ -1343,6 +1422,8 @@ impl SyncIndexer for RattleIndexer {
         Some(events)
     }
 }
+
+impl AnchorCapableSyncIndexer for RattleIndexer {}
 
 impl RattleIndexer {
     /// Applies lane `lane`'s tasks to its tree until the lane closes.
@@ -1448,8 +1529,23 @@ impl RattleIndexer {
                 WorkerTask::SealObservation(resp) => observation.seal(resp),
                 #[cfg(feature = "bench")]
                 WorkerTask::HarvestObservation(resp) => observation.harvest(resp),
-                WorkerTask::Anchor { .. } => {
-                    tracing::warn!("RattleIndexer does not support anchors");
+                WorkerTask::Anchor { worker, anchor } => {
+                    let entry = Entry::Anchor {
+                        worker_id: worker.worker_id,
+                        dp_rank: worker.dp_rank,
+                        id: anchor.anchor_id.0,
+                        local: anchor.anchor_local_hash.0,
+                    };
+                    shard.write(|tree, log| {
+                        tree.anchor(
+                            worker.worker_id,
+                            worker.dp_rank,
+                            anchor.anchor_id.0,
+                            anchor.anchor_local_hash.0,
+                            true,
+                        );
+                        log.entries.push(entry);
+                    });
                 }
                 WorkerTask::RemoveWorker {
                     worker_id,
@@ -1727,5 +1823,113 @@ mod tests {
         assert_eq!(scores.get(&WorkerWithDpRank::new(1, 0)), Some(&1));
         let scores = tree.find_matches(&local(&[1, 2, 3]), false).scores;
         assert_eq!(scores.get(&WorkerWithDpRank::new(1, 0)), Some(&3));
+    }
+
+    /// Branch-sharded routing over Rattle shards scores as it does over CRTC shards, which
+    /// exercises anchor installs, anchored stores, and anchored matches.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn branch_sharded_rattle_scores_as_branch_sharded_crtc() {
+        for case in 0..8u64 {
+            check_branch_sharded_case(case).await;
+        }
+    }
+
+    async fn check_branch_sharded_case(case: u64) {
+        use crate::concurrent_radix_tree_compressed::ConcurrentRadixTreeCompressed;
+        use crate::testing::{router_event, stored_blocks_with_sequence_hashes};
+        use crate::{BranchShardedIndexer, KvIndexerInterface, ThreadPoolIndexer};
+
+        let rattle = BranchShardedIndexer::new(
+            (0..3)
+                .map(|_| ThreadPoolIndexer::new(RattleIndexer::new(), 2, 32))
+                .collect(),
+            3,
+            32,
+        );
+        let crtc = BranchShardedIndexer::new(
+            (0..3)
+                .map(|_| ThreadPoolIndexer::new(ConcurrentRadixTreeCompressed::new(), 2, 32))
+                .collect(),
+            3,
+            32,
+        );
+        let plain = ThreadPoolIndexer::new(RattleIndexer::new(), 2, 32);
+        // Documents over a small alphabet, so they share prefixes and diverge at many depths.
+        let mut seed = 0x2545_F491_4F6C_DD1Du64 ^ case.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut next = move |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        let docs: Vec<Vec<u64>> = (0..24)
+            .map(|_| {
+                let len = 2 + next(9) as usize;
+                (0..len).map(|_| 1 + next(3)).collect()
+            })
+            .collect();
+        let hashes: Vec<Vec<u64>> = docs
+            .iter()
+            .map(|doc| compute_seq_hash_for_block(&local(doc)))
+            .collect();
+        // Each worker holds a set of blocks, stores only past a prefix it holds, and evicts
+        // only blocks it holds nothing below, as engines do.
+        let mut held: FxHashMap<u64, FxHashSet<u64>> = FxHashMap::default();
+        for step in 0..1500u64 {
+            let worker_id = next(6);
+            let d = next(docs.len() as u64) as usize;
+            let set = held.entry(worker_id).or_default();
+            let have = hashes[d].iter().take_while(|h| set.contains(h)).count();
+            let data = if next(3) == 0 {
+                if have == 0 {
+                    continue;
+                }
+                let hash = hashes[d][have - 1];
+                let leaf = hashes.iter().all(|doc| {
+                    doc.windows(2)
+                        .all(|pair| pair[0] != hash || !set.contains(&pair[1]))
+                });
+                if !leaf {
+                    continue;
+                }
+                set.remove(&hash);
+                KvCacheEventData::Removed(KvCacheRemoveData {
+                    block_hashes: vec![ExternalSequenceBlockHash(hash)],
+                })
+            } else {
+                let doc = &docs[d];
+                let start = if have == doc.len() { 0 } else { have };
+                let end = start + 1 + next((doc.len() - start) as u64) as usize;
+                set.extend(&hashes[d][start..end]);
+                KvCacheEventData::Stored(KvCacheStoreData {
+                    parent_hash: (start > 0)
+                        .then(|| ExternalSequenceBlockHash(hashes[d][start - 1])),
+                    start_position: None,
+                    blocks: stored_blocks_with_sequence_hashes(
+                        &local(&doc[start..end]),
+                        &hashes[d][start..end],
+                    ),
+                })
+            };
+            let event = router_event(worker_id, step, 0, data);
+            rattle.apply_event(event.clone()).await;
+            plain.apply_event(event.clone()).await;
+            crtc.apply_event(event).await;
+            if step % 100 == 99 {
+                rattle.flush().await;
+                crtc.flush().await;
+                plain.flush().await;
+                for doc in &docs {
+                    let want = crtc.find_matches(local(doc)).await.unwrap().scores;
+                    let got = rattle.find_matches(local(doc)).await.unwrap().scores;
+                    let flat = plain.find_matches(local(doc)).await.unwrap().scores;
+                    assert_eq!(
+                        flat, want,
+                        "unsharded, case {case}, step {step}, query {doc:?}"
+                    );
+                    assert_eq!(got, want, "case {case}, step {step}, query {doc:?}");
+                }
+            }
+        }
     }
 }

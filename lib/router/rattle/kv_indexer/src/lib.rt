@@ -554,6 +554,9 @@ pub struct Tree {
     ranks: Vec<RankState>,
     free_ranks: Vec<u32>,
     rank_ids: HashMap<Rank, u32>,
+    /// Each structural anchor's node, by its sequence hash. An anchor's node has no parent:
+    /// it heads a subtree whose prefix another index holds.
+    anchors: HashMap<u64, u32>,
     /// Where each block's sequence hash sits. A block whose hash another block already has
     /// is found through its owners' `extra` instead.
     blocks: Lookup,
@@ -584,6 +587,7 @@ impl Tree {
             ranks: Vec::new(),
             free_ranks: Vec::new(),
             rank_ids: HashMap::new(),
+            anchors: HashMap::new(),
             blocks: Lookup::new(),
             spare: Lookup::new(),
             conflicts: 0,
@@ -1099,6 +1103,61 @@ impl Tree {
         true
     }
 
+    /// Whether `index` is an anchor's node, which heads a subtree and never grows.
+    fn anchored(&self, index: u32) -> bool {
+        if index == ROOT {
+            return false;
+        }
+        match self.node(index) {
+            Some(n) => n.parent == NONE,
+            None => false,
+        }
+    }
+
+    /// The live node of the anchor `id`, if it has one.
+    fn anchor_node(&self, id: u64) -> Option<u32> {
+        let index = match self.anchors.get(&id) {
+            Some(index) => *index,
+            None => return None,
+        };
+        if !self.anchored(index) {
+            return None;
+        }
+        match self.node(index) {
+            Some(n) => {
+                if n.len() == 1 && n.external(0) == id {
+                    Some(index)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+
+    /// Installs the structural anchor `id`, a block whose prefix another index holds, and
+    /// gives it to `rank`, so that stores can name it as their parent. `mapped` keeps the
+    /// block lookups up to date. Installing an anchor twice reuses its node.
+    pub fn anchor(&mut self, rank: Rank, id: u64, local: u64, mapped: bool) {
+        let r = self.touch(rank);
+        let node = match self.anchor_node(id) {
+            Some(node) => node,
+            None => {
+                let node = self.allocate(NONE);
+                if let Some(fresh) = self.node_mut(node) {
+                    fresh.locals.push(local);
+                    fresh.externals.push(id);
+                }
+                self.anchors.insert(id, node);
+                node
+            }
+        };
+        if mapped {
+            self.map(r, id, Spot { node, pos: 0 });
+        }
+        self.cover(r, node, 0);
+    }
+
     /// Applies a stored event: `blocks` extend the block that `parent` names, or the root.
     /// Returns whether the tree changed.
     pub fn store(&mut self, rank: Rank, parent: Option<u64>, blocks: &[Block]) -> Result<bool, EventError> {
@@ -1262,7 +1321,7 @@ impl Tree {
                         pos = 0;
                     }
                     None => {
-                        if node != ROOT && leaf {
+                        if node != ROOT && leaf && !self.anchored(node) {
                             if let Some(n) = self.node_mut(node) {
                                 n.locals.push(block.local);
                                 n.externals.push(block.external);
@@ -1464,7 +1523,7 @@ impl Tree {
         let mut scores = std::mem::take(&mut matcher.scores);
         let mut active = std::mem::take(&mut matcher.active);
         let mut kept = std::mem::take(&mut matcher.kept);
-        self.walk_matches(sequence, early_exit, &mut scores, &mut active, &mut kept);
+        self.walk_matches(None, sequence, early_exit, &mut scores, &mut active, &mut kept);
         matcher.scores = scores;
         matcher.active = active;
         matcher.kept = kept;
@@ -1472,6 +1531,7 @@ impl Tree {
 
     fn walk_matches(
         &self,
+        start: Option<u32>,
         sequence: &[u64],
         early_exit: bool,
         scores: &mut Vec<Score>,
@@ -1484,9 +1544,21 @@ impl Tree {
             Some(local) => *local,
             None => return,
         };
-        let mut next = match self.node(ROOT) {
-            Some(root) => root.child(first_local),
-            None => None,
+        let mut next = match start {
+            Some(head) => match self.node(head) {
+                Some(n) => {
+                    if n.locals.first() == Some(&first_local) {
+                        Some(head)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            },
+            None => match self.node(ROOT) {
+                Some(root) => root.child(first_local),
+                None => None,
+            },
         };
         // `active` holds the active ranks, sorted, each with its cutoff at the current node.
         let mut depth: u32 = 0;
@@ -1602,6 +1674,22 @@ impl Tree {
         for owner in active.iter() {
             scores.push(self.score(owner.rank, depth, last));
         }
+    }
+
+    /// [`Tree::find_matches_into`] for a query whose first block is the anchor `id`: the
+    /// walk starts at the anchor's node instead of under the root.
+    pub fn find_anchored_into(&self, id: u64, sequence: &[u64], early_exit: bool, matcher: &mut Matcher) {
+        let head = match self.anchor_node(id) {
+            Some(head) => head,
+            None => return,
+        };
+        let mut scores = std::mem::take(&mut matcher.scores);
+        let mut active = std::mem::take(&mut matcher.active);
+        let mut kept = std::mem::take(&mut matcher.kept);
+        self.walk_matches(Some(head), sequence, early_exit, &mut scores, &mut active, &mut kept);
+        matcher.scores = scores;
+        matcher.active = active;
+        matcher.kept = kept;
     }
 
     /// [`Tree::find_matches_into`] over several trees at once, adding every tree's scores to
@@ -1886,6 +1974,15 @@ impl Tree {
         if let Some(root) = self.node(ROOT) {
             for child in root.children.iter() {
                 queue.push_back((child.node, 0, None));
+            }
+        }
+        for (id, _) in self.anchors.iter() {
+            if let Some(head) = self.anchor_node(*id) {
+                if let Some(n) = self.node(head) {
+                    for child in n.children.iter() {
+                        queue.push_back((child.node, 0, Some(*id)));
+                    }
+                }
             }
         }
         while let Some((first, from, parent)) = queue.pop_front() {
