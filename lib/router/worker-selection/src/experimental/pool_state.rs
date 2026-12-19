@@ -5,6 +5,7 @@
 //!
 //! - Request-path filters, scorers, and pickers declare [`WORKER_METRICS`] and read per-worker
 //!   custom metrics from the host's lent [`PoolSnapshot`] without expanding `CandidateData`.
+//!   The policy factory resolves each metric's id with [`PoolStateContext::worker_metric_id`].
 //! - Background control loops call [`PoolStateContext::pool_state`] on
 //!   [`WorkerSelectionPolicyContext`] at factory creation to obtain a
 //!   [`PoolStateHandle`] streaming whole-pool snapshots (`latest()` / `changed().await`).
@@ -30,9 +31,9 @@ pub trait WorkerMetrics: sealed::Sealed {
     /// host feeds no metrics, or the worker has reported none; a sample has no expiry, so check
     /// [`MetricSample::is_fresh`] where age matters.
     ///
-    /// Resolve `id` once, in the policy factory, with
-    /// [`PoolStateHandle::resolve_or_register_metric`]. A scorer's read is an index into the
-    /// column; a filter's searches the snapshot for its one worker.
+    /// Resolve `id` once, in the policy factory, with [`PoolStateContext::worker_metric_id`].
+    /// A scorer's read is an index into the column; a filter's searches the snapshot for its
+    /// one worker.
     fn worker_metric(self, id: MetricId) -> Option<MetricSample>;
 }
 
@@ -67,6 +68,15 @@ pub trait PoolStateContext: sealed::Sealed {
     /// test built with `WorkerSelectionPolicyContext::new`, for example). Call it in the policy
     /// factory: taking a handle is what makes the host sample worker loads into the snapshots.
     fn pool_state(&self) -> Option<PoolStateHandle>;
+
+    /// The id of the custom metric `name` in this partition's pool, for reading it from
+    /// candidate rows. The name is registered on first use, so a policy can be built before any
+    /// worker has reported the metric. `None` when the host lends no pool state; `Err` when the
+    /// pool already holds [`MAX_CUSTOM_METRICS`] names.
+    ///
+    /// Unlike [`Self::pool_state`] this takes no handle, so a policy that only reads metrics
+    /// from rows does not make the host sample worker loads.
+    fn worker_metric_id(&self, name: &str) -> Option<Result<MetricId, MetricRegistryFull>>;
 }
 
 impl sealed::Sealed for WorkerSelectionPolicyContext<'_> {}
@@ -75,5 +85,10 @@ impl PoolStateContext for WorkerSelectionPolicyContext<'_> {
     #[inline]
     fn pool_state(&self) -> Option<PoolStateHandle> {
         self.pool_state.map(crate::host::PoolStateLink::take_handle)
+    }
+
+    #[inline]
+    fn worker_metric_id(&self, name: &str) -> Option<Result<MetricId, MetricRegistryFull>> {
+        self.pool_state.map(|link| link.metric_id(name))
     }
 }

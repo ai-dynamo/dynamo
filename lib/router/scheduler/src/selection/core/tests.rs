@@ -1633,9 +1633,8 @@ async fn data_layer_custom_metrics_are_gated_per_component(#[case] picker_declar
         let seen = [&filter_seen, &declaring_seen, &other_seen, &picker_seen].map(Arc::clone);
         Arc::new(move |context| {
             let metric = context
-                .pool_state()
+                .worker_metric_id("qf_dummy_penalty_ms")
                 .expect("pool state")
-                .resolve_or_register_metric("qf_dummy_penalty_ms")
                 .unwrap();
             let [filter_seen, declaring_seen, other_seen, picker_seen] = seen.clone();
             WorkerSelectionPolicy::new_with_filters(
@@ -1682,6 +1681,106 @@ async fn data_layer_custom_metrics_are_gated_per_component(#[case] picker_declar
     assert_eq!(*filter_seen.lock(), [None]);
     assert_eq!(*other_seen.lock(), [None]);
     assert_eq!(*picker_seen.lock(), [picker_declares.then_some(42.0)]);
+}
+
+/// Worker loads are sampled into the pool only for a policy that took the pool-state handle.
+/// A policy that only reads metrics from rows resolves their ids without the handle, and its
+/// snapshots carry no loads however many sampling intervals pass.
+#[rstest::rstest]
+#[case::takes_the_handle(true)]
+#[case::resolves_metric_ids_only(false)]
+#[tokio::test]
+async fn data_layer_samples_loads_only_for_a_policy_that_took_the_handle(
+    #[case] takes_handle: bool,
+) {
+    use dynamo_worker_selection::experimental::pool_state::{
+        MetricId, PoolStateContext, PoolStateHandle, WORKER_METRICS, WorkerMetrics,
+    };
+    use dynamo_worker_selection::{
+        WorkerCandidates, WorkerPicker, WorkerScorer, WorkerSelectionPolicyError,
+    };
+
+    struct MetricScorer {
+        metric: MetricId,
+    }
+    impl WorkerScorer for MetricScorer {
+        fn required_worker_inputs(&self) -> WorkerInputs {
+            WORKER_METRICS
+        }
+        fn score(
+            &self,
+            _request: &WorkerSelectionRequest<'_>,
+            candidates: WorkerCandidates<'_>,
+            costs: &mut [f64],
+        ) -> Result<(), WorkerSelectionPolicyError> {
+            for (candidate, cost) in candidates.iter().zip(costs) {
+                *cost = candidate
+                    .worker_metric(self.metric)
+                    .map_or(0.0, |sample| sample.value());
+            }
+            Ok(())
+        }
+    }
+    struct FirstRow;
+    impl WorkerPicker for FirstRow {
+        fn required_worker_inputs(&self) -> WorkerInputs {
+            WorkerInputs::NONE
+        }
+        fn pick(
+            &self,
+            _request: &WorkerSelectionRequest<'_>,
+            _input: WorkerInputView<'_>,
+        ) -> Result<usize, WorkerSelectionPolicyError> {
+            Ok(0)
+        }
+    }
+
+    // A policy that reads snapshots keeps its handle for as long as it lives.
+    let kept: Arc<parking_lot::Mutex<Option<PoolStateHandle>>> = Arc::default();
+    let factory: WorkerSelectionPolicyFactory = {
+        let kept = Arc::clone(&kept);
+        Arc::new(move |context| {
+            if takes_handle {
+                *kept.lock() = context.pool_state();
+            }
+            let metric = context
+                .worker_metric_id("qf_dummy_penalty_ms")
+                .expect("pool state")
+                .unwrap();
+            WorkerSelectionPolicy::new(
+                context.worker_type().as_str(),
+                vec![Box::new(MetricScorer { metric })],
+                Box::new(FirstRow),
+            )
+        })
+    };
+    let core = core_with(
+        test_config(false),
+        SelectionHost::default(),
+        Some(factory),
+        WorkerType::Aggregated,
+        None,
+    );
+    core.upsert_worker(worker(1)).await.expect("worker upsert");
+    let pool = core
+        .data_layer_writer(&default_key())
+        .expect("writer")
+        .subscribe();
+    let rank = WorkerWithDpRank::new(1, 0);
+    assert!(pool.latest().get(rank).is_some(), "the pool holds the rank");
+
+    // Several sampling intervals of 100 ms.
+    let waited = std::time::Instant::now();
+    let limit = std::time::Duration::from_millis(if takes_handle { 2_000 } else { 450 });
+    let mut sampled = false;
+    while !sampled && waited.elapsed() < limit {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        sampled = pool
+            .latest()
+            .get(rank)
+            .is_some_and(|row| row.load().is_some());
+    }
+    assert_eq!(sampled, takes_handle);
 }
 
 // Keep clock- and poll-order tests independent of the native indexer thread.

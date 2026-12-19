@@ -197,7 +197,7 @@ Apply a freshness limit and account for unknown requests separately. The budget 
 
 `plugins::experimental::pool_state` gives a policy two views of its partition's worker pool: one worker's custom metrics on the request path, and whole-pool snapshots for a background task. Both come from the partition's DataLayer, which a routing host feeds.
 
-A filter, scorer or picker declares `WORKER_METRICS` and reads a worker's sample by metric id. Take the handle and resolve each metric name once, in the policy factory:
+A filter, scorer or picker declares `WORKER_METRICS` and reads a worker's sample by metric id. Resolve each metric name once, in the policy factory:
 
 ```rust
 use dynamo_kv_router::plugins::experimental::pool_state::{
@@ -205,10 +205,9 @@ use dynamo_kv_router::plugins::experimental::pool_state::{
 };
 
 // In the policy factory.
-let pool_state = context.pool_state();
-let wait_ms: Option<MetricId> = pool_state
-    .as_ref()
-    .and_then(|handle| handle.resolve_or_register_metric("est_wait_ms").ok());
+let wait_ms: Option<MetricId> = context
+    .worker_metric_id("est_wait_ms")
+    .and_then(Result::ok);
 
 // In `score`, for a scorer whose `required_worker_inputs()` returns `WORKER_METRICS`.
 let wait = wait_ms
@@ -219,9 +218,10 @@ let wait = wait_ms
 - A picker reads `input.worker_metric(row, id)` through `WorkerMetricsByRow`.
 - `MetricSample::value()` is the last finite value the worker reported, and `observed_at_ms()` is when a router received it. A sample has no expiry: call `is_fresh(now_ms, max_age_ms)` where age matters.
 - Rows carry custom metrics only. Loads and engine-reported used KV blocks are in the snapshots the handle returns.
-- A pool registers at most `MAX_CUSTOM_METRICS` (256) metric names. Past that, `resolve_or_register_metric` returns `MetricRegistryFull`.
+- `PoolStateContext::worker_metric_id(name)` registers the name on first use. It returns `None` when the host lends no pool state, and `Err(MetricRegistryFull)` once the pool holds `MAX_CUSTOM_METRICS` (256) names.
+- Resolving an id takes no handle, so a policy that only reads metrics from rows adds no load sampling.
 
-`PoolStateContext::pool_state()` returns a `PoolStateHandle`. Its `latest()` returns the current `PoolSnapshot` and `changed().await` waits for the next one, so a policy's task can react to a metric while the router is idle. Taking the handle makes the scheduler sample each rank's load into the snapshots every 100 ms.
+`PoolStateContext::pool_state()` returns a `PoolStateHandle`. Its `latest()` returns the current `PoolSnapshot` and `changed().await` waits for the next one, so a policy's task can react to a metric while the router is idle. Taking the handle makes the scheduler sample each rank's load into the snapshots every 100 ms, so take it only for a policy that reads snapshots.
 
 | Accessor | Value |
 |---|---|
@@ -236,7 +236,7 @@ A read returns `None` in these cases:
 - The component did not declare `WORKER_METRICS`, or it is a request classifier.
 - No host feeds the pool. No host in this repository starts a metric source yet, so outside the live demo (`lib/router/kv-router/examples/qwenjamin_data_layer_poc.rs`) every sample is `None`.
 - The worker has not reported the metric, or the rank left the pool and returned.
-- `pool_state()` returns `None` for a context that a test builds with `WorkerSelectionPolicyContext::new`.
+- `pool_state()` and `worker_metric_id()` return `None` for a context that a test builds with `WorkerSelectionPolicyContext::new`.
 
 ## Request Classifier
 

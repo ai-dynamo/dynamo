@@ -103,6 +103,16 @@ impl PoolStateLink {
         (state.writer, state.taken)
     }
 
+    /// The id of a custom metric the policy reads from candidate rows. Resolving an id takes no
+    /// handle, so it does not make the host sample loads.
+    pub(crate) fn metric_id(
+        &self,
+        name: &str,
+    ) -> Result<dynamo_router_data_layer::MetricId, dynamo_router_data_layer::MetricRegistryFull>
+    {
+        self.state.lock().writer.register_metric(name)
+    }
+
     /// A handle for the policy, recording that it took one.
     pub(crate) fn take_handle(&self) -> dynamo_router_data_layer::PoolStateHandle {
         let mut state = self.state.lock();
