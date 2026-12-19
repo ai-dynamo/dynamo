@@ -5,6 +5,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use dynamo_router_protocol::worker::{WorkerCapacity, WorkerWithDpRank};
+use rustc_hash::FxHashMap;
+
+/// Each rank's row in a snapshot. Built when the worker set changes and shared by every
+/// snapshot of that worker set.
+pub(crate) type WorkerRows = FxHashMap<WorkerWithDpRank, u32>;
 
 /// Pre-registered custom metric identifier avoiding string hashing on the hot path.
 ///
@@ -186,8 +191,11 @@ pub struct PoolSnapshot {
     pub(crate) sequence: u64,
     pub(crate) captured_at: Instant,
     pub(crate) captured_at_ms: u64,
-    /// Sorted ascending by `(worker_id, dp_rank)` for O(log N) lookup.
+    /// Sorted ascending by `(worker_id, dp_rank)`.
     pub(crate) workers: Arc<[WorkerWithDpRank]>,
+    /// The row of each rank in `workers`, so finding a rank is one probe: a selection finds
+    /// every candidate's row, in whatever order the candidates come.
+    pub(crate) rows: Arc<WorkerRows>,
     pub(crate) capacities: Arc<[WorkerCapacity]>,
     pub(crate) loads: Option<Arc<[WorkerLoadTotals]>>,
     pub(crate) kv_used_blocks: Option<Arc<[Option<u64>]>>,
@@ -202,6 +210,7 @@ impl PoolSnapshot {
             captured_at: Instant::now(),
             captured_at_ms,
             workers: Arc::from([]),
+            rows: Arc::default(),
             capacities: Arc::from([]),
             loads: None,
             kv_used_blocks: None,
@@ -250,7 +259,7 @@ impl PoolSnapshot {
     /// The position of `worker` in [`Self::workers`], or `None` when the rank is not registered.
     #[inline]
     pub fn worker_index(&self, worker: WorkerWithDpRank) -> Option<usize> {
-        self.workers.binary_search(&worker).ok()
+        self.rows.get(&worker).map(|&row| row as usize)
     }
 
     /// One rank's row, or `None` when the rank is not registered.

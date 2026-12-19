@@ -1537,10 +1537,13 @@ async fn data_layer_custom_metrics_drive_selection_and_background_watcher() {
 
 #[tokio::test]
 async fn data_layer_custom_metrics_are_gated_by_worker_inputs() {
-    use dynamo_worker_selection::experimental::pool_state::WorkerMetricsByRow;
+    use dynamo_worker_selection::experimental::pool_state::{
+        MetricId, PoolStateContext, WorkerMetricsByRow,
+    };
     use dynamo_worker_selection::{WorkerPicker, WorkerSelectionPolicyError};
 
     struct NonDeclaringPicker {
+        metric: MetricId,
         observed: Arc<parking_lot::Mutex<Option<f64>>>,
     }
 
@@ -1554,9 +1557,7 @@ async fn data_layer_custom_metrics_are_gated_by_worker_inputs() {
             _request: &WorkerSelectionRequest<'_>,
             input: WorkerInputView<'_>,
         ) -> Result<usize, WorkerSelectionPolicyError> {
-            *self.observed.lock() = input
-                .worker_metric_by_name(0, "qf_dummy_penalty_ms")
-                .map(|s| s.value());
+            *self.observed.lock() = input.worker_metric(0, self.metric).map(|s| s.value());
             Ok(0)
         }
     }
@@ -1564,10 +1565,16 @@ async fn data_layer_custom_metrics_are_gated_by_worker_inputs() {
     let observed = Arc::new(parking_lot::Mutex::new(Some(-1.0)));
     let observed_for_factory = Arc::clone(&observed);
     let factory: WorkerSelectionPolicyFactory = Arc::new(move |context| {
+        let metric = context
+            .pool_state()
+            .expect("pool state")
+            .resolve_or_register_metric("qf_dummy_penalty_ms")
+            .unwrap();
         WorkerSelectionPolicy::new(
             context.worker_type().as_str(),
             Vec::new(),
             Box::new(NonDeclaringPicker {
+                metric,
                 observed: Arc::clone(&observed_for_factory),
             }),
         )

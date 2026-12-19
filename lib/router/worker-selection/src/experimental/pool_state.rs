@@ -25,8 +25,15 @@ mod sealed {
 
 /// Reads a candidate's custom metrics in a filter or scorer.
 pub trait WorkerMetrics: sealed::Sealed {
+    /// The sample this worker last reported for metric `id`, from the snapshot the host lent
+    /// to this selection. `None` when this component did not declare [`WORKER_METRICS`], the
+    /// host feeds no metrics, or the worker has reported none; a sample has no expiry, so check
+    /// [`MetricSample::is_fresh`] where age matters.
+    ///
+    /// Resolve `id` once, in the policy factory, with
+    /// [`PoolStateHandle::resolve_or_register_metric`]. A scorer's read is an index into the
+    /// column; a filter's searches the snapshot for its one worker.
     fn worker_metric(self, id: MetricId) -> Option<MetricSample>;
-    fn worker_metric_by_name(self, name: &str) -> Option<MetricSample>;
 }
 
 impl sealed::Sealed for WorkerCandidate<'_> {}
@@ -36,17 +43,13 @@ impl WorkerMetrics for WorkerCandidate<'_> {
     fn worker_metric(self, id: MetricId) -> Option<MetricSample> {
         self.worker_metric_sample(id)
     }
-
-    #[inline]
-    fn worker_metric_by_name(self, name: &str) -> Option<MetricSample> {
-        self.worker_metric_sample_by_name(name)
-    }
 }
 
 /// Reads custom metrics by candidate row in a picker.
 pub trait WorkerMetricsByRow: sealed::Sealed {
+    /// [`WorkerMetrics::worker_metric`] for the candidate at `row`; `None` also for a row out
+    /// of range.
     fn worker_metric(self, row: usize, id: MetricId) -> Option<MetricSample>;
-    fn worker_metric_by_name(self, row: usize, name: &str) -> Option<MetricSample>;
 }
 
 impl sealed::Sealed for WorkerInputView<'_> {}
@@ -55,11 +58,6 @@ impl WorkerMetricsByRow for WorkerInputView<'_> {
     #[inline]
     fn worker_metric(self, row: usize, id: MetricId) -> Option<MetricSample> {
         self.worker_metric_sample(row, id)
-    }
-
-    #[inline]
-    fn worker_metric_by_name(self, row: usize, name: &str) -> Option<MetricSample> {
-        self.worker_metric_sample_by_name(row, name)
     }
 }
 

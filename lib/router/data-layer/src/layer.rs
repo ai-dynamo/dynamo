@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 use tokio::sync::watch;
 
 use crate::snapshot::{
-    CHUNK_RANKS, MetricChunk, MetricColumn, MetricId, PoolSnapshot, WorkerLoadTotals,
+    CHUNK_RANKS, MetricChunk, MetricColumn, MetricId, PoolSnapshot, WorkerLoadTotals, WorkerRows,
 };
 use crate::sync::{DataLayerDelta, DataLayerDeltaRef};
 
@@ -195,6 +195,7 @@ struct MutableState {
 
     // Cached published Arcs so unchanged columns are zero-copy reused.
     pub_workers: Arc<[WorkerWithDpRank]>,
+    pub_rows: Arc<WorkerRows>,
     pub_capacities: Arc<[WorkerCapacity]>,
     pub_loads: Option<Arc<[WorkerLoadTotals]>>,
     pub_kv_used_blocks: Option<Arc<[Option<u64>]>>,
@@ -220,6 +221,7 @@ impl MutableState {
             metric_ids: FxHashMap::default(),
             registry_full_warned_at_ms: 0,
             pub_workers: Arc::from([]),
+            pub_rows: Arc::default(),
             pub_capacities: Arc::from([]),
             pub_loads: None,
             pub_kv_used_blocks: None,
@@ -384,6 +386,13 @@ impl MutableState {
 
         if self.workers_dirty {
             self.pub_workers = Arc::from(self.workers.as_slice());
+            self.pub_rows = Arc::new(
+                self.workers
+                    .iter()
+                    .enumerate()
+                    .map(|(row, &worker)| (worker, row as u32))
+                    .collect(),
+            );
             self.workers_dirty = false;
         }
         if self.capacities_dirty {
@@ -418,6 +427,7 @@ impl MutableState {
             captured_at: Instant::now(),
             captured_at_ms: now_epoch_ms(),
             workers: Arc::clone(&self.pub_workers),
+            rows: Arc::clone(&self.pub_rows),
             capacities: Arc::clone(&self.pub_capacities),
             loads: self.pub_loads.clone(),
             kv_used_blocks: self.pub_kv_used_blocks.clone(),

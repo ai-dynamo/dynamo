@@ -669,6 +669,7 @@ fn cache_snapshot(request: &SchedulingRequest) -> CacheSnapshot<'_> {
         // Classifier rows never carry counts; only worker selection reads them.
         resident_blocks: None,
         pool_snapshot: None,
+        metric_rows: None,
     }
 }
 

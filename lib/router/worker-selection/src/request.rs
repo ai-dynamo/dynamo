@@ -156,6 +156,7 @@ impl<'a> WorkerSelectionRequest<'a> {
             has_tier_matches: self.has_tier_matches,
             resident_blocks: self.resident_blocks,
             pool_snapshot: self.pool_snapshot,
+            metric_rows: None,
         }
     }
 
