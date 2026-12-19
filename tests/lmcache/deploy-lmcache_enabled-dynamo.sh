@@ -45,7 +45,6 @@ lmcache server \
     --port "$LMCACHE_PORT" --http-port "$LMCACHE_HTTP_PORT" &
 LMCACHE_PID=$!
 
-# Wait up to 60 s for the health check; stop early if the server exits.
 deadline=$((SECONDS + 60))
 until curl -sf --max-time 2 "http://localhost:$LMCACHE_HTTP_PORT/healthcheck" >/dev/null 2>&1; do
     if ! kill -0 "$LMCACHE_PID" 2>/dev/null; then
