@@ -207,6 +207,11 @@ pub(super) fn request(
 ) -> Result<pb::GenerateRequest, DynamoError> {
     let sampling = &source.sampling_options;
     let stop = &source.stop_conditions;
+    if sampling.use_beam_search == Some(true) {
+        return Err(invalid_argument(
+            "beam search is not supported by the OpenEngine plugin",
+        ));
+    }
     if sampling.watermarking.is_some() {
         return Err(invalid_argument(
             "watermarking is not supported by the OpenEngine plugin",

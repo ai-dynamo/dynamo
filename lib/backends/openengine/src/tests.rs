@@ -283,6 +283,13 @@ async fn unsupported_sampling_controls_are_rejected() {
     for (sampling, rejected) in [
         (
             SamplingOptions {
+                use_beam_search: Some(true),
+                ..Default::default()
+            },
+            Some("beam search"),
+        ),
+        (
+            SamplingOptions {
                 watermarking: Some(true),
                 ..Default::default()
             },
