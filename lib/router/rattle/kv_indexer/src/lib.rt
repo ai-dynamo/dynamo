@@ -1727,13 +1727,22 @@ impl Tree {
                     None => NONE,
                 };
                 if walk.next != NONE {
-                    walk.warmth = walk.warmth ^ tree.peek_node(walk.next);
                     live = live.saturating_add(1);
                 }
             }
             t = t.saturating_add(1);
         }
         while live > 0 {
+            // Reads every walk's next node before visiting any, so that the misses overlap.
+            let mut t: usize = 0;
+            for tree in trees.iter() {
+                if let Some(walk) = walks.get_mut(t) {
+                    if walk.next != NONE {
+                        walk.warmth = walk.warmth ^ tree.peek_node(walk.next);
+                    }
+                }
+                t = t.saturating_add(1);
+            }
             live = 0;
             let mut t: usize = 0;
             for tree in trees.iter() {
@@ -1741,7 +1750,6 @@ impl Tree {
                     if walk.next != NONE {
                         tree.walk_step(sequence, early_exit, walk, &mut scores, &mut kept);
                         if walk.next != NONE {
-                            walk.warmth = walk.warmth ^ tree.peek_node(walk.next);
                             live = live.saturating_add(1);
                         }
                     }

@@ -444,7 +444,7 @@ impl Drop for Reading<'_> {
 
 /// Shards whose trees one lookup walks together. Walking a few at once overlaps their cache
 /// misses; walking every one at once holds each reader count longer and slows writers.
-const READ_GROUP: usize = 4;
+const READ_GROUP: usize = 16;
 
 /// Counts a reader on every one of several shards until dropped.
 struct ReadingAll<'a> {
