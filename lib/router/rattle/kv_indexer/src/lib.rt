@@ -1090,6 +1090,10 @@ impl Tree {
         let mut changed = false;
         let mut index: usize = 0;
         let mut warmed = false;
+        // Whether the rank must still be given (node, pos). A walk only ever covers a run of
+        // a node's blocks that starts at one it holds, so covering the last one, as it
+        // leaves the node, covers the run.
+        let mut owed = false;
         for block in blocks {
             index = index.saturating_add(1);
             let mut created = false;
@@ -1111,6 +1115,9 @@ impl Tree {
                 if next_local == block.local {
                     pos = pos.saturating_add(1);
                 } else {
+                    if owed && self.cover(r, node, pos) {
+                        changed = true;
+                    }
                     self.split(node, pos.saturating_add(1));
                     node = self.add_child(node, *block);
                     pos = 0;
@@ -1120,6 +1127,9 @@ impl Tree {
             } else {
                 match step_child {
                     Some(child) => {
+                        if owed && self.cover(r, node, pos) {
+                            changed = true;
+                        }
                         node = child;
                         pos = 0;
                     }
@@ -1132,6 +1142,9 @@ impl Tree {
                             }
                             pos = len;
                         } else {
+                            if owed && self.cover(r, node, pos) {
+                                changed = true;
+                            }
                             node = self.add_child(node, *block);
                             pos = 0;
                         }
@@ -1140,9 +1153,7 @@ impl Tree {
                     }
                 }
             }
-            if self.cover(r, node, pos) {
-                changed = true;
-            }
+            owed = true;
             // A block that was already in the tree is mapped already, unless its sequence hash
             // may be another block's too.
             if mapped && created && !warmed {
@@ -1160,7 +1171,17 @@ impl Tree {
                 }
             }
         }
+        if owed && self.cover(r, node, pos) {
+            changed = true;
+        }
         Ok(changed)
+    }
+
+    /// Releases the block at `spot` for rank `r`, and logs it in `trail`.
+    fn release_logged(&mut self, r: u32, spot: Spot) {
+        self.release(r, spot.node, spot.pos);
+        self.trail.push(spot.node);
+        self.trail.push(spot.pos);
     }
 
     /// Applies a removed event. Every block is tried, and the first miss is reported.
@@ -1170,31 +1191,51 @@ impl Tree {
         let mut result = Ok(());
         // A removal usually names neighbouring blocks, which `near` finds without a lookup.
         let mut hint: Option<Spot> = None;
+        // A found block whose release waits: a run of blocks each just before the last,
+        // releases once, at the first block of the run.
+        let mut pending: Option<Spot> = None;
         for external in blocks {
-            let mut found = match hint {
-                Some(last) => self.near(r, last, *external),
-                None => None,
-            };
-            if found.is_none() {
-                if let Some(spot) = self.locate(r, *external) {
-                    if self.holds(r, spot) {
-                        found = Some(spot);
+            let mut joined = false;
+            if let Some(last) = pending {
+                if last.pos > 0 {
+                    let before = last.pos.saturating_sub(1);
+                    if let Some(n) = self.node(last.node) {
+                        if n.external(before) == *external && n.cutoff(r) > before {
+                            pending = Some(Spot { node: last.node, pos: before });
+                            joined = true;
+                        }
+                    }
+                }
+                if !joined {
+                    self.release_logged(r, last);
+                    pending = None;
+                    hint = Some(last);
+                }
+            }
+            if !joined {
+                let mut found = match hint {
+                    Some(last) => self.near(r, last, *external),
+                    None => None,
+                };
+                if found.is_none() {
+                    if let Some(spot) = self.locate(r, *external) {
+                        if self.holds(r, spot) {
+                            found = Some(spot);
+                        }
+                    }
+                }
+                match found {
+                    Some(spot) => pending = Some(spot),
+                    None => {
+                        if result.is_ok() {
+                            result = Err(EventError::BlockNotFound);
+                        }
                     }
                 }
             }
-            match found {
-                Some(spot) => {
-                    self.release(r, spot.node, spot.pos);
-                    self.trail.push(spot.node);
-                    self.trail.push(spot.pos);
-                    hint = Some(spot);
-                }
-                None => {
-                    if result.is_ok() {
-                        result = Err(EventError::BlockNotFound);
-                    }
-                }
-            }
+        }
+        if let Some(last) = pending {
+            self.release_logged(r, last);
         }
         result
     }
