@@ -148,6 +148,10 @@ The Rust HTTP server also reads these environment variables, which are not expos
   it serves any other request, on every engine. `instructions` and `tools` are not carried over;
   send them with each request. A response that is unknown, expired, or evicted returns 404.
 
+  `memory` also serves `GET` and `DELETE /v1/responses/{response_id}` and
+  `GET /v1/responses/{response_id}/input_items`. Deleting a response does not affect the responses
+  that continued it. With `none` these paths are not routed and return 404.
+
   A continuation carries the id of its conversation's first response as its session id, unless the
   request names a session itself. This changes routing only when
   `--router-session-affinity-ttl-secs` turns session affinity on; each continued conversation then
@@ -1417,6 +1421,9 @@ The frontend exposes the following HTTP endpoints.
 | `POST` | `/v1/embeddings` | Embeddings (text, token IDs, or multimodal `messages` on vLLM workers) |
 | `POST` | `/v1/responses` | Responses API |
 | `POST` | `/v1/responses/input_tokens` | Estimated input token count for the Responses API |
+| `GET` | `/v1/responses/{response_id}` | A stored response; served only with `DYN_HTTP_RESPONSES_STORE` |
+| `DELETE` | `/v1/responses/{response_id}` | Delete a stored response; served only with `DYN_HTTP_RESPONSES_STORE` |
+| `GET` | `/v1/responses/{response_id}/input_items` | The input items a stored response was generated from, paged with `limit`, `order`, and `after`; served only with `DYN_HTTP_RESPONSES_STORE` |
 | `POST` | `/v1/images/generations` | Image generation; the response carries [image accounting](../../developer-guide/additional-resources/nvidia-request-extensions-nvext.md#image-accounting) |
 | `POST` | `/v1/images/edits` | Image editing; see [Image API Compatibility](#image-api-compatibility) |
 | `POST` | `/v1/videos` | Alias for `/v1/videos/sync` |
