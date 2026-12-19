@@ -727,7 +727,7 @@ impl Tree {
 
     /// Makes `external` find the block at `here` for `rank`. Returns whether that is new.
     fn map(&mut self, rank: u32, external: u64, here: Spot) -> bool {
-        if self.blocks.full() && self.dead.saturating_mul(4) >= self.blocks.len() {
+        if self.blocks.full() && self.dead.saturating_mul(2) >= self.blocks.len() {
             self.purge();
         }
         let spot = match self.blocks.insert_new(external, here) {
