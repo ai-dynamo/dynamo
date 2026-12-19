@@ -171,8 +171,13 @@ pub(crate) struct NativeRequestTiming {
     start: Instant,
     first_token_at: Option<Instant>,
     last_token_at: Option<Instant>,
+    /// Tokens sent to the client, for the latency histograms.
     output_tokens: usize,
-    prompt_tokens: usize,
+    /// Tokens the scheduler produced, sent or not, for the token counters.
+    generated_tokens: usize,
+    /// Set by the request's first output.
+    prompt_tokens: Option<usize>,
+    finished_tokens_counted: bool,
 }
 
 impl NativeMockerMetrics {
@@ -744,19 +749,25 @@ impl NativeRequestTiming {
             first_token_at: None,
             last_token_at: None,
             output_tokens: 0,
-            prompt_tokens: 0,
+            generated_tokens: 0,
+            prompt_tokens: None,
+            finished_tokens_counted: false,
         }
     }
 
-    /// Records the prompt when the request's first output reports its prefix cache hit.
-    /// `is_local_prefill` is false on a decode worker that received the prompt KV from prefill.
+    /// Records the prompt with the request's first output, whether or not that output reports
+    /// the prefix cache hit; later calls do nothing. A decode worker that received the prompt KV
+    /// from prefill gets no cache hit (`None`) and is not `is_local_prefill`.
     pub(crate) fn record_prompt(
         &mut self,
         prompt_tokens: usize,
-        cached_tokens: usize,
+        cached_tokens: Option<usize>,
         is_local_prefill: bool,
     ) {
-        self.prompt_tokens = prompt_tokens;
+        if self.prompt_tokens.is_some() {
+            return;
+        }
+        self.prompt_tokens = Some(prompt_tokens);
         let Some(handles) = &self.handles else {
             return;
         };
@@ -770,7 +781,10 @@ impl NativeRequestTiming {
         }
         // SGLang counts a prefill batch's computed and cached tokens after it runs; a decode
         // worker runs no prefill batch for a transferred prompt.
-        if is_local_prefill && let Some(realtime_tokens) = &handles.realtime_tokens {
+        if is_local_prefill
+            && let Some(cached_tokens) = cached_tokens
+            && let Some(realtime_tokens) = &handles.realtime_tokens
+        {
             let cached_tokens = cached_tokens.min(prompt_tokens);
             realtime_tokens
                 .prefill_compute
@@ -779,6 +793,28 @@ impl NativeRequestTiming {
         }
     }
 
+    /// Counts a token the scheduler produced. The response loop calls it before sending the
+    /// token, as both engines count tokens before the client reads them.
+    pub(crate) fn record_generated_token(&mut self) {
+        let Some(handles) = &self.handles else {
+            return;
+        };
+
+        self.generated_tokens += 1;
+        if matches!(handles.engine, EngineType::Vllm)
+            && let Some(tokens) = &handles.tokens
+        {
+            tokens.generation_tokens_total.inc();
+        }
+        // SGLang's prefill batch samples the first token; decode batches count the rest.
+        if self.generated_tokens > 1
+            && let Some(realtime_tokens) = &handles.realtime_tokens
+        {
+            realtime_tokens.decode.inc();
+        }
+    }
+
+    /// Records the latency of a token the client received.
     pub(crate) fn record_token(&mut self) {
         let Some(handles) = &self.handles else {
             return;
@@ -786,11 +822,6 @@ impl NativeRequestTiming {
 
         let now = Instant::now();
         self.output_tokens += 1;
-        if matches!(handles.engine, EngineType::Vllm)
-            && let Some(tokens) = &handles.tokens
-        {
-            tokens.generation_tokens_total.inc();
-        }
         let Some(last_token_at) = self.last_token_at.replace(now) else {
             self.first_token_at = Some(now);
             if let Some(time_to_first_token_seconds) = &handles.time_to_first_token_seconds
@@ -804,13 +835,9 @@ impl NativeRequestTiming {
         if let Some(inter_token_latency_seconds) = &handles.inter_token_latency_seconds {
             inter_token_latency_seconds.observe(now.duration_since(last_token_at).as_secs_f64());
         }
-        // SGLang's prefill batch samples the first token; decode batches count the rest.
-        if let Some(realtime_tokens) = &handles.realtime_tokens {
-            realtime_tokens.decode.inc();
-        }
     }
 
-    pub(crate) fn record_normal_completion(&self) {
+    pub(crate) fn record_normal_completion(&mut self) {
         let Some(handles) = &self.handles else {
             return;
         };
@@ -848,14 +875,33 @@ impl NativeRequestTiming {
         if let Some(num_requests_total) = &handles.num_requests_total {
             num_requests_total.inc();
         }
-        // SGLang's tokenizer counts prompt and output tokens when the request finishes.
-        if matches!(handles.engine, EngineType::Sglang)
+        self.record_finished_tokens();
+    }
+
+    /// Records a request that ends without completing normally: a client disconnect, a stopped
+    /// context or an error. Only the SGLang token counters count it; latency is not recorded.
+    pub(crate) fn record_abort(&mut self) {
+        self.record_finished_tokens();
+    }
+
+    /// SGLang's tokenizer counts a request's prompt and output tokens once, when it finishes,
+    /// aborted or not. A request aborted before its first output is not counted: SGLang ends a
+    /// request that holds no KV yet without recording its metrics.
+    fn record_finished_tokens(&mut self) {
+        let Some(prompt_tokens) = self.prompt_tokens else {
+            return;
+        };
+        if std::mem::replace(&mut self.finished_tokens_counted, true) {
+            return;
+        }
+        if let Some(handles) = &self.handles
+            && matches!(handles.engine, EngineType::Sglang)
             && let Some(tokens) = &handles.tokens
         {
-            tokens.prompt_tokens_total.inc_by(self.prompt_tokens as u64);
+            tokens.prompt_tokens_total.inc_by(prompt_tokens as u64);
             tokens
                 .generation_tokens_total
-                .inc_by(self.output_tokens as u64);
+                .inc_by(self.generated_tokens as u64);
         }
     }
 }
@@ -913,7 +959,7 @@ mod tests {
     use dynamo_runtime::MetricsRegistry;
     use prometheus::proto::{Metric, MetricFamily, MetricType};
 
-    use super::{DYNAMO_LABELS, DynamoLabelValues, NativeMockerMetrics};
+    use super::{DYNAMO_LABELS, DynamoLabelValues, NativeMockerMetrics, NativeRequestTiming};
 
     fn register_for_test(
         engine_type: EngineType,
@@ -1001,11 +1047,7 @@ mod tests {
     }
 
     fn counter_value(registry: &MetricsRegistry, name: &str) -> f64 {
-        gather_family(registry, name)
-            .get_metric()
-            .iter()
-            .map(|metric| metric.counter.as_ref().unwrap().value())
-            .sum()
+        counter_where(registry, name, &[])
     }
 
     fn counter_where(registry: &MetricsRegistry, name: &str, labels: &[(&str, &str)]) -> f64 {
@@ -1019,6 +1061,12 @@ mod tests {
             })
             .map(|metric| metric.counter.as_ref().unwrap().value())
             .sum()
+    }
+
+    /// One output token as `generate` handles it: counted, then sent.
+    fn send_token(timing: &mut NativeRequestTiming) {
+        timing.record_generated_token();
+        timing.record_token();
     }
 
     #[test]
@@ -1406,9 +1454,6 @@ mod tests {
         }
     }
 
-    // The token counter tests run one request: a 10-token prompt with 4 tokens found in the prefix
-    // cache, and 3 output tokens.
-
     #[test]
     fn vllm_counts_the_prompt_with_the_first_token_and_each_output_token() {
         let (registry, metrics) = register_for_test(EngineType::Vllm, 2, "unified");
@@ -1426,22 +1471,26 @@ mod tests {
         }
 
         let mut timing = metrics.request_timing(1, Instant::now());
-        timing.record_prompt(10, 4, true);
+        // `generate` passes every output; only the first counts.
+        timing.record_prompt(10, Some(4), true);
+        timing.record_prompt(10, None, true);
         assert_eq!(prompt_tokens("1"), 10.0);
         assert_eq!(generation_tokens("1"), 0.0);
-        timing.record_token();
+        // A token counts before it is sent.
+        timing.record_generated_token();
         assert_eq!(generation_tokens("1"), 1.0);
         timing.record_token();
-        timing.record_token();
+        send_token(&mut timing);
+        send_token(&mut timing);
         timing.record_normal_completion();
         assert_eq!(prompt_tokens("1"), 10.0);
         assert_eq!(generation_tokens("1"), 3.0);
         assert_eq!(prompt_tokens("0") + generation_tokens("0"), 0.0);
 
         // A decode worker counts the prompt it received from the prefill worker again, as vLLM
-        // does under `source="external_kv_transfer"`.
+        // does under `source="external_kv_transfer"`, though its first output reports no cache hit.
         let mut decode = metrics.request_timing(1, Instant::now());
-        decode.record_prompt(10, 10, false);
+        decode.record_prompt(10, None, false);
         assert_eq!(prompt_tokens("1"), 20.0);
     }
 
@@ -1452,14 +1501,35 @@ mod tests {
         let generation_tokens = || counter_value(&registry, "sglang:generation_tokens_total");
 
         let mut timing = metrics.request_timing(0, Instant::now());
-        timing.record_prompt(10, 4, true);
+        timing.record_prompt(10, Some(4), true);
         for _ in 0..3 {
-            timing.record_token();
+            send_token(&mut timing);
         }
         assert_eq!(prompt_tokens() + generation_tokens(), 0.0);
         timing.record_normal_completion();
+        timing.record_abort();
         assert_eq!(prompt_tokens(), 10.0);
         assert_eq!(generation_tokens(), 3.0);
+
+        // An aborted request counts too, with the token its client never received. Only the
+        // completed request counts toward `num_requests_total` and latency.
+        let mut aborted = metrics.request_timing(0, Instant::now());
+        aborted.record_prompt(10, Some(4), true);
+        send_token(&mut aborted);
+        aborted.record_generated_token();
+        aborted.record_abort();
+        assert_eq!(prompt_tokens(), 20.0);
+        assert_eq!(generation_tokens(), 5.0);
+        assert_eq!(counter_value(&registry, "sglang:num_requests_total"), 1.0);
+        assert_eq!(
+            histogram_count(&registry, "sglang:e2e_request_latency_seconds"),
+            1
+        );
+
+        // A request aborted before its first output never ran a prefill batch.
+        metrics.request_timing(0, Instant::now()).record_abort();
+        assert_eq!(prompt_tokens(), 20.0);
+        assert_eq!(generation_tokens(), 5.0);
     }
 
     #[test]
@@ -1489,14 +1559,17 @@ mod tests {
         );
 
         let mut timing = metrics.request_timing(1, Instant::now());
-        timing.record_prompt(10, 4, true);
+        timing.record_prompt(10, Some(4), true);
         assert_eq!(realtime_tokens("prefill_compute", "1"), 6.0);
         assert_eq!(realtime_tokens("prefill_cache", "1"), 4.0);
         // The prefill batch samples the first token, so only the next two are decode tokens.
-        for _ in 0..3 {
-            timing.record_token();
-        }
-        timing.record_normal_completion();
+        send_token(&mut timing);
+        assert_eq!(realtime_tokens("decode", "1"), 0.0);
+        send_token(&mut timing);
+        assert_eq!(realtime_tokens("decode", "1"), 1.0);
+        // The scheduler's work counts even if the client is gone before the token is sent.
+        timing.record_generated_token();
+        timing.record_abort();
         assert_eq!(realtime_tokens("decode", "1"), 2.0);
         for mode in ["prefill_compute", "prefill_cache", "decode"] {
             assert_eq!(realtime_tokens(mode, "0"), 0.0, "{mode}");
@@ -1507,9 +1580,9 @@ mod tests {
         let realtime_tokens =
             |mode| counter_where(&registry, "sglang:realtime_tokens_total", &[("mode", mode)]);
         let mut decode = metrics.request_timing(0, Instant::now());
-        decode.record_prompt(10, 10, false);
+        decode.record_prompt(10, None, false);
         for _ in 0..3 {
-            decode.record_token();
+            send_token(&mut decode);
         }
         assert_eq!(realtime_tokens("prefill_compute"), 0.0);
         assert_eq!(realtime_tokens("prefill_cache"), 0.0);
