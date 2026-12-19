@@ -848,7 +848,7 @@ fn expanded_video_usage_reaches_the_first_output_chunk() {
         )],
     )]);
     let mut state = ResponseState::new(&request, DisaggregationMode::Aggregated);
-    let mut response = sequence_response(false, false, None);
+    let mut response = sequence_response(false, true, None);
     response.prompt_info = Some(pb::PromptInfo {
         num_prompt_tokens: 40,
         ..Default::default()
@@ -856,7 +856,7 @@ fn expanded_video_usage_reaches_the_first_output_chunk() {
     let first = state.convert(response).unwrap().unwrap();
     assert_eq!(first.completion_usage.unwrap().prompt_tokens, 40);
     let next = state
-        .convert(sequence_response(false, false, None))
+        .convert(sequence_response(false, true, None))
         .unwrap()
         .unwrap();
     assert!(next.completion_usage.is_none());
