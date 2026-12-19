@@ -1712,6 +1712,17 @@ impl Tree {
         let last = walk.last;
         let len = node.len();
         let mut matched: u32 = 1;
+        if len > 2 {
+            let start = (depth as usize).saturating_add(1);
+            let stop = (depth as usize).saturating_add(len as usize);
+            if let (Some(wanted), Some(held)) =
+                (sequence.get(start..stop), node.locals.get(1..(len as usize)))
+            {
+                if wanted == held {
+                    matched = len;
+                }
+            }
+        }
         loop {
             if matched >= len {
                 break;

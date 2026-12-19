@@ -1127,10 +1127,6 @@ impl RattleIndexer {
 
     /// Searches a few shards' trees together, holding each one's reader count throughout.
     fn search_group(shards: &[Shard], matcher: *mut c_void, query: &[u64], early_exit: bool) {
-        if let [shard] = shards {
-            shard.read(|tree| tree.search(matcher, query, early_exit));
-            return;
-        }
         let reading = ReadingAll::enter(shards);
         let mut trees = [std::ptr::null::<c_void>(); SHARDS];
         for (tree, (shard, &side)) in trees.iter_mut().zip(shards.iter().zip(&reading.sides)) {
