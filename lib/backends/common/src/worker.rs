@@ -631,6 +631,7 @@ pub struct Worker {
     engine_cleanup: CancellationToken,
     /// KV-aware-routing publisher handles. Drained in `cleanup_once` while NATS is alive.
     publishers: Option<PublisherHandles>,
+    capability_observations: crate::capabilities::Observations,
     /// Framework-owned lifecycle gauges. Set in `setup_publishing` after
     /// `engine.start()` succeeds; observed in `cleanup_once` and the drain
     /// step. Always present once `start()` returns Ok, independent of
@@ -673,6 +674,7 @@ impl Worker {
             engine_route_shutdown: CancellationToken::new(),
             engine_cleanup: CancellationToken::new(),
             publishers: None,
+            capability_observations: Default::default(),
             lifecycle: None,
             admission_gate: WorkerAdmissionGate::default(),
         }
@@ -994,6 +996,8 @@ impl Worker {
             None
         };
         let kv_sources = self.engine.kv_event_sources().await?;
+        self.capability_observations.kv_event_sources = !kv_sources.is_empty();
+        self.capability_observations.snapshot_ranks = !bindings.dp_ranks.is_empty();
         if kv_sources.is_empty() && bindings.dp_ranks.is_empty() {
             tracing::debug!(
                 "engine returned no KV sources / dp_ranks; skipping KV/snapshot publishers"
@@ -1047,11 +1051,11 @@ impl Worker {
     async fn register_engine_controls(
         &self,
         endpoint: &dynamo_runtime::component::Endpoint,
-    ) -> Result<(), DynamoError> {
+    ) -> Result<bool, DynamoError> {
         let controls = self.engine.supported_controls().await?;
         if controls.is_empty() {
             tracing::debug!("engine returned no management controls");
-            return Ok(());
+            return Ok(false);
         }
 
         let registry = endpoint.drt().engine_routes();
@@ -1072,7 +1076,7 @@ impl Worker {
             registry.register(&format!("control/{control_name}"), callback);
         }
         tracing::info!(control_count, "registered engine management controls");
-        Ok(())
+        Ok(true)
     }
 
     /// Register advertised engine updates on the runtime system server.
@@ -1085,11 +1089,11 @@ impl Worker {
     async fn register_engine_updates(
         &self,
         endpoint: &dynamo_runtime::component::Endpoint,
-    ) -> Result<(), DynamoError> {
+    ) -> Result<bool, DynamoError> {
         let updates = self.engine.supported_updates().await?;
         if updates.is_empty() {
             tracing::debug!("engine returned no management updates");
-            return Ok(());
+            return Ok(false);
         }
 
         let registry = endpoint.drt().engine_routes();
@@ -1113,18 +1117,20 @@ impl Worker {
             registry.register(&format!("update/{update_name}"), callback);
         }
         tracing::info!(update_count, "registered engine management updates");
-        Ok(())
+        Ok(true)
     }
 
-    async fn activate_engine_routes(&self) {
+    async fn activate_engine_routes(&self) -> bool {
         // Every control that passes the lifecycle gate, and the follower,
         // decide on the engine's live readiness: install it before the routes
         // open. The engine is asked once.
         let readiness = self.engine.readiness();
+        let has_readiness = readiness.is_some();
         self.engine_route_mutation.lock().await.readiness = readiness;
         let mut lifecycle = self.engine_route_lifecycle.write().await;
         debug_assert_eq!(*lifecycle, EngineRouteLifecycle::Starting);
         *lifecycle = EngineRouteLifecycle::Running;
+        has_readiness
     }
 
     async fn begin_engine_route_shutdown(&self) {
@@ -1292,8 +1298,8 @@ impl Worker {
             })?;
         tracing::debug!("model registered with discovery");
 
-        self.register_engine_controls(&endpoint).await?;
-        self.register_engine_updates(&endpoint).await?;
+        self.capability_observations.controls = self.register_engine_controls(&endpoint).await?;
+        self.capability_observations.updates = self.register_engine_updates(&endpoint).await?;
         self.register_model_taint_update_route(&endpoint);
 
         let served = resolve_served_name(&self.config, engine_config)
@@ -1417,6 +1423,7 @@ impl Worker {
             .handler(ingress)
             .metrics_labels(metrics_labels)
             .graceful_shutdown(true);
+        self.capability_observations.health_canary = probe.is_some();
         if let Some(payload) = probe {
             builder = builder.health_check_payload(payload);
             // The runtime's `HealthCheckManager` fires the canary by looking
@@ -1473,7 +1480,7 @@ impl Worker {
 
         // Administrative routes are registered above, but remain gated until
         // the exact primary discovery instance is callable.
-        self.activate_engine_routes().await;
+        self.capability_observations.readiness = self.activate_engine_routes().await;
 
         let rl_endpoint = if let Some(rl_config) = rl_config {
             match crate::rl::serve_endpoint(&endpoint, rl_config).await {
@@ -1523,6 +1530,15 @@ impl Worker {
         // publishes readiness through the very signal it suppresses.
         drop(readiness_hold);
         set_worker_health(&endpoint, HealthStatus::Ready);
+        if let Some(report) = crate::capabilities::CapabilityReport::for_worker(
+            &self.engine,
+            engine_config,
+            self.config.enable_kv_routing,
+            self.config.disaggregation_mode,
+            &self.capability_observations,
+        ) {
+            tracing::info!(%served, ?report, "worker capabilities");
+        }
 
         // An engine that reports readiness leaves discovery while it takes no
         // new requests and returns when it does; for an engine that reports
