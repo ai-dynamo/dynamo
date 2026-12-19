@@ -145,6 +145,56 @@ fn non_finite_custom_metric_values_are_dropped() {
     assert_eq!(handle.latest().metric_value(w0, id).unwrap().value, 3.0);
 }
 
+/// A sample that repeats the stored value must not publish, even when urgent: the periodic
+/// flush carries its timestamp. A changed value still publishes at once.
+#[test]
+fn urgent_sample_with_an_unchanged_value_does_not_publish() {
+    let (writer, handle) = DataLayer::channel();
+    let w0 = WorkerWithDpRank::new(1, 0);
+    writer.upsert_worker(w0, cap(8, 256));
+    let id = writer.register_metric("est_wait_ms");
+
+    writer.set_custom_metric(w0, id, 12.0, 100, true);
+    let published = handle.latest();
+    assert_eq!(published.metric_value(w0, id).unwrap().observed_at_ms, 100);
+
+    writer.set_custom_metric(w0, id, 12.0, 200, true);
+    writer.ingest_batch(
+        &WorkerMetricBatch::new(w0, 300)
+            .with_urgent(true)
+            .push_metric("est_wait_ms", 12.0),
+    );
+    assert_eq!(handle.latest().sequence, published.sequence);
+
+    assert!(writer.flush(), "the refreshed timestamp is still pending");
+    let refreshed = handle.latest().metric_value(w0, id).unwrap();
+    assert_eq!((refreshed.value, refreshed.observed_at_ms), (12.0, 300));
+
+    // A value changed without urgency is published by the next urgent sample that repeats it.
+    writer.set_custom_metric(w0, id, 13.0, 400, false);
+    writer.set_custom_metric(w0, id, 13.0, 500, true);
+    assert_eq!(handle.latest().metric_value(w0, id).unwrap().value, 13.0);
+}
+
+/// A batch for a rank the pool does not hold is dropped before its names are registered.
+#[test]
+fn batch_for_an_unknown_rank_registers_no_metric() {
+    let (writer, handle) = DataLayer::channel();
+    let known = WorkerWithDpRank::new(1, 0);
+    writer.upsert_worker(known, cap(8, 256));
+    let before = handle.latest();
+
+    writer.ingest_batch(
+        &WorkerMetricBatch::new(WorkerWithDpRank::new(2, 0), 100)
+            .with_urgent(true)
+            .with_kv_used_blocks(Some(4))
+            .push_metric("from_unknown_rank", 1.0),
+    );
+    assert_eq!(writer.metric_id("from_unknown_rank"), None);
+    assert!(!writer.flush());
+    assert_eq!(handle.latest().sequence, before.sequence);
+}
+
 #[tokio::test]
 async fn watch_stream_notifies_and_closes_cleanly_on_writer_drop() {
     let (writer, mut handle) = DataLayer::channel();

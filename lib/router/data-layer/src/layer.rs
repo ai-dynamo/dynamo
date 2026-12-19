@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::snapshot::{MetricColumn, MetricId, PoolSnapshot, WorkerLoadTotals};
-use crate::sync::{DataLayerDelta, DataLayerReplicaHandle};
+use crate::sync::{DataLayerDelta, DataLayerDeltaRef, DataLayerReplicaHandle};
 
 /// Current wall-clock timestamp in milliseconds since the Unix epoch.
 #[inline]
@@ -37,48 +37,36 @@ impl std::fmt::Display for PoolStateClosed {
 
 impl std::error::Error for PoolStateClosed {}
 
-#[derive(Default)]
-struct MetricRegistry {
-    by_name: FxHashMap<Arc<str>, MetricId>,
-    names: Vec<Arc<str>>,
-}
-
-impl MetricRegistry {
-    fn get(&self, name: &str) -> Option<MetricId> {
-        self.by_name.get(name).copied()
-    }
-
-    fn get_or_register(&mut self, name: &str) -> MetricId {
-        if let Some(&id) = self.by_name.get(name) {
-            return id;
-        }
-        let id = MetricId(
-            u16::try_from(self.names.len()).expect("registered custom metrics must fit in u16"),
-        );
-        let key: Arc<str> = Arc::from(name);
-        self.names.push(Arc::clone(&key));
-        self.by_name.insert(key, id);
-        id
-    }
-
-    fn name(&self, id: MetricId) -> Option<Arc<str>> {
-        self.names.get(id.as_usize()).cloned()
-    }
+/// What a write did to one cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Applied {
+    /// Older than the stored sample, or the same sample again: nothing changed.
+    Rejected,
+    /// Same value with a newer timestamp, and the column holds no unpublished value change.
+    /// The next periodic flush carries the timestamp.
+    Refreshed,
+    /// The column holds a value change that is not published yet.
+    Changed,
 }
 
 struct PendingMetricColumn {
+    name: Arc<str>,
     values: Vec<f64>,
     observed_at_ms: Vec<u64>,
     dirty: bool,
+    /// A value, not only a timestamp, changed since the last publish.
+    values_dirty: bool,
     published: Option<Arc<MetricColumn>>,
 }
 
 impl PendingMetricColumn {
-    fn new(len: usize) -> Self {
+    fn new(name: Arc<str>, len: usize) -> Self {
         Self {
+            name,
             values: vec![0.0; len],
             observed_at_ms: vec![0; len],
             dirty: true,
+            values_dirty: false,
             published: None,
         }
     }
@@ -116,7 +104,9 @@ struct MutableState {
     loads: Option<Vec<WorkerLoadTotals>>,
     kv_used_blocks: Option<Vec<Option<u64>>>,
     kv_used_ts: Vec<u64>,
+    /// Indexed by `MetricId`: a metric's id is its column's position.
     custom_columns: Vec<PendingMetricColumn>,
+    metric_ids: FxHashMap<Arc<str>, MetricId>,
 
     // Cached published Arcs so unchanged columns are zero-copy reused.
     pub_workers: Arc<[WorkerWithDpRank]>,
@@ -142,6 +132,7 @@ impl MutableState {
             kv_used_blocks: None,
             kv_used_ts: Vec::new(),
             custom_columns: Vec::new(),
+            metric_ids: FxHashMap::default(),
             pub_workers: Arc::from([]),
             pub_capacities: Arc::from([]),
             pub_loads: None,
@@ -150,16 +141,72 @@ impl MutableState {
         }
     }
 
-    fn ensure_custom_column(&mut self, id: MetricId) -> &mut PendingMetricColumn {
-        let idx = id.as_usize();
-        if self.custom_columns.len() <= idx {
-            let n = self.workers.len();
-            while self.custom_columns.len() <= idx {
-                self.custom_columns.push(PendingMetricColumn::new(n));
-            }
-            self.custom_list_dirty = true;
+    /// The id of `name`, registering the metric and its column on first use.
+    fn metric_id_or_register(&mut self, name: &str) -> MetricId {
+        if let Some(&id) = self.metric_ids.get(name) {
+            return id;
         }
-        &mut self.custom_columns[idx]
+        let id = MetricId(
+            u16::try_from(self.custom_columns.len())
+                .expect("registered custom metrics must fit in u16"),
+        );
+        let name: Arc<str> = Arc::from(name);
+        self.custom_columns.push(PendingMetricColumn::new(
+            Arc::clone(&name),
+            self.workers.len(),
+        ));
+        self.custom_list_dirty = true;
+        self.metric_ids.insert(name, id);
+        id
+    }
+
+    /// Write one sample to the cell at `row` of metric `id`, last writer by timestamp winning.
+    fn apply_custom_metric(
+        &mut self,
+        row: usize,
+        id: MetricId,
+        value: f64,
+        observed_at_ms: u64,
+    ) -> Applied {
+        let Some(col) = self.custom_columns.get_mut(id.as_usize()) else {
+            return Applied::Rejected;
+        };
+        let stored_at_ms = col.observed_at_ms[row];
+        let same_value = stored_at_ms != 0 && col.values[row].to_bits() == value.to_bits();
+        if observed_at_ms < stored_at_ms || (observed_at_ms == stored_at_ms && same_value) {
+            return Applied::Rejected;
+        }
+        col.values[row] = value;
+        col.observed_at_ms[row] = observed_at_ms;
+        col.dirty = true;
+        col.values_dirty |= !same_value;
+        self.dirty = true;
+        if col.values_dirty {
+            Applied::Changed
+        } else {
+            Applied::Refreshed
+        }
+    }
+
+    /// Write the engine-reported used blocks of the rank at `row`. Returns whether the value
+    /// changed.
+    fn apply_kv_used_blocks(&mut self, row: usize, blocks: u64, observed_at_ms: u64) -> bool {
+        if self.kv_used_ts.len() != self.workers.len() {
+            self.kv_used_ts = vec![0; self.workers.len()];
+        }
+        if observed_at_ms < self.kv_used_ts[row] {
+            return false;
+        }
+        self.kv_used_ts[row] = observed_at_ms;
+        let len = self.workers.len();
+        let col = self.kv_used_blocks.get_or_insert_with(|| vec![None; len]);
+        if col[row] == Some(blocks) {
+            return false;
+        }
+        col[row] = Some(blocks);
+        self.kv_used_dirty = true;
+        self.dirty = true;
+        true
     }
 
     fn set_workers(&mut self, mut entries: Vec<(WorkerWithDpRank, WorkerCapacity)>) {
@@ -217,7 +264,7 @@ impl MutableState {
         self.dirty = true;
     }
 
-    fn build_snapshot(&mut self, registry: &MetricRegistry) -> Option<Arc<PoolSnapshot>> {
+    fn build_snapshot(&mut self) -> Option<Arc<PoolSnapshot>> {
         if !self.dirty {
             return None;
         }
@@ -246,18 +293,15 @@ impl MutableState {
             let mut next_cols = Vec::with_capacity(self.custom_columns.len());
             for (idx, col) in self.custom_columns.iter_mut().enumerate() {
                 if col.dirty || col.published.is_none() {
-                    let id = MetricId(idx as u16);
-                    let name = registry
-                        .name(id)
-                        .unwrap_or_else(|| Arc::from(format!("metric_{idx}")));
                     let built = Arc::new(MetricColumn {
-                        id,
-                        name,
+                        id: MetricId(idx as u16),
+                        name: Arc::clone(&col.name),
                         values: col.values.clone(),
                         observed_at_ms: col.observed_at_ms.clone(),
                     });
                     col.published = Some(Arc::clone(&built));
                     col.dirty = false;
+                    col.values_dirty = false;
                     next_cols.push(built);
                 } else if let Some(existing) = &col.published {
                     next_cols.push(Arc::clone(existing));
@@ -282,7 +326,6 @@ impl MutableState {
 
 struct SharedCore {
     latest: ArcSwap<PoolSnapshot>,
-    registry: RwLock<MetricRegistry>,
     state: Mutex<MutableState>,
     replica: RwLock<Option<StateSyncHandle<DataLayerDelta>>>,
 }
@@ -296,7 +339,6 @@ impl DataLayer {
         let (watch_tx, watch_rx) = watch::channel(Arc::clone(&initial));
         let core = Arc::new(SharedCore {
             latest: ArcSwap::from(initial),
-            registry: RwLock::new(MetricRegistry::default()),
             state: Mutex::new(MutableState::new()),
             replica: RwLock::new(None),
         });
@@ -319,13 +361,11 @@ pub struct DataLayerWriter {
 impl DataLayerWriter {
     /// Register (or look up) a custom metric name and return its dense [`MetricId`].
     pub fn register_metric(&self, name: &str) -> MetricId {
-        let id = self.core.registry.write().get_or_register(name);
-        self.core.state.lock().ensure_custom_column(id);
-        id
+        self.core.state.lock().metric_id_or_register(name)
     }
 
     pub fn metric_id(&self, name: &str) -> Option<MetricId> {
-        self.core.registry.read().get(name)
+        self.core.state.lock().metric_ids.get(name).copied()
     }
 
     /// Create a fresh read-only [`PoolStateHandle`] attached to this writer.
@@ -402,21 +442,29 @@ impl DataLayerWriter {
     /// Record engine-reported `kv_used_blocks` for one worker rank (last-writer-wins by timestamp).
     pub fn set_kv_used_blocks(&self, worker: WorkerWithDpRank, blocks: u64, observed_at_ms: u64) {
         let ts = observed_at_ms.max(1);
-        let applied = self.apply_kv_used_blocks_local(worker, blocks, ts);
-        if applied {
-            self.broadcast_delta(&DataLayerDelta::KvUsedBlocks {
-                worker,
-                blocks,
-                observed_at_ms: ts,
-            });
+        let replica = self.core.replica.read();
+        let mut st = self.core.state.lock();
+        let Ok(row) = st.workers.binary_search(&worker) else {
+            return;
+        };
+        if st.apply_kv_used_blocks(row, blocks, ts) {
+            emit(
+                &replica,
+                &DataLayerDeltaRef::KvUsedBlocks {
+                    worker,
+                    blocks,
+                    observed_at_ms: ts,
+                },
+            );
         }
     }
 
     /// Record a custom engine metric for one worker rank by pre-registered [`MetricId`].
     /// A value that is not finite is dropped, as [`Self::ingest_batch`] drops it.
     ///
-    /// When `urgent` is `true`, publishes a snapshot before returning, so the next
-    /// request-path pick reads the update.
+    /// When `urgent` is `true` and the value changed, publishes a snapshot before returning, so
+    /// the next request-path pick reads the update. A sample that repeats the stored value only
+    /// refreshes its timestamp, which the next periodic flush publishes.
     pub fn set_custom_metric(
         &self,
         worker: WorkerWithDpRank,
@@ -429,21 +477,28 @@ impl DataLayerWriter {
             return;
         }
         let ts = observed_at_ms.max(1);
-        let applied = self.apply_custom_metric_local(worker, id, value, ts);
-        if applied {
-            if urgent {
-                self.flush();
+        let applied = {
+            let replica = self.core.replica.read();
+            let mut st = self.core.state.lock();
+            let Ok(row) = st.workers.binary_search(&worker) else {
+                return;
+            };
+            let applied = st.apply_custom_metric(row, id, value, ts);
+            if applied != Applied::Rejected {
+                emit(
+                    &replica,
+                    &DataLayerDeltaRef::CustomMetric {
+                        worker,
+                        name: &st.custom_columns[id.as_usize()].name,
+                        value,
+                        observed_at_ms: ts,
+                    },
+                );
             }
-            // Bind the name first: the registry guard must not be held while broadcasting.
-            let name = self.core.registry.read().name(id);
-            if let Some(name) = name {
-                self.broadcast_delta(&DataLayerDelta::CustomMetric {
-                    worker,
-                    name: name.to_string(),
-                    value,
-                    observed_at_ms: ts,
-                });
-            }
+            applied
+        };
+        if urgent && applied == Applied::Changed {
+            self.flush();
         }
     }
 
@@ -461,37 +516,56 @@ impl DataLayerWriter {
         id
     }
 
-    /// Apply a normalized [`crate::ingest::WorkerMetricBatch`] from any [`crate::ingest::WorkerMetricSource`],
-    /// flushing once when `urgent`.
+    /// Apply a normalized [`crate::ingest::WorkerMetricBatch`] from any
+    /// [`crate::ingest::WorkerMetricSource`]. A batch for a rank that is not registered is
+    /// dropped whole, before any of its metric names is registered.
+    ///
+    /// An `urgent` batch publishes once, and only when one of its values changed; samples that
+    /// repeat the stored value refresh their timestamps for the next periodic flush.
     pub fn ingest_batch(&self, batch: &crate::ingest::WorkerMetricBatch) {
         let ts = batch.observed_at_ms.max(1);
-        let mut any_applied = false;
-        if let Some(used) = batch.kv_used_blocks
-            && self.apply_kv_used_blocks_local(batch.worker, used, ts)
+        let mut changed = false;
         {
-            any_applied = true;
-            self.broadcast_delta(&DataLayerDelta::KvUsedBlocks {
-                worker: batch.worker,
-                blocks: used,
-                observed_at_ms: ts,
-            });
-        }
-        for (name, value) in &batch.metrics {
-            if !value.is_finite() {
-                continue;
+            let replica = self.core.replica.read();
+            let mut st = self.core.state.lock();
+            let Ok(row) = st.workers.binary_search(&batch.worker) else {
+                return;
+            };
+            if let Some(used) = batch.kv_used_blocks
+                && st.apply_kv_used_blocks(row, used, ts)
+            {
+                changed = true;
+                emit(
+                    &replica,
+                    &DataLayerDeltaRef::KvUsedBlocks {
+                        worker: batch.worker,
+                        blocks: used,
+                        observed_at_ms: ts,
+                    },
+                );
             }
-            let id = self.register_metric(name);
-            if self.apply_custom_metric_local(batch.worker, id, *value, ts) {
-                any_applied = true;
-                self.broadcast_delta(&DataLayerDelta::CustomMetric {
-                    worker: batch.worker,
-                    name: name.clone(),
-                    value: *value,
-                    observed_at_ms: ts,
-                });
+            for (name, value) in &batch.metrics {
+                if !value.is_finite() {
+                    continue;
+                }
+                let id = st.metric_id_or_register(name);
+                let applied = st.apply_custom_metric(row, id, *value, ts);
+                if applied == Applied::Rejected {
+                    continue;
+                }
+                changed |= applied == Applied::Changed;
+                emit(
+                    &replica,
+                    &DataLayerDeltaRef::CustomMetric {
+                        worker: batch.worker,
+                        name,
+                        value: *value,
+                        observed_at_ms: ts,
+                    },
+                );
             }
         }
-        if any_applied && batch.urgent {
+        if changed && batch.urgent {
             self.flush();
         }
     }
@@ -499,9 +573,8 @@ impl DataLayerWriter {
     /// Materialize dirty columns into a fresh `Arc<PoolSnapshot>` and publish to both `ArcSwap` and `watch`.
     /// Returns `true` if a new snapshot was published.
     pub fn flush(&self) -> bool {
-        let registry = self.core.registry.read();
         let mut st = self.core.state.lock();
-        let Some(snapshot) = st.build_snapshot(&registry) else {
+        let Some(snapshot) = st.build_snapshot() else {
             return false;
         };
         // Publish before releasing the state lock: a concurrent flush builds the next sequence
@@ -557,85 +630,49 @@ impl DataLayerWriter {
         Ok(DataLayerReplicaHandle::new(handle))
     }
 
-    fn broadcast_delta(&self, delta: &DataLayerDelta) {
-        if let Some(handle) = self.core.replica.read().as_ref() {
-            let _ = handle.try_emit(delta);
-        }
-    }
-
     fn apply_remote_delta(&self, delta: DataLayerDelta) {
-        let changed = match delta {
-            DataLayerDelta::CustomMetric {
-                worker,
-                name,
-                value,
-                observed_at_ms,
-            } => {
-                if !value.is_finite() {
-                    return;
+        let changed = {
+            let mut st = self.core.state.lock();
+            match delta {
+                DataLayerDelta::CustomMetric {
+                    worker,
+                    name,
+                    value,
+                    observed_at_ms,
+                } => {
+                    if !value.is_finite() {
+                        return;
+                    }
+                    let Ok(row) = st.workers.binary_search(&worker) else {
+                        return;
+                    };
+                    let id = st.metric_id_or_register(&name);
+                    st.apply_custom_metric(row, id, value, observed_at_ms.max(1))
+                        == Applied::Changed
                 }
-                let id = self.register_metric(&name);
-                self.apply_custom_metric_local(worker, id, value, observed_at_ms.max(1))
+                DataLayerDelta::KvUsedBlocks {
+                    worker,
+                    blocks,
+                    observed_at_ms,
+                } => {
+                    let Ok(row) = st.workers.binary_search(&worker) else {
+                        return;
+                    };
+                    st.apply_kv_used_blocks(row, blocks, observed_at_ms.max(1))
+                }
             }
-            DataLayerDelta::KvUsedBlocks {
-                worker,
-                blocks,
-                observed_at_ms,
-            } => self.apply_kv_used_blocks_local(worker, blocks, observed_at_ms.max(1)),
         };
         if changed {
             self.flush();
         }
     }
+}
 
-    fn apply_kv_used_blocks_local(
-        &self,
-        worker: WorkerWithDpRank,
-        blocks: u64,
-        observed_at_ms: u64,
-    ) -> bool {
-        let mut st = self.core.state.lock();
-        let Ok(idx) = st.workers.binary_search(&worker) else {
-            return false;
-        };
-        if st.kv_used_ts.len() != st.workers.len() {
-            st.kv_used_ts = vec![0; st.workers.len()];
-        }
-        if observed_at_ms < st.kv_used_ts[idx] {
-            return false;
-        }
-        st.kv_used_ts[idx] = observed_at_ms;
-        let len = st.workers.len();
-        let col = st.kv_used_blocks.get_or_insert_with(|| vec![None; len]);
-        if col[idx] == Some(blocks) {
-            return false;
-        }
-        col[idx] = Some(blocks);
-        st.kv_used_dirty = true;
-        st.dirty = true;
-        true
-    }
-
-    fn apply_custom_metric_local(
-        &self,
-        worker: WorkerWithDpRank,
-        id: MetricId,
-        value: f64,
-        observed_at_ms: u64,
-    ) -> bool {
-        let mut st = self.core.state.lock();
-        let Ok(idx) = st.workers.binary_search(&worker) else {
-            return false;
-        };
-        let col = st.ensure_custom_column(id);
-        if observed_at_ms < col.observed_at_ms[idx] {
-            return false;
-        }
-        col.values[idx] = value;
-        col.observed_at_ms[idx] = observed_at_ms;
-        col.dirty = true;
-        st.dirty = true;
-        true
+/// Send `delta` to the replica peers when a bus is attached. The delta borrows its name, so a
+/// pool with no bus builds and allocates nothing.
+fn emit(replica: &Option<StateSyncHandle<DataLayerDelta>>, delta: &DataLayerDeltaRef<'_>) {
+    if let Some(handle) = replica {
+        let _ = handle.try_emit_ref(delta);
     }
 }
 
@@ -669,14 +706,12 @@ impl PoolStateHandle {
 
     /// Resolve a custom metric name to its dense [`MetricId`], if already registered.
     pub fn metric_id(&self, name: &str) -> Option<MetricId> {
-        self.core.registry.read().get(name)
+        self.core.state.lock().metric_ids.get(name).copied()
     }
 
     /// Resolve a custom metric name or pre-register it so startup ordering between
     /// policy creation and engine metric ingestion never races.
     pub fn resolve_or_register_metric(&self, name: &str) -> MetricId {
-        let id = self.core.registry.write().get_or_register(name);
-        self.core.state.lock().ensure_custom_column(id);
-        id
+        self.core.state.lock().metric_id_or_register(name)
     }
 }

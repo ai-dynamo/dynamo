@@ -21,6 +21,23 @@ pub enum DataLayerDelta {
     },
 }
 
+/// [`DataLayerDelta`] with a borrowed name, so that emitting one allocates nothing. Peers decode
+/// it as `DataLayerDelta`: keep the variants, the fields and their order the same.
+#[derive(Serialize)]
+pub(crate) enum DataLayerDeltaRef<'a> {
+    CustomMetric {
+        worker: WorkerWithDpRank,
+        name: &'a str,
+        value: f64,
+        observed_at_ms: u64,
+    },
+    KvUsedBlocks {
+        worker: WorkerWithDpRank,
+        blocks: u64,
+        observed_at_ms: u64,
+    },
+}
+
 /// Drop guard owning the attached `StateSyncHandle<DataLayerDelta>`.
 pub struct DataLayerReplicaHandle {
     handle: StateSyncHandle<DataLayerDelta>,
