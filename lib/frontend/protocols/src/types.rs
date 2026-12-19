@@ -70,7 +70,7 @@ pub mod generic {
 
 /// Experimental API types, with no compatibility guarantee: see [`crate::experimental`].
 pub mod experimental {
-    pub mod actions {
-        pub use crate::experimental::actions::{ActionFrame, ActionFrameKind, ActionResponse};
+    pub mod frames {
+        pub use crate::experimental::frames::{Frame, FrameKind, FrameResponse};
     }
 }
