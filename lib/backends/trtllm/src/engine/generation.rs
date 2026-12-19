@@ -254,7 +254,7 @@ impl TrtllmEngine {
             StreamPolicy {
                 defer_stop_until_tokens: needs_cancellation_deferral,
                 drop_before_cancelled_chunk: false,
-                max_message_size: self.transport.max_message_size_bytes.get(),
+                max_message_size: Some(self.transport.max_message_size_bytes.get()),
                 status: |status| client::stream_status_to_dynamo("Generate", status),
             },
         ))

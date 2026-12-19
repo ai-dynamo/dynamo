@@ -7,17 +7,14 @@ use std::{
 };
 
 use dynamo_backend_common::{
-    AsyncEngineContext, DisaggregationMode, DynamoError, EngineConfig, GenerateContext,
-    KvEventSource, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration,
-    MetricsBindings, MetricsCtx, PreprocessedRequest,
+    AsyncEngineContext, DynamoError, EngineConfig, GenerateContext, KvEventSource, LLMEngine,
+    LLMEngineOutput, LlmRegistration, MetricsBindings, MetricsCtx, PreprocessedRequest,
     error::{connection_timeout, engine_shutdown, invalid_argument, stream_incomplete},
     transport::{
         GrpcEndpoint, GrpcTransportConfig, protocol_error,
         v14::{status_to_dynamo, stream_status_to_dynamo},
     },
-    usage,
 };
-use futures::stream::BoxStream;
 pub use openengine::v1 as proto;
 use proto as pb;
 use tokio::{sync::watch, task::JoinHandle, time::timeout};
@@ -29,39 +26,16 @@ pub mod plugin;
 pub mod stream;
 pub mod telemetry;
 use client::Client;
+use stream::{OutputStream, ResponseHandler, StreamPolicy, cancelled, output_stream};
 pub use telemetry::{grpc_kv_source, is_grpc_kv_source};
 
 const PEER: &str = "OpenEngine";
 const CLIENT_REVISION: u32 = 1;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub trait Extensions: Send + Sync + 'static {
-    fn request(
-        &self,
-        _source: &PreprocessedRequest,
-        _wire: &mut pb::GenerateRequest,
-    ) -> Result<(), DynamoError> {
-        Ok(())
-    }
-    fn registration(
-        &self,
-        _server: &pb::ServerInfo,
-        _model: &pb::ModelInfo,
-        _registration: &mut EngineConfig,
-    ) -> Result<(), DynamoError> {
-        Ok(())
-    }
-    fn mode(&self) -> DisaggregationMode {
-        DisaggregationMode::Aggregated
-    }
-}
-
-impl Extensions for () {}
-
 pub struct OpenEngine {
     endpoint: GrpcEndpoint,
     transport: GrpcTransportConfig,
-    extensions: Arc<dyn Extensions>,
     connected: OnceLock<Connected>,
     shutdown: CancellationToken,
     lost: CancellationToken,
@@ -79,20 +53,46 @@ struct Connected {
     tool_call_parser: Option<String>,
 }
 
-impl OpenEngine {
-    pub fn new(endpoint: GrpcEndpoint, transport: GrpcTransportConfig) -> Self {
-        Self::with_extensions(endpoint, transport, Arc::new(()))
+struct ResponseState {
+    request_id: String,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+}
+
+impl ResponseHandler for ResponseState {
+    fn convert(
+        &mut self,
+        response: pb::GenerateResponse,
+    ) -> Result<Option<LLMEngineOutput>, DynamoError> {
+        if response.request_id != self.request_id {
+            return Err(protocol_error(
+                PEER,
+                "Generate response has the wrong request ID",
+            ));
+        }
+        let chunk = convert::response(response)?;
+        if let Some(chunk) = &chunk {
+            self.completion_tokens = self
+                .completion_tokens
+                .saturating_add(chunk.token_ids.len() as u32);
+        }
+        Ok(chunk)
     }
 
-    pub fn with_extensions(
-        endpoint: GrpcEndpoint,
-        transport: GrpcTransportConfig,
-        extensions: Arc<dyn Extensions>,
-    ) -> Self {
+    fn token_counts(&self) -> (u32, u32) {
+        (self.prompt_tokens, self.completion_tokens)
+    }
+
+    fn incomplete(&self) -> DynamoError {
+        stream_incomplete("OpenEngine stream ended without finishing")
+    }
+}
+
+impl OpenEngine {
+    pub fn new(endpoint: GrpcEndpoint, transport: GrpcTransportConfig) -> Self {
         Self {
             endpoint,
             transport,
-            extensions,
             connected: OnceLock::new(),
             shutdown: CancellationToken::new(),
             lost: CancellationToken::new(),
@@ -116,16 +116,7 @@ impl OpenEngine {
                 "server requires a newer OpenEngine client revision",
             ));
         }
-        let expected = match self.extensions.mode() {
-            DisaggregationMode::Aggregated => pb::EngineRole::Aggregated,
-            DisaggregationMode::Prefill => pb::EngineRole::Prefill,
-            DisaggregationMode::Decode => pb::EngineRole::Decode,
-            DisaggregationMode::Encode => {
-                return Err(invalid_argument(
-                    "OpenEngine token plugin does not serve encode workers",
-                ));
-            }
-        };
+        let expected = pb::EngineRole::Aggregated;
         if server.engine_role != expected as i32 {
             return Err(invalid_argument(format!(
                 "OpenEngine role {} does not match {expected:?}",
@@ -156,7 +147,7 @@ impl OpenEngine {
         }
         let registration = convert::capacity_registration(&capacity, true, false);
         let kv_block_size = registration.kv_cache_block_size;
-        let mut config = EngineConfig {
+        let config = EngineConfig {
             model: if model.model_id.is_empty() {
                 model.served_model_name.clone()
             } else {
@@ -172,7 +163,6 @@ impl OpenEngine {
             }),
             ..Default::default()
         };
-        self.extensions.registration(&server, &model, &mut config)?;
         let (kv_ranks, load_ranks, health) = tokio::try_join!(
             telemetry::kv_ranks(&pool, 1, kv_block_size),
             telemetry::load_ranks(&pool, 1),
@@ -256,43 +246,55 @@ impl LLMEngine for OpenEngine {
         &self,
         request: PreprocessedRequest,
         ctx: GenerateContext,
-    ) -> Result<BoxStream<'static, Result<LLMEngineOutput, DynamoError>>, DynamoError> {
+    ) -> Result<OutputStream, DynamoError> {
         let state = self.connected()?;
-        let mut wire = convert::request(&request, ctx.id(), state)?;
-        self.extensions.request(&request, &mut wire)?;
+        let wire = convert::request(&request, ctx.id(), state)?;
+        let response_state = ResponseState {
+            request_id: wire.request_id.clone(),
+            prompt_tokens: request.token_ids.len() as u32,
+            completion_tokens: 0,
+        };
         let pool = state.pool.clone();
         let shutdown = self.shutdown.clone();
-        let prompt_tokens = request.token_ids.len() as u32;
-        Ok(Box::pin(async_stream::try_stream! {
-            let mut count = 0u32;
-            let stop = async { tokio::select! { _ = ctx.stopped() => {}, _ = ctx.killed() => {}, _ = shutdown.cancelled() => {} } };
-            tokio::pin!(stop);
+        Ok(Box::pin(async_stream::stream! {
+            let mut stop = Box::pin(async move {
+                tokio::select! {
+                    _ = ctx.stopped() => {},
+                    _ = ctx.killed() => {},
+                    _ = shutdown.cancelled() => {},
+                }
+            });
             let response = tokio::select! {
                 biased;
                 _ = &mut stop => None,
                 result = pool.generate(tonic_v14::Request::new(wire)) => Some(result),
             };
-            if let Some(response) = response {
-                let mut remote = response.map_err(|status| status_to_dynamo("Generate", status))?;
-                loop {
-                    let next = tokio::select! {
-                        biased;
-                        _ = &mut stop => break,
-                        next = remote.message() => next,
-                    }.map_err(|status| stream_status_to_dynamo("Generate", status))?;
-                    let next = next.ok_or_else(|| stream_incomplete("OpenEngine stream ended without finishing"))?;
-                    if next.request_id != ctx.id() {
-                        Err(protocol_error(PEER, "Generate response has the wrong request ID"))?;
-                    }
-                    if let Some(chunk) = convert::response(next)? {
-                        count = count.saturating_add(chunk.token_ids.len() as u32);
-                        let done = chunk.finish_reason.is_some();
-                        yield chunk;
-                        if done { return; }
-                    }
+            let remote = match response {
+                Some(Ok(remote)) => remote,
+                Some(Err(status)) => {
+                    yield Err(status_to_dynamo("Generate", status));
+                    return;
                 }
+                None => {
+                    yield Ok(cancelled(&response_state));
+                    return;
+                }
+            };
+            let output = output_stream(
+                remote,
+                response_state,
+                stop,
+                std::future::pending(),
+                StreamPolicy {
+                    defer_stop_until_tokens: false,
+                    drop_before_cancelled_chunk: true,
+                    max_message_size: None,
+                    status: |status| stream_status_to_dynamo("Generate", status),
+                },
+            );
+            for await chunk in output {
+                yield chunk;
             }
-            yield LLMEngineOutput::cancelled().with_usage(usage(prompt_tokens, count));
         }))
     }
 

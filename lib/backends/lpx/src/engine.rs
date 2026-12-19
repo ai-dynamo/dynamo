@@ -332,7 +332,7 @@ impl LLMEngine for LpxEngine {
             StreamPolicy {
                 defer_stop_until_tokens: false,
                 drop_before_cancelled_chunk: true,
-                max_message_size: self.transport.max_message_size_bytes.get(),
+                max_message_size: Some(self.transport.max_message_size_bytes.get()),
                 status: stream_status,
             },
         ))

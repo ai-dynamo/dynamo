@@ -28,7 +28,7 @@ pub fn cancelled(state: &impl ResponseHandler) -> LLMEngineOutput {
 pub struct StreamPolicy {
     pub defer_stop_until_tokens: bool,
     pub drop_before_cancelled_chunk: bool,
-    pub max_message_size: usize,
+    pub max_message_size: Option<usize>,
     pub status: fn(Status) -> DynamoError,
 }
 
@@ -57,7 +57,11 @@ pub fn output_stream(
                 },
                 Ok(None) => { yield Err(state.incomplete()); return; }
                 Err(status) => {
-                    yield Err((policy.status)(response_status(status, policy.max_message_size)));
+                    let status = match policy.max_message_size {
+                        Some(limit) => response_status(status, limit),
+                        None => status,
+                    };
+                    yield Err((policy.status)(status));
                     return;
                 }
             };
