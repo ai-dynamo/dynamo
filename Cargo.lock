@@ -3257,6 +3257,7 @@ dependencies = [
  "mime",
  "minijinja",
  "mockito",
+ "moka",
  "oneshot",
  "parking_lot",
  "prometheus",
