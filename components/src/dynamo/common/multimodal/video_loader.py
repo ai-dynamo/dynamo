@@ -531,7 +531,7 @@ class VideoLoader:
                     exc,
                 )
         software_sampler = _nvdec_model_sampler(media_io)
-        if software_sampler in _SHORT_CLIP_SAMPLERS:
+        if software_sampler is not None and software_sampler in _SHORT_CLIP_SAMPLERS:
             media_io.video_loader = _short_clip_video_backend(software_sampler)()
         try:
             return await asyncio.to_thread(media_io.load_bytes, content)
@@ -618,7 +618,7 @@ class VideoLoader:
         """
         loader = media_io.video_loader
         sampler = _nvdec_model_sampler(media_io)
-        if sampler in _SHORT_CLIP_SAMPLERS:
+        if sampler is not None and sampler in _SHORT_CLIP_SAMPLERS:
             loader = _short_clip_video_backend(sampler)()
         load = (
             loader.load_bytes_opencv
