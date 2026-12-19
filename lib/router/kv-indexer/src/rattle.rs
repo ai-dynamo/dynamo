@@ -90,6 +90,15 @@ mod ffi {
             sequence_len: usize,
             early_exit: bool,
         );
+        pub fn rattle_kv_tree(index: *const c_void) -> *const c_void;
+        pub fn rattle_kv_matcher_find_many(
+            trees: *const *const c_void,
+            trees_len: usize,
+            matcher: *mut c_void,
+            sequence: *const u64,
+            sequence_len: usize,
+            early_exit: bool,
+        );
         pub fn rattle_kv_matcher_read(
             matcher: *const c_void,
             worker_ids: *mut u64,
@@ -287,6 +296,8 @@ fn fill_details(scratch: &MatchScratch, count: usize, details: &mut MatchDetails
 /// One Rattle radix tree. `&self` methods only read it, so they may run concurrently.
 pub struct RattleTree {
     index: NonNull<c_void>,
+    /// The index's tree, which stays put until the index is freed.
+    tree: *const c_void,
 }
 
 // SAFETY: The Rattle tree has no thread affinity: it holds plain owned collections and is
@@ -408,6 +419,38 @@ impl Drop for Reading<'_> {
     }
 }
 
+/// Counts a reader on every one of several shards until dropped.
+struct ReadingAll<'a> {
+    shards: &'a [Shard],
+    stripe: usize,
+    sides: [usize; SHARDS],
+}
+
+impl<'a> ReadingAll<'a> {
+    fn enter(shards: &'a [Shard]) -> Self {
+        let stripe = stripe();
+        let mut sides = [0; SHARDS];
+        for (side, shard) in sides.iter_mut().zip(shards) {
+            *side = shard.enter(stripe);
+        }
+        Self {
+            shards,
+            stripe,
+            sides,
+        }
+    }
+}
+
+impl Drop for ReadingAll<'_> {
+    fn drop(&mut self) {
+        for (shard, &side) in self.shards.iter().zip(&self.sides) {
+            shard.readers[side][self.stripe]
+                .0
+                .fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
 const PRIMARY: usize = 0;
 const MIRROR: usize = 1;
 
@@ -438,6 +481,20 @@ impl Shard {
             active: Padded(AtomicUsize::new(PRIMARY)),
             readers: Default::default(),
             log: Mutex::new(Log::default()),
+        }
+    }
+
+    /// Counts a reader on the active side on `stripe`, and returns that side. The caller
+    /// may read it until it lowers `readers[side][stripe]`.
+    fn enter(&self, stripe: usize) -> usize {
+        loop {
+            let side = self.active.0.load(Ordering::SeqCst);
+            let count = &self.readers[side][stripe].0;
+            count.fetch_add(1, Ordering::SeqCst);
+            if self.active.0.load(Ordering::SeqCst) == side {
+                return side;
+            }
+            count.fetch_sub(1, Ordering::Release);
         }
     }
 
@@ -526,9 +583,10 @@ impl RattleTree {
     pub fn new() -> Self {
         // SAFETY: `rattle_kv_new` has no preconditions and returns a fresh box.
         let index = unsafe { ffi::rattle_kv_new() };
-        Self {
-            index: NonNull::new(index).expect("rattle_kv_new returned null"),
-        }
+        let index = NonNull::new(index).expect("rattle_kv_new returned null");
+        // SAFETY: `index` is a live index.
+        let tree = unsafe { ffi::rattle_kv_tree(index.as_ptr()) };
+        Self { index, tree }
     }
 
     fn read(&self) -> *const c_void {
@@ -1058,8 +1116,27 @@ impl RattleIndexer {
 
     /// Adds every tree's scores for `query` to `matcher`'s.
     fn search(&self, matcher: *mut c_void, query: &[u64], early_exit: bool) {
-        for shard in self.live_shards() {
+        let shards = self.live_shards();
+        if let [shard] = shards {
             shard.read(|tree| tree.search(matcher, query, early_exit));
+            return;
+        }
+        let reading = ReadingAll::enter(shards);
+        let mut trees = [std::ptr::null::<c_void>(); SHARDS];
+        for (tree, (shard, &side)) in trees.iter_mut().zip(shards.iter().zip(&reading.sides)) {
+            // SAFETY: This reader is counted on `side`, which no writer changes meanwhile.
+            *tree = unsafe { &*shard.sides[side].get() }.tree;
+        }
+        // SAFETY: Every tree is read-only while `reading` lives; the rest are live too.
+        unsafe {
+            ffi::rattle_kv_matcher_find_many(
+                trees.as_ptr(),
+                shards.len(),
+                matcher,
+                query.as_ptr(),
+                query.len(),
+                early_exit,
+            )
         }
     }
 

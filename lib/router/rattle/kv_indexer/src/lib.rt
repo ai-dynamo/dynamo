@@ -52,11 +52,32 @@ pub struct Matcher {
     scores: Vec<Score>,
     active: Vec<Owner>,
     kept: Vec<Owner>,
+    walks: Vec<Walk>,
+}
+
+/// One tree's walk in [`Tree::find_matches_many`].
+#[derive(Drop)]
+struct Walk {
+    /// The node to visit next, or `NONE` once the walk is over.
+    next: u32,
+    depth: u32,
+    last: u64,
+    first: bool,
+    /// The active ranks, sorted, each with its cutoff at the node before `next`.
+    active: Vec<Owner>,
+    /// Folds in reads of `next` made ahead of its visit.
+    warmth: u64,
+}
+
+impl Walk {
+    fn new() -> Walk {
+        Walk { next: NONE, depth: 0, last: 0, first: true, active: Vec::new(), warmth: 0 }
+    }
 }
 
 impl Matcher {
     pub fn new() -> Matcher {
-        Matcher { scores: Vec::new(), active: Vec::new(), kept: Vec::new() }
+        Matcher { scores: Vec::new(), active: Vec::new(), kept: Vec::new(), walks: Vec::new() }
     }
 
     /// Forgets the scores gathered so far.
@@ -1580,6 +1601,221 @@ impl Tree {
         }
         for owner in active.iter() {
             scores.push(self.score(owner.rank, depth, last));
+        }
+    }
+
+    /// [`Tree::find_matches_into`] over several trees at once, adding every tree's scores to
+    /// `matcher`'s. The walks take turns a node at a time, so each tree's next node is read
+    /// ahead while the others' are visited.
+    pub fn find_matches_many(
+        trees: &[&Tree],
+        sequence: &[u64],
+        early_exit: bool,
+        matcher: &mut Matcher,
+    ) {
+        let first_local = match sequence.first() {
+            Some(local) => *local,
+            None => return,
+        };
+        let mut scores = std::mem::take(&mut matcher.scores);
+        let mut kept = std::mem::take(&mut matcher.kept);
+        let mut walks = std::mem::take(&mut matcher.walks);
+        while walks.len() < trees.len() {
+            walks.push(Walk::new());
+        }
+        let mut live: usize = 0;
+        let mut t: usize = 0;
+        for tree in trees.iter() {
+            if let Some(walk) = walks.get_mut(t) {
+                walk.active.clear();
+                walk.depth = 0;
+                walk.last = 0;
+                walk.first = true;
+                walk.next = match tree.node(ROOT) {
+                    Some(root) => match root.child(first_local) {
+                        Some(child) => child,
+                        None => NONE,
+                    },
+                    None => NONE,
+                };
+                if walk.next != NONE {
+                    walk.warmth = walk.warmth ^ tree.peek_node(walk.next);
+                    live = live.saturating_add(1);
+                }
+            }
+            t = t.saturating_add(1);
+        }
+        while live > 0 {
+            live = 0;
+            let mut t: usize = 0;
+            for tree in trees.iter() {
+                if let Some(walk) = walks.get_mut(t) {
+                    if walk.next != NONE {
+                        tree.walk_step(sequence, early_exit, walk, &mut scores, &mut kept);
+                        if walk.next != NONE {
+                            walk.warmth = walk.warmth ^ tree.peek_node(walk.next);
+                            live = live.saturating_add(1);
+                        }
+                    }
+                }
+                t = t.saturating_add(1);
+            }
+        }
+        matcher.scores = scores;
+        matcher.kept = kept;
+        matcher.walks = walks;
+    }
+
+    /// Reads the parts of node `index` that visiting it reads first.
+    fn peek_node(&self, index: u32) -> u64 {
+        match self.node(index) {
+            Some(node) => {
+                let mut warmth = node.children.len() as u64;
+                if let Some(local) = node.locals.get(1) {
+                    warmth = warmth ^ *local;
+                }
+                if let Some(owner) = node.owners.first() {
+                    warmth = warmth ^ (owner.cutoff as u64);
+                }
+                warmth
+            }
+            None => 0,
+        }
+    }
+
+    /// Scores the ranks still active when `walk` ends, and ends it.
+    fn walk_end(&self, walk: &mut Walk, scores: &mut Vec<Score>) {
+        for owner in walk.active.iter() {
+            scores.push(self.score(owner.rank, walk.depth, walk.last));
+        }
+        walk.active.clear();
+        walk.next = NONE;
+    }
+
+    /// Visits `walk`'s next node, as one turn of `walk_matches`'s loop.
+    fn walk_step(
+        &self,
+        sequence: &[u64],
+        early_exit: bool,
+        walk: &mut Walk,
+        scores: &mut Vec<Score>,
+        kept: &mut Vec<Owner>,
+    ) {
+        let node = match self.node(walk.next) {
+            Some(node) => node,
+            None => {
+                self.walk_end(walk, scores);
+                return;
+            }
+        };
+        let depth = walk.depth;
+        let last = walk.last;
+        let len = node.len();
+        let mut matched: u32 = 1;
+        loop {
+            if matched >= len {
+                break;
+            }
+            let wanted = match sequence.get((depth as usize).saturating_add(matched as usize)) {
+                Some(local) => *local,
+                None => break,
+            };
+            match node.locals.get(matched as usize) {
+                Some(local) => {
+                    if *local != wanted {
+                        break;
+                    }
+                }
+                None => break,
+            }
+            matched = matched.saturating_add(1);
+        }
+        kept.clear();
+        if walk.first {
+            for owner in node.owners.iter() {
+                kept.push(*owner);
+            }
+            walk.first = false;
+        } else {
+            let mut o: usize = 0;
+            for held in walk.active.iter() {
+                loop {
+                    match node.owners.get(o) {
+                        Some(owner) => {
+                            if owner.rank < held.rank {
+                                o = o.saturating_add(1);
+                            } else {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                let mut present = false;
+                if let Some(owner) = node.owners.get(o) {
+                    if owner.rank == held.rank {
+                        kept.push(*owner);
+                        present = true;
+                        o = o.saturating_add(1);
+                    }
+                }
+                if !present {
+                    scores.push(self.score(held.rank, depth, last));
+                }
+            }
+        }
+        if kept.is_empty() {
+            walk.active.clear();
+            walk.next = NONE;
+            return;
+        }
+        let mut stop = matched;
+        let mut exited = false;
+        if early_exit {
+            if kept.len() == 1 {
+                stop = 1;
+                exited = true;
+            } else {
+                let mut top: u32 = 0;
+                let mut second: u32 = 0;
+                for owner in kept.iter() {
+                    if owner.cutoff > top {
+                        second = top;
+                        top = owner.cutoff;
+                    } else if owner.cutoff > second {
+                        second = owner.cutoff;
+                    }
+                }
+                if second < matched && top > second {
+                    stop = second.saturating_add(1);
+                    exited = true;
+                }
+            }
+        }
+        walk.active.clear();
+        for owner in kept.iter() {
+            if owner.cutoff < stop {
+                let c = owner.cutoff;
+                scores.push(self.score(owner.rank, depth.saturating_add(c), node.external(c.saturating_sub(1))));
+            } else {
+                walk.active.push(*owner);
+            }
+        }
+        walk.depth = depth.saturating_add(stop);
+        walk.last = node.external(stop.saturating_sub(1));
+        if exited || stop < len || walk.active.is_empty() {
+            self.walk_end(walk, scores);
+            return;
+        }
+        walk.next = match sequence.get(walk.depth as usize) {
+            Some(local) => match node.child(*local) {
+                Some(child) => child,
+                None => NONE,
+            },
+            None => NONE,
+        };
+        if walk.next == NONE {
+            self.walk_end(walk, scores);
         }
     }
 

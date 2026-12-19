@@ -4171,11 +4171,11 @@ mod session_tests {
 mod rattle_tests {
     use super::test_util::{flush, store_event};
     use super::*;
+    use crate::approximate_lru::ApproximateAcquireMode;
     use crate::prelude::{
         ExternalSequenceBlockHash, KvCacheEvent, KvCacheEventData, KvCacheRemoveData,
         LocalBlockHash, StorageTier, WorkerWithDpRank, compute_seq_hash_for_block,
     };
-    use crate::approximate_lru::ApproximateAcquireMode;
     use dynamo_router_protocol::attempt::AttemptId;
 
     fn remove_event(worker_id: u64, event_id: u64, block_hash: u64) -> RouterEvent {

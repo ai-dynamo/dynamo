@@ -219,6 +219,24 @@ pub extern "C" fn rattle_kv_matcher_find(
     index.tree.find_matches_into(sequence, early_exit, matcher);
 }
 
+/// The tree of `index`, for [`rattle_kv_matcher_find_many`]. It stays where it is until
+/// the index is freed.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_tree(index: &Index) -> &Tree {
+    &index.tree
+}
+
+/// Adds every tree's scores for `sequence` to `matcher`'s, walking the trees together.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_matcher_find_many(
+    trees: &[&Tree],
+    matcher: &mut Matcher,
+    sequence: &[u64],
+    early_exit: bool,
+) {
+    Tree::find_matches_many(trees, sequence, early_exit, matcher);
+}
+
 /// Fills the scores gathered since the last clear, and returns how many there are.
 #[unsafe(no_mangle)]
 pub extern "C" fn rattle_kv_matcher_read(
