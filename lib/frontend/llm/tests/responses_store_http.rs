@@ -7,12 +7,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use dynamo_llm::http::service::responses_store::{MemoryResponseStore, ResponseStore};
+use dynamo_llm::http::service::responses_store::{
+    MemoryResponseStore, ResponseStore, ResponseStoreError, StoredResponse,
+};
+use dynamo_metrics::request::{Endpoint, ErrorType, RequestType, Status};
 use dynamo_protocols::types::{
     ChatCompletionRequestAssistantMessageContent, ChatCompletionRequestMessage,
     ChatCompletionRequestToolMessageContent, ChatCompletionRequestUserMessageContent,
 };
-use dynamo_runtime::config::environment_names::llm::DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS;
+use dynamo_runtime::config::environment_names::llm::{
+    DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, DYN_HTTP_RESPONSES_STORE,
+};
 use serde_json::{Value, json};
 
 #[allow(dead_code)]
@@ -26,10 +31,39 @@ mod scripted_chat_engine;
 
 use http_harness::{HarnessService, MODEL, load_agent_fixture, parse_responses_sse};
 
-const ENV: [(&str, Option<&str>); 1] = [(DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, Some("0"))];
+/// Storage is unset here, so that only the store a test passes in is used,
+/// whatever the environment of the test run selects.
+const ENV: [(&str, Option<&str>); 2] = [
+    (DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, Some("0")),
+    (DYN_HTTP_RESPONSES_STORE, None),
+];
 
 fn memory_store() -> Arc<dyn ResponseStore> {
     Arc::new(MemoryResponseStore::new(Duration::from_secs(60), 16 * 1024 * 1024).unwrap())
+}
+
+/// A store that holds every `put` until the test opens the gate.
+struct GatedStore {
+    inner: Arc<dyn ResponseStore>,
+    put_started: tokio::sync::Notify,
+    gate: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl ResponseStore for GatedStore {
+    async fn put(&self, key: &str, record: StoredResponse) -> Result<(), ResponseStoreError> {
+        self.put_started.notify_one();
+        let _open = self.gate.acquire().await.expect("gate closed");
+        self.inner.put(key, record).await
+    }
+
+    async fn get(&self, key: &str) -> Result<Option<StoredResponse>, ResponseStoreError> {
+        self.inner.get(key).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<bool, ResponseStoreError> {
+        self.inner.delete(key).await
+    }
 }
 
 async fn text_scripts(count: usize) -> Vec<scripted_chat_engine::Script> {
@@ -82,6 +116,20 @@ fn user_text(message: &ChatCompletionRequestMessage) -> &str {
         },
         other => panic!("expected a user message, got {other:#?}"),
     }
+}
+
+/// Names of the tools a chat request declares, in order.
+fn declared_tools(request: &impl serde::Serialize) -> Vec<String> {
+    let request = serde_json::to_value(request).unwrap();
+    request["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .map(|tool| tool["function"]["name"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn tool(name: &str) -> Value {
@@ -187,6 +235,17 @@ async fn stored_responses_continue_across_turns() {
                 "{error}"
             );
         }
+        assert_eq!(
+            svc.metrics.get_request_counter(
+                MODEL,
+                &Endpoint::Responses,
+                &RequestType::Unary,
+                &Status::Error,
+                &ErrorType::NotFound,
+            ),
+            2,
+            "a continuation of a missing response is a counted request"
+        );
         assert_eq!(svc.engine.remaining_scripts().await, 0);
         svc.shutdown().await;
     })
@@ -223,15 +282,47 @@ async fn a_conversation_forks_from_any_stored_response() {
 #[tokio::test]
 async fn a_streamed_response_is_stored_before_its_terminal_event() {
     temp_env::async_with_vars(ENV, async {
-        let svc = HarnessService::start_with_store(text_scripts(2).await, memory_store()).await;
+        let store = Arc::new(GatedStore {
+            inner: memory_store(),
+            put_started: tokio::sync::Notify::new(),
+            gate: tokio::sync::Semaphore::new(0),
+        });
+        let svc = HarnessService::start_with_store(text_scripts(2).await, store.clone()).await;
 
-        let response = post_responses(
+        let mut response = post_responses(
             &svc,
             &json!({"model": MODEL, "input": "ping", "stream": true}),
         )
         .await;
         assert_eq!(response.status(), reqwest::StatusCode::OK);
-        let events = parse_responses_sse(&response.text().await.unwrap())
+
+        // While the store write is held, the stream delivers what it has and
+        // then goes quiet without its terminal event.
+        store.put_started.notified().await;
+        let mut body = Vec::new();
+        while let Ok(chunk) =
+            tokio::time::timeout(Duration::from_millis(500), response.chunk()).await
+        {
+            let chunk = chunk
+                .unwrap()
+                .expect("the stream ended before the response was stored");
+            body.extend_from_slice(&chunk);
+        }
+        let before_the_write = String::from_utf8_lossy(&body).into_owned();
+        assert!(
+            before_the_write.contains("response.output_text.delta"),
+            "{before_the_write}"
+        );
+        assert!(
+            !before_the_write.contains("response.completed"),
+            "{before_the_write}"
+        );
+
+        store.gate.add_permits(1);
+        while let Some(chunk) = response.chunk().await.unwrap() {
+            body.extend_from_slice(&chunk);
+        }
+        let events = parse_responses_sse(std::str::from_utf8(&body).unwrap())
             .await
             .unwrap();
         let created = events
@@ -349,6 +440,72 @@ async fn tool_calls_and_their_results_continue_across_turns() {
             }
             other => panic!("unexpected continued messages: {other:#?}"),
         }
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tools_declared_in_an_input_item_stay_declared() {
+    temp_env::async_with_vars(ENV, async {
+        let svc = HarnessService::start_with_store(
+            [
+                load_agent_fixture("fragmented-tool.sse").await.unwrap(),
+                load_agent_fixture("text.sse").await.unwrap(),
+            ],
+            memory_store(),
+        )
+        .await;
+
+        let first = respond(
+            &svc,
+            json!({
+                "model": MODEL,
+                "max_output_tokens": 128,
+                "tools": [tool("read_file")],
+                "input": [
+                    {"type": "additional_tools", "tools": [tool("list_directory")]},
+                    {"role": "user", "content": "List /tmp"},
+                ],
+            }),
+        )
+        .await;
+        let call_id = first["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .expect("first response did not contain a function call")["call_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // The continuation sends no tools. `read_file` was a field of the
+        // first request and is gone. `list_directory` was declared by an item
+        // of the conversation, so it is replayed with the conversation, as it
+        // is when a stateless client resends its history.
+        respond(
+            &svc,
+            json!({
+                "model": MODEL,
+                "previous_response_id": id_of(&first),
+                "input": [{
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": "[\"a.txt\"]",
+                }],
+            }),
+        )
+        .await;
+
+        let requests = svc.engine.take_requests().await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            declared_tools(&requests[0].inner),
+            ["read_file", "list_directory"]
+        );
+        assert_eq!(declared_tools(&requests[1].inner), ["list_directory"]);
+        assert_eq!(requests[1].inner.messages.len(), 3);
         svc.shutdown().await;
     })
     .await;

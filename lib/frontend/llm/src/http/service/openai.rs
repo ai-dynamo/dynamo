@@ -5755,14 +5755,18 @@ async fn handler_responses(
     // whole generation. Release the raw body now so inline media is not pinned for that long.
     drop(body);
 
-    // With server-side storage, a continuation becomes the equivalent stateless
-    // request here, and a response is stored unless the request says `store: false`.
     let mut conversation_root = None;
+    let mut continuation_error = None;
     let mut stored_turn = None;
     if let Some(store) = state.responses_store() {
-        conversation_root = expand_previous_response(store.as_ref(), &mut body_value).await?;
-        let store_requested =
-            body_value.get("store").and_then(serde_json::Value::as_bool) != Some(false);
+        // A failed lookup is returned from `responses`, which counts the
+        // request in the request metrics first.
+        match expand_previous_response(store.as_ref(), &mut body_value).await {
+            Ok(root_id) => conversation_root = root_id,
+            Err(error) => continuation_error = Some(error),
+        }
+        let store_requested = continuation_error.is_none()
+            && body_value.get("store").and_then(serde_json::Value::as_bool) != Some(false);
         if store_requested && let Some(input_items) = request_input_items(&body_value) {
             let response_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
             stored_turn = Some(StoredTurn {
@@ -5863,6 +5867,7 @@ async fn handler_responses(
             stream_handle,
             tool_indices,
             stored_turn,
+            continuation_error,
         )
         .in_current_span(),
     )
@@ -5891,6 +5896,7 @@ async fn responses(
     stream_handle: ConnectionHandle,
     tool_indices: Option<ResponseToolIndices>,
     mut stored_turn: Option<StoredTurn>,
+    continuation_error: Option<ErrorResponse>,
 ) -> Result<Response, ErrorResponse> {
     // return a 503 if the service is not ready
     check_ready(&state)?;
@@ -5933,6 +5939,11 @@ async fn responses(
         streaming,
         request.id(),
     );
+
+    if let Some(err_response) = continuation_error {
+        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        return Err(err_response);
+    }
 
     // Handle unsupported fields - if Some(resp) is returned by validate_unsupported_fields,
     // then a field was used that is unsupported. We will log an error message
