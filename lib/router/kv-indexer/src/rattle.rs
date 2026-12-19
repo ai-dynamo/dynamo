@@ -487,6 +487,11 @@ impl RattleTree {
                         len,
                     )
                 };
+                // A duplicate store changed nothing, so the mirror has nothing to replay.
+                if status == DUPLICATE_STORE {
+                    log.words.truncate(words);
+                    return Ok(true);
+                }
                 let mut start = [0u32; 2];
                 // SAFETY: `start` is live for the call.
                 let started =
