@@ -462,7 +462,7 @@ struct SharedCore {
     next_attachment: AtomicU64,
 }
 
-/// Create one worker pool's DataLayer: the host-side [`DataLayerWriter`] and a read-only
+/// Create one worker pool's DataLayer: the host-side [`DataLayerWriter`] and a
 /// [`PoolStateHandle`] on the same state.
 pub fn channel() -> (DataLayerWriter, PoolStateHandle) {
     let initial = Arc::new(PoolSnapshot::empty(now_epoch_ms()));
@@ -499,7 +499,7 @@ impl DataLayerWriter {
         self.core.state.lock().metric_ids.get(name).copied()
     }
 
-    /// Create a fresh read-only [`PoolStateHandle`] attached to this writer.
+    /// Create a fresh [`PoolStateHandle`] attached to this writer.
     pub fn subscribe(&self) -> PoolStateHandle {
         PoolStateHandle {
             core: Arc::clone(&self.core),
