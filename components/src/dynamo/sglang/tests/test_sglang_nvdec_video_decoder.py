@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import sys
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -108,9 +109,24 @@ def test_frames_are_pinned_on_cuda(decoder) -> None:
     assert out.is_pinned(), "video frames must be returned in pinned host memory"
 
 
-def test_get_frames_as_tensor_returns_exactly_the_requested_frames(decoder) -> None:
+def test_get_frames_as_tensor_returns_exactly_the_requested_frames(
+    decoder, monkeypatch
+) -> None:
     """Frame selection belongs to SGLang: return its indices, not a resample."""
-    indices = [1, 17, 33, 49]
+    indices = [17, 1, 17, 49]
+    frames = []
+
+    def convert(frame):
+        assert all(ref() is None for ref in frames)
+        frames.append(weakref.ref(frame))
+        return frame
+
+    def pin(tensor):
+        assert all(ref() is None for ref in frames)
+        return tensor
+
+    monkeypatch.setattr(mod, "_frame_to_rgb_hwc", convert)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", pin)
     out = decoder.get_frames_as_tensor(indices)
     assert out.shape[0] == len(indices)
     assert decoder._decoder.requested == indices
