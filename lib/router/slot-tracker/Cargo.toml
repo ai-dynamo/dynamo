@@ -16,8 +16,11 @@ readme = "README.md"
 [features]
 default = []
 testing = ["dynamo-router-protocol/testing"]
+# Judges fullness with the Rattle slot limits (lib/router/rattle).
+rattle = ["dep:dynamo-rattle-sys"]
 
 [dependencies]
+dynamo-rattle-sys = { workspace = true, optional = true }
 dynamo-router-protocol = { workspace = true }
 anyhow = { workspace = true }
 crossbeam-utils = "0.8"

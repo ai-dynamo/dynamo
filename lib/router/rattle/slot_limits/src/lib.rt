@@ -1,0 +1,178 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! When a worker rank is full, `dynamo_slot_tracker::BusyThresholds::has_room`, and how much
+//! prefill it still has, `PrefillLoadSnapshot::active_tokens_at`, in Rattle.
+
+#![targets("x86_64-linux")]
+
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+
+/// Per-rank load limits. A rank is full once its booked load passes any limit that is set.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub has_prefill_tokens: bool,
+    /// Booked prefill tokens above which a rank is full.
+    pub prefill_tokens: u64,
+    pub has_prefill_fraction: bool,
+    /// Fraction of the rank's prefill budget above which it is full.
+    pub prefill_fraction: f64,
+    pub has_decode_fraction: bool,
+    /// Fraction of the rank's KV blocks above which its active requests' blocks make it full.
+    pub decode_fraction: f64,
+}
+
+/// A rank's booked load and what it can hold.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Load {
+    pub active_prefill_tokens: u64,
+    pub active_decode_blocks: u64,
+    /// The rank's `max_num_batched_tokens`, or the default when it reports none.
+    pub prefill_budget: u64,
+    /// The rank's KV blocks, or 0 when it reports none; then the decode limit doesn't apply.
+    pub total_kv_blocks: u64,
+}
+
+#[total]
+fn passes(used: u64, fraction: f64, total: u64) -> bool {
+    FloatCast::<MaybeNan<f64>>::cast(used) > MaybeNan::new(fraction) * FloatCast::<MaybeNan<f64>>::cast(total)
+}
+
+/// Whether the load is under every limit that is set.
+#[total]
+pub fn has_room(limits: &Limits, load: &Load) -> bool
+    ensures unlimited {
+        limits.now.has_prefill_tokens ≡ false → limits.now.has_prefill_fraction ≡ false
+            → limits.now.has_decode_fraction ≡ false → result ≡ true
+    }
+    ensures absolute {
+        limits.now.has_prefill_tokens ≡ true → limits.now.prefill_tokens < load.now.active_prefill_tokens
+            → result ≡ false
+    }
+{
+    let absolute_full = limits.has_prefill_tokens && load.active_prefill_tokens > limits.prefill_tokens;
+    let fractional_full = limits.has_prefill_fraction
+        && passes(load.active_prefill_tokens, limits.prefill_fraction, load.prefill_budget);
+    let decode_full = limits.has_decode_fraction
+        && load.total_kv_blocks != 0
+        && passes(load.active_decode_blocks, limits.decode_fraction, load.total_kv_blocks);
+    !(absolute_full || fractional_full || decode_full)
+}
+
+/// A rank's booked prefill tokens and the decay of its oldest active prefill, the anchor:
+/// `PrefillLoadSnapshot::active_tokens_at` in `dynamo_slot_tracker`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Prefill {
+    /// Booked prefill tokens of every active request on the rank.
+    pub full_tokens: u64,
+    /// Whether the rank has an active prefill.
+    pub has_anchor: bool,
+    /// The anchor's prefill tokens.
+    pub anchor_tokens: u64,
+    /// Whether the anchor has an expected prefill duration.
+    pub has_duration: bool,
+    pub duration_secs: u64,
+    pub duration_subsec_nanos: u32,
+    /// Time since the anchor's decay started.
+    pub elapsed_secs: u64,
+    pub elapsed_subsec_nanos: u32,
+    /// Whether every active prefill has an expected duration, so the anchor's progress counts
+    /// against the whole backlog.
+    pub all_modeled: bool,
+}
+
+const NANOS_PER_SEC: u32 = 1_000_000_000;
+
+/// `Duration::as_nanos`.
+#[total]
+fn nanos(secs: u64, subsec_nanos: u32) -> u128 {
+    (secs as u128) * (NANOS_PER_SEC as u128) + (subsec_nanos as u128)
+}
+
+/// `Duration::as_secs_f64`.
+#[total]
+fn seconds(secs: u64, subsec_nanos: u32) -> MaybeNan<f64> {
+    FloatCast::<MaybeNan<f64>>::cast(secs) + MaybeNan::new(subsec_nanos as f64) / MaybeNan::new(NANOS_PER_SEC as f64)
+}
+
+#[total]
+fn below(total: u64, part: u64) -> u64 {
+    if total > part { total - part } else { 0 }
+}
+
+/// Tokens of a `tokens` prefill that `elapsed` of its `duration` has finished, rounded down.
+#[total]
+fn completed_tokens(tokens: u64, duration: u128, elapsed: u128) -> u64 {
+    if duration == 0 {
+        return tokens;
+    }
+    let tokens = tokens as u128;
+    let product = if tokens != 0 && elapsed > u128::MAX / tokens { u128::MAX } else { tokens * elapsed };
+    let done = product / duration;
+    if done > (u64::MAX as u128) { u64::MAX } else { done as u64 }
+}
+
+/// `x.ceil() as u64` in Rust: NaN and negatives give 0, and values past `u64::MAX` give it.
+#[total]
+fn whole_tokens(x: MaybeNan<f64>) -> u64 {
+    let up = x.ceil();
+    if !(up > MaybeNan::new(0.0)) {
+        return 0;
+    }
+    if up >= MaybeNan::new(18446744073709551616.0) {
+        return u64::MAX;
+    }
+    FloatCast::<u64>::cast(f64::from_bits(up.to_bits()))
+}
+
+/// The anchor's tokens left once only its own share of `elapsed` is taken off.
+#[total]
+fn remaining_anchor_tokens(prefill: &Prefill) -> u64 {
+    if !prefill.has_duration {
+        return prefill.anchor_tokens;
+    }
+    if nanos(prefill.duration_secs, prefill.duration_subsec_nanos) == 0 {
+        return 0;
+    }
+    let left = MaybeNan::new(1.0)
+        - seconds(prefill.elapsed_secs, prefill.elapsed_subsec_nanos)
+            / seconds(prefill.duration_secs, prefill.duration_subsec_nanos);
+    let fraction = if left < MaybeNan::new(0.0) {
+        MaybeNan::new(0.0)
+    } else if left > MaybeNan::new(1.0) {
+        MaybeNan::new(1.0)
+    } else {
+        left
+    };
+    whole_tokens(FloatCast::<MaybeNan<f64>>::cast(prefill.anchor_tokens) * fraction)
+}
+
+/// The rank's prefill tokens still to compute. When every prefill is modeled, the anchor's
+/// progress comes off the whole backlog; otherwise it comes off the anchor alone.
+#[total]
+pub fn active_prefill_tokens(prefill: &Prefill) -> u64
+    ensures idle { prefill.now.has_anchor ≡ false → result ≡ 0 }
+{
+    if !prefill.has_anchor {
+        return 0;
+    }
+    if prefill.all_modeled {
+        let done = if prefill.has_duration {
+            completed_tokens(
+                prefill.anchor_tokens,
+                nanos(prefill.duration_secs, prefill.duration_subsec_nanos),
+                nanos(prefill.elapsed_secs, prefill.elapsed_subsec_nanos),
+            )
+        } else {
+            0
+        };
+        return below(prefill.full_tokens, done);
+    }
+    let rest = below(prefill.full_tokens, prefill.anchor_tokens);
+    let remaining = remaining_anchor_tokens(prefill);
+    if remaining > u64::MAX - rest { u64::MAX } else { rest + remaining }
+}

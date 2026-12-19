@@ -2871,9 +2871,9 @@ mod tests {
 
     fn is_hybrid(indexer: &Indexer, worker: WorkerWithDpRank) -> bool {
         match indexer {
-            Indexer::Single { lower_tier, .. } | Indexer::Concurrent { lower_tier, .. } => {
-                lower_tier.group_residency().is_hybrid(worker)
-            }
+            Indexer::Single { lower_tier, .. }
+            | Indexer::Concurrent { lower_tier, .. }
+            | Indexer::Rattle { lower_tier, .. } => lower_tier.group_residency().is_hybrid(worker),
             _ => false,
         }
     }
@@ -3352,6 +3352,10 @@ mod tests {
         .await
         .unwrap();
         assert!(router.ingress.is_none());
+        if dynamo_kv_indexer::host::rattle_primary_selected() {
+            assert!(matches!(router.indexer, Indexer::Rattle { .. }));
+            return;
+        }
         // One thread is the single-threaded index, which the selection
         // service's default of four would not build.
         assert_eq!(

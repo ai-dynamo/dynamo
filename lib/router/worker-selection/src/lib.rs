@@ -16,6 +16,9 @@
 //! [`WorkerCopyInput`] column from it. The kernel's `WorkerSelector`, its request-to-row
 //! materialization, and the config- and projection-derived columns stay in `lib/router/kv-router`.
 
+#[cfg(feature = "rattle")]
+extern crate dynamo_rattle_sys;
+
 mod conditional_disagg;
 mod error;
 pub mod experimental;

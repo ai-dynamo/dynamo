@@ -1,0 +1,152 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The default picker's softmax draw: `softmax_sample_index` in `dynamo_worker_selection`, in
+//! Rattle.
+
+#![targets("x86_64-linux")]
+
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+
+fn wide(value: f64) -> MaybeNan<f64> {
+    MaybeNan::new(value)
+}
+
+fn plain(value: MaybeNan<f64>) -> f64 {
+    f64::from_bits(value.to_bits())
+}
+
+const EXPONENT: u64 = 0x7ff0_0000_0000_0000;
+
+fn is_finite(value: f64) -> bool {
+    value.to_bits() & EXPONENT != EXPONENT
+}
+
+fn is_normal(value: f64) -> bool {
+    let exponent = value.to_bits() & EXPONENT;
+    exponent != 0 && exponent != EXPONENT
+}
+
+/// The first row of lowest cost, skipping NaNs; row 0 when every cost is NaN.
+fn argmin(costs: &[f64]) -> usize {
+    let mut best = 0;
+    let mut best_cost = wide(0.0);
+    let mut found = false;
+    for (row, cost) in costs.iter().enumerate() {
+        let cost = wide(*cost);
+        if cost.is_nan() {
+            continue;
+        }
+        if !found || cost < best_cost {
+            best_cost = cost;
+            best = row;
+            found = true;
+        }
+    }
+    best
+}
+
+/// `(draw * rows as f64) as usize`, capped at the last row, as Rust computes it.
+fn uniform_row(draw: f64, rows: usize) -> usize {
+    let last = rows.saturating_sub(1);
+    let size = FloatCast::<MaybeNan<f64>>::cast(rows as u64);
+    let scaled = wide(draw) * size;
+    if !(scaled > wide(0.0)) {
+        return 0;
+    }
+    if !(scaled < size) {
+        return last;
+    }
+    let row: usize = FloatCast::<usize>::cast(plain(scaled));
+    if row > last { last } else { row }
+}
+
+/// A drawn row, and whether the draw wrote softmax weights.
+#[derive(Clone, Copy)]
+pub struct Draw {
+    pub row: usize,
+    pub weighed: bool,
+}
+
+fn unweighed(row: usize) -> Draw {
+    Draw { row, weighed: false }
+}
+
+fn weighed(row: usize) -> Draw {
+    Draw { row, weighed: true }
+}
+
+/// One row of `costs` drawn by range-normalized softmax at `temperature`, with `draw` in [0, 1).
+/// A weighed draw leaves the softmax weights in `weights`; any other leaves it alone. Non-finite
+/// costs, and weights that don't sum to a finite positive number, fall back to the first
+/// lowest-cost row.
+pub fn sample_index(costs: &[f64], temperature: f64, draw: f64, weights: &mut [f64]) -> Draw {
+    let rows = costs.len();
+    if rows == 0 {
+        return unweighed(0);
+    }
+    if weights.len() < rows {
+        return unweighed(argmin(costs));
+    }
+    let mut lowest = wide(f64::INFINITY);
+    let mut highest = wide(f64::NEG_INFINITY);
+    let mut all_finite = true;
+    for cost in costs.iter() {
+        lowest = lowest.min(wide(*cost));
+        highest = highest.max(wide(*cost));
+        all_finite = all_finite && is_finite(*cost);
+    }
+    if !all_finite {
+        return unweighed(argmin(costs));
+    }
+    if !(lowest < highest) {
+        return unweighed(uniform_row(draw, rows));
+    }
+
+    let span = highest - lowest;
+    let scale = wide(-1.0) / (span * wide(temperature));
+    if is_normal(plain(scale)) {
+        for row in 0..rows {
+            weights[row] = plain((wide(costs[row]) - lowest) * scale).exp();
+        }
+    } else if is_finite(plain(span)) {
+        let inverse_temperature = wide(-1.0) / wide(temperature);
+        for row in 0..rows {
+            weights[row] = plain((wide(costs[row]) - lowest) / span * inverse_temperature).exp();
+        }
+    } else {
+        let magnitude = lowest.abs().max(highest.abs());
+        let lowest_normalized = lowest / magnitude;
+        let scale = wide(-1.0) / ((highest / magnitude - lowest_normalized) * wide(temperature));
+        for row in 0..rows {
+            weights[row] = plain((wide(costs[row]) / magnitude - lowest_normalized) * scale).exp();
+        }
+    }
+
+    let mut sum = wide(0.0);
+    for row in 0..rows {
+        sum = sum + wide(weights[row]);
+    }
+    if !(is_finite(plain(sum)) && sum > wide(0.0)) {
+        return weighed(argmin(costs));
+    }
+    let target = wide(draw) * sum;
+    let mut cumulative = wide(0.0);
+    for row in 0..rows {
+        cumulative = cumulative + wide(weights[row]);
+        if target < cumulative {
+            return weighed(row);
+        }
+    }
+    let mut row = rows;
+    while row > 0 {
+        row -= 1;
+        if let Some(weight) = weights.get(row) {
+            if wide(*weight) > wide(0.0) {
+                return weighed(row);
+            }
+        }
+    }
+    weighed(rows - 1)
+}

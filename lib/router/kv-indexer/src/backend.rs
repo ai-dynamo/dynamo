@@ -20,8 +20,8 @@ use crate::pruning::PruneConfig;
 use crate::{
     ApproximateLruIncarnation, ApproximateLruStats, ApproximateRetentionConfig, KvIndexer,
     KvIndexerInterface, KvIndexerMetrics, KvRouterError, LowerTierIndexers, LowerTierQueryOptions,
-    MatchDetails, ResidentBlockCountsHandle, RoutingDecisionHashes, SyncIndexer,
-    TieredMatchDetails, TieredMatchProvider, record_unsupported_residency_event,
+    MatchDetails, ResidentBlockCountsHandle, RoutingDecisionHashes, SessionPrefixIndexer,
+    SyncIndexer, TieredMatchDetails, TieredMatchProvider, record_unsupported_residency_event,
 };
 
 use super::lookup::{HashInput, merge_side_or_warn};
@@ -324,6 +324,15 @@ pub enum Indexer {
         primary_records_routing_decisions: bool,
         session_updates: Option<SessionUpdateSender>,
     },
+    /// Like `Concurrent`, with the Rattle KV indexer (`lib/router/rattle`) as
+    /// its primary. Only a build with the `rattle` feature can make one.
+    Rattle {
+        primary: Arc<ThreadPoolIndexer<crate::rattle::RattleIndexer>>,
+        lower_tier: LowerTierIndexers,
+        approx: Option<SideIndexer>,
+        primary_records_routing_decisions: bool,
+        session_updates: Option<SessionUpdateSender>,
+    },
     /// Primary served by another process. Lower tiers are that process's
     /// concern and arrive in its tiered response; only the side indexer is
     /// local.
@@ -452,6 +461,11 @@ impl Indexer {
                 lower_tier,
                 ..
             } => Some((&primary.backend().native_block_ids, lower_tier)),
+            Self::Rattle {
+                primary,
+                lower_tier,
+                ..
+            } => Some((&primary.backend().native_block_ids, lower_tier)),
             Self::Remote { .. } | Self::None => None,
         }
     }
@@ -460,6 +474,7 @@ impl Indexer {
         match self {
             Self::Single { approx, .. }
             | Self::Concurrent { approx, .. }
+            | Self::Rattle { approx, .. }
             | Self::Remote { approx, .. } => approx.as_ref(),
             Self::None => None,
         }
@@ -468,9 +483,9 @@ impl Indexer {
     /// Whether the checkpoint table lists an owner as hybrid.
     fn lists_hybrid_owners(&self) -> bool {
         match self {
-            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
-                lower_tier.group_residency().is_active()
-            }
+            Self::Single { lower_tier, .. }
+            | Self::Concurrent { lower_tier, .. }
+            | Self::Rattle { lower_tier, .. } => lower_tier.group_residency().is_active(),
             Self::Remote {
                 recurrent_layouts, ..
             } => recurrent_layouts.is_active(),
@@ -493,6 +508,10 @@ impl Indexer {
                 approx: None,
                 primary_records_routing_decisions: false,
                 ..
+            } | Self::Rattle {
+                approx: None,
+                primary_records_routing_decisions: false,
+                ..
             }
         )
     }
@@ -500,16 +519,18 @@ impl Indexer {
     /// Publish a control-plane residency projection for subsequent lookups.
     pub fn set_residency_projection(&self, projection: ResidencyProjection) {
         match self {
-            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
-                lower_tier.set_residency_projection(projection)
-            }
+            Self::Single { lower_tier, .. }
+            | Self::Concurrent { lower_tier, .. }
+            | Self::Rattle { lower_tier, .. } => lower_tier.set_residency_projection(projection),
             Self::Remote { .. } | Self::None => {}
         }
     }
 
     pub fn set_residency_routing_snapshot(&self, snapshot: ResidencyRoutingSnapshot) {
         match self {
-            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+            Self::Single { lower_tier, .. }
+            | Self::Concurrent { lower_tier, .. }
+            | Self::Rattle { lower_tier, .. } => {
                 lower_tier.set_residency_routing_snapshot(snapshot)
             }
             Self::Remote { .. } | Self::None => {}
@@ -536,6 +557,7 @@ impl Indexer {
         match self {
             Indexer::Single { primary, .. } => primary.apply_event(event).await,
             Indexer::Concurrent { primary, .. } => primary.apply_event(event).await,
+            Indexer::Rattle { primary, .. } => primary.apply_event(event).await,
             Indexer::Remote { .. } | Indexer::None => {
                 tracing::trace!("Dropping KV event: no local primary indexer");
             }
@@ -552,7 +574,9 @@ impl Indexer {
             Ok(targets_primary) => targets_primary,
             Err(_) => {
                 match self {
-                    Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+                    Self::Single { lower_tier, .. }
+                    | Self::Concurrent { lower_tier, .. }
+                    | Self::Rattle { lower_tier, .. } => {
                         lower_tier.record_unsupported_residency_event(&event);
                     }
                     Self::Remote { .. } | Self::None => {}
@@ -637,6 +661,36 @@ impl Indexer {
                         .await;
                 }
             }
+            Indexer::Rattle {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                if is_clear {
+                    if targets_primary
+                        && let Err(error) = primary.apply_event_and_wait(event.clone()).await
+                    {
+                        tracing::warn!(%error, "Failed to reset primary residency");
+                        reset_error.get_or_insert(error);
+                    }
+                    for indexer in lower_tier.all() {
+                        if let Err(error) = indexer.apply_event_and_wait(event.clone()).await {
+                            tracing::warn!(%error, "Failed to reset lower-tier residency");
+                            reset_error.get_or_insert(error);
+                        }
+                    }
+                    if let Some(error) = reset_error {
+                        return Err(error);
+                    }
+                } else if targets_primary {
+                    primary.apply_event(event).await;
+                } else {
+                    lower_tier
+                        .get_or_create(event.storage_tier)
+                        .apply_event(event)
+                        .await;
+                }
+            }
             Indexer::Remote { .. } | Indexer::None => {
                 tracing::trace!("Dropping KV event: no local primary indexer");
             }
@@ -671,7 +725,9 @@ impl Indexer {
             .map(crate::prelude::ResidencyOwner::worker)
             .collect();
         match self {
-            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+            Self::Single { lower_tier, .. }
+            | Self::Concurrent { lower_tier, .. }
+            | Self::Rattle { lower_tier, .. } => {
                 lower_tier.checkpoint_lanes().declare(&owners);
             }
             // A remote primary keeps the layouts only. Declarations and
@@ -730,9 +786,9 @@ impl Indexer {
         event: RouterEvent,
     ) -> (Option<RouterEvent>, Result<LaneBarrier, KvRouterError>) {
         match self {
-            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
-                lower_tier.checkpoint_lanes().admit(event)
-            }
+            Self::Single { lower_tier, .. }
+            | Self::Concurrent { lower_tier, .. }
+            | Self::Rattle { lower_tier, .. } => lower_tier.checkpoint_lanes().admit(event),
             Self::Remote { .. } | Self::None => (Some(event), Ok(LaneBarrier::default())),
         }
     }
@@ -750,7 +806,9 @@ impl Indexer {
             Ok(targets_primary) => targets_primary,
             Err(_) => {
                 match self {
-                    Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+                    Self::Single { lower_tier, .. }
+                    | Self::Concurrent { lower_tier, .. }
+                    | Self::Rattle { lower_tier, .. } => {
                         lower_tier.record_unsupported_residency_event(&event);
                     }
                     Self::Remote { .. } | Self::None => {
@@ -775,6 +833,9 @@ impl Indexer {
                 session_updates, ..
             }
             | Self::Concurrent {
+                session_updates, ..
+            }
+            | Self::Rattle {
                 session_updates, ..
             } => session_updates.as_ref().and_then(|sender| {
                 sender
@@ -829,6 +890,26 @@ impl Indexer {
                         .enqueue_event(event)?;
                 }
             }
+            Self::Rattle {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                if is_clear {
+                    if targets_primary {
+                        primary.apply_event_and_wait(event.clone()).await?;
+                    }
+                    for indexer in lower_tier.all() {
+                        indexer.apply_event_and_wait(event.clone()).await?;
+                    }
+                } else if targets_primary {
+                    primary.enqueue_event(event)?;
+                } else {
+                    lower_tier
+                        .get_or_create(event.storage_tier)
+                        .enqueue_event(event)?;
+                }
+            }
             Self::Remote { .. } | Self::None => {
                 tracing::trace!("Dropping KV event: no local primary indexer");
             }
@@ -860,7 +941,10 @@ impl Indexer {
     /// event stays before it. A dump with no recurrent checkpoint event, as
     /// a dense fleet's is, is admitted the same way and waits for nothing.
     pub async fn replay_dump(&self, mut events: Vec<RouterEvent>) -> Result<(), KvRouterError> {
-        let (Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. }) = self else {
+        let (Self::Single { lower_tier, .. }
+        | Self::Concurrent { lower_tier, .. }
+        | Self::Rattle { lower_tier, .. }) = self
+        else {
             for event in events {
                 self.try_apply_event(event).await?;
             }
@@ -906,6 +990,9 @@ impl Indexer {
             }
             | Self::Concurrent {
                 session_updates, ..
+            }
+            | Self::Rattle {
+                session_updates, ..
             } => session_updates
                 .as_ref()
                 .map(|sender| sender.residency_version(worker)),
@@ -925,6 +1012,9 @@ impl Indexer {
                 session_updates, ..
             }
             | Self::Concurrent {
+                session_updates, ..
+            }
+            | Self::Rattle {
                 session_updates, ..
             } => match session_updates {
                 Some(sender) => sender.enqueue(SessionMutation::Matched {
@@ -947,6 +1037,9 @@ impl Indexer {
             }
             | Self::Concurrent {
                 session_updates, ..
+            }
+            | Self::Rattle {
+                session_updates, ..
             } => match session_updates {
                 Some(updates) => updates.flush().await,
                 None => Ok(()),
@@ -965,6 +1058,9 @@ impl Indexer {
             }
             | Self::Concurrent {
                 session_updates, ..
+            }
+            | Self::Rattle {
+                session_updates, ..
             } => session_updates.as_ref(),
             Self::Remote { .. } | Self::None => None,
         };
@@ -982,7 +1078,10 @@ impl Indexer {
         worker_id: WorkerId,
         dp_rank: DpRank,
     ) -> Result<(), KvRouterError> {
-        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self {
+        if let Self::Single { lower_tier, .. }
+        | Self::Concurrent { lower_tier, .. }
+        | Self::Rattle { lower_tier, .. } = self
+        {
             lower_tier
                 .checkpoint_lanes()
                 .clear_worker(WorkerWithDpRank::new(worker_id, dp_rank))?
@@ -1002,7 +1101,10 @@ impl Indexer {
         // Keep the hybrid layout until all attention residency is gone.
         self.clear_rank_residency_and_wait(worker_id, dp_rank)
             .await?;
-        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self {
+        if let Self::Single { lower_tier, .. }
+        | Self::Concurrent { lower_tier, .. }
+        | Self::Rattle { lower_tier, .. } = self
+        {
             lower_tier
                 .checkpoint_lanes()
                 .remove_worker_rank(WorkerWithDpRank::new(worker_id, dp_rank))?
@@ -1039,6 +1141,26 @@ impl Indexer {
                 }
             }
             Self::Concurrent {
+                primary,
+                lower_tier,
+                approx,
+                ..
+            } => {
+                primary
+                    .reset_worker_dp_rank_and_wait(worker_id, dp_rank)
+                    .await?;
+                for indexer in lower_tier.all() {
+                    indexer
+                        .reset_worker_dp_rank_and_wait(worker_id, dp_rank)
+                        .await?;
+                }
+                if let Some(approx) = approx {
+                    approx
+                        .reset_worker_dp_rank_and_wait(worker_id, dp_rank)
+                        .await?;
+                }
+            }
+            Self::Rattle {
                 primary,
                 lower_tier,
                 approx,
@@ -1112,12 +1234,24 @@ impl Indexer {
                 }
                 primary.remove_worker(worker_id).await;
             }
+            Indexer::Rattle {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                for indexer in lower_tier.all() {
+                    indexer.remove_worker(worker_id).await;
+                }
+                primary.remove_worker(worker_id).await;
+            }
             Indexer::Remote {
                 recurrent_layouts, ..
             } => recurrent_layouts.remove_worker(worker_id),
             Indexer::None => {}
         }
-        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self
+        if let Self::Single { lower_tier, .. }
+        | Self::Concurrent { lower_tier, .. }
+        | Self::Rattle { lower_tier, .. } = self
             && let Err(error) =
                 checkpoints_applied(lower_tier.checkpoint_lanes().remove_worker(worker_id)).await
         {
@@ -1173,12 +1307,24 @@ impl Indexer {
                 }
                 primary.remove_worker_dp_rank(worker_id, dp_rank).await;
             }
+            Indexer::Rattle {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                for indexer in lower_tier.all() {
+                    indexer.remove_worker_dp_rank(worker_id, dp_rank).await;
+                }
+                primary.remove_worker_dp_rank(worker_id, dp_rank).await;
+            }
             Indexer::Remote {
                 recurrent_layouts, ..
             } => recurrent_layouts.remove_worker_rank(WorkerWithDpRank::new(worker_id, dp_rank)),
             Indexer::None => {}
         }
-        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self
+        if let Self::Single { lower_tier, .. }
+        | Self::Concurrent { lower_tier, .. }
+        | Self::Rattle { lower_tier, .. } = self
             && let Err(error) = checkpoints_applied(
                 lower_tier
                     .checkpoint_lanes()
@@ -1222,6 +1368,7 @@ impl Indexer {
         Ok(match self {
             Indexer::Single { primary, .. } => primary.find_matches(hashes).await?,
             Indexer::Concurrent { primary, .. } => primary.find_matches(hashes).await?,
+            Indexer::Rattle { primary, .. } => primary.find_matches(hashes).await?,
             Indexer::Remote { primary, .. } => {
                 primary
                     .find_matches_by_tier(hashes, true)
@@ -1317,6 +1464,14 @@ impl Indexer {
                 primary.flush_and_wait().await?;
                 lower_tier
             }
+            Self::Rattle {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                primary.flush_and_wait().await?;
+                lower_tier
+            }
             Self::Remote { .. } | Self::None => return Ok(()),
         };
         for indexer in lower_tier.all() {
@@ -1342,6 +1497,11 @@ impl Indexer {
                 lower_tier,
                 ..
             } => (primary.dump_events().await?, lower_tier.entries()),
+            Indexer::Rattle {
+                primary,
+                lower_tier,
+                ..
+            } => (primary.dump_events().await?, lower_tier.entries()),
             // The remote service owns the events; a peer recovers from it, not
             // from this process.
             Indexer::Remote { .. } => return Ok(Vec::new()),
@@ -1360,7 +1520,10 @@ impl Indexer {
                 out.push(event);
             }
         }
-        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self {
+        if let Self::Single { lower_tier, .. }
+        | Self::Concurrent { lower_tier, .. }
+        | Self::Rattle { lower_tier, .. } = self
+        {
             // As each index's dump does, this one holds what the lanes had
             // queued when it was asked for.
             lower_tier.checkpoint_lanes().flush().await?;
@@ -1373,6 +1536,7 @@ impl Indexer {
         match self {
             Self::Single { primary, .. } => primary.approximate_lru_enabled(),
             Self::Concurrent { primary, .. } => primary.approximate_lru_enabled(),
+            Self::Rattle { primary, .. } => primary.approximate_lru_enabled(),
             Self::Remote { .. } | Self::None => false,
         }
     }
@@ -1390,6 +1554,9 @@ impl Indexer {
             Self::Concurrent { primary, .. } => {
                 primary.set_approximate_lru_capacity_now(worker, incarnation, capacity)
             }
+            Self::Rattle { primary, .. } => {
+                primary.set_approximate_lru_capacity_now(worker, incarnation, capacity)
+            }
             Self::Remote { .. } | Self::None => Ok(()),
         }
     }
@@ -1398,6 +1565,7 @@ impl Indexer {
         match self {
             Self::Single { primary, .. } => primary.approximate_lru_stats().await,
             Self::Concurrent { primary, .. } => primary.approximate_lru_stats().await,
+            Self::Rattle { primary, .. } => primary.approximate_lru_stats().await,
             Self::Remote { .. } | Self::None => Ok(ApproximateLruStats::default()),
         }
     }
@@ -1413,6 +1581,11 @@ impl Indexer {
                 ..
             } => Some(primary.track_resident_blocks().with_lower_tier(lower_tier)),
             Self::Concurrent {
+                primary,
+                lower_tier,
+                ..
+            } => Some(primary.track_resident_blocks().with_lower_tier(lower_tier)),
+            Self::Rattle {
                 primary,
                 lower_tier,
                 ..
@@ -1530,7 +1703,9 @@ pub mod test_util {
 
     /// Wait until every locally enqueued event and routing decision is applied.
     pub async fn flush(indexer: &Indexer) {
-        if let Indexer::Single { lower_tier, .. } | Indexer::Concurrent { lower_tier, .. } = indexer
+        if let Indexer::Single { lower_tier, .. }
+        | Indexer::Concurrent { lower_tier, .. }
+        | Indexer::Rattle { lower_tier, .. } = indexer
         {
             let _ = lower_tier.checkpoint_lanes().flush().await;
         }
@@ -1542,6 +1717,12 @@ pub mod test_util {
                 flush_side(approx).await;
             }
             Indexer::Concurrent {
+                primary, approx, ..
+            } => {
+                let _ = primary.flush().await;
+                flush_side(approx).await;
+            }
+            Indexer::Rattle {
                 primary, approx, ..
             } => {
                 let _ = primary.flush().await;
@@ -1608,7 +1789,8 @@ mod tests {
             })
         };
         let has_checkpoint = |indexer: &Indexer, hash: u64| {
-            let Indexer::Single { lower_tier, .. } = indexer else {
+            let (Indexer::Single { lower_tier, .. } | Indexer::Rattle { lower_tier, .. }) = indexer
+            else {
                 panic!("single indexer");
             };
             let mut held = false;
@@ -1724,7 +1906,7 @@ mod tests {
         let after_replay = crate::metrics::ignored_residency_events();
         assert!(after_replay > after_router);
         flush(&indexer).await;
-        if let Indexer::Single { lower_tier, .. } = &indexer {
+        if let Indexer::Single { lower_tier, .. } | Indexer::Rattle { lower_tier, .. } = &indexer {
             assert!(!lower_tier.group_residency().is_active());
         }
 
@@ -1772,7 +1954,7 @@ mod tests {
         });
         indexer.try_apply_event(tagged).await.unwrap();
         flush(&indexer).await;
-        if let Indexer::Single { lower_tier, .. } = &indexer {
+        if let Indexer::Single { lower_tier, .. } | Indexer::Rattle { lower_tier, .. } = &indexer {
             assert!(lower_tier.group_residency().is_active());
             let mut held = false;
             lower_tier.group_residency().device_records().visit(
@@ -1793,7 +1975,7 @@ mod tests {
             .reset_worker_dp_rank_and_wait(worker.worker_id, worker.dp_rank)
             .await
             .unwrap();
-        if let Indexer::Single { lower_tier, .. } = &indexer {
+        if let Indexer::Single { lower_tier, .. } | Indexer::Rattle { lower_tier, .. } = &indexer {
             assert!(lower_tier.group_residency().is_active());
             let mut held = false;
             lower_tier.group_residency().device_records().visit(
@@ -2065,16 +2247,28 @@ mod tests {
             .await
             .unwrap();
 
-        if let Indexer::Single {
-            primary,
-            lower_tier,
-            ..
-        } = &source
-        {
-            let _ = primary.flush().await;
-            for inner in lower_tier.all() {
-                let _ = inner.dump_events().await.unwrap();
+        match &source {
+            Indexer::Single {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                let _ = primary.flush().await;
+                for inner in lower_tier.all() {
+                    let _ = inner.dump_events().await.unwrap();
+                }
             }
+            Indexer::Rattle {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                primary.flush().await;
+                for inner in lower_tier.all() {
+                    let _ = inner.dump_events().await.unwrap();
+                }
+            }
+            _ => {}
         }
 
         let dump = source.dump_events().await.unwrap();
@@ -2100,16 +2294,28 @@ mod tests {
         for event in dump {
             replayed.apply_event_routed(event).await.unwrap();
         }
-        if let Indexer::Single {
-            primary,
-            lower_tier,
-            ..
-        } = &replayed
-        {
-            let _ = primary.flush().await;
-            for inner in lower_tier.all() {
-                let _ = inner.dump_events().await.unwrap();
+        match &replayed {
+            Indexer::Single {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                let _ = primary.flush().await;
+                for inner in lower_tier.all() {
+                    let _ = inner.dump_events().await.unwrap();
+                }
             }
+            Indexer::Rattle {
+                primary,
+                lower_tier,
+                ..
+            } => {
+                primary.flush().await;
+                for inner in lower_tier.all() {
+                    let _ = inner.dump_events().await.unwrap();
+                }
+            }
+            _ => {}
         }
 
         let sequence = vec![
@@ -2148,7 +2354,7 @@ mod tests {
         let indexer = create_indexer(4, 1);
         let worker = WorkerWithDpRank::new(7, 0);
         let (failed_tier, healthy_tier) = match &indexer {
-            Indexer::Single { lower_tier, .. } => (
+            Indexer::Single { lower_tier, .. } | Indexer::Rattle { lower_tier, .. } => (
                 lower_tier.get_or_create(StorageTier::HostPinned),
                 lower_tier.get_or_create(StorageTier::Disk),
             ),
@@ -2389,7 +2595,9 @@ mod tests {
             .await
             .unwrap();
         flush(&served_indexer).await;
-        if let Indexer::Single { lower_tier, .. } = &served_indexer {
+        if let Indexer::Single { lower_tier, .. } | Indexer::Rattle { lower_tier, .. } =
+            &served_indexer
+        {
             for inner in lower_tier.all() {
                 let _ = inner.dump_events().await.unwrap();
             }
@@ -2515,7 +2723,8 @@ mod tests {
         let worker = WorkerWithDpRank::new(7, 0);
         indexer.declare_recurrent_layout(worker);
         flush(&indexer).await;
-        let Indexer::Single { lower_tier, .. } = &indexer else {
+        let (Indexer::Single { lower_tier, .. } | Indexer::Rattle { lower_tier, .. }) = &indexer
+        else {
             unreachable!("one event thread builds a single indexer");
         };
         assert!(lower_tier.group_residency().is_hybrid(worker));
@@ -2528,9 +2737,9 @@ mod tests {
     /// lanes.
     fn local_lower_tier(indexer: &Indexer) -> &LowerTierIndexers {
         match indexer {
-            Indexer::Single { lower_tier, .. } | Indexer::Concurrent { lower_tier, .. } => {
-                lower_tier
-            }
+            Indexer::Single { lower_tier, .. }
+            | Indexer::Concurrent { lower_tier, .. }
+            | Indexer::Rattle { lower_tier, .. } => lower_tier,
             Indexer::Remote { .. } | Indexer::None => unreachable!("a local indexer"),
         }
     }
@@ -2588,6 +2797,9 @@ mod tests {
                 let _ = primary.flush().await;
             }
             Indexer::Concurrent { primary, .. } => {
+                let _ = primary.flush().await;
+            }
+            Indexer::Rattle { primary, .. } => {
                 let _ = primary.flush().await;
             }
             Indexer::Remote { .. } | Indexer::None => unreachable!("a local indexer"),
@@ -3146,6 +3358,7 @@ mod tests {
             match &indexer {
                 Indexer::Single { primary, .. } => primary.shutdown(),
                 Indexer::Concurrent { primary, .. } => primary.shutdown(),
+                Indexer::Rattle { primary, .. } => primary.shutdown(),
                 Indexer::Remote { .. } | Indexer::None => unreachable!(),
             }
             // A stopped primary's ranks read None, not counts nothing updates anymore.
@@ -3175,6 +3388,65 @@ pub fn create_indexer_with_metrics(
     )
 }
 
+/// Selects the primary KV indexer: `rattle` for the Rattle KV indexer
+/// (`lib/router/rattle`), which needs a build with the `rattle` feature. Unset,
+/// or any other value, keeps the default.
+pub const DYN_ROUTER_KV_INDEXER_BACKEND: &str = "DYN_ROUTER_KV_INDEXER_BACKEND";
+
+/// Whether [`DYN_ROUTER_KV_INDEXER_BACKEND`] selects the Rattle KV indexer and
+/// this build links it.
+pub fn rattle_primary_selected() -> bool {
+    let Ok(value) = std::env::var(DYN_ROUTER_KV_INDEXER_BACKEND) else {
+        return false;
+    };
+    if !value.trim().eq_ignore_ascii_case("rattle") {
+        return false;
+    }
+    if !crate::rattle::LINKED {
+        tracing::warn!(
+            "{DYN_ROUTER_KV_INDEXER_BACKEND}=rattle needs a build with the `rattle` feature; using the default indexer"
+        );
+        return false;
+    }
+    true
+}
+
+/// An event-driven local indexer whose primary is the Rattle KV indexer.
+/// Panics in a build without the `rattle` feature: check
+/// [`rattle_primary_selected`] first.
+pub fn create_rattle_indexer(
+    block_size: u32,
+    num_threads: usize,
+    metrics: Option<Arc<KvIndexerMetrics>>,
+    approx: Option<SideIndexer>,
+    session_prefix_index: Option<Arc<SessionPrefixIndexer>>,
+    retention: Option<ApproximateRetentionConfig>,
+) -> Indexer {
+    tracing::info!("Using the Rattle KV indexer as the primary");
+    let num_threads = num_threads.max(1);
+    let primary_records_routing_decisions = retention.is_some();
+    let primary = Arc::new(
+        ThreadPoolIndexer::new_with_metrics_and_approximate_retention(
+            crate::rattle::RattleIndexer::new(),
+            num_threads,
+            block_size,
+            metrics.clone(),
+            retention,
+        ),
+    );
+    let lower_tier = LowerTierIndexers::new_with_metrics(num_threads, block_size, metrics);
+    let session_updates = session_prefix_index.map(|index| {
+        SessionUpdateSender::for_rattle(index, Arc::clone(&primary), lower_tier.clone())
+    });
+    Indexer::Rattle {
+        primary,
+        lower_tier,
+        approx,
+        primary_records_routing_decisions,
+        session_updates,
+    }
+}
+
 pub fn create_indexer_with_policy(
     block_size: u32,
     num_threads: usize,
@@ -3197,6 +3469,16 @@ pub fn create_indexer_with_policy(
         }
     };
     let primary_records_routing_decisions = retention.is_some();
+    if rattle_primary_selected() {
+        return create_rattle_indexer(
+            block_size,
+            num_threads,
+            Some(metrics),
+            approx,
+            None,
+            retention,
+        );
+    }
     let lower_tier = LowerTierIndexers::new(num_threads.max(1), block_size);
     if num_threads > 1 {
         Indexer::Concurrent {
@@ -3882,5 +4164,114 @@ mod session_tests {
             vec![worker],
             "host residency was reported before the host index applied the store"
         );
+    }
+}
+
+#[cfg(all(test, feature = "rattle"))]
+mod rattle_tests {
+    use super::test_util::{flush, store_event};
+    use super::*;
+    use crate::approximate_lru::ApproximateAcquireMode;
+    use crate::prelude::{
+        ExternalSequenceBlockHash, KvCacheEvent, KvCacheEventData, KvCacheRemoveData,
+        LocalBlockHash, StorageTier, WorkerWithDpRank, compute_seq_hash_for_block,
+    };
+    use dynamo_router_protocol::attempt::AttemptId;
+
+    fn remove_event(worker_id: u64, event_id: u64, block_hash: u64) -> RouterEvent {
+        RouterEvent::new(
+            worker_id,
+            KvCacheEvent {
+                event_id,
+                data: KvCacheEventData::Removed(KvCacheRemoveData {
+                    block_hashes: vec![ExternalSequenceBlockHash(block_hash)],
+                }),
+                dp_rank: 0,
+            },
+        )
+    }
+
+    async fn score(indexer: &Indexer, query: &[LocalBlockHash], worker_id: u64) -> Option<u32> {
+        let scores = indexer.find_matches(query.to_vec()).await.unwrap();
+        scores
+            .scores
+            .get(&WorkerWithDpRank::new(worker_id, 0))
+            .copied()
+    }
+
+    #[tokio::test]
+    async fn rattle_primary_applies_events_dumps_and_removes_workers() {
+        let source = create_rattle_indexer(4, 2, None, None, None, None);
+        for (worker_id, locals) in [(1, &[11, 12, 13][..]), (2, &[11, 12][..])] {
+            source
+                .apply_event_routed(store_event(
+                    worker_id,
+                    0,
+                    1,
+                    &[],
+                    locals,
+                    StorageTier::Device,
+                ))
+                .await
+                .unwrap();
+        }
+        flush(&source).await;
+        let query: Vec<LocalBlockHash> = [11, 12, 13].into_iter().map(LocalBlockHash).collect();
+        assert_eq!(score(&source, &query, 1).await, Some(3));
+        assert_eq!(score(&source, &query, 2).await, Some(2));
+
+        let hashes = compute_seq_hash_for_block(&query);
+        source
+            .apply_event_routed(remove_event(1, 2, hashes[1]))
+            .await
+            .unwrap();
+        flush(&source).await;
+        assert_eq!(score(&source, &query, 1).await, Some(1));
+
+        let replayed = create_rattle_indexer(4, 1, None, None, None, None);
+        replayed
+            .replay_dump(source.dump_events().await.unwrap())
+            .await
+            .unwrap();
+        flush(&replayed).await;
+        assert_eq!(score(&replayed, &query, 1).await, Some(1));
+        assert_eq!(score(&replayed, &query, 2).await, Some(2));
+
+        replayed.remove_worker(2).await;
+        flush(&replayed).await;
+        assert_eq!(score(&replayed, &query, 2).await, None);
+        assert_eq!(score(&replayed, &query, 1).await, Some(1));
+    }
+
+    #[tokio::test]
+    async fn rattle_lru_primary_admits_request_attempts() {
+        let indexer = create_rattle_indexer(
+            4,
+            2,
+            None,
+            None,
+            None,
+            Some(ApproximateRetentionConfig::Lru {
+                fallback_ttl: PruneConfig {
+                    ttl: Duration::from_secs(120),
+                },
+            }),
+        );
+        assert!(indexer.uses_approximate_lru());
+        let worker = WorkerWithDpRank::new(7, 0);
+        indexer
+            .set_approximate_lru_capacity_now(worker, 1, Some(4))
+            .unwrap();
+        let mut lease = indexer
+            .begin_approximate_lru_request(worker, 1, AttemptId::for_testing(1))
+            .expect("a Rattle LRU primary admits request attempts");
+        let query: Vec<LocalBlockHash> = [11, 12].into_iter().map(LocalBlockHash).collect();
+        let mode = lease
+            .acquire(RoutingDecisionHashes::from_local_hashes(query.clone()), 0)
+            .await
+            .unwrap();
+        assert!(matches!(mode, ApproximateAcquireMode::Lru));
+        flush(&indexer).await;
+        assert_eq!(score(&indexer, &query, 7).await, Some(2));
     }
 }

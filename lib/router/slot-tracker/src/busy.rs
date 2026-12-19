@@ -63,6 +63,17 @@ impl BusyThresholds {
     /// Whether `load` is under every configured limit for a rank of `capacity`.
     #[inline]
     pub fn has_room<L: RankLoad>(&self, load: &L, capacity: WorkerCapacity) -> bool {
+        #[cfg(feature = "rattle")]
+        let room = self.rattle_has_room(load, capacity);
+        #[cfg(not(feature = "rattle"))]
+        let room = self.rust_has_room(load, capacity);
+        room
+    }
+
+    /// `has_room` in Rust. With the `rattle` feature, the tests check the Rattle rule against it.
+    #[cfg_attr(feature = "rattle", allow(dead_code))]
+    #[inline]
+    fn rust_has_room<L: RankLoad>(&self, load: &L, capacity: WorkerCapacity) -> bool {
         let tokens = load.active_prefill_tokens();
         let prefill_budget = capacity.prefill_budget();
         let absolute_full = self
@@ -78,6 +89,61 @@ impl BusyThresholds {
                 (load.active_decode_blocks() as f64) > threshold * (total_kv_blocks as f64)
             });
         !(absolute_full || fractional_full || decode_full)
+    }
+}
+
+#[cfg(feature = "rattle")]
+mod rattle {
+    /// Mirrors `Limits` in `lib/router/rattle/slot_limits`.
+    #[repr(C)]
+    pub(super) struct Limits {
+        pub has_prefill_tokens: bool,
+        pub prefill_tokens: u64,
+        pub has_prefill_fraction: bool,
+        pub prefill_fraction: f64,
+        pub has_decode_fraction: bool,
+        pub decode_fraction: f64,
+    }
+
+    /// Mirrors `Load` in `lib/router/rattle/slot_limits`.
+    #[repr(C)]
+    pub(super) struct Load {
+        pub active_prefill_tokens: u64,
+        pub active_decode_blocks: u64,
+        pub prefill_budget: u64,
+        pub total_kv_blocks: u64,
+    }
+
+    unsafe extern "C" {
+        fn rattle_has_room(limits: &Limits, load: &Load) -> bool;
+    }
+
+    pub(super) fn has_room(limits: &Limits, load: &Load) -> bool {
+        // SAFETY: the function reads its two arguments and nothing else.
+        unsafe { rattle_has_room(limits, load) }
+    }
+}
+
+#[cfg(feature = "rattle")]
+impl BusyThresholds {
+    /// `has_room`, judged by the Rattle slot limits.
+    #[inline]
+    fn rattle_has_room<L: RankLoad>(&self, load: &L, capacity: WorkerCapacity) -> bool {
+        let limits = rattle::Limits {
+            has_prefill_tokens: self.prefill_busy_threshold.is_some(),
+            prefill_tokens: self.prefill_busy_threshold.unwrap_or(0) as u64,
+            has_prefill_fraction: self.prefill_busy_threshold_frac.is_some(),
+            prefill_fraction: self.prefill_busy_threshold_frac.unwrap_or(0.0),
+            has_decode_fraction: self.decode_busy_threshold_frac.is_some(),
+            decode_fraction: self.decode_busy_threshold_frac.unwrap_or(0.0),
+        };
+        let load = rattle::Load {
+            active_prefill_tokens: load.active_prefill_tokens() as u64,
+            active_decode_blocks: load.active_decode_blocks() as u64,
+            prefill_budget: capacity.prefill_budget(),
+            total_kv_blocks: capacity.total_kv_blocks().unwrap_or(0),
+        };
+        rattle::has_room(&limits, &load)
     }
 }
 
@@ -253,6 +319,44 @@ impl FullRankCounts {
 mod tests {
     use super::*;
     use crate::host::BusyThresholdsHostExt;
+
+    #[cfg(feature = "rattle")]
+    #[test]
+    fn rattle_rule_matches_the_rust_rule() {
+        let capacities = [
+            WorkerCapacity::default(),
+            WorkerCapacity::new(Some(4096), Some(64)),
+            WorkerCapacity::new(Some(1), None),
+        ];
+        let limits = [
+            BusyThresholds::default(),
+            BusyThresholds::default().with_prefill_busy_threshold(Some(100)),
+            BusyThresholds::default().with_prefill_busy_threshold_frac(Some(0.5)),
+            BusyThresholds::default().with_decode_busy_threshold_frac(Some(0.75)),
+            BusyThresholds::default()
+                .with_prefill_busy_threshold(Some(0))
+                .with_prefill_busy_threshold_frac(Some(f64::NAN))
+                .with_decode_busy_threshold_frac(Some(f64::INFINITY)),
+        ];
+        for capacity in capacities {
+            for limit in limits {
+                for tokens in [0, 1, 50, 100, 101, 2048, 2049, 1 << 20] {
+                    for blocks in [0, 1, 47, 48, 49, 64, 1 << 20] {
+                        let load = WorkerLoadProjection {
+                            active_prefill_tokens: tokens,
+                            active_decode_blocks: blocks,
+                            ..Default::default()
+                        };
+                        assert_eq!(
+                            limit.rattle_has_room(&load, capacity),
+                            limit.rust_has_room(&load, capacity),
+                            "{limit:?} {capacity:?} tokens={tokens} blocks={blocks}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn each_builder_sets_the_limit_its_accessor_returns() {

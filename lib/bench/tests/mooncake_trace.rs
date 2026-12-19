@@ -877,7 +877,7 @@ fn unknown_indexer_name_is_rejected_with_the_valid_names() {
     assert_eq!(
         error.to_string(),
         "Unknown indexer 'no-such-indexer'. Valid names: radix-tree, nested-map, \
-         concurrent-radix-tree-compressed, branch-sharded-crtc"
+         concurrent-radix-tree-compressed, branch-sharded-crtc, rattle"
     );
 }
 

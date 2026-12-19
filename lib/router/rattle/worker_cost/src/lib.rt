@@ -1,0 +1,138 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The default worker-selection policy's cost, written in Rattle.
+//!
+//! It is the arithmetic of `dynamo_router_policies`' `DefaultScorer::score_worker`, step for
+//! step, so it rounds the same way. The host still looks up each candidate's inputs, and it
+//! still rejects a cost that isn't finite.
+
+#![targets("x86_64-linux")]
+
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+
+/// The policy's weights, from its configuration.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Weights {
+    pub overlap_score_credit: f64,
+    pub overlap_score_credit_decay: f64,
+    pub host_cache_hit_weight: f64,
+    pub disk_cache_hit_weight: f64,
+    pub shared_cache_multiplier: f64,
+    pub decode_active_request_weight: f64,
+    pub prefill_load_scale: f64,
+    /// Scale the request weight by each worker's active requests.
+    pub request_cost: bool,
+    /// Credit shared-cache blocks at `shared_cache_multiplier` each.
+    pub shared_credit: bool,
+}
+
+/// What one selection knows about its request, the same for every candidate.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Request {
+    pub block_size: u64,
+    /// At least one, so an empty prompt doesn't divide zero by zero.
+    pub request_blocks: u64,
+    pub isl_tokens: u64,
+    pub tracks_prefill_tokens: bool,
+    pub needs_decay: bool,
+    pub needs_decode_subtraction: bool,
+    /// The least active prefill load among the candidates, when `needs_decay`.
+    pub min_prefill: u64,
+}
+
+/// One candidate's load and cache inputs.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Worker {
+    pub active_prefill_tokens: u64,
+    pub active_requests: u64,
+    pub decode_cost_blocks: f64,
+    pub is_available: bool,
+    pub has_cache: bool,
+    pub cached_tokens: u64,
+    /// The device overlap the cache credit counts.
+    pub device_blocks: f64,
+    pub host_blocks: f64,
+    pub disk_blocks: f64,
+    /// Shared-cache blocks that the engine would load beyond the worker's own prefix.
+    pub shared_blocks: u64,
+    pub copyable: f64,
+    /// The preferred-taint multiplier, or 1.
+    pub taint: f64,
+}
+
+#[total]
+fn float(value: f64) -> MaybeNan<f64> {
+    MaybeNan::new(value)
+}
+
+/// The nearest float, as `value as f64` rounds.
+#[total]
+fn count(value: u64) -> MaybeNan<f64> {
+    FloatCast::<MaybeNan<f64>>::cast(value)
+}
+
+/// The cache credit a worker earns: decayed device overlap, weighted host and disk overlap,
+/// and the shared-cache credit.
+#[total]
+pub fn credit(weights: &Weights, request: &Request, worker: &Worker) -> MaybeNan<f64> {
+    let shared_credit = if weights.shared_credit {
+        float(weights.shared_cache_multiplier) * (count(worker.shared_blocks) + float(worker.copyable))
+    } else {
+        // A weight of -0.0 stays -0.0.
+        float(weights.shared_cache_multiplier)
+    };
+    let decay = if request.needs_decay {
+        let excess = count(worker.active_prefill_tokens.saturating_sub(request.min_prefill))
+            / count(request.block_size);
+        float(1.0)
+            / (float(1.0)
+                + float(weights.overlap_score_credit_decay) * (excess / count(request.request_blocks)))
+    } else {
+        float(1.0)
+    };
+    float(weights.overlap_score_credit) * decay * float(worker.device_blocks)
+        + float(weights.host_cache_hit_weight) * float(worker.host_blocks)
+        + float(weights.disk_cache_hit_weight) * float(worker.disk_blocks)
+        + shared_credit
+}
+
+/// The tokens a worker would prefill if it took the request, its queue included.
+#[total]
+pub fn prefill_tokens(request: &Request, worker: &Worker, cached_tokens: u64) -> u64 {
+    if !request.tracks_prefill_tokens {
+        0
+    } else if worker.is_available {
+        let uncached = request.isl_tokens.saturating_sub(cached_tokens);
+        worker.active_prefill_tokens.saturating_add(uncached).saturating_add(cached_tokens)
+    } else {
+        request.isl_tokens
+    }
+}
+
+/// A worker's cost. Lower is better.
+#[total]
+pub fn cost(weights: &Weights, request: &Request, worker: &Worker) -> MaybeNan<f64> {
+    let (cached_tokens, credit) = if worker.has_cache {
+        (worker.cached_tokens, credit(weights, request, worker))
+    } else {
+        (0, float(0.0))
+    };
+    let request_cost = if weights.request_cost {
+        float(weights.decode_active_request_weight) * count(worker.active_requests)
+    } else {
+        float(weights.decode_active_request_weight)
+    };
+    let logit = if request.needs_decode_subtraction {
+        (float(worker.decode_cost_blocks) - credit).max(float(0.0)) + request_cost
+    } else {
+        let raw_tokens = prefill_tokens(request, worker, cached_tokens);
+        let prefill = (count(raw_tokens) / count(request.block_size) - credit).max(float(0.0));
+        float(weights.prefill_load_scale) * prefill + float(worker.decode_cost_blocks) + request_cost
+    };
+    logit * float(worker.taint)
+}

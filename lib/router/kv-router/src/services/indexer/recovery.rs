@@ -322,9 +322,9 @@ mod tests {
         apply_dump(dump, &local, None).await.unwrap();
         let recovered = local.get_or_create_indexer(key, BLOCK_SIZE);
         let lower_tier = match &recovered {
-            Indexer::Single { lower_tier, .. } | Indexer::Concurrent { lower_tier, .. } => {
-                lower_tier
-            }
+            Indexer::Single { lower_tier, .. }
+            | Indexer::Concurrent { lower_tier, .. }
+            | Indexer::Rattle { lower_tier, .. } => lower_tier,
             _ => panic!("expected a local indexer"),
         };
         let checkpoint_table = lower_tier.group_residency();

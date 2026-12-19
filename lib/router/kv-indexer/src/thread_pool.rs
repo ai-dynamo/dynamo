@@ -337,7 +337,7 @@ impl<T: SyncIndexer> ThreadPoolIndexer<T> {
                 // This is observability, not recovery: if the worker panics, log
                 // through tracing and then preserve the panic for join().
                 let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Err(error) = backend.worker(event_receiver, metrics) {
+                    if let Err(error) = backend.lane_worker(worker_idx, event_receiver, metrics) {
                         tracing::error!(
                             worker_thread_index = worker_idx,
                             ?error,
@@ -1152,6 +1152,27 @@ impl<T: SyncIndexer> ThreadPoolIndexer<T> {
 
 impl ThreadPoolIndexer<ConcurrentRadixTreeCompressed> {
     pub async fn contains_worker_block(
+        &self,
+        worker: WorkerWithDpRank,
+        block_hash: ExternalSequenceBlockHash,
+    ) -> Result<bool, KvRouterError> {
+        self.lane_contains_worker_block(worker, block_hash).await
+    }
+}
+
+impl ThreadPoolIndexer<crate::rattle::RattleIndexer> {
+    pub async fn contains_worker_block(
+        &self,
+        worker: WorkerWithDpRank,
+        block_hash: ExternalSequenceBlockHash,
+    ) -> Result<bool, KvRouterError> {
+        self.lane_contains_worker_block(worker, block_hash).await
+    }
+}
+
+impl<T: SyncIndexer> ThreadPoolIndexer<T> {
+    /// Asks the worker's lane, after its queued events, whether the worker holds the block.
+    async fn lane_contains_worker_block(
         &self,
         worker: WorkerWithDpRank,
         block_hash: ExternalSequenceBlockHash,

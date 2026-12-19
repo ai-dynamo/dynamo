@@ -127,6 +127,23 @@ impl<const REQUEST_COST: bool, const SHARED_CREDIT: bool>
         candidate: WorkerCandidate<'_>,
         copyable: f64,
     ) -> Result<f64, WorkerSelectionPolicyError> {
+        #[cfg(feature = "rattle")]
+        let score = self.rattle_score_worker(prepared, request, candidate, copyable);
+        #[cfg(not(feature = "rattle"))]
+        let score = self.rust_score_worker(prepared, request, candidate, copyable);
+        score
+    }
+
+    /// `score_worker` in Rust. With the `rattle` feature, the tests check the Rattle cost
+    /// against it.
+    #[cfg_attr(feature = "rattle", allow(dead_code))]
+    fn rust_score_worker(
+        &self,
+        prepared: &PreparedRequest,
+        request: &WorkerSelectionRequest<'_>,
+        candidate: WorkerCandidate<'_>,
+        copyable: f64,
+    ) -> Result<f64, WorkerSelectionPolicyError> {
         let load = candidate
             .load()
             .ok_or_else(|| WorkerSelectionPolicyError::failed("load input unavailable"))?;
@@ -188,6 +205,80 @@ impl<const REQUEST_COST: bool, const SHARED_CREDIT: bool>
         };
         let cost = logit * candidate.preferred_taint_multiplier().unwrap_or(1.0);
         Ok(cost)
+    }
+}
+
+#[cfg(feature = "rattle")]
+impl<const REQUEST_COST: bool, const SHARED_CREDIT: bool>
+    DefaultScorer<REQUEST_COST, SHARED_CREDIT>
+{
+    /// `score_worker` with the arithmetic done by the Rattle worker cost. The inputs are
+    /// gathered here the same way.
+    fn rattle_score_worker(
+        &self,
+        prepared: &PreparedRequest,
+        request: &WorkerSelectionRequest<'_>,
+        candidate: WorkerCandidate<'_>,
+        copyable: f64,
+    ) -> Result<f64, WorkerSelectionPolicyError> {
+        use super::rattle;
+        let load = candidate
+            .load()
+            .ok_or_else(|| WorkerSelectionPolicyError::failed("load input unavailable"))?;
+        let mut worker = rattle::Worker {
+            active_prefill_tokens: load.active_prefill_tokens() as u64,
+            active_requests: load.active_requests() as u64,
+            decode_cost_blocks: load.decode_cost_blocks(),
+            is_available: load.is_available(),
+            has_cache: false,
+            cached_tokens: 0,
+            device_blocks: 0.0,
+            host_blocks: 0.0,
+            disk_blocks: 0.0,
+            shared_blocks: 0,
+            copyable,
+            taint: candidate.preferred_taint_multiplier().unwrap_or(1.0),
+        };
+        if let Some(cache) = candidate.cache() {
+            let (estimated_overlap, cached_tokens) = cache.accounting_cache_estimate();
+            let device = if cache.has_tier_matches() {
+                cache.device_overlap_blocks()
+            } else {
+                estimated_overlap
+            };
+            worker.has_cache = true;
+            worker.cached_tokens = cached_tokens as u64;
+            worker.device_blocks = device;
+            worker.host_blocks = cache.host_overlap_blocks();
+            worker.disk_blocks = cache.disk_overlap_blocks();
+            if SHARED_CREDIT {
+                worker.shared_blocks = cache.shared_hits().map_or(0, |hits| {
+                    let local = device + worker.host_blocks + worker.disk_blocks;
+                    hits.loadable_beyond(local.round().max(0.0) as u32)
+                }) as u64;
+            }
+        }
+        let weights = rattle::Weights {
+            overlap_score_credit: prepared.overlap_credit,
+            overlap_score_credit_decay: self.overlap_score_credit_decay,
+            host_cache_hit_weight: self.host_cache_hit_weight,
+            disk_cache_hit_weight: self.disk_cache_hit_weight,
+            shared_cache_multiplier: self.shared_cache_multiplier,
+            decode_active_request_weight: self.decode_active_request_weight,
+            prefill_load_scale: self.prefill_load_scale,
+            request_cost: REQUEST_COST,
+            shared_credit: SHARED_CREDIT,
+        };
+        let request = rattle::Request {
+            block_size: u64::from(request.block_size()),
+            request_blocks: request.request_blocks().max(1),
+            isl_tokens: request.info().isl_tokens() as u64,
+            tracks_prefill_tokens: request.tracks_prefill_tokens(),
+            needs_decay: prepared.needs_decay,
+            needs_decode_subtraction: prepared.needs_decode_subtraction,
+            min_prefill: prepared.min_prefill as u64,
+        };
+        Ok(rattle::cost(&weights, &request, &worker))
     }
 }
 

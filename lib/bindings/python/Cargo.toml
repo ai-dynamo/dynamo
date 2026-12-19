@@ -38,6 +38,8 @@ custom-engine = ["dep:dynamo-engine-catalog"]
 media-ffmpeg = ["dynamo-llm/media-ffmpeg"]
 kv-indexer = ["dep:clap", "dep:tracing-subscriber", "dynamo-kv-router/http", "dynamo-kv-router/ingest-zmq", "dynamo-kv-router/peer-recovery"]
 kv-indexer-metrics = ["kv-indexer", "dynamo-kv-router/metrics"]
+# Links the Rattle KV indexer (lib/router/rattle), which DYN_ROUTER_KV_INDEXER_BACKEND=rattle selects.
+rattle = ["dynamo-kv-indexer/rattle", "dynamo-kv-router/rattle", "dynamo-router-policies/rattle"]
 # Exposes the optional Relay stats/snapshot methods to Python diagnostic builds.
 ckf-diagnostics = ["dynamo-pool-relay/ckf-diagnostics"]
 slot-tracker = ["dep:clap", "dep:tracing-subscriber", "dynamo-kv-router/http", "dynamo-kv-router/replica-sync-zmq"]

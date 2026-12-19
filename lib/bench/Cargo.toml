@@ -65,6 +65,8 @@ multiturn = [
 ]
 offline-replay = ["dep:blake3", "dep:dynamo-mocker", "dep:libc"]
 router-bench = ["dynamo-kv-router/bench", "dynamo-kv-indexer/bench"]
+# Links the Rattle indexer (lib/router/rattle) for `mooncake_bench rattle`.
+rattle = ["dynamo-kv-indexer/rattle"]
 # Must not enable `router-bench`: kv-router's `bench` feature changes the code under test.
 selection-replay = [
   "router-metrics",

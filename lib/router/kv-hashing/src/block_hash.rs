@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 /// A [`LocalBlockHash`] is a hash computed from the token IDs, optional multimodal metadata,
 /// and optional LoRA adapter name of a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
+#[repr(transparent)]
 pub struct LocalBlockHash(pub u64);
 
 /// A sequence-aware hash of a block computed by the engine from token IDs, optional metadata,

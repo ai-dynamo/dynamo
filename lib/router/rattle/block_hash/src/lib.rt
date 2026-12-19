@@ -1,0 +1,254 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! XXH3-64 with a seed, the hash behind every KV block hash: `xxh3_64_with_seed` in the
+//! `xxhash-rust` crate that `dynamo_kv_hashing::routing` uses, in Rattle. A changed output
+//! silently zeroes cache overlap, so this must match XXH3 0.8 bit for bit.
+
+#![targets("x86_64-linux")]
+
+const PRIME32_1: u64 = 0x9E37_79B1;
+const PRIME32_2: u64 = 0x85EB_CA77;
+const PRIME32_3: u64 = 0xC2B2_AE3D;
+const PRIME64_1: u64 = 0x9E37_79B1_85EB_CA87;
+const PRIME64_2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+const PRIME64_3: u64 = 0x1656_67B1_9E37_79F9;
+const PRIME64_4: u64 = 0x85EB_CA77_C2B2_AE63;
+const PRIME64_5: u64 = 0x27D4_EB2F_1656_67C5;
+const PRIME_MX1: u64 = 0x1656_6791_9E37_79F9;
+const PRIME_MX2: u64 = 0x9FB2_1C65_1E98_DF25;
+
+const STRIPE: usize = 64;
+const SECRET_SIZE: usize = 192;
+const SECRET_SIZE_MIN: usize = 136;
+
+const DEFAULT_SECRET: [u8; SECRET_SIZE] = [
+    0xb8, 0xfe, 0x6c, 0x39, 0x23, 0xa4, 0x4b, 0xbe, 0x7c, 0x01, 0x81, 0x2c, 0xf7, 0x21, 0xad, 0x1c,
+    0xde, 0xd4, 0x6d, 0xe9, 0x83, 0x90, 0x97, 0xdb, 0x72, 0x40, 0xa4, 0xa4, 0xb7, 0xb3, 0x67, 0x1f,
+    0xcb, 0x79, 0xe6, 0x4e, 0xcc, 0xc0, 0xe5, 0x78, 0x82, 0x5a, 0xd0, 0x7d, 0xcc, 0xff, 0x72, 0x21,
+    0xb8, 0x08, 0x46, 0x74, 0xf7, 0x43, 0x24, 0x8e, 0xe0, 0x35, 0x90, 0xe6, 0x81, 0x3a, 0x26, 0x4c,
+    0x3c, 0x28, 0x52, 0xbb, 0x91, 0xc3, 0x00, 0xcb, 0x88, 0xd0, 0x65, 0x8b, 0x1b, 0x53, 0x2e, 0xa3,
+    0x71, 0x64, 0x48, 0x97, 0xa2, 0x0d, 0xf9, 0x4e, 0x38, 0x19, 0xef, 0x46, 0xa9, 0xde, 0xac, 0xd8,
+    0xa8, 0xfa, 0x76, 0x3f, 0xe3, 0x9c, 0x34, 0x3f, 0xf9, 0xdc, 0xbb, 0xc7, 0xc7, 0x0b, 0x4f, 0x1d,
+    0x8a, 0x51, 0xe0, 0x4b, 0xcd, 0xb4, 0x59, 0x31, 0xc8, 0x9f, 0x7e, 0xc9, 0xd9, 0x78, 0x73, 0x64,
+    0xea, 0xc5, 0xac, 0x83, 0x34, 0xd3, 0xeb, 0xc3, 0xc5, 0x81, 0xa0, 0xff, 0xfa, 0x13, 0x63, 0xeb,
+    0x17, 0x0d, 0xdd, 0x51, 0xb7, 0xf0, 0xda, 0x49, 0xd3, 0x16, 0x55, 0x26, 0x29, 0xd4, 0x68, 0x9e,
+    0x2b, 0x16, 0xbe, 0x58, 0x7d, 0x47, 0xa1, 0xfc, 0x8f, 0xf8, 0xb8, 0xd1, 0x7a, 0xd0, 0x31, 0xce,
+    0x45, 0xcb, 0x3a, 0x8f, 0x95, 0x16, 0x04, 0x28, 0xaf, 0xd7, 0xfb, 0xca, 0xbb, 0x4b, 0x40, 0x7e,
+];
+
+/// The byte at `at`, or 0 past the end; callers stay in bounds.
+fn byte(data: &[u8], at: usize) -> u64 {
+    match data.get(at) {
+        Some(value) => *value as u64,
+        None => 0,
+    }
+}
+
+fn read32(data: &[u8], at: usize) -> u64 {
+    byte(data, at)
+        | (byte(data, at.saturating_add(1)) << 8)
+        | (byte(data, at.saturating_add(2)) << 16)
+        | (byte(data, at.saturating_add(3)) << 24)
+}
+
+fn read64(data: &[u8], at: usize) -> u64 {
+    read32(data, at) | (read32(data, at.saturating_add(4)) << 32)
+}
+
+fn fold(left: u64, right: u64) -> u64 {
+    let product = (left as u128) * (right as u128);
+    left.wrapping_mul(right) ^ ((product >> 64) as u64)
+}
+
+fn xxh64_avalanche(value: u64) -> u64 {
+    let value = (value ^ (value >> 33)).wrapping_mul(PRIME64_2);
+    let value = (value ^ (value >> 29)).wrapping_mul(PRIME64_3);
+    value ^ (value >> 32)
+}
+
+fn avalanche(value: u64) -> u64 {
+    let value = (value ^ (value >> 37)).wrapping_mul(PRIME_MX1);
+    value ^ (value >> 32)
+}
+
+fn strong_avalanche(value: u64, len: u64) -> u64 {
+    let value = value ^ value.rotate_left(49) ^ value.rotate_left(24);
+    let value = value.wrapping_mul(PRIME_MX2);
+    let value = value ^ (value >> 35).wrapping_add(len);
+    let value = value.wrapping_mul(PRIME_MX2);
+    value ^ (value >> 28)
+}
+
+fn mix16(data: &[u8], at: usize, secret: &[u8], key_at: usize, seed: u64) -> u64 {
+    let low = read64(data, at) ^ read64(secret, key_at).wrapping_add(seed);
+    let high = read64(data, at.saturating_add(8)) ^ read64(secret, key_at.saturating_add(8)).wrapping_sub(seed);
+    fold(low, high)
+}
+
+fn hash_1to3(data: &[u8], seed: u64, secret: &[u8]) -> u64 {
+    let len = data.len();
+    let combo = (byte(data, 0) << 16) | (byte(data, len >> 1) << 24) | byte(data, len.saturating_sub(1)) | ((len as u64) << 8);
+    let flip = (read32(secret, 0) ^ read32(secret, 4)).wrapping_add(seed);
+    xxh64_avalanche(combo ^ flip)
+}
+
+fn hash_4to8(data: &[u8], seed: u64, secret: &[u8]) -> u64 {
+    let len = data.len();
+    let low = seed & 0xFFFF_FFFF;
+    let swapped = ((low & 0xFF) << 24) | ((low & 0xFF00) << 8) | ((low >> 8) & 0xFF00) | (low >> 24);
+    let seed = seed ^ (swapped << 32);
+    let first = read32(data, 0);
+    let last = read32(data, len.saturating_sub(4));
+    let flip = (read64(secret, 8) ^ read64(secret, 16)).wrapping_sub(seed);
+    let keyed = last.wrapping_add(first << 32) ^ flip;
+    strong_avalanche(keyed, len as u64)
+}
+
+fn hash_9to16(data: &[u8], seed: u64, secret: &[u8]) -> u64 {
+    let len = data.len();
+    let flip1 = (read64(secret, 24) ^ read64(secret, 32)).wrapping_add(seed);
+    let flip2 = (read64(secret, 40) ^ read64(secret, 48)).wrapping_sub(seed);
+    let low = read64(data, 0) ^ flip1;
+    let high = read64(data, len.saturating_sub(8)) ^ flip2;
+    let acc = (len as u64)
+        .wrapping_add(low.swap_bytes())
+        .wrapping_add(high)
+        .wrapping_add(fold(low, high));
+    avalanche(acc)
+}
+
+fn hash_0to16(data: &[u8], seed: u64, secret: &[u8]) -> u64 {
+    let len = data.len();
+    if len > 8 {
+        hash_9to16(data, seed, secret)
+    } else if len >= 4 {
+        hash_4to8(data, seed, secret)
+    } else if len > 0 {
+        hash_1to3(data, seed, secret)
+    } else {
+        xxh64_avalanche(seed ^ (read64(secret, 56) ^ read64(secret, 64)))
+    }
+}
+
+fn hash_17to128(data: &[u8], seed: u64, secret: &[u8]) -> u64 {
+    let len = data.len();
+    let mut acc = (len as u64).wrapping_mul(PRIME64_1);
+    if len > 32 {
+        if len > 64 {
+            if len > 96 {
+                acc = acc.wrapping_add(mix16(data, 48, secret, 96, seed));
+                acc = acc.wrapping_add(mix16(data, len - 64, secret, 112, seed));
+            }
+            acc = acc.wrapping_add(mix16(data, 32, secret, 64, seed));
+            acc = acc.wrapping_add(mix16(data, len - 48, secret, 80, seed));
+        }
+        acc = acc.wrapping_add(mix16(data, 16, secret, 32, seed));
+        acc = acc.wrapping_add(mix16(data, len - 32, secret, 48, seed));
+    }
+    acc = acc.wrapping_add(mix16(data, 0, secret, 0, seed));
+    acc = acc.wrapping_add(mix16(data, len.saturating_sub(16), secret, 16, seed));
+    avalanche(acc)
+}
+
+fn hash_129to240(data: &[u8], seed: u64, secret: &[u8]) -> u64 {
+    let len = data.len();
+    let mut acc = (len as u64).wrapping_mul(PRIME64_1);
+    let rounds = len / 16;
+    let mut round = 0;
+    while round < 8 {
+        acc = acc.wrapping_add(mix16(data, 16 * round, secret, 16 * round, seed));
+        round += 1;
+    }
+    acc = avalanche(acc);
+    while round < rounds {
+        acc = acc.wrapping_add(mix16(data, 16 * round, secret, 16 * round.saturating_sub(8) + 3, seed));
+        round += 1;
+    }
+    acc = acc.wrapping_add(mix16(data, len.saturating_sub(16), secret, SECRET_SIZE_MIN - 17, seed));
+    avalanche(acc)
+}
+
+fn accumulate(acc: &mut [u64; 8], data: &[u8], at: usize, secret: &[u8], key_at: usize) {
+    for lane in 0..8 {
+        let value = read64(data, at.saturating_add(8 * lane));
+        let key = value ^ read64(secret, key_at.saturating_add(8 * lane));
+        let partner = if lane % 2 == 0 { lane + 1 } else { lane - 1 };
+        acc[partner] = acc[partner].wrapping_add(value);
+        acc[lane] = acc[lane].wrapping_add((key & 0xFFFF_FFFF).wrapping_mul(key >> 32));
+    }
+}
+
+fn scramble(acc: &mut [u64; 8], secret: &[u8], key_at: usize) {
+    for lane in 0..8 {
+        let key = read64(secret, key_at.saturating_add(8 * lane));
+        let value = acc[lane] ^ (acc[lane] >> 47) ^ key;
+        acc[lane] = value.wrapping_mul(PRIME32_1);
+    }
+}
+
+fn hash_long(data: &[u8], secret: &[u8]) -> u64 {
+    let len = data.len();
+    let mut acc: [u64; 8] = [PRIME32_3, PRIME64_1, PRIME64_2, PRIME64_3, PRIME64_4, PRIME32_2, PRIME64_5, PRIME32_1];
+    let stripes = (SECRET_SIZE - STRIPE) / 8;
+    let block = STRIPE * stripes;
+    let blocks = len.saturating_sub(1) / block;
+    for index in 0..blocks {
+        for stripe in 0..stripes {
+            accumulate(&mut acc, data, index * block + stripe * STRIPE, secret, stripe * 8);
+        }
+        scramble(&mut acc, secret, SECRET_SIZE - STRIPE);
+    }
+    let tail = (len.saturating_sub(1) - block * blocks) / STRIPE;
+    for stripe in 0..tail {
+        accumulate(&mut acc, data, blocks * block + stripe * STRIPE, secret, stripe * 8);
+    }
+    accumulate(&mut acc, data, len.saturating_sub(STRIPE), secret, SECRET_SIZE - STRIPE - 7);
+
+    let mut result = (len as u64).wrapping_mul(PRIME64_1);
+    for pair in 0..4 {
+        let key_at = 11 + 16 * pair;
+        result = result.wrapping_add(fold(
+            acc[2 * pair] ^ read64(secret, key_at),
+            acc[2 * pair + 1] ^ read64(secret, key_at + 8),
+        ));
+    }
+    avalanche(result)
+}
+
+fn write64(out: &mut [u8; SECRET_SIZE], at: usize, value: u64) {
+    for shift in 0..8 {
+        if let Some(slot) = out.get_mut(at.saturating_add(shift)) {
+            *slot = ((value >> (8 * shift)) % 256) as u8;
+        }
+    }
+}
+
+/// The default secret with `seed` folded in, as XXH3 derives it for long inputs.
+fn seeded_secret(seed: u64) -> [u8; SECRET_SIZE] {
+    let mut out = [0u8; SECRET_SIZE];
+    for round in 0..(SECRET_SIZE / 16) {
+        let low = read64(&DEFAULT_SECRET, round * 16).wrapping_add(seed);
+        let high = read64(&DEFAULT_SECRET, round * 16 + 8).wrapping_sub(seed);
+        write64(&mut out, round * 16, low);
+        write64(&mut out, round * 16 + 8, high);
+    }
+    out
+}
+
+/// XXH3-64 of `data` with `seed`.
+pub fn xxh3_64(data: &[u8], seed: u64) -> u64 {
+    let len = data.len();
+    let secret = &DEFAULT_SECRET;
+    if len <= 16 {
+        hash_0to16(data, seed, secret)
+    } else if len <= 128 {
+        hash_17to128(data, seed, secret)
+    } else if len <= 240 {
+        hash_129to240(data, seed, secret)
+    } else if seed == 0 {
+        hash_long(data, secret)
+    } else {
+        hash_long(data, &seeded_secret(seed))
+    }
+}

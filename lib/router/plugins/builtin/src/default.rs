@@ -5,6 +5,8 @@
 
 mod kvcr;
 mod parameters;
+#[cfg(feature = "rattle")]
+mod rattle;
 mod scorer;
 
 pub use parameters::KVCR_POLICY_TYPE;

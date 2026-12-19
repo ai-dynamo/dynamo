@@ -12,6 +12,9 @@
 //! depend on this crate for the fullness rule. The replica mesh, the registry, and the HTTP server are `dynamo-kv-router`
 //! adapters. Depends only on `dynamo-router-protocol` among router crates.
 
+#[cfg(feature = "rattle")]
+extern crate dynamo_rattle_sys;
+
 mod block_tracker;
 mod booking;
 mod busy;
