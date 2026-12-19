@@ -419,6 +419,10 @@ impl Drop for Reading<'_> {
     }
 }
 
+/// Shards whose trees one lookup walks together. Walking a few at once overlaps their cache
+/// misses; walking every one at once holds each reader count longer and slows writers.
+const READ_GROUP: usize = 4;
+
 /// Counts a reader on every one of several shards until dropped.
 struct ReadingAll<'a> {
     shards: &'a [Shard],
@@ -1116,7 +1120,13 @@ impl RattleIndexer {
 
     /// Adds every tree's scores for `query` to `matcher`'s.
     fn search(&self, matcher: *mut c_void, query: &[u64], early_exit: bool) {
-        let shards = self.live_shards();
+        for group in self.live_shards().chunks(READ_GROUP) {
+            Self::search_group(group, matcher, query, early_exit);
+        }
+    }
+
+    /// Searches a few shards' trees together, holding each one's reader count throughout.
+    fn search_group(shards: &[Shard], matcher: *mut c_void, query: &[u64], early_exit: bool) {
         if let [shard] = shards {
             shard.read(|tree| tree.search(matcher, query, early_exit));
             return;
