@@ -141,7 +141,7 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
 > **Migrate:** Move the flag from SGLang and vLLM workers to `python -m dynamo.frontend`, and review values such as `{"enable_thinking": false}` since they now affect all backends.
 
-<span className="dynref-badge dynref-badge--blue">Behavioral</span> **OpenAI errors:** OpenAI error responses that a handler or backend has already rendered now keep their HTTP status even with `--reject-media` off, so a rendered 422 reaches the client as 422 (rewritten to 400 -> preserved). Request-body parsing failures and invalid-request errors, including backend `InvalidArgument` errors, still return HTTP 400 ([#17874](https://github.com/ai-dynamo/dynamo/pull/17874)).
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **OpenAI errors:** OpenAI error responses that a handler or backend has already rendered now keep their HTTP status even with `--reject-media` off, so a rendered 422 reaches the client as 422 (rewritten to 400 -> preserved). Request-body parsing failures and invalid-request errors that the frontend renders, including backend `InvalidArgument` errors, still return HTTP 400 ([#17874](https://github.com/ai-dynamo/dynamo/pull/17874)).
 
 > **Migrate:** Keep treating HTTP 400 as an invalid request. Update clients and gateways that key off HTTP status to also accept a 422 passed through from a backend as a client error, rather than expecting 400.
 
