@@ -620,7 +620,7 @@ pub struct KvRouterConfig {
     pub conditional_disagg_enabled: bool,
 
     /// Keep media on remote prefill when block-level media routing metadata is absent.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub conditional_disagg_media_requires_prefill: bool,
 
     /// Which conditional-disagg policy to run.
@@ -2208,6 +2208,29 @@ worker_selection:
     }
 
     #[test]
+    fn media_prefill_flag_is_omitted_for_legacy_readers_unless_enabled() {
+        // v1.6 frontends reject unknown fields in a worker's router config,
+        // even when the advertised value is false.
+        let wire = serde_json::to_value(KvRouterConfig::default()).unwrap();
+        assert!(
+            wire.get("conditional_disagg_media_requires_prefill")
+                .is_none()
+        );
+        let decoded: KvRouterConfig = serde_json::from_value(wire).unwrap();
+        assert!(!decoded.conditional_disagg_media_requires_prefill);
+
+        let enabled = KvRouterConfig {
+            conditional_disagg_enabled: true,
+            conditional_disagg_media_requires_prefill: true,
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(enabled).unwrap();
+        assert_eq!(wire["conditional_disagg_media_requires_prefill"], true);
+        let decoded: KvRouterConfig = serde_json::from_value(wire).unwrap();
+        assert!(decoded.conditional_disagg_media_requires_prefill);
+    }
+
+    #[test]
     fn kv_router_config_serializes_defaults_and_rejects_durable_kv_events() {
         let _: KvRouterConfig = serde_json::from_value(serde_json::json!({
             "router_snapshot_threshold": 1_000_000,
@@ -2233,10 +2256,6 @@ worker_selection:
             (
                 "conditional_disagg_enabled",
                 serde_json::json!(config.conditional_disagg_enabled),
-            ),
-            (
-                "conditional_disagg_media_requires_prefill",
-                serde_json::json!(config.conditional_disagg_media_requires_prefill),
             ),
             (
                 "conditional_disagg_policy",

@@ -154,10 +154,10 @@ async fn collect(
 }
 
 fn with_image(mut request: PreprocessedRequest, source: String) -> PreprocessedRequest {
-    request.multi_modal_data = Some(std::collections::HashMap::from([(
+    request.multi_modal_data = Some(std::sync::Arc::new(std::collections::HashMap::from([(
         "image_url".to_string(),
         vec![MultimodalData::RawUrl(source)],
-    )]));
+    )])));
     request
 }
 

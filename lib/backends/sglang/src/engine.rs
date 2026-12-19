@@ -651,6 +651,7 @@ impl LLMEngine for SglangEngine {
             );
         }
         let channel = listener.pool.stream_channel();
+        let max_message_size = listener.pool.max_message_size;
 
         let prompt_tokens = request.token_ids.len() as u32;
         let return_tokens_as_ids = request
@@ -683,7 +684,7 @@ impl LLMEngine for SglangEngine {
                 biased;
                 _ = &mut request_cancellation => None,
                 _ = &mut shutdown_cancellation => None,
-                response = client::generate(channel, grpc_request) => Some(response),
+                response = client::generate(channel, grpc_request, max_message_size) => Some(response),
             };
             let Some(opened) = opened else {
                 yield Ok(LLMEngineOutput::cancelled().with_usage(usage(prompt_tokens, 0)));
@@ -732,6 +733,7 @@ impl LLMEngine for SglangEngine {
                                 break;
                             }
                             Err(status) => {
+                                let status = dynamo_backend_common::transport::v14::response_status(status, max_message_size);
                                 yield Err(client::stream_status_to_dynamo("Generate", status));
                                 break;
                             }
@@ -1245,6 +1247,7 @@ mod tests {
                 connect_attempt_timeout: Duration::from_secs(7),
                 retry_interval: Duration::from_secs(2),
                 startup_deadline: Duration::from_secs(11),
+                ..GrpcTransportConfig::default()
             },
             worker: WorkerConfig {
                 namespace: "test-namespace".into(),
