@@ -127,8 +127,9 @@ Workers on vLLM 0.34 disable automatic model sampling because that version
 cannot check the model sample's decoded size before allocating frames. This
 includes the Intel XPU runtime. They keep the configured software backend.
 A configured uniform hardware decoder stays
-selected when a frame count is set. Qwen2-VL and GLM-4V clips too short for
-their model sampler use uniform sampling on both hardware and software paths.
+selected when a frame count is set. Qwen2-VL and the supported GLM video samplers
+use uniform sampling on both hardware and software paths when a clip is too
+short to select a frame.
 Other sampler validation errors are preserved; for example, Clef-Omni clips
 that exceed its 768-frame limit fail with HTTP 400 on NVDEC.
 

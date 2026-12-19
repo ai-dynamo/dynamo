@@ -3664,7 +3664,16 @@ def test_legacy_vllm_processing_info_keeps_uniform_video_sampling(monkeypatch):
 
 @pytest.mark.usefixtures("pre_read_video_budget")
 @pytest.mark.timeout(60)
-@pytest.mark.parametrize("sampler,total", [("qwen2_vl", 1), ("opencv_dynamic", 6)])
+@pytest.mark.parametrize(
+    "sampler,total",
+    [
+        ("qwen2_vl", 1),
+        ("opencv_dynamic", 6),
+        ("glmga", 6),
+        ("glm46v", 2),
+        ("glm5next", 6),
+    ],
+)
 @pytest.mark.asyncio
 async def test_short_software_video_falls_back_with_budget(monkeypatch, sampler, total):
     import cv2

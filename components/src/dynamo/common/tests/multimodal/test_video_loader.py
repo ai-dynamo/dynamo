@@ -1151,6 +1151,9 @@ async def test_video_batch_shares_budget_and_releases_failed_decode(monkeypatch)
         ("clef_omni", 11550, 30, None),
         ("qwen2_vl", 1, 30, 1),
         ("opencv_dynamic", 6, 30, 6),
+        ("glmga", 6, 30, 6),
+        ("glm46v", 2, 30, 2),
+        ("glm5next", 6, 30, 6),
     ],
 )
 @pytest.mark.vllm

@@ -232,20 +232,38 @@ def _nvdec_model_sampler(media_io: Any) -> str | None:
     return None
 
 
-@functools.lru_cache(maxsize=2)
+_SHORT_CLIP_SAMPLERS: Final = (
+    "qwen2_vl",
+    "opencv_dynamic",
+    "glmga",
+    "glm46v",
+    "glm5next",
+)
+
+
+@functools.lru_cache(maxsize=len(_SHORT_CLIP_SAMPLERS))
 def _short_clip_video_backend(name: str) -> type:
     backend = vllm_video.VIDEO_LOADER_REGISTRY.name2class[name]
 
     def select(cls, source, target, **kwargs):
+        sampling_fps = target.fps
+        if name == "glmga":
+            sampling_fps = min(sampling_fps, backend._MAX_FPS)
+        elif name == "glm46v":
+            sampling_fps = backend._DYNAMIC_FPS_THRESHOLDS[30] * kwargs.get(
+                "temporal_patch_size", 2
+            )
+        elif name == "glm5next" and sampling_fps <= 0:
+            sampling_fps = backend._DEFAULT_FPS
         short_clip = (
-            target.fps > 0
+            sampling_fps > 0
             and source.original_fps > 0
             and (
                 (
                     name == "qwen2_vl"
                     and source.total_frames_num < kwargs.get("temporal_patch_size", 2)
                 )
-                or (name == "opencv_dynamic" and source.duration * target.fps < 1)
+                or (name != "qwen2_vl" and 0 < source.duration * sampling_fps < 1)
             )
         )
         if not short_clip:
@@ -513,10 +531,7 @@ class VideoLoader:
                     exc,
                 )
         software_sampler = _nvdec_model_sampler(media_io)
-        if software_sampler is not None and software_sampler in (
-            "qwen2_vl",
-            "opencv_dynamic",
-        ):
+        if software_sampler in _SHORT_CLIP_SAMPLERS:
             media_io.video_loader = _short_clip_video_backend(software_sampler)()
         try:
             return await asyncio.to_thread(media_io.load_bytes, content)
@@ -603,7 +618,7 @@ class VideoLoader:
         """
         loader = media_io.video_loader
         sampler = _nvdec_model_sampler(media_io)
-        if sampler in ("qwen2_vl", "opencv_dynamic"):
+        if sampler in _SHORT_CLIP_SAMPLERS:
             loader = _short_clip_video_backend(sampler)()
         load = (
             loader.load_bytes_opencv
