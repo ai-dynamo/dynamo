@@ -232,6 +232,32 @@ fn metric_registry_refuses_names_past_the_bound() {
     assert!(snapshot.metric_column_by_name("another_new_name").is_none());
 }
 
+/// A sample stamped ahead of this router's clock is stored at the router's time, so the samples
+/// that follow still win and the sample ages out.
+#[test]
+fn a_future_timestamp_neither_blocks_later_samples_nor_stays_fresh() {
+    use crate::now_epoch_ms;
+
+    let (writer, handle) = DataLayer::channel();
+    let w0 = WorkerWithDpRank::new(1, 0);
+    writer.upsert_worker(w0, cap(8, 256));
+    let id = writer.register_metric("est_wait_ms").unwrap();
+
+    writer.set_custom_metric(w0, id, 1.0, u64::MAX, true);
+    writer.set_kv_used_blocks(w0, 10, u64::MAX);
+    let stored = handle.latest().metric_value(w0, id).unwrap();
+    let now_ms = now_epoch_ms();
+    assert!(stored.observed_at_ms <= now_ms);
+    assert!(!stored.is_fresh(now_ms + 60_000, 1_000));
+
+    writer.set_custom_metric(w0, id, 2.0, now_epoch_ms(), true);
+    writer.set_kv_used_blocks(w0, 20, now_epoch_ms());
+    writer.flush();
+    let row = handle.latest();
+    assert_eq!(row.metric_value(w0, id).unwrap().value, 2.0);
+    assert_eq!(row.get(w0).unwrap().kv_used_blocks(), Some(20));
+}
+
 #[tokio::test]
 async fn watch_stream_notifies_and_closes_cleanly_on_writer_drop() {
     let (writer, mut handle) = DataLayer::channel();
@@ -425,6 +451,13 @@ fn grpc_metric_batch_converts_and_ingests_into_data_layer() {
         urgent: true,
         worker_label: "gpu1".to_string(),
     };
+
+    // A worker's clock does not reach the stored sample.
+    let ahead = MetricBatch {
+        timestamp_unix_millis: u64::MAX,
+        ..proto_batch.clone()
+    };
+    assert!(ahead.into_worker_batch(1, 0).observed_at_ms <= crate::now_epoch_ms());
 
     writer.ingest_batch(&proto_batch.into_worker_batch(1, 0));
 

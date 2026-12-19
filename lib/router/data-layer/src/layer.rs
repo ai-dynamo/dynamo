@@ -25,6 +25,14 @@ pub fn now_epoch_ms() -> u64 {
         .max(1)
 }
 
+/// The timestamp a sample is stored with: the caller's, but never later than this router's
+/// clock. A sample stamped in the future would otherwise win every last-writer comparison and
+/// read as fresh until the clock caught up. `0` means "no sample", so it becomes `1`.
+#[inline]
+fn stamp(observed_at_ms: u64) -> u64 {
+    observed_at_ms.clamp(1, now_epoch_ms())
+}
+
 /// Returned by [`PoolStateHandle::changed`] once the owning [`DataLayerWriter`] shuts down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolStateClosed;
@@ -495,7 +503,7 @@ impl DataLayerWriter {
 
     /// Record engine-reported `kv_used_blocks` for one worker rank (last-writer-wins by timestamp).
     pub fn set_kv_used_blocks(&self, worker: WorkerWithDpRank, blocks: u64, observed_at_ms: u64) {
-        let ts = observed_at_ms.max(1);
+        let ts = stamp(observed_at_ms);
         let replica = self.core.replica.read();
         let mut st = self.core.state.lock();
         let Ok(row) = st.workers.binary_search(&worker) else {
@@ -530,7 +538,7 @@ impl DataLayerWriter {
         if !value.is_finite() {
             return;
         }
-        let ts = observed_at_ms.max(1);
+        let ts = stamp(observed_at_ms);
         let applied = {
             let replica = self.core.replica.read();
             let mut st = self.core.state.lock();
@@ -577,7 +585,7 @@ impl DataLayerWriter {
     /// An `urgent` batch publishes once, and only when one of its values changed; samples that
     /// repeat the stored value refresh their timestamps for the next periodic flush.
     pub fn ingest_batch(&self, batch: &crate::ingest::WorkerMetricBatch) {
-        let ts = batch.observed_at_ms.max(1);
+        let ts = stamp(batch.observed_at_ms);
         let mut changed = false;
         {
             let replica = self.core.replica.read();
@@ -705,7 +713,7 @@ impl DataLayerWriter {
                     let Some(id) = st.metric_id_for_sample(&name, worker) else {
                         return;
                     };
-                    st.apply_custom_metric(row, id, value, observed_at_ms.max(1))
+                    st.apply_custom_metric(row, id, value, stamp(observed_at_ms))
                         == Applied::Changed
                 }
                 DataLayerDelta::KvUsedBlocks {
@@ -716,7 +724,7 @@ impl DataLayerWriter {
                     let Ok(row) = st.workers.binary_search(&worker) else {
                         return;
                     };
-                    st.apply_kv_used_blocks(row, blocks, observed_at_ms.max(1))
+                    st.apply_kv_used_blocks(row, blocks, stamp(observed_at_ms))
                 }
             }
         };

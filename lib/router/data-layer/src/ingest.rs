@@ -19,6 +19,8 @@ use crate::layer::{DataLayerWriter, now_epoch_ms};
 #[derive(Debug, Clone)]
 pub struct WorkerMetricBatch {
     pub worker: WorkerWithDpRank,
+    /// When the router received the batch, on the router's clock; the writer stores nothing
+    /// later than its own clock. A source must not pass a worker's clock through.
     pub observed_at_ms: u64,
     pub kv_used_blocks: Option<u64>,
     pub metrics: Vec<(String, f64)>,

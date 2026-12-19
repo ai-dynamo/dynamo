@@ -22,10 +22,14 @@ impl MetricId {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MetricSample {
     pub value: f64,
+    /// When a router received the sample, in milliseconds since the Unix epoch on that router's
+    /// clock: this router's for a worker stream, a peer router's for a replicated sample. Never
+    /// later than this router's clock at the time the sample was stored.
     pub observed_at_ms: u64,
 }
 
 impl MetricSample {
+    /// Whether the sample is at most `max_age_ms` old at `now_ms` on this router's clock.
     #[inline]
     pub const fn is_fresh(self, now_ms: u64, max_age_ms: u64) -> bool {
         self.observed_at_ms > 0 && now_ms.saturating_sub(self.observed_at_ms) <= max_age_ms

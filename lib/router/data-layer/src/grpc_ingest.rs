@@ -63,6 +63,8 @@ pub struct MetricEntry {
 pub struct MetricBatch {
     #[prost(uint64, tag = "1")]
     pub sequence_number: u64,
+    /// The worker's clock when it built the frame. The router does not use it: frames on one
+    /// stream are applied in stream order and stamped with the router's receive time.
     #[prost(uint64, tag = "2")]
     pub timestamp_unix_millis: u64,
     #[prost(uint32, tag = "3")]
@@ -84,20 +86,22 @@ pub struct MetricBatch {
 }
 
 impl MetricBatch {
+    /// Normalize one frame for [`DataLayerWriter::ingest_batch`], stamped with the time the
+    /// router received it.
     pub fn into_worker_batch(self, worker_id: u64, default_dp_rank: u32) -> WorkerMetricBatch {
         let dp_rank = if self.data_parallel_rank == 0 {
             default_dp_rank
         } else {
             self.data_parallel_rank
         };
-        let ts = if self.timestamp_unix_millis == 0 {
-            now_epoch_ms()
-        } else {
-            self.timestamp_unix_millis
-        };
-        let mut batch = WorkerMetricBatch::new(WorkerWithDpRank::new(worker_id, dp_rank), ts)
-            .with_kv_used_blocks(self.used_kv_blocks)
-            .with_urgent(self.urgent);
+        // Stamp with the router's receive time, not the worker's clock: a worker whose clock
+        // runs ahead would win every last-writer comparison and never age out, and one whose
+        // clock stepped back would be ignored.
+        let received_at_ms = now_epoch_ms();
+        let mut batch =
+            WorkerMetricBatch::new(WorkerWithDpRank::new(worker_id, dp_rank), received_at_ms)
+                .with_kv_used_blocks(self.used_kv_blocks)
+                .with_urgent(self.urgent);
         for entry in self.metrics {
             if entry.value.is_finite() {
                 batch.metrics.push((entry.name, entry.value));
