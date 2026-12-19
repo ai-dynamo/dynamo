@@ -4,9 +4,10 @@
 //! Persistent columnar pool-state DataLayer for Dynamo routers. [`channel`] creates one pool's
 //! writer and handle.
 //!
-//! Produces immutable [`PoolSnapshot`] values published both through an `ArcSwap`
-//! for lock-free request-path reads (`PoolStateHandle::latest`) and through a
-//! `tokio::sync::watch` stream for background consumers (`PoolStateHandle::changed`).
+//! Produces immutable [`PoolSnapshot`] values published both through an `ArcSwap`, for
+//! lock-free reads on the request path (`PoolStateHandle::load`) and by background tasks
+//! (`PoolStateHandle::latest`), and through a `tokio::sync::watch` stream for background
+//! consumers that wait for the next snapshot (`PoolStateHandle::changed`).
 //! Multi-replica synchronization attaches directly to [`dynamo_state_sync_core::ReplicaBus`].
 
 #[cfg(feature = "grpc")]
