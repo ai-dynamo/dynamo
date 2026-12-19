@@ -12,7 +12,7 @@
 - **Accepting a name from outside the process.** Metric names come from workers and peers. Register them through `metric_id_for_sample`, which enforces `MAX_CUSTOM_METRICS`; never `expect` on one.
 - **Changing `DataLayerDelta`.** Router replicas send it to each other across rolling upgrades. Keep `DataLayerDeltaRef` byte-identical to it, give a new field `#[serde(default)]`, and do not rename or remove a field. `MetricId` is an index into one pool and must not be sent.
 - **Holding the pool from a callback.** The pool stores its replica handle, so a bus callback holds the pool weakly.
-- **Changing `GrpcMetricSource`.** Move the resume cursor only past a frame `ingest_batch` kept, and ask for a full snapshot when a frame was dropped or the rank's `worker_epoch` changed. Stamp frames with the router's receive time, not the worker's clock.
+- **Changing `GrpcMetricSource`.** Move the resume cursor only past a frame `ingest_batch` kept, and ask for a full snapshot when a frame was dropped or the rank's `worker_epoch` changed. Stamp frames with the router's receive time, not the worker's clock. End an outage only when a stream delivers a frame or stays open for `STABLE_STREAM`: a worker that accepts a subscription and fails the stream at once is still down, and must keep backing off and reach its warning.
 
 ## Performance
 

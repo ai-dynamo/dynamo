@@ -32,8 +32,14 @@ const KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest wait between attempts once the backoff has grown.
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(30);
 /// A source warns once it has been down this long, and again at this interval while it stays
-/// down. Shorter outages are logged at debug. An outage ends when a subscription succeeds.
+/// down. Shorter outages are logged at debug. An outage ends when a stream delivers a frame
+/// or stays open for [`STABLE_STREAM`].
 const DOWN_WARN_INTERVAL: Duration = Duration::from_secs(60);
+/// How long a stream must stay open, with no frame, before its worker counts as up again: one
+/// keepalive interval and its timeout, after which a dead connection would have been closed.
+/// A stream that fails sooner, such as one a worker accepts and then drops, continues the
+/// outage.
+const STABLE_STREAM: Duration = Duration::from_secs(15);
 /// How often a connected source checks that its rank is still the registration it holds a
 /// snapshot for. A rank that left and returned was cleared and needs a new snapshot, and a
 /// push-on-change stream might send nothing to reveal it.
@@ -319,7 +325,7 @@ impl GrpcMetricSource {
     }
 
     /// The wait before the first retry. It doubles on each failure up to 30 seconds and returns
-    /// to this value once a subscription succeeds.
+    /// to this value once a stream delivers a frame or stays open for 15 seconds.
     pub fn with_reconnect_backoff(mut self, backoff: Duration) -> Self {
         self.reconnect_backoff = backoff;
         self
@@ -355,8 +361,8 @@ impl Outage {
         }
     }
 
-    /// A subscription succeeded, so the outage is over. The next failure starts a new one: it
-    /// is retried after the shortest wait and logged at debug again.
+    /// The worker is up again, so the outage is over. The next failure starts a new one: it is
+    /// retried after the shortest wait and logged at debug again.
     fn recovered(&mut self) {
         *self = Self::new(self.base);
     }
@@ -378,20 +384,22 @@ impl Outage {
 }
 
 /// One open subscription: the frames a worker pushes.
-#[async_trait]
 trait FrameStream: Send {
     /// The next frame, or `Ok(None)` when the worker ends the stream.
-    async fn next_frame(&mut self) -> Result<Option<MetricBatch>, tonic::Status>;
+    fn next_frame(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<MetricBatch>, tonic::Status>> + Send;
 }
 
 /// Opens a source's subscriptions. The gRPC client is the one implementation outside tests,
 /// which script the streams a worker would serve.
-#[async_trait]
 trait Subscribe: Send + Sync {
-    async fn subscribe(
+    type Stream: FrameStream;
+
+    fn subscribe(
         &self,
         request: SubscribeMetricsRequest,
-    ) -> Result<Box<dyn FrameStream>, tonic::Status>;
+    ) -> impl Future<Output = Result<Self::Stream, tonic::Status>> + Send;
 }
 
 /// Subscribes over a new gRPC connection to `endpoint`.
@@ -405,27 +413,27 @@ struct GrpcFrames {
     stream: tonic::Streaming<MetricBatch>,
 }
 
-#[async_trait]
 impl FrameStream for GrpcFrames {
     async fn next_frame(&mut self) -> Result<Option<MetricBatch>, tonic::Status> {
         self.stream.message().await
     }
 }
 
-#[async_trait]
 impl Subscribe for GrpcSubscribe {
+    type Stream = GrpcFrames;
+
     async fn subscribe(
         &self,
         request: SubscribeMetricsRequest,
-    ) -> Result<Box<dyn FrameStream>, tonic::Status> {
+    ) -> Result<GrpcFrames, tonic::Status> {
         let mut client = WorkerMetricsClient::connect(self.endpoint.clone())
             .await
             .map_err(|error| tonic::Status::unavailable(format!("connect: {error}")))?;
         let stream = client.subscribe_metrics(request).await?;
-        Ok(Box::new(GrpcFrames {
+        Ok(GrpcFrames {
             _client: client,
             stream,
-        }))
+        })
     }
 }
 
@@ -453,9 +461,9 @@ impl WorkerMetricSource for GrpcMetricSource {
 
 impl GrpcMetricSource {
     /// Keep one subscription open through `subscribe` until `cancel`.
-    async fn run_with(
+    async fn run_with<S: Subscribe>(
         &self,
-        subscribe: &dyn Subscribe,
+        subscribe: &S,
         writer: DataLayerWriter,
         cancel: CancellationToken,
     ) {
@@ -500,16 +508,16 @@ impl GrpcMetricSource {
     }
 
     /// Subscribe from `cursor` and apply frames until the stream ends.
-    async fn stream_once(
+    async fn stream_once<S: Subscribe>(
         &self,
-        subscribe: &dyn Subscribe,
+        subscribe: &S,
         writer: &DataLayerWriter,
         cancel: &CancellationToken,
         cursor: &mut Cursor,
         outage: &mut Outage,
     ) -> StreamEnd {
         let request = cursor.request(self.worker.dp_rank, self.min_interval_ms);
-        let mut stream = tokio::select! {
+        let stream = tokio::select! {
             biased;
             _ = cancel.cancelled() => return StreamEnd::Cancelled,
             subscribed = subscribe.subscribe(request) => match subscribed {
@@ -520,9 +528,31 @@ impl GrpcMetricSource {
                 }
             },
         };
-        // The worker answered. A push-on-change stream may now stay silent, so the outage ends
-        // here and not at the first frame.
-        outage.recovered();
+        let opened = tokio::time::Instant::now();
+        let mut delivered = false;
+        let end = self
+            .apply_frames(stream, writer, cancel, cursor, &mut delivered)
+            .await;
+        // An accepted subscription alone does not show the worker is up: one that accepts and
+        // then fails the stream at once must keep backing off and reach its warning. A frame
+        // does, and so does a stream that stayed open, since a push-on-change stream can be
+        // silent for as long as nothing changes.
+        if delivered || opened.elapsed() >= STABLE_STREAM {
+            outage.recovered();
+        }
+        end
+    }
+
+    /// Apply the frames of one open stream until it ends. Sets `delivered` once the worker has
+    /// pushed a frame.
+    async fn apply_frames(
+        &self,
+        mut stream: impl FrameStream,
+        writer: &DataLayerWriter,
+        cancel: &CancellationToken,
+        cursor: &mut Cursor,
+        delivered: &mut bool,
+    ) -> StreamEnd {
         let mut epoch_check = tokio::time::interval(EPOCH_CHECK_INTERVAL);
         epoch_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -540,6 +570,7 @@ impl GrpcMetricSource {
             };
             match frame {
                 Ok(Some(frame)) => {
+                    *delivered = true;
                     let sequence_number = frame.sequence_number;
                     let batch = frame.into_worker_batch(self.worker.worker_id, self.worker.dp_rank);
                     if !cursor.on_frame(sequence_number, writer.ingest_batch(&batch)) {
@@ -637,11 +668,11 @@ mod tests {
         }
     }
 
-    /// A long outage warns once a minute. Once a subscription succeeds, a later failure is a
+    /// A long outage warns once a minute. Once the worker has recovered, a later failure is a
     /// new outage: retried after the shortest wait and not warned about, however long ago the
     /// last warning was.
     #[test]
-    fn outage_warns_once_a_minute_and_ends_when_a_subscription_succeeds() {
+    fn outage_warns_once_a_minute_and_ends_when_the_worker_recovers() {
         let base = Duration::from_millis(250);
         let at = |start: Instant, seconds: u64| start + Duration::from_secs(seconds);
         let start = Instant::now();
@@ -698,23 +729,23 @@ mod tests {
 
     struct ScriptedStream(tokio::sync::mpsc::UnboundedReceiver<Result<MetricBatch, tonic::Status>>);
 
-    #[async_trait]
     impl FrameStream for ScriptedStream {
         async fn next_frame(&mut self) -> Result<Option<MetricBatch>, tonic::Status> {
             self.0.recv().await.transpose()
         }
     }
 
-    #[async_trait]
     impl Subscribe for ScriptedWorker {
+        type Stream = ScriptedStream;
+
         async fn subscribe(
             &self,
             request: SubscribeMetricsRequest,
-        ) -> Result<Box<dyn FrameStream>, tonic::Status> {
+        ) -> Result<ScriptedStream, tonic::Status> {
             self.requests.lock().push(request);
             let next = self.subscriptions.lock().pop_front();
             match next {
-                Some(Ok(stream)) => Ok(Box::new(stream)),
+                Some(Ok(stream)) => Ok(stream),
                 Some(Err(status)) => Err(status),
                 None => std::future::pending().await,
             }
@@ -938,22 +969,102 @@ mod tests {
         assert!(is_snapshot(&requests[2]));
     }
 
-    /// The outage ends when a subscription succeeds, even on a stream that then sends nothing:
-    /// the next failure is retried after the shortest wait, not the grown one.
+    /// After a long outage, the wait returns to the shortest one once the worker shows it is
+    /// up: by pushing a frame, or by keeping a silent stream open for `STABLE_STREAM`.
     #[tokio::test(start_paused = true)]
-    async fn a_successful_subscription_resets_the_backoff_without_a_frame() {
-        let source = start(true);
-        for _ in 0..8 {
-            source.worker.refuse(tonic::Code::Unavailable);
-        }
-        let quiet = source.worker.accept();
-        let _next = source.worker.accept();
-        source.worker.requests(9).await;
+    async fn a_stream_that_delivers_or_stays_open_ends_the_outage() {
+        for pushes_a_frame in [true, false] {
+            let source = start(true);
+            for _ in 0..8 {
+                source.worker.refuse(tonic::Code::Unavailable);
+            }
+            let stream = source.worker.accept();
+            let _next = source.worker.accept();
+            source.worker.requests(9).await;
+            if pushes_a_frame {
+                stream.send(Ok(frame(1, 1.0))).unwrap();
+                source.applied(1.0).await;
+            } else {
+                tokio::time::sleep(STABLE_STREAM + Duration::from_secs(1)).await;
+            }
 
-        let failed_at = tokio::time::Instant::now();
-        drop(quiet);
-        source.worker.requests(10).await;
-        assert!(failed_at.elapsed() < Duration::from_secs(1));
+            let failed_at = tokio::time::Instant::now();
+            drop(stream);
+            source.worker.requests(10).await;
+            assert!(
+                failed_at.elapsed() < Duration::from_secs(1),
+                "pushes_a_frame={pushes_a_frame}"
+            );
+        }
+    }
+
+    thread_local! {
+        /// The warnings this crate has logged on this thread since [`count_warnings`].
+        static WARNINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    struct CountWarnings;
+
+    impl tracing::Subscriber for CountWarnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+                && metadata.target().starts_with("dynamo_router_data_layer")
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                WARNINGS.with(|count| count.set(count.get() + 1));
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// Count this crate's warnings per thread, for the whole test binary. A subscriber scoped
+    /// to one test would miss them: tracing caches whether a log site is enabled from the
+    /// thread that reaches it first, and other tests reach these sites on other threads.
+    fn count_warnings() {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            tracing::subscriber::set_global_default(CountWarnings)
+                .expect("no other global subscriber in this test binary");
+        });
+    }
+
+    /// A worker that accepts every subscription and then ends or fails the stream at once is
+    /// still down. The source must not retry it at the shortest wait forever: over two minutes
+    /// it backs off to a handful of attempts and warns.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_fails_at_once_continues_the_outage() {
+        count_warnings();
+        for fails_with in [None, Some(tonic::Code::Internal)] {
+            let warned_before = WARNINGS.with(std::cell::Cell::get);
+            let source = start(true);
+            for _ in 0..1_000 {
+                let stream = source.worker.accept();
+                if let Some(code) = fails_with {
+                    stream
+                        .send(Err(tonic::Status::new(code, "scripted")))
+                        .unwrap();
+                }
+                // Dropping the sender ends the stream.
+            }
+
+            tokio::time::sleep(Duration::from_secs(120)).await;
+            let subscriptions = source.worker.requests.lock().len();
+            assert!(
+                (8..=20).contains(&subscriptions),
+                "{subscriptions} subscriptions in two minutes, fails_with={fails_with:?}"
+            );
+            assert!(
+                WARNINGS.with(std::cell::Cell::get) > warned_before,
+                "no warning in two minutes, fails_with={fails_with:?}"
+            );
+        }
     }
 
     /// A source whose worker never answers keeps retrying and stops when cancelled.
