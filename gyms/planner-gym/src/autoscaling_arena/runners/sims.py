@@ -1690,7 +1690,6 @@ def run_arena_replay(
                     telemetry_callback = chained
             telemetry_kwargs: dict[str, Any] = {}
             if telemetry_callback is not None:
-                # Without a callback the native call stays unchanged.
                 telemetry_kwargs["telemetry_callback"] = telemetry_callback
             native = _run_mocker_trace_replay(
                 replay_trace_files,
