@@ -45,18 +45,21 @@ router:
   - changed-files:
       - any-glob-to-any-file:
           - components/src/dynamo/router/**
-          - lib/llm/src/kv_router/**
+          - lib/frontend/discovery/src/shared_cache.rs
+          - lib/router/host/**
+          - lib/backends/common/src/kv_publisher/**
+          - lib/router/kv-state-agent/**
+          - lib/router/state-sync/**
 
 frontend:
   - changed-files:
       - any-glob-to-any-file:
           - components/src/dynamo/frontend/**
-          - lib/llm/src/http/**
-          - lib/llm/src/grpc/**
-          - lib/llm/src/preprocessor/**
-          - lib/llm/src/protocols/**
-          - lib/llm/src/preprocessor.rs
-          - lib/llm/src/tokenizers.rs
+          - lib/frontend/llm/src/http/**
+          - lib/frontend/llm/src/grpc/**
+          - lib/frontend/preprocessor/src/**
+          - lib/frontend/protocols/src/**
+          - lib/frontend/generate-format/**
 
 planner:
   - changed-files:

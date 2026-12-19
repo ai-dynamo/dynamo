@@ -36,7 +36,7 @@ TYPE_FP32: Final[int] = TritonModelConfigPb.DataType.TYPE_FP32
 # maps that to ``BackendError::InvalidArgument`` in ``engine.rs``, which the
 # frontend's classify and embeddings routes surface as HTTP 400. See
 # ``lib/bindings/python/rust/engine.rs::py_err_to_dynamo`` and
-# ``lib/llm/src/http/service/openai.rs::test_backend_invalid_argument_surfaces_as_400``.
+# ``lib/frontend/llm/src/http/service/openai.rs::test_backend_invalid_argument_surfaces_as_400``.
 
 
 def resolve_string_input_name(
@@ -62,6 +62,26 @@ def resolve_string_input_name(
             f"expected exactly 1. Pass {cli_flag} to disambiguate."
         )
     return string_inputs[0]
+
+
+def reject_required_extra_inputs(
+    config: TritonModelConfigPb.ModelConfig,
+    name: str,
+    model_name: str,
+    task_label: str,
+    endpoint: str,
+) -> None:
+    # Requests carry only the selected STRING input, so a required extra
+    # input would pass readiness and then fail every request.
+    required = [i.name for i in config.input if i.name != name and not i.optional]
+    if required:
+        raise ValueError(
+            f"Triton {task_label} model '{model_name}' declares required "
+            f"input(s) {required} besides STRING input '{name}'; the "
+            f"{endpoint} path sends only '{name}'. Mark those inputs "
+            "`optional: true` in the model's config.pbtxt, or serve the "
+            "model with --task tensor and address it over KServe gRPC."
+        )
 
 
 def validate_string_input_dims(
@@ -192,7 +212,7 @@ def reject_unsupported_controls(
 def extract_text_input(input_field: Any, task_label: str) -> list[str]:
     """Convert the request's ``input`` field to a list of text prompts.
 
-    Both ``ClassificationInput`` (lib/llm/src/protocols/openai/classify.rs)
+    Both ``ClassificationInput`` (lib/frontend/protocols/src/openai/classify.rs)
     and ``EmbeddingInput`` (dynamo_protocols::types) are untagged enums
     over single-str / list-of-str / single-token-list / list-of-token-lists.
     The handler accepts text variants only; token-ID variants need per-model
@@ -265,6 +285,13 @@ class PoolingWorkerHandlerBase(ABC):
             input_name,
             task_label=self.task_label,
             cli_flag=self.cli_input_flag,
+        )
+        reject_required_extra_inputs(
+            self._config,
+            self._input_name,
+            model.name,
+            task_label=self.task_label,
+            endpoint=self.endpoint,
         )
         validate_string_input_dims(
             self._config,

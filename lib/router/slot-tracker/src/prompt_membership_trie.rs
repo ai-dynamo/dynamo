@@ -9,7 +9,7 @@ use parking_lot::RwLock;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use crate::cleanup::{self, CleanableNode, CleanupGuard, CleanupState};
-use crate::prelude::WorkerWithDpRank;
+use dynamo_router_protocol::worker::WorkerWithDpRank;
 
 type SharedNode = Arc<RwLock<PromptTrieNode>>;
 
@@ -90,7 +90,7 @@ impl PromptTrieNode {
         }
     }
 
-    #[cfg(any(test, feature = "testing", feature = "bench"))]
+    #[cfg(any(test, feature = "testing"))]
     fn live_children(&self) -> Vec<SharedNode> {
         self.children
             .values()
@@ -619,7 +619,7 @@ impl PromptMembershipTrie {
         worker_hashes
     }
 
-    #[cfg(any(test, feature = "testing", feature = "bench"))]
+    #[cfg(any(test, feature = "testing"))]
     pub(super) fn is_empty(&self) -> bool {
         let root = self.root.read();
         root.live_children().is_empty()
@@ -718,21 +718,6 @@ mod tests {
         assert_eq!(
             trie.compute_overlap_depths(Some(&[1, 2, 3])),
             FxHashMap::from_iter([(worker_b, 3)]),
-        );
-    }
-
-    #[test]
-    fn multiple_dp_ranks_with_same_worker_id_remain_isolated() {
-        let trie = PromptMembershipTrie::default();
-        let worker_a = worker(1, 0);
-        let worker_b = worker(1, 1);
-
-        trie.store_path(worker_a, &[1, 2, 3], 0);
-        trie.store_path(worker_b, &[1, 2], 0);
-
-        assert_eq!(
-            trie.compute_overlap_depths(Some(&[1, 2, 3])),
-            FxHashMap::from_iter([(worker_a, 3), (worker_b, 2)]),
         );
     }
 

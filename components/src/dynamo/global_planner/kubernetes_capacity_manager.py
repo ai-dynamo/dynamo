@@ -16,8 +16,13 @@ a generic ``worker`` — the role hinted by its Planner's
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from typing import Optional
+
+from kubernetes.client import ApiException
+from urllib3.exceptions import HTTPError
 
 from dynamo.global_planner.capacity_manager import (
     CapacityManager,
@@ -27,6 +32,7 @@ from dynamo.global_planner.capacity_manager import (
 from dynamo.global_planner.gpu_cost import GpuCostResolver
 from dynamo.planner import KubernetesConnector, TargetReplica
 from dynamo.planner.connectors.clients.kubernetes_api import KubernetesAPI
+from dynamo.planner.errors import DynamoGraphDeploymentNotFoundError
 from dynamo.planner.monitoring.dgd_services import (
     V1BETA1_GENERIC_WORKER_COMPONENT_TYPE,
     Service,
@@ -36,6 +42,19 @@ from dynamo.planner.monitoring.dgd_services import (
 )
 
 logger = logging.getLogger(__name__)
+
+# (connect, read) seconds for each Kubernetes read in the capacity-release wait.
+_HTTP_TIMEOUT = (3, 10)
+# The last read before the deadline still gets this long to finish.
+_MIN_READ_WAIT_S = 1.0
+# Read failures that the capacity-release wait retries until its deadline.
+_RETRYABLE_READ_ERRORS = (
+    ApiException,
+    DynamoGraphDeploymentNotFoundError,
+    HTTPError,
+    OSError,
+    TimeoutError,
+)
 
 
 class KubernetesCapacityManager(CapacityManager):
@@ -49,8 +68,10 @@ class KubernetesCapacityManager(CapacityManager):
         self,
         namespace: str,
         gpu_cost: Optional[GpuCostResolver] = None,
+        capacity_release_poll_interval_s: float = 2.0,
     ):
         self.namespace = namespace
+        self.capacity_release_poll_interval_s = capacity_release_poll_interval_s
         # Declared GPU costs for pools whose DGD requests no GPUs. Defaulting to
         # an empty resolver preserves the previous behavior exactly: an
         # unpriced pool still fails the read.
@@ -61,6 +82,8 @@ class KubernetesCapacityManager(CapacityManager):
         # components need the role supplied by their Planner's TargetReplica;
         # specialized prefill/decode components do not need a hint.
         self._component_roles: dict[str, dict[str, str]] = {}
+        # Participants whose Pod list returned 403; warn once until it succeeds.
+        self._pod_list_forbidden: set[str] = set()
 
     # ------------------------------------------------------------------ #
     # Discovery / registration                                           #
@@ -334,6 +357,117 @@ class KubernetesCapacityManager(CapacityManager):
         """
         connector = self.connectors[participant_id]
         await connector.set_component_replicas(targets, blocking=blocking)
+
+    async def wait_for_capacity_release(
+        self, pools: PoolSnapshot, max_held_gpus: int, timeout_s: float
+    ) -> bool:
+        """Poll until the GPUs held by ``pools`` are at most ``max_held_gpus``.
+
+        A scaled-down Pod keeps its GPUs through its termination grace period,
+        and the DGD ``Ready`` condition can be true during that time, so only
+        the Pod list shows when the GPUs are free. Kubernetes read failures and
+        reads still running at the deadline count as not released, so the caller
+        fails closed after ``timeout_s``. Other exceptions propagate.
+        """
+        started = time.monotonic()
+        deadline = started + timeout_s
+        waiting = False
+        while True:
+            try:
+                held = await asyncio.wait_for(
+                    asyncio.to_thread(self._held_gpus, pools),
+                    timeout=max(deadline - time.monotonic(), _MIN_READ_WAIT_S),
+                )
+                detail = f"{held} GPUs held, at most {max_held_gpus} allowed"
+            except _RETRYABLE_READ_ERRORS as e:
+                held = None
+                detail = f"capacity read failed: {e}"
+            if held is not None and held <= max_held_gpus:
+                if waiting:
+                    logger.info(
+                        "Scale-down capacity released after %.1fs: %s",
+                        time.monotonic() - started,
+                        detail,
+                    )
+                return True
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "Scale-down capacity still held after %.1fs: %s",
+                    timeout_s,
+                    detail,
+                )
+                return False
+            if not waiting:
+                logger.info(
+                    "Waiting up to %.1fs for scale-down capacity release "
+                    "before scale-up: %s",
+                    timeout_s,
+                    detail,
+                )
+                waiting = True
+            await asyncio.sleep(self.capacity_release_poll_interval_s)
+
+    def _held_gpus(self, pools: PoolSnapshot) -> int:
+        """Count the GPUs held by every GPU pool in ``pools``.
+
+        A pool holds ``max(live replicas, current_replicas) * gpu_per_replica``:
+        terminating Pods still hold their GPUs until they exit. A Pod is live
+        until it reaches phase ``Succeeded`` or ``Failed``. A replica of a
+        multinode component has one Pod per node.
+        """
+        total = 0
+        for participant_id, participant_pools in pools.items():
+            gpu_pools = [
+                spec for spec in participant_pools.values() if spec.gpu_per_replica > 0
+            ]
+            total += sum(s.current_replicas * s.gpu_per_replica for s in gpu_pools)
+            connector = self.connectors.get(participant_id)
+            if connector is None or not gpu_pools:
+                continue
+            dgd_name = connector.parent_dgd_name
+            try:
+                pods = connector.kube_api.list_pods_for_graph(
+                    dgd_name, request_timeout=_HTTP_TIMEOUT
+                )
+            except ApiException as exc:
+                if exc.status != 403:
+                    raise
+                if participant_id not in self._pod_list_forbidden:
+                    self._pod_list_forbidden.add(participant_id)
+                    logger.warning(
+                        "Pod list forbidden for %s; scale-ups count only its "
+                        "replica targets, not its terminating Pods, until "
+                        "pods/list is granted",
+                        participant_id,
+                    )
+                continue
+            self._pod_list_forbidden.discard(participant_id)
+            pods_by_component = KubernetesAPI.partition_pods_by_component(
+                KubernetesAPI.exclude_checkpoint_capture_pods(pods)
+            )
+            components = None
+            for spec in gpu_pools:
+                live_pods = sum(
+                    1
+                    for pod in pods_by_component.get(spec.component_name, [])
+                    if pod.status is None
+                    or pod.status.phase not in ("Succeeded", "Failed")
+                )
+                if live_pods <= spec.current_replicas:
+                    continue
+                if components is None:
+                    components = get_components_by_name(
+                        connector.kube_api.get_graph_deployment(
+                            dgd_name, request_timeout=_HTTP_TIMEOUT
+                        )
+                    )
+                component = components.get(spec.component_name, {})
+                node_count = (component.get("multinode") or {}).get("nodeCount", 1)
+                live_replicas = -(-live_pods // node_count)
+                total += (
+                    max(live_replicas - spec.current_replicas, 0) * spec.gpu_per_replica
+                )
+        return total
 
     def current_replicas(self, participant_id: str) -> dict[str, int]:
         connector = self.connectors[participant_id]
