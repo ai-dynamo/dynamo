@@ -131,17 +131,25 @@ impl OpenEngine {
                 server.engine_role
             )));
         }
-        let model_name = match server.supported_models.as_slice() {
-            [] => String::new(),
-            [only] => only.clone(),
-            models => [served_name, Some(model_path)]
-                .into_iter()
-                .flatten()
-                .find(|name| models.iter().any(|model| model == name))
-                .map(str::to_owned)
-                .ok_or_else(|| invalid_argument(
-                    "OpenEngine server advertises multiple models; specify a matching model path or served name",
-                ))?,
+        let model_name = match (server.supported_models.as_slice(), served_name) {
+            ([], _) => String::new(),
+            (models, Some(name)) => {
+                if !models.iter().any(|model| model == name) {
+                    return Err(invalid_argument(format!(
+                        "OpenEngine server does not advertise the requested served model {name:?}",
+                    )));
+                }
+                name.to_owned()
+            }
+            ([only], None) => only.clone(),
+            (models, None) => {
+                if !models.iter().any(|model| model == model_path) {
+                    return Err(invalid_argument(
+                        "OpenEngine server advertises multiple models; specify a matching model path or served name",
+                    ));
+                }
+                model_path.to_owned()
+            }
         };
         let model = loop {
             match timeout(CONTROL_TIMEOUT, pool.model_info(model_name.clone())).await {

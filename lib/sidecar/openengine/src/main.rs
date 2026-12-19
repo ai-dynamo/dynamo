@@ -14,7 +14,7 @@ struct Args {
     #[arg(long)]
     model_path: String,
 
-    /// Advertised OpenEngine model name to select when the server serves multiple models.
+    /// OpenEngine model name to select. Must match if the server advertises model names.
     #[arg(long, env = "DYN_SERVED_MODEL_NAME")]
     served_model_name: Option<String>,
 }

@@ -491,6 +491,26 @@ async fn discovery_selects_configured_model_over_first_advertised() {
 }
 
 #[tokio::test]
+async fn discovery_rejects_unadvertised_served_name_without_fallback() {
+    for extra_model in [false, true] {
+        let endpoint = serve(Mock {
+            extra_model,
+            ..Default::default()
+        })
+        .await;
+        let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+        let error = engine.prepare("mock", Some("unknown")).await.unwrap_err();
+        assert_eq!(
+            error.error_type(),
+            dynamo_backend_common::ErrorType::Backend(
+                dynamo_backend_common::BackendError::InvalidArgument
+            )
+        );
+        assert!(error.to_string().contains("unknown"));
+    }
+}
+
+#[tokio::test]
 async fn model_discovery_retries_unavailable() {
     let endpoint = serve(Mock {
         model_unavailable_once: Arc::new(AtomicBool::new(true)),
