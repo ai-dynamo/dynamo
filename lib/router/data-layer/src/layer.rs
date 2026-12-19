@@ -470,11 +470,6 @@ impl DataLayerWriter {
         }
     }
 
-    /// Number of active [`PoolStateHandle`] watch subscribers.
-    pub fn subscriber_count(&self) -> usize {
-        self.watch_tx.receiver_count()
-    }
-
     /// Replace the full registered worker set and capacities, preserving metric/load columns for surviving ranks.
     pub fn set_workers(&self, entries: Vec<(WorkerWithDpRank, WorkerCapacity)>) {
         self.core.state.lock().set_workers(entries);

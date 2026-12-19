@@ -142,7 +142,7 @@ pub struct WorkerSelectionPolicyContext<'a> {
     selection_config: &'a SelectionConfig,
     worker_type: WorkerType,
     partition: RoutingPartitionRef<'a>,
-    pool_state: Option<&'a dynamo_router_data_layer::PoolStateHandle>,
+    pub(crate) pool_state: Option<&'a crate::host::PoolStateLink>,
 }
 
 impl<'a> WorkerSelectionPolicyContext<'a> {
@@ -157,22 +157,6 @@ impl<'a> WorkerSelectionPolicyContext<'a> {
             partition,
             pool_state: None,
         }
-    }
-
-    /// Attach a read-only [`PoolStateHandle`](dynamo_router_data_layer::PoolStateHandle)
-    /// for this partition.
-    pub fn with_pool_state(
-        mut self,
-        pool_state: &'a dynamo_router_data_layer::PoolStateHandle,
-    ) -> Self {
-        self.pool_state = Some(pool_state);
-        self
-    }
-
-    pub(crate) fn pool_state_handle(
-        &self,
-    ) -> Option<&'a dynamo_router_data_layer::PoolStateHandle> {
-        self.pool_state
     }
 
     /// The scoring and sampling settings of the model this partition serves. They can differ

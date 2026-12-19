@@ -6,7 +6,7 @@
 //! - Request-path filters, scorers, and pickers declare [`WORKER_METRICS`] and read per-worker
 //!   custom metrics from the host's lent [`PoolSnapshot`] without expanding `CandidateData`.
 //! - Background control loops call [`PoolStateContext::pool_state`] on
-//!   [`WorkerSelectionPolicyContext`] at factory creation to obtain a read-only
+//!   [`WorkerSelectionPolicyContext`] at factory creation to obtain a
 //!   [`PoolStateHandle`] streaming whole-pool snapshots (`latest()` / `changed().await`).
 
 pub use dynamo_router_data_layer::{
@@ -63,8 +63,11 @@ impl WorkerMetricsByRow for WorkerInputView<'_> {
     }
 }
 
-/// Accesses the partition's read-only [`PoolStateHandle`] from [`WorkerSelectionPolicyContext`].
+/// Takes the partition's [`PoolStateHandle`] from [`WorkerSelectionPolicyContext`].
 pub trait PoolStateContext: sealed::Sealed {
+    /// A handle to the partition's pool state, or `None` when the host lends none (a context a
+    /// test built with `WorkerSelectionPolicyContext::new`, for example). Call it in the policy
+    /// factory: taking a handle is what makes the host sample worker loads into the snapshots.
     fn pool_state(&self) -> Option<PoolStateHandle>;
 }
 
@@ -73,6 +76,6 @@ impl sealed::Sealed for WorkerSelectionPolicyContext<'_> {}
 impl PoolStateContext for WorkerSelectionPolicyContext<'_> {
     #[inline]
     fn pool_state(&self) -> Option<PoolStateHandle> {
-        self.pool_state_handle().cloned()
+        self.pool_state.map(crate::host::PoolStateLink::take_handle)
     }
 }

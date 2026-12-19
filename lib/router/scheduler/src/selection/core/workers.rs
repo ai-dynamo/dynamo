@@ -15,6 +15,7 @@ use dynamo_kv_indexer::Indexer;
 use dynamo_kv_indexer::ResidentBlockCountsHandle;
 use dynamo_slot_tracker::MAX_DATA_PARALLEL_RANKS_PER_WORKER;
 use dynamo_worker_selection::WorkerSelectionPolicyContext;
+use dynamo_worker_selection::host::{PoolStateLink, WorkerSelectionPolicyContextHostExt};
 
 impl SelectionCore {
     pub async fn upsert_worker(
@@ -290,7 +291,7 @@ impl SelectionCore {
             .get_or_try_init(|| -> Result<Arc<SelectionEntry>, SelectionError> {
                 // Fail before starting tasks or opening the indexer: a failed init reruns on every
                 // later upsert to this partition.
-                let (data_layer, pool_state) = dynamo_router_data_layer::channel();
+                let pool_state = PoolStateLink::new();
                 let selector = (self.worker_selection_policy_factory)(
                     WorkerSelectionPolicyContext::new(
                         &self.config.selection,
@@ -299,7 +300,8 @@ impl SelectionCore {
                     )
                     .with_pool_state(&pool_state),
                 );
-                let policy_subscribed_pool_state = data_layer.subscriber_count() > 1;
+                // A host wrapper may have handed over the pool of a policy it built earlier.
+                let (data_layer, policy_subscribed_pool_state) = pool_state.into_parts();
                 // Checked per partition, since the factory may build a different policy for each.
                 let inputs =
                     WorkerSelector::<SelectionWorkerConfig>::required_worker_inputs(&selector);
@@ -402,9 +404,8 @@ impl SelectionCore {
                 }
                 let needs_worker_metrics = inputs.contains(WorkerInputs::WORKER_METRICS);
                 if needs_worker_metrics {
-                    scheduler.set_pool_state(pool_state.clone());
+                    scheduler.set_pool_state(data_layer.subscribe());
                 }
-                drop(pool_state);
                 if policy_subscribed_pool_state || needs_worker_metrics {
                     let sampler_writer = data_layer.clone();
                     let sampler_cancel = self.cancel_token.child_token();

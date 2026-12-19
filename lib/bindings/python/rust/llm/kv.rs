@@ -2352,14 +2352,21 @@ async fn create_kv_router_from_endpoint(
             .expect("a configured worker-selection policy waits for a typed model card above");
         let policy_model_name = policy_model_name.unwrap_or_default();
         plugins.with_worker_selection(Arc::new(move |context| {
-            factory(WorkerSelectionPolicyContext::new(
+            use dynamo_worker_selection::host::WorkerSelectionPolicyContextHostExt;
+
+            let policy_context = WorkerSelectionPolicyContext::new(
                 context.selection_config(),
                 policy_worker_role,
                 dynamo_router_protocol::identity::RoutingPartitionRef::new(
                     &policy_model_name,
                     dynamo_router_protocol::identity::DEFAULT_ROUTING_GROUP,
                 ),
-            ))
+            );
+            // Keep the pool state the host lent: the context is rebuilt, not replaced.
+            factory(match context.pool_state_link() {
+                Some(pool_state) => policy_context.with_pool_state(pool_state),
+                None => policy_context,
+            })
         }))
     } else {
         plugins

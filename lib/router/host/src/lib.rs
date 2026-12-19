@@ -58,7 +58,9 @@ use dynamo_scheduler::host::{
     cache_hit_estimates_from_tiered_matches, effective_prefill_tokens,
 };
 use dynamo_slot_tracker::host::{PrefillLoadHint, SchedulerBookingDescriptor};
-use dynamo_worker_selection::host::SelectionConfig;
+use dynamo_worker_selection::host::{
+    PoolStateLink, SelectionConfig, WorkerSelectionPolicyContextHostExt,
+};
 
 pub use dynamo_scheduler::host::OverlapScoresResponse;
 
@@ -207,11 +209,17 @@ impl PreparedSelectionPolicy {
         model_name: Option<&str>,
     ) -> Result<Self> {
         let key = embedded::embedded_partition_key(model_name);
-        let policy = inner(WorkerSelectionPolicyContext::new(
-            &SelectionConfig::from(config),
-            worker_type,
-            key.as_ref(),
-        ));
+        // The partition does not exist yet, so lend the policy a pool of our own and hand it
+        // to the partition when the kernel asks for this policy.
+        let pool_state = PoolStateLink::new();
+        let policy = inner(
+            WorkerSelectionPolicyContext::new(
+                &SelectionConfig::from(config),
+                worker_type,
+                key.as_ref(),
+            )
+            .with_pool_state(&pool_state),
+        );
         let inputs =
             dynamo_scheduler::host::WorkerSelector::<ModelRuntimeConfig>::required_worker_inputs(
                 &policy,
@@ -223,11 +231,16 @@ impl PreparedSelectionPolicy {
             hint_policies.instances(&SelectionConfig::from(config), worker_type, key.as_ref()),
             config,
         )?;
-        let slot = Arc::new(parking_lot::Mutex::new(Some(policy)));
+        let slot = Arc::new(parking_lot::Mutex::new(Some((policy, pool_state))));
         let factory: WorkerSelectionPolicyFactory = Arc::new(move |context| {
             if context.partition() == key.as_ref()
-                && let Some(policy) = slot.lock().take()
+                && let Some((policy, pool_state)) = slot.lock().take()
             {
+                // The policy may hold a handle to the pool it was built with: the partition
+                // must publish to that pool, not to a new one.
+                if let Some(lent) = context.pool_state_link() {
+                    lent.adopt(pool_state);
+                }
                 return policy;
             }
             inner(context)
@@ -4249,6 +4262,55 @@ mod tests {
             .expect("prepare");
         assert_eq!(again.inputs(), inputs, "inputs carried through unchanged");
         assert_eq!(constructions.load(Ordering::SeqCst), 2, "no second probe");
+    }
+
+    /// The frontend builds its policy before the partition exists, so the policy takes its
+    /// pool-state handle from a pool the wrapper made. The partition must then publish to that
+    /// pool, and learn that the policy took a handle.
+    #[test]
+    fn prepared_policy_reads_the_pool_state_its_partition_publishes() {
+        use dynamo_kv_router::plugins::experimental::pool_state::{
+            PoolStateContext, PoolStateHandle,
+        };
+        use dynamo_router_protocol::worker::{WorkerCapacity, WorkerWithDpRank};
+
+        let taken: Arc<parking_lot::Mutex<Option<PoolStateHandle>>> = Arc::default();
+        let factory: WorkerSelectionPolicyFactory = {
+            let taken = Arc::clone(&taken);
+            Arc::new(move |context| {
+                *taken.lock() = context.pool_state();
+                dynamo_router_policies::default_policy(context.selection_config().clone(), "decode")
+            })
+        };
+        let config = KvRouterConfig::default();
+        let prepared = PreparedSelectionPolicy::prepare(
+            factory,
+            &config,
+            WorkerType::Decode,
+            Some("named-model"),
+        )
+        .expect("prepare");
+        let handle = taken
+            .lock()
+            .take()
+            .expect("the prepared policy is lent a pool state");
+
+        // What the kernel does for the partition: lend a link, ask for the policy, keep the pool.
+        let key = embedded::embedded_partition_key(Some("named-model"));
+        let lent = PoolStateLink::new();
+        let _served = (prepared.factory)(
+            WorkerSelectionPolicyContext::new(
+                &SelectionConfig::from(&config),
+                WorkerType::Decode,
+                key.as_ref(),
+            )
+            .with_pool_state(&lent),
+        );
+        assert!(taken.lock().is_none(), "the parked instance served");
+        let (writer, policy_took_handle) = lent.into_parts();
+        assert!(policy_took_handle);
+        writer.upsert_worker(WorkerWithDpRank::new(7, 0), WorkerCapacity::new(None, None));
+        assert_eq!(handle.latest().len(), 1);
     }
 
     /// The factory runs once for the router's partition, and the instance
