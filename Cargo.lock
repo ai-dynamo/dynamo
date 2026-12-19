@@ -3903,6 +3903,7 @@ version = "1.9.0"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "dynamo-router-data-layer",
  "dynamo-router-protocol",
  "dynamo-state-sync-core",
  "http 1.4.1",

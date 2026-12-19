@@ -31,5 +31,7 @@ tonic = { workspace = true, optional = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# The crate's own tests cover the gRPC source, so they build it without `--features grpc`.
+dynamo-router-data-layer = { path = ".", features = ["grpc"] }
 dynamo-state-sync-core = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
