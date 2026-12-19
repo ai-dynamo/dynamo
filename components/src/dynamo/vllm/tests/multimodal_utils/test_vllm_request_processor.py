@@ -3513,10 +3513,13 @@ async def test_inkling2_image_loader_composites_transparency_on_checkerboard():
     )
 
 
-@pytest.mark.skipif(
-    "charging_sampled_frames" not in VideoMediaIO.load_bytes.__code__.co_names,
-    reason="vLLM does not charge sampled frames before decoding",
-)
+@pytest.fixture
+def pre_read_video_budget():
+    if "charging_sampled_frames" not in VideoMediaIO.load_bytes.__code__.co_names:
+        pytest.skip("vLLM does not charge sampled frames before decoding")
+
+
+@pytest.mark.usefixtures("pre_read_video_budget")
 @pytest.mark.timeout(60)
 @pytest.mark.asyncio
 async def test_model_sampled_software_video_obeys_decoded_budget(monkeypatch):
@@ -3656,10 +3659,7 @@ def test_legacy_vllm_processing_info_keeps_uniform_video_sampling(monkeypatch):
     )
 
 
-@pytest.mark.skipif(
-    "charging_sampled_frames" not in VideoMediaIO.load_bytes.__code__.co_names,
-    reason="vLLM does not charge sampled frames before decoding",
-)
+@pytest.mark.usefixtures("pre_read_video_budget")
 @pytest.mark.timeout(60)
 @pytest.mark.parametrize("sampler,total", [("qwen2_vl", 1), ("opencv_dynamic", 6)])
 @pytest.mark.asyncio
