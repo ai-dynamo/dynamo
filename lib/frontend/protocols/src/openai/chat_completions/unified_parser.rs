@@ -457,7 +457,7 @@ impl StructuredJsonDocument {
     fn spans(family: &str, text: &str) -> bool {
         match Self::default().scan(text) {
             JsonDocumentScan::Open => {
-                !complete_channel_json_answer(family, text)
+                !complete_channel_json_answer(family, text, false)
                     && !reasoning_closer_end(family, text)
                         .is_some_and(|end| opens_json_value(&text[end..]))
             }
@@ -920,7 +920,7 @@ fn reasoning_marker_prefill(
         .transpose()
 }
 
-fn complete_channel_json_answer(family: &str, text: &str) -> bool {
+fn complete_channel_json_answer(family: &str, text: &str, finished_normally: bool) -> bool {
     let Some(entry) = registration(family) else {
         return false;
     };
@@ -939,10 +939,16 @@ fn complete_channel_json_answer(family: &str, text: &str) -> bool {
     } else {
         return false;
     };
+    let allow_empty_tail = finished_normally
+        && descriptor.prompt_style
+            == dynamo_parsers_v2::unified::prefill::PromptStyle::RecipientChannels;
     text.match_indices(transition).any(|(at, _)| {
         let answer = &text[at + transition.len()..];
         matches!(StructuredJsonDocument::default().scan(answer), JsonDocumentScan::Closed(end)
-            if answer[end..].trim() == terminator)
+        if {
+            let tail = answer[end..].trim();
+            tail == terminator || allow_empty_tail && tail.is_empty()
+        })
     })
 }
 
@@ -3832,7 +3838,7 @@ fn parse_complete_in_mode(
         {
             policy.starting_state(family, bare_json_starting_state(family))
         }
-        None if complete_channel_json_answer(family, &content[..retained]) => {
+        None if complete_channel_json_answer(family, &content[..retained], false) => {
             policy.starting_state(family, UnifiedParserStartingState::Reasoning)
         }
         None if policy.bare_json_answer(family, guided_tool_constraint)
@@ -4644,7 +4650,7 @@ fn guided_prefix_decision(
     constraint: &GuidedToolConstraint,
     policy: UnifiedRequestPolicy,
     prefill: UnifiedParserStartingState,
-    (terminal, latest_text): (bool, &str),
+    (terminal, finished_normally, latest_text): (bool, bool, &str),
     tools: &[Tool],
 ) -> anyhow::Result<Option<UnifiedParserStartingState>> {
     let native_reasoning = terminal
@@ -4657,7 +4663,9 @@ fn guided_prefix_decision(
                 && native_marker_precedes_reasoning_closer(descriptor, &probe.text)
         })
         && !StructuredJsonDocument::spans(family, &probe.text);
-    if terminal && complete_channel_json_answer(family, &probe.text) || native_reasoning {
+    if terminal && complete_channel_json_answer(family, &probe.text, finished_normally)
+        || native_reasoning
+    {
         Ok(Some(UnifiedParserStartingState::Reasoning))
     } else if terminal
         && (policy.bare_json_answer(family, constraint)
@@ -4745,7 +4753,7 @@ fn flush_undecided_guided_prefixes(
             constraint,
             policy,
             prefill,
-            (true, ""),
+            (true, true, ""),
             tools,
         )?;
         let starting_state =
@@ -5361,7 +5369,7 @@ where
                     probe.push(text);
                     let probe_decision = match guided_prefix_decision(
                         &mut probe, family, &guided_tool_constraint, policy, prefill,
-                        (original.finish_reason.is_some(), text), &tools,
+                        (original.finish_reason.is_some(), original.finish_reason.as_ref() == Some(&FinishReason::Stop), text), &tools,
                     ) {
                         Ok(decision) => decision,
                         Err(error) => {
@@ -17315,7 +17323,64 @@ pub(crate) mod tests {
                 }
             }
         }
+        let thought = r#"{"private":"unfinished"#;
+        let input = format!("{thought}<|eom|><|start|>assistant to=user<|message|>{{\"ok\":true}}");
+        for ending in ["stop", "eof", "usage"] {
+            for split in 0..=input.len() {
+                let mut chunks = vec![
+                    chunk(&input[..split], false),
+                    chunk(&input[split..], ending == "stop"),
+                ];
+                if ending == "usage" {
+                    let mut usage = chunk("", false);
+                    let data = usage.data.as_mut().unwrap();
+                    data.inner.choices.clear();
+                    data.inner.usage = Some(
+                        serde_json::from_value(serde_json::json!({
+                            "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2
+                        }))
+                        .unwrap(),
+                    );
+                    chunks.push(usage);
+                }
+                let parsed = apply_stream_with_policy(
+                    stream::iter(chunks),
+                    None,
+                    GuidedToolConstraint::None,
+                    UnifiedParserStartingState::Reasoning,
+                    "muse_glimmer",
+                    true,
+                    UnifiedRequestPolicy {
+                        json_answer: true,
+                        ..Default::default()
+                    },
+                );
+                let mut options = crate::openai::ParsingOptions::new(
+                    Some("muse_glimmer".into()),
+                    Some("muse_glimmer".into()),
+                );
+                options.json_answer = true;
+                let result =
+                    super::super::aggregator::DeltaAggregator::apply_for_selected_unified_parser(
+                        parsed, options,
+                    )
+                    .await
+                    .unwrap();
+                let message = &result.inner.choices[0].message;
+                assert_eq!(
+                    message.content,
+                    Some(ChatCompletionMessageContent::Text("{\"ok\":true}".into())),
+                    "ending={ending} split={split}",
+                );
+                assert_eq!(
+                    message.reasoning_content.as_deref(),
+                    Some(thought),
+                    "ending={ending} split={split}",
+                );
+            }
+        }
         for raw in [
+            r#"{"note":"<|eom|><|start|>assistant to=user<|message|>{"x":1}"#,
             r#"{"note":"<|eom|>123"#,
             r#"{"note":"<|eom|><|start|>literal"#,
             r#"{"note":"<|eom|><|start|>assistant to=us"#,
