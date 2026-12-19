@@ -46,7 +46,10 @@ from vllm.v1.structured_output.backend_xgrammar import (
 )
 from xgrammar import StructuralTag
 
-from dynamo.common.multimodal.video_loader import has_explicit_video_sampling
+from dynamo.common.multimodal.video_loader import (
+    has_explicit_video_sampling,
+    uniform_video_backend,
+)
 from dynamo.common.utils.guided_json import (
     admits_only_empty_object,
     reject_nonprogressing_guided_json_ref_cycles,
@@ -1054,7 +1057,10 @@ def _prepare_request(
             {"num_frames": fixed_frames}, video_kwargs
         )
     if fixed_frames is not None or has_explicit_video_sampling(video_kwargs):
-        video_kwargs = {"video_backend": "opencv", **video_kwargs}
+        video_kwargs = {
+            "video_backend": uniform_video_backend(video_kwargs),
+            **video_kwargs,
+        }
     if video_kwargs:
         media_io_kwargs["video"] = video_kwargs
     chat_params = ChatParams(

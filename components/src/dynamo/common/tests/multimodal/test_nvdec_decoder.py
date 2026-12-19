@@ -25,7 +25,11 @@ def _clear_cache():
 
 
 def _fake_pynv(
-    num_frames: int = 10, h: int = 4, w: int = 6, reuse_buffer: bool = False
+    num_frames: int = 10,
+    h: int = 4,
+    w: int = 6,
+    reuse_buffer: bool = False,
+    reads: list[int] | None = None,
 ):
     """A stand-in PyNvVideoCodec module returning deterministic HWC uint8 frames."""
     mod = types.ModuleType("PyNvVideoCodec")
@@ -44,6 +48,8 @@ def _fake_pynv(
             return self._n
 
         def __getitem__(self, i):
+            if reads is not None:
+                reads.append(i)
             if reuse_buffer:
                 self._frame.fill(i % 256)
                 return self._frame
@@ -272,6 +278,14 @@ def test_decode_uses_the_given_frame_selector(monkeypatch):
     )
     assert meta["frames_indices"] == [0, 50, 99]
     assert [int(f[0, 0, 0]) for f in frames] == [0, 50, 99, 99]
+    _, padded_meta = nd.decode_video_nvdec(
+        b"x",
+        num_frames=32,
+        select_indices=lambda t, f: [0, 50, 99],
+        pad_to_even=True,
+        pad_indices=True,
+    )
+    assert padded_meta["frames_indices"] == [0, 50, 99, 99]
 
     with pytest.raises(RuntimeError, match="outside"):
         nd.decode_video_nvdec(b"x", num_frames=32, select_indices=lambda t, f: [100])
@@ -301,11 +315,12 @@ def test_decode_samples_uniformly_when_the_sampler_cannot(monkeypatch, selector)
 
 def test_decode_rejects_frames_over_the_byte_limit(monkeypatch):
     """The limit is checked after one frame, before the rest are decoded."""
-    monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv(num_frames=100))
     read = []
+    monkeypatch.setitem(
+        sys.modules, "PyNvVideoCodec", _fake_pynv(num_frames=100, reads=read)
+    )
 
     def _to_rgb(frame):
-        read.append(int(frame[0, 0, 0]))
         return np.asarray(frame, dtype=np.uint8)
 
     monkeypatch.setattr(nd, "_frame_to_rgb_hwc", _to_rgb)

@@ -450,9 +450,9 @@ class VllmMultimodalRequestProcessor:
     ) -> None:
         """Bind the engine client, loaders, and model-specific multimodal policy.
 
-        ``model_video_sampler=False`` keeps the uniform 32-frame video default.
-        Disaggregated workers use it: prefill and decode each load the video,
-        and the handoff does not carry which frames prefill chose. Workers
+        ``model_video_sampler=False`` disables automatic model sampling.
+        Disaggregated workers keep their configured software decoder and
+        uniform NVDEC sampling, since each side loads the video. Workers
         without multimodal input skip the lookup, which can read the Hub.
         """
         self.model = model
@@ -1285,12 +1285,19 @@ class VllmMultimodalRequestProcessor:
         background = (
             _request_background(request) if raw_mm_data.get(IMAGE_URL_KEY) else None
         )
+        cache_media_kwargs: dict[str, Any] = {}
         if background is not None:
-            # vLLM hashes media_io_kwargs with each item, so a cached item
-            # with another background is not reused under the same UUID.
-            prompt_kwargs["media_io_kwargs"] = {
-                "image": {"rgba_background_color": list(background)}
-            }
+            cache_media_kwargs["image"] = {"rgba_background_color": list(background)}
+        if raw_mm_data.get(VIDEO_URL_KEY):
+            video_kwargs = self.video_loader.video_io_kwargs(
+                _media_io_kwargs(request, "video")
+            )
+            video_kwargs.setdefault(
+                "video_backend", vllm_envs.VLLM_VIDEO_LOADER_BACKEND
+            )
+            cache_media_kwargs["video"] = video_kwargs
+        if cache_media_kwargs:
+            prompt_kwargs["media_io_kwargs"] = cache_media_kwargs
         if custom_data:
             media = multi_modal_data or {}
             if media.keys() & custom_data.keys():

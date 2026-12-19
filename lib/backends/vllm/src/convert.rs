@@ -308,7 +308,10 @@ pub(crate) fn build_generate_request(
         lora_name,
         watermarking: None,
         engine_reasoning_gate,
-        media_io_kwargs: None,
+        media_io_kwargs: request
+            .media_io_kwargs
+            .map(|kwargs| json_to_struct_v14(kwargs, "media_io_kwargs"))
+            .transpose()?,
         stream_interval: None,
         kv_hints,
         extra_args_json: None,

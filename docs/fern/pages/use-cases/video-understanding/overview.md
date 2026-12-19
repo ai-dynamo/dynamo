@@ -117,14 +117,16 @@ frontend decoding and the SGLang and TensorRT-LLM workers sample 32 frames. An
 aggregated vLLM worker that decodes the clip itself uses the model's own video
 sampler when vLLM registers one, as `vllm serve` does, and 32 frames otherwise.
 For example, Qwen3-VL samples about 2 frames per second. Disaggregated prefill
-and decode workers keep 32 frames, because each loads the clip and they must
-choose the same frames. A request that sets a positive
+and decode workers keep uniform sampling on NVDEC. Their software decode path
+keeps the configured `VLLM_VIDEO_LOADER_BACKEND`, so both workers choose the same
+frames during an upgrade. A request that sets a positive
 `media_io_kwargs.video.num_frames` or `fps` gets frames sampled uniformly
 under those limits.
 
-Workers on vLLM 0.34 keep uniform sampling at 32 frames because that version
+Workers on vLLM 0.34 disable automatic model sampling because that version
 cannot check the model sample's decoded size before allocating frames. This
-includes the Intel XPU runtime. A configured uniform hardware decoder stays
+includes the Intel XPU runtime. They keep the configured software backend.
+A configured uniform hardware decoder stays
 selected when a frame count is set. Qwen2-VL and GLM-4V clips too short for
 their model sampler use uniform sampling on both hardware and software paths.
 

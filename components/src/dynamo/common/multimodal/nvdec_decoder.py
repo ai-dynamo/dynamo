@@ -279,6 +279,7 @@ def decode_video_nvdec(
     fps: float = -1,
     select_indices: Callable[[int, float], list[int]] | None = None,
     pad_to_even: bool = False,
+    pad_indices: bool = False,
     max_decoded_bytes: int | None = None,
     charge_decoded_bytes: Callable[[int], None] | None = None,
     prepare_source_fps: Callable[[int, float], float] | None = None,
@@ -302,8 +303,8 @@ def decode_video_nvdec(
     clips), the uniform choice is used instead.
 
     ``pad_to_even`` repeats the last frame of a sampler's odd count, as
-    GLM-GA's ``load_bytes`` does; ``frames_indices`` stays unpadded, as in
-    vLLM.
+    GLM-GA's ``load_bytes`` does. ``pad_indices`` also repeats the metadata
+    index for samplers such as Clef-Omni that include it.
 
     ``max_decoded_bytes``, when positive, bounds the RGB bytes of the returned
     frames. The first frame gives the size; ``DecodedVideoTooLargeError`` is
@@ -384,7 +385,8 @@ def decode_video_nvdec(
         )
     metadata = {
         "fps": source_fps,
-        "frames_indices": indices.tolist(),
+        "frames_indices": indices.tolist()
+        + ([int(indices[-1])] if pad and pad_indices else []),
         "total_num_frames": int(total),
         # vLLM's loaders report it; GLM processors that resample fall back to
         # a rounded estimate without it.

@@ -176,23 +176,29 @@ def _require_vllm_video_media() -> tuple[Any, Any, Any]:
     return MediaConnector, VideoMediaIO, ImageMediaIO
 
 
-def has_explicit_video_sampling(
-    media_io_kwargs: Dict[str, Any] | None, defaults: Dict[str, Any] | None = None
-) -> bool:
-    """Whether the request's video ``media_io_kwargs`` set a positive count/rate or the
-    ``-1`` sentinel."""
-    kwargs = dict(defaults or {})
-    runtime = media_io_kwargs or {}
-    if "fps" in runtime and "num_frames" not in runtime:
-        kwargs.pop("num_frames", None)
-    if "num_frames" in runtime and "fps" not in runtime:
-        kwargs.pop("fps", None)
-    kwargs.update(runtime)
+def has_explicit_video_sampling(media_io_kwargs: Dict[str, Any] | None) -> bool:
+    """Whether merged video options specify a frame count or rate."""
+    kwargs = media_io_kwargs or {}
     return any(
         isinstance(kwargs.get(key), (int, float))
         and not isinstance(kwargs.get(key), bool)
         and (kwargs[key] > 0 or kwargs[key] == -1)
         for key in ("num_frames", "fps")
+    )
+
+
+def uniform_video_backend(video_kwargs: Dict[str, Any]) -> str:
+    """Keep a configured uniform decoder when applying frame limits."""
+    configured = (
+        video_kwargs.get("video_backend") or vllm_envs.VLLM_VIDEO_LOADER_BACKEND
+    )
+    backend = vllm_video.VIDEO_LOADER_REGISTRY.name2class.get(configured)
+    return (
+        configured
+        if backend is not None
+        and backend.compute_frames_index_to_sample.__func__
+        == vllm_video.VideoBackend.compute_frames_index_to_sample.__func__
+        else "opencv"
     )
 
 
@@ -207,6 +213,7 @@ _NVDEC_MODEL_SAMPLERS: Final[dict[str, bool]] = {
     "llava_onevision2": False,
     "muse_spark": False,
     "glmga": True,
+    "clef_omni": True,
     "molmo2": False,
 }
 
@@ -318,53 +325,46 @@ class VideoLoader:
 
         return self._vllm_media_connector
 
+    def video_io_kwargs(
+        self, media_io_kwargs: Dict[str, Any] | None = None
+    ) -> Dict[str, Any]:
+        """Merge the options used by decoding and the processor cache."""
+        _, VideoMediaIO, _ = _require_vllm_video_media()
+        defaults = dict(self._video_io_defaults)
+        if self._video_backend is not None:
+            defaults.setdefault("video_backend", self._video_backend)
+        if self._num_frames is not None:
+            defaults["num_frames"] = self._num_frames
+        kwargs = VideoMediaIO.merge_kwargs(defaults, media_io_kwargs or {})
+        if has_explicit_video_sampling(kwargs) and not (media_io_kwargs or {}).get(
+            "video_backend"
+        ):
+            kwargs["video_backend"] = uniform_video_backend(kwargs)
+        return kwargs
+
     def _create_vllm_video_io(
         self, media_io_kwargs: Dict[str, Any] | None = None
     ) -> Any:
         _, VideoMediaIO, ImageMediaIO = _require_vllm_video_media()
-        # Mirror vLLM's MediaConnector.fetch_video: the model sampler, and
-        # VideoMediaIO's own num_frames default unless the operator set one.
-        defaults: Dict[str, Any] = dict(self._video_io_defaults)
-        if (
-            not self._model_video_sampler
-            or self._num_frames is not None
-            or has_explicit_video_sampling(media_io_kwargs, defaults)
-        ):
-            configured = (
-                defaults.get("video_backend") or vllm_envs.VLLM_VIDEO_LOADER_BACKEND
-            )
-            configured_cls = vllm_video.VIDEO_LOADER_REGISTRY.name2class.get(configured)
-            defaults["video_backend"] = (
-                configured
-                if configured_cls is not None
-                and configured_cls.compute_frames_index_to_sample.__func__
-                == vllm_video.VideoBackend.compute_frames_index_to_sample.__func__
-                else "opencv"
-            )
-        elif self._video_backend is not None:
-            defaults.setdefault("video_backend", self._video_backend)
-        if self._num_frames is not None:
-            defaults["num_frames"] = self._num_frames
-        video_io_kwargs = VideoMediaIO.merge_kwargs(defaults, media_io_kwargs or {})
+        video_io_kwargs = self.video_io_kwargs(media_io_kwargs)
         image_kwargs: Dict[str, Any] = {"image_mode": "RGB"}
         if self._max_decoded_bytes is not None and self._max_decoded_bytes > 0:
             shared = _request_video_budget.get() or DecodedVideoBudget(
                 self._max_decoded_bytes
             )
             image_kwargs["decoded_budget"] = _VideoDecodeBudget(shared)
-        return VideoMediaIO(
-            ImageMediaIO(**image_kwargs),
-            **video_io_kwargs,
+        media_io = VideoMediaIO(ImageMediaIO(**image_kwargs), **video_io_kwargs)
+        media_io._dynamo_explicit_sampling = has_explicit_video_sampling(
+            video_io_kwargs
         )
+        return media_io
 
     async def _load_video_with_vllm(
         self, video_url: str, media_io_kwargs: Dict[str, Any] | None = None
     ) -> tuple[np.ndarray, Dict[str, Any]]:
         normalized_url = await validate_media_url(video_url, self._url_policy)
         media_io = self._create_vllm_video_io(media_io_kwargs)
-        request_sampling = has_explicit_video_sampling(
-            media_io_kwargs, self._video_io_defaults
-        )
+        request_sampling = media_io._dynamo_explicit_sampling
 
         # HTTP(S) goes through our SSRF-safe fetcher so each redirect hop is
         # revalidated; vLLM's own fetcher honors redirects without re-checking.
@@ -421,10 +421,23 @@ class VideoLoader:
         or for every clip when ``DYN_DISABLE_NVDEC=1``.
         """
         budget = getattr(getattr(media_io, "image_io", None), "decoded_budget", None)
-        try:
-            return await self._decode_video_with_budget(
+        decode_task = asyncio.create_task(
+            self._decode_video_with_budget(
                 content, media_io, source_url, request_sampling, budget
             )
+        )
+        try:
+            return await asyncio.shield(decode_task)
+        except asyncio.CancelledError:
+
+            def release_after_decode(task):
+                if isinstance(budget, _VideoDecodeBudget):
+                    budget.release()
+                if not task.cancelled():
+                    task.exception()
+
+            decode_task.add_done_callback(release_after_decode)
+            raise
         except DecodedVideoTooLargeError as exc:
             if isinstance(budget, _VideoDecodeBudget):
                 budget.release()
@@ -534,6 +547,8 @@ class VideoLoader:
             args["select_indices"] = self._model_frame_selector(media_io)
             args["prepare_source_fps"] = self._model_source_fps(media_io)
             args["pad_to_even"] = _NVDEC_MODEL_SAMPLERS[sampler]
+            if sampler == "clef_omni":
+                args["pad_indices"] = True
             if self._max_decoded_bytes is not None:
                 args["max_decoded_bytes"] = self._max_decoded_bytes
         budget = getattr(getattr(media_io, "image_io", None), "decoded_budget", None)

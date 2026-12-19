@@ -18,6 +18,7 @@ from vllm.multimodal.cache import (
     LruKeyReplicatedSenderCache,
     MultiModalProcessorOnlyCache,
 )
+from vllm.multimodal.media import VideoMediaIO
 from vllm.multimodal.media.image import ImageMediaIO
 from vllm.multimodal.parse import (
     MultiModalDataItems,
@@ -27,6 +28,7 @@ from vllm.multimodal.parse import (
 )
 from vllm.multimodal.processing.inputs import ProcessorInputs
 from vllm.multimodal.processing.processor import BaseMultiModalProcessor
+from vllm.multimodal.video import VideoBackend
 from vllm.renderers.base import BaseRenderer
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.exceptions import EngineGenerateError
@@ -81,7 +83,10 @@ def _processor(
         if real_image_loader
         else SimpleNamespace(load_image_batch=AsyncMock(return_value=[])),
         video_loader=video_loader
-        or SimpleNamespace(load_video_batch=AsyncMock(return_value=[])),
+        or SimpleNamespace(
+            load_video_batch=AsyncMock(return_value=[]),
+            video_io_kwargs=lambda kwargs: dict(kwargs),
+        ),
         audio_loader=SimpleNamespace(
             load_audio_batch=AsyncMock(return_value=[]),
             load_audio=AsyncMock(return_value=None),
@@ -736,12 +741,7 @@ def _video_processor(monkeypatch, *, model_video_sampler=True, enabled=True):
     )
 
 
-@pytest.mark.parametrize(
-    "pinned_backend,expected", [(None, "qwen3_vl"), ("opencv", "qwen3_vl")]
-)
-def test_video_loader_gets_the_model_video_sampler(
-    monkeypatch, pinned_backend, expected
-):
+def test_video_loader_gets_the_model_video_sampler(monkeypatch):
     """Qwen3-VL resolves to vLLM's registered ``qwen3_vl`` sampler.
 
     The HF config lookup is stubbed; the processor-to-sampler registry is
@@ -753,10 +753,7 @@ def test_video_loader_gets_the_model_video_sampler(
         lambda model_config: "Qwen3VLVideoProcessor",
     )
     monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
-    if pinned_backend is None:
-        monkeypatch.delenv("VLLM_VIDEO_LOADER_BACKEND", raising=False)
-    else:
-        monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", pinned_backend)
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
     getattr_env = mod.vllm_envs.__getattr__
     monkeypatch.setattr(
         mod.vllm_envs, "__getattr__", getattr(getattr_env, "__wrapped__", getattr_env)
@@ -765,7 +762,7 @@ def test_video_loader_gets_the_model_video_sampler(
 
     processor = _video_processor(monkeypatch)
 
-    assert processor.video_loader._video_backend == expected
+    assert processor.video_loader._video_backend == "qwen3_vl"
     media_io = processor.video_loader._create_vllm_video_io()
     assert type(media_io.video_loader).__name__ == "Qwen3VLVideoBackend"
     assert processor.video_loader._max_decoded_bytes == 1234
@@ -3516,6 +3513,10 @@ async def test_inkling2_image_loader_composites_transparency_on_checkerboard():
     )
 
 
+@pytest.mark.skipif(
+    "charging_sampled_frames" not in VideoMediaIO.load_bytes.__code__.co_names,
+    reason="vLLM does not charge sampled frames before decoding",
+)
 @pytest.mark.timeout(60)
 @pytest.mark.asyncio
 async def test_model_sampled_software_video_obeys_decoded_budget(monkeypatch):
@@ -3615,6 +3616,7 @@ async def test_disaggregated_video_keeps_legacy_startup_policy(monkeypatch):
     media_io = processor.video_loader._create_vllm_video_io()
     assert media_io.num_frames == 32
     assert "fps" not in media_io.kwargs
+    assert type(media_io.video_loader).__name__ == "Qwen3VLVideoBackend"
     monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda _: "h264")
     monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda _: True)
 
@@ -3647,9 +3649,17 @@ def test_legacy_vllm_processing_info_keeps_uniform_video_sampling(monkeypatch):
     assert loader._video_backend is None
     assert loader._model_video_sampler is False
     assert loader._video_io_defaults == {}
-    assert type(loader._create_vllm_video_io().video_loader).__name__ == "VideoBackend"
+    backend = loader._create_vllm_video_io().video_loader
+    assert (
+        backend.compute_frames_index_to_sample.__func__
+        is VideoBackend.compute_frames_index_to_sample.__func__
+    )
 
 
+@pytest.mark.skipif(
+    "charging_sampled_frames" not in VideoMediaIO.load_bytes.__code__.co_names,
+    reason="vLLM does not charge sampled frames before decoding",
+)
 @pytest.mark.timeout(60)
 @pytest.mark.parametrize("sampler,total", [("qwen2_vl", 1), ("opencv_dynamic", 6)])
 @pytest.mark.asyncio
@@ -3688,3 +3698,30 @@ async def test_short_software_video_falls_back_with_budget(monkeypatch, sampler,
     capture.read.assert_not_called()
     capture.grab.assert_not_called()
     capture.retrieve.assert_not_called()
+
+
+@pytest.mark.parametrize("count", [4, 8])
+def test_video_cache_identity_includes_effective_decode_options(monkeypatch, count):
+    monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    loader = VideoLoader(video_io_defaults={"fps": 1, "video_backend": "opencv"})
+    processor = _processor(video_loader=loader)
+    prompt = processor.build_tokens_prompt(
+        {
+            "token_ids": [1],
+            "multi_modal_data": {
+                "video_url": [{"Url": "data:video/mp4;base64,eA=="}],
+                "image_url": [{"Url": "data:image/png;base64,eA=="}],
+            },
+            "media_io_kwargs": {
+                "video": {"num_frames": count},
+                "image": {"rgba_background_color": [255, 0, 0]},
+            },
+        },
+        {"video": (np.zeros((1, 2, 2, 3), dtype=np.uint8), {})},
+        None,
+        mm_uuids={"video": ["same-video"]},
+    )
+    assert prompt["media_io_kwargs"] == {
+        "video": {"num_frames": count, "video_backend": "opencv"},
+        "image": {"rgba_background_color": [255, 0, 0]},
+    }

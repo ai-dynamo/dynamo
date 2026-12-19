@@ -1435,3 +1435,25 @@ fn the_prompt_codec_writes_the_message_prost_writes() {
         text.encode_to_vec()
     );
 }
+
+#[test]
+fn video_decode_options_reach_the_engine() {
+    for url in [
+        "https://example.com/video.mp4",
+        "data:video/mp4;base64,AA==",
+    ] {
+        let mut request = epd_request(vec![(
+            "video_url",
+            vec![MultimodalData::RawUrl(url.into())],
+        )]);
+        let options = json!({"video": {"fps": 1}});
+        request.media_io_kwargs = Some(options.clone());
+        let wire =
+            build_generate_request(request, "video-fps".into(), DisaggregationMode::Aggregated)
+                .unwrap();
+        assert_eq!(
+            struct_to_json_v14(wire.media_io_kwargs.unwrap(), PEER, "media_io_kwargs").unwrap(),
+            options
+        );
+    }
+}

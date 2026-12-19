@@ -151,7 +151,7 @@ pub struct RequestTracker {
     isl_tokens: OnceLock<usize>,
 
     /// Worker-reported prompt usage, which may include expanded multimodal tokens.
-    worker_prompt_tokens: OnceLock<usize>,
+    worker_prompt_tokens: Mutex<Option<usize>>,
 
     /// Number of cached tokens derived from the effective cache hit - set once via OnceLock
     cached_tokens: OnceLock<usize>,
@@ -244,7 +244,7 @@ impl RequestTracker {
             kv_overlap_blocks: OnceLock::new(),
             isl_blocks: OnceLock::new(),
             isl_tokens: OnceLock::new(),
-            worker_prompt_tokens: OnceLock::new(),
+            worker_prompt_tokens: Mutex::new(None),
             cached_tokens: OnceLock::new(),
             osl_tokens: AtomicU64::new(0),
             workers: Mutex::new(RoutedWorkers::default()),
@@ -323,15 +323,12 @@ impl RequestTracker {
     }
 
     pub fn record_worker_prompt_tokens(&self, tokens: usize) {
-        let _ = self.worker_prompt_tokens.set(tokens);
+        *self.worker_prompt_tokens.lock() = Some(tokens);
     }
 
     /// Input tokens for request traces; routing keeps its original ISL.
     pub fn input_tokens(&self) -> Option<usize> {
-        self.worker_prompt_tokens
-            .get()
-            .copied()
-            .or_else(|| self.isl_tokens())
+        (*self.worker_prompt_tokens.lock()).or_else(|| self.isl_tokens())
     }
 
     pub fn cached_tokens(&self) -> Option<usize> {
@@ -794,6 +791,9 @@ mod tests {
         assert_eq!(tracker.input_tokens(), Some(1786));
         assert_eq!(tracker.isl_tokens(), Some(1432));
         assert_eq!(tracker.cached_tokens(), Some(256));
+        tracker.record_worker_prompt_tokens(1790);
+        assert_eq!(tracker.input_tokens(), Some(1790));
+        assert_eq!(tracker.isl_tokens(), Some(1432));
 
         let empty = RequestTracker::new();
         empty.record_isl(10, None);

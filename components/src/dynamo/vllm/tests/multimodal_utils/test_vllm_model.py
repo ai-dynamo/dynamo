@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+import vllm.envs as vllm_envs
 
 from dynamo.vllm.multimodal_utils import model as model_module
 from dynamo.vllm.multimodal_utils.model import (
@@ -85,6 +86,10 @@ class TestLoadVisionModel:
         "backend", ["pynvvideocodec", "opencv"], ids=["gpu-decoder", "cpu-decoder"]
     )
     def test_encoder_kv_cache_survives_decoder_reservation(self, monkeypatch, backend):
+        getattr_env = vllm_envs.__getattr__
+        monkeypatch.setattr(
+            vllm_envs, "__getattr__", getattr(getattr_env, "__wrapped__", getattr_env)
+        )
         monkeypatch.delenv("DYN_VLLM_ENCODER_KV_CACHE_MEMORY_BYTES", raising=False)
         monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", backend)
 
