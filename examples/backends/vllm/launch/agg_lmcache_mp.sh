@@ -33,14 +33,23 @@ lmcache server \
   --port "$LMCACHE_PORT" --http-port "$LMCACHE_HTTP_PORT" &
 
 # Wait until the server's HTTP admin endpoint is healthy before launching workers.
-for _ in $(seq 1 60); do
-  curl -sf "http://localhost:$LMCACHE_HTTP_PORT/healthcheck" >/dev/null 2>&1 && break
+deadline=$((SECONDS + 60))
+healthy=false
+while (( SECONDS < deadline )); do
+  remaining=$((deadline - SECONDS))
+  (( remaining > 0 )) || break
+  request_timeout=$((remaining < 2 ? remaining : 2))
+  if curl -sf --max-time "$request_timeout" "http://localhost:$LMCACHE_HTTP_PORT/healthcheck" >/dev/null 2>&1; then
+    healthy=true
+    break
+  fi
+  (( SECONDS < deadline )) || break
   sleep 1
 done
-curl -sf "http://localhost:$LMCACHE_HTTP_PORT/healthcheck" >/dev/null 2>&1 || {
+if [[ "$healthy" != true ]] || (( SECONDS >= deadline )); then
   echo "lmcache server failed to become healthy on :$LMCACHE_HTTP_PORT" >&2
   exit 1
-}
+fi
 
 python -m dynamo.frontend &
 

@@ -46,17 +46,26 @@ lmcache server \
 LMCACHE_PID=$!
 
 deadline=$((SECONDS + 60))
-until curl -sf --max-time 2 "http://localhost:$LMCACHE_HTTP_PORT/healthcheck" >/dev/null 2>&1; do
+healthy=false
+while (( SECONDS < deadline )); do
     if ! kill -0 "$LMCACHE_PID" 2>/dev/null; then
         echo "lmcache server exited before becoming healthy" >&2
         exit 1
     fi
-    if (( SECONDS >= deadline )); then
-        echo "lmcache server failed to become healthy on :$LMCACHE_HTTP_PORT" >&2
-        exit 1
+    remaining=$((deadline - SECONDS))
+    (( remaining > 0 )) || break
+    request_timeout=$((remaining < 2 ? remaining : 2))
+    if curl -sf --max-time "$request_timeout" "http://localhost:$LMCACHE_HTTP_PORT/healthcheck" >/dev/null 2>&1; then
+        healthy=true
+        break
     fi
+    (( SECONDS < deadline )) || break
     sleep 1
 done
+if [[ "$healthy" != true ]] || (( SECONDS >= deadline )); then
+    echo "lmcache server failed to become healthy on :$LMCACHE_HTTP_PORT" >&2
+    exit 1
+fi
 
 echo "🔧 Starting dynamo worker with LMCache enabled..."
 
