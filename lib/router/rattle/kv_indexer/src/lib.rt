@@ -119,13 +119,33 @@ impl Lookup {
         self.len
     }
 
+    /// Whether the next new key makes the table grow.
+    fn full(&self) -> bool {
+        self.len.saturating_add(1).saturating_mul(2) > self.slots.len()
+    }
+
+    /// An empty table with room for `n` keys before it grows.
+    fn with_room(n: usize) -> Lookup {
+        let wanted = n.saturating_mul(2).saturating_add(2);
+        let mut size: usize = 16;
+        while size < wanted && size < 0x4000_0000_0000_0000 {
+            size = size.saturating_mul(2);
+        }
+        let mut slots: Vec<Slot> = Vec::new();
+        slots.resize(size, EMPTY_SLOT);
+        Lookup { slots, len: 0, zero: None }
+    }
+
     fn mask(&self) -> usize {
         self.slots.len().wrapping_sub(1)
     }
 
     fn home(&self, key: u64) -> usize {
+        // A product's low bits only see the key's low bits, so fold the high half down
+        // before taking them: keys that differ only in high bits must not share a home.
         let mixed = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        ((mixed >> 32) as usize) & self.mask()
+        let folded = (mixed ^ (mixed >> 32)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        ((folded >> 32) as usize) & self.mask()
     }
 
     fn get(&self, key: u64) -> Option<Spot> {
@@ -483,8 +503,15 @@ pub struct Tree {
     blocks: Lookup,
     /// How many `extra` entries the ranks have.
     conflicts: usize,
+    /// How many blocks have left the tree since `blocks` last dropped its stale entries.
+    dead: usize,
     /// What warming the lookup slots read; kept so the reads stay.
     warmth: u64,
+    /// Whether the last `store` got past its checks, and the block it extended.
+    started: bool,
+    start: Spot,
+    /// The blocks the last `remove` released, as node and position pairs.
+    trail: Vec<u32>,
     stack: Vec<u32>,
     released: Vec<u32>,
 }
@@ -501,7 +528,11 @@ impl Tree {
             rank_ids: HashMap::new(),
             blocks: Lookup::new(),
             conflicts: 0,
+            dead: 0,
             warmth: 0,
+            started: false,
+            start: Spot { node: ROOT, pos: 0 },
+            trail: Vec::new(),
             stack: Vec::new(),
             released: Vec::new(),
         }
@@ -555,15 +586,6 @@ impl Tree {
         }
     }
 
-    /// Reads the shared slots of `keys` ahead of their probes, which then overlap their
-    /// cache misses instead of taking them one at a time.
-    fn warm_keys(&mut self, keys: &[u64]) {
-        let mut warmth = self.warmth;
-        for key in keys.iter() {
-            warmth = warmth ^ self.blocks.peek(*key);
-        }
-        self.warmth = warmth;
-    }
 
     /// As `warm_keys`, for the blocks of `blocks` from `from` on.
     fn warm_blocks(&mut self, blocks: &[Block], from: usize) {
@@ -642,6 +664,9 @@ impl Tree {
 
     /// Makes `external` find the block at `here` for `rank`. Returns whether that is new.
     fn map(&mut self, rank: u32, external: u64, here: Spot) -> bool {
+        if self.blocks.full() && self.dead.saturating_mul(4) >= self.blocks.len() {
+            self.purge();
+        }
         let spot = match self.blocks.insert_new(external, here) {
             Some(spot) => spot,
             None => return true,
@@ -674,15 +699,52 @@ impl Tree {
         }
     }
 
-    /// Drops the shared entry of `external` if it names the block at `at`, which is leaving.
-    fn forget(&mut self, external: u64, at: Spot) {
-        if let Some(spot) = self.blocks.remove(external) {
-            if spot != at {
-                let now = self.resolve(spot, external);
-                if now.is_some() && now != Some(at) {
-                    self.blocks.insert(external, spot);
+    /// Drops the shared entries of blocks that left the tree. A block leaving keeps its
+    /// entry until then; `resolve` rejects it, since its spot no longer holds the hash.
+    fn purge(&mut self) {
+        let entries = self.blocks.entries();
+        let mut kept = Lookup::with_room(entries.len());
+        for (key, spot) in entries.iter() {
+            if let Some(now) = self.resolve(*spot, *key) {
+                kept.insert(*key, now);
+            }
+        }
+        self.blocks = kept;
+        self.dead = 0;
+    }
+
+    /// The block next to `spot` whose sequence hash is `external`, if `rank` holds it.
+    fn near(&self, rank: u32, spot: Spot, external: u64) -> Option<Spot> {
+        let n = match self.node(spot.node) {
+            Some(n) => n,
+            None => return None,
+        };
+        let next = spot.pos.saturating_add(1);
+        if next < n.len() && n.external(next) == external && n.cutoff(rank) > next {
+            return Some(Spot { node: spot.node, pos: next });
+        }
+        if spot.pos > 0 {
+            let before = spot.pos.saturating_sub(1);
+            if n.external(before) == external && n.cutoff(rank) > before {
+                return Some(Spot { node: spot.node, pos: before });
+            }
+            return None;
+        }
+        let parent = n.parent;
+        match self.node(parent) {
+            Some(above) => {
+                let len = above.len();
+                if len == 0 {
+                    return None;
+                }
+                let last = len.saturating_sub(1);
+                if above.external(last) == external && above.cutoff(rank) > last {
+                    Some(Spot { node: parent, pos: last })
+                } else {
+                    None
                 }
             }
+            None => None,
         }
     }
 
@@ -761,15 +823,7 @@ impl Tree {
                 }
                 None => return,
             };
-            let mut p = from;
-            while p < len {
-                let external = match self.node(current) {
-                    Some(node) => node.external(p),
-                    None => 0,
-                };
-                self.forget(external, Spot { node: current, pos: p });
-                p = p.saturating_add(1);
-            }
+            self.dead = self.dead.saturating_add(len.saturating_sub(from) as usize);
             match self.node_mut(current) {
                 Some(node) => {
                     node.continuation = NONE;
@@ -936,9 +990,9 @@ impl Tree {
     /// Returns whether the tree changed.
     pub fn store(&mut self, rank: Rank, parent: Option<u64>, blocks: &[Block]) -> Result<bool, EventError> {
         let r = self.touch(rank);
+        self.started = false;
         let mut node = ROOT;
         let mut pos: u32 = 0;
-        let mut changed = false;
         if let Some(parent_hash) = parent {
             for block in blocks {
                 if block.external == parent_hash {
@@ -960,6 +1014,80 @@ impl Tree {
                 None => return Err(EventError::ParentBlockNotFound),
             }
         }
+        self.started = true;
+        self.start = Spot { node, pos };
+        self.store_from(r, node, pos, blocks, true)
+    }
+
+    /// Whether the last `store` got past its checks.
+    pub fn started(&self) -> bool {
+        self.started
+    }
+
+    /// The node of the block the last `store` extended.
+    pub fn start_node(&self) -> u32 {
+        self.start.node
+    }
+
+    /// The position of the block the last `store` extended.
+    pub fn start_pos(&self) -> u32 {
+        self.start.pos
+    }
+
+    /// The blocks the last `remove` released, as node and position pairs.
+    pub fn trail(&self) -> &[u32] {
+        self.trail.as_slice()
+    }
+
+    /// Replays, on a copy of this tree that has seen the same changes, a `store` that
+    /// extended the block at `node` and `pos`, or that stopped at its checks if `started`
+    /// is false. The copy keeps no block lookups: it answers matches only.
+    pub fn replay_store(
+        &mut self,
+        rank: Rank,
+        started: bool,
+        node: u32,
+        pos: u32,
+        blocks: &[Block],
+    ) -> Result<bool, EventError> {
+        let r = self.touch(rank);
+        if !started {
+            return Ok(false);
+        }
+        self.store_from(r, node, pos, blocks, false)
+    }
+
+    /// Replays, on a copy as for `replay_store`, a `remove` that released `trail`.
+    pub fn replay_remove(&mut self, rank: Rank, trail: &[u32]) {
+        let r = self.touch(rank);
+        let mut at: usize = 0;
+        while at.saturating_add(1) < trail.len() {
+            let node = match trail.get(at) {
+                Some(node) => *node,
+                None => return,
+            };
+            let pos = match trail.get(at.saturating_add(1)) {
+                Some(pos) => *pos,
+                None => return,
+            };
+            self.release(r, node, pos);
+            at = at.saturating_add(2);
+        }
+    }
+
+    /// Extends the block at `node` and `pos` with `blocks` for rank `r`. `mapped` keeps
+    /// the block lookups up to date.
+    fn store_from(
+        &mut self,
+        r: u32,
+        node: u32,
+        pos: u32,
+        blocks: &[Block],
+        mapped: bool,
+    ) -> Result<bool, EventError> {
+        let mut node = node;
+        let mut pos = pos;
+        let mut changed = false;
         let mut index: usize = 0;
         let mut warmed = false;
         for block in blocks {
@@ -1017,12 +1145,12 @@ impl Tree {
             }
             // A block that was already in the tree is mapped already, unless its sequence hash
             // may be another block's too.
-            if created && !warmed {
+            if mapped && created && !warmed {
                 // Every block after a new one is new too, so each will be mapped.
                 warmed = true;
                 self.warm_blocks(blocks, index);
             }
-            if created || self.conflicts > 0 {
+            if mapped && (created || self.conflicts > 0) {
                 let external = match self.node(node) {
                     Some(n) => n.external(pos),
                     None => block.external,
@@ -1038,18 +1166,34 @@ impl Tree {
     /// Applies a removed event. Every block is tried, and the first miss is reported.
     pub fn remove(&mut self, rank: Rank, blocks: &[u64]) -> Result<(), EventError> {
         let r = self.touch(rank);
+        self.trail.clear();
         let mut result = Ok(());
-        self.warm_keys(blocks);
+        // A removal usually names neighbouring blocks, which `near` finds without a lookup.
+        let mut hint: Option<Spot> = None;
         for external in blocks {
-            let mut found = false;
-            if let Some(spot) = self.locate(r, *external) {
-                if self.holds(r, spot) {
-                    self.release(r, spot.node, spot.pos);
-                    found = true;
+            let mut found = match hint {
+                Some(last) => self.near(r, last, *external),
+                None => None,
+            };
+            if found.is_none() {
+                if let Some(spot) = self.locate(r, *external) {
+                    if self.holds(r, spot) {
+                        found = Some(spot);
+                    }
                 }
             }
-            if !found && result.is_ok() {
-                result = Err(EventError::BlockNotFound);
+            match found {
+                Some(spot) => {
+                    self.release(r, spot.node, spot.pos);
+                    self.trail.push(spot.node);
+                    self.trail.push(spot.pos);
+                    hint = Some(spot);
+                }
+                None => {
+                    if result.is_ok() {
+                        result = Err(EventError::BlockNotFound);
+                    }
+                }
             }
         }
         result

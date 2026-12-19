@@ -86,6 +86,66 @@ pub extern "C" fn rattle_kv_remove(index: &mut Index, worker_id: u64, dp_rank: u
     status(index.tree.remove(Rank { worker_id, dp_rank }, externals))
 }
 
+/// Whether the last store got past its checks; fills `out` with the node and position of
+/// the block it extended.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_start(index: &Index, out: &mut [u32]) -> bool {
+    if let Some(slot) = out.get_mut(0) {
+        *slot = index.tree.start_node();
+    }
+    if let Some(slot) = out.get_mut(1) {
+        *slot = index.tree.start_pos();
+    }
+    index.tree.started()
+}
+
+/// The node and position pairs of the blocks the last remove released, as a count of
+/// `u32`s; fills as many as fit in `out`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_trail(index: &Index, out: &mut [u32]) -> usize {
+    let trail = index.tree.trail();
+    let mut at: usize = 0;
+    while at < trail.len() && at < out.len() {
+        if let (Some(slot), Some(value)) = (out.get_mut(at), trail.get(at)) {
+            *slot = *value;
+        }
+        at += 1;
+    }
+    trail.len()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_replay_store(
+    index: &mut Index,
+    worker_id: u64,
+    dp_rank: u32,
+    started: bool,
+    node: u32,
+    pos: u32,
+    externals: &[u64],
+    locals: &[u64],
+) -> u32 {
+    if externals.len() != locals.len() {
+        return 3;
+    }
+    let mut blocks = std::mem::take(&mut index.blocks);
+    blocks.clear();
+    for position in 0..externals.len() {
+        blocks.push(Block { external: externals[position], local: locals[position] });
+    }
+    let result = match index.tree.replay_store(Rank { worker_id, dp_rank }, started, node, pos, &blocks) {
+        Ok(_) => OK,
+        Err(error) => status(Err(error)),
+    };
+    index.blocks = blocks;
+    result
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_replay_remove(index: &mut Index, worker_id: u64, dp_rank: u32, trail: &[u32]) {
+    index.tree.replay_remove(Rank { worker_id, dp_rank }, trail);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rattle_kv_clear(index: &mut Index, worker_id: u64, dp_rank: u32) {
     index.tree.clear(Rank { worker_id, dp_rank });

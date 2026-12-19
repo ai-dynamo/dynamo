@@ -51,6 +51,28 @@ mod ffi {
             externals: *const u64,
             externals_len: usize,
         ) -> u32;
+        pub fn rattle_kv_start(index: *const c_void, out: *mut u32, out_len: usize) -> bool;
+        pub fn rattle_kv_trail(index: *const c_void, out: *mut u32, out_len: usize) -> usize;
+        #[allow(clippy::too_many_arguments)]
+        pub fn rattle_kv_replay_store(
+            index: *mut c_void,
+            worker_id: u64,
+            dp_rank: u32,
+            started: bool,
+            node: u32,
+            pos: u32,
+            externals: *const u64,
+            externals_len: usize,
+            locals: *const u64,
+            locals_len: usize,
+        ) -> u32;
+        pub fn rattle_kv_replay_remove(
+            index: *mut c_void,
+            worker_id: u64,
+            dp_rank: u32,
+            trail: *const u32,
+            trail_len: usize,
+        );
         pub fn rattle_kv_clear(index: *mut c_void, worker_id: u64, dp_rank: u32);
         pub fn rattle_kv_remove_worker(index: *mut c_void, worker_id: u64);
         pub fn rattle_kv_remove_worker_dp_rank(index: *mut c_void, worker_id: u64, dp_rank: u32);
@@ -171,7 +193,10 @@ fn fill_details(hits: &[Hit], details: &mut MatchDetails) {
     scores.reserve(hits.len());
     details.last_matched_hashes.reserve(hits.len());
     for hit in hits {
-        if scores.get(&hit.worker).is_some_and(|&known| known >= hit.depth) {
+        if scores
+            .get(&hit.worker)
+            .is_some_and(|&known| known >= hit.depth)
+        {
             continue;
         }
         scores.insert(hit.worker, hit.depth);
@@ -192,7 +217,7 @@ unsafe impl Send for RattleTree {}
 // SAFETY: Methods that take `&self` only read the tree.
 unsafe impl Sync for RattleTree {}
 
-/// A tree mutation, kept so that a lane can apply it to both copies of its tree.
+/// An event, as the tree applies it.
 enum Op {
     Store {
         worker_id: WorkerId,
@@ -210,8 +235,6 @@ enum Op {
         worker_id: WorkerId,
         dp_rank: u32,
     },
-    RemoveWorker(WorkerId),
-    RemoveRank(WorkerId, u32),
 }
 
 impl Op {
@@ -236,6 +259,51 @@ impl Op {
     }
 }
 
+/// A change to a lane's primary tree, logged so that its mirror can replay it. Ranges
+/// index the `Log`'s buffers.
+enum Entry {
+    /// `words[words..words + len]` are the external hashes and the next `len` the local
+    /// ones. `node` and `pos` name the block the store extended, if it `started`.
+    Store {
+        worker_id: WorkerId,
+        dp_rank: u32,
+        started: bool,
+        node: u32,
+        pos: u32,
+        words: usize,
+        len: usize,
+    },
+    /// `spots[spots..spots + len]` are the node and position pairs the remove released.
+    Remove {
+        worker_id: WorkerId,
+        dp_rank: u32,
+        spots: usize,
+        len: usize,
+    },
+    Clear {
+        worker_id: WorkerId,
+        dp_rank: u32,
+    },
+    RemoveWorker(WorkerId),
+    RemoveRank(WorkerId, u32),
+}
+
+/// The changes a write made to a primary tree, which its mirror has yet to replay.
+#[derive(Default)]
+struct Log {
+    entries: Vec<Entry>,
+    words: Vec<u64>,
+    spots: Vec<u32>,
+}
+
+impl Log {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.words.clear();
+        self.spots.clear();
+    }
+}
+
 /// A reader count on its own cache line.
 #[repr(align(128))]
 #[derive(Default)]
@@ -250,19 +318,23 @@ impl Drop for Reading<'_> {
     }
 }
 
-/// A lane's tree, kept twice so that lookups never wait for the lane. Lookups read the
-/// active copy; a write goes to the other copy, which then becomes the active one. Before
-/// each write, the other copy first replays the writes it missed.
+const PRIMARY: usize = 0;
+const MIRROR: usize = 1;
+
+/// A lane's tree, kept twice so that lookups never wait for the lane. The primary copy
+/// keeps the block lookups and takes each write. The mirror replays the logged outcome of
+/// the write, which needs no lookups. Lookups read the mirror while the primary changes,
+/// and the primary while the mirror catches up.
 struct Shard {
     sides: [UnsafeCell<RattleTree>; 2],
     active: AtomicUsize,
     readers: [Readers; 2],
-    /// The writes the inactive copy missed. Its lock also orders writers.
-    behind: Mutex<Vec<Op>>,
+    /// The current write's changes. Its lock orders writers.
+    log: Mutex<Log>,
 }
 
 // SAFETY: A reader only reads `sides[side]` while counted in `readers[side]` after seeing
-// `side` active, and a writer, holding `behind`, only changes the inactive side once its
+// `side` active. A writer holds `log`, and only changes a side once it is inactive and its
 // count is zero; see `read` and `write`. `RattleTree` is `Send` and `Sync`.
 unsafe impl Sync for Shard {}
 
@@ -273,9 +345,9 @@ impl Shard {
                 UnsafeCell::new(RattleTree::new()),
                 UnsafeCell::new(RattleTree::new()),
             ],
-            active: AtomicUsize::new(0),
+            active: AtomicUsize::new(PRIMARY),
             readers: Default::default(),
-            behind: Mutex::new(Vec::new()),
+            log: Mutex::new(Log::default()),
         }
     }
 
@@ -285,7 +357,7 @@ impl Shard {
             let count = &self.readers[side].0;
             count.fetch_add(1, Ordering::SeqCst);
             let _reading = Reading(count);
-            // A writer that flipped `active` before the count rose may be changing `side`.
+            // A writer that switched `active` before the count rose may be changing `side`.
             if self.active.load(Ordering::SeqCst) == side {
                 // SAFETY: No writer changes `side` while this reader is counted on it and
                 // it is, or was after the count rose, active; see `write`.
@@ -294,11 +366,9 @@ impl Shard {
         }
     }
 
-    /// Runs `f` on the inactive copy, once it has caught up, and then makes it active.
-    /// `f` applies its mutations to the tree and pushes them for the other copy.
-    fn write<R>(&self, f: impl FnOnce(&mut RattleTree, &mut Vec<Op>) -> R) -> R {
-        let mut behind = self.behind.lock();
-        let side = 1 - self.active.load(Ordering::SeqCst);
+    /// Makes `side` inactive and waits until no reader is on it.
+    fn vacate(&self, side: usize) {
+        self.active.store(1 - side, Ordering::SeqCst);
         let mut spins = 0u32;
         while self.readers[side].0.load(Ordering::SeqCst) != 0 {
             if spins < 64 {
@@ -308,22 +378,39 @@ impl Shard {
                 std::thread::yield_now();
             }
         }
-        // SAFETY: `side` is inactive and has no readers; a reader that counts itself on it
-        // from now on sees the other side active and leaves without reading. `behind`
+    }
+
+    /// Runs `f` on the primary copy, which logs its changes, and then replays them on the
+    /// mirror.
+    fn write<R>(&self, f: impl FnOnce(&mut RattleTree, &mut Log) -> R) -> R {
+        let mut log = self.log.lock();
+        // The mirror has replayed every earlier write, so readers may move to it.
+        self.vacate(PRIMARY);
+        // SAFETY: The primary is inactive and has no readers; a reader that counts itself
+        // on it from now on sees the mirror active and leaves without reading. `log`
         // excludes other writers.
-        let tree = unsafe { &mut *self.sides[side].get() };
-        for op in behind.drain(..) {
-            let _ = tree.apply_op(&op);
+        let result = f(unsafe { &mut *self.sides[PRIMARY].get() }, &mut log);
+        self.vacate(MIRROR);
+        // SAFETY: As above, for the mirror.
+        let mirror = unsafe { &mut *self.sides[MIRROR].get() };
+        for entry in &log.entries {
+            mirror.replay_entry(&log, entry);
         }
-        let result = f(tree, &mut behind);
-        self.active.store(side, Ordering::SeqCst);
+        log.clear();
         result
     }
 
-    fn mutate(&self, op: Op) {
-        self.write(|tree, behind| {
-            let _ = tree.apply_op(&op);
-            behind.push(op);
+    /// Runs `f` on the primary copy, which has the block lookups the mirror lacks.
+    fn read_primary<R>(&self, f: impl FnOnce(&RattleTree) -> R) -> R {
+        let _log = self.log.lock();
+        // SAFETY: Only a writer, which `log` excludes, changes the primary.
+        f(unsafe { &*self.sides[PRIMARY].get() })
+    }
+
+    fn mutate(&self, entry: Entry) {
+        self.write(|tree, log| {
+            tree.replay_entry(log, &entry);
+            log.entries.push(entry);
         });
     }
 }
@@ -368,6 +455,150 @@ impl RattleTree {
     }
 
     /// Applies `op`, and returns whether it was a store that changed nothing.
+    /// Applies `event` and logs its outcome for a mirror of this tree.
+    fn apply_logged(
+        &mut self,
+        event: &RouterEvent,
+        log: &mut Log,
+    ) -> Result<bool, KvCacheEventError> {
+        let worker_id = event.worker_id;
+        let dp_rank = event.event.dp_rank;
+        match &event.event.data {
+            KvCacheEventData::Stored(store) => {
+                let words = log.words.len();
+                let len = store.blocks.len();
+                log.words
+                    .extend(store.blocks.iter().map(|b| b.block_hash.0));
+                log.words
+                    .extend(store.blocks.iter().map(|b| b.tokens_hash.0));
+                let (externals, locals) = log.words[words..].split_at(len);
+                let parent = store.parent_hash.map(|hash| hash.0);
+                // SAFETY: The slices are live for the call, and the tree is borrowed mutably.
+                let status = unsafe {
+                    ffi::rattle_kv_store(
+                        self.write(),
+                        worker_id,
+                        dp_rank,
+                        parent.is_some(),
+                        parent.unwrap_or(0),
+                        externals.as_ptr(),
+                        len,
+                        locals.as_ptr(),
+                        len,
+                    )
+                };
+                let mut start = [0u32; 2];
+                // SAFETY: `start` is live for the call.
+                let started =
+                    unsafe { ffi::rattle_kv_start(self.read(), start.as_mut_ptr(), start.len()) };
+                log.entries.push(Entry::Store {
+                    worker_id,
+                    dp_rank,
+                    started,
+                    node: start[0],
+                    pos: start[1],
+                    words,
+                    len,
+                });
+                event_error(status).map(|()| status == DUPLICATE_STORE)
+            }
+            KvCacheEventData::Removed(remove) => {
+                let words = log.words.len();
+                log.words
+                    .extend(remove.block_hashes.iter().map(|hash| hash.0));
+                let hashes = &log.words[words..];
+                // SAFETY: As above.
+                let status = unsafe {
+                    ffi::rattle_kv_remove(
+                        self.write(),
+                        worker_id,
+                        dp_rank,
+                        hashes.as_ptr(),
+                        hashes.len(),
+                    )
+                };
+                log.words.truncate(words);
+                let spots = log.spots.len();
+                let room = 2 * remove.block_hashes.len();
+                log.spots.resize(spots + room, 0);
+                let out = &mut log.spots[spots..];
+                // SAFETY: `out` is live for the call.
+                let len = unsafe { ffi::rattle_kv_trail(self.read(), out.as_mut_ptr(), out.len()) }
+                    .min(room);
+                log.spots.truncate(spots + len);
+                log.entries.push(Entry::Remove {
+                    worker_id,
+                    dp_rank,
+                    spots,
+                    len,
+                });
+                event_error(status).map(|()| false)
+            }
+            KvCacheEventData::Cleared => {
+                let entry = Entry::Clear { worker_id, dp_rank };
+                self.replay_entry(log, &entry);
+                log.entries.push(entry);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Applies `entry`, logged in `log` by a primary that this tree mirrors.
+    fn replay_entry(&mut self, log: &Log, entry: &Entry) {
+        match *entry {
+            Entry::Store {
+                worker_id,
+                dp_rank,
+                started,
+                node,
+                pos,
+                words,
+                len,
+            } => {
+                let (externals, locals) = log.words[words..words + 2 * len].split_at(len);
+                // SAFETY: The slices are live for the call, and the tree is borrowed mutably.
+                unsafe {
+                    ffi::rattle_kv_replay_store(
+                        self.write(),
+                        worker_id,
+                        dp_rank,
+                        started,
+                        node,
+                        pos,
+                        externals.as_ptr(),
+                        len,
+                        locals.as_ptr(),
+                        len,
+                    )
+                };
+            }
+            Entry::Remove {
+                worker_id,
+                dp_rank,
+                spots,
+                len,
+            } => {
+                let trail = &log.spots[spots..spots + len];
+                // SAFETY: As above.
+                unsafe {
+                    ffi::rattle_kv_replay_remove(
+                        self.write(),
+                        worker_id,
+                        dp_rank,
+                        trail.as_ptr(),
+                        trail.len(),
+                    )
+                };
+            }
+            Entry::Clear { worker_id, dp_rank } => {
+                // SAFETY: The tree is borrowed mutably.
+                unsafe { ffi::rattle_kv_clear(self.write(), worker_id, dp_rank) };
+            }
+            Entry::RemoveWorker(worker_id) => self.remove_worker(worker_id),
+            Entry::RemoveRank(worker_id, dp_rank) => self.remove_worker_dp_rank(worker_id, dp_rank),
+        }
+    }
+
     fn apply_op(&mut self, op: &Op) -> Result<bool, KvCacheEventError> {
         match op {
             Op::Store {
@@ -413,14 +644,6 @@ impl RattleTree {
             Op::Clear { worker_id, dp_rank } => {
                 // SAFETY: The tree is borrowed mutably.
                 unsafe { ffi::rattle_kv_clear(self.write(), *worker_id, *dp_rank) };
-                Ok(false)
-            }
-            Op::RemoveWorker(worker_id) => {
-                self.remove_worker(*worker_id);
-                Ok(false)
-            }
-            Op::RemoveRank(worker_id, dp_rank) => {
-                self.remove_worker_dp_rank(*worker_id, *dp_rank);
                 Ok(false)
             }
         }
@@ -867,15 +1090,13 @@ impl RattleIndexer {
     fn apply_to(
         &self,
         tree: &mut RattleTree,
-        behind: &mut Vec<Op>,
+        behind: &mut Log,
         event: RouterEvent,
         counters: Option<&crate::PreBoundEventCounters>,
     ) -> bool {
         self.native_block_ids.observe(&event);
         let kind = crate::EventKind::of(&event.event.data);
-        let op = Op::of(&event);
-        let result = tree.apply_op(&op);
-        behind.push(op);
+        let result = tree.apply_logged(&event, behind);
         if let Err(error) = &result {
             tracing::warn!("Failed to apply event: {error:?}");
         }
@@ -1002,10 +1223,10 @@ impl RattleIndexer {
                     self.native_block_ids.remove_worker(worker_id);
                     // Every lane gets this barrier and drops the worker from its own tree.
                     // The sweep that follows it covers trees that no lane runs on.
-                    shard.mutate(Op::RemoveWorker(worker_id));
+                    shard.mutate(Entry::RemoveWorker(worker_id));
                     if sweep_tree {
                         for other in self.live_shards() {
-                            other.mutate(Op::RemoveWorker(worker_id));
+                            other.mutate(Entry::RemoveWorker(worker_id));
                         }
                     }
                     if let Some(tracker) = self.resident_blocks.lock().as_mut() {
@@ -1020,10 +1241,10 @@ impl RattleIndexer {
                 } => {
                     let rank = WorkerWithDpRank::new(worker_id, dp_rank);
                     self.native_block_ids.remove_rank(rank);
-                    shard.mutate(Op::RemoveRank(worker_id, dp_rank));
+                    shard.mutate(Entry::RemoveRank(worker_id, dp_rank));
                     if sweep_tree {
                         for other in self.live_shards() {
-                            other.mutate(Op::RemoveRank(worker_id, dp_rank));
+                            other.mutate(Entry::RemoveRank(worker_id, dp_rank));
                         }
                     }
                     if let Some(tracker) = self.resident_blocks.lock().as_mut() {
@@ -1047,10 +1268,9 @@ impl RattleIndexer {
                     block_hash,
                     resp,
                 } => {
-                    let resident = self
-                        .live_shards()
-                        .iter()
-                        .any(|shard| shard.read(|tree| tree.contains_worker_block(worker, block_hash)));
+                    let resident = self.live_shards().iter().any(|shard| {
+                        shard.read_primary(|tree| tree.contains_worker_block(worker, block_hash))
+                    });
                     let _ = resp.send(resident);
                 }
                 WorkerTask::Flush(sender) => {
