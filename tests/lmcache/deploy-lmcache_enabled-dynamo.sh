@@ -38,7 +38,6 @@ lmcache server \
     --l1-size-gb "$LMCACHE_L1_SIZE_GB" --eviction-policy LRU \
     --port "$LMCACHE_PORT" --http-port "$LMCACHE_HTTP_PORT" &
 
-# Wait until the server's HTTP admin endpoint is healthy before launching the worker.
 for _ in $(seq 1 60); do
     curl -sf "http://localhost:$LMCACHE_HTTP_PORT/healthcheck" >/dev/null 2>&1 && break
     sleep 1
@@ -52,8 +51,6 @@ echo "🔧 Starting dynamo worker with LMCache enabled..."
 
 python -m dynamo.frontend &
 
-# Engine flags match deploy-baseline-dynamo.sh apart from the LMCache settings,
-# so the MMLU comparison isolates LMCache.
 python3 -m dynamo.vllm --model "$MODEL_URL" \
     --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
     --disable-hybrid-kv-cache-manager \
