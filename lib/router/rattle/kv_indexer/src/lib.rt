@@ -93,6 +93,8 @@ impl Dump {
 }
 
 const ROOT: u32 = 0;
+/// How many blocks `Tree::map_all` reads ahead.
+const MAP_RUN: usize = 16;
 const NONE: u32 = 0xFFFF_FFFF;
 
 /// A rank that holds a node, and how many of the node's leading blocks it holds (at least 1).
@@ -740,6 +742,14 @@ impl Tree {
     fn purge(&mut self) {
         let mut kept = std::mem::replace(&mut self.spare, Lookup::new());
         kept.reset(self.blocks.slots.len());
+        if self.conflicts == 0 {
+            // No hash sits in two places, so the table is every block of the tree, each at
+            // its own place. Reading the tree in order avoids a lookup per entry.
+            self.map_all(&mut kept);
+            self.spare = std::mem::replace(&mut self.blocks, kept);
+            self.dead = 0;
+            return;
+        }
         for slot in self.blocks.slots.iter() {
             if slot.key != 0 {
                 if let Some(now) = self.resolve(slot.spot, slot.key) {
@@ -754,6 +764,45 @@ impl Tree {
         }
         self.spare = std::mem::replace(&mut self.blocks, kept);
         self.dead = 0;
+    }
+
+    /// Puts every block of the tree in `table`, a run of a node's blocks at a time: first
+    /// reading each one's slot, so that the misses overlap, then filling them.
+    fn map_all(&mut self, table: &mut Lookup) {
+        let mut warmth = self.warmth;
+        let mut index: usize = 1;
+        while index < self.nodes.len() {
+            if let Some(n) = self.nodes.get(index) {
+                let len = n.externals.len();
+                let mut start: usize = 0;
+                while start < len {
+                    let mut end = start.saturating_add(MAP_RUN);
+                    if end > len {
+                        end = len;
+                    }
+                    let mut at = start;
+                    while at < end {
+                        if let Some(external) = n.externals.get(at) {
+                            warmth = warmth ^ table.peek(*external);
+                        }
+                        at = at.saturating_add(1);
+                    }
+                    at = start;
+                    while at < end {
+                        if let Some(external) = n.externals.get(at) {
+                            if index <= 0xFFFF_FFFF && at <= 0xFFFF_FFFF {
+                                let spot = Spot { node: index as u32, pos: at as u32 };
+                                table.insert(*external, spot);
+                            }
+                        }
+                        at = at.saturating_add(1);
+                    }
+                    start = end;
+                }
+            }
+            index = index.saturating_add(1);
+        }
+        self.warmth = warmth;
     }
 
     /// The block next to `spot` whose sequence hash is `external`, if `rank` holds it.
