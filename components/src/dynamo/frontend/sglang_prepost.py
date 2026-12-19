@@ -417,8 +417,10 @@ def create_parsers(
                 chat_template_kwargs=template_kwargs,
             )
         if _callable_accepts_kwarg(ReasoningParser, "tool_call_parser_active"):
-            reasoning_kwargs["tool_call_parser_active"] = isinstance(
-                tool_call_parser, FunctionCallParser
+            # Only the Muse tool detector unwraps the channel framing Muse keeps.
+            reasoning_kwargs["tool_call_parser_active"] = (
+                isinstance(tool_call_parser, FunctionCallParser)
+                and tool_call_parser_name == "muse"
             )
         reasoning_parser = ReasoningParser(
             model_type=reasoning_parser_name,
