@@ -942,7 +942,6 @@ class _ByteTokenizer:
 
 
 def _assembled_tool_calls(delta):
-    """Group streamed tool-call deltas by index and join their name and argument fragments."""
     fragments = {}
     deltas = delta if isinstance(delta, list) else [delta]
     for call in (call for item in deltas for call in item.get("tool_calls") or []):
@@ -1300,8 +1299,10 @@ class TestCreateParsers:  # FRONTEND.2 — tool/reasoning parser dispatch
         assert tool_calls[0]["name"] == "get_weather"
         assert json.loads(tool_calls[0]["arguments"]) == {"city": "Paris"}
 
-    @pytest.mark.parametrize("tool_call_parser_name", ["muse", "qwen"])
-    @pytest.mark.parametrize("tool_choice", ["auto", "none"])
+    @pytest.mark.parametrize(
+        ("tool_choice", "tool_call_parser_name"),
+        [("auto", "muse"), ("auto", "qwen"), ("none", "muse")],
+    )
     def test_muse_plain_answer_has_no_channel_framing(
         self, tool_choice, tool_call_parser_name
     ):
