@@ -775,7 +775,7 @@ where
             if let Some(link) = self.last_worker_link.as_ref() {
                 self.request.migration_link = Some(link.clone());
             }
-            // The final attempt takes the media instead of copying it. Inline media can be
+            // Attempts share the retained media. The final one takes it: inline media can be
             // megabytes per request, and nothing replays it once no attempt remains.
             let final_media = self.take_media_if_final();
             let mut attempt_request =
@@ -1068,7 +1068,7 @@ where
     /// state, like the prompt. Hand it to the caller so a multi-megabyte inline video is not
     /// pinned for the rest of the response stream. Frontend-decoded media stays: its
     /// descriptors own registered memory, and this change does not alter that lifetime.
-    fn take_media_if_final(&mut self) -> Option<MultimodalDataMap> {
+    fn take_media_if_final(&mut self) -> Option<Arc<MultimodalDataMap>> {
         if self.attempts.has_remaining() {
             return None;
         }
@@ -2483,7 +2483,7 @@ mod tests {
 
     struct MediaRecordingEngine {
         inner: MockEngine,
-        seen: Arc<std::sync::Mutex<Vec<Option<MultimodalDataMap>>>>,
+        seen: Arc<std::sync::Mutex<Vec<Option<Arc<MultimodalDataMap>>>>>,
     }
 
     #[async_trait]
@@ -2510,7 +2510,7 @@ mod tests {
         )])
     }
 
-    fn assert_inline_video(media: &Option<MultimodalDataMap>, what: &str) {
+    fn assert_inline_video(media: &Option<Arc<MultimodalDataMap>>, what: &str) {
         let items = media
             .as_ref()
             .and_then(|media| media.get("video_url"))
@@ -2527,11 +2527,11 @@ mod tests {
         media: MultimodalDataMap,
     ) -> (
         RetryManager<BackendOutput>,
-        Arc<std::sync::Mutex<Vec<Option<MultimodalDataMap>>>>,
+        Arc<std::sync::Mutex<Vec<Option<Arc<MultimodalDataMap>>>>>,
     ) {
         let context_id = uuid::Uuid::new_v4().to_string();
         let mut request = create_mock_request(10);
-        request.multi_modal_data = Some(media);
+        request.multi_modal_data = Some(Arc::new(media));
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let next_generate: ServerStreamingEngine<PreprocessedRequest, Annotated<BackendOutput>> =
             Arc::new(MediaRecordingEngine {
@@ -2588,6 +2588,12 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert_inline_video(&seen[0], "the first attempt");
+        // The attempt shares the retained media; a second copy would double a queued
+        // request's footprint.
+        assert!(Arc::ptr_eq(
+            retry_manager.request.multi_modal_data.as_ref().unwrap(),
+            seen[0].as_ref().unwrap(),
+        ));
     }
 
     #[tokio::test]
@@ -2630,7 +2636,7 @@ mod tests {
             vec![MultimodalData::Decoded(descriptor)],
         )]);
         let (retry_manager, seen) = build_with_media(MockBehavior::Success, 0, media).await;
-        let is_decoded = |media: &Option<MultimodalDataMap>| {
+        let is_decoded = |media: &Option<Arc<MultimodalDataMap>>| {
             media
                 .as_ref()
                 .and_then(|media| media.get("image_url"))

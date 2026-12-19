@@ -306,7 +306,7 @@ pub(crate) fn build_generate_request(
         session_id: None,
         media,
         lora_name,
-        watermarking: None,
+        watermarking: sampling.watermarking,
         engine_reasoning_gate,
         media_io_kwargs: None,
         stream_interval: None,
@@ -852,7 +852,7 @@ fn build_media(
     request: &mut PreprocessedRequest,
     forwarded_uuids: Option<&[String]>,
 ) -> Result<Vec<pb::MediaItem>, DynamoError> {
-    let Some(media_by_modality) = request.multi_modal_data.take() else {
+    let Some(media_by_modality) = request.multi_modal_data.take().map(Arc::unwrap_or_clone) else {
         if request
             .multi_modal_uuids
             .as_ref()
