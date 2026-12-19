@@ -34,8 +34,9 @@ use super::{ConfigError, ThunderAgentConfig};
 const CAPACITY_SNAPSHOT_TTL: Duration = Duration::from_millis(100);
 
 fn capacity_provider(context: RequestClassifierContext) -> Arc<dyn WorkerCapacityProvider> {
-    let block_size = u64::from(context.block_size());
     Arc::new(move || {
+        // The host changes the block size when it rebuilds the worker pool.
+        let block_size = u64::from(context.block_size());
         let workers = context.workers();
         let live_workers = workers.iter().map(|worker| worker.worker());
         let capacities = workers.iter().filter_map(|worker| {
@@ -355,6 +356,27 @@ mod tests {
         assert_eq!(snapshot.capacity(WorkerWithDpRank::new(1, 0)), Some(160));
         assert!(snapshot.is_live(WorkerWithDpRank::new(2, 0)));
         assert!(!snapshot.is_live(WorkerWithDpRank::new(3, 0)));
+    }
+
+    #[test]
+    fn capacity_follows_the_hosts_block_size() {
+        let block_size = Arc::new(std::sync::atomic::AtomicU32::new(64));
+        let context = dynamo_kv_router::plugins::testing::request_classifier_context(
+            Arc::clone(&block_size),
+            || {
+                vec![WorkerInfo::new(
+                    WorkerWithDpRank::new(1, 0),
+                    WorkerCapacity::new(None, Some(100)),
+                )]
+            },
+        );
+        let provider = capacity_provider(context);
+        let worker = WorkerWithDpRank::new(1, 0);
+        assert_eq!(provider.snapshot().capacity(worker), Some(6_400));
+
+        // The host rebuilt the pool with a smaller block size.
+        block_size.store(32, Ordering::Release);
+        assert_eq!(provider.snapshot().capacity(worker), Some(3_200));
     }
 
     #[tokio::test]

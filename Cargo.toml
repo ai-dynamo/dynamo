@@ -16,6 +16,9 @@ members = [
     "lib/global/pool-relay",
     "lib/lora",
     "lib/rl",
+    "lib/pipeline",
+    "lib/transports",
+    "lib/planes",
     "lib/runtime",
     "lib/tokens",
     "lib/truthy",
@@ -107,6 +110,9 @@ dynamo-generate-format-catalog = { path = "lib/frontend/generate-format-catalog"
 aisim-core = { version = "=0.15.0-dev.202612010000000115" }
 
 # Local crates
+dynamo-pipeline = { path = "lib/pipeline", version = "1.9.0" }
+dynamo-transports = { path = "lib/transports", version = "1.9.0" }
+dynamo-planes = { path = "lib/planes", version = "1.9.0" }
 dynamo-runtime = { path = "lib/runtime", version = "1.9.0" }
 dynamo-global-discovery-client = { path = "lib/global/discovery-client", version = "1.9.0" }
 dynamo-llm = { path = "lib/frontend/llm", version = "1.9.0", default-features = false }
@@ -118,8 +124,8 @@ dynamo-lpx = { path = "lib/backends/lpx", version = "1.9.0" }
 dynamo-triton = { path = "lib/backends/triton", version = "1.9.0" }
 dynamo-robot-policy = { path = "lib/backends/robot-policy", version = "1.9.0" }
 dynamo-rl = { path = "lib/rl", version = "1.9.0" }
-dynamo-tokenizers = { version = "=4.5.1" }
-dynamo-renderer = { version = "=11.5.0" }
+dynamo-tokenizers = { version = "=5.0.0" }
+dynamo-renderer = { version = "=12.0.0" }
 dynamo-tokens = { path = "lib/tokens", version = "1.9.0" }
 dynamo-truthy = { path = "lib/truthy", version = "1.9.0" }
 dynamo-env-names = { path = "lib/env-names", version = "1.9.0" }
@@ -161,7 +167,7 @@ dynamo-parsers = { version = "=13.1.0" }
 # Published on crates.io. To see all available versions:
 #   web:          https://crates.io/crates/dynamo-parsers-v2/versions
 #   sparse index: curl https://index.crates.io/dy/na/dynamo-parsers-v2   (one JSON line per release; read the "vers" field)
-dynamo-parsers-v2 = { version = "=0.11.2" }
+dynamo-parsers-v2 = { version = "=0.11.4" }
 dynamo-backend-common = { path = "lib/backends/common", version = "1.9.0" }
 dynamo-engine-plugins = { path = "lib/backends/plugins/builtin", version = "1.9.0" }
 dynamo-engine-catalog = { path = "lib/backends/plugins/catalog", version = "1.9.0" }
@@ -290,8 +296,8 @@ prost-v14 = { package = "prost", version = "0.14.3" }
 prost-types-v14 = { package = "prost-types", version = "0.14.3" }
 tonic-v14 = { package = "tonic", version = "0.14.6" }
 tonic-health-v14 = { package = "tonic-health", version = "0.14.6" }
-vllm-proto = { version = "=0.6.0" }
-sglang-api-types = { version = "=0.1.1" }
+vllm-proto = { version = "=0.7.0" }
+sglang-api-types = { version = "=0.2.0" }
 openengine = { version = "=0.2.2" }
 kube = { version = "2.0.1", default-features = false, features = ["client", "rustls-tls", "aws-lc-rs", "runtime"] }
 k8s-openapi = { version = "0.26.0", features = ["v1_32"] }

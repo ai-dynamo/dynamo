@@ -422,12 +422,12 @@ async fn image_routing_requests(model: &str, block_size: u32) -> Vec<Preprocesse
     );
     // Simulate content changing after URL identity was resolved, preserving the first hint.
     let mut changed = requests[0].clone();
-    changed.multi_modal_data = Some(HashMap::from([(
+    changed.multi_modal_data = Some(Arc::new(HashMap::from([(
         "image_url".into(),
         vec![MultimodalData::RawUrl(
             std::env::var("TRTLLM_E2E_CHANGED_IMAGE").expect("set TRTLLM_E2E_CHANGED_IMAGE"),
         )],
-    )]));
+    )])));
     requests.push(changed);
     requests
 }
@@ -725,10 +725,10 @@ async fn e2e_real_openengine_video() {
         .output_options(OutputOptions::default())
         .build()
         .expect("request");
-    request.multi_modal_data = Some(HashMap::from([(
+    request.multi_modal_data = Some(Arc::new(HashMap::from([(
         "video_url".to_string(),
         vec![MultimodalData::RawUrl(video)],
-    )]));
+    )])));
     request.multi_modal_order = Some(vec![MultimodalItemRef {
         modality: "video_url".to_string(),
         index: 0,
@@ -817,10 +817,10 @@ async fn e2e_real_openengine_audio() {
         .build()
         .expect("request");
     request.extra_args = Some(json!({"formatted_prompt": prompt}));
-    request.multi_modal_data = Some(HashMap::from([(
+    request.multi_modal_data = Some(Arc::new(HashMap::from([(
         "audio_url".to_string(),
         vec![MultimodalData::RawUrl(audio)],
-    )]));
+    )])));
 
     let outputs = collect(&engine, request).await;
     let generated = outputs

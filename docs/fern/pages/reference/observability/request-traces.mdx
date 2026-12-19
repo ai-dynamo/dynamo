@@ -117,6 +117,8 @@ Every row carries the request's `model`. When the client sends an `x-request-id`
 
 Requests with recognized session identity also include captured raw headers in `agent_context.agent_headers`. This map is emitted independently of `DYN_REQUEST_TRACE_HTTP_HEADER_CAPTURE_LIST` and does not require `request_payload` capture. Values are unredacted and may contain arbitrary client data; metadata-only tracing is not a content-sanitization guarantee. Do not send credentials, secrets, or prompt content in agent metadata headers. See [Connect an Agent Harness](../../use-cases/agents/session-ids.mdx#agent-headers) for the captured header families, exclusions, and size limits.
 
+`agent_context.input_trigger` records what started the request: `user_message`, `tool_result`, or `other`. Dynamo classifies it from the content of Chat Completions, Responses, and Anthropic Messages requests. Completions requests carry no message roles, so their `request_end` rows always show `other`. Tool event rows omit the field.
+
 ### `request_payload`
 
 Contains the OpenAI `/v1/chat/completions` client request and, when available, its response. Dynamo

@@ -19,6 +19,7 @@ Most settings go in one YAML file, the router policy file, passed with `--router
 The frontend's router settings are the default for every worker set: the replicas with the same namespace, component, endpoint, model and worker type.
 
 - If a worker set's workers advertise router flags, those replace the frontend's settings for that set. They do not merge: a worker that advertises only `--router-mode kv` gets the defaults, not the frontend's values, so restate every non-default setting on the workers.
+- One exception applies to the prefill hop of disaggregated serving. When the prefill workers advertise router flags without a policy file, the hop still uses the decode worker set's policy file for its policy classes, worker selection and request classifier, because requests are classified and queued there. The file's `router` section is not applied over the advertised settings.
 - The frontend logs what each set resolved to: `Activating router` for an aggregated or decode set, `Activating prefill router` for the prefill hop.
 
 ### Worker-Set Admission and Succession
@@ -117,6 +118,8 @@ router:
 
 ### AIS Prefill Load Model
 
+For offline deployments with a Hugging Face model ID, [prefetch the model configuration into the AISim cache](../../../../reference/components/mocker-cli-reference.mdx#offline-model-preparation) before starting the Frontend. The Router needs a ready estimator at startup and cannot train one from traffic.
+
 With `--router-prefill-load-model ais`, the router predicts each request's prefill time with an AIS perf model and decays the oldest active prefill on each worker, instead of holding prompt load until the first token. It needs `--router-mode kv` and prefill-token tracking:
 
 ```bash
@@ -136,6 +139,8 @@ A busy threshold marks a worker as full. Where the threshold lives decides what 
 |---|---|
 | `--active-decode-blocks-threshold`, `--active-prefill-tokens-threshold`, `--active-prefill-tokens-threshold-frac` | Remove a full worker from the candidates. See [Router Filtering](worker-filtering.md). |
 | A policy class's `prefill_busy_threshold_frac` or `decode_busy_threshold_frac` | Hold the request in the router while every eligible worker is full, then route on fresh load. |
+
+In disaggregated serving the decode worker set's queue is a pass-through, so neither hop enforces `decode_busy_threshold_frac`; the frontend logs a warning when a policy sets it.
 
 ### Policy-Class Queues
 
