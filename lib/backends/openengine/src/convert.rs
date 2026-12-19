@@ -454,7 +454,13 @@ pub(super) fn response(wire: pb::GenerateResponse) -> Result<Option<LLMEngineOut
         }
         Some(Event::Finished(done)) if done.output_index == Some(0) => {
             let mut chunk = match pb::FinishReason::try_from(done.reason) {
-                Ok(pb::FinishReason::Stop) => LLMEngineOutput::stop(),
+                Ok(pb::FinishReason::Stop) => LLMEngineOutput {
+                    stop_reason: done
+                        .stop_match
+                        .and_then(|matched| matched.r#match)
+                        .map(stop_reason),
+                    ..LLMEngineOutput::stop()
+                },
                 Ok(pb::FinishReason::Length) => LLMEngineOutput::length(),
                 Ok(pb::FinishReason::Cancelled) => LLMEngineOutput::cancelled(),
                 _ => return Err(invalid("Generate returned an unknown finish reason")),

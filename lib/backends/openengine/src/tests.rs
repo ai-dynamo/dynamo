@@ -274,6 +274,29 @@ async fn no_kv_events_conformance() {
     engine.cleanup().await.unwrap();
 }
 
+#[test]
+fn stop_completion_preserves_matched_reason() {
+    let response = pb::GenerateResponse {
+        event: Some(pb::generate_response::Event::Finished(
+            pb::GenerationFinished {
+                output_index: Some(0),
+                reason: pb::FinishReason::Stop as i32,
+                stop_match: Some(pb::StopMatch {
+                    r#match: Some(pb::stop_match::Match::StopTokenId(18)),
+                }),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    };
+    let output = convert::response(response).unwrap().unwrap();
+    assert_eq!(
+        output.stop_reason,
+        Some(dynamo_backend_common::StopReason::Int(18))
+    );
+    assert!(output.token_ids.is_empty());
+}
+
 #[tokio::test]
 async fn unsupported_sampling_controls_are_rejected() {
     let endpoint = serve(Mock::default()).await;
