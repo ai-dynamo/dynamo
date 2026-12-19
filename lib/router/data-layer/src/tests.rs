@@ -648,7 +648,7 @@ fn grpc_metric_batch_converts_and_ingests_into_data_layer() {
     let proto_batch = MetricBatch {
         sequence_number: 1,
         timestamp_unix_millis: 12_345,
-        data_parallel_rank: 0,
+        data_parallel_rank: None,
         used_kv_blocks: Some(42),
         total_kv_blocks: Some(1024),
         running_requests: 2,

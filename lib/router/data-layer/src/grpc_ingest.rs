@@ -84,8 +84,10 @@ pub struct MetricBatch {
     /// stream are applied in stream order and stamped with the router's receive time.
     #[prost(uint64, tag = "2")]
     pub timestamp_unix_millis: u64,
-    #[prost(uint32, tag = "3")]
-    pub data_parallel_rank: u32,
+    /// The rank the frame is for. Unset means the rank the stream subscribed to; rank 0 is a
+    /// rank like any other, so it must be distinguishable from "unset".
+    #[prost(uint32, optional, tag = "3")]
+    pub data_parallel_rank: Option<u32>,
     #[prost(uint64, optional, tag = "4")]
     pub used_kv_blocks: Option<u64>,
     #[prost(uint64, optional, tag = "5")]
@@ -106,11 +108,7 @@ impl MetricBatch {
     /// Normalize one frame for [`DataLayerWriter::ingest_batch`], stamped with the time the
     /// router received it.
     pub fn into_worker_batch(self, worker_id: u64, default_dp_rank: u32) -> WorkerMetricBatch {
-        let dp_rank = if self.data_parallel_rank == 0 {
-            default_dp_rank
-        } else {
-            self.data_parallel_rank
-        };
+        let dp_rank = self.data_parallel_rank.unwrap_or(default_dp_rank);
         // Stamp with the router's receive time, not the worker's clock: a worker whose clock
         // runs ahead would win every last-writer comparison and never age out, and one whose
         // clock stepped back would be ignored.
@@ -515,6 +513,17 @@ mod tests {
             let wait = jittered(Duration::from_secs(4), seed);
             assert!(wait >= Duration::from_secs(2) && wait <= Duration::from_secs(4));
         }
+    }
+
+    #[test]
+    fn rank_zero_is_a_rank_and_an_unset_rank_is_the_subscribed_one() {
+        let frame = |data_parallel_rank| MetricBatch {
+            data_parallel_rank,
+            ..MetricBatch::default()
+        };
+        assert_eq!(frame(Some(0)).into_worker_batch(9, 2).worker.dp_rank, 0);
+        assert_eq!(frame(Some(1)).into_worker_batch(9, 2).worker.dp_rank, 1);
+        assert_eq!(frame(None).into_worker_batch(9, 2).worker.dp_rank, 2);
     }
 
     /// A source whose worker never answers keeps retrying and stops when cancelled.
