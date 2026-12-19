@@ -3558,7 +3558,8 @@ async def test_startup_video_options_and_request_override(
 ):
     monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
     loader = VideoLoader(
-        video_backend="qwen3_vl", video_io_defaults={"fps": 1, "max_frames": 32}
+        video_backend="qwen3_vl",
+        video_io_defaults={"video_backend": "opencv", "fps": 1, "max_frames": 32},
     )
     media_io = loader._create_vllm_video_io(request_kwargs)
     assert type(media_io.video_loader).__name__ == "VideoBackend"
