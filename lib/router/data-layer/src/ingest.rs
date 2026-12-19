@@ -134,7 +134,9 @@ impl WorkerMetricSource for ChannelMetricSource {
                 biased;
                 _ = cancel.cancelled() => break,
                 batch = self.rx.recv() => match batch {
-                    Some(batch) => writer.ingest_batch(&batch),
+                    Some(batch) => {
+                        writer.ingest_batch(&batch);
+                    }
                     None => break,
                 }
             }

@@ -135,6 +135,34 @@ fn membership_change_keeps_surviving_ranks_and_clears_returning_ones() {
     );
 }
 
+/// A metric source learns from `ingest_batch` whether its batch was kept, and from the rank's
+/// registration epoch whether the rank was cleared since the source's snapshot.
+#[test]
+fn ingest_reports_dropped_batches_and_a_rank_registered_again() {
+    let (writer, _handle) = channel();
+    let stays = WorkerWithDpRank::new(1, 0);
+    let returns = WorkerWithDpRank::new(2, 0);
+    let batch = |worker| WorkerMetricBatch::new(worker, 100).push_metric("est_wait_ms", 1.0);
+
+    assert_eq!(writer.ingest_batch(&batch(returns)), None);
+    assert_eq!(writer.worker_epoch(returns), None);
+
+    writer.set_workers(vec![(stays, cap(8, 256)), (returns, cap(8, 256))]);
+    let first = writer.ingest_batch(&batch(returns)).expect("registered");
+    assert_eq!(writer.worker_epoch(returns), Some(first));
+    let stays_epoch = writer.worker_epoch(stays).unwrap();
+
+    writer.set_workers(vec![(stays, cap(8, 256))]);
+    assert_eq!(writer.ingest_batch(&batch(returns)), None);
+    writer.set_workers(vec![(stays, cap(8, 256)), (returns, cap(8, 256))]);
+    let second = writer
+        .ingest_batch(&batch(returns))
+        .expect("registered again");
+    assert_ne!(first, second);
+    // A rank that stayed keeps its epoch through other ranks' changes.
+    assert_eq!(writer.worker_epoch(stays), Some(stays_epoch));
+}
+
 /// `replace_loads` writes the whole column: in place when the caller passes every rank in
 /// snapshot order, by lookup otherwise, and a rank left out reads as zero.
 #[test]

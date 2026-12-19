@@ -187,6 +187,11 @@ struct MutableState {
     loads: Option<Vec<WorkerLoadTotals>>,
     kv_used_blocks: Option<Vec<Option<u64>>>,
     kv_used_ts: Vec<u64>,
+    /// When each rank was registered, as a count of worker-set changes. A rank that leaves and
+    /// returns gets a new value, which tells a metric source that the rank's cells were cleared.
+    row_epochs: Vec<u64>,
+    /// How many times the worker set changed.
+    membership_epoch: u64,
     /// Indexed by `MetricId`: a metric's id is its column's position.
     custom_columns: Vec<PendingMetricColumn>,
     metric_ids: FxHashMap<Arc<str>, MetricId>,
@@ -217,6 +222,8 @@ impl MutableState {
             loads: None,
             kv_used_blocks: None,
             kv_used_ts: Vec::new(),
+            row_epochs: Vec::new(),
+            membership_epoch: 0,
             custom_columns: Vec::new(),
             metric_ids: FxHashMap::default(),
             registry_full_warned_at_ms: 0,
@@ -357,6 +364,11 @@ impl MutableState {
         self.kv_used_ts = sources
             .iter()
             .map(|source| source.map_or(0, |row| self.kv_used_ts[row]))
+            .collect();
+        self.membership_epoch += 1;
+        self.row_epochs = sources
+            .iter()
+            .map(|source| source.map_or(self.membership_epoch, |row| self.row_epochs[row]))
             .collect();
         if let Some(old_kv) = self.kv_used_blocks.take() {
             self.kv_used_blocks = Some(
@@ -651,15 +663,17 @@ impl DataLayerWriter {
     ///
     /// An `urgent` batch publishes once, and only when one of its values changed; samples that
     /// repeat the stored value refresh their timestamps for the next periodic flush.
-    pub fn ingest_batch(&self, batch: &crate::ingest::WorkerMetricBatch) {
+    ///
+    /// Returns the rank's registration epoch (see [`Self::worker_epoch`]), or `None` when the
+    /// batch was dropped because the rank is not registered. A source that resumes its stream
+    /// from a cursor must not advance the cursor past a dropped batch.
+    pub fn ingest_batch(&self, batch: &crate::ingest::WorkerMetricBatch) -> Option<u64> {
         let ts = stamp(batch.observed_at_ms);
         let mut changed = false;
-        {
+        let epoch = {
             let replica = self.core.replica.read();
             let mut st = self.core.state.lock();
-            let Ok(row) = st.workers.binary_search(&batch.worker) else {
-                return;
-            };
+            let row = st.workers.binary_search(&batch.worker).ok()?;
             if let Some(used) = batch.kv_used_blocks
                 && st.apply_kv_used_blocks(row, used, ts)
             {
@@ -695,10 +709,22 @@ impl DataLayerWriter {
                     },
                 );
             }
-        }
+            st.row_epochs[row]
+        };
         if changed && batch.urgent {
             self.flush();
         }
+        Some(epoch)
+    }
+
+    /// When `worker` was registered, as a count of the pool's worker-set changes, or `None`
+    /// when the rank is not registered. The value changes each time the rank is registered
+    /// again, and registering a rank starts it with no samples: a source that sees a different
+    /// epoch than the one its stream started with must ask its worker for a full snapshot.
+    pub fn worker_epoch(&self, worker: WorkerWithDpRank) -> Option<u64> {
+        let st = self.core.state.lock();
+        let row = st.workers.binary_search(&worker).ok()?;
+        Some(st.row_epochs[row])
     }
 
     /// Materialize dirty columns into a fresh `Arc<PoolSnapshot>` and publish to both `ArcSwap` and `watch`.
