@@ -31,6 +31,8 @@ def sampling_option_params(values: Mapping[str, Any]) -> dict[str, Any]:
         }
     if values.get("seed") is not None:
         params["sampling_seed"] = values.get("seed")
+    if (enabled := values.get("watermarking")) is not None:
+        params["watermark"] = {"enabled": enabled}
     return params
 
 

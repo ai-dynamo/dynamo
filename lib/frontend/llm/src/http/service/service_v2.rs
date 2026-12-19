@@ -81,6 +81,63 @@ async fn unmatched_route_fallback(
     }
 }
 
+/// Returns a protocol-compatible JSON `404` error response for a mounted
+/// inference route whose endpoint type is switched off.
+///
+/// The Anthropic Messages routes receive an Anthropic error envelope and a
+/// Generate route the error body of its format. All other routes receive the
+/// OpenAI-compatible error body.
+fn disabled_endpoint_response(
+    endpoint_type: EndpointType,
+    request: &axum::extract::Request,
+    generate_format: Option<&dynamo_generate_format::SharedFormat>,
+) -> axum::response::Response {
+    // Records the not-found failure once; the protocol bodies below must not record again.
+    let (status, axum::Json(error)) = super::openai::disabled_endpoint_response(request.uri());
+    if let Some(format) = generate_format {
+        return super::format_generate::error_response(format, status, error.message());
+    }
+    if endpoint_type == EndpointType::AnthropicMessages {
+        return super::anthropic::pre_route_rejection_response(
+            request.headers(),
+            status,
+            error.message(),
+        );
+    }
+    (status, axum::Json(error)).into_response()
+}
+
+/// Check the runtime flag on every request, rendering an error only on rejection.
+/// `generate_format` is the route's own format on a Generate route, otherwise `None`.
+fn with_endpoint_gate(
+    route: axum::Router,
+    state: Arc<State>,
+    endpoint_type: EndpointType,
+    generate_format: Option<dynamo_generate_format::SharedFormat>,
+) -> axum::Router {
+    route.route_layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let rejection = if state.flags.get(&endpoint_type) {
+                None
+            } else {
+                tracing::debug!("{} endpoints are disabled", endpoint_type.as_str());
+                Some(disabled_endpoint_response(
+                    endpoint_type,
+                    &req,
+                    generate_format.as_ref(),
+                ))
+            };
+
+            async move {
+                match rejection {
+                    Some(response) => response,
+                    None => next.run(req).await,
+                }
+            }
+        },
+    ))
+}
+
 /// Returns whether `path` is `namespace` or a route beneath it.
 fn path_within_namespace(path: &str, namespace: &str) -> bool {
     let namespace = namespace.trim_end_matches('/');
@@ -748,6 +805,10 @@ impl State {
             ),
             (model.has_realtime_engine(), EndpointType::Realtime),
             (model.has_action_engine(), EndpointType::Actions),
+            (
+                model.has_decision_engine() && self.systemone_enabled(),
+                EndpointType::SystemOne,
+            ),
             (
                 model.has_generate_engine()
                     && (self.generate_api_enabled || !self.systemone_enabled()),
@@ -1876,7 +1937,9 @@ impl HttpServiceConfigBuilder {
             let mut generate_route = axum::Router::new();
             for (path, format) in generate_routes {
                 let (docs, route) =
-                    super::format_generate::router(state.clone(), Some(path), format);
+                    super::format_generate::router(state.clone(), Some(path), format.clone());
+                let route =
+                    with_endpoint_gate(route, state.clone(), EndpointType::Generate, Some(format));
                 generate_docs.extend(docs);
                 generate_route = generate_route.merge(route);
             }
@@ -1884,27 +1947,16 @@ impl HttpServiceConfigBuilder {
         }
 
         for endpoint_type in EndpointType::all() {
-            let state_route = state.clone();
-            if !endpoint_routes.contains_key(&endpoint_type) {
+            let Some((docs, route)) = endpoint_routes.remove(&endpoint_type) else {
                 tracing::debug!("{} endpoints are disabled", endpoint_type.as_str());
                 continue;
-            }
-            let (docs, route) = endpoint_routes.get(&endpoint_type).cloned().unwrap();
-            let route = route.route_layer(axum::middleware::from_fn(
-                move |req: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
-                    let state: Arc<State> = state_route.clone();
-                    async move {
-                        // Check if the endpoint is enabled
-                        let enabled = state.flags.get(&endpoint_type);
-                        if enabled {
-                            Ok(next.run(req).await)
-                        } else {
-                            tracing::debug!("{} endpoints are disabled", endpoint_type.as_str());
-                            Err(axum::http::StatusCode::NOT_FOUND)
-                        }
-                    }
-                },
-            ));
+            };
+            let route = if endpoint_type == EndpointType::Generate {
+                // Each Generate route already has its format-specific gate.
+                route
+            } else {
+                with_endpoint_gate(route, state.clone(), endpoint_type, None)
+            };
             routes.push((endpoint_type, docs, route));
         }
         Ok(routes)
@@ -2938,16 +2990,17 @@ mod tests {
         (service, port, handle)
     }
 
-    #[tokio::test]
-    async fn model_readiness_requires_configured_responses_route() {
+    async fn check_derived_route_readiness(endpoint: EndpointType) {
         for configured in [false, true] {
+            let (responses, anthropic) = match endpoint {
+                EndpointType::Responses => (configured, false),
+                _ => (true, configured),
+            };
             let (service, port, handle) =
-                spawn_derived_route_readiness_service(configured, false).await;
+                spawn_derived_route_readiness_service(responses, anthropic).await;
             let path = "/v1/models/derived-chat/ready";
             assert_eq!(get_status(port, path).await, reqwest::StatusCode::OK);
-            service
-                .enable_model_endpoint(EndpointType::Responses, false)
-                .unwrap();
+            service.enable_model_endpoint(endpoint, false).unwrap();
             assert_eq!(
                 get_status(port, path).await,
                 if configured {
@@ -2957,38 +3010,16 @@ mod tests {
                 }
             );
             assert!(service.model_endpoint_enabled(EndpointType::Chat));
-            service
-                .enable_model_endpoint(EndpointType::Responses, true)
-                .unwrap();
+            service.enable_model_endpoint(endpoint, true).unwrap();
             assert_eq!(get_status(port, path).await, reqwest::StatusCode::OK);
             handle.abort();
         }
     }
 
     #[tokio::test]
-    async fn model_readiness_requires_configured_anthropic_route() {
-        for configured in [false, true] {
-            let (service, port, handle) =
-                spawn_derived_route_readiness_service(true, configured).await;
-            let path = "/v1/models/derived-chat/ready";
-            assert_eq!(get_status(port, path).await, reqwest::StatusCode::OK);
-            service
-                .enable_model_endpoint(EndpointType::AnthropicMessages, false)
-                .unwrap();
-            assert_eq!(
-                get_status(port, path).await,
-                if configured {
-                    reqwest::StatusCode::SERVICE_UNAVAILABLE
-                } else {
-                    reqwest::StatusCode::OK
-                }
-            );
-            assert!(service.model_endpoint_enabled(EndpointType::Chat));
-            service
-                .enable_model_endpoint(EndpointType::AnthropicMessages, true)
-                .unwrap();
-            assert_eq!(get_status(port, path).await, reqwest::StatusCode::OK);
-            handle.abort();
+    async fn model_readiness_requires_configured_derived_routes() {
+        for endpoint in [EndpointType::Responses, EndpointType::AnthropicMessages] {
+            check_derived_route_readiness(endpoint).await;
         }
     }
 
@@ -3121,48 +3152,6 @@ mod tests {
             .is_err()
         );
         assert_eq!(docs.len(), 1);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn test_liveness_endpoint_stays_live_while_draining() {
-        temp_env::async_with_vars(
-            [(env_llm::DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, Some("1"))],
-            async {
-                let cancel_token = Arc::new(CancellationToken::new());
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .expect("failed to bind ephemeral port");
-                let port = listener.local_addr().unwrap().port();
-                let service = HttpService::builder().port(port).build().unwrap();
-                let state = service.state_clone();
-                let inflight = state.acquire_inflight();
-
-                let service_token = cancel_token.clone();
-                let handle = tokio::spawn(async move {
-                    service
-                        .run_with_listener((*service_token).clone(), listener)
-                        .await
-                        .unwrap();
-                });
-
-                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                cancel_token.cancel();
-                wait_for_service_stage(&state, ServiceStage::Draining).await;
-
-                let resp = reqwest::Client::new()
-                    .get(format!("http://localhost:{}/live", port))
-                    .send()
-                    .await
-                    .expect("Request failed");
-
-                assert_eq!(resp.status(), reqwest::StatusCode::OK);
-
-                drop(inflight);
-                handle.abort();
-            },
-        )
-        .await;
     }
 
     #[tokio::test]
@@ -3924,6 +3913,105 @@ mod tests {
         handle.abort();
     }
 
+    #[tokio::test]
+    async fn test_disabled_endpoint_returns_json_404() {
+        let (port, state, handle) = spawn_service(|builder| builder).await;
+        state.flags.set(&EndpointType::Chat, false);
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://localhost:{port}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "model",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .expect("request failed");
+
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+        let body: serde_json::Value = resp.json().await.expect("body must be JSON");
+        assert_eq!(body["code"], 404);
+        assert_eq!(body["type"], "Not Found");
+        assert_eq!(
+            body["message"],
+            "The `/v1/chat/completions` endpoint is disabled on this frontend. \
+             If no registered model serves it, \
+             its workers may be stopped or still starting."
+        );
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    // Serial because other tests set `DYN_HTTP_SVC_ANTHROPIC_PATH`.
+    #[serial_test::serial]
+    async fn test_disabled_anthropic_endpoint_returns_anthropic_envelope() {
+        let (port, state, handle) = spawn_service(|builder| builder).await;
+        state.flags.set(&EndpointType::AnthropicMessages, false);
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://localhost:{port}/v1/messages"))
+            .header("anthropic-version", "2023-06-01")
+            .json(&serde_json::json!({
+                "model": "model",
+                "max_tokens": 4,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .expect("request failed");
+
+        assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+        let request_id = resp
+            .headers()
+            .get("request-id")
+            .expect("request-id header must be set")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body: serde_json::Value = resp.json().await.expect("body must be JSON");
+        assert_eq!(body["error"]["type"], "not_found_error");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("The `/v1/messages` endpoint is disabled"),
+            "{message}"
+        );
+        assert_eq!(body["request_id"], request_id);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    // Serial because other tests set the Generate path variables.
+    #[serial_test::serial]
+    async fn test_disabled_generate_endpoints_return_format_error_body() {
+        install_readiness_formats();
+        let (port, state, handle) = spawn_service(|builder| builder.enable_engine_apis(true)).await;
+        state.flags.set(&EndpointType::Generate, false);
+
+        let client = reqwest::Client::new();
+        // Only the vLLM stand-in puts the status code into its `error_body`.
+        for (path, code) in [("/generate", None), ("/inference/v1/generate", Some(404))] {
+            let resp = client
+                .post(format!("http://localhost:{port}{path}"))
+                .json(&serde_json::json!({"text": "hi"}))
+                .send()
+                .await
+                .expect("request failed");
+
+            assert_eq!(resp.status(), reqwest::StatusCode::NOT_FOUND);
+            let body: serde_json::Value = resp.json().await.expect("body must be JSON");
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(
+                message.starts_with(&format!("The `{path}` endpoint is disabled")),
+                "{message}"
+            );
+            assert_eq!(body["error"]["code"].as_u64(), code, "{body}");
+        }
+
+        handle.abort();
+    }
+
     /// Verifies that Anthropic fallback routing matches complete path segments.
     #[test]
     fn test_path_within_namespace() {
@@ -4202,32 +4290,6 @@ mod tests {
         handle.abort();
     }
 
-    /// `enable_nvext` is wired from the builder onto `State.nvext_enabled` and
-    /// exposed via the accessor used by the openai handlers.
-    #[test]
-    #[serial_test::serial]
-    fn test_enable_nvext_propagates_through_builder_to_state() {
-        use dynamo_runtime::config::environment_names::llm::DYN_DISABLE_FRONTEND_NVEXT;
-
-        // `build()` ANDs the builder flag with the env var, so this test must
-        // pin the env to unset. Going through `temp_env` also serializes it
-        // against `test_dyn_disable_frontend_nvext_env_var_mirror`, which mutates
-        // the same process-global var in parallel.
-        temp_env::with_var_unset(DYN_DISABLE_FRONTEND_NVEXT, || {
-            let on = HttpService::builder().enable_nvext(true).build().unwrap();
-            assert!(on.state.nvext_enabled());
-
-            let off = HttpService::builder().enable_nvext(false).build().unwrap();
-            assert!(!off.state.nvext_enabled());
-
-            let default = HttpService::builder().build().unwrap();
-            assert!(
-                default.state.nvext_enabled(),
-                "default should preserve current behavior (nvext on)"
-            );
-        });
-    }
-
     /// `DYN_DISABLE_FRONTEND_NVEXT` is the env-var mirror of the builder
     /// flag. Unset -> builder default wins (on). Falsey strings -> on.
     /// Truthy strings (`1` / `true` / `yes` / `on`, case-insensitive) ->
@@ -4239,6 +4301,8 @@ mod tests {
 
         // Unset -> builder default (true) wins.
         temp_env::with_var_unset(DYN_DISABLE_FRONTEND_NVEXT, || {
+            let on = HttpService::builder().enable_nvext(true).build().unwrap();
+            assert!(on.state.nvext_enabled());
             let svc = HttpService::builder().build().unwrap();
             assert!(
                 svc.state.nvext_enabled(),

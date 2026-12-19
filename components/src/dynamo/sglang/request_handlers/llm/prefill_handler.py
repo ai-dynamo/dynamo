@@ -207,7 +207,9 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             reject_unconsumed_media(
                 inner_request, consumes_media=engine_consumes_media(self.engine)
             )
-            mm_kwargs = build_disagg_mm_kwargs(inner_request)
+            mm_kwargs = build_disagg_mm_kwargs(
+                inner_request, routing_labels=self._mm_routing_labels_supported
+            )
 
             routing = inner_request.get("routing") or {}
             priority = routing.get("priority")
@@ -391,7 +393,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                         continue
                     # Bootstrap has already been sent. Surface failures now so
                     # the router can cancel decode instead of waiting for KV.
-                    _raise_if_sglang_error(finish_reason)
+                    _raise_if_sglang_error(finish_reason, context)
                     if finish_reason.get("type") == "abort":
                         break
 

@@ -29,6 +29,43 @@ fn config() -> GrpcTransportConfig {
         connect_attempt_timeout: Duration::from_millis(80),
         retry_interval: Duration::from_millis(10),
         startup_deadline: Duration::from_millis(100),
+        ..GrpcTransportConfig::default()
+    }
+}
+
+#[test]
+fn as_parameters_the_durations_are_whole_seconds_and_a_missing_key_keeps_the_default() {
+    let parameters: GrpcTransportConfig = serde_json::from_str(
+        r#"{"connections": 2, "connect_attempt_timeout_secs": 7, "startup_deadline_secs": 11}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        parameters,
+        GrpcTransportConfig {
+            connections: NonZeroUsize::new(2).unwrap(),
+            connect_attempt_timeout: Duration::from_secs(7),
+            startup_deadline: Duration::from_secs(11),
+            ..GrpcTransportConfig::default()
+        }
+    );
+    assert_eq!(
+        serde_json::from_str::<GrpcTransportConfig>("{}").unwrap(),
+        GrpcTransportConfig::default()
+    );
+    // The key carries its unit, and a mistyped one fails.
+    assert!(serde_json::from_str::<GrpcTransportConfig>(r#"{"retry_interval": 1}"#).is_err());
+    // A zero fails here, when the parameters are resolved, as it does on the sidecars' flags.
+    for zero in [
+        r#"{"connections": 0}"#,
+        r#"{"max_message_size_bytes": 0}"#,
+        r#"{"connect_attempt_timeout_secs": 0}"#,
+        r#"{"retry_interval_secs": 0}"#,
+        r#"{"startup_deadline_secs": 0}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<GrpcTransportConfig>(zero).is_err(),
+            "{zero}"
+        );
     }
 }
 
@@ -190,6 +227,7 @@ async fn a_unix_socket_endpoint_waits_for_its_socket_then_serves_rpcs() {
         connect_attempt_timeout: Duration::from_millis(500),
         retry_interval: Duration::from_millis(10),
         startup_deadline: Duration::from_secs(5),
+        ..GrpcTransportConfig::default()
     };
     let server_path = path.clone();
     let server = tokio::spawn(async move {
