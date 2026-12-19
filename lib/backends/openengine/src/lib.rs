@@ -307,7 +307,7 @@ impl LLMEngine for OpenEngine {
             let remote = match response {
                 Some(Ok(remote)) => remote,
                 Some(Err(status)) => {
-                    yield Err(status_to_dynamo("Generate", status));
+                    yield Err(stream_status_to_dynamo("Generate", status));
                     return;
                 }
                 None => {

@@ -21,6 +21,7 @@ struct Mock {
     healthy: Arc<AtomicBool>,
     model_unavailable_once: Arc<AtomicBool>,
     extra_model: bool,
+    generate_error: Option<Status>,
     abort: Arc<Mutex<Option<pb::AbortRequest>>>,
     telemetry: bool,
 }
@@ -33,6 +34,9 @@ impl pb::inference_server::Inference for Mock {
         &self,
         request: Request<pb::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
+        if let Some(status) = &self.generate_error {
+            return Err(status.clone());
+        }
         use pb::generate_response::Event;
         let request = request.into_inner();
         assert_eq!(request.model, "mock");
@@ -264,6 +268,37 @@ async fn serve(mock: Mock) -> GrpcEndpoint {
             .unwrap();
     });
     GrpcEndpoint::parse(&address, "--grpc-endpoint").unwrap()
+}
+
+#[tokio::test]
+async fn generate_header_error_uses_stream_mapping() {
+    let endpoint = serve(Mock {
+        generate_error: Some(Status::unknown(
+            "protocol error: missing grpc-status trailer",
+        )),
+        ..Default::default()
+    })
+    .await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    let ctx = GenerateContext::new(mock_context(), None);
+    let request = PreprocessedRequest::builder()
+        .model("mock".to_string())
+        .token_ids(vec![1, 2, 3])
+        .stop_conditions(StopConditions::default())
+        .sampling_options(SamplingOptions::default())
+        .output_options(OutputOptions::default())
+        .build()
+        .unwrap();
+    let mut stream = engine.generate(request, ctx).await.unwrap();
+    assert_eq!(
+        stream.next().await.unwrap().unwrap_err().error_type(),
+        dynamo_backend_common::ErrorType::Backend(
+            dynamo_backend_common::BackendError::StreamIncomplete
+        )
+    );
+    assert!(stream.next().await.is_none());
+    engine.cleanup().await.unwrap();
 }
 
 #[tokio::test]
