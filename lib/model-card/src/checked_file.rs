@@ -50,8 +50,7 @@ impl CheckedFile {
         if !path.is_file() {
             anyhow::bail!("Not a file: {}", path.display());
         }
-        let size = std::fs::metadata(&path)?.len();
-        let hash = b3sum(&path)?;
+        let (hash, size) = b3sum(&path)?;
 
         Ok(CheckedFile {
             path: Either::Left(path),
@@ -107,7 +106,7 @@ impl CheckedFile {
     /// Does the given file checksum to the same value as this CheckedFile?
     pub fn checksum_matches<P: AsRef<Path> + std::fmt::Debug>(&self, disk_file: P) -> bool {
         match b3sum(&disk_file) {
-            Ok(h) => Checksum::blake3(h) == self.checksum,
+            Ok((h, _)) => Checksum::blake3(h) == self.checksum,
             Err(error) => {
                 tracing::error!(disk_file = %disk_file.as_ref().display(), checked_file = self.to_string(), %error, "Checksum does not match");
                 false
@@ -216,7 +215,7 @@ impl<'de> Deserialize<'de> for CheckedFile {
     }
 }
 
-fn b3sum<T: AsRef<Path> + std::fmt::Debug>(path: T) -> anyhow::Result<String> {
+fn b3sum<T: AsRef<Path> + std::fmt::Debug>(path: T) -> anyhow::Result<(String, u64)> {
     let path = path.as_ref();
     let metadata = std::fs::metadata(path)?;
     let filesize = metadata.len();
@@ -230,8 +229,8 @@ fn b3sum<T: AsRef<Path> + std::fmt::Debug>(path: T) -> anyhow::Result<String> {
         hasher.update_mmap(path)?;
     }
 
-    let hash = hasher.finalize();
-    Ok(hash.to_string())
+    // A checkout may be replaced after stat. Record the number of bytes actually hashed.
+    Ok((hasher.finalize().to_string(), hasher.count()))
 }
 
 impl Checksum {
