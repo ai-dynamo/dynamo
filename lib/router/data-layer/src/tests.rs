@@ -129,6 +129,22 @@ fn concurrent_urgent_writers_never_publish_an_older_snapshot() {
     });
 }
 
+#[test]
+fn non_finite_custom_metric_values_are_dropped() {
+    let (writer, handle) = DataLayer::channel();
+    let w0 = WorkerWithDpRank::new(1, 0);
+    writer.upsert_worker(w0, cap(8, 256));
+    let id = writer.register_metric("est_wait_ms");
+
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        writer.set_custom_metric(w0, id, value, 100, true);
+        assert!(handle.latest().metric_value(w0, id).is_none());
+    }
+    writer.set_custom_metric(w0, id, 3.0, 100, true);
+    writer.set_custom_metric(w0, id, f64::NAN, 200, true);
+    assert_eq!(handle.latest().metric_value(w0, id).unwrap().value, 3.0);
+}
+
 #[tokio::test]
 async fn watch_stream_notifies_and_closes_cleanly_on_writer_drop() {
     let (writer, mut handle) = DataLayer::channel();
@@ -194,6 +210,39 @@ async fn replica_bus_syncs_custom_metrics_across_router_replicas() {
             .expect("timed out waiting for replica B convergence")
             .expect("handle B open");
     }
+
+    // A peer cannot push a value that is not finite into this replica either. The same peer
+    // sends a gauge afterwards, so seeing the gauge means the bad sample was handled.
+    let bus_c = cluster.add_replica();
+    let peer = dynamo_state_sync_core::StateSyncHandle::<crate::DataLayerDelta>::open(
+        bus_c.as_ref(),
+        "data-layer-poc",
+        |_| {},
+    )
+    .expect("open raw peer");
+    peer.try_emit(&crate::DataLayerDelta::CustomMetric {
+        worker: w1,
+        name: "qf_dummy_penalty_ms".to_string(),
+        value: f64::NAN,
+        observed_at_ms: 6_000,
+    })
+    .expect("emit sample");
+    peer.try_emit(&crate::DataLayerDelta::KvUsedBlocks {
+        worker: w1,
+        blocks: 77,
+        observed_at_ms: 6_001,
+    })
+    .expect("emit gauge");
+    loop {
+        if handle_b.latest().get(w1).and_then(|r| r.kv_used_blocks()) == Some(77) {
+            break;
+        }
+        tokio::time::timeout_at(deadline, handle_b.changed())
+            .await
+            .expect("timed out waiting for the peer's gauge")
+            .expect("handle B open");
+    }
+    assert!(handle_b.latest().metric_value(w1, metric_id_b).is_none());
 
     assert_eq!(
         handle_a

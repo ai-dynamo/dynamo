@@ -413,9 +413,10 @@ impl DataLayerWriter {
     }
 
     /// Record a custom engine metric for one worker rank by pre-registered [`MetricId`].
+    /// A value that is not finite is dropped, as [`Self::ingest_batch`] drops it.
     ///
-    /// When `urgent` is `true`, swaps the `ArcSwap` snapshot immediately so the next
-    /// request-path pick observes the update within microseconds.
+    /// When `urgent` is `true`, publishes a snapshot before returning, so the next
+    /// request-path pick reads the update.
     pub fn set_custom_metric(
         &self,
         worker: WorkerWithDpRank,
@@ -424,13 +425,18 @@ impl DataLayerWriter {
         observed_at_ms: u64,
         urgent: bool,
     ) {
+        if !value.is_finite() {
+            return;
+        }
         let ts = observed_at_ms.max(1);
         let applied = self.apply_custom_metric_local(worker, id, value, ts);
         if applied {
             if urgent {
                 self.flush();
             }
-            if let Some(name) = self.core.registry.read().name(id) {
+            // Bind the name first: the registry guard must not be held while broadcasting.
+            let name = self.core.registry.read().name(id);
+            if let Some(name) = name {
                 self.broadcast_delta(&DataLayerDelta::CustomMetric {
                     worker,
                     name: name.to_string(),
@@ -565,6 +571,9 @@ impl DataLayerWriter {
                 value,
                 observed_at_ms,
             } => {
+                if !value.is_finite() {
+                    return;
+                }
                 let id = self.register_metric(&name);
                 self.apply_custom_metric_local(worker, id, value, observed_at_ms.max(1))
             }
