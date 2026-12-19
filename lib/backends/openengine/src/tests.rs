@@ -4,7 +4,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dynamo_backend_common::testing::{mock_context, run_conformance};
+use dynamo_backend_common::{
+    OutputOptions, SamplingOptions, StopConditions,
+    testing::{mock_context, run_conformance},
+};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use tokio::net::TcpListener;
@@ -268,6 +271,60 @@ async fn no_kv_events_conformance() {
     engine.start(0).await.unwrap();
     assert!(engine.kv_event_sources().await.unwrap().is_empty());
     assert!(engine.connected().unwrap().load_ranks.is_empty());
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn unsupported_sampling_controls_are_rejected() {
+    let endpoint = serve(Mock::default()).await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    let state = engine.connected().unwrap();
+    for (sampling, rejected) in [
+        (
+            SamplingOptions {
+                watermarking: Some(true),
+                ..Default::default()
+            },
+            Some("watermarking"),
+        ),
+        (
+            SamplingOptions {
+                watermarking: Some(false),
+                ..Default::default()
+            },
+            Some("watermarking"),
+        ),
+        (
+            SamplingOptions {
+                logit_bias: Some([(18, -10.0)].into()),
+                ..Default::default()
+            },
+            Some("logit_bias"),
+        ),
+        (
+            SamplingOptions {
+                logit_bias: Some(Default::default()),
+                ..Default::default()
+            },
+            None,
+        ),
+    ] {
+        let request = PreprocessedRequest::builder()
+            .model("mock".to_string())
+            .token_ids(vec![1, 2, 3])
+            .stop_conditions(StopConditions::default())
+            .sampling_options(sampling)
+            .output_options(OutputOptions::default())
+            .build()
+            .unwrap();
+        let converted = convert::request(&request, "sampling-controls", state);
+        if let Some(field) = rejected {
+            assert!(converted.unwrap_err().to_string().contains(field));
+        } else {
+            assert!(converted.is_ok());
+        }
+    }
     engine.cleanup().await.unwrap();
 }
 

@@ -207,6 +207,20 @@ pub(super) fn request(
 ) -> Result<pb::GenerateRequest, DynamoError> {
     let sampling = &source.sampling_options;
     let stop = &source.stop_conditions;
+    if sampling.watermarking.is_some() {
+        return Err(invalid_argument(
+            "watermarking is not supported by the OpenEngine plugin",
+        ));
+    }
+    if sampling
+        .logit_bias
+        .as_ref()
+        .is_some_and(|bias| !bias.is_empty())
+    {
+        return Err(invalid_argument(
+            "logit_bias is not supported by the OpenEngine plugin",
+        ));
+    }
     if source.token_ids.is_empty()
         || source.prompt_embeds.is_some()
         || source.multi_modal_data.is_some()
