@@ -540,6 +540,9 @@ struct SchedulerQueueActor<P: SequencePublisher, C: WorkerConfigLike, Sel: Worke
     /// The partition's live resident block counts, installed once by the host for a policy
     /// that declared RESIDENT_BLOCKS.
     resident_blocks: Arc<OnceLock<ResidentBlockCountsHandle>>,
+    /// The partition's DataLayer pool-state handle, installed once by the host for a policy
+    /// that declared WORKER_METRICS.
+    pool_state: Arc<OnceLock<dynamo_router_data_layer::PoolStateHandle>>,
     reject_thresholds: Option<RejectThresholdsProvider>,
     /// The request classifier's dispatch gate, installed once by the host.
     dispatch_gate: Arc<OnceLock<Arc<dyn DispatchGate>>>,
@@ -580,6 +583,9 @@ pub struct SchedulerQueue<
     /// The partition's live resident block counts, installed once by the host for a policy
     /// that declared RESIDENT_BLOCKS.
     resident_blocks: Arc<OnceLock<ResidentBlockCountsHandle>>,
+    /// The partition's DataLayer pool-state handle, installed once by the host for a policy
+    /// that declared WORKER_METRICS.
+    pool_state: Arc<OnceLock<dynamo_router_data_layer::PoolStateHandle>>,
     reject_thresholds: Option<RejectThresholdsProvider>,
     /// Read by callers to project their request's load before the actor selects.
     slots: Arc<ActiveSequencesMultiWorker<P>>,
@@ -711,6 +717,7 @@ impl<
         let non_max_overlap_selection_observer = Arc::new(OnceLock::new());
         let selection_trace = Arc::new(OnceLock::new());
         let resident_blocks = Arc::new(OnceLock::new());
+        let pool_state = Arc::new(OnceLock::new());
         let dispatch_gate = Arc::new(OnceLock::new());
         let start_time = Instant::now();
         // The actor always listens for wakes: a dispatch gate installed later holds heads even
@@ -790,6 +797,7 @@ impl<
             non_max_overlap_selection_observer: Arc::clone(&non_max_overlap_selection_observer),
             selection_trace: Arc::clone(&selection_trace),
             resident_blocks: Arc::clone(&resident_blocks),
+            pool_state: Arc::clone(&pool_state),
             reject_thresholds: reject_thresholds.clone(),
             dispatch_gate: Arc::clone(&dispatch_gate),
             gate_recheck_at: None,
@@ -814,6 +822,7 @@ impl<
             non_max_overlap_selection_observer,
             selection_trace,
             resident_blocks,
+            pool_state,
             reject_thresholds,
             slots: caller_slots,
             actor_writes,
@@ -869,6 +878,12 @@ impl<
     /// Returns `false` when counts are already installed.
     pub fn set_resident_block_counts(&self, counts: ResidentBlockCountsHandle) -> bool {
         self.resident_blocks.set(counts).is_ok()
+    }
+
+    /// Lend the partition's DataLayer pool-state handle to selections for a policy that
+    /// declared `WorkerInputs::WORKER_METRICS`.
+    pub fn set_pool_state(&self, handle: dynamo_router_data_layer::PoolStateHandle) -> bool {
+        self.pool_state.set(handle).is_ok()
     }
 
     /// Enqueue a new request through the router-owned policy queue.
@@ -3677,6 +3692,7 @@ mod tests {
             ),
             selection_trace: Arc::clone(&queue.selection_trace),
             resident_blocks: Arc::clone(&queue.resident_blocks),
+            pool_state: Arc::clone(&queue.pool_state),
             reject_thresholds: queue.reject_thresholds.clone(),
             dispatch_gate: Arc::clone(&queue.dispatch_gate),
             gate_recheck_at: None,

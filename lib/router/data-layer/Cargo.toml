@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-router-data-layer"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Persistent columnar pool-state DataLayer and snapshot handles for Dynamo routers"
+
+[features]
+default = []
+grpc = ["dep:http", "dep:prost", "dep:tonic"]
+
+[dependencies]
+arc-swap = "1.9"
+async-trait = { workspace = true }
+dynamo-router-protocol = { workspace = true }
+dynamo-state-sync-core = { workspace = true }
+http = { workspace = true, optional = true }
+parking_lot = { workspace = true }
+prost = { workspace = true, optional = true }
+rustc-hash = "2.1.1"
+serde = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"] }
+tokio-util = { workspace = true }
+tonic = { workspace = true, optional = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# The crate's own tests cover the gRPC source, so they build it without `--features grpc`.
+dynamo-router-data-layer = { path = ".", features = ["grpc"] }
+dynamo-state-sync-core = { workspace = true, features = ["testing"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }

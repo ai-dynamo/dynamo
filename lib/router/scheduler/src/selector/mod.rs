@@ -137,6 +137,8 @@ pub enum WorkerSelectionInput<'a, C: WorkerConfigLike> {
         resident_blocks: Option<&'a ResidentBlockCounts>,
         /// Live lookup for this selection; never retained in prepared rows.
         decode_progress: Option<&'a dyn dynamo_worker_selection::host::DecodeProgressSource>,
+        /// Lent DataLayer pool snapshot for components declaring `WorkerInputs::WORKER_METRICS`.
+        pool_snapshot: Option<&'a dynamo_router_data_layer::PoolSnapshot>,
         /// Whether the selection only previews a worker, as a selection without admission
         /// does, so a stateful policy leaves its state alone.
         preview: bool,
@@ -164,6 +166,7 @@ impl<'a, C: WorkerConfigLike> WorkerSelectionInput<'a, C> {
             block_size,
             resident_blocks: None,
             decode_progress: None,
+            pool_snapshot: None,
             preview: false,
         }
     }
@@ -218,6 +221,20 @@ impl<'a, C: WorkerConfigLike> WorkerSelectionInput<'a, C> {
             resident_blocks, ..
         } = self;
         *resident_blocks
+    }
+
+    pub fn with_pool_snapshot(
+        mut self,
+        snapshot: Option<&'a dynamo_router_data_layer::PoolSnapshot>,
+    ) -> Self {
+        let Self::Configured { pool_snapshot, .. } = &mut self;
+        *pool_snapshot = snapshot;
+        self
+    }
+
+    pub fn pool_snapshot(&self) -> Option<&'a dynamo_router_data_layer::PoolSnapshot> {
+        let Self::Configured { pool_snapshot, .. } = self;
+        *pool_snapshot
     }
 
     pub fn into_configured(self) -> ConfiguredSelectionInputs<'a, C> {
@@ -305,6 +322,7 @@ pub(super) struct SelectionRowSource<'a, C: WorkerConfigLike> {
     /// The partition's live resident block counts, when the host lent them for this selection.
     resident_blocks: Option<&'a ResidentBlockCounts>,
     decode_progress: Option<&'a dyn dynamo_worker_selection::host::DecodeProgressSource>,
+    pool_snapshot: Option<&'a dynamo_router_data_layer::PoolSnapshot>,
     /// The cache-owner block counts, pinned from `resident_blocks` on the first read: a
     /// selection that reads none pins nothing.
     cache_owner_counts: OnceCell<Option<CacheOwnerBlockCounts>>,
@@ -331,6 +349,7 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
             block_size,
             resident_blocks: None,
             decode_progress: None,
+            pool_snapshot: None,
             cache_owner_counts: OnceCell::new(),
             tracked: request.mode.is_tracked(),
             preview: false,
@@ -344,6 +363,7 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
     fn from_input(input: WorkerSelectionInput<'a, C>) -> Result<Self, KvSchedulerError> {
         let resident_blocks = input.resident_blocks();
         let decode_progress = input.decode_progress();
+        let pool_snapshot = input.pool_snapshot();
         let preview = input.preview();
         let (workers, request, eligibility, block_size) = input.into_configured();
         eligibility.validate_pinned_worker_allowed()?;
@@ -361,6 +381,7 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
         let mut source = Self::new(request, workers, eligibility, block_size);
         source.resident_blocks = resident_blocks;
         source.decode_progress = decode_progress;
+        source.pool_snapshot = pool_snapshot;
         source.preview = preview;
         Ok(source)
     }
@@ -375,6 +396,7 @@ impl<'a, C: WorkerConfigLike> SelectionRowSource<'a, C> {
             self.eligibility.pinned_worker(),
         )
         .with_decode_progress(self.decode_progress)
+        .with_pool_snapshot(self.pool_snapshot)
         .with_preview(self.preview)
         .with_resident_blocks(
             self.resident_blocks
@@ -646,6 +668,8 @@ fn cache_snapshot(request: &SchedulingRequest) -> CacheSnapshot<'_> {
         has_tier_matches: request.has_tier_matches(),
         // Classifier rows never carry counts; only worker selection reads them.
         resident_blocks: None,
+        pool_snapshot: None,
+        metric_rows: None,
     }
 }
 

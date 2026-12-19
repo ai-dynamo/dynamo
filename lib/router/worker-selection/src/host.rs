@@ -60,6 +60,103 @@ impl sealed::Sealed for WorkerSelectionRequest<'_> {}
 impl sealed::Sealed for WorkerSelectionPolicy {}
 impl sealed::Sealed for SelectionConfig {}
 impl sealed::Sealed for SoftmaxPicker {}
+impl sealed::Sealed for crate::WorkerSelectionPolicyContext<'_> {}
+
+/// The pool state a host lends to one policy-factory call: the partition's DataLayer, and a
+/// record of whether the policy took a handle to it through `experimental::pool_state`.
+///
+/// The kernel lends a new link to each factory call and keeps the pool it holds afterwards. A
+/// host that builds a policy before its partition exists, as the frontend does to read the
+/// inputs the policy declares, lends a link of its own to that early call and keeps it. When
+/// the kernel then asks for that partition's policy, the host hands the kept link to the
+/// kernel's with [`Self::adopt`], so the policy and the partition share one pool.
+pub struct PoolStateLink {
+    state: Mutex<PoolStateLinkState>,
+}
+
+struct PoolStateLinkState {
+    writer: dynamo_router_data_layer::DataLayerWriter,
+    taken: bool,
+}
+
+impl PoolStateLink {
+    /// A link to a new, empty pool.
+    pub fn new() -> Self {
+        let (writer, _) = dynamo_router_data_layer::channel();
+        Self {
+            state: Mutex::new(PoolStateLinkState {
+                writer,
+                taken: false,
+            }),
+        }
+    }
+
+    /// Make this link stand for the pool of `prepared`, the link a host lent when it built the
+    /// policy it is about to return. Whether that policy took a handle carries over.
+    pub fn adopt(&self, prepared: PoolStateLink) {
+        *self.state.lock() = prepared.state.into_inner();
+    }
+
+    /// The pool's writer, and whether the policy took a handle to the pool when it was built.
+    pub fn into_parts(self) -> (dynamo_router_data_layer::DataLayerWriter, bool) {
+        let state = self.state.into_inner();
+        (state.writer, state.taken)
+    }
+
+    /// The id of a custom metric the policy reads from candidate rows. Resolving an id takes no
+    /// handle, so it does not make the host sample loads.
+    pub(crate) fn metric_id(
+        &self,
+        name: &str,
+    ) -> Result<dynamo_router_data_layer::MetricId, dynamo_router_data_layer::MetricRegistryFull>
+    {
+        self.state.lock().writer.register_metric(name)
+    }
+
+    /// A handle for the policy, recording that it took one.
+    pub(crate) fn take_handle(&self) -> dynamo_router_data_layer::PoolStateHandle {
+        let mut state = self.state.lock();
+        state.taken = true;
+        state.writer.subscribe()
+    }
+}
+
+impl Default for PoolStateLink {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for PoolStateLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolStateLink")
+            .field("taken", &self.state.lock().taken)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How a host lends a partition's pool state to the policy factory.
+pub trait WorkerSelectionPolicyContextHostExt<'a>: sealed::Sealed + Sized {
+    /// Lend `link` to the factory this context is passed to.
+    fn with_pool_state(self, link: &'a PoolStateLink) -> Self;
+
+    /// The link the host lent, for a wrapper that builds a new context for the factory it
+    /// wraps, or that returns a policy it built earlier (see [`PoolStateLink::adopt`]).
+    fn pool_state_link(&self) -> Option<&'a PoolStateLink>;
+}
+
+impl<'a> WorkerSelectionPolicyContextHostExt<'a> for crate::WorkerSelectionPolicyContext<'a> {
+    #[inline]
+    fn with_pool_state(mut self, link: &'a PoolStateLink) -> Self {
+        self.pool_state = Some(link);
+        self
+    }
+
+    #[inline]
+    fn pool_state_link(&self) -> Option<&'a PoolStateLink> {
+        self.pool_state
+    }
+}
 
 /// How hosts and replay runners attach a shared seeded RNG handle to a [`SoftmaxPicker`].
 pub trait SoftmaxPickerHostExt: sealed::Sealed + Sized {
@@ -104,6 +201,13 @@ pub trait WorkerSelectionRequestHostExt<'a>: sealed::Sealed + Sized {
     /// Lend a live worker lookup to pickers declaring the experimental decode-progress input.
     /// The lookup is called only when the picker reads a candidate's progress.
     fn with_decode_progress(self, progress: Option<&'a dyn DecodeProgressSource>) -> Self;
+
+    /// Lend a DataLayer [`PoolSnapshot`](dynamo_router_data_layer::PoolSnapshot) to components
+    /// declaring `WorkerInputs::WORKER_METRICS`.
+    fn with_pool_snapshot(
+        self,
+        pool_snapshot: Option<&'a dynamo_router_data_layer::PoolSnapshot>,
+    ) -> Self;
 }
 
 /// How the kernel runs a [`WorkerSelectionPolicy`] a plugin built: selection over candidate

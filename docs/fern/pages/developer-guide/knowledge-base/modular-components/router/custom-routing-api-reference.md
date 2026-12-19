@@ -19,7 +19,7 @@ A plugin crate depends only on `dynamo-kv-router` and imports the module for its
 | `plugins::worker_selection` | `WorkerFilter`, `WorkerScorer`, `WorkerPicker`, `SoftmaxPicker`, `WorkerSelectionPolicy`, `WorkerSelectionRequest`, the picker's table, `WorkerSelectionPolicyContext`, `SelectionConfig`, factories, and the root `plugins` items. | Can change in a minor release, with deprecation notes. |
 | `plugins::request_classifier` | `RequestClassifier`, `ClassifyRequest`, `ClassifyEvent`, `RequestProgress`, registration types, and the root `plugins` items. | Same. |
 | `plugins` | What both kinds share: `RouterPluginRegistry`, `WorkerInputs`, `WorkerCandidates`, `WorkerCandidate`, `WorkerLoadInput`, `WorkerCacheInput`, `WorkerInfo`, `RequestInfo`, `SessionContext` and the identity types. | Same. |
-| `plugins::experimental` | One submodule per API: `resident_blocks`, `decode_progress` and `dispatch_gate`. Names move into a kind's module when ready. | None: an item can change or go in any release. |
+| `plugins::experimental` | One submodule per API: `resident_blocks`, `decode_progress`, `pool_state` and `dispatch_gate`. Names move into a kind's module when ready. | None: an item can change or go in any release. |
 | `plugins::testing` | `SelectionCase`, `CaseWorker` and the registration helpers, for tests and benches only. | Same as the plugin API, except `SelectionCase::dispatch_head`, which follows the dispatch gate. |
 
 - A policy and a classifier read workers through the same rows, so a value added to an input group reaches both.
@@ -192,6 +192,51 @@ With the same declaration, call `input.partial_decode_progress(row)` to read the
 | `observed_age()` | `Duration` since the oldest valid observation. |
 
 Apply a freshness limit and account for unknown requests separately. The budget bounds only the observed requests. Both views return `None` when there are no valid observations, the row is invalid, the picker did not declare the input, or the host lacks support, as in the standalone EPP. Each call reads live, frontend-local state. Concurrent updates can change the results between calls to either accessor or `LOAD`.
+
+### Experimental Pool State and Worker Metrics
+
+`plugins::experimental::pool_state` gives a policy two views of its partition's worker pool: one worker's custom metrics on the request path, and whole-pool snapshots for a background task. Both come from the partition's DataLayer, which a routing host feeds.
+
+A filter, scorer or picker declares `WORKER_METRICS` and reads a worker's sample by metric id. Resolve each metric name once, in the policy factory:
+
+```rust
+use dynamo_kv_router::plugins::experimental::pool_state::{
+    MetricId, PoolStateContext, WORKER_METRICS, WorkerMetrics,
+};
+
+// In the policy factory.
+let wait_ms: Option<MetricId> = context
+    .worker_metric_id("est_wait_ms")
+    .and_then(Result::ok);
+
+// In `score`, for a scorer whose `required_worker_inputs()` returns `WORKER_METRICS`.
+let wait = wait_ms
+    .and_then(|id| candidate.worker_metric(id))
+    .map_or(0.0, |sample| sample.value());
+```
+
+- A picker reads `input.worker_metric(row, id)` through `WorkerMetricsByRow`.
+- `MetricSample::value()` is the last finite value the worker reported, and `observed_at_ms()` is when a router received it. A sample has no expiry: call `is_fresh(now_ms, max_age_ms)` where age matters.
+- Rows carry custom metrics only. Loads and engine-reported used KV blocks are in the snapshots the handle returns.
+- `PoolStateContext::worker_metric_id(name)` registers the name on first use. It returns `None` when the host lends no pool state, and `Err(MetricRegistryFull)` once the pool holds `MAX_CUSTOM_METRICS` (256) names.
+- Resolving an id takes no handle, so a policy that only reads metrics from rows adds no load sampling.
+
+`PoolStateContext::pool_state()` returns a `PoolStateHandle`. Its `latest()` returns the current `PoolSnapshot` and `changed().await` waits for the next one, so a policy's task can react to a metric while the router is idle. Taking the handle makes the scheduler sample each rank's load into the snapshots every 100 ms, so take it only for a policy that reads snapshots.
+
+| Accessor | Value |
+|---|---|
+| `PoolSnapshot::workers()`, `iter()`, `get(worker)` | Every registered rank, eligible or not, sorted by worker and rank. |
+| `WorkerStateView::capacity()` | The capacity the worker advertises. |
+| `WorkerStateView::load()` | `WorkerLoadTotals`: this frontend's own bookings on the rank (active requests, prefill tokens decayed at sample time, decode blocks), up to 100 ms old. `None` before the first sample. |
+| `WorkerStateView::kv_used_blocks()` | KV blocks the engine last reported in use, or `None` when no host feeds the gauge. |
+| `WorkerStateView::metric(id)` | The rank's sample for a custom metric. |
+
+A read returns `None` in these cases:
+
+- The component did not declare `WORKER_METRICS`, or it is a request classifier.
+- No host feeds the pool. No host in this repository starts a metric source yet, so outside the live demo (`lib/router/kv-router/examples/qwenjamin_data_layer_poc.rs`) every sample is `None`.
+- The worker has not reported the metric, or the rank left the pool and returned.
+- `pool_state()` and `worker_metric_id()` return `None` for a context that a test builds with `WorkerSelectionPolicyContext::new`.
 
 ## Request Classifier
 

@@ -136,6 +136,10 @@ struct SelectionEntry {
     /// keep the block chain that copy sources need.
     copy_sources_warning: std::sync::Once,
     scheduler: SelectionScheduler,
+    data_layer: dynamo_router_data_layer::DataLayerWriter,
+    /// Whether the partition's policy reads the pool: it declared `WORKER_METRICS` or took the
+    /// pool-state handle. The pool holds the partition's ranks only then.
+    pool_state_consumer: bool,
     replica_inbox: Option<ReplicaInbox>,
     affinity: OnceCell<SessionAffinity>,
     replica_config: Option<ReplicaSyncConfig>,
@@ -327,6 +331,17 @@ impl SelectionCore {
 
     pub fn partition(&self, key: &RoutingPartitionId) -> Option<SelectionPartition> {
         self.entry(key).map(SelectionPartition)
+    }
+
+    /// The writer a host feeds worker metrics into for partition `key`, or `None` before the
+    /// partition has a worker. The pool holds the partition's ranks only when its policy reads
+    /// it (the policy declared `WorkerInputs::WORKER_METRICS` or took the pool-state handle);
+    /// for any other policy a sample is dropped, because nothing would read it.
+    pub fn data_layer_writer(
+        &self,
+        key: &RoutingPartitionId,
+    ) -> Option<dynamo_router_data_layer::DataLayerWriter> {
+        self.entry(key).map(|entry| entry.data_layer.clone())
     }
 
     /// The kernel constructor: every input is a resolved slice or a hook the host owns.

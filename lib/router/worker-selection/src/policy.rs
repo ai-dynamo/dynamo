@@ -18,6 +18,7 @@ use crate::{
     WorkerSelectionPolicyError,
 };
 
+use crate::inputs::resolve_metric_rows;
 use crate::runtime::RuntimePolicyState;
 use crate::{
     CacheSnapshot, CandidateData, ScoredWorkerCandidate, WorkerCacheData, WorkerCacheInputs,
@@ -125,6 +126,9 @@ struct ComposedPolicyState {
     active_request_inputs: Vec<u64>,
     /// Highest `raw_cached_tokens` over the rows pushed this selection.
     max_raw_cached_tokens: u32,
+    /// Each candidate row's position in the lent pool snapshot, for scorers and a picker that
+    /// declared WORKER_METRICS. Filled once per selection; empty until then.
+    metric_rows: Vec<u32>,
     /// Row buffers selection is done with, for callers to prepare into next.
     row_buffers: Arc<ArrayQueue<Vec<CandidateData>>>,
 }
@@ -142,6 +146,7 @@ pub struct WorkerSelectionPolicyContext<'a> {
     selection_config: &'a SelectionConfig,
     worker_type: WorkerType,
     partition: RoutingPartitionRef<'a>,
+    pub(crate) pool_state: Option<&'a crate::host::PoolStateLink>,
 }
 
 impl<'a> WorkerSelectionPolicyContext<'a> {
@@ -154,6 +159,7 @@ impl<'a> WorkerSelectionPolicyContext<'a> {
             selection_config,
             worker_type,
             partition,
+            pool_state: None,
         }
     }
 
@@ -270,6 +276,7 @@ impl WorkerSelectionPolicy {
                 load_inputs: Vec::new(),
                 active_request_inputs: Vec::new(),
                 max_raw_cached_tokens: 0,
+                metric_rows: Vec::new(),
                 row_buffers: Arc::new(ArrayQueue::new(ROW_BUFFERS)),
             })),
         }
@@ -542,6 +549,7 @@ impl ComposedPolicyState {
         self.cache_inputs.clear();
         self.load_inputs.clear();
         self.active_request_inputs.clear();
+        self.metric_rows.clear();
         self.max_raw_cached_tokens = 0;
     }
 
@@ -679,11 +687,32 @@ impl ComposedPolicyState {
             unscored_candidates,
             score_contributions,
             candidates,
+            scorer_picker_inputs,
+            metric_rows,
             ..
         } = self;
         if unscored_candidates.is_empty() {
             return Ok(());
         }
+        // Find each candidate's snapshot row once, so a scorer's metric read in the row loop
+        // is an index. The picker reads the same rows.
+        let cache_snapshot = &CacheSnapshot {
+            shared_hits: cache_snapshot.shared_hits,
+            has_tier_matches: cache_snapshot.has_tier_matches,
+            resident_blocks: cache_snapshot.resident_blocks,
+            pool_snapshot: cache_snapshot.pool_snapshot,
+            metric_rows: match cache_snapshot.pool_snapshot {
+                Some(pool) if scorer_picker_inputs.contains(WorkerInputs::WORKER_METRICS) => {
+                    resolve_metric_rows(
+                        metric_rows,
+                        candidates.iter().map(|candidate| candidate.worker),
+                        pool,
+                    );
+                    Some(metric_rows.as_slice())
+                }
+                _ => None,
+            },
+        };
         let unscored_candidates: &[CandidateData] = unscored_candidates;
         let info = |row: usize| {
             let worker = unscored_candidates[row].worker;
@@ -732,6 +761,7 @@ impl ComposedPolicyState {
             load_inputs,
             active_request_inputs,
             max_raw_cached_tokens,
+            metric_rows,
             ..
         } = self;
         if candidates.is_empty() {
@@ -784,12 +814,28 @@ impl ComposedPolicyState {
                 .then_some(cache_snapshot.resident_blocks)
                 .flatten(),
         );
-        let picker_input = picker_input.with_decode_progress(
-            picker_inputs
-                .contains(WorkerInputs::DECODE_PROGRESS)
-                .then_some(request.decode_progress)
-                .flatten(),
-        );
+        let pool_snapshot = picker_inputs
+            .contains(WorkerInputs::WORKER_METRICS)
+            .then_some(cache_snapshot.pool_snapshot)
+            .flatten();
+        if let Some(pool) = pool_snapshot
+            && metric_rows.len() != candidates.len()
+        {
+            // No scorer ran to resolve the rows.
+            resolve_metric_rows(
+                metric_rows,
+                candidates.iter().map(|candidate| candidate.worker),
+                pool,
+            );
+        }
+        let picker_input = picker_input
+            .with_decode_progress(
+                picker_inputs
+                    .contains(WorkerInputs::DECODE_PROGRESS)
+                    .then_some(request.decode_progress)
+                    .flatten(),
+            )
+            .with_pool_snapshot(pool_snapshot, pool_snapshot.map(|_| metric_rows.as_slice()));
         let row = picker.pick(request, picker_input)?;
         let Some(candidate) = candidates.get(row) else {
             return Err(WorkerSelectionPolicyError::InvalidPickerRow {
