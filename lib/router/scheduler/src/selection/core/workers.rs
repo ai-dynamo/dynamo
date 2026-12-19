@@ -436,7 +436,7 @@ impl SelectionCore {
                                             }
                                         }
                                         drop(reader);
-                                        sampler_writer.update_loads(&load_buf);
+                                        sampler_writer.replace_loads(&load_buf);
                                     }
                                     sampler_writer.flush();
                                 }

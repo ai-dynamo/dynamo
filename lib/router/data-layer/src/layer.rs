@@ -513,21 +513,50 @@ impl DataLayerWriter {
         self.flush();
     }
 
-    /// Update per-rank load totals (only rebuilds the `loads` column on publish).
-    pub fn update_loads(&self, updates: &[(WorkerWithDpRank, WorkerLoadTotals)]) {
-        let mut st = self.core.state.lock();
+    /// Replace the whole load column with `loads`. A rank that `loads` leaves out reads as all
+    /// zero, so pass every rank; ranks the pool does not hold are ignored. Nothing is marked
+    /// dirty when no cell changed.
+    ///
+    /// Pass the ranks in the order of [`PoolSnapshot::workers`], as a caller that walks the
+    /// latest snapshot does: the cells are then compared and written in place, with no
+    /// allocation and no lookup.
+    pub fn replace_loads(&self, loads: &[(WorkerWithDpRank, WorkerLoadTotals)]) {
+        let mut guard = self.core.state.lock();
+        let st = &mut *guard;
         let len = st.workers.len();
         if len == 0 {
             return;
         }
-        let mut next = vec![WorkerLoadTotals::default(); len];
-        for &(worker, load) in updates {
-            if let Ok(idx) = st.workers.binary_search(&worker) {
-                next[idx] = load;
+        let mut changed = st.loads.is_none();
+        let column = st
+            .loads
+            .get_or_insert_with(|| vec![WorkerLoadTotals::default(); len]);
+        let aligned = loads.len() == len
+            && loads
+                .iter()
+                .zip(&st.workers)
+                .all(|((worker, _), registered)| worker == registered);
+        if aligned {
+            for (cell, &(_, load)) in column.iter_mut().zip(loads) {
+                if *cell != load {
+                    *cell = load;
+                    changed = true;
+                }
+            }
+        } else {
+            // The worker set changed since the caller read it, or the caller skipped ranks.
+            let mut next = vec![WorkerLoadTotals::default(); len];
+            for &(worker, load) in loads {
+                if let Ok(row) = st.workers.binary_search(&worker) {
+                    next[row] = load;
+                }
+            }
+            if *column != next {
+                *column = next;
+                changed = true;
             }
         }
-        if st.loads.as_ref() != Some(&next) {
-            st.loads = Some(next);
+        if changed {
             st.loads_dirty = true;
             st.dirty = true;
         }

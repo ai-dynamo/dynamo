@@ -48,7 +48,7 @@ fn columnar_snapshot_reuses_unchanged_arcs_and_omits_unused_columns() {
     assert_eq!(snap2.metric_value(w1, pen_id).unwrap().value, 250.0);
 
     // Update only loads -> custom metric column Arc is zero-copy reused.
-    writer.update_loads(&[(
+    writer.replace_loads(&[(
         w0,
         WorkerLoadTotals {
             active_requests: 3,
@@ -68,6 +68,35 @@ fn columnar_snapshot_reuses_unchanged_arcs_and_omits_unused_columns() {
 
     // No-op flush publishes nothing.
     assert!(!writer.flush());
+}
+
+/// `replace_loads` writes the whole column: in place when the caller passes every rank in
+/// snapshot order, by lookup otherwise, and a rank left out reads as zero.
+#[test]
+fn replace_loads_replaces_the_whole_column() {
+    let (writer, handle) = channel();
+    let w0 = WorkerWithDpRank::new(10, 0);
+    let w1 = WorkerWithDpRank::new(20, 0);
+    writer.set_workers(vec![(w0, cap(16, 512)), (w1, cap(16, 512))]);
+    let busy = WorkerLoadTotals::new(3, 128, 8);
+    let idle = WorkerLoadTotals::default();
+    let load = |worker| handle.latest().get(worker).unwrap().load();
+
+    // Every rank, in snapshot order.
+    writer.replace_loads(&[(w0, busy), (w1, busy)]);
+    assert!(writer.flush());
+    assert_eq!((load(w0), load(w1)), (Some(busy), Some(busy)));
+    // The same sample again changes nothing, so nothing is published.
+    writer.replace_loads(&[(w0, busy), (w1, busy)]);
+    assert!(!writer.flush());
+    writer.replace_loads(&[(w0, busy), (w1, idle)]);
+    assert!(writer.flush());
+    assert_eq!((load(w0), load(w1)), (Some(busy), Some(idle)));
+
+    // Out of order, with an unknown rank and without w0: w0 reads as zero.
+    writer.replace_loads(&[(WorkerWithDpRank::new(30, 0), busy), (w1, busy)]);
+    assert!(writer.flush());
+    assert_eq!((load(w0), load(w1)), (Some(idle), Some(busy)));
 }
 
 #[test]
