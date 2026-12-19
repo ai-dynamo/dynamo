@@ -1185,6 +1185,10 @@ func TestDynamoComponentDeploymentReconciler_LeaderWorkerSetNameFitsStatefulSetR
 		{name: "old one-digit boundary", dcdName: strings.Repeat("a", 48)},
 		{name: "one character over the boundary", dcdName: strings.Repeat("a", 49)},
 		{name: "short name", dcdName: "test-component"},
+		{name: "ticket dotted name with the dot at the cut", dcdName: "prod-qwen3-235b-a22b-instruct-model.europe-west"},
+		{name: "dot inside the kept prefix", dcdName: "qwen3.235b-a22b-instruct-model-europe-west1-prod"},
+		{name: "short dotted name", dcdName: "qwen3.worker"},
+		{name: "hyphen twin of the short dotted name", dcdName: "qwen3-worker"},
 	}
 
 	lwsNames := map[string]string{}
@@ -1201,13 +1205,14 @@ func TestDynamoComponentDeploymentReconciler_LeaderWorkerSetNameFitsStatefulSetR
 			require.NoError(t, err)
 			require.Equal(t, lws.Name, again.Name, "LWS name must be deterministic")
 			require.NotEqual(t, tt.dcdName, lws.Name, "LWS name must not collide with the component Service name")
-			require.Empty(t, validation.IsDNS1035Label(lws.Name))
+			require.Empty(t, validation.IsDNS1035Label(lws.Name), lws.Name)
+			require.Empty(t, validation.IsDNS1123Subdomain(lws.Name), lws.Name)
 
 			t.Log("Validate revision labels at the first, two-digit, and largest group indexes")
 			legacyName := tt.dcdName + "-0"
 			fitsLegacy := len(legacyName)+len("-999999-")+len(maxRevisionHash) <= validation.LabelValueMaxLength
 			groupIndexes := []string{"0", "10", "999999"}
-			if fitsLegacy {
+			if fitsLegacy && !strings.Contains(tt.dcdName, ".") {
 				require.Equal(t, legacyName, lws.Name, "names that already fit must not change")
 			}
 
@@ -1228,6 +1233,8 @@ func TestDynamoComponentDeploymentReconciler_LeaderWorkerSetNameFitsStatefulSetR
 	require.NotEqual(t,
 		lwsNames["kimi-k3-sglang-gb200-disagg-agentic-prefillworker-978c2008"],
 		lwsNames["kimi-k3-sglang-gb200-disagg-agentic-decodeworker-978c2008"])
+	require.NotEqual(t, lwsNames["qwen3.worker"], lwsNames["qwen3-worker"])
+	require.Equal(t, "prod-qwen3-235b-a22b-instruct-model-f5681f75", lwsNames["prod-qwen3-235b-a22b-instruct-model.europe-west"])
 }
 
 // Test_reconcileLeaderWorkerSetResources_DeletesOversizedLegacyLeaderWorkerSet

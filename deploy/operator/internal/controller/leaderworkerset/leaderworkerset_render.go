@@ -63,15 +63,20 @@ func RenderPodTemplate(template *corev1.PodTemplateSpec) *corev1.PodTemplateSpec
 }
 
 // Name reserves room for StatefulSet revision labels at every supported group index.
+// LWS names must be DNS-1035 labels, so dots become hyphens. A dotted name always gets
+// the hash of the original name, so "a.b" and "a-b" do not map to the same LWS.
 // Reconciliation separately preserves existing legacy workloads.
 func Name(workloadName string) string {
 	legacyName := workloadName + "-0"
-	if len(legacyName) <= maxHashedLeaderWorkerSetNameLength {
+	normalized := strings.ReplaceAll(legacyName, ".", "-")
+	if normalized == legacyName && len(legacyName) <= maxHashedLeaderWorkerSetNameLength {
 		return legacyName
 	}
+
+	// Keep as much of the normalized name as fits before the hash suffix.
 	hash := sha256.Sum256([]byte(legacyName))
 	suffix := "-" + hex.EncodeToString(hash[:])[:8]
-	prefix := strings.TrimRight(legacyName[:maxHashedLeaderWorkerSetNameLength-len(suffix)], "-")
+	prefix := strings.TrimRight(normalized[:min(len(normalized), maxHashedLeaderWorkerSetNameLength-len(suffix))], "-")
 	return prefix + suffix
 }
 
