@@ -136,6 +136,14 @@ impl Lookup {
         Lookup { slots, len: 0, zero: None }
     }
 
+    /// Empties the table and gives it `size` slots, reusing its memory.
+    fn reset(&mut self, size: usize) {
+        self.slots.clear();
+        self.slots.resize(size, EMPTY_SLOT);
+        self.len = 0;
+        self.zero = None;
+    }
+
     fn mask(&self) -> usize {
         self.slots.len().wrapping_sub(1)
     }
@@ -501,6 +509,8 @@ pub struct Tree {
     /// Where each block's sequence hash sits. A block whose hash another block already has
     /// is found through its owners' `extra` instead.
     blocks: Lookup,
+    /// The table `purge` fills next, kept so that its pages stay mapped.
+    spare: Lookup,
     /// How many `extra` entries the ranks have.
     conflicts: usize,
     /// How many blocks have left the tree since `blocks` last dropped its stale entries.
@@ -527,6 +537,7 @@ impl Tree {
             free_ranks: Vec::new(),
             rank_ids: HashMap::new(),
             blocks: Lookup::new(),
+            spare: Lookup::new(),
             conflicts: 0,
             dead: 0,
             warmth: 0,
@@ -702,14 +713,21 @@ impl Tree {
     /// Drops the shared entries of blocks that left the tree. A block leaving keeps its
     /// entry until then; `resolve` rejects it, since its spot no longer holds the hash.
     fn purge(&mut self) {
-        let entries = self.blocks.entries();
-        let mut kept = Lookup::with_room(entries.len());
-        for (key, spot) in entries.iter() {
-            if let Some(now) = self.resolve(*spot, *key) {
-                kept.insert(*key, now);
+        let mut kept = std::mem::replace(&mut self.spare, Lookup::new());
+        kept.reset(self.blocks.slots.len());
+        for slot in self.blocks.slots.iter() {
+            if slot.key != 0 {
+                if let Some(now) = self.resolve(slot.spot, slot.key) {
+                    kept.insert(slot.key, now);
+                }
             }
         }
-        self.blocks = kept;
+        if let Some(spot) = self.blocks.zero {
+            if let Some(now) = self.resolve(spot, 0) {
+                kept.insert(0, now);
+            }
+        }
+        self.spare = std::mem::replace(&mut self.blocks, kept);
         self.dead = 0;
     }
 
