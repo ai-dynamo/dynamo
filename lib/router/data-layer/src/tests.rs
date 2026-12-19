@@ -70,6 +70,71 @@ fn columnar_snapshot_reuses_unchanged_arcs_and_omits_unused_columns() {
     assert!(!writer.flush());
 }
 
+/// A membership change keeps every column's cells with their ranks: a rank that stays keeps its
+/// samples, a rank that leaves loses them, and it comes back empty.
+#[test]
+fn membership_change_keeps_surviving_ranks_and_clears_returning_ones() {
+    let (writer, handle) = channel();
+    let ranks: Vec<_> = (0..6).map(|id| WorkerWithDpRank::new(id * 10, 0)).collect();
+    let all = |keep: &dyn Fn(usize) -> bool| -> Vec<_> {
+        ranks
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| keep(*index))
+            .map(|(_, &worker)| (worker, cap(8, 256)))
+            .collect()
+    };
+    writer.set_workers(all(&|_| true));
+    let id = writer.register_metric("est_wait_ms").unwrap();
+    for (index, &worker) in ranks.iter().enumerate() {
+        writer.set_custom_metric(worker, id, index as f64, 100, false);
+        writer.set_kv_used_blocks(worker, index as u64 + 1, 100);
+    }
+    writer.replace_loads(
+        &ranks
+            .iter()
+            .enumerate()
+            .map(|(index, &worker)| (worker, WorkerLoadTotals::new(index as u64 + 1, 0, 0)))
+            .collect::<Vec<_>>(),
+    );
+    writer.flush();
+
+    // Ranks 1 and 4 leave; a new rank sorts in between the survivors.
+    let newcomer = WorkerWithDpRank::new(25, 0);
+    let mut next = all(&|index| index != 1 && index != 4);
+    next.push((newcomer, cap(8, 256)));
+    writer.set_workers(next);
+    writer.flush();
+    let snapshot = handle.latest();
+    assert_eq!(snapshot.len(), 5);
+    for index in [0, 2, 3, 5] {
+        let row = snapshot.get(ranks[index]).unwrap();
+        assert_eq!(row.metric(id).unwrap().value, index as f64);
+        assert_eq!(row.kv_used_blocks(), Some(index as u64 + 1));
+        assert_eq!(row.load().unwrap().active_requests, index as u64 + 1);
+    }
+    let row = snapshot.get(newcomer).unwrap();
+    assert!(row.metric(id).is_none());
+    assert_eq!(row.kv_used_blocks(), None);
+    assert_eq!(row.load(), Some(WorkerLoadTotals::default()));
+    assert!(snapshot.get(ranks[1]).is_none());
+
+    // Rank 1 returns: it reads empty, not its old samples.
+    writer.set_workers(all(&|index| index != 4));
+    writer.flush();
+    let snapshot = handle.latest();
+    let row = snapshot.get(ranks[1]).unwrap();
+    assert!(row.metric(id).is_none());
+    assert_eq!(row.kv_used_blocks(), None);
+    assert_eq!(row.load(), Some(WorkerLoadTotals::default()));
+    // An old timestamp for the returned rank is accepted: its cell is new.
+    writer.set_custom_metric(ranks[1], id, 9.0, 50, true);
+    assert_eq!(
+        handle.latest().metric_value(ranks[1], id).unwrap().value,
+        9.0
+    );
+}
+
 /// `replace_loads` writes the whole column: in place when the caller passes every rank in
 /// snapshot order, by lookup otherwise, and a rank left out reads as zero.
 #[test]

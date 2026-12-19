@@ -139,25 +139,38 @@ impl PendingMetricColumn {
         built
     }
 
-    fn rebuild_for_workers(
-        &mut self,
-        old_workers: &[WorkerWithDpRank],
-        new_workers: &[WorkerWithDpRank],
-    ) {
-        let mut new_values = vec![0.0; new_workers.len()];
-        let mut new_ts = vec![0; new_workers.len()];
-        for (new_idx, worker) in new_workers.iter().enumerate() {
-            if let Ok(old_idx) = old_workers.binary_search(worker) {
-                new_values[new_idx] = self.values[old_idx];
-                new_ts[new_idx] = self.observed_at_ms[old_idx];
-            }
-        }
-        self.values = new_values;
-        self.observed_at_ms = new_ts;
+    /// Move the cells to the new rank order: `sources[row]` is the old row of the rank now at
+    /// `row`, or `None` for a rank that was not registered, whose cell starts empty.
+    fn rebuild_for_workers(&mut self, sources: &[Option<usize>]) {
+        self.values = sources
+            .iter()
+            .map(|source| source.map_or(0.0, |row| self.values[row]))
+            .collect();
+        self.observed_at_ms = sources
+            .iter()
+            .map(|source| source.map_or(0, |row| self.observed_at_ms[row]))
+            .collect();
         // Rows moved, so no chunk of the last publish can be reused.
-        self.dirty_chunks = vec![true; new_workers.len().div_ceil(CHUNK_RANKS)];
+        self.dirty_chunks = vec![true; sources.len().div_ceil(CHUNK_RANKS)];
         self.dirty = true;
     }
+}
+
+/// For each rank of `new`, its row in `old`, or `None` for a rank `old` does not hold. Both are
+/// sorted, so one merge pass finds every row without a search per rank.
+fn rows_in(old: &[WorkerWithDpRank], new: &[WorkerWithDpRank]) -> Vec<Option<usize>> {
+    let mut old_row = 0;
+    new.iter()
+        .map(|worker| {
+            while old
+                .get(old_row)
+                .is_some_and(|registered| registered < worker)
+            {
+                old_row += 1;
+            }
+            (old.get(old_row) == Some(worker)).then_some(old_row)
+        })
+        .collect()
 }
 
 struct MutableState {
@@ -306,7 +319,8 @@ impl MutableState {
     }
 
     fn set_workers(&mut self, mut entries: Vec<(WorkerWithDpRank, WorkerCapacity)>) {
-        entries.sort_by_key(|(w, _)| *w);
+        // Ranks are unique keys, so an unstable sort orders them the same without scratch space.
+        entries.sort_unstable_by_key(|(w, _)| *w);
         entries.dedup_by_key(|(w, _)| *w);
 
         let new_workers: Vec<WorkerWithDpRank> = entries.iter().map(|(w, _)| *w).collect();
@@ -321,38 +335,39 @@ impl MutableState {
             return;
         }
 
-        let old_workers = std::mem::replace(&mut self.workers, new_workers);
+        let sources = rows_in(&self.workers, &new_workers);
+        self.workers = new_workers;
         self.capacities = new_caps;
         self.workers_dirty = true;
         self.capacities_dirty = true;
 
         if let Some(old_loads) = self.loads.take() {
-            let mut next = vec![WorkerLoadTotals::default(); self.workers.len()];
-            for (new_idx, w) in self.workers.iter().enumerate() {
-                if let Ok(old_idx) = old_workers.binary_search(w) {
-                    next[new_idx] = old_loads[old_idx];
-                }
-            }
-            self.loads = Some(next);
+            self.loads = Some(
+                sources
+                    .iter()
+                    .map(|source| {
+                        source.map_or_else(WorkerLoadTotals::default, |row| old_loads[row])
+                    })
+                    .collect(),
+            );
             self.loads_dirty = true;
         }
+        self.kv_used_ts = sources
+            .iter()
+            .map(|source| source.map_or(0, |row| self.kv_used_ts[row]))
+            .collect();
         if let Some(old_kv) = self.kv_used_blocks.take() {
-            let old_ts = std::mem::replace(&mut self.kv_used_ts, vec![0; self.workers.len()]);
-            let mut next = vec![None; self.workers.len()];
-            for (new_idx, w) in self.workers.iter().enumerate() {
-                if let Ok(old_idx) = old_workers.binary_search(w) {
-                    next[new_idx] = old_kv[old_idx];
-                    self.kv_used_ts[new_idx] = old_ts[old_idx];
-                }
-            }
-            self.kv_used_blocks = Some(next);
+            self.kv_used_blocks = Some(
+                sources
+                    .iter()
+                    .map(|source| source.and_then(|row| old_kv[row]))
+                    .collect(),
+            );
             self.kv_used_dirty = true;
-        } else {
-            self.kv_used_ts = vec![0; self.workers.len()];
         }
 
         for col in &mut self.custom_columns {
-            col.rebuild_for_workers(&old_workers, &self.workers);
+            col.rebuild_for_workers(&sources);
         }
         if !self.custom_columns.is_empty() {
             self.custom_list_dirty = true;
