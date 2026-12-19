@@ -1,9 +1,13 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Installation Guide
+title: Install Dynamo on Kubernetes
 subtitle: Install accelerator support and the Dynamo Platform on Kubernetes.
 ---
+
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
 
 This guide walks you through installing everything needed to deploy models with Dynamo on Kubernetes. Follow the steps in order — each builds on the previous one.
 
@@ -158,9 +162,10 @@ helm install dynamo-platform dynamo-platform-$RELEASE_VERSION.tgz \
 > above, do not provide this default availability.
 >
 > Custom operator and CRD-installer commands must remove `--dgdr-v1beta2-enabled`.
-> The legacy `dynamo-operator.dgdrV1Beta2.enabled` value no longer controls API availability;
-> it remains solely for the existing Planner live-retune RBAC condition. Retune remains disabled
-> by default with its existing opt-ins.
+> Remove the obsolete `dynamo-operator.dgdrV1Beta2.enabled` and
+> `dynamo-operator.dgdrV1Beta2.plannerLiveRetune` values from Helm overrides. The chart grants
+> every Planner ServiceAccount the [live retune permissions](../auto-deployment/planner-live-retune.md#rbac)
+> in its namespace. Live retune requires explicit Planner configuration.
 >
 > Installations with `dynamo-operator.upgradeCRD=false`, including namespace-restricted
 > installations, require an administrator to install the matching CRDs before upgrading the operator.
@@ -194,7 +199,14 @@ kubectl get pods -n $NAMESPACE
 
 <Step title="Install Optional Components">
 
-The Dynamo install command above includes commented flags for each optional component. Install the component first, then uncomment the corresponding flag before running `helm install` in Step 2 (or run `helm upgrade --reuse-values` with the flag if you've already installed Dynamo).
+The Dynamo install command above includes commented flags for each optional component.
+Install the component first, then uncomment its flag for `helm install` in Step 2.
+To enable a component on an existing release, use `helm upgrade --reuse-values`
+with that flag and the same chart version.
+
+If you are also upgrading from Snapshot 0.2.0, follow the
+[Snapshot upgrade procedure](../model-deployment/model-loading/snapshot.mdx#upgrade-from-snapshot-020)
+before upgrading the platform.
 
 ### Multinode:
 

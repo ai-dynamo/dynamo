@@ -22,6 +22,8 @@ pytestmark = [
 ]
 
 try:
+    from dynamo.profiler.aic.task_v2 import Task
+    from dynamo.profiler.rapid import _generate_dgd_from_pick
     from dynamo.profiler.thorough import (
         _enable_chunked_prefill_for_trtllm_candidates,
         _pick_thorough_best_config,
@@ -92,6 +94,44 @@ def _stub_dfs():
     prefill_df = pd.DataFrame([prefill_row])
     decode_df = pd.DataFrame([decode_row])
     return prefill_df, decode_df
+
+
+def _layout_dfs(*tps: int):
+    """One prefill row and one decode row per tensor-parallel size."""
+    prefill_rows = [
+        build_prefill_row(
+            model="Qwen/Qwen3-32B",
+            isl=4000,
+            osl=1000,
+            ttft=400.0 / tp,
+            tp=tp,
+            pp=1,
+            dp=1,
+            moe_tp=1,
+            moe_ep=1,
+            backend="trtllm",
+            system="h200_sxm",
+        )
+        for tp in tps
+    ]
+    decode_rows = [
+        build_decode_row(
+            tpot=10.0,
+            thpt_per_gpu=100.0 + 20 * tp,
+            num_request=8 * tp,
+            num_gpus=tp,
+            osl=1000,
+            tp=tp,
+            pp=1,
+            dp=1,
+            moe_tp=1,
+            moe_ep=1,
+            backend="trtllm",
+            system="h200_sxm",
+        )
+        for tp in tps
+    ]
+    return pd.DataFrame(prefill_rows), pd.DataFrame(decode_rows)
 
 
 def _mock_result():
@@ -300,3 +340,59 @@ class TestPickThoroughBestConfig:
         kwargs = mock_pick.call_args.kwargs
         assert "target_request_rate" not in kwargs
         assert "max_total_gpus" not in kwargs
+
+
+class TestLayoutLargerThanTheBudget:
+    """Engines are benchmarked one at a time, so a pair can need more than the budget."""
+
+    @staticmethod
+    def _pick(*tps: int):
+        prefill_df, decode_df = _layout_dfs(*tps)
+        # More load than 8 GPUs can serve, so load_match ranks by throughput.
+        dgdr = _make_dgdr(workload=WorkloadSpec(isl=4000, osl=1000, requestRate=1000.0))
+        result = _pick_thorough_best_config(
+            prefill_df, decode_df, "load_match", 2000.0, 50.0, None, 8, dgdr
+        )
+        return dgdr, result
+
+    def test_load_match_picks_the_layout_that_fits(self):
+        """TP8 + TP8 needs 16 GPUs and ranked first; TP4 + TP4 fits in 8."""
+        dgdr, result = self._pick(8, 4)
+
+        best = result["best_config_df"].iloc[0]
+        assert (best["(p)parallel"], best["(d)parallel"]) == ("tp4", "tp4")
+
+        task = Task(
+            serving_mode="disagg",
+            prefill_model_path=dgdr.model,
+            decode_model_path=dgdr.model,
+            prefill_system_name="h200_sxm",
+            decode_system_name="h200_sxm",
+            prefill_backend_name="trtllm",
+            decode_backend_name="trtllm",
+            total_gpus=8,
+            isl=4000,
+            osl=1000,
+            ttft=2000.0,
+            tpot=50.0,
+        )
+        seen: dict = {}
+
+        def fake_generate_backend_artifacts(params, **_kw):
+            seen["workers"] = params["WorkerConfig"]
+            return {"k8s_deploy.yaml": ""}
+
+        with patch(
+            "dynamo.profiler.rapid.generate_backend_artifacts",
+            side_effect=fake_generate_backend_artifacts,
+        ):
+            _generate_dgd_from_pick(
+                dgdr, result["best_config_df"], "disagg", {"disagg": task}, "load_match"
+            )
+
+        assert seen["workers"]["prefill_workers"] == 1
+        assert seen["workers"]["decode_workers"] == 1
+
+    def test_load_match_reports_that_no_layout_fits(self):
+        with pytest.raises(ValueError, match="No profiled layout fits 8 GPUs"):
+            self._pick(8)

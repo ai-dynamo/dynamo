@@ -18,15 +18,7 @@ For task-oriented instructions, see [Run a DynoSim Simulation](../../../../cli/o
 
 ## Replay harness
 
-```mermaid
-flowchart LR
-    LD["Trace or synthetic load driver"] --> H["DynoSim replay harness"]
-    H --> SES["Single-engine simulation"]
-    H --> MES["Multi-engine simulation"]
-    SES --> H
-    MES --> H
-    H --> TC["Trace collector and reports"]
-```
+![A load driver sends a trace or a synthetic workload to the replay harness, which runs on a virtual clock. The harness runs either an aggregated simulation, one event loop for one or many workers and attention data parallelism, or a disaggregated simulation with separate prefill and decode pools. It admits requests into the Mocker engine cores and advances them; the engine cores return token timing. The harness passes request lifecycle events to the trace collector, which writes an AIPerf-style terminal summary and a JSON report.](../../../../../assets/img/simulation-replay-harness.svg)
 
 The load driver supplies either a trace or a generated workload. The harness admits requests into a
 simulated configuration, advances the simulation, and passes lifecycle timing to the trace
@@ -38,18 +30,7 @@ boundary also supports KV routing and Planner-in-the-loop experiments.
 
 ## Trace ingestion and session reconstruction
 
-```mermaid
-flowchart LR
-    M["Mooncake-compatible JSONL"] --> MP["Mooncake parser"]
-    D["Dynamo request-trace shards"] --> DP["dynamo.request.trace.v1 parser"]
-    MP --> N["Normalized replay workload"]
-    DP --> B{"agent_context on every request?"}
-    B -->|No| S["Standard request model"]
-    B -->|Yes| A["Agent-aware session model"]
-    S --> N
-    A --> N
-    N --> LD["Load driver"]
-```
+![A Mooncake-compatible JSONL trace goes through the Mooncake parser. Dynamo request-trace shards, JSONL or JSONL.GZ, go through the dynamo.request.trace.v1 parser, which then checks whether requests carry agent_context. If none do, it builds independent standard requests. If every request does, it rebuilds agent sessions with parent and child sessions and tool waits. If only some do, the trace is rejected. Both parsers produce a normalized replay workload, which feeds the load driver.](../../../../../assets/img/simulation-trace-ingestion.svg)
 
 Mooncake-compatible formats carry request timing, token lengths, prefix hashes, and optional session
 or dependency fields. Dynamo request traces are loaded directly from one or more JSONL or JSONL.GZ
@@ -63,25 +44,7 @@ supported agent harnesses, including parent and child sessions.
 
 ## Component composition
 
-```mermaid
-flowchart TD
-    subgraph CORE["Mocker engine core"]
-        S["Scheduler model"] --> F["Forward-pass timing model"]
-        S --> K["KV block manager"]
-    end
-
-    T["Prefill/decode KV handoff simulation"]
-    R["KV router simulation"]
-    P["Planner simulation adapter"]
-    SES["Single-engine simulation"]
-    MES["Multi-engine simulation"]
-
-    SES --> CORE
-    MES --> CORE
-    MES --> T
-    MES --> R
-    MES --> P
-```
+![The replay harness, on a virtual clock, runs an aggregated simulation with one event loop or a disaggregated simulation with prefill and decode pools and a simulated KV handoff between them. It asks the KV router simulation for each placement, and the router reads KV events from the engine cores. On each Planner tick it sends traffic metrics to the Planner simulation adapter, which returns scale targets and router parameters. The harness admits requests into the Mocker engine cores and receives completion timing. In each engine core the scheduler allocates blocks in the KV block manager and asks the timing model how long each batch takes; the timing model is AIConfigurator-backed, fixed, or polynomial.](../../../../../assets/img/simulation-component-composition.svg)
 
 The engine core owns scheduling, KV allocation, prefix caching, preemption, and forward-pass timing.
 The multi-engine layer adds behavior that requires coordination across engine instances.
@@ -108,15 +71,7 @@ worker selection but do not replace the engine scheduler's own queue and KV-cach
 
 Policy-class replay resolves classes the same way as the live router:
 
-```mermaid
-flowchart LR
-    R["Replay request"] --> C{"policy_class"}
-    C -->|Configured class name| Q["Policy class queue"]
-    C -->|Missing| F["default_policy_class"]
-    C -->|Unknown| X["Request fails"]
-    F --> Q
-    Q --> D["Deficit round-robin dispatch"]
-```
+![Each replay request is checked for a policy_class. A configured class name puts the request in that class's queue. A missing class puts it in the default_policy_class queue. An unknown class name fails the request. The policy class queues dispatch with deficit round-robin.](../../../../../assets/img/simulation-policy-class-replay.svg)
 
 The trace loader preserves `policy_class` metadata for the replay runtime. The unified public YAML
 does not expose the former startup policy-file and `--model-name` CLI controls.

@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-module.exports = async function rerunFailedCI({ github, context, core }) {
+module.exports = async function rerunFailedCI({ github, context, core, glamrCiRequestsDisabled = false }) {
+  const GLAMR_USER_ID = 282374502;
   const COPY_PR_BOT_ID = 138252374;
   const ACTIONS_BOT_ID = 41898282;
   const FAILED = new Set(['failure', 'timed_out']);
@@ -17,7 +18,8 @@ module.exports = async function rerunFailedCI({ github, context, core }) {
 
   const { issue, comment, action } = context.payload;
   if (context.eventName !== 'issue_comment' || action !== 'created' || !issue.pull_request) return;
-  if (!/^\/rerun ci$/i.test(comment.body.trim())) return;
+  const glamrRequest = /^(?:\S+:[ \t]+)?@dynamo-ops please rerun failed CI for ([0-9a-f]{40})$/.exec(comment.body.trim());
+  if (!/^\/rerun ci$/i.test(comment.body.trim()) && !glamrRequest) return;
 
   const repo = context.repo;
   const issueArgs = { ...repo, issue_number: issue.number };
@@ -29,12 +31,24 @@ module.exports = async function rerunFailedCI({ github, context, core }) {
   const respond = body => github.rest.issues.createComment({
     ...issueArgs, body: `${eventMarker}\n${body}`,
   });
-  // Effective repository permission is authoritative; author_association is not.
-  const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({
-    ...repo, username: comment.user.login,
-  });
-  if (!['write', 'maintain', 'admin'].includes(access.permission)) {
-    await respond('The `/rerun ci` command requires repository write access.');
+  const pullArgs = { ...repo, pull_number: issue.number };
+  const { data: pull } = await github.rest.pulls.get(pullArgs);
+  let allowed;
+  if (glamrRequest) {
+    // Match the existing glamr-agent full-CI request policy.
+    allowed = comment.user.id === GLAMR_USER_ID && !glamrCiRequestsDisabled &&
+      pull.state === 'open' && glamrRequest[1] === pull.head.sha &&
+      pull.user.id === GLAMR_USER_ID && pull.head.repo?.fork === true &&
+      pull.head.repo.owner.id === GLAMR_USER_ID;
+  } else {
+    // Effective repository permission is authoritative; author_association is not.
+    const { data: access } = await github.rest.repos.getCollaboratorPermissionLevel({
+      ...repo, username: comment.user.login,
+    });
+    allowed = ['write', 'maintain', 'admin'].includes(access.permission);
+  }
+  if (!allowed) {
+    await respond('CI retries require repository write access or an enabled glamr-agent request for its own current fork PR commit.');
     return;
   }
 
@@ -46,8 +60,6 @@ module.exports = async function rerunFailedCI({ github, context, core }) {
     core.warning(`Could not acknowledge CI retry command ${comment.id}. Continuing without a reaction.`);
   }
 
-  const pullArgs = { ...repo, pull_number: issue.number };
-  const { data: pull } = await github.rest.pulls.get(pullArgs);
   const sha = pull.head.sha;
   const branch = `pull-request/${issue.number}`;
   // This protected mirror records copy-pr-bot's approval of this exact commit.
@@ -72,12 +84,28 @@ module.exports = async function rerunFailedCI({ github, context, core }) {
     ...repo, head_sha: sha, branch, event: 'push', per_page: 100,
   }));
   const latest = new Map();
+  // A run without PR associations does not name its PR. Use the fallback only when
+  // this PR is the only open PR from its head branch, and never after a failed lookup.
+  const onlyOpenPull = pull.head.repo?.id != null && await github.paginate(github.rest.pulls.list, {
+    ...repo, state: 'open', head: pull.head.label, per_page: 100,
+  }).then(open => open.length === 1 && open[0].number === issue.number, error => {
+    core.warning(`Could not list open PRs for this head branch (HTTP ${error.status ?? 'unknown'}).`);
+    messages.push('Could not check this branch for other open PRs. Any run without PR links was skipped. Post a new command to try again.');
+    return false;
+  });
   for (const run of runs) {
+    if (run.head_sha !== sha) continue;
     const copiedRun = run.event === 'push' && run.head_branch === branch &&
       run.actor.id === COPY_PR_BOT_ID;
+    const pullRequests = run.pull_requests ?? [];
+    // GitHub can omit PR associations for fork runs. The current commit, branch,
+    // and source repository still identify them. Never override a conflicting association.
+    const matchingPull = pullRequests.some(pr => pr.number === issue.number &&
+      pr.head.sha === sha && pr.base.ref === pull.base.ref);
+    const matchingSource = onlyOpenPull && pullRequests.length === 0 &&
+      pull.head.repo?.id != null && run.head_repository?.id === pull.head.repo.id;
     const pullRun = run.event === 'pull_request' && run.head_branch === pull.head.ref &&
-      run.pull_requests.some(pr => pr.number === issue.number &&
-        pr.head.sha === sha && pr.base.ref === pull.base.ref);
+      (matchingPull || matchingSource);
     if (!copiedRun && !pullRun) continue;
     if (!latest.has(run.path) || run.id > latest.get(run.path).id) latest.set(run.path, run);
   }
