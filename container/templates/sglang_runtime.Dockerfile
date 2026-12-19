@@ -145,12 +145,10 @@ COPY --chown=dynamo:0 --from=nixl_builder /opt/intel/intel_nixl/lib/x86_64-linux
 
 COPY --chown=dynamo:0 --from=nixl_builder /opt/dynamo/dist/nixl/ /opt/dynamo/wheelhouse/nixl/
 COPY --chown=dynamo:0 --from=nixl_builder /workspace/nixl/build/src/bindings/python/nixl-meta/nixl-*.whl /opt/dynamo/wheelhouse/nixl/
-{% if target not in ("dev", "local-dev") %}
 # Replace the image's nixl and nixl-cu12 with Dynamo's build. Dynamo's nixl-xpu
 # wheel provides the same nixl_cu12 module, so the image's must go first.
 RUN pip uninstall -y nixl nixl-cu12 && \
     pip install --no-deps /opt/dynamo/wheelhouse/nixl/nixl*.whl
-{% endif %}
 
 # Install RDMA libraries required for UCX to find RDMA devices
 RUN apt-get update && \
