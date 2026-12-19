@@ -121,6 +121,7 @@ fn with_endpoint_gate(
                 None
             } else {
                 tracing::debug!("{} endpoints are disabled", endpoint_type.as_str());
+                record_disabled_endpoint_rejection(&state, endpoint_type, req.headers());
                 Some(disabled_endpoint_response(
                     endpoint_type,
                     &req,
@@ -1963,6 +1964,42 @@ impl HttpServiceConfigBuilder {
     }
 }
 
+fn record_disabled_endpoint_rejection(
+    state: &Arc<State>,
+    endpoint_type: EndpointType,
+    headers: &axum::http::HeaderMap,
+) {
+    use dynamo_metrics::request::Endpoint as MetricsEndpoint;
+    let endpoint = match endpoint_type {
+        EndpointType::Chat => MetricsEndpoint::ChatCompletions,
+        EndpointType::Completion => MetricsEndpoint::Completions,
+        EndpointType::Embedding => MetricsEndpoint::Embeddings,
+        EndpointType::Images => MetricsEndpoint::Images,
+        EndpointType::Audios => MetricsEndpoint::Audios,
+        EndpointType::Transcriptions => MetricsEndpoint::Transcriptions,
+        EndpointType::Videos => MetricsEndpoint::Videos,
+        EndpointType::Classify => MetricsEndpoint::Classify,
+        EndpointType::Pooling => MetricsEndpoint::Pooling,
+        EndpointType::Rerank => MetricsEndpoint::Rerank,
+        EndpointType::Responses => MetricsEndpoint::Responses,
+        EndpointType::AnthropicMessages => MetricsEndpoint::AnthropicMessages,
+        EndpointType::Generate => MetricsEndpoint::Generate,
+        EndpointType::SystemOne => MetricsEndpoint::SystemOne,
+        // No request metrics for these endpoints.
+        EndpointType::Realtime | EndpointType::Batch | EndpointType::Actions => return,
+    };
+    let request_id = super::openai::get_or_create_request_id(headers);
+    // This gate runs before the body is read, so streaming requests are
+    // recorded as unary; there is no way to know `stream` yet.
+    let mut inflight_guard = state.metrics_clone().create_inflight_guard(
+        dynamo_discovery::UNKNOWN_METRIC_MODEL,
+        endpoint,
+        false,
+        &request_id,
+    );
+    inflight_guard.mark_error(dynamo_metrics::request::ErrorType::NotFound);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1974,6 +2011,45 @@ mod tests {
     use std::sync::Arc;
     use tempfile::NamedTempFile;
     use tokio_util::sync::CancellationToken;
+
+    /// Parse `dynamo_frontend_requests_total{...} <value>` lines into a
+    /// (model, endpoint, request_type, status, error_type) -> count map, so
+    /// tests assert the exact series and values instead of label substrings.
+    fn request_total_counts(
+        metrics_body: &str,
+    ) -> std::collections::HashMap<(String, String, String, String, String), u64> {
+        let mut counts = std::collections::HashMap::new();
+        for line in metrics_body
+            .lines()
+            .filter(|line| line.starts_with("dynamo_frontend_requests_total{"))
+        {
+            let Some(labels) = line.strip_prefix("dynamo_frontend_requests_total{") else {
+                continue;
+            };
+            let Some((labels, value)) = labels.split_once("} ") else {
+                continue;
+            };
+            let label = |key: &str| {
+                labels
+                    .split(',')
+                    .filter_map(|kv| kv.split_once('='))
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.trim_matches('"').to_string())
+                    .unwrap_or_default()
+            };
+            counts.insert(
+                (
+                    label("model"),
+                    label("endpoint"),
+                    label("request_type"),
+                    label("status"),
+                    label("error_type"),
+                ),
+                value.parse().unwrap(),
+            );
+        }
+        counts
+    }
 
     #[test]
     fn bounded_systemone_limit_accepts_operator_increases_and_warns_when_clamped() {
@@ -2736,7 +2812,6 @@ mod tests {
             response.json::<serde_json::Value>().await.unwrap()["reason"],
             "model HTTP inference routes are not ready"
         );
-        // Model readiness must not change process-level health or liveness.
         for path in ["/health", "/live"] {
             assert_eq!(
                 client
@@ -2780,6 +2855,281 @@ mod tests {
         assert_eq!(
             client.get(&ready_url).send().await.unwrap().status(),
             reqwest::StatusCode::NOT_FOUND
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn outage_rejections_are_counted_in_request_metrics() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let service = HttpService::builder().port(port).build().unwrap();
+        let state = service.state_clone();
+        let control = service.clone();
+        let handle = tokio::spawn(async move {
+            service
+                .run_with_listener(CancellationToken::new(), listener)
+                .await
+                .unwrap();
+        });
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{port}");
+        let model_name = "outage-model";
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::default();
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+        card.needs = Vec::new();
+        let mut workers =
+            dynamo_discovery::WorkerSet::new("test-ns".to_string(), "worker".to_string(), card);
+        let (_members, receiver) = tokio::sync::watch::channel::<Vec<u64>>(vec![]);
+        workers.set_instance_watcher(receiver);
+        state
+            .manager()
+            .add_worker_set(model_name, "test-ns", workers);
+        control
+            .enable_model_endpoint(EndpointType::Chat, true)
+            .unwrap();
+
+        let cases = [
+            (
+                EndpointType::Chat,
+                "/v1/chat/completions",
+                serde_json::json!({"model": model_name, "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                EndpointType::Chat,
+                "/v1/chat/completions",
+                serde_json::json!({"model": model_name, "messages": [{"role": "user", "content": "hi"}], "stream": true}),
+            ),
+            (
+                EndpointType::Completion,
+                "/v1/completions",
+                serde_json::json!({"model": model_name, "prompt": "hi"}),
+            ),
+            (
+                EndpointType::Embedding,
+                "/v1/embeddings",
+                serde_json::json!({"model": model_name, "input": "hi"}),
+            ),
+            (
+                EndpointType::Responses,
+                "/v1/responses",
+                serde_json::json!({"model": model_name, "input": "hi"}),
+            ),
+            (
+                EndpointType::Classify,
+                "/v1/classify",
+                serde_json::json!({"model": model_name, "input": "hi"}),
+            ),
+            (
+                EndpointType::Rerank,
+                "/v1/rerank",
+                serde_json::json!({"model": model_name, "query": "hi", "documents": ["d"]}),
+            ),
+            (
+                EndpointType::Pooling,
+                "/v1/pooling",
+                serde_json::json!({"model": model_name, "input": "hi"}),
+            ),
+            (
+                EndpointType::Images,
+                "/v1/images/generations",
+                serde_json::json!({"model": model_name, "prompt": "hi"}),
+            ),
+            (
+                EndpointType::Videos,
+                "/v1/videos",
+                serde_json::json!({"model": model_name, "prompt": "hi"}),
+            ),
+            (
+                EndpointType::Videos,
+                "/v1/videos/stream",
+                serde_json::json!({"model": model_name, "prompt": "hi"}),
+            ),
+            (
+                EndpointType::Audios,
+                "/v1/audio/speech",
+                serde_json::json!({"model": model_name, "input": "hi"}),
+            ),
+        ];
+        for (endpoint_type, path, body) in cases {
+            control.enable_model_endpoint(endpoint_type, true).unwrap();
+            let response = client
+                .post(format!("{base}{path}"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                "{path}"
+            );
+        }
+        control
+            .enable_model_endpoint(EndpointType::Transcriptions, true)
+            .unwrap();
+        let response = client
+            .post(format!("{base}/v1/audio/transcriptions"))
+            .multipart(
+                reqwest::multipart::Form::new()
+                    .text("model", model_name)
+                    .part(
+                        "file",
+                        reqwest::multipart::Part::bytes(b"x")
+                            .file_name("a.wav")
+                            .mime_str("audio/wav")
+                            .unwrap(),
+                    ),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            "/v1/audio/transcriptions"
+        );
+
+        control
+            .enable_model_endpoint(EndpointType::Chat, false)
+            .unwrap();
+        let response = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": model_name,
+                "messages": [{"role": "user", "content": "test"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+
+        let body = client
+            .get(format!("{base}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let counts = request_total_counts(&body);
+        let mut expected = std::collections::HashMap::new();
+        for (endpoint, request_type) in [
+            ("chat_completions", "unary"),
+            ("chat_completions", "stream"),
+            ("completions", "unary"),
+            ("embeddings", "unary"),
+            ("responses", "unary"),
+            ("classify", "unary"),
+            ("rerank", "unary"),
+            ("pooling", "unary"),
+            ("images", "unary"),
+            ("videos", "unary"),
+            ("videos", "stream"),
+            // Audio speech streams pcm/wav chunks by default.
+            ("audios", "stream"),
+            ("transcriptions", "unary"),
+        ] {
+            expected.insert(
+                (
+                    model_name.to_string(),
+                    endpoint.to_string(),
+                    request_type.to_string(),
+                    "error".to_string(),
+                    "unavailable".to_string(),
+                ),
+                1,
+            );
+        }
+        expected.insert(
+            (
+                "unknown_model".to_string(),
+                "chat_completions".to_string(),
+                "unary".to_string(),
+                "error".to_string(),
+                "not_found".to_string(),
+            ),
+            1,
+        );
+        assert_eq!(
+            counts, expected,
+            "readiness 503s and the disabled-endpoint 404 must each be recorded exactly once"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn disabled_endpoint_rejections_are_counted_for_all_endpoints() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let service = HttpService::builder().port(port).build().unwrap();
+        let control = service.clone();
+        let handle = tokio::spawn(async move {
+            service
+                .run_with_listener(CancellationToken::new(), listener)
+                .await
+                .unwrap();
+        });
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{port}");
+
+        let cases = [
+            (
+                EndpointType::Chat,
+                "/v1/chat/completions",
+                "chat_completions",
+            ),
+            (EndpointType::Completion, "/v1/completions", "completions"),
+            (EndpointType::Embedding, "/v1/embeddings", "embeddings"),
+            (EndpointType::Classify, "/v1/classify", "classify"),
+            (EndpointType::Rerank, "/v1/rerank", "rerank"),
+            (EndpointType::Pooling, "/v1/pooling", "pooling"),
+            (EndpointType::Responses, "/v1/responses", "responses"),
+            (EndpointType::Images, "/v1/images/generations", "images"),
+            (EndpointType::Videos, "/v1/videos", "videos"),
+            (EndpointType::Audios, "/v1/audio/speech", "audios"),
+            (
+                EndpointType::Transcriptions,
+                "/v1/audio/transcriptions",
+                "transcriptions",
+            ),
+        ];
+        for (endpoint_type, path, _) in cases {
+            control.enable_model_endpoint(endpoint_type, false).unwrap();
+            let response = client
+                .post(format!("{base}{path}"))
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
+        }
+
+        let body = client
+            .get(format!("{base}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let counts = request_total_counts(&body);
+        let mut expected = std::collections::HashMap::new();
+        for (_, _, label) in cases {
+            expected.insert(
+                (
+                    "unknown_model".to_string(),
+                    label.to_string(),
+                    "unary".to_string(),
+                    "error".to_string(),
+                    "not_found".to_string(),
+                ),
+                1,
+            );
+        }
+        assert_eq!(
+            counts, expected,
+            "each disabled-endpoint 404 must be recorded exactly once under its own endpoint label"
         );
         handle.abort();
     }
