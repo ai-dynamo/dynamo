@@ -25,6 +25,12 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
   > **Migrate:** Custom senders of `PreprocessedRequest`, including request dicts passed to `KvRouter.generate_from_request`, set `agent_context.input_trigger` before v1.11.
 
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **OpenAI and Anthropic HTTP requests dropped by router controlled delay report overload** ([#20124](https://github.com/ai-dynamo/dynamo/pull/20124)). When a request exhausts its policy class's queue time budget, these endpoints return the overload status configured by `DYN_HTTP_OVERLOAD_STATUS_CODE` (default 529) without a `Retry-After` header. An expired explicit queue deadline returns HTTP 429 on these endpoints.
+
+Other surfaces retain their v1.7 responses to class-budget expiry. Native `/generate` and `/inference/v1/generate` return HTTP 429 at dispatch. System One returns HTTP 504. KServe gRPC completions and tensor inference return `RESOURCE_EXHAUSTED` with `request deadline exceeded` and record no frontend rejection.
+
+  > **Migrate:** Update clients and dashboards for the OpenAI and Anthropic HTTP endpoints to treat class-budget expiry as overload.
+
 <span className="dynref-badge dynref-badge--red">Removed</span> **Removed the v1.3 compatibility in the Router config of worker model cards** ([#20574](https://github.com/ai-dynamo/dynamo/pull/20574)). The Router config (`KvRouterConfig`) in a worker's model card now always writes seven fields that v1.4 left out when they held their default values: `decode_active_request_weight`, `router_tracking_hash`, `enable_session_prefix_index`, `conditional_disagg_enabled`, `conditional_disagg_policy`, `conditional_disagg_eff_isl_threshold`, and `conditional_disagg_eff_isl_ratio_threshold`. v1.4 left them out so that v1.3 frontends could read v1.4 cards during a rolling upgrade. Optional fields that are unset, such as `router_tracking_key_file`, and settings that apply only to the local process are still left out. Frontends older than v1.6 cannot read the new cards, and they are outside the supported N-2 window. The `durable_kv_events` key has had no effect since JetStream durable KV events were removed, and no Router config input accepts it anymore, including `KvRouterConfig.from_json`. A config that contains it now fails with an unknown-field error. Before, `durable_kv_events: false` was ignored and only `true` was rejected.
 
   > **Migrate:** Delete `durable_kv_events` from saved Router configs. Keep frontends and workers within the supported N-2 version window.
