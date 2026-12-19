@@ -840,7 +840,7 @@ def test_run_arena_replay_ingests_only_the_persisted_telemetry_stream(
         assert runtime_kwargs["telemetry_callback"] is planner_callback
     elif not consumes_telemetry:
         assert "telemetry_callback" not in runtime_kwargs
-    if "telemetry_callback" in runtime_kwargs:
+    if consumes_telemetry or planner_requests_telemetry:
         sample = _baseline_sample()
         runtime_kwargs["telemetry_callback"](sample)
         # The engine sees a sample before the Planner, as in dynamo.replay.
