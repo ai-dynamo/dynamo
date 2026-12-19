@@ -336,6 +336,43 @@ async fn unsupported_sampling_controls_are_rejected() {
 }
 
 #[tokio::test]
+async fn minimum_tokens_must_fit_effective_budget() {
+    let endpoint = serve(Mock::default()).await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    for (min_tokens, accepted) in [(61, true), (62, false)] {
+        let request = PreprocessedRequest::builder()
+            .model("mock".to_string())
+            .token_ids(vec![1, 2, 3])
+            .stop_conditions(StopConditions {
+                min_tokens: Some(min_tokens),
+                max_tokens: Some(64),
+                ..Default::default()
+            })
+            .sampling_options(SamplingOptions::default())
+            .output_options(OutputOptions::default())
+            .build()
+            .unwrap();
+        let converted = convert::request(&request, "budget", engine.connected().unwrap());
+        if accepted {
+            let stopping = converted.unwrap().stopping.unwrap();
+            assert_eq!(
+                (stopping.min_tokens, stopping.max_tokens),
+                (Some(61), Some(61))
+            );
+        } else {
+            assert!(
+                converted
+                    .unwrap_err()
+                    .to_string()
+                    .contains("effective max_tokens (61)")
+            );
+        }
+    }
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn model_discovery_retries_unavailable() {
     let endpoint = serve(Mock {
         model_unavailable_once: Arc::new(AtomicBool::new(true)),

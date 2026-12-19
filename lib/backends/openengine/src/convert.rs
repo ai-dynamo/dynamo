@@ -258,6 +258,13 @@ pub(super) fn request(
             "OpenEngine request has no room for output tokens",
         ));
     }
+    if let Some(min_tokens) = stop.min_tokens
+        && min_tokens > max_tokens
+    {
+        return Err(invalid_argument(format!(
+            "min_tokens ({min_tokens}) exceeds the effective max_tokens ({max_tokens})"
+        )));
+    }
     let routing = source.routing.as_ref();
     if routing.is_some_and(|r| {
         r.dp_rank.is_some_and(|rank| rank != 0)
