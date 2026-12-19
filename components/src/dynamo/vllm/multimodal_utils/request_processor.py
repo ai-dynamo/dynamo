@@ -74,6 +74,11 @@ AUDIO_URL_KEY = "audio_url"
 
 MmUuids = dict[str, list[str | None]]
 
+
+class _FrontendMmUuids(dict[str, list[str | None]]):
+    """UUIDs approved by the frontend for exact KV routing."""
+
+
 # Dedicated so that a burst of image hashes cannot occupy asyncio's default
 # executor, which media loading and other to_thread callers share.
 _MM_UUID_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mm-uuid")
@@ -1237,10 +1242,12 @@ class VllmMultimodalRequestProcessor:
             video_count=len(raw_mm_data.get(VIDEO_URL_KEY, [])),
         )
         if mm_uuids is None:
-            mm_uuids = _build_forwarded_mm_uuids(
+            forwarded = _build_forwarded_mm_uuids(
                 request.get("extra_args") or {},
                 self.use_unified_vision_chunk,
             )
+            if forwarded is not None:
+                mm_uuids = _FrontendMmUuids(forwarded)
         # In EPD mode multi_modal_data carries pre-computed embeddings from the
         # encode worker, not raw images, and raw-image identity lives upstream
         # at the Router / URL-keyed encoder cache.
@@ -1288,7 +1295,9 @@ class VllmMultimodalRequestProcessor:
         cache_media_kwargs: dict[str, Any] = {}
         if background is not None:
             cache_media_kwargs["image"] = {"rgba_background_color": list(background)}
-        if raw_mm_data.get(VIDEO_URL_KEY):
+        if raw_mm_data.get(VIDEO_URL_KEY) and not isinstance(
+            mm_uuids, _FrontendMmUuids
+        ):
             video_kwargs = self.video_loader.video_io_kwargs(
                 _media_io_kwargs(request, "video")
             )

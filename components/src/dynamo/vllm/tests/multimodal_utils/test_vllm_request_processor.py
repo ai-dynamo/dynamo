@@ -768,15 +768,7 @@ def test_video_loader_gets_the_model_video_sampler(monkeypatch):
     assert processor.video_loader._max_decoded_bytes == 1234
 
 
-@pytest.mark.parametrize(
-    "model_video_sampler,enabled",
-    [
-        # Prefill and decode each load the video; neither may follow the model.
-        (False, True),
-        # A text-only worker never loads video, so it skips the lookup.
-        (True, False),
-    ],
-)
+@pytest.mark.parametrize("model_video_sampler,enabled", [(True, False)])
 def test_video_sampler_lookup_is_skipped(monkeypatch, model_video_sampler, enabled):
     def _lookup(model_config):
         raise AssertionError("looked up the video sampler")
@@ -3569,6 +3561,8 @@ async def test_startup_video_options_and_request_override(
     assert type(media_io.video_loader).__name__ == "VideoBackend"
     assert media_io.kwargs.get("fps", -1) == expected_fps
     assert media_io.kwargs["max_frames"] == 32
+    if request_kwargs == {"num_frames": 4}:
+        assert media_io.num_frames == 4
 
 
 def test_checkpoint_video_frame_limits_reach_loader(monkeypatch):
@@ -3600,6 +3594,10 @@ def test_checkpoint_video_frame_limits_reach_loader(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_disaggregated_video_keeps_legacy_startup_policy(monkeypatch):
+    def no_lookup(config):
+        raise AssertionError("looked up the video sampler")
+
+    monkeypatch.setattr(mod, "get_video_processor_cls_name", no_lookup)
     monkeypatch.setattr(mod, "ModelConfig", _ModelConfig)
     monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
     getattr_env = vllm_envs.__getattr__
@@ -3641,6 +3639,11 @@ def test_legacy_vllm_processing_info_keeps_uniform_video_sampling(monkeypatch):
         mod.MULTIMODAL_REGISTRY, "get_processing_info", lambda _: SimpleNamespace()
     )
     monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    getattr_env = vllm_envs.__getattr__
+    monkeypatch.setattr(
+        vllm_envs, "__getattr__", getattr(getattr_env, "__wrapped__", getattr_env)
+    )
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
     processor = mod.VllmMultimodalRequestProcessor(
         model="Qwen/Qwen3-VL-2B-Instruct",
         enable_multimodal=True,
@@ -3725,3 +3728,27 @@ def test_video_cache_identity_includes_effective_decode_options(monkeypatch, cou
         "video": {"num_frames": count, "video_backend": "opencv"},
         "image": {"rgba_background_color": [255, 0, 0]},
     }
+
+
+@pytest.mark.asyncio
+async def test_frontend_video_uuid_keeps_its_routing_identity(monkeypatch):
+    monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    processor = _processor(video_loader=VideoLoader(video_backend="qwen3_vl"))
+    request = {
+        "token_ids": [1],
+        "multi_modal_data": {"video_url": [{"Url": "https://example.com/video.mp4"}]},
+        "extra_args": {"mm_hashes_by_modality": {"video": ["a" * 64]}},
+    }
+    media = {"video": (np.zeros((1, 2, 2, 3), dtype=np.uint8), {})}
+    uuids = await processor.resolve_mm_uuids(request, media, None)
+    prompt = processor.build_tokens_prompt(request, media, None, mm_uuids=uuids)
+    assert prompt["multi_modal_uuids"] == {
+        "video": mod.mark_forwarded_mm_hashes_for_routing(["a" * 64])
+    }
+    assert "media_io_kwargs" not in prompt
+    request["multi_modal_uuids"] = {"video_url": ["a" * 64]}
+    user_uuids = await processor.resolve_mm_uuids(request, media, None)
+    user_prompt = processor.build_tokens_prompt(
+        request, media, None, mm_uuids=user_uuids
+    )
+    assert user_prompt["media_io_kwargs"]["video"]["video_backend"] == "qwen3_vl"

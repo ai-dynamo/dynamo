@@ -129,6 +129,8 @@ includes the Intel XPU runtime. They keep the configured software backend.
 A configured uniform hardware decoder stays
 selected when a frame count is set. Qwen2-VL and GLM-4V clips too short for
 their model sampler use uniform sampling on both hardware and software paths.
+Other sampler validation errors are preserved; for example, Clef-Omni clips
+that exceed its 768-frame limit fail with HTTP 400 on NVDEC.
 
 Video URLs are fetched under the same default-deny policy as images: `https://`
 and `data:` sources pass, and internal or plain `http://` hosts need

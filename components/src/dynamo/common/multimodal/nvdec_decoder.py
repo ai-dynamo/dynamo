@@ -251,6 +251,10 @@ class DecodedVideoTooLargeError(ValueError):
     """The sampled frames would exceed the decoded-bytes limit."""
 
 
+class VideoSamplingError(ValueError):
+    """The model sampler rejected the video or its sampling options."""
+
+
 class DecodedVideoBudget:
     """Share the retained RGB bytes across concurrent videos in one request."""
 
@@ -343,13 +347,10 @@ def decode_video_nvdec(
                     np.asarray(select_indices(total, source_fps), dtype=int)
                 )
             except (ArithmeticError, ValueError) as exc:
-                logger.warning(
-                    "Video sampler failed on a %d-frame clip (%s); sampling "
-                    "uniformly",
-                    total,
-                    exc,
-                )
-            if indices.size and (indices.min() < 0 or indices.max() >= total):
+                raise VideoSamplingError(str(exc)) from exc
+            if not indices.size:
+                raise VideoSamplingError("video sampler selected no frames")
+            if indices.min() < 0 or indices.max() >= total:
                 raise RuntimeError(
                     f"video sampler chose frames outside 0..{total - 1}: "
                     f"{indices.tolist()}"

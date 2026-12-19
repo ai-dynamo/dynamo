@@ -54,7 +54,6 @@ from dynamo.common.utils.guided_json import (
     admits_only_empty_object,
     reject_nonprogressing_guided_json_ref_cycles,
 )
-from dynamo.common.utils.media_decoder import configured_video_num_frames
 from dynamo.common.utils.structural_tag import (
     structural_tag_backend_compatible,
     structural_tag_backend_error,
@@ -883,6 +882,7 @@ def _prepare_request(
     default_thinking_mode: str | None = None,
     validated_request: ChatCompletionRequest | None = None,
     guidance_snapshots: dict[str, Any] | None = None,
+    video_num_frames: int | None = None,
 ) -> tuple[ChatCompletionRequest, ToolParser | None, dict[str, Any], Any, ChatParams]:
     """Validate request and build arguments for template rendering.
 
@@ -1051,16 +1051,14 @@ def _prepare_request(
     )
     media_io_kwargs = deepcopy(request_for_sampling.media_io_kwargs or {})
     video_kwargs = media_io_kwargs.get("video", {})
-    fixed_frames = configured_video_num_frames()
+    fixed_frames = video_num_frames
     if fixed_frames is not None:
         video_kwargs = VideoMediaIO.merge_kwargs(
             {"num_frames": fixed_frames}, video_kwargs
         )
     if fixed_frames is not None or has_explicit_video_sampling(video_kwargs):
-        video_kwargs = {
-            "video_backend": uniform_video_backend(video_kwargs),
-            **video_kwargs,
-        }
+        if not video_kwargs.get("video_backend"):
+            video_kwargs["video_backend"] = uniform_video_backend(video_kwargs)
     if video_kwargs:
         media_io_kwargs["video"] = video_kwargs
     chat_params = ChatParams(
@@ -1106,6 +1104,7 @@ async def preprocess_chat_request(
     backend_defers_grammar: bool = False,
     structural_tag_backend: str | None = None,
     request_id: str | None = None,
+    video_num_frames: int | None = None,
 ) -> PreprocessResult:
     """Render a validated chat request and select its engine guidance and parsers."""
     validated_request = _validate_chat_completion_request(request)
@@ -1139,6 +1138,7 @@ async def preprocess_chat_request(
         default_thinking_mode=default_thinking_mode,
         validated_request=validated_request,
         guidance_snapshots=guidance_snapshots,
+        video_num_frames=video_num_frames,
     )
 
     adjusted_structured_guidance = _guided_decoding_from_structured_outputs(

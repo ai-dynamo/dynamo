@@ -26,7 +26,7 @@ from dynamo.common.http.media_reference import DYN_MM_MAX_FILE_SIZE_MB  # isort:
 try:
     import vllm.envs as vllm_envs
     from vllm.multimodal.video_decoders import VideoSourceMetadata, VideoTargetMetadata
-except ImportError:  # the vllm-marked tests that use these need vLLM
+except ImportError:
     VideoSourceMetadata = VideoTargetMetadata = None
 
 pytestmark = [
@@ -502,7 +502,6 @@ async def test_nvdec_follows_the_model_sampler(
     frames, metadata = await loader._decode_video_bytes(b"h264-bytes", media_io)
 
     if model_sampled:
-        # Both samplers default to 2 fps.
         expected = type(media_io.video_loader).compute_frames_index_to_sample(
             VideoSourceMetadata(total, source_fps, total / source_fps),
             VideoTargetMetadata(32, 2, 300),
@@ -1145,11 +1144,22 @@ async def test_video_batch_shares_budget_and_releases_failed_decode(monkeypatch)
     assert budget.request.used == 80
 
 
+@pytest.mark.parametrize(
+    "backend,total,fps,expected",
+    [
+        ("qwen3_vl", 600, 0, 50),
+        ("clef_omni", 11550, 30, None),
+        ("qwen2_vl", 1, 30, 1),
+        ("opencv_dynamic", 6, 30, 6),
+    ],
+)
 @pytest.mark.vllm
 @pytest.mark.multimodal
 @pytest.mark.usefixtures("vllm_video")
 @pytest.mark.asyncio
-async def test_unknown_nvdec_fps_uses_model_preparation(monkeypatch):
+async def test_nvdec_uses_model_preparation_and_validation(
+    monkeypatch, backend, total, fps, expected
+):
     monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
 
     class Decoder:
@@ -1157,10 +1167,10 @@ async def test_unknown_nvdec_fps_uses_model_preparation(monkeypatch):
             pass
 
         def __len__(self):
-            return 600
+            return total
 
         def get_fps(self):
-            return 0
+            return fps
 
         def __getitem__(self, index):
             return np.full((2, 2, 3), index % 256, dtype=np.uint8)
@@ -1174,13 +1184,22 @@ async def test_unknown_nvdec_fps_uses_model_preparation(monkeypatch):
     )
     monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda _: "h264")
     monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda _: True)
-    loader = VideoLoader(video_backend="qwen3_vl")
-    frames, metadata = await loader._decode_video_bytes(
-        b"video", loader._create_vllm_video_io()
-    )
-    assert frames.shape[0] == 50
-    assert metadata["fps"] == 24
-    assert len(metadata["frames_indices"]) == 50
+    loader = VideoLoader(video_backend=backend)
+    media_io = loader._create_vllm_video_io()
+
+    def no_software(content):
+        raise AssertionError("sampler validation must not reach software decoding")
+
+    monkeypatch.setattr(media_io, "load_bytes", no_software)
+    if expected is None:
+        with pytest.raises(HttpStatusError) as excinfo:
+            await loader._decode_video_bytes(b"video", media_io)
+        assert excinfo.value.status == 400
+    else:
+        frames, metadata = await loader._decode_video_bytes(b"video", media_io)
+        assert frames.shape[0] == expected
+        assert metadata["fps"] == (fps or 24)
+        assert len(metadata["frames_indices"]) == expected
 
 
 @pytest.mark.vllm
@@ -1208,8 +1227,7 @@ async def test_cancelled_decode_keeps_budget_until_thread_finishes(monkeypatch):
     def decode(content, **kwargs):
         kwargs["charge_decoded_bytes"](60)
         started.set()
-        if not finish.wait(5):
-            raise TimeoutError("decoder did not finish")
+        finish.wait()
         return np.zeros((1, 4, 5, 3), dtype=np.uint8), {}
 
     monkeypatch.setattr(video_loader_module, "decode_video_nvdec", decode)
@@ -1226,3 +1244,48 @@ async def test_cancelled_decode_keeps_budget_until_thread_finishes(monkeypatch):
         finish.set()
         await asyncio.wait_for(released.wait(), 5)
     assert budget.request.used == 0
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("vllm_video")
+async def test_nvdec_preserves_nemotron_audio_source(monkeypatch):
+    monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    loader = VideoLoader(video_io_defaults={"video_backend": "nemotron_vl"})
+    monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda _: "h264")
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda _: True)
+    monkeypatch.setattr(
+        video_loader_module,
+        "decode_video_nvdec",
+        lambda content, **kwargs: (np.zeros((1, 2, 2, 3), dtype=np.uint8), {}),
+    )
+    _, metadata = await loader._decode_video_bytes(
+        b"encoded-video-with-audio", loader._create_vllm_video_io()
+    )
+    assert metadata["original_video_bytes"] == b"encoded-video-with-audio"
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.usefixtures("vllm_video")
+@pytest.mark.parametrize("requested_backend", [None, "pynvvideocodec"])
+@pytest.mark.parametrize("configured_backend", ["opencv", "pynvvideocodec"])
+def test_explicit_frames_use_the_configured_reader(
+    monkeypatch, requested_backend, configured_backend
+):
+    monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
+    getattr_env = vllm_envs.__getattr__
+    monkeypatch.setattr(
+        vllm_envs, "__getattr__", getattr(getattr_env, "__wrapped__", getattr_env)
+    )
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", configured_backend)
+    loader = VideoLoader(video_backend="qwen3_vl")
+    media_io = loader._create_vllm_video_io(
+        {"num_frames": 4, "video_backend": requested_backend}
+    )
+    assert media_io.num_frames == 4
+    expected = video_loader_module.vllm_video.VIDEO_LOADER_REGISTRY.name2class[
+        configured_backend
+    ]
+    assert type(media_io.video_loader) is expected

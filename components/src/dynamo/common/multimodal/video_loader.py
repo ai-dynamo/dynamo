@@ -43,6 +43,7 @@ from dynamo.common.multimodal.media_source import (
 from dynamo.common.multimodal.nvdec_decoder import (
     DecodedVideoBudget,
     DecodedVideoTooLargeError,
+    VideoSamplingError,
     decode_video_nvdec,
     probe_video_codec,
     should_use_nvdec,
@@ -236,13 +237,19 @@ def _short_clip_video_backend(name: str) -> type:
     backend = vllm_video.VIDEO_LOADER_REGISTRY.name2class[name]
 
     def select(cls, source, target, **kwargs):
-        try:
-            indices = backend.compute_frames_index_to_sample(source, target, **kwargs)
-        except (ArithmeticError, ValueError) as exc:
-            logger.warning("Video sampler failed (%s); sampling uniformly", exc)
-            indices = []
-        if indices:
-            return indices
+        short_clip = (
+            target.fps > 0
+            and source.original_fps > 0
+            and (
+                (
+                    name == "qwen2_vl"
+                    and source.total_frames_num < kwargs.get("temporal_patch_size", 2)
+                )
+                or (name == "opencv_dynamic" and source.duration * target.fps < 1)
+            )
+        )
+        if not short_clip:
+            return backend.compute_frames_index_to_sample(source, target, **kwargs)
         uniform_target = vllm_video_decoders.VideoTargetMetadata(
             target.num_frames, -1, target.max_duration
         )
@@ -331,15 +338,24 @@ class VideoLoader:
         """Merge the options used by decoding and the processor cache."""
         _, VideoMediaIO, _ = _require_vllm_video_media()
         defaults = dict(self._video_io_defaults)
-        if self._video_backend is not None:
-            defaults.setdefault("video_backend", self._video_backend)
+        defaults.setdefault("video_backend", vllm_envs.VLLM_VIDEO_LOADER_BACKEND)
         if self._num_frames is not None:
             defaults["num_frames"] = self._num_frames
-        kwargs = VideoMediaIO.merge_kwargs(defaults, media_io_kwargs or {})
-        if has_explicit_video_sampling(kwargs) and not (media_io_kwargs or {}).get(
-            "video_backend"
+        runtime = media_io_kwargs or {}
+        kwargs = VideoMediaIO.merge_kwargs(defaults, runtime)
+        requested_backend = runtime.get("video_backend")
+        retained_backend = (
+            requested_backend and kwargs.get("video_backend") == requested_backend
+        )
+        if has_explicit_video_sampling(kwargs):
+            if not retained_backend:
+                kwargs["video_backend"] = uniform_video_backend(kwargs)
+        elif (
+            self._video_backend is not None
+            and not self._video_io_defaults.get("video_backend")
+            and not retained_backend
         ):
-            kwargs["video_backend"] = uniform_video_backend(kwargs)
+            kwargs["video_backend"] = self._video_backend
         return kwargs
 
     def _create_vllm_video_io(
@@ -472,11 +488,20 @@ class VideoLoader:
                 sampler or "uniform",
             )
             try:
-                return await asyncio.to_thread(
+                frames, metadata = await asyncio.to_thread(
                     decode_video_nvdec,
                     content,
                     **self._extract_nvdec_args(media_io, sampler),
                 )
+                if vllm_video is not None and type(media_io.video_loader) is (
+                    vllm_video.VIDEO_LOADER_REGISTRY.name2class.get("nemotron_vl")
+                ):
+                    metadata["original_video_bytes"] = content
+                return frames, metadata
+            except VideoSamplingError as exc:
+                raise HttpStatusError(
+                    400, "Invalid video sampling", source_url
+                ) from exc
             except DecodedVideoTooLargeError:
                 raise
             except Exception as exc:  # noqa: BLE001 - fall back to software decode
@@ -577,6 +602,9 @@ class VideoLoader:
         does the decoding, so they do not apply.
         """
         loader = media_io.video_loader
+        sampler = _nvdec_model_sampler(media_io)
+        if sampler in ("qwen2_vl", "opencv_dynamic"):
+            loader = _short_clip_video_backend(sampler)()
         load = (
             loader.load_bytes_opencv
             if _nvdec_model_sampler(media_io) == "molmo2"

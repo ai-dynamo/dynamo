@@ -295,22 +295,13 @@ def _no_frames(total, fps):
     return []
 
 
-def _too_short(total, fps):
-    raise ZeroDivisionError("division by zero")
-
-
-@pytest.mark.parametrize("selector", [_no_frames, _too_short])
-def test_decode_samples_uniformly_when_the_sampler_cannot(monkeypatch, selector):
-    """GLM-4V picks no frame and Qwen2-VL divides by zero on very short clips."""
+def test_decode_rejects_an_empty_model_sample(monkeypatch):
     monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv(num_frames=3))
     monkeypatch.setattr(
         nd, "_frame_to_rgb_hwc", lambda f: np.asarray(f, dtype=np.uint8)
     )
-    frames, meta = nd.decode_video_nvdec(
-        b"x", num_frames=32, select_indices=selector, pad_to_even=True
-    )
-    assert meta["frames_indices"] == [0, 1, 2]
-    assert frames.shape[0] == 3
+    with pytest.raises(nd.VideoSamplingError, match="selected no frames"):
+        nd.decode_video_nvdec(b"x", num_frames=32, select_indices=_no_frames)
 
 
 def test_decode_rejects_frames_over_the_byte_limit(monkeypatch):
@@ -483,3 +474,17 @@ def test_decode_metadata_fps_is_nonzero(monkeypatch):
     monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv(num_frames=10))
     _, metadata = nd.decode_video_nvdec(b"x", num_frames=4)
     assert metadata["fps"] > 0
+
+
+@pytest.mark.parametrize(
+    "error",
+    [ValueError("video is longer than 384 seconds"), ZeroDivisionError("invalid fps")],
+)
+def test_decode_preserves_sampler_validation_errors(monkeypatch, error):
+    monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv(num_frames=100))
+
+    def select(total, fps):
+        raise error
+
+    with pytest.raises(nd.VideoSamplingError, match=str(error)):
+        nd.decode_video_nvdec(b"x", num_frames=32, select_indices=select)

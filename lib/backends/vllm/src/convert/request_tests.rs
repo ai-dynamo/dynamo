@@ -1446,14 +1446,25 @@ fn video_decode_options_reach_the_engine() {
             "video_url",
             vec![MultimodalData::RawUrl(url.into())],
         )]);
-        let options = json!({"video": {"fps": 1}});
+        let options = json!({"video": {"fps": 1, "num_frames": 4}, "image": {"rgba_background_color": [255, 0, 0]}});
         request.media_io_kwargs = Some(options.clone());
         let wire =
             build_generate_request(request, "video-fps".into(), DisaggregationMode::Aggregated)
                 .unwrap();
         assert_eq!(
             struct_to_json_v14(wire.media_io_kwargs.unwrap(), PEER, "media_io_kwargs").unwrap(),
-            options
+            json!({"video": {"fps": 1}})
+        );
+        let mut no_fps = epd_request(vec![(
+            "video_url",
+            vec![MultimodalData::RawUrl(url.into())],
+        )]);
+        no_fps.media_io_kwargs = Some(json!({"video": {"num_frames": 4}}));
+        assert!(
+            build_generate_request(no_fps, "video-count".into(), DisaggregationMode::Aggregated)
+                .unwrap()
+                .media_io_kwargs
+                .is_none()
         );
     }
 }

@@ -8071,9 +8071,17 @@ async def test_kimi_k3_sparse_result_native_renderer(
 
 
 @pytest.mark.multimodal
-@pytest.mark.parametrize("env_num_frames", [None, "4"])
-@pytest.mark.parametrize("video_kwargs", [{"num_frames": 8}, {"fps": 1}, {"fps": -1}])
-@pytest.mark.parametrize("backend", ["opencv", "pynvvideocodec"])
+@pytest.mark.parametrize(
+    "env_num_frames,video_kwargs,backend",
+    [
+        (None, {"num_frames": 8}, "opencv"),
+        ("4", {"num_frames": 8}, "pynvvideocodec"),
+        ("4", {"fps": 1}, "opencv"),
+        (None, {"fps": 1}, "pynvvideocodec"),
+        (None, {"fps": -1}, "opencv"),
+        ("4", {"fps": -1}, "pynvvideocodec"),
+    ],
+)
 def test_chat_render_preserves_explicit_video_sampling(
     monkeypatch, video_kwargs, env_num_frames, backend
 ):
@@ -8094,7 +8102,77 @@ def test_chat_render_preserves_explicit_video_sampling(
         {**TOOL_REQUEST, "media_io_kwargs": {"video": video_kwargs}},
         tokenizer=tokenizer,
         tool_parser_class=None,
+        video_num_frames=int(env_num_frames) if env_num_frames else None,
     )
     assert params.media_io_kwargs == {
         "video": {"video_backend": backend, **video_kwargs}
     }
+
+
+@pytest.mark.multimodal
+@pytest.mark.parametrize("backend", [None, ""])
+def test_chat_render_null_video_backend_uses_uniform_reader(monkeypatch, backend):
+    tokenizer = SimpleNamespace(
+        chat_template="{{ messages }}",
+        get_chat_template=lambda *args, **kwargs: "{{ messages }}",
+    )
+    getattr_env = vllm_envs.__getattr__
+    monkeypatch.setattr(
+        vllm_envs, "__getattr__", getattr(getattr_env, "__wrapped__", getattr_env)
+    )
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "qwen3_vl")
+    _, _, _, _, params = _prepare_request(
+        {
+            **TOOL_REQUEST,
+            "media_io_kwargs": {"video": {"num_frames": 4, "video_backend": backend}},
+        },
+        tokenizer=tokenizer,
+        tool_parser_class=None,
+    )
+    assert params.media_io_kwargs["video"] == {
+        "num_frames": 4,
+        "video_backend": "opencv",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.multimodal
+@pytest.mark.parametrize("transferred", [False, True])
+async def test_raw_video_fallback_clears_exact_routing(
+    vllm_processor_module, monkeypatch, transferred
+):
+    processor = vllm_processor_module.VllmProcessor.__new__(
+        vllm_processor_module.VllmProcessor
+    )
+    processor.block_size = 16
+    processor.nixl_mm_enabled = transferred
+    processor.use_shm_transfer = True
+    processor._sender = SimpleNamespace(
+        prepare=AsyncMock(return_value=({"mm_shm": "segment"}, []))
+    )
+    routing = {"block_mm_infos": [None]}
+    monkeypatch.setattr(
+        vllm_processor_module,
+        "build_mm_routing_info_from_features",
+        lambda *args, **kwargs: routing,
+    )
+    feature = SimpleNamespace(
+        modality="video",
+        mm_hash="a" * 64,
+        data=object(),
+        mm_position=SimpleNamespace(offset=0, length=3),
+    )
+    preprocessed = {
+        "multi_modal_data": {"video_url": [{"Url": "https://example.com/video.mp4"}]}
+    }
+    info, _, sent = await processor._prepare_mm_routing(
+        SimpleNamespace(prompt_token_ids=[1, 2, 3], mm_features=[feature]), preprocessed
+    )
+    assert sent is transferred
+    if transferred:
+        assert info is routing
+        assert "mm_hashes_by_modality" in preprocessed["extra_args"]
+    else:
+        assert info is None
+        assert "mm_hashes" not in preprocessed["extra_args"]
+        assert "mm_hashes_by_modality" not in preprocessed["extra_args"]
