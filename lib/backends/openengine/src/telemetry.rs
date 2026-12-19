@@ -18,6 +18,22 @@ use super::*;
 
 const STALENESS_LIMIT: Duration = Duration::from_secs(30);
 
+pub fn snapshot_timestamp_is_fresh(timestamp: u64, now: u128, max_age: Duration) -> bool {
+    let timestamp = u128::from(timestamp);
+    now.saturating_sub(timestamp) <= max_age.as_nanos()
+        && timestamp.saturating_sub(now) <= Duration::from_secs(1).as_nanos()
+}
+
+pub fn component_snapshot(rank: u32, used: u64, total: u64) -> Option<ComponentSnapshot> {
+    (total > 0 && used <= total).then(|| ComponentSnapshot {
+        dp_rank: rank,
+        kv_used_blocks: used,
+        kv_total_blocks: total,
+        gpu_cache_usage: used as f32 / total as f32,
+        kv_cache_hit_rate: None,
+    })
+}
+
 pub fn is_grpc_kv_source(source: &pb::KvEventSource) -> bool {
     source.transport == "grpc" && source.encoding == "protobuf" && source.schema_version == Some(1)
 }
@@ -97,10 +113,10 @@ fn snapshots(load: pb::LoadInfo) -> Result<BTreeMap<u32, ComponentSnapshot>, Dyn
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    if !load.timestamp_unix_nanos.map(u128::from).is_some_and(|at| {
-        now.saturating_sub(at) <= Duration::from_secs(5).as_nanos()
-            && at.saturating_sub(now) <= Duration::from_secs(1).as_nanos()
-    }) {
+    if !load
+        .timestamp_unix_nanos
+        .is_some_and(|at| snapshot_timestamp_is_fresh(at, now, Duration::from_secs(5)))
+    {
         return Err(protocol_error(PEER, "GetLoad returned no fresh load"));
     }
     let mut result = BTreeMap::new();
@@ -112,26 +128,10 @@ fn snapshots(load: pb::LoadInfo) -> Result<BTreeMap<u32, ComponentSnapshot>, Dyn
         ) else {
             return Err(protocol_error(PEER, "GetLoad omitted rank counters"));
         };
-        if total == 0
-            || used > total
-            || result
-                .insert(
-                    dp_rank,
-                    ComponentSnapshot {
-                        dp_rank,
-                        kv_used_blocks: used,
-                        kv_total_blocks: total,
-                        gpu_cache_usage: used as f32 / total as f32,
-                        kv_cache_hit_rate: None,
-                    },
-                )
-                .is_some()
-        {
-            return Err(protocol_error(
-                PEER,
-                "GetLoad returned invalid rank counters",
-            ));
-        }
+        let snapshot = component_snapshot(dp_rank, used, total)
+            .filter(|_| !result.contains_key(&dp_rank))
+            .ok_or_else(|| protocol_error(PEER, "GetLoad returned invalid rank counters"))?;
+        result.insert(dp_rank, snapshot);
     }
     Ok(result)
 }
@@ -176,43 +176,108 @@ pub(super) fn metrics(
             spawn(
                 &tasks,
                 &shutdown,
-                poll_load(pool, publisher, ranks, shutdown.clone(), lost),
+                poll_generic_load(pool, publisher, ranks, shutdown.clone(), lost),
             )
         })),
     })
 }
 
-async fn poll_load(
-    pool: Client,
+#[derive(Clone, Copy)]
+pub enum LoadPollLogging {
+    Silent,
+    Plain,
+    Escaped,
+}
+
+pub struct LoadPollPolicy {
+    pub interval: Duration,
+    pub staleness_limit: Duration,
+    pub logging: LoadPollLogging,
+}
+
+pub async fn poll_load<F, S>(
+    policy: LoadPollPolicy,
     publisher: Arc<SnapshotPublisher>,
-    ranks: Vec<u32>,
     shutdown: CancellationToken,
     lost: CancellationToken,
-) {
-    let mut ticks = interval(Duration::from_millis(100));
+    mut sample: impl FnMut() -> F,
+) where
+    F: Future<Output = Result<S, DynamoError>>,
+    S: IntoIterator<Item = ComponentSnapshot>,
+{
+    let mut ticks = interval(policy.interval);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut stale_at = Instant::now() + STALENESS_LIMIT;
+    let mut stale_at = Instant::now() + policy.staleness_limit;
+    let mut warned = false;
     loop {
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
             _ = tokio::time::sleep_until(stale_at) => {
                 lost.cancel();
                 return;
             }
-            value = async { ticks.tick().await; load(&pool).await } => {
-                if let Ok(Some(sample)) = value
-                    && let Ok(snapshots) = snapshots(sample)
-                    && snapshots.keys().copied().eq(ranks.iter().copied())
-                {
-                    stale_at = Instant::now() + STALENESS_LIMIT;
-                    for (rank, snapshot) in snapshots {
-                        publisher.publish(rank, snapshot);
-                    }
+            result = async { ticks.tick().await; sample().await } => result,
+        };
+        match result {
+            Ok(snapshots) => {
+                stale_at = Instant::now() + policy.staleness_limit;
+                warned = false;
+                for snapshot in snapshots {
+                    publisher.publish(snapshot.dp_rank, snapshot);
                 }
             }
+            Err(error) => match policy.logging {
+                LoadPollLogging::Silent => {}
+                LoadPollLogging::Plain => log_poll_failure(&error, &mut warned),
+                LoadPollLogging::Escaped => {
+                    log_poll_failure(error.to_string().escape_debug(), &mut warned)
+                }
+            },
         }
     }
+}
+
+fn log_poll_failure(error: impl std::fmt::Display, warned: &mut bool) {
+    if *warned {
+        tracing::debug!(%error, "GetLoad poll failed");
+    } else {
+        *warned = true;
+        tracing::warn!(%error, "GetLoad poll failed; suppressing repeated warnings");
+    }
+}
+
+async fn poll_generic_load(
+    pool: Client,
+    publisher: Arc<SnapshotPublisher>,
+    ranks: Vec<u32>,
+    shutdown: CancellationToken,
+    lost: CancellationToken,
+) {
+    poll_load(
+        LoadPollPolicy {
+            interval: Duration::from_millis(100),
+            staleness_limit: STALENESS_LIMIT,
+            logging: LoadPollLogging::Silent,
+        },
+        publisher,
+        shutdown,
+        lost,
+        || async {
+            let sample = load(&pool)
+                .await?
+                .ok_or_else(|| protocol_error(PEER, "GetLoad answered UNIMPLEMENTED"))?;
+            let snapshots = snapshots(sample)?;
+            if !snapshots.keys().copied().eq(ranks.iter().copied()) {
+                return Err(protocol_error(
+                    PEER,
+                    "GetLoad ranks do not match the advertised parallelism",
+                ));
+            }
+            Ok(snapshots.into_values())
+        },
+    )
+    .await;
 }
 
 pub(super) async fn kv_ranks(

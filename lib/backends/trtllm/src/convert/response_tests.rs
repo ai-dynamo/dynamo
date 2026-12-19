@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::test_fixtures::*;
-use dynamo_backend_common::ErrorType;
+use dynamo_backend_common::{ErrorType, StopReason};
 
 #[test]
 fn token_then_finished_produces_delta_then_terminal_usage() {

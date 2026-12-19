@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use dynamo_backend_common::{
     DynamoError,
     transport::{
         GrpcEndpoint, GrpcTransportConfig,
-        v14::{GrpcChannelPool, PromptField},
+        v14::{GrpcChannelPool, PromptField, status_to_dynamo},
     },
 };
 use tonic_v14::{Request, Response, Status, Streaming, transport::Channel};
@@ -80,6 +81,26 @@ impl Client {
             })
             .await
             .map(Response::into_inner)
+    }
+
+    pub async fn abort_checked(
+        &self,
+        target: pb::abort_request::Target,
+        timeout: Duration,
+        unexpected_status: impl FnOnce(pb::AbortResponse) -> DynamoError,
+    ) -> Result<(), DynamoError> {
+        let response = tokio::time::timeout(timeout, self.abort(target))
+            .await
+            .map_err(|_| {
+                dynamo_backend_common::error::connection_timeout(format!(
+                    "Abort did not respond within {timeout:?}"
+                ))
+            })?
+            .map_err(|status| status_to_dynamo("Abort", status))?;
+        match pb::AbortStatus::try_from(response.status) {
+            Ok(pb::AbortStatus::Aborted | pb::AbortStatus::AlreadyFinished) => Ok(()),
+            _ => Err(unexpected_status(response)),
+        }
     }
 
     pub async fn kv_event_sources(&self) -> Result<Vec<pb::KvEventSource>, Status> {

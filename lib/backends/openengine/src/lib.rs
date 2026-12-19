@@ -26,7 +26,8 @@ use tonic_v14::{Code, Status};
 
 pub mod client;
 pub mod plugin;
-mod telemetry;
+pub mod stream;
+pub mod telemetry;
 use client::Client;
 pub use telemetry::{grpc_kv_source, is_grpc_kv_source};
 
@@ -141,9 +142,7 @@ impl OpenEngine {
         {
             return Err(protocol_error(PEER, "GetModelInfo must name a token model"));
         }
-        let context_length = model
-            .max_context_length
-            .filter(|&v| v > 0)
+        let context_length = convert::positive_context_length(&model)
             .ok_or_else(|| protocol_error(PEER, "GetModelInfo omitted a positive context limit"))?;
         let capacity = server.capacity.unwrap_or_default();
         let parallelism = server.parallelism.unwrap_or_default();
@@ -155,7 +154,8 @@ impl OpenEngine {
                 "generic OpenEngine requires a single data-parallel rank at rank zero",
             ));
         }
-        let kv_block_size = capacity.kv_block_size.filter(|&v| v > 0);
+        let registration = convert::capacity_registration(&capacity, true, false);
+        let kv_block_size = registration.kv_cache_block_size;
         let mut config = EngineConfig {
             model: if model.model_id.is_empty() {
                 model.served_model_name.clone()
@@ -166,13 +166,9 @@ impl OpenEngine {
             model_aliases: model.served_model_aliases.clone(),
             llm: Some(LlmRegistration {
                 context_length: Some(context_length),
-                kv_cache_block_size: kv_block_size,
-                total_kv_blocks: kv_block_size.and(capacity.total_kv_blocks.filter(|&v| v > 0)),
-                max_num_seqs: capacity.max_running_requests,
-                max_num_batched_tokens: capacity.max_batched_tokens,
                 max_gpu_lora_count: capacity.max_loras,
                 data_parallel_size: Some(1),
-                ..Default::default()
+                ..registration
             }),
             ..Default::default()
         };

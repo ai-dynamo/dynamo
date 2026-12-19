@@ -5,6 +5,7 @@
 
 use dynamo_backend_common::engine::RoutingHints;
 use dynamo_backend_common::{FinishReason, GuidedDecodingOptions, MultimodalData, StopReason};
+use dynamo_openengine::stream::ResponseHandler;
 
 use super::*;
 use crate::convert::{ResponseState, build_generate_request};

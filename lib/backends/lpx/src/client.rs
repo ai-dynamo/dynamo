@@ -11,7 +11,7 @@ use dynamo_backend_common::DynamoError;
 use dynamo_backend_common::error::connection_timeout;
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_openengine::client::Client;
-use tokio::time::{Instant, sleep_until, timeout, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 pub(crate) use dynamo_backend_common::error::{
     engine_shutdown, invalid_argument, stream_incomplete,
@@ -199,25 +199,21 @@ impl OpenEngineClient {
     /// picked up keeps running in its scheduler until it ends on its own. The
     /// LPU-only engine's cancels the request.
     pub(crate) async fn abort(&self, request_id: String) -> Result<(), DynamoError> {
-        let response = timeout(
-            RPC_TIMEOUT,
-            self.client
-                .abort(pb::abort_request::Target::RequestId(request_id)),
-        )
-        .await
-        .map_err(|_| connection_timeout(format!("Abort did not respond within {RPC_TIMEOUT:?}")))?
-        .map_err(|status| status_to_dynamo("Abort", status))?;
-        // A request already gone is not an error; an unspecified status is drift.
-        match pb::AbortStatus::try_from(response.status) {
-            Ok(pb::AbortStatus::Aborted | pb::AbortStatus::AlreadyFinished) => Ok(()),
-            _ => Err(protocol_error(
-                &self.peer,
-                format!(
-                    "the server returned an unexpected abort status {}: {}",
-                    response.status, response.message
-                ),
-            )),
-        }
+        self.client
+            .abort_checked(
+                pb::abort_request::Target::RequestId(request_id),
+                RPC_TIMEOUT,
+                |response| {
+                    protocol_error(
+                        &self.peer,
+                        format!(
+                            "the server returned an unexpected abort status {}: {}",
+                            response.status, response.message
+                        ),
+                    )
+                },
+            )
+            .await
     }
 }
 

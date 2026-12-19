@@ -20,6 +20,7 @@ use dynamo_backend_common::transport::v14::{is_broken_stream, response_status};
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
 use dynamo_openengine::client::Client;
+use dynamo_openengine::convert::positive_context_length;
 use tonic::transport::Channel;
 use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
@@ -271,8 +272,8 @@ impl TrtllmClient {
             };
         Ok(ModelInfo {
             limits: ModelLimits {
-                context_length: info.max_context_length.filter(|len| *len > 0),
-                engine_context_length: info.max_context_length.filter(|len| *len > 0),
+                context_length: positive_context_length(&info),
+                engine_context_length: positive_context_length(&info),
                 max_output_tokens: info.max_output_tokens.filter(|cap| *cap > 0),
                 supported_inputs,
                 supported_media: Some(supported_media),
@@ -444,21 +445,14 @@ impl TrtllmClient {
     }
 
     async fn abort_target(&self, target: pb::abort_request::Target) -> Result<(), DynamoError> {
-        let response = tokio::time::timeout(RPC_TIMEOUT, self.client.abort(target))
+        self.client
+            .abort_checked(target, RPC_TIMEOUT, |response| {
+                protocol_error(format!(
+                    "TensorRT-LLM returned an unexpected abort status: {}",
+                    response.message
+                ))
+            })
             .await
-            .map_err(|_| {
-                connection_timeout(format!("Abort did not respond within {RPC_TIMEOUT:?}"))
-            })?
-            .map_err(|status| status_to_dynamo("Abort", status))?;
-        // A request already gone (finished/never seen) is not an error; only an
-        // unspecified status is protocol drift.
-        match pb::AbortStatus::try_from(response.status) {
-            Ok(pb::AbortStatus::Aborted) | Ok(pb::AbortStatus::AlreadyFinished) => Ok(()),
-            _ => Err(protocol_error(format!(
-                "TensorRT-LLM returned an unexpected abort status: {}",
-                response.message
-            ))),
-        }
     }
 }
 
