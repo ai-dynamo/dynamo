@@ -547,6 +547,26 @@ async fn request_runs_prefill_then_streams_decode() {
 }
 
 #[tokio::test]
+async fn oversized_prefill_skips_dispatch_and_kv_cleanup() {
+    let fakes = start_fakes().await;
+    let engine = started_engine(&fakes, &["--grpc-max-message-size-bytes", "4096"]).await;
+    let mut large = request(3);
+    large.token_ids = vec![u32::MAX; 900].into();
+    let items = run(&engine, large, mock_context()).await;
+    let error = items[0].as_ref().expect_err("oversized prefill");
+    assert!(is_kind(error, BackendError::InvalidArgument), "{error}");
+    assert!(error.to_string().contains("exceeds the 4096-byte limit"));
+
+    // The next request can claim the only slot without waiting for nonexistent KV.
+    let outputs = collect(&engine, request(3)).await;
+    assert_eq!(tokens(&outputs), vec![FIRST_TOKEN, 101, 102]);
+    let shared = fakes.shared.lock().unwrap();
+    assert_eq!(shared.prefill_requests.len(), 1);
+    assert_eq!(shared.decode_bodies.len(), 1);
+    assert!(shared.aborted.is_empty());
+}
+
+#[tokio::test]
 async fn requests_are_served_one_at_a_time() {
     let fakes = start_fakes().await;
     let engine = started_engine(&fakes, &[]).await;
@@ -1037,8 +1057,14 @@ fn plan_refuses_settings_the_decode_stage_cannot_honour() {
     // One row for each way a request is refused: a sampling option, keeping the
     // stop token, a token constraint, structured output, and an option the
     // decode server's capabilities rule out.
-    let edits: [(&str, Edit); 7] = [
+    let edits: [(&str, Edit); 9] = [
         ("top_p", |r| r.sampling_options.top_p = Some(0.9)),
+        ("watermarking", |r| {
+            r.sampling_options.watermarking = Some(false)
+        }),
+        ("watermarking", |r| {
+            r.sampling_options.watermarking = Some(true)
+        }),
         ("no_stop_trim", |r| {
             r.output_options.no_stop_trim = Some(true)
         }),

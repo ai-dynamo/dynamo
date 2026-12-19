@@ -593,7 +593,40 @@ async fn next_event(rx: &mut mpsc::UnboundedReceiver<ObservedEvent>) -> Observed
 
 #[tokio::test]
 async fn prefill_classifier_lifecycle_completes_on_decode_eof_not_prefill_eof() {
+    use dynamo_kv_router::plugins::request_classifier::{RequestInputs, RequestProgress};
+
+    struct TokenInputRecorder {
+        inner: RecordingClassifier,
+        progress: Arc<Mutex<Option<RequestProgress>>>,
+    }
+
+    #[async_trait]
+    impl RequestClassifier for TokenInputRecorder {
+        fn required_request_inputs(&self) -> RequestInputs {
+            RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS
+        }
+
+        fn classify(
+            &mut self,
+            request: ClassifyRequest,
+            workers: WorkerCandidates<'_>,
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+            assert_eq!(
+                request.progress().prompt_tokens(),
+                Some(&[1, 2, 3, 4][..]),
+                "prompt token IDs must be available before prefill classification"
+            );
+            *self.progress.lock() = Some(request.progress().clone());
+            self.inner.classify(request, workers)
+        }
+
+        async fn on_event(&mut self, event: ClassifyEvent) {
+            self.inner.on_event(event).await;
+        }
+    }
+
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let retained_progress = Arc::new(Mutex::new(None));
     let decode_release = Arc::new(Notify::new());
     let prefill_dispatch = ScriptedDispatch::new(vec![prefill_handoff_response()]);
     let decode_dispatch = ScriptedDispatch::new(vec![decode_gated_response(
@@ -604,10 +637,13 @@ async fn prefill_classifier_lifecycle_completes_on_decode_eof_not_prefill_eof() 
     let fixture = DisaggFixture::new(
         "test-prefill-cls-eof",
         RouterMode::KV,
-        Box::new(RecordingClassifier {
-            events: tx,
-            backend_priority: Some(7),
-            reject_with: None,
+        Box::new(TokenInputRecorder {
+            inner: RecordingClassifier {
+                events: tx,
+                backend_priority: Some(7),
+                reject_with: None,
+            },
+            progress: Arc::clone(&retained_progress),
         }),
         prefill_dispatch.clone(),
         decode_dispatch.clone(),
@@ -685,6 +721,12 @@ async fn prefill_classifier_lifecycle_completes_on_decode_eof_not_prefill_eof() 
             context_tokens: Some(7),
         }
     );
+    let progress = retained_progress
+        .lock()
+        .clone()
+        .expect("classifier must have retained RequestProgress");
+    assert_eq!(progress.prompt_tokens(), Some(&[1, 2, 3, 4][..]));
+    assert_eq!(progress.output_tokens(), vec![10, 11, 12]);
 }
 
 #[tokio::test]

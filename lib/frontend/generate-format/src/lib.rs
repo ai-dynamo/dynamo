@@ -493,6 +493,15 @@ pub mod test_formats {
                 }),
             })
         }
+
+        /// As in the vLLM format: a shared frontend failure keeps its OpenAI response.
+        fn frontend_error(&self, error: ClientError) -> ClientError {
+            error
+        }
+
+        fn error_body(&self, status: StatusCode, message: &str) -> Value {
+            json!({"error": {"message": message, "code": status.as_u16()}})
+        }
     }
 
     pub fn install() {

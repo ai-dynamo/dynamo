@@ -6,7 +6,6 @@ use crate::{
     FindBestMatchAdmission,
     routing_host::{kv_selection::SelectionOutcome, request_guard::RouteObservation},
 };
-use dynamo_scheduler::host::NormalizedPrompt;
 
 impl RoutingHost {
     #[allow(clippy::too_many_arguments)]
@@ -19,7 +18,6 @@ impl RoutingHost {
         planned_worker: Option<WorkerWithDpRank>,
         admission: FindBestMatchAdmission,
         budget: &CleanupBudget,
-        normalized: Option<Box<NormalizedPrompt>>,
     ) -> Result<SelectionOutcome, Error> {
         let context_id = request.context().id().to_string();
         let staged_kv = StagedKv::for_request(request.content());
@@ -50,7 +48,6 @@ impl RoutingHost {
                     policy_class,
                     session_context,
                     admission,
-                    normalized,
                 },
             )
             .instrument(tracing::info_span!("kv_router.select_worker"));
@@ -77,7 +74,6 @@ impl RoutingHost {
         is_query_only: bool,
         affinity_target: Option<AffinityTarget>,
         budget: &CleanupBudget,
-        normalized: Option<Box<NormalizedPrompt>>,
     ) -> Result<WorkerSelection, Error> {
         self.select_request_outcome(
             request,
@@ -87,7 +83,6 @@ impl RoutingHost {
             None,
             FindBestMatchAdmission::WithAdmission,
             budget,
-            normalized,
         )
         .await?
         .into_result()
@@ -101,26 +96,13 @@ impl RoutingHost {
         budget: &CleanupBudget,
     ) -> Result<(WorkerSelection, Option<Hold>), Error> {
         self.validate_explicit_worker(request.content(), phase)?;
-        let select = |mut normalized: Option<Box<NormalizedPrompt>>| {
-            self.select_with_session_affinity(
-                request,
-                phase,
-                is_query_only,
-                budget,
-                move |target| {
-                    self.select_request(
-                        request,
-                        phase,
-                        is_query_only,
-                        target,
-                        budget,
-                        normalized.take(),
-                    )
-                },
-            )
+        let select = || {
+            self.select_with_session_affinity(request, phase, is_query_only, budget, |target| {
+                self.select_request(request, phase, is_query_only, target, budget)
+            })
         };
         if is_query_only {
-            return select(None).await;
+            return select().await;
         }
         self.select_with_request_lifecycle(request, phase, select)
             .await
@@ -139,7 +121,7 @@ impl RoutingHost {
         &self,
         request: &SingleIn<PreprocessedRequest>,
         phase: RequestPhase,
-        select: impl FnOnce(Option<Box<NormalizedPrompt>>) -> Fut,
+        select: impl FnOnce() -> Fut,
     ) -> Result<(WorkerSelection, Option<Hold>), Error>
     where
         Fut: Future<Output = Result<(WorkerSelection, Option<Hold>), Error>>,
@@ -148,7 +130,7 @@ impl RoutingHost {
         // In disagg, PrefillRouter owns the lifecycle above Prefill/Decode,
         // so RequestPhase::Prefill leaves migration_state untouched.
         match phase {
-            RequestPhase::Prefill => return select(None).await,
+            RequestPhase::Prefill => return select().await,
             RequestPhase::Decode | RequestPhase::Aggregated => {}
         }
         let mut lifecycle = request
@@ -162,56 +144,11 @@ impl RoutingHost {
                 .map_err(|error| classifier_failure_response(request.context().id(), &error))?
                 .map(Box::new);
         }
-        let normalized = if let Some(lifecycle) = lifecycle.as_mut()
-            && lifecycle
-                .required_request_inputs()
-                .contains(dynamo_admission::RequestInputs::OUTPUT_HASHES)
-        {
-            let chooser = self.kv_router();
-            let (tokens, mm_infos) = request.block_mm_routing_info();
-            let options = super::request_guard::output_hash_options(
-                request,
-                mm_infos,
-                chooser.lookahead_tokens(),
-            );
-            let track = chooser.kv_router_config.router_track_active_blocks;
-            let reuse = chooser
-                .kv_router_config
-                .assume_kv_reuse(request.router_config_override.as_ref());
-            let scope = chooser.tracking_hash_scope();
-            let normalized = dynamo_scheduler::host::normalize_tokens_for_selection(
-                tokens,
-                chooser.block_size(),
-                options,
-                track.then_some(dynamo_scheduler::host::TrackingHashInput {
-                    context: &chooser.tracking_hash,
-                    scope,
-                    assume_kv_reuse: reuse,
-                }),
-            );
-            let logical_len = request.logical_routing_len();
-            let blocks = dynamo_kv_hashing::routing::complete_block_count(
-                logical_len,
-                chooser.block_size(),
-                options.lookahead(),
-            );
-            let hashes = if track && reuse {
-                normalized.sequence_hashes[..blocks].to_vec()
-            } else {
-                chooser.tracking_hash.compute_sequence_hashes(
-                    scope,
-                    &tokens[..logical_len],
-                    options,
-                    Some(&normalized.block_hashes[..blocks]),
-                )
-            };
-            lifecycle.observe_prompt_sequence_hashes(hashes);
-            Some(Box::new(normalized))
-        } else {
-            None
-        };
+        if let Some(lifecycle) = lifecycle.as_mut() {
+            lifecycle.observe_prompt_tokens(&request.token_ids);
+        }
 
-        let (mut selection, affinity) = match select(normalized).await {
+        let (mut selection, affinity) = match select().await {
             Ok(selection) => selection,
             Err(error) => {
                 if let Some(mut lifecycle) = lifecycle.take() {
@@ -293,7 +230,6 @@ impl RoutingHost {
                     None,
                     FindBestMatchAdmission::WithoutAdmission,
                     &budget,
-                    None,
                 )
             })
             .await?;
@@ -332,25 +268,21 @@ impl RoutingHost {
 
         let phase_label = phase.to_string();
         let route_guard = StageGuard::new(STAGE_ROUTE, &phase_label);
-        let select = |mut normalized: Option<Box<NormalizedPrompt>>| {
-            self.select_with_session_affinity(request, phase, false, &budget, {
+        let select = || {
+            self.select_with_session_affinity(request, phase, false, &budget, |target| {
                 let budget = &budget;
-                move |target| {
-                    let normalized = normalized.take();
-                    async move {
-                        self.select_request_outcome(
-                            request,
-                            phase,
-                            false,
-                            target,
-                            planned_worker,
-                            FindBestMatchAdmission::WithAdmission,
-                            budget,
-                            normalized,
-                        )
-                        .await?
-                        .into_result()
-                    }
+                async move {
+                    self.select_request_outcome(
+                        request,
+                        phase,
+                        false,
+                        target,
+                        planned_worker,
+                        FindBestMatchAdmission::WithAdmission,
+                        budget,
+                    )
+                    .await?
+                    .into_result()
                 }
             })
         };
@@ -455,7 +387,6 @@ impl RoutingHost {
                     None,
                     FindBestMatchAdmission::WithoutAdmission,
                     &budget,
-                    None,
                 )
             })
             .await?;

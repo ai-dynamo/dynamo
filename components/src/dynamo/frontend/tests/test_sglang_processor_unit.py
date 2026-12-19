@@ -227,6 +227,7 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         assert sampling["repetition_penalty"] == 1.0
         assert sampling["seed"] is None
         assert sampling["logit_bias"] is None
+        assert "watermarking" not in sampling
 
     @pytest.mark.core
     @pytest.mark.parametrize(
@@ -498,6 +499,7 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
             "frequency_penalty": 0.2,
             "repetition_penalty": 1.1,
             "seed": 42,
+            "watermarking": False,
             "n": 1,
         }
         result = _build_dynamo_preproc(request, [1], "test", None)
@@ -510,6 +512,7 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         assert sampling["frequency_penalty"] == 0.2
         assert sampling["repetition_penalty"] == 1.1
         assert sampling["seed"] == 42
+        assert sampling["watermarking"] is False
 
     def test_guided_decoding_passthrough(self):
         result = _build_dynamo_preproc(

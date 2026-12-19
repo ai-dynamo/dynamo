@@ -43,7 +43,7 @@ use tokio_util::codec::FramedRead;
 /// Default timeout for TCP request acknowledgment
 const DEFAULT_TCP_REQUEST_TIMEOUT_SECS: u64 = 5;
 
-const MAX_MESSAGE_SIZE_USER_MESSAGE: &str = "Request payload is too large for this deployment. Reduce the input size or metadata size and retry.";
+pub const MAX_MESSAGE_SIZE_USER_MESSAGE: &str = "Request payload is too large for this deployment. Reduce the input size or metadata size and retry.";
 const INVALID_REQUEST_USER_MESSAGE: &str = "Request cannot be encoded for this deployment. Reduce the endpoint path, metadata, or payload size and retry.";
 
 /// Default connection pool size per host.
@@ -871,6 +871,11 @@ impl TcpConnection {
 
             match result {
                 Ok(response_msg) => {
+                    // A read error is terminal even if the caller has already canceled.
+                    if response_msg.data.starts_with(b"Read error:") {
+                        healthy.store(false, Ordering::Relaxed);
+                        writer_notify.notify_one();
+                    }
                     let _ = tx.send(Ok(response_msg.data));
                 }
                 Err(e) => {
@@ -1023,17 +1028,18 @@ fn cannot_connect_error(addr: SocketAddr, error: anyhow::Error) -> anyhow::Error
     )
 }
 
-fn validate_request_frame_size(frame_len: usize, max_message_size: usize) -> Result<()> {
-    if let Err(cause) = check_tcp_request_max_message_size(frame_len, max_message_size) {
-        return Err(anyhow::anyhow!(
-            DynamoError::builder()
-                .error_type(ErrorType::InvalidArgument)
-                .message(MAX_MESSAGE_SIZE_USER_MESSAGE)
-                .cause(cause)
-                .build()
-        ));
-    }
+pub fn max_message_size_error(cause: io::Error) -> DynamoError {
+    DynamoError::builder()
+        .error_type(ErrorType::PayloadTooLarge)
+        .message(MAX_MESSAGE_SIZE_USER_MESSAGE)
+        .public_message(MAX_MESSAGE_SIZE_USER_MESSAGE)
+        .cause(cause)
+        .build()
+}
 
+fn validate_request_frame_size(frame_len: usize, max_message_size: usize) -> Result<()> {
+    check_tcp_request_max_message_size(frame_len, max_message_size)
+        .map_err(max_message_size_error)?;
     Ok(())
 }
 
@@ -1962,12 +1968,59 @@ mod tests {
         let err = validate_request_frame_size(1025, 1024).unwrap_err();
         assert!(match_error_chain(
             err.as_ref(),
-            &[ErrorType::InvalidArgument],
+            &[ErrorType::PayloadTooLarge],
             &[]
         ));
         let typed = err.downcast_ref::<DynamoError>().unwrap();
         assert_eq!(typed.message(), MAX_MESSAGE_SIZE_USER_MESSAGE);
+        assert_eq!(typed.public_message(), Some(MAX_MESSAGE_SIZE_USER_MESSAGE));
         assert!(err.chain().any(|cause| cause.to_string().contains("1025")));
+    }
+
+    #[tokio::test]
+    async fn only_terminal_read_errors_retire_the_connection() {
+        use crate::codec::TcpResponseMessage;
+
+        let (mut worker, reader) = tokio::io::duplex(1024);
+        let queue = Arc::new(SegQueue::new());
+        let healthy = Arc::new(AtomicBool::new(true));
+        let writer_notify = Arc::new(tokio::sync::Notify::new());
+
+        let (first_tx, first_rx) = oneshot::channel();
+        let (cancelled_tx, cancelled_rx) = oneshot::channel();
+        let (last_tx, last_rx) = oneshot::channel();
+        queue.push(first_tx);
+        queue.push(cancelled_tx);
+        queue.push(last_tx);
+        drop(cancelled_rx);
+
+        let reader = tokio::spawn(TcpConnection::reader_task(
+            Box::new(reader),
+            queue,
+            healthy.clone(),
+            writer_notify.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let drained = Bytes::from(format!("{} test", crate::ACK_REQUEST_TOO_LARGE_PREFIX));
+            let ack = TcpResponseMessage::new(drained.clone()).encode().unwrap();
+            worker.write_all(&ack).await.unwrap();
+            assert_eq!(first_rx.await.unwrap().unwrap(), drained);
+            assert!(healthy.load(Ordering::Relaxed));
+
+            // Even a canceled caller must retire the socket on a terminal read error.
+            let rejection = TcpResponseMessage::new(Bytes::from_static(b"Read error: bad record"))
+                .encode()
+                .unwrap();
+            worker.write_all(&rejection).await.unwrap();
+
+            writer_notify.notified().await;
+            assert!(!healthy.load(Ordering::Relaxed));
+            drop(worker);
+            assert!(last_rx.await.unwrap().is_err());
+            reader.await.unwrap().unwrap();
+        })
+        .await
+        .expect("the reader should retire the socket before the worker closes it");
     }
 
     #[tokio::test]
@@ -1992,7 +2045,7 @@ mod tests {
 
         assert!(match_error_chain(
             err.as_ref(),
-            &[ErrorType::InvalidArgument],
+            &[ErrorType::PayloadTooLarge],
             &[]
         ));
         assert!(!match_error_chain(
