@@ -256,6 +256,15 @@ impl Cursor {
         }
     }
 
+    /// Account for a failed subscription or stream. `OutOfRange` and `DataLoss` mean the worker
+    /// cannot resume from the cursor, so the next subscription starts from a full snapshot;
+    /// any other failure resumes where the stream stopped.
+    fn on_status(&mut self, code: tonic::Code) {
+        if matches!(code, tonic::Code::OutOfRange | tonic::Code::DataLoss) {
+            self.reset();
+        }
+    }
+
     /// Whether the rank's registration is no longer the one this subscription fed.
     fn is_stale(&self, current: Option<u64>) -> bool {
         self.epoch.is_some() && self.epoch != current
@@ -405,9 +414,7 @@ impl GrpcMetricSource {
             subscribed = client.subscribe_metrics(request) => match subscribed {
                 Ok(stream) => stream,
                 Err(status) => {
-                    if status.code() == tonic::Code::OutOfRange {
-                        cursor.reset();
-                    }
+                    cursor.on_status(status.code());
                     return StreamEnd::Failed(format!("subscribe: {status}"));
                 }
             },
@@ -440,12 +447,7 @@ impl GrpcMetricSource {
                 }
                 Ok(None) => return StreamEnd::Failed("stream ended".to_owned()),
                 Err(status) => {
-                    if matches!(
-                        status.code(),
-                        tonic::Code::OutOfRange | tonic::Code::DataLoss
-                    ) {
-                        cursor.reset();
-                    }
+                    cursor.on_status(status.code());
                     return StreamEnd::Failed(format!("stream: {status}"));
                 }
             }
@@ -502,6 +504,23 @@ mod tests {
         assert!(cursor.is_stale(None));
         // A subscription with no frame yet has nothing to lose.
         assert!(!Cursor::default().is_stale(None));
+    }
+
+    #[test]
+    fn cursor_resumes_after_a_dropped_connection_and_restarts_when_the_worker_cannot_resume() {
+        let mut cursor = Cursor::default();
+        assert!(cursor.on_frame(41, Some(3)));
+
+        cursor.on_status(tonic::Code::Unavailable);
+        assert_eq!(cursor.request(0, 0).start_sequence_number, 42);
+        assert!(!cursor.request(0, 0).include_snapshot);
+
+        for code in [tonic::Code::OutOfRange, tonic::Code::DataLoss] {
+            let mut cursor = Cursor::default();
+            assert!(cursor.on_frame(41, Some(3)));
+            cursor.on_status(code);
+            assert!(cursor.request(0, 0).include_snapshot);
+        }
     }
 
     #[test]
