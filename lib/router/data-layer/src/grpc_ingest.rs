@@ -893,6 +893,51 @@ mod tests {
         drop(first);
     }
 
+    /// After a stream fails, the next subscription resumes from the cursor, unless the worker
+    /// said it cannot resume: then it starts from a snapshot.
+    #[tokio::test(start_paused = true)]
+    async fn next_subscription_after_a_failed_stream() {
+        for (code, restarts) in [
+            (tonic::Code::Unavailable, false),
+            (tonic::Code::OutOfRange, true),
+            (tonic::Code::DataLoss, true),
+        ] {
+            let source = start(true);
+            let first = source.worker.accept();
+            let _second = source.worker.accept();
+            source.worker.requests(1).await;
+            first.send(Ok(frame(5, 1.0))).unwrap();
+            source.applied(1.0).await;
+
+            first
+                .send(Err(tonic::Status::new(code, "scripted")))
+                .unwrap();
+            let requests = source.worker.requests(2).await;
+            assert_eq!(is_snapshot(&requests[1]), restarts, "{code:?}");
+            if !restarts {
+                assert!(!requests[1].include_snapshot);
+                assert_eq!(requests[1].start_sequence_number, 6);
+            }
+        }
+    }
+
+    /// A subscription the worker refuses with `OutOfRange` also restarts from a snapshot.
+    #[tokio::test(start_paused = true)]
+    async fn next_subscription_after_a_refused_resume() {
+        let source = start(true);
+        let first = source.worker.accept();
+        source.worker.refuse(tonic::Code::OutOfRange);
+        let _third = source.worker.accept();
+        source.worker.requests(1).await;
+        first.send(Ok(frame(5, 1.0))).unwrap();
+        source.applied(1.0).await;
+
+        drop(first);
+        let requests = source.worker.requests(3).await;
+        assert_eq!(requests[1].start_sequence_number, 6, "resumes first");
+        assert!(is_snapshot(&requests[2]));
+    }
+
     /// The outage ends when a subscription succeeds, even on a stream that then sends nothing:
     /// the next failure is retried after the shortest wait, not the grown one.
     #[tokio::test(start_paused = true)]
