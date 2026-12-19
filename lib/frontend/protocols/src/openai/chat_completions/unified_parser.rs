@@ -930,6 +930,7 @@ fn complete_channel_json_answer(family: &str, text: &str) -> bool {
     {
         ("<|eom|><|start|>assistant to=user<|message|>", "<|eot|>")
     } else if descriptor.batch_prefill == dynamo_parsers_v2::unified::BatchPrefill::HarmonyChannels
+        && opens_json_value(text)
     {
         (
             "<|end|><|start|>assistant<|channel|>final<|message|>",
