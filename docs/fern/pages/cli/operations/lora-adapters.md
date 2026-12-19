@@ -332,6 +332,21 @@ The following Kubernetes and local workflows use vLLM. For the aggregated SGLang
       }'
     ```
 
+    `agg_lora_hf.sh` loads no adapter. After the worker is ready, send the request it prints, which loads `HF_LORA_REPO` from Hugging Face Hub and names the adapter after it. With the defaults:
+
+    ```bash
+    curl -X POST http://localhost:8081/v1/loras \
+      -H "Content-Type: application/json" \
+      -d '{
+        "lora_name": "codelion/Qwen3-0.6B-accuracy-recovery-lora",
+        "source": {
+          "uri": "hf://codelion/Qwen3-0.6B-accuracy-recovery-lora"
+        }
+      }'
+    ```
+
+    Then set `model` in the inference request to that `lora_name`.
+
     Use `file:///path/to/my-lora` for local adapters. List loaded adapters with `GET /v1/loras`. Unload with `DELETE /v1/loras/{lora_name}`.
   </Step>
 

@@ -265,11 +265,13 @@ MODEL=meta-llama/Llama-2-7b-hf ./agg_lora.sh
 ```
 
 The vLLM `agg_lora.sh` always serves `Qwen/Qwen3-0.6B` and ignores `MODEL`. For vLLM, use
-`agg_lora_hf.sh`, which reads `MODEL` and loads the adapter from Hugging Face Hub, or edit
-`MODEL` in `agg_lora.sh`:
+`agg_lora_hf.sh`, which reads `MODEL` and `HF_LORA_REPO`, or edit `MODEL` in `agg_lora.sh`.
+`agg_lora_hf.sh` starts the frontend and worker but does not load the adapter. It prints a
+`POST /v1/loras` request that loads `HF_LORA_REPO` from Hugging Face Hub; send it after the
+worker is ready. Replace these default values with your base model and a compatible adapter:
 
 ```bash
-MODEL=<base-model> HF_LORA_REPO=<compatible-adapter> ./agg_lora_hf.sh
+MODEL=Qwen/Qwen3-0.6B HF_LORA_REPO=codelion/Qwen3-0.6B-accuracy-recovery-lora ./agg_lora_hf.sh
 ```
 
 Ensure your LoRAs are compatible with the chosen base model.
