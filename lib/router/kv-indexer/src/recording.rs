@@ -93,6 +93,7 @@ enum RouteRecordingTarget<'a> {
     Disabled,
     PrimaryLocal(&'a KvIndexer),
     PrimaryConcurrent(&'a ThreadPoolIndexer<ConcurrentRadixTreeCompressed>),
+    PrimaryRattle(&'a ThreadPoolIndexer<crate::rattle::RattleIndexer>),
     PrimaryRemote(&'a dyn RemotePrimary),
     SideOverlay(&'a SideIndexer),
 }
@@ -155,6 +156,11 @@ impl Indexer {
                 primary_records_routing_decisions: true,
                 ..
             } => RouteRecordingTarget::PrimaryConcurrent(primary.as_ref()),
+            Self::Rattle {
+                primary,
+                primary_records_routing_decisions: true,
+                ..
+            } => RouteRecordingTarget::PrimaryRattle(primary.as_ref()),
             Self::Remote {
                 primary,
                 primary_records_routing_decisions: true,
@@ -258,6 +264,11 @@ impl Indexer {
                 .process_routing_decision_for_request(tokens_with_hashes, worker)
                 .await;
         }
+        if let RouteRecordingTarget::PrimaryRattle(primary) = target {
+            return primary
+                .process_routing_decision_for_request(tokens_with_hashes, worker)
+                .await;
+        }
         if matches!(target, RouteRecordingTarget::Disabled) {
             return Ok(());
         }
@@ -304,6 +315,15 @@ impl<'a> RouteRecordingTarget<'a> {
                     .await
             }
             Self::PrimaryConcurrent(primary) => {
+                primary
+                    .process_routing_decision_hash_slices(
+                        worker,
+                        &hashes.local_hashes,
+                        &hashes.sequence_hashes,
+                    )
+                    .await
+            }
+            Self::PrimaryRattle(primary) => {
                 primary
                     .process_routing_decision_hash_slices(
                         worker,

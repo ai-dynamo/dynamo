@@ -3420,15 +3420,20 @@ pub fn create_rattle_indexer(
     metrics: Option<Arc<KvIndexerMetrics>>,
     approx: Option<SideIndexer>,
     session_prefix_index: Option<Arc<SessionPrefixIndexer>>,
+    retention: Option<ApproximateRetentionConfig>,
 ) -> Indexer {
     tracing::info!("Using the Rattle KV indexer as the primary");
     let num_threads = num_threads.max(1);
-    let primary = Arc::new(ThreadPoolIndexer::new_with_metrics(
-        crate::rattle::RattleIndexer::new(),
-        num_threads,
-        block_size,
-        metrics.clone(),
-    ));
+    let primary_records_routing_decisions = retention.is_some();
+    let primary = Arc::new(
+        ThreadPoolIndexer::new_with_metrics_and_approximate_retention(
+            crate::rattle::RattleIndexer::new(),
+            num_threads,
+            block_size,
+            metrics.clone(),
+            retention,
+        ),
+    );
     let lower_tier = LowerTierIndexers::new_with_metrics(num_threads, block_size, metrics);
     let session_updates = session_prefix_index.map(|index| {
         SessionUpdateSender::for_rattle(index, Arc::clone(&primary), lower_tier.clone())
@@ -3437,7 +3442,7 @@ pub fn create_rattle_indexer(
         primary,
         lower_tier,
         approx,
-        primary_records_routing_decisions: false,
+        primary_records_routing_decisions,
         session_updates,
     }
 }
@@ -3464,8 +3469,15 @@ pub fn create_indexer_with_policy(
         }
     };
     let primary_records_routing_decisions = retention.is_some();
-    if retention.is_none() && rattle_primary_selected() {
-        return create_rattle_indexer(block_size, num_threads, Some(metrics), approx, None);
+    if rattle_primary_selected() {
+        return create_rattle_indexer(
+            block_size,
+            num_threads,
+            Some(metrics),
+            approx,
+            None,
+            retention,
+        );
     }
     let lower_tier = LowerTierIndexers::new(num_threads.max(1), block_size);
     if num_threads > 1 {
@@ -4187,7 +4199,7 @@ mod rattle_tests {
 
     #[tokio::test]
     async fn rattle_primary_applies_events_dumps_and_removes_workers() {
-        let source = create_rattle_indexer(4, 2, None, None, None);
+        let source = create_rattle_indexer(4, 2, None, None, None, None);
         for (worker_id, locals) in [(1, &[11, 12, 13][..]), (2, &[11, 12][..])] {
             source
                 .apply_event_routed(store_event(
@@ -4214,7 +4226,7 @@ mod rattle_tests {
         flush(&source).await;
         assert_eq!(score(&source, &query, 1).await, Some(1));
 
-        let replayed = create_rattle_indexer(4, 1, None, None, None);
+        let replayed = create_rattle_indexer(4, 1, None, None, None, None);
         replayed
             .replay_dump(source.dump_events().await.unwrap())
             .await

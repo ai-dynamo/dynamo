@@ -150,6 +150,16 @@ pub async fn build(
         } else {
             ApproximateRetentionConfig::Ttl(prune_config)
         };
+        if dynamo_kv_indexer::host::rattle_primary_selected() {
+            return Ok(dynamo_kv_indexer::host::create_rattle_indexer(
+                block_size,
+                kv_router_config.router_event_threads as usize,
+                Some(kv_indexer_metrics),
+                None,
+                session_prefix_index,
+                Some(retention),
+            ));
+        }
         if kv_router_config.router_event_threads > 1 {
             let primary = Arc::new(
                 ThreadPoolIndexer::new_with_metrics_and_approximate_retention(
@@ -211,6 +221,7 @@ pub async fn build(
             Some(KvIndexerMetrics::from_component(component)),
             approx,
             session_prefix_index,
+            None,
         ));
     }
 

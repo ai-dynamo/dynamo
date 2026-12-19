@@ -1774,8 +1774,18 @@ mod tests {
 
     #[tokio::test]
     async fn completed_output_block_is_visible_to_a_later_lookup() {
+        completed_output_block_is_visible(ConcurrentRadixTreeCompressed::new()).await;
+    }
+
+    #[cfg(feature = "rattle")]
+    #[tokio::test]
+    async fn rattle_completed_output_block_is_visible_to_a_later_lookup() {
+        completed_output_block_is_visible(crate::rattle::RattleIndexer::new()).await;
+    }
+
+    async fn completed_output_block_is_visible<T: crate::SyncIndexer>(backend: T) {
         let indexer = ThreadPoolIndexer::new_with_metrics_and_approximate_retention(
-            ConcurrentRadixTreeCompressed::new(),
+            backend,
             2,
             4,
             None,

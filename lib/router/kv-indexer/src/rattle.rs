@@ -17,10 +17,11 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use std::collections::hash_map::Entry as MapEntry;
 
+use crate::approximate_lru::ApproximateLruLane;
 use crate::prelude::*;
 use crate::{
-    KvIndexerMetrics, KvRouterError, MatchDetails, MatchObserver, ResidentBlockTracker,
-    SyncIndexer, WorkerLookupStats, WorkerTask,
+    ApproximateLruTask, KvIndexerMetrics, KvRouterError, MatchDetails, MatchObserver,
+    ResidentBlockTracker, SyncIndexer, WorkerLookupStats, WorkerTask,
 };
 
 /// Whether this build links the Rattle KV indexer.
@@ -1270,6 +1271,7 @@ impl RattleIndexer {
     ) -> anyhow::Result<()> {
         let shard = &self.shards[lane % SHARDS];
         let counters = metrics.as_ref().map(|m| m.prebind());
+        let mut approximate_lru = ApproximateLruLane::default();
         #[cfg(feature = "bench")]
         let mut observation = crate::WorkerObservationState::default();
         let mut observed = Vec::new();
@@ -1318,9 +1320,35 @@ impl RattleIndexer {
                     let applied = self.apply(shard, event, counters.as_ref());
                     let _ = resp.send(applied);
                 }
-                WorkerTask::ApproximateLru(task) => task.complete(Err(KvRouterError::Unsupported(
-                    "approximate LRU requires ConcurrentRadixTreeCompressed".to_string(),
-                ))),
+                WorkerTask::ApproximateLru(task) => {
+                    approximate_lru.observe_task(&task);
+                    let ApproximateLruTask {
+                        command,
+                        response,
+                        fallback_prune_manager,
+                        ..
+                    } = task;
+                    let result = approximate_lru.apply(command).and_then(|output| {
+                        for event in output.events {
+                            if !self.apply(shard, event, counters.as_ref()) {
+                                return Err(KvRouterError::IndexerDroppedRequest);
+                            }
+                        }
+                        if let Some(update) = output.ttl_update {
+                            let manager = fallback_prune_manager.as_ref().ok_or_else(|| {
+                                KvRouterError::Unsupported(
+                                    "approximate LRU TTL fallback requires a prune manager"
+                                        .to_string(),
+                                )
+                            })?;
+                            update.apply(manager);
+                        }
+                        Ok(output.reply)
+                    });
+                    if let Some(response) = response {
+                        let _ = response.send(result);
+                    }
+                }
                 #[cfg(feature = "bench")]
                 WorkerTask::InstallObservation { writer, resp } => {
                     observation.install(writer, resp);
@@ -1345,6 +1373,7 @@ impl RattleIndexer {
                     sweep_tree,
                     resp,
                 } => {
+                    approximate_lru.forget_worker(worker_id);
                     self.native_block_ids.remove_worker(worker_id);
                     // Every lane gets this barrier and drops the worker from its own tree.
                     // The sweep that follows it covers trees that no lane runs on.
@@ -1365,6 +1394,7 @@ impl RattleIndexer {
                     sweep_tree,
                 } => {
                     let rank = WorkerWithDpRank::new(worker_id, dp_rank);
+                    approximate_lru.forget_rank(rank);
                     self.native_block_ids.remove_rank(rank);
                     shard.mutate(Entry::RemoveRank(worker_id, dp_rank));
                     if sweep_tree {

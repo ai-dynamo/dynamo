@@ -20,6 +20,8 @@ pub struct RattleIndexer {
 }
 
 impl RattleIndexer {
+    // No `Default`: this one panics, and `Default` would hide that.
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         panic!("{UNLINKED}")
     }
