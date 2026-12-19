@@ -1672,10 +1672,7 @@ def run_arena_replay(
             )
             # burst_scaling reads latency from the samples' completion feedback. The
             # Planner's callback runs after the engine's; the caller's cadence wins.
-            telemetry_request = getattr(adapter, "telemetry_request", None)
-            planner_telemetry = (
-                telemetry_request() if telemetry_request is not None else None
-            )
+            planner_telemetry = adapter.telemetry_request()
             if planner_telemetry is not None:
                 planner_callback, planner_interval_ms = planner_telemetry
                 if telemetry_sample_interval_s is None:
