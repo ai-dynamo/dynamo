@@ -10,6 +10,7 @@ rattle_library(
     proved = False,
     deps = [
         "//block_hash",
+        "//cache_hits",
         "//kv_indexer",
         "//slot_limits",
         "//worker_cost",

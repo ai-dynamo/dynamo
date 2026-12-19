@@ -8,6 +8,9 @@
 //! (`dynamo-kv-router`) sit above it; the five stages, protocol, kv-hashing, and kv-hints sit
 //! below.
 
+#[cfg(feature = "rattle")]
+extern crate dynamo_rattle_sys;
+
 mod config;
 mod filter;
 mod hint_policy;

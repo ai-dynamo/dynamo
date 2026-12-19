@@ -220,18 +220,14 @@ pub fn cache_hit_estimates_from_tiered_matches(
             if *hits == 0 {
                 continue;
             }
-            *effective_overlap_blocks.entry(*worker).or_insert(0.0) += *hits as f64 * weight;
+            let effective = effective_overlap_blocks.entry(*worker).or_insert(0.0);
+            *effective = add_hits(*effective, *hits, weight);
         }
     }
 
     let cached_tokens = effective_overlap_blocks
         .iter()
-        .map(|(worker, overlap)| {
-            (
-                *worker,
-                (*overlap * block_size as f64).round().max(0.0) as usize,
-            )
-        })
+        .map(|(worker, overlap)| (*worker, cached_tokens(*overlap, block_size)))
         .collect();
 
     CacheHitEstimates {
@@ -361,6 +357,61 @@ pub fn build_overlap_scores_response(
     }
 }
 
+/// One lower tier's weighted hits added to a worker's effective overlap.
+#[inline]
+fn add_hits(effective: f64, hits: usize, weight: f64) -> f64 {
+    #[cfg(feature = "rattle")]
+    let sum = rattle::add_hits(effective, hits, weight);
+    #[cfg(not(feature = "rattle"))]
+    let sum = rust_add_hits(effective, hits, weight);
+    sum
+}
+
+/// The tokens an effective overlap covers.
+#[inline]
+fn cached_tokens(effective: f64, block_size: u32) -> usize {
+    #[cfg(feature = "rattle")]
+    let tokens = rattle::cached_tokens(effective, block_size);
+    #[cfg(not(feature = "rattle"))]
+    let tokens = rust_cached_tokens(effective, block_size);
+    tokens
+}
+
+/// `add_hits` in Rust. With the `rattle` feature, the tests check the Rattle sum against it.
+#[cfg_attr(feature = "rattle", allow(dead_code))]
+#[inline]
+fn rust_add_hits(effective: f64, hits: usize, weight: f64) -> f64 {
+    effective + hits as f64 * weight
+}
+
+/// `cached_tokens` in Rust. With the `rattle` feature, the tests check the Rattle count
+/// against it.
+#[cfg_attr(feature = "rattle", allow(dead_code))]
+#[inline]
+fn rust_cached_tokens(effective: f64, block_size: u32) -> usize {
+    (effective * block_size as f64).round().max(0.0) as usize
+}
+
+#[cfg(feature = "rattle")]
+mod rattle {
+    unsafe extern "C" {
+        fn rattle_add_hits(effective: f64, hits: u64, weight: f64) -> f64;
+        fn rattle_cached_tokens(effective: f64, block_size: u32) -> u64;
+    }
+
+    /// `rust_add_hits`, by the Rattle cache-hit arithmetic in `lib/router/rattle/cache_hits`.
+    pub(super) fn add_hits(effective: f64, hits: usize, weight: f64) -> f64 {
+        // SAFETY: the function reads its arguments and nothing else.
+        unsafe { rattle_add_hits(effective, hits as u64, weight) }
+    }
+
+    /// `rust_cached_tokens`, by the Rattle cache-hit arithmetic.
+    pub(super) fn cached_tokens(effective: f64, block_size: u32) -> usize {
+        // SAFETY: the function reads its arguments and nothing else.
+        unsafe { rattle_cached_tokens(effective, block_size) as usize }
+    }
+}
+
 fn saturating_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
@@ -383,6 +434,62 @@ mod tests {
     use dynamo_kv_indexer::{LowerTierMatchDetails, MatchDetails};
     use dynamo_router_protocol::worker::WorkerWithDpRank;
     use dynamo_worker_selection::SharedCacheHits;
+
+    #[cfg(feature = "rattle")]
+    #[test]
+    fn rattle_cache_hit_arithmetic_matches_rust() {
+        let effectives = [
+            0.0,
+            -0.0,
+            0.25,
+            2.5,
+            3.5,
+            -1.5,
+            1e300,
+            -1e300,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::MIN_POSITIVE,
+            4_503_599_627_370_495.5,
+        ];
+        let hits = [0, 1, 7, 1 << 40, usize::MAX];
+        let weights = [
+            0.0,
+            -0.0,
+            0.25,
+            0.5,
+            1.0,
+            -2.0,
+            1e-300,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        let block_sizes = [0, 1, 16, 64, u32::MAX];
+        let same = |rattle: f64, rust: f64| {
+            rattle.to_bits() == rust.to_bits() || (rattle.is_nan() && rust.is_nan())
+        };
+        for &effective in &effectives {
+            for &hit in &hits {
+                for &weight in &weights {
+                    let rattle = super::rattle::add_hits(effective, hit, weight);
+                    let rust = rust_add_hits(effective, hit, weight);
+                    assert!(
+                        same(rattle, rust),
+                        "{effective} + {hit} * {weight}: {rattle} vs {rust}"
+                    );
+                }
+            }
+            for &block_size in &block_sizes {
+                assert_eq!(
+                    super::rattle::cached_tokens(effective, block_size),
+                    rust_cached_tokens(effective, block_size),
+                    "{effective} * {block_size}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn converts_weighted_and_raw_tier_overlap_once() {

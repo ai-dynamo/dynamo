@@ -406,6 +406,19 @@ pub extern "C" fn rattle_worker_cost(weights: &Weights, request: &Request, worke
     f64::from_bits(worker_cost::cost(weights, request, worker).to_bits())
 }
 
+/// One lower tier's weighted hits added to a worker's effective overlap. It may be NaN, with
+/// any bits.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_add_hits(effective: f64, hits: u64, weight: f64) -> f64 {
+    cache_hits::add_hits(effective, hits, weight)
+}
+
+/// The tokens a worker's effective overlap covers.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_cached_tokens(effective: f64, block_size: u32) -> u64 {
+    cache_hits::cached_tokens(effective, block_size)
+}
+
 /// Whether a rank's load is under every limit that is set.
 #[unsafe(no_mangle)]
 pub extern "C" fn rattle_has_room(limits: &Limits, load: &Load) -> bool {

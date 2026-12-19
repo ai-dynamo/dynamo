@@ -1,0 +1,34 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! A worker's cache-hit estimate, written in Rattle.
+//!
+//! It is the arithmetic of `dynamo_scheduler`'s `cache_hit_estimates_from_tiered_matches`,
+//! step for step, so it rounds the same way. The host still walks the tiers in its own order
+//! and calls `add_hits` once for each tier that has hits.
+
+#![targets("x86_64-linux")]
+
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+
+#[total]
+fn plain(value: MaybeNan<f64>) -> f64 {
+    f64::from_bits(value.to_bits())
+}
+
+/// `effective + hits as f64 * weight`: one lower tier's hits added to a worker's overlap.
+#[total]
+pub fn add_hits(effective: f64, hits: u64, weight: f64) -> f64 {
+    let hits = FloatCast::<MaybeNan<f64>>::cast(hits);
+    plain(MaybeNan::new(effective) + hits * MaybeNan::new(weight))
+}
+
+/// `(effective * block_size as f64).round().max(0.0) as usize`: the tokens a worker's
+/// overlap covers. The cast saturates, and sends NaN and negatives to 0, as `max` and `as` do.
+#[total]
+pub fn cached_tokens(effective: f64, block_size: u32) -> u64 {
+    let size = FloatCast::<MaybeNan<f64>>::cast(block_size as u64);
+    let scaled = plain(MaybeNan::new(effective) * size);
+    FloatCast::<u64>::cast(scaled.round())
+}

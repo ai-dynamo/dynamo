@@ -18,6 +18,8 @@ default = []
 # Test-only hooks consumed by dependent crates' tests; never enable in release.
 testing = ["dynamo-router-protocol/testing", "dynamo-kv-indexer/testing", "dynamo-slot-tracker/testing", "dynamo-session-affinity/testing", "dynamo-worker-selection/testing", "dynamo-admission/testing"]
 bench = ["testing", "dynamo-router-protocol/bench", "dynamo-kv-indexer/bench", "dynamo-worker-selection/bench"]
+# Estimates cache hits with the Rattle cache-hit arithmetic (lib/router/rattle).
+rattle = ["dep:dynamo-rattle-sys"]
 
 [dependencies]
 dynamo-admission = { workspace = true }
@@ -25,6 +27,7 @@ dynamo-kv-events = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
 dynamo-kv-hints = { workspace = true }
 dynamo-kv-indexer = { workspace = true }
+dynamo-rattle-sys = { workspace = true, optional = true }
 dynamo-router-protocol = { workspace = true }
 dynamo-session-affinity = { workspace = true }
 dynamo-slot-tracker = { workspace = true }
