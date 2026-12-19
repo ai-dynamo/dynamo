@@ -74,6 +74,7 @@ struct RoutingState {
     dp_size: u32,
     dp_targeting: bool,
     heartbeat_timeout: Option<Duration>,
+    kv_block_size: Option<u32>,
     sources: Vec<pb::KvEventSource>,
     initial_snapshots: Vec<ComponentSnapshot>,
 }
@@ -95,6 +96,7 @@ pub struct TrtllmEngine {
     routing: OnceCell<RoutingState>,
     supervision: RoutingSupervision,
     metrics_task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    kv_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     cancel: CancellationToken,
     load_failed: CancellationToken,
     /// Cancelled once TensorRT-LLM stops serving after `start`, with the reason set first.
@@ -203,6 +205,7 @@ impl TrtllmEngine {
             routing: OnceCell::new(),
             supervision: RoutingSupervision::PRODUCTION,
             metrics_task: Arc::new(Mutex::new(None)),
+            kv_tasks: Arc::new(Mutex::new(Vec::new())),
             cancel: CancellationToken::new(),
             load_failed: CancellationToken::new(),
             lost: CancellationToken::new(),
@@ -438,6 +441,7 @@ impl LLMEngine for TrtllmEngine {
                         node,
                         dp_targeting: false,
                         heartbeat_timeout: None,
+                        kv_block_size: None,
                         sources: Vec::new(),
                         initial_snapshots: Vec::new(),
                     });
@@ -482,6 +486,11 @@ impl LLMEngine for TrtllmEngine {
                     ));
                 }
                 if events_enabled {
+                    if node.is_none() {
+                        prefer_grpc_sources(&mut sources);
+                    } else {
+                        sources.retain(|source| !dynamo_openengine::is_grpc_kv_source(source));
+                    }
                     validate_kv_sources(&sources, dp_size)?;
                 }
                 if let Some(node) = &node {
@@ -506,6 +515,7 @@ impl LLMEngine for TrtllmEngine {
                     dp_size,
                     dp_targeting,
                     heartbeat_timeout,
+                    kv_block_size: model.kv_cache_block_size,
                     sources,
                     initial_snapshots,
                 })
@@ -617,6 +627,14 @@ impl LLMEngine for TrtllmEngine {
 
     async fn cleanup(&self) -> Result<(), DynamoError> {
         self.cancel.cancel();
+        for task in self
+            .kv_tasks
+            .lock()
+            .map_err(|_| client::engine_shutdown("KV task lock poisoned"))?
+            .drain(..)
+        {
+            task.abort();
+        }
         let task = self
             .metrics_task
             .lock()
@@ -660,7 +678,26 @@ impl LLMEngine for TrtllmEngine {
         routing
             .sources
             .iter()
-            .map(|source| to_kv_event_source(source, routing.heartbeat_timeout))
+            .map(|source| {
+                if dynamo_openengine::is_grpc_kv_source(source) {
+                    let (client, _) = self.connection.get().ok_or_else(|| {
+                        client::engine_shutdown("TensorRT-LLM sidecar is not started")
+                    })?;
+                    let rank = validate_kv_source(source, routing.dp_size)?;
+                    let block_size = routing.kv_block_size.ok_or_else(|| {
+                        client::protocol_error("gRPC KV source has no block size")
+                    })?;
+                    Ok(dynamo_openengine::grpc_kv_source(
+                        client.openengine().clone(),
+                        rank,
+                        block_size,
+                        self.cancel.clone(),
+                        Arc::clone(&self.kv_tasks),
+                    ))
+                } else {
+                    to_kv_event_source(source, routing.heartbeat_timeout)
+                }
+            })
             .collect()
     }
 
@@ -764,11 +801,26 @@ pub(crate) fn validate_kv_sources(
     Ok(())
 }
 
+fn prefer_grpc_sources(sources: &mut Vec<pb::KvEventSource>) {
+    let grpc_ranks: HashSet<_> = sources
+        .iter()
+        .filter(|source| dynamo_openengine::is_grpc_kv_source(source))
+        .filter_map(|source| source.data_parallel_rank)
+        .collect();
+    sources.retain(|source| {
+        source.transport != "zmq"
+            || !source
+                .data_parallel_rank
+                .is_some_and(|rank| grpc_ranks.contains(&rank))
+    });
+}
+
 pub(crate) fn validate_kv_source(
     source: &pb::KvEventSource,
     dp_size: u32,
 ) -> Result<u32, DynamoError> {
-    if source.transport != "zmq" || source.encoding != "msgpack" {
+    let grpc = dynamo_openengine::is_grpc_kv_source(source);
+    if !grpc && (source.transport != "zmq" || source.encoding != "msgpack") {
         return Err(client::protocol_error(
             "KV routing requires ZMQ sources with msgpack encoding",
         ));
@@ -785,6 +837,9 @@ pub(crate) fn validate_kv_source(
         return Err(client::protocol_error(format!(
             "GetKvEventSources returned invalid rank {rank}",
         )));
+    }
+    if grpc {
+        return Ok(rank);
     }
     let endpoint = source
         .endpoint_addr
@@ -817,6 +872,9 @@ pub(crate) fn to_kv_event_source(
     source: &pb::KvEventSource,
     heartbeat_timeout: Option<Duration>,
 ) -> Result<KvEventSource, DynamoError> {
+    if source.transport != "zmq" {
+        return Err(client::protocol_error("Local KV event source must use ZMQ"));
+    }
     let endpoint = source
         .endpoint_addr
         .as_ref()

@@ -14,7 +14,6 @@
 
 use tonic_v14 as tonic;
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use dynamo_backend_common::{
@@ -172,24 +171,9 @@ fn max_tokens(request: &PreprocessedRequest, context_length: u32) -> u32 {
 /// strings and the hybrid engine ignores them, so sending them would only fail
 /// LPU-only requests.
 fn stop_conditions(request: &PreprocessedRequest) -> Vec<pb::StopCondition> {
-    let stop = &request.stop_conditions;
     // Every list stops generation; see `KeptStops` for which matched tokens
     // the output keeps.
-    let ids: BTreeSet<u32> = [
-        stop.stop_token_ids.as_ref(),
-        stop.stop_token_ids_hidden.as_ref(),
-        stop.stop_token_ids_visible.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .flatten()
-    .copied()
-    .collect();
-    ids.into_iter()
-        .map(|id| pb::StopCondition {
-            condition: Some(pb::stop_condition::Condition::StopTokenId(id)),
-        })
-        .collect()
+    dynamo_openengine::convert::token_stop_conditions(request).collect()
 }
 
 fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {

@@ -312,15 +312,10 @@ async fn kv_subscription_decodes_store_remove_and_clear() {
     let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
     engine.start(0).await.unwrap();
     let mut events = Vec::new();
-    telemetry::watch_kv(
-        Arc::clone(&engine.connected().unwrap().pool),
-        0,
-        16,
-        |batch| {
-            events.extend(batch);
-            Ok(())
-        },
-    )
+    telemetry::watch_kv(engine.connected().unwrap().pool.clone(), 0, 16, |batch| {
+        events.extend(batch);
+        Ok(())
+    })
     .await
     .unwrap();
     assert_eq!(

@@ -13,18 +13,22 @@ use dynamo_backend_common::{
     error::{connection_timeout, engine_shutdown, invalid_argument, stream_incomplete},
     transport::{
         GrpcEndpoint, GrpcTransportConfig, protocol_error,
-        v14::{GrpcChannelPool, status_to_dynamo, stream_status_to_dynamo},
+        v14::{status_to_dynamo, stream_status_to_dynamo},
     },
     usage,
 };
 use futures::stream::BoxStream;
-use openengine::v1 as pb;
+pub use openengine::v1 as proto;
+use proto as pb;
 use tokio::{sync::watch, task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
-use tonic_v14::{Code, Status, transport::Channel};
+use tonic_v14::{Code, Status};
 
+pub mod client;
 pub mod plugin;
 mod telemetry;
+use client::Client;
+pub use telemetry::{grpc_kv_source, is_grpc_kv_source};
 
 const PEER: &str = "OpenEngine";
 const CLIENT_REVISION: u32 = 1;
@@ -64,7 +68,7 @@ pub struct OpenEngine {
 }
 
 struct Connected {
-    pool: Arc<GrpcChannelPool>,
+    pool: Client,
     config: EngineConfig,
     kv_ranks: Vec<u32>,
     load_ranks: Vec<u32>,
@@ -103,14 +107,8 @@ impl OpenEngine {
     }
 
     async fn discover(&self) -> Result<Connected, DynamoError> {
-        let pool =
-            Arc::new(GrpcChannelPool::connect(PEER, &self.endpoint, self.transport, false).await?);
-        let mut control = control(&pool);
-        let server = rpc(
-            "GetServerInfo",
-            control.get_server_info(pb::GetServerInfoRequest {}),
-        )
-        .await?;
+        let pool = Client::connect(PEER, &self.endpoint, self.transport).await?;
+        let server = rpc("GetServerInfo", pool.server_info()).await?;
         if server.minimum_client_revision > CLIENT_REVISION {
             return Err(protocol_error(
                 PEER,
@@ -135,9 +133,7 @@ impl OpenEngine {
         }
         let model = rpc(
             "GetModelInfo",
-            control.get_model_info(pb::GetModelInfoRequest {
-                model: server.supported_models.first().cloned().unwrap_or_default(),
-            }),
+            pool.model_info(server.supported_models.first().cloned().unwrap_or_default()),
         )
         .await?;
         if model.served_model_name.trim().is_empty()
@@ -191,7 +187,7 @@ impl OpenEngine {
             telemetry::spawn(
                 &self.tasks,
                 &self.shutdown,
-                telemetry::watch_health(Arc::clone(&pool), tx, self.shutdown.clone()),
+                telemetry::watch_health(pool.clone(), tx, self.shutdown.clone()),
             )?;
             Some(rx)
         } else {
@@ -230,18 +226,12 @@ impl Drop for OpenEngine {
     }
 }
 
-fn control(pool: &GrpcChannelPool) -> pb::control_client::ControlClient<Channel> {
-    pb::control_client::ControlClient::new(pool.next_channel())
-        .max_decoding_message_size(pool.max_message_size())
-        .max_encoding_message_size(pool.max_message_size())
-}
-
 async fn optional_rpc<T>(
     name: &str,
-    call: impl Future<Output = Result<tonic_v14::Response<T>, Status>>,
+    call: impl Future<Output = Result<T, Status>>,
 ) -> Result<Option<T>, DynamoError> {
     match timeout(CONTROL_TIMEOUT, call).await {
-        Ok(Ok(response)) => Ok(Some(response.into_inner())),
+        Ok(Ok(response)) => Ok(Some(response)),
         Ok(Err(status)) if status.code() == Code::Unimplemented => Ok(None),
         Ok(Err(status)) => Err(status_to_dynamo(name, status)),
         Err(_) => Err(connection_timeout(format!("{name} timed out"))),
@@ -250,7 +240,7 @@ async fn optional_rpc<T>(
 
 async fn rpc<T>(
     name: &str,
-    call: impl Future<Output = Result<tonic_v14::Response<T>, Status>>,
+    call: impl Future<Output = Result<T, Status>>,
 ) -> Result<T, DynamoError> {
     optional_rpc(name, call)
         .await?
@@ -274,23 +264,20 @@ impl LLMEngine for OpenEngine {
         let state = self.connected()?;
         let mut wire = convert::request(&request, ctx.id(), state)?;
         self.extensions.request(&request, &mut wire)?;
-        let pool = Arc::clone(&state.pool);
+        let pool = state.pool.clone();
         let shutdown = self.shutdown.clone();
         let prompt_tokens = request.token_ids.len() as u32;
         Ok(Box::pin(async_stream::try_stream! {
             let mut count = 0u32;
             let stop = async { tokio::select! { _ = ctx.stopped() => {}, _ = ctx.killed() => {}, _ = shutdown.cancelled() => {} } };
             tokio::pin!(stop);
-            let mut client = pb::inference_client::InferenceClient::new(pool.next_channel())
-                .max_decoding_message_size(pool.max_message_size())
-                .max_encoding_message_size(pool.max_message_size());
             let response = tokio::select! {
                 biased;
                 _ = &mut stop => None,
-                result = client.generate(wire) => Some(result),
+                result = pool.generate(tonic_v14::Request::new(wire)) => Some(result),
             };
             if let Some(response) = response {
-                let mut remote = response.map_err(|status| status_to_dynamo("Generate", status))?.into_inner();
+                let mut remote = response.map_err(|status| status_to_dynamo("Generate", status))?;
                 loop {
                     let next = tokio::select! {
                         biased;
@@ -317,9 +304,9 @@ impl LLMEngine for OpenEngine {
         if let Ok(state) = self.connected() {
             let result = optional_rpc(
                 "Abort",
-                control(&state.pool).abort(pb::AbortRequest {
-                    target: Some(pb::abort_request::Target::RequestId(ctx.id().to_owned())),
-                }),
+                state
+                    .pool
+                    .abort(pb::abort_request::Target::RequestId(ctx.id().to_owned())),
             )
             .await;
             if let Err(error) = result {
@@ -362,7 +349,7 @@ impl LLMEngine for OpenEngine {
     }
 }
 
-mod convert;
+pub mod convert;
 
 #[cfg(test)]
 mod tests;

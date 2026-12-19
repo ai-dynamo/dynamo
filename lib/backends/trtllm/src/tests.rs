@@ -68,6 +68,7 @@ struct FakeTrtllm {
     kv_sources_served: Arc<AtomicUsize>,
     subagent_affinity: Arc<AtomicBool>,
     disable_events: Arc<AtomicBool>,
+    advertise_grpc_events: Arc<AtomicBool>,
     disable_load: Arc<AtomicBool>,
     dp_size: Arc<AtomicU32>,
     hang_load: Arc<AtomicBool>,
@@ -432,6 +433,15 @@ impl pb::control_server::Control for FakeTrtllm {
                     schema_version: Some(1),
                     ..Default::default()
                 })
+                .chain(self.advertise_grpc_events.load(Ordering::SeqCst).then(|| {
+                    pb::KvEventSource {
+                        transport: "grpc".to_string(),
+                        data_parallel_rank: Some(0),
+                        encoding: "protobuf".to_string(),
+                        schema_version: Some(1),
+                        ..Default::default()
+                    }
+                }))
                 .collect(),
         }))
     }
@@ -549,6 +559,36 @@ fn engine_with_kv_routing(endpoint: &str) -> TrtllmEngine {
         AGG,
     )
     .with_supervision(RoutingSupervision::default())
+}
+
+#[tokio::test]
+async fn openengine_conformance() {
+    let fake = FakeTrtllm::default();
+    fake.kv_routing.store(true, Ordering::SeqCst);
+    let server = FakeServer::start(fake).await;
+    dynamo_backend_common::testing::run_conformance(|| engine_with_kv_routing(&server.endpoint))
+        .await
+        .expect("TensorRT-LLM conformance");
+}
+
+#[tokio::test]
+async fn routing_prefers_grpc_for_a_rank_with_both_transports() {
+    let fake = FakeTrtllm::default();
+    fake.kv_routing.store(true, Ordering::SeqCst);
+    fake.dp_size.store(2, Ordering::SeqCst);
+    fake.advertise_grpc_events.store(true, Ordering::SeqCst);
+    let server = FakeServer::start(fake).await;
+    let engine = engine_with_kv_routing(&server.endpoint);
+    engine.start(0).await.expect("start");
+    let sources = engine.kv_event_sources().await.expect("sources");
+    assert!(matches!(
+        sources.as_slice(),
+        [
+            dynamo_backend_common::KvEventSource::Push { dp_rank: 0, .. },
+            dynamo_backend_common::KvEventSource::Zmq { dp_rank: 1, .. }
+        ]
+    ));
+    engine.cleanup().await.expect("cleanup");
 }
 
 async fn collect(

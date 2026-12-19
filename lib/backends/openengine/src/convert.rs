@@ -10,6 +10,30 @@ use dynamo_backend_common::{
 };
 use tonic_v14::{Code, Status};
 
+pub fn stop_token_ids(source: &PreprocessedRequest) -> BTreeSet<u32> {
+    let stop = &source.stop_conditions;
+    [
+        &stop.stop_token_ids,
+        &stop.stop_token_ids_hidden,
+        &stop.stop_token_ids_visible,
+    ]
+    .into_iter()
+    .flatten()
+    .flatten()
+    .copied()
+    .collect()
+}
+
+pub fn token_stop_conditions(
+    source: &PreprocessedRequest,
+) -> impl Iterator<Item = pb::StopCondition> {
+    stop_token_ids(source)
+        .into_iter()
+        .map(|id| pb::StopCondition {
+            condition: Some(pb::stop_condition::Condition::StopTokenId(id)),
+        })
+}
+
 pub(super) fn request(
     source: &PreprocessedRequest,
     id: &str,
@@ -49,16 +73,6 @@ pub(super) fn request(
             "OpenEngine request has no room for output tokens",
         ));
     }
-    let ids: BTreeSet<_> = [
-        &stop.stop_token_ids,
-        &stop.stop_token_ids_hidden,
-        &stop.stop_token_ids_visible,
-    ]
-    .into_iter()
-    .flatten()
-    .flatten()
-    .copied()
-    .collect();
     let routing = source.routing.as_ref();
     if routing.is_some_and(|r| {
         r.dp_rank.is_some_and(|rank| rank != 0)
@@ -97,12 +111,7 @@ pub(super) fn request(
             min_tokens: stop.min_tokens,
             ignore_eos: stop.ignore_eos,
             // The Dynamo frontend owns detokenized stop-string handling.
-            conditions: ids
-                .into_iter()
-                .map(|id| pb::StopCondition {
-                    condition: Some(pb::stop_condition::Condition::StopTokenId(id)),
-                })
-                .collect(),
+            conditions: token_stop_conditions(source).collect(),
             include_stop_in_output: stop
                 .stop_token_ids_visible
                 .as_ref()

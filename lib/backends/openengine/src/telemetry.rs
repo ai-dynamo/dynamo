@@ -18,6 +18,37 @@ use super::*;
 
 const STALENESS_LIMIT: Duration = Duration::from_secs(30);
 
+pub fn is_grpc_kv_source(source: &pb::KvEventSource) -> bool {
+    source.transport == "grpc" && source.encoding == "protobuf" && source.schema_version == Some(1)
+}
+
+pub fn grpc_kv_source(
+    client: Client,
+    rank: u32,
+    block_size: u32,
+    shutdown: CancellationToken,
+    tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
+) -> KvEventSource {
+    KvEventSource::Push {
+        dp_rank: rank,
+        on_ready: Box::new(move |publisher| {
+            let stop = shutdown.clone();
+            spawn(&tasks, &shutdown, async move {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => {}
+                    result = watch_kv(client, rank, block_size, |events| publisher.publish_batch(events)
+                        .map_err(|_| engine_shutdown("OpenEngine KV publisher closed"))) => {
+                            if let Err(error) = result {
+                                tracing::warn!(%error, rank, "OpenEngine KV subscription failed");
+                            }
+                    }
+                }
+            })
+        }),
+    }
+}
+
 pub(super) fn spawn(
     tasks: &Mutex<Vec<JoinHandle<()>>>,
     shutdown: &CancellationToken,
@@ -33,16 +64,14 @@ pub(super) fn spawn(
     Ok(())
 }
 
-pub(super) async fn health(pool: &GrpcChannelPool) -> Result<Option<bool>, DynamoError> {
-    Ok(
-        optional_rpc("Health", control(pool).health(pb::HealthRequest::default()))
-            .await?
-            .map(|response| response.state == pb::HealthState::Ready as i32),
-    )
+pub(super) async fn health(pool: &Client) -> Result<Option<bool>, DynamoError> {
+    Ok(optional_rpc("Health", pool.health())
+        .await?
+        .map(|response| response.state == pb::HealthState::Ready as i32))
 }
 
 pub(super) async fn watch_health(
-    pool: Arc<GrpcChannelPool>,
+    pool: Client,
     ready: watch::Sender<bool>,
     shutdown: CancellationToken,
 ) {
@@ -59,14 +88,8 @@ pub(super) async fn watch_health(
     }
 }
 
-async fn load(pool: &GrpcChannelPool) -> Result<Option<pb::LoadInfo>, DynamoError> {
-    optional_rpc(
-        "GetLoad",
-        control(pool).get_load(pb::GetLoadRequest {
-            include_per_rank: true,
-        }),
-    )
-    .await
+async fn load(pool: &Client) -> Result<Option<pb::LoadInfo>, DynamoError> {
+    optional_rpc("GetLoad", pool.load(true)).await
 }
 
 fn snapshots(load: pb::LoadInfo) -> Result<BTreeMap<u32, ComponentSnapshot>, DynamoError> {
@@ -113,10 +136,7 @@ fn snapshots(load: pb::LoadInfo) -> Result<BTreeMap<u32, ComponentSnapshot>, Dyn
     Ok(result)
 }
 
-pub(super) async fn load_ranks(
-    pool: &GrpcChannelPool,
-    rank_count: u32,
-) -> Result<Vec<u32>, DynamoError> {
+pub(super) async fn load_ranks(pool: &Client, rank_count: u32) -> Result<Vec<u32>, DynamoError> {
     let Some(sample) = load(pool).await? else {
         return Ok(Vec::new());
     };
@@ -146,7 +166,7 @@ pub(super) fn metrics(
     if ranks.is_empty() {
         return Ok(MetricsBindings::default());
     }
-    let pool = Arc::clone(&state.pool);
+    let pool = state.pool.clone();
     let shutdown = engine.shutdown.clone();
     let lost = engine.lost.clone();
     let tasks = Arc::clone(&engine.tasks);
@@ -163,7 +183,7 @@ pub(super) fn metrics(
 }
 
 async fn poll_load(
-    pool: Arc<GrpcChannelPool>,
+    pool: Client,
     publisher: Arc<SnapshotPublisher>,
     ranks: Vec<u32>,
     shutdown: CancellationToken,
@@ -196,25 +216,19 @@ async fn poll_load(
 }
 
 pub(super) async fn kv_ranks(
-    pool: &GrpcChannelPool,
+    pool: &Client,
     rank_count: u32,
     block_size: Option<u32>,
 ) -> Result<Vec<u32>, DynamoError> {
-    let Some(response) = optional_rpc(
-        "GetKvEventSources",
-        control(pool).get_kv_event_sources(pb::GetKvEventSourcesRequest::default()),
-    )
-    .await?
-    else {
+    let Some(sources) = optional_rpc("GetKvEventSources", pool.kv_event_sources()).await? else {
         return Ok(Vec::new());
     };
     let mut ranks = Vec::new();
-    for source in response.sources {
+    for source in sources {
         if source.transport != "grpc" {
             continue;
         }
-        if source.encoding != "protobuf" || source.schema_version != Some(1) || block_size.is_none()
-        {
+        if !is_grpc_kv_source(&source) || block_size.is_none() {
             return Err(protocol_error(PEER, "invalid gRPC KV event source"));
         }
         let rank = source
@@ -245,38 +259,26 @@ pub(super) fn kv_sources(
         .iter()
         .copied()
         .map(|rank| {
-            let pool = Arc::clone(&state.pool);
-            let shutdown = engine.shutdown.clone();
-            let tasks = Arc::clone(&engine.tasks);
-            KvEventSource::Push {
-                dp_rank: rank,
-                on_ready: Box::new(move |publisher| {
-                    let stop = shutdown.clone();
-                    spawn(&tasks, &shutdown, async move {
-                        tokio::select! {
-                            biased;
-                            _ = stop.cancelled() => {}
-                        result = watch_kv(pool, rank, block_size, |events| publisher.publish_batch(events)
-                            .map_err(|_| engine_shutdown("OpenEngine KV publisher closed"))) => {
-                                tracing::warn!(?result, rank, "OpenEngine KV subscription ended");
-                            }
-                        }
-                    })
-                }),
-            }
+            grpc_kv_source(
+                state.pool.clone(),
+                rank,
+                block_size,
+                engine.shutdown.clone(),
+                Arc::clone(&engine.tasks),
+            )
         })
         .collect())
 }
 
 pub(super) async fn watch_kv(
-    pool: Arc<GrpcChannelPool>,
+    pool: Client,
     rank: u32,
     block_size: u32,
     mut publish: impl FnMut(Vec<KvCacheEvent>) -> Result<(), DynamoError>,
 ) -> Result<(), DynamoError> {
     let mut stream = rpc(
         "SubscribeKvEvents",
-        control(&pool).subscribe_kv_events(pb::SubscribeKvEventsRequest {
+        pool.subscribe_kv_events(pb::SubscribeKvEventsRequest {
             data_parallel_ranks: vec![rank],
             include_snapshot: true,
             start_sequence_number: 0,

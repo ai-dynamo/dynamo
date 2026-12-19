@@ -22,8 +22,7 @@ use dynamo_backend_common::{
 };
 
 use dynamo_kv_events::zmq_wire::IMAGE_ROUTING_UUID_PREFIX;
-
-use dynamo_backend_common::transport::v14::PromptField;
+use dynamo_openengine::convert::{stop_token_ids, token_stop_conditions};
 
 use crate::client::{self, ModelLimits};
 use crate::disagg;
@@ -680,30 +679,8 @@ fn stop_conditions(request: &PreprocessedRequest) -> Vec<pb::StopCondition> {
             });
         }
     }
-    for id in stop_token_ids(request) {
-        conditions.push(pb::StopCondition {
-            condition: Some(pb::stop_condition::Condition::StopTokenId(id)),
-        });
-    }
+    conditions.extend(token_stop_conditions(request));
     conditions
-}
-
-/// TensorRT-LLM 1.3.0rc29's `min_tokens` holds back only `end_id`, so any of
-/// these can end generation early (NVIDIA/TensorRT-LLM#20188).
-fn stop_token_ids(request: &PreprocessedRequest) -> Vec<u32> {
-    let stop = &request.stop_conditions;
-    let mut ids = BTreeSet::new();
-    for values in [
-        stop.stop_token_ids.as_ref(),
-        stop.stop_token_ids_hidden.as_ref(),
-        stop.stop_token_ids_visible.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        ids.extend(values.iter().copied());
-    }
-    ids.into_iter().collect()
 }
 
 fn has_visible_stop_tokens(request: &PreprocessedRequest) -> bool {
@@ -944,7 +921,7 @@ impl ResponseState {
             prompt_tokens: request.token_ids.len() as u32,
             completion_tokens: 0,
             output_logprobs: request.output_options.logprobs,
-            held_stop_ids: stop_token_ids(request).into_iter().collect(),
+            held_stop_ids: stop_token_ids(request),
             hidden_stop_ids: retained_hidden_stop_ids(request),
             pending_stop: None,
             phase: if mode.is_prefill() {
@@ -1377,26 +1354,6 @@ pub(crate) fn build_encode_request(
         }),
         media,
     })
-}
-
-/// Where `GenerateRequest` keeps the prompt's token ids: the `token_ids` arm of `input`
-/// (field 4), then `TokenIds.ids` (field 1).
-pub(crate) struct TokenIdsPrompt;
-
-impl PromptField for TokenIdsPrompt {
-    type Request = pb::GenerateRequest;
-    type Id = u32;
-    const PATH: &'static [u32] = &[4, 1];
-
-    fn take_ids(request: &mut pb::GenerateRequest) -> Option<Vec<u32>> {
-        match request.input.take() {
-            Some(pb::generate_request::Input::TokenIds(token_ids)) => Some(token_ids.ids),
-            other => {
-                request.input = other;
-                None
-            }
-        }
-    }
 }
 
 #[cfg(test)]

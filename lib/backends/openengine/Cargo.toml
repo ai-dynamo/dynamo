@@ -15,6 +15,7 @@ dynamo-kv-events.workspace = true
 dynamo-kv-hashing.workspace = true
 futures.workspace = true
 openengine.workspace = true
+prost-v14.workspace = true
 serde.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

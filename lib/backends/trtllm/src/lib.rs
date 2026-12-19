@@ -31,7 +31,7 @@ pub mod plugin;
 /// OpenEngine's gRPC types from the `openengine` crate, re-exported for the
 /// LPX engine and the Mocker server.
 #[doc(hidden)]
-pub use openengine::v1 as proto;
+pub use dynamo_openengine::proto;
 
 /// OpenEngine schema releases validated for encoder routing. EPD startup
 /// accepts a server only if its `GetServerInfo.schema_release` is listed here.
@@ -57,12 +57,12 @@ pub(crate) fn check_schema_release(reported: &str) -> Result<(), String> {
     ))
 }
 
+/// The transport types of [`TrtllmEngineOptions`].
+pub use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 /// The `Generate` call, exposed for the LPX engine, which sends the same
 /// `openengine.v1` request.
 #[doc(hidden)]
-pub use client::generate_stream;
-/// The transport types of [`TrtllmEngineOptions`].
-pub use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
+pub use dynamo_openengine::client::generate_stream;
 pub use engine::{TrtllmEngine, TrtllmEngineOptions};
 pub use headless::TrtllmFollower;
 pub use node::TrtllmNode;
