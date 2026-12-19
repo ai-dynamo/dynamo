@@ -45,6 +45,31 @@ pub struct Score {
     pub last: u64,
 }
 
+/// Scratch for [`Tree::find_matches_into`], kept across queries so that a query
+/// allocates nothing once its buffers have grown.
+#[derive(Drop)]
+pub struct Matcher {
+    scores: Vec<Score>,
+    active: Vec<Owner>,
+    kept: Vec<Owner>,
+}
+
+impl Matcher {
+    pub fn new() -> Matcher {
+        Matcher { scores: Vec::new(), active: Vec::new(), kept: Vec::new() }
+    }
+
+    /// Forgets the scores gathered so far.
+    pub fn clear(&mut self) {
+        self.scores.clear();
+    }
+
+    /// The scores gathered since the last `clear`, from every tree searched.
+    pub fn scores(&self) -> &[Score] {
+        self.scores.as_slice()
+    }
+}
+
 /// One stored event of a dump. Its blocks are `Dump::blocks[start..end]`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DumpEvent {
@@ -1343,18 +1368,41 @@ impl Tree {
     /// For each rank that holds the query's first block, how many leading blocks it holds.
     /// With `early_exit`, the walk stops once a single rank is left.
     pub fn find_matches(&self, sequence: &[u64], early_exit: bool) -> Vec<Score> {
-        let mut scores: Vec<Score> = Vec::new();
+        let mut matcher = Matcher::new();
+        self.find_matches_into(sequence, early_exit, &mut matcher);
+        std::mem::take(&mut matcher.scores)
+    }
+
+    /// [`Tree::find_matches`], adding the scores to `matcher`'s.
+    pub fn find_matches_into(&self, sequence: &[u64], early_exit: bool, matcher: &mut Matcher) {
+        let mut scores = std::mem::take(&mut matcher.scores);
+        let mut active = std::mem::take(&mut matcher.active);
+        let mut kept = std::mem::take(&mut matcher.kept);
+        self.walk_matches(sequence, early_exit, &mut scores, &mut active, &mut kept);
+        matcher.scores = scores;
+        matcher.active = active;
+        matcher.kept = kept;
+    }
+
+    fn walk_matches(
+        &self,
+        sequence: &[u64],
+        early_exit: bool,
+        scores: &mut Vec<Score>,
+        active: &mut Vec<Owner>,
+        kept: &mut Vec<Owner>,
+    ) {
+        active.clear();
+        kept.clear();
         let first_local = match sequence.first() {
             Some(local) => *local,
-            None => return scores,
+            None => return,
         };
         let mut next = match self.node(ROOT) {
             Some(root) => root.child(first_local),
             None => None,
         };
-        // The active ranks, sorted, each with its cutoff at the current node.
-        let mut active: Vec<Owner> = Vec::new();
-        let mut kept: Vec<Owner> = Vec::new();
+        // `active` holds the active ranks, sorted, each with its cutoff at the current node.
         let mut depth: u32 = 0;
         let mut last: u64 = 0;
         let mut first = true;
@@ -1418,7 +1466,7 @@ impl Tree {
                 }
             }
             if kept.is_empty() {
-                return scores;
+                return;
             }
             // How far the walk goes in this node: to the match's end, or with an early exit
             // to the first block after which a single rank is left.
@@ -1468,7 +1516,6 @@ impl Tree {
         for owner in active.iter() {
             scores.push(self.score(owner.rank, depth, last));
         }
-        scores
     }
 
     /// The external hashes of the longest prefix of `sequence` that some rank holds, which

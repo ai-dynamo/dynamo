@@ -6,7 +6,7 @@
 //! A handle is a `Box<Index>` that C owns. Results that vary in size go through caller-owned
 //! slices: each call returns how many items there are, and fills as many as fit.
 
-use kv_indexer::{Block, Dump, EventError, Rank, Tree};
+use kv_indexer::{Block, Dump, EventError, Matcher, Rank, Tree};
 use slot_limits::{Limits, Load, Prefill};
 use worker_cost::{Request, Weights, Worker};
 use std::alloc::Heap;
@@ -177,6 +177,58 @@ pub extern "C" fn rattle_kv_find_matches(
     lasts: &mut [u64],
 ) -> usize {
     let scores = index.tree.find_matches(sequence, early_exit);
+    for (position, score) in scores.iter().enumerate() {
+        if position < worker_ids.len()
+            && position < dp_ranks.len()
+            && position < depths.len()
+            && position < lasts.len()
+        {
+            worker_ids[position] = score.rank.worker_id;
+            dp_ranks[position] = score.rank.dp_rank;
+            depths[position] = score.depth as u32;
+            lasts[position] = score.last;
+        }
+    }
+    scores.len()
+}
+
+/// A query's scratch, which the caller owns and frees with `rattle_kv_matcher_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_matcher_new() -> *mut Matcher {
+    Box::into_raw(Box::new(Matcher::new()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_kv_matcher_free(matcher: *mut Matcher) {
+    drop(unsafe { Box::from_raw(matcher) });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_matcher_clear(matcher: &mut Matcher) {
+    matcher.clear();
+}
+
+/// Adds the index's scores for `sequence` to `matcher`'s.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_matcher_find(
+    index: &Index,
+    matcher: &mut Matcher,
+    sequence: &[u64],
+    early_exit: bool,
+) {
+    index.tree.find_matches_into(sequence, early_exit, matcher);
+}
+
+/// Fills the scores gathered since the last clear, and returns how many there are.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_kv_matcher_read(
+    matcher: &Matcher,
+    worker_ids: &mut [u64],
+    dp_ranks: &mut [u32],
+    depths: &mut [u32],
+    lasts: &mut [u64],
+) -> usize {
+    let scores = matcher.scores();
     for (position, score) in scores.iter().enumerate() {
         if position < worker_ids.len()
             && position < dp_ranks.len()

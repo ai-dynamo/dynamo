@@ -14,6 +14,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
+use std::collections::hash_map::Entry as MapEntry;
 
 use crate::prelude::*;
 use crate::{
@@ -77,12 +79,18 @@ mod ffi {
         pub fn rattle_kv_remove_worker(index: *mut c_void, worker_id: u64);
         pub fn rattle_kv_remove_worker_dp_rank(index: *mut c_void, worker_id: u64, dp_rank: u32);
         pub fn rattle_kv_clear_all_blocks(index: *mut c_void, worker_id: u64);
-        #[allow(clippy::too_many_arguments)]
-        pub fn rattle_kv_find_matches(
+        pub fn rattle_kv_matcher_new() -> *mut c_void;
+        pub fn rattle_kv_matcher_free(matcher: *mut c_void);
+        pub fn rattle_kv_matcher_clear(matcher: *mut c_void);
+        pub fn rattle_kv_matcher_find(
             index: *const c_void,
+            matcher: *mut c_void,
             sequence: *const u64,
             sequence_len: usize,
             early_exit: bool,
+        );
+        pub fn rattle_kv_matcher_read(
+            matcher: *const c_void,
             worker_ids: *mut u64,
             worker_ids_len: usize,
             dp_ranks: *mut u32,
@@ -174,36 +182,105 @@ impl MatchScratch {
     }
 }
 
-/// One rank's score from one tree.
-#[derive(Clone, Copy)]
-struct Hit {
-    worker: WorkerWithDpRank,
-    depth: u32,
-    last: u64,
+/// A Rattle matcher: a query's scratch and the scores it gathers.
+struct Matcher(NonNull<c_void>);
+
+impl Drop for Matcher {
+    fn drop(&mut self) {
+        // SAFETY: The matcher came from `rattle_kv_matcher_new` and is freed once.
+        unsafe { ffi::rattle_kv_matcher_free(self.0.as_ptr()) }
+    }
 }
 
 thread_local! {
-    /// Scores gathered from every tree for one query, reused across queries on a thread.
-    static HITS: std::cell::RefCell<Vec<Hit>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Each thread's matcher, so that a query allocates nothing once its buffers have grown.
+    static MATCHER: Matcher = {
+        // SAFETY: `rattle_kv_matcher_new` has no preconditions and returns a fresh box.
+        let matcher = unsafe { ffi::rattle_kv_matcher_new() };
+        Matcher(NonNull::new(matcher).expect("rattle_kv_matcher_new returned null"))
+    };
+    static SCRATCH: std::cell::RefCell<MatchScratch> =
+        std::cell::RefCell::new(MatchScratch::default());
 }
 
-/// Adds `hits` to `details`, sized once. A rank scored twice keeps the deeper match.
-fn fill_details(hits: &[Hit], details: &mut MatchDetails) {
-    let scores = &mut details.overlap_scores.scores;
-    scores.reserve(hits.len());
-    details.last_matched_hashes.reserve(hits.len());
-    for hit in hits {
-        if scores
-            .get(&hit.worker)
-            .is_some_and(|&known| known >= hit.depth)
-        {
-            continue;
-        }
-        scores.insert(hit.worker, hit.depth);
-        details
-            .last_matched_hashes
-            .insert(hit.worker, ExternalSequenceBlockHash(hit.last));
+/// Searches with `search`, which adds one or more trees' scores to the cleared matcher it
+/// is given, and then hands `fill` the scores and how many there are.
+fn gather<R>(search: impl FnOnce(*mut c_void), fill: impl FnOnce(&MatchScratch, usize) -> R) -> R {
+    MATCHER.with(|matcher| {
+        let matcher = matcher.0.as_ptr();
+        // SAFETY: The matcher is this thread's, and no other call on this thread uses it
+        // until this one returns.
+        unsafe { ffi::rattle_kv_matcher_clear(matcher) };
+        search(matcher);
+        SCRATCH.with_borrow_mut(|scratch| {
+            loop {
+                let capacity = scratch.worker_ids.len();
+                // SAFETY: Every buffer is live and at least `capacity` long.
+                let count = unsafe {
+                    ffi::rattle_kv_matcher_read(
+                        matcher,
+                        scratch.worker_ids.as_mut_ptr(),
+                        capacity,
+                        scratch.dp_ranks.as_mut_ptr(),
+                        capacity,
+                        scratch.depths.as_mut_ptr(),
+                        capacity,
+                        scratch.lasts.as_mut_ptr(),
+                        capacity,
+                    )
+                };
+                if count <= capacity {
+                    return fill(scratch, count);
+                }
+                scratch.resize(count);
+            }
+        })
+    })
+}
+
+/// `sequence` as the words the Rattle tree takes.
+fn words(sequence: &[LocalBlockHash]) -> &[u64] {
+    // SAFETY: `LocalBlockHash` is a `repr(transparent)` `u64`.
+    unsafe { std::slice::from_raw_parts(sequence.as_ptr().cast::<u64>(), sequence.len()) }
+}
+
+/// Adds the first `count` scores to `scores`, sized once. A rank scored twice keeps the
+/// deeper match. With `lasts`, also records each kept rank's last matched block.
+fn fill_scores(
+    scratch: &MatchScratch,
+    count: usize,
+    scores: &mut FxHashMap<WorkerWithDpRank, u32>,
+    mut lasts: Option<&mut FxHashMap<WorkerWithDpRank, ExternalSequenceBlockHash>>,
+) {
+    scores.reserve(count);
+    if let Some(lasts) = lasts.as_deref_mut() {
+        lasts.reserve(count);
     }
+    for i in 0..count {
+        let worker = WorkerWithDpRank::new(scratch.worker_ids[i], scratch.dp_ranks[i]);
+        let depth = scratch.depths[i];
+        match scores.entry(worker) {
+            MapEntry::Occupied(mut known) if *known.get() < depth => {
+                known.insert(depth);
+            }
+            MapEntry::Occupied(_) => continue,
+            MapEntry::Vacant(slot) => {
+                slot.insert(depth);
+            }
+        }
+        if let Some(lasts) = lasts.as_deref_mut() {
+            lasts.insert(worker, ExternalSequenceBlockHash(scratch.lasts[i]));
+        }
+    }
+}
+
+fn fill_details(scratch: &MatchScratch, count: usize, details: &mut MatchDetails) {
+    fill_scores(
+        scratch,
+        count,
+        &mut details.overlap_scores.scores,
+        Some(&mut details.last_matched_hashes),
+    );
 }
 
 /// One Rattle radix tree. `&self` methods only read it, so they may run concurrently.
@@ -752,66 +829,26 @@ impl RattleTree {
     ) -> MatchDetails {
         let mut details = MatchDetails::new();
         if !sequence.is_empty() {
-            let query: Vec<u64> = sequence.iter().map(|h| h.0).collect();
-            self.merge_matches(&query, early_exit, &mut details);
+            gather(
+                |matcher| self.search(matcher, words(sequence), early_exit),
+                |scratch, count| fill_details(scratch, count, &mut details),
+            );
         }
         details
     }
 
-    /// Adds this tree's scores for `query` to `details`. A rank that `details` already
-    /// scores keeps the deeper match.
-    fn merge_matches(&self, query: &[u64], early_exit: bool, details: &mut MatchDetails) {
-        HITS.with_borrow_mut(|hits| {
-            hits.clear();
-            self.collect_matches(query, early_exit, hits);
-            fill_details(hits, details);
-        });
-    }
-
-    /// Appends this tree's scores for `query` to `hits`.
-    fn collect_matches(&self, query: &[u64], early_exit: bool, hits: &mut Vec<Hit>) {
-        thread_local! {
-            static SCRATCH: std::cell::RefCell<MatchScratch> =
-                std::cell::RefCell::new(MatchScratch::default());
+    /// Adds this tree's scores for `query` to `matcher`'s.
+    fn search(&self, matcher: *mut c_void, query: &[u64], early_exit: bool) {
+        // SAFETY: Read-only on the tree; `matcher` is the caller's, and `query` is live.
+        unsafe {
+            ffi::rattle_kv_matcher_find(
+                self.read(),
+                matcher,
+                query.as_ptr(),
+                query.len(),
+                early_exit,
+            )
         }
-        // SAFETY: Read-only call.
-        let ranks = unsafe { ffi::rattle_kv_rank_count(self.read()) };
-        if ranks == 0 {
-            return;
-        }
-        SCRATCH.with_borrow_mut(|scratch| {
-            let mut capacity = ranks;
-            loop {
-                scratch.resize(capacity);
-                // SAFETY: Every buffer is live and at least as long as the length passed.
-                let count = unsafe {
-                    ffi::rattle_kv_find_matches(
-                        self.read(),
-                        query.as_ptr(),
-                        query.len(),
-                        early_exit,
-                        scratch.worker_ids.as_mut_ptr(),
-                        capacity,
-                        scratch.dp_ranks.as_mut_ptr(),
-                        capacity,
-                        scratch.depths.as_mut_ptr(),
-                        capacity,
-                        scratch.lasts.as_mut_ptr(),
-                        capacity,
-                    )
-                };
-                if count > capacity {
-                    capacity = count;
-                    continue;
-                }
-                hits.extend((0..count).map(|i| Hit {
-                    worker: WorkerWithDpRank::new(scratch.worker_ids[i], scratch.dp_ranks[i]),
-                    depth: scratch.depths[i],
-                    last: scratch.lasts[i],
-                }));
-                return;
-            }
-        });
     }
 
     pub fn remove_worker(&mut self, worker_id: WorkerId) {
@@ -997,18 +1034,32 @@ impl RattleIndexer {
         early_exit: bool,
     ) -> MatchDetails {
         let mut details = MatchDetails::new();
-        if sequence.is_empty() {
-            return details;
+        if !sequence.is_empty() {
+            gather(
+                |matcher| self.search(matcher, words(sequence), early_exit),
+                |scratch, count| fill_details(scratch, count, &mut details),
+            );
         }
-        let query: Vec<u64> = sequence.iter().map(|h| h.0).collect();
-        HITS.with_borrow_mut(|hits| {
-            hits.clear();
-            for shard in self.live_shards() {
-                shard.read(|tree| tree.collect_matches(&query, early_exit, hits));
-            }
-            fill_details(hits, &mut details);
-        });
         details
+    }
+
+    /// Scores only, without the last matched blocks.
+    fn overlap_scores(&self, sequence: &[LocalBlockHash], early_exit: bool) -> OverlapScores {
+        let mut scores = OverlapScores::new();
+        if !sequence.is_empty() {
+            gather(
+                |matcher| self.search(matcher, words(sequence), early_exit),
+                |scratch, count| fill_scores(scratch, count, &mut scores.scores, None),
+            );
+        }
+        scores
+    }
+
+    /// Adds every tree's scores for `query` to `matcher`'s.
+    fn search(&self, matcher: *mut c_void, query: &[u64], early_exit: bool) {
+        for shard in self.live_shards() {
+            shard.read(|tree| tree.search(matcher, query, early_exit));
+        }
     }
 
     /// The longest matched path in any tree.
@@ -1196,7 +1247,7 @@ impl SyncIndexer for RattleIndexer {
     }
 
     fn find_matches(&self, sequence: &[LocalBlockHash], early_exit: bool) -> OverlapScores {
-        self.find_match_details(sequence, early_exit).overlap_scores
+        self.overlap_scores(sequence, early_exit)
     }
 
     fn dump_events(&self) -> Option<Vec<RouterEvent>> {
