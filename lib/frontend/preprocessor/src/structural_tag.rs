@@ -9,7 +9,6 @@ mod v2;
 use std::borrow::Cow;
 
 use crate::OpenAIPreprocessor;
-use dynamo_frontend_protocols::openai::chat_completions::tool_parser_v2::is_beam_parser;
 use dynamo_frontend_protocols::openai::tools::{
     ToolChoiceValidation, validate_tool_choice_against_names,
 };
@@ -18,10 +17,13 @@ use dynamo_model_card::local_model::runtime_config::{
     ModelRuntimeConfig, StructuralTagConfig, StructuralTagReasoningBoundary, StructuralTagScope,
     TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
     TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
+    TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY,
 };
-use dynamo_model_card::parser_family::unified_family_names;
+use dynamo_model_card::parser_family::FAMILY_NAMES;
 
+use dynamo_frontend_protocols::openai::chat_completions::unified_parser;
 use dynamo_parsers::tool_calling::{StructuralTagSchemaMode, ToolChoice, ToolDefinition};
+use dynamo_parsers_v2::unified::ForcedToolGuidance;
 use dynamo_protocols::types::ResponseFormat;
 #[cfg(test)]
 use dynamo_runtime::config::environment_names::llm as env_llm;
@@ -30,7 +32,7 @@ use dynamo_runtime::error::{DynamoError, ErrorType};
 /// Get selectable parser names with registered structural-tag builders.
 pub fn structural_tag_parser_names() -> Vec<&'static str> {
     let mut names = dynamo_parsers::tool_calling::parsers::get_available_tool_parsers();
-    names.extend_from_slice(unified_family_names());
+    names.extend_from_slice(&FAMILY_NAMES);
     names.retain(|name| {
         v1::StructuralTagBuilder::for_parser(name).is_some() || v2::supports_family(name)
     });
@@ -74,13 +76,14 @@ fn resolve_reasoning_boundary(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum SelectedStructuralTagBuilder {
     V1(v1::StructuralTagBuilder),
     V2(v2::StructuralTagBuilder),
 }
 
 impl SelectedStructuralTagBuilder {
+    #[cfg(test)]
     fn for_parser(parser_name: &str, reasoning_parser: Option<&str>) -> Option<Self> {
         if let Some((_, builder)) = Self::for_unified_parser(Some(parser_name), reasoning_parser) {
             return Some(builder);
@@ -136,36 +139,79 @@ fn validate_forced_tool_choice(
         })
 }
 
-fn is_kimi_k3_parser(parser_name: Option<&str>) -> bool {
-    parser_name.is_some_and(|parser| matches!(parser, "kimi_k3" | "kimi-k3"))
+/// Guidance from the family already selected for the generation and both selectors.
+fn registered_guidance(unified_family: Option<&str>) -> Option<dynamo_parsers_v2::Guidance> {
+    unified_family
+        .and_then(unified_parser::registration)
+        .map(|entry| entry.descriptor.guidance)
 }
 
-// Unlike K3, the parser registry exposes only the canonical `kimi_k2` spelling.
-fn is_kimi_k2_parser(parser_name: Option<&str>) -> bool {
-    parser_name == Some("kimi_k2")
+/// How a forced `tool_choice` is constrained on the selected parser's native wire.
+fn forced_tool_guidance(parser_name: Option<&str>) -> Option<ForcedToolGuidance> {
+    registered_guidance(parser_name).map(|guidance| guidance.forced_tool_choice)
 }
 
 fn is_muse_spark_parser(parser_name: Option<&str>) -> bool {
     matches!(parser_name, Some("muse_spark_open" | "muse_spark"))
 }
 
-// Spark's unified parser can be selected through either parser slot. Its
-// forced-tool grammar must use that same family when only reasoning is set.
-fn structural_tag_parser<'a>(tool: Option<&'a str>, reasoning: Option<&'a str>) -> Option<&'a str> {
-    tool.or_else(|| reasoning.filter(|parser| is_muse_spark_parser(Some(parser))))
+/// Whether the registration owns the reasoning boundary in its grammar (Muse Spark).
+fn owns_reasoning_boundary(parser_name: Option<&str>) -> bool {
+    registered_guidance(parser_name).is_some_and(|guidance| guidance.owns_reasoning_boundary)
 }
 
-fn requires_intrinsic_structural_tag(parser_name: Option<&str>, tool_choice: &ToolChoice) -> bool {
-    // K2/Muse Spark forced calls and K3 named calls cannot use the generic JSON-schema
-    // fallback because both families emit native, marker-delimited formats.
-    // Treat their structural tags as part of implementing these standard OpenAI
-    // request shapes, not as an operator opt-in. K3 required remains on its
-    // intentional prompt-level XTML path.
-    (is_kimi_k2_parser(parser_name)
-        && matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_)))
-        || (is_kimi_k3_parser(parser_name) && matches!(tool_choice, ToolChoice::Named(_)))
-        || (is_muse_spark_parser(parser_name)
-            && matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_)))
+fn accepts_reasoning_selector(parser_name: Option<&str>) -> bool {
+    registered_guidance(parser_name).is_some_and(|guidance| guidance.from_reasoning_selector)
+}
+
+pub(crate) fn requires_native_tag(unified_family: Option<&str>, tool_choice: &ToolChoice) -> bool {
+    unified_family.is_some_and(|family| {
+        forced_choice_is_named(tool_choice).is_some_and(|named| {
+            forced_tool_guidance(Some(family)).is_some_and(|guidance| guidance.requires_tag(named))
+        })
+    })
+}
+
+pub(crate) fn native_tag_error(label: &str, problem: impl std::fmt::Display) -> DynamoError {
+    DynamoError::builder()
+        .error_type(ErrorType::InvalidArgument)
+        .message(format!("cannot constrain native {label} tools: {problem}"))
+        .build()
+}
+
+/// The forced-tool decision for the named choice, `None` for `auto` and `none`.
+fn forced_choice_is_named(tool_choice: &ToolChoice) -> Option<bool> {
+    match tool_choice {
+        ToolChoice::Required => Some(false),
+        ToolChoice::Named(_) => Some(true),
+        ToolChoice::None | ToolChoice::Auto => None,
+    }
+}
+
+// A registration may build its forced-tool grammar from the reasoning selector
+// (Muse Spark, structural-tag plugins), so the family applies when only reasoning is set.
+fn structural_tag_parser<'a>(tool: Option<&'a str>, reasoning: Option<&'a str>) -> Option<&'a str> {
+    unified_parser::selected_family(tool, reasoning)
+        .filter(|family| tool.is_some() || accepts_reasoning_selector(Some(family)))
+        .or(tool)
+}
+
+fn requires_intrinsic_structural_tag(
+    parser_name: Option<&str>,
+    unified_family: Option<&str>,
+    tool_choice: &ToolChoice,
+) -> bool {
+    // Native, marker-delimited forced formats cannot use the generic JSON-schema fallback, so
+    // their structural tags are not an operator opt-in. K3 required stays on prompt-level XTML.
+    forced_choice_is_named(tool_choice).is_some_and(|named| {
+        if unified_family.is_some() {
+            forced_tool_guidance(unified_family).is_some_and(|guidance| guidance.prefers_tag(named))
+        } else {
+            // TODO(parser removal): preserve V1 Kimi intrinsic tags until the V1 route is removed.
+            parser_name == Some("kimi_k2")
+                || (named && matches!(parser_name, Some("kimi_k3" | "kimi-k3")))
+        }
+    })
 }
 
 // Beam tool calls live on the Harmony wire: an analysis channel first, then the
@@ -177,8 +223,18 @@ fn requires_intrinsic_structural_tag(parser_name: Option<&str>, tool_choice: &To
 // Forced choices therefore stay on the parser path; the preprocessor installs a regex
 // over the native wire instead (see `tool_choice.rs`), which keeps the analysis channel
 // and still forces the call header of an allowed tool.
-pub(super) fn requires_native_tool_call_format(
+#[cfg(test)]
+fn requires_native_tool_call_format(parser_name: Option<&str>, tool_choice: &ToolChoice) -> bool {
+    requires_native_tool_call_format_for_model(
+        parser_name,
+        unified_parser::selected_family(parser_name, None),
+        tool_choice,
+    )
+}
+
+pub(super) fn requires_native_tool_call_format_for_model(
     parser_name: Option<&str>,
+    unified_family: Option<&str>,
     tool_choice: &ToolChoice,
 ) -> bool {
     // The generic forced-tool JSON grammar describes a different wire format
@@ -188,10 +244,13 @@ pub(super) fn requires_native_tool_call_format(
     // path when structural guidance is off.
     let forced = matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_));
     forced
-        && (is_kimi_k2_parser(parser_name)
-            || is_kimi_k3_parser(parser_name)
-            || is_beam_parser(parser_name)
-            || is_muse_spark_parser(parser_name))
+        && if unified_family.is_some() {
+            forced_tool_guidance(unified_family)
+                .is_some_and(|guidance| guidance != ForcedToolGuidance::Generic)
+        } else {
+            // TODO(parser removal): keep V1 Kimi arguments on their native wire.
+            matches!(parser_name, Some("kimi_k2" | "kimi_k3" | "kimi-k3"))
+        }
 }
 
 fn should_skip_tool_call_ban(exclude_tools_when_none: bool, tool_choice: &ToolChoice) -> bool {
@@ -491,10 +550,11 @@ pub(super) fn uses_gpt_oss_required_array(
     tool_choice: &ToolChoice,
     parallel_tool_calls: Option<bool>,
 ) -> bool {
-    dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
-        parser_name,
-        reasoning_parser,
-    ) == Some("gpt_oss")
+    // TODO(parser removal): move GPT-OSS required + parallel_tool_calls array guidance
+    // to the frontend-crates descriptor; retain its guided-JSON argument format.
+    let family = unified_parser::selected_family(parser_name, reasoning_parser);
+    family == Some("gpt_oss")
+        && forced_tool_guidance(family) == Some(ForcedToolGuidance::Generic)
         && matches!(tool_choice, ToolChoice::Required)
         && parallel_tool_calls != Some(false)
 }
@@ -549,6 +609,24 @@ pub(crate) fn structural_tag_decision(
     // Validate before any mode or family gate. Kimi K3 required requests use a
     // prompt-level XTML path, but they still need an actual tool to require.
     validate_forced_tool_choice(tool_choice, tools)?;
+    let selected_family = unified_parser::selected_family(parser_name, reasoning_parser);
+    let selected_builder =
+        SelectedStructuralTagBuilder::for_unified_parser(parser_name, reasoning_parser)
+            .map(|(_, builder)| builder);
+    if let Some(family) = selected_family
+        && requires_native_tag(Some(family), tool_choice)
+    {
+        let problem = if parser_name.is_none() && !accepts_reasoning_selector(Some(family)) {
+            Some("the parser does not support structural tags from the reasoning selector")
+        } else if selected_builder.is_none() {
+            Some("the parser has no structural-tag builder")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            return Err(native_tag_error(&format!("'{family}'"), problem));
+        }
+    }
     let parser_name = structural_tag_parser(parser_name, reasoning_parser);
 
     // A native Harmony handoff stops vLLM after the first call. Required parallel
@@ -561,7 +639,9 @@ pub(crate) fn structural_tag_decision(
         return Ok(StructuralTagDecision::NotApplicable);
     }
 
-    if config.is_none() && !requires_intrinsic_structural_tag(parser_name, tool_choice) {
+    if config.is_none()
+        && !requires_intrinsic_structural_tag(parser_name, selected_family, tool_choice)
+    {
         return Ok(StructuralTagDecision::NotApplicable);
     }
 
@@ -598,8 +678,20 @@ pub(crate) fn structural_tag_decision(
         return Ok(StructuralTagDecision::NotApplicable);
     };
 
-    let Some(builder) = SelectedStructuralTagBuilder::for_parser(parser_name, reasoning_parser)
-    else {
+    let Some(builder) = selected_builder.or_else(|| {
+        selected_family
+            .and_then(unified_parser::registration)
+            .is_none_or(|entry| !entry.is_vendor())
+            .then(|| v1::StructuralTagBuilder::for_parser(parser_name))
+            .flatten()
+            .map(SelectedStructuralTagBuilder::V1)
+    }) else {
+        if requires_native_tag(selected_family, tool_choice) {
+            return Err(native_tag_error(
+                &format!("'{parser_name}'"),
+                "the parser has no structural-tag builder",
+            ));
+        }
         return Ok(StructuralTagDecision::NotApplicable);
     };
 
@@ -684,12 +776,13 @@ impl OpenAIPreprocessor {
         let explicit_config = self.runtime_config.structural_tag.as_ref();
 
         let config = explicit_config.cloned().unwrap_or_default();
-        let reasoning_boundary = self.effective_structural_tag_reasoning_boundary(
-            parser_name,
-            preprocessed_request.require_reasoning,
-        );
+        let reasoning_boundary = self
+            .effective_structural_tag_reasoning_boundary(preprocessed_request.require_reasoning);
         let StructuralTagDecision::Required(builder) = structural_tag_decision(
-            (parser_name, self.runtime_config.reasoning_parser.as_deref()),
+            (
+                self.tool_call_parser.as_deref(),
+                self.runtime_config.reasoning_parser.as_deref(),
+            ),
             tool_choice,
             tools,
             parallel_tool_calls,
@@ -732,20 +825,35 @@ impl OpenAIPreprocessor {
             structured_output_schema: structured_output_schema.as_deref(),
         };
 
-        let built_tag = match builder.build(&request) {
-            Err(error)
-                if is_muse_spark_parser(Some(parser_name))
-                    && matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_)) =>
-            {
-                return Err(DynamoError::builder()
-                    .error_type(ErrorType::InvalidArgument)
-                    .message(format!("cannot constrain native Muse Spark tools: {error}"))
-                    .build());
+        // Without its native tag a tag-required forced choice runs unconstrained and ends
+        // with no tool call, so it cannot fall back to prompting.
+        let selected_family = unified_parser::selected_family(
+            self.tool_call_parser.as_deref(),
+            self.runtime_config.reasoning_parser.as_deref(),
+        );
+        let requires_tag = requires_native_tag(selected_family, tool_choice);
+        let built_tag = if requires_tag && !self.backend_enforces_structural_tags() {
+            Err(anyhow::anyhow!(
+                "this model's backend does not enforce structural tags"
+            ))
+        } else {
+            builder.build(&request)
+        };
+        let built_tag = match built_tag {
+            Ok(None) if requires_tag => Err(anyhow::anyhow!("the parser built no structural tag")),
+            result => result,
+        };
+        let built_tag = match built_tag {
+            Err(error) if requires_tag => {
+                let tools = if is_muse_spark_parser(Some(parser_name)) {
+                    "Muse Spark".to_string()
+                } else {
+                    format!("'{parser_name}'")
+                };
+                return Err(native_tag_error(&tools, error));
             }
             Err(error)
-                if !(matches!(tool_choice, ToolChoice::None)
-                    || (is_muse_spark_parser(Some(parser_name))
-                        && matches!(tool_choice, ToolChoice::Required | ToolChoice::Named(_))))
+                if !matches!(tool_choice, ToolChoice::None)
                     && structured_output_schema.is_none() =>
             {
                 tracing::warn!(
@@ -767,7 +875,7 @@ impl OpenAIPreprocessor {
                 .get_or_insert_default()
                 .json = None;
         }
-        if applied && is_muse_spark_parser(Some(parser_name)) {
+        if applied && owns_reasoning_boundary(selected_family) {
             preprocessed_request.require_reasoning = false;
         } else if applied
             && prompt_injected_reasoning
@@ -779,9 +887,30 @@ impl OpenAIPreprocessor {
         Ok(applied)
     }
 
+    /// Whether the worker's backend enforces `structural_tag`. Workers that publish
+    /// nothing predate the key and are treated as enforcing it.
+    pub(super) fn backend_enforces_structural_tags(&self) -> bool {
+        if let Some(support) = &self.structural_tag_support {
+            return support.load(std::sync::atomic::Ordering::Relaxed);
+        }
+        match self
+            .runtime_config
+            .get_engine_specific::<bool>(TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY)
+        {
+            Ok(supported) => supported.unwrap_or(true),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    key = TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY,
+                    "Ignoring invalid structural-tag support metadata"
+                );
+                true
+            }
+        }
+    }
+
     pub(super) fn effective_structural_tag_reasoning_boundary(
         &self,
-        parser_name: Option<&str>,
         require_reasoning: bool,
     ) -> ResolvedReasoningBoundary {
         let configured_boundary = self
@@ -791,7 +920,10 @@ impl OpenAIPreprocessor {
             .map_or(StructuralTagReasoningBoundary::default(), |config| {
                 config.reasoning_boundary
             });
-        if is_muse_spark_parser(parser_name) {
+        if owns_reasoning_boundary(unified_parser::selected_family(
+            self.tool_call_parser.as_deref(),
+            self.runtime_config.reasoning_parser.as_deref(),
+        )) {
             // Muse's backend reasoner may not leave reasoning until a tool has
             // already been selected. The native grammar must own the entire
             // generation to enforce required/named choice. Setting require_reasoning
@@ -919,7 +1051,13 @@ pub(super) fn validate_runtime_config(
             if dynamo_frontend_protocols::openai::chat_completions::unified_parser::selected_family(
                 runtime_config.tool_call_parser.as_deref(),
                 runtime_config.reasoning_parser.as_deref(),
-            ) == Some("gpt_oss") =>
+            )
+            .and_then(unified_parser::registration)
+            .is_some_and(|entry| {
+                !entry.is_vendor()
+                    && entry.descriptor.token_prompt_prefix.is_some()
+                    && !entry.descriptor.guidance.owns_reasoning_boundary
+            }) =>
         {
             false
         }
@@ -940,15 +1078,22 @@ pub(super) fn validate_runtime_config(
         .map_or(StructuralTagReasoningBoundary::default(), |config| {
             config.reasoning_boundary
         });
-    if is_muse_spark_parser(structural_tag_parser(
+    let parser_name = structural_tag_parser(
+        runtime_config.tool_call_parser.as_deref(),
+        runtime_config.reasoning_parser.as_deref(),
+    );
+    if owns_reasoning_boundary(unified_parser::selected_family(
         runtime_config.tool_call_parser.as_deref(),
         runtime_config.reasoning_parser.as_deref(),
     )) {
         anyhow::ensure!(
             !backend_excludes_reasoning
                 && configured_boundary != StructuralTagReasoningBoundary::Backend,
-            "Muse Spark structural tags require grammar-owned reasoning; enable vLLM structured_outputs_config.enable_in_reasoning and use reasoning_boundary=auto or structural_tag"
+            "the selected parser requires grammar-owned reasoning; enable vLLM structured_outputs_config.enable_in_reasoning and use reasoning_boundary=auto or structural_tag"
         );
+    }
+    // The SDK does not yet describe support for reordering tool arguments.
+    if is_muse_spark_parser(parser_name) {
         anyhow::ensure!(
             !runtime_config
                 .structural_tag
@@ -998,7 +1143,11 @@ pub(super) fn validate_runtime_config(
         .is_some(),
         "structural_tag.{v2_only_option} requires a compatible V2 parser route",
     );
-    let parser_name = runtime_config.tool_call_parser.as_deref().ok_or_else(|| {
+    let parser_name = structural_tag_parser(
+        runtime_config.tool_call_parser.as_deref(),
+        runtime_config.reasoning_parser.as_deref(),
+    )
+    .ok_or_else(|| {
         anyhow::anyhow!("structural_tag.{v2_only_option} requires a tool-call parser")
     })?;
     anyhow::ensure!(
@@ -1021,18 +1170,127 @@ mod tests {
     use super::*;
 
     #[test]
+    fn structural_tag_guidance_uses_the_selected_pair() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::structural_tag_guidance_uses_the_selected_pair"
+            ),
+            &[(env_llm::DYN_PARSER_VERSION, "2")],
+        ) {
+            return;
+        }
+        assert_eq!(
+            structural_tag_parser(Some("qwen3_coder"), Some("nemotron_v3")),
+            Some("nemotron_v3"),
+        );
+        assert_eq!(
+            structural_tag_parser(Some("qwen3_coder"), Some("qwen3")),
+            Some("qwen3")
+        );
+    }
+
+    #[test]
+    fn optional_v2_tags_do_not_fall_back_to_a_v1_builder_with_the_same_name() {
+        const CHILD: &str = "DYNAMO_OPTIONAL_TAG_POLICY_CHILD";
+        let Ok(policy) = std::env::var(CHILD) else {
+            for policy in ["prefer", "require"] {
+                let output = crate::test_utils::isolated_command(
+                    "structural_tag::tests::optional_v2_tags_do_not_fall_back_to_a_v1_builder_with_the_same_name"
+                )
+                .env(CHILD, policy)
+                .env(env_llm::DYN_PARSER_VERSION, "2")
+                .output()
+                .unwrap();
+                crate::test_utils::assert_isolated_success(&output);
+            }
+            return;
+        };
+        fn factory(
+            tools: &[dynamo_parsers_v2::Tool],
+        ) -> anyhow::Result<Box<dyn dynamo_parsers_v2::UnifiedParser>> {
+            dynamo_parsers_v2::create_unified_parser_for_family("muse_spark", tools)
+        }
+        let mut descriptor = crate::fixture_descriptor("muse_spark", "qwen25");
+        descriptor.structural_tag_builder = None;
+        if policy == "prefer" {
+            descriptor.guidance.forced_tool_choice = ForcedToolGuidance::PreferTagForForced;
+        }
+        dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory).unwrap();
+
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
+        let mut card = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
+        card.runtime_config.tool_call_parser = Some("qwen25".into());
+        card.runtime_config.structural_tag = Some(StructuralTagConfig::default());
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+        for (choice, strict, parallel) in [
+            (ToolChoice::Required, None, None),
+            (ToolChoice::Named("lookup".into()), None, None),
+            (ToolChoice::Auto, Some(true), None),
+            (ToolChoice::Auto, None, Some(false)),
+        ] {
+            let tools = [ToolDefinition {
+                name: "lookup".into(),
+                parameters: Some(serde_json::json!({
+                    "type":"object", "properties":{"location":{"type":"string"}},
+                    "required":["location"], "additionalProperties":false
+                })),
+                strict,
+            }];
+            let mut output = preprocessed_request();
+            let result = preprocessor.apply_tool_choice_structural_tag(
+                &choice,
+                &tools,
+                parallel,
+                false,
+                None,
+                &mut output,
+            );
+            if policy == "require" && !matches!(choice, ToolChoice::Auto) {
+                assert_eq!(result.unwrap_err().error_type(), ErrorType::InvalidArgument);
+            } else {
+                assert!(!result.unwrap());
+            }
+            assert!(output.sampling_options.guided_decoding.is_none());
+        }
+    }
+
+    #[test]
     fn grammar_capability_inventory_is_sorted_and_selectable() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::grammar_capability_inventory_is_sorted_and_selectable"
+            ),
+            &[(env_llm::DYN_PARSER_VERSION, "2")],
+        ) {
+            return;
+        }
+        fn factory(
+            tools: &[dynamo_parsers_v2::Tool],
+        ) -> anyhow::Result<Box<dyn dynamo_parsers_v2::UnifiedParser>> {
+            dynamo_parsers_v2::create_unified_parser_for_family("solar_open2", tools)
+        }
+        for family in ["harmony_text", "plain_tag_inventory_fixture"] {
+            let descriptor = crate::fixture_descriptor("solar_open2", family);
+            assert!(descriptor.structural_tag_builder.is_none());
+            dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory)
+                .unwrap();
+        }
         let names = structural_tag_parser_names();
         for family in ["hermes", "deepseek_v4", "deepseek_v41", "glm45", "kimi_k25"] {
             assert!(names.contains(&family), "missing grammar: {family}");
         }
         assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
         let mut selectable = dynamo_parsers::tool_calling::parsers::get_available_tool_parsers();
-        selectable.extend_from_slice(unified_family_names());
+        selectable.extend_from_slice(&FAMILY_NAMES);
         assert!(names.iter().all(|family| selectable.contains(family)));
         assert!(selectable.contains(&"gemma4"));
         assert!(!names.contains(&"gemma4"));
         assert!(!names.contains(&"no_such_parser"));
+        assert!(!names.contains(&"harmony_text"));
+        assert!(!names.contains(&"plain_tag_inventory_fixture"));
     }
 
     fn structural_tag_preprocessor(exclude_tools_when_none: bool) -> Arc<OpenAIPreprocessor> {
@@ -1235,7 +1493,8 @@ mod tests {
             ] {
                 let chat:dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest=serde_json::from_value(serde_json::json!({
                     "model":"m","messages":[{"role":"user","content":"Weather"}],"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}}}],"tool_choice":choice,"parallel_tool_calls":false
-                })).unwrap();
+                }))
+                .unwrap();
                 let mut request = preprocessed_request();
                 let constraint = preprocessor
                     .apply_tool_choice_guided_decoding(&chat, &mut request, false)
@@ -1389,22 +1648,181 @@ mod tests {
     }
 
     #[test]
+    fn muse_spark_forced_choices_are_rejected_when_the_backend_ignores_structural_tags() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::muse_spark_forced_choices_are_rejected_when_the_backend_ignores_structural_tags"
+            ),
+            &[(env_llm::DYN_PARSER_VERSION, "2")],
+        ) {
+            return;
+        }
+        fn factory(
+            tools: &[dynamo_parsers_v2::Tool],
+        ) -> anyhow::Result<Box<dyn dynamo_parsers_v2::UnifiedParser>> {
+            dynamo_parsers_v2::create_unified_parser_for_family("muse_spark", tools)
+        }
+        for (family, from_reasoning, has_builder) in [
+            ("qwen25", true, false),
+            ("no_reasoning_tag_fixture", false, true),
+            ("no_reasoning_missing_tag_fixture", false, false),
+        ] {
+            let mut descriptor = crate::fixture_descriptor("muse_spark", family);
+            descriptor.guidance.from_reasoning_selector = from_reasoning;
+            if !has_builder {
+                descriptor.structural_tag_builder = None;
+            }
+            dynamo_parsers_v2::register_unified_parser_with_descriptor(descriptor, factory)
+                .unwrap();
+        }
+        let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
+        let mut mdc = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
+        mdc.runtime_config.tool_call_parser = Some("muse_spark_open".into());
+        mdc.runtime_config
+            .set_engine_specific(TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY, false)
+            .unwrap();
+        let mut preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
+        let tools = [ToolDefinition {
+            name: "lookup".into(),
+            parameters: Some(serde_json::json!({"type": "object"})),
+            strict: None,
+        }];
+        for choice in [ToolChoice::Required, ToolChoice::Named("lookup".into())] {
+            let mut request = preprocessed_request();
+            let error = preprocessor
+                .apply_tool_choice_structural_tag(&choice, &tools, None, false, None, &mut request)
+                .unwrap_err();
+            assert_eq!(error.error_type(), ErrorType::InvalidArgument);
+            assert!(
+                error.to_string().contains(
+                    "cannot constrain native Muse Spark tools: this model's backend does not \
+                     enforce structural tags"
+                ),
+                "{error}"
+            );
+            assert!(request.sampling_options.guided_decoding.is_none());
+        }
+        for supported in [true, false] {
+            for (family, reasoning_only, problem) in [
+                ("qwen25", false, "the parser has no structural-tag builder"),
+                (
+                    "no_reasoning_tag_fixture",
+                    true,
+                    "the parser does not support structural tags from the reasoning selector",
+                ),
+                (
+                    "no_reasoning_missing_tag_fixture",
+                    true,
+                    "the parser does not support structural tags from the reasoning selector",
+                ),
+            ] {
+                let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
+                let mut card = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
+                if reasoning_only {
+                    card.runtime_config.reasoning_parser = Some(family.into());
+                } else {
+                    card.runtime_config.tool_call_parser = Some(family.into());
+                }
+                card.runtime_config
+                    .set_engine_specific(TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY, supported)
+                    .unwrap();
+                let missing_builder = OpenAIPreprocessor::new(card).unwrap();
+                for choice in [
+                    serde_json::json!("required"),
+                    serde_json::json!({"type":"function","function":{"name":"lookup"}}),
+                ] {
+                    let request = serde_json::from_value(serde_json::json!({
+                    "model":"test", "messages":[{"role":"user","content":"hi"}],
+                    "tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],
+                    "tool_choice":choice,
+                }))
+                .unwrap();
+                    let mut output = preprocessed_request();
+                    let error = missing_builder
+                        .apply_tool_choice_guided_decoding(&request, &mut output, false)
+                        .unwrap_err();
+                    assert_eq!(error.error_type(), ErrorType::InvalidArgument);
+                    assert!(error.to_string().contains(problem), "{error}");
+                    assert!(output.sampling_options.guided_decoding.is_none());
+                }
+            }
+        }
+        // `auto` keeps prompting; the backend flag gates only tag-required choices.
+        assert!(
+            !preprocessor
+                .apply_tool_choice_structural_tag(
+                    &ToolChoice::Auto,
+                    &tools,
+                    None,
+                    false,
+                    None,
+                    &mut preprocessed_request(),
+                )
+                .unwrap()
+        );
+        let support = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        std::sync::Arc::get_mut(&mut preprocessor)
+            .unwrap()
+            .set_structural_tag_support(support.clone());
+        for supported in [true, false, true] {
+            support.store(supported, std::sync::atomic::Ordering::Relaxed);
+            let mut request = preprocessed_request();
+            let result = preprocessor.apply_tool_choice_structural_tag(
+                &ToolChoice::Required,
+                &tools,
+                None,
+                false,
+                None,
+                &mut request,
+            );
+            if supported {
+                assert!(result.unwrap());
+                assert!(
+                    request
+                        .sampling_options
+                        .guided_decoding
+                        .as_ref()
+                        .and_then(|guided| guided.structural_tag.as_ref())
+                        .is_some()
+                );
+            } else {
+                assert_eq!(result.unwrap_err().error_type(), ErrorType::InvalidArgument);
+                assert!(request.sampling_options.guided_decoding.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn named_kimi_k3_is_intrinsic_even_when_global_mode_is_off() {
         let named = ToolChoice::Named("get_weather".to_string());
-        assert!(requires_intrinsic_structural_tag(Some("kimi_k3"), &named));
-        assert!(requires_intrinsic_structural_tag(Some("kimi-k3"), &named));
+        for parser in ["kimi_k3", "kimi-k3"] {
+            for family in [None, unified_parser::selected_family(Some(parser), None)] {
+                assert!(requires_intrinsic_structural_tag(
+                    Some(parser),
+                    family,
+                    &named
+                ));
+            }
+        }
     }
 
     #[test]
     fn forced_kimi_k2_is_intrinsic_even_when_global_mode_is_off() {
-        assert!(requires_intrinsic_structural_tag(
-            Some("kimi_k2"),
-            &ToolChoice::Required
-        ));
-        assert!(requires_intrinsic_structural_tag(
-            Some("kimi_k2"),
-            &ToolChoice::Named("get_weather".to_string())
-        ));
+        for family in [None, unified_parser::selected_family(Some("kimi_k2"), None)] {
+            assert!(requires_intrinsic_structural_tag(
+                Some("kimi_k2"),
+                family,
+                &ToolChoice::Required
+            ));
+            assert!(requires_intrinsic_structural_tag(
+                Some("kimi_k2"),
+                family,
+                &ToolChoice::Named("get_weather".to_string())
+            ));
+        }
     }
 
     // Durable registry-parity property: every parser/tool_choice combination the
@@ -1432,7 +1850,11 @@ mod tests {
         ];
         for (parser, choice) in cases {
             assert!(
-                requires_intrinsic_structural_tag(Some(parser), choice),
+                requires_intrinsic_structural_tag(
+                    Some(parser),
+                    unified_parser::selected_family(Some(parser), None),
+                    choice,
+                ),
                 "test fixture drifted: '{parser}' + {choice:?} is no longer intrinsic"
             );
             assert!(
@@ -1446,18 +1868,19 @@ mod tests {
 
     #[test]
     fn other_choices_and_parsers_still_follow_the_global_mode() {
-        assert!(!requires_intrinsic_structural_tag(
-            Some("kimi_k3"),
-            &ToolChoice::Required
-        ));
-        assert!(!requires_intrinsic_structural_tag(
-            Some("hermes"),
-            &ToolChoice::Named("get_weather".to_string())
-        ));
-        assert!(!requires_intrinsic_structural_tag(
-            Some("kimi_k2"),
-            &ToolChoice::Auto
-        ));
+        for (parser, choice) in [
+            ("kimi_k3", ToolChoice::Required),
+            ("hermes", ToolChoice::Named("get_weather".to_string())),
+            ("kimi_k2", ToolChoice::Auto),
+        ] {
+            for family in [None, unified_parser::selected_family(Some(parser), None)] {
+                assert!(!requires_intrinsic_structural_tag(
+                    Some(parser),
+                    family,
+                    &choice
+                ));
+            }
+        }
     }
 
     #[test]

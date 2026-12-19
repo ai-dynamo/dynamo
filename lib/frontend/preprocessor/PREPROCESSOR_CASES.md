@@ -43,6 +43,8 @@ gpt-oss before the harmony/gpt_oss whitelist landed.
 
 **Function:** `OpenAIPreprocessor::is_reasoning_disabled_by_request`
 
+The unified route reads reasoning policy and parser startup from the linked registry. The preprocessor still normalizes renderer arguments, and the HTTP handlers keep their existing reasoning gates.
+
 Some parsers should be turned **off** based on `chat_template_args` in
 the request. The exact arg name and value varies per family:
 
@@ -52,6 +54,7 @@ the request. The exact arg name and value varies per family:
 - `deepseek_r1` / `deepseek_v4` — `thinking: false` OR
   `thinking_mode: "chat"` (matches V4 formatter's `resolve_thinking_mode`
   convention; keeps parser and prompt synchronized)
+- `solar_open2` — the registry declares `reasoning_effort: "low"` as off; other string values keep reasoning on
 - `gemma4` — `enable_thinking: false`
 - `minimax_m3` — `thinking_mode: "disabled"`, but only when the rendered
   generation prompt ends with `</mm:think>` or a grammar controls the
@@ -113,6 +116,25 @@ the jail. Parsers in `supports_reasoning_before_guided_json` inspect the initial
 output, allowing either bare JSON or reasoning followed by guided JSON. When a
 reasoning parser is configured, `chat_template_args` are forwarded as
 request-local reasoning metadata.
+
+With only the reasoning selector `kimi_k25`, required and named choices keep
+the guided JSON fallback. Selecting its `kimi_k2` family must not remove that
+existing constraint. A configured tool parser keeps its own guidance policy.
+
+When the selected V2 registration requires a structural tag for a forced choice,
+reject a missing V2 builder or a reasoning-only selector that cannot supply it.
+A V1 builder with the same name must not supply a different wire format.
+V2 startup overrides must not change guidance on a V1 route, including an
+incompatible parser pair under `auto`. Enforcement and HTTP reconstruction use
+the generation and both selectors. V1 keeps Kimi K2's intrinsic tag and the
+original strict-tool and single-call policy. Whole-turn guidance
+requires the selected V2 generation and permission to use a reasoning-only selector.
+Optional startup overrides also skip a missing V2 builder instead of selecting
+an unrelated V1 builder. Built-in registrations keep their existing V1 tag
+compatibility when they have no V2 builder. GPT-OSS's parallel array exception applies only while its registration
+declares generic forced-tool guidance. Whole-turn builders must pass mandatory
+selector and backend checks before installing a tag, and a failed or empty
+mandatory tag must reject the request.
 
 **Wrong value silently produces:** bare JSON consumed as reasoning, or valid
 reasoning omitted from `reasoning_content`.
