@@ -78,6 +78,8 @@ Request migration can retry a stream that closes early without an error. See the
 connects a Dynamo Worker to an OpenEngine v1 token server. `MODEL` is the
 local model directory or model ID the Dynamo frontend uses for tokenization.
 The generic sidecar serves one aggregated model on one data-parallel rank.
+If the server advertises multiple models and `MODEL` is not an advertised
+name, use `--served-model-name` to select one.
 It does not implement direct mode, disaggregation, multi-output generation,
 multimodal input, guided decoding, or logprobs.
 
