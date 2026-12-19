@@ -763,6 +763,9 @@ pub(crate) enum FrameOutput {
 /// Converts one `sglang.api.v1` Generate stream into Dynamo outputs.
 pub(crate) struct ResponseConverter {
     is_prefill: bool,
+    /// Attach `engine_data.kv_cache_hit` to the terminal. Disaggregated decode
+    /// copies prefill's `cached_tokens`, so only prefill reports there.
+    reports_kv_cache_hit: bool,
     return_tokens_as_ids: bool,
     stop_conditions: StopConditions,
     prompt_tokens: u32,
@@ -772,18 +775,29 @@ pub(crate) struct ResponseConverter {
 
 impl ResponseConverter {
     pub(crate) fn new(
-        is_prefill: bool,
+        mode: DisaggregationMode,
         return_tokens_as_ids: bool,
         stop_conditions: StopConditions,
         prompt_tokens: u32,
     ) -> Self {
         Self {
-            is_prefill,
+            is_prefill: mode.is_prefill(),
+            reports_kv_cache_hit: !mode.is_decode(),
             return_tokens_as_ids,
             stop_conditions,
             prompt_tokens,
             generated: 0,
             prompt_logprobs: PromptLogprobs::default(),
+        }
+    }
+
+    fn attach_kv_cache_hit(&self, terminal: &mut LLMEngineOutput, meta: &pb::GenerateMetaInfo) {
+        if self.reports_kv_cache_hit {
+            attach_kv_cache_hit(
+                terminal,
+                u64::from(self.prompt_tokens),
+                u64::from(meta.cached_tokens),
+            );
         }
     }
 
@@ -808,12 +822,13 @@ impl ResponseConverter {
         let is_terminal = meta.finish_reason.is_some();
 
         if self.is_prefill {
-            return if is_terminal {
-                terminal_from_meta(&meta, self.prompt_tokens, 0, &self.stop_conditions)
-                    .map(FrameOutput::Terminal)
-            } else {
-                Ok(FrameOutput::Skip)
-            };
+            if !is_terminal {
+                return Ok(FrameOutput::Skip);
+            }
+            let mut terminal =
+                terminal_from_meta(&meta, self.prompt_tokens, 0, &self.stop_conditions)?;
+            self.attach_kv_cache_hit(&mut terminal, &meta);
+            return Ok(FrameOutput::Terminal(terminal));
         }
 
         let token_ids = output_ids_to_u32(frame.output_ids.as_ref().map_or(&[], |ids| &ids.ids))?;
@@ -833,6 +848,7 @@ impl ResponseConverter {
             terminal.engine_data = self.prompt_logprobs.to_value()?.map(|prompt_logprobs| {
                 Box::new(serde_json::json!({"prompt_logprobs": prompt_logprobs}))
             });
+            self.attach_kv_cache_hit(&mut terminal, &meta);
             return Ok(FrameOutput::Terminal(terminal));
         }
         if token_ids.is_empty() {
@@ -940,6 +956,30 @@ pub(crate) fn terminal_from_meta(
     let mut output = output.with_usage(completion_usage);
     output.stop_reason = stop_reason;
     Ok(output)
+}
+
+/// The KV router reads `engine_data.kv_cache_hit` from the final chunk and
+/// counts it as the worker's reused tokens. SGLang reports one `cached_tokens`
+/// count per request, with HiCache host hits folded in, so there is no
+/// per-tier split.
+pub(crate) fn attach_kv_cache_hit(
+    output: &mut LLMEngineOutput,
+    prompt_tokens: u64,
+    reused_tokens: u64,
+) {
+    let report = serde_json::json!({
+        "prompt_tokens": prompt_tokens,
+        "reused_tokens": reused_tokens,
+    });
+    match output.engine_data.as_deref_mut() {
+        Some(Value::Object(engine_data)) => {
+            engine_data.insert("kv_cache_hit".to_string(), report);
+        }
+        Some(_) => {}
+        None => {
+            output.engine_data = Some(Box::new(serde_json::json!({ "kv_cache_hit": report })));
+        }
+    }
 }
 
 /// A finish type outside api.v1's typed arms, passed through as JSON text.
