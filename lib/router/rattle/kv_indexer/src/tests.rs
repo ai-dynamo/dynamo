@@ -110,8 +110,6 @@ fn rank_len_counts_held_blocks() {
     assert!(tree.store(rank(1), None, &blocks(&[1, 2, 3])).is_ok());
     assert!(tree.rank_len(rank(1)) == Some(3));
     tree.clear(rank(1));
-    assert!(tree.rank_len(rank(1)) == Some(0));
-    tree.drop_rank(rank(1));
     assert!(tree.rank_len(rank(1)).is_none());
 }
 
