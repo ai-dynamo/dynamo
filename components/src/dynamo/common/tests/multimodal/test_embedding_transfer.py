@@ -905,7 +905,6 @@ class TestNixlWriteSenderHandleAndRegistrationCleanup:
             assert set(agent.released_handles) == {"handle-1", "handle-2"}
             assert agent.deregistered == ["reg-2"]
 
-            # Allow reg-1 cleanup to succeed on the next retry.
             agent.fail_deregister_counts["reg-1"] = 0
             deadline = time.perf_counter() + 1.0
             while "reg-1" not in agent.deregistered and time.perf_counter() < deadline:
