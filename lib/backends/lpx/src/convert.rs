@@ -225,6 +225,11 @@ fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
     if sampling.use_beam_search.unwrap_or(false) {
         return Err(invalid_argument("beam search is not supported"));
     }
+    if sampling.watermarking.is_some() {
+        return Err(invalid_argument(
+            "watermarking is not supported by the LPX sidecar",
+        ));
+    }
     if sampling
         .logit_bias
         .as_ref()

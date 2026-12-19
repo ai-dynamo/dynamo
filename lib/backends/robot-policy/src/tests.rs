@@ -74,14 +74,14 @@ impl PolicyScheduler for Scheduler {
 }
 
 /// A stock observation map whose one value scripts the test scheduler.
-fn stock(script: &str) -> ActionFrame {
-    ActionFrame::binary(
+fn stock(script: &str) -> Frame {
+    Frame::binary(
         rmp_serde::to_vec(&std::collections::BTreeMap::from([("script", script)])).unwrap(),
     )
 }
 
 /// A `predict/1` request whose observation scripts the test scheduler.
-fn tagged(request_id: &str, remaining_ms: Option<u32>, script: &str) -> ActionFrame {
+fn tagged(request_id: &str, remaining_ms: Option<u32>, script: &str) -> Frame {
     let observation = serde_bytes::Bytes::new(script.as_bytes());
     let envelope = (
         "predict/1",
@@ -92,7 +92,7 @@ fn tagged(request_id: &str, remaining_ms: Option<u32>, script: &str) -> ActionFr
         remaining_ms,
         observation,
     );
-    ActionFrame::binary(rmp_serde::to_vec(&envelope).unwrap())
+    Frame::binary(rmp_serde::to_vec(&envelope).unwrap())
 }
 
 const BUDGET: Duration = Duration::from_secs(5);
@@ -201,14 +201,14 @@ async fn plugin_registers_and_builds_per_url_action_engine_and_serves_metadata()
     assert_eq!(config.namespace, "robotics");
     assert_eq!(config.component, plugin::ENGINE_TYPE);
     assert_eq!(config.model_input, ModelInput::Text);
-    let EngineKind::Action(engine) = kind else {
-        panic!("policy-scheduler must build an Action engine");
+    let EngineKind::Frames(engine) = kind else {
+        panic!("policy-scheduler must build a frame engine");
     };
     let engine_config = engine.start(42).await.unwrap();
     assert_eq!(engine_config.model, "test");
 
     let frames = Context::new(RequestStream::new(Box::pin(futures::stream::iter([
-        ActionFrame::binary(vec![0x80]),
+        Frame::binary(vec![0x80]),
     ]))));
     let mut stream = engine.generate(frames).await.unwrap();
     let frame0 = stream.next().await.unwrap().0.data.unwrap();
@@ -218,7 +218,7 @@ async fn plugin_registers_and_builds_per_url_action_engine_and_serves_metadata()
 
     engine.cleanup().await.unwrap();
     let after_cleanup = Context::new(RequestStream::new(Box::pin(futures::stream::iter([
-        ActionFrame::binary(vec![0x80]),
+        Frame::binary(vec![0x80]),
     ]))));
     assert!(engine.generate(after_cleanup).await.is_err());
 }
@@ -229,7 +229,7 @@ async fn open_sessions_end_with_1012_when_replica_is_cleaned_up() {
     let replica = started_replica(&server).await;
     let input = || {
         Context::new(RequestStream::new(Box::pin(futures::stream::iter([
-            ActionFrame::binary(vec![0x80]),
+            Frame::binary(vec![0x80]),
         ]))))
     };
     let mut active = replica.generate(input()).await.unwrap();
@@ -239,10 +239,7 @@ async fn open_sessions_end_with_1012_when_replica_is_cleaned_up() {
     );
     replica.cleanup().await.unwrap();
     let stopped = active.next().await.unwrap().0.data.unwrap();
-    assert_eq!(
-        (stopped.kind, stopped.code),
-        (ActionFrameKind::Close, Some(1012))
-    );
+    assert_eq!((stopped.kind, stopped.code), (FrameKind::Close, Some(1012)));
     assert!(active.next().await.is_none());
     assert!(replica.generate(input()).await.is_err());
 }
@@ -286,7 +283,7 @@ async fn a_replica_that_is_not_serving_refuses_new_sessions() {
     let replica = PolicyReplica::new(server.url.clone(), server.client.clone());
     let open = || {
         replica.generate(Context::new(RequestStream::new(Box::pin(
-            futures::stream::iter([ActionFrame::binary(vec![0x80])]),
+            futures::stream::iter([Frame::binary(vec![0x80])]),
         ))))
     };
     // Before `start`, the replica has no metadata to open a session with.
@@ -336,7 +333,7 @@ async fn tagged_predict_preserves_request_id_optional_fields_and_packed_action()
         Some(5000u32),
         serde_bytes::Bytes::new(b"packed observation"),
     );
-    let frame = ActionFrame::binary(rmp_serde::to_vec(&envelope7).unwrap());
+    let frame = Frame::binary(rmp_serde::to_vec(&envelope7).unwrap());
     let request = PolicyRequest::decode(frame, "stock-session", 0).unwrap();
     let reply = request.predict(server.client.clone(), BUDGET).await;
     let (version, id, status, action): (&str, &str, &str, &serde_bytes::Bytes) =
@@ -358,7 +355,7 @@ async fn tagged_predict_preserves_request_id_optional_fields_and_packed_action()
         Some(12u32),
         Some(250u32),
     );
-    let frame = ActionFrame::binary(rmp_serde::to_vec(&envelope9).unwrap());
+    let frame = Frame::binary(rmp_serde::to_vec(&envelope9).unwrap());
     let request = PolicyRequest::decode(frame, "stock-session", 1).unwrap();
     let reply = request.predict(server.client.clone(), BUDGET).await;
     let (version, id, status, _): (&str, &str, &str, &serde_bytes::Bytes) =
@@ -381,7 +378,7 @@ async fn tagged_predict_preserves_request_id_optional_fields_and_packed_action()
         serde_bytes::Bytes::new(b"packed observation"),
         Some(12u32),
     );
-    let frame = ActionFrame::binary(rmp_serde::to_vec(&envelope8).unwrap());
+    let frame = Frame::binary(rmp_serde::to_vec(&envelope8).unwrap());
     let request = PolicyRequest::decode(frame, "stock-session", 2).unwrap();
     let reply = request.predict(server.client.clone(), BUDGET).await;
     let (version, id, status, _): (&str, &str, &str, &serde_bytes::Bytes) =
@@ -396,9 +393,9 @@ async fn tagged_predict_preserves_request_id_optional_fields_and_packed_action()
 
 #[tokio::test]
 async fn stock_scheduler_errors_are_text_frames() {
-    let request = PolicyRequest::decode(ActionFrame::binary(vec![0x80]), "session", 0).unwrap();
+    let request = PolicyRequest::decode(Frame::binary(vec![0x80]), "session", 0).unwrap();
     let reply = request.predict(down(), BUDGET).await;
-    assert_eq!(reply.kind, ActionFrameKind::Text);
+    assert_eq!(reply.kind, FrameKind::Text);
     assert_eq!(reply.data.as_ref(), b"policy scheduler: unavailable");
 }
 
@@ -412,7 +409,7 @@ async fn an_unbudgeted_predict_gives_up_on_a_silent_scheduler() {
     )
     .await
     .expect("a Predict call with no budget must still end");
-    assert_eq!(reply.kind, ActionFrameKind::Text);
+    assert_eq!(reply.kind, FrameKind::Text);
     assert_eq!(reply.data.as_ref(), b"policy scheduler: deadline_exceeded");
 }
 
@@ -436,7 +433,7 @@ async fn pipelined_stock_observations_are_answered_in_order() {
 }
 
 /// A session over `frames`, past its metadata frame.
-async fn session(replica: &PolicyReplica, frames: [ActionFrame; 2]) -> ManyOut<ActionResponse> {
+async fn session(replica: &PolicyReplica, frames: [Frame; 2]) -> ManyOut<FrameResponse> {
     let frames = futures::stream::iter(frames);
     let mut session = replica
         .generate(Context::new(RequestStream::new(Box::pin(frames))))
@@ -451,7 +448,7 @@ async fn session(replica: &PolicyReplica, frames: [ActionFrame; 2]) -> ManyOut<A
 async fn a_rejected_frame_waits_for_earlier_stock_replies() {
     let server = spawn_server(b"a", 1).await;
     let replica = started_replica(&server).await;
-    let rejected = ActionFrame::text("not MessagePack");
+    let rejected = Frame::text("not MessagePack");
     let mut session = session(&replica, [stock("slow"), rejected]).await;
     let mut reply = async || session.next().await.unwrap().0.data.unwrap();
     assert!(
@@ -459,22 +456,19 @@ async fn a_rejected_frame_waits_for_earlier_stock_replies() {
         "the Close must not overtake the reply to the stock observation"
     );
     let close = reply().await;
-    assert_eq!(
-        (close.kind, close.code),
-        (ActionFrameKind::Close, Some(1003))
-    );
+    assert_eq!((close.kind, close.code), (FrameKind::Close, Some(1003)));
 }
 
 #[tokio::test]
 async fn a_client_close_ends_the_session_at_once() {
     let server = spawn_server(b"a", 1).await;
     let replica = started_replica(&server).await;
-    let close = ActionFrame::close(Some(1000), None);
+    let close = Frame::close(Some(1000), None);
     let mut session = session(&replica, [stock("hang"), close]).await;
     let ended = tokio::time::timeout(Duration::from_secs(1), session.next())
         .await
         .expect("a client Close must not wait for a stock reply");
-    assert_eq!(ended.unwrap().0.data.unwrap().kind, ActionFrameKind::Close);
+    assert_eq!(ended.unwrap().0.data.unwrap().kind, FrameKind::Close);
     assert!(session.next().await.is_none());
 }
 
@@ -525,22 +519,16 @@ async fn a_reply_for_another_request_closes_the_session() {
     let frame = tagged("request-1", None, "wrong-id");
     let request = PolicyRequest::decode(frame, "session", 0).unwrap();
     let reply = request.predict(server.client.clone(), BUDGET).await;
-    assert_eq!(
-        (reply.kind, reply.code),
-        (ActionFrameKind::Close, Some(1011))
-    );
+    assert_eq!((reply.kind, reply.code), (FrameKind::Close, Some(1011)));
 }
 
 #[test]
 fn a_text_frame_is_unsupported_data() {
-    let frame = ActionFrame::text("observation");
+    let frame = Frame::text("observation");
     let Err(reply) = PolicyRequest::decode(frame, "session", 0) else {
         panic!("expected a protocol error");
     };
-    assert_eq!(
-        (reply.kind, reply.code),
-        (ActionFrameKind::Close, Some(1003))
-    );
+    assert_eq!((reply.kind, reply.code), (FrameKind::Close, Some(1003)));
 }
 
 #[test]
@@ -560,10 +548,10 @@ fn rejects_malformed_and_unknown_envelopes() {
         vec![0x90],
         rmp_serde::to_vec(&unknown).unwrap(),
     ] {
-        let Err(reply) = PolicyRequest::decode(ActionFrame::binary(data), "session", 0) else {
+        let Err(reply) = PolicyRequest::decode(Frame::binary(data), "session", 0) else {
             panic!("expected a protocol error");
         };
-        assert_eq!(reply.kind, ActionFrameKind::Close);
+        assert_eq!(reply.kind, FrameKind::Close);
         assert_eq!(reply.code, Some(1007));
     }
 }

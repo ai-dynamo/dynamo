@@ -77,7 +77,9 @@ jobs:
     uses: $/.github/workflows/xpu-ci.yaml
     with:
       framework: vllm
-      pytest_markers: 'vllm and pre_merge and not multimodal'
+      # Multimodal cases stay out of the PR lane except those marked xpu_pre_merge.
+      # Keep the top level an "and": xpu-ci.yaml appends "and xpu_1" / "and xpu_2".
+      pytest_markers: 'vllm and ((pre_merge and not multimodal) or xpu_pre_merge)'
 
   # ============================================================================
   # STATUS CHECK
