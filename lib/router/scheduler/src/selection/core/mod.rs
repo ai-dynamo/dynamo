@@ -113,10 +113,6 @@ impl SelectionPartition {
         &self.0.indexer
     }
 
-    pub fn data_layer(&self) -> &dynamo_router_data_layer::DataLayerWriter {
-        &self.0.data_layer
-    }
-
     /// Return this partition's affinity table, initialized with `config`.
     pub fn session_affinity(
         &self,
@@ -337,6 +333,10 @@ impl SelectionCore {
         self.entry(key).map(SelectionPartition)
     }
 
+    /// The writer a host feeds worker metrics into for partition `key`, or `None` before the
+    /// partition has a worker. The pool holds the partition's ranks only when its policy reads
+    /// it (the policy declared `WorkerInputs::WORKER_METRICS` or took the pool-state handle);
+    /// for any other policy a sample is dropped, because nothing would read it.
     pub fn data_layer_writer(
         &self,
         key: &RoutingPartitionId,
