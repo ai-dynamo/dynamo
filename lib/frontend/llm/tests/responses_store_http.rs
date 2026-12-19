@@ -11,6 +11,7 @@ use dynamo_llm::http::service::responses_store::{
     MemoryResponseStore, ResponseStore, ResponseStoreError, StoredResponse,
 };
 use dynamo_metrics::request::{Endpoint, ErrorType, RequestType, Status};
+use dynamo_protocols::types::responses::ItemResourceItem;
 use dynamo_protocols::types::{
     ChatCompletionRequestAssistantMessageContent, ChatCompletionRequestMessage,
     ChatCompletionRequestToolMessageContent, ChatCompletionRequestUserMessageContent,
@@ -617,6 +618,15 @@ async fn fetch(svc: &HarnessService, path: &str) -> Value {
     response.json().await.unwrap()
 }
 
+/// A listed item has to parse as the item type the API returns, which is
+/// stricter than what a request accepts: an id and a status are required, and
+/// an assistant message holds annotated output text.
+fn assert_complete_response_item(item: &Value) {
+    if let Err(error) = serde_json::from_value::<ItemResourceItem>(item.clone()) {
+        panic!("not a complete response item: {error}: {item}");
+    }
+}
+
 #[tokio::test]
 async fn stored_response_routes_are_absent_without_storage() {
     temp_env::async_with_vars(ENV, async {
@@ -727,12 +737,13 @@ async fn input_items_list_the_conversation_a_response_was_generated_from() {
         let data = listed["data"].as_array().unwrap();
         assert_eq!(data.len(), 3, "{listed}");
         // A message the client sent as a bare string is listed as a typed
-        // message with content parts and an id.
+        // message with content parts, a status and an id.
         let user_message = |text: &str, id: &Value| {
             json!({
                 "id": id,
                 "type": "message",
                 "role": "user",
+                "status": "completed",
                 "content": [{"type": "input_text", "text": text}],
             })
         };
@@ -744,6 +755,7 @@ async fn input_items_list_the_conversation_a_response_was_generated_from() {
                 item["id"].as_str().is_some_and(|id| !id.is_empty()),
                 "{item}"
             );
+            assert_complete_response_item(item);
         }
         assert_ne!(data[0]["id"], data[2]["id"]);
         assert_eq!(listed["first_id"], data[0]["id"]);
@@ -758,7 +770,6 @@ async fn input_items_list_the_conversation_a_response_was_generated_from() {
         .await;
         assert_eq!(under_first["data"], json!([data[2]]));
 
-        // Oldest first, two per page.
         let page = fetch(&svc, &format!("{items_path}?order=asc&limit=2")).await;
         assert_eq!(page["data"], json!([data[2], data[1]]));
         assert_eq!(page["has_more"], true);
@@ -777,6 +788,57 @@ async fn input_items_list_the_conversation_a_response_was_generated_from() {
         for bad in ["?order=sideways", "?after=msg_unknown"] {
             let response = get(&svc, &format!("{items_path}{bad}")).await;
             assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST, "{bad}");
+        }
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn history_a_client_sent_is_listed_as_complete_response_items() {
+    temp_env::async_with_vars(ENV, async {
+        let svc = HarnessService::start_with_store(text_scripts(1).await, memory_store()).await;
+        let response = respond(
+            &svc,
+            json!({
+                "model": MODEL,
+                "tools": [tool("list_directory")],
+                "input": [
+                    {"role": "user", "content": "List /tmp"},
+                    {
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "list_directory",
+                        "arguments": "{\"path\":\"/tmp\"}",
+                    },
+                    {"type": "function_call_output", "call_id": "call_1", "output": "[]"},
+                    {"role": "assistant", "content": "It is empty."},
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "input_text", "text": "Anything else?"}],
+                    },
+                    {"role": "user", "content": "ping"},
+                ],
+            }),
+        )
+        .await;
+
+        let listed = fetch(
+            &svc,
+            &format!("/v1/responses/{}/input_items?order=asc", id_of(&response)),
+        )
+        .await;
+        let data = listed["data"].as_array().unwrap();
+        assert_eq!(data.len(), 6, "{listed}");
+        for item in data {
+            assert_complete_response_item(item);
+        }
+        for (assistant, text) in [(&data[3], "It is empty."), (&data[4], "Anything else?")] {
+            assert_eq!(assistant["status"], "completed");
+            assert_eq!(
+                assistant["content"],
+                json!([{"type": "output_text", "text": text, "annotations": []}])
+            );
         }
         svc.shutdown().await;
     })

@@ -496,6 +496,23 @@ fn create_operation_for_route(route: &RouteDoc) -> utoipa::openapi::path::Operat
         .summary(Some(summary))
         .description(Some(description));
 
+    // A `{name}` path segment is a required string parameter of the operation.
+    for name in path
+        .split('/')
+        .filter_map(|segment| segment.strip_prefix('{')?.strip_suffix('}'))
+    {
+        use utoipa::openapi::path::{ParameterBuilder, ParameterIn};
+        use utoipa::openapi::schema::{ObjectBuilder, Type};
+        operation = operation.parameter(
+            ParameterBuilder::new()
+                .name(name)
+                .parameter_in(ParameterIn::Path)
+                .required(utoipa::openapi::Required::True)
+                .schema(Some(ObjectBuilder::new().schema_type(Type::String)))
+                .build(),
+        );
+    }
+
     // Add request body for POST methods
     if method.to_uppercase() == "POST" {
         operation = add_request_body_for_route(operation, route.openapi_kind());
@@ -1498,5 +1515,29 @@ mod tests {
         let item = &spec["paths"]["/busy_threshold"];
         assert!(item.get("get").is_some(), "GET operation missing: {item}");
         assert!(item.get("post").is_some(), "POST operation missing: {item}");
+    }
+
+    #[test]
+    fn a_templated_path_segment_is_a_required_string_parameter() {
+        let routes = vec![
+            RouteDoc::new(
+                axum::http::Method::GET,
+                "/v1/responses/{response_id}/input_items",
+            ),
+            RouteDoc::new(axum::http::Method::GET, "/busy_threshold"),
+        ];
+        let spec = generate_openapi_spec(&routes).unwrap();
+        let operation = &spec["paths"]["/v1/responses/{response_id}/input_items"]["get"];
+        let parameters = operation["parameters"].as_array().expect("parameters");
+        assert_eq!(parameters.len(), 1, "{operation}");
+        assert_eq!(parameters[0]["name"], "response_id");
+        assert_eq!(parameters[0]["in"], "path");
+        assert_eq!(parameters[0]["required"], true);
+        assert_eq!(parameters[0]["schema"]["type"], "string");
+        assert!(
+            spec["paths"]["/busy_threshold"]["get"]
+                .get("parameters")
+                .is_none()
+        );
     }
 }
