@@ -1425,7 +1425,7 @@ async fn data_layer_custom_metrics_drive_selection_and_background_watcher() {
 
     impl WorkerScorer for CustomMetricScorer {
         fn required_worker_inputs(&self) -> WorkerInputs {
-            WorkerInputs::LOAD | WORKER_METRICS
+            WORKER_METRICS
         }
 
         fn score(
@@ -1535,50 +1535,135 @@ async fn data_layer_custom_metrics_drive_selection_and_background_watcher() {
     .expect("background PoolStateHandle task should observe all 3 workers");
 }
 
+/// Each component reads worker metrics only if it declared the input itself: beside a scorer
+/// that declares `WORKER_METRICS` and reads the value, a filter, a second scorer and a picker
+/// that do not declare it read `None` from the same lent snapshot. A picker that declares it
+/// reads the value.
+#[rstest::rstest]
+#[case::picker_declares(true)]
+#[case::picker_does_not_declare(false)]
 #[tokio::test]
-async fn data_layer_custom_metrics_are_gated_by_worker_inputs() {
+async fn data_layer_custom_metrics_are_gated_per_component(#[case] picker_declares: bool) {
     use dynamo_worker_selection::experimental::pool_state::{
-        MetricId, PoolStateContext, WorkerMetricsByRow,
+        MetricId, PoolStateContext, WORKER_METRICS, WorkerMetrics, WorkerMetricsByRow,
     };
-    use dynamo_worker_selection::{WorkerPicker, WorkerSelectionPolicyError};
+    use dynamo_worker_selection::{
+        WorkerCandidate, WorkerCandidates, WorkerFilter, WorkerPicker, WorkerScorer,
+        WorkerSelectionPolicyError,
+    };
 
-    struct NonDeclaringPicker {
+    type Seen = Arc<parking_lot::Mutex<Vec<Option<f64>>>>;
+
+    struct ReadingFilter {
         metric: MetricId,
-        observed: Arc<parking_lot::Mutex<Option<f64>>>,
+        seen: Seen,
     }
-
-    impl WorkerPicker for NonDeclaringPicker {
+    impl WorkerFilter for ReadingFilter {
         fn required_worker_inputs(&self) -> WorkerInputs {
             WorkerInputs::NONE
         }
+        fn keep(
+            &self,
+            _request: &WorkerSelectionRequest<'_>,
+            candidate: WorkerCandidate<'_>,
+        ) -> Result<bool, WorkerSelectionPolicyError> {
+            self.seen
+                .lock()
+                .push(candidate.worker_metric(self.metric).map(|s| s.value()));
+            Ok(true)
+        }
+    }
 
+    struct ReadingScorer {
+        metric: MetricId,
+        declares: bool,
+        seen: Seen,
+    }
+    impl WorkerScorer for ReadingScorer {
+        fn required_worker_inputs(&self) -> WorkerInputs {
+            if self.declares {
+                WORKER_METRICS
+            } else {
+                WorkerInputs::NONE
+            }
+        }
+        fn score(
+            &self,
+            _request: &WorkerSelectionRequest<'_>,
+            candidates: WorkerCandidates<'_>,
+            costs: &mut [f64],
+        ) -> Result<(), WorkerSelectionPolicyError> {
+            for (candidate, cost) in candidates.iter().zip(costs) {
+                self.seen
+                    .lock()
+                    .push(candidate.worker_metric(self.metric).map(|s| s.value()));
+                *cost = 0.0;
+            }
+            Ok(())
+        }
+    }
+
+    struct ReadingPicker {
+        metric: MetricId,
+        declares: bool,
+        seen: Seen,
+    }
+    impl WorkerPicker for ReadingPicker {
+        fn required_worker_inputs(&self) -> WorkerInputs {
+            if self.declares {
+                WORKER_METRICS
+            } else {
+                WorkerInputs::NONE
+            }
+        }
         fn pick(
             &self,
             _request: &WorkerSelectionRequest<'_>,
             input: WorkerInputView<'_>,
         ) -> Result<usize, WorkerSelectionPolicyError> {
-            *self.observed.lock() = input.worker_metric(0, self.metric).map(|s| s.value());
+            self.seen
+                .lock()
+                .push(input.worker_metric(0, self.metric).map(|s| s.value()));
             Ok(0)
         }
     }
 
-    let observed = Arc::new(parking_lot::Mutex::new(Some(-1.0)));
-    let observed_for_factory = Arc::clone(&observed);
-    let factory: WorkerSelectionPolicyFactory = Arc::new(move |context| {
-        let metric = context
-            .pool_state()
-            .expect("pool state")
-            .resolve_or_register_metric("qf_dummy_penalty_ms")
-            .unwrap();
-        WorkerSelectionPolicy::new(
-            context.worker_type().as_str(),
-            Vec::new(),
-            Box::new(NonDeclaringPicker {
-                metric,
-                observed: Arc::clone(&observed_for_factory),
-            }),
-        )
-    });
+    let [filter_seen, declaring_seen, other_seen, picker_seen]: [Seen; 4] = Default::default();
+    let factory: WorkerSelectionPolicyFactory = {
+        let seen = [&filter_seen, &declaring_seen, &other_seen, &picker_seen].map(Arc::clone);
+        Arc::new(move |context| {
+            let metric = context
+                .pool_state()
+                .expect("pool state")
+                .resolve_or_register_metric("qf_dummy_penalty_ms")
+                .unwrap();
+            let [filter_seen, declaring_seen, other_seen, picker_seen] = seen.clone();
+            WorkerSelectionPolicy::new_with_filters(
+                context.worker_type().as_str(),
+                vec![Box::new(ReadingFilter {
+                    metric,
+                    seen: filter_seen,
+                })],
+                vec![
+                    Box::new(ReadingScorer {
+                        metric,
+                        declares: true,
+                        seen: declaring_seen,
+                    }),
+                    Box::new(ReadingScorer {
+                        metric,
+                        declares: false,
+                        seen: other_seen,
+                    }),
+                ],
+                Box::new(ReadingPicker {
+                    metric,
+                    declares: picker_declares,
+                    seen: picker_seen,
+                }),
+            )
+        })
+    };
 
     let core = core_with(
         test_config(false),
@@ -1593,7 +1678,10 @@ async fn data_layer_custom_metrics_are_gated_by_worker_inputs() {
     writer.set_custom_metric(WorkerWithDpRank::new(1, 0), metric_id, 42.0, 1000, true);
 
     core.select(select_request()).await.expect("select");
-    assert_eq!(*observed.lock(), None);
+    assert_eq!(*declaring_seen.lock(), [Some(42.0)]);
+    assert_eq!(*filter_seen.lock(), [None]);
+    assert_eq!(*other_seen.lock(), [None]);
+    assert_eq!(*picker_seen.lock(), [picker_declares.then_some(42.0)]);
 }
 
 // Keep clock- and poll-order tests independent of the native indexer thread.
