@@ -551,6 +551,38 @@ async fn kv_subscription_decodes_store_remove_and_clear() {
 }
 
 #[tokio::test]
+async fn kv_subscription_does_not_advance_past_rejected_batch() {
+    use dynamo_kv_events::event::KvCacheEventData;
+
+    let endpoint = serve(Mock {
+        telemetry: true,
+        ..Default::default()
+    })
+    .await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    let mut attempts = Vec::new();
+    let error = telemetry::watch_kv(engine.connected().unwrap().pool.clone(), 0, 16, |batch| {
+        attempts.push(batch);
+        if attempts.len() == 1 {
+            Err(engine_shutdown("mock rejected batch"))
+        } else {
+            Ok(())
+        }
+    })
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("mock rejected batch"));
+    assert_eq!(attempts.len(), 2);
+    let [reset] = attempts[1].as_slice() else {
+        panic!("expected one final reset");
+    };
+    assert_eq!(reset.event_id, 0);
+    assert_eq!(reset.data, KvCacheEventData::Cleared);
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 #[ignore = "requires a live OpenEngine endpoint"]
 async fn live_conformance() {
     let address = std::env::var("DYN_OPENENGINE_TEST_ENDPOINT").unwrap();

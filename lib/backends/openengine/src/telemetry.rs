@@ -369,21 +369,23 @@ pub(super) async fn watch_kv(
                     "SubscribeKvEvents returned a batch for the wrong rank",
                 ));
             }
+            let mut next_sequence = sequence;
             let events = batch
                 .events
                 .into_iter()
                 .filter_map(|event| translate(event, block_size).transpose())
                 .map(|event| {
                     let event = KvCacheEvent {
-                        event_id: sequence,
+                        event_id: next_sequence,
                         dp_rank: rank,
                         data: event?,
                     };
-                    sequence += 1;
+                    next_sequence += 1;
                     Ok(event)
                 })
                 .collect::<Result<Vec<_>, DynamoError>>()?;
             publish(events)?;
+            sequence = next_sequence;
         }
         Ok(())
     }
