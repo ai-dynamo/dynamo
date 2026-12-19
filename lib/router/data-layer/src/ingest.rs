@@ -63,6 +63,7 @@ impl WorkerMetricBatch {
 /// Pluggable background metric producer feeding one [`DataLayerWriter`].
 #[async_trait]
 pub trait WorkerMetricSource: Send + 'static {
+    /// Names the source in the log when its task fails.
     fn name(&self) -> &str;
 
     async fn run(self: Box<Self>, writer: DataLayerWriter, cancel: CancellationToken);
@@ -72,7 +73,8 @@ pub trait WorkerMetricSource: Send + 'static {
 pub struct MetricIngestManager {
     writer: DataLayerWriter,
     cancel: CancellationToken,
-    tasks: Vec<JoinHandle<()>>,
+    /// Each source's name and task.
+    tasks: Vec<(String, JoinHandle<()>)>,
 }
 
 impl MetricIngestManager {
@@ -87,16 +89,24 @@ impl MetricIngestManager {
     pub fn spawn(&mut self, source: impl WorkerMetricSource) {
         let writer = self.writer.clone();
         let cancel = self.cancel.child_token();
+        let name = source.name().to_owned();
         let boxed: Box<dyn WorkerMetricSource> = Box::new(source);
-        self.tasks.push(tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             boxed.run(writer, cancel).await;
-        }));
+        });
+        self.tasks.push((name, task));
     }
 
+    /// Cancel every source and wait for its task. A source that panicked is logged: its
+    /// worker's samples stopped updating when it did.
     pub async fn shutdown(mut self) {
         self.cancel.cancel();
-        for task in std::mem::take(&mut self.tasks) {
-            let _ = task.await;
+        for (name, task) in std::mem::take(&mut self.tasks) {
+            if let Err(error) = task.await
+                && error.is_panic()
+            {
+                tracing::error!(source = %name, %error, "worker metric source panicked");
+            }
         }
     }
 }
