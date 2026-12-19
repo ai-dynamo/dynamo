@@ -8232,3 +8232,55 @@ def test_chat_render_applies_startup_decoder_restrictions(monkeypatch, configure
         assert kwargs["video_backend"] == "opencv"
         assert "device" not in kwargs
         assert "pool_size" not in kwargs
+
+
+@pytest.mark.multimodal
+@pytest.mark.parametrize(
+    "defaults,requested,expected",
+    [
+        ({}, {"max_frames": 64}, {"max_frames": 64}),
+        (
+            {"pool_size": 2},
+            {"max_frames": 64, "pool_size": 99},
+            {"max_frames": 64, "pool_size": 2},
+        ),
+        (
+            {"video_backend": "pynvvideocodec"},
+            {"max_frames": 64},
+            {"max_frames": 64, "video_backend": "pynvvideocodec"},
+        ),
+        (
+            {},
+            {"max_frames": 64, "video_backend": "qwen3_vl"},
+            {"max_frames": 64, "video_backend": "qwen3_vl"},
+        ),
+    ],
+    ids=["automatic", "startup-pool", "startup-backend", "requested-backend"],
+)
+def test_chat_render_keeps_model_sampling_for_video_limits(
+    monkeypatch, defaults, requested, expected
+):
+    tokenizer = SimpleNamespace(
+        chat_template="{{ messages }}",
+        get_chat_template=lambda *args, **kwargs: "{{ messages }}",
+    )
+    monkeypatch.setattr(
+        prepost_module,
+        "resolve_chat_template",
+        lambda *args, **kwargs: "{{ messages }}",
+    )
+    getattr_env = vllm_envs.__getattr__
+    monkeypatch.setattr(
+        vllm_envs, "__getattr__", getattr(getattr_env, "__wrapped__", getattr_env)
+    )
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    config = SimpleNamespace(
+        multimodal_config=SimpleNamespace(media_io_kwargs={"video": defaults})
+    )
+    _, _, _, _, params = _prepare_request(
+        {**TOOL_REQUEST, "media_io_kwargs": {"video": requested}},
+        tokenizer=tokenizer,
+        tool_parser_class=None,
+        model_config=config,
+    )
+    assert params.media_io_kwargs["video"] == expected

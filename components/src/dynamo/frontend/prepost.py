@@ -1062,6 +1062,7 @@ def _prepare_request(
     )
     if video_num_frames is not None:
         video_defaults["num_frames"] = video_num_frames
+    configured_backend = video_defaults.get("video_backend")
     requested_backend = video_kwargs.get("video_backend")
     if video_kwargs or video_defaults:
         video_defaults.setdefault("video_backend", vllm_envs.VLLM_VIDEO_LOADER_BACKEND)
@@ -1071,6 +1072,8 @@ def _prepare_request(
     )
     if has_explicit_video_sampling(video_kwargs) and not retained_backend:
         video_kwargs["video_backend"] = uniform_video_backend(video_kwargs)
+    elif not configured_backend and not retained_backend:
+        video_kwargs.pop("video_backend", None)
     if video_kwargs:
         media_io_kwargs["video"] = video_kwargs
     chat_params = ChatParams(

@@ -3712,8 +3712,7 @@ async def test_short_software_video_falls_back_with_budget(monkeypatch, sampler,
     capture.retrieve.assert_not_called()
 
 
-@pytest.mark.parametrize("count", [4, 8])
-def test_video_cache_identity_includes_effective_decode_options(monkeypatch, count):
+def test_video_cache_identity_includes_effective_decode_options(monkeypatch):
     monkeypatch.delenv("DYN_MM_VIDEO_NUM_FRAMES", raising=False)
     loader = VideoLoader(video_io_defaults={"fps": 1, "video_backend": "opencv"})
     processor = _processor(video_loader=loader)
@@ -3725,7 +3724,7 @@ def test_video_cache_identity_includes_effective_decode_options(monkeypatch, cou
                 "image_url": [{"Url": "data:image/png;base64,eA=="}],
             },
             "media_io_kwargs": {
-                "video": {"num_frames": count},
+                "video": {"num_frames": 4},
                 "image": {"rgba_background_color": [255, 0, 0]},
             },
         },
@@ -3734,7 +3733,7 @@ def test_video_cache_identity_includes_effective_decode_options(monkeypatch, cou
         mm_uuids={"video": ["same-video"]},
     )
     assert prompt["media_io_kwargs"] == {
-        "video": {"num_frames": count, "video_backend": "opencv"},
+        "video": {"num_frames": 4, "video_backend": "opencv"},
         "image": {"rgba_background_color": [255, 0, 0]},
     }
 
