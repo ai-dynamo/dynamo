@@ -158,7 +158,7 @@ Attached by the Prometheus scraper, not present in the exposition text the proce
 </ParamField>
 
 <ParamField path="container" type="string">
-  `[Kubernetes]` Container name inside the pod (usually `main`). Example: `main`.
+  `[Kubernetes]` Container name inside the pod (`main` for integrated workers and for engine series scraped in sidecar mode; `runtime` for the Dynamo sidecar's own series). Example: `main`.
 </ParamField>
 
 <ParamField path="namespace" type="string">
@@ -172,6 +172,27 @@ Attached by the Prometheus scraper, not present in the exposition text the proce
 <ParamField path="endpoint" type="string">
   `[Kubernetes]` Named port on the Kubernetes Service that Prometheus scraped. **Not** the same as `dynamo_endpoint`. Example: `system`.
 </ParamField>
+
+## Sidecar mode
+
+In [sidecar mode](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx), the `dynamo-worker` `PodMonitor` scrapes two containers per worker pod:
+
+- `runtime` (port `system`) emits Dynamo's own `dynamo_component_*` metrics with the full set of runtime-injected labels (`dynamo_namespace`, `dynamo_component`, `dynamo_endpoint`, `worker_id`).
+- `main` (port `engine-http`, scraped directly by the `dynamo-worker` `PodMonitor` when declared) emits the upstream engine's native `vllm:*` or `sglang:*` metrics.
+
+Because the engine does not run inside the Dynamo runtime, Prometheus relabeling supplies the Dynamo deployment dimensions on `main` scrapes, and Dynamo RPC labels are absent:
+
+| Label | On `main` (`engine-http`) | Origin |
+|-------|---------------------------|--------|
+| `dynamo_namespace` | Present (`<base>-<worker-hash>`) | Relabeled from `nvidia.com/dynamo-namespace` and `nvidia.com/dynamo-worker-hash` pod labels |
+| `dynamo_component_type` | Present (`worker`, `prefill`, `decode`) | Relabeled from `nvidia.com/dynamo-component-type` pod label |
+| `model` | Present when engine emits `model` or `model_name` | Metric-relabeled from `model_name` when `model` is absent |
+| `model_name` | Present when engine emits it | Emitted by engine |
+| `container` | `main` | Scraper-injected |
+| `pod`, `namespace`, `instance`, `endpoint` | Present (`endpoint="engine-http"`) | Scraper-injected |
+| `dynamo_component`, `dynamo_endpoint`, `worker_id` | Absent | Engine is outside the Dynamo runtime; group by `pod` or `dynamo_component_type` instead |
+
+See [Scrape Engine Metrics in Sidecar Mode](../../kubernetes/operations/observability.mdx#scrape-engine-metrics-in-sidecar-mode) to configure this scrape.
 
 ## Label collisions
 

@@ -1758,8 +1758,8 @@ async fn distinct_model_tokenizer_and_alias_are_published() {
     peer.override_discovery(
         Some(Box::new(move |info| {
             info.tokenizer_path = tokenizer_path.clone();
-            info.tool_call_parser = Some("hermes".into());
-            info.reasoning_parser = Some("deepseek_r1".into());
+            info.tool_call_parser = Some("sglang-native-tools".into());
+            info.reasoning_parser = Some("sglang-native-reasoning".into());
         })),
         vec![Box::new(|info| {
             info.served_model_name = "public-alias".into()
@@ -1778,11 +1778,11 @@ async fn distinct_model_tokenizer_and_alias_are_published() {
     assert_eq!(card.effective_context_length(), 32_768);
     assert_eq!(
         card.runtime_config.tool_call_parser.as_deref(),
-        Some("hermes")
+        Some("sglang-native-tools")
     );
     assert_eq!(
         card.runtime_config.reasoning_parser.as_deref(),
-        Some("deepseek_r1")
+        Some("sglang-native-reasoning")
     );
     let TokenizerKind::HfTokenizerJson(file) = card.tokenizer.as_ref().unwrap() else {
         panic!("expected the discovered tokenizer.json");

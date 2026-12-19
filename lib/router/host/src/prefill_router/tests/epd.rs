@@ -138,6 +138,7 @@ pub(super) async fn local_prefill_binding(namespace: &str) -> Arc<PrefillBinding
         router: Arc::new(host),
         prefill_router_mode: RouterMode::RoundRobin,
         encoder_result_requires_prefill: false,
+        owns_request_classifier: false,
     })
 }
 
@@ -366,6 +367,7 @@ impl ConditionalFixture {
             router: self.host.clone(),
             prefill_router_mode: RouterMode::KV,
             encoder_result_requires_prefill: requires_prefill,
+            owns_request_classifier: false,
         })
     }
 }
@@ -383,12 +385,12 @@ async fn active_prefill_binding_reads_do_not_wait_for_target_publication() {
             for kind in ["text", "media", "handoff"] {
                 let mut request = inference_request();
                 if kind == "media" {
-                    request.multi_modal_data = Some(HashMap::from([(
+                    request.multi_modal_data = Some(Arc::new(HashMap::from([(
                         "image".into(),
                         vec![MultimodalData::RawUrl(
                             "https://example.com/image.png".into(),
                         )],
-                    )]));
+                    )])));
                 } else if kind == "handoff" {
                     request.encoder_result = Some(serde_json::json!({"opaque": "handoff"}));
                 }
@@ -463,6 +465,7 @@ async fn retired_prefill_enforces_handoff_consumption_policy() {
             router: prefill_host.clone(),
             prefill_router_mode: RouterMode::RoundRobin,
             encoder_result_requires_prefill: requires_prefill,
+            owns_request_classifier: false,
         });
         *router.target.lock() = Some(binding.target_id.clone());
         router.set_test_binding(Some(binding));
@@ -967,12 +970,12 @@ async fn raw_media_bypass_preserves_plain_pd_and_encode_fallback_policy() {
             .set_test_binding(Some(fixture.binding(required)));
         let dispatches = fixture.dispatch.phases.lock().len();
         let mut request = SingleIn::new(inference_request());
-        request.multi_modal_data = Some(HashMap::from([(
+        request.multi_modal_data = Some(Arc::new(HashMap::from([(
             "image".into(),
             vec![MultimodalData::RawUrl(
                 "https://example.com/image.png".into(),
             )],
-        )]));
+        )])));
         if encode_failed {
             request.insert(INLINE_ENCODER_FALLBACK, InlineEncoderFallback);
         }
@@ -1100,12 +1103,12 @@ async fn changed_prefill_binding_after_decode_tracking_aborts_before_dispatch() 
         if encoded {
             request.encoder_result = Some(serde_json::json!({"opaque": "handoff"}));
         } else {
-            request.multi_modal_data = Some(HashMap::from([(
+            request.multi_modal_data = Some(Arc::new(HashMap::from([(
                 "image".into(),
                 vec![MultimodalData::RawUrl(
                     "https://example.com/image.png".into(),
                 )],
-            )]));
+            )])));
         }
         request.ensure_tracker();
         let tracker = request.tracker.as_ref().unwrap().clone();

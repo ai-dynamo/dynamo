@@ -133,7 +133,7 @@ impl<'a> RequestInfo<'a> {
 /// Holds values, not the request: the kernel builds it once per selection from the
 /// request it owns, so a policy sees exactly the fields the accessors expose.
 pub struct WorkerSelectionRequest<'a> {
-    pub(crate) decode_progress: Option<&'a super::host::DecodeProgressSource<'a>>,
+    pub(crate) decode_progress: Option<&'a dyn super::host::DecodeProgressSource>,
     pub(crate) info: RequestInfo<'a>,
     pub(crate) request_blocks: u64,
     pub(crate) block_size: u32,
@@ -200,9 +200,10 @@ impl<'a> WorkerSelectionRequest<'a> {
 
     /// Whether this selection only previews a worker, as a peek does, without routing the
     /// request to it. A picker that keeps state between selections, such as a rotation
-    /// cursor, should read that state without advancing it. Always `false` when the router
-    /// routes with KV state; today only the hosted path, which runs the builtin router-mode
-    /// pickers, sets it.
+    /// cursor or a session binding, should read that state without advancing it. The hosted
+    /// path sets it for a peek, and the KV router sets it for probes such as conditional
+    /// disaggregation's prefill-load check. Selections used to route without booking can
+    /// still update picker state.
     #[inline]
     pub fn is_preview(&self) -> bool {
         self.preview
@@ -278,7 +279,7 @@ impl<'a> crate::host::WorkerSelectionRequestHostExt<'a> for WorkerSelectionReque
     #[inline]
     fn with_decode_progress(
         mut self,
-        progress: Option<&'a super::host::DecodeProgressSource<'a>>,
+        progress: Option<&'a dyn super::host::DecodeProgressSource>,
     ) -> Self {
         self.decode_progress = progress;
         self
