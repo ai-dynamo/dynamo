@@ -337,31 +337,51 @@ fn architectural_max_context_length_from_repo(local_path: &Path) -> anyhow::Resu
             .or_else(tokenizer_context_length)
             .filter(|context_length| *context_length > 0));
     };
+    Ok(config_context_length(&config_json, &config_path, false)?
+        .or_else(tokenizer_context_length)
+        .filter(|length| *length > 0))
+}
+
+pub(crate) fn config_context_length(
+    config_json: &str,
+    config_path: &Path,
+    validate_model_info: bool,
+) -> anyhow::Result<Option<u32>> {
     // Parse with the JSON5 parser (a lenient superset of JSON) into a minimal
     // projection, mirroring `HFConfig::from_json_file`. This tolerates non-finite
     // literals (`Infinity`, `NaN`) that HF configs may emit in fields we don't
     // read, which strict `serde_json` would reject.
-    let config: ArchMaxContextConfig = json_five::from_str(&config_json)
+    let config: ArchMaxContextConfig = json_five::from_str(config_json)
         .with_context(|| format!("Failed to parse JSON from file: {}", config_path.display()))?;
 
-    let context_length = match config.max_position_embeddings {
-        Some(value) => Some(
-            serde_json::from_value(value)
-                .context("Failed to deserialize max_position_embeddings")?,
-        ),
-        None => match config
+    if validate_model_info {
+        // Publication accepts partial configs, but declared fields must match the reader.
+        #[derive(Deserialize)]
+        struct Fields {
+            #[serde(default, rename = "architectures")]
+            _architectures: Vec<String>,
+            #[serde(default, rename = "model_type")]
+            _model_type: String,
+            text_config: Option<HFTextConfig>,
+        }
+        if json_five::from_str::<Fields>(config_json)?
             .text_config
-            .and_then(|text_config| text_config.max_position_embeddings)
+            .is_none()
         {
-            Some(value) => Some(
-                serde_json::from_value(value)
-                    .context("Failed to deserialize text_config.max_position_embeddings")?,
-            ),
-            None => tokenizer_context_length(),
-        },
-    };
-
-    Ok(context_length.filter(|context_length| *context_length > 0))
+            json_five::from_str::<HFTextConfig>(config_json)?;
+        }
+    }
+    if let Some(value) = config.max_position_embeddings {
+        return serde_json::from_value(value)
+            .map(Some)
+            .context("Failed to deserialize max_position_embeddings");
+    }
+    config
+        .text_config
+        .and_then(|text| text.max_position_embeddings)
+        .map(serde_json::from_value)
+        .transpose()
+        .context("Failed to deserialize text_config.max_position_embeddings")
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -484,8 +504,12 @@ impl TekkenMetadata {
     }
 
     pub fn from_file(path: &Path) -> Result<Self> {
-        let contents = std::fs::read(path)
-            .with_context(|| format!("Failed to read tekken file {}", path.display()))?;
+        let read_error = || format!("Failed to read tekken file {}", path.display());
+        let (mut file, _) = crate::hub::readable_file(path)
+            .and_then(|file| file.ok_or_else(|| std::io::ErrorKind::NotFound.into()))
+            .with_context(read_error)?;
+        let mut contents = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut contents).with_context(read_error)?;
         serde_json::from_slice(&contents)
             .with_context(|| format!("Failed to parse tekken file {}", path.display()))
     }
@@ -493,6 +517,12 @@ impl TekkenMetadata {
     /// The tokenizer version number, such as `15` for `v15`.
     pub fn version(&self) -> Option<u32> {
         self.config.version.strip_prefix('v')?.parse().ok()
+    }
+
+    pub(crate) fn supports_rust_renderer(&self) -> bool {
+        self.version()
+            .and_then(dynamo_renderer::mistral::MistralTokenizerVersion::from_number)
+            .is_some()
     }
 
     /// The `[MODEL_SETTINGS]` builder of v15 tokenizers.
@@ -656,20 +686,11 @@ fn mdc_blobs_dir() -> anyhow::Result<PathBuf> {
 }
 
 /// Per-MDC cache directory: `<root>/by-slug/<slug>/<mdcsum>/`.
-/// Pure path computation; use [`mdc_local_dir`] when you need the
-/// directory created.
 fn mdc_local_path(slug: &Slug, mdcsum: &str) -> PathBuf {
     mdc_cache_root()
         .join("by-slug")
         .join(slug.to_string())
         .join(mdcsum)
-}
-
-fn mdc_local_dir(slug: &Slug, mdcsum: &str) -> anyhow::Result<PathBuf> {
-    let dir = mdc_local_path(slug, mdcsum);
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("creating MDC local dir {}", dir.display()))?;
-    Ok(dir)
 }
 
 /// Per-call tmp path next to `dest`. pid + uuid suffix keeps tmps
@@ -801,6 +822,7 @@ fn harvest_siblings(
     snapshot_dir: &Path,
     local_dir: &Path,
     typed_filenames: &std::collections::HashSet<String>,
+    allow_generation_config: bool,
 ) -> anyhow::Result<()> {
     let entries = match std::fs::read_dir(snapshot_dir) {
         Ok(e) => e,
@@ -823,7 +845,9 @@ fn harvest_siblings(
             Some(n) if !n.is_empty() => n.to_owned(),
             _ => continue,
         };
-        if typed_filenames.contains(&name) {
+        if typed_filenames.contains(&name)
+            || (!allow_generation_config && name == "generation_config.json")
+        {
             continue;
         }
         let dst = local_dir.join(&name);
@@ -862,7 +886,20 @@ async fn resolve_uri(
     let parsed = url::Url::parse(uri).with_context(|| format!("parsing artifact uri: {uri}"))?;
 
     if dest.exists() {
-        if CheckedFile::from_disk(dest).is_ok_and(|cf| cf.checksum() == expected.checksum()) {
+        if let Ok(actual) = CheckedFile::from_disk(dest)
+            && actual.checksum() == expected.checksum()
+        {
+            if parsed.scheme() == "hf"
+                && let Some(declared) = expected.size()
+            {
+                let size = actual
+                    .size()
+                    .context("Cached HF blob has no recorded size")?;
+                anyhow::ensure!(
+                    size == declared,
+                    "size mismatch for {uri}: expected {declared} bytes, cached blob has {size} bytes"
+                );
+            }
             return Ok(());
         }
         tracing::warn!(dest = %dest.display(), "MDC cache blob failed re-verification; refetching");
@@ -880,9 +917,9 @@ async fn resolve_uri(
             }
             "hf" => {
                 let (repo, filename) = parse_hf_uri(uri)?;
-                let snapshot = hf_snapshots
-                    .get(&repo)
-                    .with_context(|| format!("hf snapshot not pre-resolved for {repo}"))?;
+                let snapshot = hf_snapshots.get(&repo).with_context(|| {
+                    format!("no matching HF snapshot or verified MDC blob for {uri}")
+                })?;
                 copy_to_tmp(&snapshot.join(&filename), &tmp, cap).await?;
             }
             scheme => anyhow::bail!("unsupported artifact uri scheme: {scheme} (uri: {uri})"),
@@ -896,6 +933,17 @@ async fn resolve_uri(
                 "checksum mismatch for {uri}: expected {}, got {}",
                 expected.checksum(),
                 actual.checksum()
+            );
+        }
+        if parsed.scheme() == "hf"
+            && let Some(declared) = expected.size()
+        {
+            let size = actual
+                .size()
+                .context("Staged HF blob has no recorded size")?;
+            anyhow::ensure!(
+                size == declared,
+                "size mismatch for {uri}: expected {declared} bytes, staged blob has {size} bytes"
             );
         }
         Ok(())
@@ -1352,7 +1400,19 @@ impl ModelDeploymentCard {
     /// `from_pretrained(local_dir)` consumers. Pure path — does not
     /// create the directory; the resolve pipeline owns that.
     pub fn local_dir(&self) -> PathBuf {
-        mdc_local_path(&self.slug, self.mdcsum())
+        let dir = mdc_local_path(&self.slug, self.mdcsum());
+        let verified = dir.with_extension("verified");
+        if let Some((file, _)) = self.iter_metadata_files().first()
+            && let Some(parent) = file.path().and_then(Path::parent)
+            && (parent == verified
+                || (parent.parent() == Some(&verified)
+                    && parent.file_name().is_some_and(|name| {
+                        blake3::Hash::from_hex(name.as_encoded_bytes()).is_ok()
+                    })))
+        {
+            return parent.to_owned();
+        }
+        dir
     }
 
     pub fn supports_decisions(&self) -> bool {
@@ -1654,16 +1714,6 @@ impl ModelDeploymentCard {
         struct Version {
             version: String,
         }
-        fn sentencepiece_version(path: &Path) -> Option<u32> {
-            let name = path.file_name()?.to_str()?;
-            let version = name
-                .strip_prefix("tokenizer.model.v")
-                .or_else(|| name.strip_prefix("tokenizer.mm.model.v"))?
-                .parse::<u32>()
-                .ok()?;
-            (version < 11).then_some(version)
-        }
-
         let directories = [self.local_dir(), PathBuf::from(self.source_path())];
         let tekken = self
             .tokenizer
@@ -1708,7 +1758,7 @@ impl ModelDeploymentCard {
             .extra_files
             .iter()
             .filter_map(CheckedFile::path)
-            .find_map(sentencepiece_version)
+            .find_map(crate::hub::mistral_sentencepiece_version)
         {
             return Some(version);
         }
@@ -1718,7 +1768,7 @@ impl ModelDeploymentCard {
             };
             if let Some(version) = entries
                 .flatten()
-                .find_map(|entry| sentencepiece_version(&entry.path()))
+                .find_map(|entry| crate::hub::mistral_sentencepiece_version(&entry.path()))
             {
                 return Some(version);
             }
@@ -2128,9 +2178,7 @@ impl ModelDeploymentCard {
         local_model_path: Option<&Path>,
     ) -> anyhow::Result<()> {
         let source = self.source_path().to_string();
-        let mdcsum = self.mdcsum().to_string();
         let blobs = mdc_blobs_dir()?;
-        let local_dir = mdc_local_dir(&self.slug, &mdcsum)?;
 
         let mut entries = Vec::new();
         let mut ngc_snapshot = None;
@@ -2154,21 +2202,15 @@ impl ModelDeploymentCard {
             entries.push((uri, cf.clone()));
         }
 
-        // Pre-resolve hf:// repos once per unique repo; otherwise the
-        // resolve loop would call hub::from_hf N times for one model.
-        let mut hf_snapshots: std::collections::HashMap<String, PathBuf> =
-            std::collections::HashMap::new();
-        for (uri, _) in &entries {
-            if uri.starts_with("hf://") {
-                let (repo, _) = parse_hf_uri(uri)?;
-                if let std::collections::hash_map::Entry::Vacant(e) = hf_snapshots.entry(repo) {
-                    let repo_name = e.key().clone();
-                    let snap = crate::hub::from_hf(&repo_name, /* ignore_weights = */ true)
-                        .await
-                        .with_context(|| format!("hub::from_hf({repo_name})"))?;
-                    e.insert(snap);
-                }
-            }
+        let mut checksums = std::collections::HashMap::new();
+        for (uri, expected) in &entries {
+            let filename = uri_basename(uri)?;
+            anyhow::ensure!(
+                checksums
+                    .insert(filename.clone(), expected.checksum())
+                    .is_none_or(|checksum| checksum == expected.checksum()),
+                "Conflicting HF metadata checksums for {filename}"
+            );
         }
 
         let client = reqwest::Client::builder()
@@ -2176,6 +2218,187 @@ impl ModelDeploymentCard {
             .timeout(std::time::Duration::from_secs(300))
             .build()
             .context("building http client for metadata fetch")?;
+
+        // Older workers may leave a duplicate of the hosted tokenizer on disk.
+        let hosted_tokenizer = match &self.tokenizer {
+            Some(TokenizerKind::TekkenJsonWithHfFallback { hf, .. }) => hf
+                .url()
+                .filter(|url| matches!(url.scheme(), "file" | "http" | "https"))
+                .filter(|url| entries.iter().any(|(uri, _)| uri == url.as_str()))
+                .map(|url| (url, hf)),
+            _ => None,
+        };
+        let duplicate_uri = hosted_tokenizer
+            .and_then(|(_, hf)| hf.basename())
+            .map(|name| format!("hf://{source}/{name}"));
+        let is_hosted_duplicate = |uri: &str, file: &CheckedFile| {
+            duplicate_uri.as_deref() == Some(uri)
+                && file.path().is_some()
+                && hosted_tokenizer.is_some_and(|(_, hf)| file.checksum() == hf.checksum())
+        };
+        if let Some((url, hf)) = hosted_tokenizer
+            && entries
+                .iter()
+                .any(|(uri, file)| is_hosted_duplicate(uri, file))
+        {
+            let blob = blobs.join(hf.checksum().hash());
+            resolve_uri(&client, url.as_str(), hf, &blob, &Default::default()).await?;
+        }
+
+        // Each card's HF files and their untyped siblings must come from one revision.
+        let mut hf_repos = std::collections::HashMap::<_, Vec<_>>::new();
+        for (uri, expected) in &entries {
+            if uri.starts_with("hf://") {
+                let (repo, filename) = parse_hf_uri(uri)?;
+                hf_repos.entry(repo).or_default().push((
+                    filename,
+                    expected.clone(),
+                    is_hosted_duplicate(uri, expected),
+                ));
+            }
+        }
+        let mut hf_snapshots = std::collections::HashMap::new();
+        let mut snapshot_dirs = std::collections::BTreeMap::new();
+        let mut unavailable = Vec::new();
+        let mut partial = false;
+        for (repo, mut files) in hf_repos {
+            let mut seen = std::collections::HashSet::new();
+            // A matching snapshot can still supply siblings when the only HF items are duplicates.
+            let check_hosted_duplicates = files.iter().all(|(_, _, duplicate)| *duplicate);
+            let make_filter = |files: Vec<(String, CheckedFile, bool)>,
+                               cached: Option<PathBuf>|
+             -> Arc<crate::hub::SnapshotFilter> {
+                Arc::new(move |snapshot: &Path, live| {
+                    files.iter().all(|(name, expected, _)| {
+                        let valid = |path: &Path| {
+                            path.metadata().is_ok_and(|m| {
+                                m.is_file()
+                                    && m.len() <= ABSOLUTE_MAX_METADATA_BYTES
+                                    && expected.size().is_none_or(|size| size == m.len())
+                            }) && expected.checksum_matches(path)
+                        };
+                        crate::hub::staged_file(snapshot, Path::new(name), live)
+                            .is_ok_and(|path| valid(&path))
+                            || cached
+                                .as_ref()
+                                .is_some_and(|dir| valid(&dir.join(expected.checksum().hash())))
+                    })
+                })
+            };
+            let preferred = (!check_hosted_duplicates
+                && files.iter().any(|(_, _, duplicate)| *duplicate))
+            .then(|| make_filter(files.clone(), None));
+            files.retain(|(name, file, duplicate)| {
+                (check_hosted_duplicates || !duplicate)
+                    && seen.insert((name.clone(), file.checksum().to_string(), file.size()))
+            });
+            let digests: Vec<_> = files
+                .iter()
+                .map(|(_, f, _)| f.checksum().hash().to_owned())
+                .collect();
+            // A hosted tokenizer alone cannot identify a revision's generation settings.
+            if check_hosted_duplicates
+                && let Some(ModelInfoType::HfConfigJson(config)) = &self.model_info
+                && config
+                    .url()
+                    .is_some_and(|url| matches!(url.scheme(), "file" | "http" | "https"))
+            {
+                files.push(("config.json".into(), config.clone(), false));
+            }
+            let fallback = (files.len() > 1
+                && digests.iter().any(|hash| blobs.join(hash).is_file()))
+            .then(|| make_filter(files.clone(), Some(blobs.clone())));
+            let supplies_config = files.iter().any(|(name, _, _)| name == "config.json");
+            let exact = make_filter(files, None);
+            let check_siblings = fallback.is_some();
+            match crate::hub::from_hf_filtered(
+                &repo,
+                true,
+                Some(exact.clone()),
+                preferred,
+                fallback,
+            )
+            .await
+            {
+                Ok(snapshot) => {
+                    if !check_siblings || exact(&snapshot, None) {
+                        snapshot_dirs.insert(snapshot.clone(), supplies_config);
+                    } else {
+                        partial = true;
+                    }
+                    hf_snapshots.insert(repo, snapshot);
+                }
+                Err(error) => unavailable.push((repo, digests, error)),
+            }
+        }
+
+        // Recover shared bytes before linking, even if the first entry has no snapshot.
+        // Only matching HF revisions contribute siblings.
+        for (repo, digests, error) in unavailable {
+            for digest in digests {
+                let blob = blobs.join(&digest);
+                let copies = entries
+                    .iter()
+                    .filter(|(_, file)| file.checksum().hash() == digest);
+                let donors = copies
+                    .clone()
+                    .filter(|(uri, _)| {
+                        parse_hf_uri(uri).is_ok_and(|(repo, _)| hf_snapshots.contains_key(&repo))
+                    })
+                    .chain(copies.clone().filter(|(uri, _)| uri.starts_with("file://")))
+                    .chain(copies.clone().filter(|(uri, _)| {
+                        uri.starts_with("http://") || uri.starts_with("https://")
+                    }));
+                let mut recovery = None;
+                for (uri, file) in donors {
+                    let result = resolve_uri(&client, uri, file, &blob, &hf_snapshots).await;
+                    if result.is_ok() {
+                        recovery = Some(result);
+                        break;
+                    }
+                    recovery.get_or_insert(result);
+                }
+                if let Some(result) = recovery {
+                    result?;
+                    let size = blob.metadata()?.len();
+                    for (uri, file) in copies {
+                        if let Some(declared) = file.size() {
+                            anyhow::ensure!(
+                                size == declared,
+                                "size mismatch for {uri}: expected {declared} bytes, cached blob has {size} bytes"
+                            );
+                        }
+                    }
+                } else if !blob.is_file() {
+                    return Err(error).with_context(|| format!("resolving HF metadata for {repo}"));
+                }
+            }
+        }
+
+        for dir in entries.iter().filter_map(|(uri, _)| file_uri_parent(uri)) {
+            snapshot_dirs.entry(dir).or_insert(true);
+        }
+        // Reuse the resolved directory on retry. Partial matches must not share
+        // unadvertised siblings with an exact resolve or a different set of sources.
+        let local_dir = if partial {
+            let mut dir = mdc_local_path(&self.slug, self.mdcsum());
+            snapshot_dirs.remove(&dir);
+            dir.set_extension("verified");
+            if !snapshot_dirs.is_empty() {
+                let mut sources = blake3::Hasher::new();
+                for (source, &supplies_config) in &snapshot_dirs {
+                    sources
+                        .update(source.as_os_str().as_encoded_bytes())
+                        .update(&[0, u8::from(supplies_config)]);
+                }
+                dir.push(sources.finalize().to_string());
+            }
+            dir
+        } else {
+            self.local_dir()
+        };
+        std::fs::create_dir_all(&local_dir)
+            .with_context(|| format!("creating MDC local dir {}", local_dir.display()))?;
         for (uri, expected) in &entries {
             let filename = uri_basename(uri)?;
             // Hash is validated at MDC deserialize; safe as a path component.
@@ -2199,15 +2422,16 @@ impl ModelDeploymentCard {
             .iter()
             .filter_map(|(uri, _)| uri_basename(uri).ok())
             .collect();
-        let mut snapshot_dirs: std::collections::HashSet<PathBuf> =
-            hf_snapshots.values().cloned().collect();
-        for (uri, _) in &entries {
-            if let Some(parent) = file_uri_parent(uri) {
-                snapshot_dirs.insert(parent);
+        // On a partial hit, an auxiliary HF repo must not override the model's EOS.
+        for (snap, supplies_config) in snapshot_dirs {
+            if snap != local_dir {
+                harvest_siblings(
+                    &snap,
+                    &local_dir,
+                    &typed_filenames,
+                    !partial || supplies_config,
+                )?;
             }
-        }
-        for snap in &snapshot_dirs {
-            harvest_siblings(snap, &local_dir, &typed_filenames)?;
         }
 
         // Pass 3: rewrite cf.path to the cache symlink so downstream
@@ -2270,6 +2494,17 @@ impl ModelDeploymentCard {
             PromptFormatterArtifact::HfTokenizerConfigJson
         );
 
+        if let Some(TokenizerKind::TekkenJson(tekken)) = &self.tokenizer
+            && let Some(parent) = tekken.path().and_then(Path::parent)
+        {
+            let retained = parent.join("tokenizer.json");
+            for file in &mut self.extra_files {
+                if file.size() == Some(0) && file.path() == Some(retained.as_path()) {
+                    file.move_to_url(url::Url::parse(base_url)?.join("tokenizer.json")?);
+                }
+            }
+        }
+
         // tokenizer.json, tiktoken.model or tekken.json
         change!(self.tokenizer, TokenizerKind::HfTokenizerJson);
         change!(self.tokenizer, TokenizerKind::TikTokenModel);
@@ -2284,6 +2519,14 @@ impl ModelDeploymentCard {
                     .and_then(|name| name.to_str())
                 {
                     let url = url::Url::parse(base_url)?.join(filename)?;
+                    for extra in &mut self.extra_files {
+                        if extra.path() == file.path()
+                            && extra.checksum() == file.checksum()
+                            && extra.size().is_none_or(|size| Some(size) == file.size())
+                        {
+                            extra.move_to_url(url.clone());
+                        }
+                    }
                     file.move_to_url(url);
                 }
             }
@@ -2363,18 +2606,95 @@ impl ModelDeploymentCard {
             "Custom chat templates require a Hugging Face config.json and tokenizer; \
              this Mistral checkpoint uses the native Tekken formatter"
         );
-        let hf_tokenizer = if native_only {
-            None
-        } else {
-            TokenizerKind::from_disk(local_path)?
-        };
         let native_tokenizer =
             if local_path.join("params.json").exists() && custom_template_path.is_none() {
                 TokenizerKind::tekken_from_disk(local_path)?
             } else {
                 None
             };
+        let mut extra_files = Vec::new();
+        let hf_path = local_path.join("tokenizer.json");
+        let empty_tiktoken = || {
+            matches!(hf_path.try_exists(), Ok(false))
+                && crate::hub::readable_file_len(&local_path.join("tiktoken.model"))
+                    .is_ok_and(|size| size == Some(0))
+        };
+        let capture_hf = || CheckedFile::from_disk(&hf_path).map(TokenizerKind::HfTokenizerJson);
+        let hf_tokenizer = if native_only {
+            None
+        } else if native_tokenizer.is_some() && hf_path.is_file() {
+            Some(capture_hf()?)
+        } else if native_tokenizer.is_some() && empty_tiktoken() {
+            // The fixed-name placeholder takes precedence over optional named files.
+            None
+        } else {
+            match TokenizerKind::from_disk(local_path) {
+                Err(error) if native_tokenizer.is_some() => {
+                    match crate::hub::empty_hf_tokenizer_name(&error) {
+                        Some(name) if name == "tokenizer.json" => Some(capture_hf()?),
+                        Some(_) => None,
+                        #[cfg(unix)]
+                        None if error.is::<crate::hub::FixedTokenizerLoop>() => None,
+                        None => return Err(error),
+                    }
+                }
+                #[cfg(unix)]
+                Err(error)
+                    if error.is::<crate::hub::FixedTokenizerLoop>()
+                        && (crate::hub::native_vocabulary_present(local_path)
+                            || crate::hub::native_sentencepiece_present(local_path, None)?) =>
+                {
+                    None
+                }
+                // Keep a delegated placeholder when only a lower-priority file is unreadable.
+                Err(error)
+                    if crate::hub::permission_denied(&error)
+                        && std::fs::read_dir(local_path).is_ok()
+                        && (crate::hub::native_vocabulary_present(local_path)
+                            || crate::hub::native_sentencepiece_present(local_path, None)
+                                .unwrap_or(false)
+                            || (custom_template_path.is_none()
+                                && crate::hub::native_tekken_present(local_path, None)
+                                    .unwrap_or(false))) =>
+                {
+                    if crate::hub::readable_file_len(&hf_path).is_ok_and(|len| len == Some(0)) {
+                        Some(capture_hf()?)
+                    } else if empty_tiktoken() {
+                        Some(TokenizerKind::TikTokenModel(CheckedFile::from_disk(
+                            local_path.join("tiktoken.model"),
+                        )?))
+                    } else {
+                        return Err(error);
+                    }
+                }
+                Err(error)
+                    if crate::hub::empty_hf_tokenizer_name(&error).is_some()
+                        && (crate::hub::native_vocabulary_present(local_path)
+                            || crate::hub::native_sentencepiece_present(local_path, None)?
+                            || (custom_template_path.is_none()
+                                && crate::hub::native_tekken_present(local_path, None)?)) =>
+                {
+                    // A placeholder retained on the wire still needs a UTF-8 basename.
+                    let Some(name) = crate::hub::empty_hf_tokenizer_name(&error)
+                        .and_then(std::ffi::OsStr::to_str)
+                    else {
+                        return Err(error);
+                    };
+                    let file = CheckedFile::from_disk(local_path.join(name))?;
+                    Some(match name {
+                        "tokenizer.json" => TokenizerKind::HfTokenizerJson(file),
+                        _ => TokenizerKind::TikTokenModel(file),
+                    })
+                }
+                result => result?,
+            }
+        };
         let tokenizer = match (native_tokenizer, hf_tokenizer) {
+            // Decide from the captured bytes, keeping the legacy checksum for a placeholder.
+            (Some(native), Some(TokenizerKind::HfTokenizerJson(hf))) if hf.size() == Some(0) => {
+                extra_files.push(hf);
+                Some(native)
+            }
             (Some(TokenizerKind::TekkenJson(tekken)), Some(TokenizerKind::HfTokenizerJson(hf))) => {
                 Some(TokenizerKind::TekkenJsonWithHfFallback { tekken, hf })
             }
@@ -2414,10 +2734,9 @@ impl ModelDeploymentCard {
         let display_name = local_path.display().to_string();
         // The tokenizer slot's checksum covers only `tekken.json`; listing the HF
         // fallback here puts it into the card checksum too.
-        let extra_files = match &tokenizer {
-            Some(TokenizerKind::TekkenJsonWithHfFallback { hf, .. }) => vec![hf.clone()],
-            _ => Vec::new(),
-        };
+        if let Some(TokenizerKind::TekkenJsonWithHfFallback { hf, .. }) = &tokenizer {
+            extra_files.push(hf.clone());
+        }
 
         Ok(Self {
             slug: Slug::from_string(&display_name),
@@ -2887,11 +3206,8 @@ impl TokenizerKind {
                 return Ok(None);
             }
         };
-        let version = metadata.version();
-        if version
-            .and_then(dynamo_renderer::mistral::MistralTokenizerVersion::from_number)
-            .is_none()
-        {
+        if !metadata.supports_rust_renderer() {
+            let version = metadata.version();
             tracing::info!(
                 path = %path.display(),
                 ?version,
@@ -2909,48 +3225,16 @@ impl TokenizerKind {
     /// ship only `vocab.json` + `merges.txt`), and `Err` for ambiguous
     /// layouts or filesystem failures that should be treated as hard errors.
     pub fn from_disk(directory: &Path) -> Result<Option<Self>> {
-        // Helper: probe a single well-known file.  Returns Ok(None) when the
-        // file simply does not exist, Ok(Some(..)) on success, and Err for
-        // anything else (unreadable file, checksum failure, etc.).
-        fn probe(path: std::path::PathBuf) -> Result<Option<CheckedFile>> {
-            if !path.exists() {
-                return Ok(None);
-            }
-            Ok(Some(CheckedFile::from_disk(path)?))
-        }
-
-        // 1. Try tokenizer.json (HuggingFace)
-        if let Some(f) = probe(directory.join("tokenizer.json"))? {
-            return Ok(Some(Self::HfTokenizerJson(f)));
-        }
-
-        // 2. Try tiktoken.model
-        if let Some(f) = probe(directory.join("tiktoken.model"))? {
-            return Ok(Some(Self::TikTokenModel(f)));
-        }
-
-        // 3. Search for any *.tiktoken file
-        let tiktoken_files: Vec<_> = std::fs::read_dir(directory)
-            .with_context(|| format!("Failed to read directory {}", directory.display()))?
-            .collect::<std::io::Result<Vec<_>>>()
-            .with_context(|| format!("Failed to iterate directory {}", directory.display()))?
-            .into_iter()
-            .filter(|entry| entry.path().extension().is_some_and(|e| e == "tiktoken"))
-            .collect();
-
-        if tiktoken_files.len() == 1 {
-            let f = CheckedFile::from_disk(tiktoken_files[0].path())?;
-            return Ok(Some(Self::TikTokenModel(f)));
-        } else if tiktoken_files.len() > 1 {
-            let names: Vec<_> = tiktoken_files
-                .iter()
-                .map(|e| e.path().display().to_string())
-                .collect();
-            anyhow::bail!(
-                "Multiple .tiktoken files found in {}: {:?}. Cannot determine which to use.",
-                directory.display(),
-                names
-            );
+        if let Some(path) = crate::hub::hf_tokenizer_file(directory, true)? {
+            let is_hf = path
+                .file_name()
+                .is_some_and(|name| name == "tokenizer.json");
+            let file = CheckedFile::from_disk(path)?;
+            return Ok(Some(if is_hf {
+                Self::HfTokenizerJson(file)
+            } else {
+                Self::TikTokenModel(file)
+            }));
         }
 
         tracing::warn!(
@@ -2995,6 +3279,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     #[test]
+    #[serial_test::serial]
     fn mistral_tokenizer_version_reads_sparse_legacy_metadata_from_source() {
         for version in [3, 7, 11] {
             let dir = tempfile::tempdir().unwrap();
@@ -3012,6 +3297,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn mistral_tokenizer_version_prefers_advertised_metadata_without_bad_file_fallback() {
         let source = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -3035,6 +3321,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn mistral_tokenizer_version_recognizes_legacy_sentencepiece_filenames() {
         for (filename, expected) in [
             ("tokenizer.model.v3", Some(3)),
@@ -3078,6 +3365,65 @@ mod tests {
     enum ReleasedTokenizerKind {
         HfTokenizerJson(CheckedFile),
         TikTokenModel(CheckedFile),
+    }
+
+    #[test]
+    fn native_tokenizers_keep_empty_artifact_identity() -> anyhow::Result<()> {
+        for (name, native) in [
+            ("spm.model", b"native tokenizer".as_slice()),
+            ("tokenizer.model.v3", b"native tokenizer".as_slice()),
+            ("vocab.json", br#"{"x":0}"#.as_slice()),
+            ("vocab.txt", b"[UNK]\nx\n".as_slice()),
+        ] {
+            for empty_name in ["tokenizer.json", "tiktoken.model", "custom.tiktoken"] {
+                let dir = tempfile::tempdir()?;
+                std::fs::write(dir.path().join("config.json"), b"{}")?;
+                let hf = dir.path().join(empty_name);
+                std::fs::write(&hf, [])?;
+                #[cfg(unix)]
+                std::os::unix::fs::symlink("tokenizer.model", dir.path().join("tokenizer.model"))?;
+                let empty = CheckedFile::from_disk(&hf)?;
+                assert!(ModelDeploymentCard::load_from_disk(dir.path(), None).is_err());
+                std::fs::write(dir.path().join(name), native)?;
+                if name == "vocab.json" {
+                    std::fs::write(dir.path().join("merges.txt"), b"#version: 0.2\n")?;
+                }
+                let card = ModelDeploymentCard::load_from_disk(dir.path(), None)?;
+                let wire = serde_json::to_value(&card)?;
+                let mut legacy =
+                    ModelDeploymentCard::with_name_only(&dir.path().display().to_string());
+                legacy.model_info = Some(super::ModelInfoType::from_disk(dir.path())?);
+                legacy.tokenizer = Some(if empty_name == "tokenizer.json" {
+                    super::TokenizerKind::HfTokenizerJson(empty)
+                } else {
+                    super::TokenizerKind::TikTokenModel(empty)
+                });
+                assert_eq!(wire["tokenizer"], serde_json::to_value(&legacy.tokenizer)?);
+                let released: ReleasedTokenizerSlot = serde_json::from_value(wire.clone())?;
+                assert!(matches!(
+                    released.tokenizer,
+                    Some(
+                        ReleasedTokenizerKind::HfTokenizerJson(_)
+                            | ReleasedTokenizerKind::TikTokenModel(_)
+                    )
+                ));
+                let read: ModelDeploymentCard = serde_json::from_value(wire)?;
+                assert_eq!(read.mdcsum(), legacy.mdcsum());
+                #[cfg(unix)]
+                if empty_name != "custom.tiktoken" {
+                    std::fs::remove_file(&hf)?;
+                    std::os::unix::fs::symlink(empty_name, &hf)?;
+                    assert!(
+                        ModelDeploymentCard::load_from_disk(dir.path(), None)?
+                            .tokenizer
+                            .is_none()
+                    );
+                }
+                std::fs::remove_file(dir.path().join(name))?;
+                assert!(ModelDeploymentCard::load_from_disk(dir.path(), None).is_err());
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -3482,6 +3828,61 @@ mod tests {
         assert_eq!(after, body, "blob should have been replaced");
     }
 
+    #[tokio::test]
+    async fn resolve_uri_checks_declared_hf_blob_size_without_removing_blob() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("blob");
+        std::fs::write(&dest, b"cached bytes")?;
+        let actual = super::CheckedFile::from_disk(&dest)?;
+        let uri = "hf://org/model/generation_config.json";
+        let client = reqwest::Client::new();
+        for declared in [None, actual.size(), Some(5)] {
+            let mut wire = serde_json::to_value(&actual)?;
+            if let Some(size) = declared {
+                wire["size"] = size.into();
+            } else {
+                wire.as_object_mut().unwrap().remove("size");
+            }
+            let expected = serde_json::from_value(wire)?;
+            let result =
+                super::resolve_uri(&client, uri, &expected, &dest, &Default::default()).await;
+            if declared == Some(5) {
+                assert!(result.unwrap_err().to_string().contains("size mismatch"));
+            } else {
+                result?;
+            }
+            assert_eq!(std::fs::read(&dest)?, b"cached bytes");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_uri_checks_staged_hf_blob_size_before_publishing() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("generation_config.json");
+        std::fs::write(&source, b"{}")?;
+        let actual = super::CheckedFile::from_disk(&source)?;
+        let mut wire = serde_json::to_value(&actual)?;
+        wire["size"] = 3.into();
+        let expected = serde_json::from_value(wire)?;
+        let snapshots =
+            std::collections::HashMap::from([("org/model".to_owned(), dir.path().to_owned())]);
+        let dest = dir.path().join("blob");
+        let error = super::resolve_uri(
+            &reqwest::Client::new(),
+            "hf://org/model/generation_config.json",
+            &expected,
+            &dest,
+            &snapshots,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("size mismatch"));
+        assert!(!dest.exists());
+        Ok(())
+    }
+
     /// `parse_hf_uri` round-trip — `hf://repo/filename` parses into
     /// `(repo, filename)` and rejects malformed inputs.
     #[test]
@@ -3559,6 +3960,140 @@ mod tests {
             }
             Ok::<_, anyhow::Error>(())
         })
+        .await
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn metadata_resolution_rejects_conflicting_destinations_and_checks_each_size()
+    -> anyhow::Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let snapshot = hf_cache_fixture(workspace.path())?;
+        let home = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let home_path = home.path().to_str().expect("Unicode temporary home");
+        let cache_path = cache.path().to_str().expect("Unicode temporary cache");
+        temp_env::async_with_vars(
+            [
+                ("HOME", Some(home_path)),
+                ("HF_HUB_CACHE", Some(cache_path)),
+                ("HF_HUB_OFFLINE", Some("1")),
+                ("MODEL_EXPRESS_URL", Some("http://[")),
+            ],
+            async {
+                let original = ModelDeploymentCard::load_from_disk(&snapshot, None)?;
+                original.clone().download_config(None).await?;
+                let other = workspace.path().join("different-config.json");
+                std::fs::write(&other, b"conflicting metadata")?;
+                let conflict = CheckedFile::from_disk(&other)?;
+                std::fs::copy(
+                    &other,
+                    super::mdc_blobs_dir()?.join(conflict.checksum().hash()),
+                )?;
+
+                for case in ["conflict", "exact", "legacy", "wrong-size"] {
+                    let mut card = original.clone();
+                    let Some(super::ModelInfoType::HfConfigJson(config)) = card.model_info.as_mut()
+                    else {
+                        panic!("fixture requires an HF config");
+                    };
+                    config.move_to_url(url::Url::parse("hf://org/model/config.json")?);
+                    let mut extra = if case == "conflict" {
+                        conflict.clone()
+                    } else {
+                        config.clone()
+                    };
+                    extra.move_to_url(url::Url::parse("hf://org/model/config.json")?);
+                    if case == "legacy" || case == "wrong-size" {
+                        let mut value = serde_json::to_value(&extra)?;
+                        if case == "legacy" {
+                            value.as_object_mut().unwrap().remove("size");
+                        } else {
+                            value["size"] = serde_json::json!(extra.size().unwrap() + 1);
+                        }
+                        extra = serde_json::from_value(value)?;
+                    }
+                    card.extra_files.push(extra);
+                    let destination = super::mdc_local_path(&card.slug, card.mdcsum());
+                    let result = card.download_config(None).await;
+                    match case {
+                        "conflict" => {
+                            assert!(!destination.join("config.json").exists());
+                            assert!(
+                                format!("{:#}", result.unwrap_err())
+                                    .contains("Conflicting HF metadata checksums")
+                            );
+                        }
+                        "wrong-size" => {
+                            assert!(format!("{:#}", result.unwrap_err()).contains("size mismatch"));
+                        }
+                        _ => {
+                            result?;
+                            assert!(card.iter_metadata_files().iter().all(|(cf, _)| {
+                                cf.path().is_some_and(|path| cf.checksum_matches(path))
+                            }));
+                        }
+                    }
+                }
+
+                let mut retry = original.clone();
+                let Some(super::ModelInfoType::HfConfigJson(config)) = retry.model_info.as_mut()
+                else {
+                    panic!("fixture requires an HF config");
+                };
+                let mut stale = config.clone();
+                stale.move_to_disk(&other);
+                retry.extra_files.extend([stale, config.clone()]);
+                config.move_to_url(url::Url::parse("hf://org/model/config.json")?);
+                std::fs::remove_file(super::mdc_blobs_dir()?.join(config.checksum().hash()))?;
+                retry.download_config(None).await?;
+
+                let mut hosted = original.clone();
+                let Some(super::ModelInfoType::HfConfigJson(file)) = hosted.model_info.as_mut()
+                else {
+                    panic!("fixture requires an HF config");
+                };
+                let mut server = mockito::Server::new_async().await;
+                let served = server
+                    .mock("GET", "/config.json")
+                    .with_body(std::fs::read(snapshot.join("config.json"))?)
+                    .create_async()
+                    .await;
+                file.move_to_url(url::Url::parse(&format!("{}/config.json", server.url()))?);
+                let mut duplicate = file.clone();
+                duplicate.move_to_url(url::Url::parse("hf://org/model/config.json")?);
+                hosted.extra_files.push(duplicate);
+                std::fs::remove_file(super::mdc_blobs_dir()?.join(file.checksum().hash()))?;
+                hosted.download_config(None).await?;
+                served.assert_async().await;
+
+                for (repo, config) in [
+                    ("models--org--model", snapshot.join("config.json")),
+                    ("models--other--model", other.clone()),
+                ] {
+                    let root = cache.path().join(repo);
+                    let revision = root.join("snapshots/aaa");
+                    std::fs::create_dir_all(&revision)?;
+                    std::fs::copy(config, revision.join("config.json"))?;
+                    std::fs::create_dir(root.join("refs"))?;
+                    std::fs::write(root.join("refs/main"), b"aaa")?;
+                }
+                let mut card = original.clone();
+                let Some(super::ModelInfoType::HfConfigJson(config)) = card.model_info.as_mut()
+                else {
+                    panic!("fixture requires an HF config");
+                };
+                config.move_to_url(url::Url::parse("hf://org/model/config.json")?);
+                let mut extra = conflict.clone();
+                extra.move_to_url(url::Url::parse("hf://other/model/config.json")?);
+                card.extra_files.push(extra);
+                let destination = super::mdc_local_path(&card.slug, card.mdcsum());
+                let error = card.download_config(None).await.unwrap_err();
+                assert!(format!("{error:#}").contains("Conflicting HF metadata checksums"));
+                assert!(!destination.join("config.json").exists());
+                Ok::<_, anyhow::Error>(())
+            },
+        )
         .await
     }
 
@@ -3708,6 +4243,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn local_dir_computes_expected_path() {
         // Sentinel for cache-layout drift: the public `local_dir()` must
         // stay in lockstep with `mdc_local_path`. Resolve-pipeline
@@ -3796,7 +4332,7 @@ mod tests {
         std::fs::write(snap.path().join("tokenizer.model"), b"sp")?;
         // `.safetensors.index.json` is `.json`, not a weight — must be kept.
         std::fs::write(snap.path().join("model.safetensors.index.json"), b"idx")?;
-        super::harvest_siblings(snap.path(), slug.path(), &Default::default())?;
+        super::harvest_siblings(snap.path(), slug.path(), &Default::default(), true)?;
         assert!(slug.path().join("preprocessor_config.json").exists());
         assert!(slug.path().join("tokenizer.model").exists());
         assert!(slug.path().join("model.safetensors.index.json").exists());
@@ -3811,7 +4347,7 @@ mod tests {
         for weight in ["model.safetensors", "pytorch_model.bin", "model.gguf"] {
             std::fs::write(snap.path().join(weight), b"WEIGHTS")?;
         }
-        super::harvest_siblings(snap.path(), slug.path(), &Default::default())?;
+        super::harvest_siblings(snap.path(), slug.path(), &Default::default(), true)?;
         for weight in ["model.safetensors", "pytorch_model.bin", "model.gguf"] {
             assert!(!slug.path().join(weight).exists());
         }
@@ -3826,6 +4362,7 @@ mod tests {
             &slug.path().join("does-not-exist"),
             slug.path(),
             &Default::default(),
+            true,
         )?;
         Ok(())
     }
@@ -3851,7 +4388,7 @@ mod tests {
 
         let typed_filenames: std::collections::HashSet<String> =
             ["config.json".to_string()].into_iter().collect();
-        super::harvest_siblings(snap.path(), slug.path(), &typed_filenames)?;
+        super::harvest_siblings(snap.path(), slug.path(), &typed_filenames, true)?;
 
         // Content equality is portable: `symlink_force` degrades to a copy
         // on non-Unix, so we can't depend on `is_symlink()`.

@@ -93,6 +93,7 @@ fn test_unsupported_tekken_version_keeps_the_python_path() {
 }
 
 #[test]
+#[serial_test::serial]
 fn test_mistral_native_checkpoint_serves_on_the_rust_frontend() {
     let mdc = ModelDeploymentCard::load_from_disk(MISTRAL_TEKKEN_PATH, None).unwrap();
     assert!(matches!(mdc.tokenizer, Some(TokenizerKind::TekkenJson(_))));
@@ -137,6 +138,7 @@ fn test_mistral_native_checkpoint_serves_on_the_rust_frontend() {
 }
 
 #[test]
+#[serial_test::serial]
 fn native_selection_preserves_dual_format_metadata() {
     for version in ["v13", "v15"] {
         for with_hf_config in [false, true] {
@@ -192,6 +194,107 @@ fn native_selection_preserves_dual_format_metadata() {
 }
 
 #[test]
+#[serial_test::serial]
+fn empty_hf_tokenizer_preserves_native_tekken_paths() -> anyhow::Result<()> {
+    for version in ["v11", "v13", "v15"] {
+        let dir = mistral_model::model_dir(true, version, &["low", "high"]);
+        let hf_path = dir.path().join("tokenizer.json");
+        std::fs::write(&hf_path, [])?;
+
+        let card = ModelDeploymentCard::load_from_disk(dir.path(), None)?;
+        if version == "v11" {
+            assert!(matches!(
+                card.tokenizer,
+                Some(TokenizerKind::HfTokenizerJson(_))
+            ));
+            assert!(TokenizerKind::tekken_from_disk(dir.path())?.is_none());
+            assert!(card.extra_files.is_empty());
+            let mut wire = serde_json::to_value(&card)?;
+            wire["tokenizer"] = serde_json::to_value(TokenizerKind::HfTokenizerJson(
+                CheckedFile::from_disk(&hf_path)?,
+            ))?;
+            let legacy: ModelDeploymentCard = serde_json::from_value(wire)?;
+            assert!(matches!(
+                &legacy.tokenizer,
+                Some(TokenizerKind::HfTokenizerJson(file)) if file.size() == Some(0)
+            ));
+            assert_eq!(card.mdcsum(), legacy.mdcsum());
+            continue;
+        }
+        assert!(matches!(card.tokenizer, Some(TokenizerKind::TekkenJson(_))));
+        assert!(card.model_info.is_some());
+        assert_eq!(card.extra_files.len(), 1);
+        assert_eq!(card.extra_files[0].path(), Some(hf_path.as_path()));
+        assert_eq!(card.extra_files[0].size(), Some(0));
+        card.tokenizer()?;
+
+        // Older workers retain the empty HF artifact in the dual tokenizer slot too.
+        let mut wire = serde_json::to_value(&card)?;
+        let tekken = wire["tokenizer"]["tekken_json"].take();
+        wire["tokenizer"] = serde_json::json!({
+            "tekken_json_with_hf_fallback": {
+                "tekken": tekken,
+                "hf": card.extra_files[0]
+            }
+        });
+        let legacy: ModelDeploymentCard = serde_json::from_value(wire)?;
+        legacy.tokenizer()?;
+        assert_eq!(card.mdcsum(), legacy.mdcsum());
+
+        let custom = dir.path().join("explicit.jinja");
+        std::fs::write(&custom, "EXPLICIT TEMPLATE")?;
+        let error = ModelDeploymentCard::load_from_disk(dir.path(), Some(&custom)).unwrap_err();
+        assert!(error.to_string().contains("Empty model metadata file"));
+
+        std::fs::remove_file(hf_path)?;
+        let native = ModelDeploymentCard::load_from_disk(dir.path(), None)?;
+        #[cfg(unix)]
+        for name in ["tokenizer.json", "tiktoken.model"] {
+            let link = dir.path().join(name);
+            std::os::unix::fs::symlink(name, &link)?;
+            let card = ModelDeploymentCard::load_from_disk(dir.path(), None)?;
+            assert_eq!(card.mdcsum(), native.mdcsum());
+            card.tokenizer()?;
+            std::fs::remove_file(link)?;
+        }
+        use std::ffi::OsStr;
+        #[cfg(unix)]
+        use std::os::unix::ffi::OsStrExt as _;
+        for name in [
+            OsStr::new("tiktoken.model"),
+            OsStr::new("vocab.tiktoken"),
+            OsStr::new("custom.tiktoken"),
+            #[cfg(unix)]
+            OsStr::from_bytes(b"name-\xff.tiktoken"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, [])?;
+            let card = ModelDeploymentCard::load_from_disk(dir.path(), None)?;
+            assert!(matches!(card.tokenizer, Some(TokenizerKind::TekkenJson(_))));
+            assert!(card.extra_files.is_empty());
+            card.tokenizer()?;
+            assert_eq!(card.mdcsum(), native.mdcsum());
+            let error = ModelDeploymentCard::load_from_disk(dir.path(), Some(&custom)).unwrap_err();
+            assert!(error.to_string().contains("Empty model metadata file"));
+            if path.extension().is_some_and(|ext| ext == "tiktoken") {
+                let other = dir.path().join("ambiguous.tiktoken");
+                std::fs::write(&other, [])?;
+                let error = ModelDeploymentCard::load_from_disk(dir.path(), None).unwrap_err();
+                assert!(error.to_string().contains("Multiple .tiktoken files"));
+                std::fs::remove_file(other)?;
+            }
+            std::fs::remove_file(path)?;
+        }
+        std::fs::write(dir.path().join("vocab.tiktoken"), [])?;
+        std::fs::remove_file(dir.path().join("params.json"))?;
+        std::fs::remove_file(dir.path().join("tekken.json"))?;
+        let error = ModelDeploymentCard::load_from_disk(dir.path(), None).unwrap_err();
+        assert!(error.to_string().contains("Empty model metadata file"));
+    }
+    Ok(())
+}
+
+#[test]
 fn explicit_templates_and_unavailable_native_tokenizers_keep_hf_selection() {
     for version in ["v11", "v15"] {
         let dir = mistral_model::model_dir(true, version, &["low", "high"]);
@@ -229,6 +332,7 @@ fn explicit_templates_and_unavailable_native_tokenizers_keep_hf_selection() {
 }
 
 #[test]
+#[serial_test::serial]
 fn dual_cards_keep_hf_fallback_changes_in_admission_and_cache_identity() {
     let dir = mistral_model::model_dir(true, "v15", &["low", "high"]);
     let first = ModelDeploymentCard::load_from_disk(dir.path(), None).unwrap();
@@ -249,28 +353,366 @@ fn dual_cards_keep_hf_fallback_changes_in_admission_and_cache_identity() {
     assert_eq!(read.mdcsum(), second.mdcsum());
 }
 
+// download_config caches mdcsum before rewriting the metadata paths.
+fn reloaded_card(card: &ModelDeploymentCard) -> ModelDeploymentCard {
+    serde_json::from_value(serde_json::to_value(card).unwrap()).unwrap()
+}
+
 #[tokio::test]
+#[serial_test::serial]
 async fn dual_tokenizer_metadata_urls_download_and_relocate_both_artifacts() {
     let dir = mistral_model::model_dir(true, "v15", &["low", "high"]);
     let mut card = ModelDeploymentCard::load_from_disk(dir.path(), None).unwrap();
+    card.source_path = Some("test-org/hosted-dual-tokenizer".to_owned());
     let checksum = card.mdcsum().to_string();
-    card.move_to_url(url::Url::from_directory_path(dir.path()).unwrap().as_str())
-        .unwrap();
+    let extra = card.extra_files[0].clone();
+    let hosted = tempdir().unwrap();
+    let home = tempdir().unwrap();
+    let cache = home.path().join("hub");
+    let repo = cache.join("models--test-org--hosted-dual-tokenizer");
+    let snapshot = repo.join("snapshots").join("a".repeat(40));
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::create_dir(repo.join("refs")).unwrap();
+    std::fs::write(repo.join("refs/main"), "a".repeat(40)).unwrap();
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), hosted.path().join(entry.file_name())).unwrap();
+        std::fs::copy(entry.path(), snapshot.join(entry.file_name())).unwrap();
+    }
+    // The explicit host is authoritative even when the warm HF revision differs.
+    let mut warm_tokenizer = std::fs::read(snapshot.join("tokenizer.json")).unwrap();
+    warm_tokenizer.push(b'\n');
+    std::fs::write(snapshot.join("tokenizer.json"), warm_tokenizer).unwrap();
+    card.move_to_url(
+        url::Url::from_directory_path(hosted.path())
+            .unwrap()
+            .as_str(),
+    )
+    .unwrap();
     let wire = serde_json::to_value(&card).unwrap();
     let tokenizer = &wire["tokenizer"]["tekken_json_with_hf_fallback"];
     assert!(tokenizer["tekken"]["path"].is_string());
-    assert!(tokenizer["hf"]["path"].is_string());
-    card.download_config(None).await.unwrap();
-    assert_eq!(card.mdcsum(), checksum);
-    assert!(card.tokenizer.as_ref().unwrap().is_local());
-    let filenames: Vec<_> = card
-        .iter_metadata_files()
-        .iter()
-        .filter_map(|(file, _)| file.path().and_then(|path| path.file_name()))
-        .map(|name| name.to_string_lossy().into_owned())
-        .collect();
-    assert!(filenames.iter().any(|name| name == "tekken.json"));
-    assert!(filenames.iter().any(|name| name == "tokenizer.json"));
+    assert_eq!(tokenizer["hf"]["path"], wire["extra_files"][0]["path"]);
+    assert_eq!(card.extra_files[0].checksum(), extra.checksum());
+    assert_eq!(card.extra_files[0].size(), extra.size());
+    let mut legacy = wire.clone();
+    legacy["extra_files"][0] = serde_json::to_value(extra).unwrap();
+    let mut card: ModelDeploymentCard = serde_json::from_value(wire).unwrap();
+    dir.close().unwrap();
+    temp_env::async_with_vars(
+        [
+            ("HOME", Some(home.path().to_str().unwrap())),
+            ("HF_HUB_CACHE", Some(cache.to_str().unwrap())),
+            ("HF_HUB_OFFLINE", Some("1")),
+            ("MODEL_EXPRESS_URL", Some("invalid URI")),
+        ],
+        async {
+            card.download_config(None).await.unwrap();
+            assert_eq!(reloaded_card(&card).mdcsum(), checksum);
+            assert!(card.tokenizer.as_ref().unwrap().is_local());
+            assert!(card.extra_files[0].checksum_matches(card.extra_files[0].path().unwrap()));
+            card.tokenizer().unwrap();
+        },
+    )
+    .await;
+
+    let legacy_home = tempdir().unwrap();
+    let mut legacy: ModelDeploymentCard = serde_json::from_value(legacy).unwrap();
+    temp_env::async_with_vars(
+        [
+            ("HOME", Some(legacy_home.path().to_str().unwrap())),
+            ("HF_HUB_CACHE", Some(cache.to_str().unwrap())),
+            ("HF_HUB_OFFLINE", Some("1")),
+            ("MODEL_EXPRESS_URL", Some("invalid URI")),
+        ],
+        async {
+            legacy.download_config(None).await.unwrap();
+            assert_eq!(reloaded_card(&legacy).mdcsum(), checksum);
+            assert!(legacy.extra_files[0].checksum_matches(legacy.extra_files[0].path().unwrap()));
+            legacy.tokenizer().unwrap();
+        },
+    )
+    .await;
+
+    let dir = mistral_model::model_dir(true, "v15", &["low", "high"]);
+    std::fs::write(dir.path().join("tokenizer.json"), []).unwrap();
+    let mut card = ModelDeploymentCard::load_from_disk(dir.path(), None).unwrap();
+    let checksum = card.mdcsum().to_owned();
+    let expected = card.extra_files[0].clone();
+    let hosted = tempdir().unwrap();
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), hosted.path().join(entry.file_name())).unwrap();
+    }
+    card.move_to_url(
+        url::Url::from_directory_path(hosted.path())
+            .unwrap()
+            .as_str(),
+    )
+    .unwrap();
+    assert_eq!(
+        card.extra_files[0].url().unwrap().to_file_path().unwrap(),
+        hosted.path().join("tokenizer.json")
+    );
+    assert_eq!(card.extra_files[0].checksum(), expected.checksum());
+    assert_eq!(card.extra_files[0].size(), Some(0));
+    let wire = serde_json::to_string(&card).unwrap();
+    let mut receiver: ModelDeploymentCard = serde_json::from_str(&wire).unwrap();
+    dir.close().unwrap();
+    let second_home = tempdir().unwrap();
+    temp_env::async_with_vars(
+        [("HOME", Some(second_home.path().to_str().unwrap()))],
+        async {
+            receiver.download_config(None).await.unwrap();
+            assert_eq!(reloaded_card(&receiver).mdcsum(), checksum);
+            assert_eq!(receiver.extra_files[0].size(), Some(0));
+            assert!(
+                receiver.extra_files[0].checksum_matches(receiver.extra_files[0].path().unwrap())
+            );
+            receiver.tokenizer().unwrap();
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn download_config_uses_matching_hf_snapshot_without_moving_main() -> anyhow::Result<()> {
+    use dynamo_model_card::model_card::ModelInfoType;
+    use std::fs;
+
+    const REPO: &str = "test-org/two-revisions";
+    let temp = tempdir()?;
+    let cache = temp.path().join("hub");
+    let repo = cache.join("models--test-org--two-revisions");
+    let full_revision = "a".repeat(40);
+    let full = repo.join("snapshots").join(&full_revision);
+    let metadata = repo.join("snapshots").join("b".repeat(40));
+    let main_ref = repo.join("refs/main");
+    fs::create_dir_all(main_ref.parent().unwrap())?;
+    fs::write(&main_ref, &full_revision)?;
+
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(format!("{HF_PATH}/config.json"))?)?;
+    let tokenizer = fs::read(format!("{HF_PATH}/tokenizer.json"))?;
+    for (snapshot, eos) in [(&full, 2), (&metadata, 3)] {
+        fs::create_dir_all(snapshot)?;
+        let mut config = config.clone();
+        config["eos_token_id"] = eos.into();
+        fs::write(snapshot.join("config.json"), serde_json::to_vec(&config)?)?;
+        let mut tokenizer = tokenizer.clone();
+        tokenizer.extend(std::iter::repeat_n(b'\n', eos));
+        fs::write(snapshot.join("tokenizer.json"), tokenizer)?;
+        fs::write(
+            snapshot.join("preprocessor_config.json"),
+            serde_json::json!({"eos_token_id":eos}).to_string(),
+        )?;
+    }
+    fs::write(full.join("pytorch_model.bin"), b"weights")?;
+    fs::write(full.join("special_tokens_map.json"), b"{}")?;
+
+    let mut worker = ModelDeploymentCard::load_from_disk(&metadata, None)?;
+    worker.move_to_url(&format!("hf://{REPO}/"))?;
+    let card: ModelDeploymentCard = serde_json::from_value(serde_json::to_value(worker)?)?;
+
+    // Only the last case removes the snapshot to exercise deliberate cache misses.
+    for (no_shared_storage, offline) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let home = tempdir()?;
+        let mx = std::net::TcpListener::bind("127.0.0.1:0")?;
+        mx.set_nonblocking(true)?;
+        let mx_endpoint = format!("http://{}", mx.local_addr()?);
+        temp_env::async_with_vars(
+            [
+                ("HOME", Some(home.path().to_str().unwrap())),
+                ("HF_HUB_CACHE", Some(cache.to_str().unwrap())),
+                ("HF_HUB_OFFLINE", offline.then_some("1")),
+                (
+                    "MODEL_EXPRESS_NO_SHARED_STORAGE",
+                    no_shared_storage.then_some("1"),
+                ),
+                ("MODEL_EXPRESS_URL", Some(mx_endpoint.as_str())),
+            ],
+            async {
+                let mut frontend = card.clone();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    frontend.download_config(None),
+                )
+                .await??;
+                assert!(
+                    matches!(mx.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+                    "warm metadata fetch contacted ModelExpress"
+                );
+                let local = frontend.local_dir();
+                assert_eq!(
+                    frontend.resolved_model_info()?.unwrap().eos_token_ids(),
+                    vec![3]
+                );
+                for name in ["tokenizer.json", "preprocessor_config.json"] {
+                    assert_eq!(fs::read(local.join(name))?, fs::read(metadata.join(name))?);
+                }
+                assert!(!local.join("special_tokens_map.json").exists());
+                assert_eq!(fs::read_to_string(&main_ref)?, full_revision);
+                for ignore_weights in [true, false] {
+                    let fetched = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        dynamo_model_card::hub::from_hf(REPO, ignore_weights),
+                    )
+                    .await;
+                    assert!(
+                        matches!(mx.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+                        "warm cache fetch contacted ModelExpress"
+                    );
+                    assert_eq!(fetched??, full);
+                }
+
+                if no_shared_storage && offline {
+                    // The blob-only checks can fall back to ModelExpress after removing the snapshot.
+                    let download = |mut recovered: ModelDeploymentCard| temp_env::async_with_vars(
+                        [("MODEL_EXPRESS_URL", Some("invalid URI"))],
+                        async move {
+                            recovered.download_config(None).await?;
+                            let dir = recovered.local_dir();
+                            for (file, _) in recovered.iter_metadata_files() {
+                                let path = file.path().unwrap();
+                                assert_eq!(path.parent(), Some(dir.as_path()));
+                                assert!(file.checksum_matches(path));
+                            }
+                            Ok::<_, anyhow::Error>(recovered)
+                        },
+                    );
+                    let blobs = home.path().join(".cache/dynamo/mdc/blobs");
+                    let blob_for = |name: &str| {
+                        let files = card.iter_metadata_files();
+                        let (file, _) = files
+                            .iter()
+                            .find(|(file, _)| file.basename() == Some(name))
+                            .unwrap();
+                        blobs.join(file.checksum().hash())
+                    };
+                    let config_blob = blob_for("config.json");
+                    let tokenizer_blob = blob_for("tokenizer.json");
+                    let config = fs::read(&config_blob)?;
+                    let tokenizer = fs::read(&tokenizer_blob)?;
+                    // A second repo declares the same config but has no matching snapshot.
+                    let wrong_config = fs::read(full.join("config.json"))?;
+                    assert_eq!(wrong_config.len(), config.len());
+                    for (reverse, corrupt, overlay) in [
+                        (false, false, false),
+                        (true, false, false),
+                        (true, true, false),
+                        (true, false, true),
+                    ] {
+                        let mut duplicate = card.clone();
+                        let mut extra = CheckedFile::from_disk(metadata.join("config.json"))?;
+                        extra.move_to_url(url::Url::parse("hf://test-org/other/config.json")?);
+                        if reverse {
+                            let Some(ModelInfoType::HfConfigJson(typed)) = duplicate.model_info.as_mut() else {
+                                panic!("expected HF config");
+                            };
+                            std::mem::swap(typed, &mut extra);
+                            if overlay {
+                                extra.move_to_disk(home.path().join("missing/config.json"));
+                            }
+                        }
+                        duplicate.extra_files.push(extra);
+                        if corrupt {
+                            fs::write(&config_blob, &wrong_config)?;
+                        } else {
+                            fs::remove_file(&config_blob)?;
+                        }
+                        temp_env::async_with_vars(
+                            [("MODEL_EXPRESS_URL", Some("invalid URI"))],
+                            async { duplicate.download_config(overlay.then_some(metadata.as_path())).await },
+                        ).await?;
+                        assert_eq!(fs::read(&config_blob)?, config);
+                    }
+                    // Main has the right config but a different tokenizer and generation settings.
+                    fs::write(full.join("config.json"), &config)?;
+                    fs::write(full.join("generation_config.json"), br#"{"eos_token_id":99}"#)?;
+                    fs::remove_file(&config_blob)?;
+                    fs::remove_dir_all(&local)?;
+                    let exact = download(card.clone()).await?;
+                    assert!(local.join("preprocessor_config.json").exists());
+                    assert_eq!(exact.resolved_model_info()?.unwrap().eos_token_ids(), vec![3]);
+
+                    // Without the exact revision, only the checked bytes may come from main.
+                    // Keep the previous resolve's preprocessor link readable.
+                    fs::remove_file(metadata.join("config.json"))?;
+                    fs::remove_file(metadata.join("tokenizer.json"))?;
+                    fs::remove_file(&config_blob)?;
+                    let partial = download(card.clone()).await?;
+                    assert_eq!(fs::read(&config_blob)?, config);
+                    assert_eq!(fs::read(partial.local_dir().join("tokenizer.json"))?, tokenizer);
+                    assert!(!partial.local_dir().join("preprocessor_config.json").exists());
+                    // An exact resolve for the same card can harvest siblings after this one.
+                    fs::write(local.join("generation_config.json"), br#"{"eos_token_id":99}"#)?;
+                    assert_eq!(partial.resolved_model_info()?.unwrap().eos_token_ids(), vec![3]);
+                    let retried = download(partial.clone()).await?;
+                    assert_eq!(retried.local_dir(), partial.local_dir());
+                    assert_eq!(retried.resolved_model_info()?.unwrap().eos_token_ids(), vec![3]);
+                    assert!(local.join("preprocessor_config.json").exists());
+
+                    // An auxiliary repo supplies a processor, not this partial card's generation settings.
+                    let aux = cache.join("models--test-org--aux/snapshots/aux");
+                    fs::create_dir_all(&aux)?;
+                    fs::write(aux.join("generation_config.json"), br#"{"eos_token_id":45}"#)?;
+                    let processor = aux.join("preprocessor_config.json");
+                    fs::write(&processor, b"{}")?;
+                    let mut extra = CheckedFile::from_disk(processor)?;
+                    extra.move_to_url(url::Url::parse("hf://test-org/aux/preprocessor_config.json")?);
+                    let mut mixed = card.clone();
+                    mixed.extra_files.push(extra);
+                    let mixed = download(mixed).await?;
+                    assert_eq!(mixed.resolved_model_info()?.unwrap().eos_token_ids(), vec![3]);
+
+                    // A local template can contribute siblings without sharing the exact directory.
+                    let sources = [tempdir()?, tempdir()?];
+                    for (source, eos) in sources.iter().zip([Some(45), None]) {
+                        let template = source.path().join("custom.jinja");
+                        fs::write(&template, b"{{messages}}")?;
+                        fs::write(source.path().join("preprocessor_config.json"), b"{}")?;
+                        if let Some(id) = eos {
+                            fs::write(source.path().join("generation_config.json"),
+                                serde_json::json!({"eos_token_id": id}).to_string())?;
+                        }
+                        let mut mixed = card.clone();
+                        mixed.chat_template_file = Some(PromptFormatterArtifact::HfChatTemplateJinja {
+                            is_custom: true, file: CheckedFile::from_disk(template)?,
+                        });
+                        let ordinary = mixed.local_dir();
+                        let mixed = download(mixed).await?;
+                        fs::create_dir_all(&ordinary)?;
+                        fs::write(ordinary.join("generation_config.json"), br#"{"eos_token_id":99}"#)?;
+                        assert!(mixed.local_dir().join("preprocessor_config.json").exists());
+                        assert_eq!(mixed.resolved_model_info()?.unwrap().eos_token_ids(), vec![eos.unwrap_or(3)]);
+                    }
+                    fs::write(full.join("config.json"), &wrong_config)?;
+
+                    // Rebuild the resolved directory using only verified blobs.
+                    fs::remove_dir_all(&local)?;
+                    fs::remove_dir_all(partial.local_dir())?;
+                    let recovered = download(card.clone()).await?;
+                    let local = recovered.local_dir();
+                    assert_eq!(recovered.resolved_model_info()?.unwrap().eos_token_ids(), vec![3]);
+                    assert_eq!(fs::read(local.join("config.json"))?, config);
+                    assert_eq!(fs::read(local.join("tokenizer.json"))?, tokenizer);
+                    assert!(!local.join("preprocessor_config.json").exists());
+                    assert!(!local.join("special_tokens_map.json").exists());
+
+                    fs::write(&config_blob, wrong_config)?;
+                    assert!(download(card.clone()).await.is_err());
+                    fs::write(&config_blob, config)?;
+                    fs::remove_file(tokenizer_blob)?;
+                    assert!(download(card.clone()).await.is_err());
+                }
+                Ok::<_, anyhow::Error>(())
+            },
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -526,6 +968,128 @@ fn test_hf_model_card_disables_serialized_padding_and_truncation() {
     });
 }
 
+#[tokio::test]
+#[serial_test::serial]
+async fn native_tekken_with_tiktoken_keeps_legacy_card_identity() -> anyhow::Result<()> {
+    use dynamo_model_card::local_model::LocalModelBuilder;
+    for version in ["v13", "v15"] {
+        let dir = mistral_model::model_dir(true, version, &["low", "high"]);
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("tiktoken.model");
+            std::fs::remove_file(dir.path().join("tokenizer.json"))?;
+            std::os::unix::fs::symlink("tiktoken.model", &link)?;
+            let card = ModelDeploymentCard::load_from_disk(dir.path(), None)?;
+            assert!(matches!(card.tokenizer, Some(TokenizerKind::TekkenJson(_))));
+            std::fs::remove_file(&link)?;
+            std::fs::write(&link, [])?;
+            let named = dir.path().join("custom.tiktoken");
+            std::fs::write(&named, b"unused")?;
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&named, std::fs::Permissions::from_mode(0o000))?;
+            let selected = ModelDeploymentCard::load_from_disk(dir.path(), None)?;
+            assert_eq!(selected.mdcsum(), card.mdcsum());
+            std::fs::remove_file(named)?;
+            let hf = dir.path().join("tokenizer.json");
+            std::os::unix::fs::symlink("tokenizer.json", &hf)?;
+            std::fs::copy(PathBuf::from(TIKTOKEN_PATH).join("tiktoken.model"), &link)?;
+            let selected = ModelDeploymentCard::load_from_disk(dir.path(), None)?;
+            assert_eq!(selected.mdcsum(), card.mdcsum());
+            std::fs::remove_file(hf)?;
+            std::fs::remove_file(link)?;
+        }
+        std::fs::write(dir.path().join("tokenizer.json"), [])?;
+        let original = LocalModelBuilder::default()
+            .model_path(dir.path().to_path_buf())
+            .self_host_metadata(false)
+            .build()
+            .await?;
+        // Reconstruct the old worker's dual slot, independently of the new card's hash cache.
+        let mut wire = serde_json::to_value(original.card())?;
+        let tekken = wire["tokenizer"]["tekken_json"].take();
+        wire["tokenizer"] = serde_json::json!({
+            "tekken_json_with_hf_fallback": {
+                "tekken": tekken,
+                "hf": original.card().extra_files[0]
+            }
+        });
+        let legacy: ModelDeploymentCard = serde_json::from_value(wire)?;
+        let alternate = dir.path().join("tiktoken.model");
+        std::fs::copy(
+            PathBuf::from(TIKTOKEN_PATH).join("tiktoken.model"),
+            &alternate,
+        )?;
+        for unreadable in [false, true] {
+            #[cfg(unix)]
+            if unreadable {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&alternate, std::fs::Permissions::from_mode(0o000))?;
+                if std::fs::File::open(&alternate).is_ok() {
+                    continue;
+                }
+            }
+            #[cfg(not(unix))]
+            if unreadable {
+                continue;
+            }
+            let local = LocalModelBuilder::default()
+                .model_path(dir.path().to_path_buf())
+                .self_host_metadata(false)
+                .build()
+                .await?;
+            let card: ModelDeploymentCard =
+                serde_json::from_value(serde_json::to_value(local.card())?)?;
+            assert!(matches!(card.tokenizer, Some(TokenizerKind::TekkenJson(_))));
+            assert_eq!(
+                card.mdcsum(),
+                legacy.mdcsum(),
+                "{version}, unreadable={unreadable}"
+            );
+            assert_eq!(card.extra_files.len(), 1);
+            assert_eq!(card.extra_files[0].size(), Some(0));
+            card.tokenizer()?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn empty_preferred_tokenizer_keeps_default_and_advertised_tiktoken() -> anyhow::Result<()> {
+    use dynamo_model_card::local_model::LocalModelBuilder;
+    let dir = tempdir()?;
+    for name in ["config.json", "tokenizer_config.json", "tiktoken.model"] {
+        std::fs::copy(
+            PathBuf::from(TIKTOKEN_PATH).join(name),
+            dir.path().join(name),
+        )?;
+    }
+    let advertised = ModelDeploymentCard::load_from_disk(dir.path(), None)?;
+    let wire = serde_json::to_string(&advertised)?;
+    std::fs::write(dir.path().join("tokenizer.json"), [])?;
+    let mut builder = LocalModelBuilder::default();
+    builder
+        .model_path(dir.path().to_path_buf())
+        .self_host_metadata(false);
+    let local = tokio::time::timeout(std::time::Duration::from_secs(5), builder.build()).await??;
+    let explicit: ModelDeploymentCard = serde_json::from_str(&wire)?;
+    let direct =
+        TikTokenTokenizer::from_file_auto(dir.path().join("tiktoken.model").to_str().unwrap())?;
+    let prompt = "Hello, tokenizer fallback!";
+    let expected = direct.encode(prompt)?.token_ids().to_vec();
+    for card in [local.card(), &explicit] {
+        assert!(matches!(
+            card.tokenizer,
+            Some(TokenizerKind::TikTokenModel(_))
+        ));
+        assert_eq!(card.tokenizer()?.encode(prompt)?.token_ids(), expected);
+    }
+    std::fs::remove_file(dir.path().join("tiktoken.model"))?;
+    let error = ModelDeploymentCard::load_from_disk(dir.path(), None).unwrap_err();
+    assert!(error.to_string().contains("Empty model metadata file"));
+    Ok(())
+}
+
 #[test]
 #[serial_test::serial]
 fn test_tiktoken_model_card_cache_matches_direct_tokenizer_and_records_tokens() {
@@ -629,4 +1193,104 @@ async fn test_chat_template_json_fallback() {
         }
         other => panic!("Expected HfChatTemplateJson, got {:?}", other),
     }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn hosted_tokenizer_duplicate_prefers_matching_revision() -> anyhow::Result<()> {
+    use dynamo_model_card::model_card::ModelInfoType;
+    use std::fs;
+    let worker = mistral_model::model_dir(true, "v15", &["low", "high"]);
+    fs::remove_file(worker.path().join("generation_config.json"))?;
+    let mut card = ModelDeploymentCard::load_from_disk(worker.path(), None)?;
+    card.source_path = Some("test-org/hosted-revision-assessment".into());
+    assert!(card.gen_config.is_none());
+    let legacy_extra = card.extra_files[0].clone();
+    let checksum = card.mdcsum().to_string();
+    let hosted = tempdir()?;
+    let cache = tempdir()?;
+    let repo = cache
+        .path()
+        .join("models--test-org--hosted-revision-assessment");
+    let a = repo.join("snapshots").join("a".repeat(40));
+    let b = repo.join("snapshots").join("b".repeat(40));
+    fs::create_dir_all(&a)?;
+    fs::create_dir_all(&b)?;
+    fs::create_dir(repo.join("refs"))?;
+    fs::write(repo.join("refs/main"), "b".repeat(40))?;
+    for entry in fs::read_dir(worker.path())? {
+        let entry = entry?;
+        for target in [hosted.path(), a.as_path(), b.as_path()] {
+            fs::copy(entry.path(), target.join(entry.file_name()))?;
+        }
+    }
+    let mut different = fs::read(b.join("tokenizer.json"))?;
+    different.push(b'\n');
+    fs::write(b.join("tokenizer.json"), different)?;
+    fs::write(b.join("generation_config.json"), br#"{"eos_token_id":99}"#)?;
+    card.move_to_url(
+        url::Url::from_directory_path(hosted.path())
+            .unwrap()
+            .as_str(),
+    )?;
+    let Some(ModelInfoType::HfConfigJson(config)) = card.model_info.as_mut() else {
+        panic!("HF config required");
+    };
+    let hosted_config = config.clone();
+    config.move_to_url(url::Url::parse(
+        "hf://test-org/hosted-revision-assessment/config.json",
+    )?);
+    let mut wire = serde_json::to_value(card)?;
+    wire["extra_files"][0] = serde_json::to_value(legacy_extra)?;
+    let mut card: ModelDeploymentCard = serde_json::from_value(wire)?;
+    assert_eq!(card.mdcsum(), checksum);
+    worker.close()?;
+    for (exact, hosted_only, expected_eos) in
+        [(true, false, 2), (false, false, 99), (false, true, 2)]
+    {
+        if hosted_only {
+            // Only the tokenizer matches, so B's unadvertised EOS must be ignored.
+            card.model_info = Some(ModelInfoType::HfConfigJson(hosted_config.clone()));
+            fs::copy(
+                hosted.path().join("tokenizer.json"),
+                b.join("tokenizer.json"),
+            )?;
+            fs::write(b.join("config.json"), b"{}")?;
+        } else if !exact {
+            fs::remove_dir_all(&a)?;
+        }
+        let home = tempdir()?;
+        temp_env::async_with_vars(
+            [
+                ("HOME", Some(home.path().to_str().unwrap())),
+                ("HF_HUB_CACHE", Some(cache.path().to_str().unwrap())),
+                ("HF_HUB_OFFLINE", Some("1")),
+                ("MODEL_EXPRESS_URL", Some("invalid URI")),
+            ],
+            async {
+                let mut frontend = card.clone();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    frontend.download_config(None),
+                )
+                .await??;
+                let eos = frontend
+                    .resolved_model_info()?
+                    .unwrap()
+                    .eos_token_ids()
+                    .to_vec();
+                assert_eq!(reloaded_card(&frontend).mdcsum(), checksum);
+                assert!(
+                    frontend.extra_files[0]
+                        .checksum_matches(frontend.extra_files[0].path().unwrap())
+                );
+                frontend.tokenizer()?;
+                assert_eq!(eos, vec![expected_eos]);
+                assert_eq!(fs::read_to_string(repo.join("refs/main"))?, "b".repeat(40));
+                Ok::<_, anyhow::Error>(())
+            },
+        )
+        .await?;
+    }
+    Ok(())
 }
