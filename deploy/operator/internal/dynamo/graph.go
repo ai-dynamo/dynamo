@@ -1682,7 +1682,7 @@ func GenerateBasePodSpec(
 	if err != nil {
 		return nil, err
 	}
-	if err := FinalizePodEnvironment(pod, environment.capture(pod), backendFramework, combinedRuntimeEngineContainerNames(component, nativeSidecar), containerGPUs); err != nil {
+	if err := FinalizePodEnvironment(pod, environment.capture(pod), backendFramework, GetPodTemplateAnnotations(component), combinedRuntimeEngineContainerNames(component, nativeSidecar), containerGPUs); err != nil {
 		return nil, err
 	}
 	return pod, nil
@@ -3347,7 +3347,7 @@ func generatePodSpecForRole(
 			return nil, fmt.Errorf("failed to get GPU count for GMS weight server: %w", err)
 		}
 		gmsPodSpec := gmsWeightServerPodSpec(basePodSpec, r.Rank, int(gpuCount), environment)
-		if err := FinalizePodEnvironment(gmsPodSpec, environment.capture(gmsPodSpec), backendFramework, nil, containerGPUs); err != nil {
+		if err := FinalizePodEnvironment(gmsPodSpec, environment.capture(gmsPodSpec), backendFramework, dynamoDeployment.Annotations, nil, containerGPUs); err != nil {
 			return nil, err
 		}
 		return gmsPodSpec, nil
@@ -3372,7 +3372,7 @@ func generatePodSpecForRole(
 	if isInterPodGMS {
 		augmentEngineForGMS(podSpec, r.Rank, component.IsInterPodFailoverEnabled(), environment)
 	}
-	if err := FinalizePodEnvironment(podSpec, environment.capture(podSpec), backendFramework, combinedRuntimeEngineContainerNames(component, nativeSidecar), containerGPUs); err != nil {
+	if err := FinalizePodEnvironment(podSpec, environment.capture(podSpec), backendFramework, dynamoDeployment.Annotations, combinedRuntimeEngineContainerNames(component, nativeSidecar), containerGPUs); err != nil {
 		return nil, err
 	}
 

@@ -142,14 +142,42 @@ Unless a field is marked environment-only, it has both a CLI flag and an environ
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>json</Badge> <Badge intent="note" minimal>msgpack</Badge></span>
 </ParamField>
 
-<ParamField path="DYN_TCP_MAX_MESSAGE_SIZE" type="integer" default="33554432">
-  Maximum TCP request-plane frame size in bytes (default 32 MiB). The frontend
-  rejects an oversized frame with HTTP 400 before writing it. This limit is
-  independent of `DYN_HTTP_BODY_LIMIT_MB` (default 45 MiB) on the HTTP ingress:
-  a chat-completions body can be accepted by the HTTP server and still fail at
-  this cap after serialization. Inline `data:` media is sent once in
-  `multi_modal_data`; raise this value when operators must accept larger
-  inline-media worker frames.
+<ParamField path="DYN_MAX_REQUEST_SIZE_MB" type="integer">
+  Set a common limit in MiB for HTTP bodies, TCP frames, KServe gRPC messages
+  and sidecar engine messages. An explicit value also limits KServe responses.
+  Without an override, KServe uses tonic's default response limit. Velo
+  carries responses only and does not use this setting. External inference
+  servers enforce their own receive limits.
+  Each hop measures its own serialized size.
+  Set the same positive integer on all frontends and workers, including sidecars.
+  For example, set `DYN_MAX_REQUEST_SIZE_MB=128` across the deployment and
+  `DYN_HTTP_BODY_LIMIT_MB=32` on the frontend to cap HTTP uploads at 32 MiB.
+  Explicit HTTP, TCP and sidecar gRPC settings take precedence, even when smaller.
+  If a request passes KServe but exceeds the TCP frame limit, the gRPC client
+  receives `OUT_OF_RANGE` when Dynamo rejects the frame.
+
+  If unset or invalid, HTTP, KServe, sidecars and TCP receivers default to
+  64 MiB. TCP senders keep a 32 MiB default for compatibility with older workers.
+  Both `DYN_MAX_REQUEST_SIZE_MB` and `DYN_TCP_MAX_MESSAGE_SIZE` change the TCP
+  send and receive limits. Update all workers before raising the frontend limit.
+  The inline media limit (`DYN_MM_MAX_DATA_URL_MB`) applies separately.
+</ParamField>
+
+<ParamField path="DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES" type="integer" default="67108864">
+  Maximum bytes per engine gRPC message in either direction, including each
+  streamed response. Also applies to Triton HTTP bodies. Overrides
+  `DYN_MAX_REQUEST_SIZE_MB` on the sidecar. The sidecar flag
+  `--grpc-max-message-size-bytes` takes precedence over both settings.
+</ParamField>
+
+<ParamField path="DYN_TCP_MAX_MESSAGE_SIZE" type="integer">
+  Maximum serialized TCP request-plane frame size in bytes, including the endpoint path and headers. Overrides `DYN_MAX_REQUEST_SIZE_MB` for both directions. Defaults to 32 MiB for sending and 64 MiB for receiving. This limit is independent of the HTTP ingress body limit. A chat-completions body can pass the HTTP check and still exceed the TCP limit after serialization. Inline data URLs are sent once in the multi-modal payload. Raise the TCP limit when workers must accept larger inline media frames.
+
+  Set the same value on every frontend and worker. The frontend returns HTTP 413 before sending a frame that exceeds its own limit. If a worker has a lower limit, it discards the oversized frame, sends a size rejection, and keeps the connection open. Requests behind that frame wait while the worker drains it.
+
+  The frontend returns HTTP 413 when it receives the worker's size rejection, without retrying the request on another worker or removing the worker from routing. Frontends from v1.8 and earlier report the rejection as a worker overload instead. The frontend's TCP request timeout (5 seconds by default) starts before it sends the frame. A slow transfer can therefore time out before the rejection arrives, even if the worker finishes draining the frame and keeps the connection open.
+
+  If the worker closes the connection without fully draining the frame, the frontend may receive a connection reset instead, resulting in a 5xx response and potentially disrupting other requests sharing the connection. This can happen if the frame exceeds the 1 GiB drain limit, the drain fails or exceeds 5 seconds, or the worker runs an older version of Dynamo that does not support draining oversized frames.
 
   See [Frontend Configuration](frontend-configuration.mdx) for `DYN_HTTP_BODY_LIMIT_MB`.
 </ParamField>
