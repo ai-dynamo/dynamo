@@ -2458,7 +2458,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
     async fn model_readiness_waits_for_topology_engine_and_routes() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2906,7 +2905,6 @@ mod tests {
 
     /// Actual HTTP docs must use the service flags and response-key configuration.
     #[tokio::test]
-    #[serial_test::serial]
     async fn openapi_http_uses_service_configuration() {
         for enabled in [false, true] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2975,7 +2973,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
     async fn openapi_http_tracks_enabled_endpoint_families() {
         let service = HttpService::builder()
             .enable_embeddings_endpoints(false)
@@ -3026,27 +3023,31 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
     async fn openapi_http_preserves_extensions_at_remapped_inference_paths() {
-        temp_env::async_with_vars([(HTTP_SVC_CHAT_PATH_ENV, Some("/custom/chat"))], async {
-            let service = HttpService::builder()
-                .add_frontend_route_extension(|context| {
-                    test_status_extension(context, "/custom/chat")
-                })
-                .build()
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::openapi_http_preserves_extensions_at_remapped_inference_paths"
+            ),
+            &[(HTTP_SVC_CHAT_PATH_ENV, "/custom/chat")],
+        ) {
+            return;
+        }
+
+        let service = HttpService::builder()
+            .add_frontend_route_extension(|context| test_status_extension(context, "/custom/chat"))
+            .build()
+            .unwrap();
+        for enabled in [false, true, false] {
+            service
+                .enable_model_endpoint(EndpointType::Chat, enabled)
                 .unwrap();
-            for enabled in [false, true, false] {
-                service
-                    .enable_model_endpoint(EndpointType::Chat, enabled)
-                    .unwrap();
-                let spec = read_openapi(&service).await;
-                let item = &spec["paths"]["/custom/chat"];
-                assert!(item["get"].is_object(), "extension must remain documented");
-                assert_eq!(item.get("post").is_some(), enabled);
-                assert!(spec["paths"].get("/v1/chat/completions").is_none());
-            }
-        })
-        .await;
+            let spec = read_openapi(&service).await;
+            let item = &spec["paths"]["/custom/chat"];
+            assert!(item["get"].is_object(), "extension must remain documented");
+            assert_eq!(item.get("post").is_some(), enabled);
+            assert!(spec["paths"].get("/v1/chat/completions").is_none());
+        }
     }
 
     /// Handler metadata must not allow two registrations of the same method/path.
