@@ -246,9 +246,15 @@ async fn main() -> Result<()> {
         let mut handle = context
             .pool_state()
             .expect("SelectionCore must expose PoolStateHandle on policy context");
-        let penalty_metric = handle.resolve_or_register_metric("qf_dummy_penalty_ms");
-        let wait_metric = handle.resolve_or_register_metric("qf_est_wait_ms");
-        let thermal_metric = handle.resolve_or_register_metric("qf_thermal_headroom_pct");
+        let penalty_metric = handle
+            .resolve_or_register_metric("qf_dummy_penalty_ms")
+            .expect("metric registry has room");
+        let wait_metric = handle
+            .resolve_or_register_metric("qf_est_wait_ms")
+            .expect("metric registry has room");
+        let thermal_metric = handle
+            .resolve_or_register_metric("qf_thermal_headroom_pct")
+            .expect("metric registry has room");
         let weight_bits = Arc::new(AtomicU64::new(1.0_f64.to_bits()));
 
         let bg_weight = Arc::clone(&weight_bits);

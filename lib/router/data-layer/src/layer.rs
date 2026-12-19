@@ -37,6 +37,31 @@ impl std::fmt::Display for PoolStateClosed {
 
 impl std::error::Error for PoolStateClosed {}
 
+/// The most custom metrics one pool registers. Metric names arrive from workers, replica peers
+/// and plugins, and each one costs a column of 16 bytes per rank that every publish walks, so the
+/// count is bounded. A name offered past the bound is refused.
+pub const MAX_CUSTOM_METRICS: usize = 256;
+const _: () = assert!(MAX_CUSTOM_METRICS <= u16::MAX as usize + 1);
+
+/// How often a pool warns that it refused metric names past [`MAX_CUSTOM_METRICS`].
+const REGISTRY_FULL_WARN_INTERVAL_MS: u64 = 60_000;
+
+/// Returned when a new metric name is offered to a pool that already holds
+/// [`MAX_CUSTOM_METRICS`] custom metrics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetricRegistryFull;
+
+impl std::fmt::Display for MetricRegistryFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the pool already holds {MAX_CUSTOM_METRICS} custom metrics"
+        )
+    }
+}
+
+impl std::error::Error for MetricRegistryFull {}
+
 /// What a write did to one cell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Applied {
@@ -107,6 +132,8 @@ struct MutableState {
     /// Indexed by `MetricId`: a metric's id is its column's position.
     custom_columns: Vec<PendingMetricColumn>,
     metric_ids: FxHashMap<Arc<str>, MetricId>,
+    /// When this pool last warned about a refused metric name; `0` before the first warning.
+    registry_full_warned_at_ms: u64,
 
     // Cached published Arcs so unchanged columns are zero-copy reused.
     pub_workers: Arc<[WorkerWithDpRank]>,
@@ -133,6 +160,7 @@ impl MutableState {
             kv_used_ts: Vec::new(),
             custom_columns: Vec::new(),
             metric_ids: FxHashMap::default(),
+            registry_full_warned_at_ms: 0,
             pub_workers: Arc::from([]),
             pub_capacities: Arc::from([]),
             pub_loads: None,
@@ -141,15 +169,16 @@ impl MutableState {
         }
     }
 
-    /// The id of `name`, registering the metric and its column on first use.
-    fn metric_id_or_register(&mut self, name: &str) -> MetricId {
+    /// The id of `name`, registering the metric and its column on first use. A new name is
+    /// refused once the pool holds [`MAX_CUSTOM_METRICS`].
+    fn metric_id_or_register(&mut self, name: &str) -> Result<MetricId, MetricRegistryFull> {
         if let Some(&id) = self.metric_ids.get(name) {
-            return id;
+            return Ok(id);
         }
-        let id = MetricId(
-            u16::try_from(self.custom_columns.len())
-                .expect("registered custom metrics must fit in u16"),
-        );
+        if self.custom_columns.len() >= MAX_CUSTOM_METRICS {
+            return Err(MetricRegistryFull);
+        }
+        let id = MetricId(self.custom_columns.len() as u16);
         let name: Arc<str> = Arc::from(name);
         self.custom_columns.push(PendingMetricColumn::new(
             Arc::clone(&name),
@@ -157,7 +186,31 @@ impl MutableState {
         ));
         self.custom_list_dirty = true;
         self.metric_ids.insert(name, id);
-        id
+        Ok(id)
+    }
+
+    /// The id of a metric name that arrived from a worker or a replica peer. A name the full
+    /// registry refuses is dropped, with a warning at most once a minute.
+    fn metric_id_for_sample(&mut self, name: &str, worker: WorkerWithDpRank) -> Option<MetricId> {
+        match self.metric_id_or_register(name) {
+            Ok(id) => Some(id),
+            Err(MetricRegistryFull) => {
+                let now_ms = now_epoch_ms();
+                if now_ms.saturating_sub(self.registry_full_warned_at_ms)
+                    >= REGISTRY_FULL_WARN_INTERVAL_MS
+                {
+                    self.registry_full_warned_at_ms = now_ms;
+                    tracing::warn!(
+                        metric = name,
+                        worker_id = worker.worker_id,
+                        dp_rank = worker.dp_rank,
+                        limit = MAX_CUSTOM_METRICS,
+                        "custom metric registry is full; dropping samples for new metric names"
+                    );
+                }
+                None
+            }
+        }
     }
 
     /// Write one sample to the cell at `row` of metric `id`, last writer by timestamp winning.
@@ -359,8 +412,9 @@ pub struct DataLayerWriter {
 }
 
 impl DataLayerWriter {
-    /// Register (or look up) a custom metric name and return its dense [`MetricId`].
-    pub fn register_metric(&self, name: &str) -> MetricId {
+    /// Register (or look up) a custom metric name and return its dense [`MetricId`]. A new
+    /// name is refused once the pool holds [`MAX_CUSTOM_METRICS`].
+    pub fn register_metric(&self, name: &str) -> Result<MetricId, MetricRegistryFull> {
         self.core.state.lock().metric_id_or_register(name)
     }
 
@@ -510,10 +564,10 @@ impl DataLayerWriter {
         value: f64,
         observed_at_ms: u64,
         urgent: bool,
-    ) -> MetricId {
-        let id = self.register_metric(name);
+    ) -> Result<MetricId, MetricRegistryFull> {
+        let id = self.register_metric(name)?;
         self.set_custom_metric(worker, id, value, observed_at_ms, urgent);
-        id
+        Ok(id)
     }
 
     /// Apply a normalized [`crate::ingest::WorkerMetricBatch`] from any
@@ -548,7 +602,9 @@ impl DataLayerWriter {
                 if !value.is_finite() {
                     continue;
                 }
-                let id = st.metric_id_or_register(name);
+                let Some(id) = st.metric_id_for_sample(name, batch.worker) else {
+                    continue;
+                };
                 let applied = st.apply_custom_metric(row, id, *value, ts);
                 if applied == Applied::Rejected {
                     continue;
@@ -646,7 +702,9 @@ impl DataLayerWriter {
                     let Ok(row) = st.workers.binary_search(&worker) else {
                         return;
                     };
-                    let id = st.metric_id_or_register(&name);
+                    let Some(id) = st.metric_id_for_sample(&name, worker) else {
+                        return;
+                    };
                     st.apply_custom_metric(row, id, value, observed_at_ms.max(1))
                         == Applied::Changed
                 }
@@ -710,8 +768,10 @@ impl PoolStateHandle {
     }
 
     /// Resolve a custom metric name or pre-register it so startup ordering between
-    /// policy creation and engine metric ingestion never races.
-    pub fn resolve_or_register_metric(&self, name: &str) -> MetricId {
+    /// policy creation and engine metric ingestion never races. Registering takes the pool's
+    /// state lock and adds a column, so call it when the policy is built, not per request. A
+    /// new name is refused once the pool holds [`MAX_CUSTOM_METRICS`].
+    pub fn resolve_or_register_metric(&self, name: &str) -> Result<MetricId, MetricRegistryFull> {
         self.core.state.lock().metric_id_or_register(name)
     }
 }

@@ -21,7 +21,10 @@ mod tests;
 #[cfg(feature = "grpc")]
 pub use grpc_ingest::{GrpcMetricSource, MetricBatch, MetricEntry, WorkerMetricsClient};
 pub use ingest::{ChannelMetricSource, MetricIngestManager, WorkerMetricBatch, WorkerMetricSource};
-pub use layer::{DataLayer, DataLayerWriter, PoolStateClosed, PoolStateHandle, now_epoch_ms};
+pub use layer::{
+    DataLayer, DataLayerWriter, MAX_CUSTOM_METRICS, MetricRegistryFull, PoolStateClosed,
+    PoolStateHandle, now_epoch_ms,
+};
 pub use snapshot::{
     MetricColumn, MetricId, MetricSample, PoolSnapshot, WorkerLoadTotals, WorkerStateView,
 };

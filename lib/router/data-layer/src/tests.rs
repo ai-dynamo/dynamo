@@ -34,7 +34,9 @@ fn columnar_snapshot_reuses_unchanged_arcs_and_omits_unused_columns() {
     assert!(snap1.custom_metrics.is_empty());
 
     // Update only custom metric -> workers and capacities Arcs are zero-copy reused.
-    let pen_id = handle.resolve_or_register_metric("qf_dummy_penalty_ms");
+    let pen_id = handle
+        .resolve_or_register_metric("qf_dummy_penalty_ms")
+        .unwrap();
     writer.set_custom_metric(w0, pen_id, 5.0, 1000, false);
     writer.set_custom_metric(w1, pen_id, 250.0, 1000, false);
     assert!(writer.flush());
@@ -74,7 +76,7 @@ fn urgent_custom_metric_swaps_immediately() {
     let w0 = WorkerWithDpRank::new(1, 0);
     writer.upsert_worker(w0, cap(8, 256));
 
-    let id = writer.register_metric("base_e2e_ms");
+    let id = writer.register_metric("base_e2e_ms").unwrap();
     writer.set_custom_metric(w0, id, 12.0, 100, true);
     assert_eq!(handle.latest().metric_value(w0, id).unwrap().value, 12.0);
 
@@ -101,7 +103,7 @@ fn concurrent_urgent_writers_never_publish_an_older_snapshot() {
             .collect(),
     );
     writer.flush();
-    let id = writer.register_metric("est_wait_ms");
+    let id = writer.register_metric("est_wait_ms").unwrap();
 
     std::thread::scope(|scope| {
         for worker_id in 0..WRITERS {
@@ -134,7 +136,7 @@ fn non_finite_custom_metric_values_are_dropped() {
     let (writer, handle) = DataLayer::channel();
     let w0 = WorkerWithDpRank::new(1, 0);
     writer.upsert_worker(w0, cap(8, 256));
-    let id = writer.register_metric("est_wait_ms");
+    let id = writer.register_metric("est_wait_ms").unwrap();
 
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         writer.set_custom_metric(w0, id, value, 100, true);
@@ -152,7 +154,7 @@ fn urgent_sample_with_an_unchanged_value_does_not_publish() {
     let (writer, handle) = DataLayer::channel();
     let w0 = WorkerWithDpRank::new(1, 0);
     writer.upsert_worker(w0, cap(8, 256));
-    let id = writer.register_metric("est_wait_ms");
+    let id = writer.register_metric("est_wait_ms").unwrap();
 
     writer.set_custom_metric(w0, id, 12.0, 100, true);
     let published = handle.latest();
@@ -193,6 +195,41 @@ fn batch_for_an_unknown_rank_registers_no_metric() {
     assert_eq!(writer.metric_id("from_unknown_rank"), None);
     assert!(!writer.flush());
     assert_eq!(handle.latest().sequence, before.sequence);
+}
+
+/// Metric names come from workers and replica peers. Past the bound a new name is refused and
+/// its samples dropped, and metrics registered earlier keep working.
+#[test]
+fn metric_registry_refuses_names_past_the_bound() {
+    use crate::{MAX_CUSTOM_METRICS, MetricRegistryFull};
+
+    let (writer, handle) = DataLayer::channel();
+    let w0 = WorkerWithDpRank::new(1, 0);
+    writer.upsert_worker(w0, cap(8, 256));
+    for index in 0..MAX_CUSTOM_METRICS {
+        writer.register_metric(&format!("metric_{index}")).unwrap();
+    }
+    assert_eq!(
+        writer.register_metric("one_too_many"),
+        Err(MetricRegistryFull)
+    );
+    assert_eq!(
+        handle.resolve_or_register_metric("one_too_many"),
+        Err(MetricRegistryFull)
+    );
+    // A registered name still resolves.
+    let known = handle.resolve_or_register_metric("metric_0").unwrap();
+
+    writer.ingest_batch(
+        &WorkerMetricBatch::new(w0, 100)
+            .with_urgent(true)
+            .push_metric("another_new_name", 1.0)
+            .push_metric("metric_0", 2.0),
+    );
+    let snapshot = handle.latest();
+    assert_eq!(snapshot.custom_metrics.len(), MAX_CUSTOM_METRICS);
+    assert_eq!(snapshot.metric_value(w0, known).unwrap().value, 2.0);
+    assert!(snapshot.metric_column_by_name("another_new_name").is_none());
 }
 
 #[tokio::test]
@@ -239,8 +276,10 @@ async fn replica_bus_syncs_custom_metrics_across_router_replicas() {
         .attach_replica_bus(bus_b.as_ref(), "data-layer-poc")
         .expect("attach replica B");
 
-    let metric_id_a = writer_a.register_metric("qf_dummy_penalty_ms");
-    let metric_id_b = handle_b.resolve_or_register_metric("qf_dummy_penalty_ms");
+    let metric_id_a = writer_a.register_metric("qf_dummy_penalty_ms").unwrap();
+    let metric_id_b = handle_b
+        .resolve_or_register_metric("qf_dummy_penalty_ms")
+        .unwrap();
     assert_eq!(metric_id_a, metric_id_b);
 
     // Write on replica A -> replica B receives deltas and updates its PoolSnapshot.

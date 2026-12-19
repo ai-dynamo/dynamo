@@ -1470,7 +1470,9 @@ async fn data_layer_custom_metrics_drive_selection_and_background_watcher() {
         let mut handle = context
             .pool_state()
             .expect("SelectionCore must provide PoolStateHandle on context");
-        let metric_id = handle.resolve_or_register_metric("qf_dummy_penalty_ms");
+        let metric_id = handle
+            .resolve_or_register_metric("qf_dummy_penalty_ms")
+            .unwrap();
         let weight_bits = Arc::new(AtomicU64::new(1.0_f64.to_bits()));
         let bg_weight = Arc::clone(&weight_bits);
         let bg_seen = Arc::clone(&bg_seen_for_factory);
@@ -1506,7 +1508,7 @@ async fn data_layer_custom_metrics_drive_selection_and_background_watcher() {
     let writer = core
         .data_layer_writer(&default_key())
         .expect("DataLayerWriter must exist for initialized partition");
-    let metric_id = writer.register_metric("qf_dummy_penalty_ms");
+    let metric_id = writer.register_metric("qf_dummy_penalty_ms").unwrap();
 
     // Initially W1 has lowest dummy penalty (5.0 vs 100.0 vs 250.0).
     writer.set_custom_metric(WorkerWithDpRank::new(1, 0), metric_id, 5.0, 1000, true);
@@ -1580,13 +1582,15 @@ async fn data_layer_custom_metrics_are_gated_by_worker_inputs() {
     );
     core.upsert_worker(worker(1)).await.expect("worker upsert");
     let writer = core.data_layer_writer(&default_key()).expect("writer");
-    writer.set_custom_metric_by_name(
-        WorkerWithDpRank::new(1, 0),
-        "qf_dummy_penalty_ms",
-        42.0,
-        1000,
-        true,
-    );
+    writer
+        .set_custom_metric_by_name(
+            WorkerWithDpRank::new(1, 0),
+            "qf_dummy_penalty_ms",
+            42.0,
+            1000,
+            true,
+        )
+        .unwrap();
 
     core.select(select_request()).await.expect("select");
     assert_eq!(*observed.lock(), None);

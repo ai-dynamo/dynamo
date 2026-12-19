@@ -10,8 +10,8 @@
 //!   [`PoolStateHandle`] streaming whole-pool snapshots (`latest()` / `changed().await`).
 
 pub use dynamo_router_data_layer::{
-    MetricColumn, MetricId, MetricSample, PoolSnapshot, PoolStateClosed, PoolStateHandle,
-    WorkerLoadTotals, WorkerStateView,
+    MAX_CUSTOM_METRICS, MetricColumn, MetricId, MetricRegistryFull, MetricSample, PoolSnapshot,
+    PoolStateClosed, PoolStateHandle, WorkerLoadTotals, WorkerStateView,
 };
 
 use crate::{WorkerCandidate, WorkerInputView, WorkerInputs, WorkerSelectionPolicyContext};
