@@ -302,6 +302,37 @@ async fn generate_header_error_uses_stream_mapping() {
 }
 
 #[tokio::test]
+async fn cancellation_after_first_token_reports_partial_usage() {
+    let endpoint = serve(Mock::default()).await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    let ctx = mock_context();
+    let request = PreprocessedRequest::builder()
+        .model("mock".to_string())
+        .token_ids(vec![1, 2, 3])
+        .stop_conditions(StopConditions::default())
+        .sampling_options(SamplingOptions::default())
+        .output_options(OutputOptions::default())
+        .build()
+        .unwrap();
+    let mut stream = engine
+        .generate(request, GenerateContext::new(ctx.clone(), None))
+        .await
+        .unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap().token_ids, [11]);
+    ctx.stop_generating();
+    let cancelled = stream.next().await.unwrap().unwrap();
+    assert_eq!(
+        cancelled.finish_reason,
+        Some(dynamo_backend_common::FinishReason::Cancelled)
+    );
+    let usage = cancelled.completion_usage.unwrap();
+    assert_eq!((usage.prompt_tokens, usage.completion_tokens), (3, 1));
+    assert!(stream.next().await.is_none());
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn no_kv_events_conformance() {
     let endpoint = serve(Mock::default()).await;
     run_conformance(|| OpenEngine::new(endpoint.clone(), GrpcTransportConfig::default()))
