@@ -4175,6 +4175,8 @@ mod rattle_tests {
         ExternalSequenceBlockHash, KvCacheEvent, KvCacheEventData, KvCacheRemoveData,
         LocalBlockHash, StorageTier, WorkerWithDpRank, compute_seq_hash_for_block,
     };
+    use crate::approximate_lru::ApproximateAcquireMode;
+    use dynamo_router_protocol::attempt::AttemptId;
 
     fn remove_event(worker_id: u64, event_id: u64, block_hash: u64) -> RouterEvent {
         RouterEvent::new(
@@ -4239,5 +4241,37 @@ mod rattle_tests {
         flush(&replayed).await;
         assert_eq!(score(&replayed, &query, 2).await, None);
         assert_eq!(score(&replayed, &query, 1).await, Some(1));
+    }
+
+    #[tokio::test]
+    async fn rattle_lru_primary_admits_request_attempts() {
+        let indexer = create_rattle_indexer(
+            4,
+            2,
+            None,
+            None,
+            None,
+            Some(ApproximateRetentionConfig::Lru {
+                fallback_ttl: PruneConfig {
+                    ttl: Duration::from_secs(120),
+                },
+            }),
+        );
+        assert!(indexer.uses_approximate_lru());
+        let worker = WorkerWithDpRank::new(7, 0);
+        indexer
+            .set_approximate_lru_capacity_now(worker, 1, Some(4))
+            .unwrap();
+        let mut lease = indexer
+            .begin_approximate_lru_request(worker, 1, AttemptId::for_testing(1))
+            .expect("a Rattle LRU primary admits request attempts");
+        let query: Vec<LocalBlockHash> = [11, 12].into_iter().map(LocalBlockHash).collect();
+        let mode = lease
+            .acquire(RoutingDecisionHashes::from_local_hashes(query.clone()), 0)
+            .await
+            .unwrap();
+        assert!(matches!(mode, ApproximateAcquireMode::Lru));
+        flush(&indexer).await;
+        assert_eq!(score(&indexer, &query, 7).await, Some(2));
     }
 }

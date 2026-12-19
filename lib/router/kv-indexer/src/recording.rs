@@ -112,7 +112,10 @@ impl Indexer {
             Self::Concurrent { primary, .. } => {
                 primary.begin_approximate_lru_request(worker, incarnation, attempt_id)?
             }
-            Self::Rattle { .. } | Self::Remote { .. } | Self::None => return None,
+            Self::Rattle { primary, .. } => {
+                primary.begin_approximate_lru_request(worker, incarnation, attempt_id)?
+            }
+            Self::Remote { .. } | Self::None => return None,
         };
         Some(ApproximateRequestLease {
             lease,
