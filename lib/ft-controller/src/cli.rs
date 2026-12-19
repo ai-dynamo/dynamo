@@ -109,7 +109,10 @@ pub struct Cli {
     #[arg(long, value_parser = humantime::parse_duration, default_value = "110s")]
     pub recovery_deadline: Duration,
 
-    /// Send {"abort": true} with retry rounds. vLLM 0.34.0 ignores it.
+    /// Send {"abort": true} with retry rounds. vLLM 0.34.0 ignores it. From
+    /// 0.35.0 each survivor then aborts every unfinished request, even
+    /// under the "recompute" request_failure_policy. Leave it off with
+    /// "recompute".
     #[arg(long)]
     pub retry_abort: bool,
 
