@@ -279,6 +279,30 @@ async fn watch_stream_notifies_and_closes_cleanly_on_writer_drop() {
         .expect("task should succeed");
 }
 
+/// The pool holds its bus handle, so the bus handler must not hold the pool: once every writer
+/// is gone the watch stream closes, whether the replica guard was dropped first or is still held.
+#[tokio::test]
+async fn watch_stream_closes_on_writer_drop_with_a_replica_bus_attached() {
+    for drop_guard_first in [false, true] {
+        let cluster = InMemoryReplicaCluster::new();
+        let bus = cluster.add_replica();
+        let (writer, mut handle) = DataLayer::channel();
+        let guard = writer
+            .attach_replica_bus(bus.as_ref(), "data-layer-poc")
+            .expect("attach replica");
+        writer.upsert_worker(WorkerWithDpRank::new(1, 0), cap(4, 128));
+        handle.changed().await.expect("worker upsert");
+
+        let held = (!drop_guard_first).then_some(guard);
+        drop(writer);
+        let closed = tokio::time::timeout(Duration::from_secs(2), handle.changed())
+            .await
+            .expect("the watch stream should close once the last writer is dropped");
+        assert_eq!(closed.unwrap_err(), PoolStateClosed);
+        drop(held);
+    }
+}
+
 #[tokio::test]
 async fn replica_bus_syncs_custom_metrics_across_router_replicas() {
     let cluster = InMemoryReplicaCluster::new();

@@ -22,10 +22,10 @@ mod tests;
 pub use grpc_ingest::{GrpcMetricSource, MetricBatch, MetricEntry, WorkerMetricsClient};
 pub use ingest::{ChannelMetricSource, MetricIngestManager, WorkerMetricBatch, WorkerMetricSource};
 pub use layer::{
-    DataLayer, DataLayerWriter, MAX_CUSTOM_METRICS, MetricRegistryFull, PoolStateClosed,
-    PoolStateHandle, now_epoch_ms,
+    DataLayer, DataLayerReplicaHandle, DataLayerWriter, MAX_CUSTOM_METRICS, MetricRegistryFull,
+    PoolStateClosed, PoolStateHandle, now_epoch_ms,
 };
 pub use snapshot::{
     MetricColumn, MetricId, MetricSample, PoolSnapshot, WorkerLoadTotals, WorkerStateView,
 };
-pub use sync::{DataLayerDelta, DataLayerReplicaHandle};
+pub use sync::DataLayerDelta;

@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
@@ -13,7 +14,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::snapshot::{MetricColumn, MetricId, PoolSnapshot, WorkerLoadTotals};
-use crate::sync::{DataLayerDelta, DataLayerDeltaRef, DataLayerReplicaHandle};
+use crate::sync::{DataLayerDelta, DataLayerDeltaRef};
 
 /// Current wall-clock timestamp in milliseconds since the Unix epoch.
 #[inline]
@@ -385,10 +386,18 @@ impl MutableState {
     }
 }
 
+/// The pool's current attachment to a replica bus.
+struct ReplicaAttachment {
+    /// Tells this attachment from a later one, so a stale guard does not detach its successor.
+    id: u64,
+    handle: StateSyncHandle<DataLayerDelta>,
+}
+
 struct SharedCore {
     latest: ArcSwap<PoolSnapshot>,
     state: Mutex<MutableState>,
-    replica: RwLock<Option<StateSyncHandle<DataLayerDelta>>>,
+    replica: RwLock<Option<ReplicaAttachment>>,
+    next_attachment: AtomicU64,
 }
 
 /// Entry point for constructing a paired [`DataLayerWriter`] and [`PoolStateHandle`].
@@ -402,6 +411,7 @@ impl DataLayer {
             latest: ArcSwap::from(initial),
             state: Mutex::new(MutableState::new()),
             replica: RwLock::new(None),
+            next_attachment: AtomicU64::new(0),
         });
         let writer = DataLayerWriter {
             core: Arc::clone(&core),
@@ -670,17 +680,25 @@ impl DataLayerWriter {
         })
     }
 
-    /// Attach this `DataLayer` to a [`ReplicaBus`] topic to sync custom metrics and gauges across router replicas.
+    /// Attach this `DataLayer` to a [`ReplicaBus`] topic to sync custom metrics and gauges
+    /// across router replicas. The attachment lasts until the returned guard is dropped or
+    /// closed. Attaching again closes the earlier attachment.
     pub fn attach_replica_bus(
         &self,
         bus: &dyn ReplicaBus,
         topic: &str,
     ) -> Result<DataLayerReplicaHandle, ReplicaBusError> {
-        let inbound_writer = self.clone();
+        // The pool holds the handle and the handle holds this closure, so the closure must not
+        // hold the pool: weak references let the pool, and its watch channel, close when the
+        // last writer goes.
+        let core = Arc::downgrade(&self.core);
+        let watch_tx = Arc::downgrade(&self.watch_tx);
         let handle =
             StateSyncHandle::<DataLayerDelta>::open(bus, topic, move |event| match event {
                 StateSyncEvent::Delta { item, .. } => {
-                    inbound_writer.apply_remote_delta(item);
+                    if let (Some(core), Some(watch_tx)) = (core.upgrade(), watch_tx.upgrade()) {
+                        DataLayerWriter { core, watch_tx }.apply_remote_delta(item);
+                    }
                 }
                 StateSyncEvent::SequenceGap { source_id, missing } => {
                     tracing::debug!(
@@ -690,8 +708,19 @@ impl DataLayerWriter {
                     );
                 }
             })?;
-        *self.core.replica.write() = Some(handle.clone());
-        Ok(DataLayerReplicaHandle::new(handle))
+        let id = self.core.next_attachment.fetch_add(1, Ordering::Relaxed);
+        let previous = self.core.replica.write().replace(ReplicaAttachment {
+            id,
+            handle: handle.clone(),
+        });
+        if let Some(previous) = previous {
+            previous.handle.shutdown_now();
+        }
+        Ok(DataLayerReplicaHandle {
+            handle,
+            id,
+            core: Arc::downgrade(&self.core),
+        })
     }
 
     fn apply_remote_delta(&self, delta: DataLayerDelta) {
@@ -736,9 +765,44 @@ impl DataLayerWriter {
 
 /// Send `delta` to the replica peers when a bus is attached. The delta borrows its name, so a
 /// pool with no bus builds and allocates nothing.
-fn emit(replica: &Option<StateSyncHandle<DataLayerDelta>>, delta: &DataLayerDeltaRef<'_>) {
-    if let Some(handle) = replica {
-        let _ = handle.try_emit_ref(delta);
+fn emit(replica: &Option<ReplicaAttachment>, delta: &DataLayerDeltaRef<'_>) {
+    if let Some(attachment) = replica {
+        let _ = attachment.handle.try_emit_ref(delta);
+    }
+}
+
+/// Guard for one attachment to a replica bus, from [`DataLayerWriter::attach_replica_bus`].
+/// Dropping it closes the bus registration and stops the pool from sending and applying deltas.
+pub struct DataLayerReplicaHandle {
+    handle: StateSyncHandle<DataLayerDelta>,
+    id: u64,
+    core: Weak<SharedCore>,
+}
+
+impl DataLayerReplicaHandle {
+    pub fn replica_id(&self) -> u64 {
+        self.handle.replica_id()
+    }
+
+    /// Close the attachment now. Dropping the guard does the same.
+    pub fn close(&self) {
+        self.handle.shutdown_now();
+        let Some(core) = self.core.upgrade() else {
+            return;
+        };
+        let mut replica = core.replica.write();
+        if replica
+            .as_ref()
+            .is_some_and(|attachment| attachment.id == self.id)
+        {
+            *replica = None;
+        }
+    }
+}
+
+impl Drop for DataLayerReplicaHandle {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
