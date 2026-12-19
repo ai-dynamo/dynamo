@@ -841,13 +841,12 @@ fn proto_0_7_prompt_cache_counts_and_lossless_finish_json() {
 
 #[test]
 fn expanded_video_usage_reaches_the_first_output_chunk() {
-    let mut request = minimal_request();
-    request.multi_modal_data = Some(std::collections::HashMap::from([(
-        "video_url".into(),
+    let request = epd_request(vec![(
+        "video_url",
         vec![MultimodalData::RawUrl(
             "https://example.com/video.mp4".into(),
         )],
-    )]));
+    )]);
     let mut state = ResponseState::new(&request, DisaggregationMode::Aggregated);
     let mut response = sequence_response(false, false, None);
     response.prompt_info = Some(pb::PromptInfo {

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, cast
 
+import vllm.envs as vllm_envs
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
@@ -1051,14 +1052,25 @@ def _prepare_request(
     )
     media_io_kwargs = deepcopy(request_for_sampling.media_io_kwargs or {})
     video_kwargs = media_io_kwargs.get("video", {})
-    fixed_frames = video_num_frames
-    if fixed_frames is not None:
-        video_kwargs = VideoMediaIO.merge_kwargs(
-            {"num_frames": fixed_frames}, video_kwargs
-        )
-    if fixed_frames is not None or has_explicit_video_sampling(video_kwargs):
-        if not video_kwargs.get("video_backend"):
-            video_kwargs["video_backend"] = uniform_video_backend(video_kwargs)
+    multimodal_config = (
+        model_config.multimodal_config if model_config is not None else None
+    )
+    video_defaults = (
+        dict(multimodal_config.media_io_kwargs.get("video", {}))
+        if multimodal_config is not None
+        else {}
+    )
+    if video_num_frames is not None:
+        video_defaults["num_frames"] = video_num_frames
+    requested_backend = video_kwargs.get("video_backend")
+    if video_kwargs or video_defaults:
+        video_defaults.setdefault("video_backend", vllm_envs.VLLM_VIDEO_LOADER_BACKEND)
+    video_kwargs = VideoMediaIO.merge_kwargs(video_defaults, video_kwargs)
+    retained_backend = (
+        requested_backend and video_kwargs.get("video_backend") == requested_backend
+    )
+    if has_explicit_video_sampling(video_kwargs) and not retained_backend:
+        video_kwargs["video_backend"] = uniform_video_backend(video_kwargs)
     if video_kwargs:
         media_io_kwargs["video"] = video_kwargs
     chat_params = ChatParams(

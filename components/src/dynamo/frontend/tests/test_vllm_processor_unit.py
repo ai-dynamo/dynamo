@@ -4277,7 +4277,9 @@ class TestReasoningParserGuidanceForwarding:
         result = await self._preprocess(
             tokenizer,
             reasoning_parser_class=_ModelConfigGatedReasoningParser,
-            model_config=SimpleNamespace(architecture="CohereForCausalLM"),
+            model_config=SimpleNamespace(
+                architecture="CohereForCausalLM", multimodal_config=None
+            ),
         )
 
         assert result.guided_decoding == {"structural_tag": '{"format": "reasoning"}'}
@@ -8176,3 +8178,57 @@ async def test_raw_video_fallback_clears_exact_routing(
         assert info is None
         assert "mm_hashes" not in preprocessed["extra_args"]
         assert "mm_hashes_by_modality" not in preprocessed["extra_args"]
+
+
+@pytest.mark.multimodal
+@pytest.mark.parametrize("configured", [False, True])
+def test_chat_render_applies_startup_decoder_restrictions(monkeypatch, configured):
+    tokenizer = SimpleNamespace(
+        chat_template="{{ messages }}",
+        get_chat_template=lambda *args, **kwargs: "{{ messages }}",
+    )
+    monkeypatch.setattr(
+        prepost_module,
+        "resolve_chat_template",
+        lambda *args, **kwargs: "{{ messages }}",
+    )
+    getattr_env = vllm_envs.__getattr__
+    monkeypatch.setattr(
+        vllm_envs, "__getattr__", getattr(getattr_env, "__wrapped__", getattr_env)
+    )
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    defaults = (
+        {"video_backend": "pynvvideocodec", "device": "cuda", "pool_size": 2, "fps": 1}
+        if configured
+        else {}
+    )
+    config = SimpleNamespace(
+        multimodal_config=SimpleNamespace(media_io_kwargs={"video": defaults})
+    )
+    _, _, _, _, params = _prepare_request(
+        {
+            **TOOL_REQUEST,
+            "media_io_kwargs": {
+                "video": {
+                    "num_frames": 4,
+                    "video_backend": "pynvvideocodec",
+                    "device": "cpu",
+                    "pool_size": 99,
+                }
+            },
+        },
+        tokenizer=tokenizer,
+        tool_parser_class=None,
+        model_config=config,
+    )
+    kwargs = params.media_io_kwargs["video"]
+    assert kwargs["num_frames"] == 4
+    assert "fps" not in kwargs
+    if configured:
+        assert kwargs["video_backend"] == "pynvvideocodec"
+        assert kwargs["device"] == "cuda"
+        assert kwargs["pool_size"] == 2
+    else:
+        assert kwargs["video_backend"] == "opencv"
+        assert "device" not in kwargs
+        assert "pool_size" not in kwargs
