@@ -332,7 +332,7 @@ The following Kubernetes and local workflows use vLLM. For the aggregated SGLang
       }'
     ```
 
-    `agg_lora_hf.sh` loads no adapter. After the worker is ready, send the request it prints, which loads `HF_LORA_REPO` from Hugging Face Hub and names the adapter after it. With the defaults:
+    `agg_lora_hf.sh` loads no adapter. After the worker is ready, send the request it prints. That request loads `LORA_URI` (default `hf://$HF_LORA_REPO`) under the name `LORA_NAME` (default `HF_LORA_REPO` without any `@revision` suffix). With the defaults:
 
     ```bash
     curl -X POST http://localhost:8081/v1/loras \
