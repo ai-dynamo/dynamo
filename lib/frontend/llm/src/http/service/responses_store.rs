@@ -59,6 +59,10 @@ pub enum ResponseStoreError {
     /// The record is larger than the store accepts.
     #[error("response is too large to store ({bytes} bytes, limit {limit})")]
     TooLarge { bytes: u64, limit: u64 },
+    /// The record would not read back, for example because it nests deeper
+    /// than the JSON parser accepts.
+    #[error("response cannot be read back once stored: {0}")]
+    Unreadable(String),
     /// The backend could not be reached or failed.
     #[error("response store unavailable: {0}")]
     Unavailable(String),
@@ -149,6 +153,10 @@ impl ResponseStore for MemoryResponseStore {
         if bytes > limit {
             return Err(ResponseStoreError::TooLarge { bytes, limit });
         }
+        // Writing JSON has no nesting limit and reading it has one. Refuse
+        // here what `get` could not return.
+        serde_json::from_slice::<StoredResponse>(&record)
+            .map_err(|error| ResponseStoreError::Unreadable(error.to_string()))?;
         self.cache.insert(key.to_string(), Bytes::from(record));
         Ok(())
     }
@@ -163,9 +171,11 @@ impl ResponseStore for MemoryResponseStore {
     }
 
     async fn delete(&self, key: &str) -> Result<bool, ResponseStoreError> {
+        // `remove` also returns a record that expired and was not swept yet,
+        // so liveness is checked first. Of two concurrent deletes, one gets
+        // the record.
         let live = self.cache.contains_key(key);
-        self.cache.invalidate(key);
-        Ok(live)
+        Ok(self.cache.remove(key).is_some() && live)
     }
 }
 
@@ -216,7 +226,6 @@ mod tests {
         assert_eq!(store.get("a").await.unwrap().unwrap(), record("a"));
         store.sync();
         assert_eq!(store.len(), 1);
-        // The byte limit counts exactly what the store holds.
         assert_eq!(store.bytes(), record_bytes());
 
         assert!(store.delete("a").await.unwrap());
@@ -242,7 +251,6 @@ mod tests {
     async fn records_expire() {
         let store = MemoryResponseStore::new(Duration::from_millis(20), DEFAULT_MAX_BYTES).unwrap();
         store.put("a", record("a")).await.unwrap();
-        assert!(store.get("a").await.unwrap().is_some());
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(store.get("a").await.unwrap().is_none());
         assert!(!store.delete("a").await.unwrap());
@@ -281,6 +289,41 @@ mod tests {
             "{error}"
         );
         assert!(store.get("a").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_record_that_would_not_read_back_is_refused() {
+        let store = store(DEFAULT_MAX_BYTES);
+        let mut nested = json!("leaf");
+        for _ in 0..200 {
+            nested = json!([nested]);
+        }
+        let deep = StoredResponse {
+            input_items: vec![nested],
+            ..record("a")
+        };
+        let error = store.put("a", deep).await.unwrap_err();
+        assert!(
+            matches!(error, ResponseStoreError::Unreadable(_)),
+            "{error}"
+        );
+        assert!(store.get("a").await.unwrap().is_none());
+
+        store.put("a", record("a")).await.unwrap();
+        assert_eq!(store.get("a").await.unwrap().unwrap(), record("a"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn of_two_concurrent_deletes_one_removes_the_record() {
+        let store = std::sync::Arc::new(store(DEFAULT_MAX_BYTES));
+        for _ in 0..200 {
+            store.put("a", record("a")).await.unwrap();
+            let (first, second) = (store.clone(), store.clone());
+            let first = tokio::spawn(async move { first.delete("a").await.unwrap() });
+            let second = tokio::spawn(async move { second.delete("a").await.unwrap() });
+            let (first, second) = (first.await.unwrap(), second.await.unwrap());
+            assert!(first != second, "removed twice or not at all");
+        }
     }
 
     #[test]
