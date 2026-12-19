@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from dynamo import nixl_connect
+from dynamo.common.multimodal import embedding_transfer
 from dynamo.common.multimodal.embedding_transfer import (
     LocalEmbeddingReceiver,
     LocalEmbeddingSender,
@@ -859,9 +860,84 @@ class TestNixlWriteSenderHandleAndRegistrationCleanup:
 
     @pytest.mark.asyncio
     @pytest.mark.gpu_0
+    async def test_send_embeddings_blocks_same_buffer_until_deferred_deregister_succeeds(
+        self, monkeypatch
+    ):
+        agent = _FakeNixlAgent(
+            terminal_state="DONE",
+            fail_deregister_counts={"reg-1": 10},
+        )
+        sender = self._create_sender(monkeypatch, agent)
+        try:
+            tensor = torch.ones((2, 4), dtype=torch.float32)
+            desc_key = (tensor.data_ptr(), tensor.get_device())
+            agent.get_xfer_descs_error = ValueError("mock descriptor error")
+            with pytest.raises(ValueError, match="mock descriptor error"):
+                await sender.send_embeddings(tensor, stage_embeddings=True)
+
+            assert sender.registered_descs == {}
+            assert desc_key in sender._pending_deregistrations
+            assert agent.registered == ["reg-1"]
+            assert agent.deregistered == []
+
+            # Retrying the same buffer while deferred deregistration still fails
+            # must reject re-registration instead of colliding with pending cleanup.
+            agent.get_xfer_descs_error = None
+            with pytest.raises(
+                RuntimeError, match="deferred deregistration is still pending"
+            ):
+                await sender.send_embeddings(tensor, stage_embeddings=True)
+
+            assert agent.registered == ["reg-1"]
+            assert agent.deregistered == []
+            assert desc_key in sender._pending_deregistrations
+            assert sender.registered_descs == {}
+
+            # Once deferred deregistration succeeds, retrying the same buffer
+            # immediately drains the pending cleanup and completes cleanly.
+            agent.fail_deregister_counts["reg-1"] = 0
+            req, fut = await sender.send_embeddings(tensor, stage_embeddings=True)
+            assert agent.deregistered == ["reg-1"]
+            assert agent.registered == ["reg-1", "reg-2"]
+            assert sender._pending_deregistrations == {}
+
+            agent.pending_notifs = {
+                "receiver-1": [
+                    _encode_handshake(_decode_tensor_id(req), tensor.nbytes, 1)
+                ]
+            }
+            await asyncio.wait_for(fut, timeout=2.0)
+
+            assert set(agent.deregistered) == {"reg-1", "reg-2"}
+            assert sender._pending_deregistrations == {}
+            assert sender.registered_descs == {}
+            assert sender.transfer_tracker == {}
+        finally:
+            sender._state_update_task.cancel()
+            await asyncio.gather(sender._state_update_task, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.gpu_0
     async def test_failed_cleanup_backs_off_and_rate_limits_warnings(
         self, monkeypatch, caplog
     ):
+        real_perf_counter = time.perf_counter
+        now = [0.0]
+
+        class _FakeTime:
+            def perf_counter(self) -> float:
+                return now[0]
+
+            def __getattr__(self, name: str):
+                return getattr(time, name)
+
+        async def wait_until(pred, timeout: float = 1.0) -> None:
+            deadline = real_perf_counter() + timeout
+            while not pred():
+                assert real_perf_counter() < deadline, "Timed out waiting for condition"
+                await asyncio.sleep(0.005)
+
+        monkeypatch.setattr(embedding_transfer, "time", _FakeTime())
         agent = _FakeNixlAgent(
             terminal_state="DONE",
             fail_deregister_counts={"reg-1": 100},
@@ -881,9 +957,19 @@ class TestNixlWriteSenderHandleAndRegistrationCleanup:
                         _encode_handshake(_decode_tensor_id(req_0), tensor_0.nbytes, 1)
                     ]
                 }
-                await asyncio.sleep(0.15)
+                await wait_until(lambda: agent.deregister_calls.get("reg-1", 0) == 1)
+
+                def dereg_warnings():
+                    return [
+                        rec
+                        for rec in caplog.records
+                        if "Failed to deregister NIXL memory" in rec.message
+                    ]
+
+                assert len(dereg_warnings()) == 1
 
                 # Healthy writes must still finish quickly while failing reg-1 backs off.
+                now[0] = 0.04
                 tensor_1 = torch.full((2, 4), 2.0, dtype=torch.float32)
                 req_1, fut_1 = await sender.send_embeddings(
                     tensor_1, stage_embeddings=True
@@ -894,22 +980,36 @@ class TestNixlWriteSenderHandleAndRegistrationCleanup:
                     ]
                 }
                 await asyncio.wait_for(fut_1, timeout=1.0)
+                assert agent.deregister_calls.get("reg-1", 0) == 1
+                assert set(agent.released_handles) == {"handle-1", "handle-2"}
+                assert agent.deregistered == ["reg-2"]
 
-            assert agent.deregister_calls["reg-1"] <= 4
-            dereg_warnings = [
-                rec
-                for rec in caplog.records
-                if "Failed to deregister NIXL memory" in rec.message
-            ]
-            assert len(dereg_warnings) == 1
-            assert set(agent.released_handles) == {"handle-1", "handle-2"}
-            assert agent.deregistered == ["reg-2"]
+                # First retry due at 0.05 (sets next deadline to 0.15).
+                now[0] = 0.05
+                await wait_until(lambda: agent.deregister_calls.get("reg-1", 0) == 2)
 
-            agent.fail_deregister_counts["reg-1"] = 0
-            deadline = time.perf_counter() + 1.0
-            while "reg-1" not in agent.deregistered and time.perf_counter() < deadline:
-                await asyncio.sleep(0.01)
+                # Must not retry before 0.15.
+                now[0] = 0.14
+                await asyncio.sleep(0.02)
+                assert agent.deregister_calls.get("reg-1", 0) == 2
+
+                # Second retry due at 0.05 + 0.10 (~0.15; nudge past float rounding), still rate-limited.
+                now[0] = 0.16
+                await wait_until(lambda: agent.deregister_calls.get("reg-1", 0) == 3)
+                assert len(dereg_warnings()) == 1
+
+                # Warning rate-limit window elapses at 10.0; retry fires and logs second warning.
+                now[0] = 10.5
+                await wait_until(lambda: agent.deregister_calls.get("reg-1", 0) == 4)
+                assert len(dereg_warnings()) == 2
+
+                agent.fail_deregister_counts["reg-1"] = 0
+                now[0] = 10.75
+                await wait_until(lambda: "reg-1" in agent.deregistered)
+
             assert set(agent.deregistered) == {"reg-1", "reg-2"}
+            assert sender.registered_descs == {}
+            assert sender.transfer_tracker == {}
         finally:
             sender._state_update_task.cancel()
             await asyncio.gather(sender._state_update_task, return_exceptions=True)

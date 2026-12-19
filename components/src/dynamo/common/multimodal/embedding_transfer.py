@@ -437,8 +437,7 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
         self.registered_descs = {}
 
         self.id_counter = MonolithicCounter()
-        self._pending_deregistrations: dict[int, list[Any]] = {}
-        self._pending_dereg_counter = MonolithicCounter()
+        self._pending_deregistrations: dict[tuple[int, int], list[Any]] = {}
         self._cleanup_retry_initial_backoff = 0.05
         self._cleanup_retry_max_backoff = 5.0
         self._cleanup_warn_interval = 10.0
@@ -674,6 +673,16 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
                             scheduled_transfer_task = None
                         break
 
+                if (
+                    scheduled_transfer_task is not None
+                    and not self.transfer_tracker
+                    and not inflight_transfers
+                    and not pending_completions
+                    and not self._pending_deregistrations
+                    and self.transfer_queue.empty()
+                ):
+                    scheduled_transfer_task = None
+
                 # short pause to yield control and allow cancellation
                 await asyncio.sleep(0.001)
             except Exception as e:
@@ -724,10 +733,13 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
             return False
 
     def _enqueue_failed_deregistration(
-        self, reg_desc: Any, embeddings: torch.Tensor, now_time: float
+        self,
+        desc_key: tuple[int, int],
+        reg_desc: Any,
+        embeddings: torch.Tensor,
+        now_time: float,
     ) -> None:
-        token = self._pending_dereg_counter.get_next_id()
-        self._pending_deregistrations[token] = [
+        self._pending_deregistrations[desc_key] = [
             reg_desc,
             embeddings,
             now_time + self._cleanup_retry_initial_backoff,
@@ -738,7 +750,7 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
 
     def _process_pending_deregistrations(self, now_time: float) -> int:
         completed = 0
-        for token, entry in list(self._pending_deregistrations.items()):
+        for desc_key, entry in list(self._pending_deregistrations.items()):
             reg_desc, _embeddings, next_retry_at, backoff_s, last_warn_at = entry
             if now_time < next_retry_at:
                 continue
@@ -755,7 +767,7 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
                 entry[2] = now_time + next_backoff
                 entry[3] = next_backoff
             else:
-                self._pending_deregistrations.pop(token, None)
+                self._pending_deregistrations.pop(desc_key, None)
                 completed += 1
         return completed
 
@@ -813,6 +825,28 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
         # In case the same embedding tensor is sent multiple times,
         # we want to avoid potential issues with duplicated NIXL memory registration.
         desc_key = (embeddings.data_ptr(), embeddings.get_device())
+        pending_dereg = self._pending_deregistrations.get(desc_key)
+        if pending_dereg is not None:
+            now_time = time.perf_counter()
+            try:
+                self.nixl_agent.deregister_memory(pending_dereg[0])
+            except self._nixl_error_types as dereg_err:
+                if (now_time - pending_dereg[4]) >= self._cleanup_warn_interval:
+                    logger.warning(
+                        "Failed to deregister deferred NIXL memory for buffer %s: %s",
+                        desc_key,
+                        dereg_err,
+                    )
+                    pending_dereg[4] = now_time
+                raise RuntimeError(
+                    f"Cannot register NIXL memory for buffer {desc_key} while "
+                    "deferred deregistration is still pending"
+                ) from dereg_err
+            self._pending_deregistrations.pop(desc_key, None)
+            try:
+                self.transfer_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
         if desc_key not in self.registered_descs:
             registered_desc = self.nixl_agent.register_memory(embeddings)
             self.registered_descs[desc_key] = [registered_desc, 1]
@@ -833,7 +867,7 @@ class NixlWriteEmbeddingSender(AbstractEmbeddingSender):
                         dereg_err,
                     )
                     self._enqueue_failed_deregistration(
-                        reg_desc, embeddings, time.perf_counter()
+                        desc_key, reg_desc, embeddings, time.perf_counter()
                     )
             raise
 
