@@ -10,8 +10,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ChannelMetricSource, DataLayer, MetricIngestManager, PoolStateClosed, WorkerLoadTotals,
-    WorkerMetricBatch,
+    ChannelMetricSource, MetricIngestManager, PoolStateClosed, WorkerLoadTotals, WorkerMetricBatch,
+    channel,
 };
 
 fn cap(max_seqs: u64, total_blocks: u64) -> WorkerCapacity {
@@ -20,7 +20,7 @@ fn cap(max_seqs: u64, total_blocks: u64) -> WorkerCapacity {
 
 #[test]
 fn columnar_snapshot_reuses_unchanged_arcs_and_omits_unused_columns() {
-    let (writer, handle) = DataLayer::channel();
+    let (writer, handle) = channel();
     let w0 = WorkerWithDpRank::new(10, 0);
     let w1 = WorkerWithDpRank::new(20, 0);
 
@@ -72,7 +72,7 @@ fn columnar_snapshot_reuses_unchanged_arcs_and_omits_unused_columns() {
 
 #[test]
 fn urgent_custom_metric_swaps_immediately() {
-    let (writer, handle) = DataLayer::channel();
+    let (writer, handle) = channel();
     let w0 = WorkerWithDpRank::new(1, 0);
     writer.upsert_worker(w0, cap(8, 256));
 
@@ -96,7 +96,7 @@ fn concurrent_urgent_writers_never_publish_an_older_snapshot() {
     const WRITERS: u64 = 16;
     const WRITES: u64 = 4_000;
 
-    let (writer, handle) = DataLayer::channel();
+    let (writer, handle) = channel();
     writer.set_workers(
         (0..WRITERS)
             .map(|id| (WorkerWithDpRank::new(id, 0), cap(8, 256)))
@@ -133,7 +133,7 @@ fn concurrent_urgent_writers_never_publish_an_older_snapshot() {
 
 #[test]
 fn non_finite_custom_metric_values_are_dropped() {
-    let (writer, handle) = DataLayer::channel();
+    let (writer, handle) = channel();
     let w0 = WorkerWithDpRank::new(1, 0);
     writer.upsert_worker(w0, cap(8, 256));
     let id = writer.register_metric("est_wait_ms").unwrap();
@@ -151,7 +151,7 @@ fn non_finite_custom_metric_values_are_dropped() {
 /// flush carries its timestamp. A changed value still publishes at once.
 #[test]
 fn urgent_sample_with_an_unchanged_value_does_not_publish() {
-    let (writer, handle) = DataLayer::channel();
+    let (writer, handle) = channel();
     let w0 = WorkerWithDpRank::new(1, 0);
     writer.upsert_worker(w0, cap(8, 256));
     let id = writer.register_metric("est_wait_ms").unwrap();
@@ -181,7 +181,7 @@ fn urgent_sample_with_an_unchanged_value_does_not_publish() {
 /// A batch for a rank the pool does not hold is dropped before its names are registered.
 #[test]
 fn batch_for_an_unknown_rank_registers_no_metric() {
-    let (writer, handle) = DataLayer::channel();
+    let (writer, handle) = channel();
     let known = WorkerWithDpRank::new(1, 0);
     writer.upsert_worker(known, cap(8, 256));
     let before = handle.latest();
@@ -203,7 +203,7 @@ fn batch_for_an_unknown_rank_registers_no_metric() {
 fn metric_registry_refuses_names_past_the_bound() {
     use crate::{MAX_CUSTOM_METRICS, MetricRegistryFull};
 
-    let (writer, handle) = DataLayer::channel();
+    let (writer, handle) = channel();
     let w0 = WorkerWithDpRank::new(1, 0);
     writer.upsert_worker(w0, cap(8, 256));
     for index in 0..MAX_CUSTOM_METRICS {
@@ -238,7 +238,7 @@ fn metric_registry_refuses_names_past_the_bound() {
 fn a_future_timestamp_neither_blocks_later_samples_nor_stays_fresh() {
     use crate::now_epoch_ms;
 
-    let (writer, handle) = DataLayer::channel();
+    let (writer, handle) = channel();
     let w0 = WorkerWithDpRank::new(1, 0);
     writer.upsert_worker(w0, cap(8, 256));
     let id = writer.register_metric("est_wait_ms").unwrap();
@@ -260,7 +260,7 @@ fn a_future_timestamp_neither_blocks_later_samples_nor_stays_fresh() {
 
 #[tokio::test]
 async fn watch_stream_notifies_and_closes_cleanly_on_writer_drop() {
-    let (writer, mut handle) = DataLayer::channel();
+    let (writer, mut handle) = channel();
     let w0 = WorkerWithDpRank::new(1, 0);
 
     let task = tokio::spawn(async move {
@@ -286,7 +286,7 @@ async fn watch_stream_closes_on_writer_drop_with_a_replica_bus_attached() {
     for drop_guard_first in [false, true] {
         let cluster = InMemoryReplicaCluster::new();
         let bus = cluster.add_replica();
-        let (writer, mut handle) = DataLayer::channel();
+        let (writer, mut handle) = channel();
         let guard = writer
             .attach_replica_bus(bus.as_ref(), "data-layer-poc")
             .expect("attach replica");
@@ -309,8 +309,8 @@ async fn replica_bus_syncs_custom_metrics_across_router_replicas() {
     let bus_a = cluster.add_replica();
     let bus_b = cluster.add_replica();
 
-    let (writer_a, handle_a) = DataLayer::channel();
-    let (writer_b, mut handle_b) = DataLayer::channel();
+    let (writer_a, handle_a) = channel();
+    let (writer_b, mut handle_b) = channel();
 
     let w0 = WorkerWithDpRank::new(100, 0);
     let w1 = WorkerWithDpRank::new(200, 0);
@@ -403,7 +403,7 @@ async fn replica_bus_syncs_custom_metrics_across_router_replicas() {
 
 #[tokio::test]
 async fn channel_metric_source_ingests_into_data_layer() {
-    let (writer, mut handle) = DataLayer::channel();
+    let (writer, mut handle) = channel();
     let w1 = WorkerWithDpRank::new(1, 0);
     writer.set_workers(vec![(w1, cap(8, 1024))]);
     writer.flush();
@@ -449,7 +449,7 @@ async fn channel_metric_source_ingests_into_data_layer() {
 fn grpc_metric_batch_converts_and_ingests_into_data_layer() {
     use crate::{MetricBatch, MetricEntry};
 
-    let (writer, handle) = DataLayer::channel();
+    let (writer, handle) = channel();
     let w1 = WorkerWithDpRank::new(1, 0);
     writer.set_workers(vec![(w1, cap(8, 1024))]);
     writer.flush();

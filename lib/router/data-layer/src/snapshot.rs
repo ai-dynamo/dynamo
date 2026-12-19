@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use dynamo_router_protocol::worker::{WorkerCapacity, WorkerWithDpRank};
-use serde::{Deserialize, Serialize};
 
 /// Pre-registered custom metric identifier avoiding string hashing on the hot path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+/// The id is an index into one pool's columns: it means nothing in another pool or process
+/// and is never sent on a wire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MetricId(pub(crate) u16);
 
 impl MetricId {
@@ -19,7 +20,7 @@ impl MetricId {
 }
 
 /// Scalar custom engine metric sample with epoch-ms freshness timestamp.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MetricSample {
     pub value: f64,
     /// When a router received the sample, in milliseconds since the Unix epoch on that router's
@@ -37,7 +38,7 @@ impl MetricSample {
 }
 
 /// Compact per-rank active load totals (24 bytes).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorkerLoadTotals {
     pub active_requests: u64,
     pub active_prefill_tokens: u64,

@@ -290,7 +290,7 @@ impl SelectionCore {
             .get_or_try_init(|| -> Result<Arc<SelectionEntry>, SelectionError> {
                 // Fail before starting tasks or opening the indexer: a failed init reruns on every
                 // later upsert to this partition.
-                let (data_layer, pool_state) = dynamo_router_data_layer::DataLayer::channel();
+                let (data_layer, pool_state) = dynamo_router_data_layer::channel();
                 let selector = (self.worker_selection_policy_factory)(
                     WorkerSelectionPolicyContext::new(
                         &self.config.selection,

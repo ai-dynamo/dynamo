@@ -1582,15 +1582,8 @@ async fn data_layer_custom_metrics_are_gated_by_worker_inputs() {
     );
     core.upsert_worker(worker(1)).await.expect("worker upsert");
     let writer = core.data_layer_writer(&default_key()).expect("writer");
-    writer
-        .set_custom_metric_by_name(
-            WorkerWithDpRank::new(1, 0),
-            "qf_dummy_penalty_ms",
-            42.0,
-            1000,
-            true,
-        )
-        .unwrap();
+    let metric_id = writer.register_metric("qf_dummy_penalty_ms").unwrap();
+    writer.set_custom_metric(WorkerWithDpRank::new(1, 0), metric_id, 42.0, 1000, true);
 
     core.select(select_request()).await.expect("select");
     assert_eq!(*observed.lock(), None);

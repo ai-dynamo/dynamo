@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use dynamo_router_protocol::worker::{WorkerCapacity, WorkerWithDpRank};
@@ -11,7 +11,6 @@ use dynamo_state_sync_core::{ReplicaBus, ReplicaBusError, StateSyncEvent, StateS
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
 
 use crate::snapshot::{MetricColumn, MetricId, PoolSnapshot, WorkerLoadTotals};
 use crate::sync::{DataLayerDelta, DataLayerDeltaRef};
@@ -253,9 +252,6 @@ impl MutableState {
     /// Write the engine-reported used blocks of the rank at `row`. Returns whether the value
     /// changed.
     fn apply_kv_used_blocks(&mut self, row: usize, blocks: u64, observed_at_ms: u64) -> bool {
-        if self.kv_used_ts.len() != self.workers.len() {
-            self.kv_used_ts = vec![0; self.workers.len()];
-        }
         if observed_at_ms < self.kv_used_ts[row] {
             return false;
         }
@@ -400,29 +396,26 @@ struct SharedCore {
     next_attachment: AtomicU64,
 }
 
-/// Entry point for constructing a paired [`DataLayerWriter`] and [`PoolStateHandle`].
-pub struct DataLayer;
-
-impl DataLayer {
-    pub fn channel() -> (DataLayerWriter, PoolStateHandle) {
-        let initial = Arc::new(PoolSnapshot::empty(now_epoch_ms()));
-        let (watch_tx, watch_rx) = watch::channel(Arc::clone(&initial));
-        let core = Arc::new(SharedCore {
-            latest: ArcSwap::from(initial),
-            state: Mutex::new(MutableState::new()),
-            replica: RwLock::new(None),
-            next_attachment: AtomicU64::new(0),
-        });
-        let writer = DataLayerWriter {
-            core: Arc::clone(&core),
-            watch_tx: Arc::new(watch_tx),
-        };
-        let handle = PoolStateHandle { core, watch_rx };
-        (writer, handle)
-    }
+/// Create one worker pool's DataLayer: the host-side [`DataLayerWriter`] and a read-only
+/// [`PoolStateHandle`] on the same state.
+pub fn channel() -> (DataLayerWriter, PoolStateHandle) {
+    let initial = Arc::new(PoolSnapshot::empty(now_epoch_ms()));
+    let (watch_tx, watch_rx) = watch::channel(Arc::clone(&initial));
+    let core = Arc::new(SharedCore {
+        latest: ArcSwap::from(initial),
+        state: Mutex::new(MutableState::new()),
+        replica: RwLock::new(None),
+        next_attachment: AtomicU64::new(0),
+    });
+    let writer = DataLayerWriter {
+        core: Arc::clone(&core),
+        watch_tx: Arc::new(watch_tx),
+    };
+    let handle = PoolStateHandle { core, watch_rx };
+    (writer, handle)
 }
 
-/// Host-side writer for one worker pool's [`DataLayer`]. Never exposed to plugins.
+/// Host-side writer for one worker pool's DataLayer. Never exposed to plugins.
 #[derive(Clone)]
 pub struct DataLayerWriter {
     core: Arc<SharedCore>,
@@ -574,20 +567,6 @@ impl DataLayerWriter {
         }
     }
 
-    /// Convenience helper registering the metric name if needed and setting its sample.
-    pub fn set_custom_metric_by_name(
-        &self,
-        worker: WorkerWithDpRank,
-        name: &str,
-        value: f64,
-        observed_at_ms: u64,
-        urgent: bool,
-    ) -> Result<MetricId, MetricRegistryFull> {
-        let id = self.register_metric(name)?;
-        self.set_custom_metric(worker, id, value, observed_at_ms, urgent);
-        Ok(id)
-    }
-
     /// Apply a normalized [`crate::ingest::WorkerMetricBatch`] from any
     /// [`crate::ingest::WorkerMetricSource`]. A batch for a rank that is not registered is
     /// dropped whole, before any of its metric names is registered.
@@ -657,27 +636,6 @@ impl DataLayerWriter {
         self.core.latest.store(Arc::clone(&snapshot));
         let _ = self.watch_tx.send(snapshot);
         true
-    }
-
-    /// Spawn a background coalescing task flushing dirty state every `interval` until cancelled.
-    pub fn spawn_coalescer(
-        &self,
-        interval: Duration,
-        cancel: CancellationToken,
-    ) -> tokio::task::JoinHandle<()> {
-        let writer = self.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    _ = ticker.tick() => {
-                        writer.flush();
-                    }
-                }
-            }
-        })
     }
 
     /// Attach this `DataLayer` to a [`ReplicaBus`] topic to sync custom metrics and gauges

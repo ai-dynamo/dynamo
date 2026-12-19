@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Persistent columnar pool-state [`DataLayer`] for Dynamo routers.
+//! Persistent columnar pool-state DataLayer for Dynamo routers. [`channel`] creates one pool's
+//! writer and handle.
 //!
 //! Produces immutable [`PoolSnapshot`] values published both through an `ArcSwap`
 //! for lock-free request-path reads (`PoolStateHandle::latest`) and through a
@@ -22,8 +23,8 @@ mod tests;
 pub use grpc_ingest::{GrpcMetricSource, MetricBatch, MetricEntry, WorkerMetricsClient};
 pub use ingest::{ChannelMetricSource, MetricIngestManager, WorkerMetricBatch, WorkerMetricSource};
 pub use layer::{
-    DataLayer, DataLayerReplicaHandle, DataLayerWriter, MAX_CUSTOM_METRICS, MetricRegistryFull,
-    PoolStateClosed, PoolStateHandle, now_epoch_ms,
+    DataLayerReplicaHandle, DataLayerWriter, MAX_CUSTOM_METRICS, MetricRegistryFull,
+    PoolStateClosed, PoolStateHandle, channel, now_epoch_ms,
 };
 pub use snapshot::{
     MetricColumn, MetricId, MetricSample, PoolSnapshot, WorkerLoadTotals, WorkerStateView,
