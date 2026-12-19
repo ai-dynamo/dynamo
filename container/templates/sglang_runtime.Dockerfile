@@ -145,6 +145,10 @@ COPY --chown=dynamo:0 --from=nixl_builder /opt/intel/intel_nixl/lib/x86_64-linux
 
 COPY --chown=dynamo:0 --from=nixl_builder /opt/dynamo/dist/nixl/ /opt/dynamo/wheelhouse/nixl/
 COPY --chown=dynamo:0 --from=nixl_builder /workspace/nixl/build/src/bindings/python/nixl-meta/nixl-*.whl /opt/dynamo/wheelhouse/nixl/
+# Replace the image's nixl and nixl-cu12 with Dynamo's build. Dynamo's nixl-xpu
+# wheel provides the same nixl_cu12 module, so the image's must go first.
+RUN pip uninstall -y nixl nixl-cu12 && \
+    pip install --no-deps /opt/dynamo/wheelhouse/nixl/nixl*.whl
 
 # Install RDMA libraries required for UCX to find RDMA devices
 RUN apt-get update && \
@@ -169,17 +173,16 @@ ${LD_LIBRARY_PATH:-}
 {% endif %}
 
 {% if target not in ("dev", "local-dev") %}
-# Runtime target installs only the prebuilt Dynamo wheels. SGLang and its NIXL
-# packages come from the upstream lmsysorg/sglang runtime image; --no-deps keeps
-# pip from replacing that stack. Dev/local-dev build from source later in the
-# shared dev stage after the workspace is bind-mounted.
+# Runtime target installs only the prebuilt Dynamo wheels. SGLang and, on CUDA,
+# its NIXL come from the upstream lmsysorg/sglang runtime image; --no-deps keeps
+# pip from replacing that stack. XPU replaces NIXL above. Dev/local-dev build
+# from source later in the shared dev stage after the workspace is bind-mounted.
 COPY --chmod=775 --chown=dynamo:0 --from=wheel_builder /opt/dynamo/dist/*.whl /opt/dynamo/wheelhouse/
 
 {% if device == "xpu" %}
 RUN pip install --no-deps \
         /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl \
         /opt/dynamo/wheelhouse/ai_dynamo*any.whl \
-        /opt/dynamo/wheelhouse/nixl/nixl*.whl \
         "distro==1.9.0" \
         "pydantic==2.13.5" \
         "pydantic-core==2.46.5"
