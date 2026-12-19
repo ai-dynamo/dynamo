@@ -20,6 +20,7 @@ use super::*;
 struct Mock {
     healthy: Arc<AtomicBool>,
     model_unavailable_once: Arc<AtomicBool>,
+    extra_model: bool,
     abort: Arc<Mutex<Option<pb::AbortRequest>>>,
     telemetry: bool,
 }
@@ -72,7 +73,11 @@ impl pb::control_server::Control for Mock {
     ) -> Result<Response<pb::ServerInfo>, Status> {
         Ok(Response::new(pb::ServerInfo {
             engine_role: pb::EngineRole::Aggregated as i32,
-            supported_models: vec!["mock".into()],
+            supported_models: if self.extra_model {
+                vec!["other".into(), "mock".into()]
+            } else {
+                vec!["mock".into()]
+            },
             capacity: self.telemetry.then_some(pb::DeploymentCapacity {
                 kv_block_size: Some(16),
                 total_kv_blocks: Some(8),
@@ -392,6 +397,30 @@ async fn minimum_tokens_must_fit_effective_budget() {
             );
         }
     }
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn discovery_selects_configured_model_over_first_advertised() {
+    let endpoint = serve(Mock {
+        extra_model: true,
+        ..Default::default()
+    })
+    .await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    assert!(
+        engine
+            .prepare("unknown", None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("multiple models")
+    );
+    engine.prepare("/models/local", Some("mock")).await.unwrap();
+    assert_eq!(
+        engine.start(0).await.unwrap().served_model_name.as_deref(),
+        Some("mock")
+    );
     engine.cleanup().await.unwrap();
 }
 

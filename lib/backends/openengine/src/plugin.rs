@@ -62,7 +62,12 @@ pub fn engine_factory(parameters: Parameters) -> EngineFactory {
             let endpoint = GrpcEndpoint::parse(&target.url, "--grpc-endpoint")?;
             target.worker.model_name = parameters.model_path;
             let engine = OpenEngine::new(endpoint, parameters.transport);
-            engine.prepare().await?;
+            engine
+                .prepare(
+                    &target.worker.model_name,
+                    target.worker.served_model_name.as_deref(),
+                )
+                .await?;
             let state = engine.connected()?;
             target.worker.enable_local_indexer &= !state.kv_ranks.is_empty();
             target.worker.enable_kv_routing &=

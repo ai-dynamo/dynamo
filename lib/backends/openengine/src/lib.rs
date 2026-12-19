@@ -111,7 +111,11 @@ impl OpenEngine {
             .ok_or_else(|| engine_shutdown("OpenEngine is not running"))
     }
 
-    async fn discover(&self) -> Result<Connected, DynamoError> {
+    async fn discover(
+        &self,
+        model_path: &str,
+        served_name: Option<&str>,
+    ) -> Result<Connected, DynamoError> {
         let pool = Client::connect(PEER, &self.endpoint, self.transport).await?;
         let server = rpc("GetServerInfo", pool.server_info()).await?;
         if server.minimum_client_revision > CLIENT_REVISION {
@@ -127,7 +131,18 @@ impl OpenEngine {
                 server.engine_role
             )));
         }
-        let model_name = server.supported_models.first().cloned().unwrap_or_default();
+        let model_name = match server.supported_models.as_slice() {
+            [] => String::new(),
+            [only] => only.clone(),
+            models => [served_name, Some(model_path)]
+                .into_iter()
+                .flatten()
+                .find(|name| models.iter().any(|model| model == name))
+                .map(str::to_owned)
+                .ok_or_else(|| invalid_argument(
+                    "OpenEngine server advertises multiple models; specify a matching model path or served name",
+                ))?,
+        };
         let model = loop {
             match timeout(CONTROL_TIMEOUT, pool.model_info(model_name.clone())).await {
                 Ok(Ok(model)) => break model,
@@ -204,11 +219,18 @@ impl OpenEngine {
         })
     }
 
-    async fn prepare(&self) -> Result<(), DynamoError> {
+    async fn prepare(
+        &self,
+        model_path: &str,
+        served_name: Option<&str>,
+    ) -> Result<(), DynamoError> {
         self.transport.validate()?;
-        let state = timeout(self.transport.startup_deadline, self.discover())
-            .await
-            .map_err(|_| connection_timeout("OpenEngine startup timed out"))??;
+        let state = timeout(
+            self.transport.startup_deadline,
+            self.discover(model_path, served_name),
+        )
+        .await
+        .map_err(|_| connection_timeout("OpenEngine startup timed out"))??;
         self.connected
             .set(state)
             .map_err(|_| engine_shutdown("OpenEngine already connected"))
@@ -250,7 +272,7 @@ async fn rpc<T>(
 impl LLMEngine for OpenEngine {
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
         if self.connected.get().is_none() && !self.shutdown.is_cancelled() {
-            self.prepare().await?;
+            self.prepare("", None).await?;
         }
         Ok(self.connected()?.config.clone())
     }
