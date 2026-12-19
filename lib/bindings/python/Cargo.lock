@@ -2489,6 +2489,7 @@ name = "dynamo-kv-hashing"
 version = "1.9.0"
 dependencies = [
  "derive_builder",
+ "dynamo-rattle-sys",
  "dynamo-tokens",
  "serde",
  "serde_json",
@@ -3798,6 +3799,7 @@ version = "1.9.0"
 dependencies = [
  "async-trait",
  "crossbeam-queue",
+ "dynamo-rattle-sys",
  "dynamo-router-protocol",
  "dynamo-session-affinity",
  "dynamo-slot-tracker",
