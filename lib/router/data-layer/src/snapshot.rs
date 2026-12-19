@@ -7,6 +7,7 @@ use std::time::Instant;
 use dynamo_router_protocol::worker::{WorkerCapacity, WorkerWithDpRank};
 
 /// Pre-registered custom metric identifier avoiding string hashing on the hot path.
+///
 /// The id is an index into one pool's columns: it means nothing in another pool or process
 /// and is never sent on a wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -14,22 +15,37 @@ pub struct MetricId(pub(crate) u16);
 
 impl MetricId {
     #[inline]
-    pub const fn as_usize(self) -> usize {
+    pub(crate) const fn as_usize(self) -> usize {
         self.0 as usize
     }
 }
 
-/// Scalar custom engine metric sample with epoch-ms freshness timestamp.
+/// One custom metric sample for one worker rank: the last value a worker reported for the
+/// metric, with the time a router received it.
+///
+/// A sample has no expiry. It stays until the worker reports the metric again or the rank
+/// leaves the pool, so a reader that needs a recent value checks [`Self::is_fresh`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MetricSample {
-    pub value: f64,
-    /// When a router received the sample, in milliseconds since the Unix epoch on that router's
-    /// clock: this router's for a worker stream, a peer router's for a replicated sample. Never
-    /// later than this router's clock at the time the sample was stored.
-    pub observed_at_ms: u64,
+    pub(crate) value: f64,
+    pub(crate) observed_at_ms: u64,
 }
 
 impl MetricSample {
+    /// The reported value, in the unit the worker defines for the metric. Always finite.
+    #[inline]
+    pub const fn value(self) -> f64 {
+        self.value
+    }
+
+    /// When a router received the sample, in milliseconds since the Unix epoch on that router's
+    /// clock: this router's for a worker stream, a peer router's for a replicated sample. Never
+    /// later than this router's clock at the time the sample was stored.
+    #[inline]
+    pub const fn observed_at_ms(self) -> u64 {
+        self.observed_at_ms
+    }
+
     /// Whether the sample is at most `max_age_ms` old at `now_ms` on this router's clock.
     #[inline]
     pub const fn is_fresh(self, now_ms: u64, max_age_ms: u64) -> bool {
@@ -37,58 +53,114 @@ impl MetricSample {
     }
 }
 
-/// Compact per-rank active load totals (24 bytes).
+/// One rank's active load as this frontend projects it from the requests it booked itself: the
+/// work of other frontends is not in it. The host samples it on a timer (every 100 ms in the
+/// scheduler), so a value is up to one sampling interval old, and it is a pool-level reading,
+/// not the per-request projection the `LOAD` input group gives a scorer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorkerLoadTotals {
-    pub active_requests: u64,
-    pub active_prefill_tokens: u64,
-    pub active_decode_blocks: u64,
+    pub(crate) active_requests: u64,
+    pub(crate) active_prefill_tokens: u64,
+    pub(crate) active_decode_blocks: u64,
 }
 
-/// Dense, cache-friendly column for one registered custom engine metric.
+impl WorkerLoadTotals {
+    /// Built by the host that samples the load.
+    pub const fn new(
+        active_requests: u64,
+        active_prefill_tokens: u64,
+        active_decode_blocks: u64,
+    ) -> Self {
+        Self {
+            active_requests,
+            active_prefill_tokens,
+            active_decode_blocks,
+        }
+    }
+
+    /// Requests this frontend booked on the rank and has not released.
+    #[inline]
+    pub const fn active_requests(self) -> u64 {
+        self.active_requests
+    }
+
+    /// Prompt tokens of the booked requests that are still in prefill. The frontend decays a
+    /// request's remaining prefill with elapsed time, so the value is an estimate as of the
+    /// sample, and it changes between samples while a prefill runs.
+    #[inline]
+    pub const fn active_prefill_tokens(self) -> u64 {
+        self.active_prefill_tokens
+    }
+
+    /// KV blocks the booked requests hold while they decode, as the frontend counts them.
+    #[inline]
+    pub const fn active_decode_blocks(self) -> u64 {
+        self.active_decode_blocks
+    }
+}
+
+/// One registered custom metric: a cell per worker rank, in the snapshot's rank order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MetricColumn {
-    pub id: MetricId,
-    pub name: Arc<str>,
-    pub values: Vec<f64>,
+    pub(crate) id: MetricId,
+    pub(crate) name: Arc<str>,
+    pub(crate) values: Vec<f64>,
     /// Epoch ms when each rank's sample was observed (`0` means absent).
-    pub observed_at_ms: Vec<u64>,
+    pub(crate) observed_at_ms: Vec<u64>,
 }
 
 impl MetricColumn {
+    /// The id the metric has in this pool.
+    #[inline]
+    pub fn id(&self) -> MetricId {
+        self.id
+    }
+
+    /// The name the metric was registered with.
+    #[inline]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The sample of the rank at `index` in the snapshot's rank order. `None` when the rank has
+    /// reported no sample for this metric or `index` is out of range.
     #[inline]
     pub fn get(&self, index: usize) -> Option<MetricSample> {
-        let ts = *self.observed_at_ms.get(index)?;
-        if ts == 0 {
+        let observed_at_ms = *self.observed_at_ms.get(index)?;
+        if observed_at_ms == 0 {
             return None;
         }
         Some(MetricSample {
-            value: self.values[index],
-            observed_at_ms: ts,
+            value: *self.values.get(index)?,
+            observed_at_ms,
         })
     }
 }
 
-/// Columnar (SoA) immutable snapshot of a worker pool.
+/// Columnar (SoA) immutable snapshot of one worker pool: every registered rank of one routing
+/// partition, with its advertised capacity and, when a host feeds them, its sampled load, its
+/// engine-reported used KV blocks and its custom metrics.
 ///
-/// Unchanged columns share their `Arc` across publishes (zero copy); unused
-/// feeds stay `None` or empty (zero allocation).
+/// A snapshot never changes. A newer one replaces it when the worker set, a load sample or a
+/// metric changes; hold a snapshot for one read pass and take the latest for the next.
+/// Unchanged columns share their `Arc` across publishes (zero copy); unused feeds stay `None`
+/// or empty (zero allocation).
 #[derive(Clone, Debug)]
 pub struct PoolSnapshot {
-    pub sequence: u64,
-    pub captured_at: Instant,
-    pub captured_at_ms: u64,
+    pub(crate) sequence: u64,
+    pub(crate) captured_at: Instant,
+    pub(crate) captured_at_ms: u64,
     /// Sorted ascending by `(worker_id, dp_rank)` for O(log N) lookup.
-    pub workers: Arc<[WorkerWithDpRank]>,
-    pub capacities: Arc<[WorkerCapacity]>,
-    pub loads: Option<Arc<[WorkerLoadTotals]>>,
-    pub kv_used_blocks: Option<Arc<[Option<u64>]>>,
+    pub(crate) workers: Arc<[WorkerWithDpRank]>,
+    pub(crate) capacities: Arc<[WorkerCapacity]>,
+    pub(crate) loads: Option<Arc<[WorkerLoadTotals]>>,
+    pub(crate) kv_used_blocks: Option<Arc<[Option<u64>]>>,
     /// Indexed by `MetricId::as_usize()`.
-    pub custom_metrics: Arc<[Arc<MetricColumn>]>,
+    pub(crate) custom_metrics: Arc<[Arc<MetricColumn>]>,
 }
 
 impl PoolSnapshot {
-    pub fn empty(captured_at_ms: u64) -> Self {
+    pub(crate) fn empty(captured_at_ms: u64) -> Self {
         Self {
             sequence: 0,
             captured_at: Instant::now(),
@@ -101,6 +173,34 @@ impl PoolSnapshot {
         }
     }
 
+    /// The pool's publish counter: `0` for the empty snapshot a pool starts with, then one
+    /// more for each published snapshot. It never goes backwards for one pool.
+    #[inline]
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// When the snapshot was built, on this process's monotonic clock.
+    #[inline]
+    pub fn captured_at(&self) -> Instant {
+        self.captured_at
+    }
+
+    /// When the snapshot was built, in milliseconds since the Unix epoch on this router's
+    /// clock. Compare it with [`MetricSample::observed_at_ms`] to age a sample.
+    #[inline]
+    pub fn captured_at_ms(&self) -> u64 {
+        self.captured_at_ms
+    }
+
+    /// The registered ranks, sorted ascending by `(worker_id, dp_rank)`. A draining or
+    /// overloaded rank is still listed: eligibility is the host's, not the snapshot's.
+    #[inline]
+    pub fn workers(&self) -> &[WorkerWithDpRank] {
+        &self.workers
+    }
+
+    /// Number of registered ranks.
     #[inline]
     pub fn len(&self) -> usize {
         self.workers.len()
@@ -111,11 +211,13 @@ impl PoolSnapshot {
         self.workers.is_empty()
     }
 
+    /// The position of `worker` in [`Self::workers`], or `None` when the rank is not registered.
     #[inline]
     pub fn worker_index(&self, worker: WorkerWithDpRank) -> Option<usize> {
         self.workers.binary_search(&worker).ok()
     }
 
+    /// One rank's row, or `None` when the rank is not registered.
     #[inline]
     pub fn get(&self, worker: WorkerWithDpRank) -> Option<WorkerStateView<'_>> {
         let index = self.worker_index(worker)?;
@@ -125,6 +227,7 @@ impl PoolSnapshot {
         })
     }
 
+    /// The row at `index` in [`Self::workers`], or `None` when `index` is out of range.
     #[inline]
     pub fn get_at(&self, index: usize) -> Option<WorkerStateView<'_>> {
         (index < self.workers.len()).then_some(WorkerStateView {
@@ -133,6 +236,7 @@ impl PoolSnapshot {
         })
     }
 
+    /// Every rank's row, in the order of [`Self::workers`].
     #[inline]
     pub fn iter(&self) -> impl ExactSizeIterator<Item = WorkerStateView<'_>> + '_ {
         (0..self.workers.len()).map(|index| WorkerStateView {
@@ -141,11 +245,20 @@ impl PoolSnapshot {
         })
     }
 
+    /// The registered custom metrics, in id order.
+    #[inline]
+    pub fn metric_columns(&self) -> impl ExactSizeIterator<Item = &MetricColumn> + '_ {
+        self.custom_metrics.iter().map(Arc::as_ref)
+    }
+
+    /// The column of metric `id`, or `None` when the metric was registered after this snapshot.
     #[inline]
     pub fn metric_column(&self, id: MetricId) -> Option<&MetricColumn> {
         self.custom_metrics.get(id.as_usize()).map(Arc::as_ref)
     }
 
+    /// The column registered as `name`. This compares names column by column: resolve the
+    /// [`MetricId`] once and use [`Self::metric_column`] on a path that runs per request.
     #[inline]
     pub fn metric_column_by_name(&self, name: &str) -> Option<&MetricColumn> {
         self.custom_metrics
@@ -154,6 +267,8 @@ impl PoolSnapshot {
             .map(Arc::as_ref)
     }
 
+    /// The sample `worker` last reported for metric `id`. `None` when the rank or the metric is
+    /// not registered, or the rank has reported no sample.
     #[inline]
     pub fn metric_value(&self, worker: WorkerWithDpRank, id: MetricId) -> Option<MetricSample> {
         let col = self.metric_column(id)?;
@@ -161,6 +276,7 @@ impl PoolSnapshot {
         col.get(index)
     }
 
+    /// [`Self::metric_value`] by metric name, with the cost of [`Self::metric_column_by_name`].
     #[inline]
     pub fn metric_value_by_name(
         &self,
@@ -186,11 +302,14 @@ impl<'a> WorkerStateView<'a> {
         self.snapshot.workers[self.index]
     }
 
+    /// The capacity the worker advertises in its runtime config.
     #[inline]
     pub fn capacity(self) -> WorkerCapacity {
         self.snapshot.capacities[self.index]
     }
 
+    /// The rank's sampled load. `None` until the host has sampled once; a host samples only
+    /// for a policy that took the pool-state handle when it was built.
     #[inline]
     pub fn load(self) -> Option<WorkerLoadTotals> {
         self.snapshot
@@ -199,6 +318,8 @@ impl<'a> WorkerStateView<'a> {
             .and_then(|col| col.get(self.index).copied())
     }
 
+    /// KV blocks the engine last reported in use on the rank. `None` when no host feeds the
+    /// gauge or the rank has not reported it. Like a custom metric it has no expiry.
     #[inline]
     pub fn kv_used_blocks(self) -> Option<u64> {
         self.snapshot
@@ -207,11 +328,14 @@ impl<'a> WorkerStateView<'a> {
             .and_then(|col| col.get(self.index).copied().flatten())
     }
 
+    /// The rank's sample for metric `id`; `None` when it has reported none.
     #[inline]
     pub fn metric(self, id: MetricId) -> Option<MetricSample> {
         self.snapshot.metric_column(id)?.get(self.index)
     }
 
+    /// [`Self::metric`] by metric name, with the cost of
+    /// [`PoolSnapshot::metric_column_by_name`].
     #[inline]
     pub fn metric_by_name(self, name: &str) -> Option<MetricSample> {
         self.snapshot.metric_column_by_name(name)?.get(self.index)

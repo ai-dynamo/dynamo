@@ -1438,7 +1438,7 @@ async fn data_layer_custom_metrics_drive_selection_and_background_watcher() {
             for (cand, cost) in candidates.iter().zip(costs) {
                 let penalty = cand
                     .worker_metric(self.metric_id)
-                    .map_or(0.0, |sample| sample.value);
+                    .map_or(0.0, |sample| sample.value());
                 *cost = penalty * weight;
             }
             Ok(())
@@ -1556,7 +1556,7 @@ async fn data_layer_custom_metrics_are_gated_by_worker_inputs() {
         ) -> Result<usize, WorkerSelectionPolicyError> {
             *self.observed.lock() = input
                 .worker_metric_by_name(0, "qf_dummy_penalty_ms")
-                .map(|s| s.value);
+                .map(|s| s.value());
             Ok(0)
         }
     }

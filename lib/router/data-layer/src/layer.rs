@@ -764,7 +764,8 @@ impl Drop for DataLayerReplicaHandle {
     }
 }
 
-/// Read-only pool-state handle exposed to policies, detectors, and controllers.
+/// Pool-state handle exposed to policies, detectors, and controllers. It reads snapshots; the
+/// one write it allows is [`Self::resolve_or_register_metric`], which registers a metric name.
 #[derive(Clone)]
 pub struct PoolStateHandle {
     core: Arc<SharedCore>,

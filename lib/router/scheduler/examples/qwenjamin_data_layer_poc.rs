@@ -78,13 +78,13 @@ impl WorkerScorer for QfCustomMetricScorer {
         for (cand, cost) in candidates.iter().zip(costs) {
             let penalty = cand
                 .worker_metric(self.penalty_metric)
-                .map_or(1_000.0, |s| s.value);
+                .map_or(1_000.0, |s| s.value());
             let est_wait = cand
                 .worker_metric(self.wait_metric)
-                .map_or(0.0, |s| s.value);
+                .map_or(0.0, |s| s.value());
             let thermal_bonus = cand
                 .worker_metric(self.thermal_metric)
-                .map_or(0.0, |s| s.value * 0.01);
+                .map_or(0.0, |s| s.value() * 0.01);
             *cost = (penalty * weight + est_wait - thermal_bonus).max(0.0);
         }
         Ok(())
@@ -268,8 +268,8 @@ async fn main() -> Result<()> {
                 let mut max_p = f64::NEG_INFINITY;
                 for row in snap.iter() {
                     if let Some(s) = row.metric(penalty_metric) {
-                        min_p = min_p.min(s.value);
-                        max_p = max_p.max(s.value);
+                        min_p = min_p.min(s.value());
+                        max_p = max_p.max(s.value());
                     }
                 }
                 if min_p.is_finite() && max_p.is_finite() && (max_p - min_p) > 20.0 {
@@ -496,11 +496,11 @@ async fn main() -> Result<()> {
         let prev_val = snap
             .get(WorkerWithDpRank::new(prev_winner.worker_id, 0))
             .and_then(|r| r.metric_by_name("qf_dummy_penalty_ms"))
-            .map(|s| s.value);
+            .map(|s| s.value());
         let next_val = snap
             .get(WorkerWithDpRank::new(next_target.worker_id, 0))
             .and_then(|r| r.metric_by_name("qf_dummy_penalty_ms"))
-            .map(|s| s.value);
+            .map(|s| s.value());
         if prev_val == Some(500.0) && next_val == Some(1.5) {
             break;
         }
@@ -540,18 +540,18 @@ async fn main() -> Result<()> {
     println!("\n--- Phase 3: Columnar PoolSnapshot verification (gRPC push stream) ---");
     println!(
         "  PoolSnapshot seq={} workers={} custom_metric_columns={} bg_watcher_updates={} bg_observed_workers={}",
-        snap.sequence,
+        snap.sequence(),
         snap.len(),
-        snap.custom_metrics.len(),
+        snap.metric_columns().len(),
         bg_snapshots.load(Ordering::Relaxed),
         bg_last_workers.load(Ordering::Relaxed),
     );
     for row in snap.iter() {
-        let p = row.metric_by_name("qf_dummy_penalty_ms").map(|s| s.value);
-        let w = row.metric_by_name("qf_est_wait_ms").map(|s| s.value);
+        let p = row.metric_by_name("qf_dummy_penalty_ms").map(|s| s.value());
+        let w = row.metric_by_name("qf_est_wait_ms").map(|s| s.value());
         let t = row
             .metric_by_name("qf_thermal_headroom_pct")
-            .map(|s| s.value);
+            .map(|s| s.value());
         println!(
             "  row worker_id={} dp={} kv_used={:?} penalty={:?} est_wait={:?} thermal={:?}",
             row.worker().worker_id,

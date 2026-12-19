@@ -419,19 +419,19 @@ impl SelectionCore {
                                 _ = sampler_cancel.cancelled() => return,
                                 _ = ticker.tick() => {
                                     let snap = sampler_handle.latest();
-                                    if !snap.workers.is_empty() {
+                                    if !snap.is_empty() {
                                         load_buf.clear();
                                         let reader = sampler_slots
                                             .worker_load_reader(tokio::time::Instant::now());
-                                        for &w in snap.workers.iter() {
+                                        for &w in snap.workers() {
                                             if let Some(proj) = reader.get(w) {
                                                 load_buf.push((
                                                     w,
-                                                    dynamo_router_data_layer::WorkerLoadTotals {
-                                                        active_requests: proj.active_requests as u64,
-                                                        active_prefill_tokens: proj.active_prefill_tokens as u64,
-                                                        active_decode_blocks: proj.active_decode_blocks as u64,
-                                                    },
+                                                    dynamo_router_data_layer::WorkerLoadTotals::new(
+                                                        proj.active_requests as u64,
+                                                        proj.active_prefill_tokens as u64,
+                                                        proj.active_decode_blocks as u64,
+                                                    ),
                                                 ));
                                             }
                                         }
