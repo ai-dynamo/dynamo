@@ -18,21 +18,17 @@ use std::sync::Arc;
 
 use dynamo_backend_common::{
     CompletionUsage, DisaggregationMode, DynamoError, FinishReason, LLMEngineOutput,
-    MultimodalData, PreprocessedRequest, PromptTokensDetails, StopReason, TopLogprob, usage,
+    MultimodalData, PreprocessedRequest, usage,
 };
 
 use dynamo_kv_events::zmq_wire::IMAGE_ROUTING_UUID_PREFIX;
-
-use dynamo_backend_common::transport::v14::PromptField;
+use dynamo_openengine::convert::{self, SamplingPolicy, stop_token_ids};
+use dynamo_openengine::stream::ResponseHandler;
 
 use crate::client::{self, ModelLimits};
 use crate::disagg;
 use crate::encoder_handoff;
 use crate::proto as pb;
-
-/// A chunk's delta token IDs, the selected-token logprob sequence, and the
-/// per-token top-k alternatives, all aligned with each other.
-type MappedTokens = (Vec<u32>, Option<Vec<f64>>, Option<Vec<Vec<TopLogprob>>>);
 
 #[cfg(test)]
 pub(crate) fn build_generate_request(
@@ -90,7 +86,7 @@ pub(crate) fn build_generate_request_with_routing(
         },
         DisaggregationMode::Aggregated | DisaggregationMode::Encode => None,
     };
-    let guided = guided_decoding(&request)?;
+    let guided = convert::guided_decoding(&request, "TensorRT-LLM OpenEngine server")?;
     let session_id = request
         .agent_context
         .as_ref()
@@ -108,13 +104,9 @@ pub(crate) fn build_generate_request_with_routing(
             (allow_dp_rank && rank.is_some()).then_some(request_id)
         })
         .map(str::to_string);
-    let include_stop_in_output = has_visible_stop_tokens(&request).then_some(true);
+    let include_stop_in_output = convert::visible_stop_in_output(&request);
     let input = request_input(&mut request, limits)?;
-    let sampling = &request.sampling_options;
-    let top_k = normalize_top_k(sampling.top_k)?;
-    let seed = normalize_seed(sampling.seed)?;
-    let stop = &request.stop_conditions;
-    let output = &request.output_options;
+    let sampling = convert::sampling(&request, SamplingPolicy::RejectNegativeTopK)?;
 
     Ok(pb::GenerateRequest {
         request_id: request_id.to_string(),
@@ -122,48 +114,14 @@ pub(crate) fn build_generate_request_with_routing(
         // served by the loaded model (single-model server).
         model: model.to_string(),
         input: Some(input),
-        sampling: Some(pb::SamplingParams {
-            temperature: sampling.temperature.map(f64::from),
-            top_p: sampling.top_p.map(f64::from),
-            top_k,
-            min_p: sampling.min_p.map(f64::from),
-            frequency_penalty: sampling.frequency_penalty.map(f64::from),
-            presence_penalty: sampling.presence_penalty.map(f64::from),
-            repetition_penalty: sampling.repetition_penalty.map(f64::from),
-            seed,
-            num_sequences: Some(1),
-        }),
-        stopping: Some(pb::StoppingOptions {
+        sampling: Some(sampling),
+        stopping: Some(convert::stopping(
+            &request,
             max_tokens,
-            // Forwarded on a context-only request too. The minimum only masks
-            // EOS until the sequence reaches it, so it cannot extend a context
-            // phase that `max_tokens` already caps at one token. Dropping it
-            // would let the prefill worker sample EOS on that token, finish with
-            // `Stop` instead of `PrefillReady`, and leave the frontend treating
-            // a request that never met its minimum as complete.
-            min_tokens: stop.min_tokens,
-            conditions: stop_conditions(&request),
-            ignore_eos: stop.ignore_eos,
-            // Keeps a matched visible stop token (e.g. Harmony's `<|call|>`) in
-            // the output. A visible token equal to `end_id` finishes as END_ID
-            // and may still be dropped.
             include_stop_in_output,
-        }),
-        response: Some(pb::ResponseOptions {
-            // A prefill worker streams no tokens to the client, but it must
-            // still be asked for logprobs: the context phase produces the first
-            // generated token, and its logprob only reaches the decode worker
-            // if the context request computed it (the server carries it as
-            // `first_gen_log_probs` in the handoff). Suppressing it here makes
-            // the decode worker report that first token as missing its logprob.
-            return_output_logprobs: Some(output.logprobs.is_some()),
-            output_candidates: output.logprobs.map(output_candidates),
-            // Prompt logprobs are rejected in `validate_request` (no
-            // `LLMEngineOutput` field to surface them).
-            return_prompt_logprobs: None,
-            prompt_candidates: None,
-            prompt_logprob_start: None,
-        }),
+            true,
+        )),
+        response: Some(convert::output_logprobs(request.output_options.logprobs, 1)),
         guided,
         media,
         encoded_media,
@@ -636,84 +594,6 @@ fn reject_impossible_minimum(
     Ok(())
 }
 
-fn normalize_top_k(top_k: Option<i32>) -> Result<Option<i32>, DynamoError> {
-    // Dynamo uses -1/0 (or absence) for "consider all tokens"; the OpenEngine
-    // server treats an unset top_k the same way. Forward only a positive cap;
-    // reject other negatives rather than silently widening them to "all tokens".
-    match top_k {
-        None | Some(-1) | Some(0) => Ok(None),
-        Some(value) if value > 0 => Ok(Some(value)),
-        Some(value) => Err(client::invalid_argument(format!(
-            "top_k must be -1, 0, or positive; got {value}"
-        ))),
-    }
-}
-
-fn normalize_seed(seed: Option<i64>) -> Result<Option<u64>, DynamoError> {
-    // OpenEngine's seed is `uint64`; reject a negative seed rather than silently
-    // dropping it and losing reproducibility.
-    seed.map(|seed| {
-        u64::try_from(seed)
-            .map_err(|_| client::invalid_argument(format!("seed must be non-negative; got {seed}")))
-    })
-    .transpose()
-}
-
-fn output_candidates(count: u32) -> pb::CandidateTokenSelection {
-    // TRT-LLM computes the selected-token logprob only when at least one
-    // candidate is requested, so floor the wire value at 1: `logprobs=0`
-    // (selected token, no alternatives) still yields the chosen-token logprob.
-    // The original count is preserved in `ResponseState` to decide whether to
-    // surface alternatives.
-    pb::CandidateTokenSelection {
-        selection: Some(pb::candidate_token_selection::Selection::TopN(count.max(1))),
-    }
-}
-
-fn stop_conditions(request: &PreprocessedRequest) -> Vec<pb::StopCondition> {
-    let stop = &request.stop_conditions;
-    let mut conditions = Vec::new();
-    if let Some(stop_strings) = stop.stop.as_ref() {
-        for text in stop_strings {
-            conditions.push(pb::StopCondition {
-                condition: Some(pb::stop_condition::Condition::StopText(text.clone())),
-            });
-        }
-    }
-    for id in stop_token_ids(request) {
-        conditions.push(pb::StopCondition {
-            condition: Some(pb::stop_condition::Condition::StopTokenId(id)),
-        });
-    }
-    conditions
-}
-
-/// TensorRT-LLM 1.3.0rc29's `min_tokens` holds back only `end_id`, so any of
-/// these can end generation early (NVIDIA/TensorRT-LLM#20188).
-fn stop_token_ids(request: &PreprocessedRequest) -> Vec<u32> {
-    let stop = &request.stop_conditions;
-    let mut ids = BTreeSet::new();
-    for values in [
-        stop.stop_token_ids.as_ref(),
-        stop.stop_token_ids_hidden.as_ref(),
-        stop.stop_token_ids_visible.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        ids.extend(values.iter().copied());
-    }
-    ids.into_iter().collect()
-}
-
-fn has_visible_stop_tokens(request: &PreprocessedRequest) -> bool {
-    request
-        .stop_conditions
-        .stop_token_ids_visible
-        .as_ref()
-        .is_some_and(|ids| !ids.is_empty())
-}
-
 /// Hidden stop IDs to remove when the engine confirms they ended generation.
 fn retained_hidden_stop_ids(request: &PreprocessedRequest) -> BTreeSet<u32> {
     let visible = request
@@ -725,59 +605,6 @@ fn retained_hidden_stop_ids(request: &PreprocessedRequest) -> BTreeSet<u32> {
         .into_iter()
         .filter(|id| !visible.contains(id))
         .collect()
-}
-
-fn guided_decoding(
-    request: &PreprocessedRequest,
-) -> Result<Option<pb::GuidedDecoding>, DynamoError> {
-    let Some(guided) = request.sampling_options.guided_decoding.as_ref() else {
-        return Ok(None);
-    };
-    if guided.backend.is_some() || guided.whitespace_pattern.is_some() {
-        return Err(client::invalid_argument(
-            "guided decoding backend and whitespace_pattern are not supported by the TensorRT-LLM OpenEngine server",
-        ));
-    }
-
-    use pb::guided_decoding::Guide;
-    let mut guides = Vec::new();
-    if let Some(json) = &guided.json {
-        guides.push(Guide::JsonSchema(json_guide(json)));
-    }
-    if let Some(regex) = &guided.regex {
-        guides.push(Guide::Regex(regex.clone()));
-    }
-    if let Some(grammar) = &guided.grammar {
-        guides.push(Guide::EbnfGrammar(grammar.clone()));
-    }
-    if let Some(tag) = &guided.structural_tag {
-        guides.push(Guide::StructuralTag(json_guide(tag)));
-    }
-    if guided.choice.is_some() {
-        // `choice` is in the OpenEngine contract but the TensorRT-LLM server
-        // rejects it; fail fast with a clear message.
-        return Err(client::invalid_argument(
-            "guided decoding `choice` is not supported by the TensorRT-LLM OpenEngine server",
-        ));
-    }
-    if guides.len() > 1 {
-        return Err(client::invalid_argument(
-            "only one guided decoding constraint may be set",
-        ));
-    }
-    Ok(guides.pop().map(|guide| pb::GuidedDecoding {
-        guide: Some(guide),
-        backend: String::new(),
-    }))
-}
-
-/// A guide is either a JSON string carried verbatim or a JSON value rendered to
-/// its string form (schema / structural tag).
-fn json_guide(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::String(guide) => guide.clone(),
-        value => value.to_string(),
-    }
 }
 
 fn validate_request(
@@ -944,7 +771,7 @@ impl ResponseState {
             prompt_tokens: request.token_ids.len() as u32,
             completion_tokens: 0,
             output_logprobs: request.output_options.logprobs,
-            held_stop_ids: stop_token_ids(request).into_iter().collect(),
+            held_stop_ids: stop_token_ids(request),
             hidden_stop_ids: retained_hidden_stop_ids(request),
             pending_stop: None,
             phase: if mode.is_prefill() {
@@ -961,16 +788,18 @@ impl ResponseState {
             },
         }
     }
+}
 
-    pub(crate) fn prompt_tokens(&self) -> u32 {
-        self.prompt_tokens
+impl ResponseHandler for ResponseState {
+    fn token_counts(&self) -> (u32, u32) {
+        (self.prompt_tokens, self.completion_tokens)
     }
 
-    pub(crate) fn completion_tokens(&self) -> u32 {
-        self.completion_tokens
+    fn incomplete(&self) -> DynamoError {
+        client::stream_incomplete("TensorRT-LLM Generate ended before a terminal response")
     }
 
-    pub(crate) fn convert(
+    fn convert(
         &mut self,
         response: pb::GenerateResponse,
     ) -> Result<Option<LLMEngineOutput>, DynamoError> {
@@ -994,7 +823,9 @@ impl ResponseState {
             )),
         }
     }
+}
 
+impl ResponseState {
     /// Terminal chunk for a prefill worker.
     ///
     /// `PrefillReady` *is* the terminal event for a `context_only` request — the
@@ -1039,7 +870,7 @@ impl ResponseState {
         &mut self,
         token: pb::TokenOutput,
     ) -> Result<Option<LLMEngineOutput>, DynamoError> {
-        check_output_index(token.output_index)?;
+        convert::check_output_index(token.output_index, client::protocol_error)?;
         if let Phase::Prefill { held } = &mut self.phase {
             // Whole `TokenInfo`s, not just the IDs: a context request that ends
             // without a handoff returns these to the client, and by then the
@@ -1061,7 +892,8 @@ impl ResponseState {
         {
             self.pending_stop = tokens.pop();
         }
-        let (token_ids, log_probs, top_logprobs) = self.map_tokens(tokens)?;
+        let (token_ids, log_probs, top_logprobs) =
+            convert::map_tokens(tokens, self.output_logprobs, client::protocol_error)?;
         if token_ids.is_empty() {
             // A text-only delta (e.g. stop-string holdback): the sidecar streams
             // token IDs and lets the frontend detokenize, so there is nothing to
@@ -1082,7 +914,7 @@ impl ResponseState {
         finished: pb::GenerationFinished,
         reported: Option<pb::Usage>,
     ) -> Result<LLMEngineOutput, DynamoError> {
-        check_output_index(finished.output_index)?;
+        convert::check_output_index(finished.output_index, client::protocol_error)?;
         // A decode engine counts the blocks transferred into it as cache hits,
         // a different quantity from the context phase's prefix-cache hit that
         // would read as a ~100% hit rate on every disaggregated request. Once
@@ -1098,31 +930,18 @@ impl ResponseState {
         // The final response carries authoritative usage; prefer it over the
         // counts accumulated while streaming.
         if let Some(reported) = reported {
-            if reported.prompt_tokens != 0 {
-                self.prompt_tokens = reported.prompt_tokens;
-            }
-            if reported.completion_tokens != 0 {
-                self.completion_tokens = reported.completion_tokens;
-            }
+            convert::update_usage_counts(
+                &reported,
+                &mut self.prompt_tokens,
+                &mut self.completion_tokens,
+                false,
+            );
             if engine_measured_the_cache {
                 cached_tokens = reported.cached_prompt_tokens;
             }
         }
 
-        let finish_reason = match pb::FinishReason::try_from(finished.reason).map_err(|_| {
-            client::protocol_error(format!("unknown finish reason {}", finished.reason))
-        })? {
-            pb::FinishReason::Stop => FinishReason::Stop,
-            pb::FinishReason::Length => FinishReason::Length,
-            pb::FinishReason::Cancelled => FinishReason::Cancelled,
-            // Fail closed on an unspecified reason rather than reporting a clean
-            // stop for a version-skewed or malformed terminal.
-            pb::FinishReason::Unspecified => {
-                return Err(client::protocol_error(
-                    "terminal response has an unspecified finish reason",
-                ));
-            }
-        };
+        let finish_reason = convert::finish_reason(finished.reason, client::protocol_error)?;
 
         // A context request only reaches a `finished` event when it produced no
         // handoff: the server suppresses the terminal once it has sent
@@ -1159,7 +978,7 @@ impl ResponseState {
         let (token_ids, log_probs, top_logprobs) = if held.is_empty() {
             (Vec::new(), None, None)
         } else {
-            self.map_tokens(held)?
+            convert::map_tokens(held, self.output_logprobs, client::protocol_error)?
         };
 
         let mut terminal = LLMEngineOutput {
@@ -1169,86 +988,16 @@ impl ResponseState {
             index: Some(0),
             finish_reason: Some(finish_reason),
             completion_usage: Some(CompletionUsage {
-                prompt_tokens_details: cached_prompt_tokens(cached_tokens, self.prompt_tokens),
+                prompt_tokens_details: convert::prompt_tokens_details(
+                    cached_tokens,
+                    Some(self.prompt_tokens),
+                ),
                 ..usage(self.prompt_tokens, self.completion_tokens)
             }),
             ..Default::default()
         };
-        terminal.stop_reason = stop_match.map(|matched| match matched {
-            pb::stop_match::Match::StopTokenId(id) | pb::stop_match::Match::EosTokenId(id) => {
-                StopReason::Int(i64::from(id))
-            }
-            pb::stop_match::Match::StopText(text) => StopReason::String(text),
-        });
+        terminal.stop_reason = stop_match.map(convert::stop_reason);
         Ok(terminal)
-    }
-
-    /// One pass over the owned deltas. Token IDs, selected-token logprobs, and
-    /// the candidate lists all come from the same `TokenInfo`s, and this runs on
-    /// every token of every request.
-    fn map_tokens(&self, tokens: Vec<pb::TokenInfo>) -> Result<MappedTokens, DynamoError> {
-        let mut token_ids = Vec::with_capacity(tokens.len());
-        let Some(count) = self.output_logprobs else {
-            token_ids.extend(tokens.into_iter().map(|info| info.token_id));
-            return Ok((token_ids, None, None));
-        };
-        let mut log_probs = Vec::with_capacity(tokens.len());
-        // `logprobs=0` keeps the selected-token logprob but omits the top
-        // alternatives.
-        let wants_candidates = count != 0;
-        let mut top_logprobs = Vec::with_capacity(if wants_candidates { tokens.len() } else { 0 });
-        for info in tokens {
-            let token_id = info.token_id;
-            let rank = info.rank.unwrap_or(0);
-            // Logprobs were requested, so every delta token must carry its
-            // selected-token logprob; a missing value is protocol drift.
-            let logprob = info.logprob.ok_or_else(|| {
-                client::protocol_error(format!("token {token_id} is missing its logprob"))
-            })?;
-            if wants_candidates {
-                top_logprobs.push(if info.candidates.is_empty() {
-                    vec![TopLogprob {
-                        rank,
-                        token_id,
-                        token: None,
-                        logprob,
-                        bytes: None,
-                    }]
-                } else {
-                    info.candidates
-                        .into_iter()
-                        .map(|candidate| TopLogprob {
-                            rank: candidate.rank.unwrap_or(0),
-                            token_id: candidate.token_id,
-                            token: None,
-                            logprob: candidate.logprob,
-                            bytes: None,
-                        })
-                        .collect()
-                });
-            }
-            token_ids.push(token_id);
-            log_probs.push(logprob);
-        }
-        Ok((
-            token_ids,
-            Some(log_probs),
-            wants_candidates.then_some(top_logprobs),
-        ))
-    }
-}
-
-/// The OpenEngine contract requires an explicit index even for output zero, and
-/// the sidecar streams a single sequence: anything else is drift.
-fn check_output_index(index: Option<u32>) -> Result<(), DynamoError> {
-    match index {
-        Some(0) => Ok(()),
-        Some(index) => Err(client::protocol_error(format!(
-            "received unsupported output index {index}"
-        ))),
-        None => Err(client::protocol_error(
-            "response carried no output index; the OpenEngine contract requires one",
-        )),
     }
 }
 
@@ -1265,28 +1014,16 @@ fn prefill_usage(reported: Option<pb::Usage>, prompt_tokens: u32) -> CompletionU
         prompt_tokens
     };
     CompletionUsage {
-        prompt_tokens_details: cached_prompt_tokens(reported.cached_prompt_tokens, prompt_tokens),
+        prompt_tokens_details: convert::prompt_tokens_details(
+            reported.cached_prompt_tokens,
+            Some(prompt_tokens),
+        ),
         ..usage(prompt_tokens, 0)
     }
 }
 
-/// A server that counts cache hits against an expanded prompt would otherwise
-/// report more cached tokens than the prompt the client actually sent.
-fn cached_prompt_tokens(cached: Option<u32>, prompt_tokens: u32) -> Option<PromptTokensDetails> {
-    cached.map(|cached_tokens| PromptTokensDetails {
-        audio_tokens: None,
-        cached_tokens: Some(cached_tokens.min(prompt_tokens)),
-        ..Default::default()
-    })
-}
-
 pub(crate) fn engine_error(error: pb::EngineError) -> DynamoError {
-    let code = pb::ErrorCode::try_from(error.code).unwrap_or(pb::ErrorCode::Unspecified);
-    let message = if error.message.trim().is_empty() {
-        format!("TensorRT-LLM reported engine error {code:?}")
-    } else {
-        format!("TensorRT-LLM engine error: {}", error.message)
-    };
+    let (code, message) = convert::engine_error_message(&error, "TensorRT-LLM");
     match code {
         pb::ErrorCode::InvalidArgument | pb::ErrorCode::UnsupportedFeature => {
             client::invalid_argument(message)
@@ -1377,26 +1114,6 @@ pub(crate) fn build_encode_request(
         }),
         media,
     })
-}
-
-/// Where `GenerateRequest` keeps the prompt's token ids: the `token_ids` arm of `input`
-/// (field 4), then `TokenIds.ids` (field 1).
-pub(crate) struct TokenIdsPrompt;
-
-impl PromptField for TokenIdsPrompt {
-    type Request = pb::GenerateRequest;
-    type Id = u32;
-    const PATH: &'static [u32] = &[4, 1];
-
-    fn take_ids(request: &mut pb::GenerateRequest) -> Option<Vec<u32>> {
-        match request.input.take() {
-            Some(pb::generate_request::Input::TokenIds(token_ids)) => Some(token_ids.ids),
-            other => {
-                request.input = other;
-                None
-            }
-        }
-    }
 }
 
 #[cfg(test)]

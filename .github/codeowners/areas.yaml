@@ -232,6 +232,7 @@ areas:
   - examples/custom_backend/
   - lib/backends/common/
   - lib/backends/common/examples/
+  - lib/backends/openengine/
   - lib/backends/plugins/
   - lib/sidecar/dynamo-sidecar
   - lib/sidecar/README.md
@@ -1304,6 +1305,10 @@ shared:
 - glob: lib/sidecar/lpx/
   owners:
   - lpx
+  - sidecar
+- glob: lib/sidecar/openengine/
+  owners:
+  - runtime
   - sidecar
 - glob: lib/sidecar/sglang/
   owners:

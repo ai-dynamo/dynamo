@@ -19,6 +19,10 @@ use dynamo_backend_common::{
     PreprocessedRequest, WorkerConfig,
 };
 use dynamo_frontend_protocols::worker::preprocessor::REQUIRES_ENCODER_RESULT;
+use dynamo_openengine::convert::capacity_registration;
+use dynamo_openengine::telemetry::{
+    LoadPollLogging, LoadPollPolicy, component_snapshot, poll_load, snapshot_timestamp_is_fresh,
+};
 use futures::stream::BoxStream;
 use tokio::sync::OnceCell;
 use tokio::task::JoinHandle;
@@ -74,6 +78,7 @@ struct RoutingState {
     dp_size: u32,
     dp_targeting: bool,
     heartbeat_timeout: Option<Duration>,
+    kv_block_size: Option<u32>,
     sources: Vec<pb::KvEventSource>,
     initial_snapshots: Vec<ComponentSnapshot>,
 }
@@ -95,6 +100,7 @@ pub struct TrtllmEngine {
     routing: OnceCell<RoutingState>,
     supervision: RoutingSupervision,
     metrics_task: Arc<Mutex<Option<JoinHandle<()>>>>,
+    kv_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     cancel: CancellationToken,
     load_failed: CancellationToken,
     /// Cancelled once TensorRT-LLM stops serving after `start`, with the reason set first.
@@ -203,6 +209,7 @@ impl TrtllmEngine {
             routing: OnceCell::new(),
             supervision: RoutingSupervision::PRODUCTION,
             metrics_task: Arc::new(Mutex::new(None)),
+            kv_tasks: Arc::new(Mutex::new(Vec::new())),
             cancel: CancellationToken::new(),
             load_failed: CancellationToken::new(),
             lost: CancellationToken::new(),
@@ -438,6 +445,7 @@ impl LLMEngine for TrtllmEngine {
                         node,
                         dp_targeting: false,
                         heartbeat_timeout: None,
+                        kv_block_size: None,
                         sources: Vec::new(),
                         initial_snapshots: Vec::new(),
                     });
@@ -460,11 +468,11 @@ impl LLMEngine for TrtllmEngine {
                 let parallelism = server.parallelism.unwrap_or_default();
                 let dp_size = parallelism.data_parallel_size.unwrap_or(1).max(1);
                 let capacity = server.capacity.unwrap_or_default();
-                model.kv_cache_block_size = capacity.kv_block_size.filter(|value| *value > 0);
-                model.total_kv_blocks = capacity.total_kv_blocks.filter(|value| *value > 0);
-                model.max_num_seqs = capacity.max_running_requests.filter(|value| *value > 0);
-                model.max_num_batched_tokens =
-                    capacity.max_batched_tokens.filter(|value| *value > 0);
+                let registration = capacity_registration(&capacity, false, true);
+                model.kv_cache_block_size = registration.kv_cache_block_size;
+                model.total_kv_blocks = registration.total_kv_blocks;
+                model.max_num_seqs = registration.max_num_seqs;
+                model.max_num_batched_tokens = registration.max_num_batched_tokens;
                 model.data_parallel_size = Some(dp_size);
                 model.data_parallel_start_rank =
                     Some(parallelism.data_parallel_start_rank.unwrap_or(0));
@@ -482,6 +490,11 @@ impl LLMEngine for TrtllmEngine {
                     ));
                 }
                 if events_enabled {
+                    if node.is_none() {
+                        prefer_grpc_sources(&mut sources);
+                    } else {
+                        sources.retain(|source| !dynamo_openengine::is_grpc_kv_source(source));
+                    }
                     validate_kv_sources(&sources, dp_size)?;
                 }
                 if let Some(node) = &node {
@@ -506,6 +519,7 @@ impl LLMEngine for TrtllmEngine {
                     dp_size,
                     dp_targeting,
                     heartbeat_timeout,
+                    kv_block_size: model.kv_cache_block_size,
                     sources,
                     initial_snapshots,
                 })
@@ -617,6 +631,14 @@ impl LLMEngine for TrtllmEngine {
 
     async fn cleanup(&self) -> Result<(), DynamoError> {
         self.cancel.cancel();
+        for task in self
+            .kv_tasks
+            .lock()
+            .map_err(|_| client::engine_shutdown("KV task lock poisoned"))?
+            .drain(..)
+        {
+            task.abort();
+        }
         let task = self
             .metrics_task
             .lock()
@@ -660,7 +682,26 @@ impl LLMEngine for TrtllmEngine {
         routing
             .sources
             .iter()
-            .map(|source| to_kv_event_source(source, routing.heartbeat_timeout))
+            .map(|source| {
+                if dynamo_openengine::is_grpc_kv_source(source) {
+                    let (client, _) = self.connection.get().ok_or_else(|| {
+                        client::engine_shutdown("TensorRT-LLM sidecar is not started")
+                    })?;
+                    let rank = validate_kv_source(source, routing.dp_size)?;
+                    let block_size = routing.kv_block_size.ok_or_else(|| {
+                        client::protocol_error("gRPC KV source has no block size")
+                    })?;
+                    Ok(dynamo_openengine::grpc_kv_source(
+                        client.openengine().clone(),
+                        rank,
+                        block_size,
+                        self.cancel.clone(),
+                        Arc::clone(&self.kv_tasks),
+                    ))
+                } else {
+                    to_kv_event_source(source, routing.heartbeat_timeout)
+                }
+            })
             .collect()
     }
 
@@ -692,47 +733,18 @@ impl LLMEngine for TrtllmEngine {
                     publisher.publish(snapshot.dp_rank, snapshot);
                 }
                 let task = tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(LOAD_POLL_INTERVAL);
-                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    let mut warned = false;
-                    let mut deadline = tokio::time::Instant::now() + load_staleness_limit;
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => break,
-                            _ = tokio::time::sleep_until(deadline) => {
-                                load_failed.cancel();
-                                break;
-                            }
-                            _ = interval.tick() => {
-                                let load = tokio::select! {
-                                    biased;
-                                    _ = cancel.cancelled() => break,
-                                    _ = tokio::time::sleep_until(deadline) => {
-                                        load_failed.cancel();
-                                        break;
-                                    }
-                                    load = client.get_load(true) => load,
-                                };
-                                match load.and_then(|load| {
-                                    load_snapshots(load, dp_size)
-                                }) {
-                                    Ok(snapshots) => {
-                                        warned = false;
-                                        deadline = tokio::time::Instant::now() + load_staleness_limit;
-                                        for snapshot in snapshots {
-                                            publisher.publish(snapshot.dp_rank, snapshot);
-                                        }
-                                    }
-                                    Err(error) if !warned => {
-                                        warned = true;
-                                        tracing::warn!(%error, "GetLoad poll failed; suppressing repeated warnings");
-                                    }
-                                    Err(error) => tracing::debug!(%error, "GetLoad poll failed"),
-                                }
-                            }
-                        }
-                    }
+                    poll_load(
+                        LoadPollPolicy {
+                            interval: LOAD_POLL_INTERVAL,
+                            staleness_limit: load_staleness_limit,
+                            logging: LoadPollLogging::Plain,
+                        },
+                        publisher,
+                        cancel,
+                        load_failed,
+                        || async { load_snapshots(client.get_load(true).await?, dp_size) },
+                    )
+                    .await;
                 });
                 *task_slot.lock().expect("metrics task mutex poisoned") = Some(task);
                 Ok(())
@@ -764,11 +776,26 @@ pub(crate) fn validate_kv_sources(
     Ok(())
 }
 
+fn prefer_grpc_sources(sources: &mut Vec<pb::KvEventSource>) {
+    let grpc_ranks: HashSet<_> = sources
+        .iter()
+        .filter(|source| dynamo_openengine::is_grpc_kv_source(source))
+        .filter_map(|source| source.data_parallel_rank)
+        .collect();
+    sources.retain(|source| {
+        source.transport != "zmq"
+            || !source
+                .data_parallel_rank
+                .is_some_and(|rank| grpc_ranks.contains(&rank))
+    });
+}
+
 pub(crate) fn validate_kv_source(
     source: &pb::KvEventSource,
     dp_size: u32,
 ) -> Result<u32, DynamoError> {
-    if source.transport != "zmq" || source.encoding != "msgpack" {
+    let grpc = dynamo_openengine::is_grpc_kv_source(source);
+    if !grpc && (source.transport != "zmq" || source.encoding != "msgpack") {
         return Err(client::protocol_error(
             "KV routing requires ZMQ sources with msgpack encoding",
         ));
@@ -785,6 +812,9 @@ pub(crate) fn validate_kv_source(
         return Err(client::protocol_error(format!(
             "GetKvEventSources returned invalid rank {rank}",
         )));
+    }
+    if grpc {
+        return Ok(rank);
     }
     let endpoint = source
         .endpoint_addr
@@ -817,6 +847,9 @@ pub(crate) fn to_kv_event_source(
     source: &pb::KvEventSource,
     heartbeat_timeout: Option<Duration>,
 ) -> Result<KvEventSource, DynamoError> {
+    if source.transport != "zmq" {
+        return Err(client::protocol_error("Local KV event source must use ZMQ"));
+    }
     let endpoint = source
         .endpoint_addr
         .as_ref()
@@ -846,11 +879,7 @@ fn load_snapshots(load: pb::LoadInfo, dp_size: u32) -> Result<Vec<ComponentSnaps
         .duration_since(UNIX_EPOCH)
         .map_err(|error| client::protocol_error(error.to_string()))?
         .as_nanos();
-    let timestamp = u128::from(timestamp);
-    let future_tolerance = Duration::from_secs(1).as_nanos();
-    if now.saturating_sub(timestamp) > MAX_INITIAL_LOAD_AGE.as_nanos()
-        || timestamp.saturating_sub(now) > future_tolerance
-    {
+    if !snapshot_timestamp_is_fresh(timestamp, now, MAX_INITIAL_LOAD_AGE) {
         return Err(client::protocol_error("GetLoad returned a stale snapshot"));
     }
     let mut ranks = HashSet::new();
@@ -868,18 +897,12 @@ fn load_snapshots(load: pb::LoadInfo, dp_size: u32) -> Result<Vec<ComponentSnaps
             .ok_or_else(|| {
                 client::protocol_error("GetLoad rank omitted positive total_kv_blocks")
             })?;
-        if dp_rank >= dp_size || !ranks.insert(dp_rank) || used > total {
-            return Err(client::protocol_error(format!(
-                "GetLoad returned invalid rank {dp_rank} counters",
-            )));
-        }
-        snapshots.push(ComponentSnapshot {
-            kv_used_blocks: used,
-            kv_total_blocks: total,
-            gpu_cache_usage: used as f32 / total as f32,
-            kv_cache_hit_rate: None,
-            dp_rank,
-        });
+        let snapshot = component_snapshot(dp_rank, used, total)
+            .filter(|_| dp_rank < dp_size && ranks.insert(dp_rank))
+            .ok_or_else(|| {
+                client::protocol_error(format!("GetLoad returned invalid rank {dp_rank} counters"))
+            })?;
+        snapshots.push(snapshot);
     }
     if ranks.len() != dp_size as usize {
         return Err(client::protocol_error(format!(

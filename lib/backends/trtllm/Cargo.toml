@@ -22,6 +22,7 @@ mm-routing = ["dep:dynamo-preprocessor", "dynamo-preprocessor/mm-routing"]
 
 [dependencies]
 dynamo-backend-common = { workspace = true, features = ["tonic-v14"] }
+dynamo-openengine = { workspace = true }
 dynamo-kv-events = { workspace = true }
 dynamo-preprocessor = { workspace = true, optional = true }
 dynamo-state-sync = { workspace = true }
@@ -42,7 +43,6 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 
-openengine = { workspace = true }
 prost-types-v14 = { workspace = true }
 tonic-v14 = { workspace = true }
 tonic-health-v14 = { workspace = true }

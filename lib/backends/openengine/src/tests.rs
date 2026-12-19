@@ -1,0 +1,644 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use dynamo_backend_common::{
+    OutputOptions, SamplingOptions, StopConditions,
+    testing::{mock_context, run_conformance},
+};
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use tokio::net::TcpListener;
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic_v14::{Request, Response, transport::Server};
+
+use super::*;
+
+#[derive(Clone, Default)]
+struct Mock {
+    healthy: Arc<AtomicBool>,
+    model_unavailable_once: Arc<AtomicBool>,
+    extra_model: bool,
+    generate_error: Option<Status>,
+    abort: Arc<Mutex<Option<pb::AbortRequest>>>,
+    telemetry: bool,
+}
+
+#[async_trait::async_trait]
+impl pb::inference_server::Inference for Mock {
+    type GenerateStream = BoxStream<'static, Result<pb::GenerateResponse, Status>>;
+
+    async fn generate(
+        &self,
+        request: Request<pb::GenerateRequest>,
+    ) -> Result<Response<Self::GenerateStream>, Status> {
+        if let Some(status) = &self.generate_error {
+            return Err(status.clone());
+        }
+        use pb::generate_response::Event;
+        let request = request.into_inner();
+        assert_eq!(request.model, "mock");
+        assert!(matches!(
+            request.input,
+            Some(pb::generate_request::Input::TokenIds(_))
+        ));
+        let request_id = request.request_id;
+        let stream = async_stream::stream! {
+            yield Ok(pb::GenerateResponse {
+                request_id: request_id.clone(),
+                event: Some(Event::Token(pb::TokenOutput {
+                    output_index: Some(0),
+                    tokens: vec![pb::TokenInfo { token_id: 11, ..Default::default() }],
+                    ..Default::default()
+                })),
+                usage: None,
+            });
+            yield Ok(pb::GenerateResponse {
+                request_id,
+                event: Some(Event::Finished(pb::GenerationFinished {
+                    output_index: Some(0),
+                    reason: pb::FinishReason::Length as i32,
+                    ..Default::default()
+                })),
+                usage: Some(pb::Usage { prompt_tokens: 3, completion_tokens: 1, ..Default::default() }),
+            });
+        };
+        Ok(Response::new(Box::pin(stream)))
+    }
+}
+
+#[async_trait::async_trait]
+impl pb::control_server::Control for Mock {
+    async fn get_server_info(
+        &self,
+        _: Request<pb::GetServerInfoRequest>,
+    ) -> Result<Response<pb::ServerInfo>, Status> {
+        Ok(Response::new(pb::ServerInfo {
+            engine_role: pb::EngineRole::Aggregated as i32,
+            supported_models: if self.extra_model {
+                vec!["other".into(), "mock".into()]
+            } else {
+                vec!["mock".into()]
+            },
+            capacity: self.telemetry.then_some(pb::DeploymentCapacity {
+                kv_block_size: Some(16),
+                total_kv_blocks: Some(8),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+    }
+
+    async fn get_model_info(
+        &self,
+        request: Request<pb::GetModelInfoRequest>,
+    ) -> Result<Response<pb::ModelInfo>, Status> {
+        assert_eq!(request.into_inner().model, "mock");
+        if self.model_unavailable_once.swap(false, Ordering::Relaxed) {
+            return Err(Status::unavailable("model still starting"));
+        }
+        Ok(Response::new(pb::ModelInfo {
+            model_id: "example/mock".into(),
+            served_model_name: "mock".into(),
+            max_context_length: Some(64),
+            supports_token_ids_input: Some(true),
+            ..Default::default()
+        }))
+    }
+
+    async fn get_load(
+        &self,
+        request: Request<pb::GetLoadRequest>,
+    ) -> Result<Response<pb::LoadInfo>, Status> {
+        if !self.telemetry {
+            return Err(Status::unimplemented("GetLoad"));
+        }
+        assert!(request.into_inner().include_per_rank);
+        Ok(Response::new(pb::LoadInfo {
+            timestamp_unix_nanos: Some(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos() as u64,
+            ),
+            ranks: vec![pb::RankLoadInfo {
+                data_parallel_rank: Some(0),
+                used_kv_blocks: Some(1),
+                total_kv_blocks: Some(8),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+    }
+
+    async fn health(
+        &self,
+        _: Request<pb::HealthRequest>,
+    ) -> Result<Response<pb::HealthResponse>, Status> {
+        let state = if self.healthy.load(Ordering::Relaxed) {
+            pb::HealthState::Ready
+        } else {
+            pb::HealthState::NotReady
+        };
+        Ok(Response::new(pb::HealthResponse {
+            state: state as i32,
+            ..Default::default()
+        }))
+    }
+
+    async fn abort(
+        &self,
+        request: Request<pb::AbortRequest>,
+    ) -> Result<Response<pb::AbortResponse>, Status> {
+        *self.abort.lock().unwrap() = Some(request.into_inner());
+        Ok(Response::new(pb::AbortResponse::default()))
+    }
+
+    async fn get_kv_event_sources(
+        &self,
+        _: Request<pb::GetKvEventSourcesRequest>,
+    ) -> Result<Response<pb::GetKvEventSourcesResponse>, Status> {
+        Ok(Response::new(pb::GetKvEventSourcesResponse {
+            sources: self
+                .telemetry
+                .then(|| pb::KvEventSource {
+                    transport: "grpc".into(),
+                    encoding: "protobuf".into(),
+                    schema_version: Some(1),
+                    data_parallel_rank: Some(0),
+                    ..Default::default()
+                })
+                .into_iter()
+                .collect(),
+        }))
+    }
+
+    type SubscribeKvEventsStream =
+        BoxStream<'static, Result<pb::SubscribeKvEventsResponse, Status>>;
+
+    async fn subscribe_kv_events(
+        &self,
+        request: Request<pb::SubscribeKvEventsRequest>,
+    ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+        if !self.telemetry {
+            return Err(Status::unimplemented("SubscribeKvEvents"));
+        }
+        let request = request.into_inner();
+        assert_eq!(request.data_parallel_ranks, [0]);
+        assert!(request.include_snapshot);
+        use pb::kv_event::Event;
+        let block = pb::KvBlockHash {
+            value: vec![42],
+            encoding: "bytes".into(),
+        };
+        let events = [
+            Event::BlockStored(pb::BlockStored {
+                block_hashes: vec![block.clone()],
+                token_ids: vec![7; 16],
+                block_size: 16,
+                medium: pb::StorageMedium::Gpu as i32,
+                ..Default::default()
+            }),
+            Event::BlockRemoved(pb::BlockRemoved {
+                block_hashes: vec![block],
+                medium: pb::StorageMedium::Gpu as i32,
+                group_idx: 0,
+            }),
+            Event::AllBlocksCleared(pb::AllBlocksCleared {}),
+        ]
+        .into_iter()
+        .map(|event| pb::KvEvent {
+            event: Some(event),
+            ..Default::default()
+        })
+        .collect();
+        let response = pb::SubscribeKvEventsResponse {
+            event: Some(pb::subscribe_kv_events_response::Event::Batch(
+                pb::KvEventBatch {
+                    events,
+                    ..Default::default()
+                },
+            )),
+        };
+        Ok(Response::new(
+            futures::stream::once(async { Ok(response) }).boxed(),
+        ))
+    }
+
+    async fn shutdown(
+        &self,
+        _: Request<pb::ShutdownRequest>,
+    ) -> Result<Response<pb::ShutdownResponse>, Status> {
+        Err(Status::unimplemented("Shutdown"))
+    }
+
+    async fn load_lora(
+        &self,
+        _: Request<pb::LoadLoraRequest>,
+    ) -> Result<Response<pb::LoadLoraResponse>, Status> {
+        Err(Status::unimplemented("LoadLora"))
+    }
+
+    async fn unload_lora(
+        &self,
+        _: Request<pb::UnloadLoraRequest>,
+    ) -> Result<Response<pb::UnloadLoraResponse>, Status> {
+        Err(Status::unimplemented("UnloadLora"))
+    }
+
+    async fn list_loras(
+        &self,
+        _: Request<pb::ListLorasRequest>,
+    ) -> Result<Response<pb::ListLorasResponse>, Status> {
+        Err(Status::unimplemented("ListLoras"))
+    }
+}
+
+async fn serve(mock: Mock) -> GrpcEndpoint {
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        Server::builder()
+            .add_service(pb::control_server::ControlServer::new(mock.clone()))
+            .add_service(pb::inference_server::InferenceServer::new(mock))
+            .serve_with_incoming(TcpListenerStream::new(socket))
+            .await
+            .unwrap();
+    });
+    GrpcEndpoint::parse(&address, "--grpc-endpoint").unwrap()
+}
+
+#[tokio::test]
+async fn generate_header_error_uses_stream_mapping() {
+    let endpoint = serve(Mock {
+        generate_error: Some(Status::unknown(
+            "protocol error: missing grpc-status trailer",
+        )),
+        ..Default::default()
+    })
+    .await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    let ctx = GenerateContext::new(mock_context(), None);
+    let request = PreprocessedRequest::builder()
+        .model("mock".to_string())
+        .token_ids(vec![1, 2, 3])
+        .stop_conditions(StopConditions::default())
+        .sampling_options(SamplingOptions::default())
+        .output_options(OutputOptions::default())
+        .build()
+        .unwrap();
+    let mut stream = engine.generate(request, ctx).await.unwrap();
+    assert_eq!(
+        stream.next().await.unwrap().unwrap_err().error_type(),
+        dynamo_backend_common::ErrorType::Backend(
+            dynamo_backend_common::BackendError::StreamIncomplete
+        )
+    );
+    assert!(stream.next().await.is_none());
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_after_first_token_reports_partial_usage() {
+    let endpoint = serve(Mock::default()).await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    let ctx = mock_context();
+    let request = PreprocessedRequest::builder()
+        .model("mock".to_string())
+        .token_ids(vec![1, 2, 3])
+        .stop_conditions(StopConditions::default())
+        .sampling_options(SamplingOptions::default())
+        .output_options(OutputOptions::default())
+        .build()
+        .unwrap();
+    let mut stream = engine
+        .generate(request, GenerateContext::new(ctx.clone(), None))
+        .await
+        .unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap().token_ids, [11]);
+    ctx.stop_generating();
+    let cancelled = stream.next().await.unwrap().unwrap();
+    assert_eq!(
+        cancelled.finish_reason,
+        Some(dynamo_backend_common::FinishReason::Cancelled)
+    );
+    let usage = cancelled.completion_usage.unwrap();
+    assert_eq!((usage.prompt_tokens, usage.completion_tokens), (3, 1));
+    assert!(stream.next().await.is_none());
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn no_kv_events_conformance() {
+    let endpoint = serve(Mock::default()).await;
+    run_conformance(|| OpenEngine::new(endpoint.clone(), GrpcTransportConfig::default()))
+        .await
+        .unwrap();
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    assert!(engine.kv_event_sources().await.unwrap().is_empty());
+    assert!(engine.connected().unwrap().load_ranks.is_empty());
+    engine.cleanup().await.unwrap();
+}
+
+#[test]
+fn stop_completion_preserves_matched_reason() {
+    let response = pb::GenerateResponse {
+        event: Some(pb::generate_response::Event::Finished(
+            pb::GenerationFinished {
+                output_index: Some(0),
+                reason: pb::FinishReason::Stop as i32,
+                stop_match: Some(pb::StopMatch {
+                    r#match: Some(pb::stop_match::Match::StopTokenId(18)),
+                }),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    };
+    let output = convert::response(response).unwrap().unwrap();
+    assert_eq!(
+        output.stop_reason,
+        Some(dynamo_backend_common::StopReason::Int(18))
+    );
+    assert!(output.token_ids.is_empty());
+}
+
+#[tokio::test]
+async fn unsupported_sampling_controls_are_rejected() {
+    let endpoint = serve(Mock::default()).await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    let state = engine.connected().unwrap();
+    for (sampling, rejected) in [
+        (
+            SamplingOptions {
+                use_beam_search: Some(true),
+                ..Default::default()
+            },
+            Some("beam search"),
+        ),
+        (
+            SamplingOptions {
+                watermarking: Some(true),
+                ..Default::default()
+            },
+            Some("watermarking"),
+        ),
+        (
+            SamplingOptions {
+                watermarking: Some(false),
+                ..Default::default()
+            },
+            Some("watermarking"),
+        ),
+        (
+            SamplingOptions {
+                logit_bias: Some([(18, -10.0)].into()),
+                ..Default::default()
+            },
+            Some("logit_bias"),
+        ),
+        (
+            SamplingOptions {
+                logit_bias: Some(Default::default()),
+                ..Default::default()
+            },
+            None,
+        ),
+    ] {
+        let request = PreprocessedRequest::builder()
+            .model("mock".to_string())
+            .token_ids(vec![1, 2, 3])
+            .stop_conditions(StopConditions::default())
+            .sampling_options(sampling)
+            .output_options(OutputOptions::default())
+            .build()
+            .unwrap();
+        let converted = convert::request(&request, "sampling-controls", state);
+        if let Some(field) = rejected {
+            assert!(converted.unwrap_err().to_string().contains(field));
+        } else {
+            assert!(converted.is_ok());
+        }
+    }
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn minimum_tokens_must_fit_effective_budget() {
+    let endpoint = serve(Mock::default()).await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    for (min_tokens, accepted) in [(61, true), (62, false)] {
+        let request = PreprocessedRequest::builder()
+            .model("mock".to_string())
+            .token_ids(vec![1, 2, 3])
+            .stop_conditions(StopConditions {
+                min_tokens: Some(min_tokens),
+                max_tokens: Some(64),
+                ..Default::default()
+            })
+            .sampling_options(SamplingOptions::default())
+            .output_options(OutputOptions::default())
+            .build()
+            .unwrap();
+        let converted = convert::request(&request, "budget", engine.connected().unwrap());
+        if accepted {
+            let stopping = converted.unwrap().stopping.unwrap();
+            assert_eq!(
+                (stopping.min_tokens, stopping.max_tokens),
+                (Some(61), Some(61))
+            );
+        } else {
+            assert!(
+                converted
+                    .unwrap_err()
+                    .to_string()
+                    .contains("effective max_tokens (61)")
+            );
+        }
+    }
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn discovery_selects_configured_model_over_first_advertised() {
+    let endpoint = serve(Mock {
+        extra_model: true,
+        ..Default::default()
+    })
+    .await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    assert!(
+        engine
+            .prepare("unknown", None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("multiple models")
+    );
+    engine.prepare("/models/local", Some("mock")).await.unwrap();
+    assert_eq!(
+        engine.start(0).await.unwrap().served_model_name.as_deref(),
+        Some("mock")
+    );
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn discovery_rejects_unadvertised_served_name_without_fallback() {
+    for extra_model in [false, true] {
+        let endpoint = serve(Mock {
+            extra_model,
+            ..Default::default()
+        })
+        .await;
+        let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+        let error = engine.prepare("mock", Some("unknown")).await.unwrap_err();
+        assert_eq!(
+            error.error_type(),
+            dynamo_backend_common::ErrorType::Backend(
+                dynamo_backend_common::BackendError::InvalidArgument
+            )
+        );
+        assert!(error.to_string().contains("unknown"));
+    }
+}
+
+#[tokio::test]
+async fn model_discovery_retries_unavailable() {
+    let endpoint = serve(Mock {
+        model_unavailable_once: Arc::new(AtomicBool::new(true)),
+        ..Default::default()
+    })
+    .await;
+    let transport = GrpcTransportConfig {
+        retry_interval: Duration::from_millis(10),
+        startup_deadline: Duration::from_secs(3),
+        ..Default::default()
+    };
+    let engine = OpenEngine::new(endpoint, transport);
+    assert_eq!(
+        engine.start(0).await.unwrap().served_model_name.as_deref(),
+        Some("mock")
+    );
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn health_load_kv_discovery_and_abort() {
+    let mock = Mock {
+        telemetry: true,
+        ..Default::default()
+    };
+    let endpoint = serve(mock.clone()).await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    let config = engine.start(0).await.unwrap();
+    assert_eq!(config.llm.unwrap().total_kv_blocks, Some(8));
+    assert_eq!(engine.connected().unwrap().load_ranks, [0]);
+    let sources = engine.kv_event_sources().await.unwrap();
+    assert!(matches!(
+        sources.as_slice(),
+        [KvEventSource::Push { dp_rank: 0, .. }]
+    ));
+    let mut ready = engine.readiness().unwrap();
+    assert!(!*ready.borrow_and_update());
+    mock.healthy.store(true, Ordering::Relaxed);
+    timeout(Duration::from_secs(3), ready.wait_for(|ready| *ready))
+        .await
+        .unwrap()
+        .unwrap();
+    let context = mock_context();
+    engine.abort(context.clone()).await;
+    assert_eq!(
+        mock.abort.lock().unwrap().as_ref().unwrap().target,
+        Some(pb::abort_request::Target::RequestId(
+            context.id().to_owned()
+        ))
+    );
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn kv_subscription_decodes_store_remove_and_clear() {
+    use dynamo_kv_events::event::KvCacheEventData;
+
+    let endpoint = serve(Mock {
+        telemetry: true,
+        ..Default::default()
+    })
+    .await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    let mut events = Vec::new();
+    telemetry::watch_kv(engine.connected().unwrap().pool.clone(), 0, 16, |batch| {
+        events.extend(batch);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.event_id)
+            .collect::<Vec<_>>(),
+        [0, 1, 2, 3]
+    );
+    let KvCacheEventData::Stored(stored) = &events[0].data else {
+        panic!("missing store")
+    };
+    let KvCacheEventData::Removed(removed) = &events[1].data else {
+        panic!("missing remove")
+    };
+    assert_eq!(stored.blocks[0].block_hash, removed.block_hashes[0]);
+    assert_eq!(events[2].data, KvCacheEventData::Cleared);
+    assert_eq!(events[3].data, KvCacheEventData::Cleared);
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn kv_subscription_does_not_advance_past_rejected_batch() {
+    use dynamo_kv_events::event::KvCacheEventData;
+
+    let endpoint = serve(Mock {
+        telemetry: true,
+        ..Default::default()
+    })
+    .await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    let mut attempts = Vec::new();
+    let error = telemetry::watch_kv(engine.connected().unwrap().pool.clone(), 0, 16, |batch| {
+        attempts.push(batch);
+        if attempts.len() == 1 {
+            Err(engine_shutdown("mock rejected batch"))
+        } else {
+            Ok(())
+        }
+    })
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("mock rejected batch"));
+    assert_eq!(attempts.len(), 2);
+    let [reset] = attempts[1].as_slice() else {
+        panic!("expected one final reset");
+    };
+    assert_eq!(reset.event_id, 0);
+    assert_eq!(reset.data, KvCacheEventData::Cleared);
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a live OpenEngine endpoint"]
+async fn live_conformance() {
+    let address = std::env::var("DYN_OPENENGINE_TEST_ENDPOINT").unwrap();
+    let endpoint = GrpcEndpoint::parse(&address, "DYN_OPENENGINE_TEST_ENDPOINT").unwrap();
+    run_conformance(|| OpenEngine::new(endpoint.clone(), GrpcTransportConfig::default()))
+        .await
+        .unwrap();
+}

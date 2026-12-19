@@ -174,3 +174,26 @@ fn assert_backend(error: &DynamoError, expected: BackendError) {
         "unexpected error: {error}"
     );
 }
+
+#[tokio::test]
+async fn openengine_conformance() {
+    let fake = FakeEngine::new(AGG);
+    fake.set_load(fake::Load::Used(10));
+    let server = FakeServer::start(fake).await;
+    let (engine, _) = discover(options(&server.endpoint)).await.expect("discover");
+    let mut first = Some(engine);
+    dynamo_backend_common::testing::run_conformance(|| {
+        first.take().unwrap_or_else(|| {
+            let metadata = discovered(AGG);
+            let config = metadata.engine_config();
+            LpxEngine::new(
+                GrpcEndpoint::parse(&server.endpoint, "--grpc-endpoint").expect("valid endpoint"),
+                transport(),
+                metadata,
+                config,
+            )
+        })
+    })
+    .await
+    .expect("LPX conformance");
+}
