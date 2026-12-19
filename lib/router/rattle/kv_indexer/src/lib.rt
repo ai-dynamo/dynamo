@@ -1186,8 +1186,23 @@ impl Tree {
         // a node's blocks that starts at one it holds, so covering the last one, as it
         // leaves the node, covers the run.
         let mut owed = false;
+        // Whether (node, pos) ends a leaf that this walk made or grew: every later block is
+        // new, and goes on its end.
+        let mut appending = false;
         for block in blocks {
             index = index.saturating_add(1);
+            if appending {
+                if let Some(n) = self.node_mut(node) {
+                    n.locals.push(block.local);
+                    n.externals.push(block.external);
+                    n.continuation = NONE;
+                }
+                pos = pos.saturating_add(1);
+                if mapped && self.map(r, block.external, Spot { node, pos }) {
+                    changed = true;
+                }
+                continue;
+            }
             let mut created = false;
             // Step to the block after (node, pos) along `block.local`.
             let (len, inside, next_local, step_child, leaf) = match self.node(node) {
@@ -1262,6 +1277,7 @@ impl Tree {
                     changed = true;
                 }
             }
+            appending = created;
         }
         if owed && self.cover(r, node, pos) {
             changed = true;
