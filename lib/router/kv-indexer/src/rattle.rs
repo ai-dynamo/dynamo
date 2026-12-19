@@ -304,10 +304,22 @@ impl Log {
     }
 }
 
-/// A reader count on its own cache line.
+/// An atomic on its own cache line.
 #[repr(align(128))]
 #[derive(Default)]
-struct Readers(AtomicUsize);
+struct Padded(AtomicUsize);
+
+/// Reader counts per side. Each thread counts itself on one stripe, so lookups on
+/// different threads don't contend for one cache line.
+const STRIPES: usize = 16;
+
+fn stripe() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static STRIPE: usize = NEXT.fetch_add(1, Ordering::Relaxed) % STRIPES;
+    }
+    STRIPE.with(|stripe| *stripe)
+}
 
 /// Leaves a side's reader count when dropped.
 struct Reading<'a>(&'a AtomicUsize);
@@ -327,15 +339,15 @@ const MIRROR: usize = 1;
 /// and the primary while the mirror catches up.
 struct Shard {
     sides: [UnsafeCell<RattleTree>; 2],
-    active: AtomicUsize,
-    readers: [Readers; 2],
+    active: Padded,
+    readers: [[Padded; STRIPES]; 2],
     /// The current write's changes. Its lock orders writers.
     log: Mutex<Log>,
 }
 
 // SAFETY: A reader only reads `sides[side]` while counted in `readers[side]` after seeing
 // `side` active. A writer holds `log`, and only changes a side once it is inactive and its
-// count is zero; see `read` and `write`. `RattleTree` is `Send` and `Sync`.
+// counts are zero; see `read` and `write`. `RattleTree` is `Send` and `Sync`.
 unsafe impl Sync for Shard {}
 
 impl Shard {
@@ -345,20 +357,21 @@ impl Shard {
                 UnsafeCell::new(RattleTree::new()),
                 UnsafeCell::new(RattleTree::new()),
             ],
-            active: AtomicUsize::new(PRIMARY),
+            active: Padded(AtomicUsize::new(PRIMARY)),
             readers: Default::default(),
             log: Mutex::new(Log::default()),
         }
     }
 
     fn read<R>(&self, f: impl FnOnce(&RattleTree) -> R) -> R {
+        let stripe = stripe();
         loop {
-            let side = self.active.load(Ordering::SeqCst);
-            let count = &self.readers[side].0;
+            let side = self.active.0.load(Ordering::SeqCst);
+            let count = &self.readers[side][stripe].0;
             count.fetch_add(1, Ordering::SeqCst);
             let _reading = Reading(count);
             // A writer that switched `active` before the count rose may be changing `side`.
-            if self.active.load(Ordering::SeqCst) == side {
+            if self.active.0.load(Ordering::SeqCst) == side {
                 // SAFETY: No writer changes `side` while this reader is counted on it and
                 // it is, or was after the count rose, active; see `write`.
                 return f(unsafe { &*self.sides[side].get() });
@@ -368,9 +381,12 @@ impl Shard {
 
     /// Makes `side` inactive and waits until no reader is on it.
     fn vacate(&self, side: usize) {
-        self.active.store(1 - side, Ordering::SeqCst);
+        self.active.0.store(1 - side, Ordering::SeqCst);
         let mut spins = 0u32;
-        while self.readers[side].0.load(Ordering::SeqCst) != 0 {
+        while self.readers[side]
+            .iter()
+            .any(|count| count.0.load(Ordering::SeqCst) != 0)
+        {
             if spins < 64 {
                 spins += 1;
                 std::hint::spin_loop();
@@ -1091,6 +1107,49 @@ impl RattleIndexer {
         applied
     }
 
+    /// Applies `first` and the events queued behind it in one write, so the copies trade
+    /// places once per batch instead of once per event. Observed events are noted in
+    /// `observed` to be recorded once the write is visible. Returns the task that ended
+    /// the batch, if it is not an event.
+    #[cfg_attr(not(feature = "bench"), allow(unused_variables, clippy::ptr_arg))]
+    fn write_batch(
+        &self,
+        shard: &Shard,
+        receiver: &flume::Receiver<WorkerTask>,
+        first: WorkerTask,
+        counters: Option<&crate::PreBoundEventCounters>,
+        observed: &mut Vec<(u32, bool)>,
+    ) -> Option<WorkerTask> {
+        shard.write(|tree, behind| {
+            let mut task = first;
+            let mut applied = 0;
+            loop {
+                match task {
+                    WorkerTask::Event(event) => {
+                        self.apply_to(tree, behind, event, counters);
+                    }
+                    #[cfg(feature = "bench")]
+                    WorkerTask::ObservedEvent {
+                        event,
+                        correlation_id,
+                    } => {
+                        let ok = self.apply_to(tree, behind, event, counters);
+                        observed.push((correlation_id, ok));
+                    }
+                    other => return Some(other),
+                }
+                applied += 1;
+                if applied == EVENT_BATCH {
+                    return None;
+                }
+                match receiver.try_recv() {
+                    Ok(queued) => task = queued,
+                    Err(_) => return None,
+                }
+            }
+        })
+    }
+
     /// Applies `event` to `tree` and counts it.
     fn apply_to(
         &self,
@@ -1162,6 +1221,7 @@ impl RattleIndexer {
         let counters = metrics.as_ref().map(|m| m.prebind());
         #[cfg(feature = "bench")]
         let mut observation = crate::WorkerObservationState::default();
+        let mut observed = Vec::new();
         let mut next = None;
         loop {
             let task = match next.take() {
@@ -1172,24 +1232,33 @@ impl RattleIndexer {
                 },
             };
             match task {
-                WorkerTask::Event(event) if !self.tracking.load(Ordering::Acquire) => {
-                    // Apply the events already queued in one write, so the copies trade
-                    // places once per batch instead of once per event.
-                    shard.write(|tree, behind| {
-                        self.apply_to(tree, behind, event, counters.as_ref());
-                        for _ in 1..EVENT_BATCH {
-                            match event_receiver.try_recv() {
-                                Ok(WorkerTask::Event(event)) => {
-                                    self.apply_to(tree, behind, event, counters.as_ref());
-                                }
-                                Ok(task) => {
-                                    next = Some(task);
-                                    break;
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    });
+                task @ WorkerTask::Event(_) if !self.tracking.load(Ordering::Acquire) => {
+                    next = self.write_batch(
+                        shard,
+                        &event_receiver,
+                        task,
+                        counters.as_ref(),
+                        &mut observed,
+                    );
+                    #[cfg(feature = "bench")]
+                    for (correlation_id, applied) in observed.drain(..) {
+                        observation.record(correlation_id, applied);
+                    }
+                }
+                #[cfg(feature = "bench")]
+                task @ WorkerTask::ObservedEvent { .. }
+                    if !self.tracking.load(Ordering::Acquire) =>
+                {
+                    next = self.write_batch(
+                        shard,
+                        &event_receiver,
+                        task,
+                        counters.as_ref(),
+                        &mut observed,
+                    );
+                    for (correlation_id, applied) in observed.drain(..) {
+                        observation.record(correlation_id, applied);
+                    }
                 }
                 WorkerTask::Event(event) => {
                     self.apply(shard, event, counters.as_ref());
