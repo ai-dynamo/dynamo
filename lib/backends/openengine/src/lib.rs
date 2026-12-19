@@ -8,7 +8,7 @@ use std::{
 
 use dynamo_backend_common::{
     AsyncEngineContext, DynamoError, EngineConfig, GenerateContext, KvEventSource, LLMEngine,
-    LLMEngineOutput, LlmRegistration, MetricsBindings, MetricsCtx, PreprocessedRequest,
+    LLMEngineOutput, LlmRegistration, MetricsBindings, MetricsCtx, PreprocessedRequest, chunk,
     error::{connection_timeout, engine_shutdown, invalid_argument, stream_incomplete},
     transport::{
         GrpcEndpoint, GrpcTransportConfig, protocol_error,
@@ -30,7 +30,7 @@ pub mod plugin;
 pub mod stream;
 pub mod telemetry;
 use client::Client;
-use stream::{OutputStream, ResponseHandler, StreamPolicy, cancelled, output_stream};
+use stream::{OutputStream, ResponseHandler, StreamPolicy, output_stream};
 pub use telemetry::{grpc_kv_source, is_grpc_kv_source};
 
 const PEER: &str = "OpenEngine";
@@ -319,7 +319,7 @@ impl LLMEngine for OpenEngine {
                     return;
                 }
                 None => {
-                    yield Ok(cancelled(&response_state));
+                    yield Ok(chunk::cancelled_with_usage(response_state.token_counts()));
                     return;
                 }
             };

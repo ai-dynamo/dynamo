@@ -16,13 +16,14 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
+use dynamo_backend_common::engine::{prompt_tokens_details, stop_token_ids};
 use dynamo_backend_common::{
     CompletionUsage, DisaggregationMode, DynamoError, FinishReason, LLMEngineOutput,
     MultimodalData, PreprocessedRequest, usage,
 };
 
 use dynamo_kv_events::zmq_wire::IMAGE_ROUTING_UUID_PREFIX;
-use dynamo_openengine::convert::{self, SamplingPolicy, stop_token_ids};
+use dynamo_openengine::convert::{self, SamplingPolicy};
 use dynamo_openengine::stream::ResponseHandler;
 
 use crate::client::{self, ModelLimits};
@@ -988,7 +989,7 @@ impl ResponseState {
             index: Some(0),
             finish_reason: Some(finish_reason),
             completion_usage: Some(CompletionUsage {
-                prompt_tokens_details: convert::prompt_tokens_details(
+                prompt_tokens_details: prompt_tokens_details(
                     cached_tokens,
                     Some(self.prompt_tokens),
                 ),
@@ -1014,7 +1015,7 @@ fn prefill_usage(reported: Option<pb::Usage>, prompt_tokens: u32) -> CompletionU
         prompt_tokens
     };
     CompletionUsage {
-        prompt_tokens_details: convert::prompt_tokens_details(
+        prompt_tokens_details: prompt_tokens_details(
             reported.cached_prompt_tokens,
             Some(prompt_tokens),
         ),

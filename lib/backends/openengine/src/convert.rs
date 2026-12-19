@@ -1,13 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeSet;
-
 use super::{Connected, PEER, pb, protocol_error, status_to_dynamo};
+use dynamo_backend_common::engine::{prompt_tokens_details, stop_token_ids};
 use dynamo_backend_common::{
     DynamoError, FinishReason, LLMEngineOutput, LLMEngineOutputExt, LlmRegistration,
-    PreprocessedRequest, PromptTokensDetails, StopReason, TopLogprob, error::invalid_argument,
-    usage,
+    PreprocessedRequest, StopReason, TopLogprob, error::invalid_argument, usage,
 };
 use tonic_v14::{Code, Status};
 
@@ -174,20 +172,6 @@ pub fn guided_decoding(
         guide: Some(guide),
         backend: String::new(),
     }))
-}
-
-pub fn stop_token_ids(source: &PreprocessedRequest) -> BTreeSet<u32> {
-    let stop = &source.stop_conditions;
-    [
-        &stop.stop_token_ids,
-        &stop.stop_token_ids_hidden,
-        &stop.stop_token_ids_visible,
-    ]
-    .into_iter()
-    .flatten()
-    .flatten()
-    .copied()
-    .collect()
 }
 
 pub fn token_stop_conditions(
@@ -394,16 +378,6 @@ pub fn stop_reason(matched: pb::stop_match::Match) -> StopReason {
         }
         pb::stop_match::Match::StopText(text) => StopReason::String(text),
     }
-}
-
-pub fn prompt_tokens_details(
-    cached: Option<u32>,
-    limit: Option<u32>,
-) -> Option<PromptTokensDetails> {
-    cached.map(|count| PromptTokensDetails {
-        cached_tokens: Some(limit.map_or(count, |limit| count.min(limit))),
-        ..Default::default()
-    })
 }
 
 pub fn update_usage_counts(

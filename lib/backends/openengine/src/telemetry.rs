@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use dynamo_backend_common::snapshot_publisher::{component_snapshot, snapshot_timestamp_is_fresh};
 use dynamo_backend_common::{ComponentSnapshot, SnapshotPublisher};
 use dynamo_kv_events::event::{
     KvCacheEvent, KvCacheEventData, KvCacheRemoveData, KvCacheStoreData, KvCacheStoredBlockData,
@@ -17,22 +18,6 @@ use tokio::time::{Instant, MissedTickBehavior, interval};
 use super::*;
 
 const STALENESS_LIMIT: Duration = Duration::from_secs(30);
-
-pub fn snapshot_timestamp_is_fresh(timestamp: u64, now: u128, max_age: Duration) -> bool {
-    let timestamp = u128::from(timestamp);
-    now.saturating_sub(timestamp) <= max_age.as_nanos()
-        && timestamp.saturating_sub(now) <= Duration::from_secs(1).as_nanos()
-}
-
-pub fn component_snapshot(rank: u32, used: u64, total: u64) -> Option<ComponentSnapshot> {
-    (total > 0 && used <= total).then(|| ComponentSnapshot {
-        dp_rank: rank,
-        kv_used_blocks: used,
-        kv_total_blocks: total,
-        gpu_cache_usage: used as f32 / total as f32,
-        kv_cache_hit_rate: None,
-    })
-}
 
 pub fn is_grpc_kv_source(source: &pb::KvEventSource) -> bool {
     source.transport == "grpc" && source.encoding == "protobuf" && source.schema_version == Some(1)

@@ -1,9 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_backend_common::{
-    DynamoError, LLMEngineOutput, LLMEngineOutputExt, transport::v14::response_status, usage,
-};
+use dynamo_backend_common::{DynamoError, LLMEngineOutput, chunk, transport::v14::response_status};
 use futures::stream::BoxStream;
 use tonic_v14::{Status, Streaming};
 
@@ -18,11 +16,6 @@ pub trait ResponseHandler {
     ) -> Result<Option<LLMEngineOutput>, DynamoError>;
     fn token_counts(&self) -> (u32, u32);
     fn incomplete(&self) -> DynamoError;
-}
-
-pub fn cancelled(state: &impl ResponseHandler) -> LLMEngineOutput {
-    let (prompt, completion) = state.token_counts();
-    LLMEngineOutput::cancelled().with_usage(usage(prompt, completion))
 }
 
 pub struct StreamPolicy {
@@ -75,6 +68,6 @@ pub fn output_stream(
         if policy.drop_before_cancelled_chunk {
             drop(remote);
         }
-        yield Ok(cancelled(&state));
+        yield Ok(chunk::cancelled_with_usage(state.token_counts()));
     })
 }

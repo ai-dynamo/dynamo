@@ -16,6 +16,7 @@ use tonic_v14 as tonic;
 
 use std::sync::Arc;
 
+use dynamo_backend_common::engine::prompt_tokens_details;
 use dynamo_backend_common::{
     BackendError, CompletionUsage, DynamoError, ErrorType, LLMEngineOutput, PrefillResult,
     PreprocessedRequest, usage,
@@ -453,7 +454,7 @@ impl ResponseState {
             finish_reason: Some(finish_reason),
             stop_reason: matched.map(convert::stop_reason),
             completion_usage: Some(CompletionUsage {
-                prompt_tokens_details: convert::prompt_tokens_details(
+                prompt_tokens_details: prompt_tokens_details(
                     cached_tokens,
                     Some(self.prompt_tokens),
                 ),

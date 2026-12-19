@@ -6,9 +6,9 @@
 use std::sync::Arc;
 
 use dynamo_backend_common::{
-    AsyncEngineContext, DynamoError, GenerateContext, LLMEngineOutput, PreprocessedRequest,
+    AsyncEngineContext, DynamoError, GenerateContext, LLMEngineOutput, PreprocessedRequest, chunk,
 };
-use dynamo_openengine::stream::{StreamPolicy, cancelled, output_stream};
+use dynamo_openengine::stream::{ResponseHandler, StreamPolicy, output_stream};
 use futures::stream::BoxStream;
 use tracing::Instrument;
 
@@ -242,7 +242,7 @@ impl TrtllmEngine {
             } => Some(result?),
         };
         let Some(stream) = stream else {
-            let output = cancelled(&state);
+            let output = chunk::cancelled_with_usage(state.token_counts());
             return Ok(Box::pin(futures::stream::once(async move { Ok(output) })));
         };
 

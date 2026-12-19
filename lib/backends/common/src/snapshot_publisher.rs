@@ -20,6 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 
@@ -77,6 +78,22 @@ impl SnapshotPublisher {
         ranks.sort_unstable();
         ranks
     }
+}
+
+pub fn snapshot_timestamp_is_fresh(timestamp: u64, now: u128, max_age: Duration) -> bool {
+    let timestamp = u128::from(timestamp);
+    now.saturating_sub(timestamp) <= max_age.as_nanos()
+        && timestamp.saturating_sub(now) <= Duration::from_secs(1).as_nanos()
+}
+
+pub fn component_snapshot(rank: u32, used: u64, total: u64) -> Option<ComponentSnapshot> {
+    (total > 0 && used <= total).then(|| ComponentSnapshot {
+        dp_rank: rank,
+        kv_used_blocks: used,
+        kv_total_blocks: total,
+        gpu_cache_usage: used as f32 / total as f32,
+        kv_cache_hit_rate: None,
+    })
 }
 
 #[cfg(test)]

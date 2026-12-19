@@ -11,9 +11,9 @@ use async_trait::async_trait;
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, startup_deadline};
 use dynamo_backend_common::{
     AsyncEngineContext, DynamoError, EngineConfig, GenerateContext, LLMEngine, LLMEngineOutput,
-    MetricsBindings, MetricsCtx, PreprocessedRequest, WorkerConfig,
+    MetricsBindings, MetricsCtx, PreprocessedRequest, WorkerConfig, chunk,
 };
-use dynamo_openengine::stream::{OutputStream, StreamPolicy, cancelled, output_stream};
+use dynamo_openengine::stream::{OutputStream, ResponseHandler, StreamPolicy, output_stream};
 use tokio::sync::OnceCell;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -314,7 +314,11 @@ impl LLMEngine for LpxEngine {
             return Ok(single(Err(error)));
         }
         let stream = match dispatched {
-            None => return Ok(single(Ok(cancelled(&state)))),
+            None => {
+                return Ok(single(Ok(chunk::cancelled_with_usage(
+                    state.token_counts(),
+                ))));
+            }
             Some(Ok(stream)) => stream,
             Some(Err(status)) => {
                 return match dispatch_failure(status) {

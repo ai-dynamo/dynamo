@@ -7,10 +7,9 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use dynamo_backend_common::snapshot_publisher::{component_snapshot, snapshot_timestamp_is_fresh};
 use dynamo_backend_common::{ComponentSnapshot, DynamoError, SnapshotPublisher};
-use dynamo_openengine::telemetry::{
-    LoadPollLogging, LoadPollPolicy, component_snapshot, poll_load, snapshot_timestamp_is_fresh,
-};
+use dynamo_openengine::telemetry::{LoadPollLogging, LoadPollPolicy, poll_load};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 

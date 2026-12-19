@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use dynamo_backend_common::error::connection_timeout;
+use dynamo_backend_common::snapshot_publisher::{component_snapshot, snapshot_timestamp_is_fresh};
 use dynamo_backend_common::structural_tag::{StructuralTagFlag, resolve_structural_tag};
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, startup_deadline};
 use dynamo_backend_common::{
@@ -20,9 +21,7 @@ use dynamo_backend_common::{
 };
 use dynamo_frontend_protocols::worker::preprocessor::REQUIRES_ENCODER_RESULT;
 use dynamo_openengine::convert::capacity_registration;
-use dynamo_openengine::telemetry::{
-    LoadPollLogging, LoadPollPolicy, component_snapshot, poll_load, snapshot_timestamp_is_fresh,
-};
+use dynamo_openengine::telemetry::{LoadPollLogging, LoadPollPolicy, poll_load};
 use futures::stream::BoxStream;
 use tokio::sync::OnceCell;
 use tokio::task::JoinHandle;
