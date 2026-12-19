@@ -17,7 +17,11 @@ use dynamo_backend_common::{
 };
 pub use openengine::v1 as proto;
 use proto as pb;
-use tokio::{sync::watch, task::JoinHandle, time::timeout};
+use tokio::{
+    sync::watch,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
 use tokio_util::sync::CancellationToken;
 use tonic_v14::{Code, Status};
 
@@ -123,11 +127,20 @@ impl OpenEngine {
                 server.engine_role
             )));
         }
-        let model = rpc(
-            "GetModelInfo",
-            pool.model_info(server.supported_models.first().cloned().unwrap_or_default()),
-        )
-        .await?;
+        let model_name = server.supported_models.first().cloned().unwrap_or_default();
+        let model = loop {
+            match timeout(CONTROL_TIMEOUT, pool.model_info(model_name.clone())).await {
+                Ok(Ok(model)) => break model,
+                Ok(Err(status)) if status.code() == Code::Unavailable => {
+                    sleep(self.transport.retry_interval).await;
+                }
+                Ok(Err(status)) if status.code() == Code::Unimplemented => {
+                    return Err(protocol_error(PEER, "GetModelInfo is required"));
+                }
+                Ok(Err(status)) => return Err(status_to_dynamo("GetModelInfo", status)),
+                Err(_) => return Err(connection_timeout("GetModelInfo timed out")),
+            }
+        };
         if model.served_model_name.trim().is_empty()
             || model.supports_token_ids_input == Some(false)
         {

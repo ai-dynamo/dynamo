@@ -16,6 +16,7 @@ use super::*;
 #[derive(Clone, Default)]
 struct Mock {
     healthy: Arc<AtomicBool>,
+    model_unavailable_once: Arc<AtomicBool>,
     abort: Arc<Mutex<Option<pb::AbortRequest>>>,
     telemetry: bool,
 }
@@ -83,6 +84,9 @@ impl pb::control_server::Control for Mock {
         request: Request<pb::GetModelInfoRequest>,
     ) -> Result<Response<pb::ModelInfo>, Status> {
         assert_eq!(request.into_inner().model, "mock");
+        if self.model_unavailable_once.swap(false, Ordering::Relaxed) {
+            return Err(Status::unavailable("model still starting"));
+        }
         Ok(Response::new(pb::ModelInfo {
             model_id: "example/mock".into(),
             served_model_name: "mock".into(),
@@ -264,6 +268,26 @@ async fn no_kv_events_conformance() {
     engine.start(0).await.unwrap();
     assert!(engine.kv_event_sources().await.unwrap().is_empty());
     assert!(engine.connected().unwrap().load_ranks.is_empty());
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn model_discovery_retries_unavailable() {
+    let endpoint = serve(Mock {
+        model_unavailable_once: Arc::new(AtomicBool::new(true)),
+        ..Default::default()
+    })
+    .await;
+    let transport = GrpcTransportConfig {
+        retry_interval: Duration::from_millis(10),
+        startup_deadline: Duration::from_secs(3),
+        ..Default::default()
+    };
+    let engine = OpenEngine::new(endpoint, transport);
+    assert_eq!(
+        engine.start(0).await.unwrap().served_model_name.as_deref(),
+        Some("mock")
+    );
     engine.cleanup().await.unwrap();
 }
 
