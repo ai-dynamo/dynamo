@@ -29,7 +29,8 @@ To use S3-compatible storage through MinIO:
 ## vLLM-Specific Notes
 
 - Default `--max-lora-rank 64` (same as SGLang)
-- Override with environment variables: `MODEL`, `LORA_NAME`, `MAX_MODEL_LEN`, `MAX_CONCURRENT_SEQS`
+- `agg_lora.sh` always serves `Qwen/Qwen3-0.6B` and reads `MAX_MODEL_LEN` and `MAX_CONCURRENT_SEQS`
+- `agg_lora_hf.sh` also reads `MODEL` and `LORA_NAME`, so use it to serve another base model
 
 ### KV-Aware Routing (2 GPUs)
 

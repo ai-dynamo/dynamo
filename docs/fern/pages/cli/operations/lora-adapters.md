@@ -300,7 +300,7 @@ The following Kubernetes and local workflows use vLLM. For the aggregated SGLang
     ./agg_lora.sh
     ```
 
-    The script sets `DYN_LORA_ENABLED`, `DYN_LORA_PATH`, MinIO credentials, and starts `dynamo.frontend` plus `dynamo.vllm` with `--enable-lora` and `--max-lora-rank 64`. Override the base model with the `MODEL` environment variable.
+    The script sets `DYN_LORA_ENABLED`, `DYN_LORA_PATH`, MinIO credentials, and starts `dynamo.frontend` plus `dynamo.vllm` with `--enable-lora` and `--max-lora-rank 64`. The script always serves `Qwen/Qwen3-0.6B` and ignores `MODEL`. To use another base model, run [`agg_lora_hf.sh`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/launch/lora/agg_lora_hf.sh) with `MODEL` and a compatible `HF_LORA_REPO`, or change `--model` in the manual commands below.
 
     To run the commands manually instead:
 

@@ -258,10 +258,18 @@ curl -X POST http://localhost:8081/v1/loras \
 
 ### Using Different Base Models
 
-To use a different base model, modify the `MODEL` environment variable:
+The SGLang `agg_lora.sh` reads the `MODEL` environment variable:
 
 ```bash
 MODEL=meta-llama/Llama-2-7b-hf ./agg_lora.sh
+```
+
+The vLLM `agg_lora.sh` always serves `Qwen/Qwen3-0.6B` and ignores `MODEL`. For vLLM, use
+`agg_lora_hf.sh`, which reads `MODEL` and loads the adapter from Hugging Face Hub, or edit
+`MODEL` in `agg_lora.sh`:
+
+```bash
+MODEL=<base-model> HF_LORA_REPO=<compatible-adapter> ./agg_lora_hf.sh
 ```
 
 Ensure your LoRAs are compatible with the chosen base model.
