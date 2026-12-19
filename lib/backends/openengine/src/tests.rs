@@ -1,0 +1,353 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use dynamo_backend_common::testing::{mock_context, run_conformance};
+use futures::StreamExt;
+use tokio::net::TcpListener;
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic_v14::{Request, Response, transport::Server};
+
+use super::*;
+
+#[derive(Clone, Default)]
+struct Mock {
+    healthy: Arc<AtomicBool>,
+    abort: Arc<Mutex<Option<pb::AbortRequest>>>,
+    telemetry: bool,
+}
+
+#[async_trait::async_trait]
+impl pb::inference_server::Inference for Mock {
+    type GenerateStream = BoxStream<'static, Result<pb::GenerateResponse, Status>>;
+
+    async fn generate(
+        &self,
+        request: Request<pb::GenerateRequest>,
+    ) -> Result<Response<Self::GenerateStream>, Status> {
+        use pb::generate_response::Event;
+        let request = request.into_inner();
+        assert_eq!(request.model, "mock");
+        assert!(matches!(
+            request.input,
+            Some(pb::generate_request::Input::TokenIds(_))
+        ));
+        let request_id = request.request_id;
+        let stream = async_stream::stream! {
+            yield Ok(pb::GenerateResponse {
+                request_id: request_id.clone(),
+                event: Some(Event::Token(pb::TokenOutput {
+                    output_index: Some(0),
+                    tokens: vec![pb::TokenInfo { token_id: 11, ..Default::default() }],
+                    ..Default::default()
+                })),
+                usage: None,
+            });
+            yield Ok(pb::GenerateResponse {
+                request_id,
+                event: Some(Event::Finished(pb::GenerationFinished {
+                    output_index: Some(0),
+                    reason: pb::FinishReason::Length as i32,
+                    ..Default::default()
+                })),
+                usage: Some(pb::Usage { prompt_tokens: 3, completion_tokens: 1, ..Default::default() }),
+            });
+        };
+        Ok(Response::new(Box::pin(stream)))
+    }
+}
+
+#[async_trait::async_trait]
+impl pb::control_server::Control for Mock {
+    async fn get_server_info(
+        &self,
+        _: Request<pb::GetServerInfoRequest>,
+    ) -> Result<Response<pb::ServerInfo>, Status> {
+        Ok(Response::new(pb::ServerInfo {
+            engine_role: pb::EngineRole::Aggregated as i32,
+            supported_models: vec!["mock".into()],
+            capacity: self.telemetry.then_some(pb::DeploymentCapacity {
+                kv_block_size: Some(16),
+                total_kv_blocks: Some(8),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+    }
+
+    async fn get_model_info(
+        &self,
+        request: Request<pb::GetModelInfoRequest>,
+    ) -> Result<Response<pb::ModelInfo>, Status> {
+        assert_eq!(request.into_inner().model, "mock");
+        Ok(Response::new(pb::ModelInfo {
+            model_id: "example/mock".into(),
+            served_model_name: "mock".into(),
+            max_context_length: Some(64),
+            supports_token_ids_input: Some(true),
+            ..Default::default()
+        }))
+    }
+
+    async fn get_load(
+        &self,
+        request: Request<pb::GetLoadRequest>,
+    ) -> Result<Response<pb::LoadInfo>, Status> {
+        if !self.telemetry {
+            return Err(Status::unimplemented("GetLoad"));
+        }
+        assert!(request.into_inner().include_per_rank);
+        Ok(Response::new(pb::LoadInfo {
+            timestamp_unix_nanos: Some(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos() as u64,
+            ),
+            ranks: vec![pb::RankLoadInfo {
+                data_parallel_rank: Some(0),
+                used_kv_blocks: Some(1),
+                total_kv_blocks: Some(8),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+    }
+
+    async fn health(
+        &self,
+        _: Request<pb::HealthRequest>,
+    ) -> Result<Response<pb::HealthResponse>, Status> {
+        let state = if self.healthy.load(Ordering::Relaxed) {
+            pb::HealthState::Ready
+        } else {
+            pb::HealthState::NotReady
+        };
+        Ok(Response::new(pb::HealthResponse {
+            state: state as i32,
+            ..Default::default()
+        }))
+    }
+
+    async fn abort(
+        &self,
+        request: Request<pb::AbortRequest>,
+    ) -> Result<Response<pb::AbortResponse>, Status> {
+        *self.abort.lock().unwrap() = Some(request.into_inner());
+        Ok(Response::new(pb::AbortResponse::default()))
+    }
+
+    async fn get_kv_event_sources(
+        &self,
+        _: Request<pb::GetKvEventSourcesRequest>,
+    ) -> Result<Response<pb::GetKvEventSourcesResponse>, Status> {
+        Ok(Response::new(pb::GetKvEventSourcesResponse {
+            sources: self
+                .telemetry
+                .then(|| pb::KvEventSource {
+                    transport: "grpc".into(),
+                    encoding: "protobuf".into(),
+                    schema_version: Some(1),
+                    data_parallel_rank: Some(0),
+                    ..Default::default()
+                })
+                .into_iter()
+                .collect(),
+        }))
+    }
+
+    type SubscribeKvEventsStream =
+        BoxStream<'static, Result<pb::SubscribeKvEventsResponse, Status>>;
+
+    async fn subscribe_kv_events(
+        &self,
+        request: Request<pb::SubscribeKvEventsRequest>,
+    ) -> Result<Response<Self::SubscribeKvEventsStream>, Status> {
+        if !self.telemetry {
+            return Err(Status::unimplemented("SubscribeKvEvents"));
+        }
+        let request = request.into_inner();
+        assert_eq!(request.data_parallel_ranks, [0]);
+        assert!(request.include_snapshot);
+        use pb::kv_event::Event;
+        let block = pb::KvBlockHash {
+            value: vec![42],
+            encoding: "bytes".into(),
+        };
+        let events = [
+            Event::BlockStored(pb::BlockStored {
+                block_hashes: vec![block.clone()],
+                token_ids: vec![7; 16],
+                block_size: 16,
+                medium: pb::StorageMedium::Gpu as i32,
+                ..Default::default()
+            }),
+            Event::BlockRemoved(pb::BlockRemoved {
+                block_hashes: vec![block],
+                medium: pb::StorageMedium::Gpu as i32,
+                group_idx: 0,
+            }),
+            Event::AllBlocksCleared(pb::AllBlocksCleared {}),
+        ]
+        .into_iter()
+        .map(|event| pb::KvEvent {
+            event: Some(event),
+            ..Default::default()
+        })
+        .collect();
+        let response = pb::SubscribeKvEventsResponse {
+            event: Some(pb::subscribe_kv_events_response::Event::Batch(
+                pb::KvEventBatch {
+                    events,
+                    ..Default::default()
+                },
+            )),
+        };
+        Ok(Response::new(
+            futures::stream::once(async { Ok(response) }).boxed(),
+        ))
+    }
+
+    async fn shutdown(
+        &self,
+        _: Request<pb::ShutdownRequest>,
+    ) -> Result<Response<pb::ShutdownResponse>, Status> {
+        Err(Status::unimplemented("Shutdown"))
+    }
+
+    async fn load_lora(
+        &self,
+        _: Request<pb::LoadLoraRequest>,
+    ) -> Result<Response<pb::LoadLoraResponse>, Status> {
+        Err(Status::unimplemented("LoadLora"))
+    }
+
+    async fn unload_lora(
+        &self,
+        _: Request<pb::UnloadLoraRequest>,
+    ) -> Result<Response<pb::UnloadLoraResponse>, Status> {
+        Err(Status::unimplemented("UnloadLora"))
+    }
+
+    async fn list_loras(
+        &self,
+        _: Request<pb::ListLorasRequest>,
+    ) -> Result<Response<pb::ListLorasResponse>, Status> {
+        Err(Status::unimplemented("ListLoras"))
+    }
+}
+
+async fn serve(mock: Mock) -> GrpcEndpoint {
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        Server::builder()
+            .add_service(pb::control_server::ControlServer::new(mock.clone()))
+            .add_service(pb::inference_server::InferenceServer::new(mock))
+            .serve_with_incoming(TcpListenerStream::new(socket))
+            .await
+            .unwrap();
+    });
+    GrpcEndpoint::parse(&address, "--grpc-endpoint").unwrap()
+}
+
+#[tokio::test]
+async fn no_kv_events_conformance() {
+    let endpoint = serve(Mock::default()).await;
+    run_conformance(|| OpenEngine::new(endpoint.clone(), GrpcTransportConfig::default()))
+        .await
+        .unwrap();
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    assert!(engine.kv_event_sources().await.unwrap().is_empty());
+    assert!(engine.connected().unwrap().load_ranks.is_empty());
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn health_load_kv_discovery_and_abort() {
+    let mock = Mock {
+        telemetry: true,
+        ..Default::default()
+    };
+    let endpoint = serve(mock.clone()).await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    let config = engine.start(0).await.unwrap();
+    assert_eq!(config.llm.unwrap().total_kv_blocks, Some(8));
+    assert_eq!(engine.connected().unwrap().load_ranks, [0]);
+    let sources = engine.kv_event_sources().await.unwrap();
+    assert!(matches!(
+        sources.as_slice(),
+        [KvEventSource::Push { dp_rank: 0, .. }]
+    ));
+    let mut ready = engine.readiness().unwrap();
+    assert!(!*ready.borrow_and_update());
+    mock.healthy.store(true, Ordering::Relaxed);
+    timeout(Duration::from_secs(3), ready.wait_for(|ready| *ready))
+        .await
+        .unwrap()
+        .unwrap();
+    let context = mock_context();
+    engine.abort(context.clone()).await;
+    assert_eq!(
+        mock.abort.lock().unwrap().as_ref().unwrap().target,
+        Some(pb::abort_request::Target::RequestId(
+            context.id().to_owned()
+        ))
+    );
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn kv_subscription_decodes_store_remove_and_clear() {
+    use dynamo_kv_events::event::KvCacheEventData;
+
+    let endpoint = serve(Mock {
+        telemetry: true,
+        ..Default::default()
+    })
+    .await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    let mut events = Vec::new();
+    telemetry::watch_kv(
+        Arc::clone(&engine.connected().unwrap().pool),
+        0,
+        16,
+        |batch| {
+            events.extend(batch);
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.event_id)
+            .collect::<Vec<_>>(),
+        [0, 1, 2, 3]
+    );
+    let KvCacheEventData::Stored(stored) = &events[0].data else {
+        panic!("missing store")
+    };
+    let KvCacheEventData::Removed(removed) = &events[1].data else {
+        panic!("missing remove")
+    };
+    assert_eq!(stored.blocks[0].block_hash, removed.block_hashes[0]);
+    assert_eq!(events[2].data, KvCacheEventData::Cleared);
+    assert_eq!(events[3].data, KvCacheEventData::Cleared);
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a live OpenEngine endpoint"]
+async fn live_conformance() {
+    let address = std::env::var("DYN_OPENENGINE_TEST_ENDPOINT").unwrap();
+    let endpoint = GrpcEndpoint::parse(&address, "DYN_OPENENGINE_TEST_ENDPOINT").unwrap();
+    run_conformance(|| OpenEngine::new(endpoint.clone(), GrpcTransportConfig::default()))
+        .await
+        .unwrap();
+}

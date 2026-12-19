@@ -3576,6 +3576,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-openengine"
+version = "1.9.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "dynamo-backend-common",
+ "dynamo-kv-events",
+ "dynamo-kv-hashing",
+ "futures",
+ "openengine",
+ "serde",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic 0.14.6",
+ "tracing",
+]
+
+[[package]]
+name = "dynamo-openengine-sidecar"
+version = "1.9.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dynamo-openengine",
+ "dynamo-sidecar-common",
+]
+
+[[package]]
 name = "dynamo-parsers"
 version = "13.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
