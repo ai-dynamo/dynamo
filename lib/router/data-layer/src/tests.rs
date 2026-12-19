@@ -147,6 +147,69 @@ fn non_finite_custom_metric_values_are_dropped() {
     assert_eq!(handle.latest().metric_value(w0, id).unwrap().value, 3.0);
 }
 
+/// A publish copies only the chunk a sample touched and shares the others with the snapshot
+/// before it, and cells read back across chunk boundaries.
+#[test]
+fn publish_copies_only_the_chunks_a_sample_touched() {
+    use crate::snapshot::CHUNK_RANKS;
+
+    let ranks = CHUNK_RANKS as u64 * 3 + 8;
+    let (writer, handle) = channel();
+    writer.set_workers(
+        (0..ranks)
+            .map(|id| (WorkerWithDpRank::new(id, 0), cap(8, 256)))
+            .collect(),
+    );
+    let id = writer.register_metric("est_wait_ms").unwrap();
+    for worker_id in 0..ranks {
+        let worker = WorkerWithDpRank::new(worker_id, 0);
+        writer.set_custom_metric(worker, id, worker_id as f64, 100, false);
+    }
+    writer.flush();
+    let before = handle.latest();
+    assert_eq!(before.custom_metrics[0].chunks.len(), 4);
+    let chunk = CHUNK_RANKS as u64;
+    for worker_id in [0, chunk - 1, chunk, 2 * chunk - 1, 2 * chunk, ranks - 1] {
+        let worker = WorkerWithDpRank::new(worker_id, 0);
+        assert_eq!(
+            before.metric_value(worker, id).unwrap().value,
+            worker_id as f64
+        );
+    }
+
+    // One sample in the second chunk.
+    let touched = WorkerWithDpRank::new(CHUNK_RANKS as u64 + 1, 0);
+    writer.set_custom_metric(touched, id, -1.0, 200, true);
+    let after = handle.latest();
+    let (old, new) = (&before.custom_metrics[0], &after.custom_metrics[0]);
+    for chunk in [0, 2, 3] {
+        assert!(Arc::ptr_eq(&old.chunks[chunk], &new.chunks[chunk]));
+    }
+    assert!(!Arc::ptr_eq(&old.chunks[1], &new.chunks[1]));
+    assert_eq!(after.metric_value(touched, id).unwrap().value, -1.0);
+    assert_eq!(
+        before.metric_value(touched, id).unwrap().value,
+        (CHUNK_RANKS + 1) as f64
+    );
+
+    // A membership change moves rows, so every chunk is rebuilt and still reads back.
+    writer.remove_worker(WorkerWithDpRank::new(0, 0));
+    let shrunk = handle.latest();
+    assert_eq!(shrunk.metric_value(touched, id).unwrap().value, -1.0);
+    assert!(
+        shrunk
+            .metric_value(WorkerWithDpRank::new(0, 0), id)
+            .is_none()
+    );
+    assert_eq!(
+        shrunk
+            .metric_value(WorkerWithDpRank::new(ranks - 1, 0), id)
+            .unwrap()
+            .value,
+        (ranks - 1) as f64
+    );
+}
+
 /// A sample that repeats the stored value must not publish, even when urgent: the periodic
 /// flush carries its timestamp. A changed value still publishes at once.
 #[test]
@@ -310,7 +373,7 @@ async fn replica_bus_syncs_custom_metrics_across_router_replicas() {
     let bus_b = cluster.add_replica();
 
     let (writer_a, handle_a) = channel();
-    let (writer_b, mut handle_b) = channel();
+    let (writer_b, handle_b) = channel();
 
     let w0 = WorkerWithDpRank::new(100, 0);
     let w1 = WorkerWithDpRank::new(200, 0);
@@ -344,10 +407,13 @@ async fn replica_bus_syncs_custom_metrics_across_router_replicas() {
         {
             break;
         }
-        tokio::time::timeout_at(deadline, handle_b.changed())
-            .await
-            .expect("timed out waiting for replica B convergence")
-            .expect("handle B open");
+        // A peer's delta only marks B dirty; B's own flush publishes it.
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for replica B"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        writer_b.flush();
     }
 
     // A peer cannot push a value that is not finite into this replica either. The same peer
@@ -376,10 +442,13 @@ async fn replica_bus_syncs_custom_metrics_across_router_replicas() {
         if handle_b.latest().get(w1).and_then(|r| r.kv_used_blocks()) == Some(77) {
             break;
         }
-        tokio::time::timeout_at(deadline, handle_b.changed())
-            .await
-            .expect("timed out waiting for the peer's gauge")
-            .expect("handle B open");
+        // A peer's delta only marks B dirty; B's own flush publishes it.
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for replica B"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        writer_b.flush();
     }
     assert!(handle_b.latest().metric_value(w1, metric_id_b).is_none());
 

@@ -99,14 +99,45 @@ impl WorkerLoadTotals {
     }
 }
 
+/// Ranks per chunk of a metric column. A publish copies only the chunks a sample touched and
+/// shares the rest with the previous snapshot, so one sample costs one chunk (2 KiB) and the
+/// column's chunk list, not 16 bytes for every rank in the pool.
+/// Smaller chunks copy less but lengthen the list each publish clones; 128 measured fastest
+/// for pools of 2,048 and 4,096 ranks.
+pub(crate) const CHUNK_RANKS: usize = 128;
+
+/// The cells of up to [`CHUNK_RANKS`] consecutive ranks of one metric.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MetricChunk {
+    pub(crate) values: [f64; CHUNK_RANKS],
+    /// Epoch ms when each rank's sample was observed (`0` means absent).
+    pub(crate) observed_at_ms: [u64; CHUNK_RANKS],
+}
+
+impl MetricChunk {
+    /// Copy chunk number `chunk` out of a column's flat cells.
+    pub(crate) fn copy_of(values: &[f64], observed_at_ms: &[u64], chunk: usize) -> Self {
+        let start = chunk * CHUNK_RANKS;
+        let end = values.len().min(start + CHUNK_RANKS);
+        let mut copy = Self {
+            values: [0.0; CHUNK_RANKS],
+            observed_at_ms: [0; CHUNK_RANKS],
+        };
+        copy.values[..end - start].copy_from_slice(&values[start..end]);
+        copy.observed_at_ms[..end - start].copy_from_slice(&observed_at_ms[start..end]);
+        copy
+    }
+}
+
 /// One registered custom metric: a cell per worker rank, in the snapshot's rank order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MetricColumn {
     pub(crate) id: MetricId,
     pub(crate) name: Arc<str>,
-    pub(crate) values: Vec<f64>,
-    /// Epoch ms when each rank's sample was observed (`0` means absent).
-    pub(crate) observed_at_ms: Vec<u64>,
+    /// Number of ranks.
+    pub(crate) len: usize,
+    /// The cells, [`CHUNK_RANKS`] ranks to a chunk.
+    pub(crate) chunks: Vec<Arc<MetricChunk>>,
 }
 
 impl MetricColumn {
@@ -126,12 +157,17 @@ impl MetricColumn {
     /// reported no sample for this metric or `index` is out of range.
     #[inline]
     pub fn get(&self, index: usize) -> Option<MetricSample> {
-        let observed_at_ms = *self.observed_at_ms.get(index)?;
+        if index >= self.len {
+            return None;
+        }
+        let chunk = self.chunks.get(index / CHUNK_RANKS)?;
+        let slot = index % CHUNK_RANKS;
+        let observed_at_ms = chunk.observed_at_ms[slot];
         if observed_at_ms == 0 {
             return None;
         }
         Some(MetricSample {
-            value: *self.values.get(index)?,
+            value: chunk.values[slot],
             observed_at_ms,
         })
     }

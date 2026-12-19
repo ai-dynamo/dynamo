@@ -12,7 +12,9 @@ use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
 use tokio::sync::watch;
 
-use crate::snapshot::{MetricColumn, MetricId, PoolSnapshot, WorkerLoadTotals};
+use crate::snapshot::{
+    CHUNK_RANKS, MetricChunk, MetricColumn, MetricId, PoolSnapshot, WorkerLoadTotals,
+};
 use crate::sync::{DataLayerDelta, DataLayerDeltaRef};
 
 /// Current wall-clock timestamp in milliseconds since the Unix epoch.
@@ -89,6 +91,8 @@ struct PendingMetricColumn {
     dirty: bool,
     /// A value, not only a timestamp, changed since the last publish.
     values_dirty: bool,
+    /// The chunks written since the last publish; the next publish copies only these.
+    dirty_chunks: Vec<bool>,
     published: Option<Arc<MetricColumn>>,
 }
 
@@ -100,8 +104,39 @@ impl PendingMetricColumn {
             observed_at_ms: vec![0; len],
             dirty: true,
             values_dirty: false,
+            dirty_chunks: vec![true; len.div_ceil(CHUNK_RANKS)],
             published: None,
         }
+    }
+
+    /// Build the column to publish: a copy of each chunk written since the last publish, and
+    /// the last publish's chunk for the rest.
+    fn publish(&mut self, id: MetricId) -> Arc<MetricColumn> {
+        let previous = self.published.as_deref();
+        let chunks = self
+            .dirty_chunks
+            .iter()
+            .enumerate()
+            .map(|(chunk, &dirty)| match previous {
+                Some(previous) if !dirty => Arc::clone(&previous.chunks[chunk]),
+                _ => Arc::new(MetricChunk::copy_of(
+                    &self.values,
+                    &self.observed_at_ms,
+                    chunk,
+                )),
+            })
+            .collect();
+        let built = Arc::new(MetricColumn {
+            id,
+            name: Arc::clone(&self.name),
+            len: self.values.len(),
+            chunks,
+        });
+        self.dirty_chunks.fill(false);
+        self.dirty = false;
+        self.values_dirty = false;
+        self.published = Some(Arc::clone(&built));
+        built
     }
 
     fn rebuild_for_workers(
@@ -119,6 +154,8 @@ impl PendingMetricColumn {
         }
         self.values = new_values;
         self.observed_at_ms = new_ts;
+        // Rows moved, so no chunk of the last publish can be reused.
+        self.dirty_chunks = vec![true; new_workers.len().div_ceil(CHUNK_RANKS)];
         self.dirty = true;
     }
 }
@@ -239,6 +276,7 @@ impl MutableState {
         }
         col.values[row] = value;
         col.observed_at_ms[row] = observed_at_ms;
+        col.dirty_chunks[row / CHUNK_RANKS] = true;
         col.dirty = true;
         col.values_dirty |= !same_value;
         self.dirty = true;
@@ -351,16 +389,7 @@ impl MutableState {
             let mut next_cols = Vec::with_capacity(self.custom_columns.len());
             for (idx, col) in self.custom_columns.iter_mut().enumerate() {
                 if col.dirty || col.published.is_none() {
-                    let built = Arc::new(MetricColumn {
-                        id: MetricId(idx as u16),
-                        name: Arc::clone(&col.name),
-                        values: col.values.clone(),
-                        observed_at_ms: col.observed_at_ms.clone(),
-                    });
-                    col.published = Some(Arc::clone(&built));
-                    col.dirty = false;
-                    col.values_dirty = false;
-                    next_cols.push(built);
+                    next_cols.push(col.publish(MetricId(idx as u16)));
                 } else if let Some(existing) = &col.published {
                     next_cols.push(Arc::clone(existing));
                 }
@@ -641,21 +670,22 @@ impl DataLayerWriter {
     /// Attach this `DataLayer` to a [`ReplicaBus`] topic to sync custom metrics and gauges
     /// across router replicas. The attachment lasts until the returned guard is dropped or
     /// closed. Attaching again closes the earlier attachment.
+    ///
+    /// A delta from a peer marks the pool dirty and is published by the next [`Self::flush`],
+    /// which the host calls on a timer; it does not publish by itself.
     pub fn attach_replica_bus(
         &self,
         bus: &dyn ReplicaBus,
         topic: &str,
     ) -> Result<DataLayerReplicaHandle, ReplicaBusError> {
         // The pool holds the handle and the handle holds this closure, so the closure must not
-        // hold the pool: weak references let the pool, and its watch channel, close when the
-        // last writer goes.
+        // hold the pool: a weak reference lets the pool close when the last writer goes.
         let core = Arc::downgrade(&self.core);
-        let watch_tx = Arc::downgrade(&self.watch_tx);
         let handle =
             StateSyncHandle::<DataLayerDelta>::open(bus, topic, move |event| match event {
                 StateSyncEvent::Delta { item, .. } => {
-                    if let (Some(core), Some(watch_tx)) = (core.upgrade(), watch_tx.upgrade()) {
-                        DataLayerWriter { core, watch_tx }.apply_remote_delta(item);
+                    if let Some(core) = core.upgrade() {
+                        apply_remote_delta(&core, item);
                     }
                 }
                 StateSyncEvent::SequenceGap { source_id, missing } => {
@@ -680,43 +710,39 @@ impl DataLayerWriter {
             core: Arc::downgrade(&self.core),
         })
     }
+}
 
-    fn apply_remote_delta(&self, delta: DataLayerDelta) {
-        let changed = {
-            let mut st = self.core.state.lock();
-            match delta {
-                DataLayerDelta::CustomMetric {
-                    worker,
-                    name,
-                    value,
-                    observed_at_ms,
-                } => {
-                    if !value.is_finite() {
-                        return;
-                    }
-                    let Ok(row) = st.workers.binary_search(&worker) else {
-                        return;
-                    };
-                    let Some(id) = st.metric_id_for_sample(&name, worker) else {
-                        return;
-                    };
-                    st.apply_custom_metric(row, id, value, stamp(observed_at_ms))
-                        == Applied::Changed
-                }
-                DataLayerDelta::KvUsedBlocks {
-                    worker,
-                    blocks,
-                    observed_at_ms,
-                } => {
-                    let Ok(row) = st.workers.binary_search(&worker) else {
-                        return;
-                    };
-                    st.apply_kv_used_blocks(row, blocks, stamp(observed_at_ms))
-                }
+/// Apply a delta a replica peer sent. It only marks the pool dirty: the host's periodic flush
+/// publishes it, so a burst of peer samples costs one publish, not one each.
+fn apply_remote_delta(core: &SharedCore, delta: DataLayerDelta) {
+    let mut st = core.state.lock();
+    match delta {
+        DataLayerDelta::CustomMetric {
+            worker,
+            name,
+            value,
+            observed_at_ms,
+        } => {
+            if !value.is_finite() {
+                return;
             }
-        };
-        if changed {
-            self.flush();
+            let Ok(row) = st.workers.binary_search(&worker) else {
+                return;
+            };
+            let Some(id) = st.metric_id_for_sample(&name, worker) else {
+                return;
+            };
+            st.apply_custom_metric(row, id, value, stamp(observed_at_ms));
+        }
+        DataLayerDelta::KvUsedBlocks {
+            worker,
+            blocks,
+            observed_at_ms,
+        } => {
+            let Ok(row) = st.workers.binary_search(&worker) else {
+                return;
+            };
+            st.apply_kv_used_blocks(row, blocks, stamp(observed_at_ms));
         }
     }
 }
