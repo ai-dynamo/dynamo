@@ -729,6 +729,7 @@ async def test_prepare_mm_routing_skips_single_modality_transfer_for_mixed_featu
         vllm_processor_module.VllmProcessor
     )
     processor.block_size = 16
+    processor.image_token_id = 99
     processor.nixl_mm_enabled = True
     processor.use_shm_transfer = True
     processor._sender = None
@@ -742,7 +743,7 @@ async def test_prepare_mm_routing_skips_single_modality_transfer_for_mixed_featu
         )
 
     vllm_preproc = SimpleNamespace(
-        prompt_token_ids=list(range(32)),
+        prompt_token_ids=[99] * 16 + list(range(16)),
         mm_features=[
             feature("image", "a" * 64, 0, 16),
             feature("audio", "b" * 64, 16, 8),
@@ -756,6 +757,8 @@ async def test_prepare_mm_routing_skips_single_modality_transfer_for_mixed_featu
     )
 
     assert mm_routing_info is not None
+    assert mm_routing_info["block_mm_infos"][0] is not None
+    assert mm_routing_info["block_mm_infos"][1] is None
     assert cleanup_items == []
     assert transferred is False
     assert dynamo_preproc["extra_args"]["mm_hashes"] == []
@@ -780,6 +783,7 @@ async def test_prepare_mm_routing_does_not_forward_hashes_without_exact_routing(
         vllm_processor_module.VllmProcessor
     )
     processor.block_size = 16
+    processor.image_token_id = 99
     processor.nixl_mm_enabled = False
     processor.use_shm_transfer = True
     processor._sender = None
@@ -827,6 +831,7 @@ async def test_prepare_mm_routing_processor_kwargs_keep_transfer_but_skip_exact_
         vllm_processor_module.VllmProcessor
     )
     processor.block_size = 16
+    processor.image_token_id = 99
     processor.nixl_mm_enabled = True
     processor.use_shm_transfer = True
     processor._sender = SimpleNamespace(
@@ -888,6 +893,7 @@ async def test_prepare_mm_routing_opaque_uuid_skips_routing_and_transfer(
         vllm_processor_module.VllmProcessor
     )
     processor.block_size = 16
+    processor.image_token_id = 99
     processor.nixl_mm_enabled = True
     processor.use_shm_transfer = True
     processor._sender = None

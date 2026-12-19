@@ -56,10 +56,11 @@ def build_mm_routing_info_from_features(
     mm_features: list[Any],
     prompt_token_ids: list[int],
     block_size: int | None = None,
+    image_token_id: int | None = None,
 ) -> dict | None:
     """Build routing-only tokens and optional per-block vLLM image metadata.
 
-    Callers without a block size get the legacy pad-only projection.
+    Without a block size or resolved image token, keep the pad-only projection.
     """
     if not mm_features:
         return None
@@ -68,7 +69,6 @@ def build_mm_routing_info_from_features(
     n_tokens = len(routing_token_ids)
     found = False
     block_hashes: dict[int, list[int]] = {}
-    image_blocks: set[int] = set()
 
     for f in mm_features:
         if f.mm_hash is None:
@@ -81,14 +81,14 @@ def build_mm_routing_info_from_features(
         start = f.mm_position.offset
         end = min(start + f.mm_position.length, n_tokens)
         is_embed = _is_embed_mask(f.mm_position)
-        if block_size is not None and block_size > 0 and 0 <= start < end:
+        if (
+            image_token_id is not None
+            and block_size is not None
+            and block_size > 0
+            and 0 <= start < end
+        ):
             for block in range(start // block_size, (end - 1) // block_size + 1):
                 block_hashes.setdefault(block, []).append(mm_hash)
-                if f.modality == "image":
-                    first = max(0, block * block_size - start)
-                    last = min(end, (block + 1) * block_size) - start
-                    if is_embed is None or any(is_embed[first:last]):
-                        image_blocks.add(block)
         if is_embed is None:
             for i in range(start, end):
                 routing_token_ids[i] = pad
@@ -103,13 +103,19 @@ def build_mm_routing_info_from_features(
         return None
 
     block_mm_infos: list[dict | None] = []
-    if image_blocks and block_size:
-        block_mm_infos = [None] * ((n_tokens + block_size - 1) // block_size)
-        for block in image_blocks:
+    if block_size and image_token_id is not None:
+        for block, hashes in block_hashes.items():
+            # Match the event converter on the original worker tokens. Kimi
+            # vision_chunk and Nemotron video can use the image placeholder.
+            start = block * block_size
+            if image_token_id not in prompt_token_ids[start : start + block_size]:
+                continue
+            if not block_mm_infos:
+                block_mm_infos = [None] * ((n_tokens + block_size - 1) // block_size)
             # The block hasher sorts labels. Encode the ordinal before filtering.
             objects = [
                 {"mm_hash": (h & ~MM_PAD_HASH_MASK) | index, "offsets": []}
-                for index, h in enumerate(block_hashes[block])
+                for index, h in enumerate(hashes)
                 if h > MM_PAD_HASH_MASK
             ]
             if objects:

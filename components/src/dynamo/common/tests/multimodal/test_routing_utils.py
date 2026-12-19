@@ -51,8 +51,9 @@ class TestBuildMmRoutingInfoFromFeatures:
                     self._make_feature(f"{a:016x}", 4, 1),
                     self._make_feature(f"{b:016x}", 6, 4),
                 ],
-                list(range(12)),
+                [1, 2, 3, 4, 99, 5, 99, 99, 99, 99, 6, 7],
                 block_size=4,
+                image_token_id=99,
             )
 
         high = 1 << 40
@@ -63,6 +64,33 @@ class TestBuildMmRoutingInfoFromFeatures:
         second = {"mm_objects": [{"mm_hash": high | 1, "offsets": []}]}
         assert ab["block_mm_infos"] == [None, second, first]
         assert ba["block_mm_infos"] == [None, first, None]
+
+    @pytest.mark.parametrize(
+        "modality, placeholder, image_token_id, expect_metadata",
+        [
+            ("vision_chunk", 99, 99, True),
+            ("video", 99, 99, True),
+            ("video", 100, 99, False),
+            ("image", 100, 99, False),
+            ("image", 99, None, False),
+        ],
+    )
+    def test_worker_placeholder_controls_image_metadata(
+        self, modality, placeholder, image_token_id, expect_metadata
+    ):
+        high = 1 << 40
+        feature = self._make_feature(f"{high | 7:016x}", 3, 3)
+        feature.modality = modality
+        tokens = [1, 2, 3, placeholder, placeholder, placeholder, 4, 5]
+        result = build_mm_routing_info_from_features(
+            [feature], tokens, block_size=4, image_token_id=image_token_id
+        )
+
+        assert result["routing_token_ids"][3:6] == [pad_value_for_mm_hash(7)] * 3
+        expected = {"mm_objects": [{"mm_hash": high, "offsets": []}]}
+        assert result["block_mm_infos"] == (
+            [expected, expected] if expect_metadata else []
+        )
 
     def test_single_feature_substitutes_pad_value(self):
         mm_hash = int("abcdef0123456789", 16)

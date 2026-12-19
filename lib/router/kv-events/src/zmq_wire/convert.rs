@@ -701,7 +701,6 @@ mod normalize_tests {
         assert_ne!(event(4, &[a, b]), event(5, &[b, a]));
     }
 
-    /// A normalized vLLM image block must hash like the frontend projection.
     #[test]
     fn vllm_event_normalizes_to_frontend_pad_value_hash() {
         let block_size = 4u32;
