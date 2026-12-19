@@ -3144,6 +3144,7 @@ dependencies = [
  "dynamo-kv-hashing",
  "dynamo-kv-hints",
  "dynamo-kv-indexer",
+ "dynamo-router-data-layer",
  "dynamo-router-protocol",
  "dynamo-scheduler",
  "dynamo-session-affinity",

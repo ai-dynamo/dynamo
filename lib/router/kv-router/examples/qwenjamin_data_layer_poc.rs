@@ -12,7 +12,8 @@
 //! This demo changes their synthetic metrics. The optional HTTP addresses enable chat probes.
 //!
 //! ```sh
-//! cargo run -p dynamo-scheduler --example qwenjamin_data_layer_poc -- \
+//! cargo run -p dynamo-kv-router --features worker-metrics-grpc \
+//!   --example qwenjamin_data_layer_poc -- \
 //!   --worker 1=http://127.0.0.1:50151,127.0.0.1:18101 \
 //!   --worker 2=http://127.0.0.1:50152,127.0.0.1:18102
 //! ```
@@ -45,8 +46,6 @@ use dynamo_worker_selection::{
     WorkerPicker, WorkerScorer, WorkerSelectionPolicy, WorkerSelectionPolicyError,
     WorkerSelectionRequest,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
@@ -65,7 +64,7 @@ struct QfCustomMetricScorer {
 
 impl WorkerScorer for QfCustomMetricScorer {
     fn required_worker_inputs(&self) -> WorkerInputs {
-        WorkerInputs::LOAD | WORKER_METRICS
+        WORKER_METRICS
     }
 
     fn score(
@@ -113,35 +112,22 @@ impl WorkerPicker for LowestCostPicker {
 }
 
 async fn probe_chat_completion(addr: &str, prompt: &str) -> Result<String> {
-    let req_body = serde_json::json!({
-        "model": "Qwen/Qwen4-35B-A3B-FP8",
-        "messages": [{"role": "user", "content": prompt}],
-        // The worker can spend the first tokens on reasoning before emitting a reply.
-        "max_tokens": 1024,
-        "temperature": 0.0
-    })
-    .to_string();
-    let mut stream = TcpStream::connect(addr)
+    let url = format!("http://{addr}/v1/chat/completions");
+    let parsed: serde_json::Value = reqwest::Client::new()
+        .post(&url)
+        .json(&serde_json::json!({
+            "model": "Qwen/Qwen4-35B-A3B-FP8",
+            "messages": [{"role": "user", "content": prompt}],
+            // The worker can spend the first tokens on reasoning before emitting a reply.
+            "max_tokens": 1024,
+            "temperature": 0.0
+        }))
+        .send()
         .await
-        .with_context(|| format!("connecting to {addr}"))?;
-    let req = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{req_body}",
-        req_body.len()
-    );
-    stream.write_all(req.as_bytes()).await?;
-    stream.flush().await?;
-
-    let mut resp = Vec::new();
-    stream.read_to_end(&mut resp).await?;
-    let text = String::from_utf8(resp)?;
-    let Some((head, resp_body)) = text.split_once("\r\n\r\n") else {
-        bail!("malformed HTTP response from {addr}");
-    };
-    let status_line = head.lines().next().unwrap_or("");
-    if !status_line.contains(" 200 ") {
-        bail!("POST http://{addr}/v1/chat/completions returned `{status_line}`: {resp_body}");
-    }
-    let parsed: serde_json::Value = serde_json::from_str(resp_body)?;
+        .with_context(|| format!("POST {url}"))?
+        .error_for_status()?
+        .json()
+        .await?;
     let content = parsed["choices"][0]["message"]["content"]
         .as_str()
         .map(str::trim)
@@ -360,7 +346,7 @@ async fn main() -> Result<()> {
         .data_layer_writer(&partition_key)
         .context("DataLayerWriter missing for initialized partition")?;
 
-    // Open one gRPC server-streaming SubscribeMetrics subscription per worker (zero polling!).
+    // Open one gRPC server-streaming SubscribeMetrics subscription per worker.
     let mut ingest = MetricIngestManager::new(writer.clone(), cancel.clone());
     for w in &workers {
         ingest.spawn(GrpcMetricSource::new(
@@ -443,8 +429,8 @@ async fn main() -> Result<()> {
         );
     }
 
-    // Phase 2: Flip dummy metrics via gRPC SetMetrics RPC -> server pushes immediately over
-    // SubscribeMetrics stream (zero polling!) -> SelectionCore immediately reroutes!
+    // Phase 2: flip the dummy metrics with the SetMetrics RPC. Each worker pushes the change
+    // on its SubscribeMetrics stream, and the next selections follow it.
     let next_target = workers
         .iter()
         .find(|w| w.worker_id != winner1)
@@ -489,7 +475,7 @@ async fn main() -> Result<()> {
         })
         .await?;
 
-    // Wait for server-pushed gRPC frames to land in DataLayer (typically <1 ms!).
+    // Wait for the pushed frames to reach the DataLayer.
     let flip_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         let snap = sub.latest();

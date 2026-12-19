@@ -188,6 +188,8 @@ impl WorkerMetricsClient {
         Ok(response.into_inner())
     }
 
+    /// Set a worker's synthetic metrics. A control call for demos and tests against a worker
+    /// that serves it; a router does not call it.
     pub async fn set_metrics(
         &mut self,
         request: SetMetricsRequest,

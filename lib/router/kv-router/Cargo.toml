@@ -21,6 +21,8 @@ ingest-zmq = ["dep:zmq"]
 replica-sync-zmq = ["dep:zmq"]
 peer-recovery = ["dep:reqwest"]
 metrics = ["dep:prometheus", "dynamo-kv-indexer/export"]
+# The gRPC worker-metrics ingest of the DataLayer, for the live demo in `examples/`.
+worker-metrics-grpc = ["dep:dynamo-router-data-layer", "dynamo-router-data-layer/grpc"]
 bench = ["dynamo-scheduler/bench", "dynamo-router-protocol/bench", "dynamo-kv-indexer/bench", "dynamo-worker-selection/bench"]
 # Test-only hooks consumed by dependent crates' tests; never enable in release.
 testing = ["dynamo-scheduler/testing", "dynamo-router-protocol/testing", "dynamo-kv-indexer/testing", "dynamo-slot-tracker/testing", "dynamo-session-affinity/testing", "dynamo-worker-selection/testing", "dynamo-admission/testing"]
@@ -36,6 +38,7 @@ dynamo-kv-indexer = { workspace = true }
 dynamo-slot-tracker = { workspace = true }
 dynamo-session-affinity = { workspace = true }
 dynamo-worker-selection = { workspace = true }
+dynamo-router-data-layer = { workspace = true, optional = true }
 dynamo-router-protocol = { workspace = true }
 dynamo-tokens = { workspace = true }
 dynamo-truthy = { workspace = true }
@@ -94,6 +97,10 @@ tokio = { workspace = true, features = ["rt", "macros", "time", "test-util"] }
 dynamo-tokens = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
 reqwest = { version = "0.12.24", default-features = false, features = ["json", "rustls-tls"] }
+
+[[example]]
+name = "qwenjamin_data_layer_poc"
+required-features = ["worker-metrics-grpc"]
 
 [[bench]]
 name = "policy_queue"
