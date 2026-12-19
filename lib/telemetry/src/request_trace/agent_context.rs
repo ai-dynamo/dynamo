@@ -210,7 +210,7 @@ pub(crate) fn request_metrics(
         request_id,
         x_request_id,
         model: Some(model),
-        input_tokens: tracker.and_then(|tracker| tracker.isl_tokens().map(|v| v as u64)),
+        input_tokens: tracker.and_then(|tracker| tracker.input_tokens().map(|v| v as u64)),
         output_tokens: tracker.map(RequestTracker::osl_tokens),
         cached_tokens: tracker.and_then(|tracker| tracker.cached_tokens().map(|v| v as u64)),
         request_received_ms: timing.as_ref().map(|timing| timing.request_received_ms),
@@ -799,6 +799,7 @@ mod tests {
     fn test_request_metrics_from_tracker() {
         let tracker = RequestTracker::new();
         tracker.record_isl(128, Some(32));
+        tracker.record_worker_prompt_tokens(1786);
         tracker.record_kv_hit(4.0, 8);
         tracker.record_osl(5);
         tracker.record_router_queue_depth(3);
@@ -822,7 +823,8 @@ mod tests {
         assert_eq!(metrics.request_id, "req-1");
         assert_eq!(metrics.x_request_id.as_deref(), Some("llm-call-1"));
         assert_eq!(metrics.model.as_deref(), Some("test-model"));
-        assert_eq!(metrics.input_tokens, Some(128));
+        assert_eq!(metrics.input_tokens, Some(1786));
+        assert_eq!(tracker.isl_tokens(), Some(128));
         assert_eq!(metrics.output_tokens, Some(5));
         assert_eq!(metrics.cached_tokens, Some(32));
         assert!(metrics.request_received_ms.is_some_and(|ms| ms > 0));

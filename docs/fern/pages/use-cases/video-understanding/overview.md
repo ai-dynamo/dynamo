@@ -111,8 +111,27 @@ curl http://localhost:8000/v1/chat/completions \
   }'
 ```
 
-`DYN_MM_VIDEO_NUM_FRAMES` (default `32`) sets the maximum number of frames
-sampled from each clip. Keep it the same on the frontend and every worker.
+`DYN_MM_VIDEO_NUM_FRAMES` sets the maximum number of frames sampled from each
+clip. Keep it the same on the frontend and every worker. When it is unset,
+frontend decoding and the SGLang and TensorRT-LLM workers sample 32 frames. An
+aggregated vLLM worker that decodes the clip itself uses the model's own video
+sampler when vLLM registers one, as `vllm serve` does, and 32 frames otherwise.
+For example, Qwen3-VL samples about 2 frames per second. Disaggregated prefill
+and decode workers keep uniform sampling on NVDEC. Their software decode path
+keeps the configured `VLLM_VIDEO_LOADER_BACKEND`, so both workers choose the same
+frames during an upgrade. A request that sets a positive
+`media_io_kwargs.video.num_frames` or `fps` gets frames sampled uniformly
+under those limits.
+
+Workers on vLLM 0.34 disable automatic model sampling because that version
+cannot check the model sample's decoded size before allocating frames. This
+includes the Intel XPU runtime. They keep the configured software backend.
+A configured uniform hardware decoder stays
+selected when a frame count is set. Qwen2-VL and the supported GLM video samplers
+use uniform sampling on both hardware and software paths when a clip is too
+short to select a frame.
+Other sampler validation errors are preserved; for example, Clef-Omni clips
+that exceed its 768-frame limit fail with HTTP 400 on NVDEC.
 
 Video URLs are fetched under the same default-deny policy as images: `https://`
 and `data:` sources pass, and internal or plain `http://` hosts need

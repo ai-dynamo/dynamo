@@ -40,6 +40,7 @@ from dynamo.common.multimodal.routing_utils import (
     mm_content_hash_hex,
 )
 from dynamo.common.utils import nvtx_utils as _nvtx
+from dynamo.common.utils.media_decoder import configured_video_num_frames
 from dynamo.frontend.frontend_args import FrontendConfig
 from dynamo.llm import ModelCardInstanceId, PythonAsyncEngine, RoutedEngine
 from dynamo.llm.exceptions import (
@@ -770,6 +771,7 @@ class VllmProcessor:
         structural_tag_backend: str | None = None,
     ):
         self.tokenizer = tokenizer
+        self.video_num_frames = configured_video_num_frames()
         self.input_processor = input_processor
         self.routed_engine = routed_engine
         self.output_processor = output_processor
@@ -969,6 +971,13 @@ class VllmProcessor:
             logger.debug("[mm-routing] No mm_features — text-only request")
         _nvtx.end_range(rng_routing)
 
+        if not nixl_transferred and (dynamo_preproc.get("multi_modal_data") or {}).get(
+            "video_url"
+        ):
+            mm_routing_info = None
+            extra_args = dynamo_preproc.get("extra_args") or {}
+            extra_args.pop("mm_hashes", None)
+            extra_args.pop("mm_hashes_by_modality", None)
         return mm_routing_info, cleanup_items, nixl_transferred
 
     # Ideally we would map NVCreateChatCompletionRequest into Python so it can be type checked, but
@@ -1033,6 +1042,7 @@ class VllmProcessor:
                 backend_defers_grammar=self.backend_defers_grammar,
                 structural_tag_backend=self.structural_tag_backend,
                 request_id=context.id() if context is not None else request_id,
+                video_num_frames=self.video_num_frames,
             )
 
         request_for_sampling = pre.request_for_sampling
@@ -1218,6 +1228,10 @@ class VllmProcessor:
             if not all_transferred:
                 if mm_data:
                     dynamo_preproc["multi_modal_data"] = mm_data
+                    if request_for_sampling.media_io_kwargs is not None:
+                        dynamo_preproc[
+                            "media_io_kwargs"
+                        ] = request_for_sampling.media_io_kwargs
 
             # Forward mm_processor_kwargs (e.g. use_audio_in_video) to the backend.
             if request_for_sampling.mm_processor_kwargs is not None:

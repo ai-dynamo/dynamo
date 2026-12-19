@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, cast
 
+import vllm.envs as vllm_envs
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
     DeltaMessage,
@@ -26,6 +27,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionToolsParam,
 )
+from vllm.multimodal.media import VideoMediaIO
 from vllm.reasoning import ReasoningParser
 from vllm.reasoning.glm47_moe_reasoning_parser import Glm47MoeParserReasoningAdapter
 from vllm.renderers import ChatParams
@@ -45,6 +47,10 @@ from vllm.v1.structured_output.backend_xgrammar import (
 )
 from xgrammar import StructuralTag
 
+from dynamo.common.multimodal.video_loader import (
+    has_explicit_video_sampling,
+    uniform_video_backend,
+)
 from dynamo.common.utils.guided_json import (
     admits_only_empty_object,
     reject_nonprogressing_guided_json_ref_cycles,
@@ -877,6 +883,7 @@ def _prepare_request(
     default_thinking_mode: str | None = None,
     validated_request: ChatCompletionRequest | None = None,
     guidance_snapshots: dict[str, Any] | None = None,
+    video_num_frames: int | None = None,
 ) -> tuple[ChatCompletionRequest, ToolParser | None, dict[str, Any], Any, ChatParams]:
     """Validate request and build arguments for template rendering.
 
@@ -1043,7 +1050,34 @@ def _prepare_request(
             model_config=model_config,
         ),
     )
+    media_io_kwargs = deepcopy(request_for_sampling.media_io_kwargs or {})
+    video_kwargs = media_io_kwargs.get("video", {})
+    multimodal_config = (
+        model_config.multimodal_config if model_config is not None else None
+    )
+    video_defaults = (
+        dict(multimodal_config.media_io_kwargs.get("video", {}))
+        if multimodal_config is not None
+        else {}
+    )
+    if video_num_frames is not None:
+        video_defaults["num_frames"] = video_num_frames
+    configured_backend = video_defaults.get("video_backend")
+    requested_backend = video_kwargs.get("video_backend")
+    if video_kwargs or video_defaults:
+        video_defaults.setdefault("video_backend", vllm_envs.VLLM_VIDEO_LOADER_BACKEND)
+    video_kwargs = VideoMediaIO.merge_kwargs(video_defaults, video_kwargs)
+    retained_backend = (
+        requested_backend and video_kwargs.get("video_backend") == requested_backend
+    )
+    if has_explicit_video_sampling(video_kwargs) and not retained_backend:
+        video_kwargs["video_backend"] = uniform_video_backend(video_kwargs)
+    elif not configured_backend and not retained_backend:
+        video_kwargs.pop("video_backend", None)
+    if video_kwargs:
+        media_io_kwargs["video"] = video_kwargs
     chat_params = ChatParams(
+        media_io_kwargs=media_io_kwargs or None,
         chat_template=chat_template,
         chat_template_content_format="auto",
         # Renderer-managed keys last so a nested duplicate can't raise TypeError.
@@ -1085,6 +1119,7 @@ async def preprocess_chat_request(
     backend_defers_grammar: bool = False,
     structural_tag_backend: str | None = None,
     request_id: str | None = None,
+    video_num_frames: int | None = None,
 ) -> PreprocessResult:
     """Render a validated chat request and select its engine guidance and parsers."""
     validated_request = _validate_chat_completion_request(request)
@@ -1118,6 +1153,7 @@ async def preprocess_chat_request(
         default_thinking_mode=default_thinking_mode,
         validated_request=validated_request,
         guidance_snapshots=guidance_snapshots,
+        video_num_frames=video_num_frames,
     )
 
     adjusted_structured_guidance = _guided_decoding_from_structured_outputs(

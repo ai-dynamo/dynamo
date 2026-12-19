@@ -36,7 +36,9 @@ import logging
 import math
 import os
 import tempfile
+import threading
 import warnings
+from collections.abc import Callable
 
 import numpy as np
 
@@ -184,8 +186,8 @@ def _frame_to_rgb_hwc(frame) -> np.ndarray:
     return arr
 
 
-def _source_fps(decoder) -> float:
-    """Source frame rate for the metadata dict. Never returns 0.
+def _source_fps(decoder, fallback: float = FALLBACK_FPS) -> float:
+    """Source frame rate, or ``fallback`` when the decoder cannot determine it.
 
     This value is not cosmetic. ``load_video`` hands ``(frames, metadata)``
     straight to vLLM as ``mm_data["video"]``, and Qwen3-VL turns sampled frame
@@ -221,12 +223,14 @@ def _source_fps(decoder) -> float:
         except Exception:  # noqa: BLE001 - metadata only, never fatal
             continue
 
+    if fallback == 0:
+        return 0.0
     logger.warning(
         "NVDEC could not determine source fps; falling back to %.1f. Frame "
         "timestamps handed to the model will be approximate.",
         FALLBACK_FPS,
     )
-    return FALLBACK_FPS
+    return fallback
 
 
 def _compute_num_frames(
@@ -243,20 +247,72 @@ def _compute_num_frames(
     return n
 
 
+class DecodedVideoTooLargeError(ValueError):
+    """The sampled frames would exceed the decoded-bytes limit."""
+
+
+class VideoSamplingError(ValueError):
+    """The model sampler rejected the video or its sampling options."""
+
+
+class DecodedVideoBudget:
+    """Share the retained RGB bytes across concurrent videos in one request."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.used = 0
+        self._lock = threading.Lock()
+
+    def charge(self, size: int) -> None:
+        with self._lock:
+            if self.used + size > self.limit:
+                raise DecodedVideoTooLargeError(
+                    f"Decoded videos need {self.used + size} bytes; the limit is {self.limit}"
+                )
+            self.used += size
+
+    def release(self, size: int) -> None:
+        with self._lock:
+            self.used -= size
+
+
 def decode_video_nvdec(
-    data: bytes, num_frames: int, gpu_id: int | None = None, fps: float = -1
+    data: bytes,
+    num_frames: int,
+    gpu_id: int | None = None,
+    fps: float = -1,
+    select_indices: Callable[[int, float], list[int]] | None = None,
+    pad_to_even: bool = False,
+    pad_indices: bool = False,
+    max_decoded_bytes: int | None = None,
+    charge_decoded_bytes: Callable[[int], None] | None = None,
+    prepare_source_fps: Callable[[int, float], float] | None = None,
 ) -> tuple[np.ndarray, dict]:
     """Decode H.264/H.265 (or any NVDEC-supported codec) bytes to sampled frames.
 
     Returns ``(frames, metadata)`` where ``frames`` is host numpy
     ``(num_frames, H, W, 3)`` uint8 RGB C-contiguous, uniformly sampled across the
-    clip, and ``metadata`` has ``fps``/``frames_indices``/``total_num_frames`` --
-    the same contract as ``VideoLoader.load_video``. Raises on decode failure so
-    the caller can fall back.
+    clip, and ``metadata`` has ``fps``/``frames_indices``/``total_num_frames``/
+    ``duration`` -- the same contract as ``VideoLoader.load_video``. Raises on
+    decode failure so the caller can fall back.
 
     ``num_frames`` is a cap, and ``fps`` an optional second one: sample at most
     that many frames per second of source, i.e. ``floor(duration * fps)``.
     ``fps <= 0`` (the default) leaves sampling to ``num_frames`` alone.
+
+    ``select_indices(total_frames, source_fps)``, when given, replaces that
+    uniform choice with a model's own sampler. Each chosen frame is read once,
+    in order, as vLLM's OpenCV reader reads it. If the sampler picks no frame
+    or fails on the clip's length (GLM-4V and Qwen2-VL do on very short
+    clips), the uniform choice is used instead.
+
+    ``pad_to_even`` repeats the last frame of a sampler's odd count, as
+    GLM-GA's ``load_bytes`` does. ``pad_indices`` also repeats the metadata
+    index for samplers such as Clef-Omni that include it.
+
+    ``max_decoded_bytes``, when positive, bounds the RGB bytes of the returned
+    frames. The first frame gives the size; ``DecodedVideoTooLargeError`` is
+    raised before the rest are decoded.
     """
     import PyNvVideoCodec as nvc
 
@@ -279,20 +335,63 @@ def decode_video_nvdec(
         total = len(decoder)
         if total <= 0:
             raise RuntimeError("NVDEC decode produced no frames")
-        source_fps = _source_fps(decoder)
-        n = _compute_num_frames(num_frames, fps, total, source_fps)
-        indices = np.unique(np.linspace(0, total - 1, n).astype(int))
-        frames = [_frame_to_rgb_hwc(decoder[int(i)]) for i in indices]
+        source_fps = _source_fps(decoder, 0.0 if prepare_source_fps else FALLBACK_FPS)
+        if prepare_source_fps is not None:
+            source_fps = prepare_source_fps(total, source_fps)
+            if source_fps <= 0:
+                source_fps = FALLBACK_FPS
+        indices: np.ndarray = np.empty(0, dtype=int)
+        if select_indices is not None:
+            try:
+                indices = np.unique(
+                    np.asarray(select_indices(total, source_fps), dtype=int)
+                )
+            except (ArithmeticError, ValueError) as exc:
+                raise VideoSamplingError(str(exc)) from exc
+            if not indices.size:
+                raise VideoSamplingError("video sampler selected no frames")
+            if indices.min() < 0 or indices.max() >= total:
+                raise RuntimeError(
+                    f"video sampler chose frames outside 0..{total - 1}: "
+                    f"{indices.tolist()}"
+                )
+        model_sampled = indices.size > 0
+        if not model_sampled:
+            n = _compute_num_frames(num_frames, fps, total, source_fps)
+            indices = np.unique(np.linspace(0, total - 1, n).astype(int))
+        pad = pad_to_even and model_sampled and len(indices) & 1
+        first = _frame_to_rgb_hwc(decoder[int(indices[0])])
+        count = len(indices) + int(pad)
+        if max_decoded_bytes is not None and 0 < max_decoded_bytes < (
+            count * first.nbytes
+        ):
+            raise DecodedVideoTooLargeError(
+                f"{count} decoded frames of {first.shape[1]}x{first.shape[0]} "
+                f"need {count * first.nbytes} bytes; the limit is "
+                f"{max_decoded_bytes}"
+            )
+        if charge_decoded_bytes is not None:
+            charge_decoded_bytes(count * first.nbytes)
+        stacked = np.empty((count, *first.shape), dtype=np.uint8)
+        stacked[0] = first
+        del first
+        for output_index, source_index in enumerate(indices[1:], start=1):
+            stacked[output_index] = _frame_to_rgb_hwc(decoder[int(source_index)])
+        if pad:
+            stacked[-1] = stacked[-2]
 
-    stacked = np.ascontiguousarray(np.stack(frames)).astype(np.uint8, copy=False)
     if stacked.ndim != 4 or stacked.shape[-1] != 3:
         raise RuntimeError(
             f"NVDEC frames have unexpected shape {stacked.shape}; expected (T,H,W,3)"
         )
     metadata = {
         "fps": source_fps,
-        "frames_indices": indices.tolist(),
+        "frames_indices": indices.tolist()
+        + ([int(indices[-1])] if pad and pad_indices else []),
         "total_num_frames": int(total),
+        # vLLM's loaders report it; GLM processors that resample fall back to
+        # a rounded estimate without it.
+        "duration": total / source_fps,
         # Whether the consumer may still sample these frames. vLLM's own video
         # loader reports `len(frames_indices) == total_num_frames`: true when the
         # loader handed over every source frame, false when it already picked a
