@@ -643,6 +643,10 @@ def render_compatibility(data: dict) -> str:
     )
     for rel in data["RELEASES"]:
         pins = rel.get("pins") or {}
+        if rel.get("frontendOnly") or not any(
+            pins.get(k) for k in ("sglang", "trtllm", "vllm")
+        ):
+            continue
         pin_rows.append(
             [
                 rel["version"],
@@ -758,7 +762,8 @@ def newest_release_per_base(data: dict) -> dict[str, str]:
     """
     newest: dict[str, str] = {}
     for rel in data["RELEASES"]:
-        if rel.get("kind") not in SUPPORT_MATRIX_KINDS:
+        # A partial patch need not publish backend images under its tag.
+        if rel.get("kind") not in SUPPORT_MATRIX_KINDS or rel.get("partial"):
             continue
         bare = rel["version"].removeprefix("v")
         newest.setdefault(post_train_base(bare), bare)
@@ -1011,6 +1016,13 @@ def render_releases_data(data: dict) -> str:
     for rel in data["RELEASES"]:
         pins = rel.get("pins") or {}
         link = release_link(rel)
+        # Keep MDX links in the reader's docs version. JSON and Atom need
+        # absolute URLs because they are consumed outside the site.
+        if notes := re.fullmatch(
+            r"/dynamo/dev/reference/releases/(v\d+-\d+-\d+)(#.*)?",
+            rel.get("notesHref") or "",
+        ):
+            link = f"releases/dynamo-{notes[1]}.mdx{notes[2] or ''}"
         rel_rows.append(
             [
                 rel["version"],
