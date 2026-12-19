@@ -7,6 +7,7 @@
 #![targets("x86_64-linux")]
 
 use core::num::MaybeNan;
+use core::num::casts::FloatCast;
 
 /// Per-rank load limits. A rank is full once its booked load passes any limit that is set.
 #[repr(C)]
@@ -35,8 +36,9 @@ pub struct Load {
     pub total_kv_blocks: u64,
 }
 
+#[total]
 fn passes(used: u64, fraction: f64, total: u64) -> bool {
-    MaybeNan::new(used as f64) > MaybeNan::new(fraction) * MaybeNan::new(total as f64)
+    FloatCast::<MaybeNan<f64>>::cast(used) > MaybeNan::new(fraction) * FloatCast::<MaybeNan<f64>>::cast(total)
 }
 
 /// Whether the load is under every limit that is set.
@@ -86,20 +88,24 @@ pub struct Prefill {
 const NANOS_PER_SEC: u32 = 1_000_000_000;
 
 /// `Duration::as_nanos`.
+#[total]
 fn nanos(secs: u64, subsec_nanos: u32) -> u128 {
     (secs as u128) * (NANOS_PER_SEC as u128) + (subsec_nanos as u128)
 }
 
 /// `Duration::as_secs_f64`.
+#[total]
 fn seconds(secs: u64, subsec_nanos: u32) -> MaybeNan<f64> {
-    MaybeNan::new(secs as f64) + MaybeNan::new(subsec_nanos as f64) / MaybeNan::new(NANOS_PER_SEC as f64)
+    FloatCast::<MaybeNan<f64>>::cast(secs) + MaybeNan::new(subsec_nanos as f64) / MaybeNan::new(NANOS_PER_SEC as f64)
 }
 
+#[total]
 fn below(total: u64, part: u64) -> u64 {
     if total > part { total - part } else { 0 }
 }
 
 /// Tokens of a `tokens` prefill that `elapsed` of its `duration` has finished, rounded down.
+#[total]
 fn completed_tokens(tokens: u64, duration: u128, elapsed: u128) -> u64 {
     if duration == 0 {
         return tokens;
@@ -111,6 +117,7 @@ fn completed_tokens(tokens: u64, duration: u128, elapsed: u128) -> u64 {
 }
 
 /// `x.ceil() as u64` in Rust: NaN and negatives give 0, and values past `u64::MAX` give it.
+#[total]
 fn whole_tokens(x: MaybeNan<f64>) -> u64 {
     let up = x.ceil();
     if !(up > MaybeNan::new(0.0)) {
@@ -119,10 +126,11 @@ fn whole_tokens(x: MaybeNan<f64>) -> u64 {
     if up >= MaybeNan::new(18446744073709551616.0) {
         return u64::MAX;
     }
-    f64::from_bits(up.to_bits()) as u64
+    FloatCast::<u64>::cast(f64::from_bits(up.to_bits()))
 }
 
 /// The anchor's tokens left once only its own share of `elapsed` is taken off.
+#[total]
 fn remaining_anchor_tokens(prefill: &Prefill) -> u64 {
     if !prefill.has_duration {
         return prefill.anchor_tokens;
@@ -140,7 +148,7 @@ fn remaining_anchor_tokens(prefill: &Prefill) -> u64 {
     } else {
         left
     };
-    whole_tokens(MaybeNan::new(prefill.anchor_tokens as f64) * fraction)
+    whole_tokens(FloatCast::<MaybeNan<f64>>::cast(prefill.anchor_tokens) * fraction)
 }
 
 /// The rank's prefill tokens still to compute. When every prefill is modeled, the anchor's

@@ -10,6 +10,7 @@
 #![targets("x86_64-linux")]
 
 use core::num::MaybeNan;
+use core::num::casts::FloatCast;
 
 /// The policy's weights, from its configuration.
 #[repr(C)]
@@ -64,12 +65,15 @@ pub struct Worker {
     pub taint: f64,
 }
 
+#[total]
 fn float(value: f64) -> MaybeNan<f64> {
     MaybeNan::new(value)
 }
 
+/// The nearest float, as `value as f64` rounds.
+#[total]
 fn count(value: u64) -> MaybeNan<f64> {
-    MaybeNan::new(value as f64)
+    FloatCast::<MaybeNan<f64>>::cast(value)
 }
 
 /// The cache credit a worker earns: decayed device overlap, weighted host and disk overlap,

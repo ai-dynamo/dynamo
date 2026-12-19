@@ -46,16 +46,19 @@ fn byte(data: &[u8], at: usize) -> u64 {
 }
 
 fn read32(data: &[u8], at: usize) -> u64 {
-    byte(data, at) | (byte(data, at + 1) << 8) | (byte(data, at + 2) << 16) | (byte(data, at + 3) << 24)
+    byte(data, at)
+        | (byte(data, at.saturating_add(1)) << 8)
+        | (byte(data, at.saturating_add(2)) << 16)
+        | (byte(data, at.saturating_add(3)) << 24)
 }
 
 fn read64(data: &[u8], at: usize) -> u64 {
-    read32(data, at) | (read32(data, at + 4) << 32)
+    read32(data, at) | (read32(data, at.saturating_add(4)) << 32)
 }
 
 fn fold(left: u64, right: u64) -> u64 {
     let product = (left as u128) * (right as u128);
-    (product as u64) ^ ((product >> 64) as u64)
+    left.wrapping_mul(right) ^ ((product >> 64) as u64)
 }
 
 fn xxh64_avalanche(value: u64) -> u64 {
@@ -79,13 +82,13 @@ fn strong_avalanche(value: u64, len: u64) -> u64 {
 
 fn mix16(data: &[u8], at: usize, secret: &[u8], key_at: usize, seed: u64) -> u64 {
     let low = read64(data, at) ^ read64(secret, key_at).wrapping_add(seed);
-    let high = read64(data, at + 8) ^ read64(secret, key_at + 8).wrapping_sub(seed);
+    let high = read64(data, at.saturating_add(8)) ^ read64(secret, key_at.saturating_add(8)).wrapping_sub(seed);
     fold(low, high)
 }
 
 fn hash_1to3(data: &[u8], seed: u64, secret: &[u8]) -> u64 {
     let len = data.len();
-    let combo = (byte(data, 0) << 16) | (byte(data, len >> 1) << 24) | byte(data, len - 1) | ((len as u64) << 8);
+    let combo = (byte(data, 0) << 16) | (byte(data, len >> 1) << 24) | byte(data, len.saturating_sub(1)) | ((len as u64) << 8);
     let flip = (read32(secret, 0) ^ read32(secret, 4)).wrapping_add(seed);
     xxh64_avalanche(combo ^ flip)
 }
@@ -96,7 +99,7 @@ fn hash_4to8(data: &[u8], seed: u64, secret: &[u8]) -> u64 {
     let swapped = ((low & 0xFF) << 24) | ((low & 0xFF00) << 8) | ((low >> 8) & 0xFF00) | (low >> 24);
     let seed = seed ^ (swapped << 32);
     let first = read32(data, 0);
-    let last = read32(data, len - 4);
+    let last = read32(data, len.saturating_sub(4));
     let flip = (read64(secret, 8) ^ read64(secret, 16)).wrapping_sub(seed);
     let keyed = last.wrapping_add(first << 32) ^ flip;
     strong_avalanche(keyed, len as u64)
@@ -107,7 +110,7 @@ fn hash_9to16(data: &[u8], seed: u64, secret: &[u8]) -> u64 {
     let flip1 = (read64(secret, 24) ^ read64(secret, 32)).wrapping_add(seed);
     let flip2 = (read64(secret, 40) ^ read64(secret, 48)).wrapping_sub(seed);
     let low = read64(data, 0) ^ flip1;
-    let high = read64(data, len - 8) ^ flip2;
+    let high = read64(data, len.saturating_sub(8)) ^ flip2;
     let acc = (len as u64)
         .wrapping_add(low.swap_bytes())
         .wrapping_add(high)
@@ -144,7 +147,7 @@ fn hash_17to128(data: &[u8], seed: u64, secret: &[u8]) -> u64 {
         acc = acc.wrapping_add(mix16(data, len - 32, secret, 48, seed));
     }
     acc = acc.wrapping_add(mix16(data, 0, secret, 0, seed));
-    acc = acc.wrapping_add(mix16(data, len - 16, secret, 16, seed));
+    acc = acc.wrapping_add(mix16(data, len.saturating_sub(16), secret, 16, seed));
     avalanche(acc)
 }
 
@@ -159,17 +162,17 @@ fn hash_129to240(data: &[u8], seed: u64, secret: &[u8]) -> u64 {
     }
     acc = avalanche(acc);
     while round < rounds {
-        acc = acc.wrapping_add(mix16(data, 16 * round, secret, 16 * (round - 8) + 3, seed));
+        acc = acc.wrapping_add(mix16(data, 16 * round, secret, 16 * round.saturating_sub(8) + 3, seed));
         round += 1;
     }
-    acc = acc.wrapping_add(mix16(data, len - 16, secret, SECRET_SIZE_MIN - 17, seed));
+    acc = acc.wrapping_add(mix16(data, len.saturating_sub(16), secret, SECRET_SIZE_MIN - 17, seed));
     avalanche(acc)
 }
 
 fn accumulate(acc: &mut [u64; 8], data: &[u8], at: usize, secret: &[u8], key_at: usize) {
     for lane in 0..8 {
-        let value = read64(data, at + 8 * lane);
-        let key = value ^ read64(secret, key_at + 8 * lane);
+        let value = read64(data, at.saturating_add(8 * lane));
+        let key = value ^ read64(secret, key_at.saturating_add(8 * lane));
         let partner = if lane % 2 == 0 { lane + 1 } else { lane - 1 };
         acc[partner] = acc[partner].wrapping_add(value);
         acc[lane] = acc[lane].wrapping_add((key & 0xFFFF_FFFF).wrapping_mul(key >> 32));
@@ -178,7 +181,7 @@ fn accumulate(acc: &mut [u64; 8], data: &[u8], at: usize, secret: &[u8], key_at:
 
 fn scramble(acc: &mut [u64; 8], secret: &[u8], key_at: usize) {
     for lane in 0..8 {
-        let key = read64(secret, key_at + 8 * lane);
+        let key = read64(secret, key_at.saturating_add(8 * lane));
         let value = acc[lane] ^ (acc[lane] >> 47) ^ key;
         acc[lane] = value.wrapping_mul(PRIME32_1);
     }
@@ -189,18 +192,18 @@ fn hash_long(data: &[u8], secret: &[u8]) -> u64 {
     let mut acc: [u64; 8] = [PRIME32_3, PRIME64_1, PRIME64_2, PRIME64_3, PRIME64_4, PRIME32_2, PRIME64_5, PRIME32_1];
     let stripes = (SECRET_SIZE - STRIPE) / 8;
     let block = STRIPE * stripes;
-    let blocks = (len - 1) / block;
+    let blocks = len.saturating_sub(1) / block;
     for index in 0..blocks {
         for stripe in 0..stripes {
             accumulate(&mut acc, data, index * block + stripe * STRIPE, secret, stripe * 8);
         }
         scramble(&mut acc, secret, SECRET_SIZE - STRIPE);
     }
-    let tail = ((len - 1) - block * blocks) / STRIPE;
+    let tail = (len.saturating_sub(1) - block * blocks) / STRIPE;
     for stripe in 0..tail {
         accumulate(&mut acc, data, blocks * block + stripe * STRIPE, secret, stripe * 8);
     }
-    accumulate(&mut acc, data, len - STRIPE, secret, SECRET_SIZE - STRIPE - 7);
+    accumulate(&mut acc, data, len.saturating_sub(STRIPE), secret, SECRET_SIZE - STRIPE - 7);
 
     let mut result = (len as u64).wrapping_mul(PRIME64_1);
     for pair in 0..4 {
@@ -215,7 +218,9 @@ fn hash_long(data: &[u8], secret: &[u8]) -> u64 {
 
 fn write64(out: &mut [u8; SECRET_SIZE], at: usize, value: u64) {
     for shift in 0..8 {
-        out[at + shift] = (value >> (8 * shift)) as u8;
+        if let Some(slot) = out.get_mut(at.saturating_add(shift)) {
+            *slot = ((value >> (8 * shift)) % 256) as u8;
+        }
     }
 }
 
