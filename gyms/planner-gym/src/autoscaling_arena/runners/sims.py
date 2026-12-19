@@ -1662,20 +1662,16 @@ def run_arena_replay(
                     }
                 )
 
-            # Telemetry-driven policies observe every sample through the
-            # native callback, before the scaling callback at the same
-            # simulated instant; the JSONL artifact is still written.
+            # Telemetry-driven policies see each sample before the scaling callback at
+            # the same simulated instant; the JSONL artifact is still written.
             telemetry_callback = telemetry_consumer
             telemetry_interval_ms = (
                 telemetry_sample_interval_s * 1000.0
                 if telemetry_sample_interval_s is not None
                 else 5_000.0
             )
-            # The Planner's burst_scaling options read latency histograms fed
-            # from the samples' completion feedback. Chain the Planner's
-            # callback after the engine's and keep the caller's cadence and
-            # sinks, as dynamo.replay does; a run without telemetry samples at
-            # the Planner's own interval with no JSONL.
+            # burst_scaling reads latency from the samples' completion feedback. The
+            # Planner's callback runs after the engine's; the caller's cadence wins.
             telemetry_request = getattr(adapter, "telemetry_request", None)
             planner_telemetry = (
                 telemetry_request() if telemetry_request is not None else None

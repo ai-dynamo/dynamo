@@ -347,11 +347,8 @@ def test_native_replay_feeds_completion_latency_to_burst_scaling(monkeypatch, tm
             feeders.append(self._signal_feeder)
 
     monkeypatch.setattr(sims, "ReplayPlannerAdapter", RecordingAdapter)
-    # A request every second keeps the engine decoding at every tick.
-    # Halfway between ticks a burst of 40 short requests queues behind a
-    # 16-token prefill budget and drains long before the next tick, so the
-    # engine's estimates stay under the TTFT target and only the latency the
-    # frontend observed shows the misses.
+    # Steady decode plus bursts that drain between ticks keep the engine's TTFT
+    # estimates under target, so only frontend-observed latency shows the misses.
     requests = [
         {"timestamp": second * 1000, "input_length": 16, "output_length": 200}
         for second in range(60)
@@ -372,9 +369,8 @@ def test_native_replay_feeds_completion_latency_to_burst_scaling(monkeypatch, tm
     engine_args = json.loads(_engine_args(1))
     engine_args["engine"]["max_num_batched_tokens"] = 16
     engine_args["engine"]["num_gpu_blocks"] = 1000
-    # The default timing model: with a fixed pass time the Planner's perf
-    # model has nothing to fit, and its load loop holds before it reads any
-    # latency.
+    # Default timing model: a fixed pass time leaves the Planner's perf model
+    # nothing to fit, so its load loop would hold before reading any latency.
     del engine_args["engine"]["timing_model"]
     factory, _ = _sim_factory("planner")
     result = sims.run_arena_replay(
