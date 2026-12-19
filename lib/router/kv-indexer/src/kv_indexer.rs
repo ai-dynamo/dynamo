@@ -72,9 +72,10 @@ fn apply_routing_decision_with_prune_tracking(
 
     // NOTE: For the TTL approximate indexer, reinserting the same block in another routing
     // decision makes PruneManager reset its expiry to now + TTL. This is TTL since the latest
-    // predicted insertion, not since first sighting. Output progress, request-liveness leases,
-    // and active request references do not refresh it; this lifecycle is also independent from
-    // approximate-LRU ref/deref tracking.
+    // predicted insertion, not since first sighting. The router host inserts a decision again
+    // when the worker completes the request, so the TTL runs from the worker's last use of the
+    // blocks. Output progress, request-liveness leases, and active request references do not
+    // refresh it; this lifecycle is also independent from approximate-LRU ref/deref tracking.
     pm.insert_block_entries(block_entries);
 }
 

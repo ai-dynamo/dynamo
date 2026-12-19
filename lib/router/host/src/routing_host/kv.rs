@@ -475,6 +475,12 @@ impl RoutingHost {
                     )
                     .await?
                 } else {
+                    if chooser
+                        .indexer()
+                        .records_routing_decisions_on_local_primary()
+                    {
+                        guard.record_again_on_completion(hashes.clone());
+                    }
                     await_with_cleanup_policy(
                         request_context.as_ref(),
                         phase,
