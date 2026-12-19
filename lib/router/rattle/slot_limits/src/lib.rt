@@ -89,7 +89,9 @@ const NANOS_PER_SEC: u32 = 1_000_000_000;
 
 /// `Duration::as_nanos`.
 #[total]
-fn nanos(secs: u64, subsec_nanos: u32) -> u128 {
+fn nanos(secs: u64, subsec_nanos: u32) -> u128
+    ensures { result ≡ secs * 1000000000 + subsec_nanos }
+{
     (secs as u128) * (NANOS_PER_SEC as u128) + (subsec_nanos as u128)
 }
 
@@ -100,13 +102,20 @@ fn seconds(secs: u64, subsec_nanos: u32) -> MaybeNan<f64> {
 }
 
 #[total]
-fn below(total: u64, part: u64) -> u64 {
+fn below(total: u64, part: u64) -> u64
+    ensures { result ≡ total - part }
+{
     if total > part { total - part } else { 0 }
 }
 
 /// Tokens of a `tokens` prefill that `elapsed` of its `duration` has finished, rounded down.
 #[total]
-fn completed_tokens(tokens: u64, duration: u128, elapsed: u128) -> u64 {
+fn completed_tokens(tokens: u64, duration: u128, elapsed: u128) -> u64
+    ensures instant { duration ≡ 0 → result ≡ tokens }
+    ensures exact {
+        duration ≢ 0 → tokens * elapsed < 2 ^ 128 → result ≡ min (2 ^ 64 - 1) ((tokens * elapsed) / duration)
+    }
+{
     if duration == 0 {
         return tokens;
     }
@@ -156,6 +165,19 @@ fn remaining_anchor_tokens(prefill: &Prefill) -> u64 {
 #[total]
 pub fn active_prefill_tokens(prefill: &Prefill) -> u64
     ensures idle { prefill.now.has_anchor ≡ false → result ≡ 0 }
+    ensures unmodeled_duration {
+        prefill.now.has_anchor ≡ true → prefill.now.all_modeled ≡ true → prefill.now.has_duration ≡ false
+            → result ≡ prefill.now.full_tokens
+    }
+    ensures modeled {
+        prefill.now.has_anchor ≡ true → prefill.now.all_modeled ≡ true → prefill.now.has_duration ≡ true
+            → (prefill.now.duration_secs * 1000000000 + prefill.now.duration_subsec_nanos) ≢ 0
+            → prefill.now.anchor_tokens * (prefill.now.elapsed_secs * 1000000000 + prefill.now.elapsed_subsec_nanos)
+                < 2 ^ 128
+            → result ≡ prefill.now.full_tokens
+                - (prefill.now.anchor_tokens * (prefill.now.elapsed_secs * 1000000000 + prefill.now.elapsed_subsec_nanos))
+                    / (prefill.now.duration_secs * 1000000000 + prefill.now.duration_subsec_nanos)
+    }
 {
     if !prefill.has_anchor {
         return 0;
