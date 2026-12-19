@@ -836,10 +836,19 @@ impl std::fmt::Debug for PoolStateHandle {
 }
 
 impl PoolStateHandle {
-    /// Lock-free read of the current [`PoolSnapshot`] (1 atomic load via `ArcSwap`).
+    /// The current [`PoolSnapshot`], as an owned `Arc` a background task can keep across an
+    /// await. It clones the `Arc`: a reader that finishes within one synchronous pass uses
+    /// [`Self::load`].
     #[inline]
     pub fn latest(&self) -> Arc<PoolSnapshot> {
         self.core.latest.load_full()
+    }
+
+    /// Borrow the current [`PoolSnapshot`] without touching its reference count. Hold the guard
+    /// only for one synchronous read pass, such as one selection, and never across an await.
+    #[inline]
+    pub fn load(&self) -> arc_swap::Guard<Arc<PoolSnapshot>> {
+        self.core.latest.load()
     }
 
     /// Wait for the next published [`PoolSnapshot`]. Returns `Err(PoolStateClosed)` on router shutdown.
