@@ -316,6 +316,7 @@ pub struct PrefillRouter {
 
     session_affinity_mode: SessionAffinityMode,
     conditional_disagg_policy: Box<dyn ConditionalDisaggPolicy>,
+    conditional_disagg_media_requires_prefill: bool,
     /// Resolved once at construction: dedicated threshold if set, otherwise
     /// `router_queue_threshold`. `None` means the prefill-load condition is disabled.
     conditional_disagg_prefill_busy_threshold: Option<f64>,
@@ -622,10 +623,24 @@ fn prefill_changed_error() -> anyhow::Error {
         .into()
 }
 
+fn has_raw_media(request: &PreprocessedRequest) -> bool {
+    request.encoder_result.is_none()
+        && request
+            .multi_modal_data
+            .as_ref()
+            .is_some_and(|media| media.values().any(|items| !items.is_empty()))
+}
+
 impl PrefillRouter {
     fn is_query_only(&self, request: &PreprocessedRequest) -> bool {
         self.decode_router_mode.is_kv_routing()
             && request.get_annotation_value("query_instance_id").is_some()
+    }
+
+    fn raw_media_requires_prefill(&self, request: &PreprocessedRequest) -> bool {
+        // Expanded image tokens carry routing information even with an empty block list.
+        self.conditional_disagg_media_requires_prefill
+            && request.block_mm_routing_info().1.is_none()
     }
 
     fn validate_passthrough(
@@ -633,20 +648,27 @@ impl PrefillRouter {
         request: &PreprocessedRequest,
         encoder_result_requires_prefill: bool,
     ) -> Result<()> {
-        if encoder_result_requires_prefill
-            && request.encoder_result.is_some()
-            && !self.is_query_only(request)
+        let action = if encoder_result_requires_prefill && request.encoder_result.is_some() {
+            "consume the encoder handoff"
+        } else if self.raw_media_requires_prefill(request)
+            && self.conditional_disagg_enabled()
+            && has_raw_media(request)
         {
-            return Err(DynamoError::builder()
-                .class(ErrorClass::WorkerUnavailable)
-                .message(format!(
-                    "Prefill worker required to consume the encoder handoff for model {} in namespace {} is unavailable",
-                    self.model_name, self.namespace
-                ))
-                .build()
-                .into());
+            "encode raw media"
+        } else {
+            return Ok(());
+        };
+        if self.is_query_only(request) {
+            return Ok(());
         }
-        Ok(())
+        Err(DynamoError::builder()
+            .class(ErrorClass::WorkerUnavailable)
+            .message(format!(
+                "Prefill worker required to {action} for model {} in namespace {} is unavailable",
+                self.model_name, self.namespace
+            ))
+            .build()
+            .into())
     }
 
     pub fn conditional_disagg_enabled(&self) -> bool {
@@ -1371,7 +1393,7 @@ mod tests {
         request_state::tracker::RequestTracker,
         worker::{
             FinishReason,
-            preprocessor::{PreprocessedRequest, RoutingHints},
+            preprocessor::{MmRoutingInfo, MultimodalData, PreprocessedRequest, RoutingHints},
             timing::RoutingData,
         },
     };
@@ -1602,18 +1624,36 @@ mod tests {
 
     #[tokio::test]
     async fn target_replaced_mid_flight_fails_closed_at_binding_load() {
-        // The lifecycle gate runs once at the top of `generate`; the binding is
-        // loaded only after the prefill phase barrier. A WorkerSet succession in
-        // between clears the binding and moves the router back to `Pending`.
-        // Hold the phase barrier so the request is parked in that gap, replace
-        // the target, then release it: the request must fail closed rather than
-        // reach the missing-binding passthrough.
         let router = fresh_decode_router();
-        router.set_test_binding(Some(epd::local_prefill_binding("phase-succession").await));
+        assert_target_change_blocks_decode(router, inference_request(), mark_target_pending).await;
+    }
+
+    #[tokio::test]
+    async fn media_requires_prefill_when_target_removed_mid_flight() {
+        let router = media_router(true);
+        assert_target_change_blocks_decode(router, image_request(), |router| {
+            router.set_target(None);
+            assert!(matches!(
+                router.activation_snapshot(),
+                ActivationSnapshot::Untargeted
+            ));
+        })
+        .await;
+    }
+
+    async fn assert_target_change_blocks_decode(
+        router: Arc<PrefillRouter>,
+        mut request: PreprocessedRequest,
+        change_target: impl FnOnce(&PrefillRouter),
+    ) {
+        let binding = epd::local_prefill_binding("phase-succession").await;
+        *router.target.lock() = Some(binding.target_id.clone());
+        router.set_test_binding(Some(binding));
+        // Park the request after the lifecycle gate and bypass decision, before
+        // the binding is loaded for the Prefill hop.
         tokio::time::pause();
         let tracker = Arc::new(RequestTracker::new());
         let barrier = tracker.set_phase(RequestPhase::Prefill).await;
-        let mut request = inference_request();
         request.tracker = Some(tracker.clone());
 
         let host = Arc::new(CountingDecodeHost::default());
@@ -1626,16 +1666,16 @@ mod tests {
         // idle, i.e. once the request has passed the gate and parked on the barrier.
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
-        mark_target_pending(&router);
+        change_target(&router);
         drop(barrier);
 
         let error = match in_flight.await.unwrap() {
-            Ok(_) => panic!("a replaced target must not pass through to decode"),
+            Ok(_) => panic!("request requiring prefill passed through to decode"),
             Err(error) => error,
         };
         assert!(
             match_error_chain(error.as_ref(), &[ErrorType::WorkerUnavailable], &[]),
-            "expected WorkerUnavailable after a mid-flight target replacement, got: {error}"
+            "expected WorkerUnavailable after a mid-flight target change, got: {error}"
         );
         assert_eq!(host.requests.load(Ordering::Relaxed), 0);
     }
@@ -1943,8 +1983,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn generate_forwards_bypass_marker_only_to_opted_in_clients() {
+    async fn conditional_test_host() -> (
+        dynamo_runtime::Runtime,
+        Arc<RoutingHost>,
+        Arc<RecordingDecodeDispatch>,
+    ) {
         use crate::KvRouter;
         use crate::LlmDispatch;
         use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
@@ -1998,6 +2041,95 @@ mod tests {
                 .await
                 .unwrap(),
         );
+        (runtime, host, dispatch)
+    }
+
+    fn media_router(enabled: bool) -> Arc<PrefillRouter> {
+        active_conditional_router_with(KvRouterConfig {
+            conditional_disagg_enabled: true,
+            conditional_disagg_media_requires_prefill: enabled,
+            conditional_disagg_eff_isl_ratio_threshold: 2.0,
+            ..Default::default()
+        })
+    }
+
+    fn image_request() -> PreprocessedRequest {
+        let mut request = inference_request();
+        request.multi_modal_data = Some(Arc::new(HashMap::from([(
+            "image_url".to_string(),
+            vec![MultimodalData::RawUrl(
+                "https://example.org/image.png".into(),
+            )],
+        )])));
+        request
+    }
+
+    #[tokio::test]
+    async fn media_requires_prefill_allows_worker_lookups_without_a_target() {
+        let router = media_router(true);
+        let mut request = query_only_request();
+        request.multi_modal_data = image_request().multi_modal_data;
+        assert!(router.binding_for_request(&request).unwrap().is_none());
+        let host = Arc::new(QueryOnlyDecodeHost::default());
+        router
+            .generate(SingleIn::new(request), host.clone())
+            .await
+            .expect("worker lookups do not encode media");
+        assert_eq!(host.requests.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn media_requires_prefill_controls_conditional_bypass() {
+        let (runtime, host, _dispatch) = conditional_test_host().await;
+        let binding = epd::local_prefill_binding("media-conditional-bypass").await;
+        let mut with_blocks = image_request();
+        with_blocks.mm_routing_info = Some(MmRoutingInfo {
+            routing_token_ids: with_blocks.token_ids.to_vec(),
+            block_mm_infos: vec![None],
+            ..Default::default()
+        });
+        // Image-only preprocessing expands the routing tokens but returns Some(&[]).
+        let mut expanded = image_request();
+        expanded.mm_routing_info = Some(MmRoutingInfo {
+            routing_token_ids: vec![1, 42, 42, 42, 3],
+            expanded_prompt_len: 5,
+            block_mm_infos: vec![],
+        });
+        let mut encoded = image_request();
+        encoded.encoder_result = Some(serde_json::json!({"opaque": "handoff"}));
+        let mut no_tokens = image_request();
+        no_tokens.mm_routing_info = Some(MmRoutingInfo::default());
+
+        for (case, enabled, request, expect_bypass) in [
+            ("opted out", false, image_request(), true),
+            ("missing metadata", true, image_request(), false),
+            ("empty routing tokens", true, no_tokens, false),
+            ("text", true, inference_request(), true),
+            ("block metadata", true, with_blocks, true),
+            ("expanded image tokens", true, expanded, true),
+            ("already encoded", true, encoded, true),
+        ] {
+            let router = media_router(enabled);
+            assert_eq!(
+                router.validate_passthrough(&request, false).is_ok(),
+                expect_bypass,
+                "untargeted: {case}"
+            );
+            router.set_test_binding(Some(binding.clone()));
+            assert!(router.decode_routing_host.set(host.clone()).is_ok());
+            let decision = router
+                .plan_conditional_disagg_decode(&SingleIn::new(request), "media-routing")
+                .await
+                .unwrap();
+            assert_eq!(decision.is_some(), expect_bypass, "{case}");
+        }
+        drop(host);
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn generate_forwards_bypass_marker_only_to_opted_in_clients() {
+        let (runtime, host, dispatch) = conditional_test_host().await;
         // No KV events in this test, so nothing is cached and the net-new ratio is
         // 1.0; a ratio threshold above 1.0 makes the ISL policy bypass every request.
         let router = active_conditional_router_with(KvRouterConfig {
