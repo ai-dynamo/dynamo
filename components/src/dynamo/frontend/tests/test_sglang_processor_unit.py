@@ -1201,8 +1201,6 @@ class TestCreateParsers:  # FRONTEND.2 — tool/reasoning parser dispatch
         guided_decoding,
         expected_active,
     ):
-        """ReasoningParser receives tool_call_parser_active iff the Muse tool parser is active."""
-
         class _RecordingReasoningParser:
             def __init__(
                 self,
@@ -1235,7 +1233,6 @@ class TestCreateParsers:  # FRONTEND.2 — tool/reasoning parser dispatch
 
     @pytest.mark.parametrize("chunk_size", [None, 7])
     def test_muse_reasoning_and_tool_call_handoff(self, chunk_size):
-        """Muse preamble followed by a tool call parses into structured tool_calls."""
         tools = [
             {
                 "type": "function",
