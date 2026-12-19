@@ -49,7 +49,7 @@ fn a_removal_cuts_the_prefix() {
     assert!(tree.remove(rank(1), &[102]).is_ok());
     assert!(score(&tree, &[1, 2, 3], 1) == Some(1));
     assert!(tree.remove(rank(1), &[102]) == Err(EventError::BlockNotFound));
-    assert!(tree.remove(rank(1), &[103, 101]).is_ok());
+    assert!(tree.remove(rank(1), &[103, 101]) == Err(EventError::BlockNotFound));
     assert!(tree.current_size() == 0);
     assert!(score(&tree, &[1], 1).is_none());
 }

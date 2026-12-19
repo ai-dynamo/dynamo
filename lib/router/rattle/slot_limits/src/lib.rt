@@ -43,11 +43,11 @@ fn passes(used: u64, fraction: f64, total: u64) -> bool {
 #[total]
 pub fn has_room(limits: &Limits, load: &Load) -> bool
     ensures unlimited {
-        limits.has_prefill_tokens ≡ false → limits.has_prefill_fraction ≡ false
-            → limits.has_decode_fraction ≡ false → result ≡ true
+        limits.now.has_prefill_tokens ≡ false → limits.now.has_prefill_fraction ≡ false
+            → limits.now.has_decode_fraction ≡ false → result ≡ true
     }
     ensures absolute {
-        limits.has_prefill_tokens ≡ true → limits.prefill_tokens < load.active_prefill_tokens
+        limits.now.has_prefill_tokens ≡ true → limits.now.prefill_tokens < load.now.active_prefill_tokens
             → result ≡ false
     }
 {
@@ -147,7 +147,7 @@ fn remaining_anchor_tokens(prefill: &Prefill) -> u64 {
 /// progress comes off the whole backlog; otherwise it comes off the anchor alone.
 #[total]
 pub fn active_prefill_tokens(prefill: &Prefill) -> u64
-    ensures idle { prefill.has_anchor ≡ false → result ≡ 0 }
+    ensures idle { prefill.now.has_anchor ≡ false → result ≡ 0 }
 {
     if !prefill.has_anchor {
         return 0;

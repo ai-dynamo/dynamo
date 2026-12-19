@@ -163,6 +163,18 @@ pub trait SyncIndexer: Send + Sync + 'static {
         metrics: Option<Arc<KvIndexerMetrics>>,
     ) -> anyhow::Result<()>;
 
+    /// [`Self::worker`] for lane `lane` of a [`crate::ThreadPoolIndexer`], for a backend that
+    /// keeps state per lane.
+    fn lane_worker(
+        &self,
+        lane: usize,
+        event_receiver: flume::Receiver<WorkerTask>,
+        metrics: Option<Arc<KvIndexerMetrics>>,
+    ) -> anyhow::Result<()> {
+        let _ = lane;
+        self.worker(event_receiver, metrics)
+    }
+
     /// Find matches for a sequence of block hashes.
     fn find_matches(&self, sequence: &[LocalBlockHash], early_exit: bool) -> OverlapScores;
 

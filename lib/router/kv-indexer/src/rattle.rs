@@ -4,15 +4,16 @@
 //! The KV indexer written in Rattle (`lib/router/rattle`), behind [`SyncIndexer`].
 //!
 //! [`RattleTree`] owns one tree in `librattle_kv_indexer.so` and has `RadixTree`'s methods.
-//! [`RattleIndexer`] shares one tree between a [`crate::ThreadPoolIndexer`]'s lanes: events
-//! take its write lock and matches take its read lock.
+//! [`RattleIndexer`] gives each lane of a [`crate::ThreadPoolIndexer`] its own tree, which only
+//! that lane writes; a match reads every lane's tree and keeps each rank's deepest score.
 
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 
 use crate::prelude::*;
 use crate::{
@@ -131,6 +132,55 @@ fn event_error(status: u32) -> Result<(), KvCacheEventError> {
     }
 }
 
+/// Output buffers for [`RattleTree::merge_matches`], reused across queries on a thread.
+#[derive(Default)]
+struct MatchScratch {
+    worker_ids: Vec<u64>,
+    dp_ranks: Vec<u32>,
+    depths: Vec<u32>,
+    lasts: Vec<u64>,
+}
+
+impl MatchScratch {
+    fn resize(&mut self, len: usize) {
+        if self.worker_ids.len() < len {
+            self.worker_ids.resize(len, 0);
+            self.dp_ranks.resize(len, 0);
+            self.depths.resize(len, 0);
+            self.lasts.resize(len, 0);
+        }
+    }
+}
+
+/// One rank's score from one tree.
+#[derive(Clone, Copy)]
+struct Hit {
+    worker: WorkerWithDpRank,
+    depth: u32,
+    last: u64,
+}
+
+thread_local! {
+    /// Scores gathered from every tree for one query, reused across queries on a thread.
+    static HITS: std::cell::RefCell<Vec<Hit>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Adds `hits` to `details`, sized once. A rank scored twice keeps the deeper match.
+fn fill_details(hits: &[Hit], details: &mut MatchDetails) {
+    let scores = &mut details.overlap_scores.scores;
+    scores.reserve(hits.len());
+    details.last_matched_hashes.reserve(hits.len());
+    for hit in hits {
+        if scores.get(&hit.worker).is_some_and(|&known| known >= hit.depth) {
+            continue;
+        }
+        scores.insert(hit.worker, hit.depth);
+        details
+            .last_matched_hashes
+            .insert(hit.worker, ExternalSequenceBlockHash(hit.last));
+    }
+}
+
 /// One Rattle radix tree. `&self` methods only read it, so they may run concurrently.
 pub struct RattleTree {
     index: NonNull<c_void>,
@@ -141,6 +191,142 @@ pub struct RattleTree {
 unsafe impl Send for RattleTree {}
 // SAFETY: Methods that take `&self` only read the tree.
 unsafe impl Sync for RattleTree {}
+
+/// A tree mutation, kept so that a lane can apply it to both copies of its tree.
+enum Op {
+    Store {
+        worker_id: WorkerId,
+        dp_rank: u32,
+        parent: Option<u64>,
+        externals: Vec<u64>,
+        locals: Vec<u64>,
+    },
+    Remove {
+        worker_id: WorkerId,
+        dp_rank: u32,
+        externals: Vec<u64>,
+    },
+    Clear {
+        worker_id: WorkerId,
+        dp_rank: u32,
+    },
+    RemoveWorker(WorkerId),
+    RemoveRank(WorkerId, u32),
+}
+
+impl Op {
+    fn of(event: &RouterEvent) -> Self {
+        let worker_id = event.worker_id;
+        let dp_rank = event.event.dp_rank;
+        match &event.event.data {
+            KvCacheEventData::Stored(store) => Op::Store {
+                worker_id,
+                dp_rank,
+                parent: store.parent_hash.map(|hash| hash.0),
+                externals: store.blocks.iter().map(|b| b.block_hash.0).collect(),
+                locals: store.blocks.iter().map(|b| b.tokens_hash.0).collect(),
+            },
+            KvCacheEventData::Removed(remove) => Op::Remove {
+                worker_id,
+                dp_rank,
+                externals: remove.block_hashes.iter().map(|h| h.0).collect(),
+            },
+            KvCacheEventData::Cleared => Op::Clear { worker_id, dp_rank },
+        }
+    }
+}
+
+/// A reader count on its own cache line.
+#[repr(align(128))]
+#[derive(Default)]
+struct Readers(AtomicUsize);
+
+/// Leaves a side's reader count when dropped.
+struct Reading<'a>(&'a AtomicUsize);
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// A lane's tree, kept twice so that lookups never wait for the lane. Lookups read the
+/// active copy; a write goes to the other copy, which then becomes the active one. Before
+/// each write, the other copy first replays the writes it missed.
+struct Shard {
+    sides: [UnsafeCell<RattleTree>; 2],
+    active: AtomicUsize,
+    readers: [Readers; 2],
+    /// The writes the inactive copy missed. Its lock also orders writers.
+    behind: Mutex<Vec<Op>>,
+}
+
+// SAFETY: A reader only reads `sides[side]` while counted in `readers[side]` after seeing
+// `side` active, and a writer, holding `behind`, only changes the inactive side once its
+// count is zero; see `read` and `write`. `RattleTree` is `Send` and `Sync`.
+unsafe impl Sync for Shard {}
+
+impl Shard {
+    fn new() -> Self {
+        Self {
+            sides: [
+                UnsafeCell::new(RattleTree::new()),
+                UnsafeCell::new(RattleTree::new()),
+            ],
+            active: AtomicUsize::new(0),
+            readers: Default::default(),
+            behind: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn read<R>(&self, f: impl FnOnce(&RattleTree) -> R) -> R {
+        loop {
+            let side = self.active.load(Ordering::SeqCst);
+            let count = &self.readers[side].0;
+            count.fetch_add(1, Ordering::SeqCst);
+            let _reading = Reading(count);
+            // A writer that flipped `active` before the count rose may be changing `side`.
+            if self.active.load(Ordering::SeqCst) == side {
+                // SAFETY: No writer changes `side` while this reader is counted on it and
+                // it is, or was after the count rose, active; see `write`.
+                return f(unsafe { &*self.sides[side].get() });
+            }
+        }
+    }
+
+    /// Runs `f` on the inactive copy, once it has caught up, and then makes it active.
+    /// `f` applies its mutations to the tree and pushes them for the other copy.
+    fn write<R>(&self, f: impl FnOnce(&mut RattleTree, &mut Vec<Op>) -> R) -> R {
+        let mut behind = self.behind.lock();
+        let side = 1 - self.active.load(Ordering::SeqCst);
+        let mut spins = 0u32;
+        while self.readers[side].0.load(Ordering::SeqCst) != 0 {
+            if spins < 64 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        // SAFETY: `side` is inactive and has no readers; a reader that counts itself on it
+        // from now on sees the other side active and leaves without reading. `behind`
+        // excludes other writers.
+        let tree = unsafe { &mut *self.sides[side].get() };
+        for op in behind.drain(..) {
+            let _ = tree.apply_op(&op);
+        }
+        let result = f(tree, &mut behind);
+        self.active.store(side, Ordering::SeqCst);
+        result
+    }
+
+    fn mutate(&self, op: Op) {
+        self.write(|tree, behind| {
+            let _ = tree.apply_op(&op);
+            behind.push(op);
+        });
+    }
+}
 
 impl Default for RattleTree {
     fn default() -> Self {
@@ -178,24 +364,27 @@ impl RattleTree {
 
     /// Applies `event`, and returns whether it was a store that changed nothing.
     pub fn apply_event_reporting(&mut self, event: RouterEvent) -> Result<bool, KvCacheEventError> {
-        let worker_id = event.worker_id;
-        let dp_rank = event.event.dp_rank;
-        match event.event.data {
-            KvCacheEventData::Stored(store) => {
-                let externals: Vec<u64> = store.blocks.iter().map(|b| b.block_hash.0).collect();
-                let locals: Vec<u64> = store.blocks.iter().map(|b| b.tokens_hash.0).collect();
-                let (has_parent, parent) = match store.parent_hash {
-                    Some(hash) => (true, hash.0),
-                    None => (false, 0),
-                };
+        self.apply_op(&Op::of(&event))
+    }
+
+    /// Applies `op`, and returns whether it was a store that changed nothing.
+    fn apply_op(&mut self, op: &Op) -> Result<bool, KvCacheEventError> {
+        match op {
+            Op::Store {
+                worker_id,
+                dp_rank,
+                parent,
+                externals,
+                locals,
+            } => {
                 // SAFETY: The slices are live for the call, and the tree is borrowed mutably.
                 let status = unsafe {
                     ffi::rattle_kv_store(
                         self.write(),
-                        worker_id,
-                        dp_rank,
-                        has_parent,
-                        parent,
+                        *worker_id,
+                        *dp_rank,
+                        parent.is_some(),
+                        parent.unwrap_or(0),
                         externals.as_ptr(),
                         externals.len(),
                         locals.as_ptr(),
@@ -204,23 +393,34 @@ impl RattleTree {
                 };
                 event_error(status).map(|()| status == DUPLICATE_STORE)
             }
-            KvCacheEventData::Removed(remove) => {
-                let externals: Vec<u64> = remove.block_hashes.iter().map(|h| h.0).collect();
+            Op::Remove {
+                worker_id,
+                dp_rank,
+                externals,
+            } => {
                 // SAFETY: As above.
-                event_error(unsafe {
+                let status = unsafe {
                     ffi::rattle_kv_remove(
                         self.write(),
-                        worker_id,
-                        dp_rank,
+                        *worker_id,
+                        *dp_rank,
                         externals.as_ptr(),
                         externals.len(),
                     )
-                })
-                .map(|()| false)
+                };
+                event_error(status).map(|()| false)
             }
-            KvCacheEventData::Cleared => {
+            Op::Clear { worker_id, dp_rank } => {
                 // SAFETY: The tree is borrowed mutably.
-                unsafe { ffi::rattle_kv_clear(self.write(), worker_id, dp_rank) };
+                unsafe { ffi::rattle_kv_clear(self.write(), *worker_id, *dp_rank) };
+                Ok(false)
+            }
+            Op::RemoveWorker(worker_id) => {
+                self.remove_worker(*worker_id);
+                Ok(false)
+            }
+            Op::RemoveRank(worker_id, dp_rank) => {
+                self.remove_worker_dp_rank(*worker_id, *dp_rank);
                 Ok(false)
             }
         }
@@ -307,47 +507,67 @@ impl RattleTree {
         early_exit: bool,
     ) -> MatchDetails {
         let mut details = MatchDetails::new();
-        if sequence.is_empty() {
-            return details;
+        if !sequence.is_empty() {
+            let query: Vec<u64> = sequence.iter().map(|h| h.0).collect();
+            self.merge_matches(&query, early_exit, &mut details);
         }
-        let query: Vec<u64> = sequence.iter().map(|h| h.0).collect();
+        details
+    }
+
+    /// Adds this tree's scores for `query` to `details`. A rank that `details` already
+    /// scores keeps the deeper match.
+    fn merge_matches(&self, query: &[u64], early_exit: bool, details: &mut MatchDetails) {
+        HITS.with_borrow_mut(|hits| {
+            hits.clear();
+            self.collect_matches(query, early_exit, hits);
+            fill_details(hits, details);
+        });
+    }
+
+    /// Appends this tree's scores for `query` to `hits`.
+    fn collect_matches(&self, query: &[u64], early_exit: bool, hits: &mut Vec<Hit>) {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<MatchScratch> =
+                std::cell::RefCell::new(MatchScratch::default());
+        }
         // SAFETY: Read-only call.
-        let mut capacity = unsafe { ffi::rattle_kv_rank_count(self.read()) };
-        loop {
-            let mut worker_ids = vec![0u64; capacity];
-            let mut dp_ranks = vec![0u32; capacity];
-            let mut depths = vec![0u32; capacity];
-            let mut lasts = vec![0u64; capacity];
-            // SAFETY: Every buffer is live and as long as the length passed with it.
-            let count = unsafe {
-                ffi::rattle_kv_find_matches(
-                    self.read(),
-                    query.as_ptr(),
-                    query.len(),
-                    early_exit,
-                    worker_ids.as_mut_ptr(),
-                    capacity,
-                    dp_ranks.as_mut_ptr(),
-                    capacity,
-                    depths.as_mut_ptr(),
-                    capacity,
-                    lasts.as_mut_ptr(),
-                    capacity,
-                )
-            };
-            if count > capacity {
-                capacity = count;
-                continue;
-            }
-            for i in 0..count {
-                let worker = WorkerWithDpRank::new(worker_ids[i], dp_ranks[i]);
-                details.overlap_scores.scores.insert(worker, depths[i]);
-                details
-                    .last_matched_hashes
-                    .insert(worker, ExternalSequenceBlockHash(lasts[i]));
-            }
-            return details;
+        let ranks = unsafe { ffi::rattle_kv_rank_count(self.read()) };
+        if ranks == 0 {
+            return;
         }
+        SCRATCH.with_borrow_mut(|scratch| {
+            let mut capacity = ranks;
+            loop {
+                scratch.resize(capacity);
+                // SAFETY: Every buffer is live and at least as long as the length passed.
+                let count = unsafe {
+                    ffi::rattle_kv_find_matches(
+                        self.read(),
+                        query.as_ptr(),
+                        query.len(),
+                        early_exit,
+                        scratch.worker_ids.as_mut_ptr(),
+                        capacity,
+                        scratch.dp_ranks.as_mut_ptr(),
+                        capacity,
+                        scratch.depths.as_mut_ptr(),
+                        capacity,
+                        scratch.lasts.as_mut_ptr(),
+                        capacity,
+                    )
+                };
+                if count > capacity {
+                    capacity = count;
+                    continue;
+                }
+                hits.extend((0..count).map(|i| Hit {
+                    worker: WorkerWithDpRank::new(scratch.worker_ids[i], scratch.dp_ranks[i]),
+                    depth: scratch.depths[i],
+                    last: scratch.lasts[i],
+                }));
+                return;
+            }
+        });
     }
 
     pub fn remove_worker(&mut self, worker_id: WorkerId) {
@@ -487,19 +707,43 @@ impl RattleTree {
     }
 }
 
-/// A [`RattleTree`] that every lane of a [`crate::ThreadPoolIndexer`] shares.
-#[derive(Default)]
+/// How many trees a [`RattleIndexer`] keeps. Lanes past this many share trees.
+const SHARDS: usize = 64;
+/// The most queued events that a lane applies under one write lock.
+const EVENT_BATCH: usize = 16;
+
+/// A [`RattleTree`] for each lane of a [`crate::ThreadPoolIndexer`]. A rank's events all reach
+/// one lane, so its blocks are all in that lane's tree, which only that lane writes.
 pub struct RattleIndexer {
-    tree: RwLock<RattleTree>,
+    shards: Box<[Shard]>,
     lanes: AtomicUsize,
-    /// One tracker for the shared tree, which every lane updates under the tree's write lock.
+    /// Whether `resident_blocks` holds a tracker, so lanes skip its lock when it doesn't.
+    tracking: AtomicBool,
     resident_blocks: Mutex<Option<ResidentBlockTracker>>,
     pub(crate) native_block_ids: crate::native_block_ids::NativeBlockIds,
+}
+
+impl Default for RattleIndexer {
+    fn default() -> Self {
+        Self {
+            shards: (0..SHARDS).map(|_| Shard::new()).collect(),
+            lanes: AtomicUsize::new(0),
+            tracking: AtomicBool::new(false),
+            resident_blocks: Mutex::new(None),
+            native_block_ids: Default::default(),
+        }
+    }
 }
 
 impl RattleIndexer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The trees that lanes have started on.
+    fn live_shards(&self) -> &[Shard] {
+        let lanes = self.lanes.load(Ordering::Acquire).clamp(1, SHARDS);
+        &self.shards[..lanes]
     }
 
     /// Scores, and the last block that each scored rank matched.
@@ -508,7 +752,31 @@ impl RattleIndexer {
         sequence: &[LocalBlockHash],
         early_exit: bool,
     ) -> MatchDetails {
-        self.tree.read().find_match_details(sequence, early_exit)
+        let mut details = MatchDetails::new();
+        if sequence.is_empty() {
+            return details;
+        }
+        let query: Vec<u64> = sequence.iter().map(|h| h.0).collect();
+        HITS.with_borrow_mut(|hits| {
+            hits.clear();
+            for shard in self.live_shards() {
+                shard.read(|tree| tree.collect_matches(&query, early_exit, hits));
+            }
+            fill_details(hits, &mut details);
+        });
+        details
+    }
+
+    /// The longest matched path in any tree.
+    fn match_path(&self, sequence: &[LocalBlockHash]) -> Vec<ExternalSequenceBlockHash> {
+        let mut longest = Vec::new();
+        for shard in self.live_shards() {
+            let path = shard.read(|tree| tree.match_path(sequence));
+            if path.len() > longest.len() {
+                longest = path;
+            }
+        }
+        longest
     }
 
     /// See [`RattleTree::find_match_details_with_options`].
@@ -518,11 +786,11 @@ impl RattleIndexer {
         early_exit: bool,
         retain_kv_transfer_chain: bool,
     ) -> MatchDetails {
-        self.tree.read().find_match_details_with_options(
-            sequence,
-            early_exit,
-            retain_kv_transfer_chain,
-        )
+        let mut details = self.find_match_details(sequence, early_exit);
+        if retain_kv_transfer_chain {
+            details.retain_kv_transfer_candidates(self.match_path(sequence));
+        }
+        details
     }
 
     /// See [`RattleTree::find_match_details_with_observer`].
@@ -532,24 +800,82 @@ impl RattleIndexer {
         retain_kv_transfer_chain: bool,
         observer: &mut dyn MatchObserver,
     ) -> MatchDetails {
-        self.tree.read().find_match_details_with_observer(
-            sequence,
-            retain_kv_transfer_chain,
-            observer,
-        )
+        let mut details = self.find_match_details(sequence, false);
+        let path = self.match_path(sequence);
+        if retain_kv_transfer_chain {
+            details.retain_kv_transfer_candidates(path.clone());
+        }
+        if !path.is_empty() {
+            observer.reserve_workers(details.overlap_scores.scores.len());
+            for &worker in details.overlap_scores.scores.keys() {
+                observer.observe_worker(worker);
+            }
+        }
+        for (offset, hash) in path.into_iter().enumerate() {
+            observer.observe_block(offset + 1, hash);
+        }
+        details
     }
 
-    /// Applies `event` and counts it, and then sets its rank's resident count.
-    fn apply(&self, event: RouterEvent, counters: Option<&crate::PreBoundEventCounters>) -> bool {
+    /// How many blocks `worker` holds across the trees, or `None` if no tree knows it.
+    fn rank_len(&self, worker: WorkerWithDpRank) -> Option<usize> {
+        let mut total = None;
+        for shard in self.live_shards() {
+            if let Some(len) = shard.read(|tree| tree.rank_len(worker)) {
+                total = Some(total.unwrap_or(0) + len);
+            }
+        }
+        total
+    }
+
+    /// Every registered rank and its block count across the trees, ordered by rank.
+    fn rank_blocks(&self) -> Vec<(WorkerWithDpRank, usize)> {
+        let mut counts: Vec<(WorkerWithDpRank, usize)> = Vec::new();
+        for shard in self.live_shards() {
+            counts.extend(shard.read(|tree| tree.rank_blocks()));
+        }
+        counts.sort_unstable_by_key(|&(worker, _)| (worker.worker_id, worker.dp_rank));
+        counts.dedup_by(|later, earlier| {
+            let same = later.0 == earlier.0;
+            if same {
+                earlier.1 += later.1;
+            }
+            same
+        });
+        counts
+    }
+
+    /// Applies `event` to `shard` and counts it, and then sets its rank's resident count.
+    fn apply(
+        &self,
+        shard: &Shard,
+        event: RouterEvent,
+        counters: Option<&crate::PreBoundEventCounters>,
+    ) -> bool {
+        let worker = WorkerWithDpRank::new(event.worker_id, event.event.dp_rank);
+        let applied = shard.write(|tree, behind| self.apply_to(tree, behind, event, counters));
+        if self.tracking.load(Ordering::Acquire) {
+            let len = self.rank_len(worker);
+            if let Some(tracker) = self.resident_blocks.lock().as_mut() {
+                tracker.update(worker, len);
+            }
+        }
+        applied
+    }
+
+    /// Applies `event` to `tree` and counts it.
+    fn apply_to(
+        &self,
+        tree: &mut RattleTree,
+        behind: &mut Vec<Op>,
+        event: RouterEvent,
+        counters: Option<&crate::PreBoundEventCounters>,
+    ) -> bool {
         self.native_block_ids.observe(&event);
         let kind = crate::EventKind::of(&event.event.data);
-        let worker = WorkerWithDpRank::new(event.worker_id, event.event.dp_rank);
-        let mut tree = self.tree.write();
-        let result = tree.apply_event_reporting(event);
-        if let Some(tracker) = self.resident_blocks.lock().as_mut() {
-            tracker.update(worker, tree.rank_len(worker));
-        }
-        drop(tree);
+        let op = Op::of(&event);
+        let result = tree.apply_op(&op);
+        behind.push(op);
         if let Err(error) = &result {
             tracing::warn!("Failed to apply event: {error:?}");
         }
@@ -570,35 +896,101 @@ impl SyncIndexer for RattleIndexer {
         event_receiver: flume::Receiver<WorkerTask>,
         metrics: Option<Arc<KvIndexerMetrics>>,
     ) -> anyhow::Result<()> {
-        // The tree is shared, so one lane answers for all of it where lanes' answers add up.
-        let lane = self.lanes.fetch_add(1, Ordering::Relaxed);
+        let lane = self.lanes.fetch_add(1, Ordering::AcqRel);
+        self.run_lane(lane, event_receiver, metrics)
+    }
+
+    fn lane_worker(
+        &self,
+        lane: usize,
+        event_receiver: flume::Receiver<WorkerTask>,
+        metrics: Option<Arc<KvIndexerMetrics>>,
+    ) -> anyhow::Result<()> {
+        self.lanes.fetch_max(lane + 1, Ordering::AcqRel);
+        self.run_lane(lane, event_receiver, metrics)
+    }
+
+    fn find_matches(&self, sequence: &[LocalBlockHash], early_exit: bool) -> OverlapScores {
+        self.find_match_details(sequence, early_exit).overlap_scores
+    }
+
+    fn dump_events(&self) -> Option<Vec<RouterEvent>> {
+        let mut events = Vec::new();
+        for shard in self.live_shards() {
+            events.extend(shard.write(|tree, _| tree.dump_tree_as_events()));
+        }
+        self.native_block_ids.attach_to_dump(&mut events);
+        Some(events)
+    }
+}
+
+impl RattleIndexer {
+    /// Applies lane `lane`'s tasks to its tree until the lane closes.
+    fn run_lane(
+        &self,
+        lane: usize,
+        event_receiver: flume::Receiver<WorkerTask>,
+        metrics: Option<Arc<KvIndexerMetrics>>,
+    ) -> anyhow::Result<()> {
+        let shard = &self.shards[lane % SHARDS];
         let counters = metrics.as_ref().map(|m| m.prebind());
-        while let Ok(task) = event_receiver.recv() {
+        #[cfg(feature = "bench")]
+        let mut observation = crate::WorkerObservationState::default();
+        let mut next = None;
+        loop {
+            let task = match next.take() {
+                Some(task) => task,
+                None => match event_receiver.recv() {
+                    Ok(task) => task,
+                    Err(_) => break,
+                },
+            };
             match task {
+                WorkerTask::Event(event) if !self.tracking.load(Ordering::Acquire) => {
+                    // Apply the events already queued in one write, so the copies trade
+                    // places once per batch instead of once per event.
+                    shard.write(|tree, behind| {
+                        self.apply_to(tree, behind, event, counters.as_ref());
+                        for _ in 1..EVENT_BATCH {
+                            match event_receiver.try_recv() {
+                                Ok(WorkerTask::Event(event)) => {
+                                    self.apply_to(tree, behind, event, counters.as_ref());
+                                }
+                                Ok(task) => {
+                                    next = Some(task);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    });
+                }
                 WorkerTask::Event(event) => {
-                    self.apply(event, counters.as_ref());
+                    self.apply(shard, event, counters.as_ref());
                 }
                 WorkerTask::EventWithAck { event, resp } => {
-                    let applied = self.apply(event, counters.as_ref());
+                    let applied = self.apply(shard, event, counters.as_ref());
                     let _ = resp.send(applied);
                 }
                 WorkerTask::ApproximateLru(task) => task.complete(Err(KvRouterError::Unsupported(
                     "approximate LRU requires ConcurrentRadixTreeCompressed".to_string(),
                 ))),
                 #[cfg(feature = "bench")]
-                WorkerTask::InstallObservation { resp, .. } => {
-                    let _ = resp.send(false);
+                WorkerTask::InstallObservation { writer, resp } => {
+                    observation.install(writer, resp);
                 }
                 #[cfg(feature = "bench")]
-                WorkerTask::ObservedEvent { event, .. } => {
-                    self.apply(event, counters.as_ref());
+                WorkerTask::ObservedEvent {
+                    event,
+                    correlation_id,
+                } => {
+                    let applied = self.apply(shard, event, counters.as_ref());
+                    observation.record(correlation_id, applied);
                 }
                 #[cfg(feature = "bench")]
-                WorkerTask::SealObservation(resp) => {
-                    let _ = resp.send(None);
-                }
+                WorkerTask::SealObservation(resp) => observation.seal(resp),
                 #[cfg(feature = "bench")]
-                WorkerTask::HarvestObservation(resp) => drop(resp),
+                WorkerTask::HarvestObservation(resp) => observation.harvest(resp),
                 WorkerTask::Anchor { .. } => {
                     tracing::warn!("RattleIndexer does not support anchors");
                 }
@@ -608,8 +1000,13 @@ impl SyncIndexer for RattleIndexer {
                     resp,
                 } => {
                     self.native_block_ids.remove_worker(worker_id);
+                    // Every lane gets this barrier and drops the worker from its own tree.
+                    // The sweep that follows it covers trees that no lane runs on.
+                    shard.mutate(Op::RemoveWorker(worker_id));
                     if sweep_tree {
-                        self.tree.write().remove_worker(worker_id);
+                        for other in self.live_shards() {
+                            other.mutate(Op::RemoveWorker(worker_id));
+                        }
                     }
                     if let Some(tracker) = self.resident_blocks.lock().as_mut() {
                         tracker.remove(|worker| worker.worker_id == worker_id);
@@ -623,8 +1020,11 @@ impl SyncIndexer for RattleIndexer {
                 } => {
                     let rank = WorkerWithDpRank::new(worker_id, dp_rank);
                     self.native_block_ids.remove_rank(rank);
+                    shard.mutate(Op::RemoveRank(worker_id, dp_rank));
                     if sweep_tree {
-                        self.tree.write().remove_worker_dp_rank(worker_id, dp_rank);
+                        for other in self.live_shards() {
+                            other.mutate(Op::RemoveRank(worker_id, dp_rank));
+                        }
                     }
                     if let Some(tracker) = self.resident_blocks.lock().as_mut() {
                         tracker.remove(|worker| worker == rank);
@@ -634,8 +1034,9 @@ impl SyncIndexer for RattleIndexer {
                     let _ = sender.send(Ok(Vec::new()));
                 }
                 WorkerTask::Stats(sender) => {
+                    // Lane 0 answers for every tree, since the lanes' answers are summed.
                     let counts = if lane == 0 {
-                        self.tree.read().rank_blocks()
+                        self.rank_blocks()
                     } else {
                         Vec::new()
                     };
@@ -646,7 +1047,10 @@ impl SyncIndexer for RattleIndexer {
                     block_hash,
                     resp,
                 } => {
-                    let resident = self.tree.read().contains_worker_block(worker, block_hash);
+                    let resident = self
+                        .live_shards()
+                        .iter()
+                        .any(|shard| shard.read(|tree| tree.contains_worker_block(worker, block_hash)));
                     let _ = resp.send(resident);
                 }
                 WorkerTask::Flush(sender) => {
@@ -654,32 +1058,23 @@ impl SyncIndexer for RattleIndexer {
                 }
                 WorkerTask::TrackResidentBlocks(counts) => {
                     // Every lane gets the same handle; the first one starts the shared tracker
-                    // with every rank the tree holds.
-                    let tree = self.tree.read();
+                    // with every rank the trees hold.
                     let mut resident_blocks = self.resident_blocks.lock();
                     if resident_blocks.is_none() {
                         *resident_blocks =
-                            Some(ResidentBlockTracker::new(counts, tree.rank_blocks()));
+                            Some(ResidentBlockTracker::new(counts, self.rank_blocks()));
+                        self.tracking.store(true, Ordering::Release);
                     }
                 }
                 WorkerTask::Terminate => {
                     // Readers get `None` instead of counts that nothing updates anymore.
+                    self.tracking.store(false, Ordering::Release);
                     self.resident_blocks.lock().take();
                     break;
                 }
             }
         }
         Ok(())
-    }
-
-    fn find_matches(&self, sequence: &[LocalBlockHash], early_exit: bool) -> OverlapScores {
-        self.tree.read().find_matches(sequence, early_exit)
-    }
-
-    fn dump_events(&self) -> Option<Vec<RouterEvent>> {
-        let mut events = self.tree.write().dump_tree_as_events();
-        self.native_block_ids.attach_to_dump(&mut events);
-        Some(events)
     }
 }
 

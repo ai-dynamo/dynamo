@@ -39,5 +39,7 @@ rattle_join(
     name = "librattle_kv_indexer.so",
     crate = ":kv_indexer_ffi",
     image = ":image",
+    o3 = True,
+    whole_program = True,
     visibility = ["//visibility:public"],
 )

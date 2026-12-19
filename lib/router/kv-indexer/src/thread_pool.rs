@@ -337,7 +337,7 @@ impl<T: SyncIndexer> ThreadPoolIndexer<T> {
                 // This is observability, not recovery: if the worker panics, log
                 // through tracing and then preserve the panic for join().
                 let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Err(error) = backend.worker(event_receiver, metrics) {
+                    if let Err(error) = backend.lane_worker(worker_idx, event_receiver, metrics) {
                         tracing::error!(
                             worker_thread_index = worker_idx,
                             ?error,

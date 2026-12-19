@@ -17,6 +17,8 @@ static HEAP: Heap = Heap;
 pub struct Index {
     tree: Tree,
     dump: Dump,
+    /// A store's blocks, reused across calls.
+    blocks: Vec<Block>,
 }
 
 const OK: u32 = 0;
@@ -37,6 +39,7 @@ pub extern "C" fn rattle_kv_new() -> *mut Index {
     Box::into_raw(Box::new(Index {
         tree: Tree::new(),
         dump: Dump::new(),
+        blocks: Vec::new(),
     }))
 }
 
@@ -58,12 +61,13 @@ pub extern "C" fn rattle_kv_store(
     if externals.len() != locals.len() {
         return 3;
     }
-    let mut blocks: Vec<Block> = Vec::with_capacity(externals.len());
+    let mut blocks = std::mem::take(&mut index.blocks);
+    blocks.clear();
     for position in 0..externals.len() {
         blocks.push(Block { external: externals[position], local: locals[position] });
     }
     let parent = if has_parent { Some(parent) } else { None };
-    match index.tree.store(Rank { worker_id, dp_rank }, parent, &blocks) {
+    let result = match index.tree.store(Rank { worker_id, dp_rank }, parent, &blocks) {
         Ok(changed) => {
             if changed || blocks.is_empty() {
                 OK
@@ -72,7 +76,9 @@ pub extern "C" fn rattle_kv_store(
             }
         }
         Err(error) => status(Err(error)),
-    }
+    };
+    index.blocks = blocks;
+    result
 }
 
 #[unsafe(no_mangle)]
