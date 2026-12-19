@@ -99,9 +99,9 @@ impl CapabilityReport {
             Off {
                 reason: "disabled in worker configuration",
             }
-        } else if !llm
+        } else if llm
             .and_then(|config| config.kv_cache_block_size)
-            .is_some_and(|size| size > 0)
+            .is_none_or(|size| size == 0)
         {
             Off {
                 reason: "no positive KV block size",
