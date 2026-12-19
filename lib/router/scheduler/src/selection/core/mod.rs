@@ -141,6 +141,9 @@ struct SelectionEntry {
     copy_sources_warning: std::sync::Once,
     scheduler: SelectionScheduler,
     data_layer: dynamo_router_data_layer::DataLayerWriter,
+    /// Whether the partition's policy reads the pool: it declared `WORKER_METRICS` or took the
+    /// pool-state handle. The pool holds the partition's ranks only then.
+    pool_state_consumer: bool,
     replica_inbox: Option<ReplicaInbox>,
     affinity: OnceCell<SessionAffinity>,
     replica_config: Option<ReplicaSyncConfig>,

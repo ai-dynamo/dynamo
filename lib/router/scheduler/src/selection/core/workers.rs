@@ -11,8 +11,11 @@ use super::*;
 use crate::hint_policy::RoleHintPolicies;
 use crate::kv_hints::hint_capable_partition;
 use crate::resolve::resolve_role;
+use crate::selector::WorkerCapacityExt;
 use dynamo_kv_indexer::Indexer;
 use dynamo_kv_indexer::ResidentBlockCountsHandle;
+use dynamo_router_data_layer::{DataLayerWriter, WorkerLoadTotals};
+use dynamo_router_protocol::worker::WorkerCapacity;
 use dynamo_slot_tracker::MAX_DATA_PARALLEL_RANKS_PER_WORKER;
 use dynamo_worker_selection::WorkerSelectionPolicyContext;
 use dynamo_worker_selection::host::{PoolStateLink, WorkerSelectionPolicyContextHostExt};
@@ -406,44 +409,16 @@ impl SelectionCore {
                 if needs_worker_metrics {
                     scheduler.set_pool_state(data_layer.subscribe());
                 }
-                if policy_subscribed_pool_state || needs_worker_metrics {
-                    let sampler_writer = data_layer.clone();
-                    let sampler_cancel = self.cancel_token.child_token();
-                    let sampler_handle = data_layer.subscribe();
-                    tokio::spawn(async move {
-                        let mut ticker =
-                            tokio::time::interval(std::time::Duration::from_millis(100));
-                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        let mut load_buf = Vec::new();
-                        loop {
-                            tokio::select! {
-                                _ = sampler_cancel.cancelled() => return,
-                                _ = ticker.tick() => {
-                                    let snap = sampler_handle.latest();
-                                    if !snap.is_empty() {
-                                        load_buf.clear();
-                                        let reader = sampler_slots
-                                            .worker_load_reader(tokio::time::Instant::now());
-                                        for &w in snap.workers() {
-                                            if let Some(proj) = reader.get(w) {
-                                                load_buf.push((
-                                                    w,
-                                                    dynamo_router_data_layer::WorkerLoadTotals::new(
-                                                        proj.active_requests as u64,
-                                                        proj.active_prefill_tokens as u64,
-                                                        proj.active_decode_blocks as u64,
-                                                    ),
-                                                ));
-                                            }
-                                        }
-                                        drop(reader);
-                                        sampler_writer.replace_loads(&load_buf);
-                                    }
-                                    sampler_writer.flush();
-                                }
-                            }
-                        }
-                    });
+                // Nobody reads the pool of a policy that neither declared the input nor took
+                // the handle, so such a partition keeps it empty and starts no sampler.
+                let pool_state_consumer = policy_subscribed_pool_state || needs_worker_metrics;
+                if pool_state_consumer {
+                    spawn_pool_state_sampler(
+                        data_layer.clone(),
+                        // Rows read custom metrics only; loads reach a policy through its handle.
+                        policy_subscribed_pool_state.then_some(sampler_slots),
+                        self.cancel_token.child_token(),
+                    );
                 }
                 Ok(Arc::new(SelectionEntry {
                     key: key.clone(),
@@ -456,6 +431,7 @@ impl SelectionCore {
                     copy_sources_warning: std::sync::Once::new(),
                     scheduler,
                     data_layer,
+                    pool_state_consumer,
                     replica_inbox,
                     affinity: OnceCell::new(),
                     replica_config: self.replica_config.clone(),
@@ -535,27 +511,79 @@ impl SelectionCore {
             }
         });
         if modified {
-            let mut data_layer_workers = Vec::new();
-            for (&worker_id, cfg) in entry.workers_tx.borrow().iter() {
-                let cap = dynamo_router_protocol::worker::WorkerCapacity::new(
-                    cfg.max_num_batched_tokens,
-                    cfg.total_kv_blocks,
-                )
-                .with_max_num_seqs(cfg.max_num_seqs)
-                .with_cache_owner_capacity_blocks(cfg.cache_owner_capacity_blocks);
-                for dp_rank in cfg.data_parallel_start_rank
-                    ..(cfg.data_parallel_start_rank + cfg.data_parallel_size)
-                {
-                    data_layer_workers.push((WorkerWithDpRank::new(worker_id, dp_rank), cap));
+            if entry.pool_state_consumer {
+                let workers = entry.workers_tx.borrow();
+                let mut ranks = Vec::with_capacity(workers.len());
+                for (&worker_id, config) in workers.iter() {
+                    let capacity = WorkerCapacity::of(config);
+                    let start = config.data_parallel_start_rank;
+                    for dp_rank in start..start.saturating_add(config.data_parallel_size) {
+                        ranks.push((WorkerWithDpRank::new(worker_id, dp_rank), capacity));
+                    }
                 }
+                drop(workers);
+                entry.data_layer.set_workers(ranks);
+                entry.data_layer.flush();
             }
-            entry.data_layer.set_workers(data_layer_workers);
-            entry.data_layer.flush();
             entry.scheduler.apply_published_worker_configs();
             #[cfg(test)]
             self.publish_count.fetch_add(1, Ordering::SeqCst);
         }
     }
+}
+
+/// How often a partition whose policy reads pool state samples worker loads and publishes
+/// what is pending. A policy's background loop sees a load at most this old, and a metric
+/// sample that only refreshed its timestamp is published within it. While a prefill runs its
+/// decayed token count changes on every sample, so this is also the rate at which such a
+/// partition publishes snapshots.
+const POOL_STATE_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Runs a partition's pool-state sampler until `cancel`: every [`POOL_STATE_SAMPLE_INTERVAL`]
+/// it writes each rank's load, when `sample_loads` holds the slot tracker to read it from, and
+/// publishes a snapshot if anything changed.
+fn spawn_pool_state_sampler<P: dynamo_slot_tracker::SequencePublisher + 'static>(
+    writer: DataLayerWriter,
+    sample_loads: Option<Arc<ActiveSequencesMultiWorker<P>>>,
+    cancel: CancellationToken,
+) {
+    let pool_state = writer.subscribe();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(POOL_STATE_SAMPLE_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut loads = Vec::new();
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = ticker.tick() => {}
+            }
+            if let Some(slots) = &sample_loads {
+                let snapshot = pool_state.load();
+                if !snapshot.is_empty() {
+                    loads.clear();
+                    let reader = slots.worker_load_reader(tokio::time::Instant::now());
+                    // Every rank in snapshot order, so the writer compares the column in place.
+                    loads.extend(snapshot.workers().iter().map(|&worker| {
+                        let totals =
+                            reader
+                                .get(worker)
+                                .map_or_else(WorkerLoadTotals::default, |load| {
+                                    WorkerLoadTotals::new(
+                                        load.active_requests as u64,
+                                        load.active_prefill_tokens as u64,
+                                        load.active_decode_blocks as u64,
+                                    )
+                                });
+                        (worker, totals)
+                    }));
+                    drop(reader);
+                    drop(snapshot);
+                    writer.replace_loads(&loads);
+                }
+            }
+            writer.flush();
+        }
+    });
 }
 
 /// Starts live resident block counts for a policy that reads them. Warns when the partition has
