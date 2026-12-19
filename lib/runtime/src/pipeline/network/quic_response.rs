@@ -3239,5 +3239,9 @@ mod tests {
         tokio::time::timeout(wait, drt.primary_token().cancelled())
             .await
             .unwrap();
+        assert!(
+            server.shutdown.is_cancelled(),
+            "the QUIC server must shut down once the drain finishes"
+        );
     }
 }
