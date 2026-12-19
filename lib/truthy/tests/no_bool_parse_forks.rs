@@ -76,8 +76,13 @@ fn scan_dir(dir: &Path, offenders: &mut Vec<String>) {
         let path = entry.expect("dir entry").path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         if path.is_dir() {
-            // Skip build output and the canonical implementation itself.
-            if name == "target" || name == "node_modules" || path.ends_with("lib/truthy") {
+            // Skip build output (Bazel's `bazel-*` output links included) and
+            // the canonical implementation itself.
+            if name == "target"
+                || name == "node_modules"
+                || name.starts_with("bazel-")
+                || path.ends_with("lib/truthy")
+            {
                 continue;
             }
             scan_dir(&path, offenders);
