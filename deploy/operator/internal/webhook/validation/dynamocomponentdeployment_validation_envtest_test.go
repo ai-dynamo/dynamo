@@ -78,6 +78,21 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 	)
 
 	tests := []dcdAdmissionTestCase{
+		{name: "CUDA graph archive reads a shared PVC", deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+			dcd.Spec.Experimental = &nvidiacomv1beta1.ExperimentalSpec{CUDAGraphArchive: &nvidiacomv1beta1.CUDAGraphArchiveSpec{ClaimName: "graphs"}}
+		})},
+		{name: "CUDA graph archive requires vLLM", deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+			dcd.Spec.BackendFramework = admissionSGLangBackend
+			dcd.Spec.Experimental = &nvidiacomv1beta1.ExperimentalSpec{CUDAGraphArchive: &nvidiacomv1beta1.CUDAGraphArchiveSpec{ClaimName: "graphs"}}
+		}), wantWebhookErrs: []string{"spec.experimental.cudaGraphArchive: Forbidden: CUDA graph archives require the vLLM backend"}},
+		{name: "CUDA graph archive rejects standalone engine with runtime sidecar", deployment: nativeDCDForAdmission(t, false, func(c *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec) {
+			c.Experimental = &nvidiacomv1beta1.ExperimentalSpec{CUDAGraphArchive: &nvidiacomv1beta1.CUDAGraphArchiveSpec{ClaimName: "graphs"}}
+		}), wantWebhookErrs: []string{"spec.experimental.cudaGraphArchive: Forbidden: CUDA graph archives require dynamo.vllm in the main container"}},
+		{name: "CUDA graph archive supports local GMS shadows", deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+			enableBetaIntraPodGMS(&dcd.Spec.DynamoComponentDeploymentSharedSpec)
+			dcd.Spec.Experimental.Failover = &nvidiacomv1beta1.FailoverSpec{}
+			dcd.Spec.Experimental.CUDAGraphArchive = &nvidiacomv1beta1.CUDAGraphArchiveSpec{}
+		})},
 		{name: "standalone DCD rejects runtime power", deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
 			dcd.Spec.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Power: &nvidiacomv1beta1.PowerSpec{LimitWattsPerGPU: 300}}
 		}), wantWebhookErrs: []string{"spec.experimental.power: Forbidden: runtime power limits are supported only on DynamoGraphDeployment components"}},

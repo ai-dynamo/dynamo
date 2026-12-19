@@ -222,6 +222,80 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 			decode.ComponentName, decode.ComponentType, decode.Experimental = "decode", nvidiacomv1beta1.ComponentTypeDecode, nil
 			dgd.Spec.Components = append(dgd.Spec.Components, *decode)
 		}), wantWebhookErrs: []string{outsidePowerScope}},
+		{name: "CUDA graph archive ordinary capture", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			worker := betaWorkerComponent(dgd)
+			worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{}
+			worker.Experimental.CUDAGraphArchive = &nvidiacomv1beta1.CUDAGraphArchiveSpec{ClaimName: "archives", SubPath: "g"}
+		})},
+		{name: "CUDA graph archive requires a claim without failover", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			worker := betaWorkerComponent(dgd)
+			worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{}
+			worker.Experimental.CUDAGraphArchive = &nvidiacomv1beta1.CUDAGraphArchiveSpec{}
+		}), wantWebhookErrs: []string{`spec.components[1].experimental.cudaGraphArchive.claimName: Required value: ordinary workers need a shared archive claim`}},
+		{name: "CUDA graph archive local shadow", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			worker := betaWorkerComponent(dgd)
+			enableBetaContainerDiscovery(dgd)
+			enableBetaIntraPodGMS(worker)
+			worker.Experimental.Failover = &nvidiacomv1beta1.FailoverSpec{Mode: nvidiacomv1beta1.GMSModeIntraPod}
+			worker.Experimental.CUDAGraphArchive = &nvidiacomv1beta1.CUDAGraphArchiveSpec{SizeLimit: new(resource.MustParse("8Gi"))}
+		})},
+		{name: "CUDA graph archive shared shadow", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			worker := betaWorkerComponent(dgd)
+			enableBetaContainerDiscovery(dgd)
+			enableBetaIntraPodGMS(worker)
+			worker.Experimental.Failover = &nvidiacomv1beta1.FailoverSpec{Mode: nvidiacomv1beta1.GMSModeIntraPod}
+			worker.Experimental.CUDAGraphArchive = &nvidiacomv1beta1.CUDAGraphArchiveSpec{ClaimName: "archives"}
+		})},
+		{name: "CUDA graph archive refuses sizeLimit on a PVC", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			worker := betaWorkerComponent(dgd)
+			enableBetaContainerDiscovery(dgd)
+			enableBetaIntraPodGMS(worker)
+			worker.Experimental.Failover = &nvidiacomv1beta1.FailoverSpec{Mode: nvidiacomv1beta1.GMSModeIntraPod}
+			worker.Experimental.CUDAGraphArchive = &nvidiacomv1beta1.CUDAGraphArchiveSpec{ClaimName: "archives", SizeLimit: new(resource.MustParse("8Gi"))}
+		}), wantWebhookErrs: []string{`spec.components[1].experimental.cudaGraphArchive.sizeLimit: Forbidden: only applies to a pod-local emptyDir`}},
+		{name: "CUDA graph archive refuses an emptyDir subPath", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			worker := betaWorkerComponent(dgd)
+			enableBetaContainerDiscovery(dgd)
+			enableBetaIntraPodGMS(worker)
+			worker.Experimental.Failover = &nvidiacomv1beta1.FailoverSpec{Mode: nvidiacomv1beta1.GMSModeIntraPod}
+			worker.Experimental.CUDAGraphArchive = &nvidiacomv1beta1.CUDAGraphArchiveSpec{SubPath: "no"}
+		}), wantWebhookErrs: []string{`spec.components[1].experimental.cudaGraphArchive.subPath: Forbidden: requires claimName`}},
+		{name: "CUDA graph archive refuses snapshot-backed failover", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			worker := betaWorkerComponent(dgd)
+			enableBetaContainerDiscovery(dgd)
+			enableBetaSnapshotFailover(worker, "vllm")
+			worker.Experimental.CUDAGraphArchive = &nvidiacomv1beta1.CUDAGraphArchiveSpec{}
+		}), wantWebhookErrs: []string{`spec.components[1].experimental.cudaGraphArchive: Forbidden: cannot be combined with checkpoint because a checkpoint restore already contains the CUDA graphs`}},
+		{name: "CUDA graph archive refuses GMS without failover", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			worker := betaWorkerComponent(dgd)
+			enableBetaIntraPodGMS(worker)
+			worker.Experimental.CUDAGraphArchive = &nvidiacomv1beta1.CUDAGraphArchiveSpec{ClaimName: "archives"}
+		}), wantWebhookErrs: []string{`spec.components[1].experimental.cudaGraphArchive: Forbidden: GMS archives require intra-pod failover with intra-pod gpuMemoryService`}},
+		{name: "CUDA graph archive requires one node", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			worker := betaWorkerComponent(dgd)
+			enableBetaContainerDiscovery(dgd)
+			enableBetaIntraPodGMS(worker)
+			worker.Experimental.Failover = &nvidiacomv1beta1.FailoverSpec{Mode: nvidiacomv1beta1.GMSModeIntraPod}
+			worker.Multinode = &nvidiacomv1beta1.MultinodeSpec{NodeCount: 2}
+			worker.Experimental.CUDAGraphArchive = &nvidiacomv1beta1.CUDAGraphArchiveSpec{}
+		}), wantWebhookErrs: []string{`spec.components[1].experimental.cudaGraphArchive: Forbidden: CUDA graph archives are not supported for multinode components or role pod templates`}},
+		{name: "CUDA graph archive refuses negative sizeLimit", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			worker := betaWorkerComponent(dgd)
+			enableBetaContainerDiscovery(dgd)
+			enableBetaIntraPodGMS(worker)
+			worker.Experimental.Failover = &nvidiacomv1beta1.FailoverSpec{Mode: nvidiacomv1beta1.GMSModeIntraPod}
+			worker.Experimental.CUDAGraphArchive = &nvidiacomv1beta1.CUDAGraphArchiveSpec{SizeLimit: new(resource.MustParse("-1Gi"))}
+		}), wantWebhookErrs: []string{`spec.components[1].experimental.cudaGraphArchive.sizeLimit: Invalid value: "-1Gi": must be positive`}},
+		{name: "CUDA graph archive refuses parent path", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			worker := betaWorkerComponent(dgd)
+			worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{}
+			worker.Experimental.CUDAGraphArchive = &nvidiacomv1beta1.CUDAGraphArchiveSpec{ClaimName: "archives", SubPath: "a/.."}
+		}), wantWebhookErrs: []string{`spec.components[1].experimental.cudaGraphArchive.subPath: Invalid value: "a/..": must be a relative path without '..'`}},
+		{name: "CUDA graph archive refuses absolute path", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+			worker := betaWorkerComponent(dgd)
+			worker.Experimental = &nvidiacomv1beta1.ExperimentalSpec{}
+			worker.Experimental.CUDAGraphArchive = &nvidiacomv1beta1.CUDAGraphArchiveSpec{ClaimName: "archives", SubPath: "/a"}
+		}), wantWebhookErrs: []string{`spec.components[1].experimental.cudaGraphArchive.subPath: Invalid value: "/a": must be a relative path without '..'`}},
 		{name: "vLLM multi-GPU snapshot failover is admitted", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
 			enableBetaContainerDiscovery(dgd)
 			enableBetaSnapshotFailover(dgd.GetComponentByName("worker"), "vllm")

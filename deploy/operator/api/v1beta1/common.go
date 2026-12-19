@@ -20,6 +20,7 @@ package v1beta1
 import (
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apixv1alpha1 "sigs.k8s.io/gateway-api-inference-extension/apix/config/v1alpha1"
 )
@@ -321,6 +322,35 @@ type ExperimentalSpec struct {
 	// power configures the runtime GPU power limit for a worker in a DynamoGraphDeployment.
 	// +optional
 	Power *PowerSpec `json:"power,omitempty"`
+
+	// cudaGraphArchive starts this worker's engine from a CUDA graph archive
+	// instead of capturing its CUDA graphs. vLLM workers only.
+	// +optional
+	CUDAGraphArchive *CUDAGraphArchiveSpec `json:"cudaGraphArchive,omitempty"`
+}
+
+// CUDAGraphArchiveSpec configures CUDA graph reuse for a single-node dynamo.vllm worker.
+// A DynamoGraphDeployment runs a capture Job and mounts its archive read-only
+// in ordinary workers. Standalone components consume existing archives.
+// With intra-pod GMS failover, the first read-only shadow captures in place
+// and replacement engines reuse the archive. No separate Job runs.
+type CUDAGraphArchiveSpec struct {
+	// claimName selects a trusted ReadWriteMany PersistentVolumeClaim in this
+	// namespace. Required for ordinary workers. Omit for a pod-local emptyDir
+	// with intra-pod failover. Failover engines need write access to the store.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	ClaimName string `json:"claimName,omitempty"`
+
+	// subPath selects a relative directory on the claim. Defaults to the volume root.
+	// +optional
+	// +kubebuilder:validation:MaxLength=1024
+	SubPath string `json:"subPath,omitempty"`
+
+	// sizeLimit bounds the pod-local emptyDir. Must be positive when set.
+	// +optional
+	SizeLimit *resource.Quantity `json:"sizeLimit,omitempty"`
 }
 
 // PowerSpec configures runtime GPU power management for a worker component.

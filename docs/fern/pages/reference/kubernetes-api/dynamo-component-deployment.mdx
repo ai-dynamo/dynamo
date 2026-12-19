@@ -481,6 +481,24 @@ Groups opt-in preview features for a component. Referenced by `experimental`. Ne
   </ParamField>
 </ParamField>
 
+<ParamField path="cudaGraphArchive" type="CUDAGraphArchiveSpec">
+  Reuses CUDA graphs in single-node `dynamo.vllm` workers. A standalone DCD reads an existing archive. For ordinary workers in a DGD, the Operator runs a capture Job. With intra-pod GMS failover, the first read-only shadow captures in place. Incompatible with enabled checkpoints. See [CUDA graph archives](dynamo-graph-deployment.mdx#cuda-graph-archives).
+
+  <ParamField path="claimName" type="string">
+    Name of a trusted `ReadWriteMany` PersistentVolumeClaim in the same namespace. The name must be a valid DNS subdomain of 1–253 characters. Required for ordinary workers. Intra-pod failover uses a pod-local `emptyDir` when omitted. Ordinary workers mount the claim read-only. Both failover engines need write access.
+  </ParamField>
+
+  <ParamField path="subPath" type="string">
+    Relative directory within the claim, up to 1,024 characters. The path cannot contain a `..` segment. Requires `claimName`. Defaults to the volume root.
+  </ParamField>
+
+  <ParamField path="sizeLimit" type="resource.Quantity">
+    Positive storage limit for the pod-local `emptyDir`. The Operator rejects `sizeLimit` when you set `claimName`.
+
+    <a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/api/resource#Quantity" target="_blank">resource.Quantity</a>
+  </ParamField>
+</ParamField>
+
 <Warning>
   These preview features can change or disappear between `v1beta1` releases without a name-preserving graduation path. They are excluded from the `v1beta1` deprecation policy — do not rely on them for production workloads.
 </Warning>

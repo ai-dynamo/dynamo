@@ -40,6 +40,7 @@ type dgdSharedResourcesReconciler struct {
 	discovery     *dgdDiscoveryReconciler
 	gmsClaims     *dgdGMSResourceClaimsReconciler
 	checkpoints   *dgdCheckpointsReconciler
+	graphArchives *dgdCUDAGraphArchivesReconciler
 	epp           *dgdEPPReconciler
 	waitForLeader *dgdWaitForLeaderReconciler
 	sshKeys       *dgdSSHKeysReconciler
@@ -55,12 +56,14 @@ func newDGDSharedResourcesReconciler(
 	sshKeyManager *secret.SSHKeyManager,
 ) *dgdSharedResourcesReconciler {
 	syncer := newDGDResourceSyncer(kubeClient, recorder)
+	checkpoints := newDGDCheckpointsReconciler(syncer, config, runtimeConfig, dockerSecretRetriever)
 	return &dgdSharedResourcesReconciler{
 		rbac:          newDGDRBACReconciler(config, kubeClient),
 		pvcs:          newDGDPVCReconciler(syncer),
 		discovery:     newDGDDiscoveryReconciler(syncer, config),
 		gmsClaims:     newDGDGMSResourceClaimsReconciler(syncer, runtimeConfig.Gate),
-		checkpoints:   newDGDCheckpointsReconciler(syncer, config, runtimeConfig, dockerSecretRetriever),
+		checkpoints:   checkpoints,
+		graphArchives: newDGDCUDAGraphArchivesReconciler(syncer, checkpoints),
 		epp:           newDGDEPPReconciler(syncer, config, runtimeConfig, restConfig),
 		waitForLeader: newDGDWaitForLeaderReconciler(syncer),
 		sshKeys:       newDGDSSHKeysReconciler(sshKeyManager),
@@ -95,6 +98,10 @@ func (r *dgdSharedResourcesReconciler) Reconcile(
 
 	// Preserve checkpoint observations if a later shared-resource operation
 	// fails; programs publish this meaningful partial status before returning.
+	if err := r.graphArchives.Reconcile(ctx, dgd); err != nil {
+		logger.Error(err, "Failed to reconcile CUDA graph archive capture Jobs")
+		return checkpoints, fmt.Errorf("failed to reconcile CUDA graph archive capture Jobs: %w", err)
+	}
 	if err := r.epp.Reconcile(ctx, dgd); err != nil {
 		logger.Error(err, "Failed to reconcile EPP resources")
 		return checkpoints, fmt.Errorf("failed to reconcile EPP resources: %w", err)

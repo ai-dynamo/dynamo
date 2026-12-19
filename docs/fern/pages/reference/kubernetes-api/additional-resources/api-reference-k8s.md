@@ -1678,6 +1678,28 @@ _Appears in:_
 | `vllm` |  |
 
 
+#### CUDAGraphArchiveSpec
+
+
+
+CUDAGraphArchiveSpec configures CUDA graph reuse for a single-node dynamo.vllm worker.
+A DynamoGraphDeployment runs a capture Job and mounts its archive read-only
+in ordinary workers. Standalone components consume existing archives.
+With intra-pod GMS failover, the first read-only shadow captures in place
+and replacement engines reuse the archive. No separate Job runs.
+
+
+
+_Appears in:_
+- [ExperimentalSpec](#experimentalspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `claimName` _string_ | claimName selects a trusted ReadWriteMany PersistentVolumeClaim in this<br />namespace. Required for ordinary workers. Omit for a pod-local emptyDir<br />with intra-pod failover. Failover engines need write access to the store. |  | MaxLength: 253 <br />MinLength: 1 <br />Optional: \{\} <br /> |
+| `subPath` _string_ | subPath selects a relative directory on the claim. Defaults to the volume root. |  | MaxLength: 1024 <br />Optional: \{\} <br /> |
+| `sizeLimit` _[Quantity](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#quantity-resource-api)_ | sizeLimit bounds the pod-local emptyDir. Must be positive when set. |  | Optional: \{\} <br /> |
+
+
 #### CheckpointDeletionPolicy
 
 _Underlying type:_ _string_
@@ -2460,6 +2482,7 @@ _Appears in:_
 | `grove` _[GroveSpec](#grovespec)_ | grove groups Grove-specific rendering options. |  | Optional: \{\} <br /> |
 | `checkpoint` _[ComponentCheckpointConfig](#componentcheckpointconfig)_ | checkpoint configures container-image snapshotting and restore for<br />this component. Set `checkpoint.enabled: true` to opt in. Without<br />checkpointRef, the DGD controller creates a DGD-scoped SnapshotJob and<br />later restores pods in the same DGD generation from its PodSnapshot.<br />With checkpointRef, the DGD restores from the named<br />PodSnapshot in the same namespace. The user-facing shape of this field is<br />still settling, which is why it lives under `experimental` in v1beta1<br />instead of at the top level. |  | Optional: \{\} <br /> |
 | `power` _[PowerSpec](#powerspec)_ | power configures the runtime GPU power limit for a worker in a DynamoGraphDeployment. |  | Optional: \{\} <br /> |
+| `cudaGraphArchive` _[CUDAGraphArchiveSpec](#cudagrapharchivespec)_ | cudaGraphArchive starts this worker's engine from a CUDA graph archive<br />instead of capturing its CUDA graphs. vLLM workers only. |  | Optional: \{\} <br /> |
 
 
 #### FailoverSpec

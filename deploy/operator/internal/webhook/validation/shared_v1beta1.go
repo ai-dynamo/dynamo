@@ -393,6 +393,9 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 	allErrs = append(allErrs, dynamo.ValidateComponentSidecarConfiguration(spec, fldPath)...)
 
 	allErrs = append(allErrs, v.validateSharedExperimentalSpec(spec, fldPath, options.sourcePath, options.grovePathway)...)
+	if spec.Experimental != nil && spec.Experimental.CUDAGraphArchive != nil {
+		allErrs = append(allErrs, v.validateCUDAGraphArchiveSpec(spec.Experimental.CUDAGraphArchive, fldPath.Child("experimental", "cudaGraphArchive"), spec, options.backendFramework)...)
+	}
 
 	// Validate the converted runtime contract once, regardless of the submitted version.
 	if !v.ratchetRuntimeVersion && !spec.IsLPX() {
@@ -1041,6 +1044,22 @@ func (v *sharedValidation) validateExperimentalSpec(
 		))
 	}
 	return allErrs
+}
+
+// validateCUDAGraphArchiveSpec applies the same constraints as worker rendering.
+// Archive, fldPath and component must be non-nil.
+func (v *sharedValidation) validateCUDAGraphArchiveSpec(
+	archive *nvidiacomv1beta1.CUDAGraphArchiveSpec,
+	fldPath *field.Path,
+	component *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec,
+	explicitBackend string,
+) field.ErrorList {
+	// Backend mismatches are also reported at the framework field.
+	backend, err := dynamo.DetermineBackendFrameworkForComponent(component, explicitBackend)
+	if err != nil {
+		backend = dynamo.BackendFrameworkNoop
+	}
+	return dynamo.ValidateCUDAGraphArchive(archive, fldPath, component, backend)
 }
 
 // validatePowerSpec validates the requested wattage. power and fldPath must not be nil.
