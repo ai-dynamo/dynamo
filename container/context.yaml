@@ -173,7 +173,8 @@ sglang:
     runtime_image_tag: v1.0.0-xpu
     baseline_sbom: sglang@73f90b45
     # NIXL for the SGLang XPU source build. CUDA uses upstream's NIXL.
-    # 1.5.2 matches the NVIDIA image's NIXL; UCX v1.23.0 is the release of v1.23.0-rc1.
+    # NIXL 1.5.2 and UCX 1.23.0 match the CUDA image, whose nixl-cu13 1.5.2
+    # wheel bundles UCX 1.23.0.
     nixl_ref: v1.5.2
     nixl_ucx_ref: v1.23.0
   enable_media_ffmpeg: "true"

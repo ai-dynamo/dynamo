@@ -99,9 +99,7 @@ _MANIFEST_PATH = _CORPUS_DIR / "manifest.json"
 _POLICY_PATH = _CORPUS_DIR.parent / "policy" / "licenses.toml"
 _SIZE_CAP_BYTES = (
     10 * 1024 * 1024
-)  # 10 MB cap for large XPU baselines; keep aligned with CI artifact constraints.
-# Was 5 MB; lmsysorg/sglang:v1.0.0-xpu slims to 7.97 MB (15,653 Boost headers and
-# 5,807 icon files the v0.5.23-xpu image did not have).
+)  # 10 MB cap for large XPU baselines; keep aligned with CI artifact constraints
 _DEFAULT_FROM_SBOM_CACHE_DIR = (
     Path(os.environ.get("TMPDIR", "/tmp")) / "dynamo-compliance-syft-cache"
 )

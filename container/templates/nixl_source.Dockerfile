@@ -19,11 +19,10 @@ ARG NIXL_REF
 ARG PYTHON_VERSION
 
 {% if framework == "sglang" and device == "xpu" %}
-# lmsysorg/sglang:*-xpu carries Ubuntu's Abseil 20220623, which has no absl_log,
-# and NIXL >= 1.5's meson rejects it ("Your Abseil version is too old") instead
-# of falling back to its own copy. The image also has the static Abseil 20250814
-# it built its own NIXL with, in /opt/abseil; put that first.
-# From intel-sandbox/scalable-deploy-intel PR #200.
+# lmsysorg/sglang:v1.0.0-xpu carries Ubuntu's Abseil 20220623, which has no
+# absl_log, and NIXL >= 1.5's meson rejects it ("Your Abseil version is too old")
+# instead of falling back to its own copy. The image also has the static Abseil
+# 20250814 it built its own NIXL with, in /opt/abseil; put that first.
 ENV PKG_CONFIG_PATH=/opt/abseil/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}
 
 {% endif %}
