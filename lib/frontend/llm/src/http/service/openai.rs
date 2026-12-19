@@ -55,6 +55,7 @@ use super::{
         process_response_using_event_converter_and_observe_metrics,
     },
     response_headers::{RESPONSE_HEADERS_CONTEXT_KEY, ResponseHeaders},
+    responses_store::{ResponseStore, ResponseStoreError, StoredResponse},
     service_v2::{self, BackendErrorCheck},
 };
 use dynamo_discovery::types::Annotated;
@@ -750,6 +751,24 @@ impl ErrorMessage {
                 details: None,
                 context_length: None,
                 metric_error_type: Some(ErrorType::Cancelled),
+            }),
+        )
+    }
+
+    /// A resource the request names does not exist (404), such as a stored
+    /// response. Recorded as a `NotFound` local failure.
+    pub fn not_found<T: Display>(msg: T) -> ErrorResponse {
+        let code = StatusCode::NOT_FOUND;
+        record_local_failure(ErrorClass::NotFound);
+        (
+            code,
+            Json(ErrorMessage {
+                message: msg.to_string(),
+                error_type: not_found_error_type(),
+                code: code.as_u16(),
+                details: None,
+                context_length: None,
+                metric_error_type: Some(ErrorType::NotFound),
             }),
         )
     }
@@ -5419,12 +5438,18 @@ pub fn validate_completion_fields_generic(
 /// send routing names this frontend does not serve, and a pre-flight estimate
 /// does not need a live model.
 async fn handler_responses_input_tokens(
-    State((_state, _template)): State<(Arc<service_v2::State>, Option<RequestTemplate>)>,
+    State((state, _template)): State<(Arc<service_v2::State>, Option<RequestTemplate>)>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
-    let (body, _) = normalize_responses_input("responses input_tokens", &body)?;
+    let UniqueJsonValue(mut body) = parse_json_request("responses input_tokens", &body)?;
+    // Count what generation would receive: a continuation includes the
+    // conversation it continues.
+    if let Some(store) = state.responses_store() {
+        expand_previous_response(store.as_ref(), &mut body).await?;
+    }
+    let (body, _) = normalize_responses_input(body)?;
     let request: CountInputTokensRequest =
         serde_json::from_value(body).map_err(json_deserialize_error)?;
     let tokens = dynamo_frontend_protocols::openai::responses::estimate_input_tokens(request)
@@ -5455,11 +5480,107 @@ fn responses_context_from_headers(
     })
 }
 
+/// What a Responses request leaves behind when its response is stored.
+struct StoredTurn {
+    store: Arc<dyn ResponseStore>,
+    response_id: String,
+    root_id: String,
+    /// Every input item of the request, replayed history included.
+    input_items: Vec<serde_json::Value>,
+}
+
+impl StoredTurn {
+    /// Store the finished response. Returns whether it was stored. A failure
+    /// is logged and reported through the response's `store` field: the
+    /// generation succeeded and the client still gets its response.
+    async fn put(self, response: serde_json::Value) -> bool {
+        let record = StoredResponse {
+            root_id: self.root_id,
+            input_items: self.input_items,
+            response,
+        };
+        match self.store.put(&self.response_id, record).await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    response_id = self.response_id,
+                    %error,
+                    "response was not stored; returning it with store=false",
+                );
+                false
+            }
+        }
+    }
+}
+
+/// The `input` of a Responses request body as a list of items. A string is
+/// shorthand for one user message. `None` when `input` has another shape,
+/// which request deserialization rejects.
+fn request_input_items(body: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    match body.get("input") {
+        None | Some(serde_json::Value::Null) => Some(Vec::new()),
+        Some(serde_json::Value::String(text)) => {
+            Some(vec![serde_json::json!({"role": "user", "content": text})])
+        }
+        Some(serde_json::Value::Array(items)) => Some(items.clone()),
+        Some(_) => None,
+    }
+}
+
+/// Rewrite a request that continues a stored response into the stateless
+/// request a client would have sent: the stored conversation followed by the
+/// request's own input. Everything after this point, from input normalization
+/// to routing and parsing, handles it as any other request.
+///
+/// Returns the id of the conversation's first response, or `None` when the
+/// request continues nothing.
+async fn expand_previous_response(
+    store: &dyn ResponseStore,
+    body: &mut serde_json::Value,
+) -> Result<Option<String>, ErrorResponse> {
+    let Some(previous_id) = body
+        .get("previous_response_id")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Ok(None);
+    };
+    let Some(input) = request_input_items(body) else {
+        return Ok(None);
+    };
+    let record = stored_response(store, previous_id, "Previous response").await?;
+    let root_id = record.root_id.clone();
+    let mut items = record.into_replay_items();
+    items.extend(input);
+    body["input"] = serde_json::Value::Array(items);
+    Ok(Some(root_id))
+}
+
+/// Look up a stored response. One that is unknown, deleted, expired or
+/// evicted is a 404 naming `what` was asked for; a store failure is a 503.
+async fn stored_response(
+    store: &dyn ResponseStore,
+    id: &str,
+    what: &str,
+) -> Result<StoredResponse, ErrorResponse> {
+    match store.get(id).await {
+        Ok(Some(record)) => Ok(record),
+        Ok(None) => Err(ErrorMessage::not_found(format!(
+            "{what} with id '{id}' not found."
+        ))),
+        Err(error) => Err(response_store_unavailable(error)),
+    }
+}
+
+fn response_store_unavailable(error: ResponseStoreError) -> ErrorResponse {
+    tracing::error!(%error, "response store request failed");
+    ErrorMessage::service_unavailable_with_body(
+        "Response store is unavailable; retry later.".to_string(),
+    )
+}
+
 fn normalize_responses_input(
-    endpoint: &'static str,
-    body: &[u8],
+    mut body_value: serde_json::Value,
 ) -> Result<(serde_json::Value, Option<ResponseToolIndices>), ErrorResponse> {
-    let UniqueJsonValue(mut body_value) = parse_json_request(endpoint, body)?;
     let tool_indices =
         dynamo_frontend_protocols::openai::responses::request_compat::normalize_input_with_tool_indices(
             &mut body_value,
@@ -5477,13 +5598,39 @@ async fn handler_responses(
     body: Body,
 ) -> Result<Response, ErrorResponse> {
     let body = read_json_request_body(&headers, body).await?;
-    let (body_value, tool_indices) = normalize_responses_input("responses", &body)?;
+    let UniqueJsonValue(mut body_value) = parse_json_request("responses", &body)?;
     // The handler stays alive until its response is ready, which for a unary request is the
     // whole generation. Release the raw body now so inline media is not pinned for that long.
     drop(body);
+
+    // With server-side storage, a continuation becomes the equivalent stateless
+    // request here, and a response is stored unless the request says `store: false`.
+    let mut conversation_root = None;
+    let mut stored_turn = None;
+    if let Some(store) = state.responses_store() {
+        conversation_root = expand_previous_response(store.as_ref(), &mut body_value).await?;
+        let store_requested =
+            body_value.get("store").and_then(serde_json::Value::as_bool) != Some(false);
+        if store_requested && let Some(input_items) = request_input_items(&body_value) {
+            let response_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
+            stored_turn = Some(StoredTurn {
+                store: store.clone(),
+                root_id: conversation_root
+                    .clone()
+                    .unwrap_or_else(|| response_id.clone()),
+                response_id,
+                input_items,
+            });
+        }
+    }
+
+    let (body_value, tool_indices) = normalize_responses_input(body_value)?;
+    // Every turn of a stored conversation shares its first response id, so a
+    // continuation routes as one session unless the client named its own.
     let body_affinity =
         dynamo_frontend_protocols::openai::responses::request_compat::body_affinity(&body_value)
-            .map(str::to_owned);
+            .map(str::to_owned)
+            .or(conversation_root);
     let explicit_body_affinity = body_value
         .pointer("/conversation_params/conversation_id")
         .and_then(serde_json::Value::as_str)
@@ -5557,7 +5704,15 @@ async fn handler_responses(
     .await;
 
     let response = tokio::spawn(
-        responses(state, template, request, stream_handle, tool_indices).in_current_span(),
+        responses(
+            state,
+            template,
+            request,
+            stream_handle,
+            tool_indices,
+            stored_turn,
+        )
+        .in_current_span(),
     )
     .await
     .map_err(|e| {
@@ -5583,6 +5738,7 @@ async fn responses(
     mut request: Context<NvCreateResponse>,
     stream_handle: ConnectionHandle,
     tool_indices: Option<ResponseToolIndices>,
+    mut stored_turn: Option<StoredTurn>,
 ) -> Result<Response, ErrorResponse> {
     // return a 503 if the service is not ready
     check_ready(&state)?;
@@ -5629,7 +5785,9 @@ async fn responses(
     // Handle unsupported fields - if Some(resp) is returned by validate_unsupported_fields,
     // then a field was used that is unsupported. We will log an error message
     // and early return a 501 NOT_IMPLEMENTED status code.
-    if let Some(resp) = validate_response_unsupported_fields(&request) {
+    if let Some(resp) =
+        validate_response_unsupported_fields(&request, state.responses_store().is_some())
+    {
         inflight_guard.mark_error(ErrorType::NotImplemented);
         return Ok(resp.into_response());
     }
@@ -5705,7 +5863,9 @@ async fn responses(
         max_output_tokens: request.inner.max_output_tokens,
         metadata: request.inner.metadata.clone(),
         parallel_tool_calls: request.inner.parallel_tool_calls,
-        store: request.inner.store,
+        // Report what happens to the response, not what was asked: without
+        // server-side storage nothing is stored.
+        store: Some(stored_turn.is_some()),
         tools: request
             .inner
             .tools
@@ -5733,6 +5893,7 @@ async fn responses(
         prompt_cache_key: request.inner.prompt_cache_key.clone(),
         prompt_cache_retention: request.inner.prompt_cache_retention,
         safety_identifier: request.inner.safety_identifier.clone(),
+        response_id: stored_turn.as_ref().map(|turn| turn.response_id.clone()),
     };
     let request_id = request.id().to_string();
     let (orig_request, context) = request.into_parts();
@@ -6003,6 +6164,22 @@ async fn responses(
                 yield terminal_event.map_err(axum::Error::new);
             } else {
                 converter.append_end_events(&mut events);
+                // Store before the terminal event leaves, so a client that
+                // continues as soon as it sees it finds the response.
+                if let Some(turn) = stored_turn.take()
+                    && let Some(response) = converter.terminal_response_json()
+                {
+                    let stored = match response {
+                        Ok(response) => turn.put(response).await,
+                        Err(error) => {
+                            tracing::warn!(%error, "response could not be serialized for storage");
+                            false
+                        }
+                    };
+                    if !stored {
+                        converter.mark_not_stored(&mut events);
+                    }
+                }
                 for event in events.drain(..) {
                     yield event.map_err(axum::Error::new);
                 }
@@ -6062,7 +6239,7 @@ async fn responses(
                 })?;
 
         // Convert NvCreateChatCompletionResponse --> NvResponse
-        let response: NvResponse =
+        let mut response: NvResponse =
             chat_completion_to_response(response, &response_params, responses_ctx.as_ref())
                 .map_err(|e| {
                     tracing::error!(
@@ -6075,6 +6252,18 @@ async fn responses(
                     inflight_guard.mark_error(extract_error_type_from_response(&err_response));
                     err_response
                 })?;
+
+        // A response whose client disconnected is not stored: nothing can continue it.
+        if let Some(turn) = stored_turn.take() {
+            response.store = match serde_json::to_value(&response) {
+                Ok(stored) if !ctx.is_killed() => turn.put(stored).await,
+                Ok(_) => false,
+                Err(error) => {
+                    tracing::warn!(%error, "response could not be serialized for storage");
+                    false
+                }
+            };
+        }
 
         inflight_guard.mark_ok();
         // If the engine context was killed (client disconnect), the response was
@@ -6089,8 +6278,11 @@ async fn responses(
 
 /// Checks for unsupported fields in the request.
 /// Returns Some(response) if unsupported fields are present.
+/// `store_enabled` says whether this frontend has server-side Responses
+/// storage, which is what `previous_response_id` needs.
 pub fn validate_response_unsupported_fields(
     request: &NvCreateResponse,
+    store_enabled: bool,
 ) -> Option<impl IntoResponse> {
     let inner = &request.inner;
 
@@ -6114,9 +6306,10 @@ pub fn validate_response_unsupported_fields(
             VALIDATION_PREFIX.to_string() + "`background: true` is not supported.",
         ));
     }
-    if inner.previous_response_id.is_some() {
+    if inner.previous_response_id.is_some() && !store_enabled {
         return Some(ErrorMessage::not_implemented_error(
-            VALIDATION_PREFIX.to_string() + "`previous_response_id` is not supported.",
+            VALIDATION_PREFIX.to_string()
+                + "`previous_response_id` is not supported: server-side response storage is off.",
         ));
     }
     if inner.prompt.is_some() {
@@ -10897,7 +11090,7 @@ mod tests {
                         .unwrap(),
                 );
 
-                let response = validate_response_unsupported_fields(&request)
+                let response = validate_response_unsupported_fields(&request, false)
                     .expect("RL nvext response field should be rejected")
                     .into_response();
                 assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
@@ -10929,10 +11122,10 @@ mod tests {
                 .unwrap(),
         );
 
-        assert!(validate_response_unsupported_fields(&request).is_some());
+        assert!(validate_response_unsupported_fields(&request, false).is_some());
         request.nvext.as_mut().unwrap().extra_fields =
             Some(vec!["timing".into(), "worker_id".into()]);
-        assert!(validate_response_unsupported_fields(&request).is_none());
+        assert!(validate_response_unsupported_fields(&request, false).is_none());
     }
 
     #[test]
@@ -11054,9 +11247,86 @@ mod tests {
         for (field, set_field) in unsupported_cases {
             let mut req = make_base_request();
             (set_field)(&mut req.inner);
-            let result = validate_response_unsupported_fields(&req);
+            let result = validate_response_unsupported_fields(&req, false);
             assert!(result.is_some(), "Expected rejection for `{field}`");
         }
+    }
+
+    #[test]
+    fn previous_response_id_needs_server_side_storage() {
+        let mut req = make_base_request();
+        req.inner.previous_response_id = Some("resp_prev".into());
+        assert!(validate_response_unsupported_fields(&req, false).is_some());
+        assert!(validate_response_unsupported_fields(&req, true).is_none());
+        // Storage does not make the other unsupported fields supported.
+        req.inner.background = Some(true);
+        assert!(validate_response_unsupported_fields(&req, true).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_continuation_is_rewritten_into_the_stateless_request() {
+        use crate::http::service::responses_store::MemoryResponseStore;
+        use serde_json::json;
+
+        let store = MemoryResponseStore::new(std::time::Duration::from_secs(60), 1 << 20).unwrap();
+        store
+            .put(
+                "resp_1",
+                StoredResponse {
+                    root_id: "resp_0".into(),
+                    input_items: vec![json!({"role": "user", "content": "one"})],
+                    response: json!({"id": "resp_1", "output": [{"type": "message", "id": "msg_1"}]}),
+                },
+            )
+            .await
+            .unwrap();
+
+        // A request that continues nothing is left alone.
+        let mut body = json!({"input": "hello"});
+        assert_eq!(
+            expand_previous_response(&store, &mut body).await.unwrap(),
+            None
+        );
+        assert_eq!(body, json!({"input": "hello"}));
+
+        // The stored input and output come first; a string input becomes one user message.
+        let mut body = json!({"previous_response_id": "resp_1", "input": "two"});
+        let root = expand_previous_response(&store, &mut body).await.unwrap();
+        assert_eq!(root.as_deref(), Some("resp_0"));
+        assert_eq!(
+            body["input"],
+            json!([
+                {"role": "user", "content": "one"},
+                {"type": "message", "id": "msg_1"},
+                {"role": "user", "content": "two"},
+            ])
+        );
+        assert_eq!(body["previous_response_id"], "resp_1");
+
+        // An item list is appended as it is, and a missing input adds nothing.
+        let mut body = json!({"previous_response_id": "resp_1", "input": [{"type": "x"}]});
+        expand_previous_response(&store, &mut body).await.unwrap();
+        assert_eq!(body["input"].as_array().unwrap().len(), 3);
+        assert_eq!(body["input"][2], json!({"type": "x"}));
+        let mut body = json!({"previous_response_id": "resp_1"});
+        expand_previous_response(&store, &mut body).await.unwrap();
+        assert_eq!(body["input"].as_array().unwrap().len(), 2);
+
+        // An input of another shape is left for request deserialization to reject.
+        let mut body = json!({"previous_response_id": "resp_1", "input": {"role": "user"}});
+        assert_eq!(
+            expand_previous_response(&store, &mut body).await.unwrap(),
+            None
+        );
+        assert_eq!(body["input"], json!({"role": "user"}));
+
+        // An unknown response is a 404 that names it.
+        let mut body = json!({"previous_response_id": "resp_gone", "input": "x"});
+        let (status, Json(error)) = expand_previous_response(&store, &mut body)
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(error.message.contains("resp_gone"), "{}", error.message);
     }
 
     /// Supported top-level fields (`prompt_cache_key`, `prompt_cache_retention`,
@@ -11093,7 +11363,7 @@ mod tests {
         for (field, set_field) in passthrough_cases {
             let mut req = make_base_request();
             (set_field)(&mut req.inner);
-            let result = validate_response_unsupported_fields(&req);
+            let result = validate_response_unsupported_fields(&req, false);
             assert!(
                 result.is_none(),
                 "Expected `{field}` to be accepted by validate_response_unsupported_fields"

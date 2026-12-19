@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionStreamResponse;
 use dynamo_frontend_protocols::{Annotated, codec::create_message_stream};
+use dynamo_llm::http::service::responses_store::ResponseStore;
 use dynamo_llm::http::service::service_v2::HttpService;
 use dynamo_metrics::request::Metrics;
 use dynamo_model_card::model_card::ModelDeploymentCard;
@@ -79,6 +80,29 @@ impl HarnessService {
         engine: Arc<ScriptedChatEngine>,
         card: ModelDeploymentCard,
     ) -> Self {
+        Self::start_with_engine_card_and_store(engine, card, None).await
+    }
+
+    /// Start with server-side Responses storage.
+    #[allow(dead_code)]
+    pub async fn start_with_store(
+        scripts: impl IntoIterator<Item = Script>,
+        store: Arc<dyn ResponseStore>,
+    ) -> Self {
+        let engine = Arc::new(ScriptedChatEngine::new(scripts.into_iter().map(Ok)));
+        Self::start_with_engine_card_and_store(
+            engine,
+            ModelDeploymentCard::with_name_only(MODEL),
+            Some(store),
+        )
+        .await
+    }
+
+    async fn start_with_engine_card_and_store(
+        engine: Arc<ScriptedChatEngine>,
+        card: ModelDeploymentCard,
+        store: Option<Arc<dyn ResponseStore>>,
+    ) -> Self {
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(10))
@@ -91,6 +115,7 @@ impl HarnessService {
             .enable_chat_endpoints(true)
             .enable_cmpl_endpoints(true)
             .enable_responses_endpoints(true)
+            .responses_store(store)
             .build()
             .expect("failed to build harness HTTP service");
 

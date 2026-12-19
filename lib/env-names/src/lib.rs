@@ -328,6 +328,18 @@ pub mod llm {
     /// disabled.
     pub const DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS: &str = "DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS";
 
+    /// Where the frontend keeps Responses API objects for `store` and
+    /// `previous_response_id`. `none` (default) keeps the Responses API
+    /// stateless; `memory` keeps them in the frontend process.
+    pub const DYN_HTTP_RESPONSES_STORE: &str = "DYN_HTTP_RESPONSES_STORE";
+
+    /// Lifetime in seconds of a stored response (default 3600).
+    pub const DYN_HTTP_RESPONSES_STORE_TTL_SECS: &str = "DYN_HTTP_RESPONSES_STORE_TTL_SECS";
+
+    /// Serialized bytes the `memory` response store may hold before it evicts
+    /// the least recently used responses (default 268435456).
+    pub const DYN_HTTP_RESPONSES_STORE_MAX_BYTES: &str = "DYN_HTTP_RESPONSES_STORE_MAX_BYTES";
+
     /// Enable LoRA adapter support (set to "true" to enable)
     pub const DYN_LORA_ENABLED: &str = "DYN_LORA_ENABLED";
 
@@ -1190,6 +1202,9 @@ mod tests {
             llm::DYN_MM_NIXL_PROGRESS_DELAY_US,
             llm::DYN_TOKEN_ECHO_DELAY_MS,
             llm::DYN_HTTP_SSE_KEEP_ALIVE_INTERVAL_MS,
+            llm::DYN_HTTP_RESPONSES_STORE,
+            llm::DYN_HTTP_RESPONSES_STORE_TTL_SECS,
+            llm::DYN_HTTP_RESPONSES_STORE_MAX_BYTES,
             llm::metrics::DYN_METRICS_PREFIX,
             llm::metrics::DYN_METRICS_REQUEST_DURATION,
             llm::metrics::DYN_METRICS_INPUT_SEQUENCE,

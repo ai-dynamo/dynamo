@@ -1,0 +1,438 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Full-HTTP coverage for server-side Responses storage: `store` and
+//! `previous_response_id`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use dynamo_llm::http::service::responses_store::{MemoryResponseStore, ResponseStore};
+use dynamo_protocols::types::{
+    ChatCompletionRequestAssistantMessageContent, ChatCompletionRequestMessage,
+    ChatCompletionRequestToolMessageContent, ChatCompletionRequestUserMessageContent,
+};
+use dynamo_runtime::config::environment_names::llm::DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS;
+use serde_json::{Value, json};
+
+#[allow(dead_code)]
+#[path = "common/http_harness.rs"]
+mod http_harness;
+#[path = "common/ports.rs"]
+mod ports;
+#[allow(dead_code)]
+#[path = "common/scripted_chat_engine.rs"]
+mod scripted_chat_engine;
+
+use http_harness::{HarnessService, MODEL, load_agent_fixture, parse_responses_sse};
+
+const ENV: [(&str, Option<&str>); 1] = [(DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, Some("0"))];
+
+fn memory_store() -> Arc<dyn ResponseStore> {
+    Arc::new(MemoryResponseStore::new(Duration::from_secs(60), 16 * 1024 * 1024).unwrap())
+}
+
+async fn text_scripts(count: usize) -> Vec<scripted_chat_engine::Script> {
+    let mut scripts = Vec::with_capacity(count);
+    for _ in 0..count {
+        scripts.push(load_agent_fixture("text.sse").await.unwrap());
+    }
+    scripts
+}
+
+async fn post(svc: &HarnessService, path: &str, body: &Value) -> reqwest::Response {
+    svc.client
+        .post(format!("{}{path}", svc.base_url))
+        .json(body)
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("POST {path} failed: {error}"))
+}
+
+async fn post_responses(svc: &HarnessService, body: &Value) -> reqwest::Response {
+    post(svc, "/v1/responses", body).await
+}
+
+/// POST a unary request that must succeed and return its response object.
+async fn respond(svc: &HarnessService, body: Value) -> Value {
+    let response = post_responses(svc, &body).await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK, "{body}");
+    response.json().await.unwrap()
+}
+
+fn id_of(response: &Value) -> String {
+    response["id"].as_str().expect("response id").to_string()
+}
+
+fn assistant_text(message: &ChatCompletionRequestMessage) -> &str {
+    match message {
+        ChatCompletionRequestMessage::Assistant(assistant) => match &assistant.content {
+            Some(ChatCompletionRequestAssistantMessageContent::Text(text)) => text,
+            other => panic!("unexpected assistant content: {other:#?}"),
+        },
+        other => panic!("expected an assistant message, got {other:#?}"),
+    }
+}
+
+fn user_text(message: &ChatCompletionRequestMessage) -> &str {
+    match message {
+        ChatCompletionRequestMessage::User(user) => match &user.content {
+            ChatCompletionRequestUserMessageContent::Text(text) => text,
+            other => panic!("unexpected user content: {other:#?}"),
+        },
+        other => panic!("expected a user message, got {other:#?}"),
+    }
+}
+
+fn tool(name: &str) -> Value {
+    json!({
+        "type": "function",
+        "name": name,
+        "description": "test tool",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"]
+        }
+    })
+}
+
+#[tokio::test]
+async fn without_storage_the_api_stays_stateless() {
+    temp_env::async_with_vars(ENV, async {
+        let svc = HarnessService::start(text_scripts(1).await).await;
+        let first = respond(
+            &svc,
+            json!({"model": MODEL, "input": "ping", "store": true}),
+        )
+        .await;
+        assert_eq!(first["store"], false, "nothing was stored: {first}");
+
+        let continued = post_responses(
+            &svc,
+            &json!({"model": MODEL, "input": "again", "previous_response_id": id_of(&first)}),
+        )
+        .await;
+        assert_eq!(continued.status(), reqwest::StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(svc.engine.remaining_scripts().await, 0);
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stored_responses_continue_across_turns() {
+    temp_env::async_with_vars(ENV, async {
+        let svc = HarnessService::start_with_store(text_scripts(3).await, memory_store()).await;
+
+        // A response is stored unless the request says otherwise.
+        let first = respond(&svc, json!({"model": MODEL, "input": "ping"})).await;
+        assert_eq!(first["store"], true, "{first}");
+        assert_eq!(first["previous_response_id"], Value::Null);
+
+        let second = respond(
+            &svc,
+            json!({"model": MODEL, "input": "again", "previous_response_id": id_of(&first)}),
+        )
+        .await;
+        assert_eq!(second["store"], true);
+        assert_eq!(second["previous_response_id"], first["id"]);
+        assert_ne!(second["id"], first["id"]);
+
+        // `store: false` still continues the conversation; it only keeps the
+        // new response out of the store.
+        let third = respond(
+            &svc,
+            json!({
+                "model": MODEL,
+                "input": [{"role": "user", "content": "third"}],
+                "store": false,
+                "previous_response_id": id_of(&second),
+            }),
+        )
+        .await;
+        assert_eq!(third["store"], false);
+
+        let requests = svc.engine.take_requests().await;
+        assert_eq!(requests.len(), 3);
+        let turns: Vec<Vec<&str>> = requests
+            .iter()
+            .map(|request| {
+                request
+                    .inner
+                    .messages
+                    .iter()
+                    .map(|message| match message {
+                        ChatCompletionRequestMessage::User(_) => user_text(message),
+                        _ => assistant_text(message),
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(turns[0], ["ping"]);
+        assert_eq!(turns[1], ["ping", "Pong.", "again"]);
+        assert_eq!(turns[2], ["ping", "Pong.", "again", "Pong.", "third"]);
+
+        // Neither the unstored response nor an unknown id can be continued.
+        for previous in [id_of(&third), "resp_unknown".to_string()] {
+            let missing = post_responses(
+                &svc,
+                &json!({"model": MODEL, "input": "x", "previous_response_id": previous}),
+            )
+            .await;
+            assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+            let error: Value = missing.json().await.unwrap();
+            assert!(
+                error["message"].as_str().unwrap().contains(&previous),
+                "{error}"
+            );
+        }
+        assert_eq!(svc.engine.remaining_scripts().await, 0);
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_conversation_forks_from_any_stored_response() {
+    temp_env::async_with_vars(ENV, async {
+        let svc = HarnessService::start_with_store(text_scripts(3).await, memory_store()).await;
+        let first = respond(&svc, json!({"model": MODEL, "input": "ping"})).await;
+        for branch in ["left", "right"] {
+            respond(
+                &svc,
+                json!({"model": MODEL, "input": branch, "previous_response_id": id_of(&first)}),
+            )
+            .await;
+        }
+
+        let requests = svc.engine.take_requests().await;
+        assert_eq!(requests.len(), 3);
+        for (request, branch) in requests[1..].iter().zip(["left", "right"]) {
+            let messages = &request.inner.messages;
+            assert_eq!(messages.len(), 3, "{messages:#?}");
+            assert_eq!(user_text(&messages[0]), "ping");
+            assert_eq!(assistant_text(&messages[1]), "Pong.");
+            assert_eq!(user_text(&messages[2]), branch);
+        }
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_streamed_response_is_stored_before_its_terminal_event() {
+    temp_env::async_with_vars(ENV, async {
+        let svc = HarnessService::start_with_store(text_scripts(2).await, memory_store()).await;
+
+        let response = post_responses(
+            &svc,
+            &json!({"model": MODEL, "input": "ping", "stream": true}),
+        )
+        .await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let events = parse_responses_sse(&response.text().await.unwrap())
+            .await
+            .unwrap();
+        let created = events
+            .iter()
+            .find(|event| event.event == "response.created")
+            .expect("response.created");
+        let completed = events
+            .iter()
+            .find(|event| event.event == "response.completed")
+            .expect("response.completed");
+        assert_eq!(completed.data["response"]["store"], true);
+        // The id is fixed when the stream opens, so the first event names the
+        // response the last one stores.
+        assert_eq!(
+            created.data["response"]["id"],
+            completed.data["response"]["id"]
+        );
+
+        let second = respond(
+            &svc,
+            json!({
+                "model": MODEL,
+                "input": "again",
+                "previous_response_id": completed.data["response"]["id"],
+            }),
+        )
+        .await;
+        assert_eq!(
+            second["previous_response_id"],
+            completed.data["response"]["id"]
+        );
+
+        let requests = svc.engine.take_requests().await;
+        assert_eq!(requests.len(), 2);
+        let messages = &requests[1].inner.messages;
+        assert_eq!(messages.len(), 3, "{messages:#?}");
+        assert_eq!(user_text(&messages[0]), "ping");
+        assert_eq!(assistant_text(&messages[1]), "Pong.");
+        assert_eq!(user_text(&messages[2]), "again");
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tool_calls_and_their_results_continue_across_turns() {
+    temp_env::async_with_vars(ENV, async {
+        let svc = HarnessService::start_with_store(
+            [
+                load_agent_fixture("fragmented-tool.sse").await.unwrap(),
+                load_agent_fixture("text.sse").await.unwrap(),
+            ],
+            memory_store(),
+        )
+        .await;
+
+        let first = respond(
+            &svc,
+            json!({
+                "model": MODEL,
+                "input": "List /tmp",
+                "max_output_tokens": 128,
+                "tools": [tool("list_directory")],
+            }),
+        )
+        .await;
+        let call_id = first["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .expect("first response did not contain a function call")["call_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // The client sends only the tool result. The user turn and the call
+        // come from the stored response. Tools are not inherited.
+        let second = respond(
+            &svc,
+            json!({
+                "model": MODEL,
+                "previous_response_id": id_of(&first),
+                "tools": [tool("list_directory")],
+                "input": [{
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": "[\"a.txt\"]",
+                }],
+            }),
+        )
+        .await;
+        assert_eq!(second["output"][0]["content"][0]["text"], "Pong.");
+
+        let requests = svc.engine.take_requests().await;
+        assert_eq!(requests.len(), 2);
+        match &requests[1].inner.messages[..] {
+            [
+                ChatCompletionRequestMessage::User(_),
+                ChatCompletionRequestMessage::Assistant(assistant),
+                ChatCompletionRequestMessage::Tool(tool_result),
+            ] => {
+                assert_eq!(user_text(&requests[1].inner.messages[0]), "List /tmp");
+                assert!(assistant.content.is_none());
+                let calls = assistant.tool_calls.as_deref().expect("tool calls missing");
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].id, "call_list_directory");
+                assert_eq!(calls[0].function.name, "list_directory");
+                assert_eq!(calls[0].function.arguments, r#"{"path":"/tmp"}"#);
+                assert_eq!(tool_result.tool_call_id, "call_list_directory");
+                assert!(matches!(
+                    &tool_result.content,
+                    ChatCompletionRequestToolMessageContent::Text(text) if text == r#"["a.txt"]"#
+                ));
+            }
+            other => panic!("unexpected continued messages: {other:#?}"),
+        }
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn input_tokens_counts_the_stored_conversation() {
+    temp_env::async_with_vars(ENV, async {
+        let svc = HarnessService::start_with_store(text_scripts(1).await, memory_store()).await;
+        let first = respond(
+            &svc,
+            json!({"model": MODEL, "input": "a first turn with enough text to be counted"}),
+        )
+        .await;
+
+        let count = |body: Value| {
+            let svc = &svc;
+            async move {
+                let response = post(svc, "/v1/responses/input_tokens", &body).await;
+                assert_eq!(response.status(), reqwest::StatusCode::OK, "{body}");
+                let counted: Value = response.json().await.unwrap();
+                counted["input_tokens"].as_u64().unwrap()
+            }
+        };
+        let alone = count(json!({"model": MODEL, "input": "again"})).await;
+        let continued = count(json!({
+            "model": MODEL,
+            "input": "again",
+            "previous_response_id": id_of(&first),
+        }))
+        .await;
+        assert!(
+            continued > alone,
+            "a continuation counts its history: {continued} vs {alone}"
+        );
+
+        let missing = post(
+            &svc,
+            "/v1/responses/input_tokens",
+            &json!({"model": MODEL, "input": "again", "previous_response_id": "resp_unknown"}),
+        )
+        .await;
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+        // Counting never reaches a backend.
+        assert_eq!(svc.engine.take_requests().await.len(), 1);
+        svc.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_response_the_store_refuses_is_returned_with_store_false() {
+    temp_env::async_with_vars(ENV, async {
+        // Too small for any response.
+        let store: Arc<dyn ResponseStore> =
+            Arc::new(MemoryResponseStore::new(Duration::from_secs(60), 16).unwrap());
+        let svc = HarnessService::start_with_store(text_scripts(2).await, store).await;
+
+        let unary = respond(&svc, json!({"model": MODEL, "input": "ping"})).await;
+        assert_eq!(unary["store"], false, "{unary}");
+        assert_eq!(unary["output"][0]["content"][0]["text"], "Pong.");
+
+        let response = post_responses(
+            &svc,
+            &json!({"model": MODEL, "input": "ping", "stream": true}),
+        )
+        .await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let events = parse_responses_sse(&response.text().await.unwrap())
+            .await
+            .unwrap();
+        let completed = events
+            .iter()
+            .find(|event| event.event == "response.completed")
+            .expect("response.completed");
+        assert_eq!(completed.data["response"]["store"], false);
+
+        let continued = post_responses(
+            &svc,
+            &json!({"model": MODEL, "input": "again", "previous_response_id": id_of(&unary)}),
+        )
+        .await;
+        assert_eq!(continued.status(), reqwest::StatusCode::NOT_FOUND);
+        svc.shutdown().await;
+    })
+    .await;
+}

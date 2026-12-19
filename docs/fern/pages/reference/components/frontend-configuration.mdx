@@ -139,6 +139,37 @@ The Rust HTTP server also reads these environment variables, which are not expos
   Unset, `0`, invalid, or unrepresentable values disable keep-alive comments.
 </ParamField>
 
+<ParamField path="DYN_HTTP_RESPONSES_STORE" type="string" default="none">
+  Where the frontend keeps `/v1/responses` objects. With `none`, the Responses API is stateless: a
+  response reports `store: false` whatever the request asked for, and `previous_response_id`
+  returns 501. With `memory`, the frontend process keeps each response unless the request sets
+  `store: false`, and a request can continue one by naming it in `previous_response_id`. The
+  frontend then replays the stored conversation ahead of the request's own input and serves it as
+  it serves any other request, on every engine. `instructions` and `tools` are not carried over;
+  send them with each request. A response that is unknown, expired, or evicted returns 404.
+
+  A continuation carries the id of its conversation's first response as its session id, unless the
+  request names a session itself. This changes routing only when
+  `--router-session-affinity-ttl-secs` turns session affinity on; each continued conversation then
+  counts as one session against `--router-session-affinity-max-entries`.
+
+  Stored responses live in one frontend process. They are lost on restart, and with several
+  frontend replicas a continuation has to reach the replica that stored the response it continues.
+  Any other value fails frontend startup.
+</ParamField>
+
+<ParamField path="DYN_HTTP_RESPONSES_STORE_TTL_SECS" type="integer" default="3600">
+  Lifetime of a stored response in seconds, from 1 to 31536000. A value outside that range fails
+  frontend startup.
+</ParamField>
+
+<ParamField path="DYN_HTTP_RESPONSES_STORE_MAX_BYTES" type="integer" default="268435456">
+  Serialized bytes the `memory` store may hold. Past this limit it evicts the least recently used
+  responses. A single response larger than the limit is returned with `store: false`. Each stored
+  response holds its whole conversation, so that later responses stay usable when earlier ones are
+  evicted; a long conversation therefore takes more room with every turn.
+</ParamField>
+
 <ParamField path="DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS" type="integer" default="0">
   Maximum pre-commit wait in milliseconds for streaming chat completions, completions, Responses,
   and Anthropic messages. Unset or `0` disables the wait; an invalid value also disables it and logs

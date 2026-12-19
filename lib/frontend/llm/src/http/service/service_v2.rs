@@ -18,6 +18,7 @@ use super::RouteDoc;
 use super::frontend_extension::{
     FrontendExtensionContext, FrontendRouteExtension, FrontendRouteSet,
 };
+use super::responses_store::ResponseStore;
 use crate::frontend_input::{
     FrontendCore, FrontendCoreConfig, FrontendHandle, SystemRoutes, admin_api_enabled_from_env,
     default_admin_host, default_admin_port, default_rl_port, log_http_response, rl_routes,
@@ -365,6 +366,8 @@ pub struct State {
     sse_keep_alive: Option<Duration>,
     streaming_backend_error_check: BackendErrorCheck,
     pub(super) migration_limit: u32,
+    /// Server-side Responses storage. `None` keeps the Responses API stateless.
+    responses_store: Option<Arc<dyn ResponseStore>>,
     systemone_admission: Arc<Semaphore>,
     systemone_preflight_admission: Arc<Semaphore>,
     systemone_max_inflight_branches: usize,
@@ -429,6 +432,57 @@ struct StateConfig {
     sse_keep_alive: Option<Duration>,
     streaming_backend_error_check: BackendErrorCheck,
     migration_limit: u32,
+    responses_store: Option<Arc<dyn ResponseStore>>,
+}
+
+fn responses_store_limit(name: &'static str, default: u64) -> anyhow::Result<u64> {
+    match std::env::var(name) {
+        Ok(value) => value
+            .trim()
+            .parse()
+            .map_err(|error| anyhow::anyhow!("{name}={value:?} is not a whole number: {error}")),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(error) => Err(anyhow::anyhow!("{name} is not valid unicode: {error}")),
+    }
+}
+
+/// Build the response store that `DYN_HTTP_RESPONSES_STORE` selects, or `None`
+/// when storage is off. An unknown backend or an invalid limit is an error: a
+/// frontend that was asked to store responses must not start without storage.
+fn responses_store_from_env() -> anyhow::Result<Option<Arc<dyn ResponseStore>>> {
+    use super::responses_store::{DEFAULT_MAX_BYTES, DEFAULT_TTL, MemoryResponseStore};
+
+    let backend = match std::env::var(env_llm::DYN_HTTP_RESPONSES_STORE) {
+        Ok(value) => value.trim().to_ascii_lowercase(),
+        Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(error) => anyhow::bail!(
+            "{} is not valid unicode: {error}",
+            env_llm::DYN_HTTP_RESPONSES_STORE
+        ),
+    };
+    match backend.as_str() {
+        "" | "none" => Ok(None),
+        "memory" => {
+            let ttl = Duration::from_secs(responses_store_limit(
+                env_llm::DYN_HTTP_RESPONSES_STORE_TTL_SECS,
+                DEFAULT_TTL.as_secs(),
+            )?);
+            let max_bytes = responses_store_limit(
+                env_llm::DYN_HTTP_RESPONSES_STORE_MAX_BYTES,
+                DEFAULT_MAX_BYTES,
+            )?;
+            tracing::info!(
+                ttl_secs = ttl.as_secs(),
+                max_bytes,
+                "Responses API server-side storage: memory"
+            );
+            Ok(Some(Arc::new(MemoryResponseStore::new(ttl, max_bytes)?)))
+        }
+        other => anyhow::bail!(
+            "{}={other:?} is not supported; expected `none` or `memory`",
+            env_llm::DYN_HTTP_RESPONSES_STORE
+        ),
+    }
 }
 
 fn parse_sse_keep_alive(value: Result<String, std::env::VarError>) -> Option<Duration> {
@@ -703,6 +757,7 @@ impl State {
             sse_keep_alive: config.sse_keep_alive,
             streaming_backend_error_check: config.streaming_backend_error_check,
             migration_limit: config.migration_limit,
+            responses_store: config.responses_store,
             systemone_admission: Arc::new(Semaphore::new(systemone_max_inflight_branches)),
             systemone_preflight_admission: Arc::new(Semaphore::new(
                 SYSTEMONE_MAX_CONCURRENT_PREFLIGHT,
@@ -724,6 +779,11 @@ impl State {
     /// Get the Prometheus [`Metrics`] object which tracks request counts and inflight requests
     pub fn metrics_clone(&self) -> Arc<Metrics> {
         self.metrics.clone()
+    }
+
+    /// Server-side Responses storage, when one is configured.
+    pub fn responses_store(&self) -> Option<&Arc<dyn ResponseStore>> {
+        self.responses_store.as_ref()
     }
 
     pub fn manager(&self) -> &ModelManager {
@@ -1051,6 +1111,11 @@ pub struct HttpServiceConfig {
 
     #[builder(default = "true")]
     enable_responses_endpoints: bool,
+
+    /// Server-side Responses storage. When unset, `DYN_HTTP_RESPONSES_STORE`
+    /// selects it, and its default keeps the Responses API stateless.
+    #[builder(default = "None")]
+    responses_store: Option<Arc<dyn ResponseStore>>,
 
     #[builder(default = "true")]
     enable_anthropic_endpoints: bool,
@@ -1621,6 +1686,10 @@ impl HttpServiceConfigBuilder {
         // builder flag can also force it off (e.g. tests), and wins.
         let nvext_enabled =
             config.enable_nvext && !env_is_truthy(env_llm::DYN_DISABLE_FRONTEND_NVEXT);
+        let responses_store = match config.responses_store.clone() {
+            Some(store) => Some(store),
+            None => responses_store_from_env()?,
+        };
         let state = Arc::new(State::from_frontend(
             frontend,
             StateConfig {
@@ -1633,6 +1702,7 @@ impl HttpServiceConfigBuilder {
                 sse_keep_alive: config.sse_keep_alive,
                 streaming_backend_error_check: config.streaming_backend_error_check,
                 migration_limit: config.migration_limit,
+                responses_store,
             },
         ));
         state
@@ -1974,6 +2044,49 @@ mod tests {
     use std::sync::Arc;
     use tempfile::NamedTempFile;
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn the_environment_selects_the_responses_store() {
+        let all = [
+            env_llm::DYN_HTTP_RESPONSES_STORE,
+            env_llm::DYN_HTTP_RESPONSES_STORE_TTL_SECS,
+            env_llm::DYN_HTTP_RESPONSES_STORE_MAX_BYTES,
+        ];
+        // Every case states all three variables, so the ambient environment
+        // cannot change the outcome.
+        let with = |set: &[(&'static str, &'static str)]| {
+            let vars: Vec<(&str, Option<&str>)> = all
+                .iter()
+                .map(|name| {
+                    let value = set.iter().find(|(key, _)| key == name).map(|(_, v)| *v);
+                    (*name, value)
+                })
+                .collect();
+            temp_env::with_vars(vars, responses_store_from_env)
+        };
+
+        assert!(with(&[]).unwrap().is_none());
+        assert!(with(&[(all[0], "none")]).unwrap().is_none());
+        assert!(with(&[(all[0], " Memory ")]).unwrap().is_some());
+        assert!(
+            with(&[(all[0], "memory"), (all[1], "30"), (all[2], "4096")])
+                .unwrap()
+                .is_some()
+        );
+        // Limits are read only for a backend that uses them.
+        assert!(with(&[(all[1], "soon")]).unwrap().is_none());
+
+        for refused in [
+            &[(all[0], "redis")][..],
+            &[(all[0], "memory"), (all[1], "0")],
+            &[(all[0], "memory"), (all[1], "soon")],
+            &[(all[0], "memory"), (all[1], "31536001")],
+            &[(all[0], "memory"), (all[2], "0")],
+            &[(all[0], "memory"), (all[2], "-1")],
+        ] {
+            assert!(with(refused).is_err(), "{refused:?} must be refused");
+        }
+    }
 
     #[test]
     fn bounded_systemone_limit_accepts_operator_increases_and_warns_when_clamped() {
@@ -2479,6 +2592,7 @@ mod tests {
                         sse_keep_alive: None,
                         streaming_backend_error_check: check,
                         migration_limit: 0,
+                        responses_store: None,
                     },
                 ));
                 state.flags.set(&EndpointType::Chat, true);

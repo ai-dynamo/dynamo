@@ -1463,6 +1463,9 @@ pub struct ResponseParams {
     pub prompt_cache_key: Option<String>,
     pub prompt_cache_retention: Option<PromptCacheRetention>,
     pub safety_identifier: Option<String>,
+    /// Id the response carries, when the caller has to know it before
+    /// generation finishes (a stored response is keyed by it). `None` mints one.
+    pub response_id: Option<String>,
 }
 
 /// Map a terminal Chat Completions reason that makes a Responses result non-success-like.
@@ -1623,7 +1626,10 @@ pub fn chat_completion_to_response(
     let response_events = nv_resp.response_events;
     let chat_resp = nv_resp.inner;
     let message_id = format!("msg_{}", Uuid::new_v4().simple());
-    let response_id = format!("resp_{}", Uuid::new_v4().simple());
+    let response_id = params
+        .response_id
+        .clone()
+        .unwrap_or_else(|| format!("resp_{}", Uuid::new_v4().simple()));
 
     let choice = chat_resp.choices.into_iter().next();
     let mut output = Vec::new();
