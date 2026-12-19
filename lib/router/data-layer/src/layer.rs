@@ -493,14 +493,14 @@ impl DataLayerWriter {
     /// Materialize dirty columns into a fresh `Arc<PoolSnapshot>` and publish to both `ArcSwap` and `watch`.
     /// Returns `true` if a new snapshot was published.
     pub fn flush(&self) -> bool {
-        let snapshot = {
-            let registry = self.core.registry.read();
-            let mut st = self.core.state.lock();
-            st.build_snapshot(&registry)
-        };
-        let Some(snapshot) = snapshot else {
+        let registry = self.core.registry.read();
+        let mut st = self.core.state.lock();
+        let Some(snapshot) = st.build_snapshot(&registry) else {
             return false;
         };
+        // Publish before releasing the state lock: a concurrent flush builds the next sequence
+        // only after this one is stored, so `latest` and `changed` never go backwards. Neither
+        // call blocks.
         self.core.latest.store(Arc::clone(&snapshot));
         let _ = self.watch_tx.send(snapshot);
         true

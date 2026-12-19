@@ -87,6 +87,48 @@ fn urgent_custom_metric_swaps_immediately() {
     assert_eq!(handle.latest().metric_value(w0, id).unwrap().value, 500.0);
 }
 
+/// Each writer owns one rank. Once its urgent write returns, `latest` holds that value: a
+/// flush that lost the race to publish must not put an older snapshot back.
+#[test]
+fn concurrent_urgent_writers_never_publish_an_older_snapshot() {
+    const WRITERS: u64 = 16;
+    const WRITES: u64 = 4_000;
+
+    let (writer, handle) = DataLayer::channel();
+    writer.set_workers(
+        (0..WRITERS)
+            .map(|id| (WorkerWithDpRank::new(id, 0), cap(8, 256)))
+            .collect(),
+    );
+    writer.flush();
+    let id = writer.register_metric("est_wait_ms");
+
+    std::thread::scope(|scope| {
+        for worker_id in 0..WRITERS {
+            let writer = writer.clone();
+            let handle = handle.clone();
+            scope.spawn(move || {
+                let worker = WorkerWithDpRank::new(worker_id, 0);
+                let mut last_sequence = 0;
+                for step in 1..=WRITES {
+                    writer.set_custom_metric(worker, id, step as f64, step, true);
+                    let snapshot = handle.latest();
+                    assert_eq!(
+                        snapshot.metric_value(worker, id).map(|sample| sample.value),
+                        Some(step as f64),
+                        "latest lost this writer's urgent sample"
+                    );
+                    assert!(
+                        snapshot.sequence >= last_sequence,
+                        "snapshot sequence went backwards"
+                    );
+                    last_sequence = snapshot.sequence;
+                }
+            });
+        }
+    });
+}
+
 #[tokio::test]
 async fn watch_stream_notifies_and_closes_cleanly_on_writer_drop() {
     let (writer, mut handle) = DataLayer::channel();
