@@ -54,6 +54,11 @@ pub fn engine_factory(parameters: Parameters) -> EngineFactory {
                     "the generic OpenEngine sidecar serves aggregated token models only",
                 ));
             }
+            if target.worker.structural_tag.is_some() {
+                return Err(invalid_argument(
+                    "--dyn-structural-tag is not supported by the generic OpenEngine sidecar",
+                ));
+            }
             let endpoint = GrpcEndpoint::parse(&target.url, "--grpc-endpoint")?;
             target.worker.model_name = parameters.model_path;
             let engine = OpenEngine::new(endpoint, parameters.transport);
@@ -81,6 +86,30 @@ pub fn engine_factory(parameters: Parameters) -> EngineFactory {
 mod tests {
     use super::*;
     use dynamo_backend_common::plugins::host::EnginePluginRegistryHostExt;
+
+    #[tokio::test]
+    async fn rejects_structural_tags_before_discovery() {
+        use dynamo_backend_common::{WorkerConfig, structural_tag::parse_structural_tag};
+
+        let factory = engine_factory(Parameters {
+            model_path: "org/model".into(),
+            transport: GrpcTransportConfig::default(),
+        });
+        let worker = WorkerConfig {
+            structural_tag: parse_structural_tag("true").unwrap().0,
+            ..Default::default()
+        };
+        let result = factory(EngineTarget::new(
+            "invalid endpoint",
+            EngineHost::Sidecar,
+            worker,
+        ))
+        .await;
+        let Err(error) = result else {
+            panic!("structural tags were accepted");
+        };
+        assert!(error.to_string().contains("--dyn-structural-tag"));
+    }
 
     #[test]
     fn registers_only_sidecar_and_validates_parameters() {
