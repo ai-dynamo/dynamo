@@ -52,12 +52,15 @@ python3 summarize_scores_dynamo.py
 ### LMCache Launcher Settings
 `deploy-lmcache_enabled-dynamo.sh` follows
 [`examples/backends/vllm/launch/agg_lmcache_mp.sh`](../../examples/backends/vllm/launch/agg_lmcache_mp.sh)
-for the server and connector settings, but keeps the same engine flags as
-`deploy-baseline-dynamo.sh` so the comparison isolates LMCache.
+for the server and connector settings. It does not add the example's
+`--enforce-eager`, `--max-model-len`, or `--max-num-seqs`, so the model runs as in
+`deploy-baseline-dynamo.sh`. It adds only the memory cap and
+`--disable-hybrid-kv-cache-manager`, which the connector needs.
 
-The launcher starts `lmcache server` in the background and polls
+The launcher refuses to start if a server already answers the health check on
+`LMCACHE_HTTP_PORT`. It starts `lmcache server` in the background and polls
 `http://localhost:$LMCACHE_HTTP_PORT/healthcheck` for up to 60 seconds. If the
-server does not become healthy, the launcher exits before starting the worker.
+server exits or does not become healthy, the launcher exits before starting the worker.
 Ctrl+C, or any exit of the launcher, stops the server, frontend, and worker together.
 
 | Variable | Default | Purpose |
@@ -68,7 +71,9 @@ Ctrl+C, or any exit of the launcher, stops the server, frontend, and worker toge
 | `LMCACHE_L1_SIZE_GB` | `16` | lmcache server L1 (CPU memory) cache size in GB |
 
 Memory is capped with `GPU_MEMORY_UTILIZATION`. `LMCacheMPConnector` on vLLM 0.35
-and later does not support `--kv-cache-memory-bytes`.
+and later does not support `--kv-cache-memory-bytes`, so this launcher ignores
+`_PROFILE_OVERRIDE_VLLM_KV_CACHE_BYTES`. It is a manual launcher; no pytest test
+or profiler run starts it.
 
 ## File Description
 

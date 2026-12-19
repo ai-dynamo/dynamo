@@ -33,19 +33,31 @@ echo "   Port: 8000"
 echo "   LMCache server port: $LMCACHE_PORT (health on $LMCACHE_HTTP_PORT)"
 echo "   !! Remember to kill the old dynamo processes otherwise the ports will be busy !! "
 
+# A server left from an earlier run would pass the health check below.
+if curl -sf --max-time 2 "http://localhost:$LMCACHE_HTTP_PORT/healthcheck" >/dev/null 2>&1; then
+    echo "An lmcache server already answers on :$LMCACHE_HTTP_PORT; stop it first" >&2
+    exit 1
+fi
+
 echo "🔧 Starting lmcache server..."
 lmcache server \
     --l1-size-gb "$LMCACHE_L1_SIZE_GB" --eviction-policy LRU \
     --port "$LMCACHE_PORT" --http-port "$LMCACHE_HTTP_PORT" &
+LMCACHE_PID=$!
 
-for _ in $(seq 1 60); do
-    curl -sf "http://localhost:$LMCACHE_HTTP_PORT/healthcheck" >/dev/null 2>&1 && break
+# Wait up to 60 s for the health check; stop early if the server exits.
+deadline=$((SECONDS + 60))
+until curl -sf --max-time 2 "http://localhost:$LMCACHE_HTTP_PORT/healthcheck" >/dev/null 2>&1; do
+    if ! kill -0 "$LMCACHE_PID" 2>/dev/null; then
+        echo "lmcache server exited before becoming healthy" >&2
+        exit 1
+    fi
+    if (( SECONDS >= deadline )); then
+        echo "lmcache server failed to become healthy on :$LMCACHE_HTTP_PORT" >&2
+        exit 1
+    fi
     sleep 1
 done
-curl -sf "http://localhost:$LMCACHE_HTTP_PORT/healthcheck" >/dev/null 2>&1 || {
-    echo "lmcache server failed to become healthy on :$LMCACHE_HTTP_PORT" >&2
-    exit 1
-}
 
 echo "🔧 Starting dynamo worker with LMCache enabled..."
 
