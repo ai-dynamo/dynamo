@@ -18,6 +18,9 @@ default = []
 testing = ["dynamo-router-protocol/testing"]
 # Judges fullness with the Rattle slot limits (lib/router/rattle).
 rattle = ["dep:dynamo-rattle-sys"]
+# Holds prompt membership in the Rattle KV tree instead of the Rust trie. Its matches are about
+# 2x slower than the trie's (lib/router/rattle/README.md), so `rattle` leaves it off.
+rattle-membership = ["rattle"]
 
 [dependencies]
 dynamo-rattle-sys = { workspace = true, optional = true }

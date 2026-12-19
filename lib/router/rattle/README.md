@@ -42,6 +42,12 @@ With the feature, block hashing, cache-hit estimates, the slot limits, prefill d
 The indexer runs in Rattle when `DYN_ROUTER_KV_INDEXER_BACKEND=rattle` is set; without the
 feature that setting logs a warning and keeps the default indexer.
 
+`dynamo-slot-tracker`'s `rattle-membership` feature also holds active prompts in a Rattle
+`kv_indexer` tree instead of the Rust prompt trie. `rattle` leaves it off because it is slower:
+on `active_sequences_bench` (Mooncake, 128 ranks, jemalloc, one backend lane), project and add
+p50 are both 2.6 µs against 1.3 µs, and with seven lanes its single lock raises project p99
+from about 6 µs to 19–54 µs.
+
 ```bash
 cd lib/bindings/python
 maturin develop --uv --features kv-indexer,slot-tracker,select-service,mm-routing,ais-forward-pass,request-trace-s3,rattle

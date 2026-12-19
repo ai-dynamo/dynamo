@@ -24,8 +24,11 @@ mod decode_progress;
 pub mod host;
 mod multi_worker;
 mod prefill_tracker;
+#[cfg_attr(feature = "rattle-membership", allow(dead_code))]
 mod prompt_membership_trie;
 mod prompt_registry;
+#[cfg(feature = "rattle-membership")]
+mod rattle_membership;
 mod replica_sync;
 mod request_maps;
 mod sharded_lock;

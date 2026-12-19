@@ -15,7 +15,10 @@ use tokio::time::Instant;
 
 use super::PrefillTokenDeltas;
 use super::prefill_tracker::PrefillLoadSnapshot;
-use super::prompt_membership_trie::PromptMembershipTrie;
+#[cfg(not(feature = "rattle-membership"))]
+use super::prompt_membership_trie::PromptMembershipTrie as Membership;
+#[cfg(feature = "rattle-membership")]
+use super::rattle_membership::RattleMembership as Membership;
 use super::sharded_lock::ShardedRwLock;
 use super::single::PromptMembershipDelta;
 use super::topology::WorkerTopologyChange;
@@ -253,7 +256,7 @@ pub(super) struct PromptRegistry {
     // publish them separately here. The trie and load map converge to the correct final state
     // after the write finishes, but reads can still observe a mixed membership/load state that
     // never existed atomically and make a suboptimal routing choice.
-    membership: PromptMembershipTrie,
+    membership: Membership,
     loads: ShardedRwLock<WorkerLoadTable>,
     #[cfg(test)]
     cleanup_attempts: AtomicUsize,
