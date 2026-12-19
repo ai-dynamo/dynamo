@@ -66,9 +66,13 @@ model support.
 
 Use a live capture with `assess` only if it includes both required POST request schemas:
 `/v1/chat/completions` and `/v1/completions`. Composition fills schema definitions, not missing
-routes. If either operation is absent, use the offline export. Record the scope of any live
-capture; endpoint visibility does not establish model readiness or request compatibility.
-Capturing a schema does not test inference.
+routes. If either operation is absent, use the offline exporter with the default route paths.
+Before running `generate-frontend-openapi` for `assess`, unset `DYN_HTTP_SVC_CHAT_PATH` and
+`DYN_HTTP_SVC_CMP_PATH`. The exporter inherits these overrides, so leaving them set can
+omit the default paths from the export too.
+
+Record the scope of any live capture. Endpoint visibility does not establish model readiness
+or request compatibility, and capturing a schema does not test inference.
 
 Dynamo's pinned `async-openai` 0.42.1 dependency lacks the annotations needed to generate
 complete schemas. The tool fills missing definitions from a checksum-pinned OpenAI
