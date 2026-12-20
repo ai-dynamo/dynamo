@@ -65,3 +65,7 @@ All participants must follow the
 [Code of Conduct](https://github.com/ai-dynamo/dynamo/blob/v1.8.0/CODE_OF_CONDUCT.md). By contributing,
 you agree that your contribution is licensed under the
 [Apache 2.0 License](https://github.com/ai-dynamo/dynamo/blob/v1.8.0/LICENSE).
+
+## Acknowledgements
+
+Dynamo is informed by prior open-source work from vLLM, SGLang, DistServe, Mooncake, AIBrix, and BentoML.

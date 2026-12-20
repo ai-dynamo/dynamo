@@ -136,7 +136,7 @@ they appear as separate NVTX rows. To capture only one set, pass `--nvtx-domain-
 (Python ranges) or `--nvtx-domain-include=default` (Rust ranges) to `nsys profile`. These options
 filter events during collection, so `nsys stats` cannot apply them to an existing report.
 
-For the SGLang worker ranges, see [SGLang Multimodal](../../developer-guide/knowledge-base/modular-components/backends/sglang/multimodal.md#profiling).
+For the SGLang worker ranges, see [SGLang Multimodal](../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx#profiling).
 The vLLM ranges are not listed yet. They include `mm_frontend:*` in the frontend's vLLM processor
 (for example `mm_frontend:preprocess_chat`, `mm_frontend:process_inputs`, and
 `mm_frontend:routed_engine_generate`), `mm_backend:build_prompt` in the vLLM worker, and the shared

@@ -217,3 +217,4 @@ Kubernetes uses health endpoints to determine pod readiness:
 - [Request Migration Architecture](request-migration-architecture.md) - How requests migrate during shutdown
 - [Request Cancellation Architecture](request-cancellation-architecture.md) - Canceling in-flight requests
 - [Health Check Reference](../../../../reference/observability/health-checks.mdx) - Liveness and readiness endpoints
+- [Test Fault Handling](test-fault-handling.mdx#stop-a-worker-gracefully) - Stop a worker with SIGTERM and confirm it drains
