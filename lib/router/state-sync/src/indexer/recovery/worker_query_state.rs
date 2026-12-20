@@ -101,6 +101,18 @@ impl RankState {
                     end_event_id: None,
                 }
             }
+            CursorObservation::Contiguous { got }
+                if recoverable && !self.pending_live_events.is_empty() =>
+            {
+                // A late event closed the gap that a failed query or snapshot left buffered.
+                // Ask again from it so the buffered suffix is admitted in order.
+                self.observe_and_buffer(event);
+                self.recovery_inflight = true;
+                LiveEventAction::Recover {
+                    start_event_id: Some(got),
+                    end_event_id: None,
+                }
+            }
             CursorObservation::Gap { expected, .. } if recoverable => {
                 // NOTE: KV RECOVERY CONTRACT: Ordinary gaps request the next expected ID
                 // and preserve the existing index/cursor. Only the server can decide whether

@@ -716,6 +716,10 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
                     // supersede this rank's gap recovery, but it has no causal cutoff for sibling
                     // ranks and must never scan, lock, cancel, or mutate their slots.
                     self.cancel_recovery(key).await;
+                    // A clear that sets the first cursor ends an initial recovery it cancelled or
+                    // that deferred on a gap; no later recovery would report it complete.
+                    let ends_initial_recovery =
+                        recoverable && slot.rank.last_admitted_id().is_none();
                     slot.rank.discard_recovery_before_clear();
                     if let Err(error) = self
                         .target
@@ -727,6 +731,9 @@ impl<T: RecoveryTarget> WorkerQueryClient<T> {
                         return;
                     }
                     slot.rank.commit_live_admission(event_id);
+                    if ends_initial_recovery {
+                        self.target.complete_initial_recovery(key.0, key.1).await;
+                    }
                 }
                 LiveEventAction::Recover {
                     start_event_id,
@@ -3306,6 +3313,67 @@ mod tests {
         for block in 1..=5 {
             assert!(contains_block(&events, block), "missing block {block}");
         }
+        assert_eq!(slot.lock().await.rank.last_admitted_id(), Some(5));
+        assert_eq!(target.initial_completions.load(Ordering::SeqCst), 1);
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn late_event_closing_a_deferred_gap_admits_the_buffered_suffix() {
+        let (client, transport, kv_indexer, target) = start_local_recovery(16, None).await;
+        // Event 3 removes block 2 and arrives late: after 4, and after the query for 3 failed.
+        let mut remove = store(3);
+        remove.event.data = KvCacheEventData::Removed(KvCacheRemoveData {
+            block_hashes: vec![ExternalSequenceBlockHash(2)],
+        });
+        for event in [remove.clone(), store(4)] {
+            transport
+                .indexer
+                .apply_event_with_buffer(event)
+                .await
+                .unwrap();
+        }
+        client.handle_live_batch(100, vec![store(4)]).await;
+        transport.wait_for_response().await;
+        assert_eq!(fail_first_query(&client).await, RecoveryOutcome::Deferred);
+
+        // 3 closes the gap and the rank goes quiet: 4 must not stay buffered.
+        client.handle_live_batch(100, vec![remove]).await;
+        finish_local_response(&client, &transport).await;
+        assert_eq!(
+            *transport.requests.lock().await,
+            vec![(None, None), (Some(3), None), (Some(3), None)]
+        );
+        assert_eq!(
+            *target.calls.lock().await,
+            vec![TargetCall::Admit(100, 3), TargetCall::Admit(100, 4)]
+        );
+        let slot = client.slots.get(&(42, 4)).unwrap().clone();
+        assert_eq!(slot.lock().await.rank.last_admitted_id(), Some(4));
+        let events = kv_indexer.dump_events().await.unwrap();
+        assert!(!contains_block(&events, 2));
+        assert!(contains_block(&events, 4));
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn clear_after_a_deferred_initial_query_completes_initial_recovery() {
+        let (client, transport, _kv_indexer, target) = activate_local_source(16, None).await;
+        client
+            .handle_live_batch(100, vec![store(3), store(4)])
+            .await;
+        assert_eq!(fail_first_query(&client).await, RecoveryOutcome::Deferred);
+        assert_eq!(target.initial_completions.load(Ordering::SeqCst), 0);
+
+        // A legacy clear (no residency domain) resets the whole rank and sets its first cursor;
+        // no recovery follows it, so it must end the initial one. A worker-domain clear is
+        // buffered like any other event and starts a new initial recovery instead.
+        let mut clear = clear_for(WorkerWithDpRank::new(42, 4), 5);
+        clear.residency_domain = Default::default();
+        client.handle_live_batch(100, vec![clear]).await;
+        assert_eq!(*target.calls.lock().await, vec![TargetCall::Admit(100, 5)]);
+        assert_eq!(*transport.requests.lock().await, vec![(None, None)]);
+        let slot = client.slots.get(&(42, 4)).unwrap().clone();
         assert_eq!(slot.lock().await.rank.last_admitted_id(), Some(5));
         assert_eq!(target.initial_completions.load(Ordering::SeqCst), 1);
         client.shutdown().await;
