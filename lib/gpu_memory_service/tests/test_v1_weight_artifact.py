@@ -675,56 +675,6 @@ def test_legacy_artifact_warns_and_cannot_detect_same_length_corruption(
     assert all(str(artifact) in warning for warning in warnings)
 
 
-@pytest.mark.parametrize("version", [1, 2])
-@pytest.mark.parametrize(
-    "damage", ["missing", "truncated", "escape", "duplicate", "offset"]
-)
-def test_public_loader_rejects_structural_damage_before_backend_or_session(
-    tmp_path,
-    monkeypatch,
-    version,
-    damage,
-) -> None:
-    artifact = tmp_path / "artifact"
-    _write_test_artifact(artifact, version=version, include_shard=version != 1)
-    manifest_path = artifact / "manifest.json"
-    manifest = msgspec.json.decode(manifest_path.read_bytes())
-    if damage == "missing":
-        (artifact / "shard.bin").unlink()
-    elif damage == "truncated":
-        (artifact / "shard.bin").write_bytes(bytes(32))
-    elif damage == "escape":
-        (tmp_path / "outside.bin").write_bytes(bytes(64))
-        manifest["allocations"][0]["shard"] = "../outside.bin"
-    elif damage == "duplicate":
-        manifest["allocations"].append(manifest["allocations"][0])
-    else:
-        manifest["allocations"][0]["offset"] = 64
-    manifest_path.write_bytes(msgspec.json.encode(manifest))
-    vmm = _ByteVMM()
-    _configure_device(monkeypatch, vmm)
-
-    def unexpected_backend(*_args, **_kwargs):
-        pytest.fail("structural validation must precede backend creation")
-
-    def unexpected_session(*_args, **_kwargs):
-        pytest.fail("structural validation must precede GMS session creation")
-
-    monkeypatch.setattr(
-        weight_artifact,
-        "create_transfer_backend",
-        unexpected_backend,
-    )
-    monkeypatch.setattr(weight_artifact, "_GMSClientSession", unexpected_session)
-
-    with pytest.raises(RuntimeError):
-        weight_artifact.load_weights(
-            str(artifact),
-            str(tmp_path / "unused.sock"),
-            0,
-        )
-
-
 @pytest.mark.parametrize("layout", ["legacy-v1", "unrecorded", "unknown", "current"])
 def test_mx_restore_needs_the_checkpoint_weight_layout(
     tmp_path, monkeypatch, layout
@@ -780,6 +730,56 @@ def test_mx_restore_needs_the_checkpoint_weight_layout(
         with pytest.raises(RuntimeError, match="no known GMS weight layout"):
             load(TransferBackendKind.MX)
         assert not backend_calls
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize(
+    "damage", ["missing", "truncated", "escape", "duplicate", "offset"]
+)
+def test_public_loader_rejects_structural_damage_before_backend_or_session(
+    tmp_path,
+    monkeypatch,
+    version,
+    damage,
+) -> None:
+    artifact = tmp_path / "artifact"
+    _write_test_artifact(artifact, version=version, include_shard=version != 1)
+    manifest_path = artifact / "manifest.json"
+    manifest = msgspec.json.decode(manifest_path.read_bytes())
+    if damage == "missing":
+        (artifact / "shard.bin").unlink()
+    elif damage == "truncated":
+        (artifact / "shard.bin").write_bytes(bytes(32))
+    elif damage == "escape":
+        (tmp_path / "outside.bin").write_bytes(bytes(64))
+        manifest["allocations"][0]["shard"] = "../outside.bin"
+    elif damage == "duplicate":
+        manifest["allocations"].append(manifest["allocations"][0])
+    else:
+        manifest["allocations"][0]["offset"] = 64
+    manifest_path.write_bytes(msgspec.json.encode(manifest))
+    vmm = _ByteVMM()
+    _configure_device(monkeypatch, vmm)
+
+    def unexpected_backend(*_args, **_kwargs):
+        pytest.fail("structural validation must precede backend creation")
+
+    def unexpected_session(*_args, **_kwargs):
+        pytest.fail("structural validation must precede GMS session creation")
+
+    monkeypatch.setattr(
+        weight_artifact,
+        "create_transfer_backend",
+        unexpected_backend,
+    )
+    monkeypatch.setattr(weight_artifact, "_GMSClientSession", unexpected_session)
+
+    with pytest.raises(RuntimeError):
+        weight_artifact.load_weights(
+            str(artifact),
+            str(tmp_path / "unused.sock"),
+            0,
+        )
 
 
 @pytest.mark.parametrize("version", [0, 3])

@@ -281,25 +281,17 @@ def load_weights(
         granularity,
         roots,
     )
-    if transfer_backend == TransferBackendKind.MX.value:
-        # A peer fills every allocation byte for byte, so it must share the
-        # checkpoint's layout. Disk backends read the checkpoint's own bytes.
-        weight_layout = getattr(manifest, "weight_layout", None)
-        if weight_layout != WEIGHT_LAYOUT_REVISION:
-            raise RuntimeError(
-                f"GMS V1 weight artifact {artifact_dir} records no known GMS "
-                f"weight layout (found {weight_layout}, expected "
-                f"{WEIGHT_LAYOUT_REVISION}), so it cannot be filled from a "
-                "ModelExpress peer. Restore it with a disk transfer backend "
-                "or recapture it with the current saver."
-            )
-        backend_config["mx_weight_layout"] = weight_layout
     backend = create_transfer_backend(
         transfer_backend,
         GMSSnapshotConfig(
             device=device,
             max_workers=max_workers,
-            backend_config={**backend_config, "sharded_ssd_roots": list(roots)},
+            # Rejects an mx restore of an unknown layout before the backend starts.
+            backend_config={
+                **backend_config,
+                **_peer_layout_config(manifest, transfer_backend, artifact_dir),
+                "sharded_ssd_roots": list(roots),
+            },
         ),
     )
     try:
@@ -386,6 +378,30 @@ def load_weights(
         total_bytes,
         monotonic() - started_at,
     )
+
+
+def _peer_layout_config(
+    manifest: WeightArtifactManifest | _LegacyWeightArtifactManifest,
+    transfer_backend: str,
+    artifact_dir: str,
+) -> dict[str, int]:
+    """The ``mx`` backend's ``mx_weight_layout``; empty for disk backends.
+
+    A peer fills every allocation byte for byte, so it must share the
+    checkpoint's layout. Disk backends read the checkpoint's own bytes.
+    """
+    if transfer_backend != TransferBackendKind.MX.value:
+        return {}
+    weight_layout = getattr(manifest, "weight_layout", None)
+    if weight_layout != WEIGHT_LAYOUT_REVISION:
+        raise RuntimeError(
+            f"GMS V1 weight artifact {artifact_dir} records no known GMS "
+            f"weight layout (found {weight_layout}, expected "
+            f"{WEIGHT_LAYOUT_REVISION}), so it cannot be filled from a "
+            "ModelExpress peer. Restore it with a disk transfer backend "
+            "or recapture it with the current saver."
+        )
+    return {"mx_weight_layout": weight_layout}
 
 
 def _release_mapping(
