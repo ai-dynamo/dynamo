@@ -86,6 +86,27 @@ def _stream_content(post, token_ids, batch_size):
     return "".join(parts)
 
 
+def _stream_content_and_logprob_tokens(post, batches):
+    """Feed batches with logprobs; return (content, logprob token strings)."""
+    parts = []
+    tokens = []
+    for index, batch in enumerate(batches):
+        choice = post.process_output(
+            {
+                "token_ids": batch,
+                "log_probs": [-0.1] * len(batch),
+                "finish_reason": "stop" if index == len(batches) - 1 else None,
+            }
+        )
+        if choice:
+            parts.append(choice["delta"].get("content") or "")
+            logprobs = choice.get("logprobs") or {}
+            tokens.extend(
+                entry["token"] for entry in logprobs.get("content") or []
+            )
+    return "".join(parts), tokens
+
+
 class TestGuidedJsonFraming:
     """Guided JSON as answer content must decode to clean JSON (#18951)."""
 
@@ -192,3 +213,53 @@ class TestGuidedJsonKeepsParsers:
         )
         assert post.reasoning_parser is None
         assert post._skip_special_tokens is False
+
+
+class TestLocalStopLogprobTrimming:
+    """Local stop trimming must drop framing-token logprobs after the stop."""
+
+    def _post(self, stop_strings):
+        return SglangStreamingPostProcessor(
+            tokenizer=_SyntheticTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+            stop_strings=stop_strings,
+        )
+
+    def test_local_stop_trims_framing_logprobs_after_ordinary_marker(self):
+        # The stop string is spelled by ordinary token 6 inside the JSON;
+        # framing specials 3/4 after it are omitted from display text, so
+        # their logprobs must still be trimmed with the suppressed suffix.
+        post = self._post({"<|end_message|>"})
+        content, tokens = _stream_content_and_logprob_tokens(
+            post, [FRAMED_LITERAL_IDS]
+        )
+        assert content == '{"text": "a '
+        assert tokens == [
+            "<|message_model|>",
+            "<|content_text|>",
+            '{"text": "a ',
+        ]
+
+    def test_local_stop_trims_trailing_framing_keeps_initial_framing(self):
+        # Token 2 straddles the stop; trailing framing 3/4 is trimmed
+        # with it, while initial framing 0/1 keeps its logprobs.
+        post = self._post({"123}"})
+        content, tokens = _stream_content_and_logprob_tokens(post, [FRAMED_IDS])
+        assert content == '{"value":'
+        assert tokens == ["<|message_model|>", "<|content_text|>"]
+
+    def test_streamed_local_stop_trims_framing_logprobs(self):
+        # First batch ends in a possible stop prefix (held back with its
+        # logprob); the second completes the stop and adds framing.
+        post = self._post({"<|end_message|> b"})
+        content, tokens = _stream_content_and_logprob_tokens(
+            post, [[0, 1, 5, 6], [7, 3, 4]]
+        )
+        assert content == '{"text": "a '
+        assert tokens == [
+            "<|message_model|>",
+            "<|content_text|>",
+            '{"text": "a ',
+        ]
