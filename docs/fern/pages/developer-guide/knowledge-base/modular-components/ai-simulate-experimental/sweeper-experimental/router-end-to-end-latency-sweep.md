@@ -5,14 +5,10 @@ title: Router End-to-End Latency Sweep
 subtitle: Experimental Sweeper search over KV router settings for MiniMax-M2.5 on B200 GPUs
 ---
 
-> [!WARNING]
-> **Experimental.** These replay results characterize one software snapshot and workload. Do not
-> treat them as production capacity guidance or a performance commitment. Sweeper's search behavior
-> and output may change without a standard deprecation period.
-
 This experiment reproduced the DynoSim router experiment, then used Sweeper's smart sweep to find
 the KV-router configuration that minimized mean end-to-end latency on the Mooncake toolagent trace
 and validated the winner against the default-router baseline on the full trace.
+The results come from replay on one software snapshot and workload; they are not capacity guidance.
 
 ## Setup
 

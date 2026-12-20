@@ -43,7 +43,7 @@ from pydantic import (
     model_validator,
 )
 
-from dynamo.common.ais_perf_model import load_document
+from dynamo.common.ais_perf_model import config_to_dict, load_document
 from dynamo.planner.config.aic_interpolation_spec import AICInterpolationSpec
 from dynamo.planner.config.batch_policy_config import BatchSchedulingPolicyConfig
 from dynamo.planner.config.defaults import SLAPlannerDefaults
@@ -152,7 +152,10 @@ def ais_perf_model_role_config(
     ``config`` holds AISimulate ``ForwardPassPerfModelConfig`` keys and no
     ``from``. A ``worker_type`` it writes must be ``worker_type``. AISimulate
     checks the values and reads the paths the config names, so those must
-    exist where this is called. A wrong config is a ``ValueError``.
+    exist where this is called. Unset or ``default`` ``systems_paths`` entries
+    are left for the estimator build: they name the pinned op-latency dataset,
+    which AISimulate downloads on first use. A wrong config is a
+    ``ValueError``.
     """
     # Operator schema generation imports this module without the optional
     # estimator runtime. Require AIS only when validating an AIS config.
@@ -169,10 +172,12 @@ def ais_perf_model_role_config(
         # Use the installed SDK's fields/defaults; never duplicate its
         # expanding schema or discard an unrecognized input field.
         request = ForwardPassPerfModelConfig(**written)
+        payload = config_to_dict(request)
+        payload["systems_paths"] = [
+            entry for entry in payload["systems_paths"] if entry != "default"
+        ]
         # AISimulate exposes native APIs lazily through module __getattr__.
-        cast(Any, RustForwardPassPerfModel).normalize_config(
-            json.dumps(request.to_dict())
-        )
+        cast(Any, RustForwardPassPerfModel).normalize_config(json.dumps(payload))
         # Keep authored roots portable and controls explicit; to_dict()
         # resolves package/env roots on the machine doing validation.
         return asdict(request)
@@ -3087,6 +3092,10 @@ class PlannerConfig(BaseModel):
                             f"worker type {role!r}; it has: "
                             f"{written or 'one config without worker_type'}"
                         ) from error
+                # Imported here like the other AISimulate imports of this
+                # module: operator schema generation runs without AISimulate.
+                from aisim_core.data.fetch import DataFetchError
+
                 for role, entry in entries.items():
                     if "from" in entry:
                         # Its source is read when the Planner first needs the
@@ -3095,8 +3104,14 @@ class PlannerConfig(BaseModel):
                     try:
                         ais_perf_model_role_config(role, entry)
                     # AISimulate reports perf data it cannot find as a
-                    # RuntimeError.
-                    except (ValueError, OSError, RuntimeError) as error:
+                    # RuntimeError, and data it cannot download as a
+                    # DataFetchError.
+                    except (
+                        ValueError,
+                        OSError,
+                        RuntimeError,
+                        DataFetchError,
+                    ) as error:
                         raise ValueError(
                             f"ais_perf_model entry for {role}: {error}"
                         ) from error

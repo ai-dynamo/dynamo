@@ -109,7 +109,8 @@ class _FakeEngine:
             raise self.open_error
         session = _FakeSession(
             response_numbers=self._response_numbers,
-            text_only="audio" not in config.modalities,
+            text_only=config.modalities is not None
+            and "audio" not in config.modalities,
             **self.session_kwargs,
         )
         self.sessions.append(session)
@@ -318,7 +319,11 @@ def test_stopped_context_emits_no_turn():
         ({"model": MODEL_NAME, "output_modalities": ["text"]}, ["audio"], ["text"]),
         ({"model": MODEL_NAME, "modalities": ["text"]}, ["audio"], ["text"]),
         ({"model": MODEL_NAME}, ["AUDIO"], ["audio"]),  # worker default applies
-        ({"model": MODEL_NAME}, None, ["text", "audio"]),  # engine default
+        (
+            {"model": MODEL_NAME},
+            None,
+            DuplexSessionConfig(model=MODEL_NAME).modalities,
+        ),  # engine default
     ],
 )
 def test_session_output_modalities_forwarded_to_engine(session, default, expected):
@@ -1185,8 +1190,12 @@ def test_clear_discards_uncommitted_input():
     ]
 
 
-@pytest.mark.parametrize("engine_version", ["0.34.0", "0.35.0"])
-def test_realtime_encoder_workaround_is_limited_to_034(monkeypatch, engine_version):
+@pytest.mark.parametrize(
+    "engine_version", ["0.34.0", "0.35.0", "0.35.0.dev0+g1f5a4c31fb", "0.36.0"]
+)
+def test_realtime_encoder_workaround_is_limited_to_034_and_035(
+    monkeypatch, engine_version
+):
     monkeypatch.setattr(realtime_utils, "version", lambda _: engine_version)
     upstream_engine = object()
     monkeypatch.setattr(
@@ -1199,7 +1208,7 @@ def test_realtime_encoder_workaround_is_limited_to_034(monkeypatch, engine_versi
         realtime_utils.RealtimeDuplexOmni
     )
     created = engine._create_engine(model="test-model")
-    if engine_version != "0.34.0":
+    if not engine_version.startswith(("0.34.", "0.35.")):
         assert created is upstream_engine
         return
     assert created["model"] == "test-model"

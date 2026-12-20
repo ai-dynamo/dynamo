@@ -1744,9 +1744,14 @@ fn py_err_to_dynamo(err: PyErr) -> DynamoError {
             BackendError::Unknown
         };
 
+        let message = if backend == BackendError::Unknown {
+            crate::engine::unclassified_exception_message(py, &err)
+        } else {
+            err.to_string()
+        };
         DynamoError::builder()
             .error_type(ErrorType::Backend(backend))
-            .message(err.to_string())
+            .message(message)
             .build()
     })
 }

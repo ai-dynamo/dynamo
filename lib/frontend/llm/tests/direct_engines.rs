@@ -14,7 +14,7 @@ use dynamo_backend_common::direct::{
     DirectDispatch, DirectEngineFactory, DirectEngineOptions, DirectEngineSpec,
     instance_id_for_url, serve_direct_engines_with_shutdown_drain,
 };
-use dynamo_backend_common::experimental::actions::{ActionEngine, ActionFrame, ActionResponse};
+use dynamo_backend_common::experimental::frames::{Frame, FrameEngine, FrameResponse};
 use dynamo_backend_common::plugins::host::{self, EnginePluginRegistryHostExt};
 use dynamo_backend_common::plugins::{
     EngineBuild, EngineFactory, EngineHost, EngineParameters, EnginePluginRegistry, EngineTarget,
@@ -630,10 +630,10 @@ async fn kv_routing_scores_published_blocks_and_reaches_engines_without_publishe
     assert_eq!(frontend.states[B].cached_tokens.load(Ordering::SeqCst), 0);
 }
 
-struct EchoPolicy;
+struct EchoFrames;
 
 #[async_trait]
-impl ActionEngine for EchoPolicy {
+impl FrameEngine for EchoFrames {
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
         Ok(EngineConfig {
             model: "policy".to_string(),
@@ -641,15 +641,12 @@ impl ActionEngine for EchoPolicy {
         })
     }
 
-    async fn generate(
-        &self,
-        frames: ManyIn<ActionFrame>,
-    ) -> Result<ManyOut<ActionResponse>, DynamoError> {
+    async fn generate(&self, frames: ManyIn<Frame>) -> Result<ManyOut<FrameResponse>, DynamoError> {
         let context = frames.context();
         let (frames, _) = frames.into_parts();
         let frames = frames.take().expect("a session's frames are taken once");
         Ok(ResponseStream::new(
-            Box::pin(frames.map(ActionResponse::from_data)),
+            Box::pin(frames.map(FrameResponse::from_data)),
             context,
         ))
     }
@@ -665,7 +662,7 @@ struct RefusingPolicy {
 }
 
 #[async_trait]
-impl ActionEngine for RefusingPolicy {
+impl FrameEngine for RefusingPolicy {
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
         Ok(EngineConfig {
             model: "policy".to_string(),
@@ -675,8 +672,8 @@ impl ActionEngine for RefusingPolicy {
 
     async fn generate(
         &self,
-        _frames: ManyIn<ActionFrame>,
-    ) -> Result<ManyOut<ActionResponse>, DynamoError> {
+        _frames: ManyIn<Frame>,
+    ) -> Result<ManyOut<FrameResponse>, DynamoError> {
         self.sessions.fetch_add(1, Ordering::SeqCst);
         Err(error(self.refusal, "policy refused the session"))
     }
@@ -686,25 +683,26 @@ impl ActionEngine for RefusingPolicy {
     }
 }
 
-/// Host the policy `policy` builds for each of `urls`, and watch them as the frontend
-/// does: the watcher builds a policy's router from its card, and the router's final hop
-/// is the direct dispatch registered for action frames.
-async fn watch_hosted_policies(
+/// Watch the direct engines through the same discovery and router path as the frontend.
+async fn watch_frame_engines(
     namespace: &str,
     urls: &[&str],
-    policy: impl Fn(&str) -> Arc<dyn ActionEngine> + Send + Sync + 'static,
+    build: impl Fn(&str) -> Arc<dyn FrameEngine> + Send + Sync + 'static,
 ) -> (DistributedRuntime, Arc<ModelManager>) {
     let manager = Arc::new(ModelManager::new());
-    let drt = watch_hosted_policies_in(manager.clone(), namespace, urls, policy).await;
+    let router_config = RouterConfig::default();
+    let drt = watch_frame_engines_in(manager.clone(), namespace, urls, router_config, build).await;
     (drt, manager)
 }
 
-/// [`watch_hosted_policies`] into a catalog the caller owns, such as an HTTP service's.
-async fn watch_hosted_policies_in(
+/// [`watch_frame_engines`] into a catalog the caller owns, such as an HTTP service's, under
+/// the frontend router settings the caller gives.
+async fn watch_frame_engines_in(
     manager: Arc<ModelManager>,
     namespace: &str,
     urls: &[&str],
-    policy: impl Fn(&str) -> Arc<dyn ActionEngine> + Send + Sync + 'static,
+    router_config: RouterConfig,
+    build: impl Fn(&str) -> Arc<dyn FrameEngine> + Send + Sync + 'static,
 ) -> DistributedRuntime {
     let runtime = Runtime::from_current().unwrap();
     let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
@@ -715,7 +713,7 @@ async fn watch_hosted_policies_in(
         ..WorkerConfig::default()
     };
     let factory: DirectEngineFactory = Arc::new(move |spec: &DirectEngineSpec| {
-        let engine = EngineKind::Action(policy(&spec.url));
+        let engine = EngineKind::Frames(build(&spec.url));
         futures::future::ready(Ok(EngineBuild::one(engine, config.clone()))).boxed()
     });
     let specs = urls
@@ -731,7 +729,7 @@ async fn watch_hosted_policies_in(
     let watcher = Arc::new(ModelWatcher::new(
         drt.clone(),
         manager,
-        RouterConfig::default(),
+        router_config,
         0,
         None,
         None,
@@ -752,8 +750,8 @@ async fn watch_hosted_policies_in(
 /// it `frames`. `None` until discovery has the policy.
 async fn open_policy_session(
     manager: &ModelManager,
-    frames: Vec<ActionFrame>,
-) -> Option<Result<ManyOut<ActionResponse>, dynamo_runtime::pipeline::Error>> {
+    frames: Vec<Frame>,
+) -> Option<Result<ManyOut<FrameResponse>, dynamo_runtime::pipeline::Error>> {
     let policy = match manager.select_action_engine(None) {
         Ok(policy) => policy,
         Err(ModelManagerError::NoModelRegistered | ModelManagerError::ModelUnavailable(_)) => {
@@ -768,21 +766,21 @@ async fn open_policy_session(
 #[tokio::test]
 async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
     let (drt, manager) =
-        watch_hosted_policies("direct-action-policy", &[A], |_| Arc::new(EchoPolicy)).await;
+        watch_frame_engines("direct-action-policy", &[A], |_| Arc::new(EchoFrames)).await;
 
-    let frames = vec![
-        ActionFrame::binary(vec![0xc1, 0xff]),
-        ActionFrame::text("observation"),
-    ];
+    let frames = vec![Frame::binary(vec![0xc1, 0xff]), Frame::text("observation")];
     // The policy's card and its endpoint instance reach the catalog and the router
     // separately, so wait for both.
     let session = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             match open_policy_session(&manager, frames.clone()).await {
                 Some(Ok(session)) => break session,
-                // The router's own error for "not yet" has no type to match.
-                Some(Err(error)) => assert!(
-                    error.to_string().contains("no instances available"),
+                // Until the policy's instance reaches the router, it has no worker to pick.
+                Some(Err(error)) => assert_eq!(
+                    error
+                        .downcast_ref::<DynamoError>()
+                        .map(DynamoError::error_type),
+                    Some(ErrorType::Unavailable),
                     "{error}"
                 ),
                 None => {}
@@ -792,7 +790,7 @@ async fn an_action_policy_is_served_through_the_router_the_watcher_builds() {
     })
     .await
     .expect("the hosted policy must be served");
-    let echoed: Vec<ActionFrame> = session
+    let echoed: Vec<Frame> = session
         .map(|response| response.0.data.expect("an echoed frame"))
         .collect()
         .await;
@@ -812,9 +810,13 @@ async fn an_openpi_client_reaches_a_hosted_policy_through_the_route() {
         .enable_model_endpoint(EndpointType::Actions, true)
         .unwrap();
     let manager = service.state().manager_clone();
-    let drt = watch_hosted_policies_in(manager, "direct-openpi-route", &[A], |_| {
-        Arc::new(EchoPolicy)
-    })
+    let drt = watch_frame_engines_in(
+        manager,
+        "direct-openpi-route",
+        &[A],
+        RouterConfig::default(),
+        |_| Arc::new(EchoFrames),
+    )
     .await;
     let shutdown = CancellationToken::new();
     let server = service
@@ -859,14 +861,14 @@ async fn sessions_sent_to_a_refusing_policy(
 ) -> usize {
     let sent = Arc::new(AtomicUsize::new(0));
     let counter = sent.clone();
-    let (drt, manager) = watch_hosted_policies(namespace, &[A, B], move |url| {
+    let (drt, manager) = watch_frame_engines(namespace, &[A, B], move |url| {
         if url == A {
             Arc::new(RefusingPolicy {
                 refusal: ErrorType::Backend(refusal),
                 sessions: counter.clone(),
             })
         } else {
-            Arc::new(EchoPolicy)
+            Arc::new(EchoFrames)
         }
     })
     .await;
@@ -955,4 +957,132 @@ async fn the_router_keeps_routing_to_a_hosted_policy_that_cancels_a_session() {
         sessions_sent_to_a_refusing_policy("direct-action-cancelled", BackendError::Cancelled, 8)
             .await;
     assert!(sent > 0, "the policy must stay in rotation");
+}
+
+struct NamedEchoPolicy {
+    label: &'static str,
+}
+
+#[async_trait]
+impl FrameEngine for NamedEchoPolicy {
+    async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
+        Ok(EngineConfig {
+            model: "policy".to_string(),
+            ..EngineConfig::default()
+        })
+    }
+
+    async fn generate(&self, frames: ManyIn<Frame>) -> Result<ManyOut<FrameResponse>, DynamoError> {
+        let context = frames.context();
+        let (frames, _) = frames.into_parts();
+        let frames = frames.take().expect("a session's frames are taken once");
+        let label = self.label;
+        let out = futures::stream::once(futures::future::ready(FrameResponse::from_data(
+            Frame::text(label),
+        )))
+        .chain(frames.map(FrameResponse::from_data));
+        Ok(ResponseStream::new(Box::pin(out), context))
+    }
+
+    async fn cleanup(&self) -> Result<(), DynamoError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn least_loaded_routes_action_sessions_to_idle_policy_until_active_session_closes() {
+    let router_config = RouterConfig {
+        router_mode: dynamo_runtime::pipeline::RouterMode::LeastLoaded,
+        ..RouterConfig::default()
+    };
+    let manager = Arc::new(ModelManager::new());
+    let drt = watch_frame_engines_in(
+        manager.clone(),
+        "direct-action-least-loaded",
+        &[A, B],
+        router_config,
+        |url| {
+            Arc::new(NamedEchoPolicy {
+                label: if url == A { "A" } else { "B" },
+            })
+        },
+    )
+    .await;
+
+    let open = |manager: &Arc<ModelManager>| {
+        let manager = manager.clone();
+        async move {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Frame>(4);
+            let policy = manager.select_action_engine(None).ok()?;
+            let input = Context::new(RequestStream::new(Box::pin(
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+            )));
+            match policy.generate(input).await {
+                Ok(mut stream) => {
+                    let hello = stream.next().await.unwrap().0.data.unwrap();
+                    let label = String::from_utf8(hello.data.to_vec()).unwrap();
+                    Some((label, tx, stream))
+                }
+                Err(_) => None,
+            }
+        }
+    };
+
+    // Wait until the router's own worker view holds both replicas. Two endpoint records do
+    // not show that: a replica publishes its endpoint before its card, and the router admits
+    // it on the card. With one replica admitted, both sessions below would land on it.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let routable = manager.worker_inventory().iter().any(|(group, observed)| {
+                manager
+                    .worker_group_available_ids(group, &observed.endpoint)
+                    .len()
+                    == 2
+            });
+            if routable {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the router must admit both direct action policies");
+
+    let (first_label, tx1, mut s1) = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(session) = open(&manager).await {
+                break session;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("first session must open");
+
+    // Exchange frames on session 1 so occupancy stays held across the session, not just handshake.
+    tx1.send(Frame::text("ping")).await.unwrap();
+    let echoed = s1.next().await.unwrap().0.data.unwrap();
+    assert_eq!(echoed.data.as_ref(), b"ping");
+
+    // While session 1 is open, session 2 must land on the other replica.
+    let (second_label, tx2, s2) = open(&manager).await.expect("second session must open");
+    assert_ne!(
+        first_label, second_label,
+        "least-loaded must place the second session on the idle replica"
+    );
+
+    // Dropping session 2 frees `second_label`, so session 3 must pick `second_label` again.
+    drop(tx2);
+    drop(s2);
+    let (third_label, tx3, s3) = open(&manager).await.expect("third session must open");
+    assert_eq!(
+        third_label, second_label,
+        "after session 2 closes, least-loaded must reuse the newly idle replica"
+    );
+
+    drop(tx1);
+    drop(s1);
+    drop(tx3);
+    drop(s3);
+    drt.shutdown();
 }

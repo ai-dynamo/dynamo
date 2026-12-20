@@ -393,3 +393,21 @@ pub fn recurrent_store(
         kind: KvCacheGroupKind::RecurrentCheckpoint,
     })
 }
+
+/// A fixed, explicitly sourced cache owner.
+pub fn cache_owner() -> dynamo_router_protocol::identity::CacheOwnerId {
+    use dynamo_router_protocol::identity::{
+        CacheOwnerId, CacheSemanticsId, ClusterId, IdentitySource, IndexerDomainId, PoolId,
+        RoutingScopeId, StableDpSlotId,
+    };
+    CacheOwnerId::new(
+        PoolId::new(
+            IndexerDomainId::new(
+                CacheSemanticsId::new([1; 16], IdentitySource::Explicit),
+                RoutingScopeId::new([2; 16], IdentitySource::Explicit),
+            ),
+            ClusterId::new(3),
+        ),
+        StableDpSlotId::new([4; 16], IdentitySource::Explicit),
+    )
+}

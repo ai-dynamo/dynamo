@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from dynamo.common.constants import (
     KV_HINT_TRANSFER_CAPABILITY_KEY,
+    KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1,
     KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY,
     KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY,
 )
@@ -125,7 +126,7 @@ def kvcr_hint_endpoints(
 
 
 def publish_kvcr_hint_capabilities(
-    runtime_config, engine, server_args, worker_type
+    runtime_config, engine, server_args, worker_type, *, canonical_block_ids=False
 ) -> None:
     """Publish KVCR sources explicitly reported by a supported SGLang worker."""
     server_args = resolved_server_args(server_args)
@@ -150,6 +151,9 @@ def publish_kvcr_hint_capabilities(
     for key, value in (
         (KV_HINT_TRANSFER_WORKER_TYPE_RUNTIME_KEY, str(worker_type)),
         (KV_HINT_TRANSFER_SOURCE_CONTROL_ENDPOINTS_RUNTIME_KEY, endpoints),
-        (KV_HINT_TRANSFER_CAPABILITY_KEY, True),
+        (
+            KV_HINT_TRANSFER_CAPABILITY_KEY,
+            KV_HINT_TRANSFER_NATIVE_BLOCK_IDS_V1 if canonical_block_ids else True,
+        ),
     ):
         runtime_config.set_engine_specific(key, json.dumps(value))

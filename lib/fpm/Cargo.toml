@@ -29,6 +29,7 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+dynamo-runtime = { workspace = true, features = ["testing"] }
 flate2 = "1"
 serde_json = { workspace = true }
 temp-env = { version = "0.3.6", features = ["async_closure"] }

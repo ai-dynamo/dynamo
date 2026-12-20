@@ -142,15 +142,17 @@ _MPC_CONFIG_KEYS = frozenset(
     {
         "forward_model",
         "poll_interval_s",
-        "horizon",
         "slo_ttft_ms",
         "slo_itl_ms",
         "gpus_per_worker",
-        "scale_up_penalty",
-        "scale_down_penalty",
-        "reactive_queue_threshold",
         "min_replicas",
         "max_replicas",
+        "rho_scale",
+        "patience",
+        "target_margin",
+        "burst_sigma",
+        "scale_up",
+        "scale_down",
     }
 )
 _MPC_FORWARD_MODELS = frozenset({"ais", "roofline"})
@@ -243,12 +245,8 @@ _KEDA_DEFAULTS = {
 _MPC_DEFAULTS = {
     "forward_model": "ais",
     "poll_interval_s": 5.0,
-    "horizon": 5,
     "slo_ttft_ms": 300.0,
     "slo_itl_ms": 50.0,
-    "scale_up_penalty": 1.5,
-    "scale_down_penalty": 10.0,
-    "reactive_queue_threshold": 6.0,
     "min_replicas": 1,
     "max_replicas": 8,
 }
@@ -1421,8 +1419,6 @@ def _parse_sim_autoscaler(
             "mpc": _MPC_CONFIG_KEYS
             | {
                 "cold_start_s",
-                "rho_min",
-                "rho_window_s",
                 "prefill_gpus_per_worker",
                 "kv_transfer_gbps",
                 "kv_bytes_per_token",
@@ -1748,7 +1744,6 @@ def _validate_adapter_values(
         "num_decode",
         "history_ticks",
         "max_calls",
-        "horizon",
         "gpus_per_worker",
         "prefill_gpus_per_worker",
         "kv_bytes_per_token",
@@ -1768,9 +1763,8 @@ def _validate_adapter_values(
         "timeout_s",
         "slo_ttft_ms",
         "slo_itl_ms",
-        "reactive_queue_threshold",
-        "rho_min",
-        "rho_window_s",
+        "rho_scale",
+        "target_margin",
         "kv_transfer_gbps",
     }
     nonnegative_float_fields = {
@@ -1781,9 +1775,10 @@ def _validate_adapter_values(
         "scale_up_stabilization_s",
         "scale_down_stabilization_s",
         "min_confidence",
-        "scale_up_penalty",
-        "scale_down_penalty",
+        "burst_sigma",
+        "patience",
     }
+    boolean_fields = {"scale_up", "scale_down"}
     for key, value in config.items():
         key_path = f"{path}.{key}"
         if key in integer_fields:
@@ -1797,6 +1792,8 @@ def _validate_adapter_values(
             _number(value, key_path, positive=True)
         elif key in nonnegative_float_fields:
             _number(value, key_path, nonnegative=True)
+        elif key in boolean_fields:
+            _boolean(value, key_path)
         elif key == "forward_model":
             kind = _string(value, key_path)
             if kind not in _MPC_FORWARD_MODELS:

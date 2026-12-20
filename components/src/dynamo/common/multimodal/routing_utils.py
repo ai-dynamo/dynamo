@@ -23,6 +23,11 @@ MM_PAD_HASH_MASK = (1 << 30) - 1
 _CONTENT_MM_HASH_PREFIX = "content:"
 
 
+def mm_content_hash_hex(mm_hash: str) -> str:
+    """Return a vLLM content hash hex digest without its vLLM 0.35+ domain tag."""
+    return mm_hash.removeprefix(_CONTENT_MM_HASH_PREFIX)
+
+
 def pad_value_for_mm_hash(mm_hash: int) -> int:
     """Canonical per-image pad_value from a routing-side mm_hash (low 30 bits)."""
     return MM_PAD_SHIFT_VALUE + (mm_hash & MM_PAD_HASH_MASK)

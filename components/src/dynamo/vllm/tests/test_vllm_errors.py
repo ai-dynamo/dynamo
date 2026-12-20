@@ -103,6 +103,12 @@ async def test_generator_preserves_other_failures(error_cls):
             "'/private/client_schema_secret' is unsatisfiable",
             "Invalid JSON schema: a required property is unsatisfiable",
         ),
+        (
+            "Failed to transform json schema into a grammar: "
+            "[07:13:49] /private/source tree/compiler.cc:123: "
+            "[07:13:49] C:\\source tree\\compiler.cc:456: enum array must not be empty",
+            "Invalid JSON schema: enum array must not be empty",
+        ),
     ],
 )
 def test_known_grammar_reason_has_only_authored_public_text(
@@ -154,6 +160,7 @@ def test_unknown_synthetic_worker_error_remains_private(diagnostic):
         "number of text tokens.",
         "At most 2 audio(s) may be provided in one prompt. "
         "Set `--limit-mm-per-prompt` to increase this limit. (parameter=audio)",
+        "[12:34:56] :123: abc:456: invalid request",
     ],
 )
 def test_public_mapper_preserves_messages_without_known_compiler_location(
@@ -183,6 +190,10 @@ def test_public_mapper_preserves_messages_without_known_compiler_location(
         "is longer than the maximum model length of 64. private_model_secret",
         "Future wrapper: [07:13:49] /private/compiler.cc:123: At most 1 video(s) "
         "may be provided in one prompt. private_video_secret",
+        "[07:13:49] /private/source tree/compiler.cc:123: unknown compiler reason",
+        r"[07:13:49] C:\private\source tree\compiler.cc:123: unknown compiler reason",
+        "[07:13:49] /private/compiler.cc:123: Unsupported type "
+        + "[07:13:49] /incomplete " * 4096,
     ],
 )
 def test_known_compiler_log_format_is_private_for_any_400_class(error_name, diagnostic):
@@ -200,7 +211,7 @@ def test_known_compiler_log_format_is_private_for_any_400_class(error_name, diag
 
     assert isinstance(worker_error, HttpError)
     assert worker_error.code == 400
-    assert worker_error.message == diagnostic
+    assert worker_error.message == HttpError(400, diagnostic).message
     assert isinstance(public_error, InvalidArgument)
     assert str(public_error) == "Invalid structured-output constraint"
 

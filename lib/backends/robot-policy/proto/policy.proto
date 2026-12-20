@@ -36,6 +36,10 @@ message Observation
   optional uint32 remaining_ms = 5;
   // One packed OpenPI frame, at most 16 MiB. The same limit applies to actions and metadata.
   bytes observation = 6;
+  // Optional client-measured round-trip latency for batch isolation.
+  optional uint32 client_rtt_ms = 7;
+  // Optional robot replan period (control ask interval) for arrival-aware scheduling.
+  optional uint32 replan_interval_ms = 8;
 }
 message Prediction
 {

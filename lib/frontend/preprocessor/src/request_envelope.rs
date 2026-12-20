@@ -478,6 +478,7 @@ impl RequestScope {
                     top_p,
                     seed,
                     logit_bias,
+                    watermarking,
                 } keep {
                     top_k,
                     min_p,
@@ -579,6 +580,7 @@ mod tests {
     fn rendered_request_gets_what_the_processor_left_unset() {
         let request = chat_request(serde_json::json!({
             "seed": 7,
+            "watermarking": false,
             "logit_bias": {"5": 1.5},
             "max_tokens": 64,
             "min_p": 0.05,
@@ -614,6 +616,7 @@ mod tests {
         assert_eq!(routing.expected_output_tokens, Some(128));
         assert_eq!(routing.cache_namespace.as_deref(), Some("tenant-a"));
         assert_eq!(rendered.sampling_options.seed, Some(7));
+        assert_eq!(rendered.sampling_options.watermarking, Some(false));
         assert_eq!(
             rendered.sampling_options.logit_bias.as_ref().unwrap()[&5],
             1.5

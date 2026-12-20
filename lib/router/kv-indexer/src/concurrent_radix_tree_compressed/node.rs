@@ -8,6 +8,7 @@ use std::sync::{Arc, Weak};
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use rustc_hash::FxHashMap;
 
+use super::ConcurrentRadixTreeCompressed;
 use super::children::{ChildInsertResult, NodeChildren};
 use super::state::CrtcNodeState;
 use super::types::*;
@@ -46,6 +47,25 @@ pub(super) struct Node {
     anchor: bool,
     state: RwLock<CrtcNodeState>,
     children: NodeChildren,
+}
+
+impl ConcurrentRadixTreeCompressed {
+    /// The raw listener registry has stopped all native writers and retired their ranks.
+    /// A reader may still hold a dead edge. Detach it before new stores can re-cover
+    /// its native block IDs. Keep the entire tree if it still has any live coverage.
+    pub(crate) fn discard_retired_native_roots(&self) -> bool {
+        if !self.anchor_nodes.is_empty() {
+            return false;
+        }
+        let root = &self.root;
+        let _gate = root.shape_gate.write();
+        let mut retired = true;
+        root.children.for_each_child(|_, child| {
+            retired = retired && child.is_holderless() && !child.has_children();
+        });
+        root.clear_children_if_unreachable(retired);
+        retired
+    }
 }
 
 impl Node {

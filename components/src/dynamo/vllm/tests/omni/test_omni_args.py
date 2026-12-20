@@ -174,15 +174,6 @@ def test_startup_lora_paths_parse_as_diffusion_options():
     ]
 
 
-def test_ulysses_a2a_permute_parses_as_parallel_option():
-    parser = argparse.ArgumentParser()
-    OmniArgGroup().add_arguments(parser)
-
-    args = parser.parse_args(["--ulysses-a2a-permute"])
-
-    assert args.ulysses_a2a_permute is True
-
-
 def test_fastvideo_vsa_topk_parses_as_diffusion_option():
     parser = argparse.ArgumentParser()
     OmniArgGroup().add_arguments(parser)

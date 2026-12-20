@@ -74,7 +74,7 @@ pub fn stream_status_to_dynamo_v14(rpc: &str, status: tonic_v14::Status) -> Dyna
     if status.code() == tonic_v14::Code::Unknown && status.message().starts_with(MISSING_TRAILER) {
         return stream_incomplete(format!("{rpc}: {} ({code:?})", status.message()));
     }
-    status_to_dynamo_parts(rpc, status.message(), code)
+    status_to_dynamo_v14(rpc, status)
 }
 
 fn disconnected(rpc: &str, message: &str, code: tonic::Code) -> DynamoError {
@@ -109,6 +109,21 @@ mod tests {
     use crate::{BackendError, ErrorType};
 
     use super::{status_to_dynamo, stream_status_to_dynamo};
+
+    #[test]
+    fn engine_request_decode_limit_is_still_invalid_argument() {
+        let mut status = tonic::Status::out_of_range(
+            "Error, decoded message length too large: found 4097 bytes, the limit is: 4096 bytes",
+        );
+        status
+            .metadata_mut()
+            .insert("content-type", "application/grpc".parse().unwrap());
+        let error = stream_status_to_dynamo("Generate", status);
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+    }
 
     #[test]
     fn maps_transport_statuses_to_backend_errors() {

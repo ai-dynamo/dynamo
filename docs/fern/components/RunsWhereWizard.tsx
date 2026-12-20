@@ -84,7 +84,7 @@ function pullCommandFor(runtime: string): string | undefined {
 function rowsFor(backend: BackendOption, major: string): WizardRow[] {
   const rows: WizardRow[] = [];
   for (const release of RELEASES) {
-    if (release.kind !== "stable" && release.kind !== "patch") continue;
+    if (release.partial || (release.kind !== "stable" && release.kind !== "patch")) continue;
     const bare = release.version.replace(/^v/, "");
     const matches = CUDA_HISTORY.filter(
       (h) => h.version === bare && h.backend === backend.backend && h.toolkit.split(".")[0] === major,

@@ -1652,12 +1652,23 @@ def _build_sim_factory(
         def factory(config, capabilities):
             del config
             decode_caps = capabilities.decode if capabilities is not None else None
+            prefill_caps = capabilities.prefill if capabilities is not None else None
             caps_kwargs = {
                 "max_kv_tokens": (
                     decode_caps.max_kv_tokens if decode_caps is not None else None
                 ),
                 "max_num_seqs": (
                     decode_caps.max_num_seqs if decode_caps is not None else None
+                ),
+                "max_batched_tokens": (
+                    decode_caps.max_num_batched_tokens
+                    if decode_caps is not None
+                    else None
+                ),
+                "prefill_max_batched_tokens": (
+                    prefill_caps.max_num_batched_tokens
+                    if prefill_caps is not None
+                    else None
                 ),
             }
             if capacity_type == "ais":

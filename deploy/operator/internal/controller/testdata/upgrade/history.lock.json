@@ -1,94 +1,113 @@
 {
-  "captureInventory": {
+  "exportNormalization": {
+    "baselineRef": "v1.7.0",
+    "baselineRevision": "1a96a04cc606e5f36c5a473f5127cf9b860679c2",
     "inputs": {
-      "history/1.4.0/sglang-1.4/input.yaml": "4b5ef48437aff2322418322dbf8ecaf9e0174fd6625e3143a6b6b6e362ed7e1f",
-      "history/1.4.0/sglang-1.5-custom/input.yaml": "6ba63d0d061187bc72aac834ab136e9f33fefaafb53b1259cba50bf343b40c6a",
-      "history/1.5.0/sglang-1.5/input.yaml": "5e6b18c6a7af04f7a2f47f7d60d374248e8700ea60ab1c6fc2b1411f7fe0e9d0",
-      "latest/sglang-1.4/input.yaml": "1ca894b979e36ada68f9a3e6b9b7f1f1dedd985ee6d85eb130f29cf873d98ad4",
-      "latest/sglang-1.5-custom/input.yaml": "5f33532077e12ad560ccb47812b885a6d1a5a4353a59ff27f5e77b61b4af3154",
-      "latest/sglang-1.5/input.yaml": "a1acb6328c00db5dd7d133fffaa0eee65e9ab72fd1f9726d682ba2ab48204b26",
-      "latest/sglang/aggregated/multi/grove/input.yaml": "67e4306be073c1bed36d518a7407d3fb8024c5cbf4e8c67ee0ade7aa674172b9",
-      "latest/sglang/aggregated/single/component/input.yaml": "056c6bfdbccaa2fd7790dd1c857ef993a3db9c7d480601efbf8b429f8c36f13b",
-      "latest/sglang/aggregated/single/grove/input.yaml": "7234ba9913dd31a96b28eec5e5df3fef37fe02161b8e0da5e82320fe0b443626",
-      "latest/sglang/disaggregated/multi/grove/input.yaml": "83330ef0ead2a140f35775af2376f115af983045fbfbce8f70deb968907b0f8c",
-      "latest/sglang/disaggregated/single/grove/input.yaml": "bb152739cf9436fc65ed122969e40df66ef0e36a693d3abf7c3349931da7a510",
-      "latest/trtllm/aggregated/multi/grove/input.yaml": "8afa49fde2ad6aaa9a87c0cfe45ec3198e2a14cb0268637b03fe2354ae68e539",
-      "latest/trtllm/aggregated/single/grove/input.yaml": "954a760461d095516a4cabe21d0f66d3369b5423cefecb0578da96850425bfdf",
-      "latest/trtllm/disaggregated/multi/grove/input.yaml": "8cdc37f9b579aa1173881128e9c35e03a4b1277dc88fad4d47a8ea9deec538ce",
-      "latest/trtllm/disaggregated/single/grove/input.yaml": "a1f58b3d628f6e2ce8010a1f6c1e6f5bd60607cd162512e5e4d93ec10fd95432",
-      "latest/vllm/aggregated/multi/grove/input.yaml": "eb326ca410daed6c9a8f2f381884dfc4857fd450a0e8c0ff64ab230e9a0f3b7d",
-      "latest/vllm/aggregated/single/grove/input.yaml": "d480eb431c6b08bff0655fefeecd7c4451d6a215dd1987535a0b23ecf9135f26",
-      "latest/vllm/disaggregated/multi/grove/input.yaml": "99dfb3b0abcec75b5edaf42873caf194ea1acdff1d43d413063849cddc54b0fb",
-      "latest/vllm/disaggregated/single/grove/input.yaml": "46328a1bba4616baa11eb826eb0af68cbe2255bf10a19f8c811310c7a8ae5f4f"
+      "history/1.4.0/sglang-1.4/input.yaml": {
+        "baselineInputSHA256": "1a30f331c4f248890606a2967680c5b7c9cafc38fbc9ba3170fefc1069a283bc",
+        "capturedInputSHA256": "76116247c55a3446d5ed0798a988fe132a37b6178a9ebcd8f548d8874b7182b5",
+        "preservedServices": 2,
+        "publishedInputSHA256": "1a30f331c4f248890606a2967680c5b7c9cafc38fbc9ba3170fefc1069a283bc"
+      },
+      "history/1.4.0/sglang-1.5-custom/input.yaml": {
+        "baselineInputSHA256": "c25aaf19b06e1ed44f4b2006e102e1444f3c7167823f1c09ab5ffd338153f0f9",
+        "capturedInputSHA256": "6025f9d44de5be470c7af3c643c591516756ba9f1d736754dfde6bae166c9dd1",
+        "preservedServices": 2,
+        "publishedInputSHA256": "c25aaf19b06e1ed44f4b2006e102e1444f3c7167823f1c09ab5ffd338153f0f9"
+      },
+      "history/1.5.0/sglang-1.5/input.yaml": {
+        "baselineInputSHA256": "b3c74349976e8814eb92f5ad6f90e73272e3adc15969f7be6b656a2e8c37e27e",
+        "capturedInputSHA256": "3ef9d58d5bdf71d56cee6fce0a418e20171a5438fda9ea1cb9d5b677fbb1176b",
+        "preservedServices": 2,
+        "publishedInputSHA256": "b3c74349976e8814eb92f5ad6f90e73272e3adc15969f7be6b656a2e8c37e27e"
+      },
+      "history/1.6.0/sglang/aggregated/multi/grove/input.yaml": {
+        "baselineInputSHA256": "41b47a9110870d299acdd6ccea606dd6ad7e86accbbee61f5b45d24540ad43e3",
+        "capturedInputSHA256": "a8997a4c4dd758f333ef59e9a77565e216cfb63c36eb9b5c1948beada0c57bad",
+        "preservedServices": 2,
+        "publishedInputSHA256": "41b47a9110870d299acdd6ccea606dd6ad7e86accbbee61f5b45d24540ad43e3"
+      },
+      "history/1.6.0/sglang/aggregated/single/component/input.yaml": {
+        "baselineInputSHA256": "c8da4138609088eba2f9be42ac6bf15baef18f6b097644c60770eb0ea8a7d16f",
+        "capturedInputSHA256": "e16e841812f308fb021c0456554a8e3538e5f024dcab1e417a7ce5b9fce0054a",
+        "preservedServices": 2,
+        "publishedInputSHA256": "c8da4138609088eba2f9be42ac6bf15baef18f6b097644c60770eb0ea8a7d16f"
+      },
+      "history/1.6.0/sglang/aggregated/single/grove/input.yaml": {
+        "baselineInputSHA256": "19001d5e9a1b5dd2d08d0bdb03a5e6f0bd629f20c8d17c9e2da56368485000ae",
+        "capturedInputSHA256": "fb3dcb4b559e6f344df93c754858f31e474d92ecfcc9fb86f57e7e0b94f628f4",
+        "preservedServices": 2,
+        "publishedInputSHA256": "19001d5e9a1b5dd2d08d0bdb03a5e6f0bd629f20c8d17c9e2da56368485000ae"
+      },
+      "history/1.6.0/sglang/disaggregated/multi/grove/input.yaml": {
+        "baselineInputSHA256": "1ad61a49ba4b5ea5787399ea2e42cda43127a8f43a647a99658dbe76faebd4a3",
+        "capturedInputSHA256": "f58deb559d7404547c908dca2837230b082e7c50e3b02f79c0bc2dcc395e5d2a",
+        "preservedServices": 3,
+        "publishedInputSHA256": "1ad61a49ba4b5ea5787399ea2e42cda43127a8f43a647a99658dbe76faebd4a3"
+      },
+      "history/1.6.0/sglang/disaggregated/single/grove/input.yaml": {
+        "baselineInputSHA256": "f17d3b14a60dfab43d1c50905ddb6235e044c782151c70a8409c3ca6bef096b8",
+        "capturedInputSHA256": "869c3baea565e83687e197c9470dbadd325c3cb8b36a239e358940082be826cf",
+        "preservedServices": 3,
+        "publishedInputSHA256": "f17d3b14a60dfab43d1c50905ddb6235e044c782151c70a8409c3ca6bef096b8"
+      },
+      "history/1.6.0/trtllm/aggregated/multi/grove/input.yaml": {
+        "baselineInputSHA256": "4eb1e874d6fbe135acf177c7d70907e2eab7acf54dd5af49c208d538fc4096e0",
+        "capturedInputSHA256": "e8ed74657fa2afdecf95e83ad602f7d275211c79e5cc49841f68357c7eb048ce",
+        "preservedServices": 2,
+        "publishedInputSHA256": "4eb1e874d6fbe135acf177c7d70907e2eab7acf54dd5af49c208d538fc4096e0"
+      },
+      "history/1.6.0/trtllm/aggregated/single/grove/input.yaml": {
+        "baselineInputSHA256": "ce3a7b343c0860bb7cd1e2e183f2a9c2d00c6ab1a7ffe20ffa8ed903ca04b6c4",
+        "capturedInputSHA256": "3259cab3d865adc40042e5725ebb1fd98db66d811a9109b30210a469ec3d28b1",
+        "preservedServices": 2,
+        "publishedInputSHA256": "ce3a7b343c0860bb7cd1e2e183f2a9c2d00c6ab1a7ffe20ffa8ed903ca04b6c4"
+      },
+      "history/1.6.0/trtllm/disaggregated/multi/grove/input.yaml": {
+        "baselineInputSHA256": "d8443fa3dd2f5b2bfc30fed866a80b3b869d6912ae6f2f3156d7b19301a85898",
+        "capturedInputSHA256": "69e6d0bb8defc4a70a197dd3551777dba67df9847bd7f65c82c91e27791728ed",
+        "preservedServices": 3,
+        "publishedInputSHA256": "d8443fa3dd2f5b2bfc30fed866a80b3b869d6912ae6f2f3156d7b19301a85898"
+      },
+      "history/1.6.0/trtllm/disaggregated/single/grove/input.yaml": {
+        "baselineInputSHA256": "1ed7063c35652a9662a3678a129f3bf594b391ce5e22eb9efdf93069af650fc7",
+        "capturedInputSHA256": "3e5ecfe2ab3d0a71fd15432e4f04510f1b00163dd54dcc0b709e5a5631607cfa",
+        "preservedServices": 3,
+        "publishedInputSHA256": "1ed7063c35652a9662a3678a129f3bf594b391ce5e22eb9efdf93069af650fc7"
+      },
+      "history/1.6.0/vllm/aggregated/multi/grove/input.yaml": {
+        "baselineInputSHA256": "66ea5bb8e36e48aac590c96f6d3fe5e80c87bde309e97373fa41471658aa326f",
+        "capturedInputSHA256": "48901954ddf10f2e6160538ee5002ac0e5caaa25f20bd26032e04188fefb9e36",
+        "preservedServices": 2,
+        "publishedInputSHA256": "66ea5bb8e36e48aac590c96f6d3fe5e80c87bde309e97373fa41471658aa326f"
+      },
+      "history/1.6.0/vllm/aggregated/single/grove/input.yaml": {
+        "baselineInputSHA256": "de55445edd65a3b833710dab4606b17d40086df6fe98cc8220860c04279192e6",
+        "capturedInputSHA256": "473b76770444ebf543e42f85b506463ca3cd7529d306006639233ab753d5a4ed",
+        "preservedServices": 2,
+        "publishedInputSHA256": "de55445edd65a3b833710dab4606b17d40086df6fe98cc8220860c04279192e6"
+      },
+      "history/1.6.0/vllm/disaggregated/multi/grove/input.yaml": {
+        "baselineInputSHA256": "300f10e8bbb33ef4cff407d6f7c5c9ade94fc227cbcd5ac843cdef21df82c5e6",
+        "capturedInputSHA256": "7238fb721eb0c40fd48b13e9ccadb36c7cc6ceec5924e61f36e43c24be4e090f",
+        "preservedServices": 3,
+        "publishedInputSHA256": "300f10e8bbb33ef4cff407d6f7c5c9ade94fc227cbcd5ac843cdef21df82c5e6"
+      },
+      "history/1.6.0/vllm/disaggregated/single/grove/input.yaml": {
+        "baselineInputSHA256": "2bc296493cfeac3ab8e5743ff6425aa63548610fdc2c08cd54abaa14f02b5012",
+        "capturedInputSHA256": "b20350f898b2677ba9136c03b5d1502ebf72f181bd0c285635b3dc088961de6e",
+        "preservedServices": 3,
+        "publishedInputSHA256": "2bc296493cfeac3ab8e5743ff6425aa63548610fdc2c08cd54abaa14f02b5012"
+      }
     },
-    "inventoryRevision": "75d0686fb7def243ab5a07ec69159427b169675c",
-    "missingScenarios": [
-      "sglang/aggregated/multi/component",
-      "sglang/disaggregated/multi/component",
-      "sglang/disaggregated/multi/disaggregatedset",
-      "sglang/disaggregated/single/component",
-      "trtllm/aggregated/multi/component",
-      "trtllm/aggregated/single/component",
-      "trtllm/disaggregated/multi/component",
-      "trtllm/disaggregated/multi/disaggregatedset",
-      "trtllm/disaggregated/single/component",
-      "vllm/aggregated/multi/component",
-      "vllm/aggregated/single/component",
-      "vllm/disaggregated/multi/component",
-      "vllm/disaggregated/multi/disaggregatedset",
-      "vllm/disaggregated/single/component"
-    ],
-    "promotedScenarios": [
-      "sglang/aggregated/multi/grove",
-      "sglang/aggregated/single/component",
-      "sglang/aggregated/single/grove",
-      "sglang/disaggregated/multi/grove",
-      "sglang/disaggregated/single/grove",
-      "trtllm/aggregated/multi/grove",
-      "trtllm/aggregated/single/grove",
-      "trtllm/disaggregated/multi/grove",
-      "trtllm/disaggregated/single/grove",
-      "vllm/aggregated/multi/grove",
-      "vllm/aggregated/single/grove",
-      "vllm/disaggregated/multi/grove",
-      "vllm/disaggregated/single/grove"
-    ],
-    "requiredScenarios": [
-      "sglang/aggregated/multi/component",
-      "sglang/aggregated/multi/grove",
-      "sglang/aggregated/single/component",
-      "sglang/aggregated/single/grove",
-      "sglang/disaggregated/multi/component",
-      "sglang/disaggregated/multi/disaggregatedset",
-      "sglang/disaggregated/multi/grove",
-      "sglang/disaggregated/single/component",
-      "sglang/disaggregated/single/grove",
-      "trtllm/aggregated/multi/component",
-      "trtllm/aggregated/multi/grove",
-      "trtllm/aggregated/single/component",
-      "trtllm/aggregated/single/grove",
-      "trtllm/disaggregated/multi/component",
-      "trtllm/disaggregated/multi/disaggregatedset",
-      "trtllm/disaggregated/multi/grove",
-      "trtllm/disaggregated/single/component",
-      "trtllm/disaggregated/single/grove",
-      "vllm/aggregated/multi/component",
-      "vllm/aggregated/multi/grove",
-      "vllm/aggregated/single/component",
-      "vllm/aggregated/single/grove",
-      "vllm/disaggregated/multi/component",
-      "vllm/disaggregated/multi/disaggregatedset",
-      "vllm/disaggregated/multi/grove",
-      "vllm/disaggregated/single/component",
-      "vllm/disaggregated/single/grove"
-    ],
-    "sourceRef": "v1.6.0",
-    "sourceRevision": "701da25292ecca8f64d770cc0b17d389200019a1"
+    "policy": "preserve-predecessor-service-ip-literals/v1"
   },
   "inputs": {
     "history/1.4.0/sglang-1.4/input.yaml": "1a30f331c4f248890606a2967680c5b7c9cafc38fbc9ba3170fefc1069a283bc",
     "history/1.4.0/sglang-1.5-custom/input.yaml": "c25aaf19b06e1ed44f4b2006e102e1444f3c7167823f1c09ab5ffd338153f0f9",
     "history/1.5.0/sglang-1.5/input.yaml": "b3c74349976e8814eb92f5ad6f90e73272e3adc15969f7be6b656a2e8c37e27e",
+    "history/1.5.0/sglang/aggregated/multi/component/input.yaml": "e396e854d251f9319f7d207ab823fbce71b406308537e953aad031e924bedd6b",
+    "history/1.5.0/sglang/aggregated/multi/grove/input.yaml": "243c48a34b03671555feb6c7a9d3ff0bbaaedbf0b15de3bfdace4f8e23f434d2",
     "history/1.6.0/sglang/aggregated/multi/grove/input.yaml": "41b47a9110870d299acdd6ccea606dd6ad7e86accbbee61f5b45d24540ad43e3",
     "history/1.6.0/sglang/aggregated/single/component/input.yaml": "c8da4138609088eba2f9be42ac6bf15baef18f6b097644c60770eb0ea8a7d16f",
     "history/1.6.0/sglang/aggregated/single/grove/input.yaml": "19001d5e9a1b5dd2d08d0bdb03a5e6f0bd629f20c8d17c9e2da56368485000ae",
@@ -101,10 +120,37 @@
     "history/1.6.0/vllm/aggregated/multi/grove/input.yaml": "66ea5bb8e36e48aac590c96f6d3fe5e80c87bde309e97373fa41471658aa326f",
     "history/1.6.0/vllm/aggregated/single/grove/input.yaml": "de55445edd65a3b833710dab4606b17d40086df6fe98cc8220860c04279192e6",
     "history/1.6.0/vllm/disaggregated/multi/grove/input.yaml": "300f10e8bbb33ef4cff407d6f7c5c9ade94fc227cbcd5ac843cdef21df82c5e6",
-    "history/1.6.0/vllm/disaggregated/single/grove/input.yaml": "2bc296493cfeac3ab8e5743ff6425aa63548610fdc2c08cd54abaa14f02b5012"
+    "history/1.6.0/vllm/disaggregated/single/grove/input.yaml": "2bc296493cfeac3ab8e5743ff6425aa63548610fdc2c08cd54abaa14f02b5012",
+    "history/1.7.0/sglang/aggregated/multi/component/input.yaml": "4ac6054796ebf5226b22918a3c9dc49fa169a1a6faaf0d20b901f3032fd17513",
+    "history/1.7.0/sglang/aggregated/multi/grove/input.yaml": "b302265d579de7b04f50598c4d48a5e9022cfc2a3e3160f3d78a688b578edf78",
+    "history/1.7.0/sglang/aggregated/single/component/input.yaml": "3b021a174d0606994353ecf3602bdd50d6aa0c2aa84e6abb9479b8a3e1cff1e4",
+    "history/1.7.0/sglang/aggregated/single/grove/input.yaml": "882c256d12d6f7fee4929d6ceba95635c8e61e2486337ce1531de00324783271",
+    "history/1.7.0/sglang/disaggregated/multi/component/input.yaml": "d4722c602e277536ca57f0947bc341392a61be823e15852a527e264357ff7e00",
+    "history/1.7.0/sglang/disaggregated/multi/disaggregatedset/input.yaml": "640fba816f67a9c845867cf90954d6f75a71a3b38ca6f0fa1757470a96429f6b",
+    "history/1.7.0/sglang/disaggregated/multi/grove/input.yaml": "ba8b24c1552291687ff13f82585e29d0f016ef5578809f4966dcde7ff47adfd2",
+    "history/1.7.0/sglang/disaggregated/single/component/input.yaml": "ff66e70bd53a8298a0e2ec4dea9d1df938967674d5dd6d1eec8193c8175a0741",
+    "history/1.7.0/sglang/disaggregated/single/grove/input.yaml": "c1645ec7f9f17092ede988a930d4e3e9cc889897967a714c6b8165a0a30dd98f",
+    "history/1.7.0/trtllm/aggregated/multi/component/input.yaml": "25cc677f52df27deb633c5e0cac487c5f64dc5c255dd35b60b798f13c2571f46",
+    "history/1.7.0/trtllm/aggregated/multi/grove/input.yaml": "3e3269b183c4213e86fbe468110dd8599a683d86e0892fd3154532124516b36c",
+    "history/1.7.0/trtllm/aggregated/single/component/input.yaml": "930164a88b4ca92ea30d8436ecc543dc6ac8823cf9452faaaeb43d252587d2ab",
+    "history/1.7.0/trtllm/aggregated/single/grove/input.yaml": "e8d2cf0952914119240961f00be9f0d4c3c9ef430a3cb7a99ef990cc8354f685",
+    "history/1.7.0/trtllm/disaggregated/multi/component/input.yaml": "64f3ff703c260d4a3afc6fa335d7780d7de97b95ee7b0de0e7db26081b69990f",
+    "history/1.7.0/trtllm/disaggregated/multi/disaggregatedset/input.yaml": "cae66757be535e37e2bf708162fe58626647d0f3f9a5c05687cc3ce1ee7c46c5",
+    "history/1.7.0/trtllm/disaggregated/multi/grove/input.yaml": "a1666613e0cfbe794c3c5fb1407d0b99626bf6fd574e4b9cb1030d448681bec6",
+    "history/1.7.0/trtllm/disaggregated/single/component/input.yaml": "0d59095cb7f364ace9c8f19184c5c60c48afeda8a0fc09f0f5e7d337fac1bbde",
+    "history/1.7.0/trtllm/disaggregated/single/grove/input.yaml": "32386e998380035add104e5b965d818ed53bf345ac95641776e2e19eeedf91f4",
+    "history/1.7.0/vllm/aggregated/multi/component/input.yaml": "c75c24c6edcba5c3b180def1a921501732e2f7ecca6e3980d50be2c0c9011716",
+    "history/1.7.0/vllm/aggregated/multi/grove/input.yaml": "5a661ae67255d4ed3a6783d0505bab3e97d7d770ac1b82ca29f0fcc65f7280a6",
+    "history/1.7.0/vllm/aggregated/single/component/input.yaml": "728f1d6c14517e0c10f017634c3519e27f60b98d1b894187fbedd31d1bfa0c0c",
+    "history/1.7.0/vllm/aggregated/single/grove/input.yaml": "29061ef333c85d34e41eaa9e44106d14cb8b96b576345d44e930318d8795354d",
+    "history/1.7.0/vllm/disaggregated/multi/component/input.yaml": "9ca47985f5d6f070bbcbbe1fc72b07de96ef588000e9df0df092674ebc16ee8b",
+    "history/1.7.0/vllm/disaggregated/multi/disaggregatedset/input.yaml": "197eaa2be921c9c4a82c5f11981d4ce54e71a7a3f38a7934f8f17f8db70194fe",
+    "history/1.7.0/vllm/disaggregated/multi/grove/input.yaml": "dd644b1c9c16145a362488a026c78d6a02515776e57ce5812a8c1ec19621383c",
+    "history/1.7.0/vllm/disaggregated/single/component/input.yaml": "6d32ff2759faa537e9306082599fd153ce8a9224f82d4b30932243d4468a1048",
+    "history/1.7.0/vllm/disaggregated/single/grove/input.yaml": "b57a0cb83704669e0c9d8c02f7cc240dc0710a1c6478ee6d5f8f5b6d34a5fedc"
   },
-  "reconciledVersion": "1.6.0",
+  "reconciledVersion": "1.7.0",
   "sourceKind": "release-tag",
-  "sourceRef": "v1.6.0",
-  "sourceRevision": "701da25292ecca8f64d770cc0b17d389200019a1"
+  "sourceRef": "v1.7.0",
+  "sourceRevision": "1a96a04cc606e5f36c5a473f5127cf9b860679c2"
 }
