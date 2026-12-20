@@ -22,7 +22,7 @@ use dynamo_runtime::{
 };
 use dynamo_scheduler::host::{PrefillLoadEstimator, RouterConfigOverride, RoutingConstraints};
 use dynamo_worker_selection::host::ConditionalDisaggPolicy;
-use futures::{StreamExt, stream};
+use futures::{StreamExt, future::BoxFuture, stream};
 
 use crate::{
     RoutingHost, SelectionPolicySource,
@@ -576,16 +576,17 @@ impl
                 // Neither the passthrough nor the conditional-disaggregation bypass below: a
                 // Topology B target's decoders refuse decode without a session. Text only, so
                 // no encoder handoff to check.
-                // boxed: inline, this future overflows a worker thread's stack in debug builds
-                return Box::pin(self.prefill_and_decode(
-                    context.map(|_| req),
-                    next,
-                    handoff,
-                    session_affinity,
-                    passthrough_phase,
-                    requires_prefill,
-                    Some(route),
-                ))
+                return boxed(|| {
+                    self.prefill_and_decode(
+                        context.map(|_| req),
+                        next,
+                        handoff,
+                        session_affinity,
+                        passthrough_phase,
+                        requires_prefill,
+                        Some(route),
+                    )
+                })
                 .await;
             }
             Some(SpecDecodeRoute::DecodeFirst(route)) => Some(route),
@@ -594,14 +595,9 @@ impl
         if self.decode_first.is_some() && req.get_annotation_value("query_instance_id").is_none() {
             let session_affinity = disaggregated_preflight(&req, &context)?;
             if let Some(route) = spec_decode_route {
-                // boxed: inline, this future overflows a worker thread's stack in debug builds
-                return Box::pin(self.generate_spec_decode_first(
-                    route,
-                    req,
-                    context,
-                    next,
-                    session_affinity,
-                ))
+                return boxed(|| {
+                    self.generate_spec_decode_first(route, req, context, next, session_affinity)
+                })
                 .await;
             }
             return self
@@ -714,6 +710,17 @@ fn prefill_changed_error() -> anyhow::Error {
         .message("Prefill target changed during conditional decode planning")
         .build()
         .into()
+}
+
+/// Creates the future `make` returns and boxes it, in this function's stack frame. An
+/// unoptimized build keeps each future an async fn creates in that function's poll frame, even
+/// one boxed at once, and a request's poll passes through many such frames on a thread stack of
+/// 2 MiB by default. Created here, the future leaves only a pointer in its caller's frame.
+fn boxed<'a, F>(make: impl FnOnce() -> F) -> BoxFuture<'a, F::Output>
+where
+    F: Future + Send + 'a,
+{
+    Box::pin(make())
 }
 
 /// Checks a request that will run a remote prefill, and returns the session
@@ -1201,7 +1208,7 @@ impl PrefillRouter {
         let prefill_stop = session
             .as_ref()
             .map_or_else(|| engine_ctx.clone(), |session| session.prefill_stop());
-        let prefill = async {
+        let prefill = boxed(|| async {
             let dispatched = self
                 .dispatch_prefill(
                     prefill_context,
@@ -1221,21 +1228,20 @@ impl PrefillRouter {
             }
             self.finish_prefill_dispatch(&req, dispatched, prefill_phase_barrier)
                 .await
-        };
+        });
         // The session stops when dropped: on each return below that sends no decode, as for a
         // prefill that ends the request.
         let (prefill_result, session) = match session {
             None => (prefill.await, None),
-            // boxed: inline, this future overflows a worker thread's stack in debug builds
-            Some(session) => match Box::pin(self.start_session(session, prefill, &req)).await {
+            Some(session) => match boxed(|| self.start_session(session, prefill, &req)).await {
                 SessionStart::Ready(remote, session) => (Ok(remote), Some(session)),
                 SessionStart::PrefillFailed(error) => (Err(error), None),
                 SessionStart::Failed(error, prefilled) => {
                     if let Some(remote) = prefilled {
                         let migratable = crate::migration::is_migratable(error.as_ref());
-                        Box::pin(
-                            self.free_staged_kv(req, remote, &tracker, context, next, migratable),
-                        )
+                        boxed(|| {
+                            self.free_staged_kv(req, remote, &tracker, context, next, migratable)
+                        })
                         .await;
                     }
                     // For the lifecycle a failed attempt, as a failed prefill is below. Parked
