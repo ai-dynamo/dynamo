@@ -213,10 +213,11 @@ def unversioned_redirect_collisions(
     Fern applies ``redirects`` before serving pages, so an unversioned source
     such as ``/dynamo/digest/:slug*`` hijacks every Latest digest page.
     ``live_slugs`` are the default version's page slugs relative to the site
-    root (``resolve_translation_links.build_slug_map`` values). Sources whose
+    root (``resolve_translation_links.build_route_set``). Sources whose
     first segment is a version (``dev``, ``latest``, ``vX.Y.Z``) or a locale
     are out of scope. A literal source collides when it equals a page slug; a
-    parameterized source collides when any page lives under its literal prefix.
+    parameterized source collides when any page lives under its literal prefix;
+    one with no literal prefix (``/dynamo/:slug*``) shadows every live page.
     """
     live = {s.strip("/") for s in live_slugs if s and s.strip("/")}
     hits: list[str] = []
@@ -239,6 +240,8 @@ def unversioned_redirect_collisions(
         prefix = "/".join(literal)
         if len(literal) == len(segments):
             collides = prefix in live
+        elif not literal:
+            collides = bool(live)
         else:
             collides = any(s == prefix or s.startswith(prefix + "/") for s in live)
         if collides:
@@ -248,7 +251,7 @@ def unversioned_redirect_collisions(
 
 def redirect_collisions_for_nav(docs_yml: Path, nav_yml: Path) -> list[str]:
     """``unversioned_redirect_collisions`` for a docs.yml against one version nav."""
-    from resolve_translation_links import build_slug_map  # sibling script
+    from resolve_translation_links import build_route_set  # sibling script
 
     docs = yaml.safe_load(docs_yml.read_text(encoding="utf-8")) or {}
     locales = tuple(
@@ -256,9 +259,8 @@ def redirect_collisions_for_nav(docs_yml: Path, nav_yml: Path) -> list[str]:
         for t in docs.get("translations") or []
         if isinstance(t, dict) and t.get("lang") and not t.get("default")
     )
-    slugs = build_slug_map(nav_yml).values()
     return unversioned_redirect_collisions(
-        docs.get("redirects") or [], set(slugs), locales=locales
+        docs.get("redirects") or [], build_route_set(nav_yml), locales=locales
     )
 
 

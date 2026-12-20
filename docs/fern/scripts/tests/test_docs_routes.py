@@ -328,6 +328,47 @@ def test_collision_check_flags_dev_hijacking_rules() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "source", ["/dynamo/deployment/compatibility", "/dynamo/reference/compatibility"]
+)
+def test_collision_check_sees_every_route_of_a_reused_file(
+    tmp_path: Path, source: str
+) -> None:
+    nav = {
+        "navigation": [
+            {
+                "section": "Deployment",
+                "contents": [{"page": "Compatibility", "path": "compat.mdx"}],
+            },
+            {
+                "section": "Reference",
+                "contents": [
+                    {"page": "Compatibility", "path": "compat.mdx", "hidden": True}
+                ],
+            },
+        ]
+    }
+    nav_yml = tmp_path / "index.yml"
+    nav_yml.write_text(yaml.safe_dump(nav), encoding="utf-8")
+    docs_yml = tmp_path / "docs.yml"
+    docs_yml.write_text(
+        yaml.safe_dump({"redirects": [{"source": source, "destination": "/dynamo/x"}]}),
+        encoding="utf-8",
+    )
+    assert redirect_collisions_for_nav(docs_yml, nav_yml) == [source]
+
+
+def test_collision_check_flags_root_wildcard() -> None:
+    redirects = [
+        {"source": "/dynamo/:slug*", "destination": "/dynamo/dev/:slug*"},
+        {"source": "/dynamo/dev/:slug*", "destination": "/dynamo/dev/x"},
+    ]
+    assert unversioned_redirect_collisions(redirects, {"community"}) == [
+        "/dynamo/:slug*"
+    ]
+    assert unversioned_redirect_collisions(redirects, set()) == []
+
+
 def test_no_unversioned_redirect_shadows_a_live_source_route() -> None:
     assert redirect_collisions_for_nav(DOCS_YML, INDEX_YML) == []
 
