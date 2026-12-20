@@ -1,11 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import asyncio
 import logging
 import os
+import subprocess
 import time
 from contextlib import ExitStack
-from typing import Any, Callable, ContextManager
+from pathlib import Path
+from typing import Any, Callable, ContextManager, Iterable
+
+import aiohttp
+import pytest
 
 from tests.router.common import (
     _test_kv_event_publisher_disabled_diagnostic,
@@ -21,6 +27,7 @@ from tests.router.router_process import FrontendRouterProcess
 from tests.utils.constants import DynamoPortRange
 from tests.utils.output_paths import resolve_test_output_path
 from tests.utils.port_utils import allocate_ports, deallocate_ports
+from tests.utils.router_nvext import parse_sse_json_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +56,136 @@ def build_test_payload(model_name: str) -> dict[str, Any]:
         "stream": True,
         "max_tokens": 10,
     }
+
+
+async def wait_for_model_ready(
+    session: aiohttp.ClientSession, port: int, model_name: str, timeout: float = 90
+) -> None:
+    """Waits until the frontend reports `model_name` ready, without sending a
+    completion."""
+    ready = f"http://localhost:{port}/v1/models/{model_name}/ready"
+    deadline = asyncio.get_running_loop().time() + timeout
+    while True:
+        try:
+            async with session.get(ready) as response:
+                if response.status == 200:
+                    return
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            pass
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError(f"the frontend never reported {model_name} ready")
+        await asyncio.sleep(0.2)
+
+
+# The passes of the speculative-decoding cases over routing modes and Migration. A
+# frontend's label is `<routing mode>-<off|on>`, Migration off or on.
+ROUTING_MODES = ("kv", "round-robin", "random")
+SWEEP = tuple(
+    f"{mode}-{migration}" for mode in ROUTING_MODES for migration in ("off", "on")
+)
+MIGRATION_LIMIT = 3
+
+
+def frontend_options(labels: Iterable[str], **options: Any) -> dict[str, dict]:
+    """Each label's frontend options: its routing mode, its Migration limit, and
+    `options`."""
+    frontends = {}
+    for label in labels:
+        mode, migration = label.rsplit("-", 1)
+        limit = MIGRATION_LIMIT if migration == "on" else 0
+        frontends[label] = {"router_mode": mode, "migration_limit": limit, **options}
+    return frontends
+
+
+def migrates(label: str) -> bool:
+    """Whether the frontend `label` names runs with Migration on."""
+    return label.endswith("-on")
+
+
+def routing_passes(
+    fast: Iterable[str], timeout: int, sweep_timeout: int, **options: Any
+) -> list:
+    """A case's `frontends` parameters: the fast pass, before merge, with the frontends
+    `fast` labels, and the sweep, nightly, with one frontend for each routing mode and
+    Migration setting; all against the same workers."""
+    return [
+        pytest.param(
+            frontend_options(fast, **options),
+            id="fast",
+            marks=[pytest.mark.pre_merge, pytest.mark.timeout(timeout)],
+        ),
+        pytest.param(
+            frontend_options(SWEEP, **options),
+            id="sweep",
+            marks=[pytest.mark.nightly, pytest.mark.timeout(sweep_timeout)],
+        ),
+    ]
+
+
+# The mixed-version tests run an older frontend from a venv of its own: one with
+# decode-first disaggregation but no speculative decoding, or one from before decode-first
+# disaggregation. Each such test runs only when its variable names that venv. To make one,
+# check the older commit out in a worktree, create a venv there with this one's packages,
+# install the worktree's `components` editable, and run `maturin develop` in its
+# `lib/bindings/python` with that venv active.
+DECODE_FIRST_FRONTEND_VENV = "DYN_TEST_DECODE_FIRST_FRONTEND_VENV"
+PLAIN_DISAGG_FRONTEND_VENV = "DYN_TEST_PLAIN_DISAGG_FRONTEND_VENV"
+
+
+def older_frontend_python(variable: str) -> str:
+    """The Python of the older frontend's venv that `variable` names; skips the test when
+    it is unset. That venv must import `dynamo` from outside this checkout."""
+    venv = os.environ.get(variable)
+    if not venv:
+        pytest.skip(f"{variable} does not name an older frontend's venv")
+    python = os.path.join(venv, "bin", "python")
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in ("PYTHONPATH", "VIRTUAL_ENV")
+    }
+    found = subprocess.run(
+        [
+            python,
+            "-c",
+            "import dynamo._core, dynamo.frontend as frontend; "
+            "print(frontend.__file__); print(dynamo._core.__file__)",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+    ).stdout.split()
+    checkout = Path(__file__).resolve().parents[2]
+    for path in found:
+        assert checkout not in Path(path).resolve().parents, f"{variable}: {path}"
+    logger.info("Older frontend from %s: %s", variable, found)
+    return python
+
+
+async def complete_chat(
+    session: aiohttp.ClientSession, port: int, model_name: str
+) -> bool:
+    """Whether one streamed chat completion for `model_name` succeeded with some
+    content."""
+    try:
+        async with session.post(
+            f"http://localhost:{port}/v1/chat/completions",
+            json=build_test_payload(model_name),
+        ) as response:
+            body = await response.text()
+            if response.status != 200:
+                logger.info("completion failed: %s %s", response.status, body[:300])
+                return False
+    except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+        logger.info("completion failed: %s", error)
+        return False
+    chunks = list(parse_sse_json_chunks(body))
+    if any("error" in chunk for chunk in chunks):
+        logger.info("completion streamed an error: %s", body[:300])
+        return False
+    return any(chunk.get("choices") for chunk in chunks)
 
 
 class ManagedEngineProcessMixin:

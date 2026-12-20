@@ -130,6 +130,30 @@ def test_llm_registration_dataclass_matches_binding(kwargs):
     assert cfg.llm.enable_eagle is kwargs.get("enable_eagle", False)
 
 
+@pytest.mark.unified
+def test_llm_registration_carries_spec_decode_keys():
+    keys = {
+        "decode_first": True,
+        "model_role": "target",
+        "draft_model": "org/draft",
+        "disagg_spec_decode": {"version": 1, "order": "decode_first"},
+        "draft_decoder": "dd-0",
+    }
+    registration = LlmRegistration(**keys)
+    llm = backend.EngineConfig(
+        model="target-model",
+        llm=backend.LlmRegistration(**asdict(registration)),
+    ).llm
+    assert {key: getattr(llm, key) for key in keys} == keys
+    plain = backend.LlmRegistration()
+    assert (
+        plain.model_role,
+        plain.draft_model,
+        plain.disagg_spec_decode,
+        plain.draft_decoder,
+    ) == (None, None, None, None)
+
+
 def test_worker_config_minimum_args():
     """``namespace`` is the only required positional arg; the rest fall
     back to the same defaults the Rust ``WorkerConfig::default`` uses."""

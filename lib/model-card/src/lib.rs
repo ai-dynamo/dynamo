@@ -22,6 +22,7 @@ pub mod readiness;
 pub mod reasoning_field;
 pub mod request_template;
 pub mod router_config;
+pub mod spec_decode;
 
 // These live in `dynamo-model-card-types`, so the frontend protocols name them without
 // the runtime; they keep their paths here.

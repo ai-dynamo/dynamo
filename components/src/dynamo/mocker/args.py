@@ -2,6 +2,7 @@
 #  SPDX-License-Identifier: Apache-2.0
 
 import argparse
+import json
 import logging
 import os
 import tempfile
@@ -201,6 +202,17 @@ def validate_worker_type_args(args: argparse.Namespace) -> None:
     # Sync booleans from disaggregation_mode
     args.is_prefill_worker = args.disaggregation_mode == "prefill"
     args.is_decode_worker = args.disaggregation_mode == "decode"
+
+
+def parse_json_object(value: str) -> dict:
+    """Parse a command-line JSON object, such as a ``disagg_spec_decode`` block."""
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as error:
+        raise argparse.ArgumentTypeError(f"not valid JSON: {error}") from error
+    if not isinstance(parsed, dict):
+        raise argparse.ArgumentTypeError("must be a JSON object")
+    return parsed
 
 
 def parse_bootstrap_ports(ports_str: str | None) -> list[int]:
@@ -672,6 +684,68 @@ def _add_mocker_arguments(parser: argparse.ArgumentParser, env: ArgEnv | None) -
         help="Decode-first disaggregation: a decode worker registers decode_first and "
         "admits each request with its first output; a prefill worker refuses a request "
         "without that admission.",
+    )
+
+    # Disaggregated speculative decoding: card keys and the pairing taint.
+    parser.add_argument(
+        "--model-role",
+        type=str,
+        default=None,
+        choices=["target", "draft"],
+        help="Speculative-decoding role published on the card: 'target' on a target "
+        "model's decoders, 'draft' on draft-model workers (default: none).",
+    )
+    parser.add_argument(
+        "--draft-model",
+        type=str,
+        default=None,
+        help="The draft model's name, published on a target model's decoders "
+        "(default: none).",
+    )
+    parser.add_argument(
+        "--disagg-spec-decode",
+        type=parse_json_object,
+        default=None,
+        help="The versioned speculative-decoding block published on the card, as a JSON "
+        'object such as {"version": 1, "order": "decode_first"} (default: none).',
+    )
+    parser.add_argument(
+        "--spec-decode-draft-decoder",
+        type=str,
+        default=None,
+        help="The draft decoder this worker is paired with, published as the "
+        "dynamo.spec_decode/draft_decoder=<id> taint (default: none).",
+    )
+    # Disaggregated speculative decoding: test behaviors.
+    parser.add_argument(
+        "--spec-decode-accept",
+        type=str,
+        default="offered",
+        choices=["offered", "target", "draft", "none"],
+        help="Which offered models a decode-first target decoder accepts: every offered "
+        "model, the target, the draft, or none (default: offered).",
+    )
+    parser.add_argument(
+        "--spec-decode-plain-prefill",
+        action="store_true",
+        default=False,
+        help="A --decode-first prefill worker runs a request without a decode admission as "
+        "a plain prefill instead of refusing it (mixed-version tests).",
+    )
+    parser.add_argument(
+        "--spec-decode-session-wait-ms",
+        type=int,
+        default=0,
+        help="How long a session target decoder waits before its first token, standing "
+        "in for its wait for the draft's state, in milliseconds (default: 0).",
+    )
+    parser.add_argument(
+        "--spec-decode-fault-dir",
+        type=str,
+        default=None,
+        help="Directory where request-injected spec_decode_fault annotations record that "
+        "they fired, so each fires once per spec_decode_test_id across workers "
+        "(default: a fault fires on every request naming it).",
     )
     parser.add_argument(
         "--is-prefill-worker",

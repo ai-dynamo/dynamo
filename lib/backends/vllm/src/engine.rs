@@ -30,6 +30,7 @@ use crate::convert::{
 use crate::lora::{self, build_downloader, parse_load_lora, parse_lora_name, resolve_source_path};
 use crate::model::DiscoveredModel;
 use crate::proto as pb;
+use crate::spec_decode::{self, VllmSpecDecodeOptions};
 
 pub struct VllmEngine {
     endpoint: GrpcEndpoint,
@@ -53,6 +54,11 @@ pub struct VllmEngine {
     /// vLLM's reasoning parser decides when Dynamo's tool grammars apply, so
     /// they exclude the reasoning phase; set by `from_discovered`.
     engine_gates_reasoning: bool,
+    /// The speculative-decoding card fields `start` registers; set by `from_discovered`.
+    spec_decode: VllmSpecDecodeOptions,
+    /// The key under which a Topology B target decoder passes each session's descriptor to
+    /// vLLM; set by `from_discovered`.
+    spec_decode_descriptor_key: Option<String>,
 }
 
 fn cancelled(state: &ResponseState) -> LLMEngineOutput {
@@ -77,6 +83,9 @@ pub struct VllmEngineOptions {
     /// An explicit structural-tag setting. When unset, structural tags are on
     /// for vLLM versions that compile them.
     pub structural_tag: Option<StructuralTagFlag>,
+    /// Disaggregated speculative decoding: the card fields to register, and how a
+    /// Topology B target decoder passes each session's descriptor to vLLM.
+    pub spec_decode: VllmSpecDecodeOptions,
     /// The caller's worker settings, including its disaggregation role, which
     /// vLLM does not report. [`VllmEngine::connect`] replaces `model_name`
     /// and `served_model_name` with what vLLM reports, sets `model_input` to
@@ -97,6 +106,7 @@ impl VllmEngineOptions {
             http_endpoint: None,
             rl_world_size: None,
             structural_tag: None,
+            spec_decode: VllmSpecDecodeOptions::default(),
             worker: WorkerConfig::default(),
         }
     }
@@ -107,6 +117,7 @@ impl VllmEngineOptions {
         // engine deadline starts only when discovery starts.
         self.transport.validate()?;
         self.rl_admin_base_url()?;
+        self.spec_decode.validate(self.worker.disaggregation_mode)?;
         Ok(())
     }
 
@@ -148,6 +159,8 @@ impl VllmEngine {
             lost_reason: Arc::default(),
             readiness: std::sync::OnceLock::new(),
             engine_gates_reasoning: false,
+            spec_decode: VllmSpecDecodeOptions::default(),
+            spec_decode_descriptor_key: None,
         }
     }
 
@@ -176,6 +189,7 @@ impl VllmEngine {
             http_endpoint: _,
             rl_world_size,
             structural_tag,
+            spec_decode,
             worker,
         } = options;
         let dynamo_reasoning_parser = worker.reasoning_parser.is_some();
@@ -231,6 +245,8 @@ impl VllmEngine {
         let mut engine = Self::new(endpoint, model.clone(), mode, transport);
         engine.engine_gates_reasoning =
             model.reports_proto_0_6() && model.reasoning_parser().is_some();
+        engine.spec_decode_descriptor_key = spec_decode.descriptor_key(mode);
+        engine.spec_decode = spec_decode;
         // TODO: Remove this version check and default to `true` once the sidecar drops vLLM < 0.33.
         let structural_tag =
             resolve_structural_tag(structural_tag.as_ref(), model.compiles_structural_tags());
@@ -781,6 +797,9 @@ impl LLMEngine for VllmEngine {
         let observed = DiscoveredModel::from_proto(model, server)?;
         self.model.ensure_startup_compatible(&observed)?;
         let mut engine_config = observed.engine_config(!self.mode.is_encode())?;
+        if let Some(llm) = engine_config.llm.as_mut() {
+            self.spec_decode.register(llm, self.mode);
+        }
         if self.engine_gates_reasoning {
             // vLLM applies the tool grammar after reasoning ends, so the
             // frontend must not include a second reasoning phase in it.
@@ -880,6 +899,12 @@ impl LLMEngine for VllmEngine {
                 "max_thinking_tokens requires vLLM to run a reasoning parser",
             ));
         }
+        spec_decode::prepare_request(
+            &mut request,
+            self.mode,
+            self.spec_decode_descriptor_key.as_deref(),
+            self.spec_decode.is_draft_prefill(self.mode),
+        )?;
         let mut state = ResponseState::new(&request, self.mode);
         let data_parallel_rank = data_parallel_rank(&request, self.mode);
         let mut proto_request = build_generate_request(

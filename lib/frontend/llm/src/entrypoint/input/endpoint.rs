@@ -164,6 +164,9 @@ pub async fn run(
             // decode `needs` Prefill and prefill `needs` Decode). A worker
             // that is neither is a standalone `Aggregated` worker with no
             // peer dependency.
+            // A decode-first speculative-decoding target needs no prefill peer.
+            let needs =
+                dynamo_model_card::spec_decode::registered_needs(model.card(), worker_type, needs);
             model
                 .attach(
                     &endpoint,

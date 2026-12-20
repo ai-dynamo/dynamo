@@ -9,7 +9,7 @@ import json
 import os
 import socket
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Optional
 
 from dynamo.common.ais_perf_model import (
     engine_args_as_written,
@@ -228,6 +228,9 @@ def build_mocker_engine_args(args: argparse.Namespace) -> dict:
     runtime: dict[str, Any] = {"enable_local_indexer": True}
     if getattr(args, "decode_first", False):
         runtime["decode_first"] = True
+    spec_decode = _spec_decode_options(args)
+    if spec_decode:
+        runtime["spec_decode"] = spec_decode
     if getattr(args, "reasoning", None):
         runtime["reasoning"] = json.loads(args.reasoning)
     if getattr(args, "response_replay_trace_path", None):
@@ -236,6 +239,62 @@ def build_mocker_engine_args(args: argparse.Namespace) -> dict:
     if value is not None:
         return _normalize_with_ais_perf_model(engine_args)
     return normalize_mocker_config(engine_args)
+
+
+def _is_session_decoder(args: argparse.Namespace) -> bool:
+    """Whether the worker is a Topology B target decoder, whatever its block's version."""
+    block = getattr(args, "disagg_spec_decode", None) or {}
+    return bool(
+        getattr(args, "model_role", None) == "target"
+        and block.get("order") == "session"
+        and getattr(args, "is_decode_worker", False)
+    )
+
+
+def registered_spec_decode_block(args: argparse.Namespace) -> Optional[dict[str, Any]]:
+    """The ``disagg_spec_decode`` block the worker registers: the one it was given, plus
+    ``release_only: true`` on a Topology B target decoder with a version-1 block, which
+    takes a release request."""
+    block = getattr(args, "disagg_spec_decode", None)
+    if block is None or not _is_session_decoder(args) or block.get("version") != 1:
+        return block
+    return {**block, "release_only": True}
+
+
+def _spec_decode_options(args: argparse.Namespace) -> dict[str, Any]:
+    """The mocker's speculative-decoding options; empty when none apply."""
+    options: dict[str, Any] = {}
+    block = getattr(args, "disagg_spec_decode", None) or {}
+    if _is_session_decoder(args):
+        # A Topology B target decoder, whatever the block's version: a decoder at a
+        # version the frontend does not know stands in for one behind an older frontend.
+        draft_decoder = getattr(args, "spec_decode_draft_decoder", None)
+        if not draft_decoder:
+            raise ValueError(
+                "a session target decoder needs --spec-decode-draft-decoder"
+            )
+        options["session_decoder"] = draft_decoder
+        wait_ms = getattr(args, "spec_decode_session_wait_ms", 0) or 0
+        if wait_ms:
+            options["session_wait_ms"] = int(wait_ms)
+    accept = getattr(args, "spec_decode_accept", None)
+    if accept and accept != "offered":
+        options["accept"] = accept
+    if getattr(args, "draft_model", None):
+        options["draft_model"] = args.draft_model
+    if getattr(args, "model_role", None) == "draft" and getattr(
+        args, "is_prefill_worker", False
+    ):
+        options["draft_prefill"] = True
+        prompt = block.get("prompt") or {}
+        drop_token_ids = prompt.get("drop_token_ids") or []
+        if drop_token_ids:
+            options["drop_token_ids"] = [int(token) for token in drop_token_ids]
+    if getattr(args, "spec_decode_plain_prefill", False):
+        options["plain_prefill"] = True
+    if getattr(args, "spec_decode_fault_dir", None):
+        options["fault_dir"] = str(args.spec_decode_fault_dir)
+    return options
 
 
 def load_mocker_engine_args(args: argparse.Namespace) -> dict:

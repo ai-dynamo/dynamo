@@ -474,6 +474,66 @@ flat flags are deprecated with them.
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>full_prompt</Badge> <Badge intent="note" minimal>destination_missing</Badge></span>
 </ParamField>
 
+## Disaggregated speculative decoding
+
+These options let mocker workers stand in for a disaggregated speculative-decoding deployment
+in tests. The first four publish model-card keys; the others are test behaviors. Requests
+name themselves with a `spec_decode_test_id:<id>` annotation, and each worker logs when a leg
+of a named request starts and ends.
+
+<ParamField path="--model-role" type="string" default="null">
+  Speculative-decoding role published on the card: `target` on a target model's decoders,
+  `draft` on draft-model workers.
+
+  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>target</Badge> <Badge intent="note" minimal>draft</Badge></span>
+</ParamField>
+
+<ParamField path="--draft-model" type="string" default="null">
+  The draft model's name, published on a target model's decoders.
+</ParamField>
+
+<ParamField path="--disagg-spec-decode" type="string" default="null">
+  The versioned speculative-decoding block published on the card, as a JSON object:
+  `{"version": 1, "order": "decode_first"}` or `{"version": 1, "order": "session"}` on a
+  target's decoders, and `{"version": 1}` on a draft model's prefill workers, with a
+  `prompt.drop_token_ids` list when the draft's prompt leaves tokens out. A session target
+  decoder registers its version-1 block with `"release_only": true` added. A session target's
+  decoders also need `--max-model-len`: the frontend fills a request's missing `max_tokens`
+  from the context length they publish, and the target is not ready without one.
+</ParamField>
+
+<ParamField path="--spec-decode-draft-decoder" type="string" default="null">
+  The draft decoder a session target decoder is paired with, published as the
+  `dynamo.spec_decode/draft_decoder=<id>` taint. The decoder refuses with 502 a decode request
+  with neither a session's block nor a release's block (a health-check probe excepted), a
+  session on another draft decoder, and a release without the target prefill's handoff. It
+  ends a release at once, logging `spec-decode release`.
+</ParamField>
+
+<ParamField path="--spec-decode-accept" type="string" default="offered">
+  Which offered models a decode-first target decoder accepts. A request's
+  `spec_decode_accept:<value>` annotation overrides it.
+
+  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>offered</Badge> <Badge intent="note" minimal>target</Badge> <Badge intent="note" minimal>draft</Badge> <Badge intent="note" minimal>none</Badge></span>
+</ParamField>
+
+<ParamField path="--spec-decode-plain-prefill" type="boolean" default="false">
+  A `--decode-first` prefill worker runs a request without a decode admission, as a frontend
+  from before decode-first disaggregation sends it, as a plain prefill instead of refusing it
+  with 400. For mixed-version tests.
+</ParamField>
+
+<ParamField path="--spec-decode-session-wait-ms" type="integer" default="0">
+  How long a session target decoder waits before its first token, standing in for its wait for
+  the draft's state.
+</ParamField>
+
+<ParamField path="--spec-decode-fault-dir" type="string" default="null">
+  Directory where faults injected with `spec_decode_fault:<fault>[=<n>]` annotations record
+  that they fired, so each fires once per test id across workers and a retry succeeds. Without
+  it, a fault fires on every request naming it.
+</ParamField>
+
 ## Event and request transport
 
 <ParamField path="--event-plane" type="string" default="auto">

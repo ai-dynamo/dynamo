@@ -542,6 +542,9 @@ async def async_main():
     }
     if config.migration_max_seq_len is not None:
         kwargs["migration_max_seq_len"] = config.migration_max_seq_len
+    kwargs["spec_decode_acceptance_timeout"] = config.spec_decode_acceptance_timeout
+    kwargs["spec_decode_session_timeout"] = config.spec_decode_session_timeout
+    kwargs["spec_decode_choose_draft_prefill"] = config.spec_decode_choose_draft_prefill
 
     if config.model_name:
         kwargs["model_name"] = config.model_name

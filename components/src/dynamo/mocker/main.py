@@ -25,6 +25,7 @@ from .config import (
     apply_worker_engine_args_overrides,
     build_runtime_config,
     load_mocker_engine_args,
+    registered_spec_decode_block,
     validate_systemone_serial_config,
 )
 from .utils.kv_cache import compute_kv_bytes_per_token
@@ -259,6 +260,10 @@ async def launch_workers(args: argparse.Namespace, base_engine_args):
             is_prefill=args.is_prefill_worker,
             is_decode=args.is_decode_worker,
             router_config=advertised_router_config,
+            model_role=args.model_role,
+            draft_model=args.draft_model,
+            disagg_spec_decode=registered_spec_decode_block(args),
+            spec_decode_draft_decoder=args.spec_decode_draft_decoder,
         )
 
         # Create the engine with this worker's isolated runtime

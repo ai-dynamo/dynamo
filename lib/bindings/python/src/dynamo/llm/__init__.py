@@ -65,6 +65,7 @@ except ImportError:
 from ._unary import LLMUnaryClient as LLMUnaryClient
 from ._unary import UnaryChatModel as UnaryChatModel
 from ._unary import with_engine_data as with_engine_data
+from .exceptions import BackendProtocol as BackendProtocol
 from .exceptions import HttpError as HttpError
 from .exceptions import RouterQueueLimitExceeded as RouterQueueLimitExceeded
 from .exceptions import WorkerOverloaded as WorkerOverloaded

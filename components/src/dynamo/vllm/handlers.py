@@ -118,6 +118,7 @@ from .backend_args import _configured_artifact_router_profile
 from .cache_info import get_configured_kv_event_block_size
 from .capacity import publish_vllm_token_budget
 from .constants import MX_LOAD_FORMATS, DisaggregationMode, EmbeddingTransferMode
+from .disagg_spec_decode import SpecDecodeRules
 from .dp_topology import get_dp_range_for_worker
 from .engine_generate import (
     adapt_engine_generate_request,
@@ -3715,6 +3716,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
 
 
 class DecodeWorkerHandler(BaseWorkerHandler):
+    # Disaggregated speculative decoding; None on a worker without a role or a block.
+    _spec_decode: Optional[SpecDecodeRules] = None
+
     def __init__(
         self,
         runtime,
@@ -3749,6 +3753,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         self._external_encoder_handoff_consumer: Optional[
             ExternalEncoderHandoffConsumer
         ] = None
+        self._spec_decode = SpecDecodeRules.for_config(config)
 
     async def generate(self, request, context):
         normalize_request_token_ids(request)
@@ -3758,6 +3763,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         # Use context ID for request tracking and correlation
         request_id = context.id()
         logger.debug(f"Decode Request ID: {request_id}")
+        if self._spec_decode is not None:
+            await self._spec_decode.admit(request, context)
         routing = request.get("routing") or {}
         if self._first_token_source is not None:
             self._first_token_source.bind(context, routing.get("dp_rank"))
@@ -4104,6 +4111,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             logger.debug(
                 f"Using disaggregated params from prefill for request {request_id}"
             )
+        if self._spec_decode is not None:
+            # After the handoff, which replaces kv_transfer_params whole.
+            self._spec_decode.pass_descriptor(request, sampling_params, kv_params)
         prefill_prompt_tokens_details = (
             prefill_result.get("prompt_tokens_details") if prefill_result else None
         )
@@ -4436,6 +4446,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
 
 class PrefillWorkerHandler(BaseWorkerHandler):
+    # Disaggregated speculative decoding: every prefill worker checks a request's block.
+    _spec_decode: Optional[SpecDecodeRules] = None
+
     def __init__(
         self,
         runtime,
@@ -4467,6 +4480,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         )
 
         self._multimodal_request_processor.initialize_prefill_handoff()
+        self._spec_decode = SpecDecodeRules.for_config(config)
 
     async def generate(self, request, context):
         normalize_request_token_ids(request)
@@ -4478,6 +4492,8 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             )
         request_id = context.id()
         logger.debug("Prefill Request ID: %s", request_id)
+        if self._spec_decode is not None:
+            await self._spec_decode.admit(request, context)
         self._multimodal_request_processor.validate_multimodal_request(request)
 
         nvtx_stages = _nvtx.handler_stages("prefill", request_id)

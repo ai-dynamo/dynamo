@@ -1117,6 +1117,10 @@ fn build_engine_config(
                 .then_some(bootstrap_port)
                 .flatten(),
             decode_first: false,
+            model_role: None,
+            draft_model: None,
+            disagg_spec_decode: None,
+            draft_decoder: None,
         }),
     })
 }

@@ -179,6 +179,8 @@ struct NamespaceReadinessEval {
     present: std::collections::HashSet<dynamo_router_protocol::worker_type::WorkerType>,
     missing: std::collections::HashSet<dynamo_router_protocol::worker_type::WorkerType>,
     ambiguous: std::collections::HashSet<dynamo_router_protocol::worker_type::WorkerType>,
+    /// Why a speculative-decoding target is not ready although its worker types are.
+    spec_decode_unready: Option<&'static str>,
 }
 
 type WorkerSetMap = HashMap<String, Arc<WorkerSet>>;
@@ -554,13 +556,15 @@ impl Model {
     /// sibling of the same type carries the same `needs`). A card without a
     /// `worker_type` keeps the namespace not ready. Empty `wsets` is not ready.
     fn evaluate_namespace(&self, wsets: &[&WorkerSet]) -> NamespaceReadinessEval {
+        let spec_decode = crate::spec_decode::NamespaceTargets::of(wsets);
         let units = wsets
             .iter()
+            .filter(|ws| spec_decode.counts(ws))
             .map(|ws| match Self::ws_type_and_needs(ws) {
                 Some((worker_type, needs)) => dynamo_model_card::readiness::ReadinessUnit {
                     worker_type: Some(worker_type),
                     live_count: ws.worker_count(),
-                    needs,
+                    needs: spec_decode.needs(needs),
                 },
                 None => dynamo_model_card::readiness::ReadinessUnit {
                     worker_type: None,
@@ -570,13 +574,15 @@ impl Model {
             })
             .collect::<Vec<_>>();
         let eval = dynamo_model_card::readiness::evaluate_readiness(&units);
+        let spec_decode_unready = spec_decode.unready_reason();
         NamespaceReadinessEval {
-            ready: eval.ready,
+            ready: eval.ready && spec_decode_unready.is_none(),
             has_untyped: eval.has_untyped,
             untyped_live_workers: eval.untyped_live_workers,
             present: eval.present,
             missing: eval.missing,
             ambiguous: eval.ambiguous,
+            spec_decode_unready,
         }
     }
 
@@ -661,6 +667,9 @@ impl Model {
                     .collect::<Vec<_>>();
                 roles.sort_unstable();
                 Some(format!("ambiguous worker types: {}", roles.join(", ")))
+            } else if let Some(reason) = eval.spec_decode_unready.filter(|_| missing_vec.is_empty())
+            {
+                Some(reason.to_string())
             } else {
                 Some(format!("missing worker types: {}", missing_vec.join(", ")))
             };
@@ -712,6 +721,9 @@ impl Model {
     /// Whether this model should be visible in /v1/models.
     pub fn is_displayable(&self) -> bool {
         let worker_sets = self.worker_sets.load();
+        if crate::spec_decode::is_draft_model(worker_sets.values().map(Arc::as_ref)) {
+            return false;
+        }
         let any_set_has_engine = worker_sets
             .values()
             .any(|worker_set| worker_set.has_any_serving_engine());

@@ -93,6 +93,7 @@ from .decision_execution import (
     publish_vllm_decision_capability,
     qualify_vllm_decision_runtime,
 )
+from .disagg_spec_decode import registration_kwargs as spec_decode_registration
 from .dp_topology import get_dp_range_for_worker
 from .embedding_worker_processes import (
     EmbeddingEngineCleanupResource,
@@ -1250,6 +1251,8 @@ async def register_vllm_model(
         # adapter onto an idle worker. Decode, aggregated, and prefill workers all serve
         # lifecycle registration; embeddings and classify still do not.
         max_gpu_lora_count=max_gpu_lora_count,
+        # Disaggregated speculative decoding: the card fields and the pairing taint.
+        **spec_decode_registration(config),
     )
 
 

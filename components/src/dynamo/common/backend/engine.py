@@ -144,6 +144,20 @@ class LlmRegistration:
     # arrive before the pushed KV: the engine must fence or drain in-flight
     # inbound writes before reusing the request's blocks.
     decode_first: bool = False
+    # Disaggregated speculative decoding card keys (see
+    # ``dynamo_model_card::spec_decode``). ``model_role`` is ``"target"`` on a
+    # target model's decoders and ``"draft"`` on draft-model workers;
+    # ``draft_model`` names the draft model on a target model's decoders;
+    # ``disagg_spec_decode`` is the versioned block, e.g.
+    # ``{"version": 1, "order": "decode_first"}``. A block whose ``order``
+    # disagrees with ``decode_first`` fails registration.
+    model_role: Optional[str] = None
+    draft_model: Optional[str] = None
+    disagg_spec_decode: Optional[dict[str, Any]] = None
+    # Topology B: the draft decoder this worker is paired with, published as
+    # the ``dynamo.spec_decode/draft_decoder=<id>`` taint. Fixed at
+    # registration: runtime taint updates keep it and cannot change it.
+    draft_decoder: Optional[str] = None
 
 
 @dataclass

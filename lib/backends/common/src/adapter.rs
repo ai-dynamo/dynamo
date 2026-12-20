@@ -7,6 +7,9 @@
 //! Decode-mode disagg defers `engine.abort()` until the first chunk to
 //! avoid orphaning the prefill peer's NIXL KV transfer. A decode-first
 //! request no peer has staged KV for aborts at once.
+//!
+//! A prefill worker, and a worker that registered a speculative-decoding role
+//! or block, checks each request against [`crate::spec_decode`]'s rules first.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -35,6 +38,7 @@ use crate::disagg::DisaggregationMode;
 use crate::engine::{FinishReason, FirstTokenNotifier, GenerateContext, LLMEngine, RawEngine};
 use crate::error::{BackendError, DynamoError, ErrorType};
 use crate::first_token::FirstTokenSource;
+use crate::spec_decode::{self, SpecDecodeRules};
 
 const ABORT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -143,12 +147,14 @@ impl<T> Drop for CancelMonitorGuard<T> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct EngineAdapter {
     engine: Arc<dyn LLMEngine>,
     mode: DisaggregationMode,
     decode_first: bool,
     first_token_source: Option<FirstTokenSource>,
     engine_cleanup: CancellationToken,
+    spec_decode: Option<Arc<SpecDecodeRules>>,
 }
 
 impl EngineAdapter {
@@ -159,12 +165,19 @@ impl EngineAdapter {
             decode_first: false,
             first_token_source: None,
             engine_cleanup: CancellationToken::new(),
+            spec_decode: None,
         }
     }
 
     /// The engine registered `LlmRegistration::decode_first`.
     pub(crate) fn with_decode_first(mut self, decode_first: bool) -> Self {
         self.decode_first = decode_first;
+        self
+    }
+
+    /// The speculative-decoding rules of the worker's registration; `None` skips them.
+    pub(crate) fn with_spec_decode(mut self, rules: Option<SpecDecodeRules>) -> Self {
+        self.spec_decode = rules.map(Arc::new);
         self
     }
 
@@ -260,6 +273,21 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
     for EngineAdapter
 {
     async fn generate(
+        &self,
+        input: SingleIn<PreprocessedRequest>,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+        if let Some(rules) = self.spec_decode.as_deref()
+            && !input.is_probe
+            && let Err(error) = rules.check(&input)
+        {
+            return Ok(spec_decode::refused(error, input.context()));
+        }
+        self.serve(input).await
+    }
+}
+
+impl EngineAdapter {
+    async fn serve(
         &self,
         input: SingleIn<PreprocessedRequest>,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {

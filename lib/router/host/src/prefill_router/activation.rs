@@ -26,9 +26,8 @@ use crate::{
     session_affinity::{SessionAffinityMode, create_affinity_coordinator},
     worker_set_target::WorkerSetTarget,
 };
-use dynamo_frontend_protocols::{
-    request_state::tracker::WORKER_TYPE_PREFILL,
-    worker::preprocessor::{PreprocessedRequest, REQUIRES_ENCODER_RESULT},
+use dynamo_frontend_protocols::worker::preprocessor::{
+    PreprocessedRequest, REQUIRES_ENCODER_RESULT,
 };
 use dynamo_model_card::{model_card::ModelDeploymentCard, router_config::RouterConfig};
 use dynamo_state_sync::load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext};
@@ -197,6 +196,7 @@ impl PrefillRouter {
             namespace: String::new(),  // Not used for disabled router
             task_guard: None,
             lifecycle: std::sync::atomic::AtomicU8::new(PrefillLifecycleState::Pending as u8),
+            spec_decode: super::spec_decode::SpecDecodeState::new(None),
             #[cfg(test)]
             activation_task_state: Arc::new(()),
         })
@@ -351,6 +351,13 @@ impl PrefillRouter {
             namespace,
             task_guard: task_guard.clone(),
             lifecycle: std::sync::atomic::AtomicU8::new(PrefillLifecycleState::Pending as u8),
+            spec_decode: super::spec_decode::SpecDecodeState::new(Some(
+                super::spec_decode::BuildInputs {
+                    kv_cache_block_size,
+                    kv_router_config: kv_router_config.clone(),
+                    load_thresholds: load_thresholds.clone(),
+                },
+            )),
             #[cfg(test)]
             activation_task_state: Arc::new(()),
         });
@@ -411,7 +418,7 @@ impl PrefillRouter {
         router
     }
 
-    async fn build_binding(
+    pub(super) async fn build_binding(
         context: &PrefillBuildContext,
         target: WorkerSetTarget,
         kv_cache_block_size: u32,
@@ -458,9 +465,13 @@ impl PrefillRouter {
             0 => kv_cache_block_size,
             advertised => advertised,
         };
+        let load_source = match context.worker_role {
+            dynamo_router_protocol::worker_type::WorkerType::Decode => RouterLoadSource::Decode,
+            _ => RouterLoadSource::Prefill,
+        };
         let load_context = RoutingLoadContext::start(
             client.clone(),
-            RouterLoadSource::Prefill,
+            load_source,
             context.load_thresholds.clone(),
             &context.parent_token,
             context.task_guard.clone(),
@@ -529,8 +540,8 @@ impl PrefillRouter {
                     policy: context.selection_policy.clone(),
                     kv_router_config: routing.kv_router_config,
                     prefill_load_estimator: context.prefill_load_estimator.clone(),
-                    worker_role: Some(dynamo_router_protocol::worker_type::WorkerType::Prefill),
-                    metric_worker_type: WORKER_TYPE_PREFILL,
+                    worker_role: Some(context.worker_role),
+                    metric_worker_type: load_source.metric_label(),
                     model_name: Some(context.model_name.clone()),
                     lookahead_tokens: advertisement.lookahead_tokens,
                     scheduler_load: load_context.scheduler_load_sender(),
@@ -595,7 +606,7 @@ impl PrefillRouter {
             crate::check_hint_policies_route_on_kv_path(
                 prefill_router_mode,
                 &routing.kv_router_config.unwrap_or_default(),
-                &[dynamo_router_protocol::worker_type::WorkerType::Prefill],
+                &[context.worker_role],
             )?;
             if context.admission_configured {
                 tracing::warn!(
@@ -731,6 +742,7 @@ impl PrefillRouter {
             }
             let build_context = PrefillBuildContext {
                 provider: router_ref.provider.clone(),
+                worker_role: dynamo_router_protocol::worker_type::WorkerType::Prefill,
                 decode_router_mode: router_ref.decode_router_mode,
                 selection_policy: router_ref
                     .selection_policy

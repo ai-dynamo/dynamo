@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use dynamo_kv_indexer::host::IndexerIdentitySpec;
@@ -22,6 +23,7 @@ use crate::model_type::{ModelInput, ModelType};
 use crate::reasoning_field::ReasoningField;
 use crate::request_template::RequestTemplate;
 use crate::router_config::RouterConfig;
+use crate::spec_decode::SpecDecodeRegistration;
 use crate::tensor_model::TensorModelConfig;
 
 pub mod runtime_config;
@@ -110,6 +112,10 @@ pub struct LocalModelBuilder {
     media_decoder: Option<MediaDecoder>,
     media_fetcher: Option<MediaFetcher>,
     tensor_model_config: Option<TensorModelConfig>,
+    spec_decode: SpecDecodeRegistration,
+    spec_decode_acceptance_timeout: Option<Duration>,
+    spec_decode_session_timeout: Option<Duration>,
+    spec_decode_choose_draft_prefill: bool,
 }
 
 impl Default for LocalModelBuilder {
@@ -147,6 +153,10 @@ impl Default for LocalModelBuilder {
             media_decoder: Default::default(),
             media_fetcher: Default::default(),
             tensor_model_config: Default::default(),
+            spec_decode: Default::default(),
+            spec_decode_acceptance_timeout: None,
+            spec_decode_session_timeout: None,
+            spec_decode_choose_draft_prefill: false,
         }
     }
 }
@@ -319,6 +329,27 @@ impl LocalModelBuilder {
         self
     }
 
+    /// How long a disaggregated speculative-decoding decoder has to accept its offer; `None`
+    /// keeps the default.
+    pub fn spec_decode_acceptance_timeout(&mut self, timeout: Option<Duration>) -> &mut Self {
+        self.spec_decode_acceptance_timeout = timeout;
+        self
+    }
+
+    /// How long a disaggregated speculative-decoding adapter has to report its session ready;
+    /// `None` keeps the default.
+    pub fn spec_decode_session_timeout(&mut self, timeout: Option<Duration>) -> &mut Self {
+        self.spec_decode_session_timeout = timeout;
+        self
+    }
+
+    /// Whether the frontend chooses a draft prefill server for each speculative-decoding
+    /// session.
+    pub fn spec_decode_choose_draft_prefill(&mut self, choose: bool) -> &mut Self {
+        self.spec_decode_choose_draft_prefill = choose;
+        self
+    }
+
     pub fn is_mocker(&mut self, is_mocker: bool) -> &mut Self {
         self.is_mocker = is_mocker;
         self
@@ -370,6 +401,13 @@ impl LocalModelBuilder {
         self
     }
 
+    /// The speculative-decoding card keys and pairing taint this worker registers. `build`
+    /// fails when the frontend would refuse the resulting card.
+    pub fn spec_decode(&mut self, spec_decode: SpecDecodeRegistration) -> &mut Self {
+        self.spec_decode = spec_decode;
+        self
+    }
+
     /// Make an LLM ready for use:
     /// - Download it from Hugging Face or NGC if necessary
     /// - Resolve the path
@@ -395,6 +433,8 @@ impl LocalModelBuilder {
             .validate_config()
             .map_err(anyhow::Error::msg)?;
         self.runtime_config.add_topology_taints();
+        self.spec_decode
+            .apply_to_runtime_config(&mut self.runtime_config)?;
 
         let template = self
             .template_file
@@ -419,6 +459,7 @@ impl LocalModelBuilder {
             if !self.model_aliases.is_empty() {
                 card.set_aliases(self.model_aliases.clone());
             }
+            self.spec_decode.apply_to_card(&mut card)?;
 
             return Ok(LocalModel {
                 card,
@@ -441,6 +482,9 @@ impl LocalModelBuilder {
                 namespace_prefix: self.namespace_prefix.clone(),
                 migration_limit: self.migration_limit,
                 migration_max_seq_len: self.migration_max_seq_len,
+                spec_decode_acceptance_timeout: self.spec_decode_acceptance_timeout,
+                spec_decode_session_timeout: self.spec_decode_session_timeout,
+                spec_decode_choose_draft_prefill: self.spec_decode_choose_draft_prefill,
                 self_host_metadata: self.self_host_metadata,
             });
         }
@@ -486,6 +530,7 @@ impl LocalModelBuilder {
         if !self.model_aliases.is_empty() {
             card.set_aliases(self.model_aliases.clone());
         }
+        self.spec_decode.apply_to_card(&mut card)?;
 
         Ok(LocalModel {
             card,
@@ -508,6 +553,9 @@ impl LocalModelBuilder {
             namespace_prefix: self.namespace_prefix.clone(),
             migration_limit: self.migration_limit,
             migration_max_seq_len: self.migration_max_seq_len,
+            spec_decode_acceptance_timeout: self.spec_decode_acceptance_timeout,
+            spec_decode_session_timeout: self.spec_decode_session_timeout,
+            spec_decode_choose_draft_prefill: self.spec_decode_choose_draft_prefill,
             self_host_metadata: self.self_host_metadata,
         })
     }
@@ -535,6 +583,9 @@ pub struct LocalModel {
     namespace_prefix: Option<String>,
     migration_limit: u32,
     migration_max_seq_len: Option<u32>,
+    spec_decode_acceptance_timeout: Option<Duration>,
+    spec_decode_session_timeout: Option<Duration>,
+    spec_decode_choose_draft_prefill: bool,
     self_host_metadata: bool,
 }
 
@@ -721,6 +772,18 @@ impl LocalModel {
 
     pub fn migration_max_seq_len(&self) -> Option<u32> {
         self.migration_max_seq_len
+    }
+
+    pub fn spec_decode_acceptance_timeout(&self) -> Option<Duration> {
+        self.spec_decode_acceptance_timeout
+    }
+
+    pub fn spec_decode_session_timeout(&self) -> Option<Duration> {
+        self.spec_decode_session_timeout
+    }
+
+    pub fn spec_decode_choose_draft_prefill(&self) -> bool {
+        self.spec_decode_choose_draft_prefill
     }
 
     pub fn namespace(&self) -> Option<&str> {
@@ -1159,6 +1222,56 @@ mod local_source_tests {
                 .clone();
             original.set_name(name.as_deref().unwrap_or(&path_name));
             assert_eq!(model.card().mdcsum(), original.mdcsum());
+        }
+    }
+
+    #[tokio::test]
+    async fn spec_decode_keys_reach_the_card_and_the_pairing_taint() {
+        use crate::spec_decode::{SpecDecodeError, draft_decoder_taint, draft_decoders};
+        let build = |decode_first: bool, registration: SpecDecodeRegistration| async move {
+            let mut builder = LocalModelBuilder::default();
+            builder
+                .model_name(Some("target".to_string()))
+                .runtime_config(ModelRuntimeConfig {
+                    decode_first,
+                    ..Default::default()
+                })
+                .spec_decode(registration);
+            builder.build().await
+        };
+        let target = |order: &str, draft_decoder: Option<&str>| SpecDecodeRegistration {
+            model_role: Some("target".to_string()),
+            draft_model: Some("draft".to_string()),
+            block: Some(serde_json::json!({"version": 1, "order": order})),
+            draft_decoder: draft_decoder.map(str::to_string),
+        };
+
+        let plain = build(true, SpecDecodeRegistration::default())
+            .await
+            .unwrap();
+        let topology_a = build(true, target("decode_first", None)).await.unwrap();
+        let card = topology_a.card();
+        assert_eq!(card.model_role.as_deref(), Some("target"));
+        assert_eq!(card.draft_model.as_deref(), Some("draft"));
+        assert!(card.disagg_spec_decode.is_some());
+        assert_ne!(card.mdcsum(), plain.card().mdcsum());
+        assert!(draft_decoders(&card.runtime_config.taints).is_empty());
+
+        let topology_b = build(false, target("session", Some("dd-1"))).await.unwrap();
+        assert!(
+            topology_b
+                .card()
+                .runtime_config
+                .taints
+                .contains(&draft_decoder_taint("dd-1"))
+        );
+
+        for (decode_first, registration) in [
+            (false, target("session", Some("a=b"))),
+            (false, target("decode_first", None)),
+        ] {
+            let error = build(decode_first, registration).await.unwrap_err();
+            assert!(error.downcast_ref::<SpecDecodeError>().is_some(), "{error}");
         }
     }
 }

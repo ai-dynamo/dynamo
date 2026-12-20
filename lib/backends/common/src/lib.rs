@@ -35,6 +35,7 @@ mod publisher;
 mod rl;
 pub mod run;
 pub mod snapshot_publisher;
+mod spec_decode;
 pub mod structural_tag;
 pub mod telemetry;
 #[cfg(any(test, feature = "testing"))]

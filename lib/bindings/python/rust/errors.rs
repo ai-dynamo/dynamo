@@ -46,6 +46,12 @@ pub fn queue_rejection_to_pyerr(rejection: dynamo_admission::host::QueueRejectio
 pyo3::create_exception!(dynamo._core, WorkerUnavailable, DynamoException);
 pyo3::create_exception!(dynamo._core, WorkerDraining, WorkerUnavailable);
 
+// Raised by a worker whose request or first frame breaks the expected protocol, such as a
+// speculative-decoding block that is missing, malformed or at an unknown version.
+// `backend_protocol_to_dynamo` maps it to `ErrorClass::BackendProtocol`: HTTP 502, and
+// Migration does not retry it.
+pyo3::create_exception!(dynamo._core, BackendProtocol, DynamoException);
+
 // Raised by `RoutedEngine.generate` and its response stream for any other
 // classified backend error. It subclasses `ValueError`, which the stream raised
 // for these before, and keeps the backend's `DynamoError`: a chat engine that
@@ -194,6 +200,25 @@ pub(crate) fn worker_unavailable_to_dynamo(py: Python<'_>, err: &PyErr) -> Optio
     Some(error.build())
 }
 
+/// Map a `BackendProtocol` exception to its error class. Callers check it before the
+/// `BackendError` mapping, whose `DynamoException` fallback would classify it as `Unknown`.
+pub(crate) fn backend_protocol_to_dynamo(py: Python<'_>, err: &PyErr) -> Option<DynamoError> {
+    if !err.is_instance_of::<BackendProtocol>(py) {
+        return None;
+    }
+    let message = err
+        .value(py)
+        .str()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Some(
+        DynamoError::builder()
+            .class(ErrorClass::BackendProtocol)
+            .message(message)
+            .build(),
+    )
+}
+
 // Raised by the in-process `SelectionService` bindings for selector failures
 // that are not malformed input. Instances carry `kind` (a stable,
 // machine-readable category) and `status_code` (an HTTP-style status) so
@@ -265,6 +290,7 @@ macro_rules! define_dynamo_exceptions {
             )?;
             m.add("WorkerUnavailable", m.py().get_type::<WorkerUnavailable>())?;
             m.add("WorkerDraining", m.py().get_type::<WorkerDraining>())?;
+            m.add("BackendProtocol", m.py().get_type::<BackendProtocol>())?;
             m.add("RoutedEngineError", m.py().get_type::<RoutedEngineError>())?;
             $(
                 m.add(stringify!($name), m.py().get_type::<$name>())?;

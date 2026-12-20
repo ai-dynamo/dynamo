@@ -18,6 +18,7 @@ dynamo-fpm = { workspace = true }
 dynamo-frontend-protocols = { workspace = true }
 dynamo-kv-events = { workspace = true }
 dynamo-mocker = { workspace = true, features = ["zmq-events"] }
+dynamo-model-card = { workspace = true }
 dynamo-runtime = { workspace = true }
 
 # published
@@ -25,6 +26,7 @@ dynamo-protocols = { workspace = true }
 
 # workspace
 anyhow = { workspace = true }
+async-stream = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 prometheus = { workspace = true }

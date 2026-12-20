@@ -39,6 +39,8 @@ pub use pipeline::{
 mod watcher;
 pub use watcher::{ModelUpdate, ModelWatcher};
 
+mod spec_decode;
+
 pub mod chat_input;
 pub mod engines;
 pub mod experimental;

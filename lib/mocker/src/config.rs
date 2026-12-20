@@ -16,6 +16,7 @@ use validator::Validate;
 
 use crate::common::perf_model::PerfModel;
 use crate::common::protocols::ReasoningConfig;
+use crate::spec_decode::MockerSpecDecode;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -31,6 +32,8 @@ pub struct MockerRuntimeOptions {
     /// Decode-first disaggregation: a decode worker's first output admits the
     /// request, and a prefill worker refuses a request without that admission.
     pub decode_first: bool,
+    /// Disaggregated speculative decoding, Topology A: this worker's part.
+    pub spec_decode: MockerSpecDecode,
 }
 
 impl Default for MockerRuntimeOptions {
@@ -45,6 +48,7 @@ impl Default for MockerRuntimeOptions {
             zmq_replay_port: None,
             router_queue_policy: None,
             decode_first: false,
+            spec_decode: MockerSpecDecode::default(),
         }
     }
 }

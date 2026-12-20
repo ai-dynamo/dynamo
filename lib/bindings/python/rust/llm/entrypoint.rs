@@ -36,6 +36,7 @@ use dynamo_model_card::model_card::ModelDeploymentCard as RsModelDeploymentCard;
 use dynamo_model_card::reasoning_field::ReasoningField;
 use dynamo_model_card::router_config::LoadThresholdConfig as RsLoadThresholdConfig;
 use dynamo_model_card::router_config::RouterConfig as RsRouterConfig;
+use dynamo_model_card::spec_decode::SpecDecodeRegistration;
 use dynamo_preprocessor::request_envelope::RequestEnvelope;
 use dynamo_router_host::session_affinity::SessionAffinityMode as RsSessionAffinityMode;
 use dynamo_scheduler::host::{
@@ -553,6 +554,13 @@ pub(crate) struct EntrypointArgs {
     chat_engine_factory: Option<PyEngineFactory>,
     ais_perf_config: Option<AisPerfConfig>,
     direct: Option<DirectEngines>,
+    spec_decode: SpecDecodeRegistration,
+    /// Seconds a Topology A decoder has to accept its offer; `None` keeps the default.
+    spec_decode_acceptance_timeout: Option<f64>,
+    /// Seconds a Topology B adapter has to report its session ready; `None` keeps the default.
+    spec_decode_session_timeout: Option<f64>,
+    /// Whether the frontend chooses a draft prefill server for each Topology B session.
+    spec_decode_choose_draft_prefill: bool,
 }
 
 /// Engines the frontend dials directly over their native gRPC API (`--direct`).
@@ -576,7 +584,7 @@ impl std::fmt::Debug for DirectEngines {
 impl EntrypointArgs {
     #[allow(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (engine_type, model_path=None, model_name=None, endpoint_id=None, template_file=None, router_config=None, kv_cache_block_size=None, http_host=None, http_port=None, http_metrics_port=None, tls_cert_path=None, tls_key_path=None, extra_engine_args=None, mocker_engine_args=None, runtime_config=None, namespace=None, namespace_prefix=None, is_prefill=false, is_decode=false, migration_limit=0, migration_max_seq_len=None, chat_engine_factory=None, ais_perf_config=None, *, tls_client_ca_cert_path=None, metrics_prefix=None, enable_anthropic_api=None, enable_systemone_api=None, strip_anthropic_preamble=None, enable_streaming_tool_dispatch=None, enable_streaming_reasoning_dispatch=None, reasoning_field_name=None, tokenizer_backend=None, tokenizer_fallback=None, batch_gateway_url=None, reject_media=None, reject_media_status_code=None, default_chat_template_kwargs=None, direct_backend=None, engine_urls=None, native_tool_call_parser=None, native_reasoning_parser=None))]
+    #[pyo3(signature = (engine_type, model_path=None, model_name=None, endpoint_id=None, template_file=None, router_config=None, kv_cache_block_size=None, http_host=None, http_port=None, http_metrics_port=None, tls_cert_path=None, tls_key_path=None, extra_engine_args=None, mocker_engine_args=None, runtime_config=None, namespace=None, namespace_prefix=None, is_prefill=false, is_decode=false, migration_limit=0, migration_max_seq_len=None, chat_engine_factory=None, ais_perf_config=None, *, tls_client_ca_cert_path=None, metrics_prefix=None, enable_anthropic_api=None, enable_systemone_api=None, strip_anthropic_preamble=None, enable_streaming_tool_dispatch=None, enable_streaming_reasoning_dispatch=None, reasoning_field_name=None, tokenizer_backend=None, tokenizer_fallback=None, batch_gateway_url=None, reject_media=None, reject_media_status_code=None, default_chat_template_kwargs=None, direct_backend=None, engine_urls=None, native_tool_call_parser=None, native_reasoning_parser=None, model_role=None, draft_model=None, disagg_spec_decode=None, spec_decode_draft_decoder=None, spec_decode_acceptance_timeout=None, spec_decode_session_timeout=None, spec_decode_choose_draft_prefill=false))]
     pub fn new(
         py: Python<'_>,
         engine_type: EngineType,
@@ -620,7 +628,27 @@ impl EntrypointArgs {
         engine_urls: Option<Vec<String>>,
         native_tool_call_parser: Option<String>,
         native_reasoning_parser: Option<String>,
+        model_role: Option<String>,
+        draft_model: Option<String>,
+        disagg_spec_decode: Option<&Bound<'_, PyAny>>,
+        spec_decode_draft_decoder: Option<String>,
+        spec_decode_acceptance_timeout: Option<f64>,
+        spec_decode_session_timeout: Option<f64>,
+        spec_decode_choose_draft_prefill: bool,
     ) -> PyResult<Self> {
+        for (name, timeout) in [
+            (
+                "spec_decode_acceptance_timeout",
+                spec_decode_acceptance_timeout,
+            ),
+            ("spec_decode_session_timeout", spec_decode_session_timeout),
+        ] {
+            if timeout.is_some_and(|seconds| !(seconds.is_finite() && seconds > 0.0)) {
+                return Err(PyValueError::new_err(format!(
+                    "{name} must be a positive number of seconds"
+                )));
+            }
+        }
         let endpoint_id_obj: Option<EndpointId> = endpoint_id.as_deref().map(EndpointId::from);
         if (tls_cert_path.is_some() && tls_key_path.is_none())
             || (tls_cert_path.is_none() && tls_key_path.is_some())
@@ -732,6 +760,13 @@ impl EntrypointArgs {
             ));
         }
 
+        let spec_decode = super::spec_decode::registration(
+            model_role,
+            draft_model,
+            disagg_spec_decode,
+            spec_decode_draft_decoder,
+        )?;
+
         Ok(EntrypointArgs {
             engine_type,
             model_path,
@@ -774,6 +809,10 @@ impl EntrypointArgs {
                     })
                 })
                 .transpose()?,
+            spec_decode,
+            spec_decode_acceptance_timeout,
+            spec_decode_session_timeout,
+            spec_decode_choose_draft_prefill,
         })
     }
 }
@@ -806,6 +845,15 @@ pub fn make_engine<'p>(
         .router_config(args.router_config.clone().map(|rc| rc.into()))
         .migration_limit(Some(args.migration_limit))
         .migration_max_seq_len(args.migration_max_seq_len)
+        .spec_decode_acceptance_timeout(
+            args.spec_decode_acceptance_timeout
+                .map(std::time::Duration::from_secs_f64),
+        )
+        .spec_decode_session_timeout(
+            args.spec_decode_session_timeout
+                .map(std::time::Duration::from_secs_f64),
+        )
+        .spec_decode_choose_draft_prefill(args.spec_decode_choose_draft_prefill)
         .http_host(args.http_host.clone())
         .http_port(args.http_port)
         .http_metrics_port(args.http_metrics_port);
@@ -826,7 +874,8 @@ pub fn make_engine<'p>(
         .extra_engine_args(args.extra_engine_args.clone())
         .runtime_config(args.runtime_config.clone().inner)
         .namespace(args.namespace.clone())
-        .namespace_prefix(args.namespace_prefix.clone());
+        .namespace_prefix(args.namespace_prefix.clone())
+        .spec_decode(args.spec_decode.clone());
     crate::future_into_py(py, async move {
         if let Some(model_path) = args.model_path.clone() {
             let local_path = if model_path.exists() {
@@ -846,7 +895,10 @@ pub fn make_engine<'p>(
             builder.model_path(local_path);
         }
 
-        let local_model = builder.build().await.map_err(to_pyerr)?;
+        let local_model = builder
+            .build()
+            .await
+            .map_err(super::spec_decode::build_error)?;
         let inner = select_engine(distributed_runtime, args, local_model)
             .await
             .map_err(to_pyerr)?;

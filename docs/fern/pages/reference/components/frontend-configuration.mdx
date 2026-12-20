@@ -931,6 +931,77 @@ With the flat flags, MoE models require `ais_tp_size * ais_attention_dp_size == 
 
 For guidance on choosing thresholds, see [Request Rejection](../../kubernetes/fault-tolerance/request-rejection.md) and [Request Migration](../../kubernetes/fault-tolerance/request-migration.md).
 
+## Disaggregated speculative decoding
+
+These options apply to target models whose decoders publish a `disagg_spec_decode` block on
+their model cards. Decode-first targets (`"order": "decode_first"`) offer the chosen decoder a
+prefill of the target and of the draft model; session targets (`"order": "session"`) open a
+draft session on an adapter while the target prefill runs.
+
+<ParamField path="--spec-decode-acceptance-timeout" type="float" default="10.0">
+  Seconds a decode-first target decoder has to accept the frontend's prefill offer. A late
+  acceptance fails the request with HTTP 529 (`capacity.worker_overloaded`), which Migration
+  can retry on another decoder. Must be positive.
+
+  Environment variable: `DYN_SPEC_DECODE_ACCEPTANCE_TIMEOUT`
+</ParamField>
+
+<ParamField path="--spec-decode-session-timeout" type="float" default="30.0">
+  Seconds an adapter has, from the dispatch of the session request, to report its draft
+  session ready. A late session fails the request with HTTP 529, which Migration can retry.
+  Must be positive. A session that fails while the target prefill runs on a worker that cannot
+  stop a prefill at any time, such as vLLM and the mocker, returns its error only once that
+  prefill ends, and a prefill that completed then gets the release request.
+
+  Environment variable: `DYN_SPEC_DECODE_SESSION_TIMEOUT`
+</ParamField>
+
+<ParamField path="--spec-decode-choose-draft-prefill / --no-spec-decode-choose-draft-prefill" type="boolean" default="false">
+  For session targets, choose a draft prefill server from the draft model's registered servers
+  and pass its address in each session request. A session target is then ready only while a
+  draft prefill server is live.
+
+  Environment variable: `DYN_SPEC_DECODE_CHOOSE_DRAFT_PREFILL`
+</ParamField>
+
+Operator notes:
+
+- Draft models are not listed in `/v1/models`, and a request naming one gets 404.
+- A session target is ready only while its decoders' card gives a context length and a live
+  adapter of its draft model is paired with a live target decoder. Until an adapter is paired,
+  its requests get 503; without a context length, so do its requests that leave `max_tokens`
+  unset.
+- Before a session target's legs start, the frontend fills a request's missing seed with a
+  random 31-bit value, and its missing `max_tokens` with the target's context length less the
+  prompt, at least 1, so that the session, the target prefill and decode carry the same values.
+- A request with a cache salt goes only to adapters whose card block has `"cache_salt": true`,
+  and its session request keeps the salt. With no such adapter it gets 400
+  (`request.invalid_argument`) before any leg starts. An adapter's own invalid-argument
+  refusal also gets 400, which Migration does not retry.
+- When a session fails after the target prefill completed, the frontend sends a release
+  request, `{"version": 1, "release_only": true}` with `max_tokens` 1 and sent stopped, so that
+  a decoder in the prefill worker's KV-transfer domain takes the staged KV and frees it. It
+  sends one only when the target decoders' card block has `"release_only": true` and a live
+  decoder can take the KV; otherwise it logs a warning, and the KV stays staged until the
+  prefill worker's own timeout.
+- Once a request ends, the frontend waits in the background for the stopped session's stream
+  to end, for the adapter's `release_timeout_secs` from its card block plus 30 seconds, or 900
+  seconds when the card gives none.
+- When an adapter reports a session lost, the frontend leaves that adapter out of routing for
+  `DYN_RUNTIME_INHIBITED_DURATION_SECS` (default 5 seconds).
+- Each frontend counts only the sessions it opened. With several frontends an adapter can be
+  asked for more sessions than it takes; its admission gate refuses the excess with 529, which
+  Migration retries on an adapter the request has not tried. Once every adapter has refused,
+  the request fails with 529. For up to a second after a refusal, the frontend sends that
+  adapter no sessions.
+- Prompts with images go only to decode-first targets whose draft model's cards carry a drop
+  list (`prompt.drop_token_ids`); other speculative-decoding targets answer them with 400.
+  Audio, video and prompt embeddings get 400 from every speculative-decoding target.
+- Roll out frontends before workers. A frontend without speculative decoding never gives wrong
+  output: it serves a decode-first target without the draft model, or fails the request, and
+  session target decoders refuse its requests with 502. It does not list draft models either,
+  but answers a request naming one with 503.
+
 ## Model discovery
 
 <ParamField path="--namespace" type="string" default="null">

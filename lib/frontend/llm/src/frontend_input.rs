@@ -49,6 +49,7 @@ use dynamo_http_server::server::{HttpServer, listen_socket_addr};
 use dynamo_kv_router::plugins::host::RouterPlugins;
 use dynamo_model_card::local_model::LocalModel;
 use dynamo_router_host::plugins::RouterPluginBuilder;
+use dynamo_router_host::prefill_router::SpecDecodeSettings;
 use dynamo_runtime::config::env_is_truthy;
 use dynamo_runtime::metrics::MetricsHierarchy;
 use dynamo_runtime::metrics::tokio_perf::tokio_metrics_and_canary_loop;
@@ -317,6 +318,16 @@ async fn start_models(
             watch_obj.set_native_parser_overrides(model.native_parser_overrides().clone());
             watch_obj.set_generate_engine_capabilities(setup.generate_engine_capabilities.clone());
             watch_obj.set_systemone_enabled(setup.systemone_enabled);
+            let defaults = SpecDecodeSettings::default();
+            watch_obj.set_spec_decode_settings(SpecDecodeSettings {
+                acceptance_timeout: model
+                    .spec_decode_acceptance_timeout()
+                    .unwrap_or(defaults.acceptance_timeout),
+                session_timeout: model
+                    .spec_decode_session_timeout()
+                    .unwrap_or(defaults.session_timeout),
+                choose_draft_prefill: model.spec_decode_choose_draft_prefill(),
+            });
             tracing::debug!("Waiting for remote model");
             let discovery_stream = runtime
                 .discovery()

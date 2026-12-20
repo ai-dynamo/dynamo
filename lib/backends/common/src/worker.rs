@@ -19,6 +19,9 @@ use dynamo_model_card::local_model::runtime_config::{
 use dynamo_model_card::local_model::{LocalModel, LocalModelBuilder, update_model_taints};
 use dynamo_model_card::media_config::{MediaDecoder, MediaFetcher};
 use dynamo_model_card::model_type::{ModelInput, ModelType};
+use dynamo_model_card::spec_decode::{
+    SpecDecodeError, SpecDecodeRegistration, registered_model_type, registered_needs,
+};
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::config::HealthStatus;
 use dynamo_runtime::engine_routes::EngineRouteCallback;
@@ -40,6 +43,7 @@ use crate::error::{BackendError, DynamoError, ErrorType};
 use crate::experimental::frames::FrameEngine;
 use crate::first_token::FirstTokenSource;
 use crate::publisher::{PublisherHandles, setup_publishers};
+use crate::spec_decode::SpecDecodeRules;
 
 /// Default grace-period in seconds between discovery unregister and engine drain.
 /// Mirrors the Python `_DEFAULT_GRACE_PERIOD_SECS` constant.
@@ -1274,6 +1278,8 @@ impl Worker {
         // fire before the engine has the endpoint.
         self.engine.on_endpoint_ready(endpoint.clone()).await?;
 
+        let needs = registered_needs(local_model.card(), worker_type, needs);
+        let model_type = registered_model_type(local_model.card(), worker_type, model_type);
         local_model
             .attach(
                 &endpoint,
@@ -1320,6 +1326,10 @@ impl Worker {
                 let mut engine_adapter =
                     EngineAdapter::new(engine.clone(), self.config.disaggregation_mode)
                         .with_decode_first(registers_decode_first(engine_config))
+                        .with_spec_decode(SpecDecodeRules::for_registration(
+                            engine_config,
+                            self.config.disaggregation_mode,
+                        ))
                         .with_engine_cleanup(self.engine_cleanup.clone());
                 if let Some(source) = self
                     .publishers
@@ -2822,7 +2832,13 @@ pub(crate) async fn build_local_model(
         .media_decoder(config.media_decoder.clone())
         .media_fetcher(config.media_fetcher.clone())
         .tensor_model_config(tensor_model_config)
-        .runtime_config(rt_cfg);
+        .runtime_config(rt_cfg)
+        .spec_decode(SpecDecodeRegistration {
+            model_role: llm.model_role.clone(),
+            draft_model: llm.draft_model.clone(),
+            block: llm.disagg_spec_decode.clone(),
+            draft_decoder: llm.draft_decoder.clone(),
+        });
 
     // Resolve model_name to a local path. Empty string or a raw media engine
     // (`name_only`) → name-only card (no tokenizer/template): raw models carry
@@ -2851,10 +2867,13 @@ pub(crate) async fn build_local_model(
     }
 
     builder.build().await.map_err(|e| {
-        err(
-            ErrorType::Backend(BackendError::Unknown),
-            format!("build local model: {e}"),
-        )
+        // A card the frontend would refuse is the registration's fault.
+        let error = if e.downcast_ref::<SpecDecodeError>().is_some() {
+            BackendError::InvalidArgument
+        } else {
+            BackendError::Unknown
+        };
+        err(ErrorType::Backend(error), format!("build local model: {e}"))
     })
 }
 
@@ -3682,6 +3701,133 @@ mod tests {
             .await
             .unwrap();
         assert!(local_model.runtime_config().decode_first);
+    }
+
+    fn spec_decode_engine_config(decode_first: bool, order: &str) -> EngineConfig {
+        EngineConfig {
+            model: "test/model".to_string(),
+            llm: Some(crate::engine::LlmRegistration {
+                decode_first,
+                model_role: Some("target".to_string()),
+                draft_model: Some("test/draft".to_string()),
+                disagg_spec_decode: Some(serde_json::json!({"version": 1, "order": order})),
+                ..Default::default()
+            }),
+            ..EngineConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn build_local_model_publishes_spec_decode_keys() {
+        let config = WorkerConfig {
+            disaggregation_mode: DisaggregationMode::Decode,
+            ..WorkerConfig::default()
+        };
+        let engine_config = spec_decode_engine_config(true, "decode_first");
+
+        let local_model = build_local_model(&config, &engine_config, false, None)
+            .await
+            .unwrap();
+        let card = local_model.card();
+        assert_eq!(card.model_role.as_deref(), Some("target"));
+        assert_eq!(card.draft_model.as_deref(), Some("test/draft"));
+        assert_eq!(
+            card.disagg_spec_decode,
+            Some(serde_json::json!({"version": 1, "order": "decode_first"}))
+        );
+        // A Topology A target decoder registers without a prefill peer; a
+        // plain decode-first decoder keeps its needs.
+        let needs = vec![vec![WorkerType::Prefill]];
+        assert!(registered_needs(card, WorkerType::Decode, needs.clone()).is_empty());
+        let plain = build_local_model(
+            &config,
+            &EngineConfig {
+                model: "test/model".to_string(),
+                llm: Some(crate::engine::LlmRegistration {
+                    decode_first: true,
+                    ..Default::default()
+                }),
+                ..EngineConfig::default()
+            },
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            registered_needs(plain.card(), WorkerType::Decode, needs.clone()),
+            needs
+        );
+    }
+
+    #[tokio::test]
+    async fn build_local_model_refuses_disagreeing_spec_decode_keys() {
+        let config = WorkerConfig {
+            disaggregation_mode: DisaggregationMode::Decode,
+            ..WorkerConfig::default()
+        };
+        for (decode_first, order) in [(false, "decode_first"), (true, "session")] {
+            let Err(error) = build_local_model(
+                &config,
+                &spec_decode_engine_config(decode_first, order),
+                false,
+                None,
+            )
+            .await
+            else {
+                panic!("order {order} with decode_first {decode_first} registered");
+            };
+            assert_eq!(
+                error.error_type(),
+                ErrorType::Backend(BackendError::InvalidArgument)
+            );
+            assert!(error.to_string().contains("disagg_spec_decode"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn build_local_model_publishes_the_pairing_taint() {
+        let config = WorkerConfig {
+            disaggregation_mode: DisaggregationMode::Decode,
+            ..WorkerConfig::default()
+        };
+        let registration = |draft_decoder: &str| EngineConfig {
+            model: "test/model".to_string(),
+            llm: Some(crate::engine::LlmRegistration {
+                model_role: Some("draft".to_string()),
+                disagg_spec_decode: Some(serde_json::json!({"version": 1})),
+                draft_decoder: Some(draft_decoder.to_string()),
+                ..Default::default()
+            }),
+            ..EngineConfig::default()
+        };
+
+        let local_model = build_local_model(&config, &registration("dd-0"), false, None)
+            .await
+            .unwrap();
+        let taints = &local_model.runtime_config().taints;
+        assert_eq!(
+            dynamo_model_card::spec_decode::draft_decoders(taints),
+            vec!["dd-0"]
+        );
+        // A Topology B adapter has no client-facing surface.
+        assert_eq!(
+            dynamo_model_card::spec_decode::registered_model_type(
+                local_model.card(),
+                WorkerType::Decode,
+                ModelType::Chat | ModelType::Completions,
+            ),
+            ModelType::empty()
+        );
+
+        let Err(error) = build_local_model(&config, &registration("dd=0"), false, None).await
+        else {
+            panic!("a draft decoder id with '=' registered");
+        };
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
     }
 
     #[test]

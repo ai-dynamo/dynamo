@@ -153,6 +153,42 @@ These flags control which role this worker plays in a disaggregated deployment. 
   Environment variable: `DYN_VLLM_FREEZE_GC_AFTER_INIT`
 </ParamField>
 
+## Disaggregated speculative decoding
+
+These flags set a worker's part in disaggregated speculative decoding: a draft model's prefill worker for decode-first targets, or a target decoder paired with a draft decoder for session targets. A target model's prefill worker needs none of them. The frontend options are in [Frontend Configuration](../components/frontend-configuration.mdx#disaggregated-speculative-decoding).
+
+<ParamField path="--model-role" type="string" default="null">
+  Role published on the card: `target` on a target model's decoders, `draft` on a draft model's prefill workers. A draft prefill worker refuses a request without a decode admission with 400.
+
+  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>target</Badge> <Badge intent="note" minimal>draft</Badge></span>
+
+  Environment variable: `DYN_VLLM_MODEL_ROLE`
+</ParamField>
+
+<ParamField path="--draft-model" type="string" default="null">
+  The draft model's name, published on a target model's decoders.
+
+  Environment variable: `DYN_VLLM_DRAFT_MODEL`
+</ParamField>
+
+<ParamField path="--disagg-spec-decode" type="string" default="null">
+  The versioned block published on the card, as a JSON object: `{"version": 1}` on a draft model's prefill workers, `{"version": 1, "order": "session"}` on a session target's decoders. A session target decoder registers its block with `"release_only": true` added, so that the frontend sends it release requests. Every prefill worker, and every worker that sets a role or a block, refuses with 502 a request whose block is at another version, has more than one of the role keys `offer`, `accept`, `model`, `session`, `descriptor` and `release_only`, has `draft_decoder` without `descriptor`, or has a `release_only` other than `true`.
+
+  Environment variable: `DYN_VLLM_DISAGG_SPEC_DECODE`
+</ParamField>
+
+<ParamField path="--spec-decode-draft-decoder" type="string" default="null">
+  The draft decoder a session target decoder is paired with, published as the `dynamo.spec_decode/draft_decoder=<id>` taint. A decode request carries either a session's block, `{"version": 1, "descriptor": <descriptor>, "draft_decoder": "<id>"}`, or a release's block, `{"version": 1, "release_only": true}`. The decoder refuses, with 502, a session on another draft decoder, and a decode request with neither block, except a health-check probe. A session block without `draft_decoder` is accepted: the pairing taint routed it. The frontend sends a release request, stopped and with `max_tokens` 1, after a session fails, so that the decoder takes the KV a target prefill staged for it and frees it; the decoder refuses a release without the prefill's handoff.
+
+  Environment variable: `DYN_VLLM_SPEC_DECODE_DRAFT_DECODER`
+</ParamField>
+
+<ParamField path="--spec-decode-descriptor-key" type="string" default="disagg_spec_decode">
+  The `kv_transfer_params` key under which a session target decoder passes each request's session descriptor to vLLM, for the engine plugin that attaches to the session. The descriptor arrives as its JSON text, one string, which the plugin parses; do not rely on its exact text, such as key order or spacing. A release request passes the text `{"release_only":true}` under the same key. The vLLM sidecar passes both in the same place and form. A client's `vllm_xargs` cannot set `kv_transfer_params`. The decoder refuses, with 502, a session or release request without the target prefill's handoff, and one whose handoff already has this key. Must not be empty.
+
+  Environment variable: `DYN_VLLM_SPEC_DECODE_DESCRIPTOR_KEY`
+</ParamField>
+
 ## Tokenizer and multimodal
 
 <ParamField path="--use-vllm-tokenizer" type="boolean" default="false">
@@ -383,6 +419,7 @@ With `--benchmark-mode` set and no points file, passing a legacy flag together w
 
 - `--embedding-worker` is only valid with `--disaggregation-mode=agg` (or the default aggregated mode) and cannot be combined with `--enable-multimodal` or `--benchmark-mode`.
 - `--benchmark-mode` cannot be combined with `--data-parallel-size` greater than `1` unless the model is a mixture-of-experts (MoE) model. The attention-DP self-benchmark needs the data-parallel ranks to run as one coordinated group, which vLLM does only for MoE models; the worker rejects this combination at startup, before it loads the model.
+- A session target decoder (`--disaggregation-mode decode`, `--model-role target` and a block with `"order": "session"`) needs `--spec-decode-draft-decoder`. `--spec-decode-descriptor-key` must not be empty.
 
 ## Related pages
 

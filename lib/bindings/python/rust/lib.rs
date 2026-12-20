@@ -824,7 +824,7 @@ fn resolve_routing_image_token_id(model_id: &str, model_dir: &str) -> Option<u32
 /// non-empty strings. Each present dimension replaces its derived defaults;
 /// omitted dimensions preserve their defaults. Invalid maps fail registration.
 #[pyfunction]
-#[pyo3(signature = (model_input, model_type, endpoint, model_path, model_name=None, kv_cache_block_size=None, router_config=None, runtime_config=None, user_data=None, custom_template_path=None, media_decoder=None, media_fetcher=None, lora_name=None, base_model_path=None, worker_type=None, needs=None, self_host_metadata=None, *, tensor_model_config=None, ignore_weights=false, max_gpu_lora_count=None, model_aliases=None, skip_model_assets=false, indexer_identity=None))]
+#[pyo3(signature = (model_input, model_type, endpoint, model_path, model_name=None, kv_cache_block_size=None, router_config=None, runtime_config=None, user_data=None, custom_template_path=None, media_decoder=None, media_fetcher=None, lora_name=None, base_model_path=None, worker_type=None, needs=None, self_host_metadata=None, *, tensor_model_config=None, ignore_weights=false, max_gpu_lora_count=None, model_aliases=None, skip_model_assets=false, indexer_identity=None, model_role=None, draft_model=None, disagg_spec_decode=None, spec_decode_draft_decoder=None))]
 #[allow(clippy::too_many_arguments)]
 fn register_model<'p>(
     py: Python<'p>,
@@ -851,6 +851,10 @@ fn register_model<'p>(
     model_aliases: Option<Vec<String>>,
     skip_model_assets: bool,
     indexer_identity: Option<&Bound<'p, PyDict>>,
+    model_role: Option<String>,
+    draft_model: Option<String>,
+    disagg_spec_decode: Option<&Bound<'p, PyAny>>,
+    spec_decode_draft_decoder: Option<String>,
 ) -> PyResult<Bound<'p, PyAny>> {
     // Every worker registers with an explicit `worker_type`. Reject `None`
     // outright — a missing role would produce a card whose readiness math
@@ -991,6 +995,12 @@ fn register_model<'p>(
         .map_err(|err| {
             PyErr::new::<PyException, _>(format!("Failed to convert user_data: {}", err))
         })?;
+    let spec_decode = llm::spec_decode::registration(
+        model_role,
+        draft_model,
+        disagg_spec_decode,
+        spec_decode_draft_decoder,
+    )?;
 
     // Validate LoRA parameters: both or neither must be provided
     if lora_name.is_some() ^ base_model_path.is_some() {
@@ -1090,6 +1100,14 @@ fn register_model<'p>(
             card.tensor_model_config = tensor_model_config;
             card.router_config = explicit_router_config.clone();
             card.indexer_identity = indexer_identity;
+            llm::spec_decode::apply_to_minimal_card(&spec_decode, &mut card)?;
+            // A decode-first speculative-decoding target needs no prefill peer.
+            let needs = std::mem::take(&mut card.needs);
+            card.needs = dynamo_model_card::spec_decode::registered_needs(
+                &card,
+                worker_type_unwrapped.into(),
+                needs,
+            );
 
             // Register the Model Deployment Card via discovery interface
             register_model_card(&endpoint.inner, &card)
@@ -1138,13 +1156,17 @@ fn register_model<'p>(
             .user_data(user_data_json)
             .custom_template_path(custom_template_path_owned)
             .media_decoder(media_decoder.map(|m| m.inner))
-            .media_fetcher(media_fetcher.map(|m| m.inner));
+            .media_fetcher(media_fetcher.map(|m| m.inner))
+            .spec_decode(spec_decode);
         // Absence falls through to the DYN_SELF_HOST_METADATA env var default.
         if let Some(enabled) = self_host_metadata {
             builder.self_host_metadata(enabled);
         }
 
-        let mut local_model = builder.build().await.map_err(to_pyerr)?;
+        let mut local_model = builder
+            .build()
+            .await
+            .map_err(llm::spec_decode::build_error)?;
 
         // Convert lora_identifier (Option<String>) to Option<LoraInfo>
         let lora_info =
@@ -1155,6 +1177,12 @@ fn register_model<'p>(
                     max_gpu_lora_count,
                 });
 
+        // A decode-first speculative-decoding target needs no prefill peer.
+        let needs_value = dynamo_model_card::spec_decode::registered_needs(
+            local_model.card(),
+            worker_type_unwrapped.into(),
+            needs_value,
+        );
         local_model
             .attach(
                 &endpoint.inner,

@@ -369,6 +369,10 @@ impl LLMEngine for MockerBackend {
                 bootstrap_host: None,
                 bootstrap_port: None,
                 decode_first: false,
+                model_role: None,
+                draft_model: None,
+                disagg_spec_decode: None,
+                draft_decoder: None,
             }),
         })
     }

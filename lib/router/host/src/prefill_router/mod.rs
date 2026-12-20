@@ -57,10 +57,16 @@ mod decode_first;
 mod handoff;
 mod provider;
 mod query;
+mod spec_decode;
 use activation::ActivationSnapshot;
 use handoff::PrefillTask;
 pub use provider::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo};
 pub use query::PrefillReservation;
+pub use spec_decode::{
+    DraftBinding, DraftBindings, DraftSetTarget, DraftStage, SpecDecodeLink, SpecDecodeSettings,
+    TargetDecoders,
+};
+use spec_decode::{SessionRoute, SessionStart, SpecDecodeRoute};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -335,6 +341,8 @@ pub struct PrefillRouter {
     namespace: String,
     task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
     lifecycle: AtomicU8,
+    /// The draft model's sets, bound when this decode set is a speculative-decoding target.
+    spec_decode: spec_decode::SpecDecodeState,
     #[cfg(test)]
     activation_task_state: Arc<()>,
 }
@@ -355,6 +363,10 @@ struct PrefillBinding {
 
 struct PrefillBuildContext {
     provider: Arc<dyn PrefillEndpointProvider>,
+    /// The stage of the bound worker set: `Prefill` for the target's prefill hop and draft
+    /// prefill sets, `Decode` for draft adapter sets. Picks the binding's load source,
+    /// metric labels and KV routing role.
+    worker_role: dynamo_router_protocol::worker_type::WorkerType,
     /// Fallback mode for the prefill hop when the prefill card advertises none.
     decode_router_mode: RouterMode,
     selection_policy: SelectionPolicySource,
@@ -393,6 +405,26 @@ pub trait PrefillRouterLifecycle: Send + Sync {
         group_id: &str,
         endpoint: &EndpointId,
     ) -> Option<std::collections::HashSet<u64>>;
+
+    /// Link a speculative-decoding target's decode set to its draft model's worker sets;
+    /// `None` unlinks. Returns whether the link changed. A router that is not a target ignores
+    /// it.
+    fn set_spec_decode_link(&self, link: Option<SpecDecodeLink>) -> bool {
+        let _ = link;
+        false
+    }
+
+    /// Whether a speculative-decoding target can serve as far as its draft model goes; `None`
+    /// when this router is not a linked target.
+    fn spec_decode_ready(&self) -> Option<bool> {
+        None
+    }
+
+    /// Whether this target's frontend chooses a draft prefill server for each Topology B
+    /// session, so that its link binds the draft model's draft prefill servers too.
+    fn spec_decode_chooses_draft_prefill(&self) -> bool {
+        false
+    }
 }
 
 impl PrefillRouterLifecycle for PrefillRouter {
@@ -453,6 +485,18 @@ impl PrefillRouterLifecycle for PrefillRouter {
                     .unwrap_or_default()
             },
         )
+    }
+
+    fn set_spec_decode_link(&self, link: Option<SpecDecodeLink>) -> bool {
+        self.set_spec_decode_link(link)
+    }
+
+    fn spec_decode_ready(&self) -> Option<bool> {
+        self.spec_decode_ready()
+    }
+
+    fn spec_decode_chooses_draft_prefill(&self) -> bool {
+        self.spec_decode_settings().choose_draft_prefill
     }
 }
 
@@ -521,8 +565,45 @@ impl
         if self.is_query_only(&req) {
             return next.generate(context.map(|_| req)).await;
         }
+        // `None` for a router that is not a Topology A target. A request to a Topology B target
+        // goes to `prefill_and_decode` with its session.
+        let spec_decode_route = match self.spec_decode_route(&req)? {
+            Some(SpecDecodeRoute::Session(route))
+                if req.get_annotation_value("query_instance_id").is_none() =>
+            {
+                let session_affinity = disaggregated_preflight(&req, &context)?;
+                let passthrough_phase = req.phase();
+                // Neither the passthrough nor the conditional-disaggregation bypass below: a
+                // Topology B target's decoders refuse decode without a session. Text only, so
+                // no encoder handoff to check.
+                // boxed: inline, this future overflows a worker thread's stack in debug builds
+                return Box::pin(self.prefill_and_decode(
+                    context.map(|_| req),
+                    next,
+                    handoff,
+                    session_affinity,
+                    passthrough_phase,
+                    requires_prefill,
+                    Some(route),
+                ))
+                .await;
+            }
+            Some(SpecDecodeRoute::DecodeFirst(route)) => Some(route),
+            Some(SpecDecodeRoute::Session(_)) | None => None,
+        };
         if self.decode_first.is_some() && req.get_annotation_value("query_instance_id").is_none() {
             let session_affinity = disaggregated_preflight(&req, &context)?;
+            if let Some(route) = spec_decode_route {
+                // boxed: inline, this future overflows a worker thread's stack in debug builds
+                return Box::pin(self.generate_spec_decode_first(
+                    route,
+                    req,
+                    context,
+                    next,
+                    session_affinity,
+                ))
+                .await;
+            }
             return self
                 .generate_decode_first(req, context, next, session_affinity)
                 .await;
@@ -621,6 +702,7 @@ impl
             session_affinity,
             passthrough_phase,
             requires_prefill,
+            None,
         )
         .await
     }
@@ -1012,6 +1094,9 @@ impl PrefillRouter {
         )
     }
 
+    /// `spec_decode_session` is set for a request to a Topology B target: its session opens
+    /// while the prefill runs, and decode joins it.
+    #[expect(clippy::too_many_arguments)]
     pub(super) async fn prefill_and_decode(
         &self,
         request: SingleIn<PreprocessedRequest>,
@@ -1020,9 +1105,15 @@ impl PrefillRouter {
         session_affinity: Option<Arc<SessionAffinityId>>,
         passthrough_phase: RequestPhase,
         requires_prefill: bool,
+        spec_decode_session: Option<SessionRoute>,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
         let (mut req, mut context) = request.into_parts();
         let engine_ctx = context.context();
+        // A Topology B target: fixed before either leg is built from the request, so that the
+        // session, the prefill and decode carry the same seed and `max_tokens`.
+        if let Some(route) = spec_decode_session.as_ref() {
+            route.make_explicit(&mut req)?;
+        }
         let original_max_tokens = req.stop_conditions.max_tokens;
         let tracker = req.ensure_tracker().clone();
         let prefill_phase_barrier = tracker.set_phase(RequestPhase::Prefill).await;
@@ -1041,6 +1132,13 @@ impl PrefillRouter {
 
         // A tracker barrier may have outlived the target or its serving generation.
         let Some(binding) = self.binding_for_request(&req)? else {
+            // A Topology B target's decoders refuse decode without a session.
+            if spec_decode_session.is_some() {
+                return Err(prefill_activation_pending_error(
+                    &self.model_name,
+                    &self.namespace,
+                ));
+            }
             self.validate_passthrough(&req, requires_prefill)?;
             drop(prefill_phase_barrier);
             {
@@ -1060,6 +1158,11 @@ impl PrefillRouter {
                  Expected prefill_worker_id to be set via x-dynamo-prefill-instance-id header by external router (e.g., EPP)."
             );
         }
+        // A Topology B target: the session's adapter and the decoder decode is planned on are
+        // chosen before either leg starts, and the prefill is kept in that decoder's domain.
+        let session = spec_decode_session
+            .map(|route| self.plan_session(route, &req, &context, &binding, &mut prefill_context))
+            .transpose()?;
 
         // Only a binding whose router has the classifier classifies the request, so only
         // such a binding starts a lifecycle for it and reports its prefill worker. A
@@ -1092,13 +1195,19 @@ impl PrefillRouter {
         }
 
         let mut selected_prefill_worker = None;
-        let prefill_result = async {
+        // `dispatch_prefill` arms the stock stop rule on this context: the client's or, for a
+        // Topology B target, the attempt's, which the client's stops reach and a failure before
+        // decode stops too.
+        let prefill_stop = session
+            .as_ref()
+            .map_or_else(|| engine_ctx.clone(), |session| session.prefill_stop());
+        let prefill = async {
             let dispatched = self
                 .dispatch_prefill(
                     prefill_context,
                     &binding,
                     handoff,
-                    engine_ctx.clone(),
+                    prefill_stop,
                     &mut selected_prefill_worker,
                 )
                 .await?;
@@ -1112,8 +1221,42 @@ impl PrefillRouter {
             }
             self.finish_prefill_dispatch(&req, dispatched, prefill_phase_barrier)
                 .await
-        }
-        .await;
+        };
+        // The session stops when dropped: on each return below that sends no decode, as for a
+        // prefill that ends the request.
+        let (prefill_result, session) = match session {
+            None => (prefill.await, None),
+            // boxed: inline, this future overflows a worker thread's stack in debug builds
+            Some(session) => match Box::pin(self.start_session(session, prefill, &req)).await {
+                SessionStart::Ready(remote, session) => (Ok(remote), Some(session)),
+                SessionStart::PrefillFailed(error) => (Err(error), None),
+                SessionStart::Failed(error, prefilled) => {
+                    if let Some(remote) = prefilled {
+                        let migratable = crate::migration::is_migratable(error.as_ref());
+                        Box::pin(
+                            self.free_staged_kv(req, remote, &tracker, context, next, migratable),
+                        )
+                        .await;
+                    }
+                    // For the lifecycle a failed attempt, as a failed prefill is below. Parked
+                    // only once the release request above has ended: a decode host's selection
+                    // takes a parked lifecycle.
+                    if let Some(mut lc) = request_lifecycle.take() {
+                        if binding.owns_request_classifier
+                            && let Some(worker) = selected_prefill_worker
+                        {
+                            lc.selected(worker);
+                        }
+                        park_or_abort_lifecycle(
+                            Some(lc),
+                            lifecycle_retry_state.as_ref(),
+                            Some(error.as_ref()),
+                        );
+                    }
+                    return Err(error);
+                }
+            },
+        };
         let RemotePrefill {
             outcome,
             topology_constraints,
@@ -1212,6 +1355,9 @@ impl PrefillRouter {
             existing_override,
             self.conditional_disagg_policy.is_enabled(),
         ));
+        if let Some(session) = session.as_ref() {
+            session.prepare_decode(&mut decode_req);
+        }
         let annotated = |name| decode_req.annotations.iter().any(|a| a == name);
         let output = match (
             annotated(PREFILL_OUTPUT_ANNOTATION),
@@ -1236,6 +1382,12 @@ impl PrefillRouter {
                     .await
             }
             None => decode.await,
+        };
+        // A session lost during decode ends the stream with an error item, which the lifecycle
+        // counts as a failed attempt.
+        let decode_result = match session {
+            Some(session) => decode_result.map(|decode| session.watch(decode)),
+            None => decode_result,
         };
         drive_lifecycle(decode_result, request_lifecycle, lifecycle_retry_state)
     }

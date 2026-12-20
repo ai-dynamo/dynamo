@@ -1160,6 +1160,24 @@ pub struct ModelDeploymentCard {
     #[serde(default)]
     pub needs: Vec<Vec<dynamo_router_protocol::worker_type::WorkerType>>,
 
+    /// Speculative-decoding role: `"target"` on a target model's decoders, `"draft"` on
+    /// draft-model workers. A string, so a role this build does not know still
+    /// deserializes. See [`crate::spec_decode`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[builder(default)]
+    pub model_role: Option<String>,
+
+    /// The draft model's name, on a target model's decoders. See [`crate::spec_decode`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[builder(default)]
+    pub draft_model: Option<String>,
+
+    /// The versioned speculative-decoding block. Raw JSON, so a block at a version this
+    /// build does not know still deserializes; [`Self::spec_decode`] reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[builder(default)]
+    pub disagg_spec_decode: Option<serde_json::Value>,
+
     /// LoRA metadata for routing
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lora: Option<LoraInfo>,
@@ -1635,6 +1653,10 @@ impl ModelDeploymentCard {
                 if self.runtime_config.decode_first {
                     bytes_to_hash.extend_from_slice(b"\0decode_first\0true");
                 }
+
+                // The speculative-decoding keys pick a setting and a draft model per set,
+                // as decode_first does. Each is hashed only when set.
+                crate::spec_decode::append_checksum(&mut bytes_to_hash, self);
 
                 // TODO: Do we want any other user_data or runtime_config?
 
@@ -2442,6 +2464,9 @@ impl ModelDeploymentCard {
             model_input: Default::default(), // set later
             worker_type: Default::default(), // set later
             needs: Default::default(),       // set later
+            model_role: None,
+            draft_model: None,
+            disagg_spec_decode: None,
             lora: None,
             aliases: Vec::new(),
             user_data: None,

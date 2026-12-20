@@ -505,7 +505,11 @@ class DisaggMockerProcess:
         event_plane: Optional[str] = None,
         raw_kv_events: bool = False,
         env_overrides: Optional[Dict[str, str]] = None,
+        component_name: Optional[str] = None,
+        log_label: Optional[str] = None,
     ):
+        """`log_label` names the log file, for tests that run several processes of
+        one worker type and component."""
         if worker_type not in ("prefill", "decode"):
             raise ValueError(
                 f"worker_type must be 'prefill' or 'decode', got {worker_type}"
@@ -518,12 +522,10 @@ class DisaggMockerProcess:
         self._zmq_kv_events_ports: list[int] = []
         request.addfinalizer(self._release_ports)
 
-        if worker_type == "prefill":
-            self.component_name = "prefill"
-            self.endpoint = f"dyn://{self.namespace}.prefill.generate"
-        else:
-            self.component_name = "backend"
-            self.endpoint = f"dyn://{self.namespace}.backend.generate"
+        if component_name is None:
+            component_name = "prefill" if worker_type == "prefill" else "backend"
+        self.component_name = component_name
+        self.endpoint = f"dyn://{self.namespace}.{component_name}.generate"
 
         mocker_config = MockerConfig.from_value(mocker_args)
         if enable_bootstrap and worker_type == "prefill":
@@ -580,7 +582,13 @@ class DisaggMockerProcess:
             health_check_urls=[],
             log_dir=request.node.name,
             terminate_all_matching_process_names=False,
-            display_name=f"dynamo-mocker-{worker_type}",
+            display_name=(
+                f"dynamo-mocker-{worker_type}-{log_label}"
+                if log_label is not None
+                else f"dynamo-mocker-{worker_type}"
+                if component_name in ("prefill", "backend")
+                else f"dynamo-mocker-{worker_type}-{component_name}"
+            ),
         )
         logger.info(
             "Created %s mocker process with %s worker(s), endpoint: %s",
@@ -592,6 +600,10 @@ class DisaggMockerProcess:
     @property
     def bootstrap_ports(self) -> list[int]:
         return self._bootstrap_ports
+
+    def read_logs(self) -> str:
+        """The process's log so far."""
+        return self._process.read_logs()
 
     def __enter__(self):
         logger.info(

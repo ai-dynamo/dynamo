@@ -28,7 +28,7 @@ from dynamo.common.utils.nixl_telemetry import (
     nixl_prometheus_base_port,
 )
 
-from . import __version__
+from . import __version__, disagg_spec_decode
 from .benchmark_points import (
     BENCHMARK_MODES,
     FPM_POWER_MIN_WINDOW_S,
@@ -146,6 +146,8 @@ class DynamoVllmArgGroup(ArgGroup):
             default=None,
             help="JSON array of [router_id, expert_count, top_k] entries for generation-artifact route capture.",
         )
+
+        disagg_spec_decode.add_arguments(g)
 
         add_negatable_bool_argument(
             g,
@@ -675,6 +677,13 @@ class DynamoVllmConfig(ConfigBase):
     # CustomEncoder (image-only embeddings; worker assembles mixed prompt)
     custom_encoder_class: Optional[str] = None
 
+    # Disaggregated speculative decoding (see disagg_spec_decode.py)
+    model_role: Optional[str] = None
+    draft_model: Optional[str] = None
+    disagg_spec_decode: Optional[dict] = None
+    spec_decode_draft_decoder: Optional[str] = None
+    spec_decode_descriptor_key: Optional[str] = None
+
     # Headless mode for multi-node TP/PP
     headless: bool = False
 
@@ -731,6 +740,7 @@ class DynamoVllmConfig(ConfigBase):
         _configured_artifact_router_profile(self.artifact_router_profile)
         _reject_removed_multimodal_env_vars()
         self._resolve_disaggregation_mode()
+        disagg_spec_decode.validate(self)
         self._validate_systemone_serial()
         self._resolve_embedding_transfer_mode()
         self._validate_embedding_frontend_tokenization()

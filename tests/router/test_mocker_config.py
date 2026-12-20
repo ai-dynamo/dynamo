@@ -58,6 +58,47 @@ def test_mocker_config_rejects_unknown_fields() -> None:
         MockerConfig.from_value({"speedup_rato": 10.0})
 
 
+def test_mocker_config_renders_spec_decode_flags() -> None:
+    # The block is written as inline JSON.
+    config = MockerConfig(
+        model_name="org/draft",
+        model_role="draft",
+        disagg_spec_decode={"version": 1},
+        spec_decode_draft_decoder="dd-0",
+    )
+
+    assert config.to_cli_args() == [
+        "--model-name",
+        "org/draft",
+        "--model-role",
+        "draft",
+        "--spec-decode-draft-decoder",
+        "dd-0",
+        "--disagg-spec-decode",
+        '{"version": 1}',
+    ]
+
+
+def test_mocker_config_renders_the_session_decoder_wait() -> None:
+    config = MockerConfig(
+        model_role="target",
+        disagg_spec_decode={"version": 1, "order": "session"},
+        spec_decode_draft_decoder="dd-0",
+        spec_decode_session_wait_ms=250,
+    )
+
+    assert config.to_cli_args() == [
+        "--model-role",
+        "target",
+        "--spec-decode-draft-decoder",
+        "dd-0",
+        "--spec-decode-session-wait-ms",
+        "250",
+        "--disagg-spec-decode",
+        '{"version": 1, "order": "session"}',
+    ]
+
+
 @pytest.mark.parametrize("dp_size", [0, -1])
 def test_mocker_config_requires_positive_dp_size(dp_size: int) -> None:
     with pytest.raises(ValueError, match="dp_size must be positive"):

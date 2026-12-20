@@ -41,7 +41,9 @@ use pythonize::{depythonize, pythonize};
 
 use crate::ModelInput;
 use crate::context::Context as PyContext;
-use crate::errors::{http_like_error_to_dynamo, py_exception_to_backend_error};
+use crate::errors::{
+    backend_protocol_to_dynamo, http_like_error_to_dynamo, py_exception_to_backend_error,
+};
 use crate::llm::kv::KvEventPublisher as PyKvEventPublisher;
 use crate::llm::preprocessor::{MediaDecoder, MediaFetcher};
 use crate::to_pyerr;
@@ -238,6 +240,10 @@ impl LlmRegistration {
         enable_eagle = false,
         max_gpu_lora_count = None,
         decode_first = false,
+        model_role = None,
+        draft_model = None,
+        disagg_spec_decode = None,
+        draft_decoder = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -253,8 +259,12 @@ impl LlmRegistration {
         enable_eagle: bool,
         max_gpu_lora_count: Option<u32>,
         decode_first: bool,
-    ) -> Self {
-        Self {
+        model_role: Option<String>,
+        draft_model: Option<String>,
+        disagg_spec_decode: Option<&Bound<'_, PyAny>>,
+        draft_decoder: Option<String>,
+    ) -> PyResult<Self> {
+        Ok(Self {
             inner: RsLlmRegistration {
                 context_length,
                 kv_cache_block_size,
@@ -268,8 +278,16 @@ impl LlmRegistration {
                 bootstrap_host,
                 bootstrap_port,
                 decode_first,
+                model_role,
+                draft_model,
+                disagg_spec_decode: disagg_spec_decode
+                    .filter(|block| !block.is_none())
+                    .map(|block| depythonize(block))
+                    .transpose()
+                    .map_err(to_pyerr)?,
+                draft_decoder,
             },
-        }
+        })
     }
 
     #[getter]
@@ -321,6 +339,34 @@ impl LlmRegistration {
     #[getter]
     fn decode_first(&self) -> bool {
         self.inner.decode_first
+    }
+
+    #[getter]
+    fn model_role(&self) -> Option<&str> {
+        self.inner.model_role.as_deref()
+    }
+
+    #[getter]
+    fn draft_model(&self) -> Option<&str> {
+        self.inner.draft_model.as_deref()
+    }
+
+    #[getter]
+    fn disagg_spec_decode(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.inner
+            .disagg_spec_decode
+            .as_ref()
+            .map(|block| {
+                pythonize(py, block)
+                    .map(|value| value.unbind())
+                    .map_err(to_pyerr)
+            })
+            .transpose()
+    }
+
+    #[getter]
+    fn draft_decoder(&self) -> Option<&str> {
+        self.inner.draft_decoder.as_deref()
     }
 }
 
@@ -921,6 +967,19 @@ impl PyEngineCore {
                     bootstrap_host: opt_attr::<String>(&v, "bootstrap_host")?,
                     bootstrap_port: opt_attr::<u16>(&v, "bootstrap_port")?,
                     decode_first: opt_attr::<bool>(&v, "decode_first")?.unwrap_or(false),
+                    model_role: opt_attr::<String>(&v, "model_role")?,
+                    draft_model: opt_attr::<String>(&v, "draft_model")?,
+                    disagg_spec_decode: match v.getattr("disagg_spec_decode") {
+                        Ok(block) if !block.is_none() => {
+                            Some(depythonize(&block).map_err(to_pyerr)?)
+                        }
+                        Ok(_) => None,
+                        Err(e) if e.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => {
+                            None
+                        }
+                        Err(e) => return Err(e),
+                    },
+                    draft_decoder: opt_attr::<String>(&v, "draft_decoder")?,
                 }),
                 Ok(_) => None,
                 Err(e) if e.is_instance_of::<pyo3::exceptions::PyAttributeError>(py) => None,
@@ -1713,6 +1772,9 @@ where
 /// exceptions fall back to the closest category.
 fn py_err_to_dynamo(err: PyErr) -> DynamoError {
     Python::attach(|py| {
+        if let Some(error) = backend_protocol_to_dynamo(py, &err) {
+            return error;
+        }
         if let Some((backend, message)) = py_exception_to_backend_error(py, &err) {
             let mut builder = DynamoError::builder()
                 .error_type(ErrorType::Backend(backend))

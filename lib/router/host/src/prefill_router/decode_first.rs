@@ -138,7 +138,7 @@ impl PrefillRouter {
     }
 
     /// The KV-transfer constraints of the decode worker this attempt was routed to, if known.
-    fn decode_kv_transfer_constraints(
+    pub(super) fn decode_kv_transfer_constraints(
         &self,
         tracker: &RequestTracker,
     ) -> Result<Option<RoutingConstraints>> {
@@ -151,7 +151,7 @@ impl PrefillRouter {
             .kv_transfer_constraints(endpoint_id, worker_id)
     }
 
-    fn active_binding(&self) -> Option<Arc<PrefillBinding>> {
+    pub(super) fn active_binding(&self) -> Option<Arc<PrefillBinding>> {
         match self.activation_snapshot() {
             ActivationSnapshot::Active(binding) => Some(binding),
             ActivationSnapshot::Pending | ActivationSnapshot::Untargeted => None,
@@ -162,7 +162,7 @@ impl PrefillRouter {
 /// Refuses a prefill worker whose required KV-transfer domain differs from decode's: a prefill
 /// set whose selection ignores routing constraints, or an unknown decode worker, would otherwise
 /// pair workers across domains.
-fn check_kv_transfer_domains(
+pub(super) fn check_kv_transfer_domains(
     prefill: Option<&RoutingConstraints>,
     decode: Option<&RoutingConstraints>,
 ) -> Result<()> {
@@ -184,7 +184,7 @@ fn check_kv_transfer_domains(
 /// an id of its own: Migration retries under the request's id, and an engine
 /// that aborts by id, as vLLM does, would abort the retry's prefill with this
 /// one's.
-fn prefill_attempt_context(
+pub(super) fn prefill_attempt_context(
     request: PreprocessedRequest,
     source: &Context<()>,
 ) -> Result<Context<PreprocessedRequest>> {
@@ -273,7 +273,7 @@ where
 }
 
 /// An error, or an `Error` or `Cancelled` frame: decode ends with it.
-fn ends_decode(output: &Annotated<LLMEngineOutput>) -> bool {
+pub(super) fn ends_decode(output: &Annotated<LLMEngineOutput>) -> bool {
     output.err().is_some()
         || matches!(
             output
@@ -363,7 +363,7 @@ fn forward_decode_first(
 }
 
 /// The prefill succeeds once its stream ends, with an output and no failure.
-fn watch_prefill(
+pub(super) fn watch_prefill(
     mut prefill: ManyOut<Annotated<LLMEngineOutput>>,
     tracker: Arc<RequestTracker>,
     task_guard: Option<EngineContextGuard>,

@@ -3,6 +3,7 @@
 
 import logging
 
+from dynamo._core import BackendProtocol as BackendProtocol
 from dynamo._core import Cancelled as Cancelled
 from dynamo._core import CannotConnect as CannotConnect
 from dynamo._core import ConnectionTimeout as ConnectionTimeout

@@ -413,6 +413,16 @@ impl RoutingHost {
             .unwrap_or_default()
     }
 
+    /// The workers held back as overloaded: by a load report, or for a moment after one
+    /// refused a request. A dispatch pinned to one of them is refused without being sent.
+    pub(crate) fn overloaded_worker_ids(&self) -> HashSet<u64> {
+        self.inner
+            .client
+            .overloaded_instance_ids()
+            .map(|ids| ids.as_ref().clone())
+            .unwrap_or_default()
+    }
+
     #[cfg(test)]
     pub(crate) fn occupancy_for_test(&self, worker_id: u64) -> u64 {
         self.inner.occupancy_for_test(worker_id)
@@ -693,11 +703,28 @@ impl RoutingHost {
     where
         F: FnOnce(&mut PreprocessedRequest, AffinityTarget) -> Result<M, Error>,
     {
+        self.select_and_dispatch(request, RequestPhase::Prefill, prepare)
+            .await
+    }
+
+    /// Select a worker for `phase` as [`Self::generate`] does, let `prepare` fit the request to
+    /// that worker, then dispatch it: for a caller whose request depends on the worker, such as
+    /// a decode-first offer built from the chosen decoder's KV-transfer domain. An error from
+    /// `prepare` gives the selection up before anything is sent.
+    pub(crate) async fn select_and_dispatch<M, F>(
+        &self,
+        request: SingleIn<PreprocessedRequest>,
+        phase: RequestPhase,
+        prepare: F,
+    ) -> Result<PrefillDispatch<M>, Error>
+    where
+        F: FnOnce(&mut PreprocessedRequest, AffinityTarget) -> Result<M, Error>,
+    {
         match &self.policy {
-            RoutingPolicy::Kv(_) => self.select_and_dispatch_kv_prefill(request, prepare).await,
+            RoutingPolicy::Kv(_) => self.select_and_dispatch_kv(request, phase, prepare).await,
             RoutingPolicy::Hosted(_) | RoutingPolicy::Direct => {
                 let (metadata, stream) = self
-                    .select_and_dispatch_builtin(request, RequestPhase::Prefill, prepare)
+                    .select_and_dispatch_builtin(request, phase, prepare)
                     .await?;
                 Ok(PrefillDispatch {
                     metadata,

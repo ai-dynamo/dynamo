@@ -675,23 +675,19 @@ impl RoutingHost {
         );
     }
 
-    /// The prefill leg: book a prefill worker, let `prepare` rewrite the request
-    /// for it, then send. A failed `prepare` gives the booking back.
-    pub(super) async fn select_and_dispatch_kv_prefill<M, F>(
+    /// Book a worker for `phase`, let `prepare` rewrite the request for it,
+    /// then send. A failed `prepare` gives the booking back.
+    pub(super) async fn select_and_dispatch_kv<M, F>(
         &self,
         mut request: SingleIn<PreprocessedRequest>,
+        phase: RequestPhase,
         prepare: F,
     ) -> Result<PrefillDispatch<M>, Error>
     where
         F: FnOnce(&mut PreprocessedRequest, AffinityTarget) -> Result<M, Error>,
     {
         let mut plan = self
-            .plan_kv_route(
-                &request,
-                RequestPhase::Prefill,
-                None,
-                CleanupBudget::default(),
-            )
+            .plan_kv_route(&request, phase, None, CleanupBudget::default())
             .await?;
         let backend_priority = plan.selection.backend_priority;
         let policy_class = plan.selection.policy_class.take();

@@ -60,8 +60,8 @@ use dynamo_model_card::{
 use dynamo_preprocessor::backend::Backend;
 use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 use dynamo_router_host::{
-    EncoderRouter, PrefillRouter, plugins::RouterPluginBuilder, role_routing,
-    worker_set_target::CommittedWorkerSetTarget,
+    EncoderRouter, PrefillRouter, plugins::RouterPluginBuilder, prefill_router::SpecDecodeSettings,
+    role_routing, worker_set_target::CommittedWorkerSetTarget,
 };
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_state_sync::{
@@ -243,6 +243,8 @@ pub struct ModelWatcher {
     /// Keep raw pipelines out of default-off and backend-mismatched paths.
     generate_engine_capabilities: Vec<&'static str>,
     systemone_enabled: bool,
+    /// Settings for the speculative-decoding targets this frontend serves.
+    spec_decode_settings: SpecDecodeSettings,
     plugins: RouterPluginBuilder,
 }
 
@@ -358,6 +360,7 @@ impl ModelWatcher {
             native_parser_overrides: NativeParserOverrides::default(),
             generate_engine_capabilities: Vec::new(),
             systemone_enabled: false,
+            spec_decode_settings: SpecDecodeSettings::default(),
             plugins,
         }
     }
@@ -392,6 +395,10 @@ impl ModelWatcher {
 
     pub fn set_systemone_enabled(&mut self, enabled: bool) {
         self.systemone_enabled = enabled;
+    }
+
+    pub fn set_spec_decode_settings(&mut self, settings: SpecDecodeSettings) {
+        self.spec_decode_settings = settings;
     }
     /// Compatibility wrapper for callers that enable the vLLM Generate route.
     pub fn set_generate_engine_enabled(&mut self, enabled: bool) {
@@ -863,6 +870,17 @@ impl ModelWatcher {
             } else {
                 None
             };
+            if let Some(router) = &prefill_chooser {
+                crate::spec_decode::enable_target(
+                    router,
+                    card,
+                    &self.manager,
+                    &endpoint,
+                    &client,
+                    self.spec_decode_settings,
+                )
+                .await?;
+            }
 
             let encoder_chooser = if needs_preprocessed_routing {
                 Some(EncoderRouter::new_with_task_guard(
@@ -1404,6 +1422,7 @@ impl ControllerHost for ModelWatcher {
         card.runtime_config.normalize_structural_tag_compatibility();
         self.apply_tokenizer_overrides(&mut card);
         validate_card_shape(&card)?;
+        crate::spec_decode::check_card(&card)?;
         let worker_decision = self.systemone_enabled
             && card
                 .runtime_config

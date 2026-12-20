@@ -168,6 +168,19 @@ pub struct LlmRegistration {
     /// `abort()` may arrive before the pushed KV: the engine must fence or
     /// drain in-flight inbound writes before reusing the request's blocks.
     pub decode_first: bool,
+    /// Speculative-decoding role published on the card: `"target"` on a
+    /// target model's decoders, `"draft"` on draft-model workers. See
+    /// `dynamo_model_card::spec_decode`.
+    pub model_role: Option<String>,
+    /// The draft model's name, published on a target model's decoders.
+    pub draft_model: Option<String>,
+    /// The versioned `disagg_spec_decode` block published on the card. A
+    /// block whose `order` disagrees with `decode_first` fails registration.
+    pub disagg_spec_decode: Option<serde_json::Value>,
+    /// Topology B: the draft decoder this worker is paired with, published as
+    /// the `dynamo.spec_decode/draft_decoder=<id>` taint. Fixed at
+    /// registration: runtime taint updates keep it and cannot change it.
+    pub draft_decoder: Option<String>,
 }
 
 /// Registration metadata returned by an engine's `start()`.

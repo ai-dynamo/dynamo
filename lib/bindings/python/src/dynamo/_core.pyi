@@ -2406,6 +2406,10 @@ async def register_model(
     model_aliases: Optional[List[str]] = None,
     skip_model_assets: bool = False,
     indexer_identity: Optional[Dict[str, Dict[str, str]]] = None,
+    model_role: Optional[str] = None,
+    draft_model: Optional[str] = None,
+    disagg_spec_decode: Optional[Dict[str, Any]] = None,
+    spec_decode_draft_decoder: Optional[str] = None,
 ) -> None:
     """
     Attach the model at path to the given endpoint, and advertise it as model_type.
@@ -2440,6 +2444,16 @@ async def register_model(
         peer dependencies. `needs` is a DNF list — each inner list is an
         AND-set, the outer list is OR. `worker_type` is required; backends
         declare it literally at each call site.
+
+    Disaggregated speculative decoding:
+        `model_role` ("target" or "draft"), `draft_model` and the versioned
+        `disagg_spec_decode` block are published on the card;
+        `spec_decode_draft_decoder` is published as the
+        `dynamo.spec_decode/draft_decoder=<id>` taint. The card of a
+        decode-first target decoder carries no `needs`, whatever `needs` says,
+        since its prefill is optional. Keys the frontend would refuse, such as
+        an `order` that disagrees with `runtime_config.decode_first`, raise
+        ValueError.
 
     Routing:
         `router_config` lets a worker set declare how the frontend should route
@@ -3376,6 +3390,13 @@ class EntrypointArgs:
         engine_urls: Optional[List[str]] = None,
         native_tool_call_parser: Optional[str] = None,
         native_reasoning_parser: Optional[str] = None,
+        model_role: Optional[str] = None,
+        draft_model: Optional[str] = None,
+        disagg_spec_decode: Optional[Mapping[str, Any]] = None,
+        spec_decode_draft_decoder: Optional[str] = None,
+        spec_decode_acceptance_timeout: Optional[float] = None,
+        spec_decode_session_timeout: Optional[float] = None,
+        spec_decode_choose_draft_prefill: bool = False,
     ) -> None:
         """
         Create EntrypointArgs.
@@ -3428,6 +3449,18 @@ class EntrypointArgs:
                 where each engine reports its own role, or one per policy-scheduler replica
             native_tool_call_parser: Tool call parser override for the native chat processor
             native_reasoning_parser: Reasoning parser override for the native chat processor
+            model_role: Speculative-decoding role published on the card: "target" or "draft"
+            draft_model: The draft model's name, published on a target model's decoders
+            disagg_spec_decode: The versioned speculative-decoding block published on the card,
+                e.g. {"version": 1, "order": "decode_first"}
+            spec_decode_draft_decoder: The draft decoder this worker is paired with, published
+                as the dynamo.spec_decode/draft_decoder=<id> taint
+            spec_decode_acceptance_timeout: Seconds a decode-first speculative-decoding decoder
+                has to accept the frontend's prefill offer (default 10)
+            spec_decode_session_timeout: Seconds a session speculative-decoding adapter has
+                to report its draft session ready (default 30)
+            spec_decode_choose_draft_prefill: Whether the frontend chooses a draft prefill
+                server for each speculative-decoding session (default False)
         """
         ...
 
@@ -3551,6 +3584,15 @@ class WorkerOverloaded(DynamoException):
 
     ...
 
+class BackendProtocol(DynamoException):
+    """A request or first frame breaks the expected protocol (HTTP 502, not retried).
+
+    For example, a speculative-decoding block that is missing, malformed or at a
+    version the worker does not know.
+    """
+
+    ...
+
 class WorkerUnavailable(DynamoException):
     """No worker on the request's route can serve it yet (HTTP 503).
 
@@ -3663,6 +3705,10 @@ class backend:
             enable_eagle: bool = False,
             max_gpu_lora_count: Optional[int] = None,
             decode_first: bool = False,
+            model_role: Optional[str] = None,
+            draft_model: Optional[str] = None,
+            disagg_spec_decode: Optional[Dict[str, Any]] = None,
+            draft_decoder: Optional[str] = None,
         ) -> None: ...
         @property
         def context_length(self) -> Optional[int]: ...
@@ -3688,6 +3734,14 @@ class backend:
         def max_gpu_lora_count(self) -> Optional[int]: ...
         @property
         def decode_first(self) -> bool: ...
+        @property
+        def model_role(self) -> Optional[str]: ...
+        @property
+        def draft_model(self) -> Optional[str]: ...
+        @property
+        def disagg_spec_decode(self) -> Optional[Dict[str, Any]]: ...
+        @property
+        def draft_decoder(self) -> Optional[str]: ...
 
     class EngineConfig:
         def __init__(

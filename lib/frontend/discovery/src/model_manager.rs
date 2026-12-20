@@ -292,14 +292,17 @@ impl ModelManager {
     }
 
     fn publish_catalog_with_lora_locked(&self, runtime_lora_groups: Option<Arc<HashSet<String>>>) {
+        // Clients never see a draft model or its cards.
         let models = self
             .models
             .iter()
+            .filter(|entry| !crate::spec_decode::hides_model(entry.value()))
             .map(|entry| (entry.key().clone(), Arc::new(entry.value().snapshot())))
             .collect();
         let cards = self
             .cards
             .iter()
+            .filter(|entry| !entry.value().is_spec_decode_draft())
             .map(|entry| (entry.key().clone(), entry.value().clone()))
             .collect();
         let aliases = self
@@ -2577,6 +2580,7 @@ impl ModelManager {
     fn clear_worker_set_targets(worker_set: &WorkerSet) {
         if let Some(router) = &worker_set.prefill_router {
             router.set_target(None);
+            router.set_spec_decode_link(None);
         }
         if let Some(router) = &worker_set.encoder_router {
             router.set_target(None);
@@ -2587,6 +2591,8 @@ impl ModelManager {
     /// caller holds `reservation_lock`; target clearing is synchronous and
     /// happens before the catalog pointer is published.
     fn reconcile_discovery_topology(&self, model_name: &str, namespace: &str) {
+        // Either model of a speculative-decoding pair may be the one that changed.
+        crate::spec_decode::reconcile_links(&self.models, namespace);
         let Some(model) = self.get_model_internal(model_name) else {
             return;
         };

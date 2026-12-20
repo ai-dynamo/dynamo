@@ -160,6 +160,155 @@ def test_sglang_generate_capability_is_opt_in():
     assert parse_args(["--sglang-generate"]).sglang_generate is True
 
 
+def test_spec_decode_flags_default_to_unset_and_parse_the_block():
+    args = parse_args([])
+    assert args.model_role is None
+    assert args.draft_model is None
+    assert args.disagg_spec_decode is None
+    assert args.spec_decode_draft_decoder is None
+
+    args = parse_args(
+        [
+            "--model-role",
+            "target",
+            "--draft-model",
+            "org/draft",
+            "--disagg-spec-decode",
+            '{"version": 1, "order": "session"}',
+            "--spec-decode-draft-decoder",
+            "dd-0",
+        ]
+    )
+    assert args.model_role == "target"
+    assert args.draft_model == "org/draft"
+    assert args.disagg_spec_decode == {"version": 1, "order": "session"}
+    assert args.spec_decode_draft_decoder == "dd-0"
+
+
+def test_topology_a_behaviors_reach_the_runtime_options(tmp_path):
+    def runtime(flags):
+        return CONFIG.build_mocker_engine_args(parse_args(flags))["dynamo"]
+
+    # Without the flags, the options are the engine's defaults: none applies.
+    defaults = runtime([]).get("spec_decode", {})
+    assert defaults.get("accept", "offered") == "offered"
+    assert not any(
+        defaults.get(key)
+        for key in (
+            "draft_model",
+            "draft_prefill",
+            "drop_token_ids",
+            "plain_prefill",
+            "fault_dir",
+        )
+    )
+    decoder = runtime(
+        [
+            "--disaggregation-mode",
+            "decode",
+            "--decode-first",
+            "--draft-model",
+            "org/draft",
+            "--spec-decode-accept",
+            "target",
+            "--spec-decode-fault-dir",
+            str(tmp_path),
+        ]
+    )
+    assert decoder["spec_decode"]["accept"] == "target"
+    assert decoder["spec_decode"]["draft_model"] == "org/draft"
+    assert decoder["spec_decode"]["fault_dir"] == str(tmp_path)
+
+    draft_prefill = runtime(
+        [
+            "--disaggregation-mode",
+            "prefill",
+            "--decode-first",
+            "--model-role",
+            "draft",
+            "--disagg-spec-decode",
+            '{"version": 1, "prompt": {"drop_token_ids": [151655]}}',
+            "--spec-decode-plain-prefill",
+        ]
+    )["spec_decode"]
+    assert draft_prefill["draft_prefill"] is True
+    assert draft_prefill["drop_token_ids"] == [151655]
+    assert draft_prefill["plain_prefill"] is True
+
+
+def test_a_session_target_decoder_reaches_the_runtime_options():
+    def options(mode, version=1, *extra):
+        flags = [
+            "--disaggregation-mode",
+            mode,
+            "--model-role",
+            "target",
+            "--draft-model",
+            "org/draft",
+            "--disagg-spec-decode",
+            json.dumps({"version": version, "order": "session"}),
+            *extra,
+        ]
+        return CONFIG.build_mocker_engine_args(parse_args(flags))["dynamo"].get(
+            "spec_decode", {}
+        )
+
+    tag = ("--spec-decode-draft-decoder", "dd-0")
+    decoder = options("decode", 1, *tag)
+    assert decoder["session_decoder"] == "dd-0"
+    assert decoder.get("session_wait_ms", 0) == 0
+    wait = ("--spec-decode-session-wait-ms", "250")
+    assert options("decode", 1, *tag, *wait)["session_wait_ms"] == 250
+    # A block at a version the frontend does not know still makes a session decoder:
+    # it stands in for one behind an older frontend.
+    assert options("decode", 2, *tag)["session_decoder"] == "dd-0"
+    # Only the target's decode workers are session decoders, and each needs its tag.
+    assert options("prefill", 1, *tag).get("session_decoder") is None
+    with pytest.raises(ValueError, match="--spec-decode-draft-decoder"):
+        options("decode", 1)
+
+
+def test_a_session_target_decoder_registers_that_it_takes_a_release():
+    def registered(mode, block):
+        flags = [
+            "--disaggregation-mode",
+            mode,
+            "--model-role",
+            "target",
+            "--draft-model",
+            "org/draft",
+            "--disagg-spec-decode",
+            json.dumps(block),
+            "--spec-decode-draft-decoder",
+            "dd-0",
+        ]
+        return CONFIG.registered_spec_decode_block(parse_args(flags))
+
+    session = {"version": 1, "order": "session"}
+    assert registered("decode", session) == {**session, "release_only": True}
+    # Any other worker registers its block as given.
+    assert registered("prefill", session) == session
+    decode_first = {"version": 1, "order": "decode_first"}
+    assert registered("decode", decode_first) == decode_first
+    unknown = {"version": 2, "order": "session"}
+    assert registered("decode", unknown) == unknown
+    assert CONFIG.registered_spec_decode_block(parse_args([])) is None
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--spec-decode-accept", "both"],
+        ["--disagg-spec-decode", "[1]"],
+        ["--disagg-spec-decode", "{version: 1}"],
+        ["--model-role", "verifier"],
+    ],
+)
+def test_spec_decode_flags_reject_bad_values(flags):
+    with pytest.raises(SystemExit):
+        parse_args(flags)
+
+
 def test_get_kv_cache_dtype_bytes_supports_int8():
     # AIC KVCacheQuantMode allows int8; the byte map must size it at 1 byte
     # instead of silently falling back to 2, or KV-transfer latency is

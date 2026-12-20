@@ -277,10 +277,13 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
             .build()
             .await?,
     );
-    if router_mode.is_kv_routing() && prefill_router.conditional_disagg_enabled() {
+    // A speculative-decoding target routes decode itself, in every routing mode.
+    if (router_mode.is_kv_routing() && prefill_router.conditional_disagg_enabled())
+        || prefill_router.is_spec_decode_target()
+    {
         prefill_router
             .set_decode_routing_host(routing_host.clone())
-            .context("install conditional-disagg decode RoutingHost")?;
+            .context("install the decode RoutingHost")?;
     }
     let backend_engine: ServiceEngine<_, _> = routing_host;
     Ok(PreprocessedRouting {

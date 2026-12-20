@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 import os
 import pathlib
 from collections.abc import Mapping
@@ -231,6 +232,9 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
 
     migration_limit: int
     migration_max_seq_len: Optional[int]
+    spec_decode_acceptance_timeout: float = 10.0
+    spec_decode_session_timeout: float = 30.0
+    spec_decode_choose_draft_prefill: bool = False
     model_name: Optional[str]
     model_path: Optional[str]
     metrics_prefix: Optional[str] = None
@@ -379,6 +383,20 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
         ):
             raise ValueError(
                 f"--migration-max-seq-len must be between 1 and {_U32_MAX}"
+            )
+        if not (
+            math.isfinite(self.spec_decode_acceptance_timeout)
+            and self.spec_decode_acceptance_timeout > 0
+        ):
+            raise ValueError(
+                "--spec-decode-acceptance-timeout must be a positive number of seconds"
+            )
+        if not (
+            math.isfinite(self.spec_decode_session_timeout)
+            and self.spec_decode_session_timeout > 0
+        ):
+            raise ValueError(
+                "--spec-decode-session-timeout must be a positive number of seconds"
             )
         if self.min_initial_workers < 0:
             raise ValueError("--router-min-initial-workers must be >= 0")
@@ -730,6 +748,45 @@ class FrontendArgGroup(ArgGroup):
                 "Default: no limit."
             ),
             arg_type=int,
+            env=self.env,
+        )
+
+        add_argument(
+            g,
+            flag_name="--spec-decode-acceptance-timeout",
+            env_var="DYN_SPEC_DECODE_ACCEPTANCE_TIMEOUT",
+            default=10.0,
+            help=(
+                "Seconds a disaggregated speculative-decoding decoder has to accept the "
+                "frontend's prefill offer (decode-first targets). Past it the request fails "
+                "with capacity.worker_overloaded, which Migration can retry."
+            ),
+            arg_type=float,
+            env=self.env,
+        )
+        add_argument(
+            g,
+            flag_name="--spec-decode-session-timeout",
+            env_var="DYN_SPEC_DECODE_SESSION_TIMEOUT",
+            default=30.0,
+            help=(
+                "Seconds a disaggregated speculative-decoding adapter has to report its "
+                "draft session ready (session targets). Past it the request fails with "
+                "capacity.worker_overloaded, which Migration can retry."
+            ),
+            arg_type=float,
+            env=self.env,
+        )
+        add_negatable_bool_argument(
+            g,
+            flag_name="--spec-decode-choose-draft-prefill",
+            env_var="DYN_SPEC_DECODE_CHOOSE_DRAFT_PREFILL",
+            default=False,
+            help=(
+                "For session targets, choose a draft prefill server from the draft model's "
+                "registered servers and pass it in each session request. A target then "
+                "needs a live draft prefill server to be ready."
+            ),
             env=self.env,
         )
 

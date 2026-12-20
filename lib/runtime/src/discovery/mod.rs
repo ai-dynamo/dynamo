@@ -1175,6 +1175,20 @@ fn find_conflicting_model_name(
 
 const TOPOLOGY_TAINT_PREFIX: &str = "dynamo.topology/";
 
+/// Reserved prefix of the taints that pair a worker for disaggregated speculative decoding,
+/// such as `dynamo.spec_decode/draft_decoder=<id>`. Like the topology taints, they are fixed
+/// at registration: a taint update keeps a worker's and may neither add nor change one, so an
+/// unrelated update never unpairs a worker.
+pub const SPEC_DECODE_TAINT_PREFIX: &str = "dynamo.spec_decode/";
+
+fn spec_decode_taints(taints: &HashSet<String>) -> HashSet<String> {
+    taints
+        .iter()
+        .filter(|taint| taint.starts_with(SPEC_DECODE_TAINT_PREFIX))
+        .cloned()
+        .collect()
+}
+
 fn model_card_without_taints(
     instance: &DiscoveryInstance,
 ) -> Result<(serde_json::Value, HashSet<String>)> {
@@ -1232,7 +1246,8 @@ fn expected_topology_taints(card: &serde_json::Value) -> Result<HashSet<String>>
 ///
 /// Model cards remain immutable after registration except for worker-managed
 /// `runtime_config.taints`. Reserved topology taints are derived from the
-/// immutable `topology_domains` map and must stay canonical.
+/// immutable `topology_domains` map and must stay canonical, and reserved
+/// speculative-decoding taints must stay as registered.
 #[derive(Debug)]
 struct ValidatedModelTaintUpdate {
     existing_taints: HashSet<String>,
@@ -1263,6 +1278,9 @@ fn validate_model_taint_update(
         anyhow::bail!(
             "reserved {TOPOLOGY_TAINT_PREFIX} taints must match runtime_config.topology_domains"
         )
+    }
+    if spec_decode_taints(&candidate_taints) != spec_decode_taints(&existing_taints) {
+        anyhow::bail!("reserved {SPEC_DECODE_TAINT_PREFIX} taints are fixed at registration")
     }
 
     Ok(ValidatedModelTaintUpdate {
@@ -1400,6 +1418,18 @@ fn model_with_updated_taints(
     }
 
     let (card_without_taints, existing_taints) = model_card_without_taints(existing)?;
+    // A worker's pairing is fixed at registration: keep it, and refuse any other.
+    let pairing = spec_decode_taints(&existing_taints);
+    if let Some(taint) = taints
+        .iter()
+        .find(|taint| taint.starts_with(SPEC_DECODE_TAINT_PREFIX) && !pairing.contains(*taint))
+    {
+        anyhow::bail!(
+            "taint '{taint}' uses reserved prefix '{SPEC_DECODE_TAINT_PREFIX}', whose taints \
+             are fixed at registration"
+        )
+    }
+    taints.extend(pairing);
     taints.extend(expected_topology_taints(&card_without_taints)?);
     if taints == existing_taints {
         return Ok(existing.clone());
@@ -1950,5 +1980,69 @@ mod model_taint_update_tests {
             )
             .is_err()
         );
+    }
+
+    const PAIRED: &str = "dynamo.spec_decode/draft_decoder=dd-0";
+
+    #[test]
+    fn update_api_keeps_spec_decode_taints_and_refuses_new_ones() {
+        let existing = model_instance(&["old", PAIRED, "dynamo.topology/zone=west"]);
+        let taints_after = |requested: &[&str]| {
+            let requested = requested.iter().map(|taint| taint.to_string()).collect();
+            let updated = model_with_updated_taints(&existing, requested)?;
+            anyhow::Ok(model_card_without_taints(&updated)?.1)
+        };
+        let expected = |caller: &str| {
+            HashSet::from([
+                caller.to_string(),
+                PAIRED.to_string(),
+                "dynamo.topology/zone=west".to_string(),
+            ])
+        };
+
+        // An unrelated update keeps the pairing, whether it repeats it or not.
+        assert_eq!(taints_after(&["new"]).unwrap(), expected("new"));
+        assert_eq!(taints_after(&["new", PAIRED]).unwrap(), expected("new"));
+        // It cannot change it or add another.
+        for requested in [
+            &["dynamo.spec_decode/draft_decoder=dd-1"][..],
+            &[PAIRED, "dynamo.spec_decode/draft_decoder=dd-1"][..],
+            &["dynamo.spec_decode/other=x"][..],
+        ] {
+            let error = taints_after(requested).unwrap_err();
+            assert!(
+                error.to_string().contains("fixed at registration"),
+                "{requested:?}: {error}"
+            );
+        }
+        // A worker registered without a pairing cannot gain one.
+        let unpaired = model_instance(&["old", "dynamo.topology/zone=west"]);
+        assert!(model_with_updated_taints(&unpaired, HashSet::from([PAIRED.to_string()])).is_err());
+    }
+
+    #[test]
+    fn model_update_rejects_spec_decode_taint_changes() {
+        let existing = model_instance(&["old", PAIRED, "dynamo.topology/zone=west"]);
+        validate_model_taint_update(
+            &existing,
+            &model_instance(&["new", PAIRED, "dynamo.topology/zone=west"]),
+        )
+        .unwrap();
+        for candidate in [
+            model_instance(&["old", "dynamo.topology/zone=west"]),
+            model_instance(&[
+                "old",
+                "dynamo.spec_decode/draft_decoder=dd-1",
+                "dynamo.topology/zone=west",
+            ]),
+        ] {
+            let error = validate_model_taint_update(&existing, &candidate).unwrap_err();
+            assert!(
+                error.to_string().contains("fixed at registration"),
+                "{error}"
+            );
+            // The watch side keeps the last valid card.
+            assert!(classify_discovery_change(Some(&existing), &candidate).is_err());
+        }
     }
 }

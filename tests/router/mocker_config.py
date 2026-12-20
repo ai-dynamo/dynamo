@@ -17,6 +17,7 @@ class MockerConfig:
     speedup_ratio: float | None = None
     block_size: int | None = None
     num_gpu_blocks: int | None = None
+    max_model_len: int | None = None
     max_num_seqs: int | None = None
     max_num_batched_tokens: int | None = None
     enable_prefix_caching: bool | None = None
@@ -37,6 +38,20 @@ class MockerConfig:
     router_mode: str | None = None
     router_session_affinity_ttl_secs: int | None = None
     decode_first: bool = False
+    # The served model name; the model path stays the test model, for its tokenizer.
+    model_name: str | None = None
+    # Disaggregated speculative decoding card keys and the Topology B pairing taint.
+    model_role: str | None = None
+    draft_model: str | None = None
+    disagg_spec_decode: Mapping[str, Any] | None = None
+    spec_decode_draft_decoder: str | None = None
+    # Test behaviors: a Topology A decoder's answer to the offer, the plain-prefill mode, a
+    # Topology B decoder's wait before its first token, and where request-injected faults
+    # record that they fired.
+    spec_decode_accept: str | None = None
+    spec_decode_plain_prefill: bool = False
+    spec_decode_session_wait_ms: int | None = None
+    spec_decode_fault_dir: str | Path | None = None
 
     def __post_init__(self) -> None:
         if self.dp_size is not None and self.dp_size <= 0:
@@ -61,6 +76,7 @@ class MockerConfig:
             ("--speedup-ratio", self.speedup_ratio),
             ("--block-size", self.block_size),
             ("--num-gpu-blocks-override", self.num_gpu_blocks),
+            ("--max-model-len", self.max_model_len),
             ("--max-num-seqs", self.max_num_seqs),
             ("--max-num-batched-tokens", self.max_num_batched_tokens),
             ("--preemption-mode", self.preemption_mode),
@@ -78,6 +94,13 @@ class MockerConfig:
                 "--router-session-affinity-ttl-secs",
                 self.router_session_affinity_ttl_secs,
             ),
+            ("--model-name", self.model_name),
+            ("--model-role", self.model_role),
+            ("--draft-model", self.draft_model),
+            ("--spec-decode-draft-decoder", self.spec_decode_draft_decoder),
+            ("--spec-decode-accept", self.spec_decode_accept),
+            ("--spec-decode-session-wait-ms", self.spec_decode_session_wait_ms),
+            ("--spec-decode-fault-dir", self.spec_decode_fault_dir),
         )
         for flag, value in scalar_flags:
             if value is not None:
@@ -101,6 +124,12 @@ class MockerConfig:
 
         if self.decode_first:
             args.append("--decode-first")
+        if self.spec_decode_plain_prefill:
+            args.append("--spec-decode-plain-prefill")
+        if self.disagg_spec_decode is not None:
+            args.extend(
+                ["--disagg-spec-decode", json.dumps(dict(self.disagg_spec_decode))]
+            )
         if self.ais_perf_model is True:
             args.append("--ais-perf-model")
         elif isinstance(self.ais_perf_model, Mapping):

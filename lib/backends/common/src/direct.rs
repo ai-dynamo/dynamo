@@ -424,9 +424,14 @@ impl DirectEngineHost {
     ) -> Result<HostedEngine, ProbeError> {
         validate_direct_engine(&engine, config).map_err(ProbeError::NotRegistered)?;
         let mut decode_first = false;
+        let mut spec_decode = None;
         let records = match engine.start(self.instance_id).await {
             Ok(engine_config) => {
                 decode_first = crate::worker::registers_decode_first(&engine_config);
+                spec_decode = crate::spec_decode::SpecDecodeRules::for_registration(
+                    &engine_config,
+                    config.disaggregation_mode,
+                );
                 self.discovery_records(&engine, config, &engine_config)
                     .await
                     .map_err(ProbeError::NotRegistered)
@@ -447,6 +452,7 @@ impl DirectEngineHost {
                 let adapter = Arc::new(
                     EngineAdapter::new(llm.clone(), config.disaggregation_mode)
                         .with_decode_first(decode_first)
+                        .with_spec_decode(spec_decode)
                         .with_engine_cleanup(engine_cleanup.clone()),
                 );
                 self.dispatch
@@ -650,10 +656,15 @@ impl DirectEngineHost {
                 }
                 let local_model = build_local_model(&config, &engine_config, false, None).await?;
                 let mut card = local_model.into_card();
-                card.model_type = model_type;
+                card.model_type = dynamo_model_card::spec_decode::registered_model_type(
+                    &card,
+                    worker_type,
+                    model_type,
+                );
                 card.model_input = config.model_input;
                 card.worker_type = Some(worker_type);
-                card.needs = needs;
+                card.needs =
+                    dynamo_model_card::spec_decode::registered_needs(&card, worker_type, needs);
                 card
             }
         };

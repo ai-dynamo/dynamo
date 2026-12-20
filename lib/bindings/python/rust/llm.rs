@@ -37,3 +37,4 @@ pub mod preprocessor;
 pub(crate) mod py_convert;
 pub mod replay;
 pub mod routed_engine;
+pub(crate) mod spec_decode;

@@ -31,9 +31,9 @@ dynamo-sidecar-common = { workspace = true }
 
 anyhow = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 reqwest = { workspace = true }
-serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }

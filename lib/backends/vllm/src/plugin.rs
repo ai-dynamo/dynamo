@@ -14,7 +14,7 @@ use dynamo_backend_common::transport::GrpcTransportConfig;
 use futures::FutureExt;
 use serde::Deserialize;
 
-use crate::{GrpcEndpoint, HttpEndpoint, VllmEngine, VllmEngineOptions};
+use crate::{GrpcEndpoint, HttpEndpoint, VllmEngine, VllmEngineOptions, VllmSpecDecodeOptions};
 
 /// The engine type vLLM registers as.
 pub const ENGINE_TYPE: &str = "vllm";
@@ -31,6 +31,9 @@ pub struct VllmParameters {
     pub http_endpoint: Option<String>,
     pub rl_world_size: Option<NonZeroU32>,
     pub structural_tag: Option<StructuralTagFlag>,
+    /// Disaggregated speculative decoding: the card fields and the descriptor key.
+    #[serde(default)]
+    pub spec_decode: VllmSpecDecodeOptions,
 }
 
 impl VllmParameters {
@@ -44,6 +47,7 @@ impl VllmParameters {
             http_endpoint,
             rl_world_size,
             structural_tag,
+            spec_decode,
             worker: _,
         } = options;
         Self {
@@ -53,6 +57,7 @@ impl VllmParameters {
                 .map(|endpoint| endpoint.as_str().to_string()),
             rl_world_size: *rl_world_size,
             structural_tag: structural_tag.clone(),
+            spec_decode: spec_decode.clone(),
         }
     }
 
@@ -63,6 +68,7 @@ impl VllmParameters {
             http_endpoint,
             rl_world_size,
             structural_tag,
+            spec_decode,
         } = self;
         options.transport = transport;
         options.http_endpoint = http_endpoint
@@ -70,6 +76,7 @@ impl VllmParameters {
             .transpose()?;
         options.rl_world_size = rl_world_size;
         options.structural_tag = structural_tag;
+        options.spec_decode = spec_decode;
         Ok(())
     }
 
@@ -144,6 +151,13 @@ mod tests {
         );
         options.rl_world_size = NonZeroU32::new(8);
         options.structural_tag = Some(StructuralTagFlag(None));
+        options.spec_decode = VllmSpecDecodeOptions {
+            model_role: Some("target".to_string()),
+            draft_model: Some("draft".to_string()),
+            disagg_spec_decode: Some(serde_json::json!({"version": 1, "order": "session"})),
+            draft_decoder: Some("dd-0".to_string()),
+            descriptor_key: Some("session_descriptor".to_string()),
+        };
         options
     }
 
@@ -158,6 +172,7 @@ mod tests {
         assert_eq!(rebuilt.http_endpoint, expected.http_endpoint);
         assert_eq!(rebuilt.rl_world_size, expected.rl_world_size);
         assert_eq!(rebuilt.structural_tag, expected.structural_tag);
+        assert_eq!(rebuilt.spec_decode, expected.spec_decode);
     }
 
     #[test]
@@ -171,6 +186,7 @@ mod tests {
         assert_eq!(rebuilt.http_endpoint, None);
         assert_eq!(rebuilt.rl_world_size, None);
         assert_eq!(rebuilt.structural_tag, None);
+        assert_eq!(rebuilt.spec_decode, VllmSpecDecodeOptions::default());
     }
 
     #[test]
@@ -188,6 +204,16 @@ mod tests {
         let error = resolve(r#"{"http_endpoint": "worker.example"}"#).unwrap_err();
         assert!(
             error.to_string().contains("--vllm-http-endpoint"),
+            "{error}"
+        );
+        resolve(
+            r#"{"spec_decode": {"model_role": "draft", "disagg_spec_decode": {"version": 1}}}"#,
+        )
+        .unwrap();
+        // An empty descriptor key passes serde, and no session descriptor could reach vLLM.
+        let error = resolve(r#"{"spec_decode": {"descriptor_key": ""}}"#).unwrap_err();
+        assert!(
+            error.to_string().contains("--spec-decode-descriptor-key"),
             "{error}"
         );
     }

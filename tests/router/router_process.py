@@ -42,6 +42,8 @@ class FrontendRouterProcess(ManagedProcess):
     each role's policy.
     block_size is only sent to the CLI when the KV router runs: router_mode is
     "kv", or a policy file is given.
+    python runs a frontend from another venv, such as an older build's for the
+    mixed-version tests; that frontend gets none of this venv's variables.
     """
 
     def __init__(
@@ -65,9 +67,10 @@ class FrontendRouterProcess(ManagedProcess):
         event_plane: str | None = None,
         session_affinity_ttl_secs: int | None = None,
         extra_env: Mapping[str, str | None] | None = None,
+        python: str | None = None,
     ):
         command = [
-            sys.executable,
+            python or sys.executable,
             "-m",
             "dynamo.frontend",
             "--http-port",
@@ -124,6 +127,9 @@ class FrontendRouterProcess(ManagedProcess):
             )
 
         env = os.environ.copy()
+        if python is not None:
+            for name in ("PYTHONPATH", "VIRTUAL_ENV"):
+                env.pop(name, None)
         env["DYN_REQUEST_PLANE"] = request_plane
         if event_plane is not None:
             env["DYN_EVENT_PLANE"] = event_plane

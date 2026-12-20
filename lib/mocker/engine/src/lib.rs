@@ -7,6 +7,7 @@
 mod handoff;
 mod metrics;
 mod sglang;
+mod spec_decode;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -921,9 +922,43 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         }
         let is_prefill = self.engine_args.is_prefill();
         let decode_first = self.engine_args.runtime.decode_first;
-        if decode_first && is_prefill && request.decode_admission.is_none() {
+        let spec_decode = &self.engine_args.runtime.spec_decode;
+        let test = match spec_decode::TestRequest::of(&request) {
+            Ok(test) => test,
+            Err(error) => return Ok(error_stream(&ctx, error)),
+        };
+        let leg_log = test.test_id().map(|test_id| spec_decode::LegLog {
+            test_id: test_id.to_string(),
+            role: match (is_prefill, self.engine_args.is_decode()) {
+                (true, _) => "prefill",
+                (false, true) => "decode",
+                (false, false) => "aggregated",
+            },
+            model: request.model.clone(),
+            request_id: ctx.id().to_string(),
+            prompt_tokens: request.token_ids.len(),
+            images: spec_decode::image_count(&request),
+        });
+        if decode_first
+            && is_prefill
+            && request.decode_admission.is_none()
+            && !spec_decode.plain_prefill
+        {
             let message = "a decode-first prefill needs a decode admission";
             return Ok(error_stream(&ctx, invalid_argument(message, message)));
+        }
+        let mut leg_shape = spec_decode::LegShape::default();
+        if is_prefill && (decode_first || spec_decode.draft_prefill) {
+            match spec_decode::check_prefill(spec_decode, &request, &test) {
+                Ok(shape) => leg_shape = shape,
+                Err(error) => return Ok(spec_decode::refused(error, leg_log, ctx.context())),
+            }
+        }
+        if is_prefill && !spec_decode.draft_prefill {
+            match spec_decode::check_target_prefill(spec_decode, &test) {
+                Ok(shape) => leg_shape = shape,
+                Err(error) => return Ok(spec_decode::refused(error, leg_log, ctx.context())),
+            }
         }
         // A decode-first decode admits a request no prefill has run for: its
         // first output names the prefill's target, and the prompt's KV counts
@@ -932,6 +967,34 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             && self.engine_args.is_decode()
             && request.prefill_result.is_none()
             && request.bootstrap_info.is_none();
+        // A speculative-decoding decoder answers the frontend's offer instead.
+        let mut decoder_plan = spec_decode::DecoderPlan::default();
+        if admits {
+            match spec_decode::plan_decoder(spec_decode, &request, &test, ctx.id()) {
+                Ok(plan) => decoder_plan = plan,
+                Err(error) => return Ok(spec_decode::refused(error, leg_log, ctx.context())),
+            }
+            leg_shape = std::mem::take(&mut decoder_plan.shape);
+        }
+        // A Topology B target decoder needs a session's or a release's block on every decode
+        // request but a health-check probe.
+        if self.engine_args.is_decode()
+            && !request.is_probe
+            && let Some(draft_decoder) = spec_decode.session_decoder.as_deref()
+        {
+            match spec_decode::plan_session_decoder(
+                spec_decode,
+                draft_decoder,
+                &request,
+                &test,
+                ctx.id(),
+            ) {
+                Ok(shape) => leg_shape = shape,
+                Err(error) => return Ok(spec_decode::refused(error, leg_log, ctx.context())),
+            }
+        }
+        // Without the target's KV pushed, the decoder prefills the prompt itself.
+        let kv_pushed = admits && decoder_plan.target_pushed;
         let requested_max_output_tokens = if is_prefill {
             1
         } else {
@@ -1035,7 +1098,9 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
 
         let (stream_tx, stream_rx) = mpsc::unbounded_channel::<LLMEngineOutput>();
         if admits {
-            let admission = serde_json::json!({"mocker_decode_first": {"request_id": ctx.id()}});
+            let admission = decoder_plan.acceptance.take().unwrap_or_else(
+                || serde_json::json!({"mocker_decode_first": {"request_id": ctx.id()}}),
+            );
             let _ = stream_tx.send(LLMEngineOutput {
                 disaggregated_params: Some(Box::new(admission)),
                 ..Default::default()
@@ -1051,7 +1116,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         // sequentially with a prefill result) as cached, which is not local reuse, so it does
         // not report a cache hit. A decode worker with neither prefilled locally and reports.
         let is_local_prefill = !(self.engine_args.is_decode()
-            && (has_handoff_session || request.prefill_result.is_some() || admits));
+            && (has_handoff_session || request.prefill_result.is_some() || kv_pushed));
         if request.bootstrap_info.is_some()
             && (self.engine_args.is_prefill() || self.engine_args.is_decode())
             && handoff_id.is_none()
@@ -1174,7 +1239,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                     "aggregated mocker request cannot carry handoff metadata",
                 ));
             }
-        } else if self.engine_args.is_decode() && (request.prefill_result.is_some() || admits) {
+        } else if self.engine_args.is_decode() && (request.prefill_result.is_some() || kv_pushed) {
             // Sequential handoff (vLLM, TRT-LLM): the prompt KV arrives from prefill, and the
             // prefill worker already waited out the modeled transfer.
             live_request = engine
@@ -1480,7 +1545,14 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
             }
             Annotated::from_data(output)
         });
-        Ok(ResponseStream::new(Box::pin(stream), ctx.context()))
+        let stream = ResponseStream::new(Box::pin(stream), ctx.context());
+        if leg_log.is_none() && leg_shape.is_plain() {
+            return Ok(stream);
+        }
+        if let Some(log) = leg_log.as_ref() {
+            log.started();
+        }
+        Ok(spec_decode::shape(stream, leg_shape, leg_log))
     }
 }
 
