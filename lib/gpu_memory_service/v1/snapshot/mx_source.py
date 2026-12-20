@@ -26,6 +26,7 @@ from gpu_memory_service.snapshot.backends.mx import byte_tensors, mx_load_contex
 from gpu_memory_service.v1 import device as device_identity
 from gpu_memory_service.v1.client.session import _GMSClientSession
 from gpu_memory_service.v1.snapshot.weight_artifact import (
+    WEIGHT_LAYOUT_REVISION,
     _Cleanup,
     _list_allocations,
     _map_export,
@@ -145,7 +146,12 @@ def main(argv: list[str] | None = None) -> None:
         device_identity.get_socket_path(gpu_uuid, "weights"),
         device_identity.cuda_ordinal(gpu_uuid),
         args.device,
-        {"mx_source_key": args.source_key, "mx_server_url": args.mx_server_url},
+        {
+            "mx_source_key": args.source_key,
+            "mx_server_url": args.mx_server_url,
+            # This process serves the layout the running code commits.
+            "mx_weight_layout": WEIGHT_LAYOUT_REVISION,
+        },
         stop,
     )
 

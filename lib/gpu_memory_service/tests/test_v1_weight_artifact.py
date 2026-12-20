@@ -318,6 +318,11 @@ def test_weight_artifact_round_trip_preserves_exact_ids_and_bytes(
         for allocation in manifest.allocations
     ] == [(record.allocation_id, record.aligned_size) for record in records]
     assert manifest.version == 2
+    assert manifest.weight_layout == weight_artifact.WEIGHT_LAYOUT_REVISION
+    assert (
+        msgspec.json.decode((artifact / "manifest.json").read_bytes())["weight_layout"]
+        == weight_artifact.WEIGHT_LAYOUT_REVISION
+    )
     assert len(manifest.shards) == 2
     for shard in manifest.shards:
         shard_path = artifact / shard.path
@@ -718,6 +723,63 @@ def test_public_loader_rejects_structural_damage_before_backend_or_session(
             str(tmp_path / "unused.sock"),
             0,
         )
+
+
+@pytest.mark.parametrize("layout", ["legacy-v1", "unrecorded", "unknown", "current"])
+def test_mx_restore_needs_the_checkpoint_weight_layout(
+    tmp_path, monkeypatch, layout
+) -> None:
+    artifact = tmp_path / "artifact"
+    legacy = layout == "legacy-v1"
+    _write_test_artifact(artifact, version=1 if legacy else 2, include_shard=not legacy)
+    weight_layout = {
+        "unknown": weight_artifact.WEIGHT_LAYOUT_REVISION + 1,
+        "current": weight_artifact.WEIGHT_LAYOUT_REVISION,
+    }.get(layout)
+    if weight_layout is not None:
+        manifest_path = artifact / "manifest.json"
+        manifest = msgspec.json.decode(manifest_path.read_bytes())
+        manifest["weight_layout"] = weight_layout
+        manifest_path.write_bytes(msgspec.json.encode(manifest))
+    _configure_device(monkeypatch, _ByteVMM())
+    backend_calls = []
+
+    def create_backend(name, config):
+        backend_calls.append((name, config.backend_config))
+        return _Backend(None)
+
+    class _Stop(Exception):
+        pass
+
+    def stop_at_session(*_args, **_kwargs):
+        raise _Stop
+
+    monkeypatch.setattr(weight_artifact, "create_transfer_backend", create_backend)
+    monkeypatch.setattr(weight_artifact, "_GMSClientSession", stop_at_session)
+
+    def load(transfer_backend):
+        weight_artifact.load_weights(
+            str(artifact),
+            str(tmp_path / "unused.sock"),
+            0,
+            transfer_backend=transfer_backend.value,
+        )
+
+    # Disk backends restore the checkpoint's own bytes, whatever its layout.
+    with pytest.raises(_Stop):
+        load(TransferBackendKind.NIXL)
+    assert backend_calls.pop()[0] == TransferBackendKind.NIXL.value
+
+    if layout == "current":
+        with pytest.raises(_Stop):
+            load(TransferBackendKind.MX)
+        name, config = backend_calls.pop()
+        assert name == TransferBackendKind.MX.value
+        assert config["mx_weight_layout"] == weight_artifact.WEIGHT_LAYOUT_REVISION
+    else:
+        with pytest.raises(RuntimeError, match="no known GMS weight layout"):
+            load(TransferBackendKind.MX)
+        assert not backend_calls
 
 
 @pytest.mark.parametrize("version", [0, 3])

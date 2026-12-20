@@ -47,6 +47,12 @@ from gpu_memory_service.v1.protocol import (
 logger = logging.getLogger(__name__)
 
 _MANIFEST_VERSION = 2
+# Revision of the byte layout the V1 memory client commits in the weight
+# domain. Bump it whenever those bytes change shape for the same model load.
+# 1: Torch symmetric-memory peer tables are kept out of the weights pool
+# (#20448). A checkpoint saved before this was recorded has no revision and
+# may hold either layout.
+WEIGHT_LAYOUT_REVISION = 1
 _MANIFEST_NAME = "manifest.json"
 _SHARDS_DIR = "shards"
 
@@ -105,6 +111,8 @@ class WeightArtifactManifest(msgspec.Struct, frozen=True, forbid_unknown_fields=
     version: int
     allocations: tuple[WeightArtifactAllocation, ...]
     shards: tuple[WeightArtifactShard, ...]
+    # None: saved before the layout revision was recorded; layout unknown.
+    weight_layout: int | None = None
 
 
 class _ManifestHeader(msgspec.Struct):
@@ -223,6 +231,7 @@ def save_weights(
             _MANIFEST_VERSION,
             tuple(allocations),
             shards,
+            weight_layout=WEIGHT_LAYOUT_REVISION,
         )
         _write_manifest(staging_path, manifest)
         staging_path.rename(artifact_path)
@@ -272,6 +281,19 @@ def load_weights(
         granularity,
         roots,
     )
+    if transfer_backend == TransferBackendKind.MX.value:
+        # A peer fills every allocation byte for byte, so it must share the
+        # checkpoint's layout. Disk backends read the checkpoint's own bytes.
+        weight_layout = getattr(manifest, "weight_layout", None)
+        if weight_layout != WEIGHT_LAYOUT_REVISION:
+            raise RuntimeError(
+                f"GMS V1 weight artifact {artifact_dir} records no known GMS "
+                f"weight layout (found {weight_layout}, expected "
+                f"{WEIGHT_LAYOUT_REVISION}), so it cannot be filled from a "
+                "ModelExpress peer. Restore it with a disk transfer backend "
+                "or recapture it with the current saver."
+            )
+        backend_config["mx_weight_layout"] = weight_layout
     backend = create_transfer_backend(
         transfer_backend,
         GMSSnapshotConfig(

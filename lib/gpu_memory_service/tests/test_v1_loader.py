@@ -30,6 +30,7 @@ from gpu_memory_service.snapshot.transfer import (
     GMSTransferTarget,
 )
 from gpu_memory_service.v1.snapshot import loader, mx_source
+from gpu_memory_service.v1.snapshot.weight_artifact import WEIGHT_LAYOUT_REVISION
 
 if HAS_TORCH:
     import torch
@@ -161,6 +162,25 @@ def test_mx_source_serves_every_device_by_default(monkeypatch):
 
     assert launched == [
         ["--source-key", "ckpt-1", "--device", str(device)] for device in range(3)
+    ]
+
+    # Each device process publishes the layout the running code commits.
+    served = []
+    monkeypatch.setenv("MX_PUBLISH_TIMEOUT_SECS", "0")
+    monkeypatch.setattr(mx_source, "init_vmm", lambda _device_type: None)
+    monkeypatch.setattr(mx_source.signal, "signal", lambda *_args: None)
+    monkeypatch.setattr(mx_source.device_identity, "gpu_uuid", _BUS_ORDER.__getitem__)
+    monkeypatch.setattr(mx_source.device_identity, "cuda_ordinal", _CUDA_ORDER.index)
+    monkeypatch.setattr(mx_source, "serve", lambda *args: served.append(args[3]))
+
+    mx_source.main(launched[1])
+
+    assert served == [
+        {
+            "mx_source_key": "ckpt-1",
+            "mx_server_url": None,
+            "mx_weight_layout": WEIGHT_LAYOUT_REVISION,
+        }
     ]
 
 
@@ -306,14 +326,28 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
 @pytest.mark.skipif(
     importlib.util.find_spec("modelexpress") is None, reason="modelexpress required"
 )
-def test_source_key_is_the_whole_identity():
-    identity = mx.source_identity("ckpt-1")
+def test_source_key_and_weight_layout_are_the_whole_identity():
+    from modelexpress.metadata.source_id import compute_mx_source_id
+
+    identity = mx.source_identity("ckpt-1", 1)
 
     assert identity.model_name == "ckpt-1"
     assert identity.tensor_parallel_size == 0
-    assert dict(identity.extra_parameters) == {"memory": "gms-v1"}
-    assert mx.source_identity("ckpt-1") == identity
-    assert mx.source_identity("ckpt-2") != identity
+    assert dict(identity.extra_parameters) == {
+        "memory": "gms-v1",
+        "weight_layout": "1",
+    }
+    assert mx.source_identity("ckpt-1", 1) == identity
+    assert mx.source_identity("ckpt-2", 1) != identity
+    # ModelExpress lists only peers with the same source ID, so a peer with
+    # another layout, or one from before the layout was recorded, never pairs.
+    other_layout = mx.source_identity("ckpt-1", 2)
+    unversioned = mx.source_identity("ckpt-1", 1)
+    del unversioned.extra_parameters["weight_layout"]
+    source_ids = {
+        compute_mx_source_id(each) for each in (identity, other_layout, unversioned)
+    }
+    assert len(source_ids) == 3
 
 
 class _FakeAgent:
@@ -356,14 +390,16 @@ def test_mx_restore_retries_the_next_source_on_its_listen_port(monkeypatch):
     monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)
     monkeypatch.setattr(client_factory, "create_metadata_client", lambda **_: None)
     monkeypatch.setattr(RdmaStrategy, "is_available", lambda _self, _ctx: True)
-    monkeypatch.setattr(
-        RdmaStrategy,
-        "_find_source_instances",
-        lambda _self, _ctx: [
+    looked_up = []
+
+    def find_sources(_self, ctx):
+        looked_up.append(dict(ctx.identity.extra_parameters))
+        return [
             p2p_pb2.SourceInstanceRef(mx_source_id="src", worker_id=f"peer-{i}")
             for i in range(2)
-        ],
-    )
+        ]
+
+    monkeypatch.setattr(RdmaStrategy, "_find_source_instances", find_sources)
     monkeypatch.setattr(
         RdmaStrategy,
         "_fetch_worker_metadata",
@@ -379,6 +415,7 @@ def test_mx_restore_retries_the_next_source_on_its_listen_port(monkeypatch):
             backend_config={
                 "mx_rank": 2,
                 "mx_source_key": "ckpt-1",
+                "mx_weight_layout": 1,
                 "mx_listen_port": 25557,
             },
         )
@@ -387,6 +424,9 @@ def test_mx_restore_retries_the_next_source_on_its_listen_port(monkeypatch):
     session.restore({"a0": GMSTransferTarget("a0", 0x1000, 0, 64)})
     backend.close()
 
+    assert looked_up and all(
+        params == {"memory": "gms-v1", "weight_layout": "1"} for params in looked_up
+    )
     assert tried == [("peer-0", 25557), ("peer-1", 25557)]
     assert [agent.port for agent in agents] == [25557, 25557]
     assert all(agent.shut_down for agent in agents)
@@ -441,6 +481,7 @@ def test_mx_restore_requires_the_peer_to_name_every_allocation(monkeypatch):
             backend_config={
                 "mx_rank": 0,
                 "mx_source_key": "ckpt-1",
+                "mx_weight_layout": 1,
                 "mx_listen_port": 25557,
             },
         )
@@ -450,3 +491,17 @@ def test_mx_restore_requires_the_peer_to_name_every_allocation(monkeypatch):
     backend.close()
 
     assert exact == [True]
+
+    # Without a layout the backend cannot tell which peers share it.
+    with pytest.raises(ValueError, match="mx_weight_layout"):
+        mx.MXTransferBackend(
+            config=GMSSnapshotConfig(
+                device=0,
+                max_workers=1,
+                backend_config={
+                    "mx_rank": 0,
+                    "mx_source_key": "ckpt-1",
+                    "mx_listen_port": 25557,
+                },
+            )
+        )
