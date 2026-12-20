@@ -419,9 +419,12 @@ def test_predicted_gate_flows_to_kwargs_and_load_aware_clears_it() -> None:
     kwargs = KvRouterConfigBase.from_cli_args(args).kv_router_kwargs()
     assert kwargs["router_predicted_ttl_secs"] == 3600.0
     assert kwargs["router_predicted_gate"] == "contested"
-    assert KvRouterConfigBase.from_cli_args(
-        parser.parse_args([])
-    ).kv_router_kwargs()["router_predicted_gate"] is None
+    assert (
+        KvRouterConfigBase.from_cli_args(parser.parse_args([])).kv_router_kwargs()[
+            "router_predicted_gate"
+        ]
+        is None
+    )
 
     with pytest.raises(SystemExit):
         parser.parse_args(["--router-predicted-gate", "always"])
