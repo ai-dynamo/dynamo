@@ -14,17 +14,20 @@ import asyncio
 import logging
 import os
 import sys
-from typing import Optional
+from typing import NoReturn, Optional
 
 import aiohttp
 from aiohttp.helpers import get_env_proxy_for_url
 from yarl import URL
+
+from dynamo.common.constants import HOST_RESOURCE_ERRNOS
 
 from ._ssrf_resolver import BlocklistResolver
 from .base import (
     HttpClient,
     HttpConfigurationError,
     HttpConnectionError,
+    HttpResourceError,
     HttpStatusError,
     HttpTimeoutError,
     collect_capped,
@@ -96,6 +99,17 @@ def _bounded_cause(exc: BaseException) -> BaseException | None:
         return type(exc)(describe_error_detail(str(exc)))
     except Exception:  # an aiohttp change must not leak the original instead
         return None
+
+
+def _raise_connection_error(url: str, exc: aiohttp.ClientConnectionError) -> NoReturn:
+    # ClientConnectorError is also an OSError. Keep the local errno without
+    # exposing a backend exception or a signed URL from its message.
+    if isinstance(exc, OSError) and exc.errno in HOST_RESOURCE_ERRNOS:
+        raise HttpResourceError(exc.errno, os.strerror(exc.errno)) from None
+    raise HttpConnectionError(
+        f"Connection error loading {describe_media_source(url)}: "
+        f"{type(exc).__name__}: {describe_error_detail(str(exc))}"
+    ) from _bounded_cause(exc)
 
 
 def _redirect_target(base: URL, location: str, previous: str) -> str:
@@ -347,15 +361,8 @@ class AiohttpClient(HttpClient):
             raise HttpTimeoutError(
                 f"Timeout loading {describe_media_source(url)}"
             ) from _bounded_cause(exc)
-        except (
-            aiohttp.ClientConnectionError,
-            aiohttp.ClientConnectorError,
-            aiohttp.ServerDisconnectedError,
-        ) as e:
-            raise HttpConnectionError(
-                f"Connection error loading {describe_media_source(url)}: "
-                f"{type(e).__name__}: {describe_error_detail(str(e))}"
-            ) from _bounded_cause(e)
+        except aiohttp.ClientConnectionError as e:
+            _raise_connection_error(url, e)
         except aiohttp.ClientError as e:
             raise HttpConnectionError(
                 f"HTTP error loading {describe_media_source(url)}: "
@@ -411,15 +418,8 @@ class AiohttpClient(HttpClient):
             raise HttpTimeoutError(
                 f"Timeout loading {describe_media_source(url)}"
             ) from _bounded_cause(exc)
-        except (
-            aiohttp.ClientConnectionError,
-            aiohttp.ClientConnectorError,
-            aiohttp.ServerDisconnectedError,
-        ) as e:
-            raise HttpConnectionError(
-                f"Connection error loading {describe_media_source(url)}: "
-                f"{type(e).__name__}: {describe_error_detail(str(e))}"
-            ) from _bounded_cause(e)
+        except aiohttp.ClientConnectionError as e:
+            _raise_connection_error(url, e)
         except aiohttp.ClientError as e:
             raise HttpConnectionError(
                 f"HTTP error loading {describe_media_source(url)}: "

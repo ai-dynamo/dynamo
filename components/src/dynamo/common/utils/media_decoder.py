@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
-import errno
 import logging
 import os
 from typing import Any
+
+from dynamo.common.constants import HOST_RESOURCE_ERRNOS
 
 logger = logging.getLogger(__name__)
 
@@ -18,8 +19,7 @@ DEFAULT_FRONTEND_VIDEO_NUM_FRAMES = 32
 def is_video_resource_error(exc: BaseException) -> bool:
     """Host memory and file descriptor exhaustion can affect any input."""
     return isinstance(exc, MemoryError) or (
-        isinstance(exc, OSError)
-        and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+        isinstance(exc, OSError) and exc.errno in HOST_RESOURCE_ERRNOS
     )
 
 

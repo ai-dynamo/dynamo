@@ -5,9 +5,11 @@
 
 :func:`fetch_bytes` runs over a process-wide :class:`AiohttpClient` singleton.
 Callers catch the unified exception classes (``HttpTimeoutError``,
-``HttpConnectionError``, ``HttpStatusError``). For SSRF-safe fetches (e.g. from
-``ImageLoader``) pass a ``UrlValidationPolicy`` — :func:`fetch_bytes` then
-follows redirects manually and revalidates each hop against the policy.
+``HttpConnectionError``, ``HttpResourceError``, ``HttpStatusError``).
+``HttpResourceError`` also preserves the local ``OSError`` errno.
+For SSRF-safe fetches (e.g. from ``ImageLoader``) pass a ``UrlValidationPolicy``.
+:func:`fetch_bytes` then follows redirects manually and revalidates each hop
+against the policy.
 
 ``DYN_HTTP_BACKEND`` accepts only ``aiohttp``; any other value logs a warning
 and uses aiohttp. aiohttp scales well under fan-out and exposes a
@@ -42,6 +44,7 @@ from .base import (
     HttpConfigurationError,
     HttpConnectionError,
     HttpError,
+    HttpResourceError,
     HttpStatusError,
     HttpTimeoutError,
 )
@@ -109,6 +112,7 @@ __all__ = [
     "HttpTimeoutError",
     "HttpConfigurationError",
     "HttpConnectionError",
+    "HttpResourceError",
     "HttpStatusError",
     "HttpConfigBase",
     "HttpArgGroup",

@@ -16,6 +16,7 @@ policy=...)`` path so we don't reach into the
 from __future__ import annotations
 
 import asyncio
+import errno
 import http.server
 import threading
 import time
@@ -187,6 +188,32 @@ async def test_fetch_bytes_maps_connection_error() -> None:
     client = _make_client_with_session(session)
     with pytest.raises(mm_http.HttpConnectionError):
         await client.fetch_bytes("https://h/x", 30.0)
+
+
+@pytest.mark.parametrize("policy", [None, _PERMISSIVE], ids=["simple", "per-hop"])
+@pytest.mark.parametrize(
+    "code", [errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.ECONNREFUSED]
+)
+async def test_connector_error_classification(policy, code) -> None:
+    url = "https://example.com/clip.mp4?X-Amz-Signature=private-value"
+    key = SimpleNamespace(host="example.com", port=443, ssl=True)
+    session = MagicMock(spec=aiohttp.ClientSession)
+    session.closed = False
+    session.get = _cm_raising(
+        lambda: aiohttp.ClientConnectorError(key, OSError(code, url))
+    )
+    client = _make_client_with_session(session)
+    with pytest.raises(mm_http.HttpError) as raised:
+        await client.fetch_bytes(url, 30.0, policy=policy)
+
+    error = raised.value
+    if code == errno.ECONNREFUSED:
+        assert isinstance(error, mm_http.HttpConnectionError)
+    else:
+        assert isinstance(error, OSError)
+        assert error.errno == code
+        assert not isinstance(error, aiohttp.ClientError)
+    assert "private-value" not in "".join(traceback.format_exception(error))
 
 
 def _response_error(
