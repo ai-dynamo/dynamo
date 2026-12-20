@@ -101,9 +101,7 @@ def _stream_content_and_logprob_tokens(post, batches):
         if choice:
             parts.append(choice["delta"].get("content") or "")
             logprobs = choice.get("logprobs") or {}
-            tokens.extend(
-                entry["token"] for entry in logprobs.get("content") or []
-            )
+            tokens.extend(entry["token"] for entry in logprobs.get("content") or [])
     return "".join(parts), tokens
 
 
@@ -232,9 +230,7 @@ class TestLocalStopLogprobTrimming:
         # framing specials 3/4 after it are omitted from display text, so
         # their logprobs must still be trimmed with the suppressed suffix.
         post = self._post({"<|end_message|>"})
-        content, tokens = _stream_content_and_logprob_tokens(
-            post, [FRAMED_LITERAL_IDS]
-        )
+        content, tokens = _stream_content_and_logprob_tokens(post, [FRAMED_LITERAL_IDS])
         assert content == '{"text": "a '
         assert tokens == [
             "<|message_model|>",
