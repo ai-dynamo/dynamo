@@ -3649,8 +3649,8 @@ def planner_without_retune(monkeypatch, controller: Any, *, leases=(), build=Non
     async def nothing():
         pass
 
-    planner._bootstrap_regression = bootstrap_engine  # type: ignore[method-assign]
-    planner._bootstrap_engine_plugins_if_needed = nothing  # type: ignore[method-assign]
+    planner._bootstrap_regression = nothing  # type: ignore[method-assign]
+    planner._bootstrap_engine_plugins_if_needed = bootstrap_engine  # type: ignore[method-assign]
     return planner, environment
 
 
