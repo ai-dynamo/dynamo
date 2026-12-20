@@ -57,6 +57,7 @@ from dynamo.common.multimodal.nvdec_decoder import (
 from dynamo.common.multimodal.video_loader import VideoLoader
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.env import env_bool
+from dynamo.common.utils.media_decoder import is_video_resource_error
 from dynamo.llm import MultimodalEmbeddingCachePublisher
 from dynamo.sglang._compat import (
     get_encoder_preprocessor_modules,
@@ -109,6 +110,12 @@ class _ModalityBatch:
     url_attr: str
 
 
+@dataclass(frozen=True)
+class _VideoFallback:
+    content: bytes
+    error: Exception
+
+
 def _software_video_decoder_imports() -> bool:
     """True when SGLang's software video decoder (torchcodec or decord)
     actually imports -- not merely resolves to a spec."""
@@ -116,8 +123,9 @@ def _software_video_decoder_imports() -> bool:
         try:
             importlib.import_module(module)
             return True
-        except Exception:  # noqa: BLE001 - broken installs count as absent
-            continue
+        except Exception as exc:  # noqa: BLE001 - broken installs count as absent
+            if is_video_resource_error(exc):
+                raise
     return False
 
 
@@ -580,8 +588,9 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
         and ``data:``), probes the container codec, and returns:
 
         * an ``NvdecVideoDecoder`` for H.264/H.265 -- hardware decode;
-        * the **fetched bytes** for any other codec, or if building the decoder
-          fails -- SGLang decodes what we already have;
+        * the **fetched bytes** for software decoding, wrapped in
+          ``_VideoFallback`` if NVDEC hit a resource error that must survive
+          a failed software retry;
         * ``None`` only for unsupported schemes that are not fetched, leaving
           the caller responsible for the URL. A failed fetch never returns
           ``None``.
@@ -639,42 +648,15 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
         codec: str | None = None
         try:
             codec = probe_video_codec(content)
-            if not should_use_nvdec(codec):
-                # Not going to hardware. SGLang's software path needs
-                # torchcodec or decord, which the codec-compliant image strips
-                # -- without this preflight the failure happens deep inside
-                # SGLang as a bare "No module named 'decord'" with the whole
-                # video payload repr embedded in the message. Fail here, where
-                # the codec is known and the message can be actionable. Runs
-                # only for an already-validated video URL, after fetch, so
-                # payload-validation errors keep precedence.
-                #
-                # Real import, not find_spec: a package whose files exist but
-                # whose native libraries cannot load has a spec and would pass
-                # a find_spec preflight only to fail deep in SGLang anyway.
-                # Success is cached in sys.modules, so the cost is first
-                # request only.
-                if not _software_video_decoder_imports():
-                    raise video_decoder_missing("sglang", "decord2", "decord", codec)
-                # A software decoder exists; the bytes are already here and
-                # were fetched under policy. Hand them over instead of the URL.
-                return content
-            # Constructing the decoder opens the container and reads its frame
-            # index, so keep it off the event loop.
-            return await asyncio.to_thread(NvdecVideoDecoder, content)
+            if should_use_nvdec(codec):
+                # Opening the container and reading its frame index can block.
+                return await asyncio.to_thread(NvdecVideoDecoder, content)
         except MissingMediaDecoderError:
-            # The preflight above is the actionable error this path exists to
-            # raise. Letting the broad handler below catch it would return the
-            # bytes anyway and reproduce exactly the deep-SGLang failure it
-            # replaces.
             raise
-        except Exception as exc:  # noqa: BLE001 - decoder fallback is intentional
-            # The decoder failed but the validated bytes are here, so hand
-            # those over instead of making SGLang fetch again. This leg reaches
-            # SGLang's software path like the non-hardware-codec leg above, so
-            # it needs the same preflight, or a host with broken NVDEC and no
-            # software decoder gets the deep payload-blob error back.
+        except Exception as exc:  # noqa: BLE001 - software can still recover
             if not _software_video_decoder_imports():
+                if is_video_resource_error(exc):
+                    raise
                 raise video_decoder_missing(
                     "sglang", "decord2", "decord", codec, str(exc)
                 ) from exc
@@ -682,14 +664,22 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 "NVDEC decode failed for video URL (%s); falling back to the fetched bytes",
                 exc,
             )
+            if is_video_resource_error(exc):
+                return _VideoFallback(content, exc)
             return content
+
+        # Check software imports outside the NVDEC fallback so a failed probe
+        # isn't mistaken for a hardware decode failure and retried.
+        if not _software_video_decoder_imports():
+            raise video_decoder_missing("sglang", "decord2", "decord", codec)
+        return content
 
     async def _build_encode_inputs(
         self, media_inputs: list[Any], modality_name: str
-    ) -> list[Any]:
-        """Map video URL inputs to NVDEC-backed decoders where applicable.
+    ) -> tuple[list[Any], Exception | None]:
+        """Return encoder inputs and the first NVDEC resource error for this batch.
 
-        Returns a list positionally aligned with ``media_inputs``: each video
+        The inputs are positionally aligned with ``media_inputs``: each video
         URL entry is an
         ``NvdecVideoDecoder`` (H.264/H.265), the fetched bytes (any other codec,
         so SGLang does not re-download what we already validated and hold), or
@@ -704,7 +694,7 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
         path would leave hardware decode unreachable in a stock deployment.
         """
         if modality_name != "VIDEO":
-            return media_inputs
+            return media_inputs, None
         if not self._nvdec_video_enabled():
             # NVDEC off (CPU image, DYN_DISABLE_NVDEC, or a gated model type):
             # these inputs go straight to SGLang's software path. Validate them
@@ -741,15 +731,20 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                         max_bytes=max_media_bytes(),
                     )
                 fetched_inputs.append(media_input)
-            return fetched_inputs
+            return fetched_inputs, None
         encode_inputs: list[Any] = []
+        nvdec_error = None
         for media_input in media_inputs:
             if not isinstance(media_input, str):
                 encode_inputs.append(media_input)
                 continue
             decoder = await self._maybe_nvdec_decoder(media_input)
+            if isinstance(decoder, _VideoFallback):
+                if nvdec_error is None:
+                    nvdec_error = decoder.error
+                decoder = decoder.content
             encode_inputs.append(decoder if decoder is not None else media_input)
-        return encode_inputs
+        return encode_inputs, nvdec_error
 
     async def _encode_with_cache(
         self,
@@ -808,14 +803,8 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
         # SGLang's _encode outputs are already on CPU; use CPU as target for consistency
         target_device = torch.device("cpu")
         if uncached_inputs:
-            # H.264/H.265 video URLs are hardware-decoded to frames here;
-            # decoded images and other media inputs pass through unchanged.
-            # Cache keys remain based on the original media descriptors.
-            encode_inputs = await self._build_encode_inputs(
-                uncached_inputs, modality_name
-            )
             grid_dim, new_embeddings, aux_data = await self._encode_media(
-                encode_inputs, modality
+                uncached_inputs, modality
             )
             # Verify SGLang output is on CPU as expected
             if new_embeddings.device != target_device:
@@ -891,7 +880,11 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
     async def _encode_media(
         self, media_inputs: list[Any], modality: Any
     ) -> tuple[Any, torch.Tensor, dict[str, Any]]:
-        return await mm_encode(self.encoder, media_inputs, modality)
+        modality_name = getattr(modality, "name", modality)
+        inputs, nvdec_error = await self._build_encode_inputs(
+            media_inputs, modality_name
+        )
+        return await mm_encode(self.encoder, inputs, modality, nvdec_error=nvdec_error)
 
     def _extract_media_inputs(
         self, request: Dict[str, Any]
@@ -1159,18 +1152,8 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                             prechecked_entries=batch.prechecked_entries,
                         )
                     else:
-                        # The embedding cache is off by default, so this is the
-                        # path a stock deployment takes. It must apply the same
-                        # NVDEC conversion as the cached branch -- otherwise raw
-                        # URLs reach SGLang, which has no video decoder in the
-                        # codec-compliant image, and every H.264/H.265 request
-                        # fails. Not hoisted above the branch because
-                        # _encode_with_cache converts only its uncached subset.
-                        encode_inputs = await self._build_encode_inputs(
-                            media_inputs, modality_name
-                        )
                         grid_dim, embeddings, aux_data = await self._encode_media(
-                            encode_inputs, modality_enum
+                            media_inputs, modality_enum
                         )
 
                 grid_list = self._ensure_batched_grid(grid_dim, len(media_inputs))

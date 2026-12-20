@@ -38,6 +38,7 @@ from sglang.srt.disaggregation.kv_events import BlockStored
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform as sglang_get_platform
 
+from dynamo.common.utils.media_decoder import is_video_resource_error
 from dynamo.llm.exceptions import InvalidArgument
 
 try:
@@ -332,32 +333,43 @@ def get_encoder_preprocessor_modules() -> tuple[ModuleType, ...]:
 
 
 async def mm_encode(
-    encoder: Any, media_inputs: list[Any], modality: Any
+    encoder: Any,
+    media_inputs: list[Any],
+    modality: Any,
+    *,
+    nvdec_error: Exception | None = None,
 ) -> tuple[Any, Any, dict[str, Any]]:
     """Encode media across the supported SGLang MMEncoder APIs."""
     legacy_encode = getattr(encoder, "_encode", None)
-    if callable(legacy_encode):
-        # Fallback for XPU SGLang 0.5.11.
-        # Remove when the XPU pin is upgraded to 0.5.19+.
-        return await legacy_encode(media_inputs, modality)
-
     prepare = getattr(encoder, "_prepare_encode_context", None)
     compute = getattr(encoder, "_compute_embedding", None)
-    if not callable(prepare) or not callable(compute):
+    if not callable(legacy_encode) and not (callable(prepare) and callable(compute)):
         raise RuntimeError("SGLang MMEncoder does not expose an encode API")
 
-    request = {
-        "req_id": f"dynamo-direct-{uuid.uuid4()}",
-        "num_parts": 1,
-        "part_idx": 0,
-        "mm_items": media_inputs,
-        "hashes": None,
-    }
-    encode_context = await prepare(
-        [request],
-        modality,
-        use_global_cache=False,
-    )
+    try:
+        if callable(legacy_encode):
+            # XPU SGLang 0.5.11 has a single combined decode/encode call.
+            # Remove when the XPU pin is upgraded to 0.5.19+.
+            return await legacy_encode(media_inputs, modality)
+
+        request = {
+            "req_id": f"dynamo-direct-{uuid.uuid4()}",
+            "num_parts": 1,
+            "part_idx": 0,
+            "mm_items": media_inputs,
+            "hashes": None,
+        }
+        encode_context = await prepare(
+            [request],
+            modality,
+            use_global_cache=False,
+        )
+    except Exception as exc:
+        if nvdec_error is None or is_video_resource_error(exc):
+            raise
+        raise nvdec_error from exc
+
+    # Software decoding succeeded. An embedding failure has its own cause.
     embeddings = await compute(encode_context, keep_on_gpu=False)
     if embeddings is None:
         raise RuntimeError("SGLang MMEncoder returned no embeddings")

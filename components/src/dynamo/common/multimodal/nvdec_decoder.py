@@ -41,6 +41,7 @@ import warnings
 import numpy as np
 
 from dynamo.common.utils.env import env_bool
+from dynamo.common.utils.media_decoder import is_video_resource_error
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +126,9 @@ def nvdec_available() -> bool:
             warnings.simplefilter("ignore")
             import PyNvVideoCodec  # noqa: F401
     except Exception as exc:  # noqa: BLE001
+        # Let the next request retry instead of caching a transient failure.
+        if is_video_resource_error(exc):
+            raise
         # Two very different situations reach here, and they need different
         # log levels. The wheel being absent is normal on CPU-only images, so
         # it stays at debug. The wheel being *installed* but unimportable is a

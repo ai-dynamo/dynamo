@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import asyncio
-import errno
 import functools
 import logging
 import os
@@ -45,6 +44,7 @@ from dynamo.common.multimodal.nvdec_decoder import (
     probe_video_codec,
     should_use_nvdec,
 )
+from dynamo.common.utils.media_decoder import is_video_resource_error
 from dynamo.common.utils.runtime import run_async
 
 from dynamo.common.http.media_reference import max_media_bytes  # isort: skip
@@ -54,14 +54,6 @@ logger = logging.getLogger(__name__)
 
 # OpenCV's own video backend raises this when VideoCapture opens nothing.
 _FAILED_OPEN = "Could not open video stream"
-
-
-def is_video_resource_error(exc: BaseException) -> bool:
-    """Host memory and file descriptor exhaustion can affect any input."""
-    return isinstance(exc, MemoryError) or (
-        isinstance(exc, OSError)
-        and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
-    )
 
 
 def _is_non_video(content: bytes, codec: str | None) -> bool:

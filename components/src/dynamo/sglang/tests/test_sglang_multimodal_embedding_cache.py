@@ -4,6 +4,7 @@
 """Unit tests for SGLang multimodal embedding cache behavior."""
 
 import asyncio
+import errno
 import importlib
 import json
 from types import SimpleNamespace
@@ -33,6 +34,7 @@ from dynamo.sglang.request_handlers.multimodal.encode_worker_handler import (
     Modality,
     MultimodalEncodeWorkerHandler,
     _install_load_video_passthrough,
+    _software_video_decoder_imports,
 )
 
 pytestmark = [
@@ -616,7 +618,7 @@ async def test_disabled_nvdec_with_software_decoder_passes_urls(
     monkeypatch.setenv("DYN_DISABLE_NVDEC", "1")
     monkeypatch.setattr(f"{_HANDLER_MOD}._software_video_decoder_imports", lambda: True)
 
-    out = await nvdec_handler._build_encode_inputs([_INLINE_VIDEO], "VIDEO")
+    out, _ = await nvdec_handler._build_encode_inputs([_INLINE_VIDEO], "VIDEO")
     assert out == [_INLINE_VIDEO]
 
 
@@ -631,7 +633,7 @@ async def test_disabled_nvdec_fetches_remote_video_with_configured_limit(
     fetch = AsyncMock(return_value=b"video-bytes")
     monkeypatch.setattr(f"{_HANDLER_MOD}.fetch_bytes", fetch)
 
-    out = await nvdec_handler._build_encode_inputs([url], "VIDEO")
+    out, _ = await nvdec_handler._build_encode_inputs([url], "VIDEO")
 
     assert out == [b"video-bytes"]
     fetch.assert_awaited_once_with(
@@ -678,7 +680,7 @@ async def test_build_encode_inputs_non_video_passthrough(
 
     monkeypatch.setattr(nvdec_handler, "_maybe_nvdec_decoder", _fail)
     urls = ["https://x/a.jpg", "https://x/b.jpg"]
-    out = await nvdec_handler._build_encode_inputs(urls, "IMAGE")
+    out, _ = await nvdec_handler._build_encode_inputs(urls, "IMAGE")
     assert out == urls
     assert called is False
 
@@ -706,7 +708,7 @@ async def test_build_encode_inputs_swaps_only_nvdec_hits(
 
     monkeypatch.setattr(nvdec_handler, "_maybe_nvdec_decoder", _decode)
     urls = ["https://x/h264.mp4", "https://x/vp9.webm", "ftp://x/other.mkv"]
-    out = await nvdec_handler._build_encode_inputs(urls, "VIDEO")
+    out, _ = await nvdec_handler._build_encode_inputs(urls, "VIDEO")
     assert out[0] is decoder
     assert out[1] == b"vp9-bytes"
     assert out[2] == "ftp://x/other.mkv"
@@ -862,6 +864,97 @@ async def test_policy_rejection_is_not_swallowed_into_url_passthrough(
     fetch.assert_not_awaited()
 
 
+@pytest.mark.parametrize("error", [MemoryError(), OSError(errno.EMFILE, "fd limit")])
+def test_software_decoder_probe_preserves_resource_error(monkeypatch, error):
+    probe = Mock(side_effect=[ImportError(), error])
+    monkeypatch.setattr(importlib, "import_module", probe)
+    with pytest.raises(type(error)) as raised:
+        _software_video_decoder_imports()
+    assert raised.value is error
+
+
+@pytest.fixture
+def nvdec_failure(nvdec_handler, monkeypatch):
+    error = OSError(errno.ENOMEM, "NVDEC")
+    monkeypatch.delenv("DYN_DISABLE_NVDEC", raising=False)
+    monkeypatch.setattr(f"{_HANDLER_MOD}.nvdec_available", lambda: True)
+    monkeypatch.setattr(f"{_HANDLER_MOD}.fetch_bytes", AsyncMock(return_value=b"video"))
+    monkeypatch.setattr(f"{_HANDLER_MOD}.probe_video_codec", lambda _: "h264")
+    monkeypatch.setattr(f"{_HANDLER_MOD}.should_use_nvdec", lambda _: True)
+    monkeypatch.setattr(f"{_HANDLER_MOD}.NvdecVideoDecoder", Mock(side_effect=error))
+    return error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [False, True])
+async def test_nvdec_resource_error_survives_failed_fallback(
+    nvdec_handler, nvdec_failure, cached
+):
+    if not cached:
+        nvdec_handler._embedding_cache = None
+    software_error = ValueError("software decode failed")
+    nvdec_handler.encoder.encode_mock.side_effect = software_error
+    request = {
+        "token_ids": [101, nvdec_handler.video_token_id, 102],
+        "stop_conditions": {"max_tokens": 8},
+        "sampling_options": {"temperature": 0.0},
+        "multi_modal_data": {"video_url": [{"Url": "https://x/clip.mp4"}]},
+    }
+    with pytest.raises(OSError) as raised:
+        await anext(nvdec_handler.generate(request, context=None))
+    assert raised.value is nvdec_failure
+    assert raised.value.__cause__ is software_error
+    nvdec_handler.encoder.encode_mock.assert_awaited_once_with(
+        [b"video"], Modality.VIDEO
+    )
+
+
+@pytest.mark.asyncio
+async def test_nvdec_resource_error_without_software_decoder(
+    nvdec_handler, nvdec_failure, monkeypatch
+):
+    monkeypatch.setattr(
+        f"{_HANDLER_MOD}._software_video_decoder_imports", lambda: False
+    )
+    with pytest.raises(OSError) as raised:
+        await nvdec_handler._maybe_nvdec_decoder("https://x/clip.mp4")
+    assert raised.value is nvdec_failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["decode", "resource", "compute", None])
+async def test_nvdec_resource_error_during_video_preparation(
+    nvdec_handler, nvdec_failure, failure
+):
+    prepare = AsyncMock(
+        return_value=SimpleNamespace(
+            preprocess_result=SimpleNamespace(grid_thw=torch.tensor([[1, 2, 2]])),
+            aux_data={},
+        )
+    )
+    compute = AsyncMock(return_value=torch.ones((4, 3)))
+    nvdec_handler.encoder = SimpleNamespace(
+        model_type="qwen2_5_vl",
+        _prepare_encode_context=prepare,
+        _compute_embedding=compute,
+    )
+    encode = nvdec_handler._encode_with_cache(
+        ["https://x/clip.mp4"], [None], Modality.VIDEO
+    )
+    if failure is None:
+        _, embeddings, _ = await encode
+        torch.testing.assert_close(embeddings, compute.return_value)
+    else:
+        error = MemoryError() if failure == "resource" else ValueError(failure)
+        target = compute if failure == "compute" else prepare
+        target.side_effect = error
+        expected = nvdec_failure if failure == "decode" else error
+        with pytest.raises(type(expected)) as raised:
+            await encode
+        assert raised.value is expected
+    assert prepare.await_args.args[0][0]["mm_items"] == [b"video"]
+
+
 @pytest.mark.asyncio
 async def test_decode_failure_falls_back_to_the_fetched_bytes(
     nvdec_handler, monkeypatch
@@ -892,7 +985,7 @@ async def test_decode_failure_falls_back_to_the_fetched_bytes(
     # preflight probe (the image ships no software decoder).
     monkeypatch.setattr(f"{_HANDLER_MOD}._software_video_decoder_imports", lambda: True)
     assert await nvdec_handler._maybe_nvdec_decoder("https://x/clip.mp4") == b"bytes"
-    out = await nvdec_handler._build_encode_inputs([_INLINE_VIDEO], "VIDEO")
+    out, _ = await nvdec_handler._build_encode_inputs([_INLINE_VIDEO], "VIDEO")
     assert out == [b"bytes"]
 
 

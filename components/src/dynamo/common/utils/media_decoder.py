@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 from typing import Any
@@ -12,6 +13,14 @@ logger = logging.getLogger(__name__)
 DEFAULT_FRONTEND_IMAGE_DECODER_MAX_ALLOC = 128 * 1024 * 1024
 DYN_MM_VIDEO_NUM_FRAMES = "DYN_MM_VIDEO_NUM_FRAMES"
 DEFAULT_FRONTEND_VIDEO_NUM_FRAMES = 32
+
+
+def is_video_resource_error(exc: BaseException) -> bool:
+    """Host memory and file descriptor exhaustion can affect any input."""
+    return isinstance(exc, MemoryError) or (
+        isinstance(exc, OSError)
+        and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+    )
 
 
 def build_frontend_image_decoder_options(

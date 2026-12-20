@@ -46,7 +46,8 @@ from dynamo.common.multimodal.image_loader import (
 )
 from dynamo.common.multimodal.media_source import decode_data_uri, describe_media_source
 from dynamo.common.multimodal.nvdec_decoder import probe_video_codec, should_use_nvdec
-from dynamo.common.multimodal.video_loader import VideoLoader, is_video_resource_error
+from dynamo.common.multimodal.video_loader import VideoLoader
+from dynamo.common.utils.media_decoder import is_video_resource_error
 from dynamo.common.utils.token_ids import token_ids_to_list
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.runtime.logging import configure_dynamo_logging

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import sys
 import types
@@ -125,6 +126,20 @@ def _force_import_failure(monkeypatch, exc):
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", fake_import)
+
+
+@pytest.mark.parametrize("error", [MemoryError(), OSError(errno.EMFILE, "fd limit")])
+def test_nvdec_probe_retries_after_resource_error(monkeypatch, error):
+    monkeypatch.delenv(nd.DISABLE_ENV, raising=False)
+    with monkeypatch.context() as m:
+        _force_import_failure(m, error)
+        with pytest.raises(type(error)) as raised:
+            nd.nvdec_available()
+        assert raised.value is error
+
+    # The failed import must not have cached False for the rest of the worker.
+    monkeypatch.setitem(sys.modules, "PyNvVideoCodec", _fake_pynv())
+    assert nd.nvdec_available() is True
 
 
 def test_installed_but_unimportable_warns_about_video_capability(monkeypatch, caplog):
