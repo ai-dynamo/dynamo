@@ -150,14 +150,16 @@ def startup_flat(variant: str) -> dict[str, float]:
     return resolver(variant).startup_flat(KEYS)
 
 
-# policy_parameters("aggregated") of each startup: its routers' 8 parameters.
+# policy_parameters("aggregated") of each startup: its routers' 10 parameters.
 _DEFAULT_POLICY = {
     "decode_active_request_weight": 0.0,
     "disk_cache_hit_weight": 0.25,
     "host_cache_hit_weight": 0.75,
     "overlap_score_credit": 1.0,
     "overlap_score_credit_decay": 0.0,
+    "prefill_demotion_blocks": 1024.0,
     "prefill_load_scale": 1.0,
+    "prefill_small_request_tokens": 0.0,
     "router_temperature": 0.0,
     "shared_cache_multiplier": 0.0,
 }
