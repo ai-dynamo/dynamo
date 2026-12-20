@@ -47,11 +47,8 @@ from gpu_memory_service.v1.protocol import (
 logger = logging.getLogger(__name__)
 
 _MANIFEST_VERSION = 2
-# Revision of the byte layout the V1 memory client commits in the weight
-# domain. Bump it whenever those bytes change shape for the same model load.
-# 1: Torch symmetric-memory peer tables are kept out of the weights pool
-# (#20448). A checkpoint saved before this was recorded has no revision and
-# may hold either layout.
+# V1 weight-domain byte layout. Bump it when those bytes change for one model load.
+# 1: Torch symmetric-memory peer tables are kept out of the weights pool (#20448).
 WEIGHT_LAYOUT_REVISION = 1
 _MANIFEST_NAME = "manifest.json"
 _SHARDS_DIR = "shards"
