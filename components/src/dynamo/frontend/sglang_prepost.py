@@ -1589,22 +1589,11 @@ class SglangStreamingPostProcessor:
             if len(decoded) >= len(text):
                 if not decoded.endswith(text):
                     return 0
-                while count < len(self._pending_logprobs_content):
-                    preceding_index = (
-                        len(self._pending_logprobs_content) - count - 1
-                    )
-                    preceding_token = self._pending_logprobs_content[
-                        preceding_index
-                    ].get("token")
-                    if preceding_token == "" or (
-                        preceding_index < len(self._pending_logprobs_token_ids)
-                        and self._is_display_omitted(
-                            self._pending_logprobs_token_ids[preceding_index]
-                        )
-                    ):
-                        count += 1
-                        continue
-                    break
+                while (
+                    count < len(self._pending_logprobs_content)
+                    and self._pending_logprobs_content[-count - 1].get("token") == ""
+                ):
+                    count += 1
                 return count
         return 0
 
