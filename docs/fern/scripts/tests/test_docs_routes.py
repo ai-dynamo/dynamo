@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Tests for docs.yml version ordering, Compatibility visibility, and redirect routing."""
 
@@ -247,6 +247,7 @@ def test_nav_without_reference_compatibility_is_untouched() -> None:
     assert ensure_compatibility_visibility(doc) is False
 
 
+@pytest.mark.timeout(15)
 @pytest.mark.skipif(shutil.which("yq") is None, reason="yq not on PATH")
 def test_fix_compatibility_file_is_a_minimal_in_place_edit(tmp_path: Path) -> None:
     nav = tmp_path / "v1.7.1.yml"
@@ -369,6 +370,13 @@ def test_collision_check_flags_root_wildcard() -> None:
     assert unversioned_redirect_collisions(redirects, set()) == []
 
 
+@pytest.mark.parametrize("source", ["/dynamo", "/dynamo/"])
+def test_collision_check_flags_root_redirect_over_root_page(source: str) -> None:
+    redirects = [{"source": source, "destination": "/dynamo/dev/"}]
+    assert unversioned_redirect_collisions(redirects, {"", "community"}) == [source]
+    assert unversioned_redirect_collisions(redirects, {"community"}) == []
+
+
 def test_no_unversioned_redirect_shadows_a_live_source_route() -> None:
     assert redirect_collisions_for_nav(DOCS_YML, INDEX_YML) == []
 
@@ -395,6 +403,7 @@ def _docs_website_ref() -> str | None:
     return None
 
 
+@pytest.mark.timeout(15)
 def test_no_unversioned_redirect_shadows_a_published_latest_route(
     tmp_path: Path,
 ) -> None:

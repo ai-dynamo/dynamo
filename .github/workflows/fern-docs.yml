@@ -822,6 +822,7 @@ jobs:
           sparse-checkout: |
             docs/fern/scripts/relink_shared_reference.py
             docs/fern/scripts/docs_versions.py
+            docs/fern/scripts/resolve_translation_links.py
           sparse-checkout-cone-mode: false
 
       - name: Checkout docs-website branch

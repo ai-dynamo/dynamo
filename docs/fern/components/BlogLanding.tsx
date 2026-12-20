@@ -5,9 +5,28 @@
 
 "use client";
 
+import { useEffect, useState } from "react";
 import { ARTICLES, filterArticlesForPathname } from "./blog.data";
+import { parseLatestVersionLabel } from "./docsHref";
 import { CURRENT_VERSION } from "./releases.data";
 import { VersionedLink, useDocsPathname } from "./VersionedLink";
+
+// The release Latest serves, read from Fern's version switcher after mount.
+// Falls back to CURRENT_VERSION during SSR or when no switcher is rendered.
+function usePublishedLatestVersion(pathname: string): string {
+  const [version, setVersion] = useState(CURRENT_VERSION);
+  useEffect(() => {
+    for (const el of document.querySelectorAll('[role="combobox"], button')) {
+      const parsed = parseLatestVersionLabel(el.textContent ?? "");
+      if (parsed) {
+        setVersion(parsed);
+        return;
+      }
+    }
+    setVersion(CURRENT_VERSION);
+  }, [pathname]);
+  return version;
+}
 
 function ArrowIcon() {
   return (
@@ -65,7 +84,8 @@ export function BlogLanding() {
   // Empty until hydration, so the server and first client paint both show the
   // current release's articles; pinned and dev versions refine after mount.
   const pathname = useDocsPathname();
-  const visibleArticles = filterArticlesForPathname(pathname || "/dynamo", CURRENT_VERSION, ARTICLES);
+  const publishedLatestVersion = usePublishedLatestVersion(pathname);
+  const visibleArticles = filterArticlesForPathname(pathname || "/dynamo", publishedLatestVersion, ARTICLES);
   return (
     <div className="dynamo-blog-home">
       <section className="dynamo-blog-latest" id="latest" aria-labelledby="latest-heading">

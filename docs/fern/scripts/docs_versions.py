@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Release-managed version list and shared-Reference nav fixes for docs-website.
 
@@ -48,6 +48,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import yaml
+from resolve_translation_links import build_route_set  # sibling script
 
 SEMVER = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 LATEST = re.compile(r"^Latest \((v\d+\.\d+\.\d+)\)$")
@@ -219,14 +220,20 @@ def unversioned_redirect_collisions(
     parameterized source collides when any page lives under its literal prefix;
     one with no literal prefix (``/dynamo/:slug*``) shadows every live page.
     """
-    live = {s.strip("/") for s in live_slugs if s and s.strip("/")}
+    # Keep the empty slug: it is the version's root page, and a source of
+    # ``/dynamo`` or ``/dynamo/`` shadows it.
+    live = {s.strip("/") for s in live_slugs if s is not None}
     hits: list[str] = []
     for rule in redirects or []:
         source = rule.get("source") if isinstance(rule, dict) else None
-        if not isinstance(source, str) or not source.startswith(site_root + "/"):
+        if not isinstance(source, str) or not (
+            source == site_root or source.startswith(site_root + "/")
+        ):
             continue
-        rest = source[len(site_root) + 1 :].strip("/")
+        rest = source[len(site_root) :].strip("/")
         if not rest:
+            if "" in live:
+                hits.append(source)
             continue
         first = rest.split("/", 1)[0]
         if first in locales or _VERSION_SEGMENT.match(first):
@@ -251,8 +258,6 @@ def unversioned_redirect_collisions(
 
 def redirect_collisions_for_nav(docs_yml: Path, nav_yml: Path) -> list[str]:
     """``unversioned_redirect_collisions`` for a docs.yml against one version nav."""
-    from resolve_translation_links import build_route_set  # sibling script
-
     docs = yaml.safe_load(docs_yml.read_text(encoding="utf-8")) or {}
     locales = tuple(
         t["lang"]

@@ -1,11 +1,17 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import test from "node:test";
-import { compareSemver, isVersionAtLeast, parseDocsContext, resolveDocsHref } from "../components/docsHref.ts";
+import {
+  compareSemver,
+  isVersionAtLeast,
+  parseDocsContext,
+  parseLatestVersionLabel,
+  resolveDocsHref,
+} from "../components/docsHref.ts";
 
 // The components import each other without a file extension, as Fern expects.
 registerHooks({
@@ -147,6 +153,29 @@ test("Latest follows the current release and only dev shows future articles", ()
     assert.ok(slugs(filterArticlesForPathname(path, "v1.8.0", articles)).includes("future-post"), path);
     assert.equal(filterArticlesForPathname(path, "v1.8.0", articles).length, articles.length, path);
   }
+});
+
+test("the version switcher label yields the published Latest tag", () => {
+  assert.equal(parseLatestVersionLabel("Latest (v1.8.0) Stable"), "v1.8.0");
+  assert.equal(parseLatestVersionLabel("Latest (v1.10.2)"), "v1.10.2");
+  assert.equal(parseLatestVersionLabel("  Latest(v2.0.0)\nStable"), "v2.0.0");
+  for (const label of ["dev Beta", "v1.8.0", "Latest", "Latest (dev)", "Latest (1.8.0)", "NotLatest (v1.8.0)", ""]) {
+    assert.equal(parseLatestVersionLabel(label), null, label);
+  }
+});
+
+test("bare Latest follows the published tag when CURRENT_VERSION runs ahead", () => {
+  const published = parseLatestVersionLabel("Latest (v1.7.1) Stable");
+  for (const path of ["/dynamo/digest", "/dynamo/latest/digest"]) {
+    const shown = slugs(filterArticlesForPathname(path, published));
+    assert.equal(shown.length, publishedBy("v1.7.1"), path);
+    assert.ok(shown.length < publishedBy("v1.8.0"), path);
+    for (const article of ARTICLES.filter((a) => compareSemver("v1.7.1", a.minVersion) < 0)) {
+      assert.ok(!shown.includes(slugs([article])[0]), `${path} shows ${article.href}`);
+    }
+  }
+  assert.equal(filterArticlesForPathname("/dynamo/dev/digest", published).length, ARTICLES.length);
+  assert.equal(filterArticlesForPathname("/dynamo/v1.8.0/digest", published).length, publishedBy("v1.8.0"));
 });
 
 const SCOPED = [

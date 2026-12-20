@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -20,6 +20,14 @@ export function compareSemver(a: string, b: string): number {
   const left = a.replace(/^v-?/, "").split(/[.-]/).map(Number);
   const right = b.replace(/^v-?/, "").split(/[.-]/).map(Number);
   return left[0] - right[0] || left[1] - right[1] || left[2] - right[2];
+}
+
+const LATEST_LABEL = /\bLatest\s*\((v\d+\.\d+\.\d+)\)/;
+
+// Fern's version switcher names the published default "Latest (vX.Y.Z)"; that
+// tag can trail CURRENT_VERSION when main is bumped ahead of the release.
+export function parseLatestVersionLabel(label: string): string | null {
+  return LATEST_LABEL.exec(label)?.[1] ?? null;
 }
 
 export function resolveDocsHref(pathname: string, href: string): string {
