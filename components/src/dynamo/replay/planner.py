@@ -241,7 +241,6 @@ def bootstrap_ais_regressions(
             or prefill_engine_args
             or decode_engine_args
         )
-    # An empty argument dict also takes the default.
     if not ref_args and default_engine_args is not None:
         ref_args = default_engine_args()
     if ref_args is None:
