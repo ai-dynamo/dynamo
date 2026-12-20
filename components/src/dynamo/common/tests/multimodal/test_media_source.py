@@ -167,12 +167,12 @@ async def test_unsupported_scheme_rejected():
 
 def test_describe_media_source_elides_a_data_uri_payload() -> None:
     """A data: URI is the whole media payload; describing one must never
-    reproduce it, only its type and size."""
+    reproduce it, only its size."""
     payload = "A" * 100_000
     label = describe_media_source(f"data:video/mp4;base64,{payload}")
 
     assert payload not in label
-    assert "data:video/mp4" in label
+    assert "data:<redacted>" in label
     assert "payload elided" in label
     assert len(label) < 100
 
