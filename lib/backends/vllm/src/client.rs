@@ -9,9 +9,7 @@ use std::time::Duration;
 
 use dynamo_backend_common::DynamoError;
 use dynamo_backend_common::transport::v14::{GrpcChannelPool, generate_stream};
-use dynamo_backend_common::transport::{
-    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig,
-};
+use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tonic::metadata::MetadataValue;
@@ -71,8 +69,8 @@ impl VllmClient {
 
     pub(crate) fn control_client(&self) -> pb::control_client::ControlClient<Channel> {
         pb::control_client::ControlClient::new(self.pool.next_channel())
-            .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-            .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
+            .max_encoding_message_size(self.pool.max_message_size())
+            .max_decoding_message_size(self.pool.max_message_size())
     }
 
     pub(crate) async fn wait_for_services(
@@ -243,6 +241,7 @@ impl VllmClient {
             self.pool.next_channel(),
             request,
             "/vllm.Inference/GenerateStream",
+            self.pool.max_message_size(),
         )
         .await
         .map(tonic::Response::into_inner)
@@ -250,10 +249,7 @@ impl VllmClient {
     }
 
     pub(crate) async fn kv_event_sources(&self) -> Result<Vec<pb::KvEventSource>, DynamoError> {
-        let mut client = pb::control_client::ControlClient::new(self.pool.next_channel())
-            .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-            .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE);
-        client
+        self.control_client()
             .get_kv_event_sources(pb::GetKvEventSourcesRequest {})
             .await
             .map(tonic::Response::into_inner)

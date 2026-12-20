@@ -23,6 +23,19 @@ pub struct FixtureConfig {
     pub connections: usize,
     pub speedup_ratio: f64,
     pub disaggregation_mode: DisaggregationMode,
+    /// `--grpc-max-message-size-bytes`; `None` keeps the sidecar default.
+    pub max_message_size: Option<usize>,
+}
+
+impl FixtureConfig {
+    /// The sidecar arguments for the settings that have no fixed test value.
+    fn grpc_args(&self) -> Vec<String> {
+        let mut args = vec!["--grpc-connections".into(), self.connections.to_string()];
+        if let Some(bytes) = self.max_message_size {
+            args.extend(["--grpc-max-message-size-bytes".into(), bytes.to_string()]);
+        }
+        args
+    }
 }
 
 impl Default for FixtureConfig {
@@ -32,6 +45,7 @@ impl Default for FixtureConfig {
             connections: 1,
             speedup_ratio: 0.0,
             disaggregation_mode: DisaggregationMode::Aggregated,
+            max_message_size: None,
         }
     }
 }

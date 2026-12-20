@@ -38,8 +38,8 @@ import (
 // Factory returns a new store for one subtest.
 type Factory func(t *testing.T) store.Store
 
-// t0 is the base server time of every test; it has no monotonic reading.
-var t0 = time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)
+// Anchor fixture times to the test run so DynamoDB TTL cannot delete the records mid-test.
+var t0 = time.Now().UTC().Truncate(time.Second)
 
 // Run runs the conformance suite against the stores newStore returns.
 func Run(t *testing.T, newStore Factory) {

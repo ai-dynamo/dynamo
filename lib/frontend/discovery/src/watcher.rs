@@ -23,7 +23,7 @@ use dynamo_runtime::{
 use dynamo_scheduler::host::PrefillLoadEstimator;
 
 use crate::WorkerSet;
-use crate::types::experimental::actions::{ActionFrame, ActionResponse};
+use crate::types::experimental::frames::{Frame, FrameResponse};
 use crate::types::generic::realtime::{DynamoRealtimeClientEvent, RealtimeServerEvent};
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
@@ -1234,13 +1234,12 @@ impl ModelWatcher {
 
             if card.model_type.supports_actions() {
                 // `Text` is overloaded for Actions too; frames pass through opaque.
-                let action_router =
-                    PushRouter::<ActionFrame, ActionResponse>::from_client_with_options(
-                        client.clone(),
-                        router_config.router_mode,
-                        dynamo_router_host::plugins::push_router_options(),
-                    )
-                    .await?;
+                let action_router = PushRouter::<Frame, FrameResponse>::from_client_with_options(
+                    client.clone(),
+                    router_config.router_mode,
+                    dynamo_router_host::plugins::push_router_options(),
+                )
+                .await?;
                 worker_set.action_engine = Some(Arc::new(action_router));
             }
 
@@ -2834,12 +2833,18 @@ mod tests {
 
         let model_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
-        let mut card = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
+        let mut builder = dynamo_model_card::local_model::LocalModelBuilder::default();
+        builder.model_path(model_path).runtime_config(
+            dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig {
+                tool_call_parser: Some("engine_native_tool".to_string()),
+                reasoning_parser: Some("glm45".to_string()),
+                ..Default::default()
+            },
+        );
+        let mut card = builder.build().await.unwrap().into_card();
         card.model_type = ModelType::Chat;
         card.model_input = ModelInput::Tokens;
         card.worker_type = Some(WorkerType::Aggregated);
-        card.runtime_config.tool_call_parser = Some("hermes".to_string());
-        card.runtime_config.reasoning_parser = Some("glm45".to_string());
 
         let DiscoveryEvent::Added(discovery) =
             discovered_card("parser-overrides", worker_id, &card)
@@ -2861,6 +2866,24 @@ mod tests {
             representative: desired,
         };
         let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![worker_id]);
+        let unoverridden = ModelWatcher::new(
+            watcher.drt.clone(),
+            Arc::new(ModelManager::new()),
+            RouterConfig::default(),
+            0,
+            None,
+            None,
+            None,
+            Arc::new(Metrics::new()),
+        );
+        let rejected = unoverridden
+            .prepare_worker_set(&spec, admission_rx.clone(), runtime.child_token())
+            .await
+            .err()
+            .expect("frontend must reject unrecognized worker tool_call_parser without override")
+            .to_string();
+        assert!(rejected.contains("engine_native_tool"), "{rejected}");
+
         let prepared = watcher
             .prepare_worker_set(&spec, admission_rx, runtime.child_token())
             .await
@@ -2877,7 +2900,7 @@ mod tests {
                 .runtime_config
                 .tool_call_parser
                 .as_deref(),
-            Some("hermes")
+            Some("engine_native_tool")
         );
 
         runtime.shutdown();
