@@ -2471,7 +2471,7 @@ mod tests {
         KvEventSource, KvSourceMembershipView, KvStateEndpointResolution,
         kv_state_agent::{
             KvStateIngressProtocol, KvStateProjectionResolution, KvStateUnknownReason,
-            resolve_kv_state_projection,
+            RouterHintAdvertisement, resolve_kv_state_projection,
         },
     };
 
@@ -2584,8 +2584,11 @@ mod tests {
             "worker_type": "decode",
             "remote_fetch_capabilities": {"disk": ["storage.v1"]},
         });
-        source.router_hint_source = Some(serde_json::from_value(metadata.clone()).unwrap());
-        attachment.router_hint_source = source.router_hint_source.clone();
+        let hint_metadata: RouterHintSourceMetadata =
+            serde_json::from_value(metadata.clone()).unwrap();
+        source.router_hint_source =
+            RouterHintAdvertisement::new(Some(hint_metadata.clone()), false);
+        attachment.router_hint_source = Some(hint_metadata);
 
         let mut source_json = serde_json::to_value(&source).unwrap();
         let mut attachment_json = serde_json::to_value(&attachment).unwrap();
@@ -2625,7 +2628,7 @@ mod tests {
         assert!(
             legacy_source
                 .router_hint_source
-                .as_ref()
+                .metadata()
                 .unwrap()
                 .remote_fetch_capabilities
                 .is_empty()
@@ -2915,7 +2918,10 @@ mod tests {
             }))
             .unwrap()
         };
-        source.router_hint_source = Some(source_metadata("tcp://persistent-owner:9000"));
+        source.router_hint_source = RouterHintAdvertisement::new(
+            Some(source_metadata("tcp://persistent-owner:9000")),
+            false,
+        );
         attachment.router_hint_source = Some(source_metadata("tcp://current-producer:9001"));
         let expected = KvStateAgentIdentity {
             cache_owner_id: owner,

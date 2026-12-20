@@ -426,6 +426,7 @@ mod tests {
             source_control_endpoint: "tcp://owner:5600".into(),
             worker_type: "decode".into(),
             topology_domains: Default::default(),
+            remote_fetch_capabilities: Default::default(),
         };
         for canonical in [false, true] {
             let ad = RouterHintAdvertisement::new(Some(endpoint.clone()), canonical);
