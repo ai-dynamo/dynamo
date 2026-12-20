@@ -1,0 +1,36 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+title: "Run Any Inference Engine in Its Own Container with a More Modular Dynamo"
+subtitle: "Alec Flowers, Tanmay Verma, Julien Darve, Ria Jain and Jamie Li — December 2026"
+description: "Dynamo 1.8.0 can run vLLM, SGLang, or TensorRT-LLM unmodified in its own container, with a small Rust sidecar connecting it to Dynamo over the engine's gRPC API."
+keywords: Dynamo, sidecar, vLLM, SGLang, TensorRT-LLM, gRPC, Kubernetes, modular inference
+last-updated: December 18, 2026
+hide-page-actions: true
+---
+
+import { BlogStyles } from "@/components/BlogStyles";
+import { BlogArticleMeta } from "@/components/BlogArticleMeta";
+
+<BlogStyles />
+
+<BlogArticleMeta
+  authors={[
+    { name: "Alec Flowers" },
+    { name: "Tanmay Verma" },
+    { name: "Julien Darve" },
+    { name: "Ria Jain" },
+    { name: "Jamie Li" },
+  ]}
+  category="Architecture"
+  date="December 18, 2026"
+  readTime="1 min read"
+/>
+
+Until now, running an engine under Dynamo meant loading it into a Python worker, which ties Dynamo to engine internals that change every release. In our blog post, [Run Any Inference Engine in Its Own Container with a More Modular Dynamo](https://developer.nvidia.com/blog/run-any-inference-engine-in-its-own-container-with-a-more-modular-dynamo/), we introduce the sidecar deployment option in Dynamo 1.8.0. vLLM, SGLang, or TensorRT-LLM runs unmodified in its own container, and a small Rust sidecar in the same Kubernetes pod registers it with Dynamo and forwards requests over the engine's public, versioned gRPC API. That gives you three things:
+
+- **Independent upgrades:** use an existing engine image and move Dynamo and the engine forward separately.
+- **Better scaling:** request handling and token streaming leave the Python GIL, which caps streaming at about one core.
+- **Easier debugging:** each container has its own logs and health checks, so a failure points at Dynamo or at the engine.
+
+The sidecar adds about 2 ms per request. On the SemiAnalysis AgentX workload with DSV4.1 Flash on GB200 NVL72, it delivered 20% more tokens than the in-process backend at high concurrency. The in-process backend remains available. To try it, see [Sidecar Backends](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx).

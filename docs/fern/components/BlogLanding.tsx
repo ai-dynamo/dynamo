@@ -5,6 +5,16 @@
 
 const ARTICLES = [
   {
+    title: "Run Any Inference Engine in Its Own Container with a More Modular Dynamo",
+    description:
+      "Run vLLM, SGLang, or TensorRT-LLM unmodified in its own container, connected to Dynamo by a small Rust sidecar over the engine's gRPC API.",
+    href: "/dynamo/dev/digest/modular-dynamo-sidecar",
+    date: "December 18, 2026",
+    readTime: "1 min read",
+    category: "Architecture",
+    art: "stack",
+  },
+  {
     title: "Build Tool-Calling Parsers in Rust with AI Agents",
     description:
       "Build a Rust tool-calling parser with an AI agent, human-reviewed GOLDEN expectations, and reusable conformance tests.",
