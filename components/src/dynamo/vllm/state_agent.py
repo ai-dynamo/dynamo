@@ -216,9 +216,9 @@ async def start_attachment_owner(
                 "topology_domains": dict(topology_domains or {}),
             }
             if kv_transfer_hint_source.remote_fetch_capabilities:
-                router_hint_source["remote_fetch_capabilities"] = (
-                    kv_transfer_hint_source.remote_fetch_capabilities
-                )
+                router_hint_source[
+                    "remote_fetch_capabilities"
+                ] = kv_transfer_hint_source.remote_fetch_capabilities
         descriptors.append(
             {
                 "cache_owner_id": cache_owner_id,
