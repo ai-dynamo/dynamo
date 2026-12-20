@@ -37,12 +37,12 @@ async def test_attachment_owner_deserializes_disk_protocols(monkeypatch):
             KvStateAttachmentOwner(endpoint, 42, [descriptor]), KvStateAttachmentOwner
         )
 
-        source["remote_fetch_capabilities"] = {"disk": ["kvcr.nixlmosaic.g3.v1"]}
+        source["remote_fetch_capabilities"] = {"disk": ["storage.v1"]}
         assert isinstance(
             KvStateAttachmentOwner(endpoint, 42, [descriptor]), KvStateAttachmentOwner
         )
 
-        source["remote_fetch_capabilities"] = {"disk": "kvcr.nixlmosaic.g3.v1"}
+        source["remote_fetch_capabilities"] = {"disk": "storage.v1"}
         with pytest.raises(Exception, match="expected a sequence"):
             KvStateAttachmentOwner(endpoint, 42, [descriptor])
     finally:

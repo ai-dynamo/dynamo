@@ -150,48 +150,31 @@ def _supports_transfer_hint(tier: Mapping[str, Any]) -> bool:
 def _kvcr_remote_fetch_capabilities(tier: _SecondaryTier) -> dict[str, list[str]]:
     config = tier.config
     pooling = config.get("ssd_pooling_g3")
-    mosaic = config.get("nixlmosaic_g3")
     if (
         not tier.uses_builtin_connector
         or tier.connector != "OffloadingConnector"
         or tier.spec != "TieringOffloadingSpec"
         or tier.role not in ("kv_producer", "kv_consumer", "kv_both")
         or config.get("type") != "kvcr"
-        or (pooling is None and mosaic is None)
+        or pooling is None
     ):
         return {}
-    selected = [
-        name
-        for name in ("g3", "ssd_pooling_g3", "nixlmosaic_g3")
-        if config.get(name) is not None
-    ]
-    if len(selected) > 1:
-        raise ValueError("g3, ssd_pooling_g3 and nixlmosaic_g3 are mutually exclusive")
-    name = "ssd_pooling_g3" if pooling is not None else "nixlmosaic_g3"
-    options = config[name]
-    if not isinstance(options, Mapping):
-        raise ValueError(f"{name} must be an object")
+    if config.get("g3") is not None:
+        raise ValueError("g3 and ssd_pooling_g3 are mutually exclusive")
+    if not isinstance(pooling, Mapping):
+        raise ValueError("ssd_pooling_g3 must be an object")
 
-    # KVCR is an optional vLLM tier. Older installed KVCR releases provide
-    # generic transfer hints without the remote fetch capability resolver.
+    # KVCR is an optional vLLM tier.
     try:
         kvcr = import_module("kvcr")
     except ModuleNotFoundError as error:
         if error.name == "kvcr":
             return {}
         raise
-    resolver = getattr(kvcr, "router_hint_remote_fetch_capabilities", None)
-    if resolver is None:
-        return {}
-
     backend_configs = import_module("kvcr.config").KVCRBackendConfigs
-    for config_field, type_name in (
-        ("ssd_pooling_g3", "SsdPoolingG3Options"),
-        ("nixlmosaic_g3", "NixlMosaicG3Options"),
-    ):
-        if (option_type := getattr(kvcr, type_name, None)) is not None:
-            return resolver(backend_configs(**{config_field: option_type(**options)}))
-    return {}
+    return kvcr.router_hint_remote_fetch_capabilities(
+        backend_configs(ssd_pooling_g3=kvcr.SsdPoolingG3Options(**pooling))
+    )
 
 
 def _transfer_hint_source_host(host: str | None) -> str | None:

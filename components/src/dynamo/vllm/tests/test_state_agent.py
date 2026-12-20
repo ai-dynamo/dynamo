@@ -373,12 +373,12 @@ async def test_attachment_owner_publishes_validated_disk_source_capabilities(
         async def start(self):
             pass
 
-    capabilities = {"disk": ["kvcr.nixlmosaic.g3.v1"]}
+    capabilities = {"disk": ["storage.v1"]}
     monkeypatch.setattr(state_agent, "KvStateAttachmentOwner", FakeOwner)
     modules = {
         "kvcr": SimpleNamespace(
             router_hint_remote_fetch_capabilities=lambda _: capabilities,
-            NixlMosaicG3Options=SimpleNamespace,
+            SsdPoolingG3Options=SimpleNamespace,
         ),
         "kvcr.config": SimpleNamespace(KVCRBackendConfigs=SimpleNamespace),
     }
@@ -395,7 +395,7 @@ async def test_attachment_owner_publishes_validated_disk_source_capabilities(
                 "router_capabilities": ["router_hint"],
                 "control_advertise_host": "cache-owner.example",
                 "control_ports": [23284, 23285],
-                "nixlmosaic_g3": {"namespace": "cache.hex-v1"},
+                "ssd_pooling_g3": {"namespace": "cache.hex-v1"},
             },
         ],
     )

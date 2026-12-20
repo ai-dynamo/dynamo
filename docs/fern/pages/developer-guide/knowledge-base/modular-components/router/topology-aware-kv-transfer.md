@@ -169,14 +169,14 @@ Use KV routing (`--router-mode kv`) and a local event-driven KV indexer. Enable
 `--router-kv-events` and disable remote indexing and predict-on-route. The request needs a
 full-block lookup with cache credit enabled. The receiving role needs a hint policy that
 sends the copy. The built-in `kv_fetch` policy runs by default under `kvcr`. See
-[Configure Hints for a Role](hint-policies.md#configure-hints-for-a-role).
+[How KV Hints Work](../../kv-offload/kv-hints.md#generation-and-attachment).
 
 The source needs a readable live V2 cache-owner attachment. That attachment and the selected
 receiver's global data-parallel (DP) rank must advertise a common Disk fetch protocol. With
-vLLM, use a compatible KVCR build that supports remote reads through NIXL Mosaic G3. This applies
+vLLM, use a compatible KVCR build that supports remote reads through NIXL SSD Pooling. This applies
 to the built-in `OffloadingConnector` with `TieringOffloadingSpec` and its `kvcr` secondary
-tier. Configure `kv_producer` or `kv_both` on the source and `kv_consumer` or `kv_both` on the
-receiver. Native file G3 provides local storage. The receiver's transfer domain and enforcement
+tier with `ssd_pooling_g3` configured. Configure `kv_producer` or `kv_both` on the source and
+`kv_consumer` or `kv_both` on the receiver. Native file G3 provides local storage. The receiver's transfer domain and enforcement
 still govern which sources qualify.
 
 Enable the option in the YAML passed to `--router-policy-config`. This example configures it
