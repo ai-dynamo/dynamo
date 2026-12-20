@@ -180,6 +180,16 @@ def test_publish_kv_hint_capabilities_keeps_source_endpoint_off_state_agent_work
     ),
     [
         ("mosaic", "OffloadingConnector", "kv_both", False, None, True, True),
+        ("pooling", "OffloadingConnector", "kv_both", False, None, True, True),
+        (
+            "legacy-with-new-kvcr",
+            "OffloadingConnector",
+            "kv_both",
+            False,
+            None,
+            True,
+            True,
+        ),
         ("mosaic", "OffloadingConnector", "kv_producer", False, None, True, False),
         ("mosaic", "OffloadingConnector", "kv_consumer", False, None, False, True),
         ("native", "OffloadingConnector", "kv_both", False, None, False, False),
@@ -202,17 +212,27 @@ def test_publish_remote_disk_fetch_only_for_validated_kvcr_roles(
 ):
     capabilities = {"disk": ["kvcr.nixlmosaic.g3.v1"]}
     validate = MagicMock(return_value=capabilities)
+    old_kvcr = backend == "mosaic"
+    option_name = "NixlMosaicG3Options" if old_kvcr else "SsdPoolingG3Options"
+    field = "nixlmosaic_g3" if old_kvcr else "ssd_pooling_g3"
+
+    def backend_configs(**kwargs):
+        assert set(kwargs) == {field}
+        return SimpleNamespace(**kwargs)
+
     modules = {
         "kvcr": SimpleNamespace(
             router_hint_remote_fetch_capabilities=validate,
-            NixlMosaicG3Options=SimpleNamespace,
+            **{option_name: SimpleNamespace},
         ),
-        "kvcr.config": SimpleNamespace(KVCRBackendConfigs=SimpleNamespace),
+        "kvcr.config": SimpleNamespace(KVCRBackendConfigs=backend_configs),
     }
     monkeypatch.setattr(kv_hints, "import_module", modules.__getitem__)
     backend_config = (
         {"nixlmosaic_g3": {"namespace": "cache.hex-v1"}}
-        if backend == "mosaic"
+        if backend in ("mosaic", "legacy-with-new-kvcr")
+        else {"ssd_pooling_g3": {"namespace": "cache.hex-v1"}}
+        if backend == "pooling"
         else {"g3": {"paths": ["local.bin"]}}
     )
     transfer_config = {
@@ -272,7 +292,8 @@ def test_publish_remote_disk_fetch_only_for_validated_kvcr_roles(
     if not (serves_disk or receives_disk):
         validate.assert_not_called()
     else:
-        assert validate.call_args.args[0].nixlmosaic_g3.namespace == "cache.hex-v1"
+        name = field
+        assert getattr(validate.call_args.args[0], name).namespace == "cache.hex-v1"
 
 
 # Skip cases: without both transfer-hint capability and a supported worker role,
