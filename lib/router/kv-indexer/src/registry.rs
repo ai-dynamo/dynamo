@@ -7,9 +7,8 @@
 //! Two creation paths exist because two callers have different contracts. A worker
 //! registration *claims* an indexer under the lifecycle lock, so a concurrent removal of
 //! an empty indexer cannot race the claim, and a block-size mismatch is the caller's
-//! error. A recovery dump or an embedding host *gets or creates* one lock-free, and a
-//! mismatch is only logged, because the dump already describes an indexer that exists
-//! elsewhere.
+//! error. Peer recovery claims a batch atomically after validating all partition sizes.
+//! An embedding host can *get or create* one, where a mismatch is only logged.
 
 use std::sync::Arc;
 
@@ -51,6 +50,8 @@ pub struct IndexRegistry {
     indexers: DashMap<RoutingPartitionId, IndexerEntry>,
     /// Serializes indexer claims against empty-indexer removal.
     lifecycle: tokio::sync::Mutex<()>,
+    /// Serializes publication by every creation path. Never held across an await.
+    publication: Mutex<()>,
     num_threads: usize,
     metrics: Arc<KvIndexerMetrics>,
     policy: Mutex<IndexerPolicy>,
@@ -65,6 +66,7 @@ impl IndexRegistry {
         Self {
             indexers: DashMap::new(),
             lifecycle: tokio::sync::Mutex::new(()),
+            publication: Mutex::new(()),
             num_threads,
             metrics,
             policy: Mutex::new(IndexerPolicy::event_driven()),
@@ -124,6 +126,45 @@ impl IndexRegistry {
         key: &RoutingPartitionId,
         block_size: u32,
     ) -> Result<Indexer, IndexClaimError> {
+        let _publication = self.publication.lock();
+        self.claim_locked(key, block_size)
+    }
+
+    /// Validate and publish a recovery batch as one operation against all creators.
+    /// A rejected batch leaves no new partitions behind for the next peer attempt.
+    pub fn claim_all(
+        &self,
+        _lifecycle: &LifecycleGuard<'_>,
+        partitions: &[(RoutingPartitionId, u32)],
+    ) -> Result<Vec<Indexer>, IndexClaimError> {
+        let _publication = self.publication.lock();
+        let mut sizes = std::collections::HashMap::with_capacity(partitions.len());
+        for (key, requested) in partitions {
+            let existing = sizes
+                .insert(key, *requested)
+                .or_else(|| self.block_size(key));
+            if let Some(existing) = existing
+                && existing != *requested
+            {
+                return Err(IndexClaimError::BlockSizeMismatch {
+                    model_name: key.model_name.clone(),
+                    routing_group: key.routing_group.clone(),
+                    existing,
+                    requested: *requested,
+                });
+            }
+        }
+        partitions
+            .iter()
+            .map(|(key, size)| self.claim_locked(key, *size))
+            .collect()
+    }
+
+    fn claim_locked(
+        &self,
+        key: &RoutingPartitionId,
+        block_size: u32,
+    ) -> Result<Indexer, IndexClaimError> {
         let policy = self.policy.lock().clone();
         let entry = self.indexers.entry(key.clone()).or_insert_with(|| {
             tracing::info!(
@@ -164,6 +205,7 @@ impl IndexRegistry {
         if in_use() {
             return;
         }
+        let _publication = self.publication.lock();
         self.indexers.remove(key);
     }
 
@@ -184,10 +226,17 @@ impl IndexRegistry {
         self.indexers.get(key).map(|entry| entry.block_size)
     }
 
-    /// The lock-free creation path: a recovery dump or an embedding host asks for the
+    /// An embedding host asks for the
     /// partition's indexer and gets one created with the registry's policy if none
     /// exists. A block-size mismatch is logged, not rejected.
     pub fn get_or_create_indexer(&self, key: RoutingPartitionId, block_size: u32) -> Indexer {
+        // Existing lookups need no publication lock. Recheck after locking before
+        // inserting, since a recovery claim or another creator may have won.
+        if let Some(entry) = self.indexers.get(&key) {
+            Self::warn_size_mismatch(&key, entry.block_size, block_size);
+            return entry.indexer.clone();
+        }
+        let _publication = self.publication.lock();
         let policy = self.policy.lock().clone();
         let entry = self.indexers.entry(key.clone()).or_insert_with(|| {
             tracing::info!(
@@ -206,16 +255,20 @@ impl IndexRegistry {
                 block_size,
             }
         });
-        if entry.block_size != block_size {
+        Self::warn_size_mismatch(&key, entry.block_size, block_size);
+        entry.indexer.clone()
+    }
+
+    fn warn_size_mismatch(key: &RoutingPartitionId, existing: u32, requested: u32) {
+        if existing != requested {
             tracing::warn!(
                 model_name = %key.model_name,
                 routing_group = %key.routing_group,
-                existing_block_size = entry.block_size,
-                requested_block_size = block_size,
+                existing_block_size = existing,
+                requested_block_size = requested,
                 "Block size mismatch for existing indexer"
             );
         }
-        entry.indexer.clone()
     }
 
     /// Give the partition an indexer its host built, in place of one this registry
@@ -227,6 +280,7 @@ impl IndexRegistry {
         block_size: u32,
         indexer: Indexer,
     ) -> Indexer {
+        let _publication = self.publication.lock();
         self.indexers
             .entry(key)
             .or_insert(IndexerEntry {

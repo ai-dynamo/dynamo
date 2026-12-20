@@ -15,6 +15,8 @@ use futures::{
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+pub(super) mod frames;
+
 use super::{openai::ErrorMessage, service_v2::State};
 
 pub(super) const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);

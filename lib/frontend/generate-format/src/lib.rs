@@ -133,6 +133,9 @@ pub struct Worker<'a> {
     pub tower_connector_lora_enabled: bool,
     /// The workers advertise `VLLM_GENERATE_CONTENT_PARTS_CAPABILITY`.
     pub supports_content_parts: bool,
+    /// The workers advertise `REQUIRES_ENCODER_RESULT`: they take media only
+    /// as the result of the worker set's encoder.
+    pub requires_encoder_result: bool,
     /// Exact KV routing for raw images; `None` when the frontend has none for
     /// this worker set.
     pub image_routing: Option<&'a dyn ImageRouting>,
@@ -489,6 +492,15 @@ pub mod test_formats {
                     })
                 }),
             })
+        }
+
+        /// As in the vLLM format: a shared frontend failure keeps its OpenAI response.
+        fn frontend_error(&self, error: ClientError) -> ClientError {
+            error
+        }
+
+        fn error_body(&self, status: StatusCode, message: &str) -> Value {
+            json!({"error": {"message": message, "code": status.as_u16()}})
         }
     }
 

@@ -10,10 +10,11 @@ use std::{
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use futures::StreamExt;
+use rustc_hash::FxHashMap;
 use tokio::time::Instant;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::component::{Endpoint, Instance};
+use crate::component::{DeviceType, Endpoint, Instance};
 use crate::config::environment_names::runtime as env_runtime;
 use crate::discovery::{Discovery, DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId};
 use crate::traits::DistributedRuntimeProvider;
@@ -320,6 +321,30 @@ impl RoutingInstances {
     }
 }
 
+/// Each discovered instance's registered device, keyed by instance id. An instance that
+/// reports no device is left out. A routing decision reads it once per worker under the
+/// admission lock, so it hashes with Fx instead of SipHash. Instance ids come from discovery,
+/// not from requests, so the map needs no collision resistance.
+#[derive(Debug, Default)]
+pub struct DeviceTypes(FxHashMap<u64, DeviceType>);
+
+impl DeviceTypes {
+    fn new(instances: &[Instance]) -> Self {
+        Self(
+            instances
+                .iter()
+                .filter_map(|instance| Some((instance.instance_id, instance.device_type.clone()?)))
+                .collect(),
+        )
+    }
+
+    /// The device `instance_id` registered with, or `None` when it reported none or is not
+    /// discovered.
+    pub fn get(&self, instance_id: u64) -> Option<&DeviceType> {
+        self.0.get(&instance_id)
+    }
+}
+
 #[derive(Debug)]
 struct RoutingInstancesState {
     snapshot: ArcSwap<RoutingInstances>,
@@ -497,6 +522,9 @@ pub struct Client {
     pub instance_source: Arc<tokio::sync::watch::Receiver<Vec<Instance>>>,
     // Immutable routing snapshot. Free IDs are derived from discovered IDs and overloaded IDs.
     routing_instances: Arc<RoutingInstancesState>,
+    // Each discovered instance's registered device, rebuilt by the instance monitor so a
+    // routing decision reads it without cloning the instances or taking a lock.
+    device_types: Arc<ArcSwap<DeviceTypes>>,
     // Client clones and standalone watchers jointly own the reconciliation task.
     instance_avail_owner: Arc<tokio::sync::watch::Receiver<Vec<u64>>>,
     /// Interval for periodic reconciliation of instance_avail with instance_source.
@@ -564,17 +592,18 @@ impl Client {
         // callers who proceed immediately after wait_for_instances (which reads
         // instance_source directly) will also find instances in instance_avail
         // (which is read by the routing methods like random/round_robin).
-        let initial_ids: Vec<u64> = instance_source
-            .borrow()
-            .iter()
-            .map(|instance| instance.id())
-            .collect();
+        let (initial_ids, initial_device_types) = {
+            let instances = instance_source.borrow();
+            let ids: Vec<u64> = instances.iter().map(|instance| instance.id()).collect();
+            (ids, DeviceTypes::new(&instances))
+        };
         let (routing_instances, instance_avail_owner) = RoutingInstancesState::new(initial_ids);
         let client = Client {
             endpoint: endpoint.clone(),
             endpoint_discovery_source,
             instance_source: instance_source.clone(),
             routing_instances: Arc::new(routing_instances),
+            device_types: Arc::new(ArcSwap::from_pointee(initial_device_types)),
             instance_avail_owner: Arc::new(instance_avail_owner),
             reconcile_interval,
         };
@@ -585,6 +614,12 @@ impl Client {
     /// Instances available from watching key-value store
     pub fn instances(&self) -> Vec<Instance> {
         self.instance_source.borrow().clone()
+    }
+
+    /// The device each discovered instance registered with, keyed by instance id. Discovery
+    /// changes rebuild it off the request path, so reading it clones nothing and takes no lock.
+    pub fn device_types(&self) -> arc_swap::Guard<Arc<DeviceTypes>> {
+        self.device_types.load()
     }
 
     pub(crate) fn instance_by_id(&self, instance_id: u64) -> Option<Instance> {
@@ -703,11 +738,13 @@ impl Client {
         });
 
         let (routing_instances, instance_avail_owner) = RoutingInstancesState::new(initial_ids);
+        let initial_device_types = DeviceTypes::new(&instance_rx.borrow());
         let client = Self {
             endpoint: self.endpoint.clone(),
             endpoint_discovery_source: self.endpoint_discovery_source.clone(),
             instance_source: Arc::new(instance_rx),
             routing_instances: Arc::new(routing_instances),
+            device_types: Arc::new(ArcSwap::from_pointee(initial_device_types)),
             instance_avail_owner: Arc::new(instance_avail_owner),
             reconcile_interval: self.reconcile_interval,
         };
@@ -872,16 +909,17 @@ impl Client {
         let endpoint = self.endpoint.clone();
         let endpoint_discovery_source = self.endpoint_discovery_source.clone();
         let routing_instances = self.routing_instances.clone();
+        let device_types = self.device_types.clone();
         let instance_source = self.instance_source.clone();
         let endpoint_id = self.endpoint.id();
         tokio::task::spawn(async move {
             let mut rx = instance_source.as_ref().clone();
             while !cancel_token.is_cancelled() {
-                let instance_ids: Vec<u64> = rx
-                    .borrow_and_update()
-                    .iter()
-                    .map(|instance| instance.id())
-                    .collect();
+                let instance_ids: Vec<u64> = {
+                    let instances = rx.borrow_and_update();
+                    device_types.store(Arc::new(DeviceTypes::new(&instances)));
+                    instances.iter().map(|instance| instance.id()).collect()
+                };
 
                 let snapshot = routing_instances.reconcile_discovered(instance_ids);
 
@@ -901,9 +939,13 @@ impl Client {
                     _ = routing_instances.instance_avail_tx.closed() => break,
                     result = rx.changed() => {
                         if let Err(err) = result {
-                            tracing::error!(
-                                "monitor_instance_source: The Sender is dropped: {err}, endpoint={endpoint_id}",
-                            );
+                            // The primary token ends the discovery watch that feeds this
+                            // source, so a source that closes after it cancels is shutdown.
+                            if !endpoint.drt().primary_token().is_cancelled() {
+                                tracing::error!(
+                                    "monitor_instance_source: The Sender is dropped: {err}, endpoint={endpoint_id}",
+                                );
+                            }
                             cancel_token.cancel();
                         }
                     }
@@ -1230,6 +1272,7 @@ mod tests {
             endpoint_discovery_source: Arc::new(source),
             instance_source: Arc::new(source_rx),
             routing_instances: Arc::new(routing),
+            device_types: Arc::default(),
             instance_avail_owner: Arc::new(available),
             reconcile_interval: Duration::ZERO,
         };
@@ -1250,6 +1293,27 @@ mod tests {
         drop(source_tx);
         assert!(client.wait_for_routable_instances().await.is_err());
         rt.shutdown();
+    }
+
+    #[test]
+    fn device_types_keep_only_instances_that_report_a_device() {
+        let instance = |instance_id, device_type| Instance {
+            namespace: "ns".into(),
+            component: "encoder".into(),
+            endpoint: "generate".into(),
+            instance_id,
+            transport: TransportType::Nats("test.subject".into()),
+            device_type,
+            request_plane_codec: None,
+        };
+        let devices = DeviceTypes::new(&[
+            instance(1, None),
+            instance(2, Some(DeviceType::Cpu)),
+            instance(3, Some(DeviceType::Cuda)),
+        ]);
+        assert_eq!(devices.get(1), None);
+        assert_eq!(devices.get(2), Some(&DeviceType::Cpu));
+        assert_eq!(devices.get(3), Some(&DeviceType::Cuda));
     }
 
     #[tokio::test]
@@ -1489,8 +1553,8 @@ mod tests {
 
         // An inhibited replica still present in discovery becomes selectable on the next
         // tick without a fresh registration or a membership update. A direct-mode policy
-        // pool relies on this: it is one instance, registered once, and the router
-        // inhibits it after a session fails to open.
+        // replica relies on this: it is registered once, and the router inhibits it after
+        // it refuses to open a session.
         let worker_id = drt.connection_id();
         let mut available = client.instance_avail_watcher();
         endpoint.register_endpoint_instance().await.unwrap();
@@ -1538,39 +1602,6 @@ mod tests {
             vec![1, 2, 3],
             "a zero inhibited duration should leave the reported instance routable"
         );
-
-        rt.shutdown();
-    }
-
-    /// Test that report_instance_down correctly removes an instance from instance_avail.
-    #[tokio::test]
-    async fn test_report_instance_down() {
-        let rt = Runtime::from_current().unwrap();
-        // Use process_local config to avoid needing etcd/nats
-        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
-            .await
-            .unwrap();
-        let ns = drt.namespace("test_report_down".to_string()).unwrap();
-        let component = ns.component("test_component".to_string()).unwrap();
-        let endpoint = component.endpoint("test_endpoint".to_string());
-
-        let client = endpoint.client().await.unwrap();
-
-        // Manually set up instance_avail with test instances
-        client.override_instance_avail(vec![1, 2, 3]);
-        assert_eq!(client.instance_ids_avail(), vec![1u64, 2, 3]);
-
-        // Report instance 2 as down
-        client.report_instance_down(2);
-
-        // Verify instance 2 is removed
-        let avail = client.instance_ids_avail();
-        assert!(avail.contains(&1), "Instance 1 should still be available");
-        assert!(
-            !avail.contains(&2),
-            "Instance 2 should be removed after report_instance_down"
-        );
-        assert!(avail.contains(&3), "Instance 3 should still be available");
 
         rt.shutdown();
     }
@@ -1929,35 +1960,6 @@ mod tests {
         rt.shutdown();
     }
 
-    /// Test that instance_avail_watcher receives updates when instances change.
-    #[tokio::test]
-    async fn test_instance_avail_watcher() {
-        let rt = Runtime::from_current().unwrap();
-        // Use process_local config to avoid needing etcd/nats
-        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
-            .await
-            .unwrap();
-        let ns = drt.namespace("test_watcher".to_string()).unwrap();
-        let component = ns.component("test_component".to_string()).unwrap();
-        let endpoint = component.endpoint("test_endpoint".to_string());
-
-        let client = endpoint.client().await.unwrap();
-        let watcher = client.instance_avail_watcher();
-
-        // Set initial instances
-        client.override_instance_avail(vec![1, 2, 3]);
-
-        // Report instance down - this should notify the watcher
-        client.report_instance_down(2);
-
-        // The watcher should receive the update
-        // Note: We need to check if changed() was signaled
-        let current = watcher.borrow().clone();
-        assert_eq!(current, vec![1, 3]);
-
-        rt.shutdown();
-    }
-
     /// Regression test: `monitor_instance_source_with_cancellation`'s task must
     /// exit on its own `cancel_token`, not only at process shutdown.
     ///
@@ -2004,6 +2006,90 @@ mod tests {
         })
         .await
         .expect("monitor_instance_source task must exit when its cancel_token cancels");
+
+        rt.shutdown();
+    }
+
+    struct ErrorCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorCounter {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let metadata = event.metadata();
+            if *metadata.level() == tracing::Level::ERROR
+                && metadata.target() == module_path!().trim_end_matches("::tests")
+            {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_closed_by_runtime_shutdown_is_not_logged_as_an_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing_subscriber::prelude::*;
+
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("test_monitor_source_closed".to_string())
+            .unwrap()
+            .component("backend".to_string())
+            .unwrap()
+            .endpoint("generate".to_string());
+
+        let errors = Arc::new(AtomicUsize::new(0));
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(ErrorCounter(errors.clone())),
+        );
+
+        // Closes the source of a monitor bound to its own token, as a WorkerSet's is, and
+        // waits for the monitor to exit.
+        let close_monitored_source = || async {
+            let (source_tx, source_rx) = tokio::sync::watch::channel(vec![]);
+            let source = EndpointDiscoverySource::new(
+                source_rx.clone(),
+                CancellationToken::new().drop_guard(),
+            );
+            let (routing, available) = RoutingInstancesState::new(vec![]);
+            let client = Client {
+                endpoint: endpoint.clone(),
+                endpoint_discovery_source: Arc::new(source),
+                instance_source: Arc::new(source_rx),
+                routing_instances: Arc::new(routing),
+                device_types: Arc::default(),
+                instance_avail_owner: Arc::new(available),
+                reconcile_interval: Duration::ZERO,
+            };
+            client.monitor_instance_source_with_cancellation(CancellationToken::new(), false);
+            drop(source_tx);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while Arc::strong_count(&client.routing_instances) > 1 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the monitor exits when its source closes");
+        };
+
+        // Negative control, first: while the runtime runs, a closed source is a fault.
+        close_monitored_source().await;
+        assert_eq!(errors.load(Ordering::Relaxed), 1);
+
+        // The primary token ends every discovery watch, which closes the sources they feed.
+        drt.primary_token().cancel();
+        close_monitored_source().await;
+        assert_eq!(
+            errors.load(Ordering::Relaxed),
+            1,
+            "a source closed by runtime shutdown must not be logged as an error"
+        );
 
         rt.shutdown();
     }

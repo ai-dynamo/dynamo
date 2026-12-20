@@ -404,6 +404,20 @@ const _: () = assert!(size_of::<WorkerLoadInput>() == 40);
 pub use dynamo_router_protocol::columns::{WorkerInfo, WorkerInputs};
 pub use dynamo_router_protocol::worker::WorkerCapacity;
 
+/// The kind of device a worker runs on, as its registration reports it. Read through
+/// [`WorkerInputView::device`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WorkerDevice {
+    /// The worker runs on the host CPU.
+    Cpu,
+    /// The worker runs on an accelerator, such as a GPU.
+    Accelerator,
+}
+
+/// A host's per-worker device lookup for the hosted path.
+pub(crate) type WorkerDeviceLookup<'a> = &'a dyn Fn(WorkerId) -> Option<WorkerDevice>;
+
 /// A worker's KV copy offer, read through [`WorkerCandidate::kv_copy`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WorkerCopyInput {
@@ -425,7 +439,7 @@ pub struct WorkerInputView<'a> {
     load: Option<&'a [WorkerLoadInput]>,
     // Set only on the KV path, for a picker that declared RESIDENT_BLOCKS.
     resident_blocks: Option<&'a dyn ResidentBlockSource>,
-    decode_progress: Option<&'a crate::host::DecodeProgressSource<'a>>,
+    decode_progress: Option<&'a dyn crate::host::DecodeProgressSource>,
 }
 
 /// Where a picker's rows come from.
@@ -446,6 +460,8 @@ enum PickerRows<'a> {
         rows: &'a OnceCell<Vec<ScoredWorkerCandidate>>,
         // Keyed by worker ID; set only for a picker that declared ACTIVE_REQUESTS.
         active_requests: Option<&'a dyn Fn(WorkerId) -> u64>,
+        // Keyed by worker ID; set when the host knows its workers' devices.
+        devices: Option<WorkerDeviceLookup<'a>>,
     },
 }
 
@@ -659,12 +675,14 @@ impl<'a> WorkerInputView<'a> {
         worker_ids: &'a [WorkerId],
         rows: &'a OnceCell<Vec<ScoredWorkerCandidate>>,
         active_requests: Option<&'a dyn Fn(WorkerId) -> u64>,
+        devices: Option<WorkerDeviceLookup<'a>>,
     ) -> Self {
         Self {
             rows: PickerRows::Hosted {
                 worker_ids,
                 rows,
                 active_requests,
+                devices,
             },
             cache: None,
             load: None,
@@ -675,7 +693,7 @@ impl<'a> WorkerInputView<'a> {
 
     pub(crate) fn with_decode_progress(
         mut self,
-        progress: Option<&'a crate::host::DecodeProgressSource<'a>>,
+        progress: Option<&'a dyn crate::host::DecodeProgressSource>,
     ) -> Self {
         self.decode_progress = progress;
         self
@@ -685,11 +703,23 @@ impl<'a> WorkerInputView<'a> {
         self,
         row: usize,
     ) -> Option<dynamo_slot_tracker::host::DecodeProgress> {
-        let lookup = self.decode_progress?;
+        self.decode_progress?
+            .complete(self.progress_worker_for_row(row)?)
+    }
+
+    pub(crate) fn partial_decode_progress_for_row(
+        self,
+        row: usize,
+    ) -> Option<dynamo_slot_tracker::host::PartialDecodeProgress> {
+        self.decode_progress?
+            .partial(self.progress_worker_for_row(row)?)
+    }
+
+    fn progress_worker_for_row(self, row: usize) -> Option<WorkerWithDpRank> {
         let PickerRows::Materialized { candidates, .. } = self.rows else {
             return None;
         };
-        lookup(candidates.get(row)?.worker)
+        Some(candidates.get(row)?.worker)
     }
 
     /// Number of rows, equal to the length of [`Self::candidates`].
@@ -784,6 +814,24 @@ impl<'a> WorkerInputView<'a> {
                 worker_ids
                     .get(row)
                     .map(|&worker_id| active_requests(worker_id))
+            }
+        }
+    }
+
+    /// Return the device the worker at `row` runs on, as its registration reports it. Always
+    /// available, with no input group to declare; the host looks it up on each call. None when
+    /// `row` is out of range, the worker reports no device, or the host supplies no devices,
+    /// as the KV path never does.
+    pub fn device(self, row: usize) -> Option<WorkerDevice> {
+        match self.rows {
+            PickerRows::Materialized { .. } => None,
+            PickerRows::Hosted {
+                worker_ids,
+                devices,
+                ..
+            } => {
+                let devices = devices?;
+                devices(*worker_ids.get(row)?)
             }
         }
     }

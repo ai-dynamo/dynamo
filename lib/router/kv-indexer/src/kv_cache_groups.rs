@@ -4094,14 +4094,16 @@ mod tests {
                         medium: medium.map(str::to_string),
                         lora_name: None,
                         cache_namespace: None,
+                        request_cache_salt: None,
                         block_mm_infos: None,
-                        is_eagle: None,
+                        lookahead_tokens: None,
                         group_idx: Some(group),
                         kv_cache_spec_kind: Some(KvCacheSpecKind::Mamba),
                         kv_cache_spec_sliding_window: None,
                         locality: None,
                         ownership: None,
                         session_id: None,
+                        extra_key_folds: None,
                     }
                 }
                 _ => {

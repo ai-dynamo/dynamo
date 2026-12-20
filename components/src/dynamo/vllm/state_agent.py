@@ -5,7 +5,7 @@
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Mapping
 
 if TYPE_CHECKING:
@@ -27,6 +27,8 @@ from .dp_topology import get_dp_range_for_worker
 from .kv_hints import kvcr_inventory_is_process_local, resolve_kv_transfer_hint_sources
 
 logger = logging.getLogger(__name__)
+
+STATE_AGENT_CONFIG_KEY = "dynamo_state_agent"
 
 
 @dataclass(frozen=True)
@@ -69,6 +71,26 @@ def state_agent_settings(config: Any) -> StateAgentSettings | None:
     return state_agent_settings_from_engine_args(config.engine_args)
 
 
+def drop_state_agent_section(vllm_config: "VllmConfig") -> None:
+    """Give vLLM a KV transfer config without the dynamo_state_agent section.
+
+    vLLM's OffloadingConnector rejects top-level extra-config keys that it does
+    not declare. Dynamo reads the section from its engine args, which keep it.
+    """
+    transfer = vllm_config.kv_transfer_config
+    if transfer is None:
+        return
+    extra = transfer.kv_connector_extra_config
+    if STATE_AGENT_CONFIG_KEY not in extra:
+        return
+    vllm_config.kv_transfer_config = replace(
+        transfer,
+        kv_connector_extra_config={
+            key: value for key, value in extra.items() if key != STATE_AGENT_CONFIG_KEY
+        },
+    )
+
+
 def state_agent_settings_from_engine_args(
     engine_args: Any,
 ) -> StateAgentSettings | None:
@@ -76,7 +98,7 @@ def state_agent_settings_from_engine_args(
     extra = getattr(kv_transfer, "kv_connector_extra_config", None) or {}
     if not isinstance(extra, dict):
         raise ValueError("kv_connector_extra_config must be an object")
-    section = extra.get("dynamo_state_agent")
+    section = extra.get(STATE_AGENT_CONFIG_KEY)
     if section is None:
         return None
     if not isinstance(section, dict):

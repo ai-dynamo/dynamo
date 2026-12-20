@@ -199,6 +199,7 @@ impl SelectionCore {
             shared_cache_hits: _,
             booking: _,
             backend_priority: _,
+            policy_class: _,
         } = selected;
         let booked = sequence_hashes.is_some();
         let potential_decode_blocks = response.potential_decode_blocks as u64;
@@ -407,10 +408,11 @@ impl SelectionCore {
             } => ScheduleMode::TrackedWithLifecycle {
                 request_id: selection_id.clone(),
             },
-            SelectionAdmission::Query { request_id } => ScheduleMode::QueryOnly {
+            SelectionAdmission::Query { request_id }
+            | SelectionAdmission::Advisory { request_id } => ScheduleMode::QueryOnly {
                 request_id: request_id.clone(),
             },
-            SelectionAdmission::Advisory { request_id } => ScheduleMode::QueryOnly {
+            SelectionAdmission::Preview { request_id } => ScheduleMode::Preview {
                 request_id: request_id.clone(),
             },
         };
@@ -465,7 +467,10 @@ impl SelectionCore {
         };
         // `booking` guards the booking until it is installed below: any early
         // return or drop before then frees it.
-        let scheduled = if matches!(admission, SelectionAdmission::Advisory { .. }) {
+        let scheduled = if matches!(
+            admission,
+            SelectionAdmission::Advisory { .. } | SelectionAdmission::Preview { .. }
+        ) {
             entry
                 .scheduler
                 .select_without_admission_with_refresh(schedule_request, eligibility_refresh)
@@ -475,6 +480,7 @@ impl SelectionCore {
                     (
                         advisory.response,
                         Some(advisory.selected_worker_load),
+                        None,
                         None,
                         None,
                     )
@@ -490,10 +496,16 @@ impl SelectionCore {
                 .instrument(tracing::info_span!("kv_router.schedule"))
                 .await
                 .map(|(admitted, booking)| {
-                    (admitted.response, None, booking, admitted.backend_priority)
+                    (
+                        admitted.response,
+                        None,
+                        booking,
+                        admitted.backend_priority,
+                        admitted.policy_class,
+                    )
                 })
         };
-        let (response, advisory_load, booking, backend_priority) = match scheduled {
+        let (response, advisory_load, booking, backend_priority, policy_class) = match scheduled {
             Ok(scheduled) => scheduled,
             Err(KvSchedulerError::QueueRejected(rejection)) => {
                 return Ok(SelectionOutcome::QueueRejected { rejection });
@@ -619,6 +631,7 @@ impl SelectionCore {
             shared_cache_hits: host_shared_cache_hits,
             booking,
             backend_priority,
+            policy_class,
         }))
     }
 
@@ -774,7 +787,7 @@ impl SelectionCore {
     ) -> Result<PreparedSelectionInputs, SelectionError> {
         let normalized = prompt.normalize_for_selection(
             entry.block_size,
-            entry.is_eagle,
+            entry.lookahead_tokens,
             tracking_assume_kv_reuse.map(|assume_kv_reuse| TrackingHashInput {
                 context: &self.tracking_hash,
                 scope: tracking_scope(entry),
