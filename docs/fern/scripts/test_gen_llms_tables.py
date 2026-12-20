@@ -215,9 +215,49 @@ class TestAgainstRealData:
             "[release notes](https://github.com/ai-dynamo/dynamo/releases/tag/v1.1.0-dev.2)"
             in page
         )
-        url = "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-7-0#v171post1"
+        url = "https://docs.nvidia.com/dynamo/reference/releases/v1-7-0#v171post1"
         assert url in gen.build_json(real)
         assert url in gen.build_atom(real)
+
+    def test_mdx_release_links_accept_legacy_dev_hrefs(self) -> None:
+        real = gen.parse_data_module(gen.DATA_TS)
+        real["RELEASES"] = [
+            {
+                "version": "v9.9.0",
+                "kind": "stable",
+                "notesHref": "/dynamo/dev/reference/releases/v9-9-0#v990",
+            }
+        ]
+        page = gen.render_releases_data(real)
+        assert "[release notes](releases/dynamo-v9-9-0.mdx#v990)" in page
+
+    def test_feeds_link_release_notes_on_latest(self) -> None:
+        real = gen.parse_data_module(gen.DATA_TS)
+        feed = json.loads(gen.build_json(real))
+        atom = gen.build_atom(real)
+        notes_urls = [r["notesUrl"] for r in feed["releases"] if "notesUrl" in r]
+        assert notes_urls
+        assert "/dynamo/dev/reference/releases" not in gen.build_json(real)
+        docs_urls = [u for u in notes_urls if u.startswith("https://docs.nvidia.com/")]
+        assert docs_urls
+        assert all(
+            u.startswith("https://docs.nvidia.com/dynamo/reference/releases/v")
+            for u in docs_urls
+        )
+        # Releases without a docs page keep their GitHub fallback.
+        assert any(
+            u.startswith("https://github.com/ai-dynamo/dynamo/releases/tag/")
+            for u in notes_urls
+        )
+        assert (
+            '<link rel="alternate" href="https://docs.nvidia.com/dynamo/reference/releases"/>'
+            in atom
+        )
+        assert 'href="https://docs.nvidia.com/dynamo/dev/reference/releases' not in atom
+        # Atom ids are permanent; the feed id keeps its original URL.
+        assert (
+            "  <id>https://docs.nvidia.com/dynamo/dev/reference/releases</id>" in atom
+        )
 
     def test_renders_from_the_checked_in_module(self):
         real = gen.parse_data_module(gen.DATA_TS)
