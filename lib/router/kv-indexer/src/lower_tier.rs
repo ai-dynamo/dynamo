@@ -1505,6 +1505,9 @@ impl LowerTierIndexer {
         let mut intervals = Vec::new();
         let mut disk_starts = FxHashMap::default();
         let mut host_starts = FxHashMap::default();
+        let mut previous_disk_owners = None;
+        let mut previous_host_owners = None;
+        let mut host_started = false;
         let mut parent = None;
         let mut end = 0;
         for (pos, &local_hash) in sequence.iter().enumerate() {
@@ -1518,15 +1521,43 @@ impl LowerTierIndexer {
             // A different child at an established position cannot be part of
             // the retained chain, even if its parent and token hash agree.
             let disk = disk.as_deref().filter(|edge| edge.child_hash() == child);
-            disk_starts.retain(|&owner, &mut start| {
-                let kept = disk.is_some_and(|edge| {
-                    edge.contains_exact_owner(owner, disk_view.exact_id(owner))
-                });
-                if !kept {
-                    intervals.push(disk_interval(owner, start, pos));
+            let host_edge = host.and_then(|host| host.edges.get(&transition));
+            let host_edge = host_edge
+                .as_deref()
+                .filter(|edge| edge.child_hash() == child);
+            if disk.is_none() && host_edge.is_none() {
+                if previous_disk_owners.is_some() {
+                    intervals.extend(
+                        disk_starts
+                            .drain()
+                            .map(|(owner, start)| disk_interval(owner, start, pos)),
+                    );
+                    previous_disk_owners = None;
                 }
-                kept
-            });
+                if previous_host_owners.is_some() {
+                    host_starts.clear();
+                    previous_host_owners = None;
+                }
+                // With no matching edge, the child came from the known prefix.
+                host_started = false;
+                parent = Some(child);
+                end = pos + 1;
+                continue;
+            }
+            let disk_owners = disk.map(EdgeOwnersEntry::owner_set);
+            let disk_owners_changed = disk_owners != previous_disk_owners;
+            if disk_owners_changed {
+                disk_starts.retain(|&owner, &mut start| {
+                    let kept = disk.is_some_and(|edge| {
+                        edge.contains_exact_owner(owner, disk_view.exact_id(owner))
+                    });
+                    if !kept {
+                        intervals.push(disk_interval(owner, start, pos));
+                    }
+                    kept
+                });
+                previous_disk_owners = disk_owners;
+            }
 
             let local_start = (pos == 0 || local_frontiers.contains(&(pos, parent))).then_some(pos);
             let start_from_device = |owner| {
@@ -1535,7 +1566,9 @@ impl LowerTierIndexer {
                     .filter(|&&end| pos <= end)
                     .map(|_| 0)
             };
-            if let Some(edge) = disk {
+            if let Some(edge) = disk
+                && (disk_owners_changed || local_start.is_some() || host_started)
+            {
                 edge.visit_exact_owners(disk_view, |owner| {
                     if snapshot.disk_hint_source(owner).is_none() {
                         return;
@@ -1552,13 +1585,22 @@ impl LowerTierIndexer {
                 });
             }
 
-            let host_edge = host.and_then(|host| host.edges.get(&transition));
-            let host_edge = host_edge
-                .as_deref()
-                .filter(|edge| edge.child_hash() == child);
-            if let (Some(edge), Some(view)) = (host_edge, host_view) {
-                host_starts
-                    .retain(|&owner, _| edge.contains_exact_owner(owner, view.exact_id(owner)));
+            let host_owners = host_edge.map(EdgeOwnersEntry::owner_set);
+            let host_owners_changed = host_owners != previous_host_owners;
+            if host_owners_changed {
+                host_starts.retain(|&owner, _| {
+                    host_edge.zip(host_view).is_some_and(|(edge, view)| {
+                        edge.contains_exact_owner(owner, view.exact_id(owner))
+                    })
+                });
+                previous_host_owners = host_owners;
+            }
+            // Device coverage can only expire as the walk advances. A new
+            // HostPinned start can seed Disk beginning at the following block.
+            let host_start_count = host_starts.len();
+            if let (Some(edge), Some(view)) = (host_edge, host_view)
+                && (host_owners_changed || local_start.is_some())
+            {
                 edge.visit_exact_owners(view, |owner| {
                     if snapshot.disk_hint_source(owner).is_some()
                         && let Some(start) = start_from_device(owner).or(local_start)
@@ -1566,9 +1608,8 @@ impl LowerTierIndexer {
                         host_starts.entry(owner).or_insert(start);
                     }
                 });
-            } else {
-                host_starts.clear();
             }
+            host_started = host_starts.len() > host_start_count;
 
             if known_hash.is_none() {
                 // A local Disk match can bridge the gap to a later peer offer.

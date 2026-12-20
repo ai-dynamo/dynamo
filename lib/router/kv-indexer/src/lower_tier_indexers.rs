@@ -1110,6 +1110,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disk_sources_can_start_at_new_local_frontiers_with_unchanged_owners() {
+        let indexers = LowerTierIndexers::new(1, 4);
+        let disk_only = cache_owner_id(4);
+        let host_then_disk = cache_owner_id(5);
+        let snapshot = disk_snapshot(
+            &[],
+            &[
+                (disk_only, WorkerWithDpRank::new(7, 0)),
+                (host_then_disk, WorkerWithDpRank::new(8, 0)),
+            ],
+        );
+        // Neither source covers the root. Block 3 can seed an otherwise
+        // unchanged Disk or HostPinned edge when the short Device hit ends.
+        store_owner_blocks(
+            &indexers,
+            StorageTier::Disk,
+            disk_only,
+            Some(101),
+            &[12, 13, 14],
+            &[102, 103, 104],
+        )
+        .await;
+        store_owner_blocks(
+            &indexers,
+            StorageTier::HostPinned,
+            host_then_disk,
+            Some(101),
+            &[12, 13],
+            &[102, 103],
+        )
+        .await;
+        store_owner_blocks(
+            &indexers,
+            StorageTier::Disk,
+            host_then_disk,
+            Some(103),
+            &[14],
+            &[104],
+        )
+        .await;
+
+        let short = WorkerWithDpRank::new(9, 0);
+        let full = WorkerWithDpRank::new(10, 0);
+        let device = device_matches(&[(short, 2), (full, 4)], &[101, 102, 103, 104]);
+        let matches = query_lower_tiers_with_options_and_snapshot(
+            &indexers,
+            &local_hashes(&[11, 12, 13, 14]),
+            &device,
+            LowerTierQueryOptions {
+                retain_kv_transfer_chain: true,
+                retain_disk_kv_transfer_chain: true,
+            },
+            snapshot,
+        );
+        let candidates = matches[&StorageTier::Disk]
+            .kv_transfer_candidates
+            .as_ref()
+            .unwrap();
+        for owner in [disk_only, host_then_disk] {
+            assert!(
+                candidates
+                    .source_intervals
+                    .contains(&crate::KvTransferSourceInterval {
+                        source: owner_source(owner, true),
+                        start: 2,
+                        end: 4,
+                    })
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn disk_suffixes_do_not_bridge_owner_gaps_or_conflicting_hashes() {
         let indexers = LowerTierIndexers::new(1, 4);
         let ready = cache_owner_id(4);
