@@ -19,8 +19,27 @@ These are the vLLM-Omni orchestration flags. The omni worker also accepts the sa
 <ParamField path="--output-modalities" type="text | image | video | audio">
   Output modality the worker registers endpoints for.
 </ParamField>
+<ParamField path="--endpoint-types" type="string">
+  Set `--endpoint-types realtime` to serve `/v1/realtime` through vLLM-Omni
+  duplex sessions. The environment equivalent is `DYN_ENDPOINT_TYPES=realtime`.
+  A realtime worker cannot also serve chat; `--endpoint-types chat,realtime`
+  fails at startup.
+</ParamField>
+<ParamField path="--realtime" type="flag">
+  <Warning>
+    **Deprecated.** This flag and `DYN_OMNI_REALTIME=true` remain aliases for
+    `--endpoint-types realtime`. Use `--endpoint-types realtime` or
+    `DYN_ENDPOINT_TYPES=realtime` for new deployments.
+  </Warning>
+</ParamField>
 <ParamField path="--stage-configs-path" type="path">
   Path to stage config YAML (optional; vLLM-Omni uses model defaults if omitted).
+  With `--endpoint-types realtime`, the selected profile must set `session_mode: duplex`.
+  If this path is omitted, Dynamo selects `qwen3_omni_duplex_mrv2.yaml` for Qwen3-Omni.
+  Other models use their upstream default profile. Models whose default profile is already
+  duplex do not need this path; set it when a duplex-capable model's default uses turn mode.
+  vLLM-Omni validates the selected profile at startup.
+  Models without vLLM-Omni duplex support can't serve realtime requests.
 </ParamField>
 <ParamField path="--boundary-ratio" type="float">
   MoE expert switching boundary. If omitted, the vLLM-Omni model pipeline selects its default.
@@ -78,6 +97,31 @@ limits come from registry metadata, not GPU testing.
 
 See the [Image Edits API](../api/image-edits.mdx) for request formats, input
 budgets, configuration placement, errors, and rolling upgrades.
+
+## Structured Output
+
+Omni chat requests support `response_format.type=json_schema` when exactly one
+stage produces the final text output (`final_output: true`,
+`final_output_type: text`) and that stage is an LLM comprehension stage
+(`stage_type: llm`, `is_comprehension: true`). These fields come from the stage
+config in `--stage-configs-path`, or from the model's default stage config. The
+worker's `--output-modalities` must include `text`, and the request's
+`modalities`, if set, must be `["text"]`. Schema requests return text only,
+even if the pipeline can also produce audio or images.
+
+With `--omni-router` or `--stage-id`, the stage config must contain exactly one
+stage (stage 0).
+
+Otherwise, Dynamo rejects the request before generation with the following
+error. Non-streaming requests return HTTP 400; streaming requests may return
+HTTP 200 followed by an SSE error carrying code 400.
+
+```text
+response_format.type=json_schema is not supported by this Dynamo vLLM-Omni configuration
+```
+
+Only `json_schema` is enforced. Other `response_format` types, including
+`json_object`, are not applied to Omni chat output.
 
 ## Memory & Performance
 

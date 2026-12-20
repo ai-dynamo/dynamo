@@ -10,7 +10,7 @@ use dynamo_kv_events::event::KvCacheEvent;
 use dynamo_kv_events::residency::StorageTier;
 use dynamo_tokens::Token;
 
-pub use aisimulate_core::engine::{G2Scope, NativeHostOffloadConfig};
+pub use aisim_core::engine::{G2Scope, NativeHostOffloadConfig};
 
 /// Trait for publishing KV cache events.
 /// This abstracts the runtime dependency so mocker components can remain generic.
@@ -163,12 +163,23 @@ impl KvEventPublishers {
 }
 
 /// Replay-neutral per-pass metrics shared by offline and Live Mocker drivers.
-pub use aisimulate_core::replay::ForwardPassSnapshot;
+pub use aisim_core::replay::ForwardPassSnapshot;
 
 /// Trait for publishing forward pass metrics snapshots.
 /// This abstracts the FPM publishing pipeline so mocker schedulers remain generic.
 pub trait FpmSink: Send + Sync {
     fn publish(&self, snapshot: ForwardPassSnapshot) -> anyhow::Result<()>;
+
+    /// Publish a snapshot with the id of the engine iteration it reports, for
+    /// an engine that numbers its iterations. A sink that has no use for the id
+    /// publishes the snapshot alone.
+    fn publish_with_iteration_id(
+        &self,
+        snapshot: ForwardPassSnapshot,
+        _iteration_id: Option<u64>,
+    ) -> anyhow::Result<()> {
+        self.publish(snapshot)
+    }
 }
 
 /// Optional FPM sink used by schedulers.
@@ -189,12 +200,23 @@ impl FpmPublisher {
         }
         Ok(())
     }
+
+    pub fn publish_with_iteration_id(
+        &self,
+        snapshot: ForwardPassSnapshot,
+        iteration_id: Option<u64>,
+    ) -> anyhow::Result<()> {
+        if let Some(sink) = &self.sink {
+            sink.publish_with_iteration_id(snapshot, iteration_id)?;
+        }
+        Ok(())
+    }
 }
 
 /// Replay-owned request DTO shared by Dynamo's compatibility and Live Mocker
 /// drivers. The type remains provider-neutral; Dynamo-specific metadata is
 /// interpreted only by Dynamo adapters.
-pub use aisimulate_core::replay::{DirectRequest, ReplayRequestContext};
+pub use aisim_core::replay::{DirectRequest, ReplayRequestContext};
 
 /// Signal for output token generation with completion status
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,7 +241,7 @@ pub struct OutputSignal {
 }
 
 pub use crate::config::MockerConfig;
-pub use aisimulate_core::engine::{
+pub use aisim_core::engine::{
     Backend as EngineType, PreemptionMode, TransferTimingMode as KvTransferTimingMode, WorkerType,
 };
 

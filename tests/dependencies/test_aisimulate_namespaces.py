@@ -5,13 +5,17 @@
 
 from __future__ import annotations
 
+import ast
+import importlib
 import json
 import subprocess
 import sys
 import textwrap
 import tomllib
+from collections.abc import Iterator
 from importlib import metadata, resources
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 from packaging.requirements import Requirement
@@ -26,11 +30,27 @@ pytestmark = [
 ]
 
 ROOT = Path(__file__).resolve().parents[2]
-LEGACY_DISTRIBUTIONS = {"aiconfigurator", "aiconfigurator-core"}
+LEGACY_DISTRIBUTIONS = {
+    "aiconfigurator",
+    "aiconfigurator-core",
+    # Installed next to aisim, the former distribution breaks the import.
+    "aisimulate",
+    "aisimulate-core",
+}
 CARGO_LOCKFILES = (
     ROOT / "Cargo.lock",
     ROOT / "lib/bindings/python/Cargo.lock",
-    ROOT / "lib/bindings/kvbm/Cargo.lock",
+)
+DYNAMO_SOURCES = ROOT / "components/src/dynamo"
+AIC_COPY = DYNAMO_SOURCES / "profiler/aic"
+# AISimulate is removing these; the profiler carries its own copy of what it used.
+RETIRED_MODULES = (
+    "aiconfigurator",
+    "aiconfigurator_core",
+    "aisim.generator.enumerate",
+    "aisim.generator.module_bridge",
+    "aisim.legacy_cli",
+    "aisim.sdk",
 )
 
 
@@ -44,11 +64,13 @@ def test_operator_schemas_do_not_load_aisimulate_runtime() -> None:
 
         class WithoutAIS(importlib.abc.MetaPathFinder):
             def find_spec(self, fullname, path=None, target=None):
-                if fullname.split('.')[0] in {'aisimulate', 'aisimulate_core'}:
+                if fullname.split('.')[0] in {'aisim', 'aisim_core'}:
                     raise ModuleNotFoundError('AIS runtime is unavailable', name=fullname)
 
         sys.meta_path.insert(0, WithoutAIS())
-        namespace = runpy.run_path(sys.argv[1], run_name='__main__')
+        # Run as '__main__' the file ends in sys.exit() and the cases below never run.
+        namespace = runpy.run_path(sys.argv[1])
+        assert namespace['main']() == 0
         try:
             namespace['PlannerConfig'](
                 mode='decode',
@@ -57,9 +79,35 @@ def test_operator_schemas_do_not_load_aisimulate_runtime() -> None:
                 }}},
             )
         except ModuleNotFoundError as error:
-            assert error.name == 'aisimulate_core'
+            assert error.name == 'aisim_core'
         else:
             raise AssertionError('Explicit AIS configuration requires its runtime')
+        try:
+            namespace['PlannerConfig'](
+                mode='decode',
+                ais_perf_model={
+                    'dataset_profiles': {'decode': {
+                        'root': '/dataset', 'manifest': 'profile.json',
+                    }},
+                    'model': 'model',
+                },
+            )
+        except namespace['pydantic'].ValidationError as error:
+            assert 'ais_perf_model.model' in str(error)
+            assert 'Extra inputs are not permitted' in str(error)
+        else:
+            raise AssertionError('A key next to dataset_profiles is rejected')
+        try:
+            namespace['PlannerConfig'](
+                mode='decode',
+                ais_perf_model={
+                    'model': 'Qwen/Qwen3-32B', 'system': 'system', 'backend': 'vllm',
+                },
+            )
+        except ModuleNotFoundError as error:
+            assert error.name == 'aisim_core'
+        else:
+            raise AssertionError('A perf model config requires the AIS runtime')
         """
     )
     result = subprocess.run(
@@ -133,13 +181,11 @@ def test_no_manifest_installs_retired_aic_distributions() -> None:
         with lockfile.open("rb") as handle:
             packages = tomllib.load(handle)["package"]
         assert all(package["name"] != "aiconfigurator-core" for package in packages)
-    assert features["ais-forward-pass"] == ["dep:aisimulate-core"]
+    assert features["ais-forward-pass"] == ["dep:aisim-core"]
     assert "aic-forward-pass" not in features
     with (ROOT / "Cargo.toml").open("rb") as handle:
-        canonical_core = tomllib.load(handle)["workspace"]["dependencies"][
-            "aisimulate-core"
-        ]
-    assert dependencies["aisimulate-core"] == {
+        canonical_core = tomllib.load(handle)["workspace"]["dependencies"]["aisim-core"]
+    assert dependencies["aisim-core"] == {
         **canonical_core,
         "optional": True,
         "features": ["python"],
@@ -147,7 +193,7 @@ def test_no_manifest_installs_retired_aic_distributions() -> None:
     requirement = next(
         Requirement(item)
         for item in root_project["dependencies"]
-        if canonicalize_name(Requirement(item).name) == "aisimulate"
+        if canonicalize_name(Requirement(item).name) == "aisim"
     )
     if "git" in canonical_core:
         assert requirement.url == (
@@ -165,30 +211,35 @@ def test_aisimulate_wheel_uses_canonical_import_namespaces() -> None:
     if sys.version_info < (3, 11) or sys.version_info >= (3, 14):
         pytest.skip("AISimulate supports Python 3.11 through 3.13")
 
-    release = metadata.distribution("aisimulate")
+    release = metadata.distribution("aisim")
     release_requirements = _requirement_names(release.requires or [])
     release_files = {str(path) for path in release.files or []}
 
     assert not (release_requirements & LEGACY_DISTRIBUTIONS)
-    assert "aisimulate/__init__.py" in release_files
-    assert "aisimulate_core/__init__.py" in release_files
+    assert "aisim/__init__.py" in release_files
+    assert "aisim_core/__init__.py" in release_files
     assert not any(
         path.split("/", 1)[0] in {"aiconfigurator", "aiconfigurator_core"}
         for path in release_files
     )
 
-    from aisimulate.sdk.task_v2 import Task
-    from aisimulate_core.sdk import RustForwardPassPerfModel
+    from aisim_core.sdk import RustForwardPassPerfModel
 
-    assert Task is not None
     assert callable(RustForwardPassPerfModel.best_available)
-    core_root = resources.files("aisimulate_core")
+    core_root = resources.files("aisim_core")
     assert core_root.joinpath("model_configs/Qwen--Qwen3-32B_config.json").is_file()
     assert core_root.joinpath("systems/h200_sxm.yaml").is_file()
-    legacy_cli = next(
-        entry for entry in release.entry_points if entry.name == "aiconfigurator"
+    # Three docs pages tell users that container/deps/requirements.aisimulate.txt
+    # provides the `aiconfigurator` command. Remove this check with those pages.
+    assert any(
+        entry.group == "console_scripts" and entry.name == "aiconfigurator"
+        for entry in release.entry_points
     )
-    assert legacy_cli.value == "aisimulate.legacy_cli.entrypoint:main"
+    # The operator's Run Job starts the simulator through this command name.
+    assert any(
+        entry.group == "console_scripts" and entry.name == "aisimulate"
+        for entry in release.entry_points
+    )
 
 
 def test_pinned_aisimulate_materializes_shared_host_offload() -> None:
@@ -197,7 +248,7 @@ def test_pinned_aisimulate_materializes_shared_host_offload() -> None:
 
     # Adapters consume the public launch contract; layout identity remains
     # owned by AISimulate rather than a private helper imported by Dynamo.
-    from aisimulate.runner import materialize_engine_launch_config
+    from aisim.runner import materialize_engine_launch_config
 
     config = materialize_engine_launch_config(
         "vllm",
@@ -233,3 +284,80 @@ def test_pinned_aisimulate_materializes_shared_host_offload() -> None:
         "block_size": engine["block_size"],
         "bytes_per_token": 1024,
     }
+
+
+def _imports(path: Path) -> Iterator[tuple[str, str | None]]:
+    """Yield ``(module, name)`` for each absolute import in a file, at any depth."""
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                yield alias.name, None
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            for alias in node.names:
+                yield node.module, alias.name
+        elif (
+            isinstance(node, ast.Call)
+            and getattr(node.func, "attr", getattr(node.func, "id", None))
+            == "import_module"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            yield node.args[0].value, None
+
+
+def test_dynamo_imports_no_retired_aisimulate_module() -> None:
+    # An image that ships the tests without the sources would scan nothing.
+    assert (AIC_COPY / "task_v2.py").is_file()
+    retired = set()
+    for path in DYNAMO_SOURCES.rglob("*.py"):
+        for module, name in _imports(path):
+            dotted = f"{module}.{name}" if name else module
+            if any(
+                dotted == old or dotted.startswith(f"{old}.") for old in RETIRED_MODULES
+            ):
+                retired.add(f"{path.relative_to(ROOT)}: {dotted}")
+    assert not retired, sorted(retired)
+
+
+def test_aic_copy_uses_only_names_the_pinned_wheel_has() -> None:
+    if sys.version_info < (3, 11) or sys.version_info >= (3, 14):
+        pytest.skip("AISimulate supports Python 3.11 through 3.13")
+    assert (AIC_COPY / "task_v2.py").is_file()
+
+    # Most of these names are used inside functions, so loading the copy does
+    # not show that one is gone after an AISimulate upgrade.
+    missing = set()
+    for path in AIC_COPY.glob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        modules: dict[str, ModuleType] = {}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom) or node.level or not node.module:
+                continue
+            if node.module.split(".")[0] not in {"aisim", "aisim_core"}:
+                continue
+            for alias in node.names:
+                try:
+                    source = importlib.import_module(node.module)
+                    found = (
+                        getattr(source, alias.name)
+                        if hasattr(source, alias.name)
+                        else importlib.import_module(f"{node.module}.{alias.name}")
+                    )
+                except ModuleNotFoundError:
+                    missing.add(f"{path.name}: {node.module}.{alias.name}")
+                    continue
+                if isinstance(found, ModuleType):
+                    modules[alias.asname or alias.name] = found
+        # ``common.ColumnsAgg`` on a module imported as ``common``.
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id in modules
+                and not hasattr(modules[node.value.id], node.attr)
+            ):
+                missing.add(
+                    f"{path.name}: {modules[node.value.id].__name__}.{node.attr}"
+                )
+    assert not missing, sorted(missing)

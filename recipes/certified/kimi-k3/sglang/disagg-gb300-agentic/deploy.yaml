@@ -1,0 +1,592 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Kimi-K3 on GB300: disaggregated 1P1D, each role TP8/EP8 across two 4-GPU nodes over multi-node
+# NVLink, DSpark speculative decoding, agentic traffic. KV moves between workers with Mooncake over
+# NVLink, so every worker Pod claims a channel from the ComputeDomain declared in this file, and pod
+# affinity on nvidia.com/gpu.clique keeps the four worker Pods in one NVLink clique.
+#
+# Input modalities are text and images. Video is not supported by this recipe.
+#
+# An init container in each worker Pod downloads moonshotai/Kimi-K3 at revision 0352df43ab9a and
+# RadixArk/Kimi-K3-DSpark at revision 3c5bac301d9c into an emptyDir, so each of the four worker Pods
+# needs room for both checkpoints.
+#
+# Prerequisites:
+#   - Dynamo Platform 1.8.0 installed
+#   - NVIDIA DRA driver with the ComputeDomain CRD (resource.nvidia.com/v1beta1) installed
+#   - GB300 nodes labeled with nvidia.com/gpu.clique and nvidia.com/gpu.product=NVIDIA-GB300
+#   - An arm64 node for the frontend, which does not tolerate the nvidia.com/gpu taint
+#   - HF_TOKEN secret created:
+#       kubectl create secret generic hf-token-secret \
+#         --from-literal=HF_TOKEN=<your-token> -n <namespace>
+#
+apiVersion: resource.nvidia.com/v1beta1
+kind: ComputeDomain
+metadata:
+  name: kimi-k3-sglang-gb300-disagg-agentic-certified-compute-domain
+spec:
+  numNodes: 0
+  channel:
+    allocationMode: Single
+    resourceClaimTemplate:
+      name: kimi-k3-sglang-gb300-disagg-agentic-certified-compute-domain-channel
+---
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: kimi-k3-sglang-gb300-disagg-agentic-certified
+spec:
+  backendFramework: sglang
+  components:
+  - name: Frontend
+    type: frontend
+    runtimeVersionOverride: 1.8.0
+    replicas: 1
+    podTemplate:
+      spec:
+        nodeSelector:
+          kubernetes.io/arch: arm64
+        tolerations:
+        - key: kubernetes.io/arch
+          operator: Equal
+          value: arm64
+          effect: NoSchedule
+        containers:
+        - name: main
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend-enterprise:1.8.0
+          imagePullPolicy: IfNotPresent
+          command:
+          - python3
+          args:
+          - -m
+          - dynamo.frontend
+          - --http-host
+          - 0.0.0.0
+          - --http-port
+          - '8000'
+          - --router-min-initial-workers
+          - '1'
+          - --dyn-chat-processor
+          - dynamo
+          - --model-name
+          - moonshotai/Kimi-K3
+          - --trust-remote-code
+          env:
+          - name: DYN_TCP_MAX_MESSAGE_SIZE
+            value: '2147483648'
+          - name: DYN_MM_MAX_DATA_URL_MB
+            value: '1024'
+          - name: DYN_HTTP_BODY_LIMIT_MB
+            value: '1024'
+          - name: DYN_ROUTER_MODE
+            value: least-loaded
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
+          ports:
+          - name: http
+            containerPort: 8000
+            protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: 8000
+            periodSeconds: 30
+            timeoutSeconds: 30
+            failureThreshold: 10
+            successThreshold: 1
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 30
+            timeoutSeconds: 30
+            failureThreshold: 10
+            successThreshold: 1
+          resources:
+            requests:
+              cpu: '16'
+              memory: 128Gi
+  - name: PrefillWorker
+    type: prefill
+    runtimeVersionOverride: 1.8.0
+    replicas: 1
+    multinode:
+      nodeCount: 2
+    sharedMemorySize: 64Gi
+    podTemplate:
+      metadata:
+        labels:
+          dynamo-recipe-worker: kimi-k3-sglang-gb300-disagg-agentic-certified
+      spec:
+        resourceClaims:
+        - name: compute-domain-channel
+          resourceClaimTemplateName: kimi-k3-sglang-gb300-disagg-agentic-certified-compute-domain-channel
+        affinity:
+          podAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  dynamo-recipe-worker: kimi-k3-sglang-gb300-disagg-agentic-certified
+              topologyKey: nvidia.com/gpu.clique
+        nodeSelector:
+          kubernetes.io/arch: arm64
+          nvidia.com/gpu.product: NVIDIA-GB300
+        tolerations:
+        - key: kubernetes.io/arch
+          operator: Equal
+          value: arm64
+          effect: NoSchedule
+        - key: nvidia.com/gpu
+          operator: Equal
+          value: present
+          effect: NoSchedule
+        terminationGracePeriodSeconds: 60
+        initContainers:
+        - name: download-model
+          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
+          imagePullPolicy: IfNotPresent
+          command:
+          - python3
+          - -c
+          - |
+            from huggingface_hub import snapshot_download
+            snapshot_download('moonshotai/Kimi-K3', revision='0352df43ab9ad7b90c37b473adbcdda2d4a7a66b', local_dir='/hf-cache/kimi-k3-serving', max_workers=16)
+            snapshot_download('RadixArk/Kimi-K3-DSpark', revision='3c5bac301d9cf392706189d82ed947feca6c2f0f', local_dir='/hf-cache/kimi-k3-dspark-serving', max_workers=16)
+          env:
+          - name: HF_XET_HIGH_PERFORMANCE
+            value: '1'
+          - name: HOME
+            value: /tmp/home
+          - name: XDG_CACHE_HOME
+            value: /tmp/.cache
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
+          resources:
+            requests:
+              cpu: '8'
+              memory: 32Gi
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 0
+          volumeMounts:
+          - name: hf-cache
+            mountPath: /hf-cache
+        containers:
+        - name: main
+          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
+          imagePullPolicy: IfNotPresent
+          command:
+          - python3
+          args:
+          - -m
+          - dynamo.sglang
+          - --model-path
+          - $(MODEL_NAME)
+          - --served-model-name
+          - $(SERVED_MODEL_NAME)
+          - --trust-remote-code
+          - --context-length
+          - '1048576'
+          - --max-running-requests
+          - '32'
+          - --mem-fraction-static
+          - '0.92'
+          - --weight-loader-prefetch-checkpoints
+          - --enable-multimodal
+          - --speculative-algorithm
+          - DSPARK
+          - --speculative-draft-model-path
+          - /hf-cache/kimi-k3-dspark-serving
+          - --speculative-dspark-block-size
+          - '7'
+          - --disable-overlap-schedule
+          - --disaggregation-mode
+          - prefill
+          - --disaggregation-transfer-backend
+          - mooncake
+          - --disaggregation-bootstrap-port
+          - '30001'
+          - --host
+          - 0.0.0.0
+          - --port
+          - '30000'
+          - --enable-metrics
+          - --enable-nccl-nvls
+          - --tp-size
+          - '8'
+          - --dp-size
+          - '1'
+          - --ep-size
+          - '8'
+          - --pp-size
+          - '1'
+          - --dcp-size
+          - '1'
+          - --moe-runner-backend
+          - deep_gemm
+          - --moe-a2a-backend
+          - megamoe
+          - --cuda-graph-backend-decode
+          - disabled
+          - --mamba-full-memory-ratio
+          - '0.7'
+          - --page-size
+          - '64'
+          - --enable-hierarchical-cache
+          - --hicache-size
+          - '100'
+          - --kv-cache-dtype
+          - fp8_e4m3
+          - --dyn-reasoning-parser
+          - kimi_k3
+          - --dyn-tool-call-parser
+          - kimi_k3
+          - --dyn-enable-structural-tag
+          env:
+          - name: MODEL_NAME
+            value: /hf-cache/kimi-k3-serving
+          - name: SERVED_MODEL_NAME
+            value: moonshotai/Kimi-K3
+          - name: PYTHONPATH
+            value: /sgl-workspace/sglang/python
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
+          - name: HF_HUB_CACHE
+            value: /hf-cache
+          - name: DYN_HEALTH_CHECK_REQUEST_TIMEOUT
+            value: '300'
+          - name: SGLANG_FORCE_COARSE_WAR_BARRIER
+            value: '1'
+          - name: DYN_SELF_HOST_METADATA
+            value: '1'
+          - name: DYN_FORWARDPASS_METRIC_PORT
+            value: ''
+          - name: NCCL_MNNVL_ENABLE
+            value: '1'
+          - name: NCCL_NVLS_ENABLE
+            value: '1'
+          - name: NCCL_CUMEM_ENABLE
+            value: '1'
+          - name: SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2
+            value: '1'
+          - name: SGLANG_ENABLE_CUSTOM_ALL_REDUCE_V2_MULTINODE
+            value: '1'
+          - name: SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK
+            value: '1'
+          - name: SGLANG_MOONCAKE_CUSTOM_MEM_POOL
+            value: NVLINK
+          - name: MC_FORCE_MNNVL
+            value: 'true'
+          - name: SGLANG_RAGGED_VERIFY_MODE
+            value: static
+          - name: SGLANG_K3_SP_COLLECTIVE
+            value: '1'
+          - name: SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
+            value: '2048'
+          - name: HOME
+            value: /tmp/home
+          - name: XDG_CACHE_HOME
+            value: /tmp/.cache
+          - name: TORCHINDUCTOR_CACHE_DIR
+            value: /tmp/sglang-cache
+          - name: TRITON_CACHE_DIR
+            value: /tmp/triton
+          - name: FLASHINFER_WORKSPACE_BASE
+            value: /tmp/flashinfer
+          - name: SGLANG_DG_CACHE_DIR
+            value: /tmp/deepgemm
+          - name: CUDA_CACHE_PATH
+            value: /tmp/.nv/ComputeCache
+          ports:
+          - name: system
+            containerPort: 9090
+            protocol: TCP
+          - name: bootstrap
+            containerPort: 30001
+            protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /live
+              port: system
+            periodSeconds: 60
+            timeoutSeconds: 20
+            failureThreshold: 240
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 4
+            failureThreshold: 60
+          resources:
+            claims:
+            - name: compute-domain-channel
+            requests:
+              cpu: '16'
+              memory: 512Gi
+              ephemeral-storage: 2Ti
+              nvidia.com/gpu: '4'
+            limits:
+              nvidia.com/gpu: '4'
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 0
+          volumeMounts:
+          - name: hf-cache
+            mountPath: /hf-cache
+        volumes:
+        - name: hf-cache
+          emptyDir: {}
+  - name: DecodeWorker
+    type: decode
+    runtimeVersionOverride: 1.8.0
+    replicas: 1
+    multinode:
+      nodeCount: 2
+    sharedMemorySize: 64Gi
+    podTemplate:
+      metadata:
+        labels:
+          dynamo-recipe-worker: kimi-k3-sglang-gb300-disagg-agentic-certified
+      spec:
+        resourceClaims:
+        - name: compute-domain-channel
+          resourceClaimTemplateName: kimi-k3-sglang-gb300-disagg-agentic-certified-compute-domain-channel
+        affinity:
+          podAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  dynamo-recipe-worker: kimi-k3-sglang-gb300-disagg-agentic-certified
+              topologyKey: nvidia.com/gpu.clique
+        nodeSelector:
+          kubernetes.io/arch: arm64
+          nvidia.com/gpu.product: NVIDIA-GB300
+        tolerations:
+        - key: kubernetes.io/arch
+          operator: Equal
+          value: arm64
+          effect: NoSchedule
+        - key: nvidia.com/gpu
+          operator: Equal
+          value: present
+          effect: NoSchedule
+        terminationGracePeriodSeconds: 60
+        initContainers:
+        - name: download-model
+          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
+          imagePullPolicy: IfNotPresent
+          command:
+          - python3
+          - -c
+          - |
+            from huggingface_hub import snapshot_download
+            snapshot_download('moonshotai/Kimi-K3', revision='0352df43ab9ad7b90c37b473adbcdda2d4a7a66b', local_dir='/hf-cache/kimi-k3-serving', max_workers=16)
+            snapshot_download('RadixArk/Kimi-K3-DSpark', revision='3c5bac301d9cf392706189d82ed947feca6c2f0f', local_dir='/hf-cache/kimi-k3-dspark-serving', max_workers=16)
+          env:
+          - name: HF_XET_HIGH_PERFORMANCE
+            value: '1'
+          - name: HOME
+            value: /tmp/home
+          - name: XDG_CACHE_HOME
+            value: /tmp/.cache
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
+          resources:
+            requests:
+              cpu: '8'
+              memory: 32Gi
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 0
+          volumeMounts:
+          - name: hf-cache
+            mountPath: /hf-cache
+        containers:
+        - name: main
+          image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
+          imagePullPolicy: IfNotPresent
+          command:
+          - python3
+          args:
+          - -m
+          - dynamo.sglang
+          - --model-path
+          - $(MODEL_NAME)
+          - --served-model-name
+          - $(SERVED_MODEL_NAME)
+          - --trust-remote-code
+          - --context-length
+          - '1048576'
+          - --max-running-requests
+          - '64'
+          - --mem-fraction-static
+          - '0.88'
+          - --mamba-full-memory-ratio
+          - '0.9'
+          - --kv-cache-dtype
+          - fp8_e4m3
+          - --weight-loader-prefetch-checkpoints
+          - --enable-multimodal
+          - --speculative-algorithm
+          - DSPARK
+          - --speculative-draft-model-path
+          - /hf-cache/kimi-k3-dspark-serving
+          - --speculative-dspark-block-size
+          - '7'
+          - --disaggregation-mode
+          - decode
+          - --disaggregation-transfer-backend
+          - mooncake
+          - --disaggregation-bootstrap-port
+          - '30001'
+          - --host
+          - 0.0.0.0
+          - --port
+          - '30000'
+          - --enable-metrics
+          - --enable-nccl-nvls
+          - --tp-size
+          - '8'
+          - --dcp-size
+          - '8'
+          - --ep-size
+          - '8'
+          - --decode-attention-backend
+          - cutedsl_mla
+          - --moe-runner-backend
+          - deep_gemm
+          - --moe-a2a-backend
+          - megamoe
+          - --page-size
+          - '64'
+          - --dyn-reasoning-parser
+          - kimi_k3
+          - --dyn-tool-call-parser
+          - kimi_k3
+          - --dyn-enable-structural-tag
+          - --enable-linear-replayssm-spec
+          env:
+          - name: MODEL_NAME
+            value: /hf-cache/kimi-k3-serving
+          - name: SERVED_MODEL_NAME
+            value: moonshotai/Kimi-K3
+          - name: PYTHONPATH
+            value: /sgl-workspace/sglang/python
+          - name: HF_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: hf-token-secret
+                key: HF_TOKEN
+                optional: true
+          - name: HF_HUB_CACHE
+            value: /hf-cache
+          - name: DYN_HEALTH_CHECK_REQUEST_TIMEOUT
+            value: '300'
+          - name: SGLANG_FORCE_COARSE_WAR_BARRIER
+            value: '1'
+          - name: DYN_SELF_HOST_METADATA
+            value: '1'
+          - name: DYN_FORWARDPASS_METRIC_PORT
+            value: ''
+          - name: NCCL_MNNVL_ENABLE
+            value: '1'
+          - name: NCCL_NVLS_ENABLE
+            value: '1'
+          - name: NCCL_CUMEM_ENABLE
+            value: '1'
+          - name: SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2
+            value: '1'
+          - name: SGLANG_ENABLE_CUSTOM_ALL_REDUCE_V2_MULTINODE
+            value: '1'
+          - name: SGLANG_MOONCAKE_CUSTOM_MEM_POOL
+            value: NVLINK
+          - name: MC_FORCE_MNNVL
+            value: 'true'
+          - name: SGLANG_RAGGED_VERIFY_MODE
+            value: static
+          - name: SGLANG_K3_SP_COLLECTIVE
+            value: '1'
+          - name: HOME
+            value: /tmp/home
+          - name: XDG_CACHE_HOME
+            value: /tmp/.cache
+          - name: TORCHINDUCTOR_CACHE_DIR
+            value: /tmp/sglang-cache
+          - name: TRITON_CACHE_DIR
+            value: /tmp/triton
+          - name: FLASHINFER_WORKSPACE_BASE
+            value: /tmp/flashinfer
+          - name: SGLANG_DG_CACHE_DIR
+            value: /tmp/deepgemm
+          - name: CUDA_CACHE_PATH
+            value: /tmp/.nv/ComputeCache
+          ports:
+          - name: system
+            containerPort: 9090
+            protocol: TCP
+          - name: bootstrap
+            containerPort: 30001
+            protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /live
+              port: system
+            periodSeconds: 60
+            timeoutSeconds: 20
+            failureThreshold: 240
+          livenessProbe:
+            httpGet:
+              path: /live
+              port: system
+            periodSeconds: 5
+            timeoutSeconds: 4
+            failureThreshold: 60
+          resources:
+            claims:
+            - name: compute-domain-channel
+            requests:
+              cpu: '16'
+              memory: 512Gi
+              ephemeral-storage: 2Ti
+              nvidia.com/gpu: '4'
+            limits:
+              nvidia.com/gpu: '4'
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 0
+          volumeMounts:
+          - name: hf-cache
+            mountPath: /hf-cache
+        volumes:
+        - name: hf-cache
+          emptyDir: {}

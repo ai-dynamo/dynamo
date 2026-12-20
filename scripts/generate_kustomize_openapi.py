@@ -94,7 +94,10 @@ def pruned_schema(source: Any) -> dict[str, Any] | None:
 def crd_definitions(crd_path: Path) -> dict[str, dict[str, Any]]:
     """Generate CRD merge definitions, including Kustomize-only overrides."""
 
-    crd = yaml.safe_load(crd_path.read_text(encoding="utf-8"))
+    crd = yaml.load(
+        crd_path.read_text(encoding="utf-8"),
+        Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader),
+    )
     if not isinstance(crd, dict):
         raise TypeError(f"{crd_path} must contain one CustomResourceDefinition")
     if crd.get("kind") != "CustomResourceDefinition":

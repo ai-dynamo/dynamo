@@ -19,10 +19,10 @@ use dynamo_kv_router::plugins::RouterPluginRegistry;
 use dynamo_scheduler::host::PrefillLoadEstimator;
 
 pub use agentic::AgenticReplayOptions;
-/// Backward-compatible Dynamo Mocker name for [`aisimulate_core::ReplayReport`].
-pub use aisimulate_core::ReplayReport as TraceSimulationReport;
-pub(crate) use aisimulate_core::replay::TraceCollector;
-pub use aisimulate_core::replay::{
+/// Backward-compatible Dynamo Mocker name for [`aisim_core::ReplayReport`].
+pub use aisim_core::ReplayReport as TraceSimulationReport;
+pub(crate) use aisim_core::replay::TraceCollector;
+pub use aisim_core::replay::{
     CanonicalReplayCoverage, CanonicalReplayRecord, LifecycleOperation, OfflineRuntimeEvidence,
     PerRequestRecord, ReplayCaptureOptions, ReplayDeterminism, ReplayTerminalStatus, SlaThresholds,
     TraceDistributionStats, TraceGoodputStats, TraceInterTokenLatencyStats, TraceLatencyStats,
@@ -67,8 +67,8 @@ impl OfflineDisaggReplayConfig {
     }
 }
 
-pub use aisimulate_core::replay::TrafficStats;
-pub use aisimulate_core::replay::{
+pub use aisim_core::replay::TrafficStats;
+pub use aisim_core::replay::{
     ReplayScalingDecision, ReplayScalingPolicy, ReplayScalingSnapshot,
     ReplaySchedulerIntervalMetrics, ReplaySchedulerMetricsSnapshot, ReplayTelemetryObserver,
     ReplayTelemetrySampleKind, ReplayTelemetrySnapshot, ReplayTrafficMetricsSnapshot,
@@ -93,23 +93,11 @@ pub struct ReplayRuntimeObservers {
     pub scaling_policy: Option<Box<dyn ReplayScalingPolicy>>,
     pub telemetry: Option<ReplayTelemetryOptions>,
 }
+pub use aisim_core::replay::TrafficSpec;
 pub use entrypoints::{
-    ReplayKvEventVisibility, generate_trace_worker_artifacts_offline,
+    OfflineReplayTarget, ReplayKvEventVisibility, generate_trace_worker_artifacts_offline,
     generate_trace_worker_artifacts_offline_with_kv_event_visibility,
     simulate_agentic_trace_live_workload_with_router_mode_and_options,
-    simulate_agentic_trace_workload_disagg_with_options,
-    simulate_agentic_trace_workload_disagg_with_router_mode,
-    simulate_agentic_trace_workload_disagg_with_router_mode_and_runtime_observers,
-    simulate_agentic_trace_workload_disagg_with_router_mode_and_telemetry,
-    simulate_agentic_trace_workload_with_options, simulate_agentic_trace_workload_with_router_mode,
-    simulate_agentic_trace_workload_with_router_mode_and_runtime_observers,
-    simulate_agentic_trace_workload_with_router_mode_and_telemetry, simulate_concurrency_file,
-    simulate_concurrency_file_disagg_with_router_mode,
-    simulate_concurrency_file_disagg_with_router_mode_and_format,
-    simulate_concurrency_file_disagg_with_router_mode_and_format_and_runtime_observers,
-    simulate_concurrency_file_with_router_mode,
-    simulate_concurrency_file_with_router_mode_and_format,
-    simulate_concurrency_file_with_router_mode_and_format_and_runtime_observers,
     simulate_concurrency_live_file, simulate_concurrency_live_file_with_router_mode,
     simulate_concurrency_live_file_with_router_mode_and_format,
     simulate_concurrency_live_file_with_router_mode_and_format_and_options,
@@ -121,10 +109,7 @@ pub use entrypoints::{
     simulate_concurrency_requests_disagg_with_router_mode_and_runtime_observers,
     simulate_concurrency_requests_with_router_mode,
     simulate_concurrency_requests_with_router_mode_and_runtime_observers,
-    simulate_concurrency_workload, simulate_concurrency_workload_disagg_with_router_mode,
-    simulate_concurrency_workload_disagg_with_router_mode_and_options,
-    simulate_concurrency_workload_disagg_with_router_mode_and_options_and_runtime_observers,
-    simulate_concurrency_workload_with_router_mode,
+    simulate_concurrency_workload, simulate_concurrency_workload_with_router_mode,
     simulate_concurrency_workload_with_router_mode_and_options,
     simulate_concurrency_workload_with_router_mode_and_options_and_runtime_observers,
     simulate_loaded_trace_disagg_with_router_mode_and_capture_options,
@@ -134,13 +119,8 @@ pub use entrypoints::{
     simulate_loaded_trace_live_with_router_mode_and_options,
     simulate_loaded_trace_with_router_mode_and_capture_options,
     simulate_loaded_trace_with_router_mode_and_options,
-    simulate_loaded_trace_with_router_mode_and_options_and_runtime_observers, simulate_trace_file,
-    simulate_trace_file_disagg_with_router_mode,
-    simulate_trace_file_disagg_with_router_mode_and_format,
-    simulate_trace_file_disagg_with_router_mode_and_format_and_runtime_observers,
-    simulate_trace_file_with_router_mode, simulate_trace_file_with_router_mode_and_format,
-    simulate_trace_file_with_router_mode_and_format_and_runtime_observers,
-    simulate_trace_live_file, simulate_trace_live_file_with_router_mode,
+    simulate_loaded_trace_with_router_mode_and_options_and_runtime_observers,
+    simulate_offline_traffic, simulate_trace_live_file, simulate_trace_live_file_with_router_mode,
     simulate_trace_live_file_with_router_mode_and_format,
     simulate_trace_live_file_with_router_mode_and_format_and_options, simulate_trace_live_requests,
     simulate_trace_live_requests_with_router_mode,
@@ -151,8 +131,6 @@ pub use entrypoints::{
     simulate_trace_requests_disagg_with_router_mode_and_runtime_observers,
     simulate_trace_requests_with_router_mode,
     simulate_trace_requests_with_router_mode_and_runtime_observers, simulate_trace_workload,
-    simulate_trace_workload_disagg_with_router_mode,
-    simulate_trace_workload_disagg_with_router_mode_and_options_and_runtime_observers,
     simulate_trace_workload_with_router_mode,
     simulate_trace_workload_with_router_mode_and_options_and_runtime_observers,
 };
