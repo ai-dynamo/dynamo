@@ -25,10 +25,10 @@ runtime behind. The setup script checks the scaling-policy and telemetry APIs.
    `max_kv_tokens` of one attention-DP rank, as Dynamo reports it.
 3. It passes the resulting engine to `ReplayPlannerAdapter` and enters the
    adapter as a context manager. For the builtin Planner, Arena loads configured
-   predictor-warmup observations and mirrors current Dynamo selection of
-   runner-neutral performance-model metadata, role-specific or shared AISimulate
-   sessions, bootstrap FPMs, and bootstrap provenance. Rival engines explicitly
-   opt out of that Planner-only preparation.
+   predictor-warmup observations and calls Dynamo's
+   `bootstrap_ais_regressions()`, which selects the performance-model metadata,
+   role-specific or shared AISimulate sessions, bootstrap FPMs, and bootstrap
+   provenance. Rival engines explicitly opt out of that Planner-only preparation.
 4. It calls `dynamo._core.run_mocker_trace_replay()` with the adapter as
    `scaling_policy`, `capture_telemetry=False`, and a distinct
    `telemetry_jsonl_path`. The Rust runtime owns replay progress, invokes the
@@ -149,10 +149,12 @@ The Dynamo/Arena boundary is intentionally narrow:
 
 - Dynamo owns the replay clock, request simulation, fleet lifecycle,
   `scaling_policy` callbacks, terminal request capture, summary metrics,
-  telemetry JSONL emission, and Planner adapter lifecycle.
+  telemetry JSONL emission, Planner adapter lifecycle, and AISimulate bootstrap
+  selection.
 - The Arena owns policy factories, rival policy implementations, FPM
-  aggregation for those rivals, AISimulate bootstrap selection, strict telemetry
-  JSONL ingestion and timeline projection, and multi-profile scoring.
+  aggregation for those rivals, the `ais_bootstrap` opt-in and the rival opt-out
+  of the AISimulate bootstrap, strict telemetry JSONL ingestion and timeline
+  projection, and multi-profile scoring.
 
 Rival engines expose a no-op `install_regressions_from_fpms()` method to match
 the replay adapter's extended engine surface. Their

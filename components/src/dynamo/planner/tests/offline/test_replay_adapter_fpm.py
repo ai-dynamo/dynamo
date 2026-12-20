@@ -31,6 +31,7 @@ from dynamo.planner.offline.replay_adapter import (
     _update_fpm_cache,
 )
 from dynamo.planner.plugins.orchestrator.engine_adapter import OrchestratorEngineAdapter
+from dynamo.planner.tests.retune_stubs import retune_only_config
 from dynamo.replay import planner as replay_planner
 from dynamo.replay.planner import _engine_caps
 
@@ -757,17 +758,7 @@ def test_shared_bootstrap_skips_disabled_scaling_and_requires_engine_args(
     adapter = types.SimpleNamespace(set_bootstrap_metadata=metadata.append)
     if case == "scaling_disabled":
         # Retune-only is the validated config with both scaling flags off.
-        config = PlannerConfig(
-            mode="agg",
-            optimization_target="sla",
-            enable_load_scaling=False,
-            enable_throughput_scaling=False,
-            retune={
-                "interval_seconds": 60,
-                "router": {"temperature": {"choices": [0.0, 0.5]}},
-            },
-            served_model_name="test",
-        )
+        config = retune_only_config(optimization_target="sla", served_model_name="test")
         replay_planner.bootstrap_ais_regressions(
             adapter,
             config,
