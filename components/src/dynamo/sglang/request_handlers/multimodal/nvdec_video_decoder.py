@@ -51,6 +51,7 @@ from dynamo.common.multimodal.nvdec_decoder import (
     _gpu_id,
     _source_fps,
 )
+from dynamo.common.utils.media_decoder import is_video_resource_error
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +59,9 @@ try:
     from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
     SGLANG_VIDEO_DECODER_AVAILABLE = True
-except Exception:  # noqa: BLE001 - SGLang absent (unit tests) or interface moved
+except Exception as exc:  # noqa: BLE001 - SGLang absent or interface moved
+    if is_video_resource_error(exc):
+        raise
     VideoDecoderWrapper = object  # type: ignore[assignment,misc]
     SGLANG_VIDEO_DECODER_AVAILABLE = False
 

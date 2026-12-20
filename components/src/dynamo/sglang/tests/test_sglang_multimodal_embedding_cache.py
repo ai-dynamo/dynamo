@@ -7,6 +7,7 @@ import asyncio
 import errno
 import importlib
 import json
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -30,6 +31,7 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
     MultimodalEmbeddingCacheManager,
 )
 from dynamo.common.multimodal import TransferRequest
+from dynamo.sglang.request_handlers.multimodal import nvdec_video_decoder
 from dynamo.sglang.request_handlers.multimodal.encode_worker_handler import (
     Modality,
     MultimodalEncodeWorkerHandler,
@@ -1146,6 +1148,46 @@ async def test_video_routes_through_nvdec_with_cache_disabled(
     nvdec_handler.encoder.encode_mock.assert_awaited_once_with(
         [decoder], Modality.VIDEO
     )
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "sglang.srt.disaggregation.encoder.preprocessor",
+        "sglang.srt.multimodal.processors.base_processor",
+    ],
+)
+def test_video_passthrough_import_preserves_resource_error(monkeypatch, target):
+    error = OSError(errno.ENFILE, "file table full")
+
+    def probe(name):
+        if name == target:
+            raise error
+        raise ImportError(name)
+
+    monkeypatch.setattr(f"{_HANDLER_MOD}.SGLANG_VIDEO_DECODER_AVAILABLE", True)
+    monkeypatch.setattr(importlib, "import_module", probe)
+    with pytest.raises(OSError) as raised:
+        _install_load_video_passthrough()
+    assert raised.value is error
+
+
+@pytest.mark.skipif(
+    not nvdec_video_decoder.SGLANG_VIDEO_DECODER_AVAILABLE, reason="SGLang required"
+)
+def test_video_passthrough_reuses_loaded_wrapper(monkeypatch):
+    encoder = SimpleNamespace(__name__="encoder", load_video=lambda _: None)
+
+    def probe(name):
+        if name == "sglang.srt.disaggregation.encoder.preprocessor":
+            return encoder
+        raise OSError(errno.ENOENT, name)
+
+    monkeypatch.setitem(sys.modules, "sglang.srt.utils.video_decoder", None)
+    monkeypatch.setattr(importlib, "import_module", probe)
+    _install_load_video_passthrough()
+    decoder = Mock(spec=nvdec_video_decoder.VideoDecoderWrapper)
+    assert encoder.load_video(decoder) is decoder
 
 
 def test_load_video_passthrough_patches_the_encoder_binding() -> None:

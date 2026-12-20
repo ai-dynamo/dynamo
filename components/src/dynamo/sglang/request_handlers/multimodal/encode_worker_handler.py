@@ -80,6 +80,7 @@ from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
 from dynamo.sglang.request_handlers.multimodal.nvdec_video_decoder import (
     SGLANG_VIDEO_DECODER_AVAILABLE,
     NvdecVideoDecoder,
+    VideoDecoderWrapper,
 )
 
 logger = logging.getLogger(__name__)
@@ -169,10 +170,6 @@ def _install_load_video_passthrough() -> None:
     """
     if not SGLANG_VIDEO_DECODER_AVAILABLE:
         return
-    try:
-        from sglang.srt.utils.video_decoder import VideoDecoderWrapper
-    except (ImportError, OSError):
-        return
 
     def _wrap(module, orig):
         def _load_video_passthrough(video_file, *args, **kwargs):
@@ -191,8 +188,9 @@ def _install_load_video_passthrough() -> None:
     ):
         try:
             modules.append(importlib.import_module(module_path))
-        except (ImportError, OSError):
-            continue
+        except (ImportError, OSError) as exc:
+            if is_video_resource_error(exc):
+                raise
 
     patched: list[str] = []
     for module in modules:

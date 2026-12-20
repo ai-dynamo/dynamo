@@ -327,8 +327,9 @@ def get_encoder_preprocessor_modules() -> tuple[ModuleType, ...]:
     ):
         try:
             modules.append(importlib.import_module(module_path))
-        except (ImportError, OSError):
-            continue
+        except (ImportError, OSError) as exc:
+            if is_video_resource_error(exc):
+                raise
     return tuple(modules)
 
 

@@ -11,7 +11,9 @@ against ``VideoDecoderWrapper``, then ``len()``, ``avg_fps`` and
 
 from __future__ import annotations
 
+import errno
 import os
+import runpy
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -34,6 +36,22 @@ pytestmark = [
 ]
 
 _WIDTH, _HEIGHT, _TOTAL, _FPS = 8, 6, 50, 10.0
+
+
+@pytest.mark.parametrize("error", [MemoryError(), OSError(errno.EMFILE, "fd limit")])
+def test_video_wrapper_import_preserves_resource_error(monkeypatch, error):
+    class UnavailableDecoder:
+        @property
+        def VideoDecoderWrapper(self):
+            raise error
+
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.utils.video_decoder", UnavailableDecoder()
+    )
+    # Execute the import probe without replacing the live decoder class.
+    with pytest.raises(type(error)) as raised:
+        runpy.run_path(mod.__file__)
+    assert raised.value is error
 
 
 class _FakeSimpleDecoder:
