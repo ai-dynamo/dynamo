@@ -158,7 +158,8 @@ pub(crate) struct State {
     /// The largest free room on any live rank, under each ceiling `check` sizes against, for
     /// the charges and capacities it was computed from. A held head whose need exceeds it is
     /// refused without walking the ranks, so a gate wake costs O(held lanes), not O(held
-    /// lanes x ranks).
+    /// lanes x ranks). The one head it lets through beyond that room is a paused program larger
+    /// than every rank's resume limit, when a rank with the largest limit is idle.
     room_cache: Option<RoomCache>,
 }
 
@@ -170,6 +171,12 @@ struct RoomCache {
     new_program: usize,
     /// Room under the resume ceiling, where a paused program resumes.
     resume: usize,
+    /// The largest resume limit of any live rank: its capacity under the resume ceiling. A
+    /// paused program larger than this fits no rank, however empty.
+    resume_limit: usize,
+    /// Whether a live rank at `resume_limit` carries no charge: where a paused program larger
+    /// than `resume_limit` resumes.
+    idle_at_resume_limit: bool,
 }
 
 impl State {
@@ -306,7 +313,8 @@ impl State {
             return go(None);
         }
         let (required, resume) = match program {
-            // A paused program resumes once a rank has room under the resume ceiling.
+            // A paused program resumes once a rank has room under the resume ceiling. One too
+            // large for any rank's resume limit resumes on an idle rank with the largest limit.
             Some(program) => (self.buffered_program_tokens(program), true),
             // A new program fits wherever its first turn fits.
             None => (self.request_cost(input_tokens), false),
@@ -317,14 +325,25 @@ impl State {
             1.0
         };
         let pinned_worker = request_pin;
-        // Most held heads are refused here, from one cached number, without a rank walk.
-        let may_fit = pinned_worker.is_some() || required <= self.largest_room(capacities, resume);
+        // Most held heads are refused here, from the cached room, without a rank walk. A paused
+        // program larger than every rank's resume limit still fits an idle rank with the largest
+        // limit; one that fits a rank's limit waits for room on such a rank.
+        let may_fit = pinned_worker.is_some() || {
+            let room = self.room(capacities);
+            if resume {
+                required <= room.resume
+                    || (room.idle_at_resume_limit && required > room.resume_limit)
+            } else {
+                required <= room.new_program
+            }
+        };
         if may_fit
             && let Some(worker) = self.fit_worker(
                 required,
                 pinned_worker,
                 capacities,
                 ceiling,
+                resume,
                 &self.normal_usage,
             )
         {
@@ -571,37 +590,66 @@ impl State {
     }
 
     /// The live rank with the most room for `required` tokens under `ceiling`, least used
-    /// first; `pinned` restricts the choice to that rank.
+    /// first; `pinned` restricts the choice to that rank. With `oversized_on_idle`, a
+    /// requirement larger than every candidate rank's limit, which none will ever have room
+    /// for, takes a rank with the largest limit once nothing else is charged to it. A smaller
+    /// idle rank is no answer to a requirement some rank's limit does fit: it waits for room
+    /// there.
     fn fit_worker(
         &self,
         required: usize,
         pinned: Option<WorkerWithDpRank>,
         capacities: &WorkerCapacitySnapshot,
         ceiling: f64,
+        oversized_on_idle: bool,
         usage: &HashMap<WorkerWithDpRank, usize>,
     ) -> Option<WorkerWithDpRank> {
+        let fits = |limit: usize, used: usize| {
+            limit
+                .checked_sub(used)
+                .is_some_and(|remaining| remaining >= required)
+        };
+        // Whether an idle rank at the candidates' largest limit takes a requirement over that
+        // limit. A rank with no room under the ceiling takes nothing.
+        let oversized_fits = |largest_limit: usize, used: usize| {
+            oversized_on_idle && largest_limit > 0 && required > largest_limit && used == 0
+        };
         if let Some(pin) = pinned {
+            // The router sends the turn to the pin whatever its size: the only candidate.
             let fits = capacities.is_live(pin)
                 && capacities.capacity(pin).is_some_and(|capacity| {
-                    scale_tokens(capacity, ceiling)
-                        .checked_sub(usage.get(&pin).copied().unwrap_or(0))
-                        .is_some_and(|remaining| remaining >= required)
+                    let limit = scale_tokens(capacity, ceiling);
+                    let used = usage.get(&pin).copied().unwrap_or(0);
+                    fits(limit, used) || oversized_fits(limit, used)
                 });
             return fits.then_some(pin);
         }
-        capacities
-            .iter()
-            .filter(|(worker, _)| capacities.is_live(*worker))
-            .filter_map(|(worker, capacity)| {
-                let limit = scale_tokens(capacity, ceiling);
-                let used = usage.get(&worker).copied().unwrap_or(0);
-                limit
-                    .checked_sub(used)
-                    .is_some_and(|remaining| remaining >= required)
-                    .then_some((worker, used))
-            })
-            .min_by_key(|(worker, used)| (*used, *worker))
-            .map(|(worker, _)| worker)
+        let mut least_used: Option<(usize, WorkerWithDpRank)> = None;
+        let mut largest_limit = 0;
+        let mut idle_at_largest: Option<WorkerWithDpRank> = None;
+        for (worker, capacity) in capacities.iter() {
+            if !capacities.is_live(worker) {
+                continue;
+            }
+            let limit = scale_tokens(capacity, ceiling);
+            let used = usage.get(&worker).copied().unwrap_or(0);
+            if fits(limit, used) && least_used.is_none_or(|least| (used, worker) < least) {
+                least_used = Some((used, worker));
+            }
+            if limit > largest_limit {
+                largest_limit = limit;
+                idle_at_largest = None;
+            }
+            if limit == largest_limit
+                && used == 0
+                && idle_at_largest.is_none_or(|idle| worker < idle)
+            {
+                idle_at_largest = Some(worker);
+            }
+        }
+        least_used
+            .map(|(_, worker)| worker)
+            .or_else(|| idle_at_largest.filter(|_| oversized_fits(largest_limit, 0)))
     }
 
     /// The live rank with the most room once its acting programs' tokens have decayed. The
@@ -666,42 +714,41 @@ impl State {
         }
     }
 
-    /// The largest free room on any live rank under `ceiling`, from the cache when the charges
-    /// and capacities have not changed since it was computed.
-    fn largest_room(&mut self, capacities: &WorkerCapacitySnapshot, resume: bool) -> usize {
-        let cached = self.room_cache.filter(|cache| {
+    /// The free room on the live ranks, from the cache when the charges and capacities have not
+    /// changed since it was computed.
+    fn room(&mut self, capacities: &WorkerCapacitySnapshot) -> RoomCache {
+        if let Some(cache) = self.room_cache.filter(|cache| {
             cache.snapshot_id == capacities.id() && cache.usage_version == self.usage_version
-        });
-        let cache = match cached {
-            Some(cache) => cache,
-            None => {
-                let resume_ceiling =
-                    (self.config.pause_threshold - self.config.resume_hysteresis).max(0.0);
-                let mut cache = RoomCache {
-                    snapshot_id: capacities.id(),
-                    usage_version: self.usage_version,
-                    new_program: 0,
-                    resume: 0,
-                };
-                for (worker, capacity) in capacities.iter() {
-                    if !capacities.is_live(worker) {
-                        continue;
-                    }
-                    let used = self.normal_usage.get(&worker).copied().unwrap_or(0);
-                    cache.new_program = cache.new_program.max(capacity.saturating_sub(used));
-                    cache.resume = cache
-                        .resume
-                        .max(scale_tokens(capacity, resume_ceiling).saturating_sub(used));
-                }
-                self.room_cache = Some(cache);
-                cache
-            }
-        };
-        if resume {
-            cache.resume
-        } else {
-            cache.new_program
+        }) {
+            return cache;
         }
+        let resume_ceiling = (self.config.pause_threshold - self.config.resume_hysteresis).max(0.0);
+        let mut cache = RoomCache {
+            snapshot_id: capacities.id(),
+            usage_version: self.usage_version,
+            new_program: 0,
+            resume: 0,
+            resume_limit: 0,
+            idle_at_resume_limit: false,
+        };
+        for (worker, capacity) in capacities.iter() {
+            if !capacities.is_live(worker) {
+                continue;
+            }
+            let used = self.normal_usage.get(&worker).copied().unwrap_or(0);
+            let resume_limit = scale_tokens(capacity, resume_ceiling);
+            cache.new_program = cache.new_program.max(capacity.saturating_sub(used));
+            cache.resume = cache.resume.max(resume_limit.saturating_sub(used));
+            if resume_limit > cache.resume_limit {
+                cache.resume_limit = resume_limit;
+                cache.idle_at_resume_limit = false;
+            }
+            // `resume_limit > 0`: a rank with no room under the ceiling takes nothing.
+            cache.idle_at_resume_limit |=
+                used == 0 && resume_limit > 0 && resume_limit == cache.resume_limit;
+        }
+        self.room_cache = Some(cache);
+        cache
     }
 
     /// The per-rank charges rebuilt from every program's booked charge: what the maintained
@@ -1630,6 +1677,96 @@ mod tests {
             state.check("a2", &caps, now),
             DispatchDecision::go(Some(worker(1)))
         );
+    }
+
+    #[test]
+    fn paused_program_waits_for_a_rank_it_fits_rather_than_a_smaller_idle_rank() {
+        // Resume limits: 340 on rank 1, 850 on rank 2. Rank 2 pauses above 950.
+        let mut state = state(config());
+        let caps = capacities(&[(1, 400), (2, 1_000)]);
+        let now = Instant::now();
+
+        // p grows to 500 context tokens on rank 2: 600 charged.
+        register(&mut state, "p1", "p", 100, now);
+        state.dispatched("p1", Some(worker(2)), &caps, now);
+        complete(&mut state, "p1", worker(2), 500, &caps, now);
+
+        // q takes rank 2 to 1,000 > 950, so p, acting, is paused. q then idles with 400.
+        register(&mut state, "q1", "q", 300, now);
+        state.dispatched("q1", Some(worker(2)), &caps, now);
+        assert_eq!(state.programs["p"].lifecycle, ProgramLifecycle::Paused);
+        complete(&mut state, "q1", worker(2), 300, &caps, now);
+        assert_eq!(state.programs["p"].lifecycle, ProgramLifecycle::Paused);
+        assert_eq!(state.normal_usage, HashMap::from([(worker(2), 400)]));
+
+        // p needs 600. Rank 1 is idle but its limit is 340; rank 2's limit fits p but has 450
+        // left. p waits for rank 2 rather than land on a rank it does not fit.
+        register(&mut state, "p2", "p", 510, now);
+        assert!(matches!(
+            state.check("p2", &caps, now),
+            DispatchDecision::Hold { until: Some(_) }
+        ));
+
+        // q ends its session: with both ranks idle, p goes to rank 2, not the lower-id rank 1.
+        state
+            .register(
+                RequestRegistration::new("q2".into(), "q".into(), 1, request_progress(1), true),
+                now,
+            )
+            .unwrap();
+        state.dispatched("q2", Some(worker(2)), &caps, now);
+        complete(&mut state, "q2", worker(2), 1, &caps, now);
+        assert_eq!(
+            state.check("p2", &caps, now),
+            DispatchDecision::go(Some(worker(2)))
+        );
+        state.dispatched("p2", Some(worker(2)), &caps, now);
+        assert_eq!(state.normal_usage, HashMap::from([(worker(2), 610)]));
+    }
+
+    #[test]
+    fn paused_program_larger_than_every_resume_limit_resumes_on_the_largest_rank_once_idle() {
+        // Resume limits: 340 on rank 1, 850 on rank 2. Rank 2 pauses above 950.
+        let mut state = state(config());
+        let caps = capacities(&[(1, 400), (2, 1_000)]);
+        let now = Instant::now();
+
+        // l grows to 760 context tokens on rank 2: 860 charged, over both resume limits.
+        register(&mut state, "l1", "l", 100, now);
+        state.dispatched("l1", Some(worker(2)), &caps, now);
+        complete(&mut state, "l1", worker(2), 760, &caps, now);
+
+        // s takes rank 2 to 990 > 950, so l is paused. s then idles with 130.
+        register(&mut state, "s1", "s", 30, now);
+        state.dispatched("s1", Some(worker(2)), &caps, now);
+        assert_eq!(state.programs["l"].lifecycle, ProgramLifecycle::Paused);
+        complete(&mut state, "s1", worker(2), 30, &caps, now);
+
+        // Rank 1 is idle, but l belongs on the largest rank, which s still holds: l waits.
+        register(&mut state, "l2", "l", 770, now);
+        assert!(matches!(
+            state.check("l2", &caps, now),
+            DispatchDecision::Hold { until: Some(_) }
+        ));
+
+        // s ends its session: both ranks are idle, and l goes to rank 2, the largest.
+        state
+            .register(
+                RequestRegistration::new("s2".into(), "s".into(), 1, request_progress(1), true),
+                now,
+            )
+            .unwrap();
+        state.dispatched("s2", Some(worker(2)), &caps, now);
+        complete(&mut state, "s2", worker(2), 1, &caps, now);
+        assert!(state.normal_usage.is_empty());
+        assert_eq!(state.programs["l"].lifecycle, ProgramLifecycle::Paused);
+        assert_eq!(
+            state.check("l2", &caps, now),
+            DispatchDecision::go(Some(worker(2)))
+        );
+        state.dispatched("l2", Some(worker(2)), &caps, now);
+        assert_eq!(state.programs["l"].lifecycle, ProgramLifecycle::Active);
+        assert_eq!(state.normal_usage, HashMap::from([(worker(2), 870)]));
     }
 
     #[test]
