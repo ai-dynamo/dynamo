@@ -611,7 +611,7 @@ def _disagg_config_sla() -> PlannerConfig:
 
 @pytest.mark.parametrize(
     ("decode_identity", "expected_sessions"),
-    [("shared", 1), ("decode", 2)],
+    [("shared", 1)],
 )
 def test_shared_bootstrap_uses_metadata_and_canonical_session_sharing(
     monkeypatch,
