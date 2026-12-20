@@ -247,7 +247,6 @@ def test_nav_without_reference_compatibility_is_untouched() -> None:
     assert ensure_compatibility_visibility(doc) is False
 
 
-@pytest.mark.timeout(15)
 @pytest.mark.skipif(shutil.which("yq") is None, reason="yq not on PATH")
 def test_fix_compatibility_file_is_a_minimal_in_place_edit(tmp_path: Path) -> None:
     nav = tmp_path / "v1.7.1.yml"
@@ -395,6 +394,7 @@ def _docs_website_ref() -> str | None:
         ],
         capture_output=True,
         check=False,
+        timeout=15,
     )
     if probe.returncode == 0:
         return ref
@@ -403,7 +403,6 @@ def _docs_website_ref() -> str | None:
     return None
 
 
-@pytest.mark.timeout(15)
 def test_no_unversioned_redirect_shadows_a_published_latest_route(
     tmp_path: Path,
 ) -> None:
@@ -425,4 +424,5 @@ def _git_show(ref: str, path: str) -> str:
         capture_output=True,
         check=True,
         text=True,
+        timeout=15,
     ).stdout
