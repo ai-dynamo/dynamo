@@ -53,13 +53,13 @@ versions:
     path: ./versions/v1.7.1.yml
     slug: v1.7.1
     availability: stable
-  - display-name: v1.6.2
-    path: ./versions/v1.6.2.yml
-    slug: v1.6.2
-    availability: stable
   - display-name: v1.7.0
     path: ./versions/v1.7.0.yml
     slug: v1.7.0
+    availability: stable
+  - display-name: v1.6.2
+    path: ./versions/v1.6.2.yml
+    slug: v1.6.2
     availability: stable
   - display-name: v1.6.1
     path: ./versions/v1.6.1.yml
@@ -3358,26 +3358,23 @@ redirects:
     destination: "/dynamo/dev/digest"
   - source: "/dynamo/dev/blog/:slug*"
     destination: "/dynamo/dev/digest/:slug*"
+  # Unversioned and /latest/ sources stay on the default (Latest) version.
+  # Never redirect a live Latest route (/dynamo/digest, /dynamo/recipes/...)
+  # to dev: test_docs_routes.py fails on any such collision.
   - source: "/dynamo/latest/blog"
-    destination: "/dynamo/dev/digest"
+    destination: "/dynamo/latest/digest"
   - source: "/dynamo/latest/blog/:slug*"
-    destination: "/dynamo/dev/digest/:slug*"
+    destination: "/dynamo/latest/digest/:slug*"
   - source: "/dynamo/blog"
-    destination: "/dynamo/dev/digest"
+    destination: "/dynamo/digest"
   - source: "/dynamo/blog/:slug*"
-    destination: "/dynamo/dev/digest/:slug*"
-  - source: "/dynamo/digest"
-    destination: "/dynamo/dev/digest"
-  - source: "/dynamo/digest/:slug*"
-    destination: "/dynamo/dev/digest/:slug*"
+    destination: "/dynamo/digest/:slug*"
   - source: "/dynamo/recipes"
-    destination: "/dynamo/dev/recipes/browse"
-  - source: "/dynamo/recipes/:slug*"
-    destination: "/dynamo/dev/recipes/:slug*"
+    destination: "/dynamo/recipes/browse"
   - source: "/dynamo/connect"
-    destination: "/dynamo/dev/community"
+    destination: "/dynamo/community"
   - source: "/dynamo/connect/:slug*"
-    destination: "/dynamo/dev/community/:slug*"
+    destination: "/dynamo/community/:slug*"
   - source: "/dynamo/home"
     destination: "/dynamo/"
   - source: "/dynamo/dev/introduction"

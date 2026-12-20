@@ -918,7 +918,8 @@ navigation:
       # workflow copies into released versions, so their sidebars keep it.
       - page: Compatibility
         path: ../pages-dev/reference/general/compatibility.mdx
-        hidden: true
+        icon: shield-halved
+        slug: compatibility
       - section: Releases
         icon: tag
         skip-slug: true

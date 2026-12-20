@@ -20,7 +20,7 @@
   "releases": [
     {
       "version": "v1.8.0",
-      "notesHref": "/dynamo/dev/reference/releases/v1-8-0",
+      "notesHref": "/dynamo/reference/releases/v1-8-0",
       "date": "Dec 17, 2026",
       "kind": "stable",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.8.0",
@@ -39,11 +39,11 @@
       "notesSummary": "Dynamo Sidecar is no longer experimental for SGLang, TensorRT-LLM, and vLLM, and adds Triton Inference Server support. The Router accounts for CPU-cached prefixes, the Planner replays traffic to retune deployments, and TensorRT-LLM can run image encoders on separate workers. Dynamo publishes 64 workspace crates and adds an Enterprise sidecar for vLLM.",
       "dateIso": "2026-12-17",
       "enterpriseIso": "2026-12-17",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-8-0"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-8-0"
     },
     {
       "version": "v1.7.1.post1",
-      "notesHref": "/dynamo/dev/reference/releases/v1-7-0#v171post1",
+      "notesHref": "/dynamo/reference/releases/v1-7-0#v171post1",
       "date": "Dec 4, 2026",
       "kind": "patch",
       "partial": true,
@@ -60,11 +60,11 @@
       "wheel": "1.7.1",
       "delta": "Frontend-only prerelease. The nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.7.1.post1 container updates Go dependencies in the bundled Helm upgrade-preflight module (#20079). All other containers, wheels, crates, and Helm charts remain on v1.7.1.",
       "dateIso": "2026-12-04",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-7-0#v171post1"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-7-0#v171post1"
     },
     {
       "version": "v1.7.1",
-      "notesHref": "/dynamo/dev/reference/releases/v1-7-0#v171",
+      "notesHref": "/dynamo/reference/releases/v1-7-0#v171",
       "date": "Dec 3, 2026",
       "kind": "patch",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.7.1",
@@ -82,11 +82,11 @@
       "delta": "Patch release. The Frontend keeps the body length and trailers on tracked responses, so an oversized audio upload returns HTTP 413 instead of a connection error; the migration metrics report the Frontend limit and count each permitted retry once; the Operator keeps old prefill workers until the new generation can serve; adds DYN_LORA_S3_TLS_INSECURE for S3-compatible LoRA endpoints with private-CA certificates; caps transformers below 5.25.0; moves to the published AISim 0.14.0; moves vllm-runtime-enterprise to the 20261201 certified NIM vLLM base image. Backend pins are unchanged from v1.7.0.",
       "dateIso": "2026-12-03",
       "enterpriseIso": "2026-12-03",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-7-0#v171"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-7-0#v171"
     },
     {
       "version": "v1.7.0",
-      "notesHref": "/dynamo/dev/reference/releases/v1-7-0",
+      "notesHref": "/dynamo/reference/releases/v1-7-0",
       "date": "Nov 23, 2026",
       "kind": "stable",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.7.0",
@@ -105,11 +105,11 @@
       "notesSummary": "Cross-pool routing through the Global Router, batch scheduling, pool-priority GPU budgets and live retuning in the Planner, deadline-ordered queues and KV fetch hints in the Router, speech-to-text and the Batch API in the Frontend, image editing for diffusion, simulation-backed deployment search on Kubernetes, and multinode engines with engine-failure recovery behind the Dynamo Sidecar.",
       "dateIso": "2026-11-23",
       "enterpriseIso": "2026-11-23",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-7-0"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-7-0"
     },
     {
       "version": "v1.6.2",
-      "notesHref": "/dynamo/dev/reference/releases/v1-6-0#v162",
+      "notesHref": "/dynamo/reference/releases/v1-6-0#v162",
       "date": "Nov 5, 2026",
       "kind": "patch",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.6.2",
@@ -127,11 +127,11 @@
       "delta": "Patch release. Refreshes OS and Python packages in the runtime images (libgnutls30t64, libbrotli1, Mooncake 0.3.14, PyNvVideoCodec 2.2.4, pyasn1 0.6.5, diffusers 0.40.0 in SGLang), moves the SGLang image to a uv-installed CPython 3.12.16 and the Planner image to Python 3.13.18, returns HTTP 400 instead of HTTP 500 when a TensorRT-LLM prompt exceeds max_num_tokens, and adds an opt-in --freeze-gc-after-init flag for SGLang workers. cuda-gdb in the SGLang image no longer supports Python scripting. Backend pins are unchanged from v1.6.0.",
       "dateIso": "2026-11-05",
       "enterpriseIso": "2026-11-05",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-6-0#v162"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-6-0#v162"
     },
     {
       "version": "v1.6.1",
-      "notesHref": "/dynamo/dev/reference/releases/v1-6-0#v161",
+      "notesHref": "/dynamo/reference/releases/v1-6-0#v161",
       "date": "Oct 27, 2026",
       "kind": "patch",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.6.1",
@@ -149,11 +149,11 @@
       "delta": "Patch release. Refreshes every trust store Dynamo ships, in the container images and the ai-dynamo-runtime and kvbm wheels, which drops the emSign ECC Root CA - G3 root, so TLS connections to endpoints chaining to that root now fail verification. Moves every image to Pillow 13, refreshes the image toolchain (uv 0.13.5, pip 26.2.2, certifi 2026.10.19, Go 1.27.3), and publishes the kvbm-kernels, kvbm-logical, kvbm-physical and kvbm-engine crates that v1.6.0 missed. Backend pins are unchanged from v1.6.0.",
       "dateIso": "2026-10-27",
       "enterpriseIso": "2026-10-27",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-6-0#v161"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-6-0#v161"
     },
     {
       "version": "v1.6.0",
-      "notesHref": "/dynamo/dev/reference/releases/v1-6-0",
+      "notesHref": "/dynamo/reference/releases/v1-6-0",
       "date": "Oct 22, 2026",
       "kind": "stable",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.6.0",
@@ -172,11 +172,11 @@
       "notesSummary": "Pluggable flow control on one shared worker-selection core in the Router, V2 tool and reasoning parsers and a rerank endpoint in the Frontend, video-aware KV routing for SGLang, LPX components and role-specific pod templates on Kubernetes, Snapshot-backed engine failover, and runtime GPU budget reconfiguration in the Planner.",
       "dateIso": "2026-10-22",
       "enterpriseIso": "2026-10-22",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-6-0"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-6-0"
     },
     {
       "version": "v1.5.1",
-      "notesHref": "/dynamo/dev/reference/releases/v1-5-0#v151",
+      "notesHref": "/dynamo/reference/releases/v1-5-0#v151",
       "date": "Oct 6, 2026",
       "kind": "patch",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.5.1",
@@ -194,11 +194,11 @@
       "delta": "Patch release. Fixes Router overload-hint expiry, min_tokens on tokenizer-free SGLang decode workers, split stop-sequence leaks, Qwen3-VL video routing across mixed workers, and reinforcement learning worker discovery on Kubernetes. Bounds client-supplied multimodal input (inline data: URL size, remote media downloads, image dimensions, base64 audio) and leaves aiohttp as the only HTTP client backend. Media fetches through an ambient HTTP proxy now require DYN_MM_TRUST_EGRESS_PROXY=1, and local SGLang diffusion input_reference files require DYN_MM_LOCAL_PATH. ModelExpress moves to v0.6.0. Backend pins are unchanged from v1.5.0.",
       "dateIso": "2026-10-06",
       "enterpriseIso": "2026-10-06",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-5-0#v151"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-5-0#v151"
     },
     {
       "version": "v1.5.0",
-      "notesHref": "/dynamo/dev/reference/releases/v1-5-0",
+      "notesHref": "/dynamo/reference/releases/v1-5-0",
       "date": "Sep 18, 2026",
       "kind": "stable",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.5.0",
@@ -217,11 +217,11 @@
       "notesSummary": "Pluggable worker selection policies and tiered KV indexing in the Router, guided tool-call streaming and request validation in the Frontend, image decoding at the Frontend for encode-prefill-decode deployments, v1beta1 CRD storage with the Rust EPP as the default Endpoint Picker, GPU Memory Service V1, and a standalone Snapshot operator.",
       "dateIso": "2026-09-18",
       "enterpriseIso": "2026-09-28",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-5-0"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-5-0"
     },
     {
       "version": "v1.4.2",
-      "notesHref": "/dynamo/dev/reference/releases/v1-4-0#v142",
+      "notesHref": "/dynamo/reference/releases/v1-4-0#v142",
       "date": "Aug 28, 2026",
       "kind": "patch",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.4.2",
@@ -239,11 +239,11 @@
       "delta": "Patch release and the first Dynamo Enterprise Support release: a curated set of release artifacts publishes under the -enterprise suffix on NGC, eligible for enterprise support, with no functional or binary differences from the open-source artifacts. Fixes NIXL loader-path resolution in the Frontend and SGLang Runtime images, removes the unused Nsight EFA metrics plugin, and tightens dependency pins (pillow v12.3.0 floor, plotext below v6, EFA Installer v1.50). Backend pins are unchanged from v1.4.0.",
       "dateIso": "2026-08-28",
       "enterpriseIso": "2026-08-28",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-4-0#v142"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-4-0#v142"
     },
     {
       "version": "v1.4.1",
-      "notesHref": "/dynamo/dev/reference/releases/v1-4-0#v141",
+      "notesHref": "/dynamo/reference/releases/v1-4-0#v141",
       "date": "Aug 21, 2026",
       "kind": "patch",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.4.1",
@@ -259,11 +259,11 @@
       "ucx": "1.21.x",
       "delta": "Patch release. Adds the classify and pooling endpoints, forwards logprob_token_ids through the OpenAI frontend, reconciles request-path overload marks in the Router, and fixes NIXL writable buffers for vLLM. All three Go modules move to Go 1.26.6 with aligned x/net and grpc. Backend pins are unchanged from v1.4.0.",
       "dateIso": "2026-08-21",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-4-0#v141"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-4-0#v141"
     },
     {
       "version": "v1.4.0",
-      "notesHref": "/dynamo/dev/reference/releases/v1-4-0",
+      "notesHref": "/dynamo/reference/releases/v1-4-0",
       "date": "Aug 14, 2026",
       "kind": "stable",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.4.0",
@@ -280,11 +280,11 @@
       "delta": "Audit subsystem migrated into request trace (DYN_AUDIT_* honored as legacy aliases); HTTP header capture in trace records is an explicit fail-closed allowlist; deprecated multimodal worker flags and vLLM worker-role flags removed; runtime images no longer bundle software video decoders (H.264/H.265 decodes via NVDEC); UCX 1.21.x.",
       "notesSummary": "Experimental cross-datacenter prefix routing and reservation replay in the Router, a vLLM-compatible generate token endpoint, tokenizer L1 prefix cache on by default, NIXL disaggregation for vLLM-Omni pipelines, and the Spica deployment simulator.",
       "dateIso": "2026-08-14",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-4-0"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-4-0"
     },
     {
       "version": "v1.3.1",
-      "notesHref": "/dynamo/dev/reference/releases/v1-3-0#v131",
+      "notesHref": "/dynamo/reference/releases/v1-3-0#v131",
       "date": "Aug 5, 2026",
       "kind": "patch",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.3.1",
@@ -300,11 +300,11 @@
       "ucx": "1.20.x",
       "delta": "Patch release. Fixes disaggregated SGLang serving over AWS EFA on GB200: the SGLang EFA runtime moves to NIXL 1.3.2 and all three EFA images to EFA Installer 1.49.0. Backend pins are otherwise unchanged from v1.3.0.",
       "dateIso": "2026-08-05",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-3-0#v131"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-3-0#v131"
     },
     {
       "version": "v1.3.0",
-      "notesHref": "/dynamo/dev/reference/releases/v1-3-0",
+      "notesHref": "/dynamo/reference/releases/v1-3-0",
       "date": "Jul 20, 2026",
       "kind": "stable",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.3.0",
@@ -322,7 +322,7 @@
       "delta": "CUDA 12 container images discontinued; EFA variants retagged from -efa-amd64 to -efa (the images were already multi-arch — the old suffix was misleading); GA wheels published as 1.3.0.post1 (containers stay :1.3.0); UCX 1.20.x.",
       "notesSummary": "Tool-calling and reasoning overhaul, RL rollout serving, the largest Router buildout to date, SLA-driven Planner autoscaling, and production GPU Memory Service on Kubernetes.",
       "dateIso": "2026-07-20",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-3-0"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-3-0"
     },
     {
       "version": "v1.3.0-dev.1",
@@ -343,7 +343,7 @@
     },
     {
       "version": "v1.2.1",
-      "notesHref": "/dynamo/dev/reference/releases/v1-2-0",
+      "notesHref": "/dynamo/reference/releases/v1-2-0",
       "date": "Jun 13, 2026",
       "kind": "patch",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.2.1",
@@ -358,11 +358,11 @@
       },
       "delta": "Patch release. Same backend pins as v1.2.0.",
       "dateIso": "2026-06-13",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-2-0"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-2-0"
     },
     {
       "version": "v1.2.0",
-      "notesHref": "/dynamo/dev/reference/releases/v1-2-0",
+      "notesHref": "/dynamo/reference/releases/v1-2-0",
       "date": "Jun 2, 2026",
       "kind": "stable",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.2.0",
@@ -379,7 +379,7 @@
       "delta": "603 PRs from 82 authors. DGD/DGDR promoted to v1beta1; CRTC default approximate KV router; inter-pod GMS sidecar; Dynamo Snapshot on CRI-O / OpenShift; UCX 1.20.0.",
       "notesSummary": "DGD/DGDR v1beta1, CRTC as the default KV router, inter-pod GPU Memory Service, Dynamo Snapshot on CRI-O/OpenShift, and DeepSeek-V4 recipes on vLLM.",
       "dateIso": "2026-06-02",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-2-0"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-2-0"
     },
     {
       "version": "v1.2.0-deepseek-v4-dev.3",
@@ -413,7 +413,7 @@
     },
     {
       "version": "v1.1.1",
-      "notesHref": "/dynamo/dev/reference/releases/v1-1-0",
+      "notesHref": "/dynamo/reference/releases/v1-1-0",
       "date": "May 5, 2026",
       "kind": "patch",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.1.1",
@@ -428,11 +428,11 @@
       },
       "delta": "Patch release. Same backend pins as v1.1.0.",
       "dateIso": "2026-05-05",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-1-0"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-1-0"
     },
     {
       "version": "v1.1.0",
-      "notesHref": "/dynamo/dev/reference/releases/v1-1-0",
+      "notesHref": "/dynamo/reference/releases/v1-1-0",
       "date": "May 1, 2026",
       "kind": "stable",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.1.0",
@@ -449,7 +449,7 @@
       "delta": "Planner split into its own dynamo-planner image (artifact boundary change). First 1.y.z publication of dynamo-protocols on crates.io; dynamo-async-openai deprecated at final 1.0.2.",
       "notesSummary": "Resilient KV routing at scale, Anthropic Messages API support, performance modeling and offline replay, and the multimodal embedding cache.",
       "dateIso": "2026-05-01",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-1-0"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-1-0"
     },
     {
       "version": "v1.1.0-dev.3",
@@ -506,7 +506,7 @@
     },
     {
       "version": "v1.0.2",
-      "notesHref": "/dynamo/dev/reference/releases/v1-0-0",
+      "notesHref": "/dynamo/reference/releases/v1-0-0",
       "date": "Apr 22, 2026",
       "kind": "patch",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.0.2",
@@ -521,11 +521,11 @@
       },
       "delta": "No artifact additions or removals versus v1.0.0.",
       "dateIso": "2026-04-22",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-0-0"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-0-0"
     },
     {
       "version": "v1.0.1",
-      "notesHref": "/dynamo/dev/reference/releases/v1-0-0",
+      "notesHref": "/dynamo/reference/releases/v1-0-0",
       "date": "Mar 16, 2026",
       "kind": "patch",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.0.1",
@@ -540,11 +540,11 @@
       },
       "delta": "No artifact additions or removals versus v1.0.0.",
       "dateIso": "2026-03-16",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-0-0"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-0-0"
     },
     {
       "version": "v1.0.0",
-      "notesHref": "/dynamo/dev/reference/releases/v1-0-0",
+      "notesHref": "/dynamo/reference/releases/v1-0-0",
       "date": "Mar 12, 2026",
       "kind": "stable",
       "github": "https://github.com/ai-dynamo/dynamo/releases/tag/v1.0.0",
@@ -560,7 +560,7 @@
       "delta": "snapshot-agent image and EFA variants for vLLM and TensorRT-LLM. First publish of dynamo-mocker and dynamo-kv-router crates. snapshot Helm chart added (preview); deprecated dynamo-crds dropped from the publish stream.",
       "notesSummary": "First GA release: unified configuration, Kubernetes production readiness, multimodal serving, and the agents surface.",
       "dateIso": "2026-03-12",
-      "notesUrl": "https://docs.nvidia.com/dynamo/dev/reference/releases/v1-0-0"
+      "notesUrl": "https://docs.nvidia.com/dynamo/reference/releases/v1-0-0"
     },
     {
       "version": "v0.9.1",
