@@ -149,9 +149,9 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
 > **Migrate:** Move the flag from SGLang and vLLM workers to `python -m dynamo.frontend`, and review values such as `{"enable_thinking": false}` since they now affect all backends.
 
-<span className="dynref-badge dynref-badge--blue">Behavioral</span> **OpenAI errors:** Handler-rendered OpenAI errors, including backend client errors, now return HTTP 422 even with `--reject-media` off (previous status such as 400 -> 422) ([#17874](https://github.com/ai-dynamo/dynamo/pull/17874)).
+<span className="dynref-badge dynref-badge--blue">Behavioral</span> **OpenAI errors:** OpenAI error responses that a handler or backend has already rendered now keep their HTTP status even with `--reject-media` off, so a rendered 422 reaches the client as 422 (rewritten to 400 -> preserved). Request-body parsing failures and invalid-request errors that the frontend renders, including backend `InvalidArgument` errors, still return HTTP 400 ([#17874](https://github.com/ai-dynamo/dynamo/pull/17874)).
 
-> **Migrate:** Update clients and gateways that key off HTTP status to treat 422 as a client validation error.
+> **Migrate:** Keep treating HTTP 400 as an invalid request. Update clients and gateways that key off HTTP status to also accept a 422 passed through from a backend as a client error, rather than expecting 400.
 
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **Frontend Request Input Validation:** Control-token spellings in request text (for example `<|im_end|>`) now encode as ordinary text by default (`DYN_REQUEST_CONTROL_TOKENS_AS_TEXT=1` implicit), rendered chat prompts with NUL bytes are rejected with HTTP 400, and request bodies with duplicate JSON keys are rejected before dispatch ([#18159](https://github.com/ai-dynamo/dynamo/pull/18159), [#18307](https://github.com/ai-dynamo/dynamo/pull/18307)).
 

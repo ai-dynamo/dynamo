@@ -14,6 +14,7 @@ SPDX-License-Identifier: Apache-2.0
 | Worker selection | `dynamo-sticky-min-load` | `src/sticky_min_load.rs` |
 | Worker selection | `random`, `round-robin`, `least-loaded`, `device-aware-weighted` | `src/router_modes/` |
 | Worker selection and request classifier | `thunderagent` | `src/thunderagent/` |
+| Worker selection and request classifier | `duru` | `src/duru/` |
 | Request classifier | `output_length_prediction` | `src/output_length/` |
 
 The factory exports in `src/lib.rs` choose the default for live selection and seeded replay, and `startup_policy_parameters` reports the parameters that default starts with without going through the factory. Keep `default_factory`, `default_factory_with_rng` and `startup_policy_parameters` on the same implementation when changing the default. The host registry adds the routing modes and the linear policy, so every host can select `dynamo-linear-cost-fn`; `register` adds the other named policies.

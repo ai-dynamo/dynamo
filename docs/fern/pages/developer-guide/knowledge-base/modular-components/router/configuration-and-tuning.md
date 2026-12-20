@@ -40,7 +40,7 @@ Every replica in a worker set must have the same model deployment card checksum.
 
 ### Worker-Selection Policies
 
-KV mode uses the [two-tier policy](two-tier-policy.mdx) by default. To keep additive scoring, select `dynamo-linear-cost-fn` as shown below. The deprecated name `dynamo-default-cost-fn` still selects linear scoring. The frontend ships `default`, `round-robin`, `random`, `least-loaded`, `dynamo-linear-cost-fn`, `kvcr`, `thunderagent`, `dynamo-two-tier-cost-fn` and `dynamo-sticky-min-load`; what each does is in [Built-In Policies](../../../../reference/components/frontend-configuration.mdx#built-in-policies).
+KV mode uses the [two-tier policy](two-tier-policy.mdx) by default. To keep additive scoring, select `dynamo-linear-cost-fn` as shown below. The deprecated name `dynamo-default-cost-fn` still selects linear scoring. The frontend ships `default`, `round-robin`, `random`, `least-loaded`, `dynamo-linear-cost-fn`, `kvcr`, `thunderagent`, `duru`, `dynamo-two-tier-cost-fn` and `dynamo-sticky-min-load`; what each does is in [Built-In Policies](../../../../reference/components/frontend-configuration.mdx#built-in-policies).
 
 ```yaml
 worker_selection:
