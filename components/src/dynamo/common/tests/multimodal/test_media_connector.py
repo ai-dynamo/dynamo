@@ -4,7 +4,6 @@
 """Unit tests for DynamoMediaConnector and its ImageLoader integration."""
 
 import base64
-import errno
 import sys
 import wave
 from io import BytesIO
@@ -14,7 +13,7 @@ import pytest
 from PIL import Image
 
 import dynamo.common.multimodal.media_connector as media_connector_module
-from dynamo.common.http import HttpResourceError, HttpStatusError
+from dynamo.common.http import HttpStatusError
 from dynamo.common.http.url_validator import MediaSizeError, UrlValidationError
 from dynamo.common.multimodal.audio_loader import AudioLoader
 from dynamo.common.multimodal.image_loader import ImageLoader
@@ -42,15 +41,13 @@ def _make_pil_image() -> Image.Image:
 @pytest.mark.vllm
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "error",
+    "client_error",
     [
-        HttpResourceError(errno.EMFILE, "Too many open files"),
-        OSError("out of memory when reading image file"),
         UrlValidationError("blocked host"),
         HttpStatusError(415, "Unsupported Media Type", "https://example.com/x.jpg"),
     ],
 )
-async def test_connector_does_not_fallback_on_terminal_error(error, monkeypatch):
+async def test_connector_does_not_fallback_on_client_error(client_error, monkeypatch):
     connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
     if connector_class is None:
         pytest.skip("vLLM is not installed")
@@ -61,12 +58,12 @@ async def test_connector_does_not_fallback_on_terminal_error(error, monkeypatch)
     connector.media_io_kwargs = {}
     connector.allowed_media_domains = None
     connector._image_loader = AsyncMock()
-    connector._image_loader.load_image.side_effect = error
+    connector._image_loader.load_image.side_effect = client_error
 
-    with pytest.raises(type(error)) as exc_info:
+    with pytest.raises(type(client_error)) as exc_info:
         await connector.fetch_image_async("https://example.com/x.jpg")
 
-    assert exc_info.value is error
+    assert exc_info.value is client_error
     parent_fetch.assert_not_awaited()
 
 

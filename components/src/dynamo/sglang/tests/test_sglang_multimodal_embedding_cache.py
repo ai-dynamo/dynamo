@@ -32,7 +32,6 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
     MultimodalEmbeddingCacheManager,
 )
 from dynamo.common.multimodal import TransferRequest
-from dynamo.sglang.request_handlers.multimodal import nvdec_video_decoder
 from dynamo.sglang.request_handlers.multimodal.encode_worker_handler import (
     Modality,
     MultimodalEncodeWorkerHandler,
@@ -906,7 +905,7 @@ def nvdec_failure(nvdec_handler, monkeypatch):
 
 
 @pytest.fixture
-def software_loader(monkeypatch):
+def software_loader(nvdec_handler, monkeypatch):
     original = Mock(spec=lambda video: None)
     module = SimpleNamespace(__name__="encoder", load_video=original)
     module.preprocess_video = module.preprocess = AsyncMock(spec=lambda video: None)
@@ -914,19 +913,33 @@ def software_loader(monkeypatch):
         f"{_HANDLER_MOD}.get_encoder_preprocessor_modules", lambda: (module,)
     )
     monkeypatch.setattr(f"{_HANDLER_MOD}.SGLANG_VIDEO_DECODER_AVAILABLE", True)
-    monkeypatch.setattr(f"{_HANDLER_MOD}.VideoDecoderWrapper", SimpleNamespace)
+    monkeypatch.setattr(
+        f"{_HANDLER_MOD}.VideoDecoderWrapper", SimpleNamespace, raising=False
+    )
     with monkeypatch.context() as isolated:
         isolated.setattr(importlib, "import_module", Mock(side_effect=ImportError))
+        # The wrapper loaded at startup must still work if re-import fails.
+        isolated.setitem(sys.modules, "sglang.srt.utils.video_decoder", None)
         _install_load_video_passthrough()
         _install_nvdec_video_metadata_shim()
+    nvdec_handler.encoder.encode_mock.side_effect = lambda items, _: [
+        module.load_video(item) for item in items
+    ]
     return module, original
+
+
+def test_video_passthrough_reuses_loaded_wrapper(software_loader):
+    module, load = software_loader
+    decoder = SimpleNamespace()
+    assert module.load_video(decoder) is decoder
+    load.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_recovered_video_does_not_mask_another_clip_error(
     nvdec_handler, nvdec_failure, software_loader, monkeypatch
 ):
-    module, load = software_loader
+    _, load = software_loader
     error = ValueError("invalid second clip")
     load.side_effect = [SimpleNamespace(), error]
     monkeypatch.setattr(
@@ -935,27 +948,13 @@ async def test_recovered_video_does_not_mask_another_clip_error(
     monkeypatch.setattr(
         f"{_HANDLER_MOD}.should_use_nvdec", Mock(side_effect=[True, False])
     )
-    nvdec_handler.encoder.encode_mock.side_effect = lambda items, _: [
-        module.load_video(item) for item in items
-    ]
 
     with pytest.raises(ValueError) as raised:
-        await nvdec_handler._encode_media(
-            ["https://x/a", "https://x/b"], Modality.VIDEO
+        await nvdec_handler._encode_with_cache(
+            ["https://x/a", "https://x/b"], [None, None], Modality.VIDEO
         )
     assert raised.value is error
     assert [call.args[0] for call in load.call_args_list] == [b"video", b"bad"]
-
-
-@pytest.mark.asyncio
-async def test_wrapped_image_resource_error(nvdec_handler):
-    error = OSError(errno.ENOMEM, "Pillow")
-    bad_request = ValueError("bad image")
-    bad_request.__cause__ = error
-    nvdec_handler.encoder.encode_mock.side_effect = bad_request
-    with pytest.raises(OSError) as raised:
-        await nvdec_handler._encode_media([b"image"], Modality.IMAGE)
-    assert raised.value is error
 
 
 @pytest.mark.asyncio
@@ -966,11 +965,8 @@ async def test_nvdec_resource_error_survives_failed_fallback(
     if not cached:
         nvdec_handler._embedding_cache = None
     software_error = ValueError("software decode failed")
-    module, load = software_loader
+    _, load = software_loader
     load.side_effect = software_error
-    nvdec_handler.encoder.encode_mock.side_effect = lambda items, _: module.load_video(
-        items[0]
-    )
     request = {
         "token_ids": [101, nvdec_handler.video_token_id, 102],
         "stop_conditions": {"max_tokens": 8},
@@ -987,7 +983,7 @@ async def test_nvdec_resource_error_survives_failed_fallback(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("disable_nvdec", [True, False])
 async def test_wrapped_software_resource_error_takes_priority(
-    nvdec_handler, nvdec_failure, monkeypatch, disable_nvdec
+    nvdec_handler, nvdec_failure, software_loader, monkeypatch, disable_nvdec
 ):
     if disable_nvdec:
         monkeypatch.setenv("DYN_DISABLE_NVDEC", "1")
@@ -997,13 +993,19 @@ async def test_wrapped_software_resource_error_takes_priority(
     decode_error.__context__ = software_error
     bad_request = ValueError("bad request")
     bad_request.__cause__ = decode_error
-    nvdec_handler.encoder.encode_mock.side_effect = bad_request
+    _, load = software_loader
+    if disable_nvdec:
+        nvdec_handler.encoder.encode_mock.side_effect = bad_request
+    else:
+        load.side_effect = bad_request
 
     with pytest.raises(OSError) as raised:
         await nvdec_handler._encode_with_cache(
             ["https://x/clip.mp4"], [None], Modality.VIDEO
         )
     assert raised.value is software_error
+    if not disable_nvdec:
+        load.assert_called_once_with(b"video")
 
 
 @pytest.mark.asyncio
@@ -1022,18 +1024,6 @@ async def test_nvdec_probe_resource_failure_allows_software_retry(
     assert retry.content == b"video"
     assert retry.error is nvdec_failure
     assert other == b"video"
-
-
-@pytest.mark.asyncio
-async def test_nvdec_resource_error_without_software_decoder(
-    nvdec_handler, nvdec_failure, monkeypatch
-):
-    monkeypatch.setattr(
-        f"{_HANDLER_MOD}._software_video_decoder_imports", lambda: False
-    )
-    with pytest.raises(OSError) as raised:
-        await nvdec_handler._maybe_nvdec_decoder("https://x/clip.mp4")
-    assert raised.value is nvdec_failure
 
 
 @pytest.mark.asyncio
@@ -1140,38 +1130,28 @@ async def test_disabled_nvdec_validates_url_before_reporting_decoders(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resource_failure", [False, True])
 async def test_decode_failure_without_software_decoder_is_actionable(
-    nvdec_handler, monkeypatch
+    nvdec_handler, nvdec_failure, monkeypatch, resource_failure
 ) -> None:
-    """NVDEC failed AND no software decoder exists: the bytes would only die
-    deep inside SGLang with the payload repr in the message, so the fallback
-    must raise the actionable error instead of passing them on."""
     from dynamo.common.multimodal.codec_errors import MissingMediaDecoderError
 
-    monkeypatch.setattr(f"{_HANDLER_MOD}.nvdec_available", lambda: True)
-    nvdec_handler.encoder.model_type = "qwen2_5_vl"
-    monkeypatch.setattr(
-        f"{_HANDLER_MOD}.validate_media_url",
-        AsyncMock(return_value="https://x/clip.mp4"),
-    )
-    monkeypatch.setattr(f"{_HANDLER_MOD}.fetch_bytes", AsyncMock(return_value=b"bytes"))
-    monkeypatch.setattr(f"{_HANDLER_MOD}.probe_video_codec", lambda _b: "h264")
-    monkeypatch.setattr(f"{_HANDLER_MOD}.should_use_nvdec", lambda _c: True)
-
-    def _boom(_data):
-        raise RuntimeError("NVDEC init failed")
-
-    monkeypatch.setattr(f"{_HANDLER_MOD}.NvdecVideoDecoder", _boom)
     monkeypatch.setattr(
         f"{_HANDLER_MOD}._software_video_decoder_imports", lambda: False
     )
-
-    with pytest.raises(MissingMediaDecoderError) as exc_info:
+    if not resource_failure:
+        monkeypatch.setattr(
+            f"{_HANDLER_MOD}.NvdecVideoDecoder",
+            Mock(side_effect=RuntimeError("NVDEC init failed")),
+        )
+    with pytest.raises(
+        OSError if resource_failure else MissingMediaDecoderError
+    ) as raised:
         await nvdec_handler._maybe_nvdec_decoder("https://x/clip.mp4")
-
-    # h264 + NVDEC "available" but failing: the message still leads with the
-    # capability/hardware framing and carries the install remedy.
-    assert "install_media_decoders sglang" in str(exc_info.value)
+    if resource_failure:
+        assert raised.value is nvdec_failure
+    else:
+        assert "install_media_decoders sglang" in str(raised.value)
 
 
 @pytest.mark.asyncio
@@ -1291,24 +1271,6 @@ def test_video_passthrough_import_preserves_resource_error(monkeypatch, target):
     with pytest.raises(OSError) as raised:
         _install_load_video_passthrough()
     assert raised.value is error
-
-
-@pytest.mark.skipif(
-    not nvdec_video_decoder.SGLANG_VIDEO_DECODER_AVAILABLE, reason="SGLang required"
-)
-def test_video_passthrough_reuses_loaded_wrapper(monkeypatch):
-    encoder = SimpleNamespace(__name__="encoder", load_video=lambda _: None)
-
-    def probe(name):
-        if name == "sglang.srt.disaggregation.encoder.preprocessor":
-            return encoder
-        raise OSError(errno.ENOENT, name)
-
-    monkeypatch.setitem(sys.modules, "sglang.srt.utils.video_decoder", None)
-    monkeypatch.setattr(importlib, "import_module", probe)
-    _install_load_video_passthrough()
-    decoder = Mock(spec=nvdec_video_decoder.VideoDecoderWrapper)
-    assert encoder.load_video(decoder) is decoder
 
 
 def test_load_video_passthrough_patches_the_encoder_binding() -> None:

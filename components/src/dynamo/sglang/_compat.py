@@ -38,10 +38,7 @@ from sglang.srt.disaggregation.kv_events import BlockStored
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform as sglang_get_platform
 
-from dynamo.common.resource_errors import (
-    find_host_resource_error,
-    is_host_resource_error,
-)
+from dynamo.common.resource_errors import is_host_resource_error
 from dynamo.llm.exceptions import InvalidArgument
 
 try:
@@ -336,22 +333,29 @@ def get_encoder_preprocessor_modules() -> tuple[ModuleType, ...]:
     return tuple(modules)
 
 
-def raise_media_resource_error(
+def raise_video_resource_error(
     exc: Exception, nvdec_error: Exception | None = None
 ) -> None:
-    """Prefer the software decoder's host failure, then this clip's NVDEC failure."""
-    resource = find_host_resource_error(exc)
-    if resource is not None:
-        if resource is not exc:
-            raise resource from None
-    elif nvdec_error is not None:
+    """Prefer a wrapped software resource failure to this clip's NVDEC failure."""
+    # SGLang wraps decode failures as bad input. Bound the walk in case of cycles.
+    cause: BaseException | None = exc
+    for _ in range(8):
+        if cause is None:
+            break
+        if is_host_resource_error(cause):
+            if cause is exc:
+                return
+            raise cause from None
+        if cause.__cause__ is not None or cause.__suppress_context__:
+            cause = cause.__cause__
+        else:
+            cause = cause.__context__
+    if nvdec_error is not None:
         raise nvdec_error from exc
 
 
 async def mm_encode(
-    encoder: Any,
-    media_inputs: list[Any],
-    modality: Any,
+    encoder: Any, media_inputs: list[Any], modality: Any
 ) -> tuple[Any, Any, dict[str, Any]]:
     """Encode media across the supported SGLang MMEncoder APIs."""
     legacy_encode = getattr(encoder, "_encode", None)
@@ -379,8 +383,8 @@ async def mm_encode(
             use_global_cache=False,
         )
     except Exception as exc:
-        if getattr(modality, "name", modality) in ("IMAGE", "VIDEO"):
-            raise_media_resource_error(exc)
+        if getattr(modality, "name", modality) == "VIDEO":
+            raise_video_resource_error(exc)
         raise
 
     # Software decoding succeeded. An embedding failure has its own cause.

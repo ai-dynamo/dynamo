@@ -53,7 +53,7 @@ from dynamo.sglang._compat import (
     get_encoder_preprocessor_modules,
     get_mm_encoder_class,
     mm_encode,
-    raise_media_resource_error,
+    raise_video_resource_error,
 )
 from dynamo.sglang.args import Config
 from dynamo.sglang.protocol import (
@@ -175,18 +175,21 @@ def _install_load_video_passthrough() -> None:
                 video_file, VideoDecoderWrapper
             ):
                 return video_file
-            if not isinstance(video_file, _VideoFallback):
-                return orig(video_file, *args, **kwargs)
+            fallback = video_file if isinstance(video_file, _VideoFallback) else None
             try:
-                decoder = orig(video_file.content, *args, **kwargs)
+                decoder = orig(
+                    fallback.content if fallback else video_file, *args, **kwargs
+                )
             except Exception as exc:
-                raise_media_resource_error(exc, video_file.error)
+                raise_video_resource_error(exc, fallback.error if fallback else None)
                 raise
             # SGLang may defer reading frames until preprocess_video.
-            if SGLANG_VIDEO_DECODER_AVAILABLE and isinstance(
-                decoder, VideoDecoderWrapper
+            if (
+                fallback
+                and SGLANG_VIDEO_DECODER_AVAILABLE
+                and isinstance(decoder, VideoDecoderWrapper)
             ):
-                decoder._dynamo_nvdec_error = video_file.error
+                decoder._dynamo_nvdec_error = fallback.error
             return decoder
 
         _load_video_passthrough._dynamo_nvdec_passthrough = True  # type: ignore[attr-defined]
@@ -263,7 +266,7 @@ def _install_nvdec_video_metadata_shim() -> None:
             try:
                 video, metadata = await _orig(vr, *args, **kwargs)
             except Exception as exc:
-                raise_media_resource_error(
+                raise_video_resource_error(
                     exc, getattr(vr, "_dynamo_nvdec_error", None)
                 )
                 raise
@@ -817,8 +820,14 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
         # SGLang's _encode outputs are already on CPU; use CPU as target for consistency
         target_device = torch.device("cpu")
         if uncached_inputs:
+            # H.264/H.265 video URLs are hardware-decoded to frames here;
+            # decoded images and other media inputs pass through unchanged.
+            # Cache keys remain based on the original media descriptors.
+            encode_inputs = await self._build_encode_inputs(
+                uncached_inputs, modality_name
+            )
             grid_dim, new_embeddings, aux_data = await self._encode_media(
-                uncached_inputs, modality
+                encode_inputs, modality
             )
             # Verify SGLang output is on CPU as expected
             if new_embeddings.device != target_device:
@@ -894,9 +903,7 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
     async def _encode_media(
         self, media_inputs: list[Any], modality: Any
     ) -> tuple[Any, torch.Tensor, dict[str, Any]]:
-        modality_name = getattr(modality, "name", modality)
-        inputs = await self._build_encode_inputs(media_inputs, modality_name)
-        return await mm_encode(self.encoder, inputs, modality)
+        return await mm_encode(self.encoder, media_inputs, modality)
 
     def _extract_media_inputs(
         self, request: Dict[str, Any]
@@ -1164,8 +1171,18 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                             prechecked_entries=batch.prechecked_entries,
                         )
                     else:
+                        # The embedding cache is off by default, so this is the
+                        # path a stock deployment takes. It must apply the same
+                        # NVDEC conversion as the cached branch -- otherwise raw
+                        # URLs reach SGLang, which has no video decoder in the
+                        # codec-compliant image, and every H.264/H.265 request
+                        # fails. Not hoisted above the branch because
+                        # _encode_with_cache converts only its uncached subset.
+                        encode_inputs = await self._build_encode_inputs(
+                            media_inputs, modality_name
+                        )
                         grid_dim, embeddings, aux_data = await self._encode_media(
-                            media_inputs, modality_enum
+                            encode_inputs, modality_enum
                         )
 
                 grid_list = self._ensure_batched_grid(grid_dim, len(media_inputs))

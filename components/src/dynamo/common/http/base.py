@@ -48,10 +48,6 @@ class HttpConnectionError(HttpError):
     """Network-layer failure: DNS, refused, reset, half-close."""
 
 
-class HttpResourceError(OSError, HttpError):
-    """Local resource exhaustion during a fetch. Retain errno for media loaders."""
-
-
 class HttpConfigurationError(HttpError):
     """The deployment is configured so the fetch cannot be made safely.
 

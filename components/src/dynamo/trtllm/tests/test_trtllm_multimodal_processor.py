@@ -392,10 +392,9 @@ async def test_audio_with_remote_image_embeddings_fails_closed() -> None:
     [
         UrlValidationError("blocked IP literal"),
         HttpStatusError(415, "Unsupported Media Type", "https://example.com/x.png"),
-        OSError("out of memory when reading image file"),
     ],
 )
-async def test_image_errors_propagate(error, monkeypatch) -> None:
+async def test_client_errors_propagate(error, monkeypatch) -> None:
     # Mock tokenizer skips tokenizer_factory; mock loader forces the failure.
     processor = MultimodalRequestProcessor(
         model_type="multimodal",
@@ -550,88 +549,57 @@ async def test_h264_video_routes_through_nvdec(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("stage", "software_error"),
+    ("stage", "software_error", "expected"),
     [
-        ("vendor", MemoryError()),
-        ("tempfile", OSError(errno.EMFILE, "too many open files")),
-        ("nvdec", ValueError("software decode failed")),
-        ("nvdec", ImportError("cv2 is required")),
-        ("nvdec", OSError(errno.ENOMEM, "out of memory")),
-        ("nvdec", None),
-        ("probe", ValueError("software decode failed")),
-        ("vendor", ValueError("invalid video")),
-    ],
-    ids=[
-        "software-memory",
-        "tempfile-emfile",
-        "dual-failure",
-        "missing-software-decoder",
-        "software-error-takes-priority",
-        "software-recovers",
-        "probe-dual-failure",
-        "invalid-video",
+        ("vendor", MemoryError(), "software"),
+        ("tempfile", OSError(errno.EMFILE, "fd limit"), "software"),
+        ("nvdec", ValueError("decode failed"), "hardware"),
+        ("nvdec", ImportError("cv2 is required"), "hardware"),
+        ("nvdec", OSError(errno.ENOMEM, "out of memory"), "software"),
+        ("nvdec", None, "success"),
+        ("probe", ValueError("decode failed"), "hardware"),
+        ("vendor", ValueError("invalid video"), "client"),
     ],
 )
 async def test_video_resource_error_during_decode(
-    monkeypatch, stage, software_error
+    image_video_processor, monkeypatch, stage, software_error, expected
 ) -> None:
-    processor = MultimodalRequestProcessor(
-        model_type="multimodal",
-        model_dir="unused",
-        max_file_size_mb=10,
-        tokenizer=MagicMock(),
-    )
-    request = {
-        "multi_modal_data": {"video_url": [{"Url": "data:video/mp4;base64,AA=="}]},
-        "token_ids": [1],
-    }
+    processor, _ = image_video_processor(None)
     video = object()
+    _route_video(monkeypatch, stage, video)
     nvdec_error = OSError(errno.ENFILE, "file table full")
-    nvdec = MagicMock(side_effect=nvdec_error)
-    software = AsyncMock(return_value=video, side_effect=software_error)
-    monkeypatch.setattr(mmp, "probe_video_codec", lambda content: "h264")
-    probe = MagicMock(return_value=stage == "nvdec")
+    mmp._nvdec_video_data.side_effect = nvdec_error
     if stage == "probe":
-        probe.side_effect = nvdec_error
-    monkeypatch.setattr(mmp, "should_use_nvdec", probe)
-    monkeypatch.setattr(mmp, "_nvdec_video_data", nvdec)
-    monkeypatch.setattr(mmp, "async_load_video", software)
+        monkeypatch.setattr(mmp, "should_use_nvdec", MagicMock(side_effect=nvdec_error))
     if stage == "tempfile":
         monkeypatch.setattr(
             mmp,
             "tempfile",
             SimpleNamespace(NamedTemporaryFile=MagicMock(side_effect=software_error)),
         )
-    result = processor.process_openai_request(
-        request, embeddings=None, ep_disaggregated_params=None
-    )
-
-    if software_error is None:
-        processed = await result
-        assert processed["multi_modal_data"]["video"] == [video]
-    elif stage == "vendor" and isinstance(software_error, ValueError):
-        with pytest.raises(HttpStatusError) as exc_info:
-            await result
-        assert exc_info.value.status == 400
     else:
-        expected = (
-            nvdec_error
-            if stage in ("nvdec", "probe")
-            and isinstance(software_error, (ValueError, ImportError))
-            else software_error
-        )
-        with pytest.raises(type(expected)) as exc_info:
+        mmp.async_load_video.side_effect = software_error
+
+    result = processor.process_openai_request(
+        _request(image=False), embeddings=None, ep_disaggregated_params=None
+    )
+    if expected == "success":
+        assert (await result)["multi_modal_data"]["video"] == [video]
+    elif expected == "client":
+        with pytest.raises(HttpStatusError) as raised:
             await result
-        assert exc_info.value is expected
+        assert raised.value.status == 400
+    else:
+        error = nvdec_error if expected == "hardware" else software_error
+        with pytest.raises(type(error)) as raised:
+            await result
+        assert raised.value is error
         if isinstance(software_error, ValueError):
-            assert exc_info.value.__cause__ is software_error
+            assert raised.value.__cause__ is software_error
 
     if stage == "nvdec":
-        nvdec.assert_called_once()
-    if stage == "tempfile":
-        software.assert_not_awaited()
-    else:
-        software.assert_awaited_once()
+        mmp._nvdec_video_data.assert_called_once()
+    assert mmp.async_load_video.await_count == (0 if stage == "tempfile" else 1)
 
 
 def _decoded_frames(n: int = 2, h: int = 4, w: int = 5) -> np.ndarray:

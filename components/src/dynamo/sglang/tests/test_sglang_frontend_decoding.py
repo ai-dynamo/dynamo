@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-import errno
 import gc
 import inspect
 import json
@@ -853,63 +852,39 @@ def _new_prefill_handler() -> PrefillWorkerHandler:
     return handler
 
 
-@pytest.fixture(
-    params=[
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
         DisaggregationMode.AGGREGATED,
         DisaggregationMode.PREFILL,
         DisaggregationMode.DECODE,
-    ]
+    ],
 )
-def routed_generation(request, unused_tcp_port):
-    mode = request.param
+async def test_cache_salt_reaches_engine(mode, unused_tcp_port):
     handler = (
         _new_prefill_handler()
         if mode == DisaggregationMode.PREFILL
         else _new_decode_handler(enable_frontend_decoding=False)
     )
     handler.serving_mode = mode
-    payload = {
+    recorder = _GenerateRecorder()
+    handler.engine = recorder
+    request = {
         "token_ids": [1, 2, 3],
+        "routing": {"cache_salt": "tenant-a"},
+        "extra_args": {"nvext": {"cache_salt": "body-salt"}},
         "bootstrap_info": {
             "bootstrap_host": "prefill.invalid",
             "bootstrap_port": unused_tcp_port,
             "bootstrap_room": 7,
         },
     }
-    routed = (
-        {"request": payload, "sampling_params": {}}
+    routed_request = (
+        {"request": request, "sampling_params": {}}
         if mode == DisaggregationMode.PREFILL
-        else payload
+        else request
     )
-    return handler, payload, routed
-
-
-@pytest.mark.asyncio
-async def test_raw_video_generation_preserves_resource_error(routed_generation):
-    handler, request, routed = routed_generation
-    error = OSError(errno.EMFILE, "decord tempfile")
-
-    async def stream():
-        raise ValueError("failed to load video") from error
-        yield
-
-    handler.engine = SimpleNamespace(async_generate=AsyncMock(return_value=stream()))
-    url = "data:video/mp4;base64,AAAA"
-    request["multi_modal_data"] = {"video_url": [url]}
-    with pytest.raises(OSError) as raised:
-        async for _ in handler.generate(routed, _Context()):
-            pass
-    assert raised.value is error
-    assert handler.engine.async_generate.await_args.kwargs["video_data"] == [url]
-
-
-@pytest.mark.asyncio
-async def test_cache_salt_reaches_engine(routed_generation):
-    handler, request, routed_request = routed_generation
-    recorder = _GenerateRecorder()
-    handler.engine = recorder
-    request["routing"] = {"cache_salt": "tenant-a"}
-    request["extra_args"] = {"nvext": {"cache_salt": "body-salt"}}
 
     async for _ in handler.generate(routed_request, _Context()):
         pass

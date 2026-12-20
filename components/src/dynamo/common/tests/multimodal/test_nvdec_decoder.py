@@ -185,6 +185,13 @@ def test_should_use_nvdec_false_when_unavailable(monkeypatch):
     assert nd.should_use_nvdec("h264") is False
 
 
+@pytest.fixture
+def torch_mock(monkeypatch):
+    torch = Mock()
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    return torch
+
+
 @pytest.mark.parametrize(
     "dlpack_error, alternate_error, keep_dlpack",
     [
@@ -195,13 +202,10 @@ def test_should_use_nvdec_false_when_unavailable(monkeypatch):
     ],
 )
 def test_frame_conversion_error_priority(
-    monkeypatch, dlpack_error, alternate_error, keep_dlpack
+    torch_mock, dlpack_error, alternate_error, keep_dlpack
 ):
-    torch = Mock()
-    torch.from_dlpack.side_effect = dlpack_error
-    torch.as_tensor.side_effect = alternate_error
-    monkeypatch.setitem(sys.modules, "torch", torch)
-
+    torch_mock.from_dlpack.side_effect = dlpack_error
+    torch_mock.as_tensor.side_effect = alternate_error
     expected = dlpack_error if keep_dlpack else alternate_error
     with pytest.raises(type(expected)) as raised:
         nd._frame_to_rgb_hwc(object())
@@ -210,13 +214,10 @@ def test_frame_conversion_error_priority(
         assert raised.value.__cause__ is alternate_error
 
 
-def test_frame_conversion_allows_recovery_after_resource_error(monkeypatch):
-    torch = Mock()
-    torch.from_dlpack.side_effect = MemoryError()
+def test_frame_conversion_allows_recovery_after_resource_error(torch_mock):
+    torch_mock.from_dlpack.side_effect = MemoryError()
     pixels = np.zeros((2, 3, 3), dtype=np.uint8)
-    torch.as_tensor.return_value.cpu.return_value.numpy.return_value = pixels
-    monkeypatch.setitem(sys.modules, "torch", torch)
-
+    torch_mock.as_tensor.return_value.cpu.return_value.numpy.return_value = pixels
     np.testing.assert_array_equal(nd._frame_to_rgb_hwc(object()), pixels)
 
 

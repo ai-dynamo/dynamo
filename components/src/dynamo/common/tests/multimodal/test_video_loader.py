@@ -320,20 +320,20 @@ async def test_decode_video_bytes_routes_royalty_free_to_software(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_decode_video_bytes_falls_back_on_nvdec_failure(monkeypatch):
+@pytest.mark.parametrize("error", [RuntimeError("nvdec session limit"), MemoryError()])
+async def test_decode_video_bytes_falls_back_on_nvdec_failure(monkeypatch, error):
     loader = VideoLoader()
     frames = np.zeros((1, 2, 2, 3), dtype=np.uint8)
     monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda b: "hevc")
     monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: True)
 
-    def _boom(*a, **k):
-        raise RuntimeError("nvdec session limit")
-
-    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", _boom)
+    decode = Mock(side_effect=error)
+    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", decode)
     media_io = _RecordingMediaIO(frames)
 
     result = await loader._decode_video_bytes(b"hevc-bytes", media_io)
 
+    decode.assert_called_once()
     assert result is media_io.result  # NVDEC failure falls back, never raises
     assert media_io.calls == [b"hevc-bytes"]
 
@@ -350,71 +350,43 @@ async def test_decode_video_bytes_falls_back_on_nvdec_failure(monkeypatch):
 )
 async def test_video_resource_failure_reaches_batch(monkeypatch, failure):
     loader = VideoLoader()
-    monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda b: None)
-    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: False)
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda _: False)
     monkeypatch.setattr(video_loader_module, "_cv2_lacks_video_backend", lambda: True)
-
-    class MediaIO:
-        def load_bytes(self, content):
-            raise failure
-
-    async def load(url, media_io_kwargs=None):
-        return await loader._decode_video_bytes(b"video", MediaIO(), url)
-
-    monkeypatch.setattr(loader, "_load_video_with_vllm", load)
+    media_io = _RecordingMediaIO(None)
+    media_io.load_bytes = Mock(side_effect=failure)
+    monkeypatch.setattr(loader, "_create_vllm_video_io", lambda _: media_io)
     with pytest.raises(type(failure)) as exc:
-        await loader.load_video_batch([{"Url": "https://example.com/video.mp4"}])
+        await loader.load_video_batch([{"Url": "data:video/mp4;base64,dmlkZW8="}])
+    media_io.load_bytes.assert_called_once_with(b"video")
     assert exc.value is failure
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("stage", "nvdec_error", "software_recovers"),
+    ("stage", "error", "software_error"),
     [
-        ("should_use_nvdec", MemoryError(), False),
-        ("decode_video_nvdec", OSError(errno.EMFILE, "too many open files"), False),
-        ("decode_video_nvdec", OSError(errno.EMFILE, "too many open files"), True),
+        ("should_use_nvdec", MemoryError(), ValueError("decode failed")),
+        (
+            "decode_video_nvdec",
+            OSError(errno.EMFILE, "fd limit"),
+            ValueError("decode failed"),
+        ),
+        ("decode_video_nvdec", MemoryError(), None),  # OpenCV returned no frames.
     ],
 )
-async def test_nvdec_resource_failure_allows_software_retry(
-    monkeypatch, stage, nvdec_error, software_recovers
+async def test_failed_software_retry_keeps_nvdec_error(
+    monkeypatch, stage, error, software_error
 ):
-    loader = VideoLoader()
-    monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda b: "h264")
-    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: True)
-
-    def fail(*args, **kwargs):
-        raise nvdec_error
-
-    monkeypatch.setattr(video_loader_module, stage, fail)
-    frames = np.zeros((1, 2, 2, 3), dtype=np.uint8)
-    media_io = _RecordingMediaIO(frames)
-    if software_recovers:
-        assert await loader._decode_video_bytes(b"video", media_io) is media_io.result
-        assert media_io.calls == [b"video"]
-    else:
-        software_error = ValueError("Could not open video stream")
-        software_decode = Mock(side_effect=software_error)
-        monkeypatch.setattr(media_io, "load_bytes", software_decode)
-        with pytest.raises(type(nvdec_error)) as exc:
-            await loader._decode_video_bytes(b"video", media_io)
-        software_decode.assert_called_once_with(b"video")
-        assert exc.value is nvdec_error
-        assert exc.value.__cause__ is software_error
-
-
-@pytest.mark.asyncio
-async def test_empty_software_retry_keeps_nvdec_resource_error(monkeypatch):
-    error = MemoryError("NVDEC")
     monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda _: True)
-    monkeypatch.setattr(
-        video_loader_module, "decode_video_nvdec", Mock(side_effect=error)
-    )
+    monkeypatch.setattr(video_loader_module, stage, Mock(side_effect=error))
     media_io = _RecordingMediaIO(np.empty((0, 2, 2, 3), dtype=np.uint8))
-    with pytest.raises(MemoryError) as raised:
+    media_io.load_bytes = Mock(side_effect=software_error, return_value=media_io.result)
+
+    with pytest.raises(type(error)) as raised:
         await VideoLoader()._decode_video_bytes(b"video", media_io)
     assert raised.value is error
-    assert media_io.calls == [b"video"]
+    assert raised.value.__cause__ is software_error
+    media_io.load_bytes.assert_called_once_with(b"video")
 
 
 class _RecordingMediaIO:

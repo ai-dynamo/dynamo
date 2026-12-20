@@ -34,7 +34,6 @@ from dynamo.sglang._compat import (
     cache_salt_kwargs,
     filter_supported_async_generate_kwargs,
     prefill_dp_rank_kwargs,
-    raise_media_resource_error,
     require_reasoning_kwargs,
     routed_dp_rank_kwargs,
     supports_external_mm_hashes,
@@ -841,7 +840,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             else "aggregated",
             context.id(),
         )
-        video_data: list[str] | list[FrontendDecodedVideo] | None = None
         try:
             if self.serving_mode == DisaggregationMode.DECODE:
                 validate_disagg_parallel_sampling(request)
@@ -974,7 +972,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     request, routing_labels=self._mm_routing_labels_supported
                 )
 
-                video_data = decode_mm_kwargs.get("video_data")
                 nvtx_stages.engine_start(sglang_request_id)
                 decode = await self.engine.async_generate(
                     **input_param,
@@ -1044,6 +1041,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 mm_data = request.get("multi_modal_data", {})
                 audio_data = extract_media_urls(mm_data, AUDIO_URL_KEY)
                 image_data: list[str] | list[PILImage] | None
+                video_data: list[str] | list[FrontendDecodedVideo] | None
                 if self._enable_frontend_decoding:
                     # Invariant from __init__: _image_loader is non-None iff
                     # _enable_frontend_decoding is True. Assert narrows the
@@ -1145,10 +1143,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         nvtx_stages=nvtx_stages,
                     ):
                         yield out
-        except Exception as exc:
-            if video_data:
-                raise_media_resource_error(exc)
-            raise
         finally:
             nvtx_stages.close()
 

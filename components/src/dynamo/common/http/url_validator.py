@@ -18,7 +18,6 @@ Set ``DYN_MM_ALLOW_REMOTE_URLS=0`` to refuse every ``http(s)://`` URL.
 
 import argparse
 import asyncio
-import errno
 import ipaddress
 import logging
 import os
@@ -30,7 +29,6 @@ from typing import Final
 from urllib.parse import unquote, urlparse
 
 from dynamo.common.configuration.utils import parse_bool
-from dynamo.common.resource_errors import is_host_resource_error
 
 logger = logging.getLogger(__name__)
 
@@ -350,8 +348,6 @@ async def validate_url(url: str, policy: UrlValidationPolicy) -> str:
     try:
         infos = await loop.getaddrinfo(host, None)
     except socket.gaierror as exc:
-        if exc.errno == socket.EAI_MEMORY:
-            raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM)) from None
         raise UrlValidationError(
             f"Could not resolve host '{describe_media_source(host)}': {exc}"
         ) from exc
@@ -389,8 +385,6 @@ def validate_local_path(path: str, policy: UrlValidationPolicy) -> Path:
     except FileNotFoundError as exc:
         raise UrlValidationError(f"File not found: {label}") from exc
     except OSError as exc:
-        if is_host_resource_error(exc):
-            raise OSError(exc.errno, os.strerror(exc.errno)) from None
         # ``exc`` renders the offending filename in full -- ENAMETOOLONG on a
         # 200,000-character name gives a 200,069-character string -- which walks
         # straight past ``label``'s bound into the error response and the log.
@@ -413,10 +407,6 @@ def validate_local_path(path: str, policy: UrlValidationPolicy) -> Path:
         raise UrlValidationError(
             "Configured allowed_local_path does not exist"
         ) from exc
-    except OSError as exc:
-        if is_host_resource_error(exc):
-            raise OSError(exc.errno, os.strerror(exc.errno)) from None
-        raise
 
     try:
         resolved.relative_to(allowed)

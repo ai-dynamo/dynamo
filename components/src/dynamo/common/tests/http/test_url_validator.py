@@ -9,7 +9,6 @@ the media loaders, so they run quickly with no network and no vLLM imports.
 
 from __future__ import annotations
 
-import errno
 import ipaddress
 import logging
 import re
@@ -356,15 +355,6 @@ async def test_validate_url_accepts_public_host() -> None:
         await validate_url("https://example.com/x.png", STRICT_HTTPS)
 
 
-async def test_dns_memory_failure_is_a_host_error() -> None:
-    with patch(
-        "dynamo.common.http.url_validator.socket.getaddrinfo",
-        side_effect=socket.gaierror(socket.EAI_MEMORY, "allocation failed"),
-    ), pytest.raises(OSError) as caught:
-        await validate_url("https://example.com/x.png", STRICT_HTTPS)
-    assert caught.value.errno == errno.ENOMEM
-
-
 async def test_validate_url_resolution_failure_raises() -> None:
     with patch(
         "dynamo.common.http.url_validator.socket.getaddrinfo",
@@ -579,18 +569,6 @@ def test_validate_local_path_bounds_the_path_in_its_message(tmp_path) -> None:
 
     assert len(str(excinfo.value)) < 500
     assert "200010 chars" in str(excinfo.value)  # true size stays visible
-
-
-def test_local_path_resource_failure_hides_filename(tmp_path) -> None:
-    policy = UrlValidationPolicy(allowed_local_path=str(tmp_path))
-    error = OSError(errno.ENOMEM, "cannot allocate memory", "private-path")
-    with (
-        patch.object(Path, "resolve", side_effect=error),
-        pytest.raises(OSError) as exc,
-    ):
-        validate_local_path(str(tmp_path / "video.mp4"), policy)
-    assert exc.value.errno == errno.ENOMEM
-    assert "private-path" not in str(exc.value)
 
 
 def test_validate_local_path_bounds_the_oserror_diagnostic(tmp_path) -> None:
