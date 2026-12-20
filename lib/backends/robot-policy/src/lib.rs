@@ -16,7 +16,7 @@ use bytes::Bytes;
 use dynamo_backend_common::{
     DynamoError, EngineConfig,
     error::{cannot_connect, engine_shutdown, invalid_argument},
-    experimental::actions::{ActionEngine, ActionFrame, ActionFrameKind, ActionResponse},
+    experimental::frames::{Frame, FrameEngine, FrameKind, FrameResponse},
     transport::{GrpcEndpoint, lazy_channel},
 };
 use dynamo_runtime::{
@@ -77,7 +77,7 @@ impl std::fmt::Display for ProbeFailure {
     }
 }
 
-/// One gRPC policy scheduler replica, hosted directly by Dynamo as a single [`ActionEngine`].
+/// One gRPC policy scheduler replica, hosted directly by Dynamo as a single [`FrameEngine`].
 struct PolicyReplica {
     url: String,
     client: Client,
@@ -203,7 +203,7 @@ where
 }
 
 #[async_trait::async_trait]
-impl ActionEngine for PolicyReplica {
+impl FrameEngine for PolicyReplica {
     async fn start(&self, _: u64) -> Result<EngineConfig, DynamoError> {
         // Not through `observed`: the host logs what each probe finds, and builds a new
         // replica for the next one.
@@ -228,10 +228,7 @@ impl ActionEngine for PolicyReplica {
         Ok(())
     }
 
-    async fn generate(
-        &self,
-        frames: ManyIn<ActionFrame>,
-    ) -> Result<ManyOut<ActionResponse>, DynamoError> {
+    async fn generate(&self, frames: ManyIn<Frame>) -> Result<ManyOut<FrameResponse>, DynamoError> {
         if self.closed.is_cancelled() {
             return Err(engine_shutdown("policy replica stopped"));
         }
@@ -257,7 +254,7 @@ impl ActionEngine for PolicyReplica {
         let stop = context.clone();
         let session = Uuid::new_v4().to_string();
         let stream = async_stream::stream! {
-            yield ActionResponse::from_data(ActionFrame::binary(metadata));
+            yield FrameResponse::from_data(Frame::binary(metadata));
             // Stock clients match replies to requests by order. Each stock frame, and a
             // frame this engine rejects, takes a turn in arrival order and waits for the
             // turn before it. The turn is taken while the frame is mapped, because the order
@@ -268,7 +265,7 @@ impl ActionEngine for PolicyReplica {
             // Limit both outstanding observations and buffered replies per robot.
             let replies = input.enumerate().map(|(index, frame)| {
                 let client = client.clone();
-                let client_close = frame.kind == ActionFrameKind::Close;
+                let client_close = frame.kind == FrameKind::Close;
                 let request = PolicyRequest::decode(frame, &session, index as u64);
                 let turn = match &request {
                     Ok(request) if request.tagged => None,
@@ -303,15 +300,15 @@ impl ActionEngine for PolicyReplica {
                     biased;
                     // 1012, so the client and the route span see a withdrawn replica, not a
                     // finished session.
-                    _ = &mut cancelled => ActionFrame::close(
+                    _ = &mut cancelled => Frame::close(
                         Some(REPLICA_STOPPED),
                         Some("policy replica stopped".into()),
                     ),
                     _ = &mut stopped => break,
                     frame = replies.next() => match frame { Some(f) => f, None => break },
                 };
-                let done = frame.kind == ActionFrameKind::Close;
-                yield ActionResponse::from_data(frame);
+                let done = frame.kind == FrameKind::Close;
+                yield FrameResponse::from_data(frame);
                 if done { break; }
             }
         };

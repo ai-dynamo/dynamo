@@ -11,22 +11,20 @@ use dynamo_runtime::engine::AsyncEngineContext;
 use futures::{Stream, StreamExt};
 use tonic::Status;
 
-use dynamo_error::{http::SanitizedError, request_was_unavailable};
+use dynamo_error::{ErrorClass, http::SanitizedError, match_error_chain, request_was_unavailable};
 use dynamo_frontend_protocols::types::Annotated;
 use dynamo_http_server::disconnect::ConnectionHandle;
 use dynamo_metrics::request::InflightGuard;
 
-/// Map a dispatch error that is not a client-visible rejection onto its gRPC status.
-///
-/// Worker-scoped and pool-scoped unavailability both mean the request found no
-/// servable worker, so both answer `UNAVAILABLE` (14) and let the client retry.
-/// Anything else is a server fault and keeps `INTERNAL` (13). The unavailable
-/// message is sanitized to match the HTTP frontends; only the internal arm keeps
-/// the caller's context string.
+/// Match tonic's inbound size rejection when a downstream hop has a lower limit.
+/// Only internal errors include dispatch context.
 pub(crate) fn dispatch_error_status(
     error: &(dyn std::error::Error + 'static),
     internal_context: &str,
 ) -> Status {
+    if match_error_chain(error, &[ErrorClass::PayloadTooLarge], &[]) {
+        return Status::out_of_range("Request exceeds the configured message size limit");
+    }
     if request_was_unavailable(error) {
         return Status::unavailable(SanitizedError::Unavailable.to_string());
     }
@@ -98,9 +96,11 @@ mod tests {
 
     #[test]
     fn other_dispatch_errors_stay_internal_with_context() {
-        let status = dispatch_error_status(error(ErrorType::Unknown).as_ref(), "ctx");
-        assert_eq!(status.code(), tonic::Code::Internal);
-        assert!(status.message().starts_with("ctx: "));
+        for error_type in [ErrorType::Unknown, ErrorType::InvalidArgument] {
+            let status = dispatch_error_status(error(error_type).as_ref(), "ctx");
+            assert_eq!(status.code(), tonic::Code::Internal);
+            assert!(status.message().starts_with("ctx: "));
+        }
     }
 }
 

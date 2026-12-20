@@ -122,6 +122,7 @@ mod tests {
             connect_attempt_timeout: Duration::from_secs(7),
             retry_interval: Duration::from_secs(2),
             startup_deadline: Duration::from_secs(11),
+            ..GrpcTransportConfig::default()
         };
         expected.served_model_name = Some("served".to_string());
         let rebuilt = LpxParameters::from_options(&expected).into_options(endpoint);
