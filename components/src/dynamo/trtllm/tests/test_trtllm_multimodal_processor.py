@@ -557,6 +557,8 @@ async def test_h264_video_routes_through_nvdec(monkeypatch) -> None:
         ("nvdec", ImportError("cv2 is required")),
         ("nvdec", OSError(errno.ENOMEM, "out of memory")),
         ("nvdec", None),
+        ("probe", None),
+        ("probe", ValueError("software decode failed")),
         ("vendor", ValueError("invalid video")),
     ],
     ids=[
@@ -566,6 +568,8 @@ async def test_h264_video_routes_through_nvdec(monkeypatch) -> None:
         "missing-software-decoder",
         "software-error-takes-priority",
         "software-recovers",
+        "probe-software-recovers",
+        "probe-dual-failure",
         "invalid-video",
     ],
 )
@@ -587,7 +591,10 @@ async def test_video_resource_error_during_decode(
     nvdec = MagicMock(side_effect=nvdec_error)
     software = AsyncMock(return_value=video, side_effect=software_error)
     monkeypatch.setattr(mmp, "probe_video_codec", lambda content: "h264")
-    monkeypatch.setattr(mmp, "should_use_nvdec", lambda codec: stage == "nvdec")
+    probe = MagicMock(return_value=stage == "nvdec")
+    if stage == "probe":
+        probe.side_effect = nvdec_error
+    monkeypatch.setattr(mmp, "should_use_nvdec", probe)
     monkeypatch.setattr(mmp, "_nvdec_video_data", nvdec)
     monkeypatch.setattr(mmp, "async_load_video", software)
     if stage == "tempfile":
@@ -610,7 +617,7 @@ async def test_video_resource_error_during_decode(
     else:
         expected = (
             nvdec_error
-            if stage == "nvdec"
+            if stage in ("nvdec", "probe")
             and isinstance(software_error, (ValueError, ImportError))
             else software_error
         )

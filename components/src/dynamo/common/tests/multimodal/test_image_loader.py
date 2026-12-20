@@ -1130,26 +1130,31 @@ async def test_truncated_data_url_batch_raises_400(loader: ImageLoader, caplog) 
     ],
     ids=["emfile", "pillow_codec_oom"],
 )
-async def test_unexpected_http_decoder_error_not_wrapped_as_value_error(
-    loader: ImageLoader, error: OSError
+@pytest.mark.parametrize("source", ["inline", "fetched", "shared"])
+async def test_image_decoder_resource_error_propagates(
+    loader: ImageLoader, error: OSError, source: str
 ) -> None:
-    """Host resource exhaustion while decoding a fetched image must not be
-    classified as a client error: it propagates unchanged from load_image
-    and the batch path folds it into a generic Exception, so the frontend
-    answers 500, not 400.
-    """
+    url = "https://example.com/img.png"
+    if source == "inline":
+        buf = BytesIO()
+        Image.new("RGB", (2, 2)).save(buf, format="JPEG")
+        url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+    elif source == "shared":
+        loader._shared_image_cache = AsyncMock()
+        loader._shared_image_cache.get.return_value = PNG_BYTES
+
     loader._open_image = AsyncMock(side_effect=error)  # type: ignore[method-assign]
     mock_fetch = _mock_fetch_bytes()
-
     with patch(_FETCH_BYTES_PATH, mock_fetch):
         with pytest.raises(OSError) as raised:
-            await loader.load_image("https://example.com/img.png")
+            await loader.load_image(url)
         assert raised.value is error
 
         with pytest.raises(Exception) as exc_info:
-            await loader.load_image_batch(
-                [{URL_VARIANT_KEY: "https://example.com/img.png"}]
-            )
+            await loader.load_image_batch([{URL_VARIANT_KEY: url}])
+    if source == "shared":
+        loader._shared_image_cache.delete.assert_not_awaited()
+        mock_fetch.assert_not_awaited()
     assert not isinstance(exc_info.value, (ValueError, HttpStatusError))
     assert str(error) in str(exc_info.value)
 

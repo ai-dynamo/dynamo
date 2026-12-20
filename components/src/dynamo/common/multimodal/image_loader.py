@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-import errno
 import hashlib
 import logging
 import os
@@ -17,6 +16,7 @@ from PIL import Image
 
 from dynamo._core import sha256_hex
 from dynamo.common.constants import IMAGE_FETCH_ERROR_MESSAGES, UUID_ONLY_VARIANT_KEY
+from dynamo.common.resource_errors import is_host_resource_error
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.runtime import run_async
 
@@ -52,12 +52,12 @@ IMAGE_CACHE_SESSION_SCOPED_ENV: Final = "DYN_MM_IMAGE_CACHE_SESSION_SCOPED"
 _PILLOW_CODEC_OOM_MESSAGE: Final = "out of memory when reading image file"
 
 
-def _is_host_resource_error(e: OSError) -> bool:
-    """True when a decode OSError comes from host resource exhaustion rather
-    than from the image bytes."""
-    if e.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM):
-        return True
-    return e.errno is None and _PILLOW_CODEC_OOM_MESSAGE in str(e)
+def is_image_resource_error(exc: BaseException) -> bool:
+    return is_host_resource_error(exc) or (
+        isinstance(exc, OSError)
+        and exc.errno is None
+        and _PILLOW_CODEC_OOM_MESSAGE in str(exc)
+    )
 
 
 def image_cache_scope_from_request(request: Mapping[str, Any]) -> str | None:
@@ -363,6 +363,8 @@ class ImageLoader:
                             to_rgb or self._to_rgb,
                         )
                     except (OSError, ValueError) as exc:
+                        if is_image_resource_error(exc):
+                            raise
                         logger.warning(
                             "Discarding invalid shared image cache entry for '%s': %s",
                             describe_media_source(image_url),
@@ -394,7 +396,7 @@ class ImageLoader:
             except (OSError, SyntaxError) as e:
                 # Pillow: OSError for truncated or corrupt data, SyntaxError for a
                 # broken PNG chunk. Host resource exhaustion is a server fault.
-                if isinstance(e, OSError) and _is_host_resource_error(e):
+                if is_image_resource_error(e):
                     raise
                 raise HttpStatusError(
                     400, "Invalid or truncated image data", image_url
@@ -619,6 +621,8 @@ class ImageLoader:
                 logger.error("%s decoding image: '%s': %s", type(e).__name__, source, e)
                 raise ValueError(f"Failed to decoding image: '{source}': {e}") from e
             except (OSError, SyntaxError) as e:
+                if is_image_resource_error(e):
+                    raise
                 logger.error(
                     "Invalid or truncated image data: '%s'",
                     describe_media_source(image_url),

@@ -32,10 +32,7 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
 )
 from dynamo.common.multimodal import EMBEDDING_SENDER_FACTORIES, ImageLoader
 from dynamo.common.multimodal.cache_uuid import reject_unsupported_multimodal_uuids
-from dynamo.common.multimodal.codec_errors import (
-    MissingMediaDecoderError,
-    video_decoder_missing,
-)
+from dynamo.common.multimodal.codec_errors import video_decoder_missing
 from dynamo.common.multimodal.image_loader import (
     DECODED_VARIANT_KEY,
     URL_VARIANT_KEY,
@@ -55,9 +52,9 @@ from dynamo.common.multimodal.nvdec_decoder import (
     should_use_nvdec,
 )
 from dynamo.common.multimodal.video_loader import VideoLoader
+from dynamo.common.resource_errors import is_host_resource_error
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.env import env_bool
-from dynamo.common.utils.media_decoder import is_video_resource_error
 from dynamo.llm import MultimodalEmbeddingCachePublisher
 from dynamo.sglang._compat import (
     get_encoder_preprocessor_modules,
@@ -125,7 +122,7 @@ def _software_video_decoder_imports() -> bool:
             importlib.import_module(module)
             return True
         except Exception as exc:  # noqa: BLE001 - broken installs count as absent
-            if is_video_resource_error(exc):
+            if is_host_resource_error(exc):
                 raise
     return False
 
@@ -189,7 +186,7 @@ def _install_load_video_passthrough() -> None:
         try:
             modules.append(importlib.import_module(module_path))
         except (ImportError, OSError) as exc:
-            if is_video_resource_error(exc):
+            if is_host_resource_error(exc):
                 raise
 
     patched: list[str] = []
@@ -649,11 +646,9 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
             if should_use_nvdec(codec):
                 # Opening the container and reading its frame index can block.
                 return await asyncio.to_thread(NvdecVideoDecoder, content)
-        except MissingMediaDecoderError:
-            raise
         except Exception as exc:  # noqa: BLE001 - software can still recover
             if not _software_video_decoder_imports():
-                if is_video_resource_error(exc):
+                if is_host_resource_error(exc):
                     raise
                 raise video_decoder_missing(
                     "sglang", "decord2", "decord", codec, str(exc)
@@ -662,7 +657,7 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 "NVDEC decode failed for video URL (%s); falling back to the fetched bytes",
                 exc,
             )
-            if is_video_resource_error(exc):
+            if is_host_resource_error(exc):
                 return _VideoFallback(content, exc)
             return content
 
@@ -693,7 +688,15 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
         """
         if modality_name != "VIDEO":
             return media_inputs, None
-        if not self._nvdec_video_enabled():
+        nvdec_error = None
+        try:
+            enabled = self._nvdec_video_enabled()
+        except Exception as exc:
+            if not is_host_resource_error(exc):
+                raise
+            nvdec_error = exc
+            enabled = False
+        if not enabled:
             # NVDEC off (CPU image, DYN_DISABLE_NVDEC, or a gated model type):
             # these inputs go straight to SGLang's software path. Validate them
             # here so a source we would refuse is refused before
@@ -715,6 +718,8 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 any(isinstance(media_input, str) for media_input in media_inputs)
                 and not _software_video_decoder_imports()
             ):
+                if nvdec_error is not None:
+                    raise nvdec_error
                 raise video_decoder_missing("sglang", "decord2", "decord", None)
             fetched_inputs: list[Any] = []
             for media_input in validated:
@@ -729,9 +734,8 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                         max_bytes=max_media_bytes(),
                     )
                 fetched_inputs.append(media_input)
-            return fetched_inputs, None
+            return fetched_inputs, nvdec_error
         encode_inputs: list[Any] = []
-        nvdec_error = None
         for media_input in media_inputs:
             if not isinstance(media_input, str):
                 encode_inputs.append(media_input)

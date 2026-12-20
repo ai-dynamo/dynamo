@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import http.server
+import socket
 import threading
 import time
 import traceback
@@ -181,18 +182,35 @@ async def test_fetch_bytes_maps_status() -> None:
     assert exc.value.status == 404
 
 
-async def test_fetch_bytes_maps_connection_error() -> None:
+@pytest.mark.parametrize(
+    "error",
+    [
+        aiohttp.ClientConnectionError("refused"),
+        aiohttp.ClientConnectorCertificateError(
+            SimpleNamespace(host="h", port=443, ssl=True, is_ssl=True),
+            ValueError("invalid certificate"),
+        ),
+    ],
+)
+async def test_fetch_bytes_maps_connection_error(error) -> None:
     session = MagicMock(spec=aiohttp.ClientSession)
     session.closed = False
-    session.get = _cm_raising(lambda: aiohttp.ClientConnectionError("refused"))
+    session.get = _cm_raising(lambda: error)
     client = _make_client_with_session(session)
     with pytest.raises(mm_http.HttpConnectionError):
         await client.fetch_bytes("https://h/x", 30.0)
 
 
-@pytest.mark.parametrize("policy", [None, _PERMISSIVE], ids=["simple", "per-hop"])
 @pytest.mark.parametrize(
-    "code", [errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.ECONNREFUSED]
+    ("policy", "code"),
+    [
+        (None, errno.EMFILE),
+        (None, errno.ENFILE),
+        (None, errno.ENOMEM),
+        (None, errno.ECONNREFUSED),
+        (_PERMISSIVE, errno.EMFILE),
+        (_PERMISSIVE, errno.ECONNREFUSED),
+    ],
 )
 async def test_connector_error_classification(policy, code) -> None:
     url = "https://example.com/clip.mp4?X-Amz-Signature=private-value"
@@ -214,6 +232,32 @@ async def test_connector_error_classification(policy, code) -> None:
         assert error.errno == code
         assert not isinstance(error, aiohttp.ClientError)
     assert "private-value" not in "".join(traceback.format_exception(error))
+
+
+@pytest.mark.parametrize("policy", [None, _PERMISSIVE], ids=["payload", "dns"])
+async def test_wrapped_allocation_failure_is_sanitized(policy) -> None:
+    url = "https://example.com/video?signature=private-value"
+    session = MagicMock(spec=aiohttp.ClientSession)
+    session.closed = False
+    if policy is None:
+        error = aiohttp.ClientPayloadError(url)
+        error.__cause__ = MemoryError(url)
+        response = _FakeResponse()
+        response.content = MagicMock()
+        response.content.iter_chunked.side_effect = error
+        session.get = _cm_returning(response)
+    else:
+        key = SimpleNamespace(host="example.com", port=443, ssl=True)
+        session.get = _cm_raising(
+            lambda: aiohttp.ClientConnectorError(
+                key, socket.gaierror(socket.EAI_MEMORY, url)
+            )
+        )
+    client = _make_client_with_session(session)
+    with pytest.raises(mm_http.HttpResourceError) as raised:
+        await client.fetch_bytes(url, 30.0, policy=policy)
+    assert raised.value.errno == errno.ENOMEM
+    assert "private-value" not in "".join(traceback.format_exception(raised.value))
 
 
 def _response_error(

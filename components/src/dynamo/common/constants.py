@@ -3,11 +3,8 @@
 
 """Shared constants for Dynamo backends."""
 
-import errno
 from enum import Enum
 from typing import Final
-
-HOST_RESOURCE_ERRNOS: Final = (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
 
 UUID_ONLY_VARIANT_KEY: Final = "UuidOnly"
 IMAGE_FETCH_ERROR_MESSAGES: Final = {

@@ -912,6 +912,42 @@ async def test_nvdec_resource_error_survives_failed_fallback(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("disable_nvdec", [True, False])
+async def test_wrapped_software_resource_error_takes_priority(
+    nvdec_handler, nvdec_failure, monkeypatch, disable_nvdec
+):
+    if disable_nvdec:
+        monkeypatch.setenv("DYN_DISABLE_NVDEC", "1")
+    software_error = OSError(errno.EMFILE, "decord tempfile")
+    # decord wraps the OSError, then SGLang wraps that error as bad input.
+    decode_error = ValueError("cannot load video")
+    decode_error.__context__ = software_error
+    bad_request = ValueError("bad request")
+    bad_request.__cause__ = decode_error
+    nvdec_handler.encoder.encode_mock.side_effect = bad_request
+
+    with pytest.raises(OSError) as raised:
+        await nvdec_handler._encode_with_cache(
+            ["https://x/clip.mp4"], [None], Modality.VIDEO
+        )
+    assert raised.value is software_error
+
+
+@pytest.mark.asyncio
+async def test_nvdec_probe_resource_failure_allows_software_retry(
+    nvdec_handler, nvdec_failure, monkeypatch
+):
+    monkeypatch.setattr(
+        f"{_HANDLER_MOD}.nvdec_available", Mock(side_effect=nvdec_failure)
+    )
+    inputs, error = await nvdec_handler._build_encode_inputs(
+        ["https://x/clip.mp4"], "VIDEO"
+    )
+    assert inputs == [b"video"]
+    assert error is nvdec_failure
+
+
+@pytest.mark.asyncio
 async def test_nvdec_resource_error_without_software_decoder(
     nvdec_handler, nvdec_failure, monkeypatch
 ):

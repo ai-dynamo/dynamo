@@ -18,6 +18,7 @@ Set ``DYN_MM_ALLOW_REMOTE_URLS=0`` to refuse every ``http(s)://`` URL.
 
 import argparse
 import asyncio
+import errno
 import ipaddress
 import logging
 import os
@@ -348,6 +349,8 @@ async def validate_url(url: str, policy: UrlValidationPolicy) -> str:
     try:
         infos = await loop.getaddrinfo(host, None)
     except socket.gaierror as exc:
+        if exc.errno == socket.EAI_MEMORY:
+            raise OSError(errno.ENOMEM, os.strerror(errno.ENOMEM)) from None
         raise UrlValidationError(
             f"Could not resolve host '{describe_media_source(host)}': {exc}"
         ) from exc

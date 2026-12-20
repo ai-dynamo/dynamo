@@ -30,6 +30,7 @@ from dynamo.common.http.url_validator import (
     UrlValidationError,
     UrlValidationPolicy,
     check_remote_url_allowed,
+    describe_media_source,
     validate_media_url,
 )
 from dynamo.common.multimodal.codec_errors import (
@@ -42,6 +43,7 @@ from dynamo.common.multimodal.image_loader import (
     INKLING2_MODEL_TYPES,
     ImageLoader,
     inkling2_rgb,
+    is_image_resource_error,
 )
 from dynamo.common.multimodal.media_source import decode_data_uri_head
 
@@ -160,13 +162,15 @@ try:
                 # These are deliberate client-error verdicts, not signals that
                 # another loader should retry the same rejected URL.
                 raise
-            except (ValueError, FileNotFoundError, OSError) as exc:
+            except (ValueError, OSError) as exc:
+                if is_image_resource_error(exc):
+                    raise
                 # Fall back to parent for unsupported URL schemes or local
                 # file paths that ImageLoader doesn't handle.
                 logger.debug(
                     "DynamoMediaConnector: falling back to parent for %s (%s)",
-                    image_url[:80],
-                    exc,
+                    describe_media_source(image_url),
+                    type(exc).__name__,
                 )
                 return await super().fetch_image_async(image_url, image_mode=image_mode)
             if image_mode != "RGB" and img.mode != image_mode:

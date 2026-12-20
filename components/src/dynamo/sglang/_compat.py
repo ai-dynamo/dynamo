@@ -38,7 +38,10 @@ from sglang.srt.disaggregation.kv_events import BlockStored
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform as sglang_get_platform
 
-from dynamo.common.utils.media_decoder import is_video_resource_error
+from dynamo.common.resource_errors import (
+    find_host_resource_error,
+    is_host_resource_error,
+)
 from dynamo.llm.exceptions import InvalidArgument
 
 try:
@@ -328,7 +331,7 @@ def get_encoder_preprocessor_modules() -> tuple[ModuleType, ...]:
         try:
             modules.append(importlib.import_module(module_path))
         except (ImportError, OSError) as exc:
-            if is_video_resource_error(exc):
+            if is_host_resource_error(exc):
                 raise
     return tuple(modules)
 
@@ -366,7 +369,14 @@ async def mm_encode(
             use_global_cache=False,
         )
     except Exception as exc:
-        if nvdec_error is None or is_video_resource_error(exc):
+        if getattr(modality, "name", modality) == "VIDEO":
+            # SGLang may wrap a decord tempfile error as invalid input.
+            resource = find_host_resource_error(exc)
+            if resource is exc:
+                raise
+            if resource is not None:
+                raise resource from None
+        if nvdec_error is None:
             raise
         raise nvdec_error from exc
 

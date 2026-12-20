@@ -44,7 +44,7 @@ from dynamo.common.multimodal.nvdec_decoder import (
     probe_video_codec,
     should_use_nvdec,
 )
-from dynamo.common.utils.media_decoder import is_video_resource_error
+from dynamo.common.resource_errors import is_host_resource_error
 from dynamo.common.utils.runtime import run_async
 
 from dynamo.common.http.media_reference import max_media_bytes  # isort: skip
@@ -90,7 +90,7 @@ def _cv2_lacks_video_backend() -> bool:
     except ImportError:
         return False
     except Exception as exc:  # noqa: BLE001 - detect broken OpenCV installs
-        if is_video_resource_error(exc):
+        if is_host_resource_error(exc):
             raise
         return True
     build_info = cv2.getBuildInformation()
@@ -236,25 +236,25 @@ class VideoLoader:
         """
         codec = probe_video_codec(content)
         nvdec_resource_error: Exception | None = None
-        if should_use_nvdec(codec):
-            try:
+        try:
+            if should_use_nvdec(codec):
                 return await asyncio.to_thread(
                     decode_video_nvdec,
                     content,
                     **self._extract_nvdec_args(media_io),
                 )
-            except Exception as exc:  # noqa: BLE001 - fall back to software decode
-                if is_video_resource_error(exc):
-                    nvdec_resource_error = exc
-                logger.warning(
-                    "NVDEC decode failed for a %s clip (%s); using software decode",
-                    codec,
-                    exc,
-                )
+        except Exception as exc:  # noqa: BLE001 - fall back to software decode
+            if is_host_resource_error(exc):
+                nvdec_resource_error = exc
+            logger.warning(
+                "NVDEC decode failed for a %s clip (%s); using software decode",
+                codec,
+                exc,
+            )
         try:
             return await asyncio.to_thread(media_io.load_bytes, content)
         except Exception as exc:
-            if is_video_resource_error(exc):
+            if is_host_resource_error(exc):
                 raise
             if nvdec_resource_error is not None:
                 # Software decode could have succeeded. Once both decoders fail,
@@ -338,7 +338,7 @@ class VideoLoader:
             )
             raise
         except Exception as exc:
-            if is_video_resource_error(exc):
+            if is_host_resource_error(exc):
                 raise
             # Bound the URL like the branches above: a signed URL (GCS, S3,
             # Azure SAS) is a bearer credential, and its signature must reach
@@ -487,7 +487,7 @@ class VideoLoader:
                     decoder_error = result
                 elif value_error is None and isinstance(result, ValueError):
                     value_error = result
-                elif resource_error is None and is_video_resource_error(result):
+                elif resource_error is None and is_host_resource_error(result):
                     resource_error = result
                 continue
             frames, metadata = result

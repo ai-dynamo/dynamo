@@ -369,11 +369,15 @@ async def test_video_resource_failure_reaches_batch(monkeypatch, failure):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "nvdec_error", [MemoryError(), OSError(errno.EMFILE, "too many open files")]
+    ("stage", "nvdec_error"),
+    [
+        ("should_use_nvdec", MemoryError()),
+        ("decode_video_nvdec", OSError(errno.EMFILE, "too many open files")),
+    ],
 )
 @pytest.mark.parametrize("software_recovers", [True, False])
 async def test_nvdec_resource_failure_allows_software_retry(
-    monkeypatch, nvdec_error, software_recovers
+    monkeypatch, stage, nvdec_error, software_recovers
 ):
     loader = VideoLoader()
     monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda b: "h264")
@@ -382,7 +386,7 @@ async def test_nvdec_resource_failure_allows_software_retry(
     def fail(*args, **kwargs):
         raise nvdec_error
 
-    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", fail)
+    monkeypatch.setattr(video_loader_module, stage, fail)
     frames = np.zeros((1, 2, 2, 3), dtype=np.uint8)
     media_io = _RecordingMediaIO(frames)
     if software_recovers:

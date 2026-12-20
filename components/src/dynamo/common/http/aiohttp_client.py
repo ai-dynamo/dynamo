@@ -11,6 +11,7 @@ the perf data behind that choice. Operator-tunable knobs live in
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import os
 import sys
@@ -20,7 +21,7 @@ import aiohttp
 from aiohttp.helpers import get_env_proxy_for_url
 from yarl import URL
 
-from dynamo.common.constants import HOST_RESOURCE_ERRNOS
+from dynamo.common.resource_errors import find_host_resource_error
 
 from ._ssrf_resolver import BlocklistResolver
 from .base import (
@@ -101,13 +102,22 @@ def _bounded_cause(exc: BaseException) -> BaseException | None:
         return None
 
 
-def _raise_connection_error(url: str, exc: aiohttp.ClientConnectionError) -> NoReturn:
-    # ClientConnectorError is also an OSError. Keep the local errno without
-    # exposing a backend exception or a signed URL from its message.
-    if isinstance(exc, OSError) and exc.errno in HOST_RESOURCE_ERRNOS:
-        raise HttpResourceError(exc.errno, os.strerror(exc.errno)) from None
+def _raise_client_error(url: str, exc: aiohttp.ClientError) -> NoReturn:
+    # The connector stores resolver errors separately. Payload readers can
+    # chain a decompression MemoryError to a ClientPayloadError.
+    resource = find_host_resource_error(exc)
+    if resource is None and isinstance(exc, aiohttp.ClientConnectorError):
+        os_error = getattr(exc, "os_error", None)
+        if os_error is not None:
+            resource = find_host_resource_error(os_error)
+    if resource is not None:
+        code = getattr(resource, "errno", None)
+        if code not in (errno.EMFILE, errno.ENFILE):
+            code = errno.ENOMEM
+        raise HttpResourceError(code, os.strerror(code)) from None
+    kind = "Connection" if isinstance(exc, aiohttp.ClientConnectionError) else "HTTP"
     raise HttpConnectionError(
-        f"Connection error loading {describe_media_source(url)}: "
+        f"{kind} error loading {describe_media_source(url)}: "
         f"{type(exc).__name__}: {describe_error_detail(str(exc))}"
     ) from _bounded_cause(exc)
 
@@ -361,13 +371,8 @@ class AiohttpClient(HttpClient):
             raise HttpTimeoutError(
                 f"Timeout loading {describe_media_source(url)}"
             ) from _bounded_cause(exc)
-        except aiohttp.ClientConnectionError as e:
-            _raise_connection_error(url, e)
         except aiohttp.ClientError as e:
-            raise HttpConnectionError(
-                f"HTTP error loading {describe_media_source(url)}: "
-                f"{type(e).__name__}: {describe_error_detail(str(e))}"
-            ) from _bounded_cause(e)
+            _raise_client_error(url, e)
 
     async def _fetch_body_or_redirect(
         self,
@@ -418,13 +423,8 @@ class AiohttpClient(HttpClient):
             raise HttpTimeoutError(
                 f"Timeout loading {describe_media_source(url)}"
             ) from _bounded_cause(exc)
-        except aiohttp.ClientConnectionError as e:
-            _raise_connection_error(url, e)
         except aiohttp.ClientError as e:
-            raise HttpConnectionError(
-                f"HTTP error loading {describe_media_source(url)}: "
-                f"{type(e).__name__}: {describe_error_detail(str(e))}"
-            ) from _bounded_cause(e)
+            _raise_client_error(url, e)
 
     async def close(self) -> None:
         async with self._lock:

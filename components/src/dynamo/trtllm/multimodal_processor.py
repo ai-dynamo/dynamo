@@ -47,7 +47,7 @@ from dynamo.common.multimodal.image_loader import (
 from dynamo.common.multimodal.media_source import decode_data_uri, describe_media_source
 from dynamo.common.multimodal.nvdec_decoder import probe_video_codec, should_use_nvdec
 from dynamo.common.multimodal.video_loader import VideoLoader
-from dynamo.common.utils.media_decoder import is_video_resource_error
+from dynamo.common.resource_errors import is_host_resource_error
 from dynamo.common.utils.token_ids import token_ids_to_list
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.runtime.logging import configure_dynamo_logging
@@ -773,19 +773,19 @@ class MultimodalRequestProcessor:
                         # codecs via the vendor cv2 loader. NVDEC failure falls back.
                         nvdec_video = None
                         codec = probe_video_codec(content)
-                        if should_use_nvdec(codec):
-                            try:
+                        try:
+                            if should_use_nvdec(codec):
                                 nvdec_video = await asyncio.to_thread(
                                     _nvdec_video_data, content, self.num_video_frames
                                 )
-                            except Exception as exc:  # noqa: BLE001 - fall back
-                                if is_video_resource_error(exc):
-                                    nvdec_resource_error = exc
-                                logging.warning(
-                                    "NVDEC decode failed (%s); using the vendor "
-                                    "video decoder",
-                                    exc,
-                                )
+                        except Exception as exc:  # noqa: BLE001 - fall back
+                            if is_host_resource_error(exc):
+                                nvdec_resource_error = exc
+                            logging.warning(
+                                "NVDEC decode failed (%s); using the vendor "
+                                "video decoder",
+                                exc,
+                            )
                         if nvdec_video is not None:
                             videos.append(nvdec_video)
                         else:
@@ -830,10 +830,9 @@ class MultimodalRequestProcessor:
                                 cause=str(exc),
                             ) from exc
                 except Exception as e:
-                    if is_video_resource_error(e):
+                    if is_host_resource_error(e):
                         raise
                     if nvdec_resource_error is not None:
-                        # Software recovery failed. Keep the original server fault.
                         raise nvdec_resource_error from e
                     if isinstance(e, UrlValidationError):
                         raise HttpStatusError(400, str(e), source) from e

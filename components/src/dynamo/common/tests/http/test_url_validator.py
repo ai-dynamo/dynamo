@@ -9,6 +9,7 @@ the media loaders, so they run quickly with no network and no vLLM imports.
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import logging
 import re
@@ -353,6 +354,15 @@ async def test_validate_url_accepts_public_host() -> None:
         side_effect=_fake_getaddrinfo(["93.184.216.34"]),
     ):
         await validate_url("https://example.com/x.png", STRICT_HTTPS)
+
+
+async def test_dns_memory_failure_is_a_host_error() -> None:
+    with patch(
+        "dynamo.common.http.url_validator.socket.getaddrinfo",
+        side_effect=socket.gaierror(socket.EAI_MEMORY, "allocation failed"),
+    ), pytest.raises(OSError) as caught:
+        await validate_url("https://example.com/x.png", STRICT_HTTPS)
+    assert caught.value.errno == errno.ENOMEM
 
 
 async def test_validate_url_resolution_failure_raises() -> None:
