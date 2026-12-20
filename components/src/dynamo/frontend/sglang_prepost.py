@@ -1310,6 +1310,10 @@ class SglangStreamingPostProcessor:
         self._pending_decode_ids: list[int] = []
         self._logprob_context_ids: list[int] = []
         self._pending_logprobs_content: list[dict[str, Any]] = []
+        # Token ids parallel to _pending_logprobs_content, so stop-string
+        # trimming can tell display-omitted framing special tokens apart
+        # from ordinary tokens that spell the same marker.
+        self._pending_logprobs_token_ids: list[int] = []
         self._has_emitted_role: bool = False
         # Tool call accumulation.  SGLang's streaming parser returns
         # deltas (name in one chunk, argument fragments across subsequent
@@ -1556,25 +1560,51 @@ class SglangStreamingPostProcessor:
 
         return ""
 
+    def _is_display_omitted(self, token_id: int) -> bool:
+        """Whether display decoding drops this token (framing special)."""
+        return self._skip_special_tokens and not self._decode_ids([token_id])
+
     def _trailing_logprobs_count(self, text: str) -> int:
         if not text:
             return 0
         decoded = ""
         count = 0
-        for entry in reversed(self._pending_logprobs_content):
+        for index in range(len(self._pending_logprobs_content) - 1, -1, -1):
+            entry = self._pending_logprobs_content[index]
             token = entry.get("token")
             if not isinstance(token, str):
                 return 0
+            if index < len(self._pending_logprobs_token_ids) and (
+                self._is_display_omitted(self._pending_logprobs_token_ids[index])
+            ):
+                # Framing special token omitted from display text: it
+                # cannot be part of `text`, but it lies inside the
+                # trailing span being trimmed, so count it. Ordinary
+                # tokens spelling the same marker are not omitted and
+                # still take part in the text match below.
+                count += 1
+                continue
             decoded = token + decoded
             count += 1
             if len(decoded) >= len(text):
                 if not decoded.endswith(text):
                     return 0
-                while (
-                    count < len(self._pending_logprobs_content)
-                    and self._pending_logprobs_content[-count - 1].get("token") == ""
-                ):
-                    count += 1
+                while count < len(self._pending_logprobs_content):
+                    preceding_index = (
+                        len(self._pending_logprobs_content) - count - 1
+                    )
+                    preceding_token = self._pending_logprobs_content[
+                        preceding_index
+                    ].get("token")
+                    if preceding_token == "" or (
+                        preceding_index < len(self._pending_logprobs_token_ids)
+                        and self._is_display_omitted(
+                            self._pending_logprobs_token_ids[preceding_index]
+                        )
+                    ):
+                        count += 1
+                        continue
+                    break
                 return count
         return 0
 
@@ -1588,9 +1618,13 @@ class SglangStreamingPostProcessor:
             self._pending_logprobs_content = self._pending_logprobs_content[
                 -pending_count:
             ]
+            self._pending_logprobs_token_ids = self._pending_logprobs_token_ids[
+                -pending_count:
+            ]
         else:
             content = self._pending_logprobs_content
             self._pending_logprobs_content = []
+            self._pending_logprobs_token_ids = []
         if not content:
             return None
         return {"content": content, "refusal": None}
@@ -1708,6 +1742,7 @@ class SglangStreamingPostProcessor:
             suppressed_count = self._trailing_logprobs_count(suppressed_text)
             if suppressed_count:
                 del self._pending_logprobs_content[-suppressed_count:]
+                del self._pending_logprobs_token_ids[-suppressed_count:]
             self._locally_finished = True
             self._local_stop_reason = matched_stop_string
             stop_end = match_index + len(matched_stop_string) - held_len
@@ -2062,6 +2097,7 @@ class SglangStreamingPostProcessor:
         )
         # A hidden stop token is generated output: score it, but do not display it.
         stop_logprobs: list[dict[str, Any]] = []
+        stop_logprob_ids: list[int] = []
         if log_probs is not None:
             scored_ids = (
                 generated_ids if len(log_probs) == len(generated_ids) else token_ids
@@ -2072,7 +2108,9 @@ class SglangStreamingPostProcessor:
             if openai_logprobs is not None:
                 content = openai_logprobs["content"]
                 self._pending_logprobs_content.extend(content[: len(token_ids)])
+                self._pending_logprobs_token_ids.extend(scored_ids[: len(token_ids)])
                 stop_logprobs = content[len(token_ids) :]
+                stop_logprob_ids = scored_ids[len(token_ids) :]
         self._logprob_context_ids = (self._logprob_context_ids + token_ids)[-4:]
         delta_text, stop_end, positions = self._filter_stop_string_delta(
             decoded_text, finish_reason, stop_reason, marker
@@ -2080,6 +2118,7 @@ class SglangStreamingPostProcessor:
         if stop_end is None:
             # Queued after stop-string suppression, which matches display text.
             self._pending_logprobs_content.extend(stop_logprobs)
+            self._pending_logprobs_token_ids.extend(stop_logprob_ids)
         else:
             finish_reason = "stop"
             self._local_stop_boundary = (
