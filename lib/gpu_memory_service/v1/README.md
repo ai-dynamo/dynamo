@@ -318,7 +318,10 @@ in bus order, as pods of one deployment do. Ranks of equal size cannot be told
 apart. The loader does not fall back to another backend: it fails if no peer
 serves the key. A checkpoint pairs only with peers that run the GMS weight
 layout it was saved with, which its manifest records. Checkpoints saved before
-the layout was recorded restore only from disk; recapture them to use `mx`.
+the layout was recorded restore only from disk. To use `mx`, capture a new
+checkpoint from a fresh model load. Saving a server that was restored from such
+a checkpoint, or serving it with `mx_source`, labels its unknown layout as the
+current one.
 
 The operator has no MX field. Declare the loader and the source as your own
 containers and list them under `experimental.gpuMemoryService.extraClientContainers`.

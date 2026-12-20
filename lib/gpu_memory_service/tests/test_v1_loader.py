@@ -41,9 +41,10 @@ try:
     from modelexpress.load_strategy import base as strategy_base
     from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
     from modelexpress.metadata import client_factory, publish
+    from modelexpress.metadata.source_id import compute_mx_source_id
 except ImportError:  # The ModelExpress tests skip without the package.
     p2p_pb2 = StrategyFailed = strategy_base = RdmaStrategy = None
-    client_factory = publish = None
+    client_factory = publish = compute_mx_source_id = None
 
 pytestmark = [
     pytest.mark.pre_merge,
@@ -327,8 +328,6 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
     importlib.util.find_spec("modelexpress") is None, reason="modelexpress required"
 )
 def test_source_key_and_weight_layout_are_the_whole_identity():
-    from modelexpress.metadata.source_id import compute_mx_source_id
-
     identity = mx.source_identity("ckpt-1", 1)
 
     assert identity.model_name == "ckpt-1"
@@ -474,17 +473,14 @@ def test_mx_restore_requires_the_peer_to_name_every_allocation(monkeypatch):
     )
     monkeypatch.setattr(RdmaStrategy, "_accelerator_compatible", lambda *_args: True)
 
+    backend_config = {
+        "mx_rank": 0,
+        "mx_source_key": "ckpt-1",
+        "mx_weight_layout": 1,
+        "mx_listen_port": 25557,
+    }
     backend = mx.MXTransferBackend(
-        config=GMSSnapshotConfig(
-            device=0,
-            max_workers=1,
-            backend_config={
-                "mx_rank": 0,
-                "mx_source_key": "ckpt-1",
-                "mx_weight_layout": 1,
-                "mx_listen_port": 25557,
-            },
-        )
+        config=GMSSnapshotConfig(device=0, max_workers=1, backend_config=backend_config)
     )
     session = backend.start_restore([FileTransferSource("a0", "", 0, 64)])
     session.restore({"a0": GMSTransferTarget("a0", 0x1000, 0, 64)})
@@ -499,9 +495,9 @@ def test_mx_restore_requires_the_peer_to_name_every_allocation(monkeypatch):
                 device=0,
                 max_workers=1,
                 backend_config={
-                    "mx_rank": 0,
-                    "mx_source_key": "ckpt-1",
-                    "mx_listen_port": 25557,
+                    key: value
+                    for key, value in backend_config.items()
+                    if key != "mx_weight_layout"
                 },
             )
         )

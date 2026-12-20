@@ -396,7 +396,8 @@ def _peer_layout_config(
             f"weight layout (found {weight_layout}, expected "
             f"{WEIGHT_LAYOUT_REVISION}), so it cannot be filled from a "
             "ModelExpress peer. Restore it with a disk transfer backend "
-            "or recapture it with the current saver."
+            "or capture a new checkpoint from a fresh model load, not from a "
+            "server restored from this checkpoint."
         )
     return {"mx_weight_layout": weight_layout}
 
