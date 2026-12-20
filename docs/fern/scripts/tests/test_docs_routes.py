@@ -301,6 +301,16 @@ def test_retargeted_redirects_stay_on_latest(redirects: list[dict]) -> None:
         assert by_source.get(source) == [destination], source
 
 
+def test_redirect_sources_are_unique(redirects: list[dict]) -> None:
+    seen: set[str] = set()
+    duplicates = []
+    for rule in redirects:
+        if rule["source"] in seen:
+            duplicates.append(rule["source"])
+        seen.add(rule["source"])
+    assert duplicates == []
+
+
 def test_collision_check_flags_dev_hijacking_rules() -> None:
     live = {
         "digest/agentic-inference",
