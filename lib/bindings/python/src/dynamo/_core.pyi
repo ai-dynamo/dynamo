@@ -2165,6 +2165,7 @@ class KvRouterConfig:
         shared_cache_multiplier: Optional[float] = None,
         shared_cache_type: str = "none",
         router_predicted_ttl_secs: Optional[float] = None,
+        router_predicted_gate: Optional[Literal["contested", "strict"]] = None,
         conditional_disagg_enabled: bool = False,
         conditional_disagg_policy: str = "isl_bounding",
         conditional_disagg_eff_isl_threshold: int = 2048,
@@ -2254,6 +2255,12 @@ class KvRouterConfig:
                 applies to entries in the local side indexer and requires
                 use_kv_events=True. Set to None to disable. Independent of
                 router_ttl_secs, which covers pure approximate mode.
+            router_predicted_gate: Process-local check of predict-on-route matches
+                against the KV events (requires router_predicted_ttl_secs). None
+                merges predictions unchecked; "contested" drops a prediction when
+                the events place strictly more of the prefix on another worker;
+                "strict" keeps it only while the events show its worker holding
+                the most. Not carried by to_json.
         """
         ...
 
@@ -2268,9 +2275,9 @@ class KvRouterConfig:
         Serialize this configuration as JSON that `from_json` accepts.
 
         The serialization is lossy: the process-local fields
-        `router_approximate_cache_policy`, `router_prefill_policy` and
-        `router_decode_policy` are not serialized, so `from_json` restores
-        their defaults. Re-serializing the parsed result yields the same JSON:
+        `router_approximate_cache_policy`, `router_predicted_gate`,
+        `router_prefill_policy` and `router_decode_policy` are not serialized,
+        so `from_json` restores their defaults. Re-serializing the parsed result yields the same JSON:
         `KvRouterConfig.from_json(config.to_json()).to_json() == config.to_json()`.
         """
         ...

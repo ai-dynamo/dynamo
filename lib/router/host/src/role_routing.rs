@@ -11,7 +11,7 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
-use dynamo_kv_router::config::KvRouterConfig;
+use dynamo_kv_router::config::{KvRouterConfig, PredictedGateMode};
 use dynamo_runtime::pipeline::RouterMode;
 
 use crate::session_affinity::SessionAffinityMode;
@@ -21,9 +21,10 @@ use dynamo_router_protocol::worker_type::WorkerType;
 /// Resolve the routing settings of a serving worker set (aggregated or decode).
 ///
 /// A set that advertises a `router_config` replaces the frontend's configuration whole; it
-/// does not merge with it. Two settings stay the frontend's: its worker-selection policy
-/// overrides, which are process-local and never travel on a card, and the session-affinity
-/// mode.
+/// does not merge with it. Three settings stay the frontend's: its worker-selection policy
+/// overrides and its predicted-match gate, which are process-local and never travel on a card,
+/// and the session-affinity mode. The gate applies only where the advertised configuration
+/// keeps predictions (`router_predicted_ttl_secs`).
 pub fn serving_set_routing<'a>(
     advertised: Option<&'a RouterConfig>,
     frontend: &'a RouterConfig,
@@ -37,8 +38,20 @@ pub fn serving_set_routing<'a>(
         frontend.kv_router_config.router_prefill_policy.clone();
     routing.kv_router_config.router_decode_policy =
         frontend.kv_router_config.router_decode_policy.clone();
+    keep_predicted_gate(
+        &mut routing.kv_router_config,
+        frontend.kv_router_config.router_predicted_gate,
+    );
     routing.session_affinity_mode = frontend.session_affinity_mode;
     Cow::Owned(routing)
+}
+
+/// Carry the frontend's predicted-match gate into a configuration taken from a card, which never
+/// carries one, when that configuration keeps predictions and names no gate of its own.
+fn keep_predicted_gate(config: &mut KvRouterConfig, frontend_gate: Option<PredictedGateMode>) {
+    if config.router_predicted_ttl_secs.is_some() && config.router_predicted_gate.is_none() {
+        config.router_predicted_gate = frontend_gate;
+    }
 }
 
 /// What the prefill hop inherits from the decode set it fronts.
@@ -71,11 +84,12 @@ pub(crate) struct PrefillRouting {
 /// That is what lets a deployment run KV-routed prefill in front of round-robin decode. The
 /// session-affinity mode is always the decode set's, which is the frontend's.
 ///
-/// One part of the decode set's configuration reaches an advertised hop: its policy file, when
-/// the advertisement names none. The request classifier runs on this hop and resolves the
-/// classes it selects there, so the file's policy classes must be this hop's too; its worker
-/// selection and classifier settings come with it. The file's `router` section does not: it is
-/// tuning, which the advertisement replaces.
+/// Two parts of the decode set's configuration reach an advertised hop. Its predicted-match
+/// gate, which is the frontend's and never travels on a card, applies when the advertisement
+/// keeps predictions. Its policy file applies when the advertisement names none: the request
+/// classifier runs on this hop and resolves the classes it selects there, so the file's policy
+/// classes must be this hop's too; its worker selection and classifier settings come with it.
+/// The file's `router` section does not: it is tuning, which the advertisement replaces.
 ///
 /// Whichever KV configuration the hop gets, it tracks neither active nor output blocks: prefill
 /// routing is prompt-side, and crediting decode blocks here would double-count load. The policy
@@ -99,6 +113,13 @@ pub(crate) fn prefill_routing(
     };
 
     let mut advertised_kv = advertised.kv_router_config;
+    keep_predicted_gate(
+        &mut advertised_kv,
+        decode
+            .kv_router_config
+            .as_ref()
+            .and_then(|decode_kv| decode_kv.router_predicted_gate),
+    );
     if advertised_kv.router_policy_config.is_none()
         && let Some(mut decode_kv) = decode.kv_router_config
         && decode_kv.router_policy_config.is_some()
@@ -245,6 +266,57 @@ policy_classes:
         assert_eq!(effective.session_affinity_mode, SessionAffinityMode::Soft);
         assert!(worker.kv_router_config.router_prefill_policy.is_none());
         assert!(worker.kv_router_config.router_decode_policy.is_none());
+    }
+
+    #[test]
+    fn an_advertised_config_that_keeps_predictions_takes_the_frontend_s_gate() {
+        let mut frontend = RouterConfig::default();
+        frontend.kv_router_config.router_predicted_ttl_secs = Some(3600.0);
+        frontend.kv_router_config.router_predicted_gate = Some(PredictedGateMode::Contested);
+        let card = |ttl: Option<f64>, gate: Option<PredictedGateMode>| {
+            let mut card = RouterConfig::new(RouterMode::KV, KvRouterConfig::default());
+            card.kv_router_config.router_predicted_ttl_secs = ttl;
+            card.kv_router_config.router_predicted_gate = gate;
+            card
+        };
+        let gate = |advertised: &RouterConfig| {
+            serving_set_routing(Some(advertised), &frontend)
+                .kv_router_config
+                .router_predicted_gate
+        };
+        // A card never carries a gate: one that keeps predictions runs the frontend's.
+        assert_eq!(
+            gate(&card(Some(3600.0), None)),
+            Some(PredictedGateMode::Contested)
+        );
+        // Without predictions there is nothing to gate.
+        assert_eq!(gate(&card(None, None)), None);
+        // A gate set in this process on the advertised config is its own.
+        assert_eq!(
+            gate(&card(Some(60.0), Some(PredictedGateMode::Strict))),
+            Some(PredictedGateMode::Strict)
+        );
+
+        // The prefill hop takes the decode set's gate, which is the frontend's, the same way.
+        let prefill = |advertised: RouterConfig| {
+            prefill_routing(
+                Some(advertised),
+                DecodeRouting {
+                    kv_router_config: Some(frontend.kv_router_config.clone()),
+                    ..decode(RouterMode::KV, None)
+                },
+            )
+            .unwrap()
+            .kv_router_config
+            .unwrap()
+        };
+        let resolved = prefill(card(Some(3600.0), None));
+        assert_eq!(
+            resolved.router_predicted_gate,
+            Some(PredictedGateMode::Contested)
+        );
+        assert_eq!(resolved.validate(), Ok(()));
+        assert_eq!(prefill(card(None, None)).router_predicted_gate, None);
     }
 
     #[test]

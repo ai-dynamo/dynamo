@@ -87,6 +87,7 @@ Start with the defaults, then change one setting at a time against representativ
 | Credit CPU or disk cache hits | `--router-host-cache-hit-weight`, `--router-disk-cache-hit-weight` |
 | Backend KV events are unreliable | `--no-router-kv-events` |
 | Bursts of requests that share a new prefix | `--router-predicted-ttl-secs 5` |
+| Long sessions whose turns arrive minutes apart | `--router-predicted-ttl-secs 3600 --router-predicted-gate contested` **Experimental.** |
 | Disaggregated decode does not reuse transferred blocks | `--no-router-assume-kv-reuse` |
 | A router that serves only decode | `--no-router-track-prefill-tokens` |
 | Output-heavy traffic | `--router-track-output-blocks`, with `nvext.agent_hints.osl` |

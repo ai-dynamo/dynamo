@@ -52,6 +52,9 @@ pub const DYN_ROUTER_DECODE_POLICY: &str = "DYN_ROUTER_DECODE_POLICY";
 /// Selects the process-local retention policy for a primary approximate indexer.
 pub const DYN_ROUTER_APPROXIMATE_CACHE_POLICY: &str = "DYN_ROUTER_APPROXIMATE_CACHE_POLICY";
 
+/// Selects the process-local event check on predict-on-route matches (`contested` or `strict`).
+pub const DYN_ROUTER_PREDICTED_GATE: &str = "DYN_ROUTER_PREDICTED_GATE";
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WorkerSelectionPolicySelections {
     pub(crate) aggregated: Option<WorkerSelectionPolicySelection>,
@@ -145,6 +148,7 @@ fn log_env_config(config: &KvRouterConfig) {
         conditional_disagg_prefill_busy_threshold = ?config.conditional_disagg_prefill_busy_threshold,
         conditional_disagg_decode_busy_threshold = ?config.conditional_disagg_decode_busy_threshold,
         router_predicted_ttl_secs = ?config.router_predicted_ttl_secs,
+        router_predicted_gate = ?config.router_predicted_gate,
         router_ttl_secs = config.router_ttl_secs,
         router_event_threads = config.router_event_threads,
         router_queue_policy = %config.router_queue_policy,
@@ -318,6 +322,9 @@ fn kv_router_config_from_lookup(
     if let Some(value) = parse_f64(&get_env, "DYN_ROUTER_PREDICTED_TTL_SECS") {
         config.router_predicted_ttl_secs = Some(value);
     }
+    if let Some(value) = get_env(DYN_ROUTER_PREDICTED_GATE) {
+        config.router_predicted_gate = Some(value.parse()?);
+    }
     if let Some(value) = get_env(DYN_ROUTER_APPROXIMATE_CACHE_POLICY) {
         config.router_approximate_cache_policy = value.parse()?;
     }
@@ -351,7 +358,7 @@ fn kv_router_config_from_lookup(
     Ok(config)
 }
 
-pub use dynamo_kv_indexer::ApproximateCachePolicyKind;
+pub use dynamo_kv_indexer::{ApproximateCachePolicyKind, PredictedGateMode};
 
 pub use dynamo_admission::RouterQueuePolicy;
 
@@ -610,6 +617,19 @@ pub struct KvRouterConfig {
     /// maximum overlap.
     pub router_predicted_ttl_secs: Option<f64>,
 
+    /// Process-local event check on predict-on-route matches. `None` (default)
+    /// merges the side indexer's predictions unchecked. `contested` drops a
+    /// prediction when the KV events place strictly more of the prefix on
+    /// another worker; `strict` keeps a prediction only while the events show
+    /// its worker holding strictly more than any other. Either way a
+    /// prediction younger than the event lag, or one on a worker whose events
+    /// have gone quiet, stands. Requires `router_predicted_ttl_secs`.
+    ///
+    /// Omitted from worker model cards like `router_approximate_cache_policy`:
+    /// only the router process that owns the side indexer reads it.
+    #[serde(skip)]
+    pub router_predicted_gate: Option<PredictedGateMode>,
+
     /// Enable conditional-disagg bypass. When true, the `PrefillRouter`
     /// may short-circuit selected requests to prefill+decode on a decode worker.
     #[serde(default)]
@@ -676,6 +696,7 @@ impl Default for KvRouterConfig {
             shared_cache_multiplier: None,
             shared_cache_type: SharedCacheType::default(),
             router_predicted_ttl_secs: None,
+            router_predicted_gate: None,
             conditional_disagg_enabled: false,
             conditional_disagg_policy: ConditionalDisaggPolicyKind::default(),
             conditional_disagg_eff_isl_threshold: default_conditional_disagg_eff_isl_threshold(),
@@ -738,6 +759,7 @@ impl TryFrom<KvRouterConfigSerde> for KvRouterConfig {
             shared_cache_multiplier: compat.shared_cache_multiplier,
             shared_cache_type: compat.shared_cache_type,
             router_predicted_ttl_secs: compat.router_predicted_ttl_secs,
+            router_predicted_gate: None,
             conditional_disagg_enabled: compat.conditional_disagg_enabled,
             conditional_disagg_policy: compat.conditional_disagg_policy,
             conditional_disagg_eff_isl_threshold: compat.conditional_disagg_eff_isl_threshold,
@@ -782,6 +804,9 @@ fn validate_kv_router_config(config: &KvRouterConfig) -> Result<(), String> {
     }
     if config.router_predicted_ttl_secs.is_some() && !config.use_kv_events {
         return Err("router_predicted_ttl_secs requires use_kv_events=true".to_string());
+    }
+    if config.router_predicted_gate.is_some() && config.router_predicted_ttl_secs.is_none() {
+        return Err("router_predicted_gate requires router_predicted_ttl_secs".to_string());
     }
     if config.use_kv_events
         && config.router_approximate_cache_policy == ApproximateCachePolicyKind::Lru
@@ -1255,6 +1280,7 @@ impl From<&KvRouterConfig> for dynamo_kv_indexer::IndexerConfig {
             use_kv_events: config.use_kv_events,
             approximate_cache_policy: config.router_approximate_cache_policy,
             predicted_ttl_secs: config.router_predicted_ttl_secs,
+            predicted_gate: config.router_predicted_gate,
             ttl_secs: config.router_ttl_secs,
         }
     }
@@ -1386,6 +1412,7 @@ mod tests {
             "router_event_threads: false",
             "router_event_threads: null",
             "router_approximate_cache_policy: unknown",
+            "router_predicted_gate: always",
         ] {
             let yaml = format!("router:\n  {setting}\n");
             assert!(
@@ -1599,7 +1626,24 @@ mod tests {
 
         let predicted = config_from_values(&[("DYN_ROUTER_PREDICTED_TTL_SECS", "60")]);
         assert_eq!(predicted.router_predicted_ttl_secs, Some(60.0));
+        assert_eq!(predicted.router_predicted_gate, None);
         assert!(predicted.validate().is_ok());
+
+        for (value, mode) in [
+            ("contested", PredictedGateMode::Contested),
+            ("strict", PredictedGateMode::Strict),
+        ] {
+            let gated = config_from_values(&[
+                ("DYN_ROUTER_PREDICTED_TTL_SECS", "60"),
+                (DYN_ROUTER_PREDICTED_GATE, value),
+            ]);
+            assert_eq!(gated.router_predicted_gate, Some(mode));
+            assert!(gated.validate().is_ok());
+            assert_eq!(
+                dynamo_kv_indexer::IndexerConfig::from(&gated).predicted_gate,
+                Some(mode)
+            );
+        }
     }
 
     #[test]
@@ -1715,6 +1759,9 @@ mod tests {
         let error =
             try_config_from_values(&[(DYN_ROUTER_APPROXIMATE_CACHE_POLICY, "clock")]).unwrap_err();
         assert!(error.contains("expected 'ttl' or 'lru'"));
+
+        let error = try_config_from_values(&[(DYN_ROUTER_PREDICTED_GATE, "always")]).unwrap_err();
+        assert!(error.contains("expected 'contested' or 'strict'"));
 
         let error = try_config_from_values(&[("DYN_ROUTER_QUEUE_POLICY", "random")]).unwrap_err();
         assert!(error.contains("expected 'edf', 'fcfs', 'lcfs', or 'wspt'"));
@@ -1909,6 +1956,49 @@ mod tests {
     }
 
     #[test]
+    fn predicted_gate_requires_predict_on_route_and_stays_off_the_wire() {
+        let ungated_side = KvRouterConfig {
+            router_predicted_gate: Some(PredictedGateMode::Contested),
+            ..Default::default()
+        };
+        let error = ungated_side.validate().unwrap_err();
+        assert!(error.contains("router_predicted_gate requires router_predicted_ttl_secs"));
+
+        let gated = KvRouterConfig {
+            router_predicted_ttl_secs: Some(60.0),
+            router_predicted_gate: Some(PredictedGateMode::Strict),
+            ..Default::default()
+        };
+        assert!(gated.validate().is_ok());
+        let value = serde_json::to_value(&gated).unwrap();
+        assert!(value.get("router_predicted_gate").is_none());
+        let decoded: KvRouterConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.router_predicted_ttl_secs, Some(60.0));
+        assert_eq!(decoded.router_predicted_gate, None);
+    }
+
+    #[test]
+    fn router_settings_apply_predicted_gate() {
+        let policy_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            policy_file.path(),
+            "router:\n  use_kv_events: true\n  router_predicted_ttl_secs: 3600\n  router_predicted_gate: contested\n",
+        )
+        .unwrap();
+        let config = kv_router_config_from_lookup(|key| match key {
+            "DYN_ROUTER_POLICY_CONFIG" => Some(policy_file.path().display().to_string()),
+            _ => None,
+        })
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.router_predicted_ttl_secs, Some(3600.0));
+        assert_eq!(
+            config.router_predicted_gate,
+            Some(PredictedGateMode::Contested)
+        );
+    }
+
+    #[test]
     fn test_kv_router_config_allows_remote_events_with_predicted_ttl() {
         let config = KvRouterConfig {
             use_kv_events: true,
@@ -1918,6 +2008,16 @@ mod tests {
         };
 
         assert!(config.validate().is_ok());
+        // A remote primary's tiered lookup is gated too.
+        let gated = KvRouterConfig {
+            router_predicted_gate: Some(PredictedGateMode::Strict),
+            ..config
+        };
+        assert!(gated.validate().is_ok());
+        assert_eq!(
+            dynamo_kv_indexer::IndexerConfig::from(&gated).predicted_gate,
+            Some(PredictedGateMode::Strict)
+        );
     }
 
     #[test]

@@ -795,6 +795,9 @@ struct EventIssuerContext<'a, T: SyncIndexer> {
     lower_tier: Option<&'a LowerTierIndexers>,
     /// A hybrid run's router, which takes the run's checkpoint events.
     router: Option<&'a Indexer>,
+    /// The router of a run with a predict-on-route side indexer, whose gate notes the arrival
+    /// of every event, as the router's event methods do.
+    predicting_router: Option<&'a Indexer>,
     deadline_ready: &'a [AtomicBool],
     peer_failed: &'a AtomicBool,
     clock: &'a BenchmarkClock,
@@ -974,6 +977,12 @@ fn enqueue_event<T: SyncIndexer>(
     event: RouterEvent,
     id: u32,
 ) -> Result<(usize, u64, OperationKind), ()> {
+    if let Some(router) = context.predicting_router
+        && event.kv_cache_group.is_none()
+    {
+        // A checkpoint event goes through the router's ingest call, which notes it.
+        router.note_kv_event_arrival(&event);
+    }
     if event.kv_cache_group.is_some() {
         admit_checkpoint_event(context.router.ok_or(())?, event)?;
         return Ok((0, context.clock.now_ns(), OperationKind::LowerTierEvent));
@@ -1371,6 +1380,10 @@ pub async fn run_open_loop<T: SyncIndexer>(
         .as_deref()
         .filter(|router| router.hybrid)
         .map(|router| &router.indexer);
+    let predicting_router = router
+        .as_deref()
+        .filter(|router| router.records_decisions)
+        .map(|router| &router.indexer);
     let start_signal = AtomicU64::new(0);
     let ready_barrier = Barrier::new(issuer_count + 2);
     let start_barrier = Barrier::new(issuer_count + 2);
@@ -1439,6 +1452,7 @@ pub async fn run_open_loop<T: SyncIndexer>(
                         indexer: issuer_indexer,
                         lower_tier: lower_indexers,
                         router: hybrid_router,
+                        predicting_router,
                         deadline_ready: issuer_deadline_ready,
                         peer_failed: issuer_peer_failed,
                         clock: issuer_clock,

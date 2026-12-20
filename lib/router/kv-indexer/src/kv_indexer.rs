@@ -1429,7 +1429,7 @@ mod fifo_reset_tests {
         let index = crate::Indexer::Single {
             primary: primary.clone(),
             lower_tier: crate::LowerTierIndexers::new(1, 32),
-            approx: Some(crate::SideIndexer::KvIndexer(side.clone())),
+            approx: Some(crate::SideIndex::KvIndexer(side.clone()).into()),
             primary_records_routing_decisions: false,
             session_updates: None,
         };

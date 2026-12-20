@@ -47,6 +47,41 @@ impl FromStr for ApproximateCachePolicyKind {
     }
 }
 
+/// How KV events check the predict-on-route side index (`router_predicted_gate`); see
+/// `side_gate.rs`. Process-local, like [`ApproximateCachePolicyKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PredictedGateMode {
+    /// A prediction stands unless the events place strictly more of the prefix on another worker.
+    Contested,
+    /// A prediction stands only while the events show its worker holding strictly more of the
+    /// prefix than any other worker.
+    Strict,
+}
+
+impl fmt::Display for PredictedGateMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Contested => f.write_str("contested"),
+            Self::Strict => f.write_str("strict"),
+        }
+    }
+}
+
+impl FromStr for PredictedGateMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "contested" => Ok(Self::Contested),
+            "strict" => Ok(Self::Strict),
+            _ => Err(format!(
+                "unknown predicted gate {value:?}, expected 'contested' or 'strict'"
+            )),
+        }
+    }
+}
+
 /// Router configuration the indexer reads. Field names drop the `router_` prefix of the
 /// flat configuration they come from.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +92,9 @@ pub struct IndexerConfig {
     pub approximate_cache_policy: ApproximateCachePolicyKind,
     /// TTL of the predict-on-route side indexer next to an event-driven primary; `None` disables it.
     pub predicted_ttl_secs: Option<f64>,
+    /// Event check on the side indexer's predictions; `None` merges them unchecked. Requires
+    /// `predicted_ttl_secs`.
+    pub predicted_gate: Option<PredictedGateMode>,
     /// TTL of a primary approximate indexer.
     pub ttl_secs: f64,
 }
@@ -67,6 +105,7 @@ impl Default for IndexerConfig {
             use_kv_events: true,
             approximate_cache_policy: ApproximateCachePolicyKind::default(),
             predicted_ttl_secs: None,
+            predicted_gate: None,
             ttl_secs: 120.0,
         }
     }
