@@ -119,16 +119,43 @@ fn cohort_excludes_images(members: &[DesiredInstance]) -> bool {
     !members.is_empty() && members.iter().all(|member| member.excludes_images)
 }
 
+/// KV hash lookahead the WorkerSet's routers hash prompts with.
+///
+/// `mdcsum()` excludes `runtime_config`, so a rolling update that changes only
+/// the lookahead keeps one cohort. The router adopts a new value once every
+/// member agrees; until then it keeps `committed`, so workers on either value
+/// stay admitted and a mixed rollout rebuilds only once. Without a commit, the
+/// first member (the representative) decides, as before.
+fn cohort_hash_lookahead(members: &[DesiredInstance], committed: Option<u32>) -> u32 {
+    let mut values = members
+        .iter()
+        .map(|member| member.card.runtime_config.hash_lookahead_tokens());
+    let Some(first) = values.next() else {
+        return committed.unwrap_or_default();
+    };
+    if values.all(|value| value == first) {
+        first
+    } else {
+        committed.unwrap_or(first)
+    }
+}
+
 /// Active cohort contracts change materialization, not worker compatibility.
 fn cohort_fingerprint(
     mdc_checksum: &str,
     video_contract: Option<&str>,
+    hash_lookahead_tokens: u32,
     excludes_images: bool,
 ) -> String {
     let mut fingerprint = mdc_checksum.to_string();
     if let Some(contract) = video_contract {
         fingerprint.push_str("\0video_contract\0");
         fingerprint.push_str(contract);
+    }
+    // Lookahead 0 adds nothing, so fingerprints of groups without it are unchanged.
+    if hash_lookahead_tokens != 0 {
+        fingerprint.push_str(HASH_LOOKAHEAD_FINGERPRINT);
+        fingerprint.push_str(&hash_lookahead_tokens.to_string());
     }
     if excludes_images {
         fingerprint.push_str(EXCLUDES_IMAGES_FINGERPRINT);
@@ -137,16 +164,33 @@ fn cohort_fingerprint(
 }
 
 const EXCLUDES_IMAGES_FINGERPRINT: &str = "\0excludes_images";
+const HASH_LOOKAHEAD_FINGERPRINT: &str = "\0hash_lookahead_tokens\0";
 
-fn fingerprint_parts(fingerprint: &str) -> (&str, Option<&str>, bool) {
+/// Splits a [`cohort_fingerprint`] into its checksum, video contract, hash
+/// lookahead, and `excludes_images` flag.
+fn fingerprint_parts(fingerprint: &str) -> (&str, Option<&str>, u32, bool) {
     let (base, excludes_images) = match fingerprint.strip_suffix(EXCLUDES_IMAGES_FINGERPRINT) {
         Some(base) => (base, true),
         None => (fingerprint, false),
     };
+    let (base, hash_lookahead_tokens) = match base.rsplit_once(HASH_LOOKAHEAD_FINGERPRINT) {
+        Some((base, tokens)) => (base, tokens.parse().unwrap_or_default()),
+        None => (base, 0),
+    };
     match base.split_once("\0video_contract\0") {
-        Some((mdc_checksum, contract)) => (mdc_checksum, Some(contract), excludes_images),
-        None => (base, None, excludes_images),
+        Some((mdc_checksum, contract)) => (
+            mdc_checksum,
+            Some(contract),
+            hash_lookahead_tokens,
+            excludes_images,
+        ),
+        None => (base, None, hash_lookahead_tokens, excludes_images),
     }
+}
+
+/// Hash lookahead recorded in the group's current status, if it has one.
+fn status_hash_lookahead(status: &GroupStatus) -> Option<u32> {
+    status_checksum(status).map(|fingerprint| fingerprint_parts(fingerprint).2)
 }
 
 #[derive(Clone, Debug)]
@@ -161,6 +205,8 @@ pub(crate) struct GroupSpec {
     pub(crate) encoder_policy: EncoderPolicy,
     /// Every cohort member excludes images.
     pub(crate) excludes_images: bool,
+    /// KV hash lookahead projected onto the prepared card (see [`cohort_hash_lookahead`]).
+    pub(crate) hash_lookahead_tokens: u32,
 }
 
 #[async_trait]
@@ -506,6 +552,8 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 && EncoderPolicy::from_card(&existing.card)
                     == EncoderPolicy::from_card(&instance.card)
                 && existing.excludes_images == instance.excludes_images
+                && existing.card.runtime_config.hash_lookahead_tokens()
+                    == instance.card.runtime_config.hash_lookahead_tokens()
                 && super::image_edits::advertised_limit(&existing.card)
                     == super::image_edits::advertised_limit(&instance.card)
             {
@@ -683,13 +731,27 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
         let members = self.members(&member_keys);
         let encoder_policy = cohort_encoder_policy(&members);
         let policy_changed = group.encoder_policy != encoder_policy;
+        let previous_lookahead = status_hash_lookahead(&old_status);
+        let hash_lookahead_tokens = cohort_hash_lookahead(&members, previous_lookahead);
         let fingerprint = cohort_fingerprint(
             &mdc_checksum,
             cohort_video_contract(&members).as_deref(),
+            hash_lookahead_tokens,
             cohort_excludes_images(&members),
         );
         let contract_changed = status_checksum(&old_status)
             .is_some_and(|previous| previous != fingerprint || policy_changed);
+        if let Some(previous_lookahead) = previous_lookahead
+            && previous_lookahead != hash_lookahead_tokens
+        {
+            tracing::info!(
+                model = %key.model_name,
+                group = %key.id(),
+                previous_lookahead,
+                hash_lookahead_tokens,
+                "WorkerSet members agree on a new KV hash lookahead; rebuilding the group's routers"
+            );
+        }
         let mut retained_commit = status_committed_members(&old_status).cloned();
         // The contract the currently committed pipeline serves with. While a rebuild
         // is pending, `old_status` names the replacement, so the retained pipeline is
@@ -706,11 +768,11 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
         };
         let committed_excludes_images = match &group.retained {
             Some(retained) => retained.excludes_images,
-            None => fingerprint_parts(status_checksum(&old_status).unwrap_or_default()).2,
+            None => fingerprint_parts(status_checksum(&old_status).unwrap_or_default()).3,
         };
         if contract_changed {
             retained_commit = retained_commit.and_then(|committed_members| {
-                let (previous_checksum, _, _) = fingerprint_parts(status_checksum(&old_status)?);
+                let (previous_checksum, _, _, _) = fingerprint_parts(status_checksum(&old_status)?);
                 if previous_checksum != mdc_checksum {
                     return None;
                 }
@@ -1014,8 +1076,30 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             let video_contract = cohort_video_contract(&members);
             let encoder_policy = cohort_encoder_policy(&members);
             let excludes_images = cohort_excludes_images(&members);
-            let fingerprint =
-                cohort_fingerprint(&mdc_checksum, video_contract.as_deref(), excludes_images);
+            let hash_lookahead_tokens =
+                cohort_hash_lookahead(&members, status_hash_lookahead(&group.status));
+            let disagreeing_lookaheads = members
+                .iter()
+                .map(|member| member.card.runtime_config.hash_lookahead_tokens())
+                .filter(|value| *value != hash_lookahead_tokens)
+                .collect::<BTreeSet<_>>();
+            if !disagreeing_lookaheads.is_empty() {
+                tracing::warn!(
+                    model = %key.model_name,
+                    group = %key.id(),
+                    hash_lookahead_tokens,
+                    ?disagreeing_lookaheads,
+                    "WorkerSet members publish different KV hash lookaheads; routing with \
+                     hash_lookahead_tokens until they agree, without prefix-cache credit for \
+                     the others"
+                );
+            }
+            let fingerprint = cohort_fingerprint(
+                &mdc_checksum,
+                video_contract.as_deref(),
+                hash_lookahead_tokens,
+                excludes_images,
+            );
 
             let cancellation = CancellationToken::new();
             let generation = self.next_build_generation;
@@ -1029,6 +1113,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 video_contract,
                 encoder_policy,
                 excludes_images,
+                hash_lookahead_tokens,
             };
             group.status = GroupStatus::Building {
                 mdc_checksum: fingerprint,
@@ -1104,6 +1189,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                     cohort_fingerprint(
                         &result.spec.mdc_checksum,
                         cohort_video_contract(&members).as_deref(),
+                        cohort_hash_lookahead(&members, status_hash_lookahead(&group.status)),
                         cohort_excludes_images(&members),
                     ) == result.spec.fingerprint
                         && cohort_encoder_policy(&members) == result.spec.encoder_policy
@@ -1806,6 +1892,23 @@ mod tests {
         instance
     }
 
+    /// Builds a worker that differs from [`instance`] only in its KV hash lookahead.
+    fn instance_with_lookahead(id: u64, mdc_checksum: &str, lookahead: u32) -> DesiredInstance {
+        let plain = instance(id, mdc_checksum);
+        let mut worker = plain.clone();
+        worker
+            .card
+            .runtime_config
+            .set_hash_lookahead_tokens(lookahead);
+        assert_eq!(
+            worker.card.runtime_config.hash_lookahead_tokens(),
+            lookahead
+        );
+        assert_eq!(worker.card.mdcsum(), plain.card.mdcsum());
+        assert_eq!(worker.mdc_checksum, plain.mdc_checksum);
+        worker
+    }
+
     fn instance_with_modalities(
         id: u64,
         kv_cache_block_size: u32,
@@ -2005,14 +2108,23 @@ mod tests {
     #[test]
     fn excludes_images_fingerprint_is_independent_of_checksum_and_video() {
         for video in [None, Some("video-digest")] {
-            for excludes_images in [false, true] {
-                let fingerprint = cohort_fingerprint("checksum", video, excludes_images);
-                assert_eq!(
-                    fingerprint_parts(&fingerprint),
-                    ("checksum", video, excludes_images)
-                );
-                if video.is_none() && !excludes_images {
-                    assert_eq!(fingerprint, "checksum");
+            for lookahead in [0, 1, 3] {
+                for excludes_images in [false, true] {
+                    let fingerprint =
+                        cohort_fingerprint("checksum", video, lookahead, excludes_images);
+                    assert_eq!(
+                        fingerprint_parts(&fingerprint),
+                        ("checksum", video, lookahead, excludes_images)
+                    );
+                    if video.is_none() && lookahead == 0 && !excludes_images {
+                        assert_eq!(fingerprint, "checksum");
+                    }
+                    if lookahead != 0 {
+                        assert_ne!(
+                            fingerprint,
+                            cohort_fingerprint("checksum", video, 0, excludes_images)
+                        );
+                    }
                 }
             }
         }
@@ -2289,6 +2401,7 @@ mod tests {
             cohort_fingerprint(
                 &upgraded_spec.mdc_checksum,
                 Some(&contract_digest("round_ties_even")),
+                0,
                 false,
             )
         );
@@ -2299,6 +2412,82 @@ mod tests {
         assert_eq!(host.prepared_replacements.load(Ordering::SeqCst), 1);
         assert_eq!(host.members(&group_key()), BTreeSet::from([upgraded.key]));
         assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn lookahead_agreement_rebuilds_after_a_rolling_upgrade_without_dropping_workers() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (host, mut starts) = FakeHost::new();
+            let mut controller = ModelDiscoveryController::new(host.clone());
+            let old_a = instance_with_lookahead(1, "same", 0);
+            let old_b = instance_with_lookahead(2, "same", 0);
+            let upgraded = instance_with_lookahead(3, "same", 1);
+
+            controller.apply_added(old_a.clone());
+            controller.apply_added(old_b.clone());
+            let initial = commit_next_build(&mut controller, &host, &mut starts).await;
+            assert_eq!(initial.hash_lookahead_tokens, 0);
+            assert_eq!(initial.fingerprint, initial.mdc_checksum);
+            let committed_admissions = host.admissions.lock().unwrap()[0].clone();
+
+            // An upgraded worker shares the checksum, so it joins the committed group at
+            // once. The cohort disagrees, so the committed lookahead stays and nothing rebuilds.
+            assert!(controller.apply_added(upgraded.clone()));
+            controller.start_queued_builds();
+            assert!(starts.try_recv().is_err());
+            assert_eq!(
+                host.members(&group_key()),
+                BTreeSet::from([old_a.key.clone(), old_b.key.clone(), upgraded.key.clone()])
+            );
+            assert_eq!(*committed_admissions.borrow(), vec![1, 2, 3]);
+            let observation = host.inventory.snapshot().pop().unwrap().1;
+            assert_eq!(observation.state, WorkerGroupState::Ready);
+
+            controller.apply_removed(&old_a.key);
+            controller.start_queued_builds();
+            assert!(starts.try_recv().is_err());
+
+            // The last old worker leaves: the cohort agrees on the new lookahead. The
+            // committed pipeline keeps serving the upgraded worker while its replacement builds.
+            controller.apply_removed(&old_b.key);
+            assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+            assert_eq!(*committed_admissions.borrow(), vec![3]);
+            let observation = host.inventory.snapshot().pop().unwrap().1;
+            assert_eq!(observation.committed, HashSet::from([3]));
+            controller.start_queued_builds();
+            let converged = starts.recv().await.unwrap();
+            assert_eq!(converged.hash_lookahead_tokens, 1);
+            assert_ne!(converged.fingerprint, initial.fingerprint);
+            host.release.add_permits(1);
+            finish_build(&mut controller).await;
+            assert_eq!(host.prepared_replacements.load(Ordering::SeqCst), 1);
+            assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                host.members(&group_key()),
+                BTreeSet::from([upgraded.key.clone()])
+            );
+
+            // A late old worker joins without moving the converged group back.
+            let late = instance_with_lookahead(4, "same", 0);
+            assert!(controller.apply_added(late.clone()));
+            controller.start_queued_builds();
+            assert!(starts.try_recv().is_err());
+            assert_eq!(
+                host.members(&group_key()),
+                BTreeSet::from([upgraded.key.clone(), late.key.clone()])
+            );
+
+            // A same-key republish that changes only the lookahead is not swallowed. Here
+            // it rolls the group back: every member now agrees on lookahead 0.
+            assert!(controller.apply_added(instance_with_lookahead(3, "same", 0)));
+            controller.start_queued_builds();
+            let rolled_back = starts.recv().await.unwrap();
+            assert_eq!(rolled_back.hash_lookahead_tokens, 0);
+            assert_eq!(rolled_back.fingerprint, rolled_back.mdc_checksum);
+            assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+        })
+        .await
+        .expect("lookahead rollout lifecycle timed out");
     }
 
     #[tokio::test]
