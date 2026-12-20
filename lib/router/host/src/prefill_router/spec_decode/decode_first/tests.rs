@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::super::test_workers::*;
-use super::super::{DraftBinding, SpecDecodeSettings, TargetDecoders};
+use super::super::{DraftBinding, SamplingDefaults, SpecDecodeSettings, TargetDecoders};
 use super::*;
 use crate::prefill_router::{PrefillLifecycleState, provider::TestEndpointProvider};
 use dynamo_model_card::spec_decode::SpecDecodeOrder;
@@ -211,6 +211,7 @@ async fn target(workers: Workers) -> Target {
         configs: watch::channel(HashMap::new()).1,
         context_length: None,
         takes_release: false,
+        sampling_defaults: SamplingDefaults::default(),
     };
     assert!(router.spec_decode.decoders.set(decoders).is_ok());
     router.spec_decode.published.store(Arc::new(DraftBindings {

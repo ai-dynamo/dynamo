@@ -37,7 +37,7 @@ use serde_json::json;
 use tokio::sync::{Notify, mpsc, watch};
 
 use super::super::test_workers::*;
-use super::super::{SpecDecodeSettings, TargetDecoders};
+use super::super::{SamplingDefaults, SpecDecodeSettings, TargetDecoders};
 use super::*;
 use crate::{
     prefill_router::{PrefillBinding, PrefillLifecycleState},
@@ -329,6 +329,8 @@ struct Setup {
     classifier: Option<(Box<dyn RequestClassifier>, String)>,
     /// The target's context length, from its decoders' card.
     context_length: Option<u32>,
+    /// The sampling values the target model's generation config gives.
+    sampling_defaults: SamplingDefaults,
     /// The decoders' card says `release_only: true`.
     takes_release: bool,
     /// The adapter's card says `cache_salt: true`.
@@ -352,6 +354,7 @@ impl Setup {
             cancel_anytime: false,
             classifier: None,
             context_length: Some(CONTEXT_LENGTH),
+            sampling_defaults: SamplingDefaults::default(),
             takes_release: true,
             cache_salt: false,
             release_timeout: None,
@@ -473,6 +476,7 @@ async fn start(setup: Setup) -> Target {
         .1,
         context_length: setup.context_length,
         takes_release: setup.takes_release,
+        sampling_defaults: setup.sampling_defaults,
     };
     assert!(router.spec_decode.decoders.set(decoders).is_ok());
     assert!(router.spec_decode.settings.set(setup.settings).is_ok());
@@ -1864,6 +1868,71 @@ async fn the_seed_and_max_tokens_the_client_left_open_are_the_same_on_every_leg(
         assert_eq!(decode.stop_conditions.max_tokens, Some(sent));
         // The stock prefill leg generates one token.
         assert_eq!(prefill.stop_conditions.max_tokens, Some(1));
+        target.released().await;
+    }
+}
+
+/// The temperature, `top_p` and `top_k` a request leaves open come from the target model's
+/// generation config before either leg is built, the same on every leg. A client's own values
+/// stay, and a value the config does not give stays open.
+#[tokio::test]
+async fn the_sampling_values_the_client_left_open_come_from_the_generation_config() {
+    let config = SamplingDefaults {
+        temperature: Some(0.6),
+        top_p: Some(0.95),
+        top_k: Some(20),
+    };
+    let only_temperature = SamplingDefaults {
+        temperature: Some(0.7),
+        ..Default::default()
+    };
+    // The generation config, the client's values, and the values every leg carries.
+    for (defaults, client, sent) in [
+        (config, SamplingDefaults::default(), config),
+        (
+            config,
+            SamplingDefaults {
+                temperature: Some(0.0),
+                top_k: Some(-1),
+                ..Default::default()
+            },
+            SamplingDefaults {
+                temperature: Some(0.0),
+                top_p: Some(0.95),
+                top_k: Some(-1),
+            },
+        ),
+        (
+            only_temperature,
+            SamplingDefaults::default(),
+            only_temperature,
+        ),
+        (SamplingDefaults::default(), config, config),
+    ] {
+        let mut setup = Setup::new(Answer::Ready, Prefill::Succeed);
+        setup.sampling_defaults = defaults;
+        let target = start(setup).await;
+        let mut request = incoming();
+        request.sampling_options.temperature = client.temperature;
+        request.sampling_options.top_p = client.top_p;
+        request.sampling_options.top_k = client.top_k;
+        let decoder = Decoder::new(&target.legs, Then::Finish);
+        let output = within(target.router.generate(SingleIn::new(request), decoder))
+            .await
+            .unwrap();
+        assert_eq!(
+            within(token_ids(output)).await,
+            vec![vec![5], vec![7], vec![]]
+        );
+        for leg in ["session", "target", "decode"] {
+            let options = target.legs.get(leg).1.sampling_options;
+            let carried = SamplingDefaults {
+                temperature: options.temperature,
+                top_p: options.top_p,
+                top_k: options.top_k,
+            };
+            assert_eq!(carried, sent, "{leg}");
+        }
         target.released().await;
     }
 }

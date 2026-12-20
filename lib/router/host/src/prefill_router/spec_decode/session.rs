@@ -7,9 +7,9 @@
 //! A request to a Topology B target takes the stock path, `PrefillRouter::prefill_and_decode`,
 //! which runs the session's steps from here:
 //!
-//! 1. Fix the seed and `max_tokens` the client left open, so that the draft and target
-//!    decoders sample with the same values. Choose an adapter with free session room whose
-//!    draft decoder a live target decoder is paired with, where a target prefill worker can
+//! 1. Fix the sampling values, the seed and `max_tokens` the client left open, so that the draft
+//!    and target decoders sample with the same values. Choose an adapter with free session room
+//!    whose draft decoder a live target decoder is paired with, where a target prefill worker can
 //!    push that decoder its KV; a request with a cache salt only one that keeps salts apart.
 //!    Plan decode on one such decoder, and send the adapter the session request while the
 //!    target's prefill runs in that decoder's KV-transfer domain.
@@ -65,7 +65,10 @@ use super::super::{
     handoff::{DECODE_DRAIN_TIMEOUT, end_decode},
     into_decode_request, merge_decode_topology_constraints,
 };
-use super::{DraftBinding, DraftBindings, DraftStage, OpenSessions, domain::Decoder, inputs};
+use super::{
+    DraftBinding, DraftBindings, DraftStage, OpenSessions, SamplingDefaults, domain::Decoder,
+    inputs,
+};
 use crate::routing_host::{PrefillDispatch, cancelled_error};
 
 /// The margin the background wait for a stopped session's stream adds to the adapter's
@@ -83,16 +86,26 @@ pub(crate) struct SessionRoute {
     pub(super) bindings: Arc<DraftBindings>,
     /// The target's context length, from its decoders' card.
     pub(super) context_length: Option<u32>,
+    /// The sampling values the target model's generation config gives.
+    pub(super) sampling_defaults: SamplingDefaults,
 }
 
 impl SessionRoute {
-    /// Fix the seed and `max_tokens` the client left open, before either leg is built from
-    /// `request`, so that the draft decoder and the target decoder sample with the same
-    /// values: a random 31-bit seed, and the target's context length less the prompt, at
-    /// least 1. A client's own values stay.
+    /// Fix the sampling values, the seed and `max_tokens` the client left open, before either
+    /// leg is built from `request`, so that the draft decoder and the target decoder sample with
+    /// the same values: the temperature, `top_p` and `top_k` the target model's generation
+    /// config gives, which its vLLM workers would take; a random 31-bit seed; and the target's
+    /// context length less the prompt, at least 1. A client's own values stay. A sampling value
+    /// the config does not give stays open, and the adapter, like vLLM, takes its neutral
+    /// default.
     pub(crate) fn make_explicit(&self, request: &mut PreprocessedRequest) -> Result<()> {
-        if request.sampling_options.seed.is_none() {
-            request.sampling_options.seed = Some(i64::from(rand::random::<u32>() >> 1));
+        let options = &mut request.sampling_options;
+        let defaults = self.sampling_defaults;
+        options.temperature = options.temperature.or(defaults.temperature);
+        options.top_p = options.top_p.or(defaults.top_p);
+        options.top_k = options.top_k.or(defaults.top_k);
+        if options.seed.is_none() {
+            options.seed = Some(i64::from(rand::random::<u32>() >> 1));
         }
         if request.stop_conditions.max_tokens.is_none() {
             let context_length = self.context_length.ok_or_else(|| {

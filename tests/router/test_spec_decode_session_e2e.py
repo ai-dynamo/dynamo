@@ -38,6 +38,7 @@ import json
 import logging
 import os
 import re
+import struct
 import sys
 import time
 from collections import Counter
@@ -49,6 +50,7 @@ from urllib.request import urlopen
 
 import aiohttp
 import pytest
+from huggingface_hub import hf_hub_download
 
 from dynamo.spec_decode_adapter.faults import (
     CLOSE_AFTER_PREFILLED,
@@ -587,7 +589,7 @@ class Deployment:
 
     def joined(self, test_id: str) -> list[dict[str, str]]:
         """What the target decoders logged as each session of `test_id` joined them: the
-        descriptor, the seed and the token limit."""
+        descriptor, the sampling values, the seed and the token limit."""
         return [
             event
             for where, process in self.processes.items()
@@ -790,6 +792,26 @@ def _check_legs(legs: list[Leg], expected: Mapping[str, Any]) -> None:
         allowed = {outcome} if isinstance(outcome, str) else outcome
         assert len(named[name]) == 1, legs
         assert named[name][0].outcome in allowed, legs
+
+
+def _check_sampling(line: OpenLine, joined: Mapping[str, str]) -> None:
+    """For a request without sampling values: the open line and the target decoder carry
+    the temperature, `top_p` and `top_k` of the target model's `generation_config.json`,
+    which the frontend filled in. A value the file does not give stays open: the open line
+    has the neutral default, and the target decoder no value."""
+    with open(hf_hub_download(TARGET, "generation_config.json")) as file:
+        config = json.load(file)
+    for key, neutral in (("temperature", 1.0), ("top_p", 1.0), ("top_k", 0)):
+        if key not in config:
+            assert float(line.fields[key]) == neutral, (key, line)
+            assert key not in joined, (key, joined)
+            continue
+        given = config[key]
+        if key != "top_k":
+            # Both legs carry floats as 32-bit floats.
+            given = struct.unpack("f", struct.pack("f", given))[0]
+        assert float(line.fields[key]) == given, (key, line)
+        assert float(joined[key]) == given, (key, joined)
 
 
 # --- B1, B2: sessions and pairing -----------------------------------------------------
@@ -1372,7 +1394,8 @@ def test_what_the_session_protocol_carries(
 ):
     """Through the session protocol, against the fake services:
     - the client's seed and `max_tokens`, or the values the frontend fills in, reach both
-      the draft decoder's open line and the target decoder;
+      the draft decoder's open line and the target decoder, and so do the sampling values
+      of the target's generation config, for a request without its own;
     - a stale "full", which the adapter's retry absorbs, is served with no Migration
       retry;
     - a request the draft decoder will never take gets 400 after one open, with no retry;
@@ -1399,6 +1422,7 @@ def test_what_the_session_protocol_carries(
             assert line.fields["max_output_tokens"] == "7", line
             [joined] = deployment.joined(test_id)
             assert (joined["seed"], joined["max_tokens"]) == (seed, "7"), joined
+            _check_sampling(line, joined)
 
             # Neither: the frontend fills both in, the same on both legs: a seed of its
             # own, and the context length less the prompt. The request has no plan, so
@@ -1415,6 +1439,7 @@ def test_what_the_session_protocol_carries(
             filled = str(max(1, DECODER_CONTEXT_LENGTH - prompt))
             assert joined["max_tokens"] == filled, (joined, prompt)
             assert line.fields["max_output_tokens"] == filled, line
+            _check_sampling(line, joined)
 
             # A stale "full", as from a draft decoder that has not yet ended a session
             # the adapter let go: the adapter retries.

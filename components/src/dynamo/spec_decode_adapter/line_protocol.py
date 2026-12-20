@@ -31,12 +31,13 @@ the ``\\n``.
    may come first, if it had not come yet. Anything else loses the session.
 
 **Sampling values** go as vLLM, the target decoder, uses them, so that both sides sample
-alike. The request's temperature and ``top_p`` are taken as 32-bit floats. A missing
-temperature or ``top_p`` is 1.0, and a missing or negative ``top_k`` is 0. A temperature above
-0 and below 0.01 becomes 0.01. Then a temperature below 1e-5 means greedy decoding, with
-``top_p`` 1.0 and ``top_k`` 0. ``seed`` is ``sampling_options.seed`` and
-``max_output_tokens`` is ``stop_conditions.max_tokens``: a request without either cannot have a
-session.
+alike. The frontend fills the values a request leaves open with those of the target's
+generation config, so a value is missing here only when that config does not give it. The
+request's temperature and ``top_p`` are taken as 32-bit floats. A missing temperature or
+``top_p`` is 1.0, and a missing or negative ``top_k`` is 0. A temperature above 0 and below
+0.01 becomes 0.01. Then a temperature below 1e-5 means greedy decoding, with ``top_p`` 1.0 and
+``top_k`` 0. ``seed`` is ``sampling_options.seed`` and ``max_output_tokens`` is
+``stop_conditions.max_tokens``: a request without either cannot have a session.
 
 For token ids ``[5, 0, 200008]``, temperature 0.7, ``top_p`` 0.95, ``top_k`` 40, seed 7 and
 ``max_tokens`` 9, the open line is exactly::

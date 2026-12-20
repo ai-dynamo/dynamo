@@ -17,16 +17,20 @@
 //!   target's or the draft's, is optional. A `session` target also needs a context length in
 //!   its card, which fills a request's open `max_tokens`, and its prefill router to see a live
 //!   adapter paired with a live target decoder.
+//! - **Sampling values.** A `session` target's prefill router fills the temperature, `top_p`
+//!   and `top_k` a request leaves open with those of the target's `generation_config.json`, as
+//!   vLLM does by default, so that the draft decoder samples with them too.
 
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use dashmap::DashMap;
-use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_model_card::model_card::{GenerationConfig, ModelDeploymentCard};
 use dynamo_model_card::spec_decode::{BLOCK_KEY, BLOCK_VERSION, SpecDecodeOrder};
 use dynamo_router_host::PrefillRouter;
 use dynamo_router_host::prefill_router::{
-    DraftSetTarget, DraftStage, SpecDecodeLink, SpecDecodeSettings, TargetDecoders,
+    DraftSetTarget, DraftStage, SamplingDefaults, SpecDecodeLink, SpecDecodeSettings,
+    TargetDecoders,
 };
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::component::{Client, Endpoint};
@@ -101,6 +105,49 @@ fn takes_release(card: &ModelDeploymentCard) -> bool {
     card.spec_decode().is_ok_and(|keys| keys.takes_release())
 }
 
+/// The temperature, `top_p` and `top_k` a target's `generation_config.json` gives, read from the
+/// card's copy, which discovery has downloaded. A card without the file, a file it cannot read,
+/// and a value of another type give none.
+async fn sampling_defaults(card: &ModelDeploymentCard) -> SamplingDefaults {
+    let Some(GenerationConfig::HfGenerationConfigJson(file)) = card.gen_config.as_ref() else {
+        return SamplingDefaults::default();
+    };
+    let Some(path) = file.path() else {
+        return SamplingDefaults::default();
+    };
+    let config = async {
+        let bytes = tokio::fs::read(path).await?;
+        anyhow::Ok(serde_json::from_slice::<serde_json::Value>(&bytes)?)
+    };
+    match config.await {
+        Ok(config) => sampling_values(&config),
+        Err(error) => {
+            tracing::warn!(
+                model = card.name(),
+                path = %path.display(),
+                %error,
+                "Cannot read a session target's generation_config.json: the temperature, top_p \
+                 and top_k a request leaves open stay open, so the draft decoder may sample with \
+                 other values than the target"
+            );
+            SamplingDefaults::default()
+        }
+    }
+}
+
+/// The temperature, `top_p` and `top_k` of a generation config.
+fn sampling_values(config: &serde_json::Value) -> SamplingDefaults {
+    let float = |key: &str| config.get(key)?.as_f64().map(|value| value as f32);
+    SamplingDefaults {
+        temperature: float("temperature"),
+        top_p: float("top_p"),
+        top_k: config
+            .get("top_k")
+            .and_then(serde_json::Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok()),
+    }
+}
+
 /// Make a target decode set's prefill router bind its draft model's sets. Does nothing for any
 /// other set.
 pub(crate) async fn enable_target(
@@ -118,6 +165,11 @@ pub(crate) async fn enable_target(
     if order == SpecDecodeOrder::Session && context_length.is_none() {
         log_no_context_length_once(card.name());
     }
+    let sampling_defaults = if order == SpecDecodeOrder::Session {
+        sampling_defaults(card).await
+    } else {
+        SamplingDefaults::default()
+    };
     let configs = manager
         .get_or_create_runtime_config_watcher(endpoint)
         .await?;
@@ -128,6 +180,7 @@ pub(crate) async fn enable_target(
             configs,
             context_length,
             takes_release: takes_release(card),
+            sampling_defaults,
         },
         settings,
     );

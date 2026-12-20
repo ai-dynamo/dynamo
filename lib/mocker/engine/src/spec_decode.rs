@@ -405,13 +405,18 @@ pub(crate) fn plan_session_decoder(
         )));
     }
     if let Some(test_id) = test.test_id() {
-        // With the seed and the token limit, which the draft decoder must sample with too.
+        // With the sampling values, the seed and the token limit, which the draft decoder must
+        // sample with too.
+        let options = &request.sampling_options;
         tracing::info!(
             test_id,
             request_id,
             draft_decoder,
             descriptor = %session.descriptor,
-            seed = request.sampling_options.seed,
+            temperature = options.temperature,
+            top_p = options.top_p,
+            top_k = options.top_k,
+            seed = options.seed,
             max_tokens = request.stop_conditions.max_tokens,
             "spec-decode session joined"
         );

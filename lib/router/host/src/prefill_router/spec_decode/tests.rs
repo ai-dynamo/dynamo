@@ -98,6 +98,7 @@ fn decoders(paired_with: &[(u64, &str)]) -> (TargetDecoders, DecoderControls) {
             configs,
             context_length: Some(4096),
             takes_release: true,
+            sampling_defaults: SamplingDefaults::default(),
         },
         DecoderControls {
             live_tx,

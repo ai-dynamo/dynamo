@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use dynamo_model_card::checked_file::CheckedFile;
 use dynamo_model_card::spec_decode::{SpecDecodeRegistration, registered_needs};
 use dynamo_router_host::prefill_router::PrefillRouterLifecycle;
 use dynamo_router_host::worker_set_target::{CommittedWorkerSetTarget, WorkerSetTarget};
@@ -574,4 +575,42 @@ fn a_target_card_gives_its_context_length_and_whether_it_takes_a_release() {
     );
     check_card(&lenient).unwrap();
     assert!(!takes_release(&lenient));
+}
+
+/// A session target's sampling values come from its card's copy of `generation_config.json`.
+/// A card without one, a file that is not JSON, and a value of another type give none.
+#[tokio::test]
+async fn a_session_target_takes_its_sampling_values_from_its_generation_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("generation_config.json");
+    let config = |contents: &str| {
+        std::fs::write(&path, contents).unwrap();
+        Some(GenerationConfig::HfGenerationConfigJson(
+            CheckedFile::from_disk(&path).unwrap(),
+        ))
+    };
+    let mut card = target_card("session");
+    assert_eq!(sampling_defaults(&card).await, SamplingDefaults::default());
+
+    card.gen_config =
+        config(r#"{"do_sample": true, "temperature": 0.6, "top_p": 0.95, "top_k": 20}"#);
+    assert_eq!(
+        sampling_defaults(&card).await,
+        SamplingDefaults {
+            temperature: Some(0.6),
+            top_p: Some(0.95),
+            top_k: Some(20),
+        }
+    );
+    // An integer temperature is a number too.
+    card.gen_config = config(r#"{"temperature": 1, "top_p": "0.9", "top_k": 2.5}"#);
+    assert_eq!(
+        sampling_defaults(&card).await,
+        SamplingDefaults {
+            temperature: Some(1.0),
+            ..Default::default()
+        }
+    );
+    card.gen_config = config("not json");
+    assert_eq!(sampling_defaults(&card).await, SamplingDefaults::default());
 }

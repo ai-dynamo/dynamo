@@ -140,6 +140,18 @@ pub struct TargetDecoders {
     /// Topology B: the set's card says `release_only: true`, so its decoders take a release
     /// request.
     pub takes_release: bool,
+    /// Topology B: the sampling values the target model's generation config gives, which fill
+    /// those a request leaves open.
+    pub sampling_defaults: SamplingDefaults,
+}
+
+/// The temperature, `top_p` and `top_k` a target model's generation config gives, which vLLM
+/// workers sample with by default; `None` for each value the config does not give.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SamplingDefaults {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<i32>,
 }
 
 /// The frontend's settings for its speculative-decoding targets.
@@ -415,14 +427,16 @@ impl PrefillRouter {
                     has_images,
                 }))
             }
-            Some(SpecDecodeOrder::Session) => Some(SpecDecodeRoute::Session(SessionRoute {
-                bindings,
-                context_length: self
-                    .spec_decode
-                    .decoders
-                    .get()
-                    .and_then(|decoders| decoders.context_length),
-            })),
+            Some(SpecDecodeOrder::Session) => {
+                let decoders = self.spec_decode.decoders.get();
+                Some(SpecDecodeRoute::Session(SessionRoute {
+                    bindings,
+                    context_length: decoders.and_then(|decoders| decoders.context_length),
+                    sampling_defaults: decoders
+                        .map(|decoders| decoders.sampling_defaults)
+                        .unwrap_or_default(),
+                }))
+            }
             None => None,
         })
     }

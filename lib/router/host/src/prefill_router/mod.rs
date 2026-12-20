@@ -63,8 +63,8 @@ use handoff::PrefillTask;
 pub use provider::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo};
 pub use query::PrefillReservation;
 pub use spec_decode::{
-    DraftBinding, DraftBindings, DraftSetTarget, DraftStage, SpecDecodeLink, SpecDecodeSettings,
-    TargetDecoders,
+    DraftBinding, DraftBindings, DraftSetTarget, DraftStage, SamplingDefaults, SpecDecodeLink,
+    SpecDecodeSettings, TargetDecoders,
 };
 use spec_decode::{SessionRoute, SessionStart, SpecDecodeRoute};
 
@@ -1117,7 +1117,7 @@ impl PrefillRouter {
         let (mut req, mut context) = request.into_parts();
         let engine_ctx = context.context();
         // A Topology B target: fixed before either leg is built from the request, so that the
-        // session, the prefill and decode carry the same seed and `max_tokens`.
+        // session, the prefill and decode carry the same sampling values, seed and `max_tokens`.
         if let Some(route) = spec_decode_session.as_ref() {
             route.make_explicit(&mut req)?;
         }
