@@ -322,11 +322,18 @@ async def _fetch_from_encode_workers(
         f"[PREFILL] request: {request_id} receive encode responses"
     ):
         multimodal_groups: List[MultiModalGroup] = []
-        for stream in encode_response_streams:
-            async for response in stream:
-                output = vLLMMultimodalRequest.model_validate_json(response.data())  # type: ignore[attr-defined]
-                if output.multimodal_inputs:
-                    multimodal_groups.extend(output.multimodal_inputs)
+        try:
+            for stream in encode_response_streams:
+                async for response in stream:
+                    output = vLLMMultimodalRequest.model_validate_json(response.data())  # type: ignore[attr-defined]
+                    if output.multimodal_inputs:
+                        multimodal_groups.extend(output.multimodal_inputs)
+        except ValueError as e:
+            # The Rust Client relays any encode-worker failure as a bare
+            # ValueError, dropping its server-error class. Typed client
+            # errors arrive as InvalidArgument instead, so this is always
+            # an internal contract break, restore the 500.
+            raise RuntimeError(f"Encode worker relayed error: {e}") from e
 
     with time_and_log_code_section(
         f"[PREFILL] request: {request_id} receive embeddings"

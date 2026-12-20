@@ -139,6 +139,43 @@ async def test_encode_worker_request_carries_image_cache_scope():
     receiver.release_tensor.assert_called_once_with(7)
 
 
+@pytest.mark.asyncio
+async def test_fetch_from_encode_workers_restores_server_error_classification():
+    from dynamo.llm.exceptions import InvalidArgument
+
+    class _ErrorStream:
+        def __init__(self, exc):
+            self._exc = exc
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise self._exc
+
+    client = Mock()
+    client.instance_ids.return_value = ["encode-0"]
+    receiver = SimpleNamespace(receive_embeddings=AsyncMock())
+
+    client.round_robin = AsyncMock(
+        side_effect=lambda *a, **k: _ErrorStream(
+            ValueError("Coalesced embedding transfer requires matching tensors")
+        )
+    )
+    with pytest.raises(RuntimeError, match="Encode worker relayed error"):
+        await mod._fetch_from_encode_workers(
+            client, ["https://example.com/image.png"], "req-1", receiver
+        )
+
+    client.round_robin = AsyncMock(
+        side_effect=lambda *a, **k: _ErrorStream(InvalidArgument("bad input"))
+    )
+    with pytest.raises(InvalidArgument, match="bad input"):
+        await mod._fetch_from_encode_workers(
+            client, ["https://example.com/image.png"], "req-1", receiver
+        )
+
+
 class TestMultimodalEmbeddingLoader:
     @pytest.mark.asyncio
     async def test_all_cached(self):
