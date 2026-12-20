@@ -15,10 +15,24 @@ const REPLY_SINGLE_CHOICE_STOP: u8 = 1;
 const REPLY_OTHER: u8 = 2;
 const REPLY_TOOL_CALL: u8 = 3;
 
+struct MmRoutingInfo {
+    tokens: Box<[u32]>,
+    block_hashes: Vec<Vec<u64>>,
+    usage: Mutex<MmUsage>,
+}
+
+#[derive(Default)]
+struct MmUsage {
+    replayed: usize,
+    prompt: Option<usize>,
+    output: usize,
+}
+
 struct TokenHistory {
     inputs: RequestInputs,
     prompt: OnceLock<Arc<Vec<u32>>>,
     initial_prompt_len: OnceLock<usize>,
+    mm: OnceLock<Box<MmRoutingInfo>>,
     output: Mutex<Vec<u32>>,
 }
 
@@ -71,6 +85,7 @@ impl RequestProgress {
                 inputs: request_inputs,
                 prompt: OnceLock::new(),
                 initial_prompt_len: OnceLock::new(),
+                mm: OnceLock::new(),
                 output: Mutex::new(Vec::new()),
             })
         });
@@ -150,6 +165,32 @@ impl RequestProgress {
             .map(|prompt| prompt.as_slice())
     }
 
+    /// Unpadded routing tokens from the original multimodal prompt, stable across retries.
+    /// `None` for text or when [`RequestInputs::MM_ROUTING_INFO`] was not requested.
+    /// An empty slice signals media without a usable routing prompt.
+    pub fn mm_routing_tokens(&self) -> Option<&[u32]> {
+        Some(&self.observed.tokens.as_deref()?.mm.get()?.tokens)
+    }
+
+    /// Extra media identities for a routing block, in prompt order. The routing
+    /// tokens themselves can also encode media identity.
+    pub fn mm_block_hashes(&self, block: usize) -> &[u64] {
+        self.observed
+            .tokens
+            .as_deref()
+            .and_then(|tokens| tokens.mm.get())
+            .and_then(|mm| mm.block_hashes.get(block))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Worker-reported prompt length (if known) and generated token count for a
+    /// multimodal request. With OUTPUT_TOKENS, streamed IDs also count between reports.
+    pub fn mm_token_counts(&self) -> Option<(Option<usize>, usize)> {
+        let tokens = self.observed.tokens.as_deref()?;
+        let usage = tokens.mm.get()?.usage.lock();
+        Some((usage.prompt, usage.output.max(tokens.output.lock().len())))
+    }
+
     /// Full cloned snapshot of streamed primary-choice (`index == 0`) output token IDs
     /// observed so far when the classifier declared [`RequestInputs::OUTPUT_TOKENS`]. Empty
     /// when not requested.
@@ -162,6 +203,17 @@ impl RequestProgress {
             .as_deref()
             .filter(|tokens| tokens.inputs.contains(RequestInputs::OUTPUT_TOKENS))
             .map_or_else(Vec::new, |tokens| tokens.output.lock().clone())
+    }
+
+    /// Length of [`Self::output_tokens`] without copying the buffer, so it can be polled while
+    /// the reply streams. Retries reconcile it the same way: tokens a discarded attempt
+    /// generated are not counted. Zero when [`RequestInputs::OUTPUT_TOKENS`] was not requested.
+    pub fn output_token_count(&self) -> usize {
+        self.observed
+            .tokens
+            .as_deref()
+            .filter(|tokens| tokens.inputs.contains(RequestInputs::OUTPUT_TOKENS))
+            .map_or(0, |tokens| tokens.output.lock().len())
     }
 }
 
@@ -218,13 +270,48 @@ impl RequestProgressUpdater {
             }
             return;
         }
-        if tokens.inputs.contains(RequestInputs::OUTPUT_TOKENS)
-            && let Some(&base) = tokens.initial_prompt_len.get()
-        {
-            let replayed = token_ids.get(base..).unwrap_or_default();
+        let Some(&base) = tokens.initial_prompt_len.get() else {
+            return;
+        };
+        let replayed = token_ids.get(base..).unwrap_or_default();
+        if let Some(mm) = tokens.mm.get() {
+            let mut usage = mm.usage.lock();
+            usage.replayed = replayed.len();
+            usage.output = replayed.len();
+        }
+        if tokens.inputs.contains(RequestInputs::OUTPUT_TOKENS) {
             let mut output = tokens.output.lock();
             output.clear();
             output.extend_from_slice(replayed);
+        }
+    }
+
+    pub(crate) fn observe_mm_routing_info(
+        &self,
+        routing_tokens: &[u32],
+        block_hashes: impl Iterator<Item = Vec<u64>>,
+    ) {
+        if let Some(tokens) = self.observed.tokens.as_deref()
+            && tokens.inputs.contains(RequestInputs::MM_ROUTING_INFO)
+        {
+            tokens.mm.get_or_init(|| {
+                Box::new(MmRoutingInfo {
+                    tokens: routing_tokens.into(),
+                    block_hashes: block_hashes.collect(),
+                    usage: Mutex::default(),
+                })
+            });
+        }
+    }
+
+    pub(crate) fn observe_mm_usage(&self, prompt: usize, output: usize) {
+        if let Some(mm) = self.observed.tokens.as_deref().and_then(|t| t.mm.get()) {
+            let mut usage = mm.usage.lock();
+            // A retry includes the previously generated suffix in its prompt.
+            if prompt > usage.replayed {
+                usage.prompt = Some(prompt - usage.replayed);
+            }
+            usage.output = usage.replayed.saturating_add(output);
         }
     }
 
