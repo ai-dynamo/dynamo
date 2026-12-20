@@ -5,6 +5,10 @@ title: Disaggregated Serving
 subtitle: Write a DynamoGraphDeployment that splits prefill and decode into independent worker pools
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 Disaggregated serving separates the two phases of LLM inference into their own
 worker pools so you can scale, size, and place them independently:
 

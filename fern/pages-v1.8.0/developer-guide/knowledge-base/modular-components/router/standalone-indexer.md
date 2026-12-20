@@ -270,7 +270,7 @@ For initial `--workers`, the indexer's `--idempotent-stores` flag applies to eve
 
 #### Multimodal Event Sources
 
-For direct sources using [wide-token SGLang builds](../backends/sglang/multimodal.md#wide-token-sglang-builds), set `engine_owned_mm_identity` to `true` in each source's registration. The indexer then excludes media blocks and their descendants from predicted cache hits. Leave it `false` for legacy sources whose media tokens already match Dynamo's routing tokens. Like other SGLang sources, these also set [`idempotent_stores`](#repeated-block-stores).
+For direct sources using [wide-token SGLang builds](../backends/multimodal.mdx#wide-token-sglang-builds), set `engine_owned_mm_identity` to `true` in each source's registration. The indexer then excludes media blocks and their descendants from predicted cache hits. Leave it `false` for legacy sources whose media tokens already match Dynamo's routing tokens. Like other SGLang sources, these also set [`idempotent_stores`](#repeated-block-stores).
 
 ```bash
 curl -X POST http://localhost:8090/register \
@@ -570,56 +570,11 @@ address needs `DELETE /workers/{worker_id}` before the new `POST /workers`.
 
 ### Standalone Mode
 
-```mermaid
-graph TD
-    subgraph Workers
-        W1[Worker 1<br/>ZMQ PUB]
-        W2[Worker 2<br/>ZMQ PUB]
-    end
-
-    subgraph "Standalone Indexer (HTTP)"
-        REG[Worker Registry]
-        ZMQ[ZMQ SUB Listeners]
-        IDX["Indexer Map<br/>(model, routing group) → Radix Tree"]
-        HTTP[HTTP API<br/>/query /dump /register /health]
-    end
-
-    CLIENT[External Client]
-
-    W1 -->|ZMQ events| ZMQ
-    W2 -->|ZMQ events| ZMQ
-    CLIENT -->|POST /register| REG
-    REG -->|spawn listeners| ZMQ
-    ZMQ -->|apply events| IDX
-    CLIENT -->|POST /query, GET /dump| HTTP
-    HTTP -->|query| IDX
-
-    style W1 fill:#f3e5f5,stroke:#333,color:#333
-    style W2 fill:#f3e5f5,stroke:#333,color:#333
-    style IDX fill:#2e8b57,stroke:#333,color:#fff
-    style ZMQ fill:#2e8b57,stroke:#333,color:#fff
-    style REG fill:#2e8b57,stroke:#333,color:#fff
-    style HTTP fill:#2e8b57,stroke:#333,color:#fff
-    style CLIENT fill:#fff3e0,stroke:#333,color:#333
-```
+![Workers publish KV events from ZMQ PUB sockets. Inside the standalone indexer, ZMQ listeners receive the events and apply them to the indexer map, which keeps one radix tree per model and routing group. An external client registers workers with POST /register; the worker registry then starts a listener for each worker. The client queries cache overlap with POST /query and reads the tree with GET /dump through the HTTP API, which reads the indexer map.](../../../../../assets/img/router-standalone-indexer.svg)
 
 ### P2P Recovery Flow
 
-```mermaid
-sequenceDiagram
-    participant B as Replica B (new)
-    participant A as Replica A (healthy)
-    participant W as Workers (ZMQ PUB)
-
-    B->>W: Connect ZMQ SUB sockets
-    Note over B,W: 1s delay for peer tree to advance past connection point
-    B->>A: GET /dump
-    A-->>B: Radix tree snapshot + block sizes
-    Note over B: Apply dump events
-    Note over B: Unblock ZMQ listeners
-    B->>W: Start draining buffered events
-    Note over B: Ready to serve queries
-```
+![A new indexer replica B starts with peers configured. It connects its ZMQ SUB sockets to the workers and buffers their events (step 1), waits one second so the peer's tree has moved past that point, then requests GET /dump from healthy replica A (step 2). A returns a radix tree snapshot with block sizes (step 3). B applies the dump (step 4), then unblocks its listeners and applies the buffered events (step 5). B is then ready to serve queries.](../../../../../assets/img/router-indexer-peer-recovery.svg)
 
 ## See Also
 

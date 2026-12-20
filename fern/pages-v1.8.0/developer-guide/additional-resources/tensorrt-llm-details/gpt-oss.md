@@ -469,14 +469,7 @@ pip install aiperf
 
 The disaggregated architecture separates prefill and decode phases:
 
-```mermaid
-flowchart TD
-    Client["Users/Clients<br/>(HTTP)"] --> Frontend["Frontend<br/>Round-Robin Router"]
-    Frontend --> Prefill["Prefill Worker<br/>(GPUs 0-3)"]
-    Frontend --> Decode["Decode Worker<br/>(GPUs 4-7)"]
-
-    Prefill -.->|KV Cache Transfer<br/>via NIXL| Decode
-```
+![A client sends an HTTP request to the frontend, which routes round-robin. The frontend sends the request to the prefill worker on GPUs 0 to 3 (step 1), which computes the prompt's KV cache and returns transfer metadata (step 2). The frontend sends the request with that metadata to the decode worker on GPUs 4 to 7 (step 3). The decode worker receives the KV cache from the prefill worker over NIXL (step 4) and streams tokens back through the frontend to the client (step 5).](../../../../assets/img/trtllm-gpt-oss-disagg.svg)
 
 ## Key Features
 
