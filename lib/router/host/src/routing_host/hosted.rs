@@ -11,22 +11,54 @@ pub(crate) fn hosted_request(request: &PreprocessedRequest) -> HostedSelectionRe
     HostedSelectionRequest::new(request.token_ids.len())
 }
 
+pub(crate) fn migration_excluded_worker_ids(
+    request: &PreprocessedRequest,
+    phase: RequestPhase,
+) -> Vec<u64> {
+    request
+        .migration_state
+        .as_ref()
+        .map(|state| state.excluded_worker_ids_for_phase(phase))
+        .unwrap_or_default()
+}
+
+pub(crate) fn exhausted_migration_error(
+    request: &PreprocessedRequest,
+    phase: RequestPhase,
+) -> Error {
+    let error = request
+        .migration_state
+        .as_ref()
+        .and_then(|state| state.exhausted_error_for_phase(phase))
+        .unwrap_or_else(|| {
+            DynamoError::builder()
+                .error_type(ErrorType::Unavailable)
+                .message("no untried eligible worker remains after migration")
+                .build()
+        });
+    anyhow::Error::new(error.clone()).context(crate::MigrationExhaustedRefusal(error))
+}
+
 use super::*;
 
 impl RoutingHost {
     pub(super) fn select_hosted_worker(
         &self,
         request: &SingleIn<PreprocessedRequest>,
+        phase: RequestPhase,
         target_constraint: Option<AffinityTarget>,
         affinity_target: Option<AffinityTarget>,
+        migration_excluded: &[u64],
     ) -> Result<HostedSelection, Error> {
         let preferred_worker = || match affinity_target {
-            Some(target) => self.inner.with_selectable_worker_ids(|ids| {
-                ids.binary_search(&target.worker_id)
-                    .is_ok()
-                    .then_some(target.worker_id)
-            }),
-            None => Ok(None),
+            Some(target) if !migration_excluded.contains(&target.worker_id) => {
+                self.inner.with_selectable_worker_ids(|ids| {
+                    ids.binary_search(&target.worker_id)
+                        .is_ok()
+                        .then_some(target.worker_id)
+                })
+            }
+            _ => Ok(None),
         };
         match &self.policy {
             RoutingPolicy::Kv(_) => unreachable!("hosted selection called for KV routing"),
@@ -53,9 +85,11 @@ impl RoutingHost {
                         &self.inner,
                         picker,
                         request.content(),
+                        phase,
                         target_constraint
                             .map(|target| target.worker_id)
                             .or(preferred_worker),
+                        migration_excluded,
                     )?;
                     Ok(HostedSelection {
                         initial_worker: selection.worker_id,
@@ -74,16 +108,33 @@ impl RoutingHost {
                             if let Some(worker_id) = preferred_worker {
                                 Ok(worker_id)
                             } else {
+                                let filtered;
+                                let candidates = if migration_excluded.is_empty() {
+                                    ids
+                                } else {
+                                    filtered = ids
+                                        .iter()
+                                        .copied()
+                                        .filter(|worker_id| !migration_excluded.contains(worker_id))
+                                        .collect::<Vec<_>>();
+                                    if filtered.is_empty() {
+                                        return Err(exhausted_migration_error(
+                                            request.content(),
+                                            phase,
+                                        ));
+                                    }
+                                    &filtered
+                                };
                                 let device_type = self.inner.device_type_lookup();
                                 let devices = |worker_id| device_type(worker_id).map(worker_device);
                                 picker
                                     .select_with_devices(
-                                        ids,
+                                        candidates,
                                         None,
                                         &devices,
                                         &hosted_request(request.content()),
                                     )
-                                    .map_err(KvSchedulerError::from)
+                                    .map_err(|err| Error::from(KvSchedulerError::from(err)))
                             }
                         })??,
                     };
@@ -124,13 +175,20 @@ impl RoutingHost {
         let budget = CleanupBudget::default();
         let staged_kv = StagedKv::for_request(request.content());
         check_candidate_policy(request.content(), self.lora.is_some())?;
+        let migration_excluded = if explicit.is_none() {
+            migration_excluded_worker_ids(request.content(), phase)
+        } else {
+            Vec::new()
+        };
         let candidate = self
             .lora
             .as_ref()
             .map(|policy| {
                 policy.select(
                     request.content(),
+                    phase,
                     explicit.map(|pin| pin.worker_id),
+                    &migration_excluded,
                     &|| self.inner.client.instance_ids_avail(),
                     &|| self.inner.client.instance_ids_free(),
                 )
@@ -172,11 +230,23 @@ impl RoutingHost {
                     SessionAffinityMode::Soft if is_direct => target,
                     SessionAffinityMode::Soft => None,
                 });
+                if explicit.is_none()
+                    && pinned_target
+                        .is_some_and(|pinned| migration_excluded.contains(&pinned.worker_id))
+                {
+                    return ready(Err(exhausted_migration_error(request.content(), phase)));
+                }
                 let affinity_target = match (explicit, self.session_affinity_mode) {
                     (None, SessionAffinityMode::Soft) => target,
                     _ => None,
                 };
-                ready(self.select_hosted_worker(&request, pinned_target, affinity_target))
+                ready(self.select_hosted_worker(
+                    &request,
+                    phase,
+                    pinned_target,
+                    affinity_target,
+                    &migration_excluded,
+                ))
             })
             .await?
         };
@@ -208,6 +278,7 @@ impl RoutingHost {
             initial_worker,
             occupancy_reservation,
             attempt_lease,
+            phase,
             &request,
         );
         let tracker = request.tracker.clone();
@@ -268,52 +339,91 @@ impl RoutingHost {
             .and_then(|result| result)
             .map(|stream| (metadata, target, selected_occupancy, stream))
         } else if uses_occupancy {
+            let prepare_dispatch = |request: &mut PreprocessedRequest, worker_id| {
+                let occupancy = guard.retarget_worker(worker_id);
+                let target = target_for_worker(worker_id);
+                request.routing_mut().dp_rank = target.dp_rank;
+                prepare(request, target).map(|metadata| (metadata, target, occupancy))
+            };
             await_with_cleanup_policy(
                 request_context.as_ref(),
                 phase,
                 staged_kv,
                 "builtin.dispatch_occupancy",
                 &budget,
-                self.inner.dispatch_preselected_prepared(
-                    request,
-                    initial_worker,
-                    |request, worker_id| {
-                        let occupancy = guard.retarget_worker(worker_id);
-                        let target = target_for_worker(worker_id);
-                        request.routing_mut().dp_rank = target.dp_rank;
-                        prepare(request, target).map(|metadata| (metadata, target, occupancy))
-                    },
-                ),
+                async {
+                    match candidate_fallback.as_ref() {
+                        Some(fallback) => {
+                            self.inner
+                                .dispatch_preselected_within_prepared(
+                                    request,
+                                    initial_worker,
+                                    Some(fallback),
+                                    prepare_dispatch,
+                                )
+                                .await
+                        }
+                        None => {
+                            self.inner
+                                .dispatch_preselected_excluding_prepared(
+                                    request,
+                                    initial_worker,
+                                    &migration_excluded,
+                                    prepare_dispatch,
+                                )
+                                .await
+                        }
+                    }
+                },
             )
             .await
             .and_then(|result| result)
             .map(|((metadata, target, occupancy), stream)| (metadata, target, occupancy, stream))
         } else {
+            let prepare_dispatch = |request: &mut PreprocessedRequest, worker_id| {
+                if let Some(policy) = self.lora.as_ref() {
+                    policy.check_selected(
+                        request,
+                        worker_id,
+                        explicit.map(|pin| pin.worker_id),
+                        &|| self.inner.client.instance_ids_avail(),
+                    )?;
+                }
+                let occupancy = guard.retarget_worker(worker_id);
+                let target = target_for_worker(worker_id);
+                request.routing_mut().dp_rank = target.dp_rank;
+                prepare(request, target).map(|metadata| (metadata, target, occupancy))
+            };
             await_with_cleanup_policy(
                 request_context.as_ref(),
                 phase,
                 staged_kv,
                 "builtin.dispatch",
                 &budget,
-                self.inner.direct_within_prepared(
-                    request,
-                    initial_worker,
-                    candidate_fallback.as_ref(),
-                    |request, worker_id| {
-                        if let Some(policy) = self.lora.as_ref() {
-                            policy.check_selected(
-                                request,
-                                worker_id,
-                                explicit.map(|pin| pin.worker_id),
-                                &|| self.inner.client.instance_ids_avail(),
-                            )?;
+                async {
+                    match candidate_fallback.as_ref() {
+                        Some(fallback) => {
+                            self.inner
+                                .direct_within_prepared(
+                                    request,
+                                    initial_worker,
+                                    Some(fallback),
+                                    prepare_dispatch,
+                                )
+                                .await
                         }
-                        let occupancy = guard.retarget_worker(worker_id);
-                        let target = target_for_worker(worker_id);
-                        request.routing_mut().dp_rank = target.dp_rank;
-                        prepare(request, target).map(|metadata| (metadata, target, occupancy))
-                    },
-                ),
+                        None => {
+                            self.inner
+                                .direct_excluding_prepared(
+                                    request,
+                                    initial_worker,
+                                    &migration_excluded,
+                                    prepare_dispatch,
+                                )
+                                .await
+                        }
+                    }
+                },
             )
             .await
             .and_then(|result| result)

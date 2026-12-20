@@ -23,6 +23,18 @@ pub(super) enum TransportFallback<'a> {
     Allow,
     Deny,
     Within(&'a HashSet<u64>),
+    Exclude(&'a [u64]),
+}
+
+impl TransportFallback<'_> {
+    pub(super) fn allows(self, candidate: u64) -> bool {
+        match self {
+            Self::Allow => true,
+            Self::Deny => false,
+            Self::Within(allowed) => allowed.contains(&candidate),
+            Self::Exclude(excluded) => !excluded.contains(&candidate),
+        }
+    }
 }
 
 /// The default final hop: the request plane, except for instances that
@@ -129,55 +141,64 @@ where
     T: Data + Serialize,
     U: Data + for<'de> Deserialize<'de> + MaybeError,
 {
-    /// Resolve `(instance_id, address, transport_kind_label, Instance)` for
-    /// the selected worker. If that worker has disappeared, apply the caller's
-    /// fallback policy. `CannotConnect` is returned when fallback is forbidden
-    /// or when a selected fallback disappears before its transport can be
-    /// resolved.
+    /// Resolve `(instance_id, address, transport_kind_label, Instance, cancel_slot)` for
+    /// the selected worker from one atomic versioned snapshot. If that worker has
+    /// disappeared, apply the caller's fallback policy. `CannotConnect` is returned when
+    /// fallback is forbidden or when a selected fallback disappears before its transport
+    /// can be resolved.
+    #[allow(clippy::type_complexity)]
     pub(super) fn resolve_transport(
         &self,
         instance_id: u64,
         fallback: TransportFallback<'_>,
-    ) -> anyhow::Result<(u64, String, &'static str, Instance)> {
+    ) -> anyhow::Result<(
+        u64,
+        String,
+        &'static str,
+        Instance,
+        Option<Arc<crate::component::DispatchCancelSlot>>,
+    )> {
+        use super::selection::PreDispatchFailure;
         use crate::component::TransportType;
 
         let lookup = |id: u64| {
-            self.client.instance_by_id(id).map(|instance| {
-                let (addr, kind) = match &instance.transport {
-                    TransportType::Tcp(tcp_endpoint) => {
-                        (tcp_endpoint.clone(), "transport.tcp.request")
-                    }
-                    TransportType::Nats(subject) => (subject.clone(), "transport.nats.request"),
-                    TransportType::Direct(endpoint) => {
-                        (endpoint.clone(), "transport.direct.request")
-                    }
-                };
-                (addr, kind, instance)
-            })
+            self.client
+                .resolve_instance_for_dispatch(id, self.fault_detection_enabled)
+                .map(|(instance, cancel_slot)| {
+                    let (addr, kind) = match &instance.transport {
+                        TransportType::Tcp(tcp_endpoint) => {
+                            (tcp_endpoint.clone(), "transport.tcp.request")
+                        }
+                        TransportType::Nats(subject) => (subject.clone(), "transport.nats.request"),
+                        TransportType::Direct(endpoint) => {
+                            (endpoint.clone(), "transport.direct.request")
+                        }
+                    };
+                    (addr, kind, instance, cancel_slot)
+                })
         };
 
-        if let Some((addr, kind, inst)) = lookup(instance_id) {
-            return Ok((instance_id, addr, kind, inst));
+        if let Some((addr, kind, inst, cancel_slot)) = lookup(instance_id) {
+            return Ok((instance_id, addr, kind, inst, cancel_slot));
         }
-        let allowed_fallback = match fallback {
-            TransportFallback::Allow => None,
-            TransportFallback::Deny => {
-                return Err(DynamoError::builder()
+        if matches!(fallback, TransportFallback::Deny) {
+            return Err(PreDispatchFailure::wrap(
+                DynamoError::builder()
                     .error_type(ErrorType::CannotConnect)
                     .message(format!(
                         "instance_id={instance_id} not found for endpoint {}",
                         self.client.endpoint.id()
                     ))
-                    .build()
-                    .into());
-            }
-            TransportFallback::Within(allowed) => Some(allowed),
-        };
+                    .build(),
+            ));
+        }
 
         let routing_instances = self.client.routing_instances();
-        let fallback_id = routing_instances.free_ids().iter().copied().find(|&id| {
-            id != instance_id && allowed_fallback.is_none_or(|allowed| allowed.contains(&id))
-        });
+        let fallback_id = routing_instances
+            .free_ids()
+            .iter()
+            .copied()
+            .find(|&id| id != instance_id && fallback.allows(id));
         match fallback_id {
             Some(id) => {
                 tracing::warn!(
@@ -185,17 +206,19 @@ where
                     fallback_instance = id,
                     "Instance disappeared during routing, reselecting"
                 );
-                let (addr, kind, inst) = lookup(id).ok_or_else(|| {
-                    DynamoError::builder()
-                        .error_type(ErrorType::CannotConnect)
-                        .message(format!(
-                            "Fallback instance {} also not found for endpoint {}",
-                            id,
-                            self.client.endpoint.id()
-                        ))
-                        .build()
+                let (addr, kind, inst, cancel_slot) = lookup(id).ok_or_else(|| {
+                    PreDispatchFailure::wrap(
+                        DynamoError::builder()
+                            .error_type(ErrorType::CannotConnect)
+                            .message(format!(
+                                "Fallback instance {} also not found for endpoint {}",
+                                id,
+                                self.client.endpoint.id()
+                            ))
+                            .build(),
+                    )
                 })?;
-                Ok((id, addr, kind, inst))
+                Ok((id, addr, kind, inst, cancel_slot))
             }
             // The selected instance vanished from discovery and no permitted
             // fallback is free. Typed rather than a bare `anyhow!` so
@@ -209,15 +232,16 @@ where
             // `CannotConnect`, which stays the signature of exact dispatch
             // (`TransportFallback::Deny`) and must remain distinguishable from a
             // fallback-enabled failure.
-            None => Err(DynamoError::builder()
-                .error_type(ErrorType::Unavailable)
-                .message(format!(
-                    "Instance {} not found and no other instances available for endpoint {}",
-                    instance_id,
-                    self.client.endpoint.id()
-                ))
-                .build()
-                .into()),
+            None => Err(PreDispatchFailure::wrap(
+                DynamoError::builder()
+                    .error_type(ErrorType::Unavailable)
+                    .message(format!(
+                        "Instance {} not found and no other instances available for endpoint {}",
+                        instance_id,
+                        self.client.endpoint.id()
+                    ))
+                    .build(),
+            )),
         }
     }
 }
@@ -325,7 +349,7 @@ mod tests {
         let input: ManyIn<u64> =
             Context::new(RequestStream::new(Box::pin(tokio_stream::iter(vec![1u64]))));
         let bidirectional_error = router
-            .bidirectional_dispatch(stale_id, input, None)
+            .bidirectional_dispatch(stale_id, input, None, None)
             .await
             .unwrap_err();
         assert_not_cannot_connect(&bidirectional_error);
@@ -432,7 +456,7 @@ mod tests {
         let stale_id = real_id.wrapping_add(1);
         client.override_instance_avail(vec![stale_id, real_id]);
 
-        let (resolved_id, _, _, _) = router
+        let (resolved_id, _, _, _, _) = router
             .resolve_transport(stale_id, TransportFallback::Allow)
             .expect("normal dispatch should preserve transport fallback");
         assert_eq!(resolved_id, real_id);
@@ -448,6 +472,12 @@ mod tests {
             .resolve_transport(stale_id, TransportFallback::Within(&disallowed))
             .unwrap_err();
         assert_unavailable(&disallowed_error);
+        assert!(
+            disallowed_error
+                .downcast_ref::<super::super::PreDispatchFailure>()
+                .is_some(),
+            "local fallback exhaustion must carry PreDispatchFailure"
+        );
 
         let exact_error = router
             .resolve_transport(stale_id, TransportFallback::Deny)

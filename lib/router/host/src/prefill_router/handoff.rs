@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 use tracing::Instrument;
 
 use super::PrefillError;
-use crate::UnknownPolicyClassRefusal;
+use crate::{MigrationExhaustedRefusal, UnknownPolicyClassRefusal};
 use dynamo_error::request_deadline_exceeded;
 use dynamo_frontend_protocols::{
     request_state::migration::MigrationState,
@@ -355,8 +355,9 @@ async fn stop_decode(
 }
 
 /// Cancel prefill when decode dispatch fails with an admission refusal, because the decode
-/// router refused the request's unknown policy class at class entry, or because the request's
-/// deadline expired in the decode router's queue. None has a receiver waiting for staged KV.
+/// router refused the request's unknown policy class at class entry, because migration excluded
+/// every eligible decode worker before dispatch, or because the request's deadline expired in
+/// the decode router's queue. None has a receiver waiting for staged KV.
 /// Other deadline errors, such as response timeouts, may follow dispatch and keep prefill.
 fn cancel_prefill_on_decode_error(
     error: &anyhow::Error,
@@ -368,6 +369,17 @@ fn cancel_prefill_on_decode_error(
     if error.downcast_ref::<UnknownPolicyClassRefusal>().is_some() {
         tracing::debug!(request_id = %prefill_context.id(), %error,
             "Cancelling remote prefill after decode refused an unknown policy class");
+        prefill_context.stop_generating();
+    } else if error.downcast_ref::<MigrationExhaustedRefusal>().is_some() {
+        tracing::debug!(request_id = %prefill_context.id(), %error,
+            "Cancelling remote prefill after decode migration excluded all eligible workers");
+        prefill_context.stop_generating();
+    } else if error
+        .downcast_ref::<dynamo_runtime::pipeline::PreDispatchFailure>()
+        .is_some()
+    {
+        tracing::debug!(request_id = %prefill_context.id(), %error,
+            "Cancelling remote prefill after decode failed locally before transport dispatch");
         prefill_context.stop_generating();
     } else if request_deadline_exceeded(error.as_ref()) {
         tracing::debug!(request_id = %prefill_context.id(), %error,
@@ -1326,5 +1338,105 @@ mod tests {
                 assert_decode_error_preserves_prefill(output, error.into()).await;
             }
         }
+    }
+
+    /// Local migration exhaustion leaves no decode receiver to consume staged KV, so prefill
+    /// must be cancelled when permitted while generic Unavailable preserves transfer cleanup.
+    #[tokio::test]
+    async fn decode_migration_exhaustion_cancels_prefill() {
+        use dynamo_frontend_protocols::request_state::migration::MigrationState;
+        use dynamo_frontend_protocols::request_state::tracker::RequestPhase;
+        use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
+
+        let mut request = PreprocessedRequest::builder()
+            .model("test".to_string())
+            .token_ids(vec![1])
+            .stop_conditions(Default::default())
+            .sampling_options(Default::default())
+            .output_options(Default::default())
+            .build()
+            .unwrap();
+        let state = MigrationState::default();
+        state.record_failure(
+            101,
+            Some(
+                DynamoError::builder()
+                    .error_type(ErrorType::Unavailable)
+                    .message("dispatch cancelled")
+                    .build(),
+            ),
+        );
+        request.migration_state = Some(state);
+
+        for output in [
+            PrefillNeed::None,
+            PrefillNeed::BeforeLast,
+            PrefillNeed::BeforeFirst,
+        ] {
+            assert_dispatch_rejection_cancels_prefill(
+                output,
+                crate::routing_host::exhausted_migration_error(&request, RequestPhase::Decode),
+            )
+            .await;
+
+            for scheduler_err in [
+                dynamo_scheduler::host::KvSchedulerError::NoEndpoints,
+                dynamo_scheduler::host::KvSchedulerError::AllEligibleWorkersFiltered,
+            ] {
+                assert_dispatch_rejection_cancels_prefill(
+                    output,
+                    crate::map_scheduler_error(scheduler_err),
+                )
+                .await;
+            }
+
+            // Definitive local pre-dispatch failures (empty routable pool or fallback exhaustion)
+            // also cancel prefill when permitted, while MustConsume (no prefill_context) keeps it.
+            for error_type in [ErrorType::Unavailable, ErrorType::CannotConnect] {
+                let pre_dispatch = dynamo_runtime::pipeline::PreDispatchFailure::wrap(
+                    DynamoError::builder()
+                        .error_type(error_type)
+                        .message("no decode worker reached before transport dispatch")
+                        .build(),
+                );
+                assert_dispatch_rejection_cancels_prefill(output, pre_dispatch).await;
+
+                // Plain post-send Unavailable/CannotConnect preserves transfer cleanup.
+                let plain = DynamoError::builder()
+                    .error_type(error_type)
+                    .message("worker unavailable after send")
+                    .build();
+                assert_decode_error_preserves_prefill(output, plain.into()).await;
+            }
+        }
+
+        // MustConsume omits prefill_context, so even PreDispatchFailure leaves prefill running.
+        let prefill_context = Arc::new(Controller::new("prefill-must-consume".to_string()));
+        let (done_tx, done_rx) = oneshot::channel();
+        let task = PrefillTask::spawn(
+            async move {
+                let _ = done_rx.await;
+                Ok(None)
+            },
+            prefill_context.clone(),
+        );
+        let pre_dispatch = dynamo_runtime::pipeline::PreDispatchFailure::wrap(
+            DynamoError::builder()
+                .error_type(ErrorType::Unavailable)
+                .message("local pre-dispatch failure")
+                .build(),
+        );
+        let result = task
+            .forward_decode(
+                async move { Err(pre_dispatch) },
+                Arc::new(Controller::new("req-must-consume".to_string())),
+                PrefillNeed::None,
+                None,
+                None,
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(!prefill_context.is_stopped());
+        let _ = done_tx.send(());
     }
 }

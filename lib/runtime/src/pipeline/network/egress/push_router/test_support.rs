@@ -189,6 +189,29 @@ pub(super) async fn options_test_client(namespace: &str) -> (Client, Runtime) {
     (client, rt)
 }
 
+pub(super) async fn options_test_client_with_inhibited_duration(
+    namespace: &str,
+    inhibited_duration: std::time::Duration,
+) -> (Client, Runtime) {
+    let rt = Runtime::from_current().unwrap();
+    let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+        .await
+        .unwrap();
+    let endpoint = drt
+        .namespace(namespace.to_string())
+        .unwrap()
+        .component("test_component".to_string())
+        .unwrap()
+        .endpoint("test_endpoint".to_string());
+    let client = endpoint
+        .client_with_inhibited_duration(inhibited_duration)
+        .await
+        .unwrap();
+    endpoint.register_endpoint_instance().await.unwrap();
+    client.wait_for_routable_instances().await.unwrap();
+    (client, rt)
+}
+
 /// Poll a predicate until it holds or a short deadline elapses; discovery
 /// events reach the watcher's spawned task asynchronously.
 pub(super) async fn poll_until(mut pred: impl FnMut() -> bool) -> bool {

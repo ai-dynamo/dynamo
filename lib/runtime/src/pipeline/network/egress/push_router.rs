@@ -28,7 +28,9 @@ mod test_support;
 mod transport;
 mod watchers;
 
+pub use dispatch::{ROUTE_ATTEMPT_EXCLUSIONS_KEY, RouteAttemptExclusions};
 pub use pinned_route::PinnedRoute;
+pub use selection::{NoUntriedInstances, PreDispatchFailure};
 
 use fault_detection::{response_inactivity_timeout, response_stream_establish_timeout};
 use transport::TransportDispatch;

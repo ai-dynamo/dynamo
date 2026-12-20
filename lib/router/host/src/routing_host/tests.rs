@@ -185,7 +185,14 @@ async fn builtin_host_constructs_only_declared_capabilities() {
         .hosted_occupancy
         .as_ref()
         .unwrap()
-        .select_and_reserve(&host.inner, picker, &request(), Some(1))
+        .select_and_reserve(
+            &host.inner,
+            picker,
+            &request(),
+            RequestPhase::Aggregated,
+            Some(1),
+            &[],
+        )
         .unwrap();
     assert_eq!(selection.worker_id, 1);
     assert_eq!(selection.occupancy, 1);
@@ -195,6 +202,7 @@ async fn builtin_host_constructs_only_declared_capabilities() {
         selection.worker_id,
         selection.reservation,
         None,
+        RequestPhase::Aggregated,
         &request(),
     );
     assert_eq!(guard.retarget_worker(1), Some(1));
@@ -305,10 +313,24 @@ async fn builtin_occupancy_selection_uses_all_selectable_workers() {
     };
     let occupancy = host.hosted_occupancy.as_ref().unwrap();
     let first = occupancy
-        .select_and_reserve(&host.inner, picker, &request(), Some(1))
+        .select_and_reserve(
+            &host.inner,
+            picker,
+            &request(),
+            RequestPhase::Aggregated,
+            Some(1),
+            &[],
+        )
         .unwrap();
     let second = occupancy
-        .select_and_reserve(&host.inner, picker, &request(), None)
+        .select_and_reserve(
+            &host.inner,
+            picker,
+            &request(),
+            RequestPhase::Aggregated,
+            None,
+            &[],
+        )
         .unwrap();
 
     assert_eq!(first.worker_id, 1);
@@ -680,14 +702,28 @@ fn hosted_lora_rejected_candidates_do_not_record_demand() {
     for (live, free) in [(Vec::new(), Vec::new()), (vec![1], Vec::new())] {
         assert!(
             policy
-                .select(&input, None, &|| live.clone(), &|| free.clone())
+                .select(
+                    &input,
+                    RequestPhase::Aggregated,
+                    None,
+                    &[],
+                    &|| live.clone(),
+                    &|| free.clone(),
+                )
                 .is_err()
         );
         assert!(estimator.get_raw_arrival_counts().is_empty());
         assert!(estimator.get_inflight_counts().is_empty());
     }
     let accepted = policy
-        .select(&input, None, &|| vec![1], &|| vec![1])
+        .select(
+            &input,
+            RequestPhase::Aggregated,
+            None,
+            &[],
+            &|| vec![1],
+            &|| vec![1],
+        )
         .unwrap()
         .unwrap();
     assert_eq!(estimator.get_raw_arrival_counts()["adapter"], 1);
@@ -783,7 +819,14 @@ async fn runtime_lora_pin_is_rechecked_after_transport_fallback() {
     });
     let select = || {
         policy
-            .select(&input, None, &|| vec![101, 202], &|| vec![101, 202])
+            .select(
+                &input,
+                RequestPhase::Aggregated,
+                None,
+                &[],
+                &|| vec![101, 202],
+                &|| vec![101, 202],
+            )
             .unwrap()
             .unwrap()
     };
@@ -802,9 +845,14 @@ async fn runtime_lora_pin_is_rechecked_after_transport_fallback() {
         .unwrap();
     for pinned_worker in [101, 202] {
         let selected = policy
-            .select(&input, Some(pinned_worker), &|| vec![101, 202], &|| {
-                vec![101, 202]
-            })
+            .select(
+                &input,
+                RequestPhase::Aggregated,
+                Some(pinned_worker),
+                &[],
+                &|| vec![101, 202],
+                &|| vec![101, 202],
+            )
             .unwrap()
             .unwrap();
         assert_eq!(selected.worker, pinned_worker);
@@ -1184,10 +1232,22 @@ async fn builtin_hard_affinity_ignores_overload_while_soft_affinity_falls_back()
     let request = Context::new(request());
 
     let hard = host
-        .select_hosted_worker(&request, Some(AffinityTarget::worker(worker_id)), None)
+        .select_hosted_worker(
+            &request,
+            RequestPhase::Aggregated,
+            Some(AffinityTarget::worker(worker_id)),
+            None,
+            &[],
+        )
         .unwrap();
     let soft = host
-        .select_hosted_worker(&request, None, Some(AffinityTarget::worker(worker_id)))
+        .select_hosted_worker(
+            &request,
+            RequestPhase::Aggregated,
+            None,
+            Some(AffinityTarget::worker(worker_id)),
+            &[],
+        )
         .unwrap();
 
     assert_eq!(hard.initial_worker, worker_id);
@@ -4159,8 +4219,14 @@ async fn router_request_counters_follow_admission_and_completion_lifecycle() {
     assert_eq!(metrics.requests_started_total.get(), 3);
     assert_eq!(metrics.requests_total.get(), 1);
 
-    let mut builtin_guard =
-        RequestGuard::new_builtin(Arc::clone(&metrics), 7, None, None, &request());
+    let mut builtin_guard = RequestGuard::new_builtin(
+        Arc::clone(&metrics),
+        7,
+        None,
+        None,
+        RequestPhase::Aggregated,
+        &request(),
+    );
     assert_eq!(metrics.requests_started_total.get(), 4);
     builtin_guard.abort(None).await;
     drop(builtin_guard);
@@ -4532,7 +4598,16 @@ async fn migration_exclusion_preserves_hard_affinity_without_widening_or_escapin
     else {
         panic!("migration exclusions must not rebind hard affinity");
     };
-    assert!(error.to_string().contains("worker 7"));
+    assert!(match_error_chain(
+        error.as_ref(),
+        &[ErrorType::ResourceExhausted],
+        &[]
+    ));
+    assert!(
+        error
+            .downcast_ref::<crate::MigrationExhaustedRefusal>()
+            .is_some()
+    );
     assert_eq!(
         router
             .affinity
@@ -6898,5 +6973,411 @@ async fn classifier_token_inputs_capture_prompt_and_primary_choice_output() {
         .expect("classifier must have retained RequestProgress");
     assert_eq!(progress.prompt_tokens(), Some(&[10, 20, 30][..]));
     assert_eq!(progress.output_tokens(), vec![4, 5, 6]);
+    runtime.shutdown();
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn builtin_migration_excludes_failed_worker_across_hosted_modes() {
+    struct CancelDispatch {
+        fail_attempts: usize,
+        attempts: Mutex<Vec<u64>>,
+    }
+
+    #[async_trait]
+    impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for CancelDispatch {
+        async fn generate(
+            &self,
+            request: SingleIn<AddressedRequest<PreprocessedRequest>>,
+        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+            let (addressed, context) = request.transfer(());
+            let (_, _, instance) = addressed.into_parts();
+            let worker_id = instance.expect("selected worker instance").id();
+            let attempt = {
+                let mut attempts = self.attempts.lock().unwrap();
+                attempts.push(worker_id);
+                attempts.len()
+            };
+            if attempt <= self.fail_attempts {
+                let prologue = dynamo_runtime::pipeline::network::StreamPrologueError::new(
+                    "Generate Error: Cancelled",
+                    DynamoError::builder()
+                        .error_type(ErrorType::Backend(BackendError::Cancelled))
+                        .message("Generate: CANCELLED")
+                        .build(),
+                );
+                return Err(
+                    dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error(
+                        prologue,
+                    )
+                    .into(),
+                );
+            }
+            let output = Annotated::from_data(LLMEngineOutput {
+                token_ids: vec![7],
+                finish_reason: Some(FinishReason::Stop),
+                ..Default::default()
+            });
+            Ok(ResponseStream::new(
+                Box::pin(stream::once(async move { output })),
+                context.context(),
+            ))
+        }
+
+        async fn generate_bidirectional(
+            &self,
+            _instance: Instance,
+            _address: String,
+            _input: ManyIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+            unreachable!("unary dispatch only")
+        }
+    }
+
+    let runtime = Runtime::from_current().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let make_drt = || {
+        let runtime = runtime.clone();
+        let path = store.path().to_path_buf();
+        async move {
+            DistributedRuntime::new(
+                runtime,
+                DistributedConfig {
+                    discovery_backend: dynamo_runtime::distributed::DiscoveryBackend::KvStore(
+                        dynamo_runtime::storage::kv::Selector::File(path),
+                    ),
+                    nats_config: None,
+                    request_plane: dynamo_runtime::distributed::RequestPlaneMode::Tcp,
+                    response_plane: None,
+                    event_transport_kind: dynamo_runtime::discovery::EventTransportKind::Zmq,
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let router_drt = make_drt().await;
+    let first_worker_drt = make_drt().await;
+    let second_worker_drt = make_drt().await;
+    let endpoint_for = |drt: &DistributedRuntime, name: &str| {
+        drt.namespace("builtin-migration-exclusion".to_string())
+            .unwrap()
+            .component("workers".to_string())
+            .unwrap()
+            .endpoint(name)
+    };
+    let make_two_worker_client = |name: String| {
+        let router_drt = router_drt.clone();
+        let first_worker_drt = first_worker_drt.clone();
+        let second_worker_drt = second_worker_drt.clone();
+        async move {
+            endpoint_for(&first_worker_drt, &name)
+                .register_endpoint_instance()
+                .await
+                .unwrap();
+            endpoint_for(&second_worker_drt, &name)
+                .register_endpoint_instance()
+                .await
+                .unwrap();
+            let client = endpoint_for(&router_drt, &name)
+                .client_with_inhibited_duration(Duration::from_secs(60))
+                .await
+                .unwrap();
+            let mut avail = client.instance_avail_watcher();
+            let workers = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let ids = avail.borrow_and_update().clone();
+                    if ids.len() == 2 {
+                        return ids;
+                    }
+                    avail.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("both registered workers must become routable");
+            (client, workers)
+        }
+    };
+
+    for (index, (mode, iterations)) in [
+        (RouterMode::Random, 20_usize),
+        (RouterMode::RoundRobin, 2_usize),
+        (RouterMode::LeastLoaded, 2_usize),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for iter in 0..iterations {
+            let (client, workers) = make_two_worker_client(format!("retry-{index}-{iter}")).await;
+            let load_context = test_load_context(&client).await;
+            let dispatch = Arc::new(CancelDispatch {
+                fail_attempts: 1,
+                attempts: Mutex::new(Vec::new()),
+            });
+            let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> =
+                Arc::new(
+                    RoutingHost::builder(client.clone(), mode)
+                        .load_context(load_context)
+                        .dispatch(Arc::clone(&dispatch) as LlmDispatch)
+                        .build()
+                        .await
+                        .unwrap(),
+                );
+            let migration = Migration::new(1, None, "test".to_string(), Arc::new(Metrics::new()));
+            let responses: Vec<_> = migration
+                .generate(Context::new(request()), engine)
+                .await
+                .unwrap()
+                .collect()
+                .await;
+
+            assert_eq!(responses.len(), 1);
+            assert_eq!(responses[0].data.as_ref().unwrap().token_ids, vec![7]);
+            let attempts = dispatch.attempts.lock().unwrap().clone();
+            assert_eq!(attempts.len(), 2, "{mode:?} iter {iter}");
+            assert_ne!(
+                attempts[0], attempts[1],
+                "{mode:?} retry must avoid previously failed worker"
+            );
+            assert_eq!(
+                client.instance_ids_avail(),
+                workers,
+                "single backend.dispatch_cancelled must leave both workers routable"
+            );
+        }
+
+        // When every worker fails, migration must stop once no untried worker remains.
+        let (client, _workers) = make_two_worker_client(format!("exhausted-{index}")).await;
+        let load_context = test_load_context(&client).await;
+        let dispatch = Arc::new(CancelDispatch {
+            fail_attempts: usize::MAX,
+            attempts: Mutex::new(Vec::new()),
+        });
+        let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> =
+            Arc::new(
+                RoutingHost::builder(client.clone(), mode)
+                    .load_context(load_context)
+                    .dispatch(Arc::clone(&dispatch) as LlmDispatch)
+                    .build()
+                    .await
+                    .unwrap(),
+            );
+        let migration = Migration::new(3, None, "test".to_string(), Arc::new(Metrics::new()));
+        let err = match migration.generate(Context::new(request()), engine).await {
+            Ok(_) => panic!("{mode:?} must fail once all workers are excluded"),
+            Err(err) => err,
+        };
+        assert!(match_error_chain(
+            err.as_ref(),
+            &[ErrorType::Unavailable],
+            &[]
+        ));
+        let attempts = dispatch.attempts.lock().unwrap().clone();
+        assert_eq!(
+            attempts.len(),
+            2,
+            "{mode:?} must try each worker at most once"
+        );
+        assert_ne!(attempts[0], attempts[1]);
+    }
+
+    // Soft session affinity must also skip a previously failed preferred worker on retry.
+    let (client, workers) = make_two_worker_client("soft-affinity".to_string()).await;
+    let load_context = test_load_context(&client).await;
+    let dispatch = Arc::new(CancelDispatch {
+        fail_attempts: 1,
+        attempts: Mutex::new(Vec::new()),
+    });
+    let (host, _affinity) = builtin_host_with_affinity(
+        client.clone(),
+        RouterMode::RoundRobin,
+        dispatch.clone(),
+        load_context,
+        crate::session_affinity::SessionAffinityMode::Soft,
+    )
+    .await;
+    let session_id = SessionAffinityId::new("soft-retry");
+    bind_affinity_target(&host, &session_id, AffinityTarget::worker(workers[0])).await;
+    let engine: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>> =
+        Arc::new(host);
+    let migration = Migration::new(1, None, "test".to_string(), Arc::new(Metrics::new()));
+    let responses: Vec<_> = migration
+        .generate(affinity_request("soft-retry", None), engine)
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_eq!(responses.len(), 1);
+    assert_eq!(
+        dispatch.attempts.lock().unwrap().as_slice(),
+        &[workers[0], workers[1]],
+        "soft affinity retry must move off the failed preferred worker"
+    );
+
+    runtime.shutdown();
+}
+
+#[tokio::test]
+async fn kv_hard_affinity_migration_exclusion_returns_exhaustion_and_invalidates_stale_binding() {
+    use dynamo_frontend_protocols::request_state::migration::MigrationState;
+
+    let runtime = Runtime::from_current().unwrap();
+    let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+        .await
+        .unwrap();
+    let endpoint = distributed
+        .namespace("kv-hard-affinity-migration-exclusion".to_string())
+        .unwrap()
+        .component("workers".to_string())
+        .unwrap()
+        .endpoint("generate");
+    let client = endpoint.client().await.unwrap();
+    let (workers_tx, workers_rx) = watch::channel(HashMap::from([
+        (1_u64, ModelRuntimeConfig::default()),
+        (2_u64, ModelRuntimeConfig::default()),
+    ]));
+    let chooser = Arc::new(
+        KvRouter::new(
+            endpoint,
+            client.clone(),
+            workers_rx,
+            None,
+            16,
+            SelectionPolicySource::default(),
+            Some(KvRouterConfig {
+                use_kv_events: false,
+                ..Default::default()
+            }),
+            None,
+            "decode",
+            None,
+            0,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let affinity = chooser
+        .affinity_coordinator(
+            Duration::from_secs(60),
+            crate::session_affinity::SessionAffinityMode::Hard,
+        )
+        .unwrap();
+    let host = RoutingHost::builder(client.clone(), RouterMode::KV)
+        .kv_router(chooser)
+        .affinity_coordinator(Some(affinity.clone()))
+        .build()
+        .await
+        .unwrap();
+    client.override_discovered_instances(vec![1, 2]);
+    client.override_instance_avail(vec![1, 2]);
+
+    let excluded_request = |session: &str| {
+        let mut req = affinity_request(session, None);
+        let state = MigrationState::default();
+        state.record_failure(
+            1,
+            Some(
+                DynamoError::builder()
+                    .error_type(ErrorType::Unavailable)
+                    .message("Generate: CANCELLED")
+                    .build(),
+            ),
+        );
+        req.migration_state = Some(state);
+        req
+    };
+
+    // Both rank-pinned and worker-only hard bindings on live worker 1 must return typed
+    // migration exhaustion rather than a bare pinned-rank validation error, keeping the binding.
+    for (name, target) in [
+        ("hard-rank", AffinityTarget::new(1, Some(0))),
+        ("hard-worker-only", AffinityTarget::worker(1)),
+    ] {
+        let session_id = SessionAffinityId::new(name);
+        bind_affinity_target(&host, &session_id, target).await;
+        let err = host
+            .select_with_affinity(
+                &excluded_request(name),
+                RequestPhase::Decode,
+                false,
+                &CleanupBudget::default(),
+            )
+            .await
+            .err()
+            .expect("excluded live hard-affinity target must exhaust migration");
+        assert!(
+            err.downcast_ref::<crate::MigrationExhaustedRefusal>()
+                .is_some(),
+            "{name}: expected MigrationExhaustedRefusal, got: {err:#}"
+        );
+        assert!(match_error_chain(
+            err.as_ref(),
+            &[ErrorType::Unavailable],
+            &[]
+        ));
+        assert_eq!(
+            affinity.query_target(&session_id, None).unwrap(),
+            Some(target),
+            "{name}: live hard session binding must remain intact"
+        );
+    }
+
+    // Prefill exclusions must not exclude a decode worker sharing the same ID or taint decode errors.
+    let mut prefill_only_excluded = affinity_request("prefill-vs-decode", None);
+    let prefill_state = MigrationState::default();
+    prefill_state.record_failure_for_phase(
+        RequestPhase::Prefill,
+        1,
+        Some(
+            DynamoError::builder()
+                .error_type(ErrorType::WorkerOverloaded)
+                .message("prefill worker 1 overloaded")
+                .build(),
+        ),
+    );
+    prefill_only_excluded.migration_state = Some(prefill_state);
+    bind_affinity_target(
+        &host,
+        &SessionAffinityId::new("prefill-vs-decode"),
+        AffinityTarget::worker(1),
+    )
+    .await;
+    let (mut prefill_isolated_selection, _) = host
+        .select_with_affinity(
+            &prefill_only_excluded,
+            RequestPhase::Decode,
+            false,
+            &CleanupBudget::default(),
+        )
+        .await
+        .expect("prefill exclusion for worker 1 must not exclude decode worker 1");
+    assert_eq!(prefill_isolated_selection.worker.worker_id, 1);
+    if let Some(booking) = prefill_isolated_selection.booking.take() {
+        booking.release().await.unwrap();
+    }
+
+    // Once worker 1 actually disappears, stale hard-binding invalidation must still re-route to 2.
+    workers_tx
+        .send(HashMap::from([(2_u64, ModelRuntimeConfig::default())]))
+        .unwrap();
+    client.override_discovered_instances(vec![2]);
+    client.override_instance_avail(vec![2]);
+    let (mut selection, _) = host
+        .select_with_affinity(
+            &excluded_request("hard-rank"),
+            RequestPhase::Decode,
+            false,
+            &CleanupBudget::default(),
+        )
+        .await
+        .expect("stale hard binding must invalidate and fall over to worker 2");
+    assert_eq!(selection.worker.worker_id, 2);
+    if let Some(booking) = selection.booking.take() {
+        booking.release().await.unwrap();
+    }
+
+    drop(host);
     runtime.shutdown();
 }

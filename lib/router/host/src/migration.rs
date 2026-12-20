@@ -119,6 +119,7 @@ fn is_migration_eligible(reason: &ErrorReason) -> bool {
             | "backend.engine_shutdown"
             | "backend.stream_incomplete"
             | "backend.worker_unavailable"
+            | "backend.dispatch_cancelled"
             | "capacity.worker_overloaded"
     )
 }
@@ -510,6 +511,8 @@ where
     pending_migration: Option<MigrationCause>,
     /// Length of the client's prompt, before any delivered tokens were replayed onto it.
     prompt_len: usize,
+    /// Incoming routing phase captured before any stage mutates the shared tracker.
+    initial_phase: RequestPhase,
     /// Delivered tokens replayed in the active attempt's prompt. The worker counts them in its
     /// `prompt_tokens` although the client received them as completion.
     replayed_tokens: u32,
@@ -595,6 +598,7 @@ where
             preprocessed_request.migration_state = Some(Default::default());
         }
         let prompt_len = preprocessed_request.token_ids.len();
+        let initial_phase = preprocessed_request.phase();
         let mut slf = Self {
             context,
             metadata,
@@ -611,6 +615,7 @@ where
             completed_tokens: 0,
             pending_migration: None,
             prompt_len,
+            initial_phase,
             replayed_tokens: 0,
         };
         slf.new_stream(None).await?;
@@ -868,6 +873,7 @@ where
                 && let Some(tracker) = self.request.tracker.as_ref()
             {
                 tracker.begin_retry();
+                let _permit = tracker.set_phase(self.initial_phase).await;
             }
             let response_stream = self.next_generate.generate(request).await;
             match response_stream {
@@ -1348,6 +1354,15 @@ mod tests {
                 std::error::Error::source(&err).is_none(),
                 "a {reason} cause must be withheld"
             );
+            if reason == "backend.cancelled" {
+                assert_eq!(err.error_type(), ErrorType::Unavailable);
+                assert_eq!(err.reason().as_str(), "backend.dispatch_cancelled");
+                assert!(!error::match_error_chain(
+                    &err,
+                    &[ErrorType::CannotConnect],
+                    &[]
+                ));
+            }
         }
 
         let nested = DynamoError::builder()
@@ -2368,6 +2383,174 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(metrics.get_migration_new_request_count(TEST_MODEL), 0);
         assert_eq!(metrics.get_migration_ongoing_request_count(TEST_MODEL), 0);
+    }
+
+    #[tokio::test]
+    async fn pre_stream_backend_cancelled_respects_migration_budget() {
+        use dynamo_runtime::pipeline::network::StreamPrologueError;
+        use dynamo_runtime::pipeline::network::egress::addressed_router::pre_stream_failure_error;
+
+        struct CancelOnceEngine {
+            calls: Arc<AtomicU32>,
+        }
+
+        #[async_trait]
+        impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, Error>
+            for CancelOnceEngine
+        {
+            async fn generate(
+                &self,
+                request: SingleIn<PreprocessedRequest>,
+            ) -> Result<ManyOut<Annotated<BackendOutput>>> {
+                let ctx = request.context();
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let prologue = StreamPrologueError::new(
+                        "Generate Error: Cancelled: Generate: CANCELLED (Cancelled)",
+                        DynamoError::builder()
+                            .error_type(ErrorType::Backend(BackendError::Cancelled))
+                            .message("Generate: CANCELLED (Cancelled)")
+                            .build(),
+                    );
+                    return Err(pre_stream_failure_error(prologue).into());
+                }
+                Ok(ResponseStream::new(
+                    Box::pin(futures::stream::iter(vec![create_mock_output(42)])),
+                    ctx,
+                ))
+            }
+        }
+
+        // Budget 0: surfaces retryable Unavailable (HTTP 503) without dispatching a retry.
+        let calls = Arc::new(AtomicU32::new(0));
+        let engine = Arc::new(CancelOnceEngine {
+            calls: calls.clone(),
+        });
+        let err = match RetryManager::build(
+            Arc::new(Controller::new(uuid::Uuid::new_v4().to_string())),
+            BTreeMap::new(),
+            create_mock_request(10),
+            engine,
+            0,
+            None,
+            Arc::new(TEST_MODEL.to_string()),
+            Arc::new(Metrics::new()),
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("budget 0 must fail"),
+            Err(err) => err,
+        };
+        let dynamo_err = err.downcast_ref::<DynamoError>().expect("DynamoError");
+        assert_eq!(dynamo_err.error_type(), ErrorType::Unavailable);
+        assert_eq!(dynamo_err.reason().as_str(), "backend.dispatch_cancelled");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let calls = Arc::new(AtomicU32::new(0));
+        let engine = Arc::new(CancelOnceEngine {
+            calls: calls.clone(),
+        });
+        let metrics = Arc::new(Metrics::new());
+        let mut manager = RetryManager::build(
+            Arc::new(Controller::new(uuid::Uuid::new_v4().to_string())),
+            BTreeMap::new(),
+            create_mock_request(10),
+            engine,
+            1,
+            None,
+            Arc::new(TEST_MODEL.to_string()),
+            metrics.clone(),
+            None,
+        )
+        .await
+        .expect("budget 1 must migrate past pre-stream backend cancellation");
+        let first = manager.next().await.expect("expected token");
+        assert_eq!(first.data.unwrap().token_ids, vec![42]);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(metrics.get_migration_new_request_count(TEST_MODEL), 1);
+    }
+
+    #[tokio::test]
+    async fn retry_restores_initial_phase_for_untargeted_fallback_exclusion_bucket() {
+        struct DisaggThenUntargetedEngine {
+            calls: Arc<AtomicU32>,
+        }
+
+        #[async_trait]
+        impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, Error>
+            for DisaggThenUntargetedEngine
+        {
+            async fn generate(
+                &self,
+                request: SingleIn<PreprocessedRequest>,
+            ) -> Result<ManyOut<Annotated<BackendOutput>>> {
+                let ctx = request.context();
+                let tracker = request.tracker.as_ref().expect("tracker").clone();
+                let state = request.migration_state.as_ref().expect("migration state");
+                let err = DynamoError::builder()
+                    .error_type(ErrorType::Unavailable)
+                    .reason(ErrorReason::new("backend.dispatch_cancelled").unwrap())
+                    .message("cancelled")
+                    .build();
+                match self.calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        assert_eq!(request.phase(), RequestPhase::Aggregated);
+                        let _permit = tracker.set_phase(RequestPhase::Decode).await;
+                        state.record_failure_for_phase(
+                            RequestPhase::Decode,
+                            101,
+                            Some(err.clone()),
+                        );
+                        Err(err.into())
+                    }
+                    1 => {
+                        assert_eq!(request.phase(), RequestPhase::Aggregated);
+                        let _permit = tracker.set_phase(RequestPhase::Prefill).await;
+                        state.record_failure_for_phase(
+                            RequestPhase::Prefill,
+                            201,
+                            Some(err.clone()),
+                        );
+                        Err(err.into())
+                    }
+                    2 => {
+                        assert_eq!(request.phase(), RequestPhase::Aggregated);
+                        assert_eq!(
+                            state.excluded_worker_ids_for_phase(request.phase()),
+                            vec![101]
+                        );
+                        Ok(ResponseStream::new(
+                            Box::pin(futures::stream::iter(vec![create_mock_output(42)])),
+                            ctx,
+                        ))
+                    }
+                    n => panic!("unexpected attempt {n}"),
+                }
+            }
+        }
+
+        let mut request = create_mock_request(10);
+        request.tracker = Some(Arc::new(RequestTracker::new()));
+        let calls = Arc::new(AtomicU32::new(0));
+        let engine = Arc::new(DisaggThenUntargetedEngine {
+            calls: calls.clone(),
+        });
+        let mut manager = RetryManager::build(
+            Arc::new(Controller::new(uuid::Uuid::new_v4().to_string())),
+            BTreeMap::new(),
+            request,
+            engine,
+            2,
+            None,
+            Arc::new(TEST_MODEL.to_string()),
+            Arc::new(Metrics::new()),
+            None,
+        )
+        .await
+        .expect("retry after prefill failure must restore incoming phase");
+        let first = manager.next().await.expect("expected token");
+        assert_eq!(first.data.unwrap().token_ids, vec![42]);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]

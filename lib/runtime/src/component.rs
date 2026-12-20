@@ -54,9 +54,8 @@ mod namespace;
 mod registry;
 pub mod service;
 
-pub(crate) use client::EndpointDiscoverySource;
-pub(crate) use client::RoutingInstances;
 pub use client::{Client, DeviceTypes, RoutingInstanceCounts};
+pub(crate) use client::{DispatchCancelSlot, EndpointDiscoverySource, RoutingInstances};
 pub use endpoint::{StartedEndpoint, build_transport_type};
 
 pub use dynamo_planes::request::{DeviceType, Instance, TransportType};
