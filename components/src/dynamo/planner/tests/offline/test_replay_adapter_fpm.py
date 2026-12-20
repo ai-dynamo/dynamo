@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import types
 
 import pytest
 
@@ -598,6 +599,196 @@ def test_disagg_bootstrap_uses_role_specific_performance_model_identities(
     assert adapter.decode_fpms
     assert adapter.prefill_fpms[0].wall_time == pytest.approx(0.002)
     assert adapter.decode_fpms[0].wall_time == pytest.approx(0.001)
+
+
+def _disagg_config_sla() -> PlannerConfig:
+    return PlannerConfig(
+        mode="disagg",
+        enable_load_scaling=False,
+        enable_throughput_scaling=True,
+        optimization_target="sla",
+        served_model_name="test",
+    )
+
+
+@pytest.mark.parametrize(
+    ("decode_identity", "expected_sessions"),
+    [("shared", 1), ("decode", 2)],
+)
+def test_shared_bootstrap_uses_metadata_and_canonical_session_sharing(
+    monkeypatch,
+    decode_identity,
+    expected_sessions,
+):
+    metadata = {
+        "prefill": {"provider": "ais", "config": {"identity": "shared"}},
+        "decode": {
+            "provider": "ais",
+            "config": {"identity": decode_identity},
+        },
+    }
+    metadata_calls = []
+    session_calls = []
+    installed = []
+    bootstrap_metadata = []
+
+    class FakeAdapter:
+        def set_bootstrap_metadata(self, value):
+            bootstrap_metadata.append(value)
+
+        def install_benchmark_fpms(self, **kwargs):
+            installed.append(kwargs)
+
+    monkeypatch.setattr(
+        replay_planner,
+        "_ais_performance_model_configs",
+        lambda received, mode: (
+            metadata_calls.append((received, mode))
+            or {
+                "prefill": {"identity": "shared"},
+                "decode": {"identity": decode_identity},
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        replay_planner,
+        "_ais_session_kwargs",
+        lambda config, args: {"identity": config["identity"]},
+    )
+    monkeypatch.setattr(
+        replay_planner,
+        "create_session",
+        lambda **kwargs: session_calls.append(kwargs) or object(),
+    )
+    monkeypatch.setattr(
+        replay_planner,
+        "_generate_ais_prefill_fpms",
+        lambda session, args, granularity: ["prefill-fpm"],
+    )
+    monkeypatch.setattr(
+        replay_planner,
+        "_generate_ais_decode_fpms",
+        lambda session, args, granularity: ["decode-fpm"],
+    )
+    monkeypatch.setattr(
+        replay_planner,
+        "_ais_fpm_digest",
+        lambda prefill, decode: "fpm-digest",
+    )
+
+    replay_planner.bootstrap_ais_regressions(
+        FakeAdapter(),
+        _disagg_config_sla(),
+        extra_engine_args=None,
+        prefill_engine_args=object(),
+        decode_engine_args=object(),
+        performance_model_metadata=metadata,
+        benchmark_granularity=4,
+    )
+
+    assert metadata_calls == [(metadata, "disagg")]
+    assert len(session_calls) == expected_sessions
+    assert installed == [
+        {
+            "prefill_fpms": ["prefill-fpm"],
+            "decode_fpms": ["decode-fpm"],
+        }
+    ]
+    assert bootstrap_metadata == [
+        {"status": "not_required"},
+        {
+            "status": "installed",
+            "benchmark_granularity": 4,
+            "prefill_fpm_count": 1,
+            "decode_fpm_count": 1,
+            "fpm_sha256": "fpm-digest",
+        },
+    ]
+
+
+def test_shared_bootstrap_without_metadata_reads_canonical_engine_dicts(
+    monkeypatch,
+):
+    def canonical_args(worker_type):
+        return {
+            "engine": {
+                "timing_model": {
+                    "type": "external",
+                    "provider": "ais",
+                    "config": {"backend": "vllm", "worker_type": worker_type},
+                }
+            }
+        }
+
+    calls = []
+    metadata = []
+    prefill = canonical_args("prefill")
+    decode = canonical_args("decode")
+    monkeypatch.setattr(
+        replay_planner,
+        "_ais_session_kwargs",
+        lambda config, args: calls.append((config, args)),
+    )
+
+    replay_planner.bootstrap_ais_regressions(
+        types.SimpleNamespace(set_bootstrap_metadata=metadata.append),
+        _disagg_config_sla(),
+        extra_engine_args=None,
+        prefill_engine_args=prefill,
+        decode_engine_args=decode,
+        performance_model_metadata=None,
+        benchmark_granularity=4,
+    )
+
+    assert calls == [(None, prefill), (None, decode)]
+    assert metadata[-1]["status"] == "not_configured_load_only"
+
+
+@pytest.mark.parametrize("case", ["scaling_disabled", "missing_engine_args"])
+def test_shared_bootstrap_skips_disabled_scaling_and_requires_engine_args(
+    monkeypatch, case
+):
+    monkeypatch.setattr(
+        replay_planner,
+        "create_session",
+        lambda **kwargs: pytest.fail("no AIS session expected"),
+    )
+    metadata = []
+    adapter = types.SimpleNamespace(set_bootstrap_metadata=metadata.append)
+    if case == "scaling_disabled":
+        # Retune-only is the validated config with both scaling flags off.
+        config = PlannerConfig(
+            mode="agg",
+            optimization_target="sla",
+            enable_load_scaling=False,
+            enable_throughput_scaling=False,
+            retune={
+                "interval_seconds": 60,
+                "router": {"temperature": {"choices": [0.0, 0.5]}},
+            },
+            served_model_name="test",
+        )
+        replay_planner.bootstrap_ais_regressions(
+            adapter,
+            config,
+            extra_engine_args=normalize_mocker_config(),
+            prefill_engine_args=None,
+            decode_engine_args=None,
+            performance_model_metadata=None,
+            benchmark_granularity=8,
+        )
+        assert metadata == [{"status": "not_required"}]
+    else:
+        with pytest.raises(ValueError, match="requires engine arguments"):
+            replay_planner.bootstrap_ais_regressions(
+                adapter,
+                _agg_config_sla(),
+                extra_engine_args=None,
+                prefill_engine_args=None,
+                decode_engine_args=None,
+                performance_model_metadata=None,
+                benchmark_granularity=8,
+            )
 
 
 def test_merge_traffic_weights_ratio_fields_by_native_counts():

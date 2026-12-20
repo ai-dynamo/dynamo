@@ -102,18 +102,22 @@ helper for the builtin Planner path:
   `extract_traffic_observations_from_trace()` and passed into
   `ReplayPlannerAdapter`;
 - Match Config preserves role-specific identities through Dynamo's canonical AISimulate configuration; omitted AISimulate versions are backfilled per
-  role from Dynamo's lowered engine arguments;
-- Dynamo's current performance-model selection, session-argument, FPM
-  generation, and digest helpers remain authoritative;
-- one AISimulate session is shared only when the resolved prefill and decode session
-  arguments are equal; and
-- bootstrap status metadata and load-only failure fallback match
-  `prepare_planner_replay()`.
+  role from Dynamo's lowered engine arguments; and
+- the AISimulate throughput-regression bootstrap is Dynamo's own
+  `dynamo.replay.planner.bootstrap_ais_regressions()`, the function
+  `prepare_planner_replay()` calls. Performance-model selection, session
+  arguments, shared versus role-specific sessions, FPM generation, the digest,
+  bootstrap status metadata, and the load-only fallbacks are therefore the
+  same as native replay. A config with both `enable_throughput_scaling` and
+  `enable_load_scaling` false records `status: not_required` and creates no
+  AISimulate session. Unlike native replay, Arena passes no default engine
+  arguments, so a Planner bootstrap without engine arguments raises.
 
 This claim is limited to those preparation behaviors. Arena still owns the
 generic engine factory and low-level `scaling_policy` composition needed for
-cross-autoscaler comparison. Focused tests cover warmup routing, metadata
-selection, shared versus role-specific sessions, and rival opt-out behavior.
+cross-autoscaler comparison. Arena tests cover warmup routing, delegation to
+the shared bootstrap, and rival opt-out behavior; Dynamo's replay tests cover
+the bootstrap itself.
 
 ## Arena-owned reporting
 
