@@ -102,6 +102,25 @@ impl KvEventOwnership {
     }
 }
 
+/// The source matters only while projecting a worker store into a routing hash.
+/// Keep the original block metadata shape on the wire.
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum BlockMmInfos {
+    Explicit(Box<[Option<BlockExtraInfo>]>),
+    VllmExtraKeys(Box<[Option<BlockExtraInfo>]>),
+}
+
+impl std::ops::Deref for BlockMmInfos {
+    type Target = [Option<BlockExtraInfo>];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Explicit(infos) | Self::VllmExtraKeys(infos) => infos,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Clone)]
 #[serde(tag = "type")] // msgspec encodes variant tag as a string when `tag=True`
 pub enum RawKvEvent {
@@ -131,7 +150,7 @@ pub enum RawKvEvent {
         request_cache_salt: Option<Option<String>>,
         /// Multimodal extra info for each block (length should match block_hashes)
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        block_mm_infos: Option<Vec<Option<BlockExtraInfo>>>,
+        block_mm_infos: Option<BlockMmInfos>,
         /// Tokens after each block covered by its hash (`1` is the Eagle window).
         #[serde(skip_serializing_if = "Option::is_none")]
         lookahead_tokens: Option<u32>,

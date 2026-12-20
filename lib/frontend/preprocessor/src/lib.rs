@@ -15219,6 +15219,7 @@ mod tests {
                             0,
                             tokens,
                             StoredBlockOptions {
+                                retain_image_hashes: true,
                                 mm_extra_info: (!mm_objects.is_empty())
                                     .then_some(BlockExtraInfo { mm_objects }),
                                 image_token_id: Some(18),
@@ -21733,9 +21734,8 @@ mod tests {
     #[cfg(feature = "mm-routing")]
     #[test]
     fn matching_image_pads_stop_sharing_at_the_first_image_block() {
-        use dynamo_kv_events::zmq_wire::{
-            ExtraKeyItem, create_stored_blocks, extra_keys_to_block_mm_infos,
-        };
+        use dynamo_kv_events::event::KvCacheEventData;
+        use dynamo_kv_events::zmq_wire::ZmqEventNormalizer;
         use dynamo_kv_hashing::multimodal::mark_mm_hash_for_extra_key;
         use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
 
@@ -21760,24 +21760,29 @@ mod tests {
                 },
             );
 
-            let key = || Some(vec![ExtraKeyItem::Hash(mark_mm_hash_for_extra_key(hash))]);
-            let labels = extra_keys_to_block_mm_infos(Some(vec![None, key(), key()]));
-            let stored = create_stored_blocks(
-                4,
-                &[1, 2, 3, 4, 10, 99, 99, 99, 99, 99, 99, 20],
-                &[4; 3],
-                &[1, 2, 3],
-                None,
-                None,
-                &Default::default(),
-                labels.as_deref(),
-                None,
-                Some(99),
-                Some(100),
-            );
+            let key = mark_mm_hash_for_extra_key(hash);
+            let raw = serde_json::from_value(serde_json::json!({
+                "type": "BlockStored", "block_hashes": [1, 2, 3], "block_size": 4,
+                "token_ids": [1, 2, 3, 4, 10, 99, 99, 99, 99, 99, 99, 20],
+                "extra_keys": [null, [key], [key]],
+            }))
+            .unwrap();
+            let event = ZmqEventNormalizer::new(4)
+                .with_image_token_id(Some(99))
+                .with_video_token_id(Some(100))
+                .normalize(
+                    raw,
+                    1,
+                    dynamo_router_protocol::worker::WorkerWithDpRank::new(1, 0),
+                )
+                .unwrap();
+            let KvCacheEventData::Stored(stored) = event.event.data else {
+                panic!("expected store")
+            };
             assert_eq!(
                 query,
                 stored
+                    .blocks
                     .iter()
                     .map(|block| block.tokens_hash)
                     .collect::<Vec<_>>()

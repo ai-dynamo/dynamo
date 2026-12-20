@@ -287,6 +287,7 @@ fn multimodal_routing_matches_worker_events_and_preserves_execution_payload() {
         7,
         &[10, 99, 99, 20],
         dynamo_kv_events::zmq_wire::StoredBlockOptions {
+            retain_image_hashes: true,
             mm_extra_info: Some(event_mm_info),
             image_token_id: Some(99),
             ..Default::default()
@@ -855,6 +856,7 @@ fn content_parts_routing_matches_worker_events_and_preserves_execution_payload()
             index as u64,
             tokens,
             dynamo_kv_events::zmq_wire::StoredBlockOptions {
+                retain_image_hashes: true,
                 mm_extra_info,
                 image_token_id: Some(99),
                 ..Default::default()
@@ -992,6 +994,7 @@ fn content_parts_routing_matches_worker_events_and_preserves_execution_payload()
             0,
             &worker_tokens,
             dynamo_kv_events::zmq_wire::StoredBlockOptions {
+                retain_image_hashes: true,
                 mm_extra_info,
                 image_token_id: Some(99),
                 ..Default::default()
