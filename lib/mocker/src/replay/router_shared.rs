@@ -95,6 +95,7 @@ pub(super) fn replay_cache_owner_hint_source() -> RouterHintSourceMetadata {
         source_control_endpoint: ROUTER_HINT_ENDPOINT.to_string(),
         worker_type: ROUTER_HINT_WORKER_TYPE.to_string(),
         topology_domains: HashMap::new(),
+        remote_fetch_capabilities: Default::default(),
     }
 }
 
