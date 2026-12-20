@@ -9,6 +9,7 @@ import pytest
 
 from dynamo.common.backend.disagg import (
     enforce_prefill_max_tokens,
+    extract_decode_admission,
     extract_prefill_result,
     require_prefill_result,
 )
@@ -60,3 +61,10 @@ def test_require_prefill_result_raises_when_absent():
     # the shared helper so every backend's decode path can rely on it.
     with pytest.raises(ValueError, match="prefill_result"):
         require_prefill_result({"token_ids": []}, DisaggregationMode.DECODE)
+
+
+def test_extract_decode_admission_returns_the_decode_peers_params():
+    admission = {"disaggregated_params": {"kv_transfer_params": {"to": "d"}}}
+    request = {"token_ids": [], "decode_admission": admission}
+    assert extract_decode_admission(request) == admission
+    assert extract_decode_admission({"token_ids": []}) is None

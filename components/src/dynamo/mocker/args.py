@@ -666,6 +666,14 @@ def _add_mocker_arguments(parser: argparse.ArgumentParser, env: ArgEnv | None) -
         "'prefill' (prefill-only worker), or 'decode' (decode-only worker).",
     )
     parser.add_argument(
+        "--decode-first",
+        action="store_true",
+        default=False,
+        help="Decode-first disaggregation: a decode worker registers decode_first and "
+        "admits each request with its first output; a prefill worker refuses a request "
+        "without that admission.",
+    )
+    parser.add_argument(
         "--is-prefill-worker",
         action="store_true",
         default=False,

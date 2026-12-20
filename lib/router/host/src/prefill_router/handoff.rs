@@ -30,7 +30,7 @@ pub(super) type PrefillOutput = Option<Box<serde_json::Value>>;
 /// routing host's stream ends as soon as it sees the stop. Past this bound
 /// decode's stream is dropped and the failure returned anyway, and a retry may
 /// still find decode's booking, whose release the drop only queues.
-const DECODE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const DECODE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Dropping the observer detaches the task: client disconnects must not abort a
 /// prefill whose KV transfer may still be needed by the decode worker.
@@ -296,7 +296,31 @@ impl PrefillTask {
 }
 
 /// Stop decode after a prefill failure, drop its stream, and return the failure
-/// as a stream item.
+/// as a stream item. Decode ends as [`end_decode`] describes.
+pub(super) async fn stop_decode(
+    error: PrefillError,
+    response: ManyOut<Annotated<LLMEngineOutput>>,
+    decode_ended: bool,
+    request_context: &dyn AsyncEngineContext,
+    migration_state: Option<&MigrationState>,
+) -> Annotated<LLMEngineOutput> {
+    let failure = Annotated::from_err(error);
+    let migratable = failure
+        .error
+        .as_ref()
+        .is_some_and(|error| crate::migration::is_migratable(error));
+    end_decode(
+        response,
+        decode_ended,
+        migratable,
+        request_context,
+        migration_state,
+    )
+    .await;
+    failure
+}
+
+/// Stop decode after a prefill failure and drop its stream.
 ///
 /// Unless decode has already ended, this waits up to `DECODE_DRAIN_TIMEOUT` for
 /// it to end. When its stream ends, decode's routing host releases decode's
@@ -312,23 +336,15 @@ impl PrefillTask {
 /// When Migration can retry the failure, the stop is marked as one for a retry,
 /// so decode's routing host parks the request's classifier lifecycle for the
 /// retry to continue, as it does after a migratable decode failure. The mark is
-/// taken back before the failure is returned, so the retry's own decode never
-/// sees it.
-async fn stop_decode(
-    error: PrefillError,
+/// taken back before this returns, so the retry's own decode never sees it.
+pub(super) async fn end_decode(
     mut response: ManyOut<Annotated<LLMEngineOutput>>,
     decode_ended: bool,
+    migratable: bool,
     request_context: &dyn AsyncEngineContext,
     migration_state: Option<&MigrationState>,
-) -> Annotated<LLMEngineOutput> {
-    let failure = Annotated::from_err(error);
-    let retry = migration_state.filter(|_| {
-        !decode_ended
-            && failure
-                .error
-                .as_ref()
-                .is_some_and(|error| crate::migration::is_migratable(error))
-    });
+) {
+    let retry = migration_state.filter(|_| !decode_ended && migratable);
     if let Some(state) = retry {
         state.mark_stop_for_retry();
     }
@@ -351,7 +367,6 @@ async fn stop_decode(
         state.take_stop_for_retry();
     }
     drop(response);
-    failure
 }
 
 /// Cancel prefill when decode dispatch fails with an admission refusal, because the decode

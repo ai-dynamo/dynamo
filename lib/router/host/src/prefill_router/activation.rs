@@ -12,7 +12,7 @@ use tokio::sync::{oneshot, watch};
 
 use dynamo_runtime::{
     component::Endpoint, discovery::DiscoveryQuery, pipeline::RouterMode,
-    prelude::DistributedRuntimeProvider,
+    prelude::DistributedRuntimeProvider, protocols::EndpointId,
 };
 
 use super::{
@@ -158,6 +158,7 @@ impl PrefillRouter {
             load_thresholds,
             parent_token,
             None,
+            None,
         )
     }
 }
@@ -185,6 +186,7 @@ impl PrefillRouter {
             cancel_token: tokio_util::sync::CancellationToken::new(),
             decode_router_mode,
             decode_supports_prefill_cancellation: false,
+            decode_first: None,
             session_affinity_ttl: session_affinity_ttl_secs.map(std::time::Duration::from_secs),
             session_affinity_mode,
             conditional_disagg_policy: make_conditional_disagg_policy(None),
@@ -217,6 +219,7 @@ impl PrefillRouter {
         load_thresholds: LoadThresholdHandle,
         parent_token: tokio_util::sync::CancellationToken,
         task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
+        decode_first: Option<EndpointId>,
     ) -> Arc<Self> {
         Self::new_inner(
             activation_rx,
@@ -235,6 +238,7 @@ impl PrefillRouter {
             load_thresholds,
             parent_token,
             task_guard,
+            decode_first,
         )
     }
 
@@ -255,6 +259,7 @@ impl PrefillRouter {
         load_thresholds: LoadThresholdHandle,
         parent_token: tokio_util::sync::CancellationToken,
         task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
+        decode_first: Option<EndpointId>,
     ) -> Arc<Self> {
         let selection_policy = plugins.selection_policy();
         Self::new_inner(
@@ -274,6 +279,7 @@ impl PrefillRouter {
             load_thresholds,
             parent_token,
             task_guard,
+            decode_first,
         )
     }
 
@@ -295,6 +301,7 @@ impl PrefillRouter {
         load_thresholds: LoadThresholdHandle,
         parent_token: tokio_util::sync::CancellationToken,
         task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
+        decode_first: Option<EndpointId>,
     ) -> Arc<Self> {
         let cancel_token = parent_token.child_token();
         let (target_tx, target_rx) = watch::channel(None);
@@ -333,6 +340,7 @@ impl PrefillRouter {
             cancel_token: cancel_token.clone(),
             decode_router_mode,
             decode_supports_prefill_cancellation,
+            decode_first,
             session_affinity_ttl: session_affinity_ttl_secs.map(std::time::Duration::from_secs),
             session_affinity_mode,
             conditional_disagg_policy,
@@ -1186,6 +1194,7 @@ mod tests {
                     args.1,
                     args.2,
                     None,
+                    None,
                 ),
                 None => PrefillRouter::new_with_selection_policy(
                     None,
@@ -1202,6 +1211,7 @@ mod tests {
                     "test-admission-configured".into(),
                     args.1,
                     args.2,
+                    None,
                     None,
                 ),
             }
@@ -1416,6 +1426,7 @@ mod tests {
             namespace,
             LoadThresholdHandle::new(Default::default()),
             drt.child_token(),
+            None,
             None,
         );
         let (admissions, admitted_ids) = watch::channel(vec![ids[0]]);
@@ -1780,6 +1791,7 @@ mod tests {
             LoadThresholdHandle::new(Default::default()),
             frontend_runtime.child_token(),
             None,
+            None,
         );
         let (_admissions, admitted_ids) = watch::channel(vec![worker.instance().id()]);
         router.set_target(Some(WorkerSetTarget::Committed(CommittedWorkerSetTarget {
@@ -2126,6 +2138,7 @@ mod tests {
             namespace,
             LoadThresholdHandle::new(Default::default()),
             frontend_runtime.child_token(),
+            None,
             None,
         );
         let (_admissions, admitted_ids) = watch::channel(vec![worker.instance().id()]);
@@ -2483,6 +2496,7 @@ mod tests {
                 LoadThresholdHandle::new(Default::default()),
                 frontend_runtime.child_token(),
                 None,
+                None,
             )
         } else {
             PrefillRouter::new_with_selection_policy(
@@ -2500,6 +2514,7 @@ mod tests {
                 namespace,
                 LoadThresholdHandle::new(Default::default()),
                 frontend_runtime.child_token(),
+                None,
                 None,
             )
         };
@@ -2837,6 +2852,7 @@ mod tests {
                 namespace.clone(),
                 LoadThresholdHandle::new(Default::default()),
                 drt.child_token(),
+                None,
                 None,
             );
             router.set_target(Some(target));

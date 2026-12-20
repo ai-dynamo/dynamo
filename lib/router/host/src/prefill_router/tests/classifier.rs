@@ -500,6 +500,7 @@ impl DisaggFixture {
             LoadThresholdHandle::new(Default::default()),
             CancellationToken::new(),
             None,
+            None,
         );
         // An activated binding shares the runtime it installs with its router.
         if let Some(runtime) = classifier_runtime {

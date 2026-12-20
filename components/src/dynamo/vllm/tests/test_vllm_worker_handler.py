@@ -30,6 +30,7 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
 from dynamo.health_check import HEALTH_CHECK_KEY
 from dynamo.llm.exceptions import HttpError, InvalidArgument
 from dynamo.vllm.health_check import VllmPrefillHealthCheckPayload
+from dynamo.vllm.kv_connector_protocols import NixlConnectorProtocol
 from dynamo.vllm.multimodal_utils.protocol import (
     PatchedTokensPrompt,
     vLLMMultimodalRequest,
@@ -2164,6 +2165,77 @@ async def test_prefill_non_probe_keeps_protocol_handoff(
         "kv_transfer_params": decode_params,
         "embedding_params": {"embeddings": "handoff"},
     }
+
+
+@pytest.mark.asyncio
+async def test_prefill_takes_a_decode_first_peers_kv_transfer_params(
+    prefill_probe_handler,
+):
+    handler = prefill_probe_handler
+    request = _make_raw_frontend_request()
+    admission = {"kv_transfer_params": {"to": "decode-1"}}
+    request["decode_admission"] = {"disaggregated_params": admission}
+    protocol = MagicMock(spec=mod.KvConnectorProtocol)
+    protocol.prefill_request_kv_transfer_params.return_value = {
+        "do_remote_decode": True
+    }
+    protocol.decode_admission_kv_transfer_params.return_value = {
+        "do_remote_decode": False,
+        "to": "decode-1",
+    }
+    protocol.decode_request_kv_transfer_params.return_value = None
+    with patch.object(mod, "make_kv_connector_protocol", return_value=protocol):
+        [chunk async for chunk in handler.generate(request, MagicMock())]
+
+    protocol.decode_admission_kv_transfer_params.assert_called_once_with(admission)
+    sampling = handler.engine_client.generate.call_args.args[1]
+    assert sampling.extra_args["kv_transfer_params"] == {
+        "do_remote_decode": True,
+        "to": "decode-1",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_connector_ignores_a_decode_admission_by_default(
+    prefill_probe_handler,
+):
+    handler = prefill_probe_handler
+    request = _make_raw_frontend_request()
+    request["decode_admission"] = {
+        "disaggregated_params": {"kv_transfer_params": {"to": "decode-1"}}
+    }
+    protocol = NixlConnectorProtocol(None)
+    with patch.object(mod, "make_kv_connector_protocol", return_value=protocol):
+        [chunk async for chunk in handler.generate(request, MagicMock())]
+
+    sampling = handler.engine_client.generate.call_args.args[1]
+    assert (
+        sampling.extra_args["kv_transfer_params"]
+        == protocol.prefill_request_kv_transfer_params()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "admission", ["decode-1", {"disaggregated_params": ["decode-1"]}]
+)
+async def test_a_malformed_decode_admission_is_no_admission(
+    prefill_probe_handler, admission
+):
+    handler = prefill_probe_handler
+    request = _make_raw_frontend_request()
+    request["decode_admission"] = admission
+    protocol = MagicMock(spec=mod.KvConnectorProtocol)
+    protocol.prefill_request_kv_transfer_params.return_value = {
+        "do_remote_decode": True
+    }
+    protocol.decode_request_kv_transfer_params.return_value = None
+    with patch.object(mod, "make_kv_connector_protocol", return_value=protocol):
+        [chunk async for chunk in handler.generate(request, MagicMock())]
+
+    protocol.decode_admission_kv_transfer_params.assert_not_called()
+    sampling = handler.engine_client.generate.call_args.args[1]
+    assert sampling.extra_args["kv_transfer_params"] == {"do_remote_decode": True}
 
 
 @pytest.mark.asyncio

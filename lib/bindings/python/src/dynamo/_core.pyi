@@ -1120,6 +1120,7 @@ class ModelRuntimeConfig:
     kv_state_endpoint: str | None
     enable_eagle: bool
     hash_lookahead_tokens: int
+    decode_first: bool
     taints: Set[str]
     stable_routing_id: str | None
     runtime_data: dict[str, Any]
@@ -3661,6 +3662,7 @@ class backend:
             bootstrap_port: Optional[int] = None,
             enable_eagle: bool = False,
             max_gpu_lora_count: Optional[int] = None,
+            decode_first: bool = False,
         ) -> None: ...
         @property
         def context_length(self) -> Optional[int]: ...
@@ -3684,6 +3686,8 @@ class backend:
         def enable_eagle(self) -> bool: ...
         @property
         def max_gpu_lora_count(self) -> Optional[int]: ...
+        @property
+        def decode_first(self) -> bool: ...
 
     class EngineConfig:
         def __init__(

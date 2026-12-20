@@ -1630,6 +1630,12 @@ impl ModelDeploymentCard {
                     bytes_to_hash.extend_from_slice(b"\0sglang_ebnf_full_assistant\0true");
                 }
 
+                // One disaggregation ordering per set: the frontend reads decode_first from
+                // the representative card. Missing and false stay compatible.
+                if self.runtime_config.decode_first {
+                    bytes_to_hash.extend_from_slice(b"\0decode_first\0true");
+                }
+
                 // TODO: Do we want any other user_data or runtime_config?
 
                 blake3::hash(&bytes_to_hash).to_string()
@@ -4157,6 +4163,21 @@ mod ownership_tests {
         );
 
         assert_eq!(missing.mdcsum(), disabled.mdcsum());
+        assert_ne!(missing.mdcsum(), enabled.mdcsum());
+    }
+
+    #[test]
+    fn decode_first_isolates_worker_sets() {
+        let missing = ModelDeploymentCard::with_name_only("model");
+        let mut disabled = ModelDeploymentCard::with_name_only("model");
+        disabled.runtime_config.decode_first = false;
+        let mut enabled = ModelDeploymentCard::with_name_only("model");
+        enabled.runtime_config.decode_first = true;
+        let round_tripped: ModelDeploymentCard =
+            serde_json::from_value(serde_json::to_value(&disabled).unwrap()).unwrap();
+
+        assert_eq!(missing.mdcsum(), disabled.mdcsum());
+        assert_eq!(missing.mdcsum(), round_tripped.mdcsum());
         assert_ne!(missing.mdcsum(), enabled.mdcsum());
     }
 

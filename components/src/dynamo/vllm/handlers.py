@@ -867,6 +867,16 @@ def _update_kv_transfer_params(
     sampling_params.extra_args = extra_args
 
 
+def _decode_admission(request: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The ``disaggregated_params`` a ``decode_first`` decode peer returned on
+    admitting this request, or None without a well-formed admission."""
+    admission = request.get("decode_admission")
+    if not isinstance(admission, Mapping):
+        return None
+    params = admission.get("disaggregated_params")
+    return params if isinstance(params, Mapping) else None
+
+
 def _build_vllm_kv_hints(request: Mapping[str, Any]) -> KvHintsEnvelope | None:
     """Convert Dynamo's typed KV hint message to vLLM's envelope type."""
     raw_envelope = request.get("kv_hint")
@@ -4485,7 +4495,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             nvtx_stages.close()
 
     def _prefill_kv_protocol(
-        self, is_local_probe: bool, sampling_params
+        self, is_local_probe: bool, sampling_params, request: Mapping[str, Any]
     ) -> "KvConnectorProtocol | None":
         """The KV connector for this request, or None for a local health probe.
 
@@ -4502,10 +4512,15 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         # One protocol instance per request; carries per-request state
         # (e.g. Mooncake's transfer_id) into the response loop.
         kv_protocol = make_kv_connector_protocol(self.engine_client.vllm_config)
-        _update_kv_transfer_params(
-            sampling_params,
-            kv_protocol.prefill_request_kv_transfer_params(),
-        )
+        kv_transfer_params = kv_protocol.prefill_request_kv_transfer_params()
+        admission = _decode_admission(request)
+        if admission is not None:
+            # The connector's own parameters win over the decode peer's.
+            kv_transfer_params = {
+                **kv_protocol.decode_admission_kv_transfer_params(admission),
+                **kv_transfer_params,
+            }
+        _update_kv_transfer_params(sampling_params, kv_transfer_params)
         return kv_protocol
 
     def _prefill_disaggregated_params(
@@ -4576,7 +4591,9 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         )
         self._validate_structural_tag_backend(sampling_params)
 
-        kv_protocol = self._prefill_kv_protocol(is_local_probe, sampling_params)
+        kv_protocol = self._prefill_kv_protocol(
+            is_local_probe, sampling_params, request
+        )
 
         # Extract LoRA request if present
         model_name = request.get("model")

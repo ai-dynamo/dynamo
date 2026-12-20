@@ -194,6 +194,11 @@ impl ModelRuntimeConfig {
     }
 
     #[setter]
+    fn set_decode_first(&mut self, decode_first: bool) {
+        self.inner.decode_first = decode_first;
+    }
+
+    #[setter]
     fn set_taints(&mut self, taints: HashSet<String>) {
         self.inner.taints = taints;
     }
@@ -383,6 +388,11 @@ impl ModelRuntimeConfig {
     #[getter]
     fn hash_lookahead_tokens(&self) -> u32 {
         self.inner.hash_lookahead_tokens()
+    }
+
+    #[getter]
+    fn decode_first(&self) -> bool {
+        self.inner.decode_first
     }
 
     #[getter]

@@ -1319,6 +1319,7 @@ impl Worker {
             EngineKind::Llm(engine) => {
                 let mut engine_adapter =
                     EngineAdapter::new(engine.clone(), self.config.disaggregation_mode)
+                        .with_decode_first(registers_decode_first(engine_config))
                         .with_engine_cleanup(self.engine_cleanup.clone());
                 if let Some(source) = self
                     .publishers
@@ -2550,6 +2551,13 @@ fn err(error_type: ErrorType, message: impl Into<String>) -> DynamoError {
 /// `EngineConfig.served_model_name` (engine's preferred advertise-as name).
 /// Returns `None` if neither is set; callers fall back to
 /// `EngineConfig.model`.
+pub(crate) fn registers_decode_first(engine_config: &EngineConfig) -> bool {
+    engine_config
+        .llm
+        .as_ref()
+        .is_some_and(|llm| llm.decode_first)
+}
+
 fn resolve_served_name(config: &WorkerConfig, engine_config: &EngineConfig) -> Option<String> {
     config
         .served_model_name
@@ -2791,6 +2799,7 @@ pub(crate) async fn build_local_model(
         data_parallel_size: llm.data_parallel_size.unwrap_or(1),
         data_parallel_start_rank: llm.data_parallel_start_rank.unwrap_or(0),
         enable_eagle: llm.enable_eagle,
+        decode_first: llm.decode_first,
         tool_call_parser: config.tool_call_parser.clone(),
         reasoning_parser: config.reasoning_parser.clone(),
         exclude_tools_when_tool_choice_none: config.exclude_tools_when_tool_choice_none,
@@ -3652,6 +3661,41 @@ mod tests {
             .expect("disaggregated_endpoint must be published");
         assert_eq!(endpoint.bootstrap_host.as_deref(), Some("10.0.0.5"));
         assert_eq!(endpoint.bootstrap_port, Some(12345));
+    }
+
+    #[tokio::test]
+    async fn build_local_model_publishes_decode_first() {
+        let config = WorkerConfig {
+            disaggregation_mode: DisaggregationMode::Decode,
+            ..WorkerConfig::default()
+        };
+        let engine_config = EngineConfig {
+            model: "test/model".to_string(),
+            llm: Some(crate::engine::LlmRegistration {
+                decode_first: true,
+                ..Default::default()
+            }),
+            ..EngineConfig::default()
+        };
+
+        let local_model = build_local_model(&config, &engine_config, false, None)
+            .await
+            .unwrap();
+        assert!(local_model.runtime_config().decode_first);
+    }
+
+    #[test]
+    fn registers_decode_first_reads_the_llm_registration() {
+        let registration = |decode_first| EngineConfig {
+            llm: Some(crate::engine::LlmRegistration {
+                decode_first,
+                ..Default::default()
+            }),
+            ..EngineConfig::default()
+        };
+        assert!(registers_decode_first(&registration(true)));
+        assert!(!registers_decode_first(&registration(false)));
+        assert!(!registers_decode_first(&EngineConfig::default()));
     }
 
     #[tokio::test]

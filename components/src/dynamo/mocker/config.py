@@ -226,6 +226,8 @@ def build_mocker_engine_args(args: argparse.Namespace) -> dict:
         if getattr(args, key, None) is not None
     }
     runtime: dict[str, Any] = {"enable_local_indexer": True}
+    if getattr(args, "decode_first", False):
+        runtime["decode_first"] = True
     if getattr(args, "reasoning", None):
         runtime["reasoning"] = json.loads(args.reasoning)
     if getattr(args, "response_replay_trace_path", None):
@@ -323,6 +325,7 @@ def build_runtime_config(
     rc.enable_local_indexer = runtime["enable_local_indexer"] and not is_decode
     rc.kv_event_publishing_enabled = rank["enable_prefix_caching"] and not is_decode
     rc.data_parallel_size = engine_args["dp_size"]
+    rc.decode_first = is_decode and runtime["decode_first"]
     rc.set_engine_specific("output_replay_consumer", "true")
     port = runtime["bootstrap_port"]
     if rank["worker_type"] == "prefill" and port is not None:
