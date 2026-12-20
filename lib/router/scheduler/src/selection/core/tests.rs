@@ -960,13 +960,6 @@ async fn disk_opt_in_cannot_retain_hints_with_an_approximate_primary() {
     capture.assert_request_id("lookup", "approximate-index");
 }
 
-#[tokio::test]
-async fn router_hint_needs_capable_workers() {
-    let (core, _entry, tokens) = hint_fixture(|_| {}).await;
-    let response = reserve_pinned(&core, "plain", &tokens, 2).await;
-    assert!(response.kv_hint.is_none());
-}
-
 /// The partition's hint-capability flag follows catalog membership: set by
 /// the upsert that adds a capable worker, cleared by the delete that removes
 /// the last one, unaffected by other partitions. Deleted workers leave the

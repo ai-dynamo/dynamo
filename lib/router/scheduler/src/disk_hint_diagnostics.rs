@@ -219,7 +219,6 @@ pub(crate) mod capture {
                 }),
                 "missing {stage} {outcome} {reason} in {events:?}"
             );
-            eprintln!("stage={stage} outcome={outcome} reason={reason}");
         }
 
         pub(crate) fn assert_request_id(&self, stage: &str, request_id: &str) {

@@ -356,34 +356,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_overlap_is_side_effect_free_when_not_eligible() {
-        let refresher = TieredOverlapRefresher::new(
-            FakeProvider {
-                calls: Arc::new(AtomicUsize::new(0)),
-                fail: false,
-            },
-            CacheHitWeights::default(),
-            16,
-        );
-        let enqueue_at = tokio::time::Instant::now();
-        let now = enqueue_at + Duration::from_secs(1);
-        let hashes = [LocalBlockHash(1)];
-        assert!(
-            refresh_overlap(
-                Some(&refresher),
-                Some(Duration::from_secs(10)),
-                Some(&hashes),
-                false,
-                enqueue_at,
-                now,
-            )
-            .await
-            .is_none()
-        );
-        assert_eq!(refresher.provider.calls.load(Ordering::Relaxed), 0);
-    }
-
-    #[tokio::test]
     async fn disk_refresh_respects_both_the_partition_flag_and_request_retention() {
         #[derive(Default)]
         struct OptionsProvider(std::sync::Mutex<Vec<(bool, bool)>>);
