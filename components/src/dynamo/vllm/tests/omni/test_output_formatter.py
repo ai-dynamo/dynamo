@@ -453,6 +453,23 @@ class TestImageOutputFormat:
 
 
 class TestDiffusionFormatterVideo:
+    @pytest.mark.parametrize("as_frame_list", [False, True])
+    @pytest.mark.parametrize("dtype", [torch.uint8, torch.float32, torch.bfloat16])
+    def test_tensor_video_preserves_color_range(self, as_frame_list, dtype):
+        pixels = torch.tensor([255, 64, 32], dtype=torch.uint8)
+        expected = pixels.numpy()
+        if dtype != torch.uint8:
+            pixels = (pixels.float() / 255).to(dtype)
+            # bfloat16 rounding can shift the quantized value by one.
+            expected = np.rint(pixels.float().numpy() * 255).astype(np.uint8)
+        video = pixels.view(1, 1, 1, 3).expand(2, 8, 8, 3).clone()
+        payload = list(video) if as_frame_list else video
+
+        result = DiffusionFormatter._video_to_numpy_frames(payload)
+
+        np.testing.assert_array_equal(result[0, 0, 0], expected)
+        assert result.shape == (2, 8, 8, 3)
+
     @pytest.mark.asyncio
     async def test_empty_frames_returns_video_error(self):
         from dynamo.common.utils.output_modalities import RequestType
