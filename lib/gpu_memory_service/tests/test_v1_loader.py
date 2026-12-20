@@ -165,7 +165,7 @@ def test_mx_source_serves_every_device_by_default(monkeypatch):
         ["--source-key", "ckpt-1", "--device", str(device)] for device in range(3)
     ]
 
-    # Each device process publishes the layout the running code commits.
+    # Each device process opens its own server before reading the layout.
     served = []
     monkeypatch.setenv("MX_PUBLISH_TIMEOUT_SECS", "0")
     monkeypatch.setattr(mx_source, "init_vmm", lambda _device_type: None)
@@ -180,7 +180,6 @@ def test_mx_source_serves_every_device_by_default(monkeypatch):
         {
             "mx_source_key": "ckpt-1",
             "mx_server_url": None,
-            "mx_weight_layout": WEIGHT_LAYOUT_REVISION,
         }
     ]
 
@@ -251,8 +250,11 @@ def test_mx_source_fails_without_gpus(monkeypatch):
     reason="modelexpress and torch required",
 )
 @pytest.mark.parametrize("publish_error", [None, RuntimeError("port in use")])
+@pytest.mark.parametrize(
+    "weight_layout", [None, WEIGHT_LAYOUT_REVISION, WEIGHT_LAYOUT_REVISION + 1]
+)
 def test_mx_source_stops_advertising_before_releasing_its_weights(
-    monkeypatch, publish_error
+    monkeypatch, publish_error, weight_layout
 ):
     import threading
 
@@ -283,16 +285,17 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
         runtime_set_device=lambda _device: None,
         get_allocation_granularity=lambda _device: 2**21,
     )
-    session = SimpleNamespace(close=lambda: events.append("close session"))
+    session = SimpleNamespace(
+        close=lambda: events.append("close session"),
+        _call=lambda *_args: SimpleNamespace(
+            allocations=[SimpleNamespace(aligned_size=2**21)],
+            weight_layout=weight_layout,
+        ),
+    )
     monkeypatch.setattr(torch.cuda, "set_device", lambda _device: None)
     monkeypatch.setattr(mx_source, "get_vmm", lambda: vmm)
     monkeypatch.setattr(mx_source, "_GMSClientSession", lambda *_args: session)
     monkeypatch.setattr(mx_source, "_verify_session_device", lambda *_args: None)
-    monkeypatch.setattr(
-        mx_source,
-        "_list_allocations",
-        lambda _session: [SimpleNamespace(aligned_size=2**21)],
-    )
     monkeypatch.setattr(
         mx_source, "_map_export", lambda *_args: [SimpleNamespace(base=0x1000)]
     )
@@ -300,7 +303,12 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
         mx_source, "_release_mapping", lambda *_args: events.append("unmap")
     )
     monkeypatch.setattr(mx_source, "byte_tensors", lambda *_args: {})
-    monkeypatch.setattr(mx_source, "mx_load_context", lambda *_args: ctx)
+
+    def load_context(config, *_args):
+        assert config["mx_weight_layout"] == WEIGHT_LAYOUT_REVISION
+        return ctx
+
+    monkeypatch.setattr(mx_source, "mx_load_context", load_context)
     monkeypatch.setattr(strategy_base, "register_tensors", register)
     monkeypatch.setattr(
         strategy_base, "unpublish_metadata", lambda _ctx: events.append("unpublish")
@@ -308,6 +316,12 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
     monkeypatch.setattr(publish, "publish_metadata_and_ready", publish_and_ready)
     stop = threading.Event()
     stop.set()
+
+    if weight_layout != WEIGHT_LAYOUT_REVISION:
+        with pytest.raises(RuntimeError, match="no known GMS weight layout"):
+            mx_source.serve("/tmp/gms.sock", 0, 0, {}, stop)
+        assert events == ["close session"]
+        return
 
     if publish_error is None:
         mx_source.serve("/tmp/gms.sock", 0, 0, {}, stop)
@@ -435,7 +449,9 @@ def test_mx_restore_retries_the_next_source_on_its_listen_port(monkeypatch):
     importlib.util.find_spec("modelexpress") is None or not HAS_TORCH,
     reason="modelexpress and torch required",
 )
-def test_mx_restore_requires_the_peer_to_name_every_allocation(monkeypatch):
+def test_mx_restore_requires_the_peer_to_name_every_allocation(
+    monkeypatch, unused_tcp_port
+):
     # By default ModelExpress fills only the tensors both sides name. GMS must
     # ask it to reject a peer whose allocations differ.
     exact = []
@@ -477,7 +493,7 @@ def test_mx_restore_requires_the_peer_to_name_every_allocation(monkeypatch):
         "mx_rank": 0,
         "mx_source_key": "ckpt-1",
         "mx_weight_layout": 1,
-        "mx_listen_port": 25557,
+        "mx_listen_port": unused_tcp_port,
     }
     backend = mx.MXTransferBackend(
         config=GMSSnapshotConfig(device=0, max_workers=1, backend_config=backend_config)

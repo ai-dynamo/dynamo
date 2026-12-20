@@ -79,7 +79,9 @@ def test_weight_and_kv_lifecycle(monkeypatch):
     client._weights.create_mapping.assert_called_once_with(10)
     client._kv_cache.create_mapping.assert_called_once_with(20)
     copy_tensors.assert_called_once_with(models, ("mapping",))
-    client._weights.commit.assert_called_once_with()
+    client._weights.commit.assert_called_once_with(
+        weight_layout=mempool_module.WEIGHT_LAYOUT_REVISION
+    )
     assert client._state == "RUNNING"
     assert client._weights_state == "PUBLISHED"
 

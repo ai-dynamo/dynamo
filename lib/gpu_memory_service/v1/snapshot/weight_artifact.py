@@ -39,6 +39,7 @@ from gpu_memory_service.v1.client.mapping import (
 )
 from gpu_memory_service.v1.client.session import _GMSClientSession
 from gpu_memory_service.v1.protocol import (
+    WEIGHT_LAYOUT_REVISION,
     AllocationRecord,
     ListAllocationsRequest,
     ListAllocationsResponse,
@@ -47,9 +48,6 @@ from gpu_memory_service.v1.protocol import (
 logger = logging.getLogger(__name__)
 
 _MANIFEST_VERSION = 2
-# V1 weight-domain byte layout. Bump it when those bytes change for one model load.
-# 1: Torch symmetric-memory peer tables are kept out of the weights pool (#20448).
-WEIGHT_LAYOUT_REVISION = 1
 _MANIFEST_NAME = "manifest.json"
 _SHARDS_DIR = "shards"
 
@@ -168,7 +166,10 @@ def save_weights(
             )
             resources.callback(session.close)
             _verify_session_device(session, device)
-            records = _list_allocations(session)
+            allocation_state = session._call(
+                ListAllocationsRequest(), ListAllocationsResponse
+            )
+            records = allocation_state.allocations
             if not records:
                 raise RuntimeError("GMS V1 weights server has no committed allocations")
 
@@ -228,7 +229,7 @@ def save_weights(
             _MANIFEST_VERSION,
             tuple(allocations),
             shards,
-            weight_layout=WEIGHT_LAYOUT_REVISION,
+            weight_layout=allocation_state.weight_layout,
         )
         _write_manifest(staging_path, manifest)
         staging_path.rename(artifact_path)
@@ -364,7 +365,7 @@ def load_weights(
             )
 
         _close_backend(backend_holder)
-        session.commit()
+        session.commit(weight_layout=getattr(manifest, "weight_layout", None))
 
     total_bytes = sum(record.aligned_size for record in expected_records)
     logger.info(

@@ -266,11 +266,14 @@ def test_legacy_shard_writer_does_not_require_hash_support(tmp_path, monkeypatch
 
 
 @pytest.mark.timeout(10)
-@pytest.mark.parametrize("schema_version", [1, 2])
+@pytest.mark.parametrize(
+    "schema_version, restored_layout", [(1, None), (2, None), (2, 1), (2, 2)]
+)
 def test_weight_artifact_round_trip_preserves_exact_ids_and_bytes(
     tmp_path,
     monkeypatch,
     schema_version,
+    restored_layout,
 ) -> None:
     transfer_backend = TransferBackendKind.NIXL_GDS
     warnings: list[str] = []
@@ -302,7 +305,7 @@ def test_weight_artifact_round_trip_preserves_exact_ids_and_bytes(
             mapping = _map(writer, record, source_vmm, GrantedLockType.RW)
             source_vmm.write(mapping[0].base, expected[record.allocation_id])
             mappings.append(mapping)
-        writer.commit()
+        writer.commit(weight_layout=weight_artifact.WEIGHT_LAYOUT_REVISION)
         manifest = weight_artifact.save_weights(
             str(artifact),
             socket_path,
@@ -335,6 +338,10 @@ def test_weight_artifact_round_trip_preserves_exact_ids_and_bytes(
             "allocations": msgspec.to_builtins(manifest.allocations),
         }
         (artifact / "manifest.json").write_bytes(msgspec.json.encode(legacy_manifest))
+    else:
+        saved_manifest = msgspec.to_builtins(manifest)
+        saved_manifest["weight_layout"] = restored_layout
+        (artifact / "manifest.json").write_bytes(msgspec.json.encode(saved_manifest))
 
     target_vmm = _ByteVMM()
     backends = []
@@ -366,6 +373,12 @@ def test_weight_artifact_round_trip_preserves_exact_ids_and_bytes(
         } == expected
         for mapping in reversed(restored):
             weight_artifact._release_mapping(target_vmm, mapping)
+        _Writer.vmm = target_vmm
+        recaptured = weight_artifact.save_weights(
+            str(tmp_path / "recaptured"), socket_path, 0, shard_size_bytes=64
+        )
+        assert recaptured.weight_layout == restored_layout
+        assert recaptured.allocations == manifest.allocations
         reader.close()
     # The second load finds the weights committed: its backend restores nothing.
     assert [backend.restores for backend in backends] == [1, 0]
