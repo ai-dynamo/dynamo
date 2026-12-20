@@ -37,7 +37,7 @@ from dynamo.vllm.args import (
     update_engine_config_with_dynamo,
 )
 from dynamo.vllm.constants import DisaggregationMode
-from dynamo.vllm.handlers import _translate_vllm_client_errors
+from dynamo.vllm.handlers import _build_vllm_kv_hints, _translate_vllm_client_errors
 from dynamo.vllm.headless import build_headless_namespace
 from dynamo.vllm.state_agent import StateAgentSettings, state_agent_settings
 from dynamo.vllm.tests.conftest import make_cli_args_fixture
@@ -2132,8 +2132,6 @@ class TestBenchmarkGrid:
 
 
 def test_build_vllm_kv_hints_constructs_envelope():
-    from dynamo.vllm.handlers import _build_vllm_kv_hints
-
     source_locations_payload = {
         "source_control_endpoint": "tcp://127.0.0.1:23280",
         "block_hashes": [11, 22],
@@ -2162,8 +2160,6 @@ def test_build_vllm_kv_hints_constructs_envelope():
 
 
 def test_build_vllm_kv_hints_rejects_structural_breaks_as_internal_errors():
-    from dynamo.vllm.handlers import _build_vllm_kv_hints
-
     with pytest.raises(RuntimeError, match="kv_hint must be an object"):
         _build_vllm_kv_hints({"kv_hint": "not-an-object"})
 
