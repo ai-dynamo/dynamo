@@ -25,13 +25,10 @@ from gpu_memory_service.common.vmm import VMMDeviceType, get_vmm, init_vmm
 from gpu_memory_service.snapshot.backends.mx import byte_tensors, mx_load_context
 from gpu_memory_service.v1 import device as device_identity
 from gpu_memory_service.v1.client.session import _GMSClientSession
-from gpu_memory_service.v1.protocol import (
-    WEIGHT_LAYOUT_REVISION,
-    ListAllocationsRequest,
-    ListAllocationsResponse,
-)
+from gpu_memory_service.v1.protocol import WEIGHT_LAYOUT_REVISION
 from gpu_memory_service.v1.snapshot.weight_artifact import (
     _Cleanup,
+    _list_allocations,
     _map_export,
     _release_mapping,
     _verify_session_device,
@@ -60,9 +57,7 @@ def serve(
         session = _GMSClientSession(socket_path, RequestedLockType.RO)
         resources.callback(session.close)
         _verify_session_device(session, device)
-        allocation_state = session._call(
-            ListAllocationsRequest(), ListAllocationsResponse
-        )
+        allocation_state = _list_allocations(session)
         if allocation_state.weight_layout != WEIGHT_LAYOUT_REVISION:
             raise RuntimeError(
                 "GMS V1 weights server has no known GMS weight layout; "

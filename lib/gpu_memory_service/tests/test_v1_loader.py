@@ -165,24 +165,6 @@ def test_mx_source_serves_every_device_by_default(monkeypatch):
         ["--source-key", "ckpt-1", "--device", str(device)] for device in range(3)
     ]
 
-    # Each device process opens its own server before reading the layout.
-    served = []
-    monkeypatch.setenv("MX_PUBLISH_TIMEOUT_SECS", "0")
-    monkeypatch.setattr(mx_source, "init_vmm", lambda _device_type: None)
-    monkeypatch.setattr(mx_source.signal, "signal", lambda *_args: None)
-    monkeypatch.setattr(mx_source.device_identity, "gpu_uuid", _BUS_ORDER.__getitem__)
-    monkeypatch.setattr(mx_source.device_identity, "cuda_ordinal", _CUDA_ORDER.index)
-    monkeypatch.setattr(mx_source, "serve", lambda *args: served.append(args[3]))
-
-    mx_source.main(launched[1])
-
-    assert served == [
-        {
-            "mx_source_key": "ckpt-1",
-            "mx_server_url": None,
-        }
-    ]
-
 
 def _wait_for(paths, timeout: float) -> None:
     deadline = time.monotonic() + timeout

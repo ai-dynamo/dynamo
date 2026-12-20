@@ -166,9 +166,7 @@ def save_weights(
             )
             resources.callback(session.close)
             _verify_session_device(session, device)
-            allocation_state = session._call(
-                ListAllocationsRequest(), ListAllocationsResponse
-            )
+            allocation_state = _list_allocations(session)
             records = allocation_state.allocations
             if not records:
                 raise RuntimeError("GMS V1 weights server has no committed allocations")
@@ -279,38 +277,27 @@ def load_weights(
         granularity,
         roots,
     )
-    backend = create_transfer_backend(
-        transfer_backend,
-        GMSSnapshotConfig(
-            device=device,
-            max_workers=max_workers,
-            # Rejects an mx restore of an unknown layout before the backend starts.
-            backend_config={
-                **backend_config,
-                **_peer_layout_config(manifest, transfer_backend, artifact_dir),
-                "sharded_ssd_roots": list(roots),
-            },
-        ),
-    )
-    try:
-        session = _GMSClientSession(socket_path, RequestedLockType.RW_OR_RO)
-    except BaseException:
-        try:
-            backend.close()
-        except BaseException:
-            logger.exception(
-                "GMS V1 backend cleanup failed while preserving a session error"
-            )
-        raise
-
+    session = _GMSClientSession(socket_path, RequestedLockType.RW_OR_RO)
     with _Cleanup() as resources:
         resources.callback(session.close)
-        backend_holder = [backend]
-        resources.callback(_close_backend, backend_holder)
         _verify_session_device(session, device)
         if session.lock_type is GrantedLockType.RO:
             logger.info("GMS V1 weights already committed on device=%d", device)
             return
+        backend = create_transfer_backend(
+            transfer_backend,
+            GMSSnapshotConfig(
+                device=device,
+                max_workers=max_workers,
+                backend_config={
+                    **backend_config,
+                    **_peer_layout_config(manifest, transfer_backend, artifact_dir),
+                    "sharded_ssd_roots": list(roots),
+                },
+            ),
+        )
+        backend_holder = [backend]
+        resources.callback(_close_backend, backend_holder)
         logger.info(
             "GMS V1 loader RW granted device=%d elapsed=%.3fs",
             device,
@@ -420,9 +407,8 @@ def _release_mapping(
 
 def _list_allocations(
     session: _GMSClientSession,
-) -> tuple[AllocationRecord, ...]:
-    response = session._call(ListAllocationsRequest(), ListAllocationsResponse)
-    return response.allocations
+) -> ListAllocationsResponse:
+    return session._call(ListAllocationsRequest(), ListAllocationsResponse)
 
 
 def _load_manifest(

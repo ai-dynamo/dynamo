@@ -7,6 +7,7 @@ import os
 import threading
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from _deps import HAS_GMS
@@ -361,9 +362,11 @@ def test_weight_artifact_round_trip_preserves_exact_ids_and_bytes(
         reader = _GMSClientSession(socket_path, RequestedLockType.RO)
         # A restarted loader must not wait for RW behind the reader's lease.
         weight_artifact.load_weights(
-            str(artifact), socket_path, 0, transfer_backend=transfer_backend.value
+            str(artifact), socket_path, 0, transfer_backend=TransferBackendKind.MX.value
         )
-        assert weight_artifact._list_allocations(reader) == records
+        allocation_state = weight_artifact._list_allocations(reader)
+        assert allocation_state.allocations == records
+        assert allocation_state.weight_layout == restored_layout
         restored = [
             _map(reader, record, target_vmm, GrantedLockType.RO) for record in records
         ]
@@ -380,8 +383,8 @@ def test_weight_artifact_round_trip_preserves_exact_ids_and_bytes(
         assert recaptured.weight_layout == restored_layout
         assert recaptured.allocations == manifest.allocations
         reader.close()
-    # The second load finds the weights committed: its backend restores nothing.
-    assert [backend.restores for backend in backends] == [1, 0]
+    # The restarted MX loader reuses committed weights without creating a backend.
+    assert [backend.restores for backend in backends] == [1]
     assert all(backend.closed for backend in backends)
     assert {name for name, _config in backend_calls} == {transfer_backend.value}
     assert {config.device for _name, config in backend_calls} == {0}
@@ -707,18 +710,21 @@ def test_mx_restore_needs_the_checkpoint_weight_layout(
     _configure_device(monkeypatch, _ByteVMM())
     backend_calls = []
 
-    def create_backend(name, config):
-        backend_calls.append((name, config.backend_config))
-        return _Backend(None)
-
     class _Stop(Exception):
         pass
 
-    def stop_at_session(*_args, **_kwargs):
+    def create_backend(name, config):
+        backend_calls.append((name, config.backend_config))
         raise _Stop
 
+    closed = []
+    session = SimpleNamespace(
+        lock_type=GrantedLockType.RW,
+        close=lambda: closed.append(True),
+    )
     monkeypatch.setattr(weight_artifact, "create_transfer_backend", create_backend)
-    monkeypatch.setattr(weight_artifact, "_GMSClientSession", stop_at_session)
+    monkeypatch.setattr(weight_artifact, "_GMSClientSession", lambda *_args: session)
+    monkeypatch.setattr(weight_artifact, "_verify_session_device", lambda *_args: None)
 
     def load(transfer_backend):
         weight_artifact.load_weights(
@@ -743,6 +749,7 @@ def test_mx_restore_needs_the_checkpoint_weight_layout(
         with pytest.raises(RuntimeError, match="no known GMS weight layout"):
             load(TransferBackendKind.MX)
         assert not backend_calls
+    assert closed == [True, True]
 
 
 @pytest.mark.parametrize("version", [1, 2])
