@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import asyncio
+import errno
 import functools
 import logging
 import os
@@ -55,6 +56,14 @@ logger = logging.getLogger(__name__)
 _FAILED_OPEN = "Could not open video stream"
 
 
+def _is_resource_error(exc: BaseException) -> bool:
+    """Host memory and file descriptor exhaustion can affect any input."""
+    return isinstance(exc, MemoryError) or (
+        isinstance(exc, OSError)
+        and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
+    )
+
+
 def _is_non_video(content: bytes, codec: str | None) -> bool:
     """No probed codec and no container signature."""
     return codec is None and not _has_video_container(content)
@@ -88,7 +97,9 @@ def _cv2_lacks_video_backend() -> bool:
         import cv2
     except ImportError:
         return False
-    except Exception:  # noqa: BLE001 - a broken import has no usable video backend
+    except Exception as exc:  # noqa: BLE001 - a broken import has no usable video backend
+        if _is_resource_error(exc):
+            raise
         return True
     build_info = cv2.getBuildInformation()
     return not any(
@@ -232,6 +243,7 @@ class VideoLoader:
         or for every clip when ``DYN_DISABLE_NVDEC=1``.
         """
         codec = probe_video_codec(content)
+        nvdec_resource_error: Exception | None = None
         if should_use_nvdec(codec):
             try:
                 return await asyncio.to_thread(
@@ -240,6 +252,8 @@ class VideoLoader:
                     **self._extract_nvdec_args(media_io),
                 )
             except Exception as exc:  # noqa: BLE001 - fall back to software decode
+                if _is_resource_error(exc):
+                    nvdec_resource_error = exc
                 logger.warning(
                     "NVDEC decode failed for a %s clip (%s); using software decode",
                     codec,
@@ -247,24 +261,25 @@ class VideoLoader:
                 )
         try:
             return await asyncio.to_thread(media_io.load_bytes, content)
-        except ImportError as exc:
-            if not _attributable_to_cv2(exc):
+        except Exception as exc:
+            if _is_resource_error(exc):
                 raise
-            if _is_non_video(content, codec):
-                raise _unsupported_video_input(source_url, exc) from exc
-            raise video_decoder_missing(
-                "vllm", "opencv-python-headless", "cv2", codec, cause=str(exc)
-            ) from exc
-        except (OSError, SystemError, ValueError) as exc:
+            if nvdec_resource_error is not None:
+                # Software decode could have succeeded. Once both decoders fail,
+                # keep the known resource error through request classification.
+                raise nvdec_resource_error from exc
+            if not isinstance(exc, (ImportError, OSError, SystemError, ValueError)):
+                raise
             if not _attributable_to_cv2(exc, media_io):
                 raise
+            import_failed = isinstance(exc, ImportError)
             # A failed open is "this is not a video" even when a backend exists.
             # A known container still gets install guidance below.
             if _is_non_video(content, codec) and (
-                _is_failed_open(exc) or _cv2_lacks_video_backend()
+                import_failed or _is_failed_open(exc) or _cv2_lacks_video_backend()
             ):
                 raise _unsupported_video_input(source_url, exc) from exc
-            if not _cv2_lacks_video_backend():
+            if not import_failed and not _cv2_lacks_video_backend():
                 raise
             raise video_decoder_missing(
                 "vllm",
@@ -331,6 +346,8 @@ class VideoLoader:
             )
             raise
         except Exception as exc:
+            if _is_resource_error(exc):
+                raise
             # Bound the URL like the branches above: a signed URL (GCS, S3,
             # Azure SAS) is a bearer credential, and its signature must reach
             # neither the log nor the client's error body.
@@ -456,6 +473,7 @@ class VideoLoader:
         url_error: UrlValidationError | None = None
         decoder_error: MissingMediaDecoderError | None = None
         value_error: ValueError | None = None
+        resource_error: BaseException | None = None
         for media_item, result in zip(video_mm_items, results):
             if isinstance(result, BaseException):
                 if isinstance(result, asyncio.CancelledError):
@@ -477,6 +495,8 @@ class VideoLoader:
                     decoder_error = result
                 elif value_error is None and isinstance(result, ValueError):
                     value_error = result
+                elif resource_error is None and _is_resource_error(result):
+                    resource_error = result
                 continue
             frames, metadata = result
             loaded_videos.append((np.ascontiguousarray(frames), metadata))
@@ -494,6 +514,9 @@ class VideoLoader:
 
         if value_error is not None:
             raise value_error
+
+        if resource_error is not None:
+            raise resource_error
 
         if collective_exceptions:
             raise Exception("".join(collective_exceptions))

@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import errno
 import logging
 import sys
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
@@ -335,6 +336,67 @@ async def test_decode_video_bytes_falls_back_on_nvdec_failure(monkeypatch):
 
     assert result is media_io.result  # NVDEC failure falls back, never raises
     assert media_io.calls == [b"hevc-bytes"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        MemoryError(),
+        OSError(errno.EMFILE, "cv2: too many open files"),
+        OSError(errno.ENFILE, "file table full"),
+        OSError(errno.ENOMEM, "out of memory"),
+    ],
+)
+async def test_video_resource_failure_reaches_batch(monkeypatch, failure):
+    loader = VideoLoader()
+    monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda b: None)
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: False)
+    monkeypatch.setattr(video_loader_module, "_cv2_lacks_video_backend", lambda: True)
+
+    class MediaIO:
+        def load_bytes(self, content):
+            raise failure
+
+    async def load(url, media_io_kwargs=None):
+        return await loader._decode_video_bytes(b"video", MediaIO(), url)
+
+    monkeypatch.setattr(loader, "_load_video_with_vllm", load)
+    with pytest.raises(type(failure)) as exc:
+        await loader.load_video_batch([{"Url": "https://example.com/video.mp4"}])
+    assert exc.value is failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "nvdec_error", [MemoryError(), OSError(errno.EMFILE, "too many open files")]
+)
+@pytest.mark.parametrize("software_recovers", [True, False])
+async def test_nvdec_resource_failure_allows_software_retry(
+    monkeypatch, nvdec_error, software_recovers
+):
+    loader = VideoLoader()
+    monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda b: "h264")
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda c: True)
+
+    def fail(*args, **kwargs):
+        raise nvdec_error
+
+    monkeypatch.setattr(video_loader_module, "decode_video_nvdec", fail)
+    frames = np.zeros((1, 2, 2, 3), dtype=np.uint8)
+    media_io = _RecordingMediaIO(frames)
+    if software_recovers:
+        assert await loader._decode_video_bytes(b"video", media_io) is media_io.result
+        assert media_io.calls == [b"video"]
+    else:
+        software_error = ValueError("Could not open video stream")
+        software_decode = Mock(side_effect=software_error)
+        monkeypatch.setattr(media_io, "load_bytes", software_decode)
+        with pytest.raises(type(nvdec_error)) as exc:
+            await loader._decode_video_bytes(b"video", media_io)
+        software_decode.assert_called_once_with(b"video")
+        assert exc.value is nvdec_error
+        assert exc.value.__cause__ is software_error
 
 
 class _RecordingMediaIO:
