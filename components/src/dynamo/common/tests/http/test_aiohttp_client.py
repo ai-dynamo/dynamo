@@ -260,6 +260,21 @@ async def test_wrapped_allocation_failure_is_sanitized(policy) -> None:
     assert "private-value" not in "".join(traceback.format_exception(raised.value))
 
 
+async def test_async_resolver_memory_failure_is_sanitized() -> None:
+    dns = pytest.importorskip("aiodns.error")
+    url = "https://example.com/video?signature=private-value"
+    key = SimpleNamespace(host="example.com", port=443, ssl=True)
+    error = OSError(None, url)
+    error.__cause__ = dns.DNSError(dns.ARES_ENOMEM, url)
+    session = MagicMock(spec=aiohttp.ClientSession)
+    session.closed = False
+    session.get = _cm_raising(lambda: aiohttp.ClientConnectorError(key, error))
+    with pytest.raises(mm_http.HttpResourceError) as raised:
+        await _make_client_with_session(session).fetch_bytes(url, 30.0)
+    assert raised.value.errno == errno.ENOMEM
+    assert "private-value" not in "".join(traceback.format_exception(raised.value))
+
+
 def _response_error(
     url: str, message: str = "Forbidden"
 ) -> aiohttp.ClientResponseError:

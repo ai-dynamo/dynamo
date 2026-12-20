@@ -756,6 +756,7 @@ class ImageLoader:
         status_error: HttpStatusError | None = None
         url_error: UrlValidationError | None = None
         value_error: ValueError | None = None
+        resource_error: Exception | None = None
         for media_item, future_idx in zip(
             image_mm_items, slot_to_future_idx, strict=True
         ):
@@ -770,6 +771,10 @@ class ImageLoader:
                 # image-loading error.
                 if not isinstance(result, Exception):
                     raise result
+                if is_image_resource_error(result):
+                    if resource_error is None:
+                        resource_error = result
+                    continue
                 source = describe_media_source(
                     media_item.get(URL_VARIANT_KEY, "decoded")
                 )
@@ -804,6 +809,9 @@ class ImageLoader:
 
         if value_error is not None:
             raise value_error
+
+        if resource_error is not None:
+            raise resource_error
 
         if collective_exceptions:
             raise Exception(collective_exceptions)

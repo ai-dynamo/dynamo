@@ -369,13 +369,13 @@ async def test_video_resource_failure_reaches_batch(monkeypatch, failure):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("stage", "nvdec_error"),
+    ("stage", "nvdec_error", "software_recovers"),
     [
-        ("should_use_nvdec", MemoryError()),
-        ("decode_video_nvdec", OSError(errno.EMFILE, "too many open files")),
+        ("should_use_nvdec", MemoryError(), False),
+        ("decode_video_nvdec", OSError(errno.EMFILE, "too many open files"), False),
+        ("decode_video_nvdec", OSError(errno.EMFILE, "too many open files"), True),
     ],
 )
-@pytest.mark.parametrize("software_recovers", [True, False])
 async def test_nvdec_resource_failure_allows_software_retry(
     monkeypatch, stage, nvdec_error, software_recovers
 ):
@@ -401,6 +401,20 @@ async def test_nvdec_resource_failure_allows_software_retry(
         software_decode.assert_called_once_with(b"video")
         assert exc.value is nvdec_error
         assert exc.value.__cause__ is software_error
+
+
+@pytest.mark.asyncio
+async def test_empty_software_retry_keeps_nvdec_resource_error(monkeypatch):
+    error = MemoryError("NVDEC")
+    monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda _: True)
+    monkeypatch.setattr(
+        video_loader_module, "decode_video_nvdec", Mock(side_effect=error)
+    )
+    media_io = _RecordingMediaIO(np.empty((0, 2, 2, 3), dtype=np.uint8))
+    with pytest.raises(MemoryError) as raised:
+        await VideoLoader()._decode_video_bytes(b"video", media_io)
+    assert raised.value is error
+    assert media_io.calls == [b"video"]
 
 
 class _RecordingMediaIO:

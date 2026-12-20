@@ -252,13 +252,12 @@ class VideoLoader:
                 exc,
             )
         try:
-            return await asyncio.to_thread(media_io.load_bytes, content)
+            result = await asyncio.to_thread(media_io.load_bytes, content)
         except Exception as exc:
             if is_host_resource_error(exc):
                 raise
             if nvdec_resource_error is not None:
-                # Software decode could have succeeded. Once both decoders fail,
-                # keep the known resource error through request classification.
+                # Keep invalid-input or missing-decoder errors from masking exhaustion.
                 raise nvdec_resource_error from exc
             if not isinstance(exc, (ImportError, OSError, SystemError, ValueError)):
                 raise
@@ -280,6 +279,9 @@ class VideoLoader:
                 codec,
                 cause=str(exc),
             ) from exc
+        if nvdec_resource_error is not None and result[0].size == 0:
+            raise nvdec_resource_error
+        return result
 
     def _extract_nvdec_args(self, media_io: Any) -> dict[str, Any]:
         num_frames = getattr(media_io, "num_frames", self._num_frames)

@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-import errno
 import logging
 from typing import Any, Awaitable, Dict, Final, List
 from urllib.parse import urlparse
@@ -31,6 +30,7 @@ from dynamo.common.multimodal.codec_errors import (
     raise_if_not_media,
 )
 from dynamo.common.multimodal.media_source import decode_data_uri_head
+from dynamo.common.resource_errors import find_host_resource_error
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.runtime import run_async
 
@@ -225,18 +225,14 @@ class AudioLoader:
             raise audio_decoder_missing("vllm", cause=str(exc)) from exc
         except Exception as exc:
             # Host resource exhaustion is a server fault, not invalid audio.
-            if (
-                (
-                    isinstance(exc, SOUNDFILE_ERRORS)
-                    and exc.code in SOUNDFILE_HOST_ERROR_CODES
-                )
-                or isinstance(exc, MemoryError)
-                or (
-                    isinstance(exc, OSError)
-                    and exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM)
-                )
+            resource = find_host_resource_error(exc)
+            if resource is exc or (
+                isinstance(exc, SOUNDFILE_ERRORS)
+                and exc.code in SOUNDFILE_HOST_ERROR_CODES
             ):
                 raise
+            if resource is not None:
+                raise resource from None
             # Bound the URL like the branches above: a signed URL (GCS, S3,
             # Azure SAS) is a bearer credential, and its signature must reach
             # neither the log nor the client's error body.

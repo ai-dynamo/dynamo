@@ -312,6 +312,18 @@ async def test_load_audio_batch_resource_failure_is_not_client_error(failure):
 
 
 @pytest.mark.asyncio
+async def test_audio_batch_preserves_wrapped_decoder_oom():
+    loader = AudioLoader()
+    error = ValueError("failed to decode audio")
+    error.__cause__ = MemoryError("PyAV allocation failed")
+    loader._load_audio_with_vllm = AsyncMock(side_effect=error)
+    with pytest.raises(Exception) as raised:
+        await loader.load_audio_batch([{"Url": "https://example.com/clip.m4a"}])
+    assert not isinstance(raised.value, (ValueError, HttpStatusError))
+    assert "PyAV allocation failed" in str(raised.value)
+
+
+@pytest.mark.asyncio
 async def test_load_audio_batch_rejects_decoded_variant_without_frontend_decoding():
     loader = AudioLoader(enable_frontend_decoding=False)
 

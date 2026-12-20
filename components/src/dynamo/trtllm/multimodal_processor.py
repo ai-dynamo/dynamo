@@ -43,6 +43,7 @@ from dynamo.common.multimodal.codec_errors import (
 from dynamo.common.multimodal.image_loader import (
     ImageLoader,
     image_cache_scope_from_request,
+    is_image_resource_error,
 )
 from dynamo.common.multimodal.media_source import decode_data_uri, describe_media_source
 from dynamo.common.multimodal.nvdec_decoder import probe_video_codec, should_use_nvdec
@@ -671,6 +672,8 @@ class MultimodalRequestProcessor:
                         # instead of the generic catch below swallowing them to None.
                         raise
                     except Exception as e:
+                        if is_image_resource_error(e):
+                            raise
                         logging.error(f"Failed to load images: {e}")
                         return None
 

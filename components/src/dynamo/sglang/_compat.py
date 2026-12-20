@@ -336,12 +336,22 @@ def get_encoder_preprocessor_modules() -> tuple[ModuleType, ...]:
     return tuple(modules)
 
 
+def raise_media_resource_error(
+    exc: Exception, nvdec_error: Exception | None = None
+) -> None:
+    """Prefer the software decoder's host failure, then this clip's NVDEC failure."""
+    resource = find_host_resource_error(exc)
+    if resource is not None:
+        if resource is not exc:
+            raise resource from None
+    elif nvdec_error is not None:
+        raise nvdec_error from exc
+
+
 async def mm_encode(
     encoder: Any,
     media_inputs: list[Any],
     modality: Any,
-    *,
-    nvdec_error: Exception | None = None,
 ) -> tuple[Any, Any, dict[str, Any]]:
     """Encode media across the supported SGLang MMEncoder APIs."""
     legacy_encode = getattr(encoder, "_encode", None)
@@ -369,16 +379,9 @@ async def mm_encode(
             use_global_cache=False,
         )
     except Exception as exc:
-        if getattr(modality, "name", modality) == "VIDEO":
-            # SGLang may wrap a decord tempfile error as invalid input.
-            resource = find_host_resource_error(exc)
-            if resource is exc:
-                raise
-            if resource is not None:
-                raise resource from None
-        if nvdec_error is None:
-            raise
-        raise nvdec_error from exc
+        if getattr(modality, "name", modality) in ("IMAGE", "VIDEO"):
+            raise_media_resource_error(exc)
+        raise
 
     # Software decoding succeeded. An embedding failure has its own cause.
     embeddings = await compute(encode_context, keep_on_gpu=False)

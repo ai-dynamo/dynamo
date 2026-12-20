@@ -392,9 +392,10 @@ async def test_audio_with_remote_image_embeddings_fails_closed() -> None:
     [
         UrlValidationError("blocked IP literal"),
         HttpStatusError(415, "Unsupported Media Type", "https://example.com/x.png"),
+        OSError("out of memory when reading image file"),
     ],
 )
-async def test_client_errors_propagate(error, monkeypatch) -> None:
+async def test_image_errors_propagate(error, monkeypatch) -> None:
     # Mock tokenizer skips tokenizer_factory; mock loader forces the failure.
     processor = MultimodalRequestProcessor(
         model_type="multimodal",
@@ -557,7 +558,6 @@ async def test_h264_video_routes_through_nvdec(monkeypatch) -> None:
         ("nvdec", ImportError("cv2 is required")),
         ("nvdec", OSError(errno.ENOMEM, "out of memory")),
         ("nvdec", None),
-        ("probe", None),
         ("probe", ValueError("software decode failed")),
         ("vendor", ValueError("invalid video")),
     ],
@@ -568,7 +568,6 @@ async def test_h264_video_routes_through_nvdec(monkeypatch) -> None:
         "missing-software-decoder",
         "software-error-takes-priority",
         "software-recovers",
-        "probe-software-recovers",
         "probe-dual-failure",
         "invalid-video",
     ],

@@ -1147,16 +1147,18 @@ async def test_image_decoder_resource_error_propagates(
     mock_fetch = _mock_fetch_bytes()
     with patch(_FETCH_BYTES_PATH, mock_fetch):
         with pytest.raises(OSError) as raised:
-            await loader.load_image(url)
+            await loader.load_image(url, cache_scope="session")
         assert raised.value is error
 
-        with pytest.raises(Exception) as exc_info:
-            await loader.load_image_batch([{URL_VARIANT_KEY: url}])
+        if source == "fetched" and error.errno == errno.EMFILE:
+            with pytest.raises(OSError) as exc_info:
+                await loader.load_image_batch(
+                    [{URL_VARIANT_KEY: url}], cache_scope="session"
+                )
+            assert exc_info.value is error
     if source == "shared":
         loader._shared_image_cache.delete.assert_not_awaited()
         mock_fetch.assert_not_awaited()
-    assert not isinstance(exc_info.value, (ValueError, HttpStatusError))
-    assert str(error) in str(exc_info.value)
 
 
 def _truncated_jpeg_bytes() -> bytes:

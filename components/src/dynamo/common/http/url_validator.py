@@ -30,6 +30,7 @@ from typing import Final
 from urllib.parse import unquote, urlparse
 
 from dynamo.common.configuration.utils import parse_bool
+from dynamo.common.resource_errors import is_host_resource_error
 
 logger = logging.getLogger(__name__)
 
@@ -388,6 +389,8 @@ def validate_local_path(path: str, policy: UrlValidationPolicy) -> Path:
     except FileNotFoundError as exc:
         raise UrlValidationError(f"File not found: {label}") from exc
     except OSError as exc:
+        if is_host_resource_error(exc):
+            raise OSError(exc.errno, os.strerror(exc.errno)) from None
         # ``exc`` renders the offending filename in full -- ENAMETOOLONG on a
         # 200,000-character name gives a 200,069-character string -- which walks
         # straight past ``label``'s bound into the error response and the log.
@@ -410,6 +413,10 @@ def validate_local_path(path: str, policy: UrlValidationPolicy) -> Path:
         raise UrlValidationError(
             "Configured allowed_local_path does not exist"
         ) from exc
+    except OSError as exc:
+        if is_host_resource_error(exc):
+            raise OSError(exc.errno, os.strerror(exc.errno)) from None
+        raise
 
     try:
         resolved.relative_to(allowed)

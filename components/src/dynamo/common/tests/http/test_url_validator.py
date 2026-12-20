@@ -581,6 +581,18 @@ def test_validate_local_path_bounds_the_path_in_its_message(tmp_path) -> None:
     assert "200010 chars" in str(excinfo.value)  # true size stays visible
 
 
+def test_local_path_resource_failure_hides_filename(tmp_path) -> None:
+    policy = UrlValidationPolicy(allowed_local_path=str(tmp_path))
+    error = OSError(errno.ENOMEM, "cannot allocate memory", "private-path")
+    with (
+        patch.object(Path, "resolve", side_effect=error),
+        pytest.raises(OSError) as exc,
+    ):
+        validate_local_path(str(tmp_path / "video.mp4"), policy)
+    assert exc.value.errno == errno.ENOMEM
+    assert "private-path" not in str(exc.value)
+
+
 def test_validate_local_path_bounds_the_oserror_diagnostic(tmp_path) -> None:
     """The errno text repeats the filename, which the label bound does not cover.
 

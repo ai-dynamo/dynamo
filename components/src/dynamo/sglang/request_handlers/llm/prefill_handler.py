@@ -14,6 +14,7 @@ from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.health_check import HEALTH_CHECK_KEY
 from dynamo.sglang._compat import (
     cache_salt_kwargs,
+    raise_media_resource_error,
     require_reasoning_kwargs,
     routed_dp_rank_kwargs,
 )
@@ -113,6 +114,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             Bootstrap info dict with host, port, and room for decode worker connection.
         """
         nvtx_stages = _nvtx.handler_stages("prefill", context.id())
+        mm_kwargs = {}
         try:
             validate_disagg_parallel_sampling(request)
             logging.debug(f"New Request ID: {context.id()}")
@@ -340,6 +342,10 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             kv_cache_hit = _kv_cache_hit_engine_data(final_meta_info)
             if kv_cache_hit:
                 yield {"token_ids": [], "engine_data": {"kv_cache_hit": kv_cache_hit}}
+        except Exception as exc:
+            if mm_kwargs.get("video_data"):
+                raise_media_resource_error(exc)
+            raise
         finally:
             nvtx_stages.close()
 

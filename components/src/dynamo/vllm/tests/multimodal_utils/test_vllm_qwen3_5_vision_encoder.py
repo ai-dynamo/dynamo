@@ -124,6 +124,24 @@ def test_preprocess_normalizes_invalid_image_errors():
         encoder.preprocess(_image_data_url(b"not-an-image"))
 
 
+def test_preprocess_preserves_pillow_memory_error(monkeypatch):
+    encoder = Qwen35VisionEncoder()
+    encoder._processor = SimpleNamespace(image_processor=_FakeImageProcessor())
+    buf = io.BytesIO()
+    Image.new("RGB", (2, 2)).save(buf, format="JPEG")
+    error = OSError("out of memory when reading image file")
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(Image.Image, "convert", fail)
+    with pytest.raises(OSError) as raised:
+        encoder.preprocess(
+            "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+        )
+    assert raised.value is error
+
+
 def test_preprocess_rejects_decoded_images_over_pixel_limit(monkeypatch):
     encoder = Qwen35VisionEncoder()
     encoder._processor = SimpleNamespace(image_processor=_FakeImageProcessor())

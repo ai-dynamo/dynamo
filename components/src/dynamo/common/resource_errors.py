@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import errno
 import socket
+import sys
 
 
 def is_host_resource_error(exc: BaseException) -> bool:
@@ -14,7 +15,13 @@ def is_host_resource_error(exc: BaseException) -> bool:
     if isinstance(exc, MemoryError):
         return True
     if not isinstance(exc, OSError):
-        return False
+        # Avoid importing the optional aiodns resolver in other media workers.
+        dns = sys.modules.get("aiodns.error")
+        return (
+            dns is not None
+            and isinstance(exc, dns.DNSError)
+            and exc.args[:1] == (dns.ARES_ENOMEM,)
+        )
     return exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOMEM) or (
         isinstance(exc, socket.gaierror) and exc.errno == socket.EAI_MEMORY
     )
