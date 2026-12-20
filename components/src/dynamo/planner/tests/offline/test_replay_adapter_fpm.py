@@ -462,9 +462,6 @@ def test_disagg_bootstrap_uses_role_specific_performance_model_identities(
         def set_bootstrap_metadata(self, metadata):
             self.bootstrap_metadata = metadata
 
-        def _is_easy_mode(self):
-            return False
-
         def install_benchmark_fpms(
             self, *, agg_fpms=None, prefill_fpms=None, decode_fpms=None
         ):
