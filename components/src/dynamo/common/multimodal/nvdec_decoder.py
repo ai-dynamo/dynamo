@@ -178,8 +178,14 @@ def _frame_to_rgb_hwc(frame) -> np.ndarray:
 
     try:
         tensor = torch.from_dlpack(frame)
-    except Exception:  # noqa: BLE001 - fall back to the CUDA-array-interface path
-        tensor = torch.as_tensor(frame, device="cuda")
+    except Exception as dlpack_exc:  # noqa: BLE001 - try the CUDA array interface
+        try:
+            tensor = torch.as_tensor(frame, device="cuda")
+        except Exception as exc:
+            # A format error on the second path must not hide host exhaustion.
+            if is_video_resource_error(dlpack_exc) and not is_video_resource_error(exc):
+                raise dlpack_exc from exc
+            raise
     arr = tensor.cpu().numpy()
     if arr.dtype != np.uint8:
         arr = arr.astype(np.uint8)
