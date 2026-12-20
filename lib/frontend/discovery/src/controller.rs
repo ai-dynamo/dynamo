@@ -119,13 +119,8 @@ fn cohort_excludes_images(members: &[DesiredInstance]) -> bool {
     !members.is_empty() && members.iter().all(|member| member.excludes_images)
 }
 
-/// KV hash lookahead the WorkerSet's routers hash prompts with.
-///
-/// `mdcsum()` excludes `runtime_config`, so a rolling update that changes only
-/// the lookahead keeps one cohort. The router adopts a new value once every
-/// member agrees; until then it keeps `committed`, so workers on either value
-/// stay admitted and a mixed rollout rebuilds only once. Without a commit, the
-/// first member (the representative) decides, as before.
+/// KV hash lookahead for the WorkerSet's routers. A new value applies once every
+/// member agrees; until then `committed` stays, or the first member's value without one.
 fn cohort_hash_lookahead(members: &[DesiredInstance], committed: Option<u32>) -> u32 {
     let mut values = members
         .iter()
