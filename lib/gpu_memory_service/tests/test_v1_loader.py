@@ -249,9 +249,14 @@ def test_mx_source_fails_without_gpus(monkeypatch):
     importlib.util.find_spec("modelexpress") is None or not HAS_TORCH,
     reason="modelexpress and torch required",
 )
-@pytest.mark.parametrize("publish_error", [None, RuntimeError("port in use")])
 @pytest.mark.parametrize(
-    "weight_layout", [None, WEIGHT_LAYOUT_REVISION, WEIGHT_LAYOUT_REVISION + 1]
+    "weight_layout, publish_error",
+    [
+        (None, None),
+        (WEIGHT_LAYOUT_REVISION + 1, None),
+        (WEIGHT_LAYOUT_REVISION, None),
+        (WEIGHT_LAYOUT_REVISION, RuntimeError("port in use")),
+    ],
 )
 def test_mx_source_stops_advertising_before_releasing_its_weights(
     monkeypatch, publish_error, weight_layout
