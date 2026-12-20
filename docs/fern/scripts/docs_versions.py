@@ -28,19 +28,24 @@ small CLI:
     that restructure link to /reference/compatibility instead, so their
     Reference copy must stay visible.
 
-Edits are applied to the YAML text in place, so comments and layout survive,
-and every write is re-parsed and compared with the intended document before
-it is saved. Anything unexpected fails closed with a non-zero exit.
+Version-list edits are applied to the YAML text in place and the Compatibility
+fix runs through ``yq -i``, so comments and layout survive. Every write is
+re-parsed and compared with the intended document before it is saved.
+Anything unexpected fails closed with a non-zero exit.
 """
 
 from __future__ import annotations
 
 import argparse
 import copy
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
 
 import yaml
 
@@ -66,7 +71,7 @@ def parse_semver(name: str) -> tuple[int, int, int]:
     return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
 
-def _display_name(entry: Any) -> str:
+def _display_name(entry: object) -> str:
     if not isinstance(entry, dict) or not isinstance(entry.get("display-name"), str):
         raise DocsVersionsError(
             f"version entry without a string display-name: {entry!r}"
@@ -130,7 +135,7 @@ def insert_release_version(versions: list[dict], tag: str) -> list[dict]:
     return sort_versions_list(result)
 
 
-def _walk_dicts(node: Any):
+def _walk_dicts(node: object) -> Iterator[dict]:
     if isinstance(node, dict):
         yield node
         for value in node.values():
@@ -259,10 +264,6 @@ def redirect_collisions_for_nav(docs_yml: Path, nav_yml: Path) -> list[str]:
 
 # ---------------------------------------------------------------- text editing
 
-_KEY_LINE = re.compile(
-    r"^(?P<indent>\s*)(?P<dash>- )?(?P<key>[A-Za-z0-9_-]+):(?P<rest>.*)$"
-)
-
 
 def _indent(line: str) -> int:
     return len(line) - len(line.lstrip(" "))
@@ -273,23 +274,14 @@ def _is_content(line: str) -> bool:
     return bool(stripped) and not stripped.startswith("#")
 
 
-def _scalar(value: Any) -> str:
-    text = yaml.safe_dump(value, default_flow_style=True, width=10**6).strip()
-    if text.endswith("\n..."):
-        text = text[: -len("\n...")]
-    elif text.endswith("..."):
-        text = text[: -len("...")].rstrip()
-    return text
-
-
-def _verify(text: str, expected: Any, label: str) -> None:
+def _verify(text: str, expected: object, label: str) -> None:
     if yaml.safe_load(text) != expected:
         raise DocsVersionsError(
             f"{label}: in-place edit did not produce the expected document"
         )
 
 
-def replace_top_level_block(text: str, key: str, value: Any) -> str:
+def replace_top_level_block(text: str, key: str, value: object) -> str:
     """Replace the block of a top-level ``key:`` with ``value`` dumped as YAML."""
     lines = text.splitlines(keepends=True)
     starts = [
@@ -324,119 +316,55 @@ def replace_top_level_block(text: str, key: str, value: Any) -> str:
     return "".join(lines[: start + 1]) + body + "".join(lines[end:])
 
 
-def _tab_block(lines: list[str], tab: str) -> tuple[int, int]:
-    pattern = re.compile(rf"^(\s*)- tab:\s*{re.escape(tab)}\s*(#.*)?$")
-    starts = [i for i, line in enumerate(lines) if pattern.match(line)]
-    if len(starts) != 1:
-        raise DocsVersionsError(
-            f"expected one '- tab: {tab}' entry, found {len(starts)}"
-        )
-    start = starts[0]
-    base = _indent(lines[start])
-    for i in range(start + 1, len(lines)):
-        if _is_content(lines[i]) and _indent(lines[i]) <= base:
-            return start, i
-    return start, len(lines)
+# Every Reference-tab page entry for compatibility.mdx (not link/href entries),
+# matching _reference_compat_entries.
+_YQ_COMPAT_ENTRIES = (
+    '.navigation[] | select(.tab == "reference") | .. '
+    '| select(tag == "!!map" and has("path") and (has("href") | not)) '
+    '| select((.path | tag) == "!!str" and (.path | test("/compatibility\\\\.mdx$")))'
+)
 
 
-def _item_bounds(lines: list[str], path_idx: int, lo: int) -> tuple[int, int, int]:
-    """Return (item_start, item_end, key_indent) for the mapping holding ``path_idx``."""
-    match = _KEY_LINE.match(lines[path_idx].rstrip("\n"))
-    assert match is not None
-    if match.group("dash"):
-        start, dash = path_idx, len(match.group("indent"))
-    else:
-        key_indent = len(match.group("indent"))
-        start = -1
-        for i in range(path_idx - 1, lo - 1, -1):
-            if not _is_content(lines[i]):
-                continue
-            m = _KEY_LINE.match(lines[i].rstrip("\n"))
-            if m and m.group("dash") and len(m.group("indent")) == key_indent - 2:
-                start = i
-                break
-            if _indent(lines[i]) < key_indent:
-                break
-        if start < 0:
-            raise DocsVersionsError(
-                f"cannot locate the list item for line {path_idx + 1}"
-            )
-        dash = key_indent - 2
-    end = len(lines)
-    for i in range(start + 1, len(lines)):
-        if _is_content(lines[i]) and _indent(lines[i]) <= dash:
-            end = i
-            break
-    return start, end, dash + 2
+def fix_compatibility_file(path: Path) -> bool:
+    """Apply ``ensure_compatibility_visibility`` to a version nav file with ``yq -i``.
 
-
-def _apply_entry_edit(
-    lines: list[str], path_idx: int, lo: int, before: dict, after: dict
-) -> None:
-    start, end, key_indent = _item_bounds(lines, path_idx, lo)
-    key_lines: dict[str, int] = {}
-    for i in range(start, end):
-        m = _KEY_LINE.match(lines[i].rstrip("\n"))
-        if not m or not _is_content(lines[i]):
-            continue
-        indent = len(m.group("indent")) + (2 if m.group("dash") else 0)
-        if indent == key_indent and (i == start or not m.group("dash")):
-            key_lines[m.group("key")] = i
-    removals = [k for k in before if k not in after]
-    updates = {k: v for k, v in after.items() if before.get(k, object()) != v}
-    for key in removals:
-        if key_lines.get(key) == start:
-            raise DocsVersionsError(
-                f"refusing to remove leading key {key!r} of a list item"
-            )
-    inserts: list[str] = []
-    for key, value in updates.items():
-        if key in key_lines:
-            i = key_lines[key]
-            m = _KEY_LINE.match(lines[i].rstrip("\n"))
-            assert m is not None
-            prefix = m.group("indent") + (m.group("dash") or "")
-            lines[i] = f"{prefix}{key}: {_scalar(value)}\n"
-        else:
-            inserts.append(f"{' ' * key_indent}{key}: {_scalar(value)}\n")
-    for i in sorted((key_lines[k] for k in removals), reverse=True):
-        del lines[i]
-        if i < path_idx:
-            path_idx -= 1
-    lines[path_idx + 1 : path_idx + 1] = inserts
-
-
-def fix_compatibility_text(text: str) -> tuple[str, bool]:
-    """Apply ``ensure_compatibility_visibility`` to version-nav YAML text in place."""
-    doc = yaml.safe_load(text)
+    The pure function decides whether and how the nav changes. yq applies that
+    edit to a sibling copy, which is re-parsed and compared with the intended
+    document before it replaces ``path``. Returns True when the file changed.
+    """
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(doc, dict):
-        raise DocsVersionsError("version nav is not a mapping")
+        raise DocsVersionsError(f"{path}: version nav is not a mapping")
     desired = copy.deepcopy(doc)
     if not ensure_compatibility_visibility(desired):
-        return text, False
-    before_entries = _reference_compat_entries(doc)
-    after_entries = _reference_compat_entries(desired)
-    lines = text.splitlines(keepends=True)
-    if lines and not lines[-1].endswith("\n"):
-        lines[-1] += "\n"
-    lo, hi = _tab_block(lines, "reference")
-    path_re = re.compile(
-        r"^\s*(- )?path:\s*[\"']?\S*/compatibility\.mdx[\"']?\s*(#.*)?$"
+        return False
+    if _has_visible_compat_outside_reference(doc):
+        update = ".hidden = true"
+    else:
+        update = f'del(.hidden) | .icon = "{COMPAT_ICON}" | .slug = "{COMPAT_SLUG}"'
+    yq = shutil.which("yq")
+    if yq is None:
+        raise DocsVersionsError("yq (mikefarah/yq v4) is required on PATH")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
     )
-    path_lines = [i for i in range(lo, hi) if path_re.match(lines[i])]
-    if len(path_lines) != len(before_entries):
-        raise DocsVersionsError(
-            f"found {len(path_lines)} Compatibility path lines but {len(before_entries)} parsed entries"
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        shutil.copyfile(path, tmp)
+        result = subprocess.run(
+            [yq, "-i", f"({_YQ_COMPAT_ENTRIES}) |= ({update})", str(tmp)],
+            capture_output=True,
+            text=True,
+            check=False,
         )
-    # Edit bottom-up so earlier line numbers stay valid.
-    for idx, before, after in reversed(
-        list(zip(path_lines, before_entries, after_entries))
-    ):
-        if before != after:
-            _apply_entry_edit(lines, idx, lo, before, after)
-    new_text = "".join(lines)
-    _verify(new_text, desired, "fix-compatibility-visibility")
-    return new_text, True
+        if result.returncode != 0:
+            raise DocsVersionsError(f"{path}: yq failed: {result.stderr.strip()}")
+        _verify(tmp.read_text(encoding="utf-8"), desired, str(path))
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return True
 
 
 def _load_versions(text: str) -> tuple[dict, list[dict]]:
@@ -511,10 +439,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"check-redirects: {len(hits)} collision(s)")
             return 1 if hits else 0
         else:
-            text = args.version_yml.read_text(encoding="utf-8")
-            new_text, changed = fix_compatibility_text(text)
-            if changed:
-                args.version_yml.write_text(new_text, encoding="utf-8")
+            changed = fix_compatibility_file(args.version_yml)
             print(
                 f"fix-compatibility-visibility: {args.version_yml} {'updated' if changed else 'unchanged'}"
             )

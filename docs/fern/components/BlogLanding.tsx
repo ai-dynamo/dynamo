@@ -3,13 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-
 "use client";
 
 import { ARTICLES, filterArticlesForPathname } from "./blog.data";
 import { CURRENT_VERSION } from "./releases.data";
 import { VersionedLink, useDocsPathname } from "./VersionedLink";
-
 
 function ArrowIcon() {
   return (

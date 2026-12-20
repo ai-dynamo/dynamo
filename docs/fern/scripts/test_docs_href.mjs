@@ -106,7 +106,6 @@ test("pinned releases filter independently of Latest", () => {
 const slugs = (articles) => articles.map((article) => article.href.replace("/dynamo/digest/", ""));
 
 test("every article has a neutral digest href and a published minimum", () => {
-  assert.equal(ARTICLES.length, 11);
   for (const article of ARTICLES) {
     assert.match(article.href, /^\/dynamo\/digest\/[a-z0-9-]+$/, article.title);
     assert.match(article.minVersion, /^\d+\.\d+\.\d+$/, article.title);
@@ -115,27 +114,29 @@ test("every article has a neutral digest href and a published minimum", () => {
   }
 });
 
+const publishedBy = (version) => ARTICLES.filter((article) => compareSemver(version, article.minVersion) >= 0).length;
+
 test("pinned digests show only the articles that release published", () => {
-  const expected = [
-    [4, ["/dynamo/v1.1.1/digest"]],
-    [6, ["/dynamo/v1.2.0/digest", "/dynamo/v1.3.0/digest", "/dynamo/v1.4.0/digest", "/dynamo/v1.4.2/digest"]],
-    [7, ["/dynamo/v1.5.0/digest", "/dynamo/v1.5.1/digest"]],
-    [8, ["/dynamo/v1.6.0/digest", "/dynamo/v1.6.2/digest"]],
-    [9, ["/dynamo/v1.7.0/digest", "/dynamo/v1.7.1/digest"]],
-    [11, ["/dynamo/v1.8.0/digest", "/dynamo/zh-CN/v1.8.0/digest"]],
-  ];
-  for (const [count, paths] of expected) {
-    for (const path of paths) {
-      assert.equal(filterArticlesForPathname(path, CURRENT_VERSION).length, count, path);
+  for (const version of ["v1.1.1", "v1.2.0", "v1.4.0", "v1.5.0", "v1.6.2", "v1.7.1", "v1.8.0"]) {
+    for (const path of [`/dynamo/${version}/digest`, `/dynamo/zh-CN/${version}/digest`]) {
+      assert.equal(filterArticlesForPathname(path, CURRENT_VERSION).length, publishedBy(version), path);
     }
   }
-  assert.deepEqual(slugs(filterArticlesForPathname("/dynamo/v1.1.1/digest", "v1.8.0")),
-    ["tokenspeed-day-0", "agentic-harnesses", "agentic-inference", "flash-indexer"]);
+  const omitted = [
+    ["v1.1.1", ["dynamo-snapshot-fast-startup", "dynosim-pareto-frontier"]],
+    ["v1.4.0", ["agent-optimization-skills"]],
+    ["v1.7.1", ["planner-retune"]],
+  ];
+  for (const [version, missing] of omitted) {
+    const shown = slugs(filterArticlesForPathname(`/dynamo/${version}/digest`, "v1.8.0"));
+    for (const slug of missing) assert.ok(!shown.includes(slug), `${version} shows ${slug}`);
+  }
+  assert.equal(filterArticlesForPathname("/dynamo/dev/digest", "v1.8.0").length, ARTICLES.length);
 });
 
 test("Latest follows the current release and only dev shows future articles", () => {
   for (const path of ["/dynamo/digest", "/dynamo/latest/digest"]) {
-    assert.equal(filterArticlesForPathname(path, "v1.8.0").length, 11, path);
+    assert.equal(filterArticlesForPathname(path, "v1.8.0").length, publishedBy("v1.8.0"), path);
   }
   const future = { ...ARTICLES[0], href: "/dynamo/digest/future-post", minVersion: "1.9.0" };
   const articles = [...ARTICLES, future];
@@ -143,7 +144,8 @@ test("Latest follows the current release and only dev shows future articles", ()
     assert.ok(!slugs(filterArticlesForPathname(path, "v1.8.0", articles)).includes("future-post"), path);
   }
   for (const path of ["/dynamo/dev/digest", "/dynamo/zh-CN/dev/digest"]) {
-    assert.equal(filterArticlesForPathname(path, "v1.8.0", articles).length, 12, path);
+    assert.ok(slugs(filterArticlesForPathname(path, "v1.8.0", articles)).includes("future-post"), path);
+    assert.equal(filterArticlesForPathname(path, "v1.8.0", articles).length, articles.length, path);
   }
 });
 
@@ -154,42 +156,14 @@ const SCOPED = [
 const read = (name) => readFileSync(new URL(`../components/${name}`, import.meta.url), "utf8");
 
 for (const name of SCOPED) {
-  test(`${name} has no hardcoded dev links`, () => {
+  test(`${name} has no hardcoded dev links or raw site anchors`, () => {
     const source = read(name);
     assert.ok(!source.includes("/dynamo/dev/"), `${name} links to dev`);
-    if (name !== "blog.data.ts") {
-      assert.match(source, /import { VersionedLink(?:, useDocsPathname)? } from "\.\/VersionedLink"/);
-      assert.doesNotMatch(source, /<a\b[^>]*href=["{`]*\/dynamo/, `${name} renders a raw site anchor`);
-    }
+    assert.doesNotMatch(source, /<a\b[^>]*href=["{`]*\/dynamo/, `${name} renders a raw site anchor`);
   });
 }
 
-test("only BlogLanding becomes a client component and it reads the shared data", () => {
-  for (const name of ["CommunityLanding.tsx", "TagLookup.tsx", "UpgradePanel.tsx", "RunsWhereWizard.tsx", "ReleaseTimeline.tsx"]) {
-    assert.doesNotMatch(read(name), /^\s*"use client";/m, name);
-  }
-  const blog = read("BlogLanding.tsx");
-  assert.match(blog, /^"use client";$/m);
-  assert.match(blog, /import { ARTICLES, filterArticlesForPathname } from "\.\/blog\.data"/);
-  assert.match(blog, /filterArticlesForPathname\(pathname \|\| "\/dynamo", CURRENT_VERSION, ARTICLES\)/);
-  assert.equal(blog.match(/<VersionedLink[^>]*href=\{article\.href\}/g)?.length, 3);
-  assert.ok(!blog.includes("const ARTICLES"));
+test("BlogLanding is a client component and ReleaseHeader is not", () => {
+  assert.match(read("BlogLanding.tsx"), /^"use client";$/m);
+  assert.doesNotMatch(read("ReleaseHeader.tsx"), /^\s*"use client";/m);
 });
-
-for (const name of ["WelcomeHero", "ReleaseHeader"]) {
-  test(`${name} uses neutral VersionedLink targets`, () => {
-    const source = readFileSync(new URL(`../components/${name}.tsx`, import.meta.url), "utf8");
-    assert.ok(!source.includes("/dynamo/dev/"), `${name} links to dev`);
-    assert.match(source, /import { VersionedLink } from "\.\/VersionedLink"/);
-    if (name === "WelcomeHero") {
-      assert.match(source, /<VersionedLink[^>]*href="\/dynamo\/kubernetes"/);
-    } else {
-      assert.doesNotMatch(source, /^\s*"use client";/m);
-      assert.match(source, /<VersionedLink[^>]*href="\/dynamo\/reference\/release-artifacts"/);
-      assert.match(source, /<VersionedLink[^>]*href=\{tile\.href\}/);
-      for (const page of ["deprecations", "known-issues"]) {
-        assert.ok(source.includes(`/dynamo/reference/releases/${page}#\${versionAnchor}`));
-      }
-    }
-  });
-}

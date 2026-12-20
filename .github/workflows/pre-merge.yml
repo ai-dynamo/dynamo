@@ -192,6 +192,10 @@ jobs:
           'pytest-asyncio>=1.0' \
           'pytest-benchmark>=4' \
           'fsspec'
+    - name: Fetch published docs-website nav
+      # test_docs_routes.py checks unversioned redirects against the published
+      # Latest nav on docs-website; without the ref that guard would skip.
+      run: git fetch --no-tags --depth=1 origin docs-website:refs/remotes/origin/docs-website
     - name: Test generated API references
       # docs/fern/scripts/tests is an explicit path so it opts back into
       # collection despite the pyproject's docs/* ignore-glob (which keeps

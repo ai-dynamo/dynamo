@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -14,7 +15,7 @@ import yaml
 from docs_versions import (
     DocsVersionsError,
     ensure_compatibility_visibility,
-    fix_compatibility_text,
+    fix_compatibility_file,
     insert_release_version,
     redirect_collisions_for_nav,
     sort_versions_list,
@@ -246,17 +247,25 @@ def test_nav_without_reference_compatibility_is_untouched() -> None:
     assert ensure_compatibility_visibility(doc) is False
 
 
-def test_fix_compatibility_text_is_a_minimal_in_place_edit() -> None:
-    new_text, changed = fix_compatibility_text(PRE_RESTRUCTURE)
-    assert changed
+@pytest.mark.skipif(shutil.which("yq") is None, reason="yq not on PATH")
+def test_fix_compatibility_file_is_a_minimal_in_place_edit(tmp_path: Path) -> None:
+    nav = tmp_path / "v1.7.1.yml"
+    nav.write_text(PRE_RESTRUCTURE, encoding="utf-8")
+    assert fix_compatibility_file(nav) is True
+    new_text = nav.read_text(encoding="utf-8")
     assert "# Comment that must survive the edit." in new_text
     expected = PRE_RESTRUCTURE.replace(
         "        hidden: true\n",
         "        icon: shield-halved\n        slug: compatibility\n",
     )
     assert new_text == expected
-    assert fix_compatibility_text(new_text) == (new_text, False)
-    assert fix_compatibility_text(POST_RESTRUCTURE) == (POST_RESTRUCTURE, False)
+    assert fix_compatibility_file(nav) is False
+    assert nav.read_text(encoding="utf-8") == expected
+    post = tmp_path / "v9.9.9.yml"
+    post.write_text(POST_RESTRUCTURE, encoding="utf-8")
+    assert fix_compatibility_file(post) is False
+    assert post.read_text(encoding="utf-8") == POST_RESTRUCTURE
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["v1.7.1.yml", "v9.9.9.yml"]
 
 
 # --------------------------------------------------------------------- redirects
@@ -351,12 +360,19 @@ def test_no_unversioned_redirect_shadows_a_published_latest_route(
     ref = _docs_website_ref()
     if ref is None:
         pytest.skip("docs-website branch not available (set DOCS_WEBSITE_REF)")
-    nav = subprocess.run(
-        ["git", "-C", str(REPO_ROOT), "show", f"{ref}:fern/versions/v1.8.0.yml"],
+    published = yaml.safe_load(_git_show(ref, "fern/docs.yml"))
+    latest = published["versions"][0]
+    assert latest["display-name"].startswith("Latest"), latest
+    nav_path = "fern/" + latest["path"].removeprefix("./")
+    nav_file = tmp_path / Path(nav_path).name
+    nav_file.write_text(_git_show(ref, nav_path), encoding="utf-8")
+    assert redirect_collisions_for_nav(DOCS_YML, nav_file) == []
+
+
+def _git_show(ref: str, path: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "show", f"{ref}:{path}"],
         capture_output=True,
         check=True,
         text=True,
     ).stdout
-    nav_file = tmp_path / "v1.8.0.yml"
-    nav_file.write_text(nav, encoding="utf-8")
-    assert redirect_collisions_for_nav(DOCS_YML, nav_file) == []
