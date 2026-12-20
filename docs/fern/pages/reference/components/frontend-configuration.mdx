@@ -655,6 +655,7 @@ Steps 1 and 2 exist only for prefill and decode. An override value is a policy t
 | `thunderagent` | Follows the paired ThunderAgent classifier's worker and rank choice, else the least-loaded worker. |
 | `dynamo-two-tier-cost-fn` | Picks the least-loaded worker when active requests are badly imbalanced; otherwise the least-loaded worker with the most weighted prefix overlap, on the device and in host-pinned (CPU offload) memory, if that overlap passes `cache_threshold`; otherwise the least-loaded worker. Host-pinned blocks count at the router-wide `--router-host-cache-hit-weight` (default `0.75`; set `0.0` for device-only ranking); the policy rejects `host_cache_hit_weight` in its own `parameters`. Ported from the experimental SGLang router's `cache_aware_zmq` policy; the defaults reproduce its thresholds. |
 | `dynamo-sticky-min-load` | Binds a session's first request to the least-loaded worker and keeps later requests with the same `X-Dynamo-Session-ID` there, ignoring cache and load, until the worker leaves the candidate set or the session has been idle for longer than `max_idle_secs`. After such a timeout, the session's next request selects a worker as a new session would. "Least loaded" means the fewest active requests, or with `balance_by: bound_sessions` the fewest live sessions bound to the worker. Requests without a session ID go to the worker with the fewest active requests. Inspired by SMG's `manual` policy with `assignment_mode: min_load`. |
+| `dynamo-sita` | Size-interval task assignment. Partitions workers, ordered by worker ID, into contiguous size bands and confines each request to the band matching its estimated size (uncached prefill plus optional weighted output), so short requests do not queue behind long prefills. A saturated band spills into a quieter neighbor or borrows an idle short band. Inside the band it uses the default cost model, optionally reshaped by `score_*` parameters. Available in `dev` builds only; it is not in a released version yet. |
 
 #### Default policy parameters
 
@@ -692,6 +693,37 @@ Both two-tier load gates must hold before load wins over cache. The sticky polic
 Under `bound_sessions`, a binding leaves the counts as soon as it has been idle for `max_idle_secs`, so a worker whose sessions timed out takes new sessions at once. The idle time runs from the session's last routed request, not from the end of its response, so a request that runs longer than `max_idle_secs` outlives its binding. The counts cover only the sessions that this router bound; they are not shared between router replicas and are separate from the `--router-session-affinity-ttl-secs` table.
 
 A selection that only previews a worker, such as the prefill-load probe of conditional disaggregation, creates, moves, and refreshes no binding. A query-only selection does bind the session to the worker it returns: a request annotated `query_instance_id`, or a `POST /select` to the standalone selection service without `"advisory": true`. A later `POST /reservations` books that worker without running the policy again, so the query is the only selection the policy sees for that request. If the client never sends the request, the binding still counts toward the worker under `bound_sessions` until it has been idle for `max_idle_secs`.
+
+#### SITA parameters
+
+```yaml
+worker_selection:
+  aggregated:
+    type: dynamo-sita
+    parameters:
+      boundary_1: 1024
+      boundary_2: 8192
+      small_band_share: 0.5
+      osl_weight: 0.0
+      spill_threshold: 0.85
+```
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `boundary_1` | `1024` | Upper size of band 0, in tokens. Must be greater than `0`. |
+| `boundary_2` | `8192` | Upper size of band 1, in tokens. `0` leaves a two-band split at `boundary_1`; otherwise must exceed `boundary_1`. |
+| `small_band_share` | `0.5` | Fraction of the pool, ordered by worker ID, that serves band 0. Must be strictly between `0.0` and `1.0`. |
+| `osl_weight` | `0.0` | Weight on the request's declared `expected_output_tokens` in its size estimate. `0.0` sizes by prefill alone. |
+| `spill_threshold` | `0.85` | Relative band occupancy above which a band spills into a quieter neighbor or borrows an idle band 0. `1.0` turns off spill and borrowing. Must be in `[0.5, 1.0]`. |
+| `score_overlap_weight` | `1.0` | Multiplier on the cache credit. Must be in `[0.25, 4.0]`. |
+| `score_overlap_gamma` | `1.0` | Exponent on the fraction of the prompt a worker holds; above `1.0` favors near-full hits. Must be in `[0.5, 2.0]`. |
+| `score_min_overlap_frac` | `0.0` | Fraction below which a worker earns no local cache credit. Shared-cache credit is unaffected. Must be in `[0.0, 0.5]`. |
+| `score_load_weight` | `1.0` | Multiplier on the decode-side load term. Must be in `[0.25, 4.0]`. |
+| `score_load_gamma` | `1.0` | Convexity of decode-side load relative to the candidate mean; above `1.0` charges busier workers superlinearly. Must be in `[1.0, 2.0]`. |
+
+A request's size counts only cache held by its band's own workers, and the request goes to the smallest band it still fits after counting that cache. A cached prefix on another band's worker therefore never sends a request cold to a smaller band. A long request with no cached prefix in its band may use every non-short worker, even at `spill_threshold: 1.0`; band 0 is never lent at `1.0`.
+
+`dynamo-sita` also accepts every [default policy parameter](#default-policy-parameters), with the same defaults and validation. With the `score_*` parameters at their defaults, workers inside a band are ranked as `dynamo-default-cost-fn` ranks them when both use the same effective cost weights. Parameters set on another role's policy don't carry over, so repeat any cost overrides under `dynamo-sita`. The policy takes no runtime updates through `PATCH /router_policy`.
 
 ### Shared router settings
 
