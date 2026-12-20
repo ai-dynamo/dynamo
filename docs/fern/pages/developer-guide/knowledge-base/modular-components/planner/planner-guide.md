@@ -104,7 +104,7 @@ are rejected, and so is a worker type that appears twice. The retired
 > together when they name different worker types. Either of them next to any other key
 > of `ais_perf_model` is an error.
 
-At startup, the planner always tries to fetch self-benchmark results from the `get_perf_metrics` Dynamo endpoint. If unavailable, it falls back to rapid-mode AIC interpolation data or profiler-generated data (npz or JSON) at `profile_results_dir` when configured. These sources are converted to ForwardPassMetrics and used to tune or bootstrap the perf model. With `pre_deployment_sweeping_mode: none`, the planner can still start; throughput decisions report `model_not_ready` until native AIS estimates are available or enough live FPMs have warmed the regression fallback.
+At startup, the planner tries to fetch self-benchmark results from the `get_perf_metrics` Dynamo endpoint only when throughput scaling, load scaling, or runtime reconfiguration is enabled. If all three are disabled, including in retune-only configurations, it skips benchmark fetching and the fallback sources. When benchmark fetching is enabled but results are unavailable, it falls back to rapid-mode AIC interpolation data or profiler-generated data (npz or JSON) at `profile_results_dir` when configured. These sources are converted to ForwardPassMetrics and used to tune or bootstrap the perf model. With `pre_deployment_sweeping_mode: none`, the planner can still start; throughput decisions report `model_not_ready` until native AIS estimates are available or enough live FPMs have warmed the regression fallback.
 
 KV hit rate and speculative decode accept length are runtime signals rather
 than predicted traffic shape. Planner reuses the latest valid observations;
