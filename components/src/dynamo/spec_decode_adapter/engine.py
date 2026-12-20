@@ -12,6 +12,14 @@ refuses at once with ``WorkerOverloaded`` instead of queueing. It has no engine 
 waiting limit, whatever the environment sets for other workers: an open session never
 yields a token, so it would count as waiting for its whole life.
 
+With ``--session-requests`` R, larger than S, the adapter takes R session requests at once:
+R is then its engine request limit and its ``max_num_seqs``. It still holds at most S
+sessions. A request that finds all S in use waits in the adapter, in the order of arrival,
+until a session is released or dropped, and opens its own session then. The frontend runs
+the target's prefill during that wait, so the request is ready for a decoder sooner once a
+session is free. The wait counts against the frontend's session time limit
+(``--spec-decode-session-timeout``): set that limit above the longest wait to expect.
+
 Its card block is ``{"version": 1, "release_timeout_secs": <release limit>}``, plus
 ``"cache_salt": true`` when it separates cache salts. The frontend keeps a stopped session's
 stream open for the release limit plus a margin, and sends salted requests only to adapters
@@ -25,7 +33,9 @@ For each session request from the frontend, ``generate``:
 1. checks the request's block; a bad one fails with ``backend.protocol``. A request with a
    cache salt (``routing.cache_namespace``) fails with ``InvalidArgument`` unless the
    adapter separates salts;
-2. opens a session on the draft decoder's session service, giving it the salt as
+2. takes one of the adapter's S sessions, waiting for one when ``--session-requests``
+   admitted more requests than S. A stop during that wait ends the request with no session;
+   then opens a session on the draft decoder's session service, giving it the salt as
    ``dynamo-cache-salt:<salt>``. A "full" answer is retried every 100 ms for up to the open
    retry timeout, then fails with ``WorkerOverloaded``: the admission gate keeps the
    adapter's own sessions under S, so a "full" means the draft decoder still holds sessions
@@ -54,6 +64,8 @@ Optional flags, with their defaults:
   it; the session client's own limit when it has one, else 660. The draft decoder answers
   "released" only once the session is final, so this must exceed its own release limit;
 - ``--open-retry-timeout``: seconds to keep retrying a "full" answer (5; 0 never retries);
+- ``--session-requests``: R, the session requests the adapter takes at once (S). A request
+  above S waits in the adapter for a free session. Less than S is an error;
 - ``--draft-api``: ``host:port`` where the target decoders reach the draft decoder for draft
   tokens, added to each session's descriptor (none);
 - ``--separate-cache-salts``: the draft decoder and its draft prefill servers keep the
@@ -68,7 +80,8 @@ Optional flags, with their defaults:
 
 The target decoders paired with the adapter name the same draft decoder, with the mocker's
 ``--spec-decode-draft-decoder`` or a worker's equivalent. The adapter sets
-``DYN_BACKEND_ADMISSION_ENGINE_REQUEST_LIMIT`` to ``--max-sessions`` and
+``DYN_BACKEND_ADMISSION_ENGINE_REQUEST_LIMIT`` to ``--max-sessions``, or to
+``--session-requests`` when given, and
 ``DYN_BACKEND_ADMISSION_REQUEST_QUEUE_LIMIT`` to 0 itself; ``DYN_SYSTEM_PORT`` serves its
 admission metrics as for any worker.
 """
@@ -206,6 +219,15 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "request limit, published as its max_num_seqs.",
     )
     parser.add_argument(
+        "--session-requests",
+        type=int,
+        default=None,
+        help="R: the session requests the adapter takes at once. With R above "
+        "--max-sessions, R is the adapter's engine request limit and its max_num_seqs, "
+        "and a request that finds every session in use waits in the adapter, in the "
+        "order of arrival, for a free one (default: --max-sessions).",
+    )
+    parser.add_argument(
         "--session-service",
         type=_address,
         required=True,
@@ -260,6 +282,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.max_sessions < 1:
         parser.error("--max-sessions must be at least 1")
+    if args.session_requests is None:
+        args.session_requests = args.max_sessions
+    elif args.session_requests < args.max_sessions:
+        parser.error("--session-requests must be at least --max-sessions")
     if args.release_timeout is not None and args.release_timeout <= 0:
         parser.error("--release-timeout must be positive")
     if args.node_rank is None:
@@ -310,6 +336,24 @@ class _Leg:
             )
 
 
+class _SessionPermit:
+    """One of the sessions the draft decoder takes at once: taken before the open, in the
+    order of arrival, and freed once, when the session is released or dropped."""
+
+    def __init__(self, free: asyncio.Semaphore) -> None:
+        self._free = free
+        self._held = False
+
+    async def take(self) -> None:
+        await self._free.acquire()
+        self._held = True
+
+    def free(self) -> None:
+        if self._held:
+            self._held = False
+            self._free.release()
+
+
 class SessionAdapterEngine(LLMEngine):
     """The adapter for one draft decoder; see the module's documentation.
 
@@ -326,9 +370,14 @@ class SessionAdapterEngine(LLMEngine):
         client: SessionClient,
         release_timeout: Optional[float] = None,
         open_retry_timeout: float = DEFAULT_OPEN_RETRY_TIMEOUT,
+        session_requests: Optional[int] = None,
     ) -> None:
         if max_sessions < 1:
             raise ValueError("max_sessions must be at least 1")
+        if session_requests is None:
+            session_requests = max_sessions
+        if session_requests < max_sessions:
+            raise ValueError("session_requests must be at least max_sessions")
         if release_timeout is None:
             release_timeout = client.release_timeout
         if release_timeout is None:
@@ -340,6 +389,10 @@ class SessionAdapterEngine(LLMEngine):
         self.model_name = model_name
         self.draft_decoder = draft_decoder
         self.max_sessions = max_sessions
+        self.session_requests = session_requests
+        # One permit for each session the draft decoder takes. The admission gate lets in
+        # `session_requests` requests; those above `max_sessions` wait here.
+        self._free_sessions = asyncio.Semaphore(max_sessions)
         self.client = client
         self.release_timeout = release_timeout
         self.open_retry_timeout = open_retry_timeout
@@ -371,9 +424,9 @@ class SessionAdapterEngine(LLMEngine):
             send_cache_salts=args.separate_cache_salts,
         )
 
-        # The gate counts sessions: each holds its permit until its stream ends. A full
-        # adapter refuses at once, so the frontend tries another.
-        os.environ[ENGINE_REQUEST_LIMIT_ENV] = str(args.max_sessions)
+        # The gate counts session requests: each holds its permit until its stream ends. A
+        # full adapter refuses at once, so the frontend tries another.
+        os.environ[ENGINE_REQUEST_LIMIT_ENV] = str(args.session_requests)
         os.environ[REQUEST_QUEUE_LIMIT_ENV] = "0"
         # An open session never yields a token, so a waiting limit meant for other
         # workers would refuse sessions the adapter has room for.
@@ -387,6 +440,7 @@ class SessionAdapterEngine(LLMEngine):
             client=client,
             release_timeout=args.release_timeout,
             open_retry_timeout=args.open_retry_timeout,
+            session_requests=args.session_requests,
         )
         worker_config = WorkerConfig(
             namespace=args.namespace,
@@ -408,7 +462,7 @@ class SessionAdapterEngine(LLMEngine):
             model=self.model_name,
             served_model_name=self.model_name,
             llm=LlmRegistration(
-                max_num_seqs=self.max_sessions,
+                max_num_seqs=self.session_requests,
                 model_role=MODEL_ROLE_DRAFT,
                 disagg_spec_decode=card_block(
                     release_timeout=self.release_timeout,
@@ -452,6 +506,7 @@ class SessionAdapterEngine(LLMEngine):
             stop = self._stops.setdefault(request_id, asyncio.Event())
             stopped = asyncio.ensure_future(_stopped(context, stop))
             session: Optional[Session] = None
+            permit = _SessionPermit(self._free_sessions)
             try:
                 sampling = {
                     "sampling_options": fields.get("sampling_options") or {},
@@ -459,6 +514,7 @@ class SessionAdapterEngine(LLMEngine):
                 }
                 opening = asyncio.ensure_future(
                     self._open(
+                        permit,
                         prompt,
                         sampling,
                         draft_prefill,
@@ -527,6 +583,7 @@ class SessionAdapterEngine(LLMEngine):
                 if session is not None:
                     # The session failed, or the stream was dropped: drop it at once.
                     _cleanup(request_id, "dropping its session", session.abort)
+                permit.free()
                 if self._stops.get(request_id) is stop:
                     del self._stops[request_id]
         finally:
@@ -534,6 +591,7 @@ class SessionAdapterEngine(LLMEngine):
 
     async def _open(
         self,
+        permit: _SessionPermit,
         prompt: list[int],
         sampling: dict[str, Any],
         draft_prefill: Any,
@@ -542,9 +600,16 @@ class SessionAdapterEngine(LLMEngine):
         annotations: list[str],
         cache_salt: Optional[str],
     ) -> Session:
-        """Open a session, retrying a "full" answer until the open retry timeout, and
-        return it once the draft decoder has prefilled the prompt. Cancelled meanwhile,
-        drop the session."""
+        """Take a free session, waiting for one in the order of arrival. Then open it,
+        retrying a "full" answer until the open retry timeout, and return it once the
+        draft decoder has prefilled the prompt. Cancelled meanwhile, drop it."""
+        if self._free_sessions.locked():
+            logger.debug(
+                "Request %s waits for a free session of draft decoder %s",
+                leg.request_id,
+                self.draft_decoder,
+            )
+        await permit.take()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.open_retry_timeout
         while True:

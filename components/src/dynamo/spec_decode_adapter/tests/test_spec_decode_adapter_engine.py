@@ -88,10 +88,10 @@ def _request(seed=7, *, draft_prefill=None, test_id="t1", salt=None):
 
 def _adapter(client, **kwargs):
     kwargs.setdefault("release_timeout", 2.0)
+    kwargs.setdefault("max_sessions", 2)
     return SessionAdapterEngine(
         model_name=DRAFT,
         draft_decoder=DRAFT_DECODER,
-        max_sessions=2,
         client=client,
         **kwargs,
     )
@@ -231,6 +231,67 @@ async def test_a_draft_decoder_full_of_released_sessions_is_retried():
     assert await asyncio.wait_for(opening, 5) == _ready_frame({"request_id": 2})
     assert len(client.opened) > 2
     await _stop_and_end(second, second_context)
+
+
+async def test_session_requests_above_the_sessions_wait_in_the_order_of_arrival():
+    """The draft decoder takes one session, and the adapter takes three session requests.
+    The second and the third wait in the adapter: neither tries an open while the session
+    is in use, and they get it in the order of arrival."""
+    client = InProcessSessionClient(capacity=1)
+    adapter = _adapter(client, max_sessions=1, session_requests=3)
+    contexts = [Context() for _ in range(3)]
+    streams = [
+        adapter.generate(_request(seed=seed), context)
+        for seed, context in zip((7, 8, 9), contexts)
+    ]
+    await _next(streams[0])
+    second = asyncio.ensure_future(anext(streams[1]))
+    await asyncio.sleep(0.05)
+    third = asyncio.ensure_future(anext(streams[2]))
+    await asyncio.sleep(0.1)
+    assert not second.done() and not third.done()
+    # A request that waits sends nothing to the draft decoder.
+    assert len(client.opened) == 1
+
+    await _stop_and_end(streams[0], contexts[0])
+    assert await asyncio.wait_for(second, 5) == _ready_frame({"request_id": 2})
+    await asyncio.sleep(0.1)
+    assert not third.done()
+    await _stop_and_end(streams[1], contexts[1])
+    assert await asyncio.wait_for(third, 5) == _ready_frame({"request_id": 3})
+    assert [
+        opened.sampling["sampling_options"]["seed"] for opened in client.opened
+    ] == [
+        7,
+        8,
+        9,
+    ]
+    await _stop_and_end(streams[2], contexts[2])
+    assert client.open_sessions == 0
+
+
+async def test_a_request_stopped_while_it_waits_opens_no_session():
+    client = InProcessSessionClient(capacity=1)
+    adapter = _adapter(client, max_sessions=1, session_requests=2)
+    first_context = Context()
+    first = adapter.generate(_request(seed=7), first_context)
+    await _next(first)
+    second_context = Context()
+    second = adapter.generate(_request(seed=8), second_context)
+    waiting = asyncio.ensure_future(anext(second))
+    await asyncio.sleep(0.05)
+    assert not waiting.done()
+
+    second_context.stop_generating()
+    assert (await asyncio.wait_for(waiting, 5))["finish_reason"] == "cancelled"
+    await _ended(second)
+    assert len(client.opened) == 1
+    # The session the stopped request did not take is free for the next one.
+    await _stop_and_end(first, first_context)
+    third_context = Context()
+    third = adapter.generate(_request(seed=9), third_context)
+    assert await _next(third) == _ready_frame({"request_id": 2})
+    await _stop_and_end(third, third_context)
 
 
 async def test_a_lasting_full_fails_as_overloaded(tmp_path, caplog):
@@ -729,12 +790,23 @@ async def test_the_flags_reach_the_client_and_the_card(adapter_env):
     }
 
 
+async def test_session_requests_set_the_gate_and_the_published_limit(adapter_env):
+    adapter, _ = await SessionAdapterEngine.from_args(
+        ARGS + ["--session-requests", "5"]
+    )
+    # The gate lets in R requests; the adapter still holds S sessions.
+    assert os.environ[ENGINE_REQUEST_LIMIT_ENV] == "5"
+    assert adapter.max_sessions == 3
+    assert (await adapter.start(0)).llm.max_num_seqs == 5
+
+
 @pytest.mark.parametrize(
     "argv",
     [
         ["--session-service", "no-port"],
         ["--session-service", "host:port"],
         ["--max-sessions", "0"],
+        ["--session-requests", "2"],
         ["--release-timeout", "0"],
         ["--release-timeout", "-1"],
         ["--release-timeout", "nan"],
