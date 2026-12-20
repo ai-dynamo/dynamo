@@ -3927,6 +3927,15 @@
   "nightliesNote": "ai-dynamo and ai-dynamo-runtime nightly builds from main publish wheels tagged `*.devYYYYMMDD` (since Apr 24, 2026). Install with pip or uv using `--pre` and the NVIDIA extra-index pattern shown above. Runtime containers publish to the `*-runtime-nightly` repositories on NGC, under a dated `YYYYMMDD-<shortsha>` tag plus a rolling `latest` tag. A night is listed once both its `ai-dynamo` and `ai-dynamo-runtime` wheels published; a night with an incomplete wheel train is omitted.",
   "nightlyBuilds": [
     {
+      "version": "1.9.0.dev20261220",
+      "date": "Dec 20, 2026",
+      "packages": [
+        "ai-dynamo",
+        "ai-dynamo-runtime"
+      ],
+      "dateIso": "2026-12-20"
+    },
+    {
       "version": "1.9.0.dev20261219",
       "date": "Dec 19, 2026",
       "packages": [
@@ -3943,15 +3952,6 @@
         "ai-dynamo-runtime"
       ],
       "dateIso": "2026-12-18"
-    },
-    {
-      "version": "1.9.0.dev20261217",
-      "date": "Dec 17, 2026",
-      "packages": [
-        "ai-dynamo",
-        "ai-dynamo-runtime"
-      ],
-      "dateIso": "2026-12-17"
     }
   ]
 }
