@@ -22,7 +22,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import logging
 import math
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
@@ -46,8 +45,6 @@ from dynamo.replay.reporting import write_report_json
 EngineFactory = Callable[[PlannerConfig, WorkerCapabilities], EngineProtocol]
 
 TELEMETRY_CONTRACT = "dynamo.replay.telemetry.v1"
-
-logger = logging.getLogger(__name__)
 
 # Arena must construct arbitrary autoscaler engines before wrapping them in the
 # common replay adapter, so it cannot call Dynamo's builtin adapter factory as a
@@ -1277,7 +1274,7 @@ def _bootstrap_ais_regressions(
     Arena cannot call ``prepare_planner_replay`` wholesale because its common
     factory seam must also wrap rival autoscaler engines. Rival engines are
     left untouched; Planner engines get the same bootstrap as native replay.
-    No default engine arguments are passed, so missing engine arguments raise.
+    Missing engine arguments raise.
     """
     if not _supports_planner_bootstrap(engine):
         return

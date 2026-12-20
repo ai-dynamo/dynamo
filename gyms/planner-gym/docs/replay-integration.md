@@ -110,8 +110,9 @@ helper for the builtin Planner path:
   bootstrap status metadata, and the load-only fallbacks are therefore the
   same as native replay. A config with both `enable_throughput_scaling` and
   `enable_load_scaling` false records `status: not_required` and creates no
-  AISimulate session. Unlike native replay, Arena passes no default engine
-  arguments, so a Planner bootstrap without engine arguments raises.
+  AISimulate session. Native replay fills in default mocker arguments before
+  calling the shared function. Arena requires engine arguments; omitting them
+  raises an error.
 
 This claim is limited to those preparation behaviors. Arena still owns the
 generic engine factory and low-level `scaling_policy` composition needed for

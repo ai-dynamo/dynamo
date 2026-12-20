@@ -16,7 +16,7 @@ pytest.importorskip(
 pytest.importorskip("aisim.replay")
 sims = pytest.importorskip("autoscaling_arena.runners.sims")
 
-from dynamo.planner.config.planner_config import PlannerConfig  # noqa: E402
+from dynamo.planner.tests.retune_stubs import retune_only_config  # noqa: E402
 from dynamo.replay import planner as replay_planner  # noqa: E402
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
@@ -35,17 +35,7 @@ def test_planner_bootstrap_is_not_required_when_scaling_is_disabled(
         set_bootstrap_metadata=metadata.append,
         install_benchmark_fpms=lambda **kwargs: pytest.fail("nothing to install"),
     )
-    # Retune-only is the validated config with both scaling flags off.
-    config = PlannerConfig(
-        mode="agg",
-        optimization_target="sla",
-        enable_load_scaling=False,
-        enable_throughput_scaling=False,
-        retune={
-            "interval_seconds": 60,
-            "router": {"temperature": {"choices": [0.0, 0.5]}},
-        },
-    )
+    config = retune_only_config(optimization_target="sla")
     engine_config = {
         "backend": "vllm",
         "system": "h200_sxm",

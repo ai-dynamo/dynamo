@@ -963,7 +963,6 @@ def test_planner_bootstrap_delegates_to_shared_dynamo_bootstrap(
         benchmark_granularity=4,
     )
 
-    # No default_engine_args: the gym keeps its missing-arguments error.
     assert calls == [
         (
             (adapter, config),

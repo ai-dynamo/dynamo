@@ -291,7 +291,11 @@ class NativePlannerBase:
                 self._live_retune = await self._build_live_retune()
                 self._retune_lease_found.set()
 
-            await self._bootstrap_regression()
+            if (
+                self.config.scaling_enabled()
+                or self.config.enable_runtime_reconfiguration
+            ):
+                await self._bootstrap_regression()
             await self._bootstrap_engine_plugins_if_needed()
 
             if self._live_retune is not None:

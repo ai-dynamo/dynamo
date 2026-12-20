@@ -704,42 +704,29 @@ def test_shared_bootstrap_uses_metadata_and_canonical_session_sharing(
     ]
 
 
-def test_shared_bootstrap_without_metadata_reads_canonical_engine_dicts(
-    monkeypatch,
-):
-    def canonical_args(worker_type):
-        return {
-            "engine": {
-                "timing_model": {
-                    "type": "external",
-                    "provider": "ais",
-                    "config": {"backend": "vllm", "worker_type": worker_type},
-                }
-            }
-        }
-
-    calls = []
+def test_shared_bootstrap_without_ais_models_falls_back_to_load_scaling(monkeypatch):
     metadata = []
-    prefill = canonical_args("prefill")
-    decode = canonical_args("decode")
     monkeypatch.setattr(
         replay_planner,
-        "_ais_session_kwargs",
-        lambda config, args: calls.append((config, args)),
+        "create_session",
+        lambda **kwargs: pytest.fail(
+            "unconfigured engines must not create AIS sessions"
+        ),
     )
-
     replay_planner.bootstrap_ais_regressions(
         types.SimpleNamespace(set_bootstrap_metadata=metadata.append),
         _disagg_config_sla(),
         extra_engine_args=None,
-        prefill_engine_args=prefill,
-        decode_engine_args=decode,
+        prefill_engine_args={"engine": {"worker_type": "prefill"}},
+        decode_engine_args={"engine": {"worker_type": "decode"}},
         performance_model_metadata=None,
         benchmark_granularity=4,
     )
 
-    assert calls == [(None, prefill), (None, decode)]
-    assert metadata[-1]["status"] == "not_configured_load_only"
+    assert metadata == [
+        {"status": "not_required"},
+        {"status": "not_configured_load_only", "benchmark_granularity": 4},
+    ]
 
 
 @pytest.mark.parametrize("case", ["scaling_disabled", "missing_engine_args"])

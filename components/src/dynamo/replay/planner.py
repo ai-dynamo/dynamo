@@ -206,14 +206,13 @@ def bootstrap_ais_regressions(
     decode_engine_args: dict[str, Any] | None,
     performance_model_metadata: dict[str, Any] | None,
     benchmark_granularity: int,
-    default_engine_args: Callable[[], dict[str, Any]] | None = None,
 ) -> None:
     """Install the AIS throughput regression on a replay Planner adapter.
 
     Native replay preparation and the planner gym share this bootstrap. The
     result is recorded with ``adapter.set_bootstrap_metadata``.
-    ``default_engine_args`` supplies reference engine arguments when none are
-    given; without it, missing engine arguments raise ``ValueError``.
+    Native replay normalizes its engine arguments before calling this helper.
+    Missing engine arguments raise ``ValueError``.
     """
 
     adapter.set_bootstrap_metadata({"status": "not_required"})
@@ -241,8 +240,6 @@ def bootstrap_ais_regressions(
             or prefill_engine_args
             or decode_engine_args
         )
-    if not ref_args and default_engine_args is not None:
-        ref_args = default_engine_args()
     if ref_args is None:
         raise ValueError("Planner AIS bootstrap requires engine arguments")
     p_args = (
@@ -430,7 +427,6 @@ def prepare_planner_replay(
         decode_engine_args=decode_engine_args,
         performance_model_metadata=performance_model_metadata,
         benchmark_granularity=benchmark_granularity,
-        default_engine_args=normalize_mocker_config,
     )
     return adapter
 

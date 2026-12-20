@@ -18,7 +18,7 @@ import os
 import signal
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -434,25 +434,35 @@ def test_live_planner_rejects_the_local_executor():
         _base(_live_config("local"), _Environment())
 
 
+@pytest.mark.parametrize(
+    "startup", ["retune_only", "load_scaling", "throughput_scaling", "reconfiguration"]
+)
 async def test_async_init_builds_the_engine_with_live_retune_and_starts_it(
     stub_controller,
+    startup,
 ):
     planner, environment, live = _planner(inputs=retune_inputs())
+    planner.config.optimization_target = "sla"
+    planner.config.enable_load_scaling = startup == "load_scaling"
+    planner.config.enable_throughput_scaling = startup == "throughput_scaling"
+    planner.config.enable_runtime_reconfiguration = startup == "reconfiguration"
+    if planner.config.enable_runtime_reconfiguration:
+        planner.runtime = MagicMock()
 
     async def bootstrap_regression():
+        if startup == "retune_only":
+            pytest.fail("retune-only startup must not fetch benchmark FPMs")
         environment.calls.append("bootstrap_regression")
         planner._ensure_engine()
 
     planner._bootstrap_regression = bootstrap_regression  # type: ignore[method-assign]
     await planner._async_init()
     try:
-        assert environment.calls[:5] == [
-            "environment.initialize",
-            "live.build",
-            "bootstrap_regression",
-            "live.retune_inputs",
-            "live.start",
-        ]
+        expected_startup = ["environment.initialize", "live.build"]
+        if startup != "retune_only":
+            expected_startup.append("bootstrap_regression")
+        expected_startup.extend(["live.retune_inputs", "live.start"])
+        assert environment.calls[: len(expected_startup)] == expected_startup
         assert live.host is planner
         engine = planner._engine
         assert isinstance(engine, OrchestratorEngineAdapter)

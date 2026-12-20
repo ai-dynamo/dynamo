@@ -95,6 +95,13 @@ import inspect
 import autoscaling_arena.runners.sims
 from dynamo import _core
 from dynamo.replay import TelemetryOptions, run_trace_replay
+from dynamo.replay import planner as replay_planner
+
+if not callable(getattr(replay_planner, "bootstrap_ais_regressions", None)):
+    raise SystemExit(
+        "Dynamo's replay API requires callable bootstrap_ais_regressions; "
+        "use a Dynamo checkout that supports the Planner Gym AIS bootstrap"
+    )
 
 low_level = inspect.signature(_core.run_mocker_trace_replay).parameters
 public = inspect.signature(run_trace_replay).parameters
