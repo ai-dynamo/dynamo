@@ -50,6 +50,13 @@ class TestMultiModalUtils:
             # Embedding values are randomly genearted as placehodler, we only check the shape
             assert mm_data["image"]["image_embeds"].shape == (2, 1024)
 
+    def test_decode_handoff_contract_breaks_are_server_errors(self):
+        with pytest.raises(RuntimeError, match="No image grid provided"):
+            construct_qwen_decode_mm_data(None, (1, 3, 1024), "req-1")
+
+        with pytest.raises(RuntimeError, match="embeddings_shape is required"):
+            construct_qwen_decode_mm_data([(1, 3, 1024)], None, "req-1")
+
 
 class TestLoadVisionModel:
     def test_vllm_encoder_settings_from_environment(self, monkeypatch):

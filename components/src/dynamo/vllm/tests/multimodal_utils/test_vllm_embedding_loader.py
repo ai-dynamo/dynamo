@@ -14,6 +14,7 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
     CachedEmbedding,
     MultimodalEmbeddingCacheManager,
 )
+from dynamo.llm.exceptions import InvalidArgument
 from dynamo.vllm.multimodal_utils import prefill_worker_utils as mod
 from dynamo.vllm.multimodal_utils.protocol import MultiModalGroup, MultiModalInput
 
@@ -141,8 +142,6 @@ async def test_encode_worker_request_carries_image_cache_scope():
 
 @pytest.mark.asyncio
 async def test_fetch_from_encode_workers_restores_server_error_classification():
-    from dynamo.llm.exceptions import InvalidArgument
-
     class _ErrorStream:
         def __init__(self, exc):
             self._exc = exc
