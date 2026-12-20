@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use dynamo_kv_events::event::KvCacheEventData;
 use dynamo_kv_events::placement::PlacementEvent;
 use dynamo_kv_events::zmq_wire::{
-    KvEventBatch, RawKvEvent, ZmqEventNormalizer, decode_event_batch,
+    KvEventBatch, RawKvEvent, TokenlessFillConfig, ZmqEventNormalizer, decode_event_batch,
 };
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 
@@ -91,7 +91,8 @@ pub(super) async fn start_zmq_listener(
         .with_mm_request_cache_scope(mm_request_cache_scope)
         .with_idempotent_stores(idempotent_stores)
         .with_recurrent_groups(recurrent_groups)
-        .with_hash_lookahead_tokens(hash_lookahead_tokens);
+        .with_hash_lookahead_tokens(hash_lookahead_tokens)
+        .with_tokenless_fill(TokenlessFillConfig::from_env());
     if let Some(recovery) = recovery {
         let ingest = super::zmq_recovery::RecoveryIngest::new(
             &mut normalizer,

@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
@@ -10,7 +10,8 @@ use tokio_util::sync::CancellationToken;
 
 use dynamo_kv_events::cursor::{CursorObservation, CursorState};
 use dynamo_kv_events::zmq_wire::{
-    EventDedupFilter, EventDedupPolicy, RawKvEvent, ZmqEventNormalizer, decode_event_batch,
+    EventDedupFilter, EventDedupPolicy, RawKvEvent, TokenlessFillConfig, ZmqEventNormalizer,
+    decode_event_batch,
 };
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 
@@ -146,6 +147,13 @@ impl ReplayRecoveryProgress {
     }
 }
 
+/// The tokenless fill configuration of every listener, new or restored, read from the
+/// environment once.
+pub(super) fn tokenless_fill_config() -> TokenlessFillConfig {
+    static CONFIG: OnceLock<TokenlessFillConfig> = OnceLock::new();
+    *CONFIG.get_or_init(TokenlessFillConfig::from_env)
+}
+
 #[derive(Clone)]
 pub(super) struct ListenerIngestState {
     pub(super) normalizer: ZmqEventNormalizer,
@@ -161,7 +169,8 @@ impl ListenerIngestState {
         Self {
             normalizer: ZmqEventNormalizer::new(block_size)
                 .with_engine_owned_mm_identity(engine_owned_mm_identity)
-                .with_mm_request_cache_scope(mm_request_cache_scope),
+                .with_mm_request_cache_scope(mm_request_cache_scope)
+                .with_tokenless_fill(tokenless_fill_config()),
             dedup: EventDedupFilter::new(),
         }
     }

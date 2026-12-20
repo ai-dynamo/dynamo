@@ -55,6 +55,7 @@ Status legend: ✅ validated end to end · ⚠️ available but not yet validate
 | Tensor parallelism (TP > 1) | ✅ | Validated with TP=2, including GPU eviction, CPU reload, and one event stream per engine. |
 | Models with sliding-window or Mamba/SSM layers | ✅ | Validated with Gemma-2 and Falcon-H1. The router sees only full-attention KV cache groups. |
 | Disk and multi-tier offloading (`TieringOffloadingSpec`) | ⚠️ | vLLM main emits a unified `STORAGE` medium (FS/OBJ media removed in [vLLM #48123](https://github.com/vllm-project/vllm/pull/48123)); Dynamo maps `STORAGE` to the Disk lower tier. Cache-salted requests: see [Known Limitations](#known-limitations). |
+| `SimpleCPUOffloadConnector` with `"lazy_offload": true` | ⚠️ | vLLM publishes the lazy CPU stores without tokens; Dynamo indexes each one under the identity of the GPU store of the same block. See [Lazy CPU offload](#lazy-cpu-offload). |
 | Shared-pool routing | 🚧 | Dynamo consumes per-event locality (`LOCAL` or absent → worker-local; `REMOTE` or unknown → dropped). A shared-pool index is still planned. |
 
 </Tab>
@@ -272,6 +273,42 @@ The GPU and CPU copies then evict independently:
 Without this event wiring, offloading still works inside each worker, but the
 router treats CPU-resident prefixes as cache misses.
 
+### Lazy CPU offload
+
+vLLM's `SimpleCPUOffloadConnector` with `"lazy_offload": true` copies a GPU
+block to CPU only when the GPU is about to evict it. The request that filled
+the block is usually gone by then, so vLLM publishes the CPU store with the
+block hash alone: no tokens, no parent hash, and no `extra_keys`. The router
+cannot hash such a store, so Dynamo indexes it from the GPU store of the same
+block. This happens wherever Dynamo reads the engine's ZMQ events: in the
+worker, the standalone indexer, or the KV state agent.
+
+- From a worker rank's first KV event on, Dynamo keeps, for each block that
+  rank stores on GPU, the identity the router gave the block: its local hash,
+  which already mixes in the lookahead tokens, LoRA name, cache salt, and extra
+  keys, and its parent. An entry lasts until vLLM removes the last GPU copy of
+  the block. Recording starts with the first event because vLLM publishes the
+  first CPU copy only once the GPU cache has filled.
+- A tokenless CPU store of a block with an entry is indexed under that
+  identity, as if vLLM had sent its tokens. A store of several blocks is
+  indexed up to the first block without an entry.
+
+These CPU copies stay unindexed:
+
+- copies of blocks stored on GPU before a standalone indexer restores a peer's
+  snapshot, since the snapshot does not carry the GPU identities;
+- copies of multimodal blocks;
+- copies of GPU blocks beyond `DYN_KV_EVENTS_TOKENLESS_FILL_CAPACITY` per
+  worker rank;
+- stores on the `STORAGE` medium, which the connector publishes with
+  `"kv_offload_backend": "disk"`.
+
+`DYN_KV_EVENTS_FILL_TOKENLESS_OFFLOAD_STORES=0` turns this off; see
+[KV event ingestion](../../../../reference/observability/environment-variables.mdx#kv-event-ingestion)
+for both variables. In its default eager mode, the connector publishes CPU
+stores with tokens and none of this is needed, so turning it off there saves
+recording GPU blocks.
+
 </Tab>
 <Tab title="SGLang">
 
@@ -374,6 +411,10 @@ W0 wins because it combines device-local reuse with shared-pool hits beyond that
   opportunity, not a correctness problem (no wrong KV is returned). Populating
   `extra_keys` on offload events is a known upstream deferral tracked in
   vLLM RFC [#49413](https://github.com/vllm-project/vllm/issues/49413).
+- **Lazy CPU offload leaves some CPU copies unindexed.** Copies of multimodal
+  blocks, `STORAGE`-medium stores, and copies of blocks stored on GPU before a
+  standalone indexer restores a peer's snapshot are not indexed. See
+  [Lazy CPU offload](#lazy-cpu-offload).
 
 </Tab>
 </Tabs>
@@ -442,6 +483,7 @@ curl -s localhost:8000/metrics | grep shared_cache
 | `kv_cache_events_applied` stays at zero | Workers started without `--kv-events-config` | Pass it on every aggregated worker with `"enable_kv_cache_events": true`. |
 | GPU events apply, but no `storage_tier=HostPinned` activity | vLLM older than v0.24.0, or `self_describing_kv_events` not set (`--kv-offloading-backend native` does not set it) | Upgrade vLLM and set the flag. Dynamo-managed vLLM workers log a warning at startup when KV event publishing is enabled and the flag is missing. |
 | No CPU store events although the flag is set | No complete offload block, or `cpu_bytes_to_use` is too small | Test with a prompt longer than the offload `block_size`, then increase the CPU pool if needed. |
+| No `storage_tier=HostPinned` activity with `SimpleCPUOffloadConnector` and `"lazy_offload": true` | `DYN_KV_EVENTS_FILL_TOKENLESS_OFFLOAD_STORES` set to a false value where Dynamo reads the worker's events | Unset it. See [Lazy CPU offload](#lazy-cpu-offload). |
 | Prefix matches never span workers | Non-deterministic Python block hashing | Export `PYTHONHASHSEED=0` for every worker process. |
 
 </Tab>

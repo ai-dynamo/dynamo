@@ -13,7 +13,7 @@ use dynamo_kv_events::zmq_wire::{ZmqEventNormalizer, ZmqNormalizerSnapshot};
 use dynamo_router_protocol::identity::RoutingPartitionId;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 
-use super::listener::ListenerIngestState;
+use super::listener::{ListenerIngestState, tokenless_fill_config};
 use super::registry::{ListenerRecord, WorkerRegistry};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -76,7 +76,9 @@ impl ListenerSnapshot {
                 self.engine_owned_mm_identity,
                 self.mm_request_cache_scope,
             )
-            .map_err(anyhow::Error::msg)?,
+            .map_err(anyhow::Error::msg)?
+            // A snapshot leaves the tokenless fill out; apply this process's configuration.
+            .with_tokenless_fill(tokenless_fill_config()),
             dedup: rmp_serde::from_slice(&self.dedup)
                 .context("invalid peer listener dedup state")?,
         })

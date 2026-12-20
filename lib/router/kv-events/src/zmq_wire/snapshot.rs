@@ -25,6 +25,9 @@ impl ZmqEventNormalizer {
         rmp_serde::to_vec_named(self).map(|state| ZmqNormalizerSnapshot { version, state })
     }
 
+    /// Restore a normalizer for the registered source. Settings a snapshot leaves out start at
+    /// their defaults: the caller applies its tokenless fill configuration again with
+    /// [`Self::with_tokenless_fill`].
     pub fn restore_snapshot(
         snapshot: &ZmqNormalizerSnapshot,
         block_size: u32,
