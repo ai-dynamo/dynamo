@@ -46,7 +46,7 @@ from dynamo.common.multimodal.image_loader import (
 )
 from dynamo.common.multimodal.media_source import decode_data_uri, describe_media_source
 from dynamo.common.multimodal.nvdec_decoder import probe_video_codec, should_use_nvdec
-from dynamo.common.multimodal.video_loader import VideoLoader
+from dynamo.common.multimodal.video_loader import VideoLoader, is_video_resource_error
 from dynamo.common.utils.token_ids import token_ids_to_list
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.runtime.logging import configure_dynamo_logging
@@ -752,6 +752,7 @@ class MultimodalRequestProcessor:
                     raise HttpStatusError(
                         400, "Local file access is not allowed for video", source
                     )
+                nvdec_resource_error: Exception | None = None
                 try:
                     normalized_url = await validate_media_url(url, self._url_policy)
                     scheme = urlparse(normalized_url).scheme
@@ -777,6 +778,8 @@ class MultimodalRequestProcessor:
                                     _nvdec_video_data, content, self.num_video_frames
                                 )
                             except Exception as exc:  # noqa: BLE001 - fall back
+                                if is_video_resource_error(exc):
+                                    nvdec_resource_error = exc
                                 logging.warning(
                                     "NVDEC decode failed (%s); using the vendor "
                                     "video decoder",
@@ -825,22 +828,20 @@ class MultimodalRequestProcessor:
                                 None,
                                 cause=str(exc),
                             ) from exc
-                except UrlValidationError as e:
-                    raise HttpStatusError(400, str(e), source) from e
-                except (HttpStatusError, HttpConfigurationError):
-                    # An untrusted egress proxy is deployment configuration,
-                    # not a bad request. It carries no status, so the generic
-                    # handler below would make it a 400.
-                    raise
-                except MissingMediaDecoderError as e:
-                    # A missing decoder is deployment configuration, not a bad
-                    # request: 500, not the 400 the generic handler below
-                    # assigns. The actionable text (codec, bounded spec,
-                    # installer command, vendor cause) is the message.
-                    raise HttpStatusError(
-                        500, f"Failed to load video ({source}): {e}", source
-                    ) from e
                 except Exception as e:
+                    if is_video_resource_error(e):
+                        raise
+                    if nvdec_resource_error is not None:
+                        # Software recovery failed. Keep the original server fault.
+                        raise nvdec_resource_error from e
+                    if isinstance(e, UrlValidationError):
+                        raise HttpStatusError(400, str(e), source) from e
+                    if isinstance(e, (HttpStatusError, HttpConfigurationError)):
+                        raise
+                    if isinstance(e, MissingMediaDecoderError):
+                        raise HttpStatusError(
+                            500, f"Failed to load video ({source}): {e}", source
+                        ) from e
                     status = getattr(e, "status", None) or getattr(e, "code", None)
                     raise HttpStatusError(
                         status if isinstance(status, int) and status >= 400 else 400,

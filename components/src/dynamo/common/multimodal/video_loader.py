@@ -56,7 +56,7 @@ logger = logging.getLogger(__name__)
 _FAILED_OPEN = "Could not open video stream"
 
 
-def _is_resource_error(exc: BaseException) -> bool:
+def is_video_resource_error(exc: BaseException) -> bool:
     """Host memory and file descriptor exhaustion can affect any input."""
     return isinstance(exc, MemoryError) or (
         isinstance(exc, OSError)
@@ -97,8 +97,8 @@ def _cv2_lacks_video_backend() -> bool:
         import cv2
     except ImportError:
         return False
-    except Exception as exc:  # noqa: BLE001 - a broken import has no usable video backend
-        if _is_resource_error(exc):
+    except Exception as exc:  # noqa: BLE001 - detect broken OpenCV installs
+        if is_video_resource_error(exc):
             raise
         return True
     build_info = cv2.getBuildInformation()
@@ -252,7 +252,7 @@ class VideoLoader:
                     **self._extract_nvdec_args(media_io),
                 )
             except Exception as exc:  # noqa: BLE001 - fall back to software decode
-                if _is_resource_error(exc):
+                if is_video_resource_error(exc):
                     nvdec_resource_error = exc
                 logger.warning(
                     "NVDEC decode failed for a %s clip (%s); using software decode",
@@ -262,7 +262,7 @@ class VideoLoader:
         try:
             return await asyncio.to_thread(media_io.load_bytes, content)
         except Exception as exc:
-            if _is_resource_error(exc):
+            if is_video_resource_error(exc):
                 raise
             if nvdec_resource_error is not None:
                 # Software decode could have succeeded. Once both decoders fail,
@@ -346,7 +346,7 @@ class VideoLoader:
             )
             raise
         except Exception as exc:
-            if _is_resource_error(exc):
+            if is_video_resource_error(exc):
                 raise
             # Bound the URL like the branches above: a signed URL (GCS, S3,
             # Azure SAS) is a bearer credential, and its signature must reach
@@ -495,7 +495,7 @@ class VideoLoader:
                     decoder_error = result
                 elif value_error is None and isinstance(result, ValueError):
                     value_error = result
-                elif resource_error is None and _is_resource_error(result):
+                elif resource_error is None and is_video_resource_error(result):
                     resource_error = result
                 continue
             frames, metadata = result
