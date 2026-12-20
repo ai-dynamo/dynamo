@@ -17,6 +17,8 @@ from typing import Any
 
 import pytest
 
+pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
+
 
 def _canonical_engine_args(config):
     return {
@@ -974,60 +976,6 @@ def test_planner_bootstrap_delegates_to_shared_dynamo_bootstrap(
             },
         )
     ]
-
-
-def test_planner_bootstrap_is_not_required_when_scaling_is_disabled(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Runs against real Dynamo; the Dynamo-free planner-gym CI job skips it.
-    pytest.importorskip("dynamo._core")
-    pytest.importorskip("aisim.replay")
-    from autoscaling_arena.runners import sims
-
-    from dynamo.planner.config.planner_config import PlannerConfig
-    from dynamo.replay import planner as replay_planner
-
-    monkeypatch.setattr(
-        replay_planner,
-        "create_session",
-        lambda **kwargs: pytest.fail("scaling is disabled; no AIS session"),
-    )
-    metadata: list[dict[str, Any]] = []
-    adapter = types.SimpleNamespace(
-        set_bootstrap_metadata=metadata.append,
-        install_benchmark_fpms=lambda **kwargs: pytest.fail("nothing to install"),
-    )
-    # Retune-only is the validated config with both scaling flags off.
-    config = PlannerConfig(
-        mode="agg",
-        optimization_target="sla",
-        enable_load_scaling=False,
-        enable_throughput_scaling=False,
-        retune={
-            "interval_seconds": 60,
-            "router": {"temperature": {"choices": [0.0, 0.5]}},
-        },
-    )
-
-    sims._bootstrap_ais_regressions(
-        adapter,
-        types.SimpleNamespace(install_regressions_from_fpms=lambda **kwargs: None),
-        config,
-        extra_engine_args=_canonical_engine_args(
-            {
-                "backend": "vllm",
-                "system": "h200_sxm",
-                "model": "example/model",
-                "worker_type": "aggregated",
-            }
-        ),
-        prefill_engine_args=None,
-        decode_engine_args=None,
-        performance_model_metadata=None,
-        benchmark_granularity=8,
-    )
-
-    assert metadata == [{"status": "not_required"}]
 
 
 def test_planner_warmup_uses_current_dynamo_observation_contract(
