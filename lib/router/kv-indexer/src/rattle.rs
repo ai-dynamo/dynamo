@@ -1106,7 +1106,7 @@ impl RattleTree {
 /// How many trees a [`RattleIndexer`] keeps. Lanes past this many share trees.
 const SHARDS: usize = 64;
 /// The most queued events that a lane applies under one write lock.
-const EVENT_BATCH: usize = 16;
+const EVENT_BATCH: usize = 1024;
 
 /// A [`RattleTree`] for each lane of a [`crate::ThreadPoolIndexer`]. A rank's events all reach
 /// one lane, so its blocks are all in that lane's tree, which only that lane writes.
