@@ -1379,6 +1379,7 @@ mod tests {
         let [plain, _chained] = [false, true].map(|retain_kv_transfer_chain| {
             let options = LowerTierQueryOptions {
                 retain_kv_transfer_chain,
+                ..Default::default()
             };
             let inline_matches = inline.query(sequence, device_matches, options);
             let threaded_matches =
@@ -1428,6 +1429,7 @@ mod tests {
                 block_hashes: vec![ExternalSequenceBlockHash(101)],
                 owner_prefix_blocks: vec![(device_worker.into(), 1)],
                 source_intervals: Vec::new(),
+                local_disk_prefix_blocks: Default::default(),
                 routing_snapshot: None,
             }),
         };
@@ -1464,6 +1466,7 @@ mod tests {
             &device_matches,
             LowerTierQueryOptions {
                 retain_kv_transfer_chain: true,
+                ..Default::default()
             },
         );
         assert!(

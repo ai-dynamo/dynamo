@@ -492,6 +492,7 @@ impl RouterRun {
                 hashes,
                 LowerTierQueryOptions {
                     retain_kv_transfer_chain: self.retain_kv_transfer_chain,
+                    ..Default::default()
                 },
                 Some(reusable_blocks as usize),
             )

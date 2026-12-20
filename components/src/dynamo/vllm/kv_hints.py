@@ -85,7 +85,12 @@ def _secondary_tiers(engine_args: AsyncEngineArgs) -> list[_SecondaryTier]:
             if isinstance(tier, Mapping):
                 tiers.append(
                     _SecondaryTier(
-                        connector, role, config.get("spec_name"), is_builtin, tier, config
+                        connector,
+                        role,
+                        config.get("spec_name"),
+                        is_builtin,
+                        tier,
+                        config,
                     )
                 )
     return tiers
@@ -101,7 +106,11 @@ def kvcr_host_capacity_blocks(
     ignores the slot count when ``kvcr_service_socket_path`` is set, so that setup
     reports nothing.
     """
-    kvcr = [(t.connector_config, t.config) for t in _secondary_tiers(engine_args) if t.config.get("type") == "kvcr"]
+    kvcr = [
+        (t.connector_config, t.config)
+        for t in _secondary_tiers(engine_args)
+        if t.config.get("type") == "kvcr"
+    ]
     if len(kvcr) != 1 or kvcr[0][1].get("kvcr_service_socket_path") is not None:
         return None
     config, tier = kvcr[0]
@@ -122,7 +131,11 @@ def kvcr_inventory_is_process_local(engine_args: AsyncEngineArgs) -> bool:
     survives an engine restart. A worker without a ``kvcr`` tier owns no KVCR
     inventory.
     """
-    kvcr = [t.config for t in _secondary_tiers(engine_args) if t.config.get("type") == "kvcr"]
+    kvcr = [
+        t.config
+        for t in _secondary_tiers(engine_args)
+        if t.config.get("type") == "kvcr"
+    ]
     return bool(kvcr) and all(t.get("kvcr_service_socket_path") is None for t in kvcr)
 
 
@@ -172,12 +185,12 @@ def _kvcr_remote_fetch_capabilities(tier: _SecondaryTier) -> dict[str, list[str]
         return {}
 
     backend_configs = import_module("kvcr.config").KVCRBackendConfigs
-    for field, type_name in (
+    for config_field, type_name in (
         ("ssd_pooling_g3", "SsdPoolingG3Options"),
         ("nixlmosaic_g3", "NixlMosaicG3Options"),
     ):
         if (option_type := getattr(kvcr, type_name, None)) is not None:
-            return resolver(backend_configs(**{field: option_type(**options)}))
+            return resolver(backend_configs(**{config_field: option_type(**options)}))
     return {}
 
 

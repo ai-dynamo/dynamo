@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use super::config::RouterConfigOverride;
 use super::filter::RoutingEligibility;
 use super::overlap::{OverlapSignals, SelectedWorkerTierSnapshot};
-use super::prefill_load::effective_prefill_tokens;
 use crate::kv_hints::{
     KvCopySource, KvTransferCandidateSource, KvTransferCandidates, KvTransferSourceChoice,
 };

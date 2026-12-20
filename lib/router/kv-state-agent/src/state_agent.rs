@@ -40,6 +40,7 @@ use dynamo_kv_events::zmq_wire::{
 use dynamo_kv_indexer::host::{
     CanonicalIdentityMaterial, ExplicitIdentityMap, KvIndexerMetrics, KvStateAgentIdentity,
     KvStateAgentStatus, KvStateAttachmentStatus, KvStateProtocolVersion, LocalKvIndexer,
+    RouterHintSourceMetadata,
 };
 use dynamo_router_protocol::identity::{CacheOwnerId, StableDpSlotId};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
@@ -942,7 +943,10 @@ impl KvStateAgent {
             protocol_version: identity.protocol_version,
             event_topic: KV_STATE_EVENT_TOPIC_V2.to_string(),
             recovery_control_target: recovery_target.clone(),
-            router_hint_source: persistent_hint_metadata(config.slot.router_hint_source),
+            router_hint_source: RouterHintAdvertisement::new(
+                persistent_hint_metadata(config.slot.router_hint_source.metadata().cloned()),
+                config.slot.router_hint_source.requires_native_ids(),
+            ),
         };
         let persistent_source = match register_advertisement(
             &component,

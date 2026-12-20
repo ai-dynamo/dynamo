@@ -357,9 +357,14 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_overlap_is_side_effect_free_when_not_eligible() {
-        let refresher = CountingRefresher {
-            calls: AtomicUsize::new(0),
-        };
+        let refresher = TieredOverlapRefresher::new(
+            FakeProvider {
+                calls: Arc::new(AtomicUsize::new(0)),
+                fail: false,
+            },
+            CacheHitWeights::default(),
+            16,
+        );
         let enqueue_at = tokio::time::Instant::now();
         let now = enqueue_at + Duration::from_secs(1);
         let hashes = [LocalBlockHash(1)];
@@ -375,7 +380,7 @@ mod tests {
             .await
             .is_none()
         );
-        assert_eq!(refresher.calls.load(Ordering::Relaxed), 0);
+        assert_eq!(refresher.provider.calls.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

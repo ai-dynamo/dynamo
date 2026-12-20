@@ -535,6 +535,7 @@ struct SchedulerQueueActor<P: SequencePublisher, C: WorkerConfigLike, Sel: Worke
     /// Refreshes the overlap scores of heads that waited long; `None` when the queue has no
     /// refresher or the refresh is disabled.
     head_refresher: Option<HeadRefresher>,
+    overlap_scores_refresh: Option<Arc<dyn OverlapScoresRefresh>>,
     eligibility: QueueEligibility,
     non_max_overlap_selection_observer: Arc<OnceLock<NonMaxOverlapSelectionObserver>>,
     /// Per-candidate cost capture for admitted selections, installed once by the host.
@@ -783,6 +784,9 @@ impl<
             block_size,
             selector,
             prefill_load_estimator,
+            overlap_scores_refresh: overlap_scores_refresh
+                .clone()
+                .map(|refresh| refresh as Arc<dyn OverlapScoresRefresh>),
             head_refresher: overlap_scores_refresh.zip(overlap_refresh_after).map(
                 |(refresher, after)| {
                     HeadRefresher::new(refresher, after, Arc::clone(&actor_wake), block_size)
@@ -3680,6 +3684,7 @@ mod tests {
             selector,
             prefill_load_estimator: None,
             head_refresher: None,
+            overlap_scores_refresh: None,
             eligibility: queue.eligibility.clone(),
             non_max_overlap_selection_observer: Arc::clone(
                 &queue.non_max_overlap_selection_observer,
@@ -8313,6 +8318,7 @@ mod tests {
             calls: AtomicUsize::new(0),
             last_retain_kv_transfer_chain: AtomicBool::new(false),
             response: RefreshedOverlap::default(),
+            current_disk_snapshot: None,
         });
         actor.head_refresher = Some(HeadRefresher::new(
             Arc::clone(&refresher) as Arc<dyn OverlapScoresRefresh>,

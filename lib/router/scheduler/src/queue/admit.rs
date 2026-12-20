@@ -117,7 +117,9 @@ impl<
         {
             prepared = None;
             disk_hint_diagnostics::rejected(
-                "selection", Rejection::StaleOwner, request.mode.request_id(),
+                "selection",
+                Rejection::StaleOwner,
+                request.mode.request_id(),
             );
         }
         self.eligibility.with_refresh(

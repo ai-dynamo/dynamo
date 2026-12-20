@@ -906,6 +906,7 @@ mod tests {
                     sequence.clone(),
                     LowerTierQueryOptions {
                         retain_kv_transfer_chain: true,
+                        ..Default::default()
                     },
                 )
                 .await
@@ -990,6 +991,7 @@ mod tests {
                         sequence.clone(),
                         LowerTierQueryOptions {
                             retain_kv_transfer_chain: true,
+                            ..Default::default()
                         },
                         limit,
                     )
@@ -1072,6 +1074,7 @@ mod tests {
                         sequence.clone(),
                         LowerTierQueryOptions {
                             retain_kv_transfer_chain: true,
+                            ..Default::default()
                         },
                     )
                     .await
@@ -1161,6 +1164,7 @@ mod tests {
                     sequence,
                     LowerTierQueryOptions {
                         retain_kv_transfer_chain: true,
+                        ..Default::default()
                     },
                 )
                 .await
@@ -1229,6 +1233,7 @@ mod tests {
                     sequence.clone(),
                     LowerTierQueryOptions {
                         retain_kv_transfer_chain: retain,
+                        ..Default::default()
                     },
                     Some(2),
                 )

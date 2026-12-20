@@ -43,8 +43,8 @@
 //!   `dropped_book_selection_during_routing_record_frees_booking_and_claim`).
 
 use super::hint::{BookingHint, booking_hint};
-use dynamo_kv_indexer::max_reusable_blocks;
 use crate::disk_hint_diagnostics::{self, Rejection};
+use dynamo_kv_indexer::max_reusable_blocks;
 use dynamo_session_affinity::{SessionAffinityMode, validate_dispatch_target};
 
 /// `try_acquire` then `join_initializing` attempts before a commit that finds

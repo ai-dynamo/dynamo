@@ -168,7 +168,8 @@ impl FetchSources {
                                 KvTransferCandidateSource::Worker(worker) => {
                                     observer.observe_worker(worker)
                                 }
-                                KvTransferCandidateSource::CacheOwner(key) => {
+                                KvTransferCandidateSource::CacheOwner(key)
+                                | KvTransferCandidateSource::DiskCacheOwner(key) => {
                                     observer.observe_cache_owner(key)
                                 }
                             }

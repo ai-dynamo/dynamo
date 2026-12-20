@@ -37,7 +37,6 @@ dynamo-kv-router = { workspace = true, features = ["ingest-zmq", "replica-sync-z
 dynamo-scheduler = { workspace = true, features = ["bench"] }
 dynamo-slot-tracker = { workspace = true }
 dynamo-worker-selection = { workspace = true }
-dynamo-kv-indexer = { workspace = true }
 rustc-hash = "2.1.1"
 criterion = "0.5"
 tempfile = { workspace = true }

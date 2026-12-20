@@ -76,15 +76,24 @@ pub(super) fn booking_hint(
             .kv_copy_source
             .filter(|_| worker_accepts_hints)
             .map(|copy| {
-                let locations = if let KvTransferCandidateSource::DiskCacheOwner(owner) = copy.source() {
-                    let live = entry.indexer.residency_routing_snapshot();
-                    let candidates = booking.kv_transfer_candidates.ok_or(Rejection::MissingChain)?;
-                    Some(disk_copy_locations(&*workers, candidates, &copy, owner, live.as_deref())?)
-                } else {
-                    booking.kv_transfer_candidates.and_then(|candidates| {
-                        kv_copy_locations(&*workers, candidates, &copy, None)
-                    })
-                };
+                let locations =
+                    if let KvTransferCandidateSource::DiskCacheOwner(owner) = copy.source() {
+                        let live = entry.indexer.residency_routing_snapshot();
+                        let candidates = booking
+                            .kv_transfer_candidates
+                            .ok_or(Rejection::MissingChain)?;
+                        Some(disk_copy_locations(
+                            &*workers,
+                            candidates,
+                            &copy,
+                            owner,
+                            live.as_deref(),
+                        )?)
+                    } else {
+                        booking.kv_transfer_candidates.and_then(|candidates| {
+                            kv_copy_locations(&*workers, candidates, &copy, None)
+                        })
+                    };
                 let locations = locations.and_then(|locations| {
                     let candidates = booking.kv_transfer_candidates?;
                     let local_sources = [

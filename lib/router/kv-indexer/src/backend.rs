@@ -394,6 +394,12 @@ impl Indexer {
         hashes: &[ExternalSequenceBlockHash],
         translated: &mut Option<Vec<Option<ExternalSequenceBlockHash>>>,
     ) -> bool {
+        let source = match source {
+            crate::KvTransferCandidateSource::DiskCacheOwner(owner) => {
+                crate::KvTransferCandidateSource::CacheOwner(owner)
+            }
+            source => source,
+        };
         let Some((primary, lower_tier)) = self.block_id_tables() else {
             return false;
         };
@@ -1886,6 +1892,7 @@ mod tests {
                 sequence.clone(),
                 LowerTierQueryOptions {
                     retain_kv_transfer_chain: true,
+                    ..Default::default()
                 },
             )
             .await
@@ -2009,6 +2016,7 @@ mod tests {
                     sequence,
                     LowerTierQueryOptions {
                         retain_kv_transfer_chain: true,
+                        ..Default::default()
                     },
                 )
                 .await
