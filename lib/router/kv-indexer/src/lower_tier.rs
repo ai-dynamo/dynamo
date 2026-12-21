@@ -63,13 +63,19 @@ type OwnerBlocks = OwnerBlockIndex;
 #[cfg(feature = "rattle-lower-tier")]
 type OwnerBlocks = rattle::RattleOwned;
 
-/// Rust edges hold workers directly, so a walk carries no owner ids.
+/// Rust edges hold workers and cache owners directly, so a walk carries no owner ids.
 #[cfg(not(feature = "rattle-lower-tier"))]
-#[derive(Default)]
-struct ActiveIds(());
+struct ActiveIds<K = WorkerWithDpRank>(std::marker::PhantomData<K>);
+
+#[cfg(not(feature = "rattle-lower-tier"))]
+impl<K> Default for ActiveIds<K> {
+    fn default() -> Self {
+        Self(std::marker::PhantomData)
+    }
+}
 
 #[cfg(feature = "rattle-lower-tier")]
-type ActiveIds = rattle::ActiveIds;
+type ActiveIds<K = WorkerWithDpRank> = rattle::ActiveIds<K>;
 
 /// What a fetch source's edge membership checks need besides the source.
 #[cfg(not(feature = "rattle-lower-tier"))]
@@ -873,6 +879,7 @@ impl EdgeOwnersEntry {
         view: OwnerView<'_>,
         active: &HintSourceSet,
         matched: &mut HintSourceSet,
+        _ids: &mut ActiveIds<ResidencyOwnerKey>,
     ) {
         let mut retain = |owner: ResidencyOwnerKey| {
             if active.contains(&owner) {
@@ -1800,6 +1807,7 @@ fn advance_state_to_breakpoint(
     // Owner set of the last edge the active sets were intersected with.
     let mut prev_owner_set: Option<OwnerSetFingerprint> = None;
     let mut active_ids = ActiveIds::default();
+    let mut hint_ids = ActiveIds::<ResidencyOwnerKey>::default();
 
     while cur_pos < next_breakpoint
         && (!active_workers.is_empty()
@@ -1893,6 +1901,7 @@ fn advance_state_to_breakpoint(
                 view,
                 &active_hint_sources,
                 &mut hint_source_scratch,
+                &mut hint_ids,
             );
             // Sources missing from this edge matched every block before it.
             if hint_source_scratch.len() < active_hint_sources.len()

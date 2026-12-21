@@ -62,9 +62,10 @@ for the inlined Rust:
   walk over them stays in Rust. On `lower_tier_timing` (1,000 workers whose chains branch off 32
   shared prefixes, one thread, 3 runs each) it applies events 10–20% faster, 119–129 against
   143–148 ns per block, and queries take 47.2–47.8 against 45.5–47.2 µs. A walk keeps the owner
-  ids of its workers and fetch sources, so an edge with many owners costs one call into Rattle
-  for all of them. On `mooncake_bench`'s lower-tier mode its query p50 is still 15–30% higher,
-  and it also finds about 10% more lower-tier hits than Rust, so it stays off under `rattle`.
+  ids of its workers, hint sources and fetch sources, so an edge with many owners costs one call
+  into Rattle for all of them. On `mooncake_bench`'s lower-tier mode (256 or 65,536 host blocks,
+  huge pages on both, 2 runs each) both keep up and hit on the same lookups to within 1%, but its
+  query p50 is still about 20% higher, 411–418 against 343–354 µs, so it stays off under `rattle`.
 
 `dynamo-slot-tracker`'s `rattle-membership` feature also holds active prompts in a Rattle
 `kv_indexer` tree instead of the Rust prompt trie. `rattle` leaves it off because it is slower:

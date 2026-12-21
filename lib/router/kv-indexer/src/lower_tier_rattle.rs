@@ -120,13 +120,21 @@ fn untagged(id: u32) -> OwnerId {
     OwnerId(id & !EXACT)
 }
 
-/// Owner ids of a grouped walk's active workers, carried from the edge that
-/// matched them so the next multi-owner edge needs no id lookups.
-#[derive(Default)]
-pub(super) struct ActiveIds {
-    pairs: Vec<(WorkerWithDpRank, u32)>,
-    /// `pairs` holds exactly the active workers.
+/// Tagged owner ids of a grouped walk's active workers or hint sources, carried
+/// from the edge that matched them so the next multi-owner edge needs no id lookups.
+pub(super) struct ActiveIds<K = WorkerWithDpRank> {
+    pairs: Vec<(K, u32)>,
+    /// `pairs` holds exactly the active set.
     valid: bool,
+}
+
+impl<K> Default for ActiveIds<K> {
+    fn default() -> Self {
+        Self {
+            pairs: Vec::new(),
+            valid: false,
+        }
+    }
 }
 
 /// A fetch source's tagged owner id, as the edges store it.
@@ -140,7 +148,6 @@ struct Scratch {
     ids: Vec<u32>,
     found: Vec<bool>,
     owners: Vec<u32>,
-    keys: Vec<ResidencyOwnerKey>,
 }
 
 thread_local! {
@@ -658,45 +665,54 @@ impl RattleEdge<'_> {
         view: OwnerView<'_>,
         active: &HintSourceSet,
         matched: &mut HintSourceSet,
+        ids: &mut ActiveIds<ResidencyOwnerKey>,
     ) {
+        let known = ids.valid && ids.pairs.len() == active.len();
+        ids.valid = false;
+        if !known {
+            ids.pairs.clear();
+        }
         if let Some(small) = self.small() {
+            ids.pairs.clear();
             for &id in &small[..self.small_len()] {
                 if let Some(owner) = view.exact(untagged(id))
                     && active.contains(&owner)
+                    && matched.insert(owner)
                 {
-                    matched.insert(owner);
+                    ids.pairs.push((owner, id));
                 }
             }
+            ids.valid = true;
             return;
         }
         SCRATCH.with_borrow_mut(|scratch| {
             if self.head.exact as usize <= active.len() {
                 self.owners(true, &mut scratch.owners);
-                matched.extend(
-                    scratch
-                        .owners
-                        .iter()
-                        .filter_map(|&id| view.exact(untagged(id)))
-                        .filter(|owner| active.contains(owner)),
-                );
-            } else {
-                scratch.keys.clear();
-                scratch.ids.clear();
-                for &owner in active {
-                    if let Some(id) = view.exact_id(owner) {
-                        scratch.keys.push(owner);
-                        scratch.ids.push(id.0 | EXACT);
+                ids.pairs.clear();
+                for &id in &scratch.owners {
+                    if let Some(owner) = view.exact(untagged(id))
+                        && active.contains(&owner)
+                        && matched.insert(owner)
+                    {
+                        ids.pairs.push((owner, id));
                     }
                 }
+            } else {
+                if !known {
+                    ids.pairs.extend(
+                        active.iter().filter_map(|&owner| {
+                            view.exact_id(owner).map(|id| (owner, id.0 | EXACT))
+                        }),
+                    );
+                }
+                scratch.ids.clear();
+                scratch.ids.extend(ids.pairs.iter().map(|&(_, id)| id));
                 self.has(&scratch.ids, &mut scratch.found);
-                matched.extend(
-                    scratch
-                        .keys
-                        .iter()
-                        .zip(&scratch.found)
-                        .filter_map(|(owner, &found)| found.then_some(*owner)),
-                );
+                let mut found = scratch.found.iter();
+                ids.pairs.retain(|_| found.next().copied().unwrap_or(false));
+                matched.extend(ids.pairs.iter().map(|&(owner, _)| owner));
             }
+            ids.valid = true;
         });
     }
 }
