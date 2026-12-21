@@ -25,6 +25,8 @@ use crate::policy::{
 use crate::request::{RequestInfo, WorkerSelectionRequest};
 use crate::softmax_picker::SoftmaxPicker;
 
+use crate::experimental::encoder_work::EncoderWork;
+
 pub use crate::request::CallerHints;
 
 pub use crate::conditional_disagg::{
@@ -134,19 +136,20 @@ pub trait WorkerSelectionPolicyHostExt: sealed::Sealed + Sized {
     ) -> Result<RowPick, SelectionFailure>;
 
     /// Take out this policy's picker for hosted selection, when the policy can run there:
-    /// it has no filters, no scorers and no runtime config, and its picker declares at
-    /// most [`WorkerInputs::ACTIVE_REQUESTS`](crate::WorkerInputs::ACTIVE_REQUESTS). Any
-    /// other policy comes back unchanged.
+    /// it has no filters, scorers or runtime config, and its picker declares only
+    /// active requests or devices. Any other policy comes back unchanged.
     ///
-    /// Passing this check doesn't make a policy run hosted: for now the hosts call it only
-    /// for the `--router-mode` types (random, round-robin, least-loaded), in the routing
-    /// host and as `PushRouter`'s instance selectors. A picker-only type named in a policy
-    /// file still runs on the KV path.
+    /// Routing modes use this conversion. A picker-only policy named in the
+    /// policy file runs on the KV path for public endpoints. The dedicated
+    /// Encode hop uses [`Self::into_encoder_picker`].
     ///
     /// The picker then serves every request for its role, so each factory call must build
     /// a fresh one. Pins and session affinity are applied by the host before selection, so
     /// [`WorkerSelectionPolicy::with_exclusive_affinity`] has no effect there.
     fn into_hosted_picker(self) -> Result<HostedWorkerPicker, Self>;
+
+    /// Dedicated Encode also supplies per-request and per-worker media summaries.
+    fn into_encoder_picker(self) -> Result<HostedWorkerPicker, Self>;
 }
 
 /// How a host sets the values a policy reads from a [`SelectionConfig`], starting from
@@ -201,6 +204,25 @@ pub fn request_info<'a>(
         pinned_worker,
         caller_hints,
     )
+}
+
+/// Construct a media summary from slot counts and complete decoded pixel/frame totals.
+pub fn encoder_work(
+    images: usize,
+    videos: usize,
+    audio: usize,
+    other: usize,
+    image_pixels: Option<u64>,
+    video: Option<(u64, u64)>,
+) -> EncoderWork {
+    EncoderWork {
+        images,
+        videos,
+        audio,
+        other,
+        image_pixels,
+        video,
+    }
 }
 
 /// The `LOAD` row for one rank from its load projection. `observed` is false for a rank

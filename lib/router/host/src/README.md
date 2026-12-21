@@ -32,6 +32,9 @@ An advertised file takes precedence over the frontend file. A global KV override
 hop alone. Rust embedders can supply `RouterPlugins::with_dedicated_encoder(name, factory)`.
 A configured picker sees admitted workers and can request local active counts and registered
 devices. Pickers that read counts run under the endpoint admission lock and must never block.
+An encoder picker declaring `ENCODER_WORK` also gets the request's media summary and per-worker
+totals from this frontend and encoder generation. The host takes the media lock before the
+endpoint occupancy lock for selection, fallback and release. Neither lock spans an await.
 `prefill_router/conditional_bypass.rs` plans conditional admission;
 `prefill_router/mod.rs` handles the Prefill hop and Decode continuation.
 
@@ -126,7 +129,7 @@ Successful consumption adds no cleanup wait.
 | Aggregated | `RoutingHost` of the aggregated set | KV or builtin | Yes (KV) | Owns the request's classifier lifecycle. |
 | Decode | `RoutingHost` of the decode set | KV with the decode profile written by `PrefillRouter`; the queue is a pass-through | Yes (KV) | Selects, books and dispatches. `ModelWatcher` builds its `KvRouter` without the classifier, so it starts no classifier lifecycle: `PrefillRouter` drives `Responding` / `Completed` / `Aborted` from this stage's response stream. |
 | Prefill | `PrefillRouter` → prefill `RoutingHost` | KV or builtin; a prefill card that declares `router_config` overrides the decode set's mode | Yes (KV) | A KV-routed binding owns `RequestClassifier` + `DispatchGate`, and `PrefillRouter` owns the request's `RequestLifecycle`; see [Classifier ownership](#classifier-ownership-in-disaggregated-serving). A binding without the classifier starts no lifecycle; `PrefillRouter` still resumes one that a classified attempt parked. |
-| Encode | `EncoderRouter` | Hosted picker, round-robin by default | Local occupancy for pickers that read active requests | Occupancy ends with the encode stream. Cleanup of unused results stays pinned to the producer. |
+| Encode | `EncoderRouter` | Hosted picker, round-robin by default | Local occupancy for pickers that read active requests or encoder work | Occupancy ends with the encode stream. Cleanup of unused results stays pinned to the producer. |
 
 ### Classifier ownership in disaggregated serving
 
@@ -244,6 +247,7 @@ errors, which return to the client.
 | Aggregated prompt-logprob cache credit | `output_options.prompt_logprobs`: when present, including zero, selection conservatively counts the full prompt without cache credit |
 | Excluded workers, parked classifier lifecycle, a decode stop marked for retry | `PreprocessedRequest::migration_state` |
 | Staged KV that only this decode can release | `PreprocessedRequest::staged_kv_cleanup` |
+| Encoder work (experimental picker input) | Media slots and available decoded shapes from `PreprocessedRequest::multi_modal_data`. The dedicated Encode hop tracks outstanding totals until the encode stream ends. Runtime EPP does not select through this hop. |
 | Encoder handoff / mandatory prefill | `PreprocessedRequest::encoder_result` and `requires_encoder_result` from the admitted prefill card |
 | Query-only selection (KV plane) | annotation `query_instance_id` in `PreprocessedRequest::annotations` |
 | Decode progress (experimental picker input) | Original streamed-output observations in this frontend's native bookings; enabled by the policy's `DECODE_PROGRESS` declaration, independent of output-block accounting. The standalone EPP has no producer and supplies none. |

@@ -133,6 +133,7 @@ impl<'a> RequestInfo<'a> {
 /// Holds values, not the request: the kernel builds it once per selection from the
 /// request it owns, so a policy sees exactly the fields the accessors expose.
 pub struct WorkerSelectionRequest<'a> {
+    pub(crate) encoder_work: Option<&'a crate::experimental::encoder_work::EncoderWork>,
     pub(crate) decode_progress: Option<&'a dyn super::host::DecodeProgressSource>,
     pub(crate) info: RequestInfo<'a>,
     pub(crate) request_blocks: u64,
@@ -214,6 +215,7 @@ impl<'a> crate::host::WorkerSelectionRequestHostExt<'a> for WorkerSelectionReque
     #[inline]
     fn new(info: RequestInfo<'a>, block_size: u32) -> Self {
         Self {
+            encoder_work: None,
             decode_progress: None,
             info,
             request_blocks: match block_size {

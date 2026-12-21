@@ -272,14 +272,39 @@ where
         &self,
         request: SingleIn<T>,
     ) -> anyhow::Result<(PinnedRoute<T, U>, ManyOut<U>)> {
-        self.select_and_dispatch_instance(request, |_, instance| {
-            Ok(PinnedRoute::new(
-                self.addressed.clone(),
-                instance,
-                self.establish_timeout
-                    .filter(|_| self.fault_detection_enabled),
-            ))
-        })
+        self.select_and_dispatch_instance(request, |_, instance| Ok(self.pin(instance)))
+            .await
+    }
+
+    fn pin(&self, instance: &Instance) -> PinnedRoute<T, U> {
+        PinnedRoute::new(
+            self.addressed.clone(),
+            instance,
+            self.establish_timeout
+                .filter(|_| self.fault_detection_enabled),
+        )
+    }
+
+    /// Dispatch a host-selected worker and keep its resolved transport for cleanup.
+    /// The host owns the reservation and moves it on fallback before sending.
+    pub async fn dispatch_preselected_with_pinned_route(
+        &self,
+        request: SingleIn<T>,
+        worker_id: u64,
+        policy_name: &str,
+        on_resolved: impl FnOnce(u64),
+    ) -> anyhow::Result<(PinnedRoute<T, U>, ManyOut<U>)> {
+        self.dispatch_with_fault_detection(
+            worker_id,
+            request,
+            TransportFallback::Allow,
+            OverloadCheck::Required,
+            Some(policy_name),
+            |_, instance| {
+                on_resolved(instance.id());
+                Ok(self.pin(instance))
+            },
+        )
         .await
     }
 

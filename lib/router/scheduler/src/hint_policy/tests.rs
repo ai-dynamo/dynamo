@@ -175,6 +175,21 @@ fn role_policies(policies: Vec<(&str, Recorder)>, defaults: bool) -> RoleHintPol
 }
 
 #[test]
+fn kv_selection_rejects_encoder_work_even_for_a_public_encode_endpoint() {
+    let error = resolve_role(
+        WorkerType::Encode,
+        &selection(WorkerInputs::ENCODER_WORK),
+        role_policies(vec![], false),
+        true,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        PluginConfigError::EncoderWorkUnavailable { .. }
+    ));
+}
+
+#[test]
 fn resolve_role_runs_the_copy_consumer_first_then_configured_order() {
     let responsibilities = resolve_role(
         WorkerType::Prefill,

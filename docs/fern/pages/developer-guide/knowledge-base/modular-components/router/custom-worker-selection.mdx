@@ -431,6 +431,22 @@ For a dedicated multimodal encoder, select a linked picker under `worker_selecti
 
 ![Your policy crate registers its plugins with catalog::register, and the router policy YAML names them. Both feed the RouterPluginRegistry, which resolve_plugins turns into a RouterPlugins bundle. The HTTP frontend and the Python KvRouter both pass the bundle to shared router construction, which builds one worker selector per router.](../../../../../assets/img/router-plugin-registration.svg)
 
+### Encoder Work
+
+**Experimental.** In a dedicated encoder picker, declare `ENCODER_WORK` in `required_worker_inputs()`. Import `ENCODER_WORK`, `EncoderWorkRequest`, and `EncoderWorkByRow` from `dynamo_kv_router::plugins::experimental::encoder_work`.
+
+Read `request.encoder_work()` for the incoming request and `input.active_encoder_work(row)` for calls already assigned to a candidate. Each frontend tracks its own calls for the current encoder generation. A transport fallback moves the work to the final worker. Completion, error, or cancellation releases it before prefill.
+
+| Accessor | Unit |
+|---|---|
+| `images()`, `videos()`, `audio_clips()`, `other_items()` | Media slots by kind, including URLs and UUID-only images |
+| `image_pixels()` | Sum of decoded image heights times widths |
+| `video_frames()`, `video_pixels()` | Sampled frame count and pixels across those frames |
+
+A valid idle row reports zero. If any slot lacks a usable decoded shape, that modality's shape totals return `None`. Use its slot count as a fallback. The picker never fetches or decodes media. Audio counts cover clips passed through to the encoder. The frontend media decoder does not support audio, and the picker receives no audio duration.
+
+Declare `ACTIVE_REQUESTS` separately to read endpoint-wide counts. Those counts can include requests from a different generation. Neither input measures GPU time or embedding cache hits.
+
 ## API Reference
 
 <a id="public-plugin-api-and-compatibility"></a>

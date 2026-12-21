@@ -223,6 +223,49 @@ worker set, including any entry masked by a global KV override.
 
 The `min_device_overlap_blocks` parameter is a hard filter. A value of `0` keeps cold workers for a smoke test. If every worker is below a positive threshold, Dynamo returns HTTP 503.
 
+### Read Media in a Dedicated Encoder Picker
+
+**Experimental.** A linked picker can read incoming media and the media already assigned to
+each candidate. This example chooses the row with the fewest clips of the incoming kind.
+For mixed requests, it checks video first, then audio, then images.
+
+```rust
+use dynamo_kv_router::plugins::{
+    experimental::encoder_work::{ENCODER_WORK, EncoderWorkByRow, EncoderWorkRequest},
+    worker_selection::*,
+};
+
+struct FewestItems;
+
+impl WorkerPicker for FewestItems {
+    fn required_worker_inputs(&self) -> WorkerInputs {
+        ENCODER_WORK
+    }
+
+    fn pick(
+        &self,
+        request: &WorkerSelectionRequest<'_>,
+        input: WorkerInputView<'_>,
+    ) -> Result<usize, WorkerSelectionPolicyError> {
+        let incoming = request.encoder_work()
+            .ok_or_else(|| WorkerSelectionPolicyError::failed("missing encoder work"))?;
+        (0..input.len()).min_by_key(|&row| {
+            let Some(active) = input.active_encoder_work(row) else { return usize::MAX };
+            if incoming.videos() > 0 {
+                active.videos()
+            } else if incoming.audio_clips() > 0 {
+                active.audio_clips()
+            } else {
+                active.images()
+            }
+        }).ok_or_else(|| WorkerSelectionPolicyError::failed("empty encoder pool"))
+    }
+}
+```
+
+Register the picker in a policy without scorers or filters. Select that policy under
+`worker_selection.encode` for a dedicated encoder. Built-in policies keep their existing behavior.
+
 ## 6. Build and Test
 
 Run these commands from the Dynamo repository root:

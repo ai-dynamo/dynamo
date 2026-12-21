@@ -26,3 +26,6 @@ pub use dynamo_worker_selection::experimental::resident_blocks;
 
 /// Live frontend-local decode progress, read by a worker-selection picker.
 pub use dynamo_worker_selection::experimental::decode_progress;
+
+/// Request and in-flight media on the dedicated Encode hop.
+pub use dynamo_worker_selection::experimental::encoder_work;

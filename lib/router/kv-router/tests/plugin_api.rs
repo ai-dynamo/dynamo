@@ -231,6 +231,42 @@ fn active_requests_pickers_select_through_the_hosted_api() {
         picker.select(&[], None, &HostedSelectionRequest::new(0));
 }
 
+#[test]
+fn media_inputs_require_a_dedicated_encoder_picker() {
+    use dynamo_kv_router::plugins::experimental::encoder_work::{
+        ENCODER_WORK, EncoderWork, EncoderWorkByRow, EncoderWorkRequest,
+    };
+
+    struct MediaPicker;
+    impl WorkerPicker for MediaPicker {
+        fn required_worker_inputs(&self) -> WorkerInputs {
+            ENCODER_WORK
+        }
+
+        fn pick(
+            &self,
+            request: &WorkerSelectionRequest<'_>,
+            input: WorkerInputView<'_>,
+        ) -> Result<usize, WorkerSelectionPolicyError> {
+            let _: Option<&EncoderWork> = request.encoder_work();
+            let _: Option<EncoderWork> = input.active_encoder_work(0);
+            panic!("missing inputs must fail before the callback")
+        }
+    }
+
+    let policy = WorkerSelectionPolicy::new("encode", vec![], Box::new(MediaPicker));
+    let Err(policy) = policy.into_hosted_picker() else {
+        panic!("ordinary host lacks media")
+    };
+    let Ok(picker) = policy.into_encoder_picker() else {
+        panic!("dedicated encoder accepts media")
+    };
+    assert!(matches!(
+        picker.select(&[4], None, &HostedSelectionRequest::new(0)),
+        Err(SelectionFailure::Policy(_))
+    ));
+}
+
 /// Picks the first CPU row, reading each row's device with no input group.
 struct CpuFirstPicker;
 

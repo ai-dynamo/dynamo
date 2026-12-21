@@ -151,6 +151,15 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                 request.context(),
             ));
         }
+        if request
+            .extra_args
+            .as_ref()
+            .and_then(|v| v.get("hold_encode"))
+            == Some(&json!(true))
+        {
+            self.1.send((self.0, request.content().clone())).unwrap();
+            self.2.acquire().await.unwrap().forget();
+        }
         if request.sampling_options.n == Some(2) {
             return Ok(ResponseStream::new(
                 Box::pin(stream::iter([Annotated {
@@ -475,7 +484,7 @@ async fn release_support_is_negotiated_per_handoff() {
         .await
         .unwrap();
     let _: Vec<_> = response.collect().await;
-    fixture.retire_producer().await;
+    fixture.retire_producer(1).await;
     let mut cleanup = EncoderResultCleanup {
         route,
         request: None,
@@ -880,9 +889,9 @@ impl Fixture {
         .expect("producer must receive the handoff release")
     }
 
-    async fn retire_producer(&self) {
+    async fn retire_producer(&self, generation: u64) {
         self.admissions.send_replace(vec![self.ids[1]]);
-        self.wait_ready(1).await;
+        self.wait_ready(generation).await;
         let binding = self.router.binding.load_full().unwrap();
         self._runtimes[0]
             .discovery()
@@ -1221,6 +1230,204 @@ async fn encoder_picker_routes_admitted_requests_and_releases_occupancy() {
     assert_eq!(load.load(free), 0);
     drop(stream);
     assert_eq!(load.load(busy), 0);
+    drop(binding);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn encoder_work_tracks_mixed_requests_through_error_and_cancellation() {
+    use dynamo_kv_router::plugins::{experimental::encoder_work::*, worker_selection::*};
+    if isolated(concat!(
+        module_path!(),
+        "::encoder_work_tracks_mixed_requests_through_error_and_cancellation"
+    ))
+    .await
+    {
+        return;
+    }
+
+    struct PickByAudio;
+
+    impl WorkerPicker for PickByAudio {
+        fn required_worker_inputs(&self) -> WorkerInputs {
+            ENCODER_WORK | WorkerInputs::ACTIVE_REQUESTS
+        }
+
+        fn pick(
+            &self,
+            request: &WorkerSelectionRequest<'_>,
+            input: WorkerInputView<'_>,
+        ) -> Result<usize, WorkerSelectionPolicyError> {
+            let incoming = request.encoder_work().unwrap();
+            if incoming.videos() != 0 {
+                assert_eq!(
+                    (incoming.images(), incoming.videos(), incoming.audio_clips()),
+                    (1, 1, 2)
+                );
+                assert_eq!(incoming.video_frames(), None);
+            }
+            let mut best = (usize::MAX, 0);
+            for row in 0..input.len() {
+                let active = input.active_encoder_work(row).unwrap();
+                let calls = input.active_requests(row).unwrap();
+                assert_eq!(active.images() as u64, calls);
+                assert_eq!(
+                    active.images(),
+                    active.videos(),
+                    "only the mixed request can be active"
+                );
+                assert_eq!(input.active_encoder_work(input.len()), None);
+                assert_eq!(active.audio_clips(), 2 * active.videos());
+                best = best.min((active.audio_clips(), row));
+            }
+            Ok(best.1)
+        }
+    }
+
+    let mut registry = dynamo_router_policies::default_registry();
+    registry
+        .register_worker_selection(
+            "by-audio",
+            Arc::new(|_| {
+                Ok(Arc::new(|_| {
+                    WorkerSelectionPolicy::new("encode", vec![], Box::new(PickByAudio))
+                }))
+            }),
+        )
+        .unwrap();
+    let mut fixture = Fixture::new().await;
+    fixture.admit_all().await;
+    let router = fixture.router.clone();
+    router.set_needs_encoder(true);
+    router.set_target_with_selection(
+        Some(fixture.target(2, fixture.admissions.subscribe())),
+        encoder_selection(&registry, "encode: by-audio").unwrap(),
+    );
+    fixture.wait_ready(2).await;
+    let first = *fixture.ids.iter().min().unwrap();
+    let second = *fixture.ids.iter().max().unwrap();
+    let mut mixed = media_request("image_url");
+    let data = Arc::make_mut(mixed.multi_modal_data.as_mut().unwrap());
+    data.insert(
+        "video_url".into(),
+        vec![MultimodalData::RawUrl("https://example.org/v.mp4".into())],
+    );
+    data.insert(
+        "audio_url".into(),
+        vec![MultimodalData::RawUrl("data:audio/wav;base64,AA==".into()); 2],
+    );
+    mixed.extra_args = Some(json!({"hold_encode": true}));
+    let pending = router.generate(SingleIn::new(mixed), Arc::new(CaptureEngine::default()));
+    {
+        tokio::pin!(pending);
+        tokio::select! {
+            result = &mut pending => panic!("blocked encoder finished early: {result:?}"),
+            seen = tokio::time::timeout(Duration::from_secs(5), fixture.released.recv()) => {
+                assert_eq!(seen.unwrap().unwrap().0, first);
+            }
+        }
+        assert_eq!(super::encoded_worker(&router).await, Some(second));
+        let mut failed = multimodal_request();
+        failed.sampling_options.n = Some(2);
+        let error = router
+            .generate(SingleIn::new(failed), Arc::new(CaptureEngine::default()))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("encoder rejected request"),
+            "{error:#}"
+        );
+        assert_eq!(super::encoded_worker(&router).await, Some(second));
+    }
+    fixture.release_gate.add_permits(1);
+    assert_eq!(super::encoded_worker(&router).await, Some(first));
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn encoder_work_moves_to_the_transport_fallback() {
+    use dynamo_kv_router::plugins::{experimental::encoder_work::*, worker_selection::*};
+    if isolated(concat!(
+        module_path!(),
+        "::encoder_work_moves_to_the_transport_fallback"
+    ))
+    .await
+    {
+        return;
+    }
+
+    struct Observe(Arc<AtomicUsize>);
+    impl WorkerPicker for Observe {
+        fn required_worker_inputs(&self) -> WorkerInputs {
+            ENCODER_WORK
+        }
+
+        fn pick(
+            &self,
+            _: &WorkerSelectionRequest<'_>,
+            input: WorkerInputView<'_>,
+        ) -> Result<usize, WorkerSelectionPolicyError> {
+            assert_eq!(input.len(), 1);
+            assert_eq!(input.active_requests(0), None);
+            self.0.store(
+                input.active_encoder_work(0).unwrap().images(),
+                Ordering::Relaxed,
+            );
+            Ok(0)
+        }
+    }
+
+    let mut registry = dynamo_router_policies::default_registry();
+    let observed = Arc::new(AtomicUsize::new(0));
+    let seen = observed.clone();
+    registry
+        .register_worker_selection(
+            "observe",
+            Arc::new(move |_| {
+                let seen = seen.clone();
+                Ok(Arc::new(move |_| {
+                    WorkerSelectionPolicy::new("encode", vec![], Box::new(Observe(seen.clone())))
+                }))
+            }),
+        )
+        .unwrap();
+
+    let fixture = Fixture::new().await;
+    fixture.router.set_target_with_selection(
+        Some(fixture.target(2, fixture.admissions.subscribe())),
+        encoder_selection(&registry, "encode: observe").unwrap(),
+    );
+    fixture.wait_ready(2).await;
+    let binding = fixture.router.binding.load_full().unwrap();
+    let work = binding.work.as_ref().unwrap();
+    let load = binding.router.routing_occupancy_state().unwrap();
+    let request = SingleIn::new(multimodal_request());
+    let (selected, mut booking) = work.reserve(&binding.router, &request).unwrap();
+    assert_eq!(selected, fixture.ids[0]);
+    fixture.retire_producer(2).await;
+    let (route, stream) = binding
+        .router
+        .dispatch_preselected_with_pinned_route(request, selected, work.name(), |id| {
+            booking.retarget(id)
+        })
+        .await
+        .unwrap();
+    let final_worker = fixture.ids[1];
+    assert_eq!(route.worker_id(), final_worker);
+    assert_eq!((load.load(selected), load.load(final_worker)), (0, 1));
+    assert_eq!(
+        super::encoded_worker(&fixture.router).await,
+        Some(final_worker)
+    );
+    assert_eq!(observed.load(Ordering::Relaxed), 1);
+    drop(stream);
+    drop(booking);
+    assert_eq!(
+        super::encoded_worker(&fixture.router).await,
+        Some(final_worker)
+    );
+    assert_eq!(observed.load(Ordering::Relaxed), 0);
+    assert_eq!(load.load(final_worker), 0);
     drop(binding);
     fixture.shutdown().await;
 }

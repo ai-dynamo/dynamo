@@ -11,12 +11,16 @@ use dynamo_router_protocol::WorkerType;
 use dynamo_runtime::pipeline::{InstanceSelector, ModeSelectors, RouterMode};
 use dynamo_worker_selection::host::SelectionConfig;
 
+use super::work::WorkPicker;
 use crate::plugins::{HostedInstanceSelector, RouterPluginBuilder};
 
 /// The selection resolved once for a dedicated Encode worker set. The serving
 /// KV chooser (including an Encode set with its own public API) is independent.
 #[derive(Clone)]
-pub struct EncoderSelection(Arc<dyn InstanceSelector>);
+pub struct EncoderSelection {
+    selector: Arc<dyn InstanceSelector>,
+    pub(super) work: Option<Arc<WorkPicker>>,
+}
 
 impl EncoderSelection {
     /// Validate only the non-KV hop, before publishing its worker set.
@@ -48,19 +52,25 @@ impl EncoderSelection {
             role,
             partition.as_ref(),
         ));
-        let picker = policy.into_hosted_picker().map_err(|_| anyhow::anyhow!(
+        let picker = policy.into_encoder_picker().map_err(|_| anyhow::anyhow!(
             "model {model} ({path}) worker_selection.encode '{name}' cannot run on a dedicated encoder: use a picker without filters, scorers or KV inputs (for example, least-loaded)"
         ))?;
         tracing::info!(model, policy = %name, "Resolved multimodal encoder picker");
-        Ok(Some(Self(Arc::new(HostedInstanceSelector {
+        let selector = Arc::new(HostedInstanceSelector {
             picker,
             name: Some(name),
-        }))))
+        });
+        let work = selector
+            .picker
+            .inputs()
+            .contains(dynamo_worker_selection::WorkerInputs::ENCODER_WORK)
+            .then(|| Arc::new(WorkPicker::new(selector.clone())));
+        Ok(Some(Self { selector, work }))
     }
 
     pub(super) fn selectors(self) -> ModeSelectors {
         // Use one dispatch slot for every picker. Its declared inputs control
         // occupancy and its own name identifies the policy in logs and spans.
-        Arc::new(move |mode| (mode == RouterMode::RoundRobin).then(|| self.0.clone()))
+        Arc::new(move |mode| (mode == RouterMode::RoundRobin).then(|| self.selector.clone()))
     }
 }

@@ -32,6 +32,7 @@ use dynamo_frontend_protocols::worker::{
 
 mod cleanup;
 mod selection;
+mod work;
 use cleanup::EncoderResultCleanup;
 pub use selection::EncoderSelection;
 
@@ -51,6 +52,7 @@ struct EncoderTarget {
 struct EncoderBinding {
     target_id: WorkerSetTargetId,
     router: Arc<EncodePushRouter>,
+    work: Option<Arc<work::WorkPicker>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,6 +232,7 @@ impl EncoderRouter {
         let target_id = target.id();
         let client = target.client(cancel_token).await?;
         let mut options = crate::plugins::push_router_options();
+        let work = selection.as_ref().and_then(|s| s.work.clone());
         if let Some(selection) = selection {
             options.selectors = Some(selection.selectors());
         }
@@ -239,6 +242,7 @@ impl EncoderRouter {
         Ok(EncoderBinding {
             target_id,
             router: Arc::new(router),
+            work,
         })
     }
 
@@ -506,10 +510,25 @@ impl
         let encode_result = async {
             let binding = binding
                 .ok_or_else(|| self.unavailable("encoder binding changed during activation"))?;
-            let (route, response) = binding
-                .router
-                .select_and_dispatch_with_pinned_route(encode_context)
-                .await?;
+            let mut reservation;
+            let (route, response) = if let Some(work) = &binding.work {
+                let selected;
+                (selected, reservation) = work.reserve(&binding.router, &encode_context)?;
+                binding
+                    .router
+                    .dispatch_preselected_with_pinned_route(
+                        encode_context,
+                        selected,
+                        work.name(),
+                        |worker| reservation.retarget(worker),
+                    )
+                    .await?
+            } else {
+                binding
+                    .router
+                    .select_and_dispatch_with_pinned_route(encode_context)
+                    .await?
+            };
             let mut cleanup = EncoderResultCleanup {
                 route,
                 request: None,
@@ -645,7 +664,7 @@ mod tests {
         assert!(!EncoderRouter::disabled().should_encode(&request));
     }
 
-    fn multimodal_request() -> PreprocessedRequest {
+    pub(super) fn multimodal_request() -> PreprocessedRequest {
         PreprocessedRequest::builder()
             .model("model".to_string())
             .token_ids(vec![1, 2, 3])
