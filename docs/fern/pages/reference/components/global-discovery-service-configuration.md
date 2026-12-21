@@ -74,12 +74,15 @@ The network must also let pods reach each other's addresses between clusters, bo
 reach frontends, and Pool Relays reach routers. The `topology.kubernetes.io/region` label on imported
 slices is optional: `--cluster-region` gives the region of a cluster whose slices have none. The
 service reads EndpointSlices, never `ServiceImport`s: the imported ones, and the router Service's own.
-So with an implementation that imports none, it lists no pools and no router replicas, and only warns
-that the EndpointSlices list nothing. Where an
-implementation cannot meet these needs, as one with its own API group in place of
-`multicluster.x-k8s.io` cannot, use `--pool-discovery registrations`: Pool Relays register their pools
-over HTTP, and routers are listed with `--router` or register themselves with
-`--router-discovery registrations`.
+KEP-1645 makes imported EndpointSlices optional, so an implementation can follow the standard and
+still give only a `ServiceImport` with a ClusterSetIP. That is not enough: each Pool Relay streams
+its pool's state to every router replica, so it needs each replica's own address. With an
+implementation that imports no EndpointSlices, this mode lists no pools and no router replicas, and
+only warns that the EndpointSlices list nothing. In that case, or with an implementation that has its
+own API group in place of `multicluster.x-k8s.io`, run the service with
+`--pool-discovery registrations` instead. The two modes are alternatives. In registrations mode, Pool
+Relays register their pools over HTTP, and routers are listed with `--router` or register themselves
+with `--router-discovery registrations`.
 
 #### How This Mode Lists Pools
 
