@@ -113,7 +113,7 @@ impl PromptView<'_> {
     pub fn normalize_for_reservation(
         &self,
         default_lookahead_tokens: u32,
-        tracking: TrackingHashInput<'_>,
+        tracking: Option<TrackingHashInput<'_>>,
     ) -> Result<NormalizedReservation, SelectionError> {
         if let Some((token_ids, block_mm_infos)) = self.routing_tokens_and_mm_infos() {
             return Ok(normalize_tokens_for_reservation(
@@ -232,7 +232,7 @@ fn normalize_tokens_for_reservation(
     cache_namespace: Option<&str>,
     block_mm_infos: Option<&[Option<BlockExtraInfo>]>,
     lookahead_tokens: u32,
-    tracking: TrackingHashInput<'_>,
+    tracking: Option<TrackingHashInput<'_>>,
 ) -> NormalizedReservation {
     let hash_options = BlockHashOptions {
         block_mm_infos,
@@ -240,13 +240,15 @@ fn normalize_tokens_for_reservation(
         cache_namespace,
         lookahead_tokens: Some(lookahead_tokens),
     };
-    let sequence_hashes = tracking.context.compute_sequence_hashes_for_tracking(
-        tracking.scope,
-        token_ids,
-        hash_options,
-        tracking.assume_kv_reuse,
-        None,
-    );
+    let sequence_hashes = tracking.map_or_else(Vec::new, |tracking| {
+        tracking.context.compute_sequence_hashes_for_tracking(
+            tracking.scope,
+            token_ids,
+            hash_options,
+            tracking.assume_kv_reuse,
+            None,
+        )
+    });
     NormalizedReservation {
         sequence_hashes,
         isl_tokens: token_ids.len(),

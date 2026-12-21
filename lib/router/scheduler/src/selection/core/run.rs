@@ -100,7 +100,7 @@ impl SelectionCore {
                 allowed_worker_ids: req.allowed_worker_ids,
                 routing_constraints: req.routing_constraints,
                 admission,
-                track_active_blocks: true,
+                track_active_blocks: self.config.track_active_blocks,
                 return_routing_hashes: false,
                 replay_id: req.selection_id.clone(),
             })
@@ -145,7 +145,7 @@ impl SelectionCore {
                 admission: SelectionAdmission::Book {
                     selection_id: selection_id.clone(),
                 },
-                track_active_blocks: true,
+                track_active_blocks: self.config.track_active_blocks,
                 return_routing_hashes: false,
                 replay_id: None,
             })

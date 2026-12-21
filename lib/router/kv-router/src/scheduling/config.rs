@@ -1309,6 +1309,7 @@ impl From<&KvRouterConfig> for dynamo_scheduler::RouterConfig {
             selection: SelectionConfig::from(config),
             conditional_disagg: ConditionalDisaggConfig::from(config),
             use_kv_events: config.use_kv_events,
+            track_active_blocks: config.router_track_active_blocks,
             track_prefill_tokens: config.router_track_prefill_tokens,
             assume_kv_reuse: config.router_assume_kv_reuse,
             queue_recheck_interval: config.router_queue_recheck_interval(),
@@ -2706,5 +2707,17 @@ request_classifier:
         let err = config.validate().unwrap_err();
         assert!(err.contains("conditional_disagg_enabled"));
         assert!(err.contains("request_classifier"));
+    }
+
+    #[test]
+    fn router_config_from_kv_router_config_preserves_track_active_blocks() {
+        let default_cfg = KvRouterConfig::default();
+        assert!(dynamo_scheduler::RouterConfig::from(&default_cfg).track_active_blocks);
+
+        let disabled_cfg = KvRouterConfig {
+            router_track_active_blocks: false,
+            ..Default::default()
+        };
+        assert!(!dynamo_scheduler::RouterConfig::from(&disabled_cfg).track_active_blocks);
     }
 }

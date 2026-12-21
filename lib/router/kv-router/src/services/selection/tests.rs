@@ -665,11 +665,11 @@ fn keyed_reservation_hashes_directly_from_tokens() {
         .view()
         .normalize_for_reservation(
             0,
-            TrackingHashInput {
+            Some(TrackingHashInput {
                 context: &context,
                 scope,
                 assume_kv_reuse: true,
-            },
+            }),
         )
         .unwrap();
     let expected = context.compute_sequence_hashes_for_tracking(
@@ -714,11 +714,11 @@ fn keyed_hash_only_inputs_remain_trusted_for_selection_and_reservation() {
         .view()
         .normalize_for_reservation(
             0,
-            TrackingHashInput {
+            Some(TrackingHashInput {
                 context: &context,
                 scope,
                 assume_kv_reuse: true,
-            },
+            }),
         )
         .unwrap();
 
@@ -761,14 +761,14 @@ fn randomized_reservation_uses_canonical_complete_block_count() {
             .view()
             .normalize_for_reservation(
                 0,
-                TrackingHashInput {
+                Some(TrackingHashInput {
                     context: &context,
                     scope: TrackingHashScope {
                         partition: RoutingPartitionRef::new("model", "default"),
                         block_size: 4,
                     },
                     assume_kv_reuse: false,
-                },
+                }),
             )
             .unwrap();
 

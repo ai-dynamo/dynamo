@@ -75,6 +75,8 @@ pub struct RouterConfig {
     pub conditional_disagg: ConditionalDisaggConfig,
     /// Whether partitions listen for worker KV events (as opposed to approximate tracking).
     pub use_kv_events: bool,
+    /// Whether selections and reservations book active KV blocks in the slot tracker.
+    pub track_active_blocks: bool,
     /// Whether requests count toward prefill load unless the request says otherwise.
     pub track_prefill_tokens: bool,
     /// Whether a request's blocks are assumed reused by the worker it was routed to, unless
@@ -92,6 +94,7 @@ impl std::fmt::Debug for RouterConfig {
             .field("selection", &self.selection)
             .field("conditional_disagg", &self.conditional_disagg)
             .field("use_kv_events", &self.use_kv_events)
+            .field("track_active_blocks", &self.track_active_blocks)
             .field("track_prefill_tokens", &self.track_prefill_tokens)
             .field("assume_kv_reuse", &self.assume_kv_reuse)
             .field("queue_recheck_interval", &self.queue_recheck_interval)
