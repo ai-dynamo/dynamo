@@ -662,6 +662,30 @@ async def test_legacy_lora_request_closes_engine_generator_before_drain():
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(5)
+async def test_legacy_lora_request_drains_when_create_generator_raises():
+    """A create_generator that raises before returning a generator still ends
+    the request, so a later unload or hot swap does not wait forever."""
+    handler = _make_prefill_handler()
+    handler._lora_state.loaded_loras = {
+        "adapterA": LoRAInfo(id=123, path="/cache/adapter")
+    }
+
+    def _raising_create_generator(_lora_request):
+        raise TypeError("unexpected keyword argument")
+
+    admission = handler._generate_with_lora_admission_lock(
+        handler._resolve_lora_request("adapterA"),
+        _raising_create_generator,
+    )
+    with pytest.raises(TypeError):
+        await anext(admission)
+
+    assert handler._lora_state.active_requests == {}
+    await handler._lora_state.wait_until_idle("adapterA")
+
+
+@pytest.mark.asyncio
 async def test_legacy_lora_request_drain_preserves_concurrent_generation():
     handler = _make_prefill_handler()
     handler.config.disaggregation_mode = DisaggregationMode.AGGREGATED
