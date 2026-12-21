@@ -576,7 +576,7 @@ impl std::fmt::Debug for DirectEngines {
 impl EntrypointArgs {
     #[allow(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (engine_type, model_path=None, model_name=None, endpoint_id=None, template_file=None, router_config=None, kv_cache_block_size=None, http_host=None, http_port=None, http_metrics_port=None, tls_cert_path=None, tls_key_path=None, extra_engine_args=None, mocker_engine_args=None, runtime_config=None, namespace=None, namespace_prefix=None, is_prefill=false, is_decode=false, migration_limit=0, migration_max_seq_len=None, chat_engine_factory=None, ais_perf_config=None, *, tls_client_ca_cert_path=None, metrics_prefix=None, enable_anthropic_api=None, enable_systemone_api=None, strip_anthropic_preamble=None, enable_streaming_tool_dispatch=None, enable_streaming_reasoning_dispatch=None, reasoning_field_name=None, tokenizer_backend=None, tokenizer_fallback=None, batch_gateway_url=None, reject_media=None, reject_media_status_code=None, default_chat_template_kwargs=None, direct_backend=None, engine_urls=None, native_tool_call_parser=None, native_reasoning_parser=None))]
+    #[pyo3(signature = (engine_type, model_path=None, model_name=None, endpoint_id=None, template_file=None, router_config=None, kv_cache_block_size=None, http_host=None, http_port=None, http_metrics_port=None, tls_cert_path=None, tls_key_path=None, extra_engine_args=None, mocker_engine_args=None, runtime_config=None, namespace=None, namespace_prefix=None, is_prefill=false, is_decode=false, migration_limit=0, migration_max_seq_len=None, chat_engine_factory=None, ais_perf_config=None, *, tls_client_ca_cert_path=None, metrics_prefix=None, enable_systemone_api=None, strip_anthropic_preamble=None, enable_streaming_tool_dispatch=None, enable_streaming_reasoning_dispatch=None, reasoning_field_name=None, tokenizer_backend=None, tokenizer_fallback=None, batch_gateway_url=None, reject_media=None, reject_media_status_code=None, default_chat_template_kwargs=None, direct_backend=None, engine_urls=None, native_tool_call_parser=None, native_reasoning_parser=None))]
     pub fn new(
         py: Python<'_>,
         engine_type: EngineType,
@@ -604,7 +604,6 @@ impl EntrypointArgs {
         ais_perf_config: Option<AisPerfConfig>,
         tls_client_ca_cert_path: Option<PathBuf>,
         metrics_prefix: Option<String>,
-        enable_anthropic_api: Option<bool>,
         enable_systemone_api: Option<bool>,
         strip_anthropic_preamble: Option<bool>,
         enable_streaming_tool_dispatch: Option<bool>,
@@ -692,15 +691,6 @@ impl EntrypointArgs {
         }
         runtime_config.validate_config()?;
 
-        // TODO(release 1.9): Remove this Anthropic no-op flag (Messages is on by default since 1.8).
-        if enable_anthropic_api.is_some() {
-            static WARN_ONCE: std::sync::Once = std::sync::Once::new();
-            WARN_ONCE.call_once(|| {
-                tracing::warn!(
-                    "enable_anthropic_api is deprecated and ignored and will be removed in v1.9; /v1/messages is on by default"
-                );
-            });
-        }
         let mut frontend_api_config = FrontendApiConfig::from_optional_flags(
             enable_systemone_api,
             strip_anthropic_preamble,
