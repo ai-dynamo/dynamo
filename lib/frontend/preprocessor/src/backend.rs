@@ -1294,22 +1294,34 @@ impl Decoder {
         Ok(decoded)
     }
 
-    /// Whitespace-tolerant search for a two-segment channel header
-    /// ("<|close|>think"). The Kimi parser accepts spaced headers too
-    /// (`<|close|> think <|sep|>`); stop matching must recognize the same forms or
-    /// the exemption would never exit on spaced streams. Returns the offset just
-    /// past the header when present.
-    fn channel_header_end(tail: &str, header: &str) -> Option<usize> {
+    /// Find a complete channel header, mirroring the parser's `kimi_channel_marker_position`:
+    /// `<|sep|>` is required for `<|open|>response` and optional for `<|close|>think`,
+    /// with whitespace tolerated inside the header. Returns the offset just past the
+    /// full header (`<|sep|>` included when present) so `<|sep|>` never enters the stop
+    /// filter. Returns `None` when `<|sep|>` might still arrive in a later fragment.
+    fn channel_header_end(tail: &str, header: &str, require_sep: bool) -> Option<usize> {
+        const SEP: &str = "<|sep|>";
         let split = header.find('>').map(|index| index + 1)?;
         let (control, channel) = header.split_at(split);
         let mut offset = 0;
         while let Some(found) = tail[offset..].find(control) {
-            let after = offset + found + control.len();
-            let rest = tail[after..].trim_start();
-            if rest.starts_with(channel) {
-                return Some(tail.len() - rest.len() + channel.len());
+            let after_control = offset + found + control.len();
+            let word_start = tail.len() - tail[after_control..].trim_start().len();
+            if tail[word_start..].starts_with(channel) {
+                let word_end = word_start + channel.len();
+                let sep_start = tail.len() - tail[word_end..].trim_start().len();
+                let rest = &tail[sep_start..];
+                if rest.starts_with(SEP) {
+                    return Some(sep_start + SEP.len());
+                }
+                if SEP.starts_with(rest) {
+                    return None;
+                }
+                if !require_sep {
+                    return Some(word_end);
+                }
             }
-            offset = after;
+            offset = after_control;
         }
         None
     }
@@ -1325,15 +1337,11 @@ impl Decoder {
         let fragment_start = self.reasoning_tail.len();
         self.reasoning_tail.push_str(token_text);
         let closer = self.stop_exempt_until.as_deref().unwrap_or("");
-        let header_end = (!closer.is_empty())
-            .then(|| Self::channel_header_end(&self.reasoning_tail, closer))
-            .flatten()
-            .into_iter()
-            .chain(Self::channel_header_end(
-                &self.reasoning_tail,
-                "<|open|>response",
-            ))
-            .min();
+        let closer_end = (!closer.is_empty())
+            .then(|| Self::channel_header_end(&self.reasoning_tail, closer, false))
+            .flatten();
+        let opener_end = Self::channel_header_end(&self.reasoning_tail, "<|open|>response", true);
+        let header_end = closer_end.into_iter().chain(opener_end).min();
         if let Some(header_end) = header_end {
             self.in_reasoning = false;
             self.reasoning_tail.clear();
@@ -2935,7 +2943,7 @@ mod tests {
             .process_decoded_text(Some("reasoning quotes </block>".to_string()))
             .unwrap();
         attempt
-            .process_decoded_text(Some("<|close|>think".to_string()))
+            .process_decoded_text(Some("<|close|>think<|sep|>".to_string()))
             .unwrap();
         let mut retry = migrate(&attempt, stops);
         let step = retry
@@ -3084,6 +3092,69 @@ mod tests {
     }
 
     #[test]
+    fn test_channel_separator_stays_in_header_for_parser() {
+        let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
+        let new_decoder = |stops: Vec<String>| {
+            Decoder::new(
+                dynamo_tokenizers::DecodeStream::new(tokenizer.clone(), &[], false),
+                StopConditions {
+                    stop: Some(stops),
+                    stop_exempt_until: Some("<|close|>think".to_string()),
+                    ..Default::default()
+                },
+                false,
+                false,
+                false,
+                None,
+                None,
+            )
+        };
+
+        let mut decoder = new_decoder(vec!["sep".to_string()]);
+        let step = decoder
+            .process_decoded_text(Some("<|open|>response<|sep|>hi".to_string()))
+            .unwrap();
+        assert!(step.stop_trigger.is_none());
+        assert_eq!(
+            step.released_text.as_deref(),
+            Some("<|open|>response<|sep|>hi")
+        );
+        let step = decoder
+            .process_decoded_text(Some(" sep".to_string()))
+            .unwrap();
+        assert!(step.stop_trigger.is_some());
+
+        let mut decoder = new_decoder(vec!["sep".to_string()]);
+        let step = decoder
+            .process_decoded_text(Some("<|open|>response".to_string()))
+            .unwrap();
+        assert!(step.stop_trigger.is_none());
+        let step = decoder
+            .process_decoded_text(Some("<|sep|>hello".to_string()))
+            .unwrap();
+        assert!(step.stop_trigger.is_none());
+        assert_eq!(
+            step.released_text.as_deref(),
+            Some("<|sep|>hello"),
+            "<|sep|> and the following answer text must reach the parser intact"
+        );
+
+        let mut decoder = new_decoder(vec!["sep".to_string()]);
+        decoder
+            .process_decoded_text(Some("<|close|>think<|".to_string()))
+            .unwrap();
+        let step = decoder
+            .process_decoded_text(Some("sep|>ok".to_string()))
+            .unwrap();
+        assert!(step.stop_trigger.is_none());
+        assert_eq!(
+            step.released_text.as_deref(),
+            Some("sep|>ok"),
+            "<| was released during reasoning"
+        );
+    }
+
+    #[test]
     fn test_spaced_channel_headers_end_reasoning_exemption() {
         let stops = || StopConditions {
             stop: Some(vec!["</block>".to_string()]),
@@ -3131,7 +3202,7 @@ mod tests {
             .unwrap();
         assert!(step.stop_trigger.is_none());
         let step = decoder
-            .process_decoded_text(Some("onse".to_string()))
+            .process_decoded_text(Some("onse <|sep|>".to_string()))
             .unwrap();
         assert!(step.stop_trigger.is_none());
         let step = decoder
