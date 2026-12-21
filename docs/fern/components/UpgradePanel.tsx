@@ -27,6 +27,7 @@
  */
 
 import { RELEASES, CUDA_HISTORY, RELEASE_STATS, type BackendPins } from "./releases.data";
+import { VersionedLink } from "./VersionedLink";
 
 const UP_CSS = `
 .dynref-up-from {
@@ -44,6 +45,16 @@ const UP_CSS = `
 
 .dynref-up-strip {
     margin-top: 4px;
+}
+
+.dynref-up-policy {
+    margin: 0 0 10px;
+    padding: 9px 12px;
+    border-left: 3px solid var(--nv-color-green, #76B900);
+    background: rgba(118, 185, 0, 0.07);
+    color: var(--pst-color-text-base);
+    font-size: 12.5px;
+    line-height: 1.5;
 }
 
 .dynref-up-row {
@@ -229,6 +240,18 @@ export function UpgradePanelStyles() {
   return <style>{UP_CSS}</style>;
 }
 
+export function UpgradePolicyNotice() {
+  return (
+    <p className="dynref-up-policy">
+      Supported upgrade path: within a minor release or to an adjacent minor. Upgrade from{" "}
+      <span className="dynref-mono">N.M</span> to <span className="dynref-mono">N.(M+1)</span> and
+      downgrade in the reverse direction. Apply every intermediate minor release in order. See{" "}
+      <VersionedLink href="/dynamo/kubernetes/installation/install-dynamo#upgrade-dynamo">Upgrade Dynamo</VersionedLink>{" "}
+      for commands, overrides, and enforcement limits.
+    </p>
+  );
+}
+
 export interface ReadingItem {
   version: string;
   kind: "breaking" | "known-issues";
@@ -253,13 +276,13 @@ function buildReadingChips(readingList: ReadingItem[]): { label: string; href: s
       ? [
           {
             label: `${item.version} breaking changes (${stats.breaking})`,
-            href: `/dynamo/dev/reference/releases/deprecations#${anchor}`,
+            href: `/dynamo/reference/releases/deprecations#${anchor}`,
           },
         ]
       : [
           {
             label: `${item.version} known issues (${stats.knownIssues})`,
-            href: `/dynamo/dev/reference/releases/known-issues#${anchor}`,
+            href: `/dynamo/reference/releases/known-issues#${anchor}`,
           },
         ];
   });
@@ -309,9 +332,9 @@ export function ReadingListFooter({ items }: { items: ReadingItem[] }) {
     <div className="dynref-up-footer">
       <span className="dynref-up-footerlabel">Read before upgrading</span>
       {readingChips.map((item) => (
-        <a className="dynref-up-read" href={item.href} key={item.href}>
+        <VersionedLink className="dynref-up-read" href={item.href} key={item.href}>
           {item.label}
-        </a>
+        </VersionedLink>
       ))}
     </div>
   );
@@ -338,6 +361,8 @@ export function UpgradePanel(props: {
             <span className="dynref-mono dynref-up-fromver">{props.fromVersion.label}</span>
           </div>
         </div>
+
+        <UpgradePolicyNotice />
 
         <MigrationStrip rows={rows} />
 

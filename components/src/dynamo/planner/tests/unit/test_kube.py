@@ -1375,7 +1375,7 @@ def test_get_graph_deployment(k8s_api, mock_custom_api):
         result = k8s_api.get_graph_deployment("parent-dgd")
 
         assert result == mock_deployment
-        mock_get.assert_called_once_with("parent-dgd")
+        mock_get.assert_called_once_with("parent-dgd", request_timeout=None)
 
 
 def test_get_graph_deployment_not_found(k8s_api, mock_custom_api):
@@ -1630,6 +1630,22 @@ def test_list_and_partition_pods_uses_one_dgd_scoped_request(k8s_api, mock_core_
     }
 
 
+def test_kube_reads_pass_request_timeout(k8s_api, mock_core_api, mock_custom_api):
+    mock_core_api.list_namespaced_pod.return_value = MagicMock(items=[])
+    mock_custom_api.get_namespaced_custom_object.return_value = {}
+
+    k8s_api.list_pods_for_graph("my-dgd", request_timeout=(3, 10))
+    k8s_api.get_graph_deployment("my-dgd", request_timeout=(3, 10))
+
+    assert mock_core_api.list_namespaced_pod.call_args.kwargs["_request_timeout"] == (
+        3,
+        10,
+    )
+    assert mock_custom_api.get_namespaced_custom_object.call_args.kwargs[
+        "_request_timeout"
+    ] == (3, 10)
+
+
 def test_worker_pods_settled_terminating_pod_correct_annotation_blocks(
     k8s_api, mock_core_api
 ):
@@ -1767,3 +1783,93 @@ async def test_wait_settlement_uses_operator_projected_integer(k8s_api, mock_cor
             delay_seconds=0.01,
         )
     assert got is dgd
+
+
+def _frontend_short_dgd() -> Dict[str, Any]:
+    """Workers settled; one Frontend replica short, so DGD Ready is False."""
+    return {
+        "metadata": {"name": "graph", "generation": 3},
+        "spec": {
+            "components": [
+                {"name": "Frontend", "type": "frontend", "replicas": 3},
+                {"name": "VllmDecodeWorker", "replicas": 2},
+            ]
+        },
+        "status": {
+            "observedGeneration": 3,
+            "state": "pending",
+            "conditions": [{"type": "Ready", "status": "False"}],
+            "components": {
+                "Frontend": {
+                    "replicas": 3,
+                    "updatedReplicas": 3,
+                    "readyReplicas": 2,
+                    "availableReplicas": 2,
+                },
+                "VllmDecodeWorker": {
+                    "replicas": 2,
+                    "updatedReplicas": 2,
+                    "readyReplicas": 2,
+                    "availableReplicas": 2,
+                },
+            },
+        },
+    }
+
+
+def test_non_planner_components_stable_ignores_unready_frontend(k8s_api):
+    assert k8s_api.non_planner_components_stable(_frontend_short_dgd()) == (True, [])
+
+
+def test_non_planner_components_stable_reports_untyped_worker(k8s_api):
+    deployment = _frontend_short_dgd()
+    deployment["status"]["components"]["VllmDecodeWorker"]["availableReplicas"] = 1
+
+    assert k8s_api.non_planner_components_stable(deployment) == (
+        False,
+        ["VllmDecodeWorker"],
+    )
+
+
+def test_only_frontend_unready_when_frontend_short(k8s_api):
+    assert k8s_api.only_frontend_unready(_frontend_short_dgd()) is True
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        pytest.param(lambda d: d["status"].update(state="failed"), id="failed"),
+        pytest.param(
+            lambda d: d["status"].update(rollingUpdate={"phase": "InProgress"}),
+            id="rolling-update",
+        ),
+        pytest.param(
+            lambda d: d["status"].update(observedGeneration=2), id="generation-lag"
+        ),
+        pytest.param(
+            lambda d: d["status"]["components"]["VllmDecodeWorker"].update(
+                availableReplicas=1
+            ),
+            id="worker-unstable",
+        ),
+    ],
+)
+def test_only_frontend_unready_rejects_unsettled_graph(k8s_api, mutate):
+    deployment = _frontend_short_dgd()
+    mutate(deployment)
+
+    assert k8s_api.only_frontend_unready(deployment) is False
+
+
+@pytest.mark.asyncio
+async def test_wait_exclude_planner_ignores_unready_frontend(k8s_api):
+    deployment = _frontend_short_dgd()
+    with patch.object(k8s_api, "get_graph_deployment", return_value=deployment):
+        got = await k8s_api.wait_for_graph_deployment_ready(
+            "graph",
+            include_planner=False,
+            max_attempts=1,
+            delay_seconds=0,
+        )
+
+    assert got is deployment

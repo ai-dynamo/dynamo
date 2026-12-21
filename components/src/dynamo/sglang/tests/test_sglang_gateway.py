@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -80,6 +81,42 @@ def test_decode_gateway_parent_freezes_gc_before_children(
     )
 
 
+@pytest.mark.parametrize(
+    ("is_gateway_child", "child_index", "engine_freezes", "local_events"),
+    [
+        (False, 0, 1, []),
+        (True, 0, 1, []),
+        (True, 1, 0, ["collect", "freeze"]),
+    ],
+)
+def test_worker_gc_freeze_only_reaches_shared_engine_once(
+    monkeypatch, is_gateway_child, child_index, engine_freezes, local_events
+):
+    from dynamo.sglang import init_llm
+
+    freeze_engine = AsyncMock()
+    engine = SimpleNamespace(tokenizer_manager=SimpleNamespace(freeze_gc=freeze_engine))
+    actual_local_events = []
+    monkeypatch.setattr(init_llm, "gateway_child_index", lambda: child_index)
+    monkeypatch.setattr(
+        init_llm.gc,
+        "collect",
+        lambda: actual_local_events.append("collect") or 0,
+    )
+    monkeypatch.setattr(
+        init_llm.gc, "freeze", lambda: actual_local_events.append("freeze")
+    )
+
+    asyncio.run(
+        init_llm._freeze_worker_gc_after_init(
+            True, engine, is_gateway_child=is_gateway_child
+        )
+    )
+
+    assert freeze_engine.await_count == engine_freezes
+    assert actual_local_events == local_events
+
+
 def test_effective_count_from_either_flag(not_a_child):
     assert gateway.effective_gateway_workers(_server_args(1), _dyn()) == 1
     assert gateway.effective_gateway_workers(_server_args(8), _dyn()) == 8
@@ -115,13 +152,28 @@ def test_validate_rejects_unsupported_modes(not_a_child, monkeypatch):
         gateway.validate_gateway_mode(_server_args(4), _dyn(embedding_worker=True), 4)
     with pytest.raises(ValueError, match="enable-lora"):
         gateway.validate_gateway_mode(_server_args(4, enable_lora=True), _dyn(), 4)
-    with pytest.raises(ValueError, match="forward-pass-metrics"):
-        gateway.validate_gateway_mode(
-            _server_args(4, enable_forward_pass_metrics=True), _dyn(), 4
-        )
     monkeypatch.setenv("DYN_SNAPSHOT_CONTROL_DIR", "/snapshot-control")
     with pytest.raises(ValueError, match="snapshot"):
         gateway.validate_gateway_mode(_server_args(4), _dyn(), 4)
+
+
+@pytest.mark.parametrize("port", [None, "20380"])
+def test_forward_pass_metrics_gateway_guidance(not_a_child, monkeypatch, port):
+    if port is None:
+        monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
+    else:
+        monkeypatch.setenv("DYN_FORWARDPASS_METRIC_PORT", port)
+
+    with pytest.raises(ValueError, match="forward-pass-metrics") as error:
+        gateway.validate_gateway_mode(
+            _server_args(4, enable_forward_pass_metrics=True), _dyn(), 4
+        )
+    message = str(error.value)
+    assert ("DYN_FORWARDPASS_METRIC_PORT" in message) == (port is not None)
+    assert "--gateway-workers 1" in message and "--tokenizer-worker-num 1" in message
+    gateway.validate_gateway_mode(
+        _server_args(1, enable_forward_pass_metrics=True), _dyn(), 1
+    )
 
 
 def test_validate_engine_routes_need_attach_api(monkeypatch):
@@ -240,6 +292,8 @@ def test_build_gateway_engine_falls_back_to_facade(monkeypatch):
     import sglang.srt.managers.multi_tokenizer_mixin as mixin
     import sglang.srt.runtime_context as runtime_context
 
+    from dynamo.sglang import _compat as sglang_compat
+
     _child_env(monkeypatch)
     monkeypatch.setattr(
         gateway.sgl.Engine, "attach_tokenizer_worker", None, raising=False
@@ -261,7 +315,9 @@ def test_build_gateway_engine_falls_back_to_facade(monkeypatch):
     monkeypatch.setattr(
         mixin, "read_from_shared_memory", lambda name: (port_args, server_args, info)
     )
-    monkeypatch.setattr(mixin, "get_tokenizer_worker_class", lambda sa: FakeWorker)
+    monkeypatch.setattr(
+        sglang_compat, "get_tokenizer_worker_class", lambda sa: FakeWorker
+    )
     monkeypatch.setattr(
         runtime_context, "publish", lambda sa, role: created.setdefault("role", role)
     )

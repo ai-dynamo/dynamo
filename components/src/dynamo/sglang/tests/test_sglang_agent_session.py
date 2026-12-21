@@ -178,6 +178,7 @@ def _new_decode_handler(engine: Any, serving_mode: DisaggregationMode):
     handler._first_token_source = None
     handler._enable_frontend_decoding = False
     handler._mm_hashes_supported = False
+    handler._mm_routing_labels_supported = False
     handler._routed_experts_kwargs = {}
     _stub_generate_dependencies(handler)
     handler._build_sampling_params = lambda request: {"max_new_tokens": 1}
@@ -195,7 +196,11 @@ def _new_decode_handler(engine: Any, serving_mode: DisaggregationMode):
 def _new_prefill_handler(engine: Any):
     handler = PrefillWorkerHandler.__new__(PrefillWorkerHandler)
     handler.engine = engine
-    handler.config = SimpleNamespace(server_args=SimpleNamespace())
+    handler.use_sglang_tokenizer = False
+    handler.config = SimpleNamespace(
+        server_args=SimpleNamespace(), dynamo_args=SimpleNamespace(enable_rl=False)
+    )
+    handler._default_sampling_params = {}
     handler.bootstrap_host = "127.0.0.1"
     handler.bootstrap_port = 8998
     handler._generate_bootstrap_room = lambda: 42

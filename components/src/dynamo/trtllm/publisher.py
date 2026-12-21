@@ -578,6 +578,9 @@ class Publisher:
         # A set to store the block hash of partial block (i.e. block containing less than kv_block_size tokens) hashes.
         # It is used to prevent sending remove event to kv router since partial blocks are not stored.
         self.partial_block_hashes: set[int] = set()
+        # Hashes of stored blocks that were not published because the router
+        # cannot hash them; their descendants and removals are skipped too.
+        self.suppressed_block_hashes: set[int] = set()
         self.error_queue: Queue = Queue()
         self._stop_event = threading.Event()
         # Track the last engine event_id per attention-DP rank. TRT-LLM emits
@@ -871,27 +874,35 @@ class Publisher:
             return False
 
         def handle_stat(stat):
-            kv_active_blocks = stat["kvCacheStats"]["usedNumBlocks"]
-            kv_total_blocks = stat["kvCacheStats"]["maxNumBlocks"]
             dp_rank = int(stat.get("attentionDpRank", 0))
-            logging.debug(f"Publishing stats: kv_active_blocks: {kv_active_blocks}")
-            assert self.metrics_publisher is not None
-            self.metrics_publisher.publish(dp_rank, kv_used_blocks=kv_active_blocks)
+            # Under attention DP the row of a rank that took no KV snapshot
+            # for the iteration has null here; the rank keeps its last sample.
+            kv_stats = stat.get("kvCacheStats")
+            if kv_stats is not None:
+                kv_active_blocks = kv_stats["usedNumBlocks"]
+                kv_total_blocks = kv_stats["maxNumBlocks"]
+                logging.debug(f"Publishing stats: kv_active_blocks: {kv_active_blocks}")
+                assert self.metrics_publisher is not None
+                self.metrics_publisher.publish(dp_rank, kv_used_blocks=kv_active_blocks)
 
-            # Publish Prometheus metrics
-            dp_rank_label = str(dp_rank)
-            self.component_gauges.set_total_blocks(dp_rank_label, kv_total_blocks)
+                # Publish Prometheus metrics
+                dp_rank_label = str(dp_rank)
+                self.component_gauges.set_total_blocks(dp_rank_label, kv_total_blocks)
 
-            # Calculate and publish GPU cache usage percentage
-            gpu_cache_usage = (
-                kv_active_blocks / kv_total_blocks if kv_total_blocks > 0 else 0.0
-            )
-            self.component_gauges.set_gpu_cache_usage(dp_rank_label, gpu_cache_usage)
+                # Calculate and publish GPU cache usage percentage
+                gpu_cache_usage = (
+                    kv_active_blocks / kv_total_blocks if kv_total_blocks > 0 else 0.0
+                )
+                self.component_gauges.set_gpu_cache_usage(
+                    dp_rank_label, gpu_cache_usage
+                )
 
-            # Log iteration stats to TRT-LLM MetricsCollector (PR #11243)
-            # This populates trtllm_kv_cache_hit_rate and trtllm_kv_cache_utilization gauges
-            if self.metrics_collector and hasattr(
-                self.metrics_collector, "log_iteration_stats"
+            # Only rank 0 feeds the unlabelled trtllm_* collector: other DP rows copy
+            # rank 0's stats and would double-count spec-decode.
+            if (
+                dp_rank == 0
+                and self.metrics_collector
+                and hasattr(self.metrics_collector, "log_iteration_stats")
             ):
                 try:
                     self.metrics_collector.log_iteration_stats(stat)
@@ -901,8 +912,9 @@ class Publisher:
             # Publish ForwardPassMetrics. TRT-LLM tags each stat dict with
             # top-level attentionDpRank inside BaseWorker._stats_serializer.
             # Under attention-DP, TRT-LLM emits one row per rank. Scheduled
-            # fields are rank-local, while engine-global queued fields are
-            # naturally nonzero only on rank 0. The FPM source fields live
+            # and queued fields are rank-local; rank 0's queued fields also
+            # count the requests that no rank owns yet (before 1.4.0rc5 only
+            # rank 0's row had queued counts). The FPM source fields live
             # nested under stat["inflightBatchingStats"] (camelCase from
             # NLOHMANN serialization). Variance fields are not yet computed in
             # TRT-LLM's PyExecutor and default to 0.0 on the Rust side.
@@ -950,6 +962,13 @@ class Publisher:
                     dp_rank = (
                         int(attention_dp_rank) if attention_dp_rank is not None else 0
                     )
+                    # TRT-LLM marks the records it takes without a forward
+                    # pass, which include one idle heartbeat per second
+                    # (NVIDIA/TensorRT-LLM#22031). An engine that sends them
+                    # needs no heartbeat from Dynamo, whose timer also fires
+                    # during a forward pass that takes longer than a second.
+                    if stat.get("isQueueSnapshot"):
+                        self.fpm_publisher.disable_idle_heartbeat()
                     self.fpm_publisher.publish(
                         dp_rank=dp_rank,
                         scheduled_num_prefill_requests=sched_num_prefill,
@@ -962,6 +981,11 @@ class Publisher:
                         queued_num_decode_requests=queued_num_decode,
                         queued_sum_decode_kv_tokens=queued_sum_decode_kv_tokens,
                         wall_time_secs=wall_time_secs,
+                        # The rows of one iteration share `iter` across the
+                        # attention-DP ranks. A record without a forward pass
+                        # has the `iter` of a measured one too (the pass that
+                        # follows it), so it gets no id.
+                        iteration_id=stat.get("iter") if wall_time_secs > 0 else None,
                     )
                 except Exception as e:
                     # Defensive (broad on purpose): the FPM publish path is
@@ -1020,6 +1044,12 @@ class Publisher:
         if self.additional_metrics is not None:
             self.additional_metrics.record_kv_event_drain_batch(batch_size)
 
+    def _suppress_blocks(self, blocks) -> None:
+        for block in blocks:
+            block_hash = _to_signed_i64(block["block_hash"])
+            if block_hash is not None:
+                self.suppressed_block_hashes.add(block_hash)
+
     def _normalize_kv_event(self, event):
         event_id = event["event_id"]
         attention_dp_rank = event.get("attention_dp_rank", 0)
@@ -1063,7 +1093,11 @@ class Publisher:
             block_mm_infos: list[dict | None] = []
             kv_block_size = self.kv_block_size
             partial_block_hashes = self.partial_block_hashes
-            for block in data["blocks"]:
+            if parent_hash is not None and parent_hash in self.suppressed_block_hashes:
+                # The router never saw the parent, so it cannot place these.
+                self._suppress_blocks(data["blocks"])
+                return
+            for block_idx, block in enumerate(data["blocks"]):
                 block_tokens = block["tokens"]
                 token_num_in_block = len(block_tokens)
                 if token_num_in_block > kv_block_size:
@@ -1080,9 +1114,24 @@ class Publisher:
                 if token_num_in_block < kv_block_size:
                     partial_block_hashes.add(block_hash)
                     break
+                block_token_ids = [t["token_id"] for t in block_tokens]
+                if not all(type(t) is int for t in block_token_ids):
+                    # KV cache manager v2 marks multimodal items with digest
+                    # strings the router cannot hash. Publish the prefix before
+                    # this block and suppress the rest of the chain.
+                    self._suppress_blocks(data["blocks"][block_idx:])
+                    logger.warning(
+                        "Suppressing KV event blocks with non-integer token ids "
+                        "(multimodal digests from KV cache manager v2): "
+                        "engine_event_id=%s attention_dp_rank=%s blocks=%s",
+                        event_id,
+                        attention_dp_rank,
+                        len(data["blocks"]) - block_idx,
+                    )
+                    break
                 num_block_tokens.append(token_num_in_block)
                 block_hashes.append(block_hash)
-                token_ids.extend(int(t["token_id"]) for t in block_tokens)
+                token_ids.extend(block_token_ids)
 
                 mm_keys = block.get("mm_keys")
                 if mm_keys:
@@ -1142,24 +1191,28 @@ class Publisher:
         elif data["type"] == "removed":
             self.processing_initial_created_events = False
             removed_block_hashes: list[int] = []
-            skipped_partial_blocks = 0
+            skipped_unpublished_blocks = 0
             for block_hash in data["block_hashes"]:
                 block_hash = _to_signed_i64(block_hash)
                 if block_hash is None:
                     continue
                 if block_hash in self.partial_block_hashes:
                     self.partial_block_hashes.remove(block_hash)
-                    skipped_partial_blocks += 1
+                    skipped_unpublished_blocks += 1
+                    continue
+                if block_hash in self.suppressed_block_hashes:
+                    self.suppressed_block_hashes.remove(block_hash)
+                    skipped_unpublished_blocks += 1
                     continue
                 removed_block_hashes.append(block_hash)
 
             logger.debug(
                 "Publishing removed KV event: engine_event_id=%s "
-                "attention_dp_rank=%s blocks=%s skipped_partial_blocks=%s",
+                "attention_dp_rank=%s blocks=%s skipped_unpublished_blocks=%s",
                 event_id,
                 attention_dp_rank,
                 len(removed_block_hashes),
-                skipped_partial_blocks,
+                skipped_unpublished_blocks,
             )
             if not removed_block_hashes:
                 return

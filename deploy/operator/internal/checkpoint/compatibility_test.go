@@ -75,8 +75,8 @@ func TestValidateCheckpointCompatibility(t *testing.T) {
 	}
 }
 
-func TestComputeSnapshotCompatibilityHashV2KnownAnswer(t *testing.T) {
-	t.Log("Build a representative v2 contract fixture")
+func TestComputeSnapshotCompatibilityHashV3KnownAnswer(t *testing.T) {
+	t.Log("Build a representative v3 contract fixture")
 	claimName := "gpu-claim"
 	template := corev1.PodTemplateSpec{Spec: corev1.PodSpec{
 		Containers: []corev1.Container{{
@@ -181,11 +181,12 @@ func TestComputeSnapshotCompatibilityHashV2KnownAnswer(t *testing.T) {
 		"vllm",
 		"IntraPod",
 		"gpu.nvidia.com/h100",
+		false,
 	)
 	require.NoError(t, err)
 
-	t.Log("Require an explicit fixture update when the v2 wire contract changes")
-	assert.Equal(t, "bdd84a0ec0b3c59217f168356fd65f64507e30de28e7d4fe2eda7290dd9f80f1", got)
+	t.Log("Require an explicit fixture update when the v3 wire contract changes")
+	assert.Equal(t, "b30cff26ba51b54aad02329d651f0b4184fb79b1a405b3548f3d0776de8d7e14", got)
 }
 
 func TestComputeSnapshotCompatibilityHashIsPortableAcrossGraphIdentity(t *testing.T) {
@@ -210,19 +211,19 @@ func TestComputeSnapshotCompatibilityHashIsPortableAcrossGraphIdentity(t *testin
 	})
 
 	t.Log("When their snapshot compatibility hashes are computed")
-	firstHash, err := ComputeSnapshotCompatibilityHash(&first, "main", "vllm", "disabled", "")
+	firstHash, err := ComputeSnapshotCompatibilityHash(&first, "main", "vllm", "disabled", "", false)
 	require.NoError(t, err)
-	secondHash, err := ComputeSnapshotCompatibilityHash(&second, "main", "vllm", "disabled", "")
+	secondHash, err := ComputeSnapshotCompatibilityHash(&second, "main", "vllm", "disabled", "", false)
 	require.NoError(t, err)
 
-	t.Log("Then graph, Pod, worker-generation, and helper-sidecar identity do not make the artifact incompatible")
+	t.Log("Then graph, Pod, worker-generation, served-name, and helper-sidecar identity do not make the artifact incompatible")
 	assert.Equal(t, firstHash, secondHash)
 	assert.Len(t, firstHash, 64)
 }
 
 func TestComputeSnapshotCompatibilityHashRejectsProcessContractChanges(t *testing.T) {
 	base := snapshotCompatibilityTestPodTemplate("capture-dgd", "capture-ns", "worker-a")
-	baseHash, err := ComputeSnapshotCompatibilityHash(&base, "main", "vllm", "disabled", "")
+	baseHash, err := ComputeSnapshotCompatibilityHash(&base, "main", "vllm", "disabled", "", false)
 	require.NoError(t, err)
 
 	tests := []struct {
@@ -259,6 +260,14 @@ func TestComputeSnapshotCompatibilityHashRejectsProcessContractChanges(t *testin
 			name: "model environment",
 			mutate: func(template *corev1.PodTemplateSpec) {
 				template.Spec.Containers[0].Env = append(template.Spec.Containers[0].Env, corev1.EnvVar{Name: "MODEL_PATH", Value: "/models/other"})
+			},
+			backend: "vllm",
+			gmsMode: "disabled",
+		},
+		{
+			name: "offline policy",
+			mutate: func(template *corev1.PodTemplateSpec) {
+				template.Spec.Containers[0].Env = append(template.Spec.Containers[0].Env, corev1.EnvVar{Name: "HF_HUB_OFFLINE", Value: "1"})
 			},
 			backend: "vllm",
 			gmsMode: "disabled",
@@ -322,7 +331,7 @@ func TestComputeSnapshotCompatibilityHashRejectsProcessContractChanges(t *testin
 		t.Run(test.name, func(t *testing.T) {
 			changed := base.DeepCopy()
 			test.mutate(changed)
-			changedHash, err := ComputeSnapshotCompatibilityHash(changed, "main", test.backend, test.gmsMode, "")
+			changedHash, err := ComputeSnapshotCompatibilityHash(changed, "main", test.backend, test.gmsMode, "", false)
 			require.NoError(t, err)
 			assert.NotEqual(t, baseHash, changedHash)
 		})
@@ -337,6 +346,7 @@ func TestComputeSnapshotCompatibilityHashRejectsGMSDeviceClassChanges(t *testing
 		"vllm",
 		"IntraPod",
 		"gpu.nvidia.com",
+		false,
 	)
 	require.NoError(t, err)
 	h100ClassHash, err := ComputeSnapshotCompatibilityHash(
@@ -345,6 +355,7 @@ func TestComputeSnapshotCompatibilityHashRejectsGMSDeviceClassChanges(t *testing
 		"vllm",
 		"IntraPod",
 		"gpu.nvidia.com/h100",
+		false,
 	)
 	require.NoError(t, err)
 
@@ -362,9 +373,9 @@ func TestComputeSnapshotCompatibilityHashPreservesEnvironmentOrder(t *testing.T)
 	reordered.Spec.Containers[0].Env[0], reordered.Spec.Containers[0].Env[1] =
 		reordered.Spec.Containers[0].Env[1], reordered.Spec.Containers[0].Env[0]
 
-	orderedHash, err := ComputeSnapshotCompatibilityHash(&ordered, "main", "vllm", "disabled", "")
+	orderedHash, err := ComputeSnapshotCompatibilityHash(&ordered, "main", "vllm", "disabled", "", false)
 	require.NoError(t, err)
-	reorderedHash, err := ComputeSnapshotCompatibilityHash(reordered, "main", "vllm", "disabled", "")
+	reorderedHash, err := ComputeSnapshotCompatibilityHash(reordered, "main", "vllm", "disabled", "", false)
 	require.NoError(t, err)
 
 	assert.NotEqual(t, orderedHash, reorderedHash,
@@ -399,8 +410,11 @@ func TestSnapshotRestoreEnvironmentNamesMatchPythonRuntime(t *testing.T) {
 		}
 	}
 
+	// Refresh the offline policy without changing the persisted hash contract.
+	require.Contains(t, pythonNames, "HF_HUB_OFFLINE")
+	delete(pythonNames, "HF_HUB_OFFLINE")
 	assert.Equal(t, pythonNames, snapshotRestoreEnvironmentNames,
-		"Go compatibility filtering must track the Python restore-context allowlist")
+		"Go compatibility filtering must track Python restore env except HF_HUB_OFFLINE, retained in the hash")
 }
 
 func snapshotCompatibilityTestPodTemplate(dgdName, namespace, workerSuffix string) corev1.PodTemplateSpec {
@@ -418,6 +432,7 @@ func snapshotCompatibilityTestPodTemplate(dgdName, namespace, workerSuffix strin
 					{Name: "DYN_NAMESPACE", Value: namespace + "-runtime"},
 					{Name: "DYN_NAMESPACE_WORKER_SUFFIX", Value: workerSuffix},
 					{Name: "POD_NAME", Value: dgdName + "-pod"},
+					{Name: "DYN_SERVED_MODEL_NAME", Value: dgdName + "/model"},
 				},
 			}},
 		},

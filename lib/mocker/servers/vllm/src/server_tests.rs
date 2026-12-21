@@ -7,6 +7,7 @@ use tonic_v14 as tonic;
 use super::request::*;
 use super::*;
 use futures::StreamExt;
+use pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams;
 use prost_types::Struct;
 use std::collections::BTreeMap;
 
@@ -288,7 +289,7 @@ async fn context_limit_finishes_by_length_before_a_planned_stop() {
     req.stopping.as_mut().unwrap().stop_token_ids = vec![tokens[4]];
 
     let prepared = PreparedRequest::new(req.clone(), &config, 4, None).unwrap();
-    let shortened = prepared.sequence_output(&tokens[..4], 4, true);
+    let shortened = prepared.sequence_output(&tokens[..4], 4, true, None);
     let finish = shortened.finish_info.unwrap();
     assert_eq!(
         finish.finish_reason,
@@ -340,12 +341,12 @@ fn role_validation_rejects_missing_ambiguous_or_malformed_handoffs() {
 
     let mut ambiguous = request("ambiguous");
     ambiguous.kv = Some(pb::KvCacheParameters {
-        kv_transfer_params: Some(Struct {
+        kv_transfer_params_encoding: Some(KvTransferParams(Struct {
             fields: BTreeMap::from([
                 ("do_remote_decode".to_string(), bool_value(true)),
                 ("do_remote_prefill".to_string(), bool_value(true)),
             ]),
-        }),
+        })),
         ..Default::default()
     });
     let error = PreparedRequest::new(ambiguous, &prefill_config, 4, None).unwrap_err();
@@ -354,12 +355,12 @@ fn role_validation_rejects_missing_ambiguous_or_malformed_handoffs() {
     for field in DECODE_RENDEZVOUS_FIELDS {
         let mut contradictory = request(field);
         contradictory.kv = Some(pb::KvCacheParameters {
-            kv_transfer_params: Some(Struct {
+            kv_transfer_params_encoding: Some(KvTransferParams(Struct {
                 fields: BTreeMap::from([
                     ("do_remote_decode".to_string(), bool_value(true)),
                     (field.to_string(), number_value(1.0)),
                 ]),
-            }),
+            })),
             ..Default::default()
         });
         let error = PreparedRequest::new(contradictory, &prefill_config, 4, None).unwrap_err();
@@ -368,12 +369,12 @@ fn role_validation_rejects_missing_ambiguous_or_malformed_handoffs() {
 
     let mut malformed = request("malformed");
     malformed.kv = Some(pb::KvCacheParameters {
-        kv_transfer_params: Some(Struct {
+        kv_transfer_params_encoding: Some(KvTransferParams(Struct {
             fields: BTreeMap::from([
                 ("do_remote_prefill".to_string(), bool_value(true)),
                 ("remote_engine_id".to_string(), number_value(1.0)),
             ]),
-        }),
+        })),
         ..Default::default()
     });
     let decode_config = MockerServerConfig {
@@ -613,9 +614,9 @@ fn decode_rejects_incomplete_or_flat_handoffs() {
     };
     let mut prefill_request = request("sentinel-source");
     prefill_request.kv = Some(pb::KvCacheParameters {
-        kv_transfer_params: Some(Struct {
+        kv_transfer_params_encoding: Some(KvTransferParams(Struct {
             fields: BTreeMap::from([("do_remote_decode".to_string(), bool_value(true))]),
-        }),
+        })),
         ..Default::default()
     });
     let prepared = PreparedRequest::new(prefill_request, &prefill_config, 4, None).unwrap();
@@ -628,7 +629,7 @@ fn decode_rejects_incomplete_or_flat_handoffs() {
         "remote_request_id",
         "remote_block_ids",
     ] {
-        let mut handoff = prepared.handoff();
+        let mut handoff = prepared.handoff(None);
         if field == "remote_block_ids" {
             handoff.fields.insert(
                 field.to_string(),
@@ -645,7 +646,7 @@ fn decode_rejects_incomplete_or_flat_handoffs() {
         }
         let mut decode_request = request("malformed-handoff");
         decode_request.kv = Some(pb::KvCacheParameters {
-            kv_transfer_params: Some(handoff),
+            kv_transfer_params_encoding: Some(KvTransferParams(handoff)),
             ..Default::default()
         });
         let error = PreparedRequest::new(decode_request, &decode_config, 4, None).unwrap_err();
@@ -683,6 +684,7 @@ async fn unary_generate_accumulates_output_and_terminal_metadata() {
         pb::finish_info::FinishReason::Length as i32
     );
     assert_eq!(finish.num_output_tokens, 2);
+    assert_eq!(finish.num_cached_tokens, Some(0));
     assert_eq!(service.active_request_count(), 0);
 
     let mut wrong_rank_request = Request::new(request("wrong-rank"));
@@ -741,10 +743,11 @@ async fn streaming_generate_maps_capacity_rejection_to_resource_exhausted() {
 
 #[tokio::test]
 async fn streaming_survives_a_producer_that_outruns_a_stalled_consumer() {
-    // The producer runs instantly while the consumer stalls, so the request
-    // races far past LiveEngine's fixed per-request buffer. The server's pump
-    // must absorb the burst instead of shedding the stream into an INTERNAL.
-    let service = VllmMockerService::new(MockerServerConfig::default(), admitting_args()).unwrap();
+    // speedup_ratio 0.0 runs at unscaled 1x timing and never fills the default
+    // 8-slot buffer during the stall; 1000x overflows it.
+    let mut args = admitting_args();
+    args.speedup_ratio = 1000.0;
+    let service = VllmMockerService::new(MockerServerConfig::default(), args).unwrap();
     let mut bursty = request("bursty");
     bursty.stopping.as_mut().unwrap().max_new_tokens = 50;
 
@@ -754,8 +757,6 @@ async fn streaming_survives_a_producer_that_outruns_a_stalled_consumer() {
             .unwrap()
             .into_inner();
 
-    // Stall the consumer so the instant producer fills and overflows the fixed
-    // per-request buffer before we read anything.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     let prompt = stream.next().await.unwrap().unwrap();

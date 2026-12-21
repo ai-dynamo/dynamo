@@ -28,6 +28,7 @@ from tests.serve.lora_utils import DEFAULT_LORA_REPO, MinioLoraConfig
 from tests.serve.multimodal_profiles.sglang import (
     SGLANG_MULTIMODAL_PROFILES,
     SGLANG_TOPOLOGY_SCRIPTS,
+    SGLangMmRoutingPayload,
 )
 from tests.utils.constants import DefaultPort, DynamoPortRange
 from tests.utils.engine_process import EngineConfig
@@ -52,7 +53,6 @@ from tests.utils.payload_builder import (
     router_selection_chat_payload_default,
 )
 from tests.utils.payloads import (
-    CachedTokensChatPayload,
     ChatPayload,
     HttpErrorPayload,
     ImageGenerationPayload,
@@ -62,9 +62,26 @@ from tests.utils.payloads import (
     SGLangSpecDecodeMetricsPayload,
     VideoGenerationPayload,
 )
-from tests.utils.port_utils import allocate_contiguous_ports, deallocate_ports
+from tests.utils.port_utils import (
+    allocate_contiguous_ports,
+    deallocate_ports,
+    reserved_ports,
+)
 
 logger = logging.getLogger(__name__)
+
+_NCCL_PORT_CONFIGS = (
+    "aggregated",
+    "aggregated_logprobs",
+    "completions_only",
+    "video_agg_qwen",
+    "diffusion_llada",
+    "multimodal_agg_fd_qwen",
+    "multimodal_agg_qwen",
+    "anthropic_messages",
+    "embedding_agg",
+    "aggregated_spec_decoding",
+)
 
 pytest_plugins = ("tests.utils.otel_plugin",)
 
@@ -341,8 +358,8 @@ sglang_configs = {
             pytest.mark.core,
             pytest.mark.gpu_1,
             pytest.mark.profiled_vram_gib(
-                13.0
-            ),  # observed ~12.1 GiB with kv-tokens; rounded up
+                14.0
+            ),  # actual nvidia-smi peak with kv-tokens
             pytest.mark.requested_sglang_kv_tokens(
                 37472
             ),  # KV cache cap (2x safety over min=18736)
@@ -609,7 +626,7 @@ sglang_configs = {
         marks=[
             pytest.mark.multimodal,
             pytest.mark.gpu_1,
-            pytest.mark.profiled_vram_gib(4.7),  # parity with vLLM Qwen3.5-0.8B
+            pytest.mark.profiled_vram_gib(6.5),  # 5.9 GiB peak with the mamba cap
             # 4096 covers the b64 PNG image-token expansion (~2198 tokens
             # for our 1999x1125 LFS test asset under Qwen3.5-0.8B's vision
             # processor) + 100-token max response + headroom.
@@ -795,7 +812,7 @@ sglang_configs = {
         timeout=450,
         frontend_port=DefaultPort.FRONTEND.value,
         request_payloads=[
-            CachedTokensChatPayload(
+            SGLangMmRoutingPayload(
                 body={
                     "messages": [
                         {
@@ -821,10 +838,7 @@ sglang_configs = {
                 min_cached_tokens=128,
                 require_rust_processor_init=True,
                 min_routing_total_blocks=10,
-                # A text-only hit is at most a small fraction of this video
-                # request. Requiring high router-side overlap proves the media
-                # hashes matched the worker KV events instead of accepting a
-                # cached text prefix as a false positive.
+                # Require exact media overlap only on scalar-ID builds.
                 min_avg_kv_hit_rate=0.9,
             )
         ],
@@ -1219,7 +1233,6 @@ sglang_configs = {
             # TODO: profile once DYN-2261 is fixed (uses agg.sh, profiler works)
         ],
         model="Qwen/Qwen3-0.6B",
-        env={"DYN_ENABLE_ANTHROPIC_API": "1"},
         frontend_port=DefaultPort.FRONTEND.value,
         request_payloads=[
             anthropic_messages_payload_default(),
@@ -1262,13 +1275,28 @@ def sglang_config_with_dist_ports(sglang_config_test):
         deallocate_ports(ports)
 
 
+@pytest.fixture
+def sglang_config_with_nccl_port(sglang_config_with_dist_ports):
+    """Reserve the worker's rendezvous port until teardown."""
+    config = sglang_config_with_dist_ports
+    if config.name not in _NCCL_PORT_CONFIGS:
+        yield config
+        return
+
+    with reserved_ports(1, DynamoPortRange.NCCL.value) as ports:
+        yield dataclasses.replace(
+            config,
+            script_args=[*(config.script_args or []), "--nccl-port", str(ports[0])],
+        )
+
+
 @pytest.mark.e2e
 @pytest.mark.sglang
 # Allocate 4 system ports: disaggregated_router runs 4 workers, while the
 # two-GPU DP-attention config uses ports 1/2 for metrics and 3/4 for NCCL.
 @pytest.mark.parametrize("num_system_ports", [4], indirect=True)
 def test_sglang_deployment(
-    sglang_config_with_dist_ports,
+    sglang_config_with_nccl_port,
     request,
     runtime_services_dynamic_ports,
     dynamo_dynamic_ports,
@@ -1281,7 +1309,7 @@ def test_sglang_deployment(
         num_system_ports >= 2
     ), "serve tests require at least SYSTEM_PORT1 + SYSTEM_PORT2"
     config = dataclasses.replace(
-        sglang_config_with_dist_ports,
+        sglang_config_with_nccl_port,
         frontend_port=dynamo_dynamic_ports.frontend_port,
     )
     run_serve_deployment(config, request, ports=dynamo_dynamic_ports)

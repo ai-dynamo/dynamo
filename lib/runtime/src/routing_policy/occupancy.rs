@@ -11,7 +11,6 @@ use std::{
 
 use dashmap::{DashMap, mapref::entry::Entry};
 
-use super::{CandidateView, RouteContext, RouteDecision, RoutePicker, RoutePolicy};
 use crate::{component::Endpoint, traits::DistributedRuntimeProvider};
 
 /// The result of an atomic load-aware selection and reservation.
@@ -70,40 +69,13 @@ impl RoutingOccupancyState {
         self.increment_locked(worker_id)
     }
 
-    pub(crate) async fn select_exact_min_and_increment(&self, worker_ids: &[u64]) -> Option<u64> {
-        let picker = RoutePicker::new(RoutePolicy::LeastLoaded);
-        self.select_and_admit(
-            &picker,
-            CandidateView::Workers(worker_ids),
-            RouteContext::default(),
-        )
-        .map(|(decision, _)| decision.target.worker_id)
-    }
-
-    pub(crate) fn peek(
-        &self,
-        picker: &RoutePicker,
-        candidates: CandidateView<'_>,
-        context: RouteContext,
-    ) -> Option<RouteDecision> {
-        picker.peek(candidates, context, |id| self.load(id))
-    }
-
-    pub(crate) fn select_and_admit(
-        &self,
-        picker: &RoutePicker,
-        candidates: CandidateView<'_>,
-        context: RouteContext,
-    ) -> Option<(RouteDecision, Option<Arc<AtomicU64>>)> {
+    /// Increment the least-loaded of `worker_ids`, the first on ties, under the admission lock.
+    #[cfg(test)]
+    pub(crate) fn increment_least_loaded(&self, worker_ids: &[u64]) -> Option<u64> {
         let _admission = self.admission_lock.lock();
-        let decision = picker.select(candidates, context, |id| self.load(id))?;
-        let counter = match decision.admission {
-            super::AdmissionKind::None => None,
-            super::AdmissionKind::Occupancy => {
-                Some(self.increment_locked(decision.target.worker_id))
-            }
-        };
-        Some((decision, counter))
+        let worker_id = worker_ids.iter().copied().min_by_key(|id| self.load(*id))?;
+        self.increment_locked(worker_id);
+        Some(worker_id)
     }
 
     /// Atomically run host-owned selection against the live load view and reserve its result.
@@ -153,6 +125,7 @@ impl RoutingOccupancyState {
         self.decrement_locked(worker_id, counter);
     }
 
+    #[cfg(test)]
     pub(crate) fn decrement(&self, worker_id: u64) {
         let _admission = self.admission_lock.lock();
         let counter = self.counts.get(&worker_id).map(|entry| entry.clone());

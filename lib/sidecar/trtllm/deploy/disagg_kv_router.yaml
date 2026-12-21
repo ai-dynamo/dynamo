@@ -1,12 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Experimental KV routing: two prefill and two decode worker pods.
+# Disaggregated KV routing: two prefill and two decode worker pods.
 # KV cache transfers directly between engines over NIXL.
 # Validated on one node; configure placement or validate the interconnect for multiple nodes.
 # For RDMA, request rdma/ib resources and configure memory-lock limits.
 # Use an operator that supports the engine-primary native-sidecar layout.
 # Keep unauthenticated OpenEngine gRPC on loopback.
+#
+# KV routing needs TensorRT-LLM 1.4.0a0.dev202610180820 or later for native
+# KVCM2 event streaming and OpenEngine routing load.
 
 apiVersion: v1
 kind: ConfigMap
@@ -45,6 +48,9 @@ data:
         enable_kv_cache_events: true
         endpoint: tcp://127.0.0.1:5558
 ---
+# Mounts: the sidecar loads the tokenizer from its own --model-path. Point it at
+# the same model as the engine; if it is a local path, mount it into `runtime`.
+
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 metadata:
@@ -54,12 +60,11 @@ spec:
   - name: Frontend
     type: frontend
     replicas: 1
-    runtimeVersionOverride: "1.6.0"
     podTemplate:
       spec:
         containers:
         - name: main
-          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend-nightly:20261023-75d0686@sha256:e237cc1347d8db6af2f84ace9150a59b950b47472ddc9429924d5e4bc5790395
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<tag>
           env:
           - name: DYN_ROUTER_MODE
             value: kv
@@ -67,7 +72,6 @@ spec:
   - name: TRTLLMPrefillWorker
     type: prefill
     replicas: 2
-    runtimeVersionOverride: "1.6.0"
     podTemplate:
       spec:
         volumes:
@@ -81,7 +85,7 @@ spec:
             sizeLimit: 10Gi
         containers:
         - name: main
-          image: nvcr.io/nvidia/tensorrt-llm/release:1.4.0a0.dev202610180820@sha256:b8c862fea7c4306043dd2dbda06175af0fc8af4f336435597c07ec92f6fff3bd
+          image: nvcr.io/nvidia/tensorrt-llm/release:<tag>
           # Probe Control.Health without importing TensorRT-LLM; field 1 is state, READY = 2.
           startupProbe:
             exec:
@@ -152,7 +156,9 @@ spec:
         initContainers:
         # Start the Dynamo sidecar before the engine.
         - name: runtime
-          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar-nightly:20261023-75d0686@sha256:fc13f0a227d78499fbaed257e2373bcb54df32ca8e1fcea1e0ad6289087cbcb8
+          # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+          # (tensorrtllm-runtime), use command: [python3, -m, dynamo.trtllm.sidecar].
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           restartPolicy: Always
           command:
           - dynamo-trtllm-sidecar
@@ -172,7 +178,6 @@ spec:
   - name: TRTLLMDecodeWorker
     type: decode
     replicas: 2
-    runtimeVersionOverride: "1.6.0"
     podTemplate:
       spec:
         volumes:
@@ -185,7 +190,7 @@ spec:
             sizeLimit: 10Gi
         containers:
         - name: main
-          image: nvcr.io/nvidia/tensorrt-llm/release:1.4.0a0.dev202610180820@sha256:b8c862fea7c4306043dd2dbda06175af0fc8af4f336435597c07ec92f6fff3bd
+          image: nvcr.io/nvidia/tensorrt-llm/release:<tag>
           startupProbe:
             exec:
               command: *engineReadyCommand
@@ -240,7 +245,9 @@ spec:
           - /config/config.yaml
         initContainers:
         - name: runtime
-          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar-nightly:20261023-75d0686@sha256:fc13f0a227d78499fbaed257e2373bcb54df32ca8e1fcea1e0ad6289087cbcb8
+          # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+          # (tensorrtllm-runtime), use command: [python3, -m, dynamo.trtllm.sidecar].
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
           restartPolicy: Always
           command:
           - dynamo-trtllm-sidecar

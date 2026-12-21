@@ -38,16 +38,7 @@ spec:
                 - --disaggregation-mode
                 - decode
                 - --ais-perf-model
-                - --ais-backend
-                - vllm
-                - --ais-backend-version
-                - 0.24.0
-                - --ais-system
-                - h100_sxm
-                - --ais-tp-size
-                - "1"
-                - --ais-attention-dp-size
-                - "1"
+                - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
                 - --engine-type
                 - vllm
               command:
@@ -77,16 +68,7 @@ spec:
                 - --disaggregation-mode
                 - prefill
                 - --ais-perf-model
-                - --ais-backend
-                - vllm
-                - --ais-backend-version
-                - 0.24.0
-                - --ais-system
-                - h100_sxm
-                - --ais-tp-size
-                - "1"
-                - --ais-attention-dp-size
-                - "1"
+                - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
                 - --engine-type
                 - vllm
               command:
@@ -117,7 +99,7 @@ spec:
   podTemplate:
     metadata:
       annotations:
-        nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+        nvidia.com/dynamo-operator-origin-version: $var:operator-version
       labels:
         nvidia.com/dynamo-worker-hash: $var:worker-hash
     spec:
@@ -132,16 +114,7 @@ spec:
             - --disaggregation-mode
             - decode
             - --ais-perf-model
-            - --ais-backend
-            - vllm
-            - --ais-backend-version
-            - 0.24.0
-            - --ais-system
-            - h100_sxm
-            - --ais-tp-size
-            - "1"
-            - --ais-attention-dp-size
-            - "1"
+            - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
             - --engine-type
             - vllm
           command:
@@ -196,18 +169,10 @@ spec:
           command:
             - python3
           env:
-            - name: DYNAMO_PORT
-              value: "8000"
-            - name: DYN_COMPONENT
-              value: frontend
-            - name: DYN_DISCOVERY_BACKEND
-              value: kubernetes
-            - name: DYN_HTTP_PORT
-              value: "8000"
             - name: DYN_NAMESPACE
               value: $glob:clusterenv-*-aic-lws-dgd
-            - name: DYN_NAMESPACE_PREFIX
-              value: $glob:clusterenv-*-aic-lws-dgd
+            - name: DYN_COMPONENT
+              value: frontend
             - name: DYN_PARENT_DGD_K8S_NAME
               value: aic-lws-dgd
             - name: DYN_PARENT_DGD_K8S_NAMESPACE
@@ -227,6 +192,14 @@ spec:
                 fieldRef:
                   apiVersion: v1
                   fieldPath: metadata.uid
+            - name: DYN_DISCOVERY_BACKEND
+              value: kubernetes
+            - name: DYNAMO_PORT
+              value: "8000"
+            - name: DYN_HTTP_PORT
+              value: "8000"
+            - name: DYN_NAMESPACE_PREFIX
+              value: $glob:clusterenv-*-aic-lws-dgd
           image: $ignore
           imagePullPolicy: IfNotPresent
           livenessProbe:
@@ -308,16 +281,7 @@ spec:
               - --disaggregation-mode
               - decode
               - --ais-perf-model
-              - --ais-backend
-              - vllm
-              - --ais-backend-version
-              - 0.24.0
-              - --ais-system
-              - h100_sxm
-              - --ais-tp-size
-              - "1"
-              - --ais-attention-dp-size
-              - "1"
+              - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
               - --engine-type
               - vllm
             command:
@@ -325,34 +289,14 @@ spec:
               - -m
               - dynamo.mocker
             env:
-              - name: DYN_COMPONENT
-                value: decode
-              - name: DYN_DISCOVERY_BACKEND
-                value: kubernetes
-              - name: DYN_FORWARDPASS_METRIC_PORT
-                value: "20380"
-              - name: DYN_HEALTH_CHECK_ENABLED
-                value: "false"
               - name: DYN_NAMESPACE
                 value: $glob:clusterenv-*-aic-lws-dgd
-              - name: DYN_NAMESPACE_WORKER_SUFFIX
-                value: $var:worker-hash
+              - name: DYN_COMPONENT
+                value: decode
               - name: DYN_PARENT_DGD_K8S_NAME
                 value: aic-lws-dgd
               - name: DYN_PARENT_DGD_K8S_NAMESPACE
                 value: $glob:clusterenv-*
-              - name: DYN_SYSTEM_ENABLED
-                value: "true"
-              - name: DYN_SYSTEM_PORT
-                value: "9090"
-              - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
-                value: '["generate"]'
-              - name: NIXL_TELEMETRY_ENABLE
-                value: "n"
-              - name: NIXL_TELEMETRY_EXPORTER
-                value: prometheus
-              - name: NIXL_TELEMETRY_PROMETHEUS_PORT
-                value: "19090"
               - name: POD_NAME
                 valueFrom:
                   fieldRef:
@@ -365,6 +309,30 @@ spec:
                 valueFrom:
                   fieldRef:
                     fieldPath: metadata.uid
+              - name: DYN_DISCOVERY_BACKEND
+                value: kubernetes
+              - name: DYN_SYSTEM_ENABLED
+                value: "true"
+              - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
+                value: '["generate"]'
+              - name: DYN_SYSTEM_PORT
+                value: "9090"
+              - name: DYN_HEALTH_CHECK_ENABLED
+                value: "false"
+              - name: NIXL_TELEMETRY_ENABLE
+                value: "n"
+              - name: NIXL_TELEMETRY_EXPORTER
+                value: prometheus
+              - name: NIXL_TELEMETRY_PROMETHEUS_PORT
+                value: "19090"
+              - name: DYN_FORWARDPASS_METRIC_PORT
+                value: "20380"
+              - name: DYN_NAMESPACE_WORKER_SUFFIX
+                value: $var:worker-hash
+              - name: DYNAMO_LEADER_ADDRESS
+                value: $(LWS_LEADER_ADDRESS)
+              - name: DYNAMO_RANK
+                value: $(LWS_WORKER_INDEX)
             envFrom:
               - secretRef:
                   name: hf-token-secret
@@ -440,16 +408,7 @@ spec:
               - --disaggregation-mode
               - decode
               - --ais-perf-model
-              - --ais-backend
-              - vllm
-              - --ais-backend-version
-              - 0.24.0
-              - --ais-system
-              - h100_sxm
-              - --ais-tp-size
-              - "1"
-              - --ais-attention-dp-size
-              - "1"
+              - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
               - --engine-type
               - vllm
             command:
@@ -457,34 +416,14 @@ spec:
               - -m
               - dynamo.mocker
             env:
-              - name: DYN_COMPONENT
-                value: decode
-              - name: DYN_DISCOVERY_BACKEND
-                value: kubernetes
-              - name: DYN_FORWARDPASS_METRIC_PORT
-                value: "20380"
-              - name: DYN_HEALTH_CHECK_ENABLED
-                value: "false"
               - name: DYN_NAMESPACE
                 value: $glob:clusterenv-*-aic-lws-dgd
-              - name: DYN_NAMESPACE_WORKER_SUFFIX
-                value: $var:worker-hash
+              - name: DYN_COMPONENT
+                value: decode
               - name: DYN_PARENT_DGD_K8S_NAME
                 value: aic-lws-dgd
               - name: DYN_PARENT_DGD_K8S_NAMESPACE
                 value: $glob:clusterenv-*
-              - name: DYN_SYSTEM_ENABLED
-                value: "true"
-              - name: DYN_SYSTEM_PORT
-                value: "9090"
-              - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
-                value: '["generate"]'
-              - name: NIXL_TELEMETRY_ENABLE
-                value: "n"
-              - name: NIXL_TELEMETRY_EXPORTER
-                value: prometheus
-              - name: NIXL_TELEMETRY_PROMETHEUS_PORT
-                value: "19090"
               - name: POD_NAME
                 valueFrom:
                   fieldRef:
@@ -497,6 +436,30 @@ spec:
                 valueFrom:
                   fieldRef:
                     fieldPath: metadata.uid
+              - name: DYN_DISCOVERY_BACKEND
+                value: kubernetes
+              - name: DYN_SYSTEM_ENABLED
+                value: "true"
+              - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
+                value: '["generate"]'
+              - name: DYN_SYSTEM_PORT
+                value: "9090"
+              - name: DYN_HEALTH_CHECK_ENABLED
+                value: "false"
+              - name: NIXL_TELEMETRY_ENABLE
+                value: "n"
+              - name: NIXL_TELEMETRY_EXPORTER
+                value: prometheus
+              - name: NIXL_TELEMETRY_PROMETHEUS_PORT
+                value: "19090"
+              - name: DYN_FORWARDPASS_METRIC_PORT
+                value: "20380"
+              - name: DYN_NAMESPACE_WORKER_SUFFIX
+                value: $var:worker-hash
+              - name: DYNAMO_LEADER_ADDRESS
+                value: $(LWS_LEADER_ADDRESS)
+              - name: DYNAMO_RANK
+                value: $(LWS_WORKER_INDEX)
             envFrom:
               - secretRef:
                   name: hf-token-secret
@@ -598,16 +561,7 @@ spec:
             - --disaggregation-mode
             - prefill
             - --ais-perf-model
-            - --ais-backend
-            - vllm
-            - --ais-backend-version
-            - 0.24.0
-            - --ais-system
-            - h100_sxm
-            - --ais-tp-size
-            - "1"
-            - --ais-attention-dp-size
-            - "1"
+            - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
             - --engine-type
             - vllm
           command:
@@ -615,34 +569,14 @@ spec:
             - -m
             - dynamo.mocker
           env:
-            - name: DYN_COMPONENT
-              value: prefill
-            - name: DYN_DISCOVERY_BACKEND
-              value: kubernetes
-            - name: DYN_FORWARDPASS_METRIC_PORT
-              value: "20380"
-            - name: DYN_HEALTH_CHECK_ENABLED
-              value: "false"
             - name: DYN_NAMESPACE
               value: $glob:clusterenv-*-aic-lws-dgd
-            - name: DYN_NAMESPACE_WORKER_SUFFIX
-              value: $var:worker-hash
+            - name: DYN_COMPONENT
+              value: prefill
             - name: DYN_PARENT_DGD_K8S_NAME
               value: aic-lws-dgd
             - name: DYN_PARENT_DGD_K8S_NAMESPACE
               value: $glob:clusterenv-*
-            - name: DYN_SYSTEM_ENABLED
-              value: "true"
-            - name: DYN_SYSTEM_PORT
-              value: "9090"
-            - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
-              value: '["generate"]'
-            - name: NIXL_TELEMETRY_ENABLE
-              value: "n"
-            - name: NIXL_TELEMETRY_EXPORTER
-              value: prometheus
-            - name: NIXL_TELEMETRY_PROMETHEUS_PORT
-              value: "19090"
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -658,6 +592,26 @@ spec:
                 fieldRef:
                   apiVersion: v1
                   fieldPath: metadata.uid
+            - name: DYN_DISCOVERY_BACKEND
+              value: kubernetes
+            - name: DYN_SYSTEM_ENABLED
+              value: "true"
+            - name: DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS
+              value: '["generate"]'
+            - name: DYN_SYSTEM_PORT
+              value: "9090"
+            - name: DYN_HEALTH_CHECK_ENABLED
+              value: "false"
+            - name: NIXL_TELEMETRY_ENABLE
+              value: "n"
+            - name: NIXL_TELEMETRY_EXPORTER
+              value: prometheus
+            - name: NIXL_TELEMETRY_PROMETHEUS_PORT
+              value: "19090"
+            - name: DYN_FORWARDPASS_METRIC_PORT
+              value: "20380"
+            - name: DYN_NAMESPACE_WORKER_SUFFIX
+              value: $var:worker-hash
           envFrom:
             - secretRef:
                 name: hf-token-secret
@@ -731,7 +685,7 @@ spec:
   podTemplate:
     metadata:
       annotations:
-        nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+        nvidia.com/dynamo-operator-origin-version: $var:operator-version
     spec:
       containers:
         - args:
@@ -757,7 +711,7 @@ spec:
   podTemplate:
     metadata:
       annotations:
-        nvidia.com/dynamo-operator-origin-version: $pattern:1\.4\..*
+        nvidia.com/dynamo-operator-origin-version: $var:operator-version
       labels:
         nvidia.com/dynamo-worker-hash: $var:worker-hash
     spec:
@@ -772,16 +726,7 @@ spec:
             - --disaggregation-mode
             - prefill
             - --ais-perf-model
-            - --ais-backend
-            - vllm
-            - --ais-backend-version
-            - 0.24.0
-            - --ais-system
-            - h100_sxm
-            - --ais-tp-size
-            - "1"
-            - --ais-attention-dp-size
-            - "1"
+            - '{"attention_dp":1,"backend":"vllm","backend_version":"0.32.0","model":"Qwen/Qwen3-0.6B","system":"h100_sxm","tp":1}'
             - --engine-type
             - vllm
           command:

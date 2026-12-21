@@ -35,7 +35,7 @@
 packages:
   # --- EFA (Elastic Fabric Adapter) components ---
   - name: libfabric
-    version: 2.6.0amzn1.0
+    version: 2.7.0amzn2.0
     license: BSD-2-Clause
     source: https://github.com/aws/libfabric
     images:
@@ -44,7 +44,7 @@ packages:
       - sglang-runtime-efa
 
   - name: aws-ofi-nccl
-    version: 1.21.1
+    version: 1.22.0
     license: Apache-2.0
     source: https://github.com/aws/aws-ofi-nccl
     images:
@@ -64,10 +64,35 @@ packages:
   # no H.264 capability, then copied into the vLLM, SGLang, and TensorRT-LLM
   # runtimes for the VP9 video-encode path.
   - name: ffmpeg
-    version: "9.0.1"
+    version: "9.1"
     license: LGPL-2.1-or-later
     source: https://ffmpeg.org/
     images:
+      - vllm-runtime
+      - vllm-runtime-efa
+      - sglang-runtime
+      - sglang-runtime-efa
+      - trtllm-runtime
+      - trtllm-runtime-efa
+
+  # libzmq is not a standalone binary: the `zeromq-src` crate (pulled in by
+  # zmq-sys) compiles the libzmq 4.3.4 sources it vendors and links them
+  # STATICALLY into the dynamo native module (dynamo/_core.abi3.so), the
+  # frontend's /epp binary and the four sidecar binaries. cargo metadata
+  # only records the crate's own
+  # MIT/Apache-2.0 license, so the libzmq license (LGPL-3.0 plus the upstream
+  # static-linking exception) is attributed here. The license text is the
+  # upstream COPYING.LESSER, which carries the exception verbatim; the libzmq
+  # source ships in the zeromq-src crate in the Rust source archive.
+  - name: libzmq
+    version: "4.3.4"
+    license: LGPL-3.0-only
+    source: https://github.com/zeromq/libzmq
+    license_text_path: licenses/libzmq/COPYING.LESSER
+    images:
+      - dynamo-frontend
+      - dynamo-planner
+      - dynamo-sidecar
       - vllm-runtime
       - vllm-runtime-efa
       - sglang-runtime
@@ -117,6 +142,8 @@ packages:
 
   # etcd and nats-server are built from their release tags with patched Go.
   # The copied binaries have no apt metadata.
+  # etcd's etcd, etcdctl and etcdutl are built with golang.org/x/net v0.62.0
+  # in place of the v0.61.0 that the v3.5.35 modules pin (dynamo_base.Dockerfile).
   - name: etcd
     version: v3.5.35
     license: Apache-2.0
@@ -132,7 +159,7 @@ packages:
 
   # nats-server — messaging server rebuilt in dynamo_base.
   - name: nats-server
-    version: v2.14.8
+    version: v2.14.9
     license: Apache-2.0
     source: https://github.com/nats-io/nats-server
     images:
