@@ -1155,17 +1155,20 @@ def event_plane(request, monkeypatch):
 
 
 @pytest.fixture()
-def runtime_services(request, discovery_backend, request_plane, monkeypatch):
+def runtime_services(
+    request, discovery_backend, request_plane, event_plane, monkeypatch
+):
     """
     Start runtime services (NATS and/or etcd) based on discovery_backend and request_plane.
 
     - If discovery_backend != "etcd", etcd is not started (returns None)
     - If request_plane != "nats", NATS is not started (returns None)
     - The event plane follows the runtime default (ZMQ); set DYN_EVENT_PLANE=nats
-      for tests that need the NATS event plane.
+      (or parametrize the event_plane fixture) for tests that need the NATS event plane.
     - Updates NATS_SERVER / ETCD_ENDPOINTS for started services and clears stale
       session values for unstarted services (keeping NATS_SERVER when
-      DYN_EVENT_PLANE=nats) so child processes target the active instances.
+      event_plane="nats" or DYN_EVENT_PLANE=nats) so child processes target the
+      active instances.
 
     Returns a tuple of (nats_process, etcd_process) where each has a .port attribute.
     """
@@ -1176,7 +1179,7 @@ def runtime_services(request, discovery_backend, request_plane, monkeypatch):
             monkeypatch.setenv("NATS_SERVER", f"nats://localhost:{nats_process.port}")
         else:
             nats_process = None
-            if os.environ.get("DYN_EVENT_PLANE") != "nats":
+            if event_plane != "nats" and os.environ.get("DYN_EVENT_PLANE") != "nats":
                 monkeypatch.delenv("NATS_SERVER", raising=False)
 
         if discovery_backend == "etcd":

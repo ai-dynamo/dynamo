@@ -132,6 +132,37 @@ def test_runtime_services_preserves_nats_server_when_event_plane_is_nats(
     assert os.environ["ETCD_ENDPOINTS"] == "http://localhost:2379"
 
 
+@pytest.fixture
+def patched_session_env(
+    monkeypatch: pytest.MonkeyPatch, tests_conftest: ModuleType
+) -> None:
+    """Seed session-style NATS/etcd endpoints and patch server classes before fixture setup."""
+    monkeypatch.delenv("DYN_EVENT_PLANE", raising=False)
+    monkeypatch.setenv("NATS_SERVER", "nats://localhost:4223")
+    monkeypatch.setenv("ETCD_ENDPOINTS", "http://localhost:2380")
+    monkeypatch.setattr(tests_conftest, "NatsServer", _fake_nats_server)
+    monkeypatch.setattr(tests_conftest, "EtcdServer", _fake_etcd_server)
+
+
+@pytest.mark.parametrize(
+    ("discovery_backend", "request_plane", "event_plane"),
+    [("etcd", "tcp", "nats")],
+    indirect=True,
+)
+def test_runtime_services_preserves_nats_server_before_event_plane_arg(
+    patched_session_env: None,
+    runtime_services: tuple[_FakeService | None, _FakeService | None],
+    event_plane: str,
+) -> None:
+    nats_proc, etcd_proc = runtime_services
+
+    assert event_plane == "nats"
+    assert nats_proc is None
+    assert etcd_proc is not None and etcd_proc.entered
+    assert os.environ["NATS_SERVER"] == "nats://localhost:4223"
+    assert os.environ["ETCD_ENDPOINTS"] == "http://localhost:2379"
+
+
 def test_runtime_services_restores_session_env_after_teardown(
     pytester: pytest.Pytester,
     monkeypatch: pytest.MonkeyPatch,
@@ -164,11 +195,10 @@ def test_runtime_services_restores_session_env_after_teardown(
 
         @pytest.fixture(scope="session")
         def fake_session_env():
-            os.environ["NATS_SERVER"] = "nats://localhost:4223"
-            os.environ["ETCD_ENDPOINTS"] = "http://localhost:2380"
-            yield
-            os.environ.pop("NATS_SERVER", None)
-            os.environ.pop("ETCD_ENDPOINTS", None)
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setenv("NATS_SERVER", "nats://localhost:4223")
+                mp.setenv("ETCD_ENDPOINTS", "http://localhost:2380")
+                yield
 
 
         @pytest.fixture(autouse=True)
