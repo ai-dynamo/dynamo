@@ -1153,7 +1153,7 @@ func TestLPXServiceMetadataConvergesAfterInputEdit(t *testing.T) {
 	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
 	_, err := r.Reconcile(ctx, request)
 	require.NoError(t, err)
-	key := client.ObjectKey{Namespace: child.Namespace, Name: selected.plan.ResourcePrefix + "-serve"}
+	key := client.ObjectKey{Namespace: child.Namespace, Name: selected.workload.ResourcePrefix() + "-serve"}
 	service := &corev1.Service{}
 	require.NoError(t, r.Get(ctx, key, service))
 	require.Equal(t, "old", service.Labels["example.com/old-label"])
