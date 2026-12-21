@@ -27,13 +27,13 @@ use dynamo_frontend_protocols::worker::decoded_media::{
 };
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
-pub enum DataType {
+pub(crate) enum DataType {
     UINT8,
 }
 
 // Common tensor metadata shared between decoded and RDMA descriptors
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct MediaTensorInfo {
+pub(crate) struct MediaTensorInfo {
     pub(crate) shape: Vec<usize>,
     pub(crate) dtype: DataType,
     pub(crate) metadata: Option<DecodedMediaMetadata>,
@@ -52,7 +52,7 @@ pub struct DecodedMediaData {
 // which serializes to the same bytes.
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct RdmaMediaDataDescriptor {
+pub(crate) struct RdmaMediaDataDescriptor {
     // b64 agent metadata
     pub(crate) nixl_metadata: String,
     // tensor descriptor
@@ -350,7 +350,10 @@ impl DecodedMediaData {
         self.content_hash = content_hash_for_storage(&self.tensor_info, &self.data, hash_video);
     }
 
-    pub fn into_rdma_descriptor(self, nixl_agent: &NixlAgent) -> Result<RdmaMediaDataDescriptor> {
+    pub(crate) fn into_rdma_descriptor(
+        self,
+        nixl_agent: &NixlAgent,
+    ) -> Result<RdmaMediaDataDescriptor> {
         let source_storage = self.data;
         let content_hash = self.content_hash.map(|hash| format!("{hash:016x}"));
         let registered = nixl::register_with_nixl(source_storage, nixl_agent, None)
@@ -401,7 +404,7 @@ impl<D: Dimension> TryFrom<ArrayBase<OwnedRepr<u8>, D>> for DecodedMediaData {
 // Returns zlib-compressed, base64-encoded metadata in format: "b64:<compressed_base64>"
 // This format matches what Python nixl_connect expects for RdmaMetadata.nixl_metadata
 // TODO: pre-allocate a fixed NIXL-registered RAM pool so metadata can be cached on the target?
-pub fn get_nixl_metadata(agent: &NixlAgent, _storage: &SystemStorage) -> Result<String> {
+pub(super) fn get_nixl_metadata(agent: &NixlAgent, _storage: &SystemStorage) -> Result<String> {
     // WAR: Until https://github.com/ai-dynamo/nixl/pull/970 is merged, can't use get_local_partial_md
     let nixl_md = agent.raw_agent().get_local_md()?;
     // let mut reg_desc_list = RegDescList::new(MemType::Dram)?;
@@ -420,7 +423,7 @@ pub fn get_nixl_metadata(agent: &NixlAgent, _storage: &SystemStorage) -> Result<
 // Readers send a notification with each read, and the agent keeps every notification until
 // someone takes it. The frontend frees buffers by reference count and never reads them, so
 // without this drain each read leaks about 100 bytes.
-pub fn drain_nixl_notifications(agent: &NixlAgent) {
+pub(super) fn drain_nixl_notifications(agent: &NixlAgent) {
     let result = nixl::NotificationMap::new()
         .and_then(|mut notifs| agent.get_notifications(&mut notifs, None));
     if let Err(error) = result {
@@ -458,7 +461,7 @@ fn progress_thread_delay_or_default(delay_us: u64) -> u64 {
     DEFAULT_PROGRESS_THREAD_DELAY_US
 }
 
-pub fn get_nixl_agent() -> Result<NixlAgent> {
+pub(super) fn get_nixl_agent() -> Result<NixlAgent> {
     let name = format!("media-loader-{}", uuid::Uuid::new_v4());
     let config = AgentConfig {
         pthr_delay_us: *PROGRESS_THREAD_DELAY_US,

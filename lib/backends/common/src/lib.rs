@@ -30,6 +30,7 @@ pub mod experimental;
 pub mod first_token;
 pub mod kv_publisher;
 pub mod metrics;
+pub mod plugins;
 mod publisher;
 mod rl;
 pub mod run;
@@ -47,7 +48,7 @@ pub mod worker;
 // Only the tracing guard of the shared test helpers is used here.
 #[cfg(test)]
 #[allow(dead_code)]
-#[path = "../../../runtime/src/test_utils.rs"]
+#[path = "../../../transports/src/test_utils.rs"]
 mod test_utils;
 pub use args::CommonArgs;
 pub use disagg::DisaggregationMode;

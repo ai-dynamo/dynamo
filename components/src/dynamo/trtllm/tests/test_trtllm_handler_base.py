@@ -16,7 +16,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from dynamo.llm.exceptions import InvalidArgument
+from dynamo.llm.exceptions import HttpError, InvalidArgument
 
 if not torch.cuda.is_available():
     pytest.skip(
@@ -25,7 +25,7 @@ if not torch.cuda.is_available():
         allow_module_level=True,
     )
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
-from tensorrt_llm.executor.utils import RequestError
+from tensorrt_llm.executor.utils import EngineDeadError, RequestError
 from tensorrt_llm.llmapi import DisaggregatedParams
 from tensorrt_llm.llmapi.llm import SamplingParams
 from tensorrt_llm.llmapi.llm_args import WaitingQueuePolicy
@@ -119,6 +119,7 @@ class TestOverrideSamplingParams:
             "sampling_options": {
                 "temperature": None,
                 "top_p": None,
+                "watermarking": None,
             }
         }
 
@@ -175,6 +176,12 @@ class TestOverrideSamplingParams:
 
         with pytest.raises(InvalidArgument, match="logit_bias"):
             HandlerBase._override_sampling_params(sampling_params, request)
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_unsupported_watermarking_is_rejected(self, enabled):
+        request = {"sampling_options": {"watermarking": enabled}}
+        with pytest.raises(InvalidArgument, match="watermarking"):
+            HandlerBase._override_sampling_params(MockSamplingParams(), request)
 
     def test_unknown_attributes_raise_error(self):
         """Test that unknown attributes raise a TypeError.
@@ -1018,6 +1025,7 @@ class TestGenerateLocally:
         handler.additional_metrics = None
         handler.max_seq_len = None
         handler.default_sampling_params = MockSamplingParams()
+        handler.engine.get_health_check_fatal_error.return_value = None
         return handler
 
     def _make_mock_generation_result(self, prompt_logprobs=None):
@@ -1771,17 +1779,13 @@ class TestGenerateLocally:
             "stop_conditions": {"max_tokens": 10},
             "sampling_options": {},
         }
-        chunks = [
-            chunk
-            async for chunk in handler.generate_locally(request, self._make_context())
-        ]
+        with pytest.raises(HttpError) as exc_info:
+            async for _ in handler.generate_locally(request, self._make_context()):
+                pass
 
-        assert chunks == [
-            {
-                "finish_reason": {"error": str(error)},
-                "token_ids": [],
-            }
-        ]
+        assert exc_info.value.code == 400
+        assert exc_info.value.message == str(error)
+        assert exc_info.value.__cause__ is error
         handler._initiate_shutdown.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -1810,17 +1814,13 @@ class TestGenerateLocally:
             "stop_conditions": {"max_tokens": 10},
             "sampling_options": {},
         }
-        chunks = [
-            chunk
-            async for chunk in handler.generate_locally(request, self._make_context())
-        ]
+        with pytest.raises(HttpError) as exc_info:
+            async for _ in handler.generate_locally(request, self._make_context()):
+                pass
 
-        assert chunks == [
-            {
-                "finish_reason": {"error": str(error)},
-                "token_ids": [],
-            }
-        ]
+        assert exc_info.value.code == 400
+        assert exc_info.value.message == str(error)
+        assert exc_info.value.__cause__ is error
         handler._initiate_shutdown.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -1847,6 +1847,47 @@ class TestGenerateLocally:
         assert exc_info.value.__cause__ is error
         handler.engine.llm.generate_async.assert_called_once()
         handler._initiate_shutdown.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.core
+    @pytest.mark.parametrize(
+        "error",
+        [
+            RequestError("CUDA error: unspecified launch failure"),
+            ValueError("fatal background executor error"),
+        ],
+        ids=["request-error", "value-error"],
+    )
+    @pytest.mark.parametrize("shutdown_started", [False, True])
+    async def test_presubmit_request_error_after_engine_death_is_migratable(
+        self, error, shutdown_started
+    ):
+        """A submission refused because the engine already died migrates the
+        request instead of returning 400, and starts the worker exit once."""
+        handler = self._make_handler()
+        fatal_error = RuntimeError("CUDA error: unspecified launch failure")
+        if not shutdown_started:
+            handler.engine.get_health_check_fatal_error.return_value = fatal_error
+        handler.engine.llm.generate_async = MagicMock(side_effect=error)
+        handler._initiate_shutdown = mock.AsyncMock()
+        if shutdown_started:
+            handler._end_request_on_engine_death("earlier-request", fatal_error)
+            await handler._engine_death_shutdown
+
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+        with pytest.raises(EngineShutdown) as exc_info:
+            async for _ in handler.generate_locally(request, self._make_context()):
+                pass
+
+        assert exc_info.value.__cause__ is error
+        await handler._engine_death_shutdown
+        handler._initiate_shutdown.assert_awaited_once_with(
+            fatal_error if shutdown_started else error
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.core
@@ -1992,6 +2033,93 @@ class TestGenerateLocally:
     @pytest.mark.asyncio
     @pytest.mark.core
     @pytest.mark.parametrize(
+        "yield_token", [False, True], ids=["before-token", "after-token"]
+    )
+    @pytest.mark.parametrize(
+        "error, engine_fatal_error, shutdown_started",
+        [
+            (
+                RequestError(
+                    "Event loop terminated with error: void "
+                    "tensorrt_llm::batch_manager::kv_cache_manager::KVCacheManager::"
+                    "discardPendingStats(): KV cache manager is unusable. "
+                    "CUDA driver error: 719 (unspecified launch failure)"
+                ),
+                None,
+                False,
+            ),
+            (
+                RequestError("request failed"),
+                RuntimeError("CUDA error: unspecified launch failure"),
+                False,
+            ),
+            (EngineDeadError(RuntimeError("MPI worker rank 0 exited")), None, False),
+            (
+                RuntimeError("executor failed"),
+                RuntimeError("CUDA error: unspecified launch failure"),
+                False,
+            ),
+            (RequestError("request failed"), None, True),
+            (RuntimeError("executor failed"), None, True),
+        ],
+        ids=[
+            "event-loop-error",
+            "engine-fatal-state",
+            "engine-dead-error",
+            "catch-all-fatal-state",
+            "request-error-after-shutdown",
+            "catch-all-after-shutdown",
+        ],
+    )
+    async def test_engine_death_during_iteration_is_migratable(
+        self, error, engine_fatal_error, shutdown_started, yield_token
+    ):
+        """An engine-level failure ends the request with EngineShutdown, which
+        the frontend migrates, and starts the worker exit once."""
+        handler = self._make_handler()
+        handler.engine.get_health_check_fatal_error.return_value = engine_fatal_error
+        token_result = self._make_mock_generation_result_sequence([[], []])
+        generation_result = MagicMock()
+        generation_result.abort = MagicMock()
+
+        async def raise_during_iteration(self_mock):
+            if yield_token:
+                async for result in token_result:
+                    yield result
+                    break
+            raise error
+
+        generation_result.__aiter__ = raise_during_iteration
+        handler.engine.llm.generate_async = MagicMock(return_value=generation_result)
+        handler._initiate_shutdown = mock.AsyncMock()
+        fatal_error = RuntimeError("earlier engine failure")
+        if shutdown_started:
+            handler._end_request_on_engine_death("earlier-request", fatal_error)
+            await handler._engine_death_shutdown
+
+        request = {
+            "token_ids": [1, 2, 3],
+            "stop_conditions": {"max_tokens": 10},
+            "sampling_options": {},
+        }
+        chunks = []
+        with pytest.raises(EngineShutdown) as exc_info:
+            async for chunk in handler.generate_locally(request, self._make_context()):
+                chunks.append(chunk)
+
+        assert [chunk["token_ids"] for chunk in chunks] == (
+            [[42]] if yield_token else []
+        )
+        assert all("finish_reason" not in chunk for chunk in chunks)
+        assert exc_info.value.__cause__ is error
+        await handler._engine_death_shutdown
+        handler._initiate_shutdown.assert_awaited_once_with(
+            fatal_error if shutdown_started else error
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.core
+    @pytest.mark.parametrize(
         "error_msg",
         [
             'Guided decoding error: [12:00:00] json_schema_converter.cc:1: Unsupported type "invalid_type"',
@@ -2028,7 +2156,10 @@ class TestGenerateLocally:
             async for _ in handler.generate_locally(request, self._make_context()):
                 pass
 
-        assert str(exc_info.value) == str(error)
+        public_message = str(exc_info.value)
+        assert public_message == "Invalid structured-output constraint"
+        for private in ("/project/", ".cc:", "Stack trace"):
+            assert private not in public_message
         assert exc_info.value.__cause__ is error
         handler._initiate_shutdown.assert_not_awaited()
 
@@ -2119,16 +2250,13 @@ class TestGenerateLocally:
             "sampling_options": {},
         }
         try:
-            chunks = [
-                chunk
-                async for chunk in handler.generate_locally(
-                    request, self._make_context()
-                )
-            ]
+            with pytest.raises(EngineShutdown):
+                async for _ in handler.generate_locally(request, self._make_context()):
+                    pass
+            await handler._engine_death_shutdown
         finally:
             release.set()
 
-        assert chunks == [{"finish_reason": {"error": str(error)}, "token_ids": []}]
         assert exit_calls == [1]
         handler.runtime.shutdown.assert_called_once()
         engine.shutdown.assert_not_called()
