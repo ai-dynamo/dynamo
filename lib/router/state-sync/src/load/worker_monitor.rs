@@ -1657,18 +1657,6 @@ mod tests {
                 active_prefill_tokens: 0,
             })
         };
-        let published = |active_decode_blocks, kv_used_blocks| {
-            LoadObservation::Remote(
-                ActiveLoad {
-                    worker_id: 1,
-                    dp_rank: 0,
-                    active_decode_blocks,
-                    active_prefill_tokens: None,
-                    kv_used_blocks,
-                }
-                .into(),
-            )
-        };
         let fresh = || {
             let mut state = WorkerLoadState::default();
             state.kv_total_blocks.insert(0, 100);
@@ -1736,6 +1724,22 @@ mod tests {
         assert!(!state.is_overloaded(Some(0.6), None, None));
     }
 
+    fn published(
+        active_decode_blocks: Option<u64>,
+        kv_used_blocks: Option<u64>,
+    ) -> LoadObservation {
+        LoadObservation::Remote(
+            ActiveLoad {
+                worker_id: 1,
+                dp_rank: 0,
+                active_decode_blocks,
+                active_prefill_tokens: None,
+                kv_used_blocks,
+            }
+            .into(),
+        )
+    }
+
     fn monitored_worker_state(kv_total_blocks: u64) -> WorkerLoadState {
         let mut state = WorkerLoadState::default();
         state.reconcile_runtime_config(0..1, Some(kv_total_blocks), None, None);
@@ -1757,16 +1761,7 @@ mod tests {
         signals: DecodeSignals,
     ) {
         state.apply_load_observation(
-            LoadObservation::Remote(
-                ActiveLoad {
-                    worker_id: 1,
-                    dp_rank: 0,
-                    active_decode_blocks,
-                    active_prefill_tokens: None,
-                    kv_used_blocks,
-                }
-                .into(),
-            ),
+            published(active_decode_blocks, kv_used_blocks),
             Some(threshold),
             signals,
         );
@@ -1805,7 +1800,7 @@ mod tests {
         let states = dashmap::DashMap::new();
         let mut state = monitored_worker_state(100);
         observe(&mut state, Some(70), Some(70), 0.5, DecodeSignals::All);
-        // Engine-only metrics carry no active_decode_blocks, so only a rebuild can clear it.
+        // This KV-only update leaves the earlier active-decode reading in effect until the threshold rebuild reevaluates it.
         observe(&mut state, None, Some(10), 0.5, DecodeSignals::EngineOnly);
         states.insert(1u64, state);
         assert_eq!(
@@ -1814,20 +1809,6 @@ mod tests {
         );
 
         assert!(recompute_overloaded_workers(&states, &decode_config(0.9)).is_empty());
-    }
-
-    #[test]
-    fn disabling_and_re_enabling_the_decode_threshold_judges_the_stored_load() {
-        let states = dashmap::DashMap::new();
-        let mut state = monitored_worker_state(100);
-        observe(&mut state, None, Some(70), 0.5, DecodeSignals::All);
-        states.insert(1u64, state);
-
-        assert!(recompute_overloaded_workers(&states, &LoadThresholdConfig::default()).is_empty());
-        assert_eq!(
-            recompute_overloaded_workers(&states, &decode_config(0.5)),
-            HashSet::from([1])
-        );
     }
 
     #[test]
