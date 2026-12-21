@@ -40,15 +40,18 @@ This proves every crate, runs `//kv_indexer:tests`, and copies the shared object
 ## Use from Dynamo
 
 The `rattle` Cargo feature of `dynamo-kv-hashing`, `dynamo-kv-indexer`, `dynamo-scheduler`, `dynamo-slot-tracker`,
-`dynamo-worker-selection`, `dynamo-kv-router`, `dynamo-router-policies` and the Python bindings
+`dynamo-worker-selection`, `dynamo-kv-router`, `dynamo-router-policies`, `dynamo-router-host` and the Python bindings
 links the shared object. `DYNAMO_RATTLE_KV_INDEXER_DIR` names its folder if it isn't `out/`, and
 tests in dependent crates need it on `LD_LIBRARY_PATH`.
 
 With `dynamo-kv-router`'s `rattle` feature, block hashing, cache-hit estimates, session binding,
 worker cost, the softmax draw and the primary KV indexer run in Rattle, and with
 `dynamo-router-policies`' `rattle` feature so do the routing modes' picks. Rust keeps the
-round-robin cursor and draws the random numbers. `DYN_ROUTER_KV_INDEXER_BACKEND=default`
-switches the primary indexer back to Rust; without the feature, `rattle` there logs a warning and
+round-robin cursor and draws the random numbers. With Rattle's primary indexer, approximate
+(predict-on-route) mode's indexer is a Rattle tree too. `dynamo-router-host`'s `rattle` feature,
+with `dynamo-kv-router`'s, makes conditional disaggregation's bypass decision and its prefill and
+decode busy lines in Rattle. `DYN_ROUTER_KV_INDEXER_BACKEND=default` switches the primary and
+approximate indexers back to Rust, and leaves the other parts in Rattle; without the feature, `rattle` there logs a warning and
 keeps the default indexer.
 
 `dynamo-kv-router`'s `rattle-all` feature also turns on the four parts below, and the Python
