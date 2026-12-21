@@ -584,7 +584,6 @@ impl OverloadedWorkerTracker {
         changed
     }
 
-    #[cfg(test)]
     fn contains(&self, worker_id: u64) -> bool {
         self.overloaded_workers.contains(&worker_id)
     }
@@ -1093,20 +1092,6 @@ impl WorkerLoadMonitor for KvWorkerMonitor {
                             (total_blocks, worker_overloaded)
                         };
 
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            tracing::debug!(
-                                worker_id = worker.worker_id,
-                                dp_rank = worker.dp_rank,
-                                observation = ?observation,
-                                total_blocks = ?total_blocks,
-                                active_decode_blocks_threshold = ?cfg.active_decode_blocks_threshold,
-                                active_prefill_tokens_threshold = ?cfg.active_prefill_tokens_threshold,
-                                active_prefill_tokens_threshold_frac = ?cfg.active_prefill_tokens_threshold_frac,
-                                worker_overloaded,
-                                "processed active load update"
-                            );
-                        }
-
                         // Recompute the full overloaded set only when thresholds change;
                         // otherwise incrementally update just this worker. When the set
                         // changes, publish to both the decode Client and (in disaggregated
@@ -1119,6 +1104,20 @@ impl WorkerLoadMonitor for KvWorkerMonitor {
                         } else {
                             overloaded_tracker.update_worker(worker.worker_id, worker_overloaded)
                         };
+
+                        if tracing::enabled!(tracing::Level::DEBUG) {
+                            tracing::debug!(
+                                worker_id = worker.worker_id,
+                                dp_rank = worker.dp_rank,
+                                observation = ?observation,
+                                total_blocks = ?total_blocks,
+                                active_decode_blocks_threshold = ?cfg.active_decode_blocks_threshold,
+                                active_prefill_tokens_threshold = ?cfg.active_prefill_tokens_threshold,
+                                active_prefill_tokens_threshold_frac = ?cfg.active_prefill_tokens_threshold_frac,
+                                worker_overloaded = overloaded_tracker.contains(worker.worker_id),
+                                "processed active load update"
+                            );
+                        }
 
                         publish_overloaded_instances_if_needed(
                             &client,
