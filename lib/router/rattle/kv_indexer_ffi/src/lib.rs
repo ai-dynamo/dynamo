@@ -7,6 +7,7 @@
 //! slices: each call returns how many items there are, and fills as many as fit.
 
 use kv_indexer::{Block, Dump, EventError, Matcher, Rank, Tree};
+use session_binding::{Entry, Target, Version};
 use slot_limits::{Limits, Load, Prefill};
 use worker_cost::{Request, Weights, Worker};
 use std::alloc::Heap;
@@ -429,6 +430,24 @@ pub extern "C" fn rattle_has_room(limits: &Limits, load: &Load) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn rattle_active_prefill_tokens(prefill: &Prefill) -> u64 {
     slot_limits::active_prefill_tokens(prefill)
+}
+
+/// What a replica's binding update does to the local session entry.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_replica_outcome(entry: &Entry, target: &Target, version: &Version) -> u8 {
+    session_binding::replica_outcome(entry, target, version)
+}
+
+/// Soft mode: where a bound session points once dispatched.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_rebound_target(bound: &Target, dispatched: &Target, out: &mut Target) {
+    *out = session_binding::rebound(bound, dispatched)
+}
+
+/// Hard mode: whether a bound session was dispatched where it is bound.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_dispatch_check(bound: &Target, dispatched: &Target) -> u8 {
+    session_binding::dispatch_check(bound, dispatched)
 }
 
 /// One row of `costs` drawn by the default picker's softmax. `weighed` says whether the draw

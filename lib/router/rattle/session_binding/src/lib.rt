@@ -1,0 +1,150 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The decisions of `dynamo_session_affinity` in Rattle: how a replica's binding update lands
+//! on a local entry (`apply_replica_update`), where a soft-mode session points after a
+//! dispatch (`rebound_target`), and whether a hard-mode dispatch went where its session is
+//! bound (`validate_dispatch_target`).
+
+#![targets("x86_64-linux")]
+
+/// A worker, and the DP rank on it when `has_rank`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Target {
+    pub worker_id: u64,
+    pub has_rank: bool,
+    pub dp_rank: u32,
+}
+
+/// A replicated binding's version. Higher wins: sequence first, then writer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Version {
+    pub sequence: u64,
+    pub writer_id: u64,
+}
+
+/// The local entry a replica update meets, when there is one.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Entry {
+    /// Whether a local request is still choosing the session's worker.
+    pub initializing: bool,
+    /// Whether the binding has no active lease and its idle deadline has passed.
+    pub expired: bool,
+    pub target: Target,
+    pub version: Version,
+}
+
+/// The update replaced an expired binding.
+pub const REPLACED_EXPIRED: u8 = 1;
+/// The update named the bound target at a version no lower, which refreshes it.
+pub const REFRESHED: u8 = 2;
+/// The update moved the binding to a higher version.
+pub const REPLACED_NEWER: u8 = 3;
+/// A local request is choosing the worker, so no update replaces it.
+pub const IGNORED_INITIALIZING: u8 = 4;
+/// The update is no newer than the binding and names another target.
+pub const IGNORED_CONFLICT: u8 = 5;
+
+/// The dispatch went where the session is bound.
+pub const DISPATCH_OK: u8 = 0;
+/// The dispatch went to another worker.
+pub const OTHER_WORKER: u8 = 1;
+/// The dispatch went to another DP rank of the bound worker.
+pub const OTHER_RANK: u8 = 2;
+/// The session is bound to a DP rank, and the dispatch picked none.
+pub const NO_RANK: u8 = 3;
+
+/// Whether `a` and `b` name the same worker and rank.
+#[total]
+pub fn same_target(a: &Target, b: &Target) -> bool
+    ensures {
+        result ≡ true ↔ (a.now.worker_id ≡ b.now.worker_id × a.now.has_rank ≡ b.now.has_rank
+            × (a.now.has_rank ≡ true → a.now.dp_rank ≡ b.now.dp_rank))
+    }
+{
+    a.worker_id == b.worker_id && a.has_rank == b.has_rank && (!a.has_rank || a.dp_rank == b.dp_rank)
+}
+
+/// Whether `a` is a higher version than `b`.
+#[total]
+pub fn newer(a: &Version, b: &Version) -> bool
+    ensures {
+        result ≡ true ↔ (b.now.sequence < a.now.sequence
+            ⊎ (a.now.sequence ≡ b.now.sequence × b.now.writer_id < a.now.writer_id))
+    }
+{
+    a.sequence > b.sequence || (a.sequence == b.sequence && a.writer_id > b.writer_id)
+}
+
+/// What a replica's update to `target` at `version` does to the local `entry`.
+#[total]
+pub fn replica_outcome(entry: &Entry, target: &Target, version: &Version) -> u8
+    ensures initializing { entry.now.initializing ≡ true → result ≡ types.IGNORED_INITIALIZING }
+    ensures expired {
+        entry.now.initializing ≡ false → entry.now.expired ≡ true → result ≡ types.REPLACED_EXPIRED
+    }
+    ensures refreshed {
+        entry.now.initializing ≡ false → entry.now.expired ≡ false
+            → entry.now.target.worker_id ≡ target.now.worker_id
+            → entry.now.target.has_rank ≡ false → target.now.has_rank ≡ false
+            → version.now.sequence ≡ entry.now.version.sequence
+            → version.now.writer_id ≡ entry.now.version.writer_id
+            → result ≡ types.REFRESHED
+    }
+{
+    if entry.initializing {
+        return IGNORED_INITIALIZING;
+    }
+    if entry.expired {
+        return REPLACED_EXPIRED;
+    }
+    if same_target(&entry.target, target) && !newer(&entry.version, version) {
+        return REFRESHED;
+    }
+    if newer(version, &entry.version) {
+        return REPLACED_NEWER;
+    }
+    IGNORED_CONFLICT
+}
+
+/// Soft mode: where a session bound to `bound` points once dispatched to `dispatched`. A
+/// worker-only binding stays worker-only; a ranked one follows the dispatched rank if any.
+#[total]
+pub fn rebound(bound: &Target, dispatched: &Target) -> Target
+    ensures unranked { bound.now.has_rank ≡ false → result.worker_id ≡ dispatched.now.worker_id }
+    ensures followed { dispatched.now.has_rank ≡ true → result.worker_id ≡ dispatched.now.worker_id }
+    ensures kept {
+        bound.now.has_rank ≡ true → dispatched.now.has_rank ≡ false → result.worker_id ≡ bound.now.worker_id
+    }
+    ensures { result.has_rank ≡ bound.now.has_rank }
+{
+    if !bound.has_rank {
+        return Target { worker_id: dispatched.worker_id, has_rank: false, dp_rank: 0 };
+    }
+    if dispatched.has_rank {
+        Target { worker_id: dispatched.worker_id, has_rank: true, dp_rank: dispatched.dp_rank }
+    } else {
+        *bound
+    }
+}
+
+/// Hard mode: whether a session bound to `bound` was dispatched where it is bound.
+#[total]
+pub fn dispatch_check(bound: &Target, dispatched: &Target) -> u8
+    ensures { bound.now.worker_id ≢ dispatched.now.worker_id → result ≡ types.OTHER_WORKER }
+    ensures { bound.now.worker_id ≡ dispatched.now.worker_id → bound.now.has_rank ≡ false → result ≡ types.DISPATCH_OK }
+{
+    if bound.worker_id != dispatched.worker_id {
+        return OTHER_WORKER;
+    }
+    if !bound.has_rank {
+        return DISPATCH_OK;
+    }
+    if !dispatched.has_rank {
+        return NO_RANK;
+    }
+    if dispatched.dp_rank == bound.dp_rank { DISPATCH_OK } else { OTHER_RANK }
+}

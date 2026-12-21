@@ -17,10 +17,13 @@ readme = "README.md"
 default = []
 # Test-only hooks consumed by dependent crates' tests; never enable in release.
 testing = []
+# Decides replica updates, soft rebinding and hard-mode checks in Rattle (lib/router/rattle).
+rattle = ["dep:dynamo-rattle-sys"]
 
 [dependencies]
 dynamo-router-protocol = { workspace = true }
 dynamo-state-sync-core = { workspace = true }
+dynamo-rattle-sys = { workspace = true, optional = true }
 blake3 = { workspace = true }
 dashmap = { workspace = true }
 serde = { workspace = true }

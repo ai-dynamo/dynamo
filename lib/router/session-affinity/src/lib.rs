@@ -29,6 +29,11 @@ use tokio_util::sync::CancellationToken;
 use xxhash_rust::xxh3;
 
 pub mod host;
+#[cfg(feature = "rattle")]
+extern crate dynamo_rattle_sys;
+
+#[cfg(feature = "rattle")]
+mod rattle;
 mod wire;
 
 pub use wire::AffinityBindingEvent;
@@ -903,47 +908,78 @@ impl Inner {
                 });
                 ReplicaApplyOutcome::Inserted
             }
-            Entry::Occupied(mut entry) => match entry.get_mut() {
-                AffinityEntry::Initializing { .. } => ReplicaApplyOutcome::IgnoredInitializing,
-                AffinityEntry::Bound {
-                    active_leases,
-                    idle_deadline,
-                    ..
-                } if *active_leases == 0 && *idle_deadline <= now => {
-                    let revision = self.next_revision.fetch_add(1, Ordering::Relaxed);
-                    *entry.get_mut() = AffinityEntry::Bound {
-                        target,
-                        revision,
-                        version,
-                        active_leases: 0,
-                        idle_deadline: now + self.ttl,
-                    };
-                    ReplicaApplyOutcome::ReplacedExpired
+            Entry::Occupied(mut entry) => {
+                let bound = match entry.get() {
+                    AffinityEntry::Initializing { .. } => None,
+                    AffinityEntry::Bound {
+                        target: existing,
+                        version: existing_version,
+                        active_leases,
+                        idle_deadline,
+                        ..
+                    } => Some((
+                        *existing,
+                        *existing_version,
+                        *active_leases == 0 && *idle_deadline <= now,
+                    )),
+                };
+                #[cfg(feature = "rattle")]
+                let outcome = rattle::replica_outcome(bound, target, version);
+                #[cfg(not(feature = "rattle"))]
+                let outcome = replica_outcome(bound, target, version);
+                match outcome {
+                    ReplicaApplyOutcome::ReplacedExpired => {
+                        let revision = self.next_revision.fetch_add(1, Ordering::Relaxed);
+                        *entry.get_mut() = AffinityEntry::Bound {
+                            target,
+                            revision,
+                            version,
+                            active_leases: 0,
+                            idle_deadline: now + self.ttl,
+                        };
+                    }
+                    ReplicaApplyOutcome::Refreshed | ReplicaApplyOutcome::ReplacedNewer => {
+                        if let AffinityEntry::Bound {
+                            target: existing,
+                            version: existing_version,
+                            idle_deadline,
+                            ..
+                        } = entry.get_mut()
+                        {
+                            *existing = target;
+                            *existing_version = version;
+                            *idle_deadline = now + self.ttl;
+                        }
+                    }
+                    _ => {}
                 }
-                AffinityEntry::Bound {
-                    target: existing,
-                    version: existing_version,
-                    idle_deadline,
-                    ..
-                } if *existing == target && version >= *existing_version => {
-                    *existing_version = version;
-                    *idle_deadline = now + self.ttl;
-                    ReplicaApplyOutcome::Refreshed
-                }
-                AffinityEntry::Bound {
-                    target: existing,
-                    version: existing_version,
-                    idle_deadline,
-                    ..
-                } if version > *existing_version => {
-                    *existing = target;
-                    *existing_version = version;
-                    *idle_deadline = now + self.ttl;
-                    ReplicaApplyOutcome::ReplacedNewer
-                }
-                AffinityEntry::Bound { .. } => ReplicaApplyOutcome::IgnoredConflict,
-            },
+                outcome
+            }
         }
+    }
+}
+
+/// What a replica update to `target` at `version` does to an occupied entry: `bound` is
+/// `None` while the entry is initializing, else its target, version, and whether it expired.
+/// With the `rattle` feature, the tests check the Rattle decision against it.
+#[cfg_attr(feature = "rattle", allow(dead_code))]
+fn replica_outcome(
+    bound: Option<(AffinityTarget, AffinityVersion, bool)>,
+    target: AffinityTarget,
+    version: AffinityVersion,
+) -> ReplicaApplyOutcome {
+    match bound {
+        None => ReplicaApplyOutcome::IgnoredInitializing,
+        Some((_, _, true)) => ReplicaApplyOutcome::ReplacedExpired,
+        Some((existing, existing_version, false))
+            if existing == target && version >= existing_version =>
+        {
+            ReplicaApplyOutcome::Refreshed
+        }
+        Some((_, existing_version, false)) if version > existing_version => {
+            ReplicaApplyOutcome::ReplacedNewer
+        }
+        Some(_) => ReplicaApplyOutcome::IgnoredConflict,
     }
 }
 
@@ -1119,6 +1155,15 @@ impl AffinityLease {
     /// should now point. A worker-only binding stays worker-only; a ranked
     /// binding follows the dispatched rank when there is one.
     pub fn rebound_target(bound: AffinityTarget, dispatched: AffinityTarget) -> AffinityTarget {
+        #[cfg(feature = "rattle")]
+        return rattle::rebound_target(bound, dispatched);
+        #[cfg(not(feature = "rattle"))]
+        Self::rust_rebound_target(bound, dispatched)
+    }
+
+    /// `rebound_target` in Rust. With the `rattle` feature, the tests check Rattle against it.
+    #[cfg_attr(feature = "rattle", allow(dead_code))]
+    fn rust_rebound_target(bound: AffinityTarget, dispatched: AffinityTarget) -> AffinityTarget {
         match bound.dp_rank {
             None => AffinityTarget::new(dispatched.worker_id, None),
             Some(_) => dispatched.dp_rank.map_or(bound, |dp_rank| {
@@ -1246,6 +1291,38 @@ pub fn validate_dispatch_target(
     bound: AffinityTarget,
     dispatched: AffinityTarget,
 ) -> Result<(), AffinityError> {
+    #[cfg(feature = "rattle")]
+    {
+        use rattle::DispatchMismatch;
+        match rattle::dispatch_check(bound, dispatched) {
+            None => Ok(()),
+            Some(DispatchMismatch::Worker) => Err(AffinityError::InvalidArgument(format!(
+                "session {session_id} is bound to worker {}, not {}",
+                bound.worker_id, dispatched.worker_id
+            ))),
+            Some(DispatchMismatch::Rank) => Err(AffinityError::InvalidArgument(format!(
+                "session {session_id} is bound to DP rank {}, not {}",
+                bound.dp_rank.unwrap_or_default(),
+                dispatched.dp_rank.unwrap_or_default()
+            ))),
+            Some(DispatchMismatch::NoRank) => Err(AffinityError::InvalidArgument(format!(
+                "session {session_id} is bound to DP rank {}, but dispatch did not select a DP rank",
+                bound.dp_rank.unwrap_or_default()
+            ))),
+        }
+    }
+    #[cfg(not(feature = "rattle"))]
+    rust_validate_dispatch_target(session_id, bound, dispatched)
+}
+
+/// `validate_dispatch_target` in Rust. With the `rattle` feature, the tests check Rattle
+/// against it.
+#[cfg_attr(feature = "rattle", allow(dead_code))]
+fn rust_validate_dispatch_target(
+    session_id: &str,
+    bound: AffinityTarget,
+    dispatched: AffinityTarget,
+) -> Result<(), AffinityError> {
     if bound.worker_id != dispatched.worker_id {
         return Err(AffinityError::InvalidArgument(format!(
             "session {session_id} is bound to worker {}, not {}",
@@ -1288,6 +1365,76 @@ fn apply_bus_update(
         ?outcome,
         "processed best-effort session affinity update"
     );
+}
+
+#[cfg(all(test, feature = "rattle"))]
+mod rattle_tests {
+    use super::*;
+
+    fn targets() -> Vec<AffinityTarget> {
+        let mut all = Vec::new();
+        for worker_id in [0, 1, u64::MAX] {
+            for dp_rank in [None, Some(0), Some(1), Some(u32::MAX)] {
+                all.push(AffinityTarget::new(worker_id, dp_rank));
+            }
+        }
+        all
+    }
+
+    fn versions() -> Vec<AffinityVersion> {
+        let mut all = Vec::new();
+        for sequence in [0, 1, u64::MAX] {
+            for writer_id in [0, 1, u64::MAX] {
+                all.push(AffinityVersion {
+                    sequence,
+                    writer_id,
+                });
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn replica_outcome_matches_rust() {
+        for target in targets() {
+            for version in versions() {
+                assert_eq!(
+                    rattle::replica_outcome(None, target, version),
+                    replica_outcome(None, target, version)
+                );
+                for existing in targets() {
+                    for existing_version in versions() {
+                        for expired in [false, true] {
+                            let bound = Some((existing, existing_version, expired));
+                            assert_eq!(
+                                rattle::replica_outcome(bound, target, version),
+                                replica_outcome(bound, target, version),
+                                "{bound:?} {target:?} {version:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_rules_match_rust() {
+        for bound in targets() {
+            for dispatched in targets() {
+                assert_eq!(
+                    rattle::rebound_target(bound, dispatched),
+                    AffinityLease::rust_rebound_target(bound, dispatched)
+                );
+                assert_eq!(
+                    validate_dispatch_target("s", bound, dispatched).map_err(|e| e.to_string()),
+                    rust_validate_dispatch_target("s", bound, dispatched)
+                        .map_err(|e| e.to_string()),
+                    "{bound:?} {dispatched:?}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

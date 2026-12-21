@@ -14,6 +14,7 @@ language whose contracts are proved in AnTT. Each crate states what its Rust cou
 | `block_hash` | XXH3-64 with a seed, which `dynamo-kv-hashing` hashes every KV block with |
 | `cache_hits` | `cache_hit_estimates_from_tiered_matches` in `dynamo-scheduler`: weighted lower-tier hits and the cached tokens they cover |
 | `kv_indexer` | the KV indexer's primary tree: stores, removes, clears, matches and dumps per worker rank |
+| `session_binding` | `apply_replica_update`'s outcome, `rebound_target` and `validate_dispatch_target` in `dynamo-session-affinity` |
 | `slot_limits` | `BusyThresholds::has_room` and `PrefillLoadSnapshot::active_tokens_at` in `dynamo-slot-tracker` |
 | `worker_cost` | the default policy's per-candidate cost in `dynamo-router-policies` |
 | `worker_pick` | `softmax_sample_index` in `dynamo-worker-selection` |
