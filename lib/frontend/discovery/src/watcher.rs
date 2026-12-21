@@ -497,7 +497,11 @@ impl ModelWatcher {
                 removed_video_contract |= card.runtime_config.runtime_data.remove(key).is_some();
             }
         }
-        if spec.video_sampling.is_none() {
+        if let Some(defaults) = &spec.video_sampling {
+            card.runtime_config
+                .runtime_data
+                .insert("vllm_video_io_defaults".into(), defaults.clone());
+        } else {
             removed_video_contract |= card
                 .runtime_config
                 .runtime_data
@@ -1876,15 +1880,25 @@ pub(super) fn qwen_video_contract_digest(card: &ModelDeploymentCard) -> Option<S
 }
 
 pub(super) fn video_sampling_digest(card: &ModelDeploymentCard) -> Option<String> {
+    video_sampling_defaults(card)
+        .as_ref()
+        .map(video_sampling_defaults_digest)
+}
+
+pub(super) fn video_sampling_defaults(card: &ModelDeploymentCard) -> Option<serde_json::Value> {
     let defaults = card
         .runtime_config
         .runtime_data
         .get("vllm_video_io_defaults")?
         .as_object()
         .filter(|defaults| !defaults.is_empty())?;
-    let mut defaults = serde_json::Value::Object(defaults.clone());
+    Some(serde_json::Value::Object(defaults.clone()))
+}
+
+pub(super) fn video_sampling_defaults_digest(defaults: &serde_json::Value) -> String {
+    let mut defaults = defaults.clone();
     canonicalize_json_object_keys(&mut defaults);
-    Some(blake3::hash(defaults.to_string().as_bytes()).to_string())
+    blake3::hash(defaults.to_string().as_bytes()).to_string()
 }
 
 /// Keep response-grammar metadata optional without trusting a representative card.
@@ -2117,7 +2131,7 @@ mod tests {
             fingerprint: desired.mdc_checksum.clone(),
             generation: 1,
             video_contract: desired.video_contract.clone(),
-            video_sampling: video_sampling_digest(&desired.card),
+            video_sampling: video_sampling_defaults(&desired.card),
             excludes_images: false,
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             representative: desired,
@@ -2248,7 +2262,7 @@ mod tests {
                 fingerprint: desired.mdc_checksum.clone(),
                 generation: 1,
                 video_contract: desired.video_contract.clone(),
-                video_sampling: video_sampling_digest(&desired.card),
+                video_sampling: video_sampling_defaults(&desired.card),
                 excludes_images: desired.excludes_images,
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 representative: desired,
@@ -2496,7 +2510,7 @@ mod tests {
                 fingerprint: desired.mdc_checksum.clone(),
                 generation: 1,
                 video_contract: desired.video_contract.clone(),
-                video_sampling: video_sampling_digest(&desired.card),
+                video_sampling: video_sampling_defaults(&desired.card),
                 excludes_images: desired.excludes_images,
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 representative: desired,
@@ -2884,7 +2898,7 @@ mod tests {
             fingerprint: desired.mdc_checksum.clone(),
             generation: 1,
             video_contract: desired.video_contract.clone(),
-            video_sampling: video_sampling_digest(&desired.card),
+            video_sampling: video_sampling_defaults(&desired.card),
             excludes_images: desired.excludes_images,
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             representative: desired,
@@ -3859,33 +3873,47 @@ mod tests {
             .runtime_data
             .insert(MAX_LOGPROBS_RUNTIME_KEY.to_string(), 32.into());
 
-        let manager = Arc::new(ModelManager::new());
-        let (events, task) =
-            watch_test_cards(drt.clone(), manager.clone(), RouterConfig::default());
-        apply_discovery_event(&events, discovered_card("dgd-v1", 1, &raised)).await;
-        wait_for_model(&manager, "logprobs-model", |_| true).await;
-        assert_eq!(manager.max_logprobs("logprobs-model"), 32);
+        raised.runtime_config.runtime_data.insert(
+            "vllm_video_io_defaults".into(),
+            serde_json::json!({"fps": 1}),
+        );
+        unpublished.runtime_config.runtime_data.insert(
+            "vllm_video_io_defaults".into(),
+            serde_json::json!({"fps": 2}),
+        );
 
-        // A replica that publishes nothing counts as the default of 20.
-        apply_discovery_event(&events, discovered_card("dgd-v1", 2, &unpublished)).await;
-        assert_eq!(manager.max_logprobs("logprobs-model"), 20);
+        for (initial, replacement, initial_limit, replacement_limit) in [
+            (&raised, &unpublished, 32, 20),
+            (&unpublished, &raised, 20, 32),
+        ] {
+            let manager = Arc::new(ModelManager::new());
+            let (events, task) =
+                watch_test_cards(drt.clone(), manager.clone(), RouterConfig::default());
+            apply_discovery_event(&events, discovered_card("dgd-v1", 1, initial)).await;
+            wait_for_model(&manager, "logprobs-model", |_| true).await;
+            assert_eq!(manager.max_logprobs("logprobs-model"), initial_limit);
 
-        let left = ModelCardInstanceId {
-            namespace: "dgd-v1".to_string(),
-            component: "workers".to_string(),
-            endpoint: "generate".to_string(),
-            instance_id: 2,
-            model_suffix: None,
-        };
-        apply_discovery_event(
-            &events,
-            DiscoveryEvent::Removed(DiscoveryInstanceId::Model(left)),
-        )
-        .await;
-        assert_eq!(manager.max_logprobs("logprobs-model"), 32);
+            // Changing sampling settings retains the serving renderer while it rebuilds.
+            apply_discovery_event(&events, discovered_card("dgd-v1", 2, replacement)).await;
+            assert_eq!(manager.max_logprobs("logprobs-model"), 20);
 
-        drop(events);
-        task.await.unwrap();
+            let left = ModelCardInstanceId {
+                namespace: "dgd-v1".to_string(),
+                component: "workers".to_string(),
+                endpoint: "generate".to_string(),
+                instance_id: 1,
+                model_suffix: None,
+            };
+            apply_discovery_event(
+                &events,
+                DiscoveryEvent::Removed(DiscoveryInstanceId::Model(left)),
+            )
+            .await;
+            assert_eq!(manager.max_logprobs("logprobs-model"), replacement_limit);
+
+            drop(events);
+            task.await.unwrap();
+        }
         runtime.shutdown();
     }
 
@@ -4182,7 +4210,7 @@ request_classifier:
                 fingerprint: desired.mdc_checksum.clone(),
                 generation: instance as u64 + 1,
                 video_contract: desired.video_contract.clone(),
-                video_sampling: video_sampling_digest(&desired.card),
+                video_sampling: video_sampling_defaults(&desired.card),
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 excludes_images: desired.excludes_images,
                 representative: desired,
@@ -4353,7 +4381,7 @@ request_classifier:
             generation: 1,
             representative: desired.clone(),
             video_contract: desired.video_contract.clone(),
-            video_sampling: video_sampling_digest(&desired.card),
+            video_sampling: video_sampling_defaults(&desired.card),
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             excludes_images: desired.excludes_images,
         };
@@ -4456,7 +4484,7 @@ request_classifier:
                 generation: 1,
                 representative: desired.clone(),
                 video_contract: desired.video_contract.clone(),
-                video_sampling: video_sampling_digest(&desired.card),
+                video_sampling: video_sampling_defaults(&desired.card),
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 excludes_images: desired.excludes_images,
             };
@@ -4536,7 +4564,7 @@ request_classifier:
             generation: 1,
             representative: desired.clone(),
             video_contract: desired.video_contract.clone(),
-            video_sampling: video_sampling_digest(&desired.card),
+            video_sampling: video_sampling_defaults(&desired.card),
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             excludes_images: desired.excludes_images,
         };
@@ -4860,7 +4888,7 @@ request_classifier:
         card.worker_type = Some(WorkerType::Prefill);
         card.runtime_config.runtime_data.insert(
             "vllm_video_io_defaults".into(),
-            serde_json::json!({"fps": 1}),
+            serde_json::json!({"fps": 1, "uniform_sampling": true}),
         );
         let DiscoveryEvent::Added(discovery) = discovered_card("projected-prefill", 1, &card)
         else {
@@ -4884,7 +4912,7 @@ request_classifier:
                 representative: desired.clone(),
                 video_contract: desired.video_contract.clone(),
                 video_sampling: if index == 1 {
-                    video_sampling_digest(&desired.card)
+                    Some(serde_json::json!({"fps": 1}))
                 } else {
                     None
                 },
@@ -4929,7 +4957,7 @@ request_classifier:
                     .runtime_config
                     .runtime_data
                     .get("vllm_video_io_defaults"),
-                Some(&serde_json::json!({"fps": 1}))
+                Some(&serde_json::json!({"fps": 1, "uniform_sampling": true}))
             );
             prepared_generations.push(prepared);
         }
@@ -5792,7 +5820,7 @@ request_classifier:
                 fingerprint: desired.mdc_checksum.clone(),
                 generation: index + 1,
                 video_contract: desired.video_contract.clone(),
-                video_sampling: video_sampling_digest(&desired.card),
+                video_sampling: video_sampling_defaults(&desired.card),
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 excludes_images: desired.excludes_images,
                 representative: desired.clone(),

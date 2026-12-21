@@ -76,13 +76,26 @@ fn cohort_video_contract(members: &[DesiredInstance]) -> Option<String> {
 }
 
 fn cohort_video_sampling(members: &[DesiredInstance]) -> Option<String> {
+    cohort_video_sampling_defaults(members)
+        .as_ref()
+        .map(crate::watcher::video_sampling_defaults_digest)
+}
+
+fn cohort_video_sampling_defaults(members: &[DesiredInstance]) -> Option<serde_json::Value> {
     let mut members = members.iter();
-    let agreed = crate::watcher::video_sampling_digest(&members.next()?.card)?;
-    members
-        .all(|member| {
-            crate::watcher::video_sampling_digest(&member.card).as_deref() == Some(agreed.as_str())
-        })
-        .then_some(agreed)
+    let mut defaults = crate::watcher::video_sampling_defaults(&members.next()?.card)?
+        .as_object()?
+        .clone();
+    for member in members {
+        let options = member
+            .card
+            .runtime_config
+            .runtime_data
+            .get("vllm_video_io_defaults")
+            .and_then(serde_json::Value::as_object);
+        defaults.retain(|key, value| options.and_then(|options| options.get(key)) == Some(&*value));
+    }
+    (!defaults.is_empty()).then_some(serde_json::Value::Object(defaults))
 }
 
 /// Strictest handoff requirement among a pipeline's admitted consumers.
@@ -192,7 +205,7 @@ pub(crate) struct GroupSpec {
     pub(crate) representative: DesiredInstance,
     /// Contract shared by the cohort, if any.
     pub(crate) video_contract: Option<String>,
-    pub(crate) video_sampling: Option<String>,
+    pub(crate) video_sampling: Option<serde_json::Value>,
     pub(crate) encoder_policy: EncoderPolicy,
     /// Every cohort member excludes images.
     pub(crate) excludes_images: bool,
@@ -832,12 +845,34 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                     .filter(|member| retained_members.contains(&member.key))
                     .cloned()
                     .collect::<Vec<_>>();
-                retained
-                    .admission_tx
-                    .send_replace(admitted_ids(&still_serving));
+                let new_admitted = admitted_ids(&still_serving);
+                let new_admitted_set = new_admitted.iter().copied().collect::<HashSet<_>>();
+                let old_admitted = retained.admission_tx.borrow().clone();
+                retained.admission_tx.send_replace(
+                    old_admitted
+                        .into_iter()
+                        .filter(|id| new_admitted_set.contains(id))
+                        .collect(),
+                );
+                let adapters = self.adapters_for_members(retained_members);
+                match self.host.replace_group(key, &still_serving, &adapters) {
+                    Ok(()) => {
+                        retained.admission_tx.send_replace(new_admitted);
+                    }
+                    Err(error) => {
+                        retained.admission_tx.send_replace(Vec::new());
+                        self.host.remove_group(key);
+                        retained_commit = None;
+                        tracing::warn!(group = %key.id(), error = %error,
+                            "Retained discovery-group membership replacement failed; withdrawing stale commit");
+                    }
+                }
             }
-        } else if let Some(retained) = group.retained.take() {
-            retained.admission_tx.send_replace(Vec::new());
+        }
+        if retained_commit.is_none() {
+            if let Some(retained) = group.retained.take() {
+                retained.admission_tx.send_replace(Vec::new());
+            }
         }
         group.report_rejections(key);
         let admitted = admitted_ids(&members);
@@ -1066,7 +1101,10 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 continue;
             };
             let video_contract = cohort_video_contract(&members);
-            let video_sampling = cohort_video_sampling(&members);
+            let video_sampling_defaults = cohort_video_sampling_defaults(&members);
+            let video_sampling = video_sampling_defaults
+                .as_ref()
+                .map(crate::watcher::video_sampling_defaults_digest);
             let encoder_policy = cohort_encoder_policy(&members);
             let excludes_images = cohort_excludes_images(&members);
             let fingerprint = materialization_fingerprint(
@@ -1086,7 +1124,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 generation,
                 representative,
                 video_contract,
-                video_sampling,
+                video_sampling: video_sampling_defaults,
                 encoder_policy,
                 excludes_images,
             };
@@ -1558,6 +1596,7 @@ mod tests {
         adapters: Mutex<HashMap<String, BTreeSet<String>>>,
         adapter_projections: Mutex<HashMap<String, HashMap<String, String>>>,
         admissions: Mutex<Vec<watch::Receiver<Vec<u64>>>>,
+        membership_admissions: Mutex<Vec<Vec<u64>>>,
         removed_groups: AtomicUsize,
         discarded: AtomicUsize,
         inventory: super::super::worker_inventory::WorkerInventory,
@@ -1579,6 +1618,7 @@ mod tests {
                     adapters: Mutex::new(HashMap::new()),
                     adapter_projections: Mutex::new(HashMap::new()),
                     admissions: Mutex::new(Vec::new()),
+                    membership_admissions: Mutex::new(Vec::new()),
                     removed_groups: AtomicUsize::new(0),
                     discarded: AtomicUsize::new(0),
                     inventory: Default::default(),
@@ -1741,6 +1781,14 @@ mod tests {
             members: &[DesiredInstance],
             adapters: &[DesiredInstance],
         ) -> anyhow::Result<()> {
+            self.membership_admissions.lock().unwrap().push(
+                self.admissions
+                    .lock()
+                    .unwrap()
+                    .first()
+                    .map(|admission| admission.borrow().clone())
+                    .unwrap_or_default(),
+            );
             if self
                 .replace_failures
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
@@ -2287,7 +2335,7 @@ mod tests {
                     }
                 }
                 controller.apply_added(instance_with_modalities(1, 16, modalities));
-                assert_eq!(host.members(&group_key()).len(), 2);
+                assert_eq!(host.members(&group_key()).len(), 1);
                 assert_eq!(*admissions.borrow(), vec![2]);
                 assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
                 let observation = host.inventory.snapshot().pop().unwrap().1;
@@ -2363,7 +2411,7 @@ mod tests {
             controller.apply_removed(&legacy.key);
             assert_eq!(
                 host.members(&group_key()),
-                BTreeSet::from([legacy.key.clone(), upgraded.key.clone()]),
+                BTreeSet::from([upgraded.key.clone()]),
                 "the committed group must survive the upgrade's last legacy worker leaving"
             );
             assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
@@ -2401,10 +2449,21 @@ mod tests {
 
     #[tokio::test]
     async fn sampling_upgrade_keeps_replacement_admitted_before_rebuild_starts() {
-        for old_defaults in [None, Some(serde_json::json!({"fps": 1}))] {
+        for (old_defaults, new_defaults, shared_defaults) in [
+            (None, serde_json::json!({"fps": 1}), None),
+            (
+                Some(serde_json::json!({"fps": 1})),
+                serde_json::json!({"fps": 2}),
+                None,
+            ),
+            (
+                Some(serde_json::json!({"fps": 1})),
+                serde_json::json!({"fps": 1, "uniform_sampling": true}),
+                Some(serde_json::json!({"fps": 1})),
+            ),
+        ] {
             let (host, mut starts) = FakeHost::new();
             let mut controller = ModelDiscoveryController::new(host.clone());
-            let new_fps = if old_defaults.is_some() { 2 } else { 1 };
             let mut legacy = instance_with_contract(1, "same", "round_ties_even");
             if let Some(defaults) = old_defaults {
                 legacy
@@ -2414,12 +2473,17 @@ mod tests {
                     .insert("vllm_video_io_defaults".into(), defaults);
             }
             let mut upgraded = instance_with_contract(2, "same", "round_ties_even");
-            upgraded.card.runtime_config.runtime_data.insert(
-                "vllm_video_io_defaults".into(),
-                serde_json::json!({"fps": new_fps}),
-            );
+            upgraded
+                .card
+                .runtime_config
+                .runtime_data
+                .insert("vllm_video_io_defaults".into(), new_defaults);
             assert_eq!(legacy.card.mdcsum(), upgraded.card.mdcsum());
             assert_eq!(legacy.video_contract, upgraded.video_contract);
+            assert_eq!(
+                cohort_video_sampling_defaults(&[legacy.clone(), upgraded.clone()]),
+                shared_defaults
+            );
 
             controller.apply_added(legacy.clone());
             controller.start_queued_builds();
@@ -2430,8 +2494,20 @@ mod tests {
 
             controller.apply_added(upgraded.clone());
             assert_eq!(*admissions.borrow(), vec![1, 2]);
+            assert_eq!(
+                host.members(&group_key()),
+                BTreeSet::from([legacy.key.clone(), upgraded.key.clone()])
+            );
+            assert_eq!(
+                host.membership_admissions.lock().unwrap().last(),
+                Some(&vec![1])
+            );
             controller.apply_removed(&legacy.key);
             assert_eq!(*admissions.borrow(), vec![2]);
+            assert_eq!(
+                host.members(&group_key()),
+                BTreeSet::from([upgraded.key.clone()])
+            );
             assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
             assert_eq!(
                 host.inventory.snapshot().pop().unwrap().1.committed,
@@ -2443,13 +2519,53 @@ mod tests {
             assert_eq!(spec.video_contract, upgraded.video_contract);
             assert_eq!(
                 spec.video_sampling,
-                crate::watcher::video_sampling_digest(&upgraded.card)
+                crate::watcher::video_sampling_defaults(&upgraded.card)
             );
             host.release.add_permits(1);
             finish_build(&mut controller).await;
             assert_eq!(host.members(&group_key()), BTreeSet::from([upgraded.key]));
             assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn retained_membership_failure_withdraws_admissions_until_rebuild() {
+        let (host, mut starts) = FakeHost::new();
+        let mut controller = ModelDiscoveryController::new(host.clone());
+        let mut legacy = instance_with_contract(1, "same", "round_ties_even");
+        legacy.card.runtime_config.runtime_data.insert(
+            "vllm_video_io_defaults".into(),
+            serde_json::json!({"fps": 1}),
+        );
+        controller.apply_added(legacy);
+        commit_next_build(&mut controller, &host, &mut starts).await;
+        let admissions = host.admissions.lock().unwrap()[0].clone();
+
+        let mut upgraded = instance_with_contract(2, "same", "round_ties_even");
+        upgraded.card.runtime_config.runtime_data.insert(
+            "vllm_video_io_defaults".into(),
+            serde_json::json!({"fps": 2}),
+        );
+        host.replace_failures.store(1, Ordering::SeqCst);
+        controller.apply_added(upgraded);
+        assert!(admissions.borrow().is_empty());
+        assert!(host.members(&group_key()).is_empty());
+        assert_eq!(host.removed_groups.load(Ordering::SeqCst), 1);
+        assert!(
+            host.inventory
+                .snapshot()
+                .pop()
+                .unwrap()
+                .1
+                .committed
+                .is_empty()
+        );
+
+        commit_next_build(&mut controller, &host, &mut starts).await;
+        assert_eq!(host.members(&group_key()).len(), 2);
+        assert_eq!(*host.admissions.lock().unwrap()[1].borrow(), vec![1, 2]);
+        assert!(admissions.borrow().is_empty());
+        assert_eq!(host.prepared_replacements.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -2609,7 +2725,7 @@ mod tests {
         starts.recv().await.unwrap();
         host.release.add_permits(1);
         finish_build(&mut controller).await;
-        assert_eq!(host.members(&group_key()).len(), 3);
+        assert_eq!(host.members(&group_key()).len(), 2);
 
         // A worker leaving during the failed rebuild must still reach the retained
         // pipeline, or it keeps routing to a worker that is gone.

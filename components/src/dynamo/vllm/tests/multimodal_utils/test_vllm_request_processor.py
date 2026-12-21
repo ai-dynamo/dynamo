@@ -3546,7 +3546,7 @@ async def test_model_sampled_software_video_obeys_decoded_budget(monkeypatch):
 
 @pytest.mark.parametrize(
     "request_kwargs,expected_fps",
-    [(None, 1), ({"fps": 0.5}, 0.5), ({"num_frames": 4}, -1)],
+    [(None, 1), ({"fps": 0.5}, 0.5), ({"fps": 0}, 0), ({"num_frames": 4}, -1)],
 )
 @pytest.mark.asyncio
 async def test_startup_video_options_and_request_override(

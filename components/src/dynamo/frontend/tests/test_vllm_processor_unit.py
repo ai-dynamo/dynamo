@@ -1540,6 +1540,10 @@ async def test_generator_cache_salt_survives_multimodal_metadata(
             },
             {"fps": 1, "max_frames": 32, "video_backend": "opencv"},
         ),
+        (
+            {"fps": 1, "uniform_sampling": True},
+            {"fps": 1, "video_backend": "opencv"},
+        ),
         ({"uniform_sampling": True}, {"video_backend": "opencv"}),
         ({"video_backend": "opencv"}, {"video_backend": "opencv"}),
     ],
@@ -1548,6 +1552,7 @@ async def test_generator_cache_salt_survives_multimodal_metadata(
         "empty-defaults",
         "configured-defaults",
         "remote-gpu-decoder",
+        "uniform-sampler-with-fps",
         "portable-uniform-sampler",
         "legacy-uniform-reader",
     ],
@@ -8289,6 +8294,12 @@ def test_chat_render_applies_startup_decoder_restrictions(monkeypatch, configure
     [
         ({"video_backend": "opencv"}, {}, {"video_backend": "opencv"}),
         ({"fps": 1}, {}, {"fps": 1, "video_backend": "opencv"}),
+        (
+            {"fps": 1, "video_backend": "opencv"},
+            {"fps": 0},
+            {"fps": 0, "video_backend": "opencv"},
+        ),
+        ({"fps": 1}, {"fps": 0}, {"fps": 0}),
         ({}, {"max_frames": 64}, {"max_frames": 64}),
         (
             {"pool_size": 2},
@@ -8309,6 +8320,8 @@ def test_chat_render_applies_startup_decoder_restrictions(monkeypatch, configure
     ids=[
         "explicit-uniform-no-count",
         "portable-fps-local-decoder",
+        "uniform-sampler-with-zero-fps",
+        "automatic-sampler-with-zero-fps",
         "automatic",
         "startup-pool",
         "startup-backend",
