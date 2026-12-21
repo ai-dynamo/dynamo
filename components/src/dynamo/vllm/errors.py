@@ -102,9 +102,11 @@ async def _translate_vllm_client_errors(
         raise
 
 
-_IMAGE_CACHE_MISS = re.compile(
-    r"Cache miss for (?:image|vision_chunk) at index ([0-9]{1,10}) but data is not provided\."
-)
+# vLLM 0.35 names every uncached item, e.g. "image at index 0, 2; video at
+# index 0"; earlier versions name one modality and one index.
+_CACHE_MISS = re.compile(r"Cache miss for (.+) but data is not provided\.")
+_CACHE_MISS_ITEM = re.compile(r"([a-z_]+) at index ([0-9]{1,10}(?:, [0-9]{1,10})*)")
+_IMAGE_MODALITIES = ("image", "vision_chunk")
 
 
 def uuid_image_cache_miss_error(
@@ -115,23 +117,33 @@ def uuid_image_cache_miss_error(
     cause = exc.__cause__ if isinstance(exc, EngineGenerateError) else exc
     if type(cause) is not ValueError:
         return None
-    match = _IMAGE_CACHE_MISS.fullmatch(str(cause))
+    match = _CACHE_MISS.fullmatch(str(cause))
     if match is None:
         return None
-    index = int(match[1])
+    indices: list[int] = []
+    for item in match[1].split("; "):
+        item_match = _CACHE_MISS_ITEM.fullmatch(item)
+        if item_match is None:
+            return None
+        if item_match[1] in _IMAGE_MODALITIES:
+            indices.extend(int(index) for index in item_match[2].split(", "))
+    if not indices:
+        return None
     images = (request.get("multi_modal_data") or {}).get("image_url") or []
     uuids = (request.get("multi_modal_uuids") or {}).get("image_url") or []
-    if index >= len(images) or index >= len(uuids):
-        return None
-    image = images[index]
-    if (
-        not isinstance(image, dict)
-        or len(image) != 1
-        or not isinstance(uuids[index], str)
-        or not uuids[index]
-        or image.get(UUID_ONLY_VARIANT_KEY) != uuids[index]
-    ):
-        return None
+    # Every image named must be an aligned UUID-only slot.
+    for index in indices:
+        if index >= len(images) or index >= len(uuids):
+            return None
+        image = images[index]
+        if (
+            not isinstance(image, dict)
+            or len(image) != 1
+            or not isinstance(uuids[index], str)
+            or not uuids[index]
+            or image.get(UUID_ONLY_VARIANT_KEY) != uuids[index]
+        ):
+            return None
     return InvalidArgument(
         "Cached image is unavailable on this worker. Resend the request with the "
         "image URL or inline image data and the same UUID; UUID-only reuse "

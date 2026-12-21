@@ -339,3 +339,110 @@ async def test_generator_translates_only_aligned_uuid_cache_misses(
         with pytest.raises(type(error)) as rejected:
             await anext(stream)
         assert rejected.value is error
+
+
+def _uuid_request(*slots):
+    return {
+        "multi_modal_data": {"image_url": [slot for slot, _ in slots]},
+        "multi_modal_uuids": {"image_url": [uuid for _, uuid in slots]},
+    }
+
+
+_CACHED_A = ({"UuidOnly": "SECRET-A"}, "SECRET-A")
+_CACHED_B = ({"UuidOnly": "SECRET-B"}, "SECRET-B")
+_CACHED_C = ({"UuidOnly": "SECRET-C"}, "SECRET-C")
+_URL = ({"Url": "https://example.com/image?token=SECRET"}, "url-image")
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "wrapped"])
+@pytest.mark.parametrize(
+    "message,slots",
+    [
+        ("image at index 0, 1", (_CACHED_A, _CACHED_B)),
+        ("image at index 0, 1, 2", (_CACHED_A, _CACHED_B, _CACHED_C)),
+        ("image at index 0, 2", (_CACHED_A, _URL, _CACHED_C)),
+        ("vision_chunk at index 0, 1", (_CACHED_A, _CACHED_B)),
+        ("image at index 0, 1; video at index 0", (_CACHED_A, _CACHED_B)),
+        ("video at index 0; image at index 1", (_URL, _CACHED_B)),
+    ],
+    ids=[
+        "two-images",
+        "three-images",
+        "non-adjacent",
+        "vision-chunks",
+        "images-then-video",
+        "video-then-image",
+    ],
+)
+def test_multi_item_cache_miss_identifies_aligned_uuid_only_slots(
+    wrapped, message, slots
+):
+    # vLLM 0.35 names every uncached item in one message.
+    cause = ValueError(f"Cache miss for {message} but data is not provided.")
+    error = EngineGenerateError() if wrapped else cause
+    if wrapped:
+        error.__cause__ = cause
+    translated = uuid_image_cache_miss_error(error, _uuid_request(*slots))
+    assert isinstance(translated, InvalidArgument)
+    assert "Resend the request" in str(translated)
+    assert "SECRET" not in str(translated)
+
+
+@pytest.mark.parametrize(
+    "message,slots",
+    [
+        ("image at index 0, 1", (_CACHED_A, _URL)),
+        ("image at index 0, 1", (_CACHED_A, ({"UuidOnly": "SECRET-B"}, "other"))),
+        ("image at index 0, 2", (_CACHED_A, _CACHED_B)),
+        ("image at index 0, 1; video at index 0", (_URL, _CACHED_B)),
+        ("video at index 0", (_CACHED_A,)),
+        ("video at index 0, 1; audio at index 0", (_CACHED_A, _CACHED_B)),
+        ("image at index 0,1", (_CACHED_A, _CACHED_B)),
+        ("image at index 0, 1;video at index 0", (_CACHED_A, _CACHED_B)),
+        ("image at index 0, 1; see /private/cache", (_CACHED_A, _CACHED_B)),
+        ("image at index 0, x", (_CACHED_A, _CACHED_B)),
+    ],
+    ids=[
+        "one-url-backed",
+        "one-different-uuid",
+        "one-out-of-range",
+        "mixed-with-url-backed-image",
+        "video-only",
+        "no-image-item",
+        "unknown-index-separator",
+        "unknown-item-separator",
+        "unknown-item",
+        "non-numeric-index",
+    ],
+)
+def test_multi_item_errors_are_not_reported_as_uuid_cache_misses(message, slots):
+    cause = ValueError(f"Cache miss for {message} but data is not provided.")
+    wrapped = EngineGenerateError()
+    wrapped.__cause__ = cause
+    for error in (cause, wrapped):
+        assert uuid_image_cache_miss_error(error, _uuid_request(*slots)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("all_uuid_only", [True, False], ids=["all", "partial"])
+async def test_generator_translates_multi_image_cache_miss(all_uuid_only):
+    request = _uuid_request(_CACHED_A, _CACHED_B if all_uuid_only else _URL)
+    error = EngineGenerateError()
+    error.__cause__ = ValueError(
+        "Cache miss for image at index 0, 1 but data is not provided."
+    )
+
+    async def engine_output():
+        yield {"token_ids": [1]}
+        raise error
+
+    stream = _translate_vllm_client_errors(engine_output(), request)
+    assert await anext(stream) == {"token_ids": [1]}
+    if all_uuid_only:
+        with pytest.raises(InvalidArgument, match="Resend.*same UUID") as rejected:
+            await anext(stream)
+        assert rejected.value.__cause__ is error
+    else:
+        with pytest.raises(EngineGenerateError) as rejected:
+            await anext(stream)
+        assert rejected.value is error
