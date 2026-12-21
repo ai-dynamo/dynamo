@@ -293,6 +293,22 @@ def guided_decoding_error_to_invalid_argument(
             type(exact_schema[key]) is not int for key in keys if key in exact_schema
         ):
             return None
+        divisor = exact_schema.get("multipleOf", 1)
+        lower_bounds = [
+            exact_schema[key] + (key == "exclusiveMinimum")
+            for key in ("minimum", "exclusiveMinimum")
+            if key in exact_schema
+        ]
+        upper_bounds = [
+            exact_schema[key] - (key == "exclusiveMaximum")
+            for key in ("maximum", "exclusiveMaximum")
+            if key in exact_schema
+        ]
+        if divisor <= 0 or not lower_bounds or not upper_bounds:
+            return None
+        first_multiple = -(-max(lower_bounds) // divisor) * divisor
+        if first_multiple <= min(upper_bounds):
+            return None
     # Strict mode can close objects and arrays that the schema leaves open.
     if unsatisfiable is not None and (
         (

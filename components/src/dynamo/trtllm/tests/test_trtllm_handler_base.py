@@ -3555,6 +3555,55 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
         ),
         (
             _xgrammar_error(
+                "json_schema_converter.cc:1", "range contains no multipleOf value"
+            ),
+            {
+                "json": {
+                    "type": "integer",
+                    "minimum": 9007199254740993,
+                    "maximum": 9007199254740993,
+                    "multipleOf": 3,
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "range contains no multipleOf value"
+            ),
+            {
+                "json": {
+                    "type": "integer",
+                    "minimum": 9007199254740994,
+                    "maximum": 9007199254740995,
+                    "multipleOf": 3,
+                }
+            },
+            True,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "range contains no multipleOf value"
+            ),
+            {
+                "json": {
+                    "type": "integer",
+                    "exclusiveMinimum": -7,
+                    "exclusiveMaximum": -5,
+                    "multipleOf": 3,
+                }
+            },
+            False,
+        ),
+        (
+            _xgrammar_error(
+                "json_schema_converter.cc:1", "range contains no multipleOf value"
+            ),
+            {"json": {"type": "integer", "minimum": 4, "multipleOf": 3}},
+            False,
+        ),
+        (
+            _xgrammar_error(
                 "json_schema_converter.cc:1",
                 "Invalid range: minimum greater than maximum",
             ),
@@ -3841,6 +3890,10 @@ def _xgrammar_error(source: str, diagnostic: str) -> str:
         "contradictory-integer-gap",
         "decimal-multiple-range-precision-loss",
         "integer-range-without-multiple",
+        "large-integer-range-with-multiple",
+        "large-integer-range-without-multiple",
+        "negative-exclusive-range-with-multiple",
+        "unbounded-integer-range-with-multiple",
         "integer-exclusive-lower-precision-loss",
         "shape-error-from-wrong-reference-target",
         "shape-error-in-nested-resource",
