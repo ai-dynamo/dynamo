@@ -2232,8 +2232,6 @@ mod tests {
         );
     }
 
-    /// The worker's outbound call-home socket gets the frontend's keepalive
-    /// policy and no `TCP_USER_TIMEOUT`; without a policy it gets neither.
     #[tokio::test]
     async fn client_keepalive_set_on_outbound_socket() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
