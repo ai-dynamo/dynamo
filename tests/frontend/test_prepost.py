@@ -14,7 +14,7 @@ from .common import check_module_available
 
 HAS_VLLM = check_module_available("vllm.entrypoints.openai.chat_completion.protocol")
 if HAS_VLLM:
-    from vllm.entrypoints.generate.base.protocol import FunctionDefinition
+    from vllm.entrypoints.generate.base.protocol import DeltaMessage, FunctionDefinition
     from vllm.entrypoints.openai.chat_completion.protocol import (
         ChatCompletionRequest,
         ChatCompletionToolsParam,
@@ -24,6 +24,7 @@ if HAS_VLLM:
     from vllm.tool_parsers.hermes_tool_parser import Hermes2ProToolParser
 
     from dynamo.frontend.prepost import StreamingPostProcessor, _prepare_request
+    from dynamo.frontend.token_id_prefix import TokenIdPrefix
 else:
     # Fake some types so that `pre-commit` passes
     class CompletionOutput:
@@ -2303,10 +2304,6 @@ class TestStreamingTokenIdPrefix:
     def test_streaming_reasoning_prefix_membership_and_reset(
         self, tokenizer, sampling_params
     ):
-        from vllm.entrypoints.generate.base.protocol import DeltaMessage
-
-        from dynamo.frontend.token_id_prefix import TokenIdPrefix
-
         think_start = 151667
         think_end = 151668
         seen_calls: list[tuple[TokenIdPrefix, TokenIdPrefix, list[int]]] = []

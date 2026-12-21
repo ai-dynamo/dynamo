@@ -19,7 +19,7 @@ class TokenIdPrefix(Sequence[int]):
     a shared ``first_index`` map.
     """
 
-    __slots__ = ("_tokens", "_first_index", "_length")
+    __slots__ = ("_tokens", "_first_index", "_counts", "_length")
 
     def __init__(
         self,
@@ -27,21 +27,26 @@ class TokenIdPrefix(Sequence[int]):
         *,
         _shared_tokens: list[int] | None = None,
         _first_index: dict[int, int] | None = None,
+        _counts: dict[int, int] | None = None,
         _length: int | None = None,
     ) -> None:
         if _shared_tokens is not None:
             self._tokens = _shared_tokens
             self._first_index = _first_index if _first_index is not None else {}
+            self._counts = _counts if _counts is not None else {}
             self._length = len(_shared_tokens) if _length is None else _length
             return
 
         backing = list(tokens) if tokens is not None else []
         first_index: dict[int, int] = {}
+        counts: dict[int, int] = {}
         for idx, token_id in enumerate(backing):
             if token_id not in first_index:
                 first_index[token_id] = idx
+            counts[token_id] = counts.get(token_id, 0) + 1
         self._tokens = backing
         self._first_index = first_index
+        self._counts = counts
         self._length = len(backing)
 
     def extend(self, delta: Sequence[int]) -> TokenIdPrefix:
@@ -51,6 +56,7 @@ class TokenIdPrefix(Sequence[int]):
             return self
         tokens = self._tokens
         first_index = self._first_index
+        counts = self._counts
         base = self._length
         if base == len(tokens):
             if delta_len == 1:
@@ -58,14 +64,17 @@ class TokenIdPrefix(Sequence[int]):
                 tokens.append(token_id)
                 if token_id not in first_index:
                     first_index[token_id] = base
+                counts[token_id] = counts.get(token_id, 0) + 1
             else:
                 tokens.extend(delta)
                 for offset, token_id in enumerate(delta):
                     if token_id not in first_index:
                         first_index[token_id] = base + offset
+                    counts[token_id] = counts.get(token_id, 0) + 1
             return TokenIdPrefix(
                 _shared_tokens=tokens,
                 _first_index=first_index,
+                _counts=counts,
                 _length=base + delta_len,
             )
         # Defensive fork when extending an older non-tip snapshot.
@@ -139,15 +148,40 @@ class TokenIdPrefix(Sequence[int]):
         return self._tokens.index(value, start, stop)
 
     def count(self, value: Any) -> int:
-        try:
+        if isinstance(value, int):
             idx = self._first_index.get(value)
-        except TypeError:
-            return 0
-        if idx is None or idx >= self._length:
-            return 0
-        if self._length == len(self._tokens):
-            return self._tokens.count(value)
-        return self._tokens[idx : self._length].count(value)
+            if idx is None or idx >= self._length:
+                return 0
+            total = self._counts.get(value, 0)
+        else:
+            try:
+                idx = self._first_index[value]  # type: ignore[index]
+            except (KeyError, TypeError):
+                return 0
+            if idx >= self._length:
+                return 0
+            total = self._counts.get(value, 0)
+        tokens = self._tokens
+        total_len = len(tokens)
+        if self._length == total_len:
+            return total
+        # Non-tip snapshot: scan whichever side is shorter without slicing.
+        # For `previous_token_ids` right after `extend(delta)`, the tail has
+        # length `len(delta)` (typically 1), so this runs in O(len(delta)) with
+        # zero allocations.
+        tail_len = total_len - self._length
+        prefix_span = self._length - idx
+        if tail_len <= prefix_span:
+            tail_hits = 0
+            for i in range(self._length, total_len):
+                if tokens[i] == value:
+                    tail_hits += 1
+            return total - tail_hits
+        hits = 0
+        for i in range(idx, self._length):
+            if tokens[i] == value:
+                hits += 1
+        return hits
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, TokenIdPrefix):

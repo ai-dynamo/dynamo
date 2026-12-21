@@ -141,21 +141,59 @@ def test_extend_on_non_tip_snapshot_forks_safely():
     assert 5 in branch_b and 5 not in branch_a and 5 not in p1
 
 
-def test_extend_shares_backing_buffer_across_long_stream():
-    prefix = TokenIdPrefix()
+def test_extend_shares_backing_structures_across_tip_extensions():
+    p0 = TokenIdPrefix()
+    p1 = p0.extend([100])
+    p2 = p1.extend([101])
+    p3 = p2.extend([102, 100])
+
+    assert p0._tokens is p1._tokens is p2._tokens is p3._tokens
+    assert p0._first_index is p1._first_index is p2._first_index is p3._first_index
+    assert p0._counts is p1._counts is p2._counts is p3._counts
+
+    assert 100 not in p0
+    assert 100 in p1 and 101 not in p1
+    assert 101 in p2 and 102 not in p2
+    assert p2.count(100) == 1
+    assert p3.count(100) == 2
+
+
+def test_count_matches_list_on_tip_and_non_tip_snapshots():
     start_id = 100
     end_id = 101
+    # Build several snapshots so both the short-tail (previous_token_ids) and
+    # short-prefix (early snapshot) branches in count() are exercised.
+    s0 = TokenIdPrefix([start_id, 1, 2, end_id])
+    s1 = s0.extend([3, start_id, 4, 5, 6, 7, 8, 9, end_id])
+    s2 = s1.extend([start_id])
+    s3 = s2.extend([10, end_id])
 
-    prefix = prefix.extend([start_id])
-    for step in range(1, 16384):
-        curr = prefix.extend([1000 + step])
-        assert start_id in prefix
-        assert end_id not in prefix
-        assert (1000 + step) not in prefix
-        assert (1000 + step) in curr
-        assert len(curr) == step + 1
-        prefix = curr
-
-    assert len(prefix) == 16384
-    assert prefix[0] == start_id
-    assert prefix[-1] == 1000 + 16383
+    snapshots = [
+        (s0, [start_id, 1, 2, end_id]),
+        (s1, [start_id, 1, 2, end_id, 3, start_id, 4, 5, 6, 7, 8, 9, end_id]),
+        (s2, [start_id, 1, 2, end_id, 3, start_id, 4, 5, 6, 7, 8, 9, end_id, start_id]),
+        (
+            s3,
+            [
+                start_id,
+                1,
+                2,
+                end_id,
+                3,
+                start_id,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                end_id,
+                start_id,
+                10,
+                end_id,
+            ],
+        ),
+    ]
+    for snap, expected in snapshots:
+        for needle in (start_id, end_id, 1, 10, 999, 1.0, True, [start_id]):
+            assert snap.count(needle) == expected.count(needle)
