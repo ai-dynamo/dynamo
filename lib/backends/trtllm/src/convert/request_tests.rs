@@ -763,6 +763,12 @@ fn top_k_all_tokens_is_left_unset() {
 fn unsupported_request_controls_are_rejected() {
     // Controls the OpenEngine contract can neither forward nor faithfully honor:
     // reject rather than fail open.
+    for enabled in [false, true] {
+        assert_rejected(
+            |r| r.sampling_options.watermarking = Some(enabled),
+            "watermarking",
+        );
+    }
     assert_rejected(
         |r| r.sampling_options.include_stop_str_in_output = Some(true),
         "include_stop_str_in_output",

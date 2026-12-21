@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * ReleaseSupportMatrix — human-facing release compatibility log for the
- * Compatibility reference page. Lists every stable release and patch,
+ * Compatibility reference page. Lists non-partial stable releases and patches,
  * grouped by minor line, one table per line: a release's backends sit on
  * adjacent rows under a single rowspan'd release cell.
  *
@@ -219,12 +219,6 @@ function postTrainBase(version: string): string {
   return cut === -1 ? version : version.slice(0, cut);
 }
 
-function supportedReleases(): string[] {
-  return RELEASES.filter((rel) => SUPPORT_KINDS.has(rel.kind)).map((rel) =>
-    bareVersion(rel.version),
-  );
-}
-
 function buildMajorBlock(
   release: Release,
   rows: CudaRow[],
@@ -288,10 +282,10 @@ function buildReleaseBlock(
  * dropped every stable/patch release with no row of its own (v0.6.0, v0.6.1,
  * v0.6.1.post1), which is precisely the set this page must not lose. */
 function groupByMinorLine(): MinorGroup[] {
-  const supported = supportedReleases();
+  const releases = RELEASES.filter((rel) => !rel.partial && SUPPORT_KINDS.has(rel.kind));
+  const supported = releases.map((rel) => bareVersion(rel.version));
   const groups = new Map<string, MinorGroup>();
-  for (const release of RELEASES) {
-    if (!SUPPORT_KINDS.has(release.kind)) continue;
+  for (const release of releases) {
     const version = bareVersion(release.version);
     // Post trains ride on their base's rows rather than getting their own.
     if (postTrainBase(version) !== version) continue;
