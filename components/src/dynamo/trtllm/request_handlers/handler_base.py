@@ -241,49 +241,42 @@ def _abort_unless_finished(generation_result: _Abortable, request_id: str) -> No
 
 
 class _DeferredAbort:
-    """Wraps GenerationResult.abort() to defer until first token in disagg decode.
+    """Keep the decode consumer as the only reader until it exits."""
 
-    When abort() is called before the first generation result, spawns a
-    background asyncio.Task that reads from GenerationResult.aqueue (TRT-LLM's
-    internal asyncio.Queue, decoupled from Dynamo RPC transport) until the
-    first result arrives, then calls the real abort().
-    """
-
-    def __init__(self, generation_result: GenerationResult):
-        self._generation_result = generation_result
+    def __init__(self, generation_result: Optional[GenerationResult] = None) -> None:
+        self.result = generation_result
         self._first_token_received = False
-
-    def signal_first_token(self) -> None:
-        """Called by generate_locally() when first generation result is yielded."""
-        self._first_token_received = True
+        self._requested = False
+        self.pending: Optional[GenerationResult] = None
 
     @property
     def finished(self) -> bool:
-        return self._generation_result.finished
+        return self.result is None or self.result.finished
+
+    def reader_cancelled(self) -> None:
+        # The reader can be cancelled before the monitor observes the stop.
+        if not self._first_token_received:
+            self.pending = self.result
 
     def abort(self) -> None:
-        """Abort immediately if first token received, otherwise defer."""
-        if self._first_token_received:
-            self._generation_result.abort()
-            logging.debug("Deferred abort: immediate path, engine abort fired")
-        else:
-            logging.debug(
-                "Deferred abort: first token not received, spawning background task"
-            )
-            asyncio.create_task(self._wait_and_abort())
-
-    async def _wait_and_abort(self) -> None:
-        """Background task: read from GenerationResult until first token, then abort."""
-        try:
-            async for _ in self._generation_result:
-                break  # First result = KV transfer complete
-        except Exception:
-            pass
-        if self._generation_result.finished:
-            logging.debug("Deferred abort: deferred path, request already finished")
+        if self._requested or self.result is None or self.result.finished:
             return
-        self._generation_result.abort()
-        logging.debug("Deferred abort: deferred path, engine abort fired")
+        self._requested = True
+        if self._first_token_received:
+            self.result.abort()
+
+    def signal_first_token(self, finished: bool) -> bool:
+        """Return whether the consumer should stop after a deferred abort."""
+        self._first_token_received = True
+        result = self.result
+        if (
+            self._requested
+            and not finished
+            and result is not None
+            and not result.finished
+        ):
+            result.abort()
+        return self._requested
 
 
 @dataclass
@@ -371,6 +364,7 @@ class HandlerBase(BaseGenerativeHandler):
         self._pause_lock = asyncio.Lock()
         self._inflight_lock = asyncio.Lock()
         self._inflight_requests = 0
+        self._deferred_aborts: set[asyncio.Task[None]] = set()
         self._no_inflight_requests = asyncio.Event()
         self._no_inflight_requests.set()
         self._pause_controller = TRTLLMEnginePauseController(config.engine)
@@ -411,6 +405,24 @@ class HandlerBase(BaseGenerativeHandler):
             self._inflight_requests -= 1
             if self._inflight_requests == 0:
                 self._no_inflight_requests.set()
+
+    async def _drain_and_abort(self, result: GenerationResult) -> None:
+        drained = False
+        try:
+            async for first in result:
+                if not first.finished and not result.finished:
+                    result.abort()
+                break
+            drained = True
+        finally:
+            # If abort failed with a live executor, sleep must still time out.
+            if drained or result.finished:
+                await self._mark_request_finished()
+
+    def _abort_done(self, task: asyncio.Task[None]) -> None:
+        self._deferred_aborts.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error("Deferred decode abort failed", exc_info=error)
 
     async def _wait_for_inflight_requests(self, timeout_s: float) -> None:
         try:
@@ -602,6 +614,10 @@ class HandlerBase(BaseGenerativeHandler):
 
         try:
             yield monitor_task
+        except (asyncio.CancelledError, GeneratorExit):
+            if isinstance(generation_result, _DeferredAbort):
+                generation_result.reader_cancelled()
+            raise
         finally:
             if not monitor_task.done():
                 # Cancellation not triggered - clean up the background monitoring task
@@ -1073,7 +1089,10 @@ class HandlerBase(BaseGenerativeHandler):
         # request-scoped NVTX ranges covers every role. Built inside the try so a
         # failure cannot skip _mark_request_finished(); arguments only when enabled.
         nvtx_stages: Any = _nvtx.NO_STAGES
+        abort_guard: Optional[_DeferredAbort] = None
         try:
+            if self.disaggregation_mode == DisaggregationMode.DECODE:
+                abort_guard = _DeferredAbort()
             if _nvtx.REQUEST_ENABLED:
                 nvtx_stages = _nvtx.handler_stages(
                     self.disaggregation_mode.name.lower(), context.id()
@@ -1084,11 +1103,19 @@ class HandlerBase(BaseGenerativeHandler):
                 embeddings,
                 ep_disaggregated_params,
                 nvtx_stages=nvtx_stages,
+                abort_guard=abort_guard,
             ):
                 yield chunk
         finally:
             nvtx_stages.close()
-            await self._mark_request_finished()
+            pending = abort_guard.pending if abort_guard is not None else None
+            if pending is None or pending.finished:
+                await self._mark_request_finished()
+            else:
+                # Transfer the existing slot even if sleep has closed admission.
+                task = asyncio.create_task(self._drain_and_abort(pending))
+                self._deferred_aborts.add(task)
+                task.add_done_callback(self._abort_done)
 
     async def _generate_locally_impl(
         self,
@@ -1097,6 +1124,8 @@ class HandlerBase(BaseGenerativeHandler):
         embeddings: Optional[Union[torch.Tensor, dict]] = None,
         ep_disaggregated_params: Optional[DisaggregatedParams] = None,
         nvtx_stages: Any = _nvtx.NO_STAGES,
+        *,
+        abort_guard: Optional[_DeferredAbort] = None,
     ) -> AsyncGenerator[dict, None]:
         """
         Generate responses based on the disaggregation mode in the request.
@@ -1499,13 +1528,10 @@ class HandlerBase(BaseGenerativeHandler):
 
             # In disagg decode mode with remote prefill, wrap abort() to defer
             # until the first token is received (KV transfer complete).
-            abort_guard = (
-                _DeferredAbort(generation_result)
-                if self.disaggregation_mode == DisaggregationMode.DECODE
-                and disaggregated_params is not None
-                and not bypass_remote_prefill
-                else None
-            )
+            if disaggregated_params is None or bypass_remote_prefill:
+                abort_guard = None
+            elif abort_guard is not None:
+                abort_guard.result = generation_result
 
             # Monitor for cancellation triggers and cancel by calling abort()
             async with self._cancellation_monitor(
@@ -1514,9 +1540,10 @@ class HandlerBase(BaseGenerativeHandler):
                 async for res in generation_result:
                     if nvtx_stages.first_output_pending:
                         nvtx_stages.first_output()
-                    # Signal first token to deferred abort guard
                     if abort_guard is not None:
-                        abort_guard.signal_first_token()
+                        if abort_guard.signal_first_token(res.finished):
+                            break
+                        abort_guard = None
 
                     # TRTLLM engine needs to start generating tokens first before stats
                     # can be retrieved.
@@ -1775,7 +1802,6 @@ class HandlerBase(BaseGenerativeHandler):
         # 1. Client cancellation - don't shutdown
         except asyncio.CancelledError:
             logging.debug(f"Request {request_id}: Client cancelled")
-            # _cancellation_monitor already called abort_request
             try:
                 if metrics_collector:
                     metrics_collector.record_request_abort()
