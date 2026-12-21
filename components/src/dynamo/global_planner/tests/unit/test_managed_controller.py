@@ -333,6 +333,84 @@ async def test_worker_restart_outside_transfer_defers_planning(controller, capac
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("max_total_gpus", [16, 24], ids=["at_ceiling", "headroom"])
+async def test_graceful_worker_replacement_outside_transfer_defers_planning(
+    policy, capacity, max_total_gpus
+):
+    """A deleted worker overlaps its replacement until its grace period ends."""
+    data = policy.model_dump()
+    data.update(min_total_gpus=8, max_total_gpus=max_total_gpus)
+    controller = ManagedAllocationController(
+        AllocationPolicy.model_validate(data), capacity
+    )
+    await controller.reconcile_once()
+    capacity.snapshots["batch"] = replace(
+        capacity.snapshots["batch"],
+        observed_replicas=3,
+        ready_replicas=1,
+        terminating_replicas=1,
+        settled=False,
+    )
+    controller.submit("interactive", 3, "i1")
+    await controller.reconcile_once()
+    assert controller.phase == "ready" and controller.active is None
+    assert controller.status("batch").allocation.terminating_replicas == 1
+    assert capacity.writes == []
+
+    capacity.settle("batch")
+    await controller.reconcile_once()
+    assert controller.phase == "ready" and controller.active is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_total_gpus", [16, 24], ids=["at_ceiling", "headroom"])
+async def test_extra_worker_that_outlives_a_replacement_stops_mutations(
+    policy, capacity, max_total_gpus
+):
+    data = policy.model_dump()
+    data.update(min_total_gpus=8, max_total_gpus=max_total_gpus)
+    controller = ManagedAllocationController(
+        AllocationPolicy.model_validate(data), capacity
+    )
+    await controller.reconcile_once()
+    capacity.snapshots["batch"] = replace(
+        capacity.snapshots["batch"],
+        observed_replicas=3,
+        terminating_replicas=1,
+        settled=False,
+    )
+    await controller.reconcile_once()
+    assert controller.phase == "ready"
+
+    # The old Pod is gone, yet the pool still holds a worker nobody granted.
+    capacity.snapshots["batch"] = replace(
+        capacity.snapshots["batch"], terminating_replicas=0
+    )
+    await controller.reconcile_once()
+    assert controller.phase == "recovery_required"
+    assert capacity.writes == []
+
+
+@pytest.mark.asyncio
+async def test_worker_replacement_during_transfer_still_stops_mutations(
+    controller, capacity
+):
+    controller.submit("interactive", 3, "i1")
+    await controller.reconcile_once()
+    assert controller.active is not None and capacity.writes == [("batch", 1)]
+    capacity.snapshots["interactive"] = replace(
+        capacity.snapshots["interactive"],
+        observed_replicas=3,
+        ready_replicas=1,
+        terminating_replicas=1,
+        settled=False,
+    )
+    await controller.reconcile_once()
+    assert controller.phase == "recovery_required"
+    assert capacity.writes == [("batch", 1)]
+
+
+@pytest.mark.asyncio
 async def test_incomplete_observation_is_not_zero_capacity(controller, capacity):
     del capacity.snapshots["batch"]
     controller.submit("interactive", 3, "i1")
