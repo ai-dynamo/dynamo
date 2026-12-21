@@ -90,14 +90,14 @@ class BatchClient:
             "X-MaaS-Username": self.tenant,
         }
 
-    def _send(
+    def _open(
         self,
         method: str,
         path: str,
         body: bytes | None = None,
         content_type: str | None = None,
         timeout_seconds: float = 30,
-    ) -> bytes:
+    ) -> http.client.HTTPResponse:
         headers = self._headers()
         if content_type is not None:
             headers["Content-Type"] = content_type
@@ -110,13 +110,25 @@ class BatchClient:
             else urllib.request.build_opener(NoRedirect()).open
         )
         try:
-            with open_request(request, timeout=timeout_seconds) as response:
-                return response.read()
+            return open_request(request, timeout=timeout_seconds)
         except urllib.error.HTTPError as error:
             response_body = error.read().decode("utf-8", errors="replace")
             raise RuntimeError(
                 f"{method} {path} returned HTTP {error.code}: {response_body}"
             ) from error
+
+    def _send(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        content_type: str | None = None,
+        timeout_seconds: float = 30,
+    ) -> bytes:
+        with self._open(
+            method, path, body, content_type, timeout_seconds=timeout_seconds
+        ) as response:
+            return response.read()
 
     def _send_json(
         self,
@@ -219,6 +231,33 @@ class BatchClient:
             timeout_seconds=timeout_seconds,
         )
 
+    def download_file(
+        self, file_identifier: str, destination: Path, timeout_seconds: float = 30
+    ) -> None:
+        """Stream a complete result into a private file without buffering it all."""
+        temporary = destination.with_suffix(destination.suffix + ".tmp")
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with (
+                os.fdopen(descriptor, "wb") as stream,
+                self._open(
+                    "GET",
+                    f"/v1/files/{file_identifier}/content",
+                    timeout_seconds=timeout_seconds,
+                ) as response,
+            ):
+                expected = response.length
+                received = 0
+                while chunk := response.read(1024 * 1024):
+                    stream.write(chunk)
+                    received += len(chunk)
+                # Bounded HTTPResponse reads do not reject short Content-Length bodies.
+                if expected is not None and received != expected:
+                    raise http.client.IncompleteRead(b"", expected - received)
+            temporary.replace(destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+
 
 def identifier_path(identifier: object) -> str:
     """Validate one API identifier before placing it in a URL path."""
@@ -296,9 +335,8 @@ def recover_batch(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Collection deadline reached before file retrieval")
-            write_private(
-                output_dir / filename,
-                client.file_content(file_path, timeout_seconds=min(30, remaining)),
+            client.download_file(
+                file_path, output_dir / filename, timeout_seconds=min(30, remaining)
             )
         except (OSError, RuntimeError, ValueError, http.client.HTTPException) as error:
             failures.append(f"{field}: {error}")

@@ -123,8 +123,8 @@ type DynamoPoolRelayStatus struct {
 	AvailableReplicas int32 `json:"availableReplicas,omitempty"`
 	// Conditions includes Ready for listener availability, not model or KV readiness, with reason ListenerAvailable,
 	// DeploymentProgressing, DGDNotFound, DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,
-	// InvalidConfiguration, ReconcileFailed, or ResourceOwnershipConflict. While the pool is to be exported, Exported is
-	// True with reason Exported, or False with reason Withdrawn, ServiceNotOwned, InvalidServiceName,
+	// InvalidConfiguration, ReconcileFailed, ResourceOwnershipConflict, or ClusterIDMismatch. While the pool is to be
+	// exported, Exported is True with reason Exported, or False with reason Withdrawn, ServiceNotOwned, InvalidServiceName,
 	// NoFrontend, ClusterIDMismatch, ServiceExportUnavailable, or ExportFailed; otherwise it is removed once the operator has withdrawn the exports.
 	// +optional
 	// +listType=map

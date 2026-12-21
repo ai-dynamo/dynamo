@@ -70,7 +70,14 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
     fn prepare(&mut self, pending: &PolicyQueue<QueuedRequest>) -> Option<(usize, LaneKey)> {
         let gate = self.gate?;
         let mut winner = None;
-        gate.prepare(&mut |key, request_id, target| {
+        let is_lane_head = |key, request_id: &str| {
+            (0..pending.class_count()).any(|index| {
+                pending
+                    .keyed_head(index, key)
+                    .is_some_and(|(_, queued)| queued.request.mode.request_id() == Some(request_id))
+            })
+        };
+        gate.prepare(&is_lane_head, &mut |key, request_id, target| {
             for index in 0..pending.class_count() {
                 let Some((class, queued)) = pending.keyed_head(index, key) else {
                     continue;

@@ -155,6 +155,16 @@ func (r *reconciler) Reconcile(ctx context.Context, request ctrl.Request) (ctrl.
 		return r.withdraw(ctx, &relay, "UnsupportedSourceScope", "The Relay source file cannot isolate a DGD in the shared global Dynamo namespace")
 	}
 
+	// A clusterId that names another cluster withholds the Relay: Global Routers
+	// would take its state as that of the other cluster's pool of the same name.
+	mismatch, mismatched, err := r.clusterIDMismatch(ctx, &relay)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if mismatched {
+		return r.withdraw(ctx, &relay, mismatch.reason, mismatch.message, mismatch)
+	}
+
 	// Preserve the last published resources until every worker binding exists.
 	if !complete {
 		return ctrl.Result{}, r.keepPublished(ctx, &relay, &dgd, metav1.ConditionUnknown, "RuntimeNamespacePending", "Waiting for published worker runtime namespaces")
@@ -262,7 +272,14 @@ func (r *reconciler) keepPublished(
 }
 
 // withdraw removes the publication endpoint before reporting an unresolved source.
-func (r *reconciler) withdraw(ctx context.Context, relay *v1alpha1.DynamoPoolRelay, reason, message string) (ctrl.Result, error) {
+// problems, if any, are why the pool's exports are withdrawn: the Exported
+// condition reports them, with a Warning event each.
+func (r *reconciler) withdraw(
+	ctx context.Context,
+	relay *v1alpha1.DynamoPoolRelay,
+	reason, message string,
+	problems ...exportProblem,
+) (ctrl.Result, error) {
 	name := multicluster.PoolRelayServiceName(relay.Name)
 	metadata := metav1.ObjectMeta{Name: name, Namespace: relay.Namespace}
 	var cleanupErrors []error
@@ -287,7 +304,7 @@ func (r *reconciler) withdraw(ctx context.Context, relay *v1alpha1.DynamoPoolRel
 		}
 	}
 	// The pool's exports go with the Relay's Service, whatever the reason.
-	if err := r.withdrawExports(ctx, relay); err != nil {
+	if err := r.withdrawExports(ctx, relay, problems); err != nil {
 		cleanupErrors = append(cleanupErrors, err)
 	}
 	if err := r.setStatus(ctx, relay, false, reason, message, "", 0); err != nil {
@@ -576,7 +593,7 @@ func render(relay *v1alpha1.DynamoPoolRelay, namespaces []string) ([]client.Obje
 	// Every replica receives the same file; the runtime watches projected changes.
 	serviceAccount := &corev1.ServiceAccount{ObjectMeta: *metadata.DeepCopy()}
 	role := &rbacv1.Role{ObjectMeta: *metadata.DeepCopy(), Rules: []rbacv1.PolicyRule{
-		{APIGroups: []string{"nvidia.com"}, Resources: []string{"dynamoworkermetadatas"}, Verbs: []string{"get", "list", "watch", "create", "patch", "delete"}},
+		{APIGroups: []string{"nvidia.com"}, Resources: []string{"dynamoworkermetadatas"}, Verbs: []string{"get", "list", "watch", "create", "update", "patch", "delete"}},
 		{APIGroups: []string{"discovery.k8s.io"}, Resources: []string{"endpointslices"}, Verbs: []string{"get", "list", "watch"}},
 	}}
 	binding := &rbacv1.RoleBinding{ObjectMeta: *metadata.DeepCopy(), RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name}, Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Name: name, Namespace: relay.Namespace}}}

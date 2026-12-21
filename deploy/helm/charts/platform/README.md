@@ -245,7 +245,9 @@ message when it starts. Both values now behave the same:
   exported none longer than 55 characters, which Karmada cannot import, and reported
   `ServiceNameTooLong` instead.
 - The operator checks each relay's `clusterId` against the cluster's ID in its ClusterSet wherever
-  the cluster serves the About API. Earlier operators checked it only with `mcs`.
+  the cluster serves the About API, and withholds a relay whose `clusterId` differs, as
+  [the next note](#poolrelays-whose-cluster-id-names-another-cluster-are-withheld) describes.
+  Earlier operators checked it only with `mcs`.
 - The operator writes ServiceExports at `v1beta1` where the cluster serves that version, and
   otherwise at `v1alpha1`. Earlier operators always used `v1alpha1`.
 
@@ -262,17 +264,13 @@ maintained, until the relays were deleted.
   [A Pool Is Missing with Karmada](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/kubernetes/kv-aware-routing/pool-relay.md#a-pool-is-missing-with-karmada)
   describes.
 - With `karmada`, in a cluster that serves the About API, a relay whose `clusterId` differs from the
-  cluster's ID in its ClusterSet. Its `Exported` condition reports `ClusterIDMismatch`, and a
-  Warning event says so; its exports stay.
+  cluster's ID in its ClusterSet. The operator withholds it, as the next note describes.
 - Exports that an earlier operator left in place after the setting was cleared, of relays that
   leave `spec.export` unset. The operator withdraws them when it starts.
 
 **Action:** With `karmada`, keep `clusterId` the member cluster's name, under which the Global
-Discovery Service lists the pool. There, `ClusterIDMismatch` stops no routing. It matters where
-another MCS implementation also imports the pool: the Global Discovery Service then lists the pool a
-second time, under the cluster's ID, and that listing gets no requests. To clear the condition, give
-the member the cluster's ID as its name and as `clusterId`. Karmada cannot rename a member, so
-remove the cluster from Karmada and join it again under that name.
+Discovery Service lists the pool. Where the cluster's ID in its ClusterSet is another name, the
+operator withholds the relay: follow the next note's action before upgrading.
 
 To keep the exports that an earlier operator left in place after the setting was cleared, set
 `mcsImplementation` again before upgrading. Earlier CRDs have no `spec.export`, so set that field
@@ -293,6 +291,46 @@ ServiceExports and Services too, and ClusterProperties where they are served, an
 its relay sets `spec.export: ServiceExport`. A relay's `status.observedGeneration` now advances only
 once its exports are reconciled too, so it stays at the earlier generation while an export write keeps
 failing. Earlier operators advanced it before they wrote the exports.
+
+##### PoolRelays whose cluster ID names another cluster are withheld
+
+**Change:** In a cluster that serves the About API, the operator withholds a `DynamoPoolRelay` that
+asks for export when its `clusterId` differs from the cluster's ID in its ClusterSet, which the
+About API's `ClusterProperty` `cluster.clusterset.k8s.io` holds. It does so with every MCS
+implementation, since it cannot tell which one imports the pool. Until `clusterId` matches, it
+removes the relay's Deployment and Service and the pool's exports, and sets the relay's `Ready` and
+`Exported` conditions to `False` with reason `ClusterIDMismatch`. The 1.8.0 operator checked the ID
+only with `mcsImplementation` set to `mcs`, only reported the mismatch, in the relay's `Exported`
+condition and a Warning event, and kept the relay running; earlier operators did not check it. With
+`--pool-discovery mcs`, Global Routers now take a pool's models from its relay's state, which they
+match to a pool by `clusterId`, namespace and name. A relay that used another cluster's ID could add
+its models to that cluster's pool of the same namespace and name.
+
+**Affected:** With `mcsImplementation` set, each relay whose `clusterId` differs from the value of
+that `ClusterProperty`, in a cluster that serves the About API when the upgraded operator starts.
+With `mcs` and `--pool-discovery mcs`, the Global Discovery Service did not list their pools, so
+withholding them takes no requests away. With `--pool-discovery registrations`, it listed each such
+pool under the relay's `clusterId`, and the pool gets no requests while its relay is withheld. With
+`karmada` and `--pool-discovery mcs`, it listed each such pool under the member cluster's name, and
+the pool also gets no requests while its relay is withheld.
+
+**Action:** Before upgrading, list each relay's `clusterId`, and the cluster's ID in its
+ClusterSet:
+
+```bash
+kubectl get dynamopoolrelays -A \
+  -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,CLUSTER_ID:.spec.clusterId
+kubectl get clusterproperty cluster.clusterset.k8s.io -o jsonpath='{.spec.value}{"\n"}'
+```
+
+If the second command finds no property or prints an empty line, the operator withholds no relay.
+Otherwise, set the `clusterId` of each relay whose `CLUSTER_ID` differs from that ID to that ID. Its
+Pods restart, and its pool takes the name `<cluster ID>/<namespace>/<DGD>`. If the relay's
+`podTemplate` sets `DYN_RELAY_ROUTING_POOL` (`<cluster>/<namespace>/<DGD>`), set its cluster to the
+same ID in the same edit. With `karmada`, also give the member cluster that ID as its name: Karmada
+cannot rename a member, so remove the cluster from Karmada and join it again under that name.
+Compare the IDs rather than the relays' `Exported` reasons: the 1.8.0 operator showed
+`ClusterIDMismatch` there only with `mcs`, and only for a pool with no other export problem.
 
 ##### LPX units-only deployment contract
 
@@ -358,6 +396,19 @@ admission and fails reconciliation with a message that contains
 
 **Existing deployments:** An LPX workload that the old operator created does not continue across
 this upgrade. Step 2 removes it before the upgrade, and step 5 creates it again.
+
+##### Configure NIXL telemetry on the engine container
+
+For workloads created by operator 1.9.0 or later, the operator leaves NIXL telemetry
+to the engine and skips SGLang exporter validation and rank port declarations.
+To export Prometheus metrics, set `NIXL_TELEMETRY_ENABLE=y`,
+`NIXL_TELEMETRY_EXPORTER=prometheus` and `NIXL_TELEMETRY_PROMETHEUS_PORT=19090`
+on the engine container. Declare port `nixl` at 19090 and each additional SGLang
+rank port (`nixl-1` at 19091 and so on) for the `dynamo-worker` PodMonitor.
+The NIXL fallback port 9090 conflicts with the Dynamo system port.
+
+Earlier or unknown operator origins retain the existing defaults and port declarations.
+An operator upgrade alone leaves their pod templates unchanged.
 
 #### Dependency compatibility
 

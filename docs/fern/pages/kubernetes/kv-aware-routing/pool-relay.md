@@ -232,7 +232,7 @@ metadata:
 rules:
   - apiGroups: ["nvidia.com"]
     resources: ["dynamoworkermetadatas"]
-    verbs: ["get", "list", "watch", "create", "patch", "delete"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get", "list", "watch"]
@@ -520,8 +520,9 @@ condition cannot show that: see [A Pool Is Missing with Karmada](#a-pool-is-miss
 
 The `DynamoPoolRelay` owns these exports, so deleting it deletes them. They follow the relay's own
 Service: the operator withdraws them whenever it withdraws that Service, for example when the DGD is
-deleted or has no workers, as the relay's `Ready` condition reports, and exports a DGD created again
-under the relay's name. Renaming or removing a frontend component withdraws that component's export.
+deleted or has no workers, or when the relay's `clusterId` names another cluster, as the relay's
+`Ready` condition reports, and exports a DGD created again under the relay's name. Renaming or
+removing a frontend component withdraws that component's export.
 While the relay is an export's controller, the operator restores the export's DGD label and
 controller reference if someone changes them. The operator leaves alone any `ServiceExport` that the
 relay does not control: one that a user created, or one whose controller reference someone removed
@@ -535,22 +536,24 @@ listing.
 
 - With an MCS implementation that follows the About API, use the cluster's ID in its ClusterSet,
   which the `ClusterProperty` `cluster.clusterset.k8s.io` holds. Where the cluster serves that API,
-  at `v1beta1` or `v1alpha1`, the operator checks `clusterId` against it.
+  at `v1beta1` or `v1alpha1`, the operator withholds a relay whose `clusterId` differs from that ID;
+  see `ClusterIDMismatch` below.
 - With an implementation that names member clusters itself, such as Karmada, use the member cluster
-  name. Where the cluster's `ClusterProperty` holds another ID, the operator reports
-  `ClusterIDMismatch`. With Karmada alone, that stops no routing. Where another implementation also
-  imports the pool, the Global Discovery Service lists the pool a second time, under the cluster's
-  ID, and that listing gets no requests. To end the mismatch, give the member that ID as its name
-  and as `clusterId`. Renaming a Karmada member means removing it from Karmada and joining it again.
+  name. Where the cluster's `ClusterProperty` holds another ID, the operator withholds the relay all
+  the same, whichever implementation imports the pool. To end the mismatch, give the member that ID
+  as its name and as `clusterId`. Renaming a Karmada member means removing it from Karmada and
+  joining it again.
 
 The MCS implementation reports on each export in the export's status, with the conditions `Valid`,
 `Ready` and `Conflict`; some implementations, such as Karmada, write none. While the relay asks for
 export, the operator reports on the pool's exports in the relay's `Exported` condition: `True` once
-the Services that the pool can export are exported, `False` with reason `Withdrawn` while the relay
-is withdrawn, and otherwise `False` with the reason of the pool's first problem below; its message
-lists every problem. When the condition changes, the operator also records a Warning event for each
-problem. `kubectl describe dynamopoolrelay <name>` shows both. Once the operator has withdrawn the
-exports of a relay that does not ask for export, it removes the relay's `Exported` condition.
+the Services that the pool can export are exported, `False` with reason `ClusterIDMismatch` while
+the operator withholds the relay for its `clusterId`, `False` with reason `Withdrawn` while the
+relay is withdrawn for any other reason, and otherwise `False` with the reason of the pool's first
+problem below; its message lists every problem. When the condition changes, the operator also
+records a Warning event for each problem. `kubectl describe dynamopoolrelay <name>` shows both. Once
+the operator has withdrawn the exports of a relay that does not ask for export, it removes the
+relay's `Exported` condition.
 
 | Reason | Meaning |
 | --- | --- |
@@ -558,8 +561,8 @@ exports of a relay that does not ask for export, it removes the relay's `Exporte
 | `ServiceNotOwned` | A Service named `<dgd>-pool-relay` exists, but the relay does not control it, so it is not exported. |
 | `InvalidServiceName` | No Service can have a name that the pool needs, so that Service is not exported. For example, a frontend component's Service name, `<dgd>-<component name>`, is longer than 63 characters. |
 | `NoFrontend` | The DGD has no frontend component, so the Global Router has nowhere to send the pool's requests. |
-| `ClusterIDMismatch` | The relay's `clusterId` differs from the cluster's ID in its ClusterSet. Where the MCS implementation lists the pool under that ID, Global Routers cannot match the relay's state stream to the pool, so the pool gets no requests. The operator watches the property, so creating, changing or deleting it checks every pool again. It skips the check when the cluster has no such property, or did not serve the About API when the operator started. |
-| `ExportFailed` | Listing, creating, repairing or deleting an export, reading one of the pool's Services, or reading the cluster's ID in its ClusterSet failed. The operator retries with backoff. |
+| `ClusterIDMismatch` | The relay's `clusterId` differs from the cluster's ID in its ClusterSet. Global Routers match a relay's state to a pool by `clusterId`, namespace and name, so where the MCS implementation lists the pool under the cluster's ID, they would not match this relay's state to this cluster's pool. If the cluster that `clusterId` names has a pool of the same namespace and name, they would take this relay's models and load as that pool's, and could send that pool requests for models that only this cluster serves. So the operator withholds the relay until its `clusterId` matches, whichever implementation imports the pool: it removes the relay's Deployment and Service and the pool's exports, and the relay's `Ready` condition is `False` with this reason too. The operator watches the property, so creating, changing or deleting it checks every pool again. It skips the check when the cluster has no such property, or did not serve the About API when the operator started. |
+| `ExportFailed` | Listing, creating, repairing or deleting an export, or reading one of the pool's Services, failed. The operator retries with backoff. |
 
 #### Move Off the Deprecated mcsImplementation Setting
 
@@ -623,6 +626,7 @@ tunnel, not the externally exposed mTLS path.
 | TCP recovery timeout | Check Relay-to-worker recovery connectivity and the worker-to-Relay response-stream address/port. |
 | Catalog present, model not ready | Inspect the readiness stream's missing roles and member availability. Pool presence alone is not readiness. |
 | Listener unavailable | Check bind errors, pod logs, Service selectors, network connectivity, and whether a sidecar requires TLS. |
+| No Relay Deployment, `Ready` is `False` with reason `ClusterIDMismatch` | Set `clusterId` to the cluster's ID in its ClusterSet, which `kubectl get clusterproperty cluster.clusterset.k8s.io -o jsonpath='{.spec.value}'` prints. If the relay's `podTemplate` sets `DYN_RELAY_ROUTING_POOL` (`<cluster>/<namespace>/<DGD>`), set its cluster to the same ID in the same edit, or the Relay exits at startup. The operator then publishes the relay again. With Karmada, the member cluster's name must be that ID too: remove the member from Karmada and join it again under that name. |
 | Client reports an oversized message | Raise client/proxy receive limits to match the Relay message limit. |
 | Resource exhaustion | Inspect the machine-readable error reason; distinguish admission limits from lag or snapshot progress timeout. |
 

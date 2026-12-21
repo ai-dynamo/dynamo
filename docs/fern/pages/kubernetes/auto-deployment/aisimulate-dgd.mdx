@@ -99,7 +99,7 @@ dgd:
   generator: aic
   format: manifest
   output_file: deployment.yaml
-  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
   num_gpus_per_node: 8
 ```
 
@@ -197,7 +197,7 @@ dgd:
   namespace: inference
   format: kustomize
   output_dir: deployment
-  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
   num_gpus_per_node: 8
 ```
 
@@ -227,7 +227,7 @@ dgd:
   namespace: inference
   format: manifest
   output_file: candidate-{index}.yaml
-  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
   num_gpus_per_node: 8
 ```
 

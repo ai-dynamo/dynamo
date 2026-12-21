@@ -145,7 +145,7 @@ impl RoutingHost {
                 .map(Box::new);
         }
         if let Some(lifecycle) = lifecycle.as_mut() {
-            lifecycle.observe_prompt_tokens(&request.token_ids);
+            observe_request_inputs(lifecycle, request);
         }
 
         let (mut selection, affinity) = match select().await {
@@ -711,5 +711,42 @@ impl RoutingHost {
             backend_priority,
             policy_class,
         })
+    }
+}
+
+/// Records an attempt's prompt, and its multimodal routing, on the classifier lifecycle. Call
+/// it on every attempt, a retry included: a retry reconciles the output it replays against
+/// the prompt. Both routing paths that own a lifecycle call it, so a classifier's opt-in
+/// request inputs read the same in aggregated and disaggregated serving.
+pub(crate) fn observe_request_inputs(
+    lifecycle: &mut dynamo_scheduler::host::RequestLifecycle,
+    request: &PreprocessedRequest,
+) {
+    lifecycle.observe_prompt_tokens(&request.token_ids);
+    if let Some(mm) = &request.mm_routing_info {
+        let prompt = mm
+            .routing_token_ids
+            .get(..mm.expanded_prompt_len)
+            .unwrap_or_default();
+        lifecycle.observe_mm_routing_info(
+            prompt,
+            mm.block_mm_infos.iter().map(|block| {
+                block
+                    .iter()
+                    .flat_map(|info| &info.mm_objects)
+                    .map(|obj| obj.mm_hash)
+                    .collect()
+            }),
+        );
+    } else if request
+        .multi_modal_data
+        .as_ref()
+        .is_some_and(|data| !data.is_empty())
+        || request
+            .multi_modal_uuids
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
+    {
+        lifecycle.observe_mm_routing_info(&[], std::iter::empty());
     }
 }

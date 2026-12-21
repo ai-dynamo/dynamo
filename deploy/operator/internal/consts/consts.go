@@ -53,6 +53,9 @@ const (
 	WorkloadProviderGrove            = "grove"
 	WorkloadProviderDisaggregatedSet = "disaggregatedset"
 
+	// KubeAnnotationMPISSHKeyCreated records provisioning of one DGD's MPI SSH key.
+	KubeAnnotationMPISSHKeyCreated = "nvidia.com/mpi-ssh-key-created"
+
 	// KubeAnnotationGroveUpdateStrategy temporarily exposes the Grove
 	// PodCliqueSet update strategy while the long-term DGD API is settled.
 	// Accepted values are defined by dynamo.ParseGroveUpdateStrategy.

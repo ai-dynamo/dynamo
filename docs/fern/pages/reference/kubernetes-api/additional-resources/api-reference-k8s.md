@@ -853,7 +853,7 @@ _Appears in:_
 | `observedGeneration` _integer_ | ObservedGeneration is the Relay resource generation last reconciled by the operator. |  | Optional: \{\} <br /> |
 | `endpoint` _string_ | Endpoint is the cluster-local `<dgd>-pool-relay.<namespace>.svc:5561` address.<br />It is empty after withdrawal or a failed reconciliation. |  | Optional: \{\} <br /> |
 | `availableReplicas` _integer_ | AvailableReplicas is the number of Relay Pods the Deployment reports available. |  | Optional: \{\} <br /> |
-| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#condition-v1-meta) array_ | Conditions includes Ready for listener availability, not model or KV readiness, with reason ListenerAvailable,<br />DeploymentProgressing, DGDNotFound, DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,<br />InvalidConfiguration, ReconcileFailed, or ResourceOwnershipConflict. While the pool is to be exported, Exported is<br />True with reason Exported, or False with reason Withdrawn, ServiceNotOwned, InvalidServiceName,<br />NoFrontend, ClusterIDMismatch, ServiceExportUnavailable, or ExportFailed; otherwise it is removed once the operator has withdrawn the exports. |  | Optional: \{\} <br /> |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#condition-v1-meta) array_ | Conditions includes Ready for listener availability, not model or KV readiness, with reason ListenerAvailable,<br />DeploymentProgressing, DGDNotFound, DGDTerminating, UnsupportedDiscovery, UnsupportedSourceScope, NoWorkers,<br />InvalidConfiguration, ReconcileFailed, ResourceOwnershipConflict, or ClusterIDMismatch. While the pool is to be<br />exported, Exported is True with reason Exported, or False with reason Withdrawn, ServiceNotOwned, InvalidServiceName,<br />NoFrontend, ClusterIDMismatch, ServiceExportUnavailable, or ExportFailed; otherwise it is removed once the operator has withdrawn the exports. |  | Optional: \{\} <br /> |
 
 
 #### EPPConfig
@@ -5133,9 +5133,9 @@ This filter follows the operator's namespace naming contract. A separate deploym
 | `DYN_SYSTEM_USE_ENDPOINT_HEALTH_STATUS` | Endpoints whose health status is used for readiness | `["generate"]` | `string` (JSON array) |
 | `DYN_SYSTEM_PORT` | Port for the system HTTP server (health, metrics) | `9090` | `int` |
 | `DYN_HEALTH_CHECK_ENABLED` | Disables the legacy health check mechanism in favor of the system server | `false` | `string` (boolean) |
-| `NIXL_TELEMETRY_ENABLE` | Enables or disables NIXL telemetry collection. Case-insensitive options: `y`, `1`, `yes`, `on`, `true`, `enable`, `n`, `0`, `no`, `off`, `false`, `disable`. Unrecognized values fail SGLang admission or worker validation. Use `y` to opt in to SGLang operator rank port declarations. | `n` | `string` |
-| `NIXL_TELEMETRY_EXPORTER` | Telemetry exporter format for NIXL metrics | `prometheus` | `string` |
-| `NIXL_TELEMETRY_PROMETHEUS_PORT` | Port for NIXL Prometheus metrics endpoint | `19090` | `int` |
+| `NIXL_TELEMETRY_ENABLE` | Set to `y` to enable transfer telemetry. When unset, the engine decides whether to collect statistics. | Unset for workloads created by operator 1.9.0 or later. Earlier or unknown origins default to `n` where the engine and runtime share a container. | `string` |
+| `NIXL_TELEMETRY_EXPORTER` | Set to `prometheus` to expose transfer metrics. | Unset | `string` |
+| `NIXL_TELEMETRY_PROMETHEUS_PORT` | Set to `19090` to avoid a conflict between the NIXL fallback port and `DYN_SYSTEM_PORT` (both `9090`). | Unset | `int` |
 | `DYN_NAMESPACE_WORKER_SUFFIX` | Hash suffix appended to worker namespace for rolling updates | — | `string` | Only set during rolling update transitions |
 
 ### Planner Components
@@ -5211,9 +5211,13 @@ Default container ports are configured based on component type:
 - **Port**: 9090 (system)
 - **Protocol**: TCP
 - **Name**: `system`
-- **Port**: 19090 (NIXL)
-- **Protocol**: TCP
-- **Name**: `nixl`
+
+For workloads created by operator 1.9.0 or later, configure NIXL telemetry on the engine
+container. To use the `dynamo-worker` PodMonitor, declare TCP port `nixl` at the exporter
+port and any additional SGLang rank ports (`nixl-1`, `nixl-2`, and so on).
+Where the engine and runtime share a container, earlier or unknown operator origins
+retain the defaults `n`, `prometheus`, and `19090`, including the `nixl` port and
+the existing SGLang rank port behavior.
 
 ### Planner Components
 - **Port**: 9085

@@ -71,6 +71,7 @@ The context describes the partition; each stage reads the request through `Worke
 | `tracks_prefill_tokens()` | Whether the request counts toward prefill load. |
 | `affinity_target()` | Optional advisory worker and rank from soft session affinity. |
 | `router_temperature_override()` | Optional per-request router temperature. |
+| `is_preview()` | Whether the selection only previews a worker without routing the request to it, as the prefill-load probe of conditional disaggregation does. A picker that keeps state between selections reads that state without changing it. |
 
 ### Session Context
 
@@ -179,7 +180,18 @@ A picker declares `DECODE_PROGRESS` and reads `input.decode_progress(row)` throu
 | `remaining_token_budget()` | Effective output limits minus observed output, in raw tokens; an upper bound. |
 | `observed_age()` | `Duration` since the oldest nonempty observation; apply your own freshness limit. |
 
-It covers single-choice aggregated requests with a positive effective output limit, including one the frontend derives from remaining context. A rank returns `None` when idle, when any active request is prefilling, lacks a limit or lacks a valid observation, without the declaration, and on unsupported hosts such as the standalone EPP. Observations are local to one frontend; `LOAD` and progress can differ during concurrent updates.
+The complete view covers single-choice aggregated requests with a positive effective output limit, including one the frontend derives from remaining context. It returns `None` when any active request is still prefilling, lacks a limit or lacks a valid observation.
+
+With the same declaration, call `input.partial_decode_progress(row)` to read the observed subset. For example, a rank with eight observed decoders and one new prefilling request reports eight observed requests and one unknown request.
+
+| Method | Value |
+|---|---|
+| `observed_requests()` | Active requests with valid observations from this frontend. |
+| `unknown_requests()` | Active requests without a valid observation from this frontend. |
+| `observed_remaining_token_budget()` | Sum of the remaining output limits for observed requests, in raw tokens. |
+| `observed_age()` | `Duration` since the oldest valid observation. |
+
+Apply a freshness limit and account for unknown requests separately. The budget bounds only the observed requests. Both views return `None` when there are no valid observations, the row is invalid, the picker did not declare the input, or the host lacks support, as in the standalone EPP. Each call reads live, frontend-local state. Concurrent updates can change the results between calls to either accessor or `LOAD`.
 
 ## Request Classifier
 
