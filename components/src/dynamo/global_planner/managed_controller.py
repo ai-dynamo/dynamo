@@ -384,7 +384,6 @@ class ManagedAllocationController:
 
 
 def _live_replicas(snapshot: ManagedPoolSnapshot) -> int:
-    """Present workers that are not already being deleted."""
     return snapshot.observed_replicas - snapshot.terminating_replicas
 
 
