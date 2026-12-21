@@ -48,10 +48,13 @@ pytestmark = [
 
 
 class _WorkerProcess(ManagedProcess):
-    def __init__(self, request, *, frontend_port: int) -> None:
+    def __init__(
+        self, request, *, frontend_port: int, extra_env: dict[str, str]
+    ) -> None:
         env = os.environ.copy()
         env["DYN_MM_ALLOW_INTERNAL"] = "0"
         env["DYN_LOGGING_JSONL"] = "1"
+        env.update(extra_env)
         super().__init__(
             command=["python3", "-m", "tests.frontend.http_status_propagation_worker"],
             health_check_urls=[
@@ -90,15 +93,28 @@ def services_with_worker(
 ) -> Generator[tuple[int, ManagedProcess], None, None]:
     _ = runtime_services_dynamic_ports
     frontend_port = dynamo_dynamic_ports.frontend_port
+    params = getattr(request.node, "callspec", None)
+    params = params.params if params is not None else {}
+    lifecycle = params.get("lifecycle", False)
+    extra_env = {
+        "DYN_MM_ALLOW_INTERNAL": "0",
+        "DYN_LOGGING_JSONL": "1",
+        "DYN_LIFECYCLE_TRACE_ENABLED": "1" if lifecycle else "0",
+        "DYN_LOGGING_SPAN_EVENTS": "1" if lifecycle else "0",
+    }
     with DynamoFrontendProcess(
         request,
         frontend_port=frontend_port,
         extra_args=["--discovery-backend", "etcd", "--request-plane", "tcp"],
         # JSONL logging is what forwards `x-request-id` to the worker.
-        extra_env={"DYN_MM_ALLOW_INTERNAL": "0", "DYN_LOGGING_JSONL": "1"},
+        extra_env=extra_env,
         terminate_all_matching_process_names=False,
     ):
-        with _WorkerProcess(request, frontend_port=frontend_port) as worker:
+        with _WorkerProcess(
+            request,
+            frontend_port=frontend_port,
+            extra_env={**extra_env, "DYN_LOG": params.get("worker_log", "info")},
+        ) as worker:
             yield frontend_port, worker
 
 
@@ -132,9 +148,19 @@ def test_http_status_propagates_through_wire(services: int) -> None:
 
 
 @pytest.mark.timeout(120)
-@pytest.mark.parametrize("path", sorted(UNCLASSIFIED_MODELS))
+@pytest.mark.parametrize(
+    ("path", "lifecycle", "worker_log"),
+    [
+        ("pull", False, "info"),
+        ("push", False, "info"),
+        ("on_call", False, "info"),
+        ("pull", True, "warn"),
+        ("on_call", True, "warn"),
+        ("pull", True, "info"),
+    ],
+)
 def test_unclassified_worker_error_log_has_request_context(
-    services_with_worker, path: str
+    services_with_worker, path: str, lifecycle: bool, worker_log: str
 ) -> None:
     """The worker's unclassified-exception ERROR carries the request's IDs."""
     frontend_port, worker = services_with_worker
@@ -165,6 +191,19 @@ def test_unclassified_worker_error_log_has_request_context(
     assert errors[0].get("x_request_id") == x_request_id, errors[0]
     assert errors[0].get("trace_id"), errors[0]
     assert errors[0].get("span_id"), errors[0]
+
+    if lifecycle and worker_log == "info":
+        entries = parse_jsonl_logs(read_log_file(worker))
+        for event in ("SPAN_FIRST_ENTRY", "SPAN_CLOSED"):
+            dispatch = [
+                entry
+                for entry in entries
+                if entry.get("message") == event
+                and entry.get("span_name") == "request.dispatch"
+                and entry.get("x_request_id") == x_request_id
+            ]
+            assert len(dispatch) == 1, dispatch
+            assert dispatch[0].get("trace_id") == errors[0]["trace_id"], dispatch[0]
 
 
 @pytest.mark.timeout(120)

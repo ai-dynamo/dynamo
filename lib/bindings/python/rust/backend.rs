@@ -1702,5 +1702,5 @@ where
 /// subclasses go through the shared mapping table; built-in Python
 /// exceptions fall back to the closest category.
 fn py_err_to_dynamo(err: PyErr) -> DynamoError {
-    crate::engine::python_exception_to_dynamo(&err)
+    Python::attach(|py| crate::engine::python_exception_to_dynamo(py, &err))
 }

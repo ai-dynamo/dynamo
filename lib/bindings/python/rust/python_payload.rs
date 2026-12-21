@@ -307,7 +307,10 @@ pub(crate) async fn encode_python_item(
     nvtx_key: Option<u64>,
 ) -> EncodedPythonResponse {
     // The span keeps the request fields on the error an exception item may log.
-    let span = item.0.is_err().then(tracing::Span::current);
+    let span = item
+        .0
+        .is_err()
+        .then(dynamo_runtime::logging::current_handle_payload_span);
     tokio::task::spawn_blocking(move || {
         let _enter = span.as_ref().map(tracing::Span::enter);
         // Runs inside the stream's next(), before worker.egress.chunk opens, so

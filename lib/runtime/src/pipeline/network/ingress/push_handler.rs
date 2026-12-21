@@ -832,12 +832,12 @@ where
                 .engine
                 .get()
                 .ok_or_else(|| anyhow::anyhow!("Ingress has no engine"))?;
-            // Held without entering it, like worker.admission: an engine's
-            // stream task can capture the current span and outlive generate().
+            // Enter only for the claim, so stream tasks cannot retain dispatch.
             let request_dispatch = lifecycle.start(LifecycleStage::RequestDispatch);
             // Held until the engine returns its stream, so the engine never
             // sees a second call with this id at once.
-            let _claim = self.in_flight_ids.claim(request_context.id())?;
+            let _claim =
+                request_dispatch.in_scope(|| self.in_flight_ids.claim(request_context.id()))?;
             let stream = engine.generate(request).await;
             drop(request_dispatch);
             stream
@@ -1288,6 +1288,7 @@ mod tests {
         started: Arc<AtomicBool>,
         closed: Arc<AtomicBool>,
         dispatch_closed: Arc<AtomicBool>,
+        dispatch_entered: Arc<AtomicBool>,
         // Stands in for a response stream task that outlives generate().
         stream_span: Arc<std::sync::Mutex<Option<tracing::Span>>>,
     }
@@ -1304,6 +1305,12 @@ mod tests {
         ) {
             if attrs.metadata().name() == "worker.admission" {
                 self.started.store(true, Ordering::SeqCst);
+            }
+        }
+
+        fn on_enter(&self, id: &tracing::span::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+            if ctx.span(id).unwrap().metadata().name() == "request.dispatch" {
+                self.dispatch_entered.store(true, Ordering::SeqCst);
             }
         }
 
@@ -1332,6 +1339,15 @@ mod tests {
                 self.1,
                 "admission must close before generation, while the TCP reader is still alive"
             );
+            if self.1 {
+                assert_eq!(
+                    tracing::Span::current()
+                        .metadata()
+                        .map(|metadata| metadata.name()),
+                    Some("worker.operation"),
+                    "generation must not retain request.dispatch"
+                );
+            }
             *self.0.stream_span.lock().unwrap() = Some(tracing::Span::current());
             anyhow::bail!("admission probe finished")
         }
@@ -1429,6 +1445,11 @@ mod tests {
                         .unwrap_err();
                         assert!(error.to_string().contains("admission probe finished"));
                         assert!(capture.stream_span.lock().unwrap().is_some());
+                        assert_eq!(
+                            capture.dispatch_entered.load(Ordering::SeqCst),
+                            inference && rooted,
+                            "dispatch must enter before generation initializes its trace context"
+                        );
                         assert_eq!(
                             capture.dispatch_closed.load(Ordering::SeqCst),
                             inference && rooted,
