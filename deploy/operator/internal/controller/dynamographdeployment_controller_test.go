@@ -3472,6 +3472,7 @@ func TestComponentWorkloadsReconciler_Reconcile(t *testing.T) {
 			result, err := reconciler.newComponentProgram().workloads.Reconcile(
 				ctx,
 				dgd,
+				rollingUpdatePhase(dgd.Status.RollingUpdate),
 				nil,
 				nil,
 			)

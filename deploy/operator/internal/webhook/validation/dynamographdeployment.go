@@ -317,6 +317,13 @@ func (v *dynamoGraphDeploymentValidation) validateObjectMeta(
 			))
 		}
 	}
+
+	if value, exists := objectMeta.Annotations[consts.KubeAnnotationRollingUpdateProgressDeadlineSeconds]; exists {
+		if _, err := dynamo.ParseRollingUpdateProgressDeadlineSeconds(value); err != nil {
+			allErrs = append(allErrs, field.Invalid(annotationsPath.Key(consts.KubeAnnotationRollingUpdateProgressDeadlineSeconds), value, err.Error()))
+		}
+	}
+
 	if value, exists := objectMeta.Annotations[consts.KubeAnnotationDynamoKubeDiscoveryMode]; exists && value != "pod" && value != "container" {
 		allErrs = append(allErrs, field.NotSupported(
 			annotationsPath.Key(consts.KubeAnnotationDynamoKubeDiscoveryMode),

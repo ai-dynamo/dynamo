@@ -969,9 +969,30 @@ class KubernetesAPI:
             if require_backing_settled:
                 _rolling = graph_deployment.get("status", {}).get("rollingUpdate") or {}
                 if _rolling.get("phase") == "Failed":
+                    reason = _rolling.get("message") or ""
+                    if not reason:
+                        conditions = (
+                            graph_deployment.get("status", {}).get("conditions") or []
+                        )
+                        for condition_type, condition_status in (
+                            ("RollingUpdateDeadlineExceeded", "True"),
+                            ("Ready", "False"),
+                        ):
+                            reason = next(
+                                (
+                                    condition["message"]
+                                    for condition in conditions
+                                    if condition.get("type") == condition_type
+                                    and condition.get("status") == condition_status
+                                    and condition.get("message")
+                                ),
+                                "",
+                            )
+                            if reason:
+                                break
                     raise RolloutFailedError(
                         deployment_name=graph_deployment_name,
-                        reason=_rolling.get("message", ""),
+                        reason=reason,
                     )
 
             if include_planner:

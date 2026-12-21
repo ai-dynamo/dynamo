@@ -53,7 +53,7 @@ runs at the beginning of reconciliation, before steady-state rollout decisions:
 1. Keep the stored v1 value unchanged.
 2. Compute v2 from the current DGD spec.
 3. If no rollout is active, store v2 without rolling workers or changing the active DCD suffix.
-4. If a rollout is `Pending` or `InProgress`, defer storing v2 and converge the rollout on DCDs with
+4. If a rollout is `Pending`, `InProgress`, or `Failed`, defer storing v2 and converge the rollout on DCDs with
    the desired v2 suffix. This may reroll a partially created v1 target generation.
 5. Continue reconciliation using only v2 for change detection.
 

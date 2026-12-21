@@ -1693,6 +1693,7 @@ async def test_wait_failed_rollout_raises_immediately(k8s_api, mock_core_api):
             )
     assert "test-deployment" in str(exc_info.value)
     assert "Failed" in str(exc_info.value)
+    assert "CrashLoopBackOff" in str(exc_info.value)
 
 
 @pytest.mark.asyncio
@@ -1709,10 +1710,16 @@ async def test_wait_failed_rollout_raises_immediately_while_replicas_unstable(
     # Make replicas unstable (desired=2, ready=1) so the old ordering would
     # skip the Failed check via the stability-gate continue.
     dgd["status"]["components"]["decode"]["readyReplicas"] = 1
-    dgd["status"]["rollingUpdate"] = {
-        "phase": "Failed",
-        "message": "pod CrashLoopBackOff",
-    }
+    dgd["status"]["rollingUpdate"] = {"phase": "Failed"}
+    deadline_message = "Worker generation abc12345 exceeded its progress deadline"
+    dgd["status"]["conditions"] = [
+        {"type": "Ready", "status": "False", "message": "Workers are not ready"},
+        {
+            "type": "RollingUpdateDeadlineExceeded",
+            "status": "True",
+            "message": deadline_message,
+        },
+    ]
     with patch.object(k8s_api, "get_graph_deployment", return_value=dgd):
         with pytest.raises(RolloutFailedError) as exc_info:
             await k8s_api.wait_for_graph_deployment_ready(
@@ -1725,7 +1732,7 @@ async def test_wait_failed_rollout_raises_immediately_while_replicas_unstable(
                 delay_seconds=0.01,
             )
     assert "test-deployment" in str(exc_info.value)
-    assert "CrashLoopBackOff" in str(exc_info.value)
+    assert deadline_message in str(exc_info.value)
 
 
 @pytest.mark.asyncio
