@@ -2625,6 +2625,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     lora_config
                     and getattr(lora_config, "enable_tower_connector_lora", False)
                 ),
+                hasattr(SamplingParams(), "_bad_words_token_ids"),
             )
 
         lora_needs: list[list[WorkerType]] = [lora_needs_set] if lora_needs_set else []

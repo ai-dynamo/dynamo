@@ -19,6 +19,7 @@ from dynamo.vllm.capacity import (
     publish_vllm_max_logprobs,
 )
 from dynamo.vllm.engine_generate import (
+    VLLM_BAD_WORDS_TOKEN_IDS_CAPABILITY,
     VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY,
     VLLM_GENERATE_CAPABILITY,
     publish_engine_generate_capability,
@@ -152,6 +153,7 @@ def test_build_sampling_params_rejects_max_tokens_above_model_length():
     [
         (ModelInput.Tokens, ModelType.Prefill, WorkerType.Prefill, False, False),
         (ModelInput.Tokens, ModelType.Chat, WorkerType.Decode, True, True),
+        (ModelInput.Tokens, ModelType.Chat, WorkerType.Aggregated, False, True),
         (
             ModelInput.Tokens,
             ModelType.Completions,
@@ -171,7 +173,9 @@ def test_build_sampling_params_rejects_max_tokens_above_model_length():
         ),
     ],
 )
+@pytest.mark.parametrize("supports_bad_words_token_ids", [True, False])
 def test_vllm_generate_capability_publication(
+    supports_bad_words_token_ids,
     model_input,
     model_type,
     worker_type,
@@ -186,17 +190,22 @@ def test_vllm_generate_capability_publication(
         model_type,
         worker_type,
         tower_connector_lora_enabled,
+        supports_bad_words_token_ids,
     )
 
     assert published is expected
     if expected:
-        expected_calls = [
-            call(VLLM_GENERATE_CAPABILITY, json.dumps(True)),
+        expected_calls = [call(VLLM_GENERATE_CAPABILITY, json.dumps(True))]
+        if model_type == ModelType.Chat and supports_bad_words_token_ids:
+            expected_calls.append(
+                call(VLLM_BAD_WORDS_TOKEN_IDS_CAPABILITY, json.dumps(True))
+            )
+        expected_calls.append(
             call(
                 VLLM_ENABLE_TOWER_CONNECTOR_LORA_RUNTIME_KEY,
                 json.dumps(tower_connector_lora_enabled),
-            ),
-        ]
+            )
+        )
         assert runtime_config.set_engine_specific.call_args_list == expected_calls
     else:
         runtime_config.set_engine_specific.assert_not_called()

@@ -1571,6 +1571,16 @@ impl ModelDeploymentCard {
                         .extend_from_slice(b"\0vllm_inference_v1_generate\0true");
                 }
 
+                // The Gemma preprocessor resolves exclusions once for the worker set.
+                if self.runtime_config.runtime_flag_enabled(
+                    crate::local_model::runtime_config::VLLM_BAD_WORDS_TOKEN_IDS_CAPABILITY,
+                ) && crate::parser_family::configured_family(
+                    self.runtime_config.tool_call_parser.as_deref(),
+                    self.runtime_config.reasoning_parser.as_deref(),
+                ) == Some(crate::parser_family::GEMMA4_UNIFIED_FAMILY) {
+                    bytes_to_hash.extend_from_slice(b"\0vllm_bad_words_token_ids\0true");
+                }
+
                 // Preserve legacy checksums when serial scoring is unavailable.
                 if let Some(backend) = self.systemone_backend() {
                     match backend {
@@ -4245,6 +4255,25 @@ mod ownership_tests {
 
         assert_eq!(missing.mdcsum(), disabled.mdcsum());
         assert_ne!(missing.mdcsum(), enabled.mdcsum());
+    }
+
+    #[test]
+    fn gemma4_token_exclusions_isolate_capable_workers_only() {
+        use crate::local_model::runtime_config::VLLM_BAD_WORDS_TOKEN_IDS_CAPABILITY;
+
+        let checksum = |parser: &str, supported: Option<bool>| {
+            let mut card = ModelDeploymentCard::with_name_only("model");
+            card.runtime_config.tool_call_parser = Some(parser.into());
+            if let Some(enabled) = supported {
+                card.runtime_config
+                    .set_engine_specific(VLLM_BAD_WORDS_TOKEN_IDS_CAPABILITY, enabled)
+                    .unwrap();
+            }
+            card.mdcsum().to_owned()
+        };
+        assert_eq!(checksum("gemma4", None), checksum("gemma4", Some(false)));
+        assert_ne!(checksum("gemma4", None), checksum("gemma4", Some(true)));
+        assert_eq!(checksum("glm47", None), checksum("glm47", Some(true)));
     }
 
     #[test]

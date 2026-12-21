@@ -496,7 +496,7 @@ impl RequestScope {
 }
 
 /// `extra_args[group]` as an object, created when it is absent or null.
-fn extra_args_group<'a>(
+pub(super) fn extra_args_group<'a>(
     extra_args: &'a mut Option<serde_json::Value>,
     group: &str,
 ) -> Option<&'a mut JsonObject> {

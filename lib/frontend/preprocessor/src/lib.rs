@@ -2362,6 +2362,8 @@ pub struct OpenAIPreprocessor {
     envelope: RequestEnvelope,
     /// Vocabulary ID of a standalone reasoning opener, when the model has one.
     think_opener_id: Option<TokenIdType>,
+    /// Single-token exclusions for Gemma 4 requests without tools.
+    gemma4_tool_markers: Vec<[TokenIdType; 1]>,
     formatter: Arc<dyn OAIPromptFormatter>,
     chat_pipeline: bool,
     prompt_tool_history: PromptToolHistory,
@@ -3220,6 +3222,29 @@ impl OpenAIPreprocessor {
                 tool_call_parser.as_deref(),
                 mdc.runtime_config.reasoning_parser.as_deref(),
             )?;
+        let mut gemma4_tool_markers = Vec::new();
+        if validate_chat_parsers
+            && unified_family == Some(dynamo_model_card::parser_family::GEMMA4_UNIFIED_FAMILY)
+            && mdc.runtime_config.supports_runtime_capability(
+                dynamo_model_card::local_model::runtime_config::VLLM_BAD_WORDS_TOKEN_IDS_CAPABILITY,
+            )
+            && let Ok(special) = tokenizer.special_token_ids()
+        {
+            // Never exclude ordinary text that happens to spell a marker.
+            for marker in [
+                "<|tool_call>",
+                "<tool_call|>",
+                "<|tool_response>",
+                "<tool_response|>",
+            ] {
+                if let Ok(Some(id)) = tokenizer.token_to_id(marker)
+                    && special.contains(&id)
+                    && !gemma4_tool_markers.contains(&[id])
+                {
+                    gemma4_tool_markers.push([id]);
+                }
+            }
+        }
         let mistral_tool_call_grammar = if mdc.model_type.supports_chat()
             && unified_family == Some(dynamo_model_card::parser_family::MISTRAL_UNIFIED_FAMILY)
         {
@@ -3530,6 +3555,7 @@ impl OpenAIPreprocessor {
         Ok(Arc::new(Self {
             envelope,
             think_opener_id: tokenizer.token_to_id("<think>").ok().flatten(),
+            gemma4_tool_markers,
             formatter,
             chat_pipeline,
             prompt_tool_history,
@@ -18043,6 +18069,119 @@ mod tests {
             assert_eq!(progress.reply_tool_call(), Some(tool_call));
             assert_eq!(progress.reply_single_choice_stop(), Some(!tool_call));
         }
+    }
+
+    #[tokio::test]
+    async fn gemma4_no_tools_excludes_only_special_tool_markers() {
+        use dynamo_model_card::local_model::runtime_config::VLLM_INFERENCE_V1_GENERATE_CAPABILITY;
+        use serde_json::json;
+
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::gemma4_no_tools_excludes_only_special_tool_markers"
+            ),
+            &[(env_llm::DYN_PARSER_VERSION, "auto")],
+        ) {
+            return;
+        }
+
+        let markers = [
+            "<|tool_call>",
+            "<tool_call|>",
+            "<|tool_response>",
+            "<tool_response|>",
+        ];
+        let added: Vec<_> = markers
+            .iter()
+            .enumerate()
+            .map(|(i, marker)| {
+                json!({
+                    "id": i + 3, "content": marker, "special": true,
+                    "single_word": false, "lstrip": false, "rstrip": false, "normalized": false
+                })
+            })
+            .collect();
+        let mut tokenizer = json!({
+            "version":"1.0", "added_tokens":added,
+            "model":{"type":"WordLevel","vocab":{"<unk>":0,"hi":1,"</s>":2},"unk_token":"<unk>"}
+        });
+        let model = |tokenizer: &serde_json::Value, parser: &str, supported: bool| {
+            let (mut card, _dir) = token_data_tests::tinyllama_card_with_template(
+                &tokenizer.to_string(),
+                "{{ messages[-1].content }}",
+            );
+            card.model_type = dynamo_model_card::model_type::ModelType::Chat;
+            card.runtime_config.tool_call_parser = Some(parser.into());
+            card.runtime_config.reasoning_parser = Some(parser.into());
+            card.runtime_config
+                .set_engine_specific(VLLM_INFERENCE_V1_GENERATE_CAPABILITY, true)
+                .unwrap();
+            if supported {
+                card.runtime_config
+                    .set_engine_specific("vllm_bad_words_token_ids", true)
+                    .unwrap();
+            }
+            OpenAIPreprocessor::new(card).unwrap()
+        };
+        let sampling = async |pre: &OpenAIPreprocessor, mut body: serde_json::Value| {
+            body["model"] = json!("test-model");
+            body["messages"] = json!([{"role":"user","content":"hi"}]);
+            body["max_completion_tokens"] = json!(8);
+            let request: NvCreateChatCompletionRequest = serde_json::from_value(body).unwrap();
+            let backend = Arc::new(PromptRecordingBackend::default());
+            let result =
+                Operator::generate(pre, PipelineContext::new(request), backend.clone()).await;
+            let Err(error) = result else {
+                panic!("expected recording backend")
+            };
+            assert_eq!(error.to_string(), "stop before any output", "{error:#}");
+            let sent = backend.requests.lock().unwrap().pop().unwrap();
+            assert_eq!(sent.stop_conditions.max_tokens, Some(8));
+            sent.extra_args.unwrap_or_default()["sampling_options"].take()
+        };
+        let pre = model(&tokenizer, "gemma4", true);
+        assert_eq!(pre.unified_family(), Some("gemma4"));
+        let expected = json!([[3], [4], [5], [6]]);
+        let plain = sampling(&pre, json!({"stream":true})).await;
+        assert_eq!(plain["bad_words_token_ids"], expected);
+        let extra = sampling(&pre, json!({"stream":false, "logprob_token_ids":[1]})).await;
+        assert_eq!(
+            extra,
+            json!({"logprob_token_ids":[1], "bad_words_token_ids":expected})
+        );
+
+        let tools = json!([{"type":"function","function":{"name":"weather","parameters":{"type":"object"}}}]);
+        for body in [
+            json!({"tools":tools}),
+            json!({"allowed_token_ids":[3]}),
+            json!({"bad_words_token_ids":[[1,2]]}),
+            json!({"skip_special_tokens":false}),
+            json!({"logit_bias":{"3":10.0}}),
+            json!({"nvext":{"token_data":[1]}}),
+            json!({"response_format":{"type":"json_object"}}),
+            json!({"guided_choice":["yes","no"]}),
+        ] {
+            let sent = sampling(&pre, body.clone()).await;
+            assert_eq!(
+                sent["bad_words_token_ids"], body["bad_words_token_ids"],
+                "{body}"
+            );
+            assert_eq!(sent["allowed_token_ids"], body["allowed_token_ids"]);
+        }
+        for other in [
+            model(&tokenizer, "gemma4", false),
+            model(&tokenizer, "glm47", true),
+        ] {
+            assert!(sampling(&other, json!({})).await.is_null());
+        }
+
+        tokenizer["added_tokens"][3]["special"] = json!(false);
+        let ordinary = model(&tokenizer, "gemma4", true);
+        assert_eq!(
+            sampling(&ordinary, json!({})).await["bad_words_token_ids"],
+            json!([[3], [4], [5]])
+        );
     }
 
     /// Records dispatched requests, then fails before any output.

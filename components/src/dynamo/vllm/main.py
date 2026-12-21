@@ -22,6 +22,7 @@ from prometheus_client import REGISTRY, CollectorRegistry, multiprocess
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import ZmqEventPublisher
 from vllm.reasoning import ReasoningParserManager
+from vllm.sampling_params import SamplingParams
 from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.transformers_utils.repo_utils import any_pattern_in_repo_files
 from vllm.usage.usage_lib import UsageContext
@@ -1134,6 +1135,7 @@ async def register_vllm_model(
         model_type,
         worker_type,
         tower_connector_lora_enabled,
+        hasattr(SamplingParams(), "_bad_words_token_ids"),
     )
     if native_generate_supported:
         logging.info("Published vLLM engine-native generate capability")

@@ -95,6 +95,32 @@ impl OpenAIPreprocessor {
             prompt_prefill.into(),
             tools.as_ref(),
         )?;
+        // An unfinished Gemma call can consume the entire answer at EOF. Keep its
+        // control tokens out of ordinary generation without relaxing the parser.
+        if !self.gemma4_tool_markers.is_empty()
+            && tools.is_empty()
+            && request.responses_tools.is_none()
+            && request
+                .nvext
+                .as_ref()
+                .is_none_or(|ext| ext.token_data.is_none())
+            && request.common.skip_special_tokens != Some(false)
+            && common_request.sampling_options.logit_bias.is_none()
+            && common_request.sampling_options.guided_decoding.is_none()
+            && !has_response_format_constraint(request)
+            && let Some(sampling) = crate::request_envelope::extra_args_group(
+                &mut common_request.extra_args,
+                "sampling_options",
+            )
+            && !sampling.contains_key("allowed_token_ids")
+            && !sampling.contains_key("bad_words_token_ids")
+        {
+            sampling.insert(
+                "bad_words_token_ids".into(),
+                serde_json::json!(self.gemma4_tool_markers),
+            );
+        }
+
         // Beam: a forced choice, an applicable `strict` tool, or explicit single-call mode
         // promises enforcement. When preprocessing could not install a tool grammar (the
         // prompt left the final channel open, the schema is outside the grammar, explicit

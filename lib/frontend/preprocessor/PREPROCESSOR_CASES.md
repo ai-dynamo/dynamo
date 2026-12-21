@@ -39,6 +39,13 @@ are special tokens. Caller can still override explicitly via
 This is exactly the failure mode that broke `test_reasoning_effort` for
 gpt-oss before the harmony/gpt_oss whitelist landed.
 
+For ordinary chat without tools, the unified Gemma 4 path asks workers
+advertising `vllm_bad_words_token_ids` to exclude special tool-call and
+tool-response delimiters during generation. The tokenizer must identify
+each delimiter as a single special token. Explicit token constraints, raw
+token input, `skip_special_tokens=false`, guided output and requests with
+tools keep their original sampling policy.
+
 ## PRE.2 — Per-request reasoning gate
 
 **Function:** `OpenAIPreprocessor::is_reasoning_disabled_by_request`
