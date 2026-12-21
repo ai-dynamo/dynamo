@@ -715,6 +715,7 @@ impl MockerExecutionContext {
                                 mm_request_cache_scope: false,
                                 idempotent_stores: false,
                                 recurrent_groups: None,
+                                group_kinds: None,
                                 hash_lookahead_tokens: None,
                                 recovery: None,
                             });

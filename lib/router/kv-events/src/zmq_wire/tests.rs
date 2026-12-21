@@ -2916,6 +2916,173 @@ fn an_unlearned_group_zero_removal_is_admitted_only_without_a_declaration() {
     );
 }
 
+/// A removal that names only its group, as the engine publishes it.
+fn group_removal(group_idx: u32, medium: &str) -> RawKvEvent {
+    RawKvEvent::BlockRemoved {
+        block_hashes: vec![BlockHashValue::Unsigned(11)],
+        medium: Some(medium.to_string()),
+        group_idx: Some(group_idx),
+        kv_cache_spec_kind: None,
+        kv_cache_spec_sliding_window: None,
+        locality: None,
+        ownership: None,
+    }
+}
+
+/// The cache groups of Qwen3.5 on vLLM: recurrent state in groups 0 to 2 and
+/// attention in group 3. Listed out of order, since a declaration is sorted.
+fn hybrid_group_kinds() -> Option<Vec<(u32, String)>> {
+    Some(
+        [
+            (3, "full_attention"),
+            (0, "mamba"),
+            (1, "mamba"),
+            (2, "mamba"),
+        ]
+        .into_iter()
+        .map(|(group_idx, kind)| (group_idx, kind.to_string()))
+        .collect(),
+    )
+}
+
+/// With the engine's group kinds declared and recurrent events off, a removal
+/// ahead of any store of its group is classified by the declared kind: a
+/// recurrent group 0 is filtered on every medium instead of taken for main
+/// attention (#20083), and the attention group is admitted. A group the
+/// declaration leaves out stays unlearned.
+#[test]
+fn an_unlearned_removal_is_classified_by_the_declared_group_kinds() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    for medium in ["GPU", "CPU", "STORAGE"] {
+        let mut hybrid = ZmqEventNormalizer::new(4).with_group_kinds(hybrid_group_kinds());
+        for group_idx in 0..3 {
+            assert_eq!(
+                hybrid
+                    .preprocess_with_reason(group_removal(group_idx, medium), worker)
+                    .err(),
+                Some(ZmqEventFilterReason::NonMainAttentionGroup),
+                "{medium} group {group_idx}"
+            );
+        }
+        assert!(
+            hybrid
+                .preprocess_with_reason(group_removal(3, medium), worker)
+                .is_ok(),
+            "{medium}"
+        );
+    }
+    let mut hybrid = ZmqEventNormalizer::new(4).with_group_kinds(hybrid_group_kinds());
+    assert_eq!(
+        hybrid
+            .preprocess_with_reason(group_removal(4, "GPU"), worker)
+            .err(),
+        Some(ZmqEventFilterReason::UnlearnedGroupIdx)
+    );
+}
+
+/// The declaration keeps what a model with one group needs: its group 0 is
+/// main attention, declared or not. An empty declaration is none, and a
+/// group 0 of a kind the router does not know is not taken for attention.
+#[test]
+fn a_declared_group_zero_is_admitted_only_as_main_attention() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let kinds = |kind: &str| -> Option<Vec<(u32, String)>> { Some(vec![(0, kind.to_string())]) };
+    for declared in [
+        kinds("full_attention"),
+        kinds("mla_attention"),
+        Some(vec![]),
+    ] {
+        let mut normalizer = ZmqEventNormalizer::new(4).with_group_kinds(declared.clone());
+        assert!(
+            normalizer
+                .preprocess_with_reason(group_removal(0, "GPU"), worker)
+                .is_ok(),
+            "{declared:?}"
+        );
+    }
+    for (kind, reason) in [
+        (
+            "sliding_window",
+            ZmqEventFilterReason::NonMainAttentionGroup,
+        ),
+        ("a_later_kind", ZmqEventFilterReason::UnknownKind),
+    ] {
+        let mut normalizer = ZmqEventNormalizer::new(4).with_group_kinds(kinds(kind));
+        assert_eq!(
+            normalizer
+                .preprocess_with_reason(group_removal(0, "GPU"), worker)
+                .err(),
+            Some(reason),
+            "{kind}"
+        );
+    }
+}
+
+/// What the engine's own events say wins over the declaration: a group is
+/// classified by the kind its stores name, on the rank that saw them.
+#[test]
+fn a_learned_group_kind_wins_over_the_declared_one() {
+    let learned = WorkerWithDpRank::new(7, 0);
+    let unlearned = WorkerWithDpRank::new(7, 1);
+    let mut normalizer =
+        ZmqEventNormalizer::new(4).with_group_kinds(Some(vec![(0, "mamba".to_string())]));
+    let payload = serde_json::json!({"type":"BlockStored", "block_hashes":[11], "token_ids":[1, 2, 3, 4], "block_size":4, "group_idx":0, "kv_cache_spec_kind":"full_attention"});
+    let store: RawKvEvent = from_slice(&rmp_serde::to_vec_named(&payload).unwrap()).unwrap();
+    assert!(normalizer.preprocess_with_reason(store, learned).is_ok());
+    assert!(
+        normalizer
+            .preprocess_with_reason(group_removal(0, "GPU"), learned)
+            .is_ok()
+    );
+    assert_eq!(
+        normalizer
+            .preprocess_with_reason(group_removal(0, "GPU"), unlearned)
+            .err(),
+        Some(ZmqEventFilterReason::NonMainAttentionGroup)
+    );
+}
+
+/// The kinds classify and opt in to nothing: with them alone a recurrent
+/// store is still filtered and tags nothing. Next to declared recurrent
+/// groups, a recurrent removal still reaches the join, and the attention
+/// group's removal ahead of its first store is admitted.
+#[test]
+fn declared_group_kinds_publish_no_recurrent_event() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let mut kinds_only = ZmqEventNormalizer::new(2).with_group_kinds(hybrid_group_kinds());
+    assert_eq!(
+        kinds_only
+            .preprocess_with_reason(recurrent_store(0, &[11], None), worker)
+            .err(),
+        Some(ZmqEventFilterReason::NonMainAttentionKind)
+    );
+    assert_eq!(
+        kinds_only.kv_cache_group_tag(
+            KvCacheEventMetadata {
+                group_idx: Some(0),
+                ..Default::default()
+            },
+            worker.dp_rank
+        ),
+        None
+    );
+
+    let mut recurrent = ZmqEventNormalizer::new(2)
+        .with_recurrent_groups(Some(vec![0, 1, 2]))
+        .with_group_kinds(hybrid_group_kinds());
+    assert_eq!(
+        recurrent
+            .preprocess_with_reason(group_removal(0, "GPU"), worker)
+            .err(),
+        Some(ZmqEventFilterReason::CheckpointUnchanged)
+    );
+    assert!(
+        recurrent
+            .preprocess_with_reason(group_removal(3, "GPU"), worker)
+            .is_ok()
+    );
+}
+
 #[test]
 fn default_mode_filters_recurrent_groups_on_every_medium() {
     let worker = WorkerWithDpRank::new(7, 0);
