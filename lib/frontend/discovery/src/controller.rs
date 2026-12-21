@@ -1961,7 +1961,6 @@ mod tests {
         instance
     }
 
-    /// Builds a worker that differs from [`instance`] only in its KV hash lookahead.
     fn instance_with_lookahead(id: u64, mdc_checksum: &str, lookahead: u32) -> DesiredInstance {
         let plain = instance(id, mdc_checksum);
         let mut worker = plain.clone();
@@ -2554,8 +2553,6 @@ mod tests {
                 BTreeSet::from([upgraded.key.clone(), late.key.clone()])
             );
 
-            // A same-key republish that changes only the lookahead is not swallowed. Here
-            // it rolls the group back: every member now agrees on lookahead 0.
             assert!(controller.apply_added(instance_with_lookahead(3, "same", 0)));
             controller.start_queued_builds();
             let rolled_back = starts.recv().await.unwrap();
