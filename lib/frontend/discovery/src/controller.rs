@@ -183,9 +183,23 @@ fn fingerprint_parts(fingerprint: &str) -> (&str, Option<&str>, u32, bool) {
     }
 }
 
-/// Hash lookahead recorded in the group's current status, if it has one.
-fn status_hash_lookahead(status: &GroupStatus) -> Option<u32> {
-    status_checksum(status).map(|fingerprint| fingerprint_parts(fingerprint).2)
+/// Hash lookahead the committed pipeline routes `mdc_checksum` with. While a rebuild
+/// is pending, `status` names the replacement, so the retained pipeline is the
+/// authority. A cohort with another checksum never inherits the value.
+fn committed_hash_lookahead(
+    retained: Option<&RetainedPipeline>,
+    status: &GroupStatus,
+    mdc_checksum: &str,
+) -> Option<u32> {
+    match retained {
+        Some(retained) => {
+            (retained.mdc_checksum == mdc_checksum).then_some(retained.hash_lookahead_tokens)
+        }
+        None => {
+            let (checksum, _, lookahead, _) = fingerprint_parts(status_checksum(status)?);
+            (checksum == mdc_checksum).then_some(lookahead)
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -307,6 +321,9 @@ struct RetainedPipeline {
     encoder_policy: EncoderPolicy,
     /// Whether the retained pipeline was built to omit images.
     excludes_images: bool,
+    /// Checksum and KV hash lookahead the retained pipeline routes with.
+    mdc_checksum: String,
+    hash_lookahead_tokens: u32,
 }
 
 struct DesiredGroup {
@@ -726,7 +743,8 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
         let members = self.members(&member_keys);
         let encoder_policy = cohort_encoder_policy(&members);
         let policy_changed = group.encoder_policy != encoder_policy;
-        let previous_lookahead = status_hash_lookahead(&old_status);
+        let previous_lookahead =
+            committed_hash_lookahead(group.retained.as_ref(), &old_status, &mdc_checksum);
         let hash_lookahead_tokens = cohort_hash_lookahead(&members, previous_lookahead);
         let fingerprint = cohort_fingerprint(
             &mdc_checksum,
@@ -736,7 +754,8 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
         );
         let contract_changed = status_checksum(&old_status)
             .is_some_and(|previous| previous != fingerprint || policy_changed);
-        if let Some(previous_lookahead) = previous_lookahead
+        if contract_changed
+            && let Some(previous_lookahead) = previous_lookahead
             && previous_lookahead != hash_lookahead_tokens
         {
             tracing::info!(
@@ -765,6 +784,10 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             Some(retained) => retained.excludes_images,
             None => fingerprint_parts(status_checksum(&old_status).unwrap_or_default()).3,
         };
+        let committed_lookahead = match &group.retained {
+            Some(retained) => retained.hash_lookahead_tokens,
+            None => fingerprint_parts(status_checksum(&old_status).unwrap_or_default()).2,
+        };
         if contract_changed {
             retained_commit = retained_commit.and_then(|committed_members| {
                 let (previous_checksum, _, _, _) = fingerprint_parts(status_checksum(&old_status)?);
@@ -792,6 +815,8 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                     contract: committed_contract,
                     encoder_policy: committed_policy,
                     excludes_images: committed_excludes_images,
+                    mdc_checksum: mdc_checksum.clone(),
+                    hash_lookahead_tokens: committed_lookahead,
                 });
             } else {
                 group.admission_tx.send_replace(Vec::new());
@@ -1071,8 +1096,10 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             let video_contract = cohort_video_contract(&members);
             let encoder_policy = cohort_encoder_policy(&members);
             let excludes_images = cohort_excludes_images(&members);
-            let hash_lookahead_tokens =
-                cohort_hash_lookahead(&members, status_hash_lookahead(&group.status));
+            let hash_lookahead_tokens = cohort_hash_lookahead(
+                &members,
+                committed_hash_lookahead(group.retained.as_ref(), &group.status, &mdc_checksum),
+            );
             let disagreeing_lookaheads = members
                 .iter()
                 .map(|member| member.card.runtime_config.hash_lookahead_tokens())
@@ -1184,7 +1211,14 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                     cohort_fingerprint(
                         &result.spec.mdc_checksum,
                         cohort_video_contract(&members).as_deref(),
-                        cohort_hash_lookahead(&members, status_hash_lookahead(&group.status)),
+                        cohort_hash_lookahead(
+                            &members,
+                            committed_hash_lookahead(
+                                group.retained.as_ref(),
+                                &group.status,
+                                &result.spec.mdc_checksum,
+                            ),
+                        ),
                         cohort_excludes_images(&members),
                     ) == result.spec.fingerprint
                         && cohort_encoder_policy(&members) == result.spec.encoder_policy
@@ -2483,6 +2517,66 @@ mod tests {
         })
         .await
         .expect("lookahead rollout lifecycle timed out");
+    }
+
+    #[tokio::test]
+    async fn disagreement_during_a_lookahead_rebuild_keeps_the_committed_value() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (host, mut starts) = FakeHost::new();
+            let mut controller = ModelDiscoveryController::new(host.clone());
+            controller.apply_added(instance_with_lookahead(1, "same", 0));
+            let initial = commit_next_build(&mut controller, &host, &mut starts).await;
+            assert_eq!(initial.hash_lookahead_tokens, 0);
+
+            // Every member agrees on lookahead 1, so a replacement starts building.
+            assert!(controller.apply_added(instance_with_lookahead(1, "same", 1)));
+            controller.start_queued_builds();
+            let pending = starts.recv().await.unwrap();
+            assert_eq!(pending.hash_lookahead_tokens, 1);
+
+            // A worker still on lookahead 0 joins before the build finishes. The members
+            // disagree, so the group returns to the committed 0, not the pending 1.
+            assert!(controller.apply_added(instance_with_lookahead(2, "same", 0)));
+            host.release.add_permits(1);
+            finish_build(&mut controller).await;
+            assert_eq!(host.prepared_replacements.load(Ordering::SeqCst), 0);
+            let rebuilt = commit_next_build(&mut controller, &host, &mut starts).await;
+            assert_eq!(rebuilt.hash_lookahead_tokens, 0);
+            assert_eq!(rebuilt.fingerprint, rebuilt.mdc_checksum);
+            assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+        })
+        .await
+        .expect("pending lookahead rebuild timed out");
+    }
+
+    #[tokio::test]
+    async fn successor_cohort_does_not_inherit_the_drained_cohorts_lookahead() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (host, mut starts) = FakeHost::new();
+            let mut controller = ModelDiscoveryController::new(host.clone());
+            let incumbent = instance_with_lookahead(1, "first-spec", 1);
+            controller.apply_added(incumbent.clone());
+            let initial = commit_next_build(&mut controller, &host, &mut starts).await;
+            assert_eq!(initial.hash_lookahead_tokens, 1);
+
+            // The successor's members disagree, so it starts from its first member's
+            // value. Neither of them publishes the drained cohort's lookahead 1.
+            controller.apply_added(instance_with_lookahead(2, "second-spec", 0));
+            controller.apply_added(instance_with_lookahead(3, "second-spec", 3));
+            controller.apply_removed(&incumbent.key);
+            let successor = commit_next_build(&mut controller, &host, &mut starts).await;
+            assert_eq!(successor.mdc_checksum, "second-spec");
+            assert_eq!(successor.hash_lookahead_tokens, 0);
+            assert_eq!(
+                host.members(&group_key()),
+                BTreeSet::from([
+                    instance(2, "second-spec").key,
+                    instance(3, "second-spec").key
+                ])
+            );
+        })
+        .await
+        .expect("successor cohort build timed out");
     }
 
     #[tokio::test]
