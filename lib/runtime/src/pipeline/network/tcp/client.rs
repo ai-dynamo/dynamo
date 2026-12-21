@@ -50,12 +50,8 @@ impl TcpClient {
         TcpClient {}
     }
 
-    /// Keepalive goes on the raw socket before any TLS wrap, so request and
-    /// response streams get it on both transports. Without it, a frontend host
-    /// that vanishes without FIN or RST leaves the request-input and
-    /// response-control readers waiting forever. No `TCP_USER_TIMEOUT` here:
-    /// the worker writes bulk output on response streams and stops reading bulk
-    /// input on request streams, so a zero window is normal and must not abort.
+    /// Keepalive goes on the raw socket before any TLS wrap. No `TCP_USER_TIMEOUT`:
+    /// a zero window on a worker's bulk request or response stream is normal.
     async fn connect(
         address: &str,
         keepalive: Option<CallHomeKeepalive>,
@@ -290,9 +286,8 @@ impl TcpClient {
     }
 }
 
-/// Keepalive policy for outbound call-home sockets, read once per process from
-/// the same `DYN_TCP_RESPONSE_STREAM_KEEPALIVE_*` variables as the frontend's
-/// listener. `None` means disabled.
+/// Keepalive policy for outbound call-home sockets, read once per process.
+/// `None` means disabled.
 static CALL_HOME_KEEPALIVE: once_cell::sync::OnceCell<Option<CallHomeKeepalive>> =
     once_cell::sync::OnceCell::new();
 

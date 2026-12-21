@@ -125,9 +125,8 @@ impl CallHomeKeepalive {
         self.idle + self.interval * self.retries
     }
 
-    /// Applied to call-home sockets on both ends. Probes are answered by a live
-    /// peer's kernel even when its receive window is full, so keepalive alone
-    /// never closes a healthy request or response stream.
+    /// Applied to call-home sockets on both ends. A live peer's kernel answers
+    /// probes even with a full receive window, so a healthy stream stays open.
     pub(super) fn apply(&self, socket: SockRef<'_>) -> std::io::Result<()> {
         let params = TcpKeepalive::new()
             .with_time(self.idle)

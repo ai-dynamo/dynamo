@@ -907,13 +907,8 @@ pub mod tcp_response_stream {
     /// enumeration error fails server startup.
     pub const DYN_TCP_RESPONSE_STREAM_HOST: &str = "DYN_TCP_RESPONSE_STREAM_HOST";
 
-    /// Idle seconds before the first keepalive probe on a call-home connection
-    /// (default: 30). The TCP response stream server applies it to the
-    /// connections it accepts, and workers apply it to the request and
-    /// response streams they open. Each process reads its own environment:
-    /// set to `0` on the frontend to disable keepalive and the derived
-    /// `TCP_USER_TIMEOUT` on accepted connections, and on the workers to
-    /// disable keepalive on the streams they open.
+    /// Idle seconds before the first keepalive probe on call-home connections (default: 30).
+    /// Each process reads its own; `0` disables keepalive (and `TCP_USER_TIMEOUT` on the frontend).
     pub const DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS: &str =
         "DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS";
 
