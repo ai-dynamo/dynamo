@@ -107,6 +107,9 @@ pub struct ResponseStreamConverter {
     // The backend ended with a terminal reason that is not success-like.
     incomplete_reason: Option<&'static str>,
     terminal_failure_emitted: bool,
+    // The `response.completed` or `response.incomplete` event of a stream that
+    // ended normally, kept so the caller can store the response it carries.
+    terminal_event: Option<ResponseStreamEvent>,
 }
 
 struct ReasoningState {
@@ -174,7 +177,10 @@ impl ResponseStreamConverter {
         let allowed_names = params.allowed_backend_names(&tool_names);
 
         Self {
-            response_id: format!("resp_{}", Uuid::new_v4().simple()),
+            response_id: params
+                .response_id
+                .clone()
+                .unwrap_or_else(|| format!("resp_{}", Uuid::new_v4().simple())),
             chat_id: String::new(),
             model,
             tool_names,
@@ -213,6 +219,7 @@ impl ResponseStreamConverter {
             usage: None,
             incomplete_reason: None,
             terminal_failure_emitted: false,
+            terminal_event: None,
         }
     }
 
@@ -1570,6 +1577,32 @@ impl ResponseStreamConverter {
             })
         };
         events.push(self.make_sse_event(&terminal));
+        self.terminal_event = Some(terminal);
+    }
+
+    /// The response object of the terminal event as the client receives it,
+    /// once `append_end_events` has ended the stream with `response.completed`
+    /// or `response.incomplete`. `None` for a stream that failed or has not ended.
+    pub fn terminal_response_json(&self) -> Option<Result<serde_json::Value, serde_json::Error>> {
+        let response = match self.terminal_event.as_ref()? {
+            ResponseStreamEvent::ResponseCompleted(event) => &event.response,
+            ResponseStreamEvent::ResponseIncomplete(event) => &event.response,
+            _ => return None,
+        };
+        let echoed_tools = self.params.echoed_tools();
+        Some(serde_json::to_value(ResponseForSpec {
+            response,
+            spec: self.spec_fields(echoed_tools.as_deref()),
+        }))
+    }
+
+    /// Report that the response was not stored after all: rewrite the terminal
+    /// event at the end of `events` so its `store` field says so.
+    pub fn mark_not_stored(&mut self, events: &mut [Result<Event, anyhow::Error>]) {
+        self.params.store = Some(false);
+        if let (Some(terminal), Some(last)) = (self.terminal_event.as_ref(), events.last_mut()) {
+            *last = self.make_sse_event(terminal);
+        }
     }
 
     /// Emit error events when the stream ends due to a backend error.
@@ -1595,6 +1628,8 @@ impl ResponseStreamConverter {
         self.close_open_message_item(events, output_status);
         self.append_pending_function_call_done_events(events, output_status, false);
 
+        // A failed response is not stored, whatever the request asked for.
+        self.params.store = Some(false);
         let mut response =
             self.make_response(Status::Failed, self.output_with_status(output_status));
         response.error = Some(error);
@@ -1639,19 +1674,25 @@ impl ResponseStreamConverter {
             _ => return serde_json::to_string(event),
         };
         let echoed_tools = self.params.echoed_tools();
-        let spec = ResponseSpecFields {
-            template_tools: echoed_tools.as_deref(),
-            requested_tool_choice: self.params.tool_choice.as_ref(),
-            presence_penalty: self.params.presence_penalty.unwrap_or(0.0),
-            frequency_penalty: self.params.frequency_penalty.unwrap_or(0.0),
-            store: self.params.store.unwrap_or(false),
-        };
         serde_json::to_string(&ResponseEventForSpec::new(
             get_event_type(event),
             sequence_number,
             response,
-            spec,
+            self.spec_fields(echoed_tools.as_deref()),
         ))
+    }
+
+    fn spec_fields<'a>(
+        &'a self,
+        template_tools: Option<&'a [super::RequestTool]>,
+    ) -> ResponseSpecFields<'a> {
+        ResponseSpecFields {
+            template_tools,
+            requested_tool_choice: self.params.tool_choice.as_ref(),
+            presence_penalty: self.params.presence_penalty.unwrap_or(0.0),
+            frequency_penalty: self.params.frequency_penalty.unwrap_or(0.0),
+            store: self.params.store.unwrap_or(false),
+        }
     }
 }
 
@@ -2352,6 +2393,56 @@ mod tests {
             }
         }
         serde_json::from_str(&json).expect("event data is JSON")
+    }
+
+    #[test]
+    fn terminal_response_is_available_for_storage_and_can_be_marked_not_stored() {
+        let params = ResponseParams {
+            store: Some(true),
+            response_id: Some("resp_fixed".into()),
+            ..Default::default()
+        };
+        let mut converter = ResponseStreamConverter::new("m".into(), params);
+        assert!(converter.terminal_response_json().is_none());
+        converter.process_chunk(&text_chunk("hi"));
+        converter.process_chunk(&finish_chunk(FinishReason::Stop));
+        let mut events = converter.emit_end_events();
+
+        let terminal = event_json(events.last().unwrap());
+        assert_eq!(terminal["type"], "response.completed");
+        assert_eq!(terminal["response"]["id"], "resp_fixed");
+        assert_eq!(terminal["response"]["store"], true);
+        let stored = converter.terminal_response_json().unwrap().unwrap();
+        assert_eq!(stored, terminal["response"]);
+
+        converter.mark_not_stored(&mut events);
+        let rewritten = event_json(events.last().unwrap());
+        assert_eq!(rewritten["type"], "response.completed");
+        assert_eq!(rewritten["sequence_number"], terminal["sequence_number"]);
+        assert_eq!(rewritten["response"]["store"], false);
+        assert_eq!(
+            rewritten["response"]["output"],
+            terminal["response"]["output"]
+        );
+    }
+
+    #[test]
+    fn a_failed_stream_has_no_terminal_response_to_store() {
+        let params = ResponseParams {
+            store: Some(true),
+            ..Default::default()
+        };
+        let mut converter = ResponseStreamConverter::new("m".into(), params);
+        converter.process_chunk(&text_chunk("hi"));
+        let events = converter.emit_error_events(ResponseError {
+            misalignment: None,
+            code: ResponseErrorCode::ServerError,
+            message: "backend failed".into(),
+        });
+        let failed = event_json(events.last().unwrap());
+        assert_eq!(failed["type"], "response.failed");
+        assert_eq!(failed["response"]["store"], false);
+        assert!(converter.terminal_response_json().is_none());
     }
 
     fn logprob_tokens(logprobs: &serde_json::Value) -> Vec<&str> {
