@@ -42,6 +42,7 @@ fn sglang_map_with_wide_tokens_and_spans_decodes() {
             .all(|&token| token == WIDE_TOKEN_SENTINEL)
     );
     let infos = block_mm_infos.expect("spans become per-block multimodal info");
+    let infos = infos.as_slice();
     assert!(infos[0].is_none() && infos[2].is_none());
     let image = infos[1].as_ref().expect("image block info");
     assert_eq!(image.mm_objects.len(), 1);

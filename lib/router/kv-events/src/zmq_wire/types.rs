@@ -111,10 +111,8 @@ pub enum BlockMmInfos {
     VllmExtraKeys(Box<[Option<BlockExtraInfo>]>),
 }
 
-impl std::ops::Deref for BlockMmInfos {
-    type Target = [Option<BlockExtraInfo>];
-
-    fn deref(&self) -> &Self::Target {
+impl BlockMmInfos {
+    pub fn as_slice(&self) -> &[Option<BlockExtraInfo>] {
         match self {
             Self::Explicit(infos) | Self::VllmExtraKeys(infos) => infos,
         }

@@ -225,6 +225,7 @@ impl EngineMmState {
         } else {
             None
         };
+        let spans = spans.as_ref().map(super::BlockMmInfos::as_slice);
         // Conversion hashes each block's tokens and, with lookahead, also the
         // tokens after it. Classify exactly those windows.
         let block_len = *block_size;
@@ -241,7 +242,6 @@ impl EngineMmState {
             }
             let valid = if self.request_cache_scope && lookahead == 0 {
                 let block_spans = spans
-                    .as_ref()
                     .and_then(|spans| spans.get(block_idx))
                     .and_then(Option::as_ref);
                 rewrite_block(&mut token_ids[start..end], block_spans)

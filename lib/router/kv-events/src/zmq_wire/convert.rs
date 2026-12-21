@@ -139,11 +139,15 @@ pub fn convert_event(
 
             // TRT-LLM can supply the same full-width labels as vLLM, but its
             // request side hashes the normalized pads alone.
-            let create_stored_blocks = match block_mm_infos {
-                Some(super::BlockMmInfos::VllmExtraKeys(_)) => {
-                    create_stored_blocks_for_source::<true>
-                }
-                _ => create_stored_blocks_for_source::<false>,
+            let (retain_image_hashes, block_mm_infos) = match block_mm_infos {
+                Some(super::BlockMmInfos::VllmExtraKeys(infos)) => (true, Some(infos)),
+                Some(super::BlockMmInfos::Explicit(infos)) => (false, Some(infos)),
+                None => (false, None),
+            };
+            let create_stored_blocks = if retain_image_hashes {
+                create_stored_blocks_for_source::<true>
+            } else {
+                create_stored_blocks_for_source::<false>
             };
             let num_block_tokens = vec![block_size as u64; block_hashes.len()];
             let block_hashes_u64: Vec<u64> = block_hashes
