@@ -753,6 +753,59 @@ class VideoLoader:
         if self._nixl_connector is None:
             raise RuntimeError("NIXL connector is not initialized")
 
+        shape = decoded_metadata.get("shape")
+        if (
+            not isinstance(shape, (list, tuple))
+            or len(shape) != 4
+            or any(
+                not isinstance(size, int) or isinstance(size, bool) or size <= 0
+                for size in shape
+            )
+            or shape[-1] != 3
+        ):
+            raise ValueError(
+                "Decoded video shape must be positive RGB [frames, height, width, 3]"
+            )
+        dtype = decoded_metadata.get("dtype", "uint8")
+        if not isinstance(dtype, str) or dtype.lower() != "uint8":
+            raise ValueError("Decoded video dtype must be uint8")
+
+        budget = None
+        if self._max_decoded_bytes is not None and self._max_decoded_bytes > 0:
+            shared = _request_video_budget.get() or DecodedVideoBudget(
+                self._max_decoded_bytes
+            )
+            budget = _VideoDecodeBudget(shared)
+            try:
+                budget.charge(shape[0] * shape[1] * shape[2] * shape[3])
+            except DecodedVideoTooLargeError as exc:
+                raise HttpStatusError(
+                    413, "Video exceeds the decoded size limit", "decoded"
+                ) from exc
+
+        receive_task = asyncio.create_task(
+            self._receive_decoded_video(decoded_metadata)
+        )
+        try:
+            return await asyncio.shield(receive_task)
+        except asyncio.CancelledError:
+
+            def release_after_receive(task):
+                if budget is not None:
+                    budget.release()
+                if not task.cancelled():
+                    task.exception()
+
+            receive_task.add_done_callback(release_after_receive)
+            raise
+        except BaseException:
+            if budget is not None:
+                budget.release()
+            raise
+
+    async def _receive_decoded_video(
+        self, decoded_metadata: Dict[str, Any]
+    ) -> tuple[np.ndarray, Dict[str, Any]]:
         frames, metadata = await read_decoded_media_via_nixl(
             self._nixl_connector,
             decoded_metadata,

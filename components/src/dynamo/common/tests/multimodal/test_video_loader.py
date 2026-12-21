@@ -42,6 +42,22 @@ def vllm_video():
     pytest.importorskip("vllm.multimodal.media")
 
 
+@pytest.fixture
+def frontend_video_loader():
+    loader = VideoLoader(max_decoded_bytes=24)
+    loader._enable_frontend_decoding = True
+    loader._nixl_connector = object()
+    return loader
+
+
+@pytest.fixture
+def frontend_video_item():
+    return {
+        "shape": [1, 2, 2, 3],
+        "metadata": {"fps": 3.0, "frames_indices": [0], "total_num_frames": 1},
+    }
+
+
 # A presigned URL is a bearer credential for its lifetime: its signature must
 # reach neither the worker log nor the error body returned to the client.
 _SIGNATURE = "0123456789abcdef" * 16
@@ -250,6 +266,198 @@ async def test_load_video_batch_reads_decoded_variant_with_metadata(monkeypatch)
         decoded_item,
         return_metadata=True,
     )
+
+
+@pytest.mark.asyncio
+async def test_frontend_video_rejects_oversized_receive_before_allocation(
+    monkeypatch, frontend_video_loader, frontend_video_item
+):
+    frontend_video_item["shape"] = [3, 2, 2, 3]
+    read_decoded = AsyncMock()
+    monkeypatch.setattr(
+        video_loader_module, "read_decoded_media_via_nixl", read_decoded
+    )
+
+    with pytest.raises(HttpStatusError) as exc_info:
+        await frontend_video_loader._load_decoded_video(frontend_video_item)
+
+    assert exc_info.value.status == 413
+    read_decoded.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid_metadata",
+    [
+        {"shape": None},
+        {"shape": [1, 2, 3]},
+        {"shape": [1, 2, 2, 4]},
+        {"shape": [0, 2, 2, 3]},
+        {"shape": [-1, 2, 2, 3]},
+        {"shape": [True, 2, 2, 3]},
+        {"shape": [1.0, 2, 2, 3]},
+        {"dtype": "float32"},
+        {"dtype": None},
+    ],
+)
+async def test_frontend_video_validates_rgb_metadata_before_receive(
+    monkeypatch, frontend_video_loader, frontend_video_item, invalid_metadata
+):
+    frontend_video_item.update(invalid_metadata)
+    read_decoded = AsyncMock()
+    monkeypatch.setattr(
+        video_loader_module, "read_decoded_media_via_nixl", read_decoded
+    )
+
+    with pytest.raises(ValueError, match="Decoded video"):
+        await frontend_video_loader._load_decoded_video(frontend_video_item)
+
+    read_decoded.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_frontend_video_batch_shares_receive_budget(
+    monkeypatch, frontend_video_loader, frontend_video_item
+):
+    frames = np.zeros((1, 2, 2, 3), dtype=np.uint8)
+    read_decoded = AsyncMock(return_value=(frames, frontend_video_item["metadata"]))
+    monkeypatch.setattr(
+        video_loader_module, "read_decoded_media_via_nixl", read_decoded
+    )
+
+    with pytest.raises(HttpStatusError) as exc_info:
+        await frontend_video_loader.load_video_batch(
+            [{"Decoded": frontend_video_item} for _ in range(3)]
+        )
+
+    assert exc_info.value.status == 413
+    assert read_decoded.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_frontend_video_receive_shares_budget_with_url_decode(
+    monkeypatch, frontend_video_loader, frontend_video_item
+):
+    frontend_video_loader._max_decoded_bytes = 18
+    frames = np.zeros((1, 2, 2, 3), dtype=np.uint8)
+
+    async def load_url(*_args):
+        video_loader_module._request_video_budget.get().charge(frames.nbytes)
+        return frames, frontend_video_item["metadata"]
+
+    monkeypatch.setattr(frontend_video_loader, "load_video", load_url)
+    read_decoded = AsyncMock()
+    monkeypatch.setattr(
+        video_loader_module, "read_decoded_media_via_nixl", read_decoded
+    )
+
+    with pytest.raises(HttpStatusError) as exc_info:
+        await frontend_video_loader.load_video_batch(
+            [
+                {"Url": "https://example.com/video.mp4"},
+                {"Decoded": frontend_video_item},
+            ]
+        )
+
+    assert exc_info.value.status == 413
+    read_decoded.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["receive", "metadata"])
+async def test_frontend_video_releases_budget_after_receive_failure(
+    monkeypatch, frontend_video_loader, frontend_video_item, failure
+):
+    frames = np.zeros((1, 2, 2, 3), dtype=np.uint8)
+    failed_result = (
+        ValueError("receive failed") if failure == "receive" else (frames, None)
+    )
+    read_decoded = AsyncMock(
+        side_effect=[failed_result, (frames, frontend_video_item["metadata"])]
+    )
+    monkeypatch.setattr(
+        video_loader_module, "read_decoded_media_via_nixl", read_decoded
+    )
+    budget = video_loader_module.DecodedVideoBudget(24)
+    token = video_loader_module._request_video_budget.set(budget)
+    try:
+        with pytest.raises(ValueError):
+            await frontend_video_loader._load_decoded_video(frontend_video_item)
+        assert budget.used == 0
+
+        await frontend_video_loader._load_decoded_video(frontend_video_item)
+        assert budget.used == frames.nbytes
+    finally:
+        video_loader_module._request_video_budget.reset(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [None, 0])
+async def test_frontend_video_receive_allows_disabled_budget(
+    monkeypatch, frontend_video_loader, frontend_video_item, limit
+):
+    frontend_video_loader._max_decoded_bytes = limit
+    frontend_video_item["shape"] = [3, 2, 2, 3]
+    frames = np.zeros((3, 2, 2, 3), dtype=np.uint8)
+    metadata = {"fps": 3.0, "frames_indices": [0, 1, 2], "total_num_frames": 3}
+    read_decoded = AsyncMock(return_value=(frames, metadata))
+    monkeypatch.setattr(
+        video_loader_module, "read_decoded_media_via_nixl", read_decoded
+    )
+
+    loaded, _ = await frontend_video_loader._load_decoded_video(frontend_video_item)
+
+    np.testing.assert_array_equal(loaded, frames)
+    read_decoded.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_cancelled_frontend_receive_keeps_budget_until_receive_finishes(
+    monkeypatch, frontend_video_loader, frontend_video_item
+):
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    released = asyncio.Event()
+    frames = np.zeros((1, 2, 2, 3), dtype=np.uint8)
+
+    async def read_decoded(*_args, **_kwargs):
+        started.set()
+        await finish.wait()
+        return frames, frontend_video_item["metadata"]
+
+    monkeypatch.setattr(
+        video_loader_module, "read_decoded_media_via_nixl", read_decoded
+    )
+    budget = video_loader_module.DecodedVideoBudget(frames.nbytes)
+    original_release = budget.release
+
+    def release(size):
+        original_release(size)
+        released.set()
+
+    monkeypatch.setattr(budget, "release", release)
+    token = video_loader_module._request_video_budget.set(budget)
+    try:
+        task = asyncio.create_task(
+            frontend_video_loader._load_decoded_video(frontend_video_item)
+        )
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert budget.used == frames.nbytes
+
+        with pytest.raises(HttpStatusError) as exc_info:
+            await frontend_video_loader._load_decoded_video(frontend_video_item)
+        assert exc_info.value.status == 413
+
+        finish.set()
+        await asyncio.wait_for(released.wait(), 2)
+        assert budget.used == 0
+    finally:
+        finish.set()
+        video_loader_module._request_video_budget.reset(token)
 
 
 @pytest.mark.asyncio
@@ -615,6 +823,7 @@ class _RecordingMediaIO:
     def __init__(self, frames):
         self.result = (frames, {"fps": 1.0})
         self.calls: list[bytes] = []
+        self.video_loader = SimpleNamespace()
 
     def load_bytes(self, content: bytes):
         self.calls.append(content)
