@@ -12,6 +12,7 @@ import asyncio
 import base64
 import importlib
 import logging
+import secrets
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any, AsyncIterator, Final, Optional, cast
@@ -22,9 +23,16 @@ from vllm.config import ModelConfig
 from vllm.inputs import TextPrompt, TokensPrompt
 
 from dynamo._core import Context
+from dynamo.common.decision import DECISION_WORKER_V1
+from dynamo.llm.exceptions import Cancelled, InvalidArgument
 
 from .args import Config
 from .handlers import EmbeddingWorkerHandler
+from .pooling_decision import (
+    PoolingDecisionExecutor,
+    PoolingDecisionValidationError,
+    PreparedPoolingBatch,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +60,7 @@ class ClassifyWorkerHandler(EmbeddingWorkerHandler):
         config: Config,
         model_config: ModelConfig | None = None,
         shutdown_event: Optional[asyncio.Event] = None,
+        decision_executor: PoolingDecisionExecutor | None = None,
     ) -> None:
         super().__init__(
             runtime=runtime,
@@ -60,6 +69,7 @@ class ClassifyWorkerHandler(EmbeddingWorkerHandler):
             shutdown_event=shutdown_event,
         )
         self.model_config = model_config
+        self.decision_executor = decision_executor
         self._default_pooling_task: str | None = None
         logger.info("Classify worker handler initialized")
 
@@ -187,7 +197,11 @@ class ClassifyWorkerHandler(EmbeddingWorkerHandler):
     async def generate(
         self, request: dict, context: Context
     ) -> AsyncIterator[dict[str, Any]]:
-        """Handle one internal classify or pooling wire request."""
+        """Handle one internal classify, pooling, or canonical decision wire request."""
+        if request.get("type") == DECISION_WORKER_V1:
+            yield await self._generate_canonical_decision(request, context)
+            return
+
         if "encoding_format" in request:
             async for response in self._generate_pooling(request, context):
                 yield response
@@ -314,6 +328,62 @@ class ClassifyWorkerHandler(EmbeddingWorkerHandler):
                 "completion_tokens": 0,
             },
         }
+
+    async def _generate_canonical_decision(
+        self, request: dict[str, Any], context: Context
+    ) -> dict[str, Any]:
+        """Handle one ``worker_canonical_decision_v1`` request on a pooling classifier."""
+        executor = self.decision_executor
+        if executor is None:
+            raise RuntimeError(
+                "Classify worker is not configured for canonical decision execution"
+            )
+        if context.is_stopped() or context.is_killed():
+            raise Cancelled("Canonical decision request cancelled")
+
+        try:
+            canonical, batches, _ = await asyncio.to_thread(executor.prepare, request)
+        except PoolingDecisionValidationError as exc:
+            raise InvalidArgument(str(exc)) from None
+
+        if context.is_stopped() or context.is_killed():
+            raise Cancelled("Canonical decision request cancelled")
+
+        pooling_params = PoolingParams(
+            task=executor.pooling_task,
+            use_activation=False,
+        )
+        # Worker-controlled per-request salt isolates caching; caller metadata
+        # never establishes a cache scope.
+        cache_salt = secrets.token_urlsafe(16)
+        engine_request_id = context.id()
+
+        async def _encode_one(idx: int, batch: PreparedPoolingBatch) -> Any:
+            if context.is_stopped() or context.is_killed():
+                raise Cancelled("Canonical decision request cancelled")
+            sub_request_id = f"{engine_request_id}-d{idx}"
+            encode_arg: Any = TokensPrompt(prompt_token_ids=batch.token_ids)
+            encode_arg["cache_salt"] = cache_salt
+            final_output = None
+            async with self._abort_monitor(context, sub_request_id):
+                async for output in self.engine_client.encode(
+                    prompt=encode_arg,
+                    pooling_params=pooling_params,
+                    request_id=sub_request_id,
+                ):
+                    final_output = output
+            if context.is_stopped() or context.is_killed():
+                raise Cancelled("Canonical decision request cancelled")
+            if final_output is None:
+                raise RuntimeError(
+                    f"vLLM engine.encode produced no output for decision batch {idx}"
+                )
+            return final_output
+
+        outputs = await self._run_pooling_batch(batches, _encode_one)
+        if context.is_stopped() or context.is_killed():
+            raise Cancelled("Canonical decision request cancelled")
+        return executor.build_response(canonical, batches, outputs)
 
 
 def _build_pooling_tokenize_params(

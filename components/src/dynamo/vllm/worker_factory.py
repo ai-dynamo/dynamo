@@ -58,6 +58,7 @@ from .instrumented_scheduler import (
     benchmark_content_point_key,
 )
 from .multimodal_handlers import EncodeWorkerHandler
+from .pooling_decision import maybe_create_pooling_decision_executor
 from .pooling_handlers import ClassifyWorkerHandler
 from .publisher import StatLoggerFactory
 from .realtime import RealtimeHandler, RealtimeTextHandler, RealtimeTranscriptionHandler
@@ -2398,12 +2399,31 @@ class WorkerFactory:
             _component_gauges,
         ) = self.setup_vllm_engine(config, factory, fpm_worker_id=fpm_worker_id)
 
+        classify_model_type = ModelType.Classify | ModelType.Pooling
+        decision_executor = maybe_create_pooling_decision_executor(
+            config=config,
+            vllm_config=vllm_config,
+            engine_client=engine_client,
+            model_type=classify_model_type,
+            is_aggregated=True,
+            needs=[],
+        )
+        handler_kwargs: dict[str, Any] = {}
+        register_kwargs: dict[str, Any] = {
+            "worker_type": WorkerType.Aggregated,
+            "needs": [],
+        }
+        if decision_executor is not None:
+            handler_kwargs["decision_executor"] = decision_executor
+            register_kwargs["decision_capabilities"] = decision_executor.capabilities
+
         handler = ClassifyWorkerHandler(
             runtime=runtime,
             engine=engine_client,
             config=config,
             model_config=getattr(vllm_config, "model_config", None),
             shutdown_event=shutdown_event,
+            **handler_kwargs,
         )
 
         classify_health_check_payload = VllmEmbeddingHealthCheckPayload(
@@ -2420,13 +2440,12 @@ class WorkerFactory:
                 ),
                 self.register_vllm_model(
                     ModelInput.Text,
-                    ModelType.Classify | ModelType.Pooling,
+                    classify_model_type,
                     generate_endpoint,
                     config,
                     engine_client,
                     vllm_config,
-                    worker_type=WorkerType.Aggregated,
-                    needs=[],
+                    **register_kwargs,
                 ),
             )
         except Exception as e:

@@ -31,6 +31,7 @@ from vllm.v1.metrics.prometheus import setup_multiprocess_prometheus
 
 from dynamo.common.config_dump import dump_config
 from dynamo.common.configuration.groups.router_args import build_router_config
+from dynamo.common.decision import DecisionWorkerCapabilities
 from dynamo.common.model_fetch import fetch_model, needs_local_model_path
 from dynamo.common.snapshot.lifecycle import elect_and_wake
 from dynamo.common.snapshot.restore_context import (
@@ -118,6 +119,7 @@ from .multimodal_utils.models.nemotron_video_routing import (
 from .multimodal_utils.models.qwen_video_routing import (
     publish_vllm_qwen_video_processor_contract,
 )
+from .pooling_decision import publish_vllm_canonical_decision_capabilities
 from .publisher import DYNAMO_COMPONENT_REGISTRY, StatLoggerFactory
 from .snapshot import apply_restore_served_model_name, prepare_snapshot_engine
 from .state_agent import (
@@ -1078,6 +1080,7 @@ async def register_vllm_model(
     vllm_config: VllmConfig,
     worker_type: WorkerType,
     needs: list[list[WorkerType]] | None = None,
+    decision_capabilities: DecisionWorkerCapabilities | None = None,
 ) -> None:
     """
     Helper function to register a vLLM model with runtime configuration.
@@ -1143,6 +1146,12 @@ async def register_vllm_model(
         worker_type,
         config,
         native_generate_supported=native_generate_supported,
+        needs=needs,
+    )
+    publish_vllm_canonical_decision_capabilities(
+        runtime_config,
+        decision_capabilities,
+        is_aggregated=(worker_type == WorkerType.Aggregated),
         needs=needs,
     )
     if model_type != ModelType.Embedding:
