@@ -834,7 +834,7 @@ pub(crate) fn validate_kv_source(
     if endpoint.protocol != "tcp"
         || endpoint.host.trim().is_empty()
         || matches!(endpoint.host.as_str(), "*" | "0.0.0.0" | "::")
-        || endpoint.port == 0
+        || !(1..=u32::from(u16::MAX)).contains(&endpoint.port)
     {
         return Err(client::protocol_error(
             "GetKvEventSources returned an invalid TCP endpoint",

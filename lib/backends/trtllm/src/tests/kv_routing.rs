@@ -157,30 +157,49 @@ fn grpc_kv_source(rank: u32) -> pb::KvEventSource {
 }
 
 #[tokio::test]
-async fn routing_uses_grpc_when_advertised_zmq_source_is_invalid() {
-    let fake = FakeTrtllm {
-        kv_sources_override: Some(vec![
-            pb::KvEventSource {
-                transport: "zmq".into(),
-                encoding: "msgpack".into(),
-                schema_version: Some(1),
-                data_parallel_rank: Some(0),
-                ..Default::default()
-            },
-            grpc_kv_source(0),
-        ]),
-        ..Default::default()
-    };
-    fake.kv_routing.store(true, Ordering::SeqCst);
-    let server = FakeServer::start(fake).await;
-    let engine = engine_with_kv_routing(&server.endpoint);
-    engine.start(0).await.expect("start with gRPC fallback");
-    let sources = engine.kv_event_sources().await.expect("sources");
-    assert!(matches!(
-        sources.as_slice(),
-        [KvEventSource::Push { dp_rank: 0, .. }]
-    ));
-    engine.cleanup().await.expect("cleanup");
+async fn routing_prefers_zmq_only_with_a_valid_tcp_endpoint() {
+    for (port, expect_zmq) in [(None, false), (Some(65535), true), (Some(65536), false)] {
+        let fake = FakeTrtllm {
+            kv_sources_override: Some(vec![
+                pb::KvEventSource {
+                    transport: "zmq".into(),
+                    encoding: "msgpack".into(),
+                    schema_version: Some(1),
+                    data_parallel_rank: Some(0),
+                    endpoint_addr: port.map(|port| pb::KvEndpoint {
+                        protocol: "tcp".into(),
+                        host: "127.0.0.1".into(),
+                        port,
+                    }),
+                    ..Default::default()
+                },
+                grpc_kv_source(0),
+            ]),
+            ..Default::default()
+        };
+        fake.kv_routing.store(true, Ordering::SeqCst);
+        let server = FakeServer::start(fake).await;
+        let engine = engine_with_kv_routing(&server.endpoint);
+        engine.start(0).await.expect("start with a valid KV source");
+        let sources = engine.kv_event_sources().await.expect("sources");
+        match (expect_zmq, sources.as_slice()) {
+            (
+                true,
+                [
+                    KvEventSource::Zmq {
+                        endpoint,
+                        dp_rank: 0,
+                        ..
+                    },
+                ],
+            ) => {
+                assert_eq!(endpoint, "tcp://127.0.0.1:65535");
+            }
+            (false, [KvEventSource::Push { dp_rank: 0, .. }]) => {}
+            _ => panic!("unexpected KV source for advertised ZMQ port {port:?}"),
+        }
+        engine.cleanup().await.expect("cleanup");
+    }
 }
 
 #[tokio::test]
