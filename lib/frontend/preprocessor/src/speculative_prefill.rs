@@ -181,6 +181,19 @@ impl OAIChatLikeRequest for SpeculativePrefillRequest {
     }
 }
 
+/// Whether the request gets a next-turn warmup, which renders its messages again after the
+/// response.
+pub(super) fn enabled(request: &NvCreateChatCompletionRequest, runtime_lora: bool) -> bool {
+    request
+        .nvext
+        .as_ref()
+        .and_then(|ext| ext.agent_hints.as_ref())
+        .and_then(|hints| hints.speculative_prefill)
+        .unwrap_or(false)
+        && !runtime_lora
+        && !super::has_custom_content(request)
+}
+
 /// Optionally wraps a chat completion response stream to enable speculative
 /// next-turn prefill. When `nvext.speculative_prefill` is set, the returned
 /// stream accumulates the assistant response text and, on completion, spawns
@@ -205,14 +218,7 @@ pub(super) fn maybe_wrap_stream(
     tasks: &PrefillTasks,
     runtime_lora: bool,
 ) -> Pin<Box<dyn Stream<Item = Annotated<NvCreateChatCompletionStreamResponse>> + Send>> {
-    let enabled = request
-        .nvext
-        .as_ref()
-        .and_then(|ext| ext.agent_hints.as_ref())
-        .and_then(|hints| hints.speculative_prefill)
-        .unwrap_or(false);
-
-    if !enabled || runtime_lora || super::has_custom_content(request) {
+    if !enabled(request, runtime_lora) {
         return stream;
     }
 
@@ -689,6 +695,7 @@ mod tests {
     fn chunk(text: &str, finish: bool) -> Annotated<NvCreateChatCompletionStreamResponse> {
         #[allow(deprecated)]
         let choice = ChatChoiceStream {
+            token_ids: None,
             index: 0,
             delta: ChatCompletionStreamResponseDelta {
                 role: None,
@@ -771,14 +778,13 @@ mod tests {
         let vocab: serde_json::Map<_, _> = (0..256)
             .map(|byte| (format!("<0x{byte:02X}>"), json!(byte)))
             .collect();
-        let hf: tokenizers::Tokenizer = serde_json::from_value(json!({
+        let config = json!({
             "version": "1.0", "truncation": null, "padding": null,
             "added_tokens": [], "normalizer": null, "pre_tokenizer": null,
             "post_processor": null, "decoder": null,
             "model": {"type": "BPE", "vocab": vocab, "merges": [], "byte_fallback": true}
-        }))
-        .unwrap();
-        Arc::new(dynamo_tokenizers::HuggingFaceTokenizer::from_tokenizer(hf))
+        });
+        Arc::new(dynamo_tokenizers::HuggingFaceTokenizer::from_json(config).unwrap())
     }
 
     #[tokio::test]

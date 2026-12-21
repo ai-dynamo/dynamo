@@ -643,6 +643,10 @@ def render_compatibility(data: dict) -> str:
     )
     for rel in data["RELEASES"]:
         pins = rel.get("pins") or {}
+        if rel.get("frontendOnly") or not any(
+            pins.get(k) for k in ("sglang", "trtllm", "vllm")
+        ):
+            continue
         pin_rows.append(
             [
                 rel["version"],
@@ -758,7 +762,8 @@ def newest_release_per_base(data: dict) -> dict[str, str]:
     """
     newest: dict[str, str] = {}
     for rel in data["RELEASES"]:
-        if rel.get("kind") not in SUPPORT_MATRIX_KINDS:
+        # A partial patch need not publish backend images under its tag.
+        if rel.get("kind") not in SUPPORT_MATRIX_KINDS or rel.get("partial"):
             continue
         bare = rel["version"].removeprefix("v")
         newest.setdefault(post_train_base(bare), bare)
@@ -864,14 +869,23 @@ def render_model_ea_builds(data: dict) -> str:
     return "\n\n".join(parts)
 
 
+def enterprise_version(tag: str) -> tuple[int, int, int]:
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)", tag)
+    if not match:
+        raise TSParseError(f"Invalid enterprise release tag: {tag}")
+    return int(match[1]), int(match[2]), int(match[3])
+
+
 def render_enterprise_artifacts(data: dict) -> str:
     """Mirror of <EnterpriseArtifacts />: the newest release with an enterprise date."""
     release = next(r for r in data["RELEASES"] if r.get("enterprise"))
     tag = release["version"].removeprefix("v")
+    version = enterprise_version(tag)
     line = ".".join(tag.split(".")[:2])
     rows = [
         [a["component"], f"`{a['ref'].replace('{tag}', tag)}`"]
         for a in data["ENTERPRISE_ARTIFACTS"]
+        if "since" not in a or version >= enterprise_version(a["since"])
     ]
     return "\n\n".join(
         [
@@ -1002,6 +1016,13 @@ def render_releases_data(data: dict) -> str:
     for rel in data["RELEASES"]:
         pins = rel.get("pins") or {}
         link = release_link(rel)
+        # Keep MDX links in the reader's docs version. JSON and Atom need
+        # absolute URLs because they are consumed outside the site.
+        if notes := re.fullmatch(
+            r"/dynamo/(?:dev/)?reference/releases/(v\d+-\d+-\d+)(#.*)?",
+            rel.get("notesHref") or "",
+        ):
+            link = f"releases/dynamo-{notes[1]}.mdx{notes[2] or ''}"
         rel_rows.append(
             [
                 rel["version"],
@@ -1209,7 +1230,10 @@ def build_atom(data: dict) -> str:
     dated.sort(key=lambda item: (item[0], -item[1]), reverse=True)
 
     feed_updated = dated[0][0] + "T00:00:00Z"
-    notes_index = f"{PROD_BASE}/dev/reference/releases"
+    # The feed <id> is a permanent identifier, so it keeps the URL the feed
+    # first shipped with. The alternate link points readers at Latest.
+    feed_id = f"{PROD_BASE}/dev/reference/releases"
+    notes_index = f"{PROD_BASE}/reference/releases"
 
     lines = [
         '<?xml version="1.0" encoding="utf-8"?>',
@@ -1223,7 +1247,7 @@ def build_atom(data: dict) -> str:
         "-->",
         '<feed xmlns="http://www.w3.org/2005/Atom">',
         "  <title>NVIDIA Dynamo releases</title>",
-        f"  <id>{xml_escape(notes_index)}</id>",
+        f"  <id>{xml_escape(feed_id)}</id>",
         f'  <link rel="alternate" href="{xml_escape(notes_index)}"/>',
         f"  <updated>{feed_updated}</updated>",
         "  <author><name>NVIDIA Dynamo</name></author>",

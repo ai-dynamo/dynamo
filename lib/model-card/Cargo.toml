@@ -31,7 +31,6 @@ dynamo-slot-tracker = { workspace = true }
 
 # published
 dynamo-decisions = { workspace = true }
-dynamo-parsers = { workspace = true }
 dynamo-renderer = { workspace = true }
 dynamo-tokenizers = { workspace = true }
 
@@ -57,11 +56,6 @@ validator = { workspace = true }
 
 bitflags = { version = "2.4", features = ["serde"] }
 json-five = { version = "0.3" }
-tokenizers = { version = "0.23.2", default-features = false, features = [
-  "onig",
-  "esaxx_fast",
-  "rustls-tls",
-] }
 utoipa = { version = "5.3" }
 
 [target.'cfg(target_os = "linux")'.dependencies]

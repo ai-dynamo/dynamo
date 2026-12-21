@@ -969,6 +969,58 @@ jobs:
         model_cache_server: ${{ vars.AZURE_MODEL_CACHE_SERVER }}
         model_cache_path: ${{ vars.AZURE_MODEL_CACHE_PATH }}
 
+  power-cap-smoke:
+    name: Live Worker Power Cap Smoke
+    needs: [deploy-operator]
+    if: ${{ !cancelled() && needs.deploy-operator.result == 'success' }}
+    runs-on: prod-deploy-tester-v1
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      with:
+        persist-credentials: false
+    - name: Check vCluster availability
+      id: vcluster-check
+      uses: $/.github/actions/check-vcluster-exists
+      with:
+        vcluster_name: ${{ needs.deploy-operator.outputs.vcluster_name }}
+        vcluster_namespace: ${{ needs.deploy-operator.outputs.namespace }}
+    - name: Recover vCluster on job rerun
+      if: steps.vcluster-check.outputs.exists != 'true'
+      uses: $/.github/actions/setup-dynamo-operator
+      with:
+        vcluster_name: ${{ needs.deploy-operator.outputs.vcluster_name }}
+        vcluster_namespace: ${{ needs.deploy-operator.outputs.namespace }}
+        registry: ${{ secrets.AZURE_ACR_HOSTNAME }}
+        repository: ${{ vars.ACR_REPOSITORY }}
+        operator_tag: ${{ needs.deploy-operator.outputs.operator_tag }}
+        hf_token: ${{ secrets.HF_TOKEN }}
+        dockerhub_username: ${{ secrets.DOCKERHUB_LOGIN_USER }}
+        dockerhub_password: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
+        model_cache_server: ${{ vars.AZURE_MODEL_CACHE_SERVER }}
+        model_cache_path: ${{ vars.AZURE_MODEL_CACHE_PATH }}
+    - name: Connect to vCluster
+      uses: $/.github/actions/connect-vcluster
+      with:
+        vcluster_name: ${{ needs.deploy-operator.outputs.vcluster_name }}
+        vcluster_namespace: ${{ needs.deploy-operator.outputs.namespace }}
+    - name: Set up Go for CPU power-cap smoke
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+      with:
+        go-version-file: deploy/operator/go.mod
+        cache-dependency-path: deploy/operator/go.sum
+    - name: Compile CPU power-cap smoke
+      working-directory: deploy/operator
+      run: go test -c -tags=clustertest ./internal/testing/powercap -o "$RUNNER_TEMP/powercap-smoke.test"
+    - name: Verify live cap propagation with real Deployment and Grove controllers
+      # Two serial tests each have four minutes for assertions and one for cleanup.
+      timeout-minutes: 12
+      env:
+        KUBECONFIG: ${{ github.workspace }}/.kubeconfig-vcluster
+        DYNAMO_POWERCAP_TEST_NAMESPACE: default
+      run: '"$RUNNER_TEMP/powercap-smoke.test" -test.v -test.timeout=11m'
+
   deploy-test-vllm:
     needs: [deploy-operator, vllm-copy-to-acr]
     uses: $/.github/workflows/shared-deploy-test.yml
@@ -1180,6 +1232,7 @@ jobs:
           namespace: default
           storage_class: azurefile-csi
           storage_size: 64Gi
+          nri_host_namespace: ${{ needs.deploy-operator-checkpoint-vllm.outputs.namespace }}
 
   deploy-snapshot-agent-checkpoint-sglang:
     name: SGLang Snapshot Agent Setup
@@ -1230,6 +1283,7 @@ jobs:
           namespace: default
           storage_class: azurefile-csi
           storage_size: 64Gi
+          nri_host_namespace: ${{ needs.deploy-operator-checkpoint-sglang.outputs.namespace }}
 
   deploy-snapshot-agent-checkpoint-trtllm:
     name: TRTLLM Snapshot Agent Setup
@@ -1280,6 +1334,7 @@ jobs:
           namespace: default
           storage_class: azurefile-csi
           storage_size: 64Gi
+          nri_host_namespace: ${{ needs.deploy-operator-checkpoint-trtllm.outputs.namespace }}
 
   deploy-test-checkpoint-vllm:
     name: vLLM Snapshot Deploy Test
@@ -1331,6 +1386,7 @@ jobs:
           namespace: default
           storage_class: azurefile-csi
           storage_size: 64Gi
+          nri_host_namespace: ${{ needs.deploy-operator-checkpoint-vllm.outputs.namespace }}
       - name: Run Snapshot Deploy Test
         uses: $/.github/actions/dynamo-deploy-test
         with:
@@ -1401,6 +1457,7 @@ jobs:
           namespace: default
           storage_class: azurefile-csi
           storage_size: 64Gi
+          nri_host_namespace: ${{ needs.deploy-operator-checkpoint-sglang.outputs.namespace }}
       - name: Run Snapshot Deploy Test
         uses: $/.github/actions/dynamo-deploy-test
         with:
@@ -1471,6 +1528,7 @@ jobs:
           namespace: default
           storage_class: azurefile-csi
           storage_size: 64Gi
+          nri_host_namespace: ${{ needs.deploy-operator-checkpoint-trtllm.outputs.namespace }}
       - name: Run Snapshot Deploy Test
         uses: $/.github/actions/dynamo-deploy-test
         with:
@@ -1493,7 +1551,7 @@ jobs:
 
   deploy-cleanup:
     if: always()
-    needs: [deploy-operator, deploy-test-vllm, deploy-test-sglang, deploy-test-trtllm, deploy-test-dgdr, deploy-test-gaie]
+    needs: [deploy-operator, power-cap-smoke, deploy-test-vllm, deploy-test-sglang, deploy-test-trtllm, deploy-test-dgdr, deploy-test-gaie]
     runs-on: prod-deploy-tester-v1
     steps:
     - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
@@ -1613,6 +1671,7 @@ jobs:
     runs-on: ubuntu-24.04
     needs:
       - deploy-operator
+      - power-cap-smoke
       - deploy-test-vllm
       - deploy-test-sglang
       - deploy-test-trtllm

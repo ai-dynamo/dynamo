@@ -8,6 +8,7 @@
 //! while persistent affinity is being built out.
 
 mod cache;
+mod detached;
 mod memory;
 mod selector;
 mod stats;
@@ -16,6 +17,7 @@ mod tenant;
 mod tracker;
 
 pub use cache::CachedAffinityStore;
+pub use detached::DetachedAffinityStore;
 pub use memory::InMemoryAffinityStore;
 pub use selector::{AffinityConfig, AffinitySelector, BreakerConfig, StoreTimer};
 pub use stats::{AffinityStats, CacheStats};
