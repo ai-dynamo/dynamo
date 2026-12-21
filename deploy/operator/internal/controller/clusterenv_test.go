@@ -112,8 +112,10 @@ func runClusterTests(m *testing.M, prepare func(context.Context, client.Client) 
 		}
 	}
 	clusterTestEnv = clusterenv.New(clusterenv.Options{
-		Scheme:                 newClusterTestScheme(),
-		BeforeWebhooks:         prepare,
+		Scheme:         newClusterTestScheme(),
+		BeforeWebhooks: prepare,
+		// History preparation restores every released fixture through the API server.
+		BeforeWebhooksTimeout:  5 * time.Minute,
 		ManagerImpersonation:   managerIdentity,
 		AdditionalAdmission:    additionalAdmission,
 		WebhookProxyImage:      os.Getenv("DYNAMO_CLUSTERTEST_WEBHOOK_PROXY_IMAGE"),

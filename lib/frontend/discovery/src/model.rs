@@ -27,7 +27,7 @@ use dynamo_model_card::model_type::ModelType;
 use dynamo_model_card::router_config::LoadThresholdConfig;
 use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 
-use crate::types::experimental::actions::ActionBidirectionalEngine;
+use crate::types::experimental::frames::FrameStreamEngine;
 use crate::types::{
     RealtimeBidirectionalEngine,
     decision::DecisionWorkerStreamingEngine,
@@ -818,7 +818,7 @@ impl Model {
             .ok_or_else(|| self.engine_error(self.has_tensor_engine()))
     }
 
-    pub(crate) fn get_action_engine(&self) -> Result<ActionBidirectionalEngine, ModelManagerError> {
+    pub(crate) fn get_action_engine(&self) -> Result<FrameStreamEngine, ModelManagerError> {
         self.select_worker_set_with(|ws| ws.action_engine.clone())
             .ok_or_else(|| self.engine_error(self.has_action_engine()))
     }

@@ -36,8 +36,7 @@ use tokio_stream::StreamMap;
 use tokio_util::sync::CancellationToken;
 
 use self::frontend::{
-    FRONTEND_FRESHNESS, FrontendEvent, FrontendReports, frontend_events, frontend_namespaces,
-    sync_subscriptions,
+    FrontendEvent, FrontendReports, frontend_events, frontend_namespaces, sync_subscriptions,
 };
 use self::roster::{RosterEvent, Rosters};
 use super::load::{Coverage, PoolDeployment, PoolSchedulerLoad, SCHEDULER_FRESHNESS};
@@ -201,7 +200,7 @@ impl ServingLoadAggregator {
                 models: reports.model_loads(
                     &catalog,
                     &self.relay_namespace,
-                    &frontend_rosters.recent(FRONTEND_FRESHNESS, now),
+                    &frontend_rosters,
                     now,
                 ),
             };
