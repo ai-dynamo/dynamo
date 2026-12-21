@@ -231,7 +231,6 @@ async fn global_frontend_failing_over(
     serve_app(app, sender).await
 }
 
-/// [`global_frontend_with`], taking each request's tenant from `header`.
 async fn global_frontend_with_tenant_header(
     pools: Vec<Pool>,
     selector: Arc<dyn PoolSelector>,
