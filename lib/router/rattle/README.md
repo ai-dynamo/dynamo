@@ -73,11 +73,28 @@ on `active_sequences_bench` (Mooncake, 128 ranks, jemalloc, one backend lane), p
 p50 are both 2.6 µs against 1.3 µs, and with seven lanes its single lock raises project p99
 from about 6 µs to 19–54 µs.
 
+Build the Python extension in release for end-to-end tests. A debug build overflows a tokio
+worker's 2 MiB stack on the frontend's disaggregated prefill path, so the frontend crashes and
+the disaggregated tests time out, with either indexer.
+
 ```bash
-cd lib/bindings/python
-maturin develop --uv --features kv-indexer,slot-tracker,select-service,mm-routing,ais-forward-pass,request-trace-s3,rattle
+(cd lib/bindings/python && maturin develop --release --uv --features kv-indexer,slot-tracker,select-service,mm-routing,ais-forward-pass,request-trace-s3,rattle)
+ldd lib/bindings/python/src/dynamo/_core.abi3.so | grep rattle   # the RPATH wins over LD_LIBRARY_PATH
 DYN_ROUTER_KV_INDEXER_BACKEND=rattle python3 -m pytest tests/router/test_router_e2e_with_mockers.py -q
 ```
+
+The extension's RPATH lists `$ORIGIN` first, so a wheel carries the shared object next to
+`dynamo/_core.abi3.so`. `tests/wheels` rejects libraries that `auditwheel` grafts into
+`ai_dynamo_runtime.libs/`, so exclude it from the repair:
+
+```bash
+cp lib/router/rattle/out/librattle_kv_indexer.so lib/bindings/python/src/dynamo/
+(cd lib/bindings/python && maturin build --release --features kv-indexer,slot-tracker,select-service,mm-routing,ais-forward-pass,request-trace-s3,rattle --auditwheel skip --out target/wheels)
+auditwheel repair --exclude librattle_kv_indexer.so --plat "$MANYLINUX_POLICY" lib/bindings/python/target/wheels/ai_dynamo_runtime-*.whl
+```
+
+The shared object must be linked in the wheel builder's image: one linked on glibc 2.35 needs
+`pthread_*@GLIBC_2.34`, above the CUDA wheels' `manylinux_2_28` floor.
 
 Each Rust counterpart stays in place, and with the feature on, its crate's tests check the Rattle
 result against it.
