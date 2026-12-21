@@ -30,6 +30,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/provideroverride"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
@@ -109,7 +110,11 @@ func (r *groveWorkloadsReconciler) Reconcile(
 	)
 	if err != nil {
 		logger.Error(err, "failed to generate the Grove GangSet")
-		return groveWorkloadResult{}, fmt.Errorf("failed to generate the Grove GangSet: %w", err)
+		// A rejected revision must not leave an earlier drain authorization active.
+		return groveWorkloadResult{}, errors.Join(
+			fmt.Errorf("failed to generate the Grove GangSet: %w", err),
+			r.revokeSidecarAuthorization(ctx, req),
+		)
 	}
 
 	// Converge the ordinary PCS before rollout or readiness observation.
@@ -207,34 +212,20 @@ func (r *groveWorkloadsReconciler) reconcilePodCliqueSet(
 		return nil, false, fmt.Errorf("sync Grove PodCliqueSet: %w", err)
 	}
 
-	// Spec sync deliberately ignores metadata. Move only the authorization key,
-	// including revocation, after ownership and template synchronization succeed.
-	key := dynamo.GroveSidecarRequestAnnotation
-	want := rendered.desired.Annotations[key]
-	annotations := synced.GetAnnotations()
-	if annotations[key] != want {
-		before := synced.DeepCopy()
-		if annotations == nil {
-			annotations = make(map[string]string)
-		}
-		if want == "" {
-			delete(annotations, key)
-		} else {
-			annotations[key] = want
-		}
-		synced.SetAnnotations(annotations)
-		if err := r.syncer.Patch(ctx, synced, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
-			return nil, false, fmt.Errorf("sync Grove sidecar authorization: %w", err)
-		}
-		wasWritten = true
-	}
-
 	// Adapt the synchronized wire object to the typed Grove readiness view.
 	podCliqueSet := &grovev1alpha1.PodCliqueSet{}
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(synced.Object, podCliqueSet); err != nil {
 		return nil, false, fmt.Errorf("convert synchronized Grove PodCliqueSet: %w", err)
 	}
-	return podCliqueSet, wasWritten, nil
+
+	// Spec sync ignores metadata-only changes such as advancing the drained Pod UID.
+	want := rendered.desired.Annotations[dynamo.GroveSidecarRequestAnnotation]
+	authWritten, err := r.syncSidecarAuthorization(ctx, podCliqueSet, want)
+	if err != nil {
+		return nil, false, err
+	}
+
+	return podCliqueSet, wasWritten || authWritten, nil
 }
 
 // observePodCliqueSetReadiness takes the authoritative Grove snapshot after
@@ -273,4 +264,45 @@ func checkGroveResourcesReadiness(
 		result.Reason = Reason(classification)
 	}
 	return result
+}
+
+// revokeSidecarAuthorization removes only the authorization on an owned PCS.
+// A failed render has no desired spec to pass to the normal sync path.
+func (r *groveWorkloadsReconciler) revokeSidecarAuthorization(ctx context.Context, req groveReconcileRequest) error {
+	// Re-read the last applied PCS without depending on a successful render.
+	pcs := &grovev1alpha1.PodCliqueSet{}
+	key := client.ObjectKey{Name: dynamo.PCSNameForDGD(req.DGD, req.IsDelegated), Namespace: req.DGD.Namespace}
+	if err := r.reader.Get(ctx, key, pcs); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if pcs.Annotations[dynamo.GroveSidecarRequestAnnotation] == "" {
+		return nil
+	}
+
+	// Apply the same ownership check as SyncObservedResource before patching.
+	if err := commoncontroller.CheckControllerOwnership(pcs, req.DGD, r.syncer.Scheme()); err != nil {
+		return err
+	}
+	_, err := r.syncSidecarAuthorization(ctx, pcs, "")
+	return err
+}
+
+func (r *groveWorkloadsReconciler) syncSidecarAuthorization(ctx context.Context, pcs *grovev1alpha1.PodCliqueSet, want string) (bool, error) {
+	// Only the request key belongs to this controller.
+	const key = dynamo.GroveSidecarRequestAnnotation
+	if pcs.Annotations[key] == want {
+		return false, nil
+	}
+
+	// Reject a stale write if the template or authorization changed concurrently.
+	before := pcs.DeepCopy()
+	if want == "" {
+		delete(pcs.Annotations, key)
+	} else {
+		metav1.SetMetaDataAnnotation(&pcs.ObjectMeta, key, want)
+	}
+	if err := r.syncer.Patch(ctx, pcs, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+		return false, fmt.Errorf("sync Grove sidecar authorization: %w", err)
+	}
+	return true, nil
 }

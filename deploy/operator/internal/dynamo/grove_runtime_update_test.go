@@ -4,7 +4,6 @@
 package dynamo
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -26,15 +25,27 @@ func TestGroveRuntimeRevision(t *testing.T) {
 	for _, backend := range []string{"sglang", "vllm", "trtllm"} {
 		t.Run(backend, func(t *testing.T) {
 			t.Log("Establish the base worker generation")
-			dgd := &v1beta1.DynamoGraphDeployment{Name: "graph", Namespace: "test",
-				Annotations: map[string]string{consts.KubeAnnotationGroveUpdateStrategy: "OnDelete", consts.KubeAnnotationDynamoOperatorOriginVersion: "1.8.0"},
-				Spec: v1beta1.DynamoGraphDeploymentSpec{BackendFramework: backend, Components: []v1beta1.DynamoComponentDeploymentSharedSpec{{
-					ComponentName: "Worker", ComponentType: consts.ComponentTypeWorker, Replicas: new(int32(2)),
-					PodTemplate: &v1.PodTemplateSpec{Spec: v1.PodSpec{
-						InitContainers: []v1.Container{{Name: "runtime", Image: base, RestartPolicy: new(v1.ContainerRestartPolicyAlways), Command: []string{"dynamo-" + backend + "-sidecar"}}},
-						Containers:     []v1.Container{{Name: "main", Image: "example.org/engine:1.0.0"}},
-					}},
-				}}},
+			pod := v1.PodSpec{
+				InitContainers: []v1.Container{{
+					Name: "runtime", Image: base, RestartPolicy: new(v1.ContainerRestartPolicyAlways),
+					Command: []string{"dynamo-" + backend + "-sidecar"},
+				}},
+				Containers: []v1.Container{{Name: "main", Image: "example.org/engine:1.0.0"}},
+			}
+			worker := v1beta1.DynamoComponentDeploymentSharedSpec{
+				ComponentName: "Worker", ComponentType: consts.ComponentTypeWorker, Replicas: new(int32(2)),
+				PodTemplate: &v1.PodTemplateSpec{Spec: pod},
+			}
+			dgd := &v1beta1.DynamoGraphDeployment{
+				Name: "graph", Namespace: "test",
+				Annotations: map[string]string{
+					consts.KubeAnnotationGroveUpdateStrategy:         "OnDelete",
+					consts.KubeAnnotationDynamoOperatorOriginVersion: "1.8.0",
+				},
+				Spec: v1beta1.DynamoGraphDeploymentSpec{
+					BackendFramework: backend,
+					Components:       []v1beta1.DynamoComponentDeploymentSharedSpec{worker},
+				},
 			}
 			cfg := &config.OperatorConfiguration{}
 			rc := &controller_common.RuntimeConfig{}
@@ -86,18 +97,19 @@ func TestGroveRuntimeRevision(t *testing.T) {
 
 func TestRejectUnsafeGroveRuntimeRevision(t *testing.T) {
 	t.Log("Reject invalid or unsupported requests before emitting a provider object")
-	b := "example.org/runtime:1.8.0@sha256:" + strings.Repeat("a", 64)
-	raw, _ := json.Marshal(map[string]string{"workerHash": "1234", "digest": "sha256:" + strings.Repeat("b", 64)})
+	base := "example.org/runtime:1.8.0@sha256:" + strings.Repeat("a", 64)
+	raw := fmt.Sprintf(`{"workerHash":"1234","digest":"sha256:%s"}`, strings.Repeat("b", 64))
 	for _, tc := range []struct {
 		name, request, role, image string
 		strategy                   grove.UpdateStrategyType
+		wantErr                    string
 	}{
-		{"unknown digest", `{"workerHash":"1234","digest":"latest"}`, "worker", b, grove.OnDeleteStrategy},
-		{"invalid JSON", "{", "worker", b, grove.OnDeleteStrategy},
-		{"mutable base", string(raw), "worker", "runtime:1.8.0", grove.OnDeleteStrategy},
-		{"disaggregated", string(raw), "prefill", b, grove.OnDeleteStrategy},
-		{"automatic replacement", string(raw), "worker", b, grove.RollingRecreateStrategy},
-		{"coherent", string(raw), "worker", b, grove.CoherentStrategy},
+		{"unknown digest", `{"workerHash":"1234","digest":"latest"}`, "worker", base, grove.OnDeleteStrategy, "sha256 digest"},
+		{"invalid JSON", "{", "worker", base, grove.OnDeleteStrategy, "invalid " + runtimeUpdateAnnotation},
+		{"mutable base", raw, "worker", "runtime:1.8.0", grove.OnDeleteStrategy, "digest-pinned"},
+		{"disaggregated", raw, "prefill", base, grove.OnDeleteStrategy, "aggregate worker pool"},
+		{"automatic replacement", raw, "worker", base, grove.RollingRecreateStrategy, "requires OnDelete"},
+		{"coherent", raw, "worker", base, grove.CoherentStrategy, "requires OnDelete"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Log("Verify no mutation on rejection")
@@ -112,7 +124,7 @@ func TestRejectUnsafeGroveRuntimeRevision(t *testing.T) {
 			w.Spec.PodSpec.InitContainers = []v1.Container{{Name: "runtime", Image: tc.image, RestartPolicy: new(v1.ContainerRestartPolicyAlways)}}
 			pcs.Spec.Template.Cliques = []*grove.PodCliqueTemplateSpec{w}
 			before := pcs.DeepCopy()
-			require.Error(t, applyGroveRuntimeUpdate(dgd, pcs, nil))
+			require.ErrorContains(t, applyGroveRuntimeUpdate(dgd, pcs, nil), tc.wantErr)
 			require.Equal(t, before, pcs)
 		})
 	}
