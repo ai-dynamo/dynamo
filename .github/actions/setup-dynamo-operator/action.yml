@@ -26,6 +26,10 @@ inputs:
     description: 'Operator image tag. Required when registry is set.'
     required: false
     default: ''
+  platform_chart_path:
+    description: 'Path to the platform chart relative to the workspace'
+    required: false
+    default: 'deploy/helm/charts/platform'
   hf_token:
     description: 'HuggingFace token for model access'
     required: false
@@ -470,11 +474,16 @@ runs:
       if: inputs.checkpoint_enabled == 'true'
       shell: bash
       env:
-        # Keep in lockstep with .github/actions/setup-snapshot-agent/action.yml.
+        # Keep the default in lockstep with .github/actions/setup-snapshot-agent/action.yml.
         SNAPSHOT_CHART_VERSION: 0.3.2
+        PLATFORM_CHART_PATH: ${{ inputs.platform_chart_path }}
       run: |
         echo "::group::Install snapshot CRDs before operator start"
         set -euo pipefail
+        if [[ "$PLATFORM_CHART_PATH" != deploy/helm/charts/platform ]]; then
+          SNAPSHOT_CHART_VERSION=$(helm dependency list "$GITHUB_WORKSPACE/$PLATFORM_CHART_PATH" | awk '$1 == "snapshot" {print $2}')
+          test -n "$SNAPSHOT_CHART_VERSION"
+        fi
         VKUBECONFIG="${{ github.workspace }}/.kubeconfig-vcluster"
         helm show crds oci://ghcr.io/ai-dynamo/snapshot/snapshot \
           --version "${SNAPSHOT_CHART_VERSION}" \
@@ -490,6 +499,7 @@ runs:
     - name: Install Dynamo platform via Helm
       shell: bash
       env:
+        PLATFORM_CHART_PATH: ${{ inputs.platform_chart_path }}
         REGISTRY: ${{ inputs.registry }}
         REPOSITORY: ${{ inputs.repository }}
         OPERATOR_TAG: ${{ inputs.operator_tag }}
@@ -500,7 +510,7 @@ runs:
         set -euo pipefail
         set -x
         helm repo add bitnami https://charts.bitnami.com/bitnami
-        cd deploy/helm/charts/platform/
+        cd "$GITHUB_WORKSPACE/$PLATFORM_CHART_PATH"
         helm dep build .
 
         IMAGE_ARGS=()
