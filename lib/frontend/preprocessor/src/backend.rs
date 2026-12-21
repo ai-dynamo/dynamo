@@ -62,6 +62,17 @@ pub type ExecutionContext = ServerStreamingEngine<PreprocessedRequest, Execution
 pub struct Backend {
     pub tokenizer: Option<Tokenizer>, // Handles token encoding/decoding
     validate_engine_decode: bool,     // Enable validation of engine decoding
+    worker_configs: Option<WorkerRuntimeConfigs>,
+}
+
+type RuntimeConfigWatch = tokio::sync::watch::Receiver<
+    HashMap<u64, dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig>,
+>;
+
+/// Runtime configs by worker, with a static fallback for unknown workers.
+struct WorkerRuntimeConfigs {
+    fallback: dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
+    per_worker: Option<RuntimeConfigWatch>,
 }
 
 /// Whether the engine still needs telling to stop: every requested choice has
@@ -215,7 +226,49 @@ impl Backend {
         Arc::new(Self {
             tokenizer: Some(tokenizer),
             validate_engine_decode: false,
+            worker_configs: None,
         })
+    }
+
+    pub fn from_tokenizer_with_worker_configs(
+        tokenizer: Tokenizer,
+        fallback_config: dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
+        per_worker: Option<RuntimeConfigWatch>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            tokenizer: Some(tokenizer),
+            validate_engine_decode: false,
+            worker_configs: Some(WorkerRuntimeConfigs {
+                fallback: fallback_config,
+                per_worker,
+            }),
+        })
+    }
+
+    /// Decides whether a bare-JSON grammar suppresses channel markers for this
+    /// attempt's decode worker. Runs after `next.generate` and before decoders are built.
+    fn resolve_stop_exemption_for_worker(
+        &self,
+        params: &mut DecoderParams,
+        bare_json_installed: bool,
+        require_reasoning: bool,
+    ) {
+        let Some(worker_configs) = &self.worker_configs else {
+            return;
+        };
+        if !bare_json_installed || params.stop_conditions.stop_exempt_until.is_none() {
+            return;
+        }
+        // Look up only the selected worker's entry. Unknown entries
+        // fall back to the static config, matching the previous static gate.
+        let worker_config = worker_configs.per_worker.as_ref().and_then(|watch| {
+            let id = params.tracker.as_ref()?.decode_worker_id()?;
+            watch.borrow().get(&id).cloned()
+        });
+        let config = worker_config.as_ref().unwrap_or(&worker_configs.fallback);
+        if crate::OpenAIPreprocessor::json_grammar_is_immediate(config, require_reasoning) {
+            params.stop_conditions.stop_exempt_until = None;
+        }
     }
 
     pub fn from_mdc(mdc: &ModelDeploymentCard) -> Arc<Self> {
@@ -226,6 +279,7 @@ impl Backend {
                 Arc::new(Self {
                     tokenizer: None,
                     validate_engine_decode: false,
+                    worker_configs: None,
                 })
             }
         }
@@ -280,8 +334,19 @@ impl
     ) -> Result<ManyOut<Annotated<BackendOutput>>> {
         let mut decoder_params = DecoderParams::from_request(&request);
         decoder_params.nvtx_key = dynamo_runtime::nvtx::request_key(request.id());
+        let bare_json_installed = request
+            .sampling_options
+            .guided_decoding
+            .as_ref()
+            .is_some_and(|gd| gd.json.is_some() && gd.structural_tag.is_none());
+        let require_reasoning = request.require_reasoning;
 
         let next_stream = next.generate(request).await?;
+        self.resolve_stop_exemption_for_worker(
+            &mut decoder_params,
+            bare_json_installed,
+            require_reasoning,
+        );
 
         let context = next_stream.context();
         let state = self.decoder(next_stream, decoder_params)?;
@@ -2880,6 +2945,83 @@ mod tests {
             step.stop_trigger,
             Some(StopTrigger::HiddenStopSequenceDetected(_))
         ));
+    }
+
+    #[test]
+    fn test_exemption_resolved_from_selected_decode_worker() {
+        use dynamo_model_card::local_model::runtime_config::{
+            ModelRuntimeConfig, TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+        };
+
+        let mut immediate_cfg = ModelRuntimeConfig::default();
+        immediate_cfg
+            .set_engine_specific(
+                TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+                false,
+            )
+            .unwrap();
+        let mut gated_cfg = ModelRuntimeConfig::default();
+        gated_cfg
+            .set_engine_specific(
+                TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+                true,
+            )
+            .unwrap();
+
+        // Representative card advertises immediate JSON; worker 1 is immediate, worker 2 is gated.
+        let configs = HashMap::from([(1u64, immediate_cfg.clone()), (2u64, gated_cfg.clone())]);
+        let (_tx, watch) = tokio::sync::watch::channel(configs);
+        let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
+        let backend = Backend::from_tokenizer_with_worker_configs(
+            Tokenizer::from(tokenizer),
+            immediate_cfg,
+            Some(watch),
+        );
+
+        for (label, selected_worker, bare_json_installed, expect_exempt) in [
+            (
+                "selected worker is gated, card is immediate",
+                Some(2u64),
+                true,
+                true,
+            ),
+            ("selected worker is immediate", Some(1u64), true, false),
+            (
+                "unknown worker falls back to card",
+                Some(99u64),
+                true,
+                false,
+            ),
+            ("no bare JSON installed", Some(1u64), false, true),
+        ] {
+            let tracker = Arc::new(RequestTracker::new());
+            if let Some(id) = selected_worker {
+                tracker.record_worker(id, None, "decode");
+            }
+            let mut params = DecoderParams {
+                prompt_token_ids: Arc::new(vec![]),
+                stop_conditions: StopConditions {
+                    stop: Some(vec!["END".to_string()]),
+                    stop_exempt_until: Some("<|close|>think".to_string()),
+                    ..Default::default()
+                },
+                skip_special_tokens: false,
+                include_stop_str_in_output: false,
+                no_stop_trim: false,
+                retain_model_stop_token_text: false,
+                tracker: Some(tracker),
+                n: 1,
+                jail_seed: None,
+                migration_possible: false,
+                nvtx_key: None,
+            };
+            backend.resolve_stop_exemption_for_worker(&mut params, bare_json_installed, true);
+            assert_eq!(
+                params.stop_conditions.stop_exempt_until.is_some(),
+                expect_exempt,
+                "{label}"
+            );
+        }
     }
 
     #[test]

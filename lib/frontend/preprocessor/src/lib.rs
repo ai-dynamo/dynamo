@@ -4323,25 +4323,12 @@ impl OpenAIPreprocessor {
 
         // kimi_k3 emits reasoning inline: a stop string quoted in reasoning must not end
         // generation, so the decoder ignores user stop strings until the reasoning closer
-        // passes. Only worthwhile when user stop strings exist -- without them the
-        // exemption is pure per-fragment cost (marker scans, checkpoint allocations) --
-        // and only while its exit marker can appear. Each remaining precondition guards
-        // a case where the closer never arrives and stop matching would stay disabled
-        // for the whole answer: a chat pipeline (raw completions carry no channel
-        // markers), decoding that preserves the markers (no explicit
-        // skip_special_tokens=true), thinking on (off opens the response channel in the
-        // prompt), and no bare-JSON grammar owned from token 0.
-        let bare_json_owned_from_token_zero = Self::has_structured_response_format(request)
-            && !Self::request_has_effective_tools(request)
-            && self.runtime_config.structural_tag.is_none()
-            && Self::json_grammar_is_immediate(
-                &self.runtime_config,
-                Self::request_requires_reasoning(
-                    request,
-                    self.runtime_config.reasoning_parser.as_deref(),
-                    has_thinking_budget,
-                ),
-            );
+        // passes. Enabled only when it protects real stop strings and can exit: a chat
+        // pipeline (raw completions carry no markers), a non-empty stop list (otherwise
+        // pure overhead), decoding that preserves markers (no explicit
+        // skip_special_tokens=true), and thinking on (off opens the response channel in
+        // the prompt). Whether a bare-JSON grammar suppresses markers depends on the
+        // selected decode worker and is resolved in Backend::generate.
         if self.chat_pipeline
             && stop_conditions
                 .stop
@@ -4353,7 +4340,6 @@ impl OpenAIPreprocessor {
             ) == Some(dynamo_model_card_types::parser_family::KIMI_K3_UNIFIED_FAMILY)
             && output_options.skip_special_tokens != Some(true)
             && dynamo_renderer::thinking_bool_from_args(request.chat_template_args()) != Some(false)
-            && !bare_json_owned_from_token_zero
         {
             stop_conditions.stop_exempt_until = Some("<|close|>think".to_string());
         }
@@ -12525,7 +12511,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn kimi_k3_stop_exemption_skipped_when_bare_json_grammar_starts_output() {
+    async fn kimi_k3_builder_gate_is_grammar_timing_agnostic() {
         use dynamo_model_card::local_model::runtime_config::{
             StructuralTagConfig, TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
             TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
@@ -12539,7 +12525,7 @@ mod tests {
                 Some(false),
                 None,
                 false,
-                false,
+                true,
             ),
             (
                 "unknown worker contract keeps exemption",
