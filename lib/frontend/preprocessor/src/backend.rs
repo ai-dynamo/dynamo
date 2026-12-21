@@ -1327,9 +1327,9 @@ impl Decoder {
     }
 
     /// Advances the exemption phase from decoded channel markers, evaluating no stops.
-    /// When this fragment ends the exemption, returns the byte offset just past the
-    /// header within it.
-    fn track_reasoning_exit(&mut self, decoded_text: &Option<String>) -> Option<usize> {
+    /// Returns `None` while still exempt; otherwise returns `(header, answer)` where
+    /// `header` is this fragment's share of the channel header.
+    fn track_reasoning_exit(&mut self, decoded_text: &Option<String>) -> Option<(String, String)> {
         if !self.in_reasoning || self.stop_exempt_until.is_none() {
             return None;
         }
@@ -1343,9 +1343,18 @@ impl Decoder {
         let opener_end = Self::channel_header_end(&self.reasoning_tail, "<|open|>response", true);
         let header_end = closer_end.into_iter().chain(opener_end).min();
         if let Some(header_end) = header_end {
+            let split = header_end
+                .max(fragment_start)
+                .min(self.reasoning_tail.len());
+            let header = self
+                .reasoning_tail
+                .get(fragment_start..split)
+                .unwrap_or("")
+                .to_string();
+            let answer = self.reasoning_tail.get(split..).unwrap_or("").to_string();
             self.in_reasoning = false;
             self.reasoning_tail.clear();
-            return Some(header_end - fragment_start);
+            return Some((header, answer));
         }
         // Decoded text arrives in chunks and a marker may be split across
         // them; keep the last 64 bytes (longer than either marker) so the
@@ -1362,19 +1371,14 @@ impl Decoder {
         if self.in_reasoning && self.stop_exempt_until.is_some() {
             match self.track_reasoning_exit(&decoded_text) {
                 None => return Ok(StepResult::ok(decoded_text)),
-                // This fragment ends the exemption. The channel header itself is
-                // control text the parser consumes; the answer suffix behind it must
-                // pass the stop filter in the same step -- bytes released here can
-                // never be matched by later calls.
-                Some(split) => {
-                    let fragment = decoded_text.expect("header ends inside this fragment");
-                    let (header, answer) = fragment.split_at(split);
-                    let header = header.to_string();
-                    let mut result = self.filter_answer_text(Some(answer.to_string()))?;
-                    result.released_text = Some(match result.released_text {
-                        Some(rest) => header + &rest,
-                        None => header,
-                    });
+                Some((header, answer)) => {
+                    let mut result = self.filter_answer_text(Some(answer))?;
+                    if !header.is_empty() {
+                        result.released_text = Some(match result.released_text.take() {
+                            Some(rest) => format!("{header}{rest}"),
+                            None => header,
+                        });
+                    }
                     return Ok(result);
                 }
             }
@@ -3033,6 +3037,46 @@ mod tests {
     }
 
     #[test]
+    fn test_short_closer_resolved_in_later_fragment_does_not_underflow() {
+        let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
+        let mut decoder = Decoder::new(
+            dynamo_tokenizers::DecodeStream::new(tokenizer, &[], false),
+            StopConditions {
+                stop: Some(vec!["</block>".to_string()]),
+                stop_exempt_until: Some("<|close|>think".to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+            false,
+            None,
+            None,
+        );
+
+        let mut released = String::new();
+        for fragment in [
+            "<|close|>think",
+            "\n",
+            "<|open|>",
+            "response<|sep|>answer ",
+            "</block> tail",
+        ] {
+            let step = decoder
+                .process_decoded_text(Some(fragment.to_string()))
+                .unwrap();
+            if let Some(text) = step.released_text {
+                released.push_str(&text);
+            }
+            if fragment == "</block> tail" {
+                assert!(step.stop_trigger.is_some(), "stop fires in answer");
+            } else {
+                assert!(step.stop_trigger.is_none(), "no early stop on {fragment}");
+            }
+        }
+        assert_eq!(released, "<|close|>think\n<|open|>response<|sep|>answer ");
+    }
+
+    #[test]
     fn test_answer_suffix_in_transition_fragment_is_stop_filtered() {
         let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
         let mut decoder = Decoder::new(
@@ -3241,6 +3285,74 @@ mod tests {
             step.stop_trigger,
             Some(StopTrigger::HiddenStopSequenceDetected(_))
         ));
+    }
+
+    #[test]
+    fn test_exemption_exit_is_lossless_for_all_fragment_splits() {
+        let tokenizer: Arc<dyn traits::Tokenizer> = Arc::new(CandidateDecoder);
+        let samples = [
+            "<|close|>think<|sep|>answer </block> tail",
+            "<|close|>think\n<|open|>response<|sep|>answer </block> tail",
+            "<|close|>think answer </block> tail",
+            "<|close|> think <|sep|>answer </block>",
+            "<|close|>think<|open|>response<|sep|>ok</block>",
+            "<|close|>think\n中文答案 </block>",
+        ];
+        for sample in samples {
+            let bounds: Vec<usize> = std::iter::once(0)
+                .chain(sample.char_indices().map(|(i, _)| i))
+                .chain(std::iter::once(sample.len()))
+                .collect();
+            let expected = sample.split_once("</block>").unwrap().0;
+            for &i in &bounds {
+                for &j in &bounds {
+                    if i > j {
+                        continue;
+                    }
+                    let parts = [&sample[..i], &sample[i..j], &sample[j..]];
+                    for stops in [vec!["</block>".to_string()], vec!["sep".to_string()]] {
+                        let mut decoder = Decoder::new(
+                            dynamo_tokenizers::DecodeStream::new(tokenizer.clone(), &[], false),
+                            StopConditions {
+                                stop: Some(stops.clone()),
+                                stop_exempt_until: Some("<|close|>think".to_string()),
+                                ..Default::default()
+                            },
+                            false,
+                            false,
+                            false,
+                            None,
+                            None,
+                        );
+                        let mut released = String::new();
+                        let mut stopped = false;
+                        for part in parts {
+                            let step = decoder
+                                .process_decoded_text(Some(part.to_string()))
+                                .unwrap();
+                            if let Some(t) = step.released_text {
+                                released.push_str(&t);
+                            }
+                            if step.stop_trigger.is_some() {
+                                stopped = true;
+                                break;
+                            }
+                        }
+                        assert!(
+                            sample.starts_with(&released),
+                            "corrupted stream for {sample:?} parts {parts:?} stops {stops:?}: {released:?}"
+                        );
+                        if stops[0] == "</block>" {
+                            assert!(stopped, "expected stop for {sample:?} parts {parts:?}");
+                            assert_eq!(
+                                released, expected,
+                                "wrong cut for {sample:?} parts {parts:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
