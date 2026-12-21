@@ -51,7 +51,10 @@ def _memory_used_mib() -> list[int] | None:
 
 def _compute_apps() -> str:
     # pid, process_name, used_memory (MiB) for every process holding a context.
-    return _nvidia_smi("--query-compute-apps=pid,process_name,used_memory") or "none"
+    out = _nvidia_smi("--query-compute-apps=pid,process_name,used_memory")
+    if out is None:
+        return "unavailable (nvidia-smi query failed)"
+    return out or "none"
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -75,8 +78,16 @@ def _assert_no_gpu_memory_leak():
     yield
 
     after_mib = _memory_used_mib()
-    if before_mib is None or after_mib is None:
+    if before_mib is None and after_mib is None:
         return  # No GPU or unparseable output — skip the check.
+    if before_mib is None or after_mib is None:
+        logger.warning(
+            "Skipping GPU leak check, a memory.used reading failed: "
+            "pre-module %s, post-module %s",
+            before_mib,
+            after_mib,
+        )
+        return
 
     # Surfaced live in CI via pyproject.toml's `log_cli_level = "INFO"` so we
     # can confirm the guard is firing with expected values. Safe to leave in —
@@ -87,6 +98,10 @@ def _assert_no_gpu_memory_leak():
         after_mib,
     )
 
+    assert len(before_mib) == len(after_mib), (
+        f"GPU count changed during the GMS module: "
+        f"pre-module {before_mib}, post-module {after_mib}"
+    )
     leakers = [
         (gpu_id, after - before)
         for gpu_id, (before, after) in enumerate(zip(before_mib, after_mib))
