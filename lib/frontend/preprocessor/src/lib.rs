@@ -3230,7 +3230,7 @@ impl OpenAIPreprocessor {
             )
             && let Ok(special) = tokenizer.special_token_ids()
         {
-            // Never exclude ordinary text that happens to spell a marker.
+            // Only apply the exclusion when all four delimiters are distinct special tokens.
             for marker in [
                 "<|tool_call>",
                 "<tool_call|>",
@@ -3242,6 +3242,9 @@ impl OpenAIPreprocessor {
                     && !gemma4_tool_markers.contains(&[id])
                 {
                     gemma4_tool_markers.push([id]);
+                } else {
+                    gemma4_tool_markers.clear();
+                    break;
                 }
             }
         }
@@ -18178,10 +18181,14 @@ mod tests {
 
         tokenizer["added_tokens"][3]["special"] = json!(false);
         let ordinary = model(&tokenizer, "gemma4", true);
-        assert_eq!(
-            sampling(&ordinary, json!({})).await["bad_words_token_ids"],
-            json!([[3], [4], [5]])
-        );
+        assert!(sampling(&ordinary, json!({})).await.is_null());
+
+        tokenizer["added_tokens"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(3);
+        let missing = model(&tokenizer, "gemma4", true);
+        assert!(sampling(&missing, json!({})).await.is_null());
     }
 
     /// Records dispatched requests, then fails before any output.
