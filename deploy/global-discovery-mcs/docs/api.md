@@ -84,6 +84,12 @@ curl -sX POST http://mcs-registry:8080/v1/clustersets/prod/clusters/use1-a:heart
 - `RegisterCluster` mints a new lease epoch, `max(previous + 1, unix
   milliseconds)`. Heartbeats must carry it; any other epoch fails with
   `LEASE_EPOCH_MISMATCH` and the writer registers again.
+- A registration carries an `instance_id` (the controller sends the UID of
+  its `kube-system` namespace). While the lease is active, a registration
+  with another non-empty `instance_id` fails with `ALREADY_EXISTS`
+  `CLUSTER_ID_IN_USE`, so two clusters started with the same cluster id
+  cannot take the lease from each other. Once the lease expires, or after
+  `mcs-admin delete-cluster`, the new instance registers.
 - Lease TTLs are clamped to [10 s, 5 m], default 30 s. Writers heartbeat
   every TTL/3.
 - A lease expires at read time once `renewed_at + ttl + skew` (skew 2 s) is
@@ -250,6 +256,7 @@ error carries a `google.rpc.ErrorInfo` detail with domain
 | `STALE_GENERATION` | `FAILED_PRECONDITION` | 400 | The generation does not exceed the stored one. `metadata.current_generation` and a `PreconditionFailure` detail hold the stored generation; retry with a larger one. |
 | `LEASE_EPOCH_MISMATCH` | `ABORTED` | 409 | The heartbeat epoch is not current. Register again and resend state. |
 | `CLUSTER_NOT_REGISTERED` | `FAILED_PRECONDITION` or `NOT_FOUND` | 400 or 404 | The cluster has no registration. Register first. |
+| `CLUSTER_ID_IN_USE` | `ALREADY_EXISTS` | 409 | Another cluster instance holds an active lease on the cluster id. Fix the cluster id; do not take the lease. |
 | `TOO_MANY_ENDPOINTS` | `INVALID_ARGUMENT` | 400 | The endpoint set exceeds 1000 endpoints. |
 | `TOO_MANY_WATCHERS` | `RESOURCE_EXHAUSTED` | 429 | The replica is at `--max-watchers`. Back off or try another replica. |
 | `STORE_UNAVAILABLE` | `UNAVAILABLE` | 503 | The store did not answer. Retry with backoff. |
