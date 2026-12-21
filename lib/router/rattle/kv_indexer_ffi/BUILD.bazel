@@ -11,6 +11,7 @@ rattle_library(
     deps = [
         "//block_hash",
         "//cache_hits",
+        "//conditional_disagg",
         "//kv_indexer",
         "//lower_tier",
         "//queue_admission",

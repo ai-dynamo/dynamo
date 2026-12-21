@@ -41,7 +41,7 @@ kv-indexer-metrics = ["kv-indexer", "dynamo-kv-router/metrics"]
 # Runs the router on its Rattle stages (lib/router/rattle): the KV indexer, lower tier, queue,
 # slot limits, prompt membership, worker selection and routing modes.
 # DYN_ROUTER_KV_INDEXER_BACKEND=default switches the primary KV indexer back to Rust.
-rattle = ["dynamo-kv-indexer/rattle", "dynamo-kv-router/rattle-all", "dynamo-router-policies/rattle"]
+rattle = ["dynamo-kv-indexer/rattle", "dynamo-kv-router/rattle-all", "dynamo-router-host/rattle", "dynamo-router-policies/rattle"]
 # Exposes the optional Relay stats/snapshot methods to Python diagnostic builds.
 ckf-diagnostics = ["dynamo-pool-relay/ckf-diagnostics"]
 slot-tracker = ["dep:clap", "dep:tracing-subscriber", "dynamo-kv-router/http", "dynamo-kv-router/replica-sync-zmq"]

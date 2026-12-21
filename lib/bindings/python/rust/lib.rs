@@ -721,6 +721,7 @@ fn rattle_router_stages() -> Vec<&'static str> {
             "worker-cost",
             "worker-pick",
             "routing-modes",
+            "conditional-disagg",
             "session-binding",
             "queue-admission",
             "slot-limits",

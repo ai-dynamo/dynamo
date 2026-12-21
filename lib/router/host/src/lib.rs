@@ -12,6 +12,9 @@
 //! what they need from above. This crate depends on `dynamo-state-sync`, which keeps the state it
 //! reads up to date, and never on `dynamo-llm`.
 
+#[cfg(feature = "rattle")]
+extern crate dynamo_rattle_sys;
+
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,

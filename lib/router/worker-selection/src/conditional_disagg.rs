@@ -143,8 +143,112 @@ impl ConditionalDisaggDecisionInput {
     /// Effective net-new prefill in tokens after the decode-side weighted
     /// cache hit is subtracted.
     pub fn net_new_tokens(self) -> usize {
-        self.prompt_tokens
-            .saturating_sub(self.decode_chosen_cached_tokens.min(self.prompt_tokens))
+        net_new_tokens(self.prompt_tokens, self.decode_chosen_cached_tokens)
+    }
+}
+
+#[cfg(feature = "rattle")]
+use rattle::{isl_allows_bypass, net_new_tokens};
+
+#[cfg(not(feature = "rattle"))]
+fn net_new_tokens(prompt: usize, cached: usize) -> usize {
+    prompt.saturating_sub(cached.min(prompt))
+}
+
+/// Net-new tokens under `eff_threshold`, and their share of the prompt under `ratio_threshold`.
+#[cfg(not(feature = "rattle"))]
+fn isl_allows_bypass(
+    prompt: usize,
+    cached: usize,
+    eff_threshold: usize,
+    ratio_threshold: f64,
+) -> bool {
+    let eff_isl = net_new_tokens(prompt, cached);
+    if eff_isl >= eff_threshold {
+        return false;
+    }
+    let denom = prompt.max(1) as f64;
+    let ratio = eff_isl as f64 / denom;
+    ratio < ratio_threshold
+}
+
+/// Conditional disaggregation's decisions, made by `lib/router/rattle/conditional_disagg`.
+#[cfg(feature = "rattle")]
+mod rattle {
+    unsafe extern "C" {
+        fn rattle_net_new_tokens(prompt: u64, cached: u64) -> u64;
+        fn rattle_isl_allows_bypass(
+            prompt: u64,
+            cached: u64,
+            eff_threshold: u64,
+            ratio_threshold: f64,
+        ) -> bool;
+    }
+
+    pub(super) fn net_new_tokens(prompt: usize, cached: usize) -> usize {
+        // SAFETY: a pure function of its arguments.
+        unsafe { rattle_net_new_tokens(prompt as u64, cached as u64) as usize }
+    }
+
+    pub(super) fn isl_allows_bypass(
+        prompt: usize,
+        cached: usize,
+        eff_threshold: usize,
+        ratio_threshold: f64,
+    ) -> bool {
+        // SAFETY: a pure function of its arguments.
+        unsafe {
+            rattle_isl_allows_bypass(
+                prompt as u64,
+                cached as u64,
+                eff_threshold as u64,
+                ratio_threshold,
+            )
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        fn rust_isl(prompt: usize, cached: usize, eff: usize, ratio: f64) -> bool {
+            let net = prompt.saturating_sub(cached.min(prompt));
+            net < eff && (net as f64 / prompt.max(1) as f64) < ratio
+        }
+
+        #[test]
+        fn rattle_decisions_match_rust() {
+            let sizes = [0, 1, 2, 3, 7, 64, 1000, 4096, usize::MAX / 2, usize::MAX];
+            let ratios = [
+                f64::NAN,
+                f64::NEG_INFINITY,
+                -1.0,
+                -0.0,
+                0.0,
+                1e-9,
+                0.25,
+                0.5,
+                0.999,
+                1.0,
+                1.5,
+                f64::INFINITY,
+            ];
+            for &prompt in &sizes {
+                for &cached in &sizes {
+                    assert_eq!(
+                        super::net_new_tokens(prompt, cached),
+                        prompt.saturating_sub(cached.min(prompt))
+                    );
+                    for &eff in &sizes {
+                        for &ratio in &ratios {
+                            assert_eq!(
+                                super::isl_allows_bypass(prompt, cached, eff, ratio),
+                                rust_isl(prompt, cached, eff, ratio),
+                                "prompt {prompt} cached {cached} eff {eff} ratio {ratio}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -236,13 +340,12 @@ impl ConditionalDisaggPolicy for IslBoundingPolicy {
         if !self.enabled {
             return false;
         }
-        let eff_isl = input.net_new_tokens();
-        if eff_isl >= self.eff_isl_threshold {
-            return false;
-        }
-        let denom = input.prompt_tokens.max(1) as f64;
-        let ratio = eff_isl as f64 / denom;
-        ratio < self.eff_isl_ratio_threshold
+        isl_allows_bypass(
+            input.prompt_tokens,
+            input.decode_chosen_cached_tokens,
+            self.eff_isl_threshold,
+            self.eff_isl_ratio_threshold,
+        )
     }
 }
 

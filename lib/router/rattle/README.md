@@ -13,6 +13,7 @@ language whose contracts are proved in AnTT. Each crate states what its Rust cou
 |---|---|
 | `block_hash` | XXH3-64 with a seed, which `dynamo-kv-hashing` hashes every KV block with |
 | `cache_hits` | `cache_hit_estimates_from_tiered_matches` in `dynamo-scheduler`: weighted lower-tier hits and the cached tokens they cover |
+| `conditional_disagg` | conditional disaggregation's bypass decision (`IslBoundingPolicy`, `net_new_tokens`, the decode gate) and the prefill and decode busy lines, in `dynamo-worker-selection`, `dynamo-router-host` and `dynamo-scheduler` |
 | `kv_indexer` | the KV indexer's primary tree: stores, removes, clears, matches and dumps per worker rank |
 | `lower_tier` | `LowerTierIndexer`'s continuation edges and each owner's block index in `dynamo-kv-indexer`: stores, removes, clears, and the owners of an edge |
 | `router_modes` | the round-robin, random, least-loaded and device-aware-weighted pickers in `dynamo-router-policies` |

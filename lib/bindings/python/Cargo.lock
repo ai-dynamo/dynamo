@@ -3270,6 +3270,7 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-protocols 12.0.0",
+ "dynamo-rattle-sys",
  "dynamo-router-policies",
  "dynamo-router-protocol",
  "dynamo-runtime",

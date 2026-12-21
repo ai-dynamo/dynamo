@@ -10,7 +10,7 @@ cd "$(dirname "$0")"
 : "${RATTLE_DIR:?set RATTLE_DIR to the rattle/ folder of a built anthropics/rattle checkout}"
 OUT_DIR="${OUT_DIR:-$PWD/out}"
 flags=(--override_module=rattle="$RATTLE_DIR")
-bazel build "${flags[@]}" //block_hash //cache_hits //kv_indexer //lower_tier //queue_admission //router_modes //session_binding //slot_limits //worker_cost //worker_pick \
+bazel build "${flags[@]}" //block_hash //cache_hits //conditional_disagg //kv_indexer //lower_tier //queue_admission //router_modes //session_binding //slot_limits //worker_cost //worker_pick \
     //kv_indexer_ffi:librattle_kv_indexer.so
 bazel test "${flags[@]}" //kv_indexer:tests
 mkdir -p "$OUT_DIR"

@@ -1,0 +1,59 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! Conditional disaggregation's decision to skip remote prefill, and the busy lines it reads:
+//! `IslBoundingPolicy`, `net_new_tokens` and the decode gate in `dynamo-worker-selection` and
+//! `dynamo-router-host`, and the load lines of `dynamo-scheduler`.
+
+#![targets("x86_64-linux")]
+
+use core::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+/// The decode gate's busy signal: not busy, busy, or unknown.
+pub const NOT_BUSY: u8 = 0;
+pub const BUSY: u8 = 1;
+pub const UNKNOWN: u8 = 2;
+
+/// The prompt tokens that the decode worker's cache doesn't cover.
+#[total]
+pub fn net_new_tokens(prompt: u64, cached: u64) -> u64
+    ensures { result ≡ prompt - cached }
+{
+    if cached >= prompt {
+        return 0;
+    }
+    prompt - cached
+}
+
+/// `used as f64 > threshold * capacity as f64`: whether a load is past its busy line. A NaN
+/// threshold is never past.
+#[total]
+pub fn exceeds(used: u64, threshold: f64, capacity: u64) -> bool {
+    let line = MaybeNan::new(threshold) * FloatCast::<MaybeNan<f64>>::cast(capacity);
+    FloatCast::<MaybeNan<f64>>::cast(used) > line
+}
+
+/// `IslBoundingPolicy`'s bypass: the net-new tokens are under `eff_threshold`, and their share of
+/// the prompt (of one token, for an empty prompt) is under `ratio_threshold`.
+#[total]
+pub fn isl_allows_bypass(prompt: u64, cached: u64, eff_threshold: u64, ratio_threshold: f64) -> bool
+    ensures { result ≡ true → (prompt - cached) < eff_threshold }
+{
+    let eff = net_new_tokens(prompt, cached);
+    if eff >= eff_threshold {
+        return false;
+    }
+    let denom = if prompt == 0 { 1 } else { prompt };
+    let ratio = FloatCast::<MaybeNan<f64>>::cast(eff) / FloatCast::<MaybeNan<f64>>::cast(denom);
+    ratio < MaybeNan::new(ratio_threshold)
+}
+
+/// The decode gate: a bypass the policy chose goes ahead when no gate is configured, or when the
+/// gate knows that the decode worker is not busy.
+#[total]
+pub fn gate_allows_bypass(policy_bypass: bool, gate_configured: bool, decode_busy: u8) -> bool
+    ensures { result ≡ (policy_bypass && (not gate_configured || eqb decode_busy types.NOT_BUSY)) }
+{
+    policy_bypass && (!gate_configured || decode_busy == NOT_BUSY)
+}

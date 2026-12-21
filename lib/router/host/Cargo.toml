@@ -14,6 +14,8 @@ repository.workspace = true
 [features]
 # Exports the test-only handles that dynamo-discovery's tests use.
 testing = []
+# Makes conditional disaggregation's decisions with lib/router/rattle/conditional_disagg.
+rattle = ["dep:dynamo-rattle-sys"]
 
 [dependencies]
 # repo
@@ -28,6 +30,7 @@ dynamo-kv-router = { workspace = true, features = ["ingest-zmq"] }
 dynamo-lora = { workspace = true }
 dynamo-metrics = { workspace = true }
 dynamo-model-card = { workspace = true }
+dynamo-rattle-sys = { workspace = true, optional = true }
 dynamo-router-policies = { workspace = true }
 dynamo-router-protocol = { workspace = true }
 dynamo-runtime = { workspace = true }

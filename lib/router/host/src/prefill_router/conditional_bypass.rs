@@ -36,12 +36,36 @@ impl PrefillRouter {
     }
 }
 
+#[cfg(not(feature = "rattle"))]
 fn decode_gate_allows_bypass(
     policy_says_bypass: bool,
     decode_gate_configured: bool,
     decode_busy: Option<bool>,
 ) -> bool {
     policy_says_bypass && (!decode_gate_configured || matches!(decode_busy, Some(false)))
+}
+
+/// The decode gate of `lib/router/rattle/conditional_disagg`.
+#[cfg(feature = "rattle")]
+fn decode_gate_allows_bypass(
+    policy_says_bypass: bool,
+    decode_gate_configured: bool,
+    decode_busy: Option<bool>,
+) -> bool {
+    unsafe extern "C" {
+        fn rattle_gate_allows_bypass(
+            policy_bypass: bool,
+            gate_configured: bool,
+            decode_busy: u8,
+        ) -> bool;
+    }
+    let decode_busy = match decode_busy {
+        Some(false) => 0,
+        Some(true) => 1,
+        None => 2,
+    };
+    // SAFETY: a pure function of its arguments.
+    unsafe { rattle_gate_allows_bypass(policy_says_bypass, decode_gate_configured, decode_busy) }
 }
 
 impl PrefillRouter {
@@ -246,6 +270,21 @@ fn log_conditional_disagg_decision(
 #[cfg(test)]
 mod tests {
     use super::decode_gate_allows_bypass;
+
+    #[test]
+    fn decode_gate_matches_the_rust_rule_on_every_input() {
+        for policy in [false, true] {
+            for configured in [false, true] {
+                for busy in [None, Some(false), Some(true)] {
+                    assert_eq!(
+                        decode_gate_allows_bypass(policy, configured, busy),
+                        policy && (!configured || matches!(busy, Some(false))),
+                        "policy {policy} configured {configured} busy {busy:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn decode_gate_calm_and_policy_bypass_allows_bypass() {

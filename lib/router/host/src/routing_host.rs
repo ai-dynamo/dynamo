@@ -360,7 +360,56 @@ impl RoutePreview {
 impl RoutePlanSignals {
     pub(crate) fn decode_load_exceeds(self, threshold: f64) -> Option<bool> {
         let total_kv_blocks = self.total_kv_blocks?;
-        Some(self.potential_decode_blocks as f64 > threshold * total_kv_blocks as f64)
+        Some(load_exceeds(
+            self.potential_decode_blocks,
+            threshold,
+            total_kv_blocks,
+        ))
+    }
+}
+
+/// `used as f64 > threshold * capacity as f64`: whether a load is past its busy line.
+#[cfg(not(feature = "rattle"))]
+fn load_exceeds(used: u64, threshold: f64, capacity: u64) -> bool {
+    used as f64 > threshold * capacity as f64
+}
+
+/// The busy line of `lib/router/rattle/conditional_disagg`.
+#[cfg(feature = "rattle")]
+fn load_exceeds(used: u64, threshold: f64, capacity: u64) -> bool {
+    unsafe extern "C" {
+        fn rattle_load_exceeds(used: u64, threshold: f64, capacity: u64) -> bool;
+    }
+    // SAFETY: a pure function of its arguments.
+    unsafe { rattle_load_exceeds(used, threshold, capacity) }
+}
+
+#[cfg(all(test, feature = "rattle"))]
+#[test]
+fn rattle_load_exceeds_matches_rust() {
+    let sizes = [0, 1, 2, 3, 100, 4096, 1 << 53, (1 << 53) + 1, u64::MAX];
+    let thresholds = [
+        f64::NAN,
+        f64::NEG_INFINITY,
+        -1.0,
+        -0.0,
+        0.0,
+        0.5,
+        0.85,
+        1.0,
+        2.0,
+        f64::INFINITY,
+    ];
+    for &used in &sizes {
+        for &capacity in &sizes {
+            for &threshold in &thresholds {
+                assert_eq!(
+                    load_exceeds(used, threshold, capacity),
+                    used as f64 > threshold * capacity as f64,
+                    "used {used} threshold {threshold} capacity {capacity}"
+                );
+            }
+        }
     }
 }
 

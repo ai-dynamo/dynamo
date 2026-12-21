@@ -651,3 +651,27 @@ pub extern "C" fn rattle_device_aware_weighted(
 ) -> usize {
     picked(router_modes::device_aware_weighted(loads, classes, non_cpu_to_cpu_ratio, cpu_draw, accelerator_draw))
 }
+
+/// Prompt tokens the decode worker's cache doesn't cover.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_net_new_tokens(prompt: u64, cached: u64) -> u64 {
+    conditional_disagg::net_new_tokens(prompt, cached)
+}
+
+/// Whether `used` is past `threshold` of `capacity`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_load_exceeds(used: u64, threshold: f64, capacity: u64) -> bool {
+    conditional_disagg::exceeds(used, threshold, capacity)
+}
+
+/// `IslBoundingPolicy`'s bypass decision.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_isl_allows_bypass(prompt: u64, cached: u64, eff_threshold: u64, ratio_threshold: f64) -> bool {
+    conditional_disagg::isl_allows_bypass(prompt, cached, eff_threshold, ratio_threshold)
+}
+
+/// The conditional-disagg decode gate.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_gate_allows_bypass(policy_bypass: bool, gate_configured: bool, decode_busy: u8) -> bool {
+    conditional_disagg::gate_allows_bypass(policy_bypass, gate_configured, decode_busy)
+}
