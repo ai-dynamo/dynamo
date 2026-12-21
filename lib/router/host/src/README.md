@@ -28,6 +28,8 @@ the prefill worker set (built in `prefill_router/activation.rs`) and sends the p
 through it. It also keeps a handle to the decode `RoutingHost`, which it uses only to preview
 decode for conditional disaggregation. `EncoderRouter` sends the encode hop through its own
 `PushRouter`. Discovery resolves `worker_selection.encode` for each dedicated encoder generation.
+An advertised file takes precedence over the frontend file. A global KV override leaves this
+hop alone. Rust embedders can supply `RouterPlugins::with_dedicated_encoder(name, factory)`.
 A configured picker sees admitted workers and can request local active counts and registered
 devices. Pickers that read counts run under the endpoint admission lock and must never block.
 `prefill_router/conditional_bypass.rs` plans conditional admission;

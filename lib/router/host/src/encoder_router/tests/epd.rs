@@ -700,6 +700,7 @@ async fn isolated(test: &str) -> bool {
     child
         .args(["--exact", test_name, "--nocapture"])
         .env("DYNAMO_ROUTING_HOP_TEST", test_name)
+        .env_remove("DYN_ROUTER_WORKER_SELECTION_POLICY")
         .env("DYN_TCP_RPC_HOST", "127.0.0.1")
         .env("DYN_TCP_RPC_PORT", "0")
         .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
@@ -987,13 +988,32 @@ fn encoder_selection(
         ..Default::default()
     };
     let plugins = RouterPluginBuilder::new(registry.resolve_plugins(&config)?);
-    EncoderSelection::resolve("model", &config, plugins.selection_policy())
+    EncoderSelection::resolve("model", &config, &plugins)
 }
 
-#[test]
-fn dedicated_encoder_keeps_defaults_and_rejects_kv_requirements() {
+#[tokio::test]
+async fn dedicated_encoder_keeps_defaults_and_rejects_kv_requirements() {
+    if isolated(concat!(
+        module_path!(),
+        "::dedicated_encoder_keeps_defaults_and_rejects_kv_requirements"
+    ))
+    .await
+    {
+        return;
+    }
     let mut registry = dynamo_router_policies::default_registry();
     dynamo_router_policies::register(&mut registry).unwrap();
+    use crate::plugins::RouterPluginBuilder;
+    use dynamo_kv_router::plugins::host::{RouterPluginRegistryHostExt, RouterPlugins};
+    let config = dynamo_kv_router::config::KvRouterConfig::default();
+    let resolve = |plugins| {
+        EncoderSelection::resolve("model", &config, &RouterPluginBuilder::new(plugins)).unwrap()
+    };
+    let kv =
+        RouterPlugins::default().with_worker_selection(dynamo_router_policies::default_factory());
+    assert!(resolve(kv.clone()).is_none());
+    let factory = registry.resolve_type("least-loaded").unwrap();
+    assert!(resolve(kv.with_dedicated_encoder("least-loaded".into(), factory)).is_some());
     for yaml in ["encode: default", "prefill: least-loaded\n  decode: random"] {
         assert!(encoder_selection(&registry, yaml).unwrap().is_none());
     }
@@ -1040,11 +1060,16 @@ async fn encoder_picker_routes_admitted_requests_and_releases_occupancy() {
     }
 
     impl WorkerPicker for PickRow {
+        fn required_worker_inputs(&self) -> WorkerInputs {
+            WorkerInputs::ACTIVE_REQUESTS
+        }
+
         fn pick(
             &self,
             _: &WorkerSelectionRequest<'_>,
-            _: WorkerInputView<'_>,
+            input: WorkerInputView<'_>,
         ) -> Result<usize, WorkerSelectionPolicyError> {
+            assert!(input.active_requests(0).is_some());
             Ok(self.row)
         }
     }
@@ -1064,11 +1089,40 @@ async fn encoder_picker_routes_admitted_requests_and_releases_occupancy() {
         )
         .unwrap();
 
+    use tracing_subscriber::{Layer, layer::SubscriberExt};
+    #[derive(Clone, Default)]
+    struct RouteModes(Arc<Mutex<Vec<String>>>);
+    impl<S: tracing::Subscriber> Layer<S> for RouteModes {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            _: &tracing::Id,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if attrs.metadata().name() == "router.route_request" {
+                attrs.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        if field.name() == "router_mode" {
+                            self.0.lock().unwrap().push(format!("{value:?}"));
+                        }
+                    },
+                );
+            }
+        }
+    }
+
     let fixture = Fixture::new().await;
     fixture.admit_all().await;
+    let modes = RouteModes::default();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(modes.clone()));
     let router = &fixture.router;
     let next = || super::encoded_worker(router);
     assert_ne!(next().await.unwrap(), next().await.unwrap());
+    assert_eq!(
+        modes.0.lock().unwrap().as_slice(),
+        ["RoundRobin", "RoundRobin"]
+    );
 
     // A replacement on the same endpoint must install the new generation's policy.
     let custom = encoder_selection(
@@ -1081,6 +1135,18 @@ async fn encoder_picker_routes_admitted_requests_and_releases_occupancy() {
         custom,
     );
     fixture.wait_ready(2).await;
+    let binding = router.binding.load_full().unwrap();
+    let load = binding.router.routing_occupancy_state().unwrap();
+    let (route, stream) = binding
+        .router
+        .select_and_dispatch_with_pinned_route(SingleIn::new(multimodal_request()))
+        .await
+        .unwrap();
+    assert_eq!(route.worker_id(), *fixture.ids.iter().max().unwrap());
+    assert_eq!(modes.0.lock().unwrap().last().unwrap(), "pick-row");
+    assert_eq!(load.load(route.worker_id()), 1);
+    drop(stream);
+    assert_eq!(load.load(route.worker_id()), 0);
     for _ in 0..2 {
         assert_eq!(next().await.unwrap(), *fixture.ids.iter().max().unwrap());
     }
@@ -1109,7 +1175,28 @@ async fn encoder_picker_routes_admitted_requests_and_releases_occupancy() {
         ),
         "{error:#}"
     );
+    assert_eq!(load.load(only), 0);
     router.set_needs_encoder(false);
+    let downstream = Arc::new(CaptureEngine::default());
+    drop(
+        router
+            .generate(SingleIn::new(multimodal_request()), downstream.clone())
+            .await
+            .unwrap(),
+    );
+    assert!(downstream.inline_encoder_fallback.load(Ordering::SeqCst));
+    assert!(
+        downstream
+            .request
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .encoder_result
+            .is_none()
+    );
+    assert_eq!(load.load(only), 0);
+    drop(binding);
 
     let least = encoder_selection(&registry, "encode: least-loaded").unwrap();
     fixture.admissions.send_replace(fixture.ids.clone());

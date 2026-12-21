@@ -229,17 +229,13 @@ impl EncoderRouter {
     ) -> Result<EncoderBinding> {
         let target_id = target.id();
         let client = target.client(cancel_token).await?;
-        let router = match selection {
-            Some(selection) => selection.bind(client).await?,
-            None => {
-                EncodePushRouter::from_client_with_options(
-                    client,
-                    RouterMode::RoundRobin,
-                    crate::plugins::push_router_options(),
-                )
-                .await?
-            }
-        };
+        let mut options = crate::plugins::push_router_options();
+        if let Some(selection) = selection {
+            options.selectors = Some(selection.selectors());
+        }
+        let router =
+            EncodePushRouter::from_client_with_options(client, RouterMode::RoundRobin, options)
+                .await?;
         Ok(EncoderBinding {
             target_id,
             router: Arc::new(router),

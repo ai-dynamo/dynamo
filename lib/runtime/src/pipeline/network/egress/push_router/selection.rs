@@ -17,7 +17,7 @@ use crate::{
 
 /// One instance picked by an [`InstanceSelector`], booked when the selector reads load.
 pub(super) struct SelectedInstance<'a> {
-    pub(super) policy_name: &'a str,
+    pub(super) policy_name: Option<&'a str>,
     pub(super) instance_id: u64,
     pub(super) candidate_count: usize,
     pub(super) load: Option<u64>,
@@ -83,9 +83,7 @@ where
         if candidates.is_empty() {
             return Err(self.empty_free_pool_error(&routing_instances));
         }
-        let policy_name = selector
-            .policy_name()
-            .unwrap_or_else(|| mode.telemetry_label());
+        let policy_name = selector.policy_name();
         let cache_holder =
             request.and_then(|request| self.full_cache_holder(mode, request, candidates));
         if let Some(instance_id) = cache_holder {

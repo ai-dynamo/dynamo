@@ -81,6 +81,9 @@ impl InstanceSelector for HostedInstanceSelector {
         active: &dyn Fn(u64) -> u64,
         device: &dyn Fn(u64) -> Option<DeviceType>,
     ) -> anyhow::Result<Option<u64>> {
+        if self.name.is_none() {
+            return Ok(self.select_instance(ids, active, device, false));
+        }
         self.pick(ids, active, device, false).map(Some)
     }
 
@@ -185,6 +188,15 @@ impl RouterPluginBuilder {
 
     pub fn has_custom_worker_selection(&self) -> bool {
         self.plugins.has_custom_worker_selection()
+    }
+
+    pub(crate) fn dedicated_encoder(
+        &self,
+        file: Option<&dynamo_kv_router::plugins::host::WorkerSelectionConfig>,
+    ) -> anyhow::Result<Option<(String, WorkerSelectionPolicyFactory)>> {
+        Ok(self
+            .plugins
+            .resolve_dedicated_encoder(file, router_plugin_registry)?)
     }
 
     pub fn selection_policy(&self) -> SelectionPolicySource {
