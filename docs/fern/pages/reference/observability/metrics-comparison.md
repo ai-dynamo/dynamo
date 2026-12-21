@@ -35,7 +35,7 @@ For Dynamo frontend and router metrics (`dynamo_frontend_*`, `dynamo_component_r
 | `dynamo_component_request_bytes_total` | counter | Total bytes received in requests |
 | `dynamo_component_request_duration_seconds` | histogram | Time spent processing requests |
 | `dynamo_component_requests_total` | counter | Total number of requests processed |
-| `dynamo_component_response_bytes_total` | counter | Total bytes sent in responses |
+| `dynamo_component_response_bytes_total` | counter | Total bytes of encoded response frames passed to the response publisher. Counted before each send, including failed sends. Does not measure bytes delivered to the client. |
 | `dynamo_component_total_blocks` | gauge | Total number of KV cache blocks available on the worker |
 | `dynamo_component_uptime_seconds` | gauge | Total uptime of the DistributedRuntime |
 
