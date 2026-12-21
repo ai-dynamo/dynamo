@@ -1331,6 +1331,32 @@ pub(crate) fn classify_discovery_change(
     }
 }
 
+/// Removes same-ID model cards whose immutable fields changed from `known`, returning
+/// `DiscoveryEvent::Removed` for each so a subsequent snapshot reconciliation emits
+/// `DiscoveryEvent::Added` for the replacement instead of rejecting it.
+///
+/// Only callers whose snapshot comes from daemon-accepted state (Kubernetes discovery)
+/// should invoke this; non-Kubernetes backends keep rejecting immutable mutations.
+pub(crate) fn remove_replaced_model_cards(
+    known: &mut HashMap<DiscoveryInstanceId, DiscoveryInstance>,
+    current: &HashMap<DiscoveryInstanceId, DiscoveryInstance>,
+) -> Vec<DiscoveryEvent> {
+    let mut removed = Vec::new();
+    known.retain(|id, old| {
+        if matches!(id, DiscoveryInstanceId::Model(_))
+            && current
+                .get(id)
+                .is_some_and(|new| classify_discovery_change(Some(old), new).is_err())
+        {
+            removed.push(DiscoveryEvent::Removed(id.clone()));
+            false
+        } else {
+            true
+        }
+    });
+    removed
+}
+
 /// Reconcile an authoritative snapshot while retaining the last valid value for
 /// any model card that attempts an immutable mutation.
 pub(crate) fn reconcile_discovery_snapshot(
