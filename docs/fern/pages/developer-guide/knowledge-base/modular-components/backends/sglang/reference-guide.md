@@ -135,6 +135,11 @@ DynamoGraphDeployment (`environment: kubernetes`) therefore sees one worker per 
 with `environment: virtual` counts every gateway child as a worker, so its worker-count check
 does not match the single forward-pass metrics worker of each engine.
 
+Upgrade the Planner before you enable gateway mode with forward-pass metrics. With etcd or file
+discovery each gateway child registers its own worker id, and an older Planner, such as
+v1.7.1, expects forward-pass metrics from every one of them. The children that publish none
+then count as `missing_fpm`, and the Planner discards the load data of the whole pool.
+
 On a multi-node engine (`--nnodes` above 1), gateway mode with forward-pass metrics is not
 supported yet, and the worker fails at startup. Keep `--gateway-workers` and
 `--tokenizer-worker-num` at `1` (the default) there. This also applies to operator-managed
