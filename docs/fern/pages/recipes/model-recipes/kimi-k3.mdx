@@ -331,7 +331,7 @@ kubectl apply -f recipes/kimi-k3/sglang/disagg-gb300-agentic/deploy.yaml -n ${NA
 
 <div data-sku="gb300-certified" data-variant="disagg">
 
-The certified manifest needs no model-cache PVC: each worker downloads the pinned checkpoint and DSpark draft revisions into its own `emptyDir` volume at startup, so each of the four worker Pods downloads both, and the startup probe waits up to 4 hours. The manifest creates its ComputeDomain and keeps the four worker Pods in one NVLink clique with Pod affinity on `nvidia.com/gpu.clique`.
+The certified manifest needs no model-cache PVC: an init container in each worker Pod downloads the pinned checkpoint and DSpark draft revisions into its own `emptyDir` volume, so each of the four worker Pods downloads both. The manifest creates its ComputeDomain and keeps the four worker Pods in one NVLink clique with Pod affinity on `nvidia.com/gpu.clique`.
 
 ```bash
 export DGD=kimi-k3-sglang-gb300-disagg-agentic-certified
@@ -440,7 +440,7 @@ The GB300 Certified target differs from the open-source GB300 disaggregated targ
 - Its decode worker sets `--mem-fraction-static` to 0.88 instead of 0.92, the value the GB200 targets use. At 0.92, the decode worker ran out of GPU memory in a DSpark softmax about 4 minutes into the OCRBench v2 run. All other engine settings match.
 - It uses the 1.8.0 enterprise images, which publish on NGC with the Dynamo 1.8.0 release. NIM Factory certified it on 1.8.0.
 - It is a single manifest that declares its own ComputeDomain and pins the checkpoint and DSpark draft revisions. Its resource names end in `-certified`, so it can run beside the open-source target in one namespace.
-- Each worker downloads both checkpoints into an `emptyDir` volume, in place of the `shared-model-cache` PVC, so offline mode is off. To download once and reuse the weights across pods, create the `shared-model-cache` PVC from `recipes/kimi-k3/model-cache/model-cache.yaml` with a ReadWriteMany storage class that supports file locking, then replace the `hf-cache` `emptyDir` in every worker with that PVC, mounted at `/hf-cache` with `subPath: hub`.
+- Each worker Pod downloads both checkpoints into an `emptyDir` volume, in place of the `shared-model-cache` PVC, so offline mode is off. The `download-model` init container writes flat `kimi-k3-serving` and `kimi-k3-dspark-serving` directories, not the standard Hugging Face cache layout, so do not point all four init containers at one shared volume. To download once and reuse the weights across pods, create the `shared-model-cache` PVC from `recipes/kimi-k3/model-cache/model-cache.yaml`, populate `kimi-k3-serving` and `kimi-k3-dspark-serving` under its `hub` directory once with the init container's `snapshot_download` commands, then in every worker replace the `hf-cache` `emptyDir` with that PVC, mounted at `/hf-cache` with `subPath: hub`, and remove the `download-model` init container.
 - It accepts text and image input only; video is not supported.
 
 ## Workaround: Health Check During Long Prefill
