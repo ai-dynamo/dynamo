@@ -250,7 +250,7 @@ def _parse_url(url: str):
         return urlparse(url)
     except ValueError as exc:
         raise UrlValidationError(
-            f"Invalid URL {describe_media_source(url)!r}: {exc}"
+            f"Invalid URL {describe_media_source(url)!r}"
         ) from exc
 
 

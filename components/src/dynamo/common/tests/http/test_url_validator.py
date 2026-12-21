@@ -9,6 +9,7 @@ the media loaders, so they run quickly with no network and no vLLM imports.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
 import re
@@ -799,8 +800,6 @@ async def test_validate_url_blocks_trailing_dot_fqdn_before_dns(
     url: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Trailing-dot FQDNs must match _BLOCKED_HOSTS without reaching DNS."""
-    import asyncio
-
     loop = asyncio.get_running_loop()
 
     async def fail_if_called(host, port):
@@ -825,3 +824,18 @@ async def test_malformed_url_raises_url_validation_error_not_bare_value_error(
     for fn in (validate_url, validate_media_url, validate_media_reference):
         with pytest.raises(UrlValidationError, match="Invalid URL"):
             await fn(malformed, policy)
+
+
+async def test_malformed_url_error_omits_credentials_and_stays_bounded() -> None:
+    """NFKC netloc ValueError embeds raw authority; keep it out of public errors."""
+    secret = "super-secret-token"
+    malformed = f"https://user:{secret}@{'a' * 200_000}\uff0f.example/image.png"
+    policy = UrlValidationPolicy()
+
+    with pytest.raises(UrlValidationError) as excinfo:
+        await validate_url(malformed, policy)
+
+    message = str(excinfo.value)
+    assert secret not in message
+    assert len(message) < 500
+    assert isinstance(excinfo.value.__cause__, ValueError)
