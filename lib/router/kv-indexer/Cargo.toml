@@ -21,6 +21,8 @@ bench = ["dynamo-router-protocol/bench"]
 testing = ["dynamo-router-protocol/testing"]
 # The KV indexer written in Rattle; links librattle_kv_indexer.so from lib/router/rattle.
 rattle = ["dep:dynamo-rattle-sys"]
+# Also keeps the lower tier's edges and owner block indexes in Rattle (`lib/router/rattle/lower_tier`).
+rattle-lower-tier = ["rattle"]
 
 [dependencies]
 dynamo-rattle-sys = { workspace = true, optional = true }

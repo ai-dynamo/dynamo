@@ -7,6 +7,7 @@
 //! slices: each call returns how many items there are, and fills as many as fit.
 
 use kv_indexer::{Block, Dump, EventError, Matcher, Rank, Tree};
+use lower_tier::{Edges, Head, Owned};
 use queue_admission::{Limits as QueueLimits, Usage};
 use session_binding::{Entry, Target, Version};
 use slot_limits::{Limits, Load, Prefill};
@@ -545,4 +546,76 @@ pub extern "C" fn rattle_softmax_index(
 #[unsafe(no_mangle)]
 pub extern "C" fn rattle_xxh3_64(data: &[u8], seed: u64) -> u64 {
     block_hash::xxh3_64(data, seed)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_lt_edges_new(shards: usize) -> *mut Edges {
+    Box::into_raw(Box::new(Edges::new(shards)))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_lt_edges_free(edges: *mut Edges) {
+    drop(unsafe { Box::from_raw(edges) });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_lt_owned_new() -> *mut Owned {
+    Box::into_raw(Box::new(Owned::new()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rattle_lt_owned_free(owned: *mut Owned) {
+    drop(unsafe { Box::from_raw(owned) });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_lt_store(
+    edges: &Edges,
+    owned: &mut Owned,
+    owner: u32,
+    parent: u64,
+    externals: &[u64],
+    locals: &[u64],
+) -> usize {
+    lower_tier::store(edges, owned, owner, parent, externals, locals)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_lt_remove(edges: &Edges, owned: &mut Owned, owner: u32, externals: &[u64]) {
+    lower_tier::remove(edges, owned, owner, externals);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_lt_clear(edges: &Edges, owned: &mut Owned, owner: u32) {
+    lower_tier::clear(edges, owned, owner);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_lt_owned_len(owned: &Owned) -> usize {
+    owned.len()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_lt_owned_read(
+    owned: &Owned,
+    externals: &mut [u64],
+    parents: &mut [u64],
+    locals: &mut [u64],
+) -> usize {
+    owned.read(externals, parents, locals)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_lt_head(edges: &Edges, parent: u64, local: u64, head: &mut Head) -> bool {
+    edges.head(parent, local, head)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_lt_has(edges: &Edges, parent: u64, local: u64, ids: &[u32], found: &mut [bool]) -> bool {
+    edges.has(parent, local, ids, found)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_lt_owners(edges: &Edges, parent: u64, local: u64, exact_only: bool, out: &mut [u32]) -> usize {
+    edges.owners(parent, local, exact_only, out)
 }

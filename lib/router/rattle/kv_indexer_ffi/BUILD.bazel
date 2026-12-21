@@ -12,6 +12,7 @@ rattle_library(
         "//block_hash",
         "//cache_hits",
         "//kv_indexer",
+        "//lower_tier",
         "//queue_admission",
         "//session_binding",
         "//slot_limits",

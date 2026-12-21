@@ -1,0 +1,953 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The lower tier's continuation edges, written in Rattle.
+//!
+//! An edge goes from a parent block, by the hash of the next block's tokens, to that block's
+//! sequence hash, its child, and lists the owners that hold it. Every lane writes edges and
+//! every query reads them at once, so they sit in open-addressed tables, one per shard, each
+//! behind its own lock. An owner's [`Owned`] maps each block it holds to that block's edge,
+//! so a removal can name blocks by sequence hash alone.
+//!
+//! Owners are ids that the caller interns. An exact owner's id has `EXACT` set, and no owner's
+//! id is `NONE`.
+
+#![targets("x86_64-linux")]
+
+use std::sync::RwLock;
+
+/// Set in the id of an exact (cache) owner.
+pub const EXACT: u32 = 0x8000_0000;
+
+/// Marks an empty slot of a [`Many`]; no owner has this id.
+pub const NONE: u32 = 0xFFFF_FFFF;
+
+/// What a query sees of one edge.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Head {
+    pub child: u64,
+    /// XOR of `mix` over the owners, for more than two.
+    pub fp: u64,
+    /// How many owners hold the edge, and how many of them are exact.
+    pub count: u32,
+    pub exact: u32,
+    /// The owners, for at most two. One owner is in both.
+    pub a: u32,
+    pub b: u32,
+}
+
+/// An owner's identity in an edge's fingerprint.
+#[total]
+pub fn mix(id: u32) -> u64 {
+    let x = (id as u64).wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[total]
+fn hash(parent: u64, local: u64) -> u64 {
+    let mixed = parent.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ local.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    (mixed ^ (mixed >> 32)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+}
+
+#[total]
+fn exact_count(id: u32) -> u32 {
+    if id & EXACT != 0 { 1 } else { 0 }
+}
+
+/// One slot of a shard. `count` 0 marks an empty slot. With more than two owners, `a` is the
+/// index of their [`Many`].
+#[derive(Clone, Copy)]
+struct Edge {
+    parent: u64,
+    local: u64,
+    child: u64,
+    count: u32,
+    a: u32,
+    b: u32,
+}
+
+const EMPTY: Edge = Edge { parent: 0, local: 0, child: 0, count: 0, a: 0, b: 0 };
+
+/// The owners of an edge that has more than two: an open-addressed set with linear probing and
+/// backward-shift deletion, at most half full, so a query's lookup of an owner that isn't there
+/// stops early.
+#[derive(Drop)]
+struct Many {
+    /// Empty, or a power of two long; `NONE` marks an empty slot.
+    slots: Vec<u32>,
+    len: usize,
+    exact: u32,
+    fp: u64,
+}
+
+impl Many {
+    fn new() -> Many {
+        Many { slots: Vec::new(), len: 0, exact: 0, fp: 0 }
+    }
+
+    fn mask(&self) -> usize {
+        self.slots.len().wrapping_sub(1)
+    }
+
+    fn home(&self, id: u32) -> usize {
+        ((mix(id) >> 32) as usize) & self.mask()
+    }
+
+    fn find(&self, id: u32) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.mask();
+        let mut at = self.home(id);
+        loop {
+            match self.slots.get(at) {
+                Some(&slot) => {
+                    if slot == id {
+                        return Some(at);
+                    }
+                    if slot == NONE {
+                        return None;
+                    }
+                }
+                None => return None,
+            }
+            at = at.wrapping_add(1) & mask;
+        }
+    }
+
+    fn contains(&self, id: u32) -> bool {
+        match self.find(id) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    fn grow(&mut self) {
+        let size = if self.slots.is_empty() { 8 } else { self.slots.len().saturating_mul(2) };
+        let mut slots: Vec<u32> = Vec::new();
+        slots.resize(size, NONE);
+        let old = std::mem::replace(&mut self.slots, slots);
+        let mask = self.mask();
+        for &id in old.iter() {
+            if id == NONE {
+                continue;
+            }
+            let mut at = self.home(id);
+            loop {
+                match self.slots.get_mut(at) {
+                    Some(slot) => {
+                        if *slot == NONE {
+                            *slot = id;
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+                at = at.wrapping_add(1) & mask;
+            }
+        }
+    }
+
+    /// Adds `id` unless it is there. True if it was not.
+    fn insert(&mut self, id: u32) -> bool {
+        if id == NONE {
+            return false;
+        }
+        if self.len.saturating_add(1).saturating_mul(2) > self.slots.len() {
+            self.grow();
+        }
+        let mask = self.mask();
+        let mut at = self.home(id);
+        loop {
+            match self.slots.get_mut(at) {
+                Some(slot) => {
+                    if *slot == id {
+                        return false;
+                    }
+                    if *slot == NONE {
+                        *slot = id;
+                        self.len = self.len.saturating_add(1);
+                        self.fp = self.fp ^ mix(id);
+                        self.exact = self.exact.saturating_add(exact_count(id));
+                        return true;
+                    }
+                }
+                None => return false,
+            }
+            at = at.wrapping_add(1) & mask;
+        }
+    }
+
+    /// Takes `id` out. True if it was there.
+    fn remove(&mut self, id: u32) -> bool {
+        let found = match self.find(id) {
+            Some(at) => at,
+            None => return false,
+        };
+        let mask = self.mask();
+        let mut hole = found;
+        let mut next = found;
+        loop {
+            next = next.wrapping_add(1) & mask;
+            let moved = match self.slots.get(next) {
+                Some(&slot) => slot,
+                None => break,
+            };
+            if moved == NONE {
+                break;
+            }
+            let home = self.home(moved);
+            if (next.wrapping_sub(home) & mask) >= (next.wrapping_sub(hole) & mask) {
+                if let Some(slot) = self.slots.get_mut(hole) {
+                    *slot = moved;
+                }
+                hole = next;
+            }
+        }
+        if let Some(slot) = self.slots.get_mut(hole) {
+            *slot = NONE;
+        }
+        self.len = self.len.saturating_sub(1);
+        self.fp = self.fp ^ mix(id);
+        self.exact = self.exact.saturating_sub(exact_count(id));
+        true
+    }
+
+    /// The first two owners, in slot order.
+    fn first_two(&self) -> (u32, u32) {
+        let mut pair = (NONE, NONE);
+        for &id in self.slots.iter() {
+            if id == NONE {
+                continue;
+            }
+            if pair.0 == NONE {
+                pair.0 = id;
+            } else {
+                pair.1 = id;
+                return pair;
+            }
+        }
+        pair
+    }
+}
+
+/// One shard: linear probing, backward-shift deletion, at most three quarters full.
+#[derive(Drop)]
+struct Table {
+    /// Empty, or a power of two long.
+    slots: Vec<Edge>,
+    len: usize,
+    many: Vec<Many>,
+    /// Indices of `many` that no edge uses.
+    free: Vec<u32>,
+}
+
+impl Table {
+    fn new() -> Table {
+        Table { slots: Vec::new(), len: 0, many: Vec::new(), free: Vec::new() }
+    }
+
+    fn mask(&self) -> usize {
+        self.slots.len().wrapping_sub(1)
+    }
+
+    fn home(&self, parent: u64, local: u64) -> usize {
+        ((hash(parent, local) >> 32) as usize) & self.mask()
+    }
+
+    fn find(&self, parent: u64, local: u64) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.mask();
+        let mut at = self.home(parent, local);
+        loop {
+            match self.slots.get(at) {
+                Some(slot) => {
+                    if slot.count == 0 {
+                        return None;
+                    }
+                    if slot.parent == parent && slot.local == local {
+                        return Some(at);
+                    }
+                }
+                None => return None,
+            }
+            at = at.wrapping_add(1) & mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let size = if self.slots.is_empty() { 16 } else { self.slots.len().saturating_mul(2) };
+        let mut slots: Vec<Edge> = Vec::new();
+        slots.resize(size, EMPTY);
+        let old = std::mem::replace(&mut self.slots, slots);
+        let mask = self.mask();
+        for slot in old.iter() {
+            if slot.count == 0 {
+                continue;
+            }
+            let mut at = self.home(slot.parent, slot.local);
+            loop {
+                match self.slots.get_mut(at) {
+                    Some(target) => {
+                        if target.count == 0 {
+                            *target = *slot;
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+                at = at.wrapping_add(1) & mask;
+            }
+        }
+    }
+
+    /// Keeps `many` and returns its index, or `0xFFFF_FFFF` with every index taken.
+    fn place(&mut self, many: Many) -> u32 {
+        match self.free.pop() {
+            Some(index) => {
+                if let Some(slot) = self.many.get_mut(index as usize) {
+                    *slot = many;
+                }
+                index
+            }
+            None => {
+                let index = self.many.len();
+                // Each `Many` takes at least 40 bytes, so 2^32 of them never fit in memory.
+                if index >= 0xFFFF_FFFF {
+                    return 0xFFFF_FFFF;
+                }
+                self.many.push(many);
+                index as u32
+            }
+        }
+    }
+
+    fn release(&mut self, index: u32) {
+        if let Some(slot) = self.many.get_mut(index as usize) {
+            *slot = Many::new();
+            self.free.push(index);
+        }
+    }
+
+    /// `edge` with `owner` among its owners.
+    fn joined(&mut self, edge: Edge, owner: u32) -> Edge {
+        if edge.count == 1 {
+            if edge.a == owner {
+                return edge;
+            }
+            return Edge {
+                parent: edge.parent,
+                local: edge.local,
+                child: edge.child,
+                count: 2,
+                a: edge.a,
+                b: owner,
+            };
+        }
+        if edge.count == 2 {
+            if edge.a == owner || edge.b == owner {
+                return edge;
+            }
+            let mut many = Many::new();
+            many.insert(edge.a);
+            many.insert(edge.b);
+            many.insert(owner);
+            let index = self.place(many);
+            // Out of `Many` indexes, which can't happen: leave the edge as it was.
+            if index == 0xFFFF_FFFF {
+                return edge;
+            }
+            return Edge {
+                parent: edge.parent,
+                local: edge.local,
+                child: edge.child,
+                count: 3,
+                a: index,
+                b: 0,
+            };
+        }
+        match self.many.get_mut(edge.a as usize) {
+            Some(many) => {
+                if many.insert(owner) {
+                    Edge {
+                        parent: edge.parent,
+                        local: edge.local,
+                        child: edge.child,
+                        count: edge.count.saturating_add(1),
+                        a: edge.a,
+                        b: edge.b,
+                    }
+                } else {
+                    edge
+                }
+            }
+            None => edge,
+        }
+    }
+
+    /// Adds `owner` to the edge from `parent` by `local`, which leads to `child`, and makes the
+    /// edge if there is none. False, changing nothing, if the edge leads to another child.
+    fn add(&mut self, parent: u64, local: u64, child: u64, owner: u32) -> bool {
+        if self.len.saturating_add(1).saturating_mul(4) > self.slots.len().saturating_mul(3) {
+            self.grow();
+        }
+        let mask = self.mask();
+        let mut at = self.home(parent, local);
+        loop {
+            let slot = match self.slots.get(at) {
+                Some(slot) => *slot,
+                None => return false,
+            };
+            if slot.count == 0 {
+                if let Some(target) = self.slots.get_mut(at) {
+                    *target = Edge { parent, local, child, count: 1, a: owner, b: owner };
+                }
+                self.len = self.len.saturating_add(1);
+                return true;
+            }
+            if slot.parent == parent && slot.local == local {
+                if slot.child != child {
+                    return false;
+                }
+                let updated = self.joined(slot, owner);
+                if let Some(target) = self.slots.get_mut(at) {
+                    *target = updated;
+                }
+                return true;
+            }
+            at = at.wrapping_add(1) & mask;
+        }
+    }
+
+    /// Empties the slot at `hole`, pulling back each later entry of its run that may sit there.
+    fn delete(&mut self, hole: usize) {
+        let mask = self.mask();
+        let mut hole = hole;
+        let mut next = hole;
+        loop {
+            next = next.wrapping_add(1) & mask;
+            let moved = match self.slots.get(next) {
+                Some(slot) => *slot,
+                None => break,
+            };
+            if moved.count == 0 {
+                break;
+            }
+            let home = self.home(moved.parent, moved.local);
+            if (next.wrapping_sub(home) & mask) >= (next.wrapping_sub(hole) & mask) {
+                if let Some(slot) = self.slots.get_mut(hole) {
+                    *slot = moved;
+                }
+                hole = next;
+            }
+        }
+        if let Some(slot) = self.slots.get_mut(hole) {
+            *slot = EMPTY;
+        }
+        self.len = self.len.saturating_sub(1);
+    }
+
+    /// Takes `owner` off the edge from `parent` by `local`, and drops the edge once no one
+    /// holds it.
+    fn take(&mut self, parent: u64, local: u64, owner: u32) {
+        let at = match self.find(parent, local) {
+            Some(at) => at,
+            None => return,
+        };
+        let edge = match self.slots.get(at) {
+            Some(slot) => *slot,
+            None => return,
+        };
+        if edge.count == 1 {
+            if edge.a == owner {
+                self.delete(at);
+            }
+            return;
+        }
+        if edge.count == 2 {
+            let other = if edge.a == owner {
+                edge.b
+            } else if edge.b == owner {
+                edge.a
+            } else {
+                return;
+            };
+            if let Some(slot) = self.slots.get_mut(at) {
+                slot.count = 1;
+                slot.a = other;
+                slot.b = other;
+            }
+            return;
+        }
+        let index = edge.a;
+        let mut pair = (0u32, 0u32);
+        match self.many.get_mut(index as usize) {
+            Some(many) => {
+                if !many.remove(owner) {
+                    return;
+                }
+                pair = many.first_two();
+            }
+            None => return,
+        }
+        if edge.count == 3 {
+            self.release(index);
+            if let Some(slot) = self.slots.get_mut(at) {
+                slot.count = 2;
+                slot.a = pair.0;
+                slot.b = pair.1;
+            }
+        } else if let Some(slot) = self.slots.get_mut(at) {
+            slot.count = edge.count.saturating_sub(1);
+        }
+    }
+
+    fn head(&self, parent: u64, local: u64, head: &mut Head) -> bool {
+        let edge = match self.find(parent, local) {
+            Some(at) => match self.slots.get(at) {
+                Some(slot) => *slot,
+                None => return false,
+            },
+            None => return false,
+        };
+        head.child = edge.child;
+        head.count = edge.count;
+        if edge.count <= 2 {
+            head.a = edge.a;
+            head.b = edge.b;
+            head.fp = 0;
+            head.exact = if edge.count == 1 {
+                exact_count(edge.a)
+            } else {
+                exact_count(edge.a).wrapping_add(exact_count(edge.b))
+            };
+            return true;
+        }
+        match self.many.get(edge.a as usize) {
+            Some(many) => {
+                head.a = 0;
+                head.b = 0;
+                head.fp = many.fp;
+                head.exact = many.exact;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn has(&self, parent: u64, local: u64, ids: &[u32], found: &mut [bool]) -> bool {
+        let edge = match self.find(parent, local) {
+            Some(at) => match self.slots.get(at) {
+                Some(slot) => *slot,
+                None => return false,
+            },
+            None => return false,
+        };
+        let many = if edge.count > 2 {
+            match self.many.get(edge.a as usize) {
+                Some(many) => Some(many),
+                None => return false,
+            }
+        } else {
+            None
+        };
+        let mut i = 0;
+        while i < ids.len() && i < found.len() {
+            let id = ids[i];
+            found[i] = match many {
+                Some(many) => many.contains(id),
+                None => edge.a == id || (edge.count == 2 && edge.b == id),
+            };
+            i += 1;
+        }
+        true
+    }
+
+    fn owners(&self, parent: u64, local: u64, exact_only: bool, out: &mut [u32]) -> usize {
+        let edge = match self.find(parent, local) {
+            Some(at) => match self.slots.get(at) {
+                Some(slot) => *slot,
+                None => return 0,
+            },
+            None => return 0,
+        };
+        if edge.count <= 2 {
+            let mut n: usize = 0;
+            let both = [edge.a, edge.b];
+            let mut i = 0;
+            while i < 2 && i < edge.count as usize {
+                let id = both[i];
+                if !exact_only || id & EXACT != 0 {
+                    if let Some(slot) = out.get_mut(n) {
+                        *slot = id;
+                    }
+                    n = n.saturating_add(1);
+                }
+                i += 1;
+            }
+            return n;
+        }
+        let many = match self.many.get(edge.a as usize) {
+            Some(many) => many,
+            None => return 0,
+        };
+        let mut n: usize = 0;
+        for &id in many.slots.iter() {
+            if id == NONE || (exact_only && id & EXACT == 0) {
+                continue;
+            }
+            if let Some(slot) = out.get_mut(n) {
+                *slot = id;
+            }
+            n = n.saturating_add(1);
+        }
+        n
+    }
+}
+
+/// Every edge, in shards that are each behind a lock.
+#[derive(Drop)]
+pub struct Edges {
+    shards: Vec<RwLock<Table>>,
+}
+
+impl Edges {
+    /// With `shards` shards, or one if `shards` is 0.
+    pub fn new(shards: usize) -> Edges {
+        let wanted = if shards == 0 { 1 } else { shards };
+        let mut list: Vec<RwLock<Table>> = Vec::new();
+        let mut i: usize = 0;
+        while i < wanted {
+            list.push(RwLock::new(Table::new()));
+            i += 1;
+        }
+        Edges { shards: list }
+    }
+
+    fn shard(&self, parent: u64, local: u64) -> Option<&RwLock<Table>> {
+        let n = self.shards.len();
+        if n == 0 {
+            return None;
+        }
+        self.shards.get(((hash(parent, local) & 0xFFFF) as usize) % n)
+    }
+
+    fn take(&self, key: Key, owner: u32) {
+        if let Some(shard) = self.shard(key.parent, key.local) {
+            let mut table = shard.write();
+            table.take(key.parent, key.local, owner);
+        }
+    }
+
+    /// The edge from `parent` by `local`, if there is one.
+    pub fn head(&self, parent: u64, local: u64, head: &mut Head) -> bool {
+        match self.shard(parent, local) {
+            Some(shard) => {
+                let table = shard.read();
+                table.head(parent, local, head)
+            }
+            None => false,
+        }
+    }
+
+    /// Whether each of `ids` holds the edge from `parent` by `local`, written to the same place
+    /// of `found`. False, with nothing written, if there is no such edge.
+    pub fn has(&self, parent: u64, local: u64, ids: &[u32], found: &mut [bool]) -> bool {
+        match self.shard(parent, local) {
+            Some(shard) => {
+                let table = shard.read();
+                table.has(parent, local, ids, found)
+            }
+            None => false,
+        }
+    }
+
+    /// The owners of the edge from `parent` by `local`, in no set order, or
+    /// just its exact owners. Returns how many there are and writes as many as fit in `out`.
+    pub fn owners(&self, parent: u64, local: u64, exact_only: bool, out: &mut [u32]) -> usize {
+        match self.shard(parent, local) {
+            Some(shard) => {
+                let table = shard.read();
+                table.owners(parent, local, exact_only, out)
+            }
+            None => 0,
+        }
+    }
+}
+
+/// The edge a held block hangs on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Key {
+    pub parent: u64,
+    pub local: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Held {
+    external: u64,
+    key: Key,
+}
+
+const EMPTY_HELD: Held = Held { external: 0, key: Key { parent: 0, local: 0 } };
+
+/// One owner's blocks: an open-addressed table from sequence hash to [`Key`], with linear
+/// probing and backward-shift deletion. Hash 0 marks an empty slot, so a block hashed to 0 is
+/// kept aside. The table is never more than half full.
+#[derive(Drop)]
+pub struct Owned {
+    /// Empty, or a power of two long.
+    slots: Vec<Held>,
+    len: usize,
+    zero: Option<Key>,
+}
+
+impl Owned {
+    pub fn new() -> Owned {
+        Owned { slots: Vec::new(), len: 0, zero: None }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    fn mask(&self) -> usize {
+        self.slots.len().wrapping_sub(1)
+    }
+
+    fn home(&self, external: u64) -> usize {
+        let mixed = external.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let folded = (mixed ^ (mixed >> 32)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        ((folded >> 32) as usize) & self.mask()
+    }
+
+    pub fn get(&self, external: u64) -> Option<Key> {
+        if external == 0 {
+            return self.zero;
+        }
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.mask();
+        let mut at = self.home(external);
+        loop {
+            match self.slots.get(at) {
+                Some(slot) => {
+                    if slot.external == external {
+                        return Some(slot.key);
+                    }
+                    if slot.external == 0 {
+                        return None;
+                    }
+                }
+                None => return None,
+            }
+            at = at.wrapping_add(1) & mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let size = if self.slots.is_empty() { 16 } else { self.slots.len().saturating_mul(2) };
+        let mut slots: Vec<Held> = Vec::new();
+        slots.resize(size, EMPTY_HELD);
+        let old = std::mem::replace(&mut self.slots, slots);
+        let mask = self.mask();
+        for slot in old.iter() {
+            if slot.external == 0 {
+                continue;
+            }
+            let mut at = self.home(slot.external);
+            loop {
+                match self.slots.get_mut(at) {
+                    Some(target) => {
+                        if target.external == 0 {
+                            *target = *slot;
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+                at = at.wrapping_add(1) & mask;
+            }
+        }
+    }
+
+    /// Sets the edge that `external` hangs on.
+    pub fn insert(&mut self, external: u64, key: Key) {
+        if external == 0 {
+            if self.zero.is_none() {
+                self.len = self.len.saturating_add(1);
+            }
+            self.zero = Some(key);
+            return;
+        }
+        if self.len.saturating_add(1).saturating_mul(2) > self.slots.len() {
+            self.grow();
+        }
+        let mask = self.mask();
+        let mut at = self.home(external);
+        loop {
+            match self.slots.get_mut(at) {
+                Some(slot) => {
+                    if slot.external == external {
+                        slot.key = key;
+                        return;
+                    }
+                    if slot.external == 0 {
+                        slot.external = external;
+                        slot.key = key;
+                        self.len = self.len.saturating_add(1);
+                        return;
+                    }
+                }
+                None => return,
+            }
+            at = at.wrapping_add(1) & mask;
+        }
+    }
+
+    pub fn remove(&mut self, external: u64) -> Option<Key> {
+        if external == 0 {
+            let old = self.zero;
+            if old.is_some() {
+                self.len = self.len.saturating_sub(1);
+            }
+            self.zero = None;
+            return old;
+        }
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.mask();
+        let mut hole = self.home(external);
+        let mut found = EMPTY_HELD.key;
+        loop {
+            match self.slots.get(hole) {
+                Some(slot) => {
+                    if slot.external == external {
+                        found = slot.key;
+                        break;
+                    }
+                    if slot.external == 0 {
+                        return None;
+                    }
+                }
+                None => return None,
+            }
+            hole = hole.wrapping_add(1) & mask;
+        }
+        self.len = self.len.saturating_sub(1);
+        let mut next = hole;
+        loop {
+            next = next.wrapping_add(1) & mask;
+            let moved = match self.slots.get(next) {
+                Some(slot) => *slot,
+                None => break,
+            };
+            if moved.external == 0 {
+                break;
+            }
+            let home = self.home(moved.external);
+            if (next.wrapping_sub(home) & mask) >= (next.wrapping_sub(hole) & mask) {
+                if let Some(slot) = self.slots.get_mut(hole) {
+                    *slot = moved;
+                }
+                hole = next;
+            }
+        }
+        if let Some(slot) = self.slots.get_mut(hole) {
+            *slot = EMPTY_HELD;
+        }
+        Some(found)
+    }
+
+    /// Each held block's sequence hash, parent and local hash, written to the same place of
+    /// the three slices as far as they fit. Returns how many blocks there are.
+    pub fn read(&self, externals: &mut [u64], parents: &mut [u64], locals: &mut [u64]) -> usize {
+        let mut n: usize = 0;
+        if let Some(key) = self.zero {
+            write_held(externals, parents, locals, n, 0, key);
+            n = n.saturating_add(1);
+        }
+        for slot in self.slots.iter() {
+            if slot.external != 0 {
+                write_held(externals, parents, locals, n, slot.external, slot.key);
+                n = n.saturating_add(1);
+            }
+        }
+        n
+    }
+}
+
+fn write_held(externals: &mut [u64], parents: &mut [u64], locals: &mut [u64], at: usize, external: u64, key: Key) {
+    if let Some(slot) = externals.get_mut(at) {
+        *slot = external;
+    }
+    if let Some(slot) = parents.get_mut(at) {
+        *slot = key.parent;
+    }
+    if let Some(slot) = locals.get_mut(at) {
+        *slot = key.local;
+    }
+}
+
+/// Stores a chain of `owner`'s blocks under `parent`: block `i` has sequence hash
+/// `externals[i]` and local hash `locals[i]`. Stops at the first block that `owner` already
+/// holds on another edge, or whose edge leads to another child, as no block after it can
+/// hang where it names. Returns how many blocks it stored.
+pub fn store(edges: &Edges, owned: &mut Owned, owner: u32, parent: u64, externals: &[u64], locals: &[u64]) -> usize {
+    let mut parent = parent;
+    let mut i: usize = 0;
+    while i < externals.len() && i < locals.len() {
+        let external = externals[i];
+        let local = locals[i];
+        let key = Key { parent, local };
+        if let Some(existing) = owned.get(external) {
+            if existing != key {
+                break;
+            }
+        }
+        let added = match edges.shard(parent, local) {
+            Some(shard) => {
+                let mut table = shard.write();
+                table.add(parent, local, external, owner)
+            }
+            None => false,
+        };
+        if !added {
+            break;
+        }
+        owned.insert(external, key);
+        parent = external;
+        i += 1;
+    }
+    i
+}
+
+/// Takes `owner` off each of the named blocks that it holds.
+pub fn remove(edges: &Edges, owned: &mut Owned, owner: u32, externals: &[u64]) {
+    for &external in externals {
+        if let Some(key) = owned.remove(external) {
+            edges.take(key, owner);
+        }
+    }
+}
+
+/// Takes `owner` off every block that it holds.
+pub fn clear(edges: &Edges, owned: &mut Owned, owner: u32) {
+    if let Some(key) = owned.zero {
+        edges.take(key, owner);
+    }
+    for slot in owned.slots.iter() {
+        if slot.external != 0 {
+            edges.take(slot.key, owner);
+        }
+    }
+    owned.slots = Vec::new();
+    owned.len = 0;
+    owned.zero = None;
+}

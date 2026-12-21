@@ -14,6 +14,7 @@ language whose contracts are proved in AnTT. Each crate states what its Rust cou
 | `block_hash` | XXH3-64 with a seed, which `dynamo-kv-hashing` hashes every KV block with |
 | `cache_hits` | `cache_hit_estimates_from_tiered_matches` in `dynamo-scheduler`: weighted lower-tier hits and the cached tokens they cover |
 | `kv_indexer` | the KV indexer's primary tree: stores, removes, clears, matches and dumps per worker rank |
+| `lower_tier` | `LowerTierIndexer`'s continuation edges and each owner's block index in `dynamo-kv-indexer`: stores, removes, clears, and the owners of an edge |
 | `queue_admission` | `PolicyQueue`'s queue limits, policy score and DRR credit in `dynamo-admission` |
 | `session_binding` | `apply_replica_update`'s outcome, `rebound_target` and `validate_dispatch_target` in `dynamo-session-affinity` |
 | `slot_limits` | `BusyThresholds::has_room` and `PrefillLoadSnapshot::active_tokens_at` in `dynamo-slot-tracker` |
@@ -45,7 +46,7 @@ worker cost and softmax draw run in Rattle.
 The indexer runs in Rattle when `DYN_ROUTER_KV_INDEXER_BACKEND=rattle` is set; without the
 feature that setting logs a warning and keeps the default indexer.
 
-Two more parts are opt-in because each makes a small decision per call, and a call into
+Three more parts are opt-in because each makes a small decision per call, and a call into
 Rattle costs about 10 ns (its foreign entry looks up the thread's record), against about 1 ns
 for the inlined Rust:
 
@@ -56,6 +57,12 @@ for the inlined Rust:
   all its ranks in one call, but a lane's capacity check and prefill decay still make one call
   per rank they read. On `admission_core` it is 20–55% slower, and on `selection_core` at 4,096
   workers about 3–8% slower.
+
+- **`rattle-lower-tier`** keeps the lower tier's edges and each owner's blocks in Rattle; the
+  walk over them stays in Rust. On `lower_tier_timing` (1,000 workers whose chains branch off 32
+  shared prefixes, one thread, 6 runs each) it applies events 12–20% faster, 115–125 against
+  135–145 ns per block, but queries are about 11% slower, 50–53 against 45–47 µs. Each edge a
+  query reads costs a call into Rattle, and an edge with many owners copies their ids out.
 
 `dynamo-slot-tracker`'s `rattle-membership` feature also holds active prompts in a Rattle
 `kv_indexer` tree instead of the Rust prompt trie. `rattle` leaves it off because it is slower:

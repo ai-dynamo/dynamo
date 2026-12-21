@@ -21,11 +21,15 @@ use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 
+#[cfg(not(feature = "rattle-lower-tier"))]
 use dashmap::DashMap;
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+#[cfg(not(feature = "rattle-lower-tier"))]
+use rustc_hash::FxBuildHasher;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 #[cfg(feature = "bench")]
 use super::WorkerObservationState;
+#[cfg(not(feature = "rattle-lower-tier"))]
 use super::concurrent_radix_tree_compressed::mix_worker;
 use super::{
     EventKind, KvIndexerMetrics, KvRouterError, MatchObserver, SyncIndexer,
@@ -38,6 +42,26 @@ use crate::prelude::{
     ResidencyOwner, ResidencyOwnerKey, ResidencyProjection, ResidencyRoutingSnapshot, RouterEvent,
     WorkerId, WorkerWithDpRank,
 };
+
+#[cfg(feature = "rattle-lower-tier")]
+#[path = "lower_tier_rattle.rs"]
+mod rattle;
+
+/// What a walk reads of one edge.
+#[cfg(not(feature = "rattle-lower-tier"))]
+type EdgeView<'a> = EdgeOwnersEntry;
+#[cfg(feature = "rattle-lower-tier")]
+type EdgeView<'a> = rattle::RattleEdge<'a>;
+
+#[cfg(not(feature = "rattle-lower-tier"))]
+type Edges = DashMap<TransitionKey, EdgeOwnersEntry, FxBuildHasher>;
+#[cfg(feature = "rattle-lower-tier")]
+type Edges = rattle::RattleEdges;
+
+#[cfg(not(feature = "rattle-lower-tier"))]
+type OwnerBlocks = OwnerBlockIndex;
+#[cfg(feature = "rattle-lower-tier")]
+type OwnerBlocks = rattle::RattleOwned;
 
 type WorkerSet = FxHashSet<WorkerWithDpRank>;
 type HintSourceSet = FxHashSet<ResidencyOwnerKey>;
@@ -116,7 +140,7 @@ impl FetchSources {
     #[allow(clippy::too_many_arguments)]
     fn advance(
         &mut self,
-        edge: &EdgeOwnersEntry,
+        edge: &EdgeView<'_>,
         pos: usize,
         local_frontier: bool,
         covered_by_root: impl Fn(KvTransferCandidateSource) -> bool,
@@ -132,15 +156,9 @@ impl FetchSources {
         if self.previous_owners != Some(owner_set) {
             self.active.retain(|&source, &mut start| {
                 let present = match source {
-                    KvTransferCandidateSource::Worker(worker) => match edge {
-                        EdgeOwnersEntry::Single { owner, .. } => {
-                            view.owner(*owner) == Some(IndexedResidencyOwner::Worker(worker))
-                        }
-                        EdgeOwnersEntry::Pair(pair) => pair.owners.iter().any(|&owner| {
-                            view.owner(owner) == Some(IndexedResidencyOwner::Worker(worker))
-                        }),
-                        EdgeOwnersEntry::Multi(multi) => multi.workers.contains(&worker),
-                    },
+                    KvTransferCandidateSource::Worker(worker) => {
+                        edge.contains_worker_owner(worker, view)
+                    }
                     KvTransferCandidateSource::CacheOwner(owner) => {
                         edge.contains_exact_owner(owner, view.exact_id(owner))
                     }
@@ -205,6 +223,7 @@ impl FetchSources {
     }
 }
 
+#[cfg(not(feature = "rattle-lower-tier"))]
 type OwnerBlockIndex = FxHashMap<ExternalSequenceBlockHash, TransitionKey>;
 
 /// Exact owner identity. Edges store its [`OwnerId`]; full owners are kept once
@@ -233,6 +252,7 @@ impl IndexedResidencyOwner {
 
     /// Identity XORed into a multi-owner edge's fingerprint, as in the CRTC's
     /// `WorkerSet`. Exact owners are already BLAKE3 digests.
+    #[cfg(not(feature = "rattle-lower-tier"))]
     #[inline]
     fn fingerprint(self) -> u64 {
         match self {
@@ -293,10 +313,12 @@ impl OwnerTable {
     }
 
     /// Writer-side lookups; every id and owner passed here was interned.
+    #[cfg(not(feature = "rattle-lower-tier"))]
     fn owner(&self, id: OwnerId) -> IndexedResidencyOwner {
         self.snapshot.load().owners[id.0 as usize]
     }
 
+    #[cfg(not(feature = "rattle-lower-tier"))]
     fn id(&self, owner: IndexedResidencyOwner) -> OwnerId {
         self.snapshot.load().ids[&owner]
     }
@@ -350,7 +372,7 @@ struct OwnerBlockState {
     id: OwnerId,
     /// This owner's counter in [`OwnerTable`], kept equal to `blocks.len()`.
     block_count: Arc<AtomicU64>,
-    blocks: OwnerBlockIndex,
+    blocks: OwnerBlocks,
 }
 
 impl OwnerBlockState {
@@ -413,6 +435,7 @@ impl TransitionKey {
     }
 }
 
+#[cfg(not(feature = "rattle-lower-tier"))]
 /// Owners of one edge. Only `Single` is inline, so the value stays 16 bytes.
 #[derive(Debug, Clone)]
 enum EdgeOwnersEntry {
@@ -424,12 +447,14 @@ enum EdgeOwnersEntry {
     Multi(Box<MultiOwners>),
 }
 
+#[cfg(not(feature = "rattle-lower-tier"))]
 #[derive(Debug, Clone)]
 struct PairOwners {
     child_hash: ExternalSequenceBlockHash,
     owners: [OwnerId; 2],
 }
 
+#[cfg(not(feature = "rattle-lower-tier"))]
 #[derive(Debug, Clone)]
 struct MultiOwners {
     child_hash: ExternalSequenceBlockHash,
@@ -439,6 +464,7 @@ struct MultiOwners {
     owners_fp: u64,
 }
 
+#[cfg(not(feature = "rattle-lower-tier"))]
 impl MultiOwners {
     fn add(&mut self, owner: IndexedResidencyOwner) {
         let inserted = match owner {
@@ -486,7 +512,31 @@ enum OwnerSetFingerprint {
     Multi(usize, usize, u64),
 }
 
+#[cfg(not(feature = "rattle-lower-tier"))]
 impl EdgeOwnersEntry {
+    #[inline]
+    fn single_owner(&self) -> Option<OwnerId> {
+        match self {
+            Self::Single { owner, .. } => Some(*owner),
+            Self::Pair(_) | Self::Multi(_) => None,
+        }
+    }
+
+    /// Whether `worker` itself, not a cache owner projected to it, holds the edge.
+    #[inline]
+    fn contains_worker_owner(&self, worker: WorkerWithDpRank, view: OwnerView<'_>) -> bool {
+        match self {
+            Self::Single { owner, .. } => {
+                view.owner(*owner) == Some(IndexedResidencyOwner::Worker(worker))
+            }
+            Self::Pair(pair) => pair
+                .owners
+                .iter()
+                .any(|&owner| view.owner(owner) == Some(IndexedResidencyOwner::Worker(worker))),
+            Self::Multi(multi) => multi.workers.contains(&worker),
+        }
+    }
+
     #[inline]
     fn child_hash(&self) -> ExternalSequenceBlockHash {
         match self {
@@ -874,14 +924,17 @@ impl From<WireLowerTierMatchDetails> for LowerTierMatchDetails {
 /// Standalone lower-tier continuation index.
 pub struct LowerTierIndexer {
     pub(crate) native_block_ids: crate::native_block_ids::NativeBlockIds,
-    edges: DashMap<TransitionKey, EdgeOwnersEntry, FxBuildHasher>,
+    edges: Edges,
     owners: OwnerTable,
 }
 
 impl LowerTierIndexer {
     pub fn new() -> Self {
         Self {
+            #[cfg(not(feature = "rattle-lower-tier"))]
             edges: DashMap::with_hasher(FxBuildHasher),
+            #[cfg(feature = "rattle-lower-tier")]
+            edges: rattle::RattleEdges::new(),
             native_block_ids: crate::native_block_ids::NativeBlockIds::default(),
             owners: OwnerTable::default(),
         }
@@ -943,7 +996,6 @@ impl LowerTierIndexer {
         owner: ResidencyOwner,
         store_data: KvCacheStoreData,
     ) -> Result<(), KvCacheEventError> {
-        let mut parent_hash = store_data.parent_hash;
         let indexed_owner = IndexedResidencyOwner::from_exact(owner);
         let owner_state = worker_blocks.entry(indexed_owner).or_insert_with(|| {
             let id = self.owners.intern(indexed_owner);
@@ -951,52 +1003,72 @@ impl LowerTierIndexer {
                 owner,
                 id,
                 block_count: self.owners.block_count(id),
-                blocks: OwnerBlockIndex::default(),
+                blocks: OwnerBlocks::default(),
             }
         });
         if owner_state.owner != owner {
             return Err(KvCacheEventError::UnsupportedResidencyDomain);
         }
-        let owner_id = owner_state.id;
-        let worker_map = &mut owner_state.blocks;
-
-        for block in store_data.blocks {
-            let key = TransitionKey::new(parent_hash, block.tokens_hash);
-
-            // If this worker already has a different parent/local for the same
-            // block_hash, or if the shared edge is owned by a conflicting
-            // child_hash, stop the walk: any further blocks in this chain would
-            // hang off an edge this index never accepted for the worker.
-            if worker_map
-                .get(&block.block_hash)
-                .is_some_and(|existing_key| *existing_key != key)
-            {
-                break;
-            }
-
-            let inserted = match self.edges.entry(key) {
-                dashmap::mapref::entry::Entry::Occupied(mut edge) => {
-                    edge.get_mut()
-                        .insert(block.block_hash, owner_id, indexed_owner, &self.owners)
-                }
-                dashmap::mapref::entry::Entry::Vacant(edge) => {
-                    edge.insert(EdgeOwnersEntry::Single {
-                        child_hash: block.block_hash,
-                        owner: owner_id,
-                    });
-                    true
-                }
-            };
-
-            if !inserted {
-                break;
-            }
-
-            worker_map.insert(block.block_hash, key);
-            parent_hash = Some(block.block_hash);
+        #[cfg(feature = "rattle-lower-tier")]
+        {
+            self.edges.store(
+                &mut owner_state.blocks,
+                rattle::tagged(owner_state.id, indexed_owner),
+                store_data.parent_hash.unwrap_or(ROOT_PARENT),
+                store_data
+                    .blocks
+                    .iter()
+                    .map(|block| (block.block_hash, block.tokens_hash)),
+            );
+            owner_state.publish_block_count();
+            Ok(())
         }
-        owner_state.publish_block_count();
-        Ok(())
+        #[cfg(not(feature = "rattle-lower-tier"))]
+        {
+            let mut parent_hash = store_data.parent_hash;
+            let owner_id = owner_state.id;
+            let worker_map = &mut owner_state.blocks;
+
+            for block in store_data.blocks {
+                let key = TransitionKey::new(parent_hash, block.tokens_hash);
+
+                // If this worker already has a different parent/local for the same
+                // block_hash, or if the shared edge is owned by a conflicting
+                // child_hash, stop the walk: any further blocks in this chain would
+                // hang off an edge this index never accepted for the worker.
+                if worker_map
+                    .get(&block.block_hash)
+                    .is_some_and(|existing_key| *existing_key != key)
+                {
+                    break;
+                }
+
+                let inserted = match self.edges.entry(key) {
+                    dashmap::mapref::entry::Entry::Occupied(mut edge) => edge.get_mut().insert(
+                        block.block_hash,
+                        owner_id,
+                        indexed_owner,
+                        &self.owners,
+                    ),
+                    dashmap::mapref::entry::Entry::Vacant(edge) => {
+                        edge.insert(EdgeOwnersEntry::Single {
+                            child_hash: block.block_hash,
+                            owner: owner_id,
+                        });
+                        true
+                    }
+                };
+
+                if !inserted {
+                    break;
+                }
+
+                worker_map.insert(block.block_hash, key);
+                parent_hash = Some(block.block_hash);
+            }
+            owner_state.publish_block_count();
+            Ok(())
+        }
     }
 
     fn remove_blocks_impl(
@@ -1013,9 +1085,18 @@ impl LowerTierIndexer {
             if owner_state.owner != owner {
                 return Err(KvCacheEventError::UnsupportedResidencyDomain);
             }
+            #[cfg(feature = "rattle-lower-tier")]
+            self.edges.remove(
+                &mut owner_state.blocks,
+                rattle::tagged(owner_state.id, indexed_owner),
+                block_hashes,
+            );
+            #[cfg(not(feature = "rattle-lower-tier"))]
             let owner_id = owner_state.id;
+            #[cfg(not(feature = "rattle-lower-tier"))]
             let worker_map = &mut owner_state.blocks;
 
+            #[cfg(not(feature = "rattle-lower-tier"))]
             for block_hash in block_hashes {
                 let Some(key) = worker_map.remove(block_hash) else {
                     continue;
@@ -1078,11 +1159,21 @@ impl LowerTierIndexer {
         }
 
         owner_state.block_count.store(0, Ordering::Relaxed);
+        #[cfg(feature = "rattle-lower-tier")]
+        {
+            let mut owner_state = owner_state;
+            self.edges.clear(
+                &mut owner_state.blocks,
+                rattle::tagged(owner_state.id, indexed_owner),
+            );
+        }
+        #[cfg(not(feature = "rattle-lower-tier"))]
         for (_, key) in owner_state.blocks {
             self.remove_owner_from_edge(key, owner_state.id, indexed_owner);
         }
     }
 
+    #[cfg(not(feature = "rattle-lower-tier"))]
     fn remove_owner_from_edge(
         &self,
         key: TransitionKey,
@@ -1159,7 +1250,11 @@ impl LowerTierIndexer {
 
         for owner_state in worker_blocks.values() {
             let owner = owner_state.owner;
-            for (block_hash, key) in &owner_state.blocks {
+            #[cfg(not(feature = "rattle-lower-tier"))]
+            let held = owner_state.blocks.iter().map(|(hash, key)| (*hash, *key));
+            #[cfg(feature = "rattle-lower-tier")]
+            let held = owner_state.blocks.entries().into_iter();
+            for (block_hash, key) in held {
                 // NOTE: LowerTierIndexer intentionally has no physical-tier identity. Device is
                 // a placeholder here; every recovery/export boundary must retag these events with
                 // the registry tier before validating or replaying them.
@@ -1175,7 +1270,7 @@ impl LowerTierIndexer {
                             parent_hash: key.parent(),
                             start_position: None,
                             blocks: vec![KvCacheStoredBlockData {
-                                block_hash: *block_hash,
+                                block_hash,
                                 tokens_hash: key.local_hash,
                                 mm_extra_info: None,
                             }],
@@ -1715,9 +1810,9 @@ fn advance_state_to_breakpoint(
         // iterating all active workers. For multi-owner edges we iterate
         // whichever side is smaller.
         if !active_workers.is_empty() && !owners_unchanged {
-            match edge.value() {
-                EdgeOwnersEntry::Single { owner, .. } => {
-                    if let Some(worker) = view.project(*owner)
+            match edge.single_owner() {
+                Some(owner) => {
+                    if let Some(worker) = view.project(owner)
                         && active_workers.remove(&worker)
                     {
                         finalize_workers(final_states, active_workers.drain(), cur_pos, cur_hash);
@@ -1726,7 +1821,7 @@ fn advance_state_to_breakpoint(
                         finalize_workers(final_states, active_workers.drain(), cur_pos, cur_hash);
                     }
                 }
-                EdgeOwnersEntry::Pair(_) | EdgeOwnersEntry::Multi(_) => {
+                None => {
                     // Exact ownership may contain both Worker and CacheOwner entries
                     // that project to the same routing worker. Project the edge once,
                     // then intersect the two sets in linear expected time.
@@ -1850,7 +1945,10 @@ fn advance_scalar(
         let edge = index
             .edges
             .get(&TransitionKey::new(cur_hash, local_hashes[cur_pos]));
+        #[cfg(not(feature = "rattle-lower-tier"))]
         let owners = edge.as_deref();
+        #[cfg(feature = "rattle-lower-tier")]
+        let owners = edge.as_ref();
         let previous_worker = worker;
 
         if let Some(active) = worker
@@ -3278,5 +3376,315 @@ mod tests {
             .query_contiguous_hits(&local_hashes(&[11, 12, 13]), &continuations);
         assert_eq!(original, replayed);
         assert_eq!(replayed.get(&worker), Some(&3));
+    }
+
+    /// A seeded run of stores, removals, resets and queries over a few shared edges, with many
+    /// owners per edge and both domains, as one canonical string per step.
+    fn random_lower_tier_run(seed: u64) -> Vec<String> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let owner = |n: u8| {
+            CacheOwnerId::new(
+                cache_owner_id().pool(),
+                StableDpSlotId::new([n; 16], IdentitySource::Explicit),
+            )
+        };
+        let owners = [owner(1), owner(2), owner(3)];
+        let snapshot = ResidencyRoutingSnapshot::new(
+            ResidencyProjection::new([
+                (owners[0], WorkerWithDpRank::new(1, 0)),
+                (owners[1], WorkerWithDpRank::new(2, 0)),
+                (owners[2], WorkerWithDpRank::new(9, 0)),
+            ])
+            .unwrap(),
+            owners[..2].iter().map(|&owner| {
+                (
+                    owner,
+                    RouterHintSourceMetadata {
+                        source_control_endpoint: "tcp://owner:1".to_string(),
+                        worker_type: "prefill".to_string(),
+                        topology_domains: Default::default(),
+                    },
+                    None,
+                )
+            }),
+        );
+        // A block's sequence hash follows from its parent and local hash, except for the
+        // conflicting stores that `next(16) == 0` makes.
+        let child = |parent: u64, local: u64| {
+            (parent ^ local.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)).wrapping_mul(0x9E37_79B9) | 1
+        };
+        let mut index = TestLowerTierIndex::new();
+        let mut held: Vec<u64> = Vec::new();
+        let mut out = Vec::new();
+        for step in 0..300u64 {
+            let event = match next(10) {
+                0..=4 => {
+                    let mut parent = if held.is_empty() || next(3) == 0 {
+                        None
+                    } else {
+                        Some(held[next(held.len() as u64) as usize])
+                    };
+                    let mut locals = Vec::new();
+                    let mut externals = Vec::new();
+                    let start = parent;
+                    for _ in 0..1 + next(5) {
+                        let local = 1 + next(4);
+                        let external = if next(16) == 0 {
+                            next(1 << 40) | 1
+                        } else {
+                            child(parent.unwrap_or(0), local)
+                        };
+                        locals.push(local);
+                        externals.push(external);
+                        held.push(external);
+                        parent = Some(external);
+                    }
+                    let data = KvCacheEventData::Stored(KvCacheStoreData {
+                        parent_hash: start.map(ExternalSequenceBlockHash),
+                        start_position: None,
+                        blocks: stored_blocks_with_sequence_hashes(
+                            &local_hashes(&locals),
+                            &externals,
+                        ),
+                    });
+                    Some((data, next(11)))
+                }
+                5 | 6 if !held.is_empty() => {
+                    let hashes = (0..1 + next(3))
+                        .map(|_| ExternalSequenceBlockHash(held[next(held.len() as u64) as usize]))
+                        .collect();
+                    Some((
+                        KvCacheEventData::Removed(crate::prelude::KvCacheRemoveData {
+                            block_hashes: hashes,
+                        }),
+                        next(11),
+                    ))
+                }
+                7 if next(4) == 0 => Some((KvCacheEventData::Cleared, next(11))),
+                8 if next(8) == 0 => {
+                    index.remove_worker(1 + next(8));
+                    None
+                }
+                _ => None,
+            };
+            if let Some((data, who)) = event {
+                let event = crate::prelude::KvCacheEvent {
+                    event_id: step,
+                    dp_rank: 0,
+                    data,
+                };
+                // Owners 0..8 are workers 1..=8; 8..11 are the cache owners, sent by worker 1.
+                let event = if who < 8 {
+                    RouterEvent::with_residency_domain(
+                        1 + who,
+                        event,
+                        StorageTier::HostPinned,
+                        ResidencyDomain::Worker,
+                    )
+                } else {
+                    RouterEvent::with_cache_owner(
+                        1,
+                        event,
+                        StorageTier::HostPinned,
+                        owners[(who - 8) as usize],
+                    )
+                };
+                out.push(format!("{step} apply {:?}", index.apply_event(event)));
+            }
+
+            let query: Vec<u64> = (0..1 + next(8)).map(|_| 1 + next(4)).collect();
+            let mut continuations = FxHashMap::default();
+            for worker in 1..=9 {
+                if next(3) != 0 {
+                    continuations.insert(
+                        WorkerWithDpRank::new(worker, 0),
+                        LowerTierContinuation::from_root(0),
+                    );
+                }
+            }
+            let details = index.index().query_match_details_with_options_and_snapshot(
+                &local_hashes(&query),
+                &continuations,
+                next(2) == 0,
+                &snapshot,
+            );
+            let mut hits: Vec<_> = details.hits.iter().collect();
+            hits.sort();
+            let mut nexts: Vec<_> = details
+                .next_continuations
+                .iter()
+                .map(|(worker, c)| (*worker, c.start_pos, c.last_matched_hash))
+                .collect();
+            nexts.sort();
+            out.push(format!(
+                "{step} query {query:?} hits {hits:?} next {nexts:?}"
+            ));
+            if let Some(extensions) = details.kv_transfer_extensions {
+                let mut prefixes: Vec<_> = extensions
+                    .owner_prefix_blocks
+                    .iter()
+                    .map(|(source, blocks)| format!("{source:?}={blocks}"))
+                    .collect();
+                prefixes.sort();
+                let mut intervals: Vec<_> = extensions
+                    .source_intervals
+                    .iter()
+                    .map(|interval| format!("{interval:?}"))
+                    .collect();
+                intervals.sort();
+                out.push(format!(
+                    "{step} extensions {:?} {prefixes:?} {intervals:?}",
+                    extensions.block_hashes
+                ));
+            }
+            let mut roots = index
+                .index()
+                .root_workers(LocalBlockHash(query[0]), snapshot.projection());
+            roots.sort();
+            out.push(format!("{step} roots {roots:?}"));
+        }
+        let mut dump: Vec<String> = index
+            .dump_events()
+            .iter()
+            .map(|event| {
+                format!(
+                    "{} {} {:?} {:?}",
+                    event.worker_id, event.event.dp_rank, event.state_source, event.event.data
+                )
+            })
+            .collect();
+        dump.sort();
+        out.extend(dump);
+        out
+    }
+
+    /// The Rust and Rattle (`rattle-lower-tier`) builds of this index must give these runs the
+    /// same results, so both check them against one digest. A change to the index's behavior
+    /// changes the digest: check that the change is intended, then update it.
+    #[test]
+    fn random_lower_tier_runs_match_digest() {
+        let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+        for seed in 1..=32 {
+            for line in random_lower_tier_run(seed) {
+                for byte in line.bytes().chain([b'\n']) {
+                    digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+        }
+        assert_eq!(digest, 0x742834f3683b8c97, "digest {digest:#x}");
+    }
+
+    /// Times event application and queries on a fleet-sized lower tier: 1,000 workers whose
+    /// chains branch off a few shared prefixes, as on Mooncake. Run it in release, once per
+    /// backend: `cargo test --release -p dynamo-kv-indexer [--features rattle-lower-tier] --lib
+    /// lower_tier_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing, not a check"]
+    fn lower_tier_timing() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let child = |parent: u64, local: u64| {
+            (parent ^ local.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)).wrapping_mul(0x9E37_79B9) | 1
+        };
+        // A prompt is one of 32 shared prefixes of 24 blocks, then its own 8 to 64 blocks.
+        let prompts: Vec<Vec<u64>> = (0..4096)
+            .map(|_| {
+                let prefix = next(32);
+                let mut locals: Vec<u64> = (0..24).map(|i| prefix * 1000 + i + 1).collect();
+                locals.extend((0..8 + next(56)).map(|_| 1_000_000 + next(1 << 30)));
+                locals
+            })
+            .collect();
+        let chain = |locals: &[u64]| {
+            let mut parent = 0;
+            locals
+                .iter()
+                .map(|&local| {
+                    parent = child(parent, local);
+                    parent
+                })
+                .collect::<Vec<u64>>()
+        };
+        let mut events = Vec::new();
+        let mut held: Vec<Vec<(usize, usize)>> = vec![Vec::new(); 1000];
+        for step in 0..60_000u64 {
+            let worker = next(1000) as usize;
+            if held[worker].len() > 12 {
+                let (prompt, from) = held[worker].remove(0);
+                let hashes = chain(&prompts[prompt])[from..]
+                    .iter()
+                    .map(|&hash| ExternalSequenceBlockHash(hash))
+                    .collect();
+                events.push(remove_event(worker as u64, step, 0, hashes));
+                continue;
+            }
+            let prompt = next(prompts.len() as u64) as usize;
+            let locals = &prompts[prompt];
+            let externals = chain(locals);
+            events.push(store_event(
+                worker as u64,
+                0,
+                step,
+                None,
+                locals,
+                &externals,
+            ));
+            held[worker].push((prompt, 0));
+        }
+
+        let mut index = TestLowerTierIndex::new();
+        let blocks: usize = events
+            .iter()
+            .map(|event| match &event.event.data {
+                KvCacheEventData::Stored(data) => data.blocks.len(),
+                KvCacheEventData::Removed(data) => data.block_hashes.len(),
+                KvCacheEventData::Cleared => 0,
+            })
+            .sum();
+        let start = std::time::Instant::now();
+        for event in events {
+            index.apply_event(event).unwrap();
+        }
+        let apply = start.elapsed();
+
+        let snapshot = ResidencyRoutingSnapshot::default();
+        let queries: Vec<Vec<LocalBlockHash>> = (0..4000)
+            .map(|_| local_hashes(&prompts[next(prompts.len() as u64) as usize]))
+            .collect();
+        let continuations: FxHashMap<WorkerWithDpRank, LowerTierContinuation> =
+            FxHashMap::default();
+        let mut hits = 0usize;
+        let start = std::time::Instant::now();
+        for query in &queries {
+            let mut continuations = continuations.clone();
+            for worker in index.index().root_workers(query[0], snapshot.projection()) {
+                continuations.insert(worker, LowerTierContinuation::from_root(0));
+            }
+            let details = index.index().query_match_details_with_options_and_snapshot(
+                query,
+                &continuations,
+                false,
+                &snapshot,
+            );
+            hits += details.hits.values().sum::<usize>();
+        }
+        let query = start.elapsed();
+        println!(
+            "apply {:.1} ns/block over {blocks} blocks; query {:.1} us each over {} queries, {hits} hits",
+            apply.as_nanos() as f64 / blocks as f64,
+            query.as_nanos() as f64 / 1e3 / queries.len() as f64,
+            queries.len(),
+        );
     }
 }
