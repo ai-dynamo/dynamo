@@ -135,6 +135,12 @@ one `main` container and a native `runtime` sidecar with `restartPolicy: Always`
 rules. Other components, such as the frontend, can belong to Grove scaling groups. Pin the
 runtime image by version tag and digest. Only the digest can change.
 
+For an existing pool, Dynamo uses the standalone PodClique's replica count and availability
+minimum, including autoscaler changes. If the pool lacks a spare replica, ordinary scaling
+continues while Dynamo waits to stage the requested digest. A previously staged digest stays
+in the template while waiting if it still belongs to the same worker generation and runtime
+version.
+
 The following DGD metadata stages a compatible digest for new Pods. Replace the example hash
 with the worker's current `nvidia.com/dynamo-worker-hash` label and use a verified digest.
 Only Grove DGDs accept `nvidia.com/grove-runtime-update`.
@@ -147,10 +153,12 @@ metadata:
       {"workerHash":"12345678","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
 ```
 
-After draining one worker, add its Pod UID as `drainedPodUID` in the JSON object.
+After draining one worker, add its Pod UID as `drainedPodUID` in the JSON object. Dynamo
+publishes permission after staging the digest and rechecking the effective replica budget.
 Grove checks container status and the engine container ID. Verify runtime registration,
 routing state, and inference manually before restoring traffic or authorizing another UID.
-Remove only `drainedPodUID` to revoke further writes and retain the target digest for new Pods.
+Remove only `drainedPodUID` to revoke further writes and retain the staged digest for new Pods.
+Dynamo withdraws old permission before reconciling PVCs or a changed PodCliqueSet spec.
 To roll back, set the previous digest and authorize each affected UID individually.
 Removing the entire annotation restores the base template without updating running Pods.
 

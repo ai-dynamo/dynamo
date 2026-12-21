@@ -87,6 +87,8 @@ func (r groveReconcileRequest) DelegatedComponents() []nvidiacomv1beta1.DynamoCo
 // newGroveProgram wires the Grove pathway at the DGD composition root.
 func (r *DynamoGraphDeploymentReconciler) newGroveProgram() *groveProgram {
 	rollout := newDGDWorkerRolloutReconciler(r.Client, r.Recorder)
+	workloads := newGroveWorkloadsReconciler(r.Client, r.Recorder, rollout, r.Config, r.RuntimeConfig, r.DockerSecretRetriever)
+	workloads.apiReader = r.apiReader
 	return &groveProgram{
 		reader: r.Client,
 		sharedResources: newDGDSharedResourcesReconciler(
@@ -102,18 +104,11 @@ func (r *DynamoGraphDeploymentReconciler) newGroveProgram() *groveProgram {
 		restart:            newDGDRestartReconciler(),
 		restartProgress:    newGroveRestartProgressResolver(r.Client),
 		lpxRestartProgress: newLPXRestartProgressResolver(r.Client),
-		workloads: newGroveWorkloadsReconciler(
-			r.Client,
-			r.Recorder,
-			rollout,
-			r.Config,
-			r.RuntimeConfig,
-			r.DockerSecretRetriever,
-		),
-		scalingAdapters: newDGDScalingAdaptersReconciler(r.Client, r.Recorder),
-		topology:        newDGDGroveTopologyConditionReconciler(r.Client),
-		gate:            r.RuntimeConfig.Gate,
-		lpx:             &dgdLPXHandoff{client: r.Client},
+		workloads:          workloads,
+		scalingAdapters:    newDGDScalingAdaptersReconciler(r.Client, r.Recorder),
+		topology:           newDGDGroveTopologyConditionReconciler(r.Client),
+		gate:               r.RuntimeConfig.Gate,
+		lpx:                &dgdLPXHandoff{client: r.Client},
 	}
 }
 
@@ -155,6 +150,16 @@ func (p *groveProgram) Reconcile(
 		"Reconciling Grove resources",
 		"hasMultinode", req.DGD.HasAnyMultinodeComponent(),
 	)
+
+	// Withdraw old drain permission before shared resources can block convergence.
+	revoked, err := p.workloads.revokeStaleSidecarAuthorization(ctx, req)
+	if err != nil {
+		return programResult, err
+	}
+	if revoked {
+		programResult.RequeueAfter = time.Nanosecond
+		return programResult, nil
+	}
 
 	if err := p.rollout.migrateCurrentWorkerHashIfNeeded(ctx, req.DGD); err != nil {
 		log.FromContext(ctx).Error(err, "Failed to migrate worker hash")

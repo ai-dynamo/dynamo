@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -82,8 +83,8 @@ func (s *groveWatchSetup) addTo(ctrlBuilder *builder.Builder) *builder.Builder {
 
 func podCliqueEventPredicates() predicate.Funcs {
 	return predicate.Funcs{
-		CreateFunc: func(event.CreateEvent) bool { return false },
-		DeleteFunc: func(event.DeleteEvent) bool { return false },
+		CreateFunc: func(event.CreateEvent) bool { return true },
+		DeleteFunc: func(event.DeleteEvent) bool { return true },
 		UpdateFunc: func(updateEvent event.UpdateEvent) bool {
 			oldPodClique, oldOK := updateEvent.ObjectOld.(*grovev1alpha1.PodClique)
 			newPodClique, newOK := updateEvent.ObjectNew.(*grovev1alpha1.PodClique)
@@ -91,6 +92,7 @@ func podCliqueEventPredicates() predicate.Funcs {
 			return oldOK &&
 				newOK &&
 				(commoncontroller.PodCliqueStatusChangeIsSignificant(oldPodClique, newPodClique) ||
+					!ptr.Equal(oldPodClique.Spec.MinAvailable, newPodClique.Spec.MinAvailable) ||
 					(oldPodClique.Status.UpdateProgress != nil && oldPodClique.Status.UpdateProgress.UpdateEndedAt != nil) !=
 						(newPodClique.Status.UpdateProgress != nil && newPodClique.Status.UpdateProgress.UpdateEndedAt != nil))
 		},

@@ -1679,15 +1679,11 @@ func TestGroveRuntimeUpdateAuthorization(t *testing.T) {
 	}{{"one", true}, {"one", false}, {"two", true}, {"", true}, {"", false}} {
 		observed := &grovev1alpha1.PodCliqueSet{}
 		require.NoError(t, kubeClient.Get(t.Context(), key, observed))
-		goal := desired.DeepCopy()
-		if step.uid != "" {
-			metav1.SetMetaDataAnnotation(&goal.ObjectMeta, annotation, step.uid)
-		}
 		before := observed.DeepCopy()
-		_, written, err := r.reconcilePodCliqueSet(t.Context(), dgd, &grovePodCliqueSetRender{desired: goal, existing: observed})
+		written, err := r.syncSidecarAuthorization(t.Context(), observed, step.uid)
 		require.NoError(t, err)
 		require.Equal(t, step.write, written)
-		require.Equal(t, before, observed)
+		require.Equal(t, before.Spec, observed.Spec)
 		got := &grovev1alpha1.PodCliqueSet{}
 		require.NoError(t, kubeClient.Get(t.Context(), key, got))
 		require.Equal(t, step.uid, got.Annotations[annotation])
@@ -1700,5 +1696,74 @@ func TestGroveRuntimeUpdateAuthorization(t *testing.T) {
 		} else {
 			require.Empty(t, recorder.Events)
 		}
+	}
+}
+
+func TestGroveRuntimeAuthorizationWithdrawnBeforeSpecWrite(t *testing.T) {
+	for _, test := range []struct {
+		name                  string
+		reject, raceOnRemoval bool
+	}{{name: "accepted spec"}, {name: "rejected spec", reject: true}, {name: "concurrent PCS update", raceOnRemoval: true}} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("Seed a PCS with existing permission and prepare a structural update")
+			ctx := t.Context()
+			dgd := &nvidiacomv1beta1.DynamoGraphDeployment{Name: "graph", Namespace: "default", UID: "graph-uid"}
+			pcs := &grovev1alpha1.PodCliqueSet{
+				APIVersion: provideroverride.GroveAPIVersion, Kind: provideroverride.TargetPodCliqueSet,
+				Name: "graph", Namespace: "default",
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(dgd, nvidiacomv1beta1.GroupVersion.WithKind("DynamoGraphDeployment"))},
+				Annotations:     map[string]string{dynamo.GroveSidecarRequestAnnotation: "old-grant"},
+			}
+			pcs.Spec.Replicas = 1
+			key := client.ObjectKeyFromObject(pcs)
+			writes := 0
+			kubeClient := fake.NewClientBuilder().WithScheme(newDynamoGraphDeploymentControllerTestScheme(t)).WithObjects(pcs).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Patch: func(ctx context.Context, writer client.WithWatch, candidate client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if test.raceOnRemoval {
+							live := &grovev1alpha1.PodCliqueSet{}
+							require.NoError(t, writer.Get(ctx, key, live))
+							metav1.SetMetaDataAnnotation(&live.ObjectMeta, "concurrent", "keep")
+							require.NoError(t, writer.Update(ctx, live))
+						}
+						return writer.Patch(ctx, candidate, patch, opts...)
+					},
+					Update: func(ctx context.Context, writer client.WithWatch, candidate client.Object, opts ...client.UpdateOption) error {
+						writes++
+						live := &grovev1alpha1.PodCliqueSet{}
+						require.NoError(t, writer.Get(ctx, key, live))
+						require.NotContains(t, live.Annotations, dynamo.GroveSidecarRequestAnnotation)
+						require.NotContains(t, candidate.GetAnnotations(), dynamo.GroveSidecarRequestAnnotation)
+						if test.reject {
+							return errors.New("provider rejected the structural update")
+						}
+						return writer.Update(ctx, candidate, opts...)
+					},
+				}).Build()
+			observed := &grovev1alpha1.PodCliqueSet{}
+			require.NoError(t, kubeClient.Get(ctx, key, observed))
+			desired := observed.DeepCopy()
+			desired.Annotations = nil
+			desired.Spec.Replicas = 2
+			r := &groveWorkloadsReconciler{syncer: newDGDResourceSyncer(kubeClient, nil)}
+
+			t.Log("Require the authorization removal to survive both outcomes of the spec write")
+			_, _, err := r.reconcilePodCliqueSet(ctx, dgd, &grovePodCliqueSetRender{existing: observed, desired: desired})
+			if test.raceOnRemoval {
+				require.True(t, apierrors.IsConflict(err), "expected a retryable conflict, got %v", err)
+				require.Zero(t, writes)
+				return
+			}
+			if test.reject {
+				require.ErrorContains(t, err, "provider rejected the structural update")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, 1, writes)
+			require.Equal(t, "old-grant", observed.Annotations[dynamo.GroveSidecarRequestAnnotation])
+			live := &grovev1alpha1.PodCliqueSet{}
+			require.NoError(t, kubeClient.Get(ctx, key, live))
+			require.NotContains(t, live.Annotations, dynamo.GroveSidecarRequestAnnotation)
+		})
 	}
 }

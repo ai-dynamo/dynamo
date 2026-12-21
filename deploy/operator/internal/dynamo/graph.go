@@ -3170,9 +3170,9 @@ func GenerateGrovePodCliqueSet(
 	gangSet.Spec.Template.PodCliqueScalingGroupConfigs = scalingGroups
 	gangSet.Spec.Template.ResourceClaimTemplates = resourceClaimTemplates
 
-	// Apply the release digest after rendering the unchanged worker generation.
-	if err := applyGroveRuntimeUpdate(dynamoDeployment, gangSet, existingPodCliqueSet); err != nil {
-		return nil, err
+	// Only a validated revision may write the provider authorization key.
+	if _, exists := gangSet.Annotations[GroveSidecarRequestAnnotation]; exists {
+		return nil, fmt.Errorf("%s is reserved for %s", GroveSidecarRequestAnnotation, commonconsts.KubeAnnotationGroveRuntimeUpdate)
 	}
 	return gangSet, nil
 }

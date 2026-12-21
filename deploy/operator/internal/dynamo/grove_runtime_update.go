@@ -12,10 +12,10 @@ import (
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/provideroverride"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/runtimeversion"
 	grove "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 )
 
@@ -39,66 +39,128 @@ type groveSidecarRequest struct {
 	PodUID    string `json:"podUID"`
 }
 
-// applyGroveRuntimeUpdate keeps the base image in the DGD worker generation.
-// The explicit digest is durable across reconciles, replacement Pods and scale-out.
-// A drain acknowledgement authorizes exactly one Pod in that generation.
-// existing is nil on initial creation.
-func applyGroveRuntimeUpdate(dgd *v1beta1.DynamoGraphDeployment, pcs *grove.PodCliqueSet, existing *grove.PodCliqueSet) error {
-	// Never accept a provider authorization via generic spec annotations.
-	if _, ok := pcs.Annotations[GroveSidecarRequestAnnotation]; ok {
-		return fmt.Errorf("%s is reserved for %s", GroveSidecarRequestAnnotation, consts.KubeAnnotationGroveRuntimeUpdate)
-	}
+// GroveRuntimeUpdate identifies the sidecar in a validated Grove worker template.
+type GroveRuntimeUpdate struct {
+	WorkerName string
+	WorkerHash string
+	worker     *grove.PodCliqueTemplateSpec
+	sidecar    *corev1.Container
+	image      string
+	podUID     string
+	minimum    int32
+	replicas   *int32
+}
+
+// ResolveGroveRuntimeUpdate binds the DGD revision to the rendered worker without changing either object.
+// It returns nil for a DGD without a runtime revision. existing may be nil on creation.
+func ResolveGroveRuntimeUpdate(dgd *v1beta1.DynamoGraphDeployment, pcs, existing *grove.PodCliqueSet) (*GroveRuntimeUpdate, error) {
 	raw, enabled := dgd.Annotations[consts.KubeAnnotationGroveRuntimeUpdate]
 	if !enabled {
-		return nil
+		return nil, nil
 	}
 
 	// An older Grove controller must retain the running Pods even if it ignores the request.
-	if !usesOnDelete(pcs) || (existing != nil && !usesOnDelete(existing)) {
-		return fmt.Errorf("%s requires OnDelete before changing the runtime", consts.KubeAnnotationGroveRuntimeUpdate)
+	strategy, err := ParseGroveUpdateStrategy(dgd.Annotations[consts.KubeAnnotationGroveUpdateStrategy])
+	if err != nil || strategy != grove.OnDeleteStrategy || !usesOnDelete(pcs) || (existing != nil && !usesOnDelete(existing)) {
+		return nil, fmt.Errorf("%s requires OnDelete before changing the runtime", consts.KubeAnnotationGroveRuntimeUpdate)
+	}
+	if pcs.Spec.Replicas != 1 || (existing != nil && existing.Spec.Replicas != 1) {
+		return nil, fmt.Errorf("%s requires one PodCliqueSet replica", consts.KubeAnnotationGroveRuntimeUpdate)
 	}
 
 	// Parse the independent revision without mutating the DGD.
 	var update runtimeRevision
 	if err := json.Unmarshal([]byte(raw), &update); err != nil {
-		return fmt.Errorf("invalid %s: %w", consts.KubeAnnotationGroveRuntimeUpdate, err)
+		return nil, fmt.Errorf("invalid %s: %w", consts.KubeAnnotationGroveRuntimeUpdate, err)
 	}
 	if update.WorkerHash == "" || !pinnedDigest.MatchString(update.Digest) {
-		return fmt.Errorf("%s requires workerHash and a sha256 digest", consts.KubeAnnotationGroveRuntimeUpdate)
+		return nil, fmt.Errorf("%s requires workerHash and a sha256 digest", consts.KubeAnnotationGroveRuntimeUpdate)
 	}
 
 	// Bind the revision to the current worker generation.
 	worker, err := runtimeWorker(pcs, update.WorkerHash)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// Restart rules could turn a sidecar restart into a whole-Pod restart.
 	runtime := findRuntimeInitContainer(&worker.Spec.PodSpec)
 	if runtime == nil || ptr.Deref(runtime.RestartPolicy, "") != corev1.ContainerRestartPolicyAlways || len(runtime.RestartPolicyRules) > 0 {
-		return fmt.Errorf("%s requires a native runtime sidecar without restart rules", consts.KubeAnnotationGroveRuntimeUpdate)
+		return nil, fmt.Errorf("%s requires a native runtime sidecar without restart rules", consts.KubeAnnotationGroveRuntimeUpdate)
 	}
 
 	// Keep the repository and version tag used for version-gated rendering.
 	ref, baseDigest, _ := strings.Cut(runtime.Image, "@")
 	if _, err := runtimeversion.ParseImageVersion(ref); err != nil || !pinnedDigest.MatchString(baseDigest) {
-		return fmt.Errorf("%s requires a version-tagged, digest-pinned base runtime image", consts.KubeAnnotationGroveRuntimeUpdate)
-	}
-	runtime.Image = ref + "@" + update.Digest
-	if update.DrainedPodUID == "" {
-		return nil
+		return nil, fmt.Errorf("%s requires a version-tagged, digest-pinned base runtime image", consts.KubeAnnotationGroveRuntimeUpdate)
 	}
 
-	// Keep the authorization off the Pod template so advancing it never changes its hash.
-	request, err := json.Marshal(groveSidecarRequest{
-		Clique: worker.Name, Container: runtime.Name,
-		Image: runtime.Image, PodUID: update.DrainedPodUID,
-	})
-	if err != nil {
-		return err
+	// Include any native provider minimum that will be applied during serialization.
+	minimum := ptr.Deref(worker.Spec.MinAvailable, int32(1))
+	var replicas *int32
+	for i := range dgd.Spec.Components {
+		component := &dgd.Spec.Components[i]
+		if strings.EqualFold(component.ComponentName, worker.Name) {
+			minimum = max(minimum, provideroverride.EffectiveGroveMinAvailable(component))
+			replicas = component.Replicas
+			break
+		}
 	}
-	metav1.SetMetaDataAnnotation(&pcs.ObjectMeta, GroveSidecarRequestAnnotation, string(request))
-	return nil
+	return &GroveRuntimeUpdate{
+		WorkerName: worker.Name, WorkerHash: update.WorkerHash, worker: worker,
+		sidecar: runtime, image: ref + "@" + update.Digest, podUID: update.DrainedPodUID, minimum: minimum, replicas: replicas,
+	}, nil
+}
+
+// HasSpareCapacity uses the rendered template for initial creation. For an existing PCS,
+// live must be its owned standalone worker PodClique, whose replica count can differ from the template.
+func (u *GroveRuntimeUpdate) HasSpareCapacity(existing *grove.PodCliqueSet, live *grove.PodClique) bool {
+	// A requested scale-in can consume spare capacity before Grove handles the request.
+	if u.replicas != nil && (*u.replicas < 2 || u.minimum >= *u.replicas) {
+		return false
+	}
+	if existing == nil {
+		return u.worker.Spec.Replicas >= 2 && u.minimum < u.worker.Spec.Replicas
+	}
+	return live != nil && live.Spec.Replicas >= 2 && max(u.minimum, ptr.Deref(live.Spec.MinAvailable, live.Spec.Replicas)) < live.Spec.Replicas
+}
+
+// Stage mutates only the rendered sidecar image. While waiting for capacity, it
+// keeps the last compatible staged digest for replacements in the same worker generation.
+func (u *GroveRuntimeUpdate) Stage(existing *grove.PodCliqueSet, hasCapacity bool) {
+	if hasCapacity {
+		u.sidecar.Image = u.image
+		return
+	}
+	if existing == nil {
+		return
+	}
+
+	// Retain a running revision only for the same worker and versioned repository.
+	worker, err := runtimeWorker(existing, u.WorkerHash)
+	if err != nil || worker.Name != u.WorkerName {
+		return
+	}
+	prior := findRuntimeInitContainer(&worker.Spec.PodSpec)
+	ref, _, _ := strings.Cut(u.image, "@")
+	if prior != nil {
+		priorRef, priorDigest, _ := strings.Cut(prior.Image, "@")
+		if priorRef == ref && pinnedDigest.MatchString(priorDigest) {
+			u.sidecar.Image = prior.Image
+		}
+	}
+}
+
+// Authorization returns the Grove request only once the selected digest is present in the template.
+func (u *GroveRuntimeUpdate) Authorization() string {
+	if u.podUID == "" || u.sidecar.Image != u.image {
+		return ""
+	}
+	// The payload contains only strings, so JSON marshaling cannot fail.
+	request, _ := json.Marshal(groveSidecarRequest{
+		Clique: u.WorkerName, Container: u.sidecar.Name, Image: u.image, PodUID: u.podUID,
+	})
+	return string(request)
 }
 
 func usesOnDelete(pcs *grove.PodCliqueSet) bool {
@@ -132,10 +194,6 @@ func runtimeWorker(pcs *grove.PodCliqueSet, hash string) (*grove.PodCliqueTempla
 		return nil, fmt.Errorf("%s workerHash does not match the worker generation", consts.KubeAnnotationGroveRuntimeUpdate)
 	}
 
-	// Require spare capacity before staging a revision for this worker pool.
-	if worker.Spec.Replicas < 2 || ptr.Deref(worker.Spec.MinAvailable, worker.Spec.Replicas) >= worker.Spec.Replicas {
-		return nil, fmt.Errorf("%s requires at least two workers and room for one unavailable replica", consts.KubeAnnotationGroveRuntimeUpdate)
-	}
 	if len(worker.Spec.PodSpec.Containers) != 1 || worker.Spec.PodSpec.Containers[0].Name != consts.MainContainerName {
 		return nil, fmt.Errorf("%s requires a single main engine container", consts.KubeAnnotationGroveRuntimeUpdate)
 	}

@@ -53,13 +53,20 @@ func TestGroveRuntimeRevision(t *testing.T) {
 			require.NoError(t, err)
 			hash := mustComputeBetaDGDWorkersSpecHash(t, dgd)
 			require.Equal(t, hash, old.Spec.Template.Cliques[0].Labels[consts.KubeLabelDynamoWorkerHash])
+			live := &grove.PodClique{}
+			live.Spec.Replicas = 2
+			live.Spec.MinAvailable = new(int32(1))
 
 			t.Log("Stage the digest for replacement Pods without authorizing any running Pod")
 			dgd.Annotations[consts.KubeAnnotationGroveRuntimeUpdate] = fmt.Sprintf(`{"workerHash":%q,"digest":%q}`, hash, digest)
 			staged, err := GenerateGrovePodCliqueSet(t.Context(), dgd, nil, cfg, rc, nil, &mockSecretsRetriever{}, nil, old, true, nil)
 			require.NoError(t, err)
+			update, err := ResolveGroveRuntimeUpdate(dgd, staged, old)
+			require.NoError(t, err)
+			require.True(t, update.HasSpareCapacity(old, live))
+			update.Stage(old, true)
 			require.Equal(t, hash, mustComputeBetaDGDWorkersSpecHash(t, dgd))
-			require.NotContains(t, staged.Annotations, GroveSidecarRequestAnnotation)
+			require.Empty(t, update.Authorization())
 			want := old.DeepCopy()
 			want.Spec.Template.Cliques[0].Spec.PodSpec.InitContainers[0].Image = target
 			require.Equal(t, want.Spec, staged.Spec)
@@ -69,27 +76,40 @@ func TestGroveRuntimeRevision(t *testing.T) {
 			before := dgd.DeepCopy()
 			updated, err := GenerateGrovePodCliqueSet(t.Context(), dgd, nil, cfg, rc, nil, &mockSecretsRetriever{}, nil, staged, true, nil)
 			require.NoError(t, err)
+			update, err = ResolveGroveRuntimeUpdate(dgd, updated, staged)
+			require.NoError(t, err)
+			update.Stage(staged, update.HasSpareCapacity(staged, live))
 			require.Equal(t, before, dgd)
 			require.Equal(t, staged.Spec, updated.Spec)
-			require.JSONEq(t, fmt.Sprintf(`{"clique":"worker","podUID":"pod-1","image":%q,"container":"runtime"}`, target), updated.Annotations[GroveSidecarRequestAnnotation])
+			require.JSONEq(t, fmt.Sprintf(`{"clique":"worker","podUID":"pod-1","image":%q,"container":"runtime"}`, target), update.Authorization())
 			require.Equal(t, base, dgd.Spec.Components[0].PodTemplate.Spec.InitContainers[0].Image)
 
 			t.Log("A fresh PCS still gets the target digest, and scale-out preserves the override")
 			dgd.Spec.Components[0].Replicas = new(int32(3))
 			scaled, err := GenerateGrovePodCliqueSet(t.Context(), dgd, nil, cfg, rc, nil, &mockSecretsRetriever{}, nil, nil, true, nil)
 			require.NoError(t, err)
+			update, err = ResolveGroveRuntimeUpdate(dgd, scaled, nil)
+			require.NoError(t, err)
+			update.Stage(nil, update.HasSpareCapacity(nil, nil))
 			require.Equal(t, int32(3), scaled.Spec.Template.Cliques[0].Spec.Replicas)
 			require.Equal(t, target, scaled.Spec.Template.Cliques[0].Spec.PodSpec.InitContainers[0].Image)
 
-			t.Log("Refuse a rollout without a second replica")
+			t.Log("Wait for spare capacity while preserving the last staged digest")
 			dgd.Spec.Components[0].Replicas = new(int32(1))
-			_, err = GenerateGrovePodCliqueSet(t.Context(), dgd, nil, cfg, rc, nil, &mockSecretsRetriever{}, nil, updated, true, nil)
-			require.ErrorContains(t, err, "at least two workers")
+			pending, err := GenerateGrovePodCliqueSet(t.Context(), dgd, nil, cfg, rc, nil, &mockSecretsRetriever{}, nil, updated, true, nil)
+			require.NoError(t, err)
+			update, err = ResolveGroveRuntimeUpdate(dgd, pending, updated)
+			require.NoError(t, err)
+			require.False(t, update.HasSpareCapacity(updated, live))
+			update.Stage(updated, false)
+			require.Equal(t, target, pending.Spec.Template.Cliques[0].Spec.PodSpec.InitContainers[0].Image)
 
 			t.Log("A stale authorization must not follow an engine change")
 			dgd.Spec.Components[0].Replicas = new(int32(2))
 			dgd.Spec.Components[0].PodTemplate.Spec.Containers[0].Image = "example.org/engine:2.0.0"
-			_, err = GenerateGrovePodCliqueSet(t.Context(), dgd, nil, cfg, rc, nil, &mockSecretsRetriever{}, nil, updated, true, nil)
+			changed, err := GenerateGrovePodCliqueSet(t.Context(), dgd, nil, cfg, rc, nil, &mockSecretsRetriever{}, nil, updated, true, nil)
+			require.NoError(t, err)
+			_, err = ResolveGroveRuntimeUpdate(dgd, changed, updated)
 			require.ErrorContains(t, err, "workerHash")
 		})
 	}
@@ -113,8 +133,12 @@ func TestRejectUnsafeGroveRuntimeRevision(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Log("Verify no mutation on rejection")
-			dgd := &v1beta1.DynamoGraphDeployment{Annotations: map[string]string{consts.KubeAnnotationGroveRuntimeUpdate: tc.request}}
+			dgd := &v1beta1.DynamoGraphDeployment{Annotations: map[string]string{
+				consts.KubeAnnotationGroveRuntimeUpdate:  tc.request,
+				consts.KubeAnnotationGroveUpdateStrategy: "OnDelete",
+			}}
 			pcs := &grove.PodCliqueSet{}
+			pcs.Spec.Replicas = 1
 			pcs.Spec.UpdateStrategy = &grove.PodCliqueSetUpdateStrategy{Type: tc.strategy}
 			w := &grove.PodCliqueTemplateSpec{}
 			w.Spec.Replicas = 2
@@ -124,7 +148,8 @@ func TestRejectUnsafeGroveRuntimeRevision(t *testing.T) {
 			w.Spec.PodSpec.InitContainers = []v1.Container{{Name: "runtime", Image: tc.image, RestartPolicy: new(v1.ContainerRestartPolicyAlways)}}
 			pcs.Spec.Template.Cliques = []*grove.PodCliqueTemplateSpec{w}
 			before := pcs.DeepCopy()
-			require.ErrorContains(t, applyGroveRuntimeUpdate(dgd, pcs, nil), tc.wantErr)
+			_, err := ResolveGroveRuntimeUpdate(dgd, pcs, nil)
+			require.ErrorContains(t, err, tc.wantErr)
 			require.Equal(t, before, pcs)
 		})
 	}
@@ -132,9 +157,11 @@ func TestRejectUnsafeGroveRuntimeRevision(t *testing.T) {
 
 func TestGroveSidecarRequestReserved(t *testing.T) {
 	t.Log("Reject a raw provider request passed through spec.annotations without a runtime revision")
-	dgd := &v1beta1.DynamoGraphDeployment{}
-	pcs := &grove.PodCliqueSet{Annotations: map[string]string{GroveSidecarRequestAnnotation: "bypass"}}
-	require.ErrorContains(t, applyGroveRuntimeUpdate(dgd, pcs, nil), "reserved")
+	dgd := &v1beta1.DynamoGraphDeployment{
+		Spec: v1beta1.DynamoGraphDeploymentSpec{Annotations: map[string]string{GroveSidecarRequestAnnotation: "reserved"}},
+	}
+	_, err := GenerateGrovePodCliqueSet(t.Context(), dgd, nil, &config.OperatorConfiguration{}, &controller_common.RuntimeConfig{}, nil, &mockSecretsRetriever{}, nil, nil, false, nil)
+	require.ErrorContains(t, err, "reserved")
 }
 
 func TestGroveRuntimeWorkerScalingGroup(t *testing.T) {
