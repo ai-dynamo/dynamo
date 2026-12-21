@@ -907,9 +907,11 @@ pub mod tcp_response_stream {
     /// enumeration error fails server startup.
     pub const DYN_TCP_RESPONSE_STREAM_HOST: &str = "DYN_TCP_RESPONSE_STREAM_HOST";
 
-    /// Idle seconds before the TCP response stream server sends the first
-    /// keepalive probe on an accepted call-home connection (default: 30).
-    /// Set to `0` to disable keepalive and the derived `TCP_USER_TIMEOUT`.
+    /// Idle seconds before the first keepalive probe on a call-home connection
+    /// (default: 30). The TCP response stream server applies it to the
+    /// connections it accepts, and workers apply it to the request and
+    /// response streams they open. Set to `0` to disable keepalive on both
+    /// sides, and the derived `TCP_USER_TIMEOUT`.
     pub const DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS: &str =
         "DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS";
 
@@ -918,7 +920,8 @@ pub mod tcp_response_stream {
         "DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS";
 
     /// Unanswered keepalive probes before the connection is closed (default: 3).
-    /// On Linux, response streams also get `TCP_USER_TIMEOUT` = idle + interval * retries.
+    /// On Linux, response streams the server accepts also get
+    /// `TCP_USER_TIMEOUT` = idle + interval * retries. Worker sockets do not.
     pub const DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES: &str =
         "DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES";
 

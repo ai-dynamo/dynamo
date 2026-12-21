@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use futures::{SinkExt, StreamExt};
 use rustls::pki_types::ServerName;
+use socket2::SockRef;
 use tokio::io::AsyncReadExt;
 use tokio::{
     net::TcpStream,
@@ -19,6 +20,7 @@ type BoxWrite = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
 use prometheus::IntCounter;
 use tracing::Instrument;
 
+use super::server::CallHomeKeepalive;
 use super::{CallHomeHandshake, ControlMessage, TcpStreamConnectionInfo};
 use crate::engine::AsyncEngineContext;
 use crate::pipeline::network::{
@@ -48,13 +50,27 @@ impl TcpClient {
         TcpClient {}
     }
 
-    async fn connect(address: &str) -> std::io::Result<TcpStream> {
+    /// Keepalive goes on the raw socket before any TLS wrap, so request and
+    /// response streams get it on both transports. Without it, a frontend host
+    /// that vanishes without FIN or RST leaves the request-input and
+    /// response-control readers waiting forever. No `TCP_USER_TIMEOUT` here:
+    /// the worker writes bulk output on response streams and stops reading bulk
+    /// input on request streams, so a zero window is normal and must not abort.
+    async fn connect(
+        address: &str,
+        keepalive: Option<CallHomeKeepalive>,
+    ) -> std::io::Result<TcpStream> {
         // try to connect to the address; retry with linear backoff if AddrNotAvailable
         let backoff = std::time::Duration::from_millis(200);
         loop {
             match TcpStream::connect(address).await {
                 Ok(socket) => {
                     socket.set_nodelay(true)?;
+                    if let Some(keepalive) = keepalive
+                        && let Err(e) = keepalive.apply(SockRef::from(&socket))
+                    {
+                        tracing::warn!(error = %e, "failed to set tcp keepalive");
+                    }
                     return Ok(socket);
                 }
                 Err(e) => {
@@ -85,7 +101,7 @@ impl TcpClient {
         address: &str,
         connector: Option<&TlsConnector>,
     ) -> anyhow::Result<(BoxRead, BoxWrite)> {
-        let stream = TcpClient::connect(address).await?;
+        let stream = TcpClient::connect(address, call_home_keepalive()).await?;
         if let Some(connector) = connector {
             let server_name = tls_server_name(address)?;
             let tls_stream = tokio::time::timeout(
@@ -272,6 +288,28 @@ impl TcpClient {
             rx: bytes_rx.into(),
         })
     }
+}
+
+/// Keepalive policy for outbound call-home sockets, read once per process from
+/// the same `DYN_TCP_RESPONSE_STREAM_KEEPALIVE_*` variables as the frontend's
+/// listener. `None` means disabled.
+static CALL_HOME_KEEPALIVE: once_cell::sync::OnceCell<Option<CallHomeKeepalive>> =
+    once_cell::sync::OnceCell::new();
+
+fn call_home_keepalive() -> Option<CallHomeKeepalive> {
+    *CALL_HOME_KEEPALIVE.get_or_init(|| {
+        let keepalive = CallHomeKeepalive::from_env();
+        match keepalive {
+            Some(ka) => tracing::debug!(
+                idle_secs = ka.idle.as_secs(),
+                interval_secs = ka.interval.as_secs(),
+                retries = ka.retries,
+                "tcp keepalive enabled on outbound call-home streams"
+            ),
+            None => tracing::info!("tcp keepalive disabled on outbound call-home streams"),
+        }
+        keepalive
+    })
 }
 
 /// Cached TCP TLS connector — built once from env vars on first TCP connection, reused for every
@@ -2197,5 +2235,96 @@ mod tests {
                 ));
             },
         );
+    }
+
+    /// The worker's outbound call-home socket gets the frontend's keepalive
+    /// policy and no `TCP_USER_TIMEOUT`; without a policy it gets neither.
+    #[tokio::test]
+    async fn client_keepalive_set_on_outbound_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let ka = CallHomeKeepalive {
+            idle: Duration::from_secs(7),
+            interval: Duration::from_secs(2),
+            retries: 4,
+        };
+
+        let socket = TcpClient::connect(&addr, Some(ka)).await.unwrap();
+        let sock = SockRef::from(&socket);
+        assert!(sock.keepalive().unwrap());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(sock.keepalive_time().unwrap(), Duration::from_secs(7));
+            assert_eq!(sock.keepalive_interval().unwrap(), Duration::from_secs(2));
+            assert_eq!(sock.keepalive_retries().unwrap(), 4);
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(sock.tcp_user_timeout().unwrap(), None);
+
+        let disabled = TcpClient::connect(&addr, None).await.unwrap();
+        assert!(!SockRef::from(&disabled).keepalive().unwrap());
+    }
+
+    /// Idle 1 s, interval 1 s, 1 probe: an unresponsive peer is dropped after
+    /// 2 s, so the tests below wait twice that.
+    const SHORT_KEEPALIVE: CallHomeKeepalive = CallHomeKeepalive {
+        idle: Duration::from_secs(1),
+        interval: Duration::from_secs(1),
+        retries: 1,
+    };
+    const SHORT_KEEPALIVE_WAIT: Duration = Duration::from_secs(4);
+
+    /// A live frontend that sends no streaming input for longer than the whole
+    /// keepalive budget must keep the worker's request stream.
+    #[tokio::test]
+    async fn client_keepalive_keeps_silent_request_stream_peer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let mut worker = TcpClient::connect(&addr, Some(SHORT_KEEPALIVE))
+            .await
+            .unwrap();
+        let (mut frontend, _) = listener.accept().await.unwrap();
+
+        tokio::time::sleep(SHORT_KEEPALIVE_WAIT).await;
+        assert!(SockRef::from(&worker).take_error().unwrap().is_none());
+
+        frontend.write_all(b"input-frame").await.unwrap();
+        let mut buf = [0u8; 11];
+        tokio::time::timeout(Duration::from_secs(5), worker.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"input-frame");
+    }
+
+    /// The worker writes bulk output on a response stream, which a busy
+    /// frontend can stop reading. Keepalive must not close the stream while the
+    /// frontend's receive window stays at zero.
+    #[tokio::test]
+    async fn client_keepalive_keeps_response_stream_with_full_window() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let worker = TcpClient::connect(&addr, Some(SHORT_KEEPALIVE))
+            .await
+            .unwrap();
+        let (mut frontend, _) = listener.accept().await.unwrap();
+
+        let chunk = [0u8; 64 * 1024];
+        let mut sent = 0usize;
+        loop {
+            match worker.try_write(&chunk) {
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("write failed: {e}"),
+            }
+        }
+        tokio::time::sleep(SHORT_KEEPALIVE_WAIT).await;
+        assert!(SockRef::from(&worker).take_error().unwrap().is_none());
+
+        let mut received = vec![0u8; sent];
+        tokio::time::timeout(Duration::from_secs(5), frontend.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
