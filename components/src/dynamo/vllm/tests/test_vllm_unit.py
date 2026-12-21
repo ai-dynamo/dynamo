@@ -3522,13 +3522,20 @@ async def test_register_vllm_model_publishes_registration_contracts(
         vllm_main, "freeze_gc_heap", lambda: order.append("freeze_gc_heap")
     )
     monkeypatch.setattr(vllm_main, "_gc_frozen_after_init", False)
-    video_defaults = {"fps": 1, "max_frames": 32, "video_backend": "opencv"}
+    video_defaults = {
+        "fps": 1,
+        "max_frames": 32,
+        "video_backend": "pynvvideocodec",
+        "device": "cuda",
+        "pool_size": 2,
+        "seek_mode": "approximate",
+    }
 
     async def fake_register_model(*_args, **kwargs):
         order.append("register_model")
         runtime_data = kwargs["runtime_config"].runtime_data
         expected_video_defaults = (
-            video_defaults
+            {"fps": 1, "max_frames": 32}
             if worker_type == dynamo_llm.WorkerType.Aggregated and has_multimodal_config
             else {}
         )

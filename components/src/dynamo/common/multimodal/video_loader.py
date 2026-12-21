@@ -177,6 +177,24 @@ def _require_vllm_video_media() -> tuple[Any, Any, Any]:
     return MediaConnector, VideoMediaIO, ImageMediaIO
 
 
+def portable_video_io_defaults(video_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """Return frame sampling options that can be shared with another process."""
+    return {
+        key: video_kwargs[key]
+        for key in (
+            "fps",
+            "frame_sample_mode",
+            "max_duration",
+            "max_fps",
+            "max_frames",
+            "min_frames",
+            "num_frames",
+            "sampling_fps",
+        )
+        if key in video_kwargs
+    }
+
+
 def has_explicit_video_sampling(media_io_kwargs: Dict[str, Any] | None) -> bool:
     """Whether merged video options specify a frame count or rate."""
     kwargs = media_io_kwargs or {}

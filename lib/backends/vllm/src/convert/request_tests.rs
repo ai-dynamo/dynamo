@@ -1452,6 +1452,9 @@ fn video_decode_options_reach_the_engine() {
                 "video_url",
                 vec![MultimodalData::RawUrl(url.into())],
             )]);
+            if mode.is_decode() {
+                request.prefill_result = decode_request().prefill_result;
+            }
             request.media_io_kwargs = Some(json!({
                 "video": {"fps": 1, "num_frames": 4},
                 "image": {"rgba_background_color": [255, 0, 0]}

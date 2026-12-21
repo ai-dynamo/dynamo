@@ -1523,9 +1523,24 @@ async def test_generator_cache_salt_survives_multimodal_metadata(
 @pytest.mark.asyncio
 @pytest.mark.multimodal
 @pytest.mark.parametrize(
-    "video_io_defaults",
-    [None, {}, {"fps": 1, "max_frames": 32, "video_backend": "opencv"}],
-    ids=["old-worker", "empty-defaults", "configured-defaults"],
+    "video_io_defaults,expected_video_defaults",
+    [
+        (None, None),
+        ({}, {}),
+        ({"fps": 1, "max_frames": 32}, {"fps": 1, "max_frames": 32}),
+        (
+            {
+                "fps": 1,
+                "max_frames": 32,
+                "video_backend": "pynvvideocodec",
+                "device": "cuda",
+                "pool_size": 2,
+                "seek_mode": "approximate",
+            },
+            {"fps": 1, "max_frames": 32},
+        ),
+    ],
+    ids=["old-worker", "empty-defaults", "configured-defaults", "remote-gpu-decoder"],
 )
 @pytest.mark.parametrize(
     ("frontend_flags", "expected_options"),
@@ -1570,6 +1585,7 @@ async def test_chat_factory_forwards_renderer_and_mm_cache_options(
     frontend_flags,
     expected_options,
     video_io_defaults,
+    expected_video_defaults,
 ):
     # Stop at the configuration boundary: this test needs no model or renderer.
     config_error = ValueError("model configuration boundary")
@@ -1595,7 +1611,7 @@ async def test_chat_factory_forwards_renderer_and_mm_cache_options(
 
     assert exc_info.value is config_error
     expected_media_options = (
-        {"media_io_kwargs": {"video": video_io_defaults}}
+        {"media_io_kwargs": {"video": expected_video_defaults}}
         if video_io_defaults is not None
         else {}
     )
@@ -8255,6 +8271,7 @@ def test_chat_render_applies_startup_decoder_restrictions(monkeypatch, configure
 @pytest.mark.parametrize(
     "defaults,requested,expected",
     [
+        ({"fps": 1}, {}, {"fps": 1, "video_backend": "opencv"}),
         ({}, {"max_frames": 64}, {"max_frames": 64}),
         (
             {"pool_size": 2},
@@ -8272,7 +8289,13 @@ def test_chat_render_applies_startup_decoder_restrictions(monkeypatch, configure
             {"max_frames": 64, "video_backend": "qwen3_vl"},
         ),
     ],
-    ids=["automatic", "startup-pool", "startup-backend", "requested-backend"],
+    ids=[
+        "portable-fps-local-decoder",
+        "automatic",
+        "startup-pool",
+        "startup-backend",
+        "requested-backend",
+    ],
 )
 def test_chat_render_keeps_model_sampling_for_video_limits(
     monkeypatch, defaults, requested, expected

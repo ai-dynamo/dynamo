@@ -1607,15 +1607,6 @@ impl ModelDeploymentCard {
                     &self.runtime_config,
                     VLLM_NEMOTRON_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
                 );
-                if self.runtime_config.runtime_data.get("vllm_video_io_defaults").is_some_and(
-                    |value| value.as_object().is_some_and(|options| !options.is_empty()),
-                ) {
-                    append_runtime_contract_checksum(
-                        &mut bytes_to_hash,
-                        &self.runtime_config,
-                        "vllm_video_io_defaults",
-                    );
-                }
 
                 if let Some(enabled) = self.runtime_config.responses_raw_reasoning_override() {
                     // Separate explicit disclosure policies from the legacy
@@ -4501,8 +4492,8 @@ mod ownership_tests {
         let different_video =
             card_with_contract("vllm_video_io_defaults", serde_json::json!({"fps": 2}));
         assert_eq!(missing.mdcsum(), empty_video.mdcsum());
-        assert_ne!(missing.mdcsum(), video.mdcsum());
-        assert_ne!(video.mdcsum(), different_video.mdcsum());
+        assert_eq!(missing.mdcsum(), video.mdcsum());
+        assert_eq!(video.mdcsum(), different_video.mdcsum());
 
         assert_eq!(missing.mdcsum(), unrelated.mdcsum());
         assert_eq!(missing.mdcsum(), qwen.mdcsum());

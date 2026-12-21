@@ -51,7 +51,7 @@ pub(crate) struct DesiredInstance {
     pub(crate) group_key: GroupKey,
     pub(crate) mdc_checksum: String,
     pub(crate) projection_fingerprint: String,
-    /// Digest of this worker's Qwen video prompt-expansion contract.
+    /// Digest of this worker's video sampling and prompt-expansion contract.
     pub(crate) video_contract: Option<String>,
     /// The worker advertised a complete input-modality list without images.
     pub(crate) excludes_images: bool,
@@ -2236,69 +2236,81 @@ mod tests {
 
     #[tokio::test]
     async fn contract_agreement_drives_the_fingerprint_and_survives_a_rolling_upgrade() {
-        let (host, mut starts) = FakeHost::new();
-        let mut controller = ModelDiscoveryController::new(host.clone());
-        // A legacy worker that predates the contract, alongside one that publishes it.
-        let legacy = instance(1, "same");
-        let upgraded = instance_with_contract(2, "same", "round_ties_even");
-        assert_eq!(legacy.mdc_checksum, upgraded.mdc_checksum);
+        for video_defaults in [None, Some(serde_json::json!({"fps": 1}))] {
+            let (host, mut starts) = FakeHost::new();
+            let mut controller = ModelDiscoveryController::new(host.clone());
+            let legacy = if video_defaults.is_some() {
+                instance_with_contract(1, "same", "round_ties_even")
+            } else {
+                instance(1, "same")
+            };
+            let mut upgraded = instance_with_contract(2, "same", "round_ties_even");
+            if let Some(defaults) = video_defaults {
+                upgraded
+                    .card
+                    .runtime_config
+                    .runtime_data
+                    .insert("vllm_video_io_defaults".into(), defaults);
+                upgraded.video_contract =
+                    crate::watcher::qwen_video_contract_digest(&upgraded.card);
+            }
+            assert_eq!(legacy.card.mdcsum(), upgraded.card.mdcsum());
+            assert_eq!(legacy.mdc_checksum, upgraded.mdc_checksum);
 
-        controller.apply_added(legacy.clone());
-        controller.apply_added(upgraded.clone());
-        controller.start_queued_builds();
-        let mixed_spec = starts.recv().await.unwrap();
-        // The cohort disagrees, so exact video routing stays off.
-        assert_eq!(mixed_spec.video_contract, None);
-        assert_eq!(mixed_spec.fingerprint, mixed_spec.mdc_checksum);
-        host.release.add_permits(1);
-        finish_build(&mut controller).await;
-        assert_eq!(
-            host.members(&group_key()),
-            BTreeSet::from([legacy.key.clone(), upgraded.key.clone()])
-        );
-        let committed_admissions = host.admissions.lock().unwrap()[0].clone();
-        assert_eq!(*committed_admissions.borrow(), vec![1, 2]);
+            controller.apply_added(legacy.clone());
+            controller.apply_added(upgraded.clone());
+            controller.start_queued_builds();
+            let mixed_spec = starts.recv().await.unwrap();
+            // The cohort disagrees, so exact video routing stays off.
+            assert_eq!(mixed_spec.video_contract, None);
+            assert_eq!(mixed_spec.fingerprint, mixed_spec.mdc_checksum);
+            host.release.add_permits(1);
+            finish_build(&mut controller).await;
+            assert_eq!(
+                host.members(&group_key()),
+                BTreeSet::from([legacy.key.clone(), upgraded.key.clone()])
+            );
+            let committed_admissions = host.admissions.lock().unwrap()[0].clone();
+            assert_eq!(*committed_admissions.borrow(), vec![1, 2]);
 
-        // Removing the last legacy worker changes membership and contract agreement
-        // at once. Text service must keep running while the replacement is prepared.
-        controller.apply_removed(&legacy.key);
-        assert_eq!(
-            host.members(&group_key()),
-            BTreeSet::from([legacy.key.clone(), upgraded.key.clone()]),
-            "the committed group must survive the upgrade's last legacy worker leaving"
-        );
-        assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
-        let observation = host.inventory.snapshot().pop().unwrap().1;
-        assert_eq!(observation.committed, HashSet::from([2]));
-        // The retained pipeline keeps its channel and stops admitting the worker
-        // that left, so it never routes to a worker that is gone.
-        assert_eq!(*committed_admissions.borrow(), vec![2]);
-        assert!(committed_admissions.has_changed().is_ok());
+            // Removing the last legacy worker changes membership and contract agreement
+            // at once. Text service must keep running while the replacement is prepared.
+            controller.apply_removed(&legacy.key);
+            assert_eq!(
+                host.members(&group_key()),
+                BTreeSet::from([legacy.key.clone(), upgraded.key.clone()]),
+                "the committed group must survive the upgrade's last legacy worker leaving"
+            );
+            assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+            let observation = host.inventory.snapshot().pop().unwrap().1;
+            assert_eq!(observation.committed, HashSet::from([2]));
+            // The retained pipeline keeps its channel and stops admitting the worker
+            // that left, so it never routes to a worker that is gone.
+            assert_eq!(*committed_admissions.borrow(), vec![2]);
+            assert!(committed_admissions.has_changed().is_ok());
 
-        controller.start_queued_builds();
-        let upgraded_spec = starts.recv().await.unwrap();
-        let observation = host.inventory.snapshot().pop().unwrap().1;
-        assert_eq!(observation.state, WorkerGroupState::Pending);
-        assert_eq!(observation.committed, HashSet::from([2]));
-        assert_eq!(
-            upgraded_spec.video_contract,
-            Some(contract_digest("round_ties_even"))
-        );
-        assert_eq!(
-            upgraded_spec.fingerprint,
-            cohort_fingerprint(
-                &upgraded_spec.mdc_checksum,
-                Some(&contract_digest("round_ties_even")),
-                false,
-            )
-        );
-        host.release.add_permits(1);
-        finish_build(&mut controller).await;
+            controller.start_queued_builds();
+            let upgraded_spec = starts.recv().await.unwrap();
+            let observation = host.inventory.snapshot().pop().unwrap().1;
+            assert_eq!(observation.state, WorkerGroupState::Pending);
+            assert_eq!(observation.committed, HashSet::from([2]));
+            assert_eq!(upgraded_spec.video_contract, upgraded.video_contract);
+            assert_eq!(
+                upgraded_spec.fingerprint,
+                cohort_fingerprint(
+                    &upgraded_spec.mdc_checksum,
+                    upgraded.video_contract.as_deref(),
+                    false,
+                )
+            );
+            host.release.add_permits(1);
+            finish_build(&mut controller).await;
 
-        // A retained commit is replaced in place, never committed a second time.
-        assert_eq!(host.prepared_replacements.load(Ordering::SeqCst), 1);
-        assert_eq!(host.members(&group_key()), BTreeSet::from([upgraded.key]));
-        assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+            // A retained commit is replaced in place, never committed a second time.
+            assert_eq!(host.prepared_replacements.load(Ordering::SeqCst), 1);
+            assert_eq!(host.members(&group_key()), BTreeSet::from([upgraded.key]));
+            assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]

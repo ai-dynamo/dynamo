@@ -493,6 +493,7 @@ impl ModelWatcher {
             for key in [
                 VLLM_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
                 SGLANG_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
+                "vllm_video_io_defaults",
             ] {
                 removed_video_contract |= card.runtime_config.runtime_data.remove(key).is_some();
             }
@@ -502,8 +503,8 @@ impl ModelWatcher {
                 target: "mm_routing",
                 model_name = card.name(),
                 group = %spec.key.id(),
-                "WorkerSet members publish different Qwen video prompt-expansion contracts; \
-                 exact video routing disabled for this group"
+                "WorkerSet members publish different video sampling or prompt-expansion contracts; \
+                 model video defaults and exact video routing disabled for this group"
             );
         }
         let router_config =
@@ -1849,7 +1850,7 @@ fn lora_projection_fingerprint(
     Ok(blake3::hash(&serde_json::to_vec(&value)?).to_string())
 }
 
-/// Hashes the published Qwen video prompt-expansion contract.
+/// Hashes published video sampling defaults and Qwen prompt-expansion contracts.
 pub(super) fn qwen_video_contract_digest(card: &ModelDeploymentCard) -> Option<String> {
     let mut contracts = serde_json::Map::new();
     for key in [
@@ -1859,6 +1860,14 @@ pub(super) fn qwen_video_contract_digest(card: &ModelDeploymentCard) -> Option<S
         if let Some(contract) = card.runtime_config.runtime_data.get(key) {
             contracts.insert(key.to_string(), contract.clone());
         }
+    }
+    if let Some(defaults) = card
+        .runtime_config
+        .runtime_data
+        .get("vllm_video_io_defaults")
+        .filter(|value| value.as_object().is_some_and(|options| !options.is_empty()))
+    {
+        contracts.insert("vllm_video_io_defaults".to_string(), defaults.clone());
     }
     if contracts.is_empty() {
         return None;
@@ -2973,6 +2982,33 @@ mod tests {
             qwen_video_contract_digest(&vllm),
             qwen_video_contract_digest(&sglang),
             "engine-specific contracts must not share a cohort fingerprint"
+        );
+
+        let mut with_defaults = vllm.clone();
+        with_defaults.runtime_config.runtime_data.insert(
+            "vllm_video_io_defaults".into(),
+            serde_json::json!({"fps": 1, "num_frames": 8}),
+        );
+        let mut reordered_defaults = vllm.clone();
+        reordered_defaults.runtime_config.runtime_data.insert(
+            "vllm_video_io_defaults".into(),
+            serde_json::json!({"num_frames": 8, "fps": 1}),
+        );
+        assert_ne!(
+            qwen_video_contract_digest(&vllm),
+            qwen_video_contract_digest(&with_defaults)
+        );
+        assert_eq!(
+            qwen_video_contract_digest(&with_defaults),
+            qwen_video_contract_digest(&reordered_defaults)
+        );
+        with_defaults
+            .runtime_config
+            .runtime_data
+            .insert("vllm_video_io_defaults".into(), serde_json::json!({}));
+        assert_eq!(
+            qwen_video_contract_digest(&vllm),
+            qwen_video_contract_digest(&with_defaults)
         );
     }
 
@@ -4778,7 +4814,7 @@ request_classifier:
     }
 
     #[tokio::test]
-    async fn encoder_policy_projection_is_local_to_each_prepared_generation() {
+    async fn serving_contract_projection_is_local_to_each_prepared_generation() {
         use crate::controller::EncoderPolicy;
         use dynamo_runtime::{Runtime, distributed::DistributedConfig};
 
@@ -4800,6 +4836,10 @@ request_classifier:
         card.model_input = ModelInput::Tokens;
         card.model_type = ModelType::empty();
         card.worker_type = Some(WorkerType::Prefill);
+        card.runtime_config.runtime_data.insert(
+            "vllm_video_io_defaults".into(),
+            serde_json::json!({"fps": 1}),
+        );
         let DiscoveryEvent::Added(discovery) = discovered_card("projected-prefill", 1, &card)
         else {
             unreachable!()
@@ -4820,7 +4860,11 @@ request_classifier:
                 fingerprint: format!("projection-{index}"),
                 generation: index as u64 + 1,
                 representative: desired.clone(),
-                video_contract: None,
+                video_contract: if index == 1 {
+                    desired.video_contract.clone()
+                } else {
+                    None
+                },
                 encoder_policy: policy,
                 excludes_images: desired.excludes_images,
             };
@@ -4837,6 +4881,14 @@ request_classifier:
             assert_eq!(workers.card().mdcsum(), checksum);
             assert_eq!(EncoderPolicy::from_card(workers.card()), policy);
             assert_eq!(
+                workers
+                    .card()
+                    .runtime_config
+                    .runtime_data
+                    .get("vllm_video_io_defaults"),
+                (index == 1).then_some(&serde_json::json!({"fps": 1}))
+            );
+            assert_eq!(
                 EncoderPolicy::from_card(&workers.topology_target().unwrap().card),
                 policy
             );
@@ -4848,6 +4900,14 @@ request_classifier:
                     .runtime_data
                     .contains_key("requires_encoder_result")
             );
+            assert_eq!(
+                spec.representative
+                    .card
+                    .runtime_config
+                    .runtime_data
+                    .get("vllm_video_io_defaults"),
+                Some(&serde_json::json!({"fps": 1}))
+            );
             prepared_generations.push(prepared);
         }
         // Later generations with the same metadata cache must not mutate earlier cards.
@@ -4858,6 +4918,18 @@ request_classifier:
             assert_eq!(
                 EncoderPolicy::from_card(prepared.worker_set.as_ref().unwrap().card()),
                 expected
+            );
+            assert_eq!(
+                prepared
+                    .worker_set
+                    .as_ref()
+                    .unwrap()
+                    .card()
+                    .runtime_config
+                    .runtime_data
+                    .get("vllm_video_io_defaults"),
+                (expected == EncoderPolicy::EncoderRequired)
+                    .then_some(&serde_json::json!({"fps": 1}))
             );
         }
         drop(prepared_generations);
