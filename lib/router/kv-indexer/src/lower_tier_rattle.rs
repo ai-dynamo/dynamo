@@ -15,9 +15,9 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 
 use super::{
-    ExternalSequenceBlockHash, HintSourceSet, IndexedResidencyOwner, KvTransferCandidateSource,
-    LocalBlockHash, OwnerId, OwnerSetFingerprint, OwnerView, ResidencyOwnerKey,
-    ResidencyRoutingSnapshot, TransitionKey, WorkerSet, WorkerWithDpRank,
+    ActiveSources, ExternalSequenceBlockHash, HintSourceSet, IndexedResidencyOwner,
+    KvTransferCandidateSource, LocalBlockHash, OwnerId, OwnerSetFingerprint, OwnerView,
+    ResidencyOwnerKey, ResidencyRoutingSnapshot, TransitionKey, WorkerSet, WorkerWithDpRank,
 };
 
 /// Set in the id of an exact owner, as `lower_tier::EXACT`.
@@ -120,14 +120,26 @@ fn untagged(id: u32) -> OwnerId {
     OwnerId(id & !EXACT)
 }
 
+/// Owner ids of a grouped walk's active workers, carried from the edge that
+/// matched them so the next multi-owner edge needs no id lookups.
+#[derive(Default)]
+pub(super) struct ActiveIds {
+    pairs: Vec<(WorkerWithDpRank, u32)>,
+    /// `pairs` holds exactly the active workers.
+    valid: bool,
+}
+
+/// A fetch source's tagged owner id, as the edges store it.
+pub(super) type SourceId = u32;
+
 #[derive(Default)]
 struct Scratch {
+    gone: Vec<KvTransferCandidateSource>,
     externals: Vec<u64>,
     locals: Vec<u64>,
     ids: Vec<u32>,
     found: Vec<bool>,
     owners: Vec<u32>,
-    workers: Vec<WorkerWithDpRank>,
     keys: Vec<ResidencyOwnerKey>,
 }
 
@@ -395,13 +407,19 @@ impl RattleEdge<'_> {
         }
     }
 
-    pub(super) fn contains_worker(&self, worker: &WorkerWithDpRank, view: OwnerView<'_>) -> bool {
+    /// `id` is `worker`'s id in the query's owner snapshot, if it has one.
+    pub(super) fn contains_worker(
+        &self,
+        worker: &WorkerWithDpRank,
+        id: Option<OwnerId>,
+        view: OwnerView<'_>,
+    ) -> bool {
         if let Some(small) = self.small() {
             return small[..self.small_len()]
                 .iter()
                 .any(|&id| view.project(untagged(id)).as_ref() == Some(worker));
         }
-        if let Some(&id) = view.ids.get(&IndexedResidencyOwner::Worker(*worker))
+        if let Some(id) = id
             && self.has_one(id.0)
         {
             return true;
@@ -421,21 +439,6 @@ impl RattleEdge<'_> {
     }
 
     /// Whether `worker` itself, not a cache owner projected to it, holds the edge.
-    pub(super) fn contains_worker_owner(
-        &self,
-        worker: WorkerWithDpRank,
-        view: OwnerView<'_>,
-    ) -> bool {
-        if let Some(small) = self.small() {
-            return small[..self.small_len()].iter().any(|&id| {
-                view.owner(untagged(id)) == Some(IndexedResidencyOwner::Worker(worker))
-            });
-        }
-        view.ids
-            .get(&IndexedResidencyOwner::Worker(worker))
-            .is_some_and(|id| self.has_one(id.0))
-    }
-
     /// `id` is `owner`'s id in the query's owner snapshot, if it has one.
     pub(super) fn contains_exact_owner(
         &self,
@@ -468,12 +471,30 @@ impl RattleEdge<'_> {
         }
         SCRATCH.with_borrow_mut(|scratch| {
             self.owners(false, &mut scratch.owners);
-            let projected: WorkerSet = scratch
+            // Each worker is one owner, so only cache owners' projections can repeat a worker.
+            let mut workers: Vec<WorkerWithDpRank> = scratch
                 .owners
                 .iter()
-                .filter_map(|&id| view.project(untagged(id)))
+                .filter(|&&id| id & EXACT == 0)
+                .filter_map(|&id| match view.owner(untagged(id)) {
+                    Some(IndexedResidencyOwner::Worker(worker)) => Some(worker),
+                    _ => None,
+                })
                 .collect();
-            projected.into_iter().collect()
+            if view.projection.is_empty() || !scratch.owners.iter().any(|&id| id & EXACT != 0) {
+                return workers;
+            }
+            let mut seen: WorkerSet = workers.iter().copied().collect();
+            for &id in scratch.owners.iter().filter(|&&id| id & EXACT != 0) {
+                if let Some(worker) = view
+                    .exact(untagged(id))
+                    .and_then(|key| view.projection.project_key(key))
+                    && seen.insert(worker)
+                {
+                    workers.push(worker);
+                }
+            }
+            workers
         })
     }
 
@@ -482,61 +503,102 @@ impl RattleEdge<'_> {
         view: OwnerView<'_>,
         active: &WorkerSet,
         matched: &mut WorkerSet,
+        ids: &mut ActiveIds,
     ) {
+        let known = ids.valid && ids.pairs.len() == active.len();
+        ids.valid = false;
         if let Some(small) = self.small() {
-            matched.extend(
-                small[..self.small_len()]
-                    .iter()
-                    .filter_map(|&id| view.project(untagged(id)))
-                    .filter(|worker| active.contains(worker)),
-            );
+            ids.pairs.clear();
+            for &id in &small[..self.small_len()] {
+                if let Some(worker) = view.project(untagged(id))
+                    && active.contains(&worker)
+                    && matched.insert(worker)
+                    && id & EXACT == 0
+                {
+                    ids.pairs.push((worker, id));
+                }
+            }
+            ids.valid = ids.pairs.len() == matched.len();
             return;
         }
         SCRATCH.with_borrow_mut(|scratch| {
             let workers = (self.head.count - self.head.exact) as usize;
             if workers <= active.len() {
                 self.owners(false, &mut scratch.owners);
+                ids.pairs.clear();
+                for &id in &scratch.owners {
+                    if id & EXACT == 0
+                        && let Some(IndexedResidencyOwner::Worker(worker)) =
+                            view.owner(untagged(id))
+                        && active.contains(&worker)
+                    {
+                        matched.insert(worker);
+                        ids.pairs.push((worker, id));
+                    }
+                }
+            } else {
+                if !known {
+                    ids.pairs.clear();
+                    ids.pairs.extend(active.iter().filter_map(|&worker| {
+                        view.ids
+                            .get(&IndexedResidencyOwner::Worker(worker))
+                            .map(|id| (worker, id.0))
+                    }));
+                }
+                scratch.ids.clear();
+                scratch.ids.extend(ids.pairs.iter().map(|&(_, id)| id));
+                self.has(&scratch.ids, &mut scratch.found);
+                let mut found = scratch.found.iter();
+                ids.pairs.retain(|_| found.next().copied().unwrap_or(false));
+                matched.extend(ids.pairs.iter().map(|&(worker, _)| worker));
+            }
+            if !view.projection.is_empty() && self.head.exact != 0 {
+                self.owners(true, &mut scratch.owners);
                 matched.extend(
                     scratch
                         .owners
                         .iter()
-                        .filter(|&&id| id & EXACT == 0)
-                        .filter_map(|&id| match view.owner(untagged(id)) {
-                            Some(IndexedResidencyOwner::Worker(worker)) => Some(worker),
-                            _ => None,
-                        })
+                        .filter_map(|&id| view.exact(untagged(id)))
+                        .filter_map(|key| view.projection.project_key(key))
                         .filter(|worker| active.contains(worker)),
                 );
-            } else {
-                scratch.workers.clear();
-                scratch.ids.clear();
-                for worker in active {
-                    if let Some(id) = view.ids.get(&IndexedResidencyOwner::Worker(*worker)) {
-                        scratch.workers.push(*worker);
-                        scratch.ids.push(id.0);
-                    }
+            }
+            ids.valid = ids.pairs.len() == matched.len();
+        });
+    }
+
+    /// Drops the sources not on this edge, passing each with its start to `dropped`.
+    pub(super) fn retain_sources(
+        &self,
+        active: &mut ActiveSources,
+        _view: OwnerView<'_>,
+        mut dropped: impl FnMut(KvTransferCandidateSource, usize),
+    ) {
+        if let Some(small) = self.small() {
+            let small = &small[..self.small_len()];
+            active.retain(|&source, &mut (start, id)| {
+                let present = small.contains(&id);
+                if !present {
+                    dropped(source, start);
                 }
-                self.has(&scratch.ids, &mut scratch.found);
-                matched.extend(
-                    scratch
-                        .workers
-                        .iter()
-                        .zip(&scratch.found)
-                        .filter_map(|(worker, &found)| found.then_some(*worker)),
-                );
+                present
+            });
+            return;
+        }
+        SCRATCH.with_borrow_mut(|scratch| {
+            scratch.ids.clear();
+            scratch.ids.extend(active.values().map(|&(_, id)| id));
+            self.has(&scratch.ids, &mut scratch.found);
+            scratch.gone.clear();
+            for ((&source, &(start, _)), &found) in active.iter().zip(&scratch.found) {
+                if !found {
+                    dropped(source, start);
+                    scratch.gone.push(source);
+                }
             }
-            if view.projection.is_empty() || self.head.exact == 0 {
-                return;
+            for source in &scratch.gone {
+                active.remove(source);
             }
-            self.owners(true, &mut scratch.owners);
-            matched.extend(
-                scratch
-                    .owners
-                    .iter()
-                    .filter_map(|&id| view.exact(untagged(id)))
-                    .filter_map(|key| view.projection.project_key(key))
-                    .filter(|worker| active.contains(worker)),
-            );
         });
     }
 
@@ -567,14 +629,14 @@ impl RattleEdge<'_> {
         &self,
         snapshot: &ResidencyRoutingSnapshot,
         view: OwnerView<'_>,
-        mut visit: impl FnMut(KvTransferCandidateSource),
+        mut visit: impl FnMut(KvTransferCandidateSource, SourceId),
     ) {
         let mut insert = |id: u32| match view.owner(untagged(id)) {
             Some(IndexedResidencyOwner::Worker(worker)) => {
-                visit(KvTransferCandidateSource::Worker(worker));
+                visit(KvTransferCandidateSource::Worker(worker), id);
             }
             Some(IndexedResidencyOwner::Exact(owner)) if snapshot.has_router_hint_source(owner) => {
-                visit(KvTransferCandidateSource::CacheOwner(owner));
+                visit(KvTransferCandidateSource::CacheOwner(owner), id);
             }
             _ => {}
         };

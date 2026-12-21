@@ -63,6 +63,24 @@ type OwnerBlocks = OwnerBlockIndex;
 #[cfg(feature = "rattle-lower-tier")]
 type OwnerBlocks = rattle::RattleOwned;
 
+/// Rust edges hold workers directly, so a walk carries no owner ids.
+#[cfg(not(feature = "rattle-lower-tier"))]
+#[derive(Default)]
+struct ActiveIds(());
+
+#[cfg(feature = "rattle-lower-tier")]
+type ActiveIds = rattle::ActiveIds;
+
+/// What a fetch source's edge membership checks need besides the source.
+#[cfg(not(feature = "rattle-lower-tier"))]
+type SourceId = ();
+
+#[cfg(feature = "rattle-lower-tier")]
+type SourceId = rattle::SourceId;
+
+/// Each fetch source's start position and its [`SourceId`].
+type ActiveSources = FxHashMap<KvTransferCandidateSource, (usize, SourceId)>;
+
 type WorkerSet = FxHashSet<WorkerWithDpRank>;
 type HintSourceSet = FxHashSet<ResidencyOwnerKey>;
 
@@ -132,7 +150,7 @@ impl KvTransferExtensions {
 /// frontier. Fetch progress never seeds another source or resumes a local walk.
 #[derive(Default)]
 struct FetchSources {
-    active: FxHashMap<KvTransferCandidateSource, usize>,
+    active: ActiveSources,
     previous_owners: Option<OwnerSetFingerprint>,
 }
 
@@ -154,28 +172,17 @@ impl FetchSources {
         }
         let owner_set = edge.owner_set();
         if self.previous_owners != Some(owner_set) {
-            self.active.retain(|&source, &mut start| {
-                let present = match source {
-                    KvTransferCandidateSource::Worker(worker) => {
-                        edge.contains_worker_owner(worker, view)
-                    }
-                    KvTransferCandidateSource::CacheOwner(owner) => {
-                        edge.contains_exact_owner(owner, view.exact_id(owner))
-                    }
-                };
-                if !present {
-                    extensions.source_intervals.push(KvTransferSourceInterval {
-                        source,
-                        start,
-                        end: pos,
-                    });
-                }
-                present
+            edge.retain_sources(&mut self.active, view, |source, start| {
+                extensions.source_intervals.push(KvTransferSourceInterval {
+                    source,
+                    start,
+                    end: pos,
+                });
             });
             self.previous_owners = Some(owner_set);
         }
         if local_frontier && pos > 0 {
-            edge.visit_transfer_sources(snapshot, view, |source| {
+            edge.visit_transfer_sources(snapshot, view, |source, id| {
                 // The original root walk already credits these sources and
                 // carries the hash chain as far as they can serve.
                 if !covered_by_root(source) {
@@ -190,7 +197,7 @@ impl FetchSources {
                                 }
                             }
                         }
-                        pos
+                        (pos, id)
                     });
                 }
             });
@@ -201,7 +208,7 @@ impl FetchSources {
         extensions.source_intervals.extend(
             self.active
                 .drain()
-                .map(|(source, start)| KvTransferSourceInterval { source, start, end }),
+                .map(|(source, (start, _))| KvTransferSourceInterval { source, start, end }),
         );
     }
 
@@ -216,7 +223,7 @@ impl FetchSources {
         for (source, start) in other.active {
             self.active
                 .entry(source)
-                .and_modify(|existing| *existing = (*existing).min(start))
+                .and_modify(|existing| existing.0 = existing.0.min(start.0))
                 .or_insert(start);
         }
         self.previous_owners = None;
@@ -344,6 +351,14 @@ impl<'a> OwnerView<'a> {
     #[inline]
     fn exact_id(&self, key: ResidencyOwnerKey) -> Option<OwnerId> {
         self.ids.get(&IndexedResidencyOwner::Exact(key)).copied()
+    }
+
+    #[cfg(feature = "rattle-lower-tier")]
+    #[inline]
+    fn worker_id(&self, worker: WorkerWithDpRank) -> Option<OwnerId> {
+        self.ids
+            .get(&IndexedResidencyOwner::Worker(worker))
+            .copied()
     }
 
     /// `None` for an id newer than the snapshot: that owner was interned after
@@ -647,8 +662,14 @@ impl EdgeOwnersEntry {
         }
     }
 
+    /// `_id` is `worker`'s id in the query's owner snapshot, which only the Rattle edges use.
     #[inline]
-    fn contains_worker(&self, worker: &WorkerWithDpRank, view: OwnerView<'_>) -> bool {
+    fn contains_worker(
+        &self,
+        worker: &WorkerWithDpRank,
+        _id: Option<OwnerId>,
+        view: OwnerView<'_>,
+    ) -> bool {
         match self {
             Self::Single { owner, .. } => view.project(*owner).as_ref() == Some(worker),
             Self::Pair(pair) => pair
@@ -707,6 +728,7 @@ impl EdgeOwnersEntry {
         view: OwnerView<'_>,
         active: &WorkerSet,
         matched: &mut WorkerSet,
+        _ids: &mut ActiveIds,
     ) {
         match self {
             Self::Single { owner, .. } => {
@@ -793,14 +815,14 @@ impl EdgeOwnersEntry {
         &self,
         snapshot: &ResidencyRoutingSnapshot,
         view: OwnerView<'_>,
-        mut visit: impl FnMut(KvTransferCandidateSource),
+        mut visit: impl FnMut(KvTransferCandidateSource, SourceId),
     ) {
         let mut insert = |owner| match owner {
             IndexedResidencyOwner::Worker(worker) => {
-                visit(KvTransferCandidateSource::Worker(worker));
+                visit(KvTransferCandidateSource::Worker(worker), ());
             }
             IndexedResidencyOwner::Exact(owner) if snapshot.has_router_hint_source(owner) => {
-                visit(KvTransferCandidateSource::CacheOwner(owner));
+                visit(KvTransferCandidateSource::CacheOwner(owner), ());
             }
             IndexedResidencyOwner::Exact(_) => {}
         };
@@ -821,6 +843,29 @@ impl EdgeOwnersEntry {
                 }
             }
         }
+    }
+
+    /// Drops the sources not on this edge, passing each with its start to `dropped`.
+    fn retain_sources(
+        &self,
+        active: &mut ActiveSources,
+        view: OwnerView<'_>,
+        mut dropped: impl FnMut(KvTransferCandidateSource, usize),
+    ) {
+        active.retain(|&source, &mut (start, ())| {
+            let present = match source {
+                KvTransferCandidateSource::Worker(worker) => {
+                    self.contains_worker_owner(worker, view)
+                }
+                KvTransferCandidateSource::CacheOwner(owner) => {
+                    self.contains_exact_owner(owner, view.exact_id(owner))
+                }
+            };
+            if !present {
+                dropped(source, start);
+            }
+            present
+        });
     }
 
     fn collect_matching_router_hint_sources(
@@ -1754,6 +1799,7 @@ fn advance_state_to_breakpoint(
     let mut hint_source_scratch = HintSourceSet::default();
     // Owner set of the last edge the active sets were intersected with.
     let mut prev_owner_set: Option<OwnerSetFingerprint> = None;
+    let mut active_ids = ActiveIds::default();
 
     while cur_pos < next_breakpoint
         && (!active_workers.is_empty()
@@ -1826,7 +1872,12 @@ fn advance_state_to_breakpoint(
                     // that project to the same routing worker. Project the edge once,
                     // then intersect the two sets in linear expected time.
                     worker_scratch.clear();
-                    edge.collect_matching_workers(view, &active_workers, &mut worker_scratch);
+                    edge.collect_matching_workers(
+                        view,
+                        &active_workers,
+                        &mut worker_scratch,
+                        &mut active_ids,
+                    );
                     for worker in &worker_scratch {
                         active_workers.remove(worker);
                     }
@@ -1941,6 +1992,10 @@ fn advance_scalar(
     snapshot: &ResidencyRoutingSnapshot,
 ) {
     let hint_source_id = hint_source.and_then(|source| view.exact_id(source));
+    #[cfg(feature = "rattle-lower-tier")]
+    let worker_id = worker.and_then(|worker| view.worker_id(worker));
+    #[cfg(not(feature = "rattle-lower-tier"))]
+    let worker_id = None;
     while cur_pos < next_breakpoint {
         let edge = index
             .edges
@@ -1952,7 +2007,7 @@ fn advance_scalar(
         let previous_worker = worker;
 
         if let Some(active) = worker
-            && !owners.is_some_and(|owners| owners.contains_worker(&active, view))
+            && !owners.is_some_and(|owners| owners.contains_worker(&active, worker_id, view))
         {
             final_states.insert(active, (cur_pos, cur_hash));
             worker = None;
