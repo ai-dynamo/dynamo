@@ -55,7 +55,7 @@ func TestGroveRuntimeRevision(t *testing.T) {
 			require.Equal(t, hash, old.Spec.Template.Cliques[0].Labels[consts.KubeLabelDynamoWorkerHash])
 
 			t.Log("Stage the digest for replacement Pods without authorizing any running Pod")
-			dgd.Annotations[runtimeUpdateAnnotation] = fmt.Sprintf(`{"workerHash":%q,"digest":%q}`, hash, digest)
+			dgd.Annotations[consts.KubeAnnotationGroveRuntimeUpdate] = fmt.Sprintf(`{"workerHash":%q,"digest":%q}`, hash, digest)
 			staged, err := GenerateGrovePodCliqueSet(t.Context(), dgd, nil, cfg, rc, nil, &mockSecretsRetriever{}, nil, old, true, nil)
 			require.NoError(t, err)
 			require.Equal(t, hash, mustComputeBetaDGDWorkersSpecHash(t, dgd))
@@ -65,7 +65,7 @@ func TestGroveRuntimeRevision(t *testing.T) {
 			require.Equal(t, want.Spec, staged.Spec)
 
 			t.Log("Authorize one drained UID and re-render after a controller restart")
-			dgd.Annotations[runtimeUpdateAnnotation] = fmt.Sprintf(`{"workerHash":%q,"digest":%q,"drainedPodUID":"pod-1"}`, hash, digest)
+			dgd.Annotations[consts.KubeAnnotationGroveRuntimeUpdate] = fmt.Sprintf(`{"workerHash":%q,"digest":%q,"drainedPodUID":"pod-1"}`, hash, digest)
 			before := dgd.DeepCopy()
 			updated, err := GenerateGrovePodCliqueSet(t.Context(), dgd, nil, cfg, rc, nil, &mockSecretsRetriever{}, nil, staged, true, nil)
 			require.NoError(t, err)
@@ -105,7 +105,7 @@ func TestRejectUnsafeGroveRuntimeRevision(t *testing.T) {
 		wantErr                    string
 	}{
 		{"unknown digest", `{"workerHash":"1234","digest":"latest"}`, "worker", base, grove.OnDeleteStrategy, "sha256 digest"},
-		{"invalid JSON", "{", "worker", base, grove.OnDeleteStrategy, "invalid " + runtimeUpdateAnnotation},
+		{"invalid JSON", "{", "worker", base, grove.OnDeleteStrategy, "invalid " + consts.KubeAnnotationGroveRuntimeUpdate},
 		{"mutable base", raw, "worker", "runtime:1.8.0", grove.OnDeleteStrategy, "digest-pinned"},
 		{"disaggregated", raw, "prefill", base, grove.OnDeleteStrategy, "aggregate worker pool"},
 		{"automatic replacement", raw, "worker", base, grove.RollingRecreateStrategy, "requires OnDelete"},
@@ -113,7 +113,7 @@ func TestRejectUnsafeGroveRuntimeRevision(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Log("Verify no mutation on rejection")
-			dgd := &v1beta1.DynamoGraphDeployment{Annotations: map[string]string{runtimeUpdateAnnotation: tc.request}}
+			dgd := &v1beta1.DynamoGraphDeployment{Annotations: map[string]string{consts.KubeAnnotationGroveRuntimeUpdate: tc.request}}
 			pcs := &grove.PodCliqueSet{}
 			pcs.Spec.UpdateStrategy = &grove.PodCliqueSetUpdateStrategy{Type: tc.strategy}
 			w := &grove.PodCliqueTemplateSpec{}
@@ -135,4 +135,29 @@ func TestGroveSidecarRequestReserved(t *testing.T) {
 	dgd := &v1beta1.DynamoGraphDeployment{}
 	pcs := &grove.PodCliqueSet{Annotations: map[string]string{GroveSidecarRequestAnnotation: "bypass"}}
 	require.ErrorContains(t, applyGroveRuntimeUpdate(dgd, pcs, nil), "reserved")
+}
+
+func TestGroveRuntimeWorkerScalingGroup(t *testing.T) {
+	t.Log("Identify the worker independently of scaling groups for other components")
+	worker := &grove.PodCliqueTemplateSpec{Name: "worker"}
+	worker.Labels = map[string]string{
+		consts.KubeLabelDynamoComponentType: consts.ComponentTypeWorker,
+		consts.KubeLabelDynamoWorkerHash:    "1234",
+	}
+	worker.Spec.Replicas = 2
+	worker.Spec.MinAvailable = new(int32(1))
+	worker.Spec.PodSpec.Containers = []v1.Container{{Name: consts.MainContainerName}}
+	pcs := &grove.PodCliqueSet{}
+	pcs.Spec.Template.Cliques = []*grove.PodCliqueTemplateSpec{worker, {Name: "frontend"}}
+	pcs.Spec.Template.PodCliqueScalingGroupConfigs = []grove.PodCliqueScalingGroupConfig{{
+		Name: "group", CliqueNames: []string{"frontend"},
+	}}
+	got, err := runtimeWorker(pcs, "1234")
+	require.NoError(t, err)
+	require.Same(t, worker, got)
+
+	t.Log("Reject a worker that belongs to any scaling group")
+	pcs.Spec.Template.PodCliqueScalingGroupConfigs[0].CliqueNames = []string{"frontend", "worker"}
+	_, err = runtimeWorker(pcs, "1234")
+	require.ErrorContains(t, err, "requires a standalone worker")
 }

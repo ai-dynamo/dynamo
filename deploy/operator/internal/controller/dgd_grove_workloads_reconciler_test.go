@@ -1650,28 +1650,38 @@ func TestDynamoGraphDeploymentReconcileRetriesGroveRestartAfterStatusConflict(t 
 }
 
 func TestGroveRuntimeUpdateAuthorization(t *testing.T) {
-	t.Log("Create an owned PCS with unrelated metadata")
+	t.Log("Create an owned PCS")
 	dgd := &nvidiacomv1beta1.DynamoGraphDeployment{Name: "graph", Namespace: "default", UID: "graph-uid"}
 	desired := &grovev1alpha1.PodCliqueSet{
 		APIVersion: provideroverride.GroveAPIVersion, Kind: provideroverride.TargetPodCliqueSet,
-		Name: "graph", Namespace: "default", Annotations: map[string]string{"other": "keep"},
+		Name: "graph", Namespace: "default",
 	}
 	kubeClient := fake.NewClientBuilder().WithScheme(newDynamoGraphDeploymentControllerTestScheme(t)).Build()
-	r := &groveWorkloadsReconciler{syncer: newDGDResourceSyncer(kubeClient, events.NewFakeRecorder(10))}
+	recorder := events.NewFakeRecorder(10)
+	r := &groveWorkloadsReconciler{syncer: newDGDResourceSyncer(kubeClient, recorder)}
 	_, _, err := r.reconcilePodCliqueSet(t.Context(), dgd, &grovePodCliqueSetRender{desired: desired})
 	require.NoError(t, err)
+	require.Len(t, recorder.Events, 1)
+	<-recorder.Events
+
+	t.Log("Add unrelated metadata to the live PCS only")
+	key := client.ObjectKeyFromObject(desired)
+	live := &grovev1alpha1.PodCliqueSet{}
+	require.NoError(t, kubeClient.Get(t.Context(), key, live))
+	metav1.SetMetaDataAnnotation(&live.ObjectMeta, "other", "keep")
+	require.NoError(t, kubeClient.Update(t.Context(), live))
 
 	t.Log("Move a one-Pod authorization independently from spec, then revoke it")
-	const key = dynamo.GroveSidecarRequestAnnotation
+	const annotation = dynamo.GroveSidecarRequestAnnotation
 	for _, step := range []struct {
 		uid   string
 		write bool
 	}{{"one", true}, {"one", false}, {"two", true}, {"", true}, {"", false}} {
 		observed := &grovev1alpha1.PodCliqueSet{}
-		require.NoError(t, kubeClient.Get(t.Context(), client.ObjectKeyFromObject(desired), observed))
+		require.NoError(t, kubeClient.Get(t.Context(), key, observed))
 		goal := desired.DeepCopy()
 		if step.uid != "" {
-			goal.Annotations[key] = step.uid
+			metav1.SetMetaDataAnnotation(&goal.ObjectMeta, annotation, step.uid)
 		}
 		before := observed.DeepCopy()
 		_, written, err := r.reconcilePodCliqueSet(t.Context(), dgd, &grovePodCliqueSetRender{desired: goal, existing: observed})
@@ -1679,8 +1689,16 @@ func TestGroveRuntimeUpdateAuthorization(t *testing.T) {
 		require.Equal(t, step.write, written)
 		require.Equal(t, before, observed)
 		got := &grovev1alpha1.PodCliqueSet{}
-		require.NoError(t, kubeClient.Get(t.Context(), client.ObjectKeyFromObject(desired), got))
-		require.Equal(t, step.uid, got.Annotations[key])
+		require.NoError(t, kubeClient.Get(t.Context(), key, got))
+		require.Equal(t, step.uid, got.Annotations[annotation])
 		require.Equal(t, "keep", got.Annotations["other"])
+
+		t.Log("Observe an event only for a successful authorization change")
+		if step.write {
+			require.Len(t, recorder.Events, 1)
+			require.Equal(t, "Normal UpdatePodCliqueSet Updated runtime sidecar authorization", <-recorder.Events)
+		} else {
+			require.Empty(t, recorder.Events)
+		}
 	}
 }

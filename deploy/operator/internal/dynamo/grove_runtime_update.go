@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
@@ -19,7 +20,6 @@ import (
 )
 
 const (
-	runtimeUpdateAnnotation = "nvidia.com/grove-runtime-update"
 	// GroveSidecarRequestAnnotation passes a single update authorization to Grove.
 	GroveSidecarRequestAnnotation = "grove.io/in-place-sidecar-update"
 )
@@ -46,25 +46,25 @@ type groveSidecarRequest struct {
 func applyGroveRuntimeUpdate(dgd *v1beta1.DynamoGraphDeployment, pcs *grove.PodCliqueSet, existing *grove.PodCliqueSet) error {
 	// Never accept a provider authorization via generic spec annotations.
 	if _, ok := pcs.Annotations[GroveSidecarRequestAnnotation]; ok {
-		return fmt.Errorf("%s is reserved for %s", GroveSidecarRequestAnnotation, runtimeUpdateAnnotation)
+		return fmt.Errorf("%s is reserved for %s", GroveSidecarRequestAnnotation, consts.KubeAnnotationGroveRuntimeUpdate)
 	}
-	raw, enabled := dgd.Annotations[runtimeUpdateAnnotation]
+	raw, enabled := dgd.Annotations[consts.KubeAnnotationGroveRuntimeUpdate]
 	if !enabled {
 		return nil
 	}
 
 	// An older Grove controller must retain the running Pods even if it ignores the request.
 	if !usesOnDelete(pcs) || (existing != nil && !usesOnDelete(existing)) {
-		return fmt.Errorf("%s requires OnDelete before changing the runtime", runtimeUpdateAnnotation)
+		return fmt.Errorf("%s requires OnDelete before changing the runtime", consts.KubeAnnotationGroveRuntimeUpdate)
 	}
 
 	// Parse the independent revision without mutating the DGD.
 	var update runtimeRevision
 	if err := json.Unmarshal([]byte(raw), &update); err != nil {
-		return fmt.Errorf("invalid %s: %w", runtimeUpdateAnnotation, err)
+		return fmt.Errorf("invalid %s: %w", consts.KubeAnnotationGroveRuntimeUpdate, err)
 	}
 	if update.WorkerHash == "" || !pinnedDigest.MatchString(update.Digest) {
-		return fmt.Errorf("%s requires workerHash and a sha256 digest", runtimeUpdateAnnotation)
+		return fmt.Errorf("%s requires workerHash and a sha256 digest", consts.KubeAnnotationGroveRuntimeUpdate)
 	}
 
 	// Bind the revision to the current worker generation.
@@ -76,13 +76,13 @@ func applyGroveRuntimeUpdate(dgd *v1beta1.DynamoGraphDeployment, pcs *grove.PodC
 	// Restart rules could turn a sidecar restart into a whole-Pod restart.
 	runtime := findRuntimeInitContainer(&worker.Spec.PodSpec)
 	if runtime == nil || ptr.Deref(runtime.RestartPolicy, "") != corev1.ContainerRestartPolicyAlways || len(runtime.RestartPolicyRules) > 0 {
-		return fmt.Errorf("%s requires a native runtime sidecar without restart rules", runtimeUpdateAnnotation)
+		return fmt.Errorf("%s requires a native runtime sidecar without restart rules", consts.KubeAnnotationGroveRuntimeUpdate)
 	}
 
 	// Keep the repository and version tag used for version-gated rendering.
 	ref, baseDigest, _ := strings.Cut(runtime.Image, "@")
 	if _, err := runtimeversion.ParseImageVersion(ref); err != nil || !pinnedDigest.MatchString(baseDigest) {
-		return fmt.Errorf("%s requires a version-tagged, digest-pinned base runtime image", runtimeUpdateAnnotation)
+		return fmt.Errorf("%s requires a version-tagged, digest-pinned base runtime image", consts.KubeAnnotationGroveRuntimeUpdate)
 	}
 	runtime.Image = ref + "@" + update.Digest
 	if update.DrainedPodUID == "" {
@@ -114,23 +114,30 @@ func runtimeWorker(pcs *grove.PodCliqueSet, hash string) (*grove.PodCliqueTempla
 			continue
 		}
 		if worker != nil || role != consts.ComponentTypeWorker || clique.Labels[consts.KubeLabelDynamoSubComponentType] != "" {
-			return nil, fmt.Errorf("%s requires one aggregate worker pool", runtimeUpdateAnnotation)
+			return nil, fmt.Errorf("%s requires one aggregate worker pool", consts.KubeAnnotationGroveRuntimeUpdate)
 		}
 		worker = clique
 	}
-	if worker == nil || len(pcs.Spec.Template.PodCliqueScalingGroupConfigs) > 0 {
-		return nil, fmt.Errorf("%s requires a standalone worker", runtimeUpdateAnnotation)
+	if worker == nil {
+		return nil, fmt.Errorf("%s requires a standalone worker", consts.KubeAnnotationGroveRuntimeUpdate)
+	}
+
+	// The target worker must scale independently of all other cliques.
+	for _, group := range pcs.Spec.Template.PodCliqueScalingGroupConfigs {
+		if slices.Contains(group.CliqueNames, worker.Name) {
+			return nil, fmt.Errorf("%s requires a standalone worker", consts.KubeAnnotationGroveRuntimeUpdate)
+		}
 	}
 	if worker.Labels[consts.KubeLabelDynamoWorkerHash] != hash {
-		return nil, fmt.Errorf("%s workerHash does not match the worker generation", runtimeUpdateAnnotation)
+		return nil, fmt.Errorf("%s workerHash does not match the worker generation", consts.KubeAnnotationGroveRuntimeUpdate)
 	}
 
 	// Require spare capacity before staging a revision for this worker pool.
 	if worker.Spec.Replicas < 2 || ptr.Deref(worker.Spec.MinAvailable, worker.Spec.Replicas) >= worker.Spec.Replicas {
-		return nil, fmt.Errorf("%s requires at least two workers and room for one unavailable replica", runtimeUpdateAnnotation)
+		return nil, fmt.Errorf("%s requires at least two workers and room for one unavailable replica", consts.KubeAnnotationGroveRuntimeUpdate)
 	}
 	if len(worker.Spec.PodSpec.Containers) != 1 || worker.Spec.PodSpec.Containers[0].Name != consts.MainContainerName {
-		return nil, fmt.Errorf("%s requires a single main engine container", runtimeUpdateAnnotation)
+		return nil, fmt.Errorf("%s requires a single main engine container", consts.KubeAnnotationGroveRuntimeUpdate)
 	}
 
 	return worker, nil

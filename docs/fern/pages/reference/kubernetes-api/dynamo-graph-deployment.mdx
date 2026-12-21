@@ -132,10 +132,12 @@ Pods on the old image. Verify provider support before draining a worker.
 Use a Grove DGD already configured for `OnDelete`, with one standalone aggregated worker pool,
 at least two replicas, and a minimum availability below its replica count. Each Pod must have
 one `main` container and a native `runtime` sidecar with `restartPolicy: Always` and no restart
-rules. Pin the runtime image by version tag and digest. Only the digest can change.
+rules. Other components, such as the frontend, can belong to Grove scaling groups. Pin the
+runtime image by version tag and digest. Only the digest can change.
 
 The following DGD metadata stages a compatible digest for new Pods. Replace the example hash
 with the worker's current `nvidia.com/dynamo-worker-hash` label and use a verified digest.
+Only Grove DGDs accept `nvidia.com/grove-runtime-update`.
 
 ```yaml
 metadata:

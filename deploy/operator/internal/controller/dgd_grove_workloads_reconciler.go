@@ -30,6 +30,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/provideroverride"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -303,6 +304,11 @@ func (r *groveWorkloadsReconciler) syncSidecarAuthorization(ctx context.Context,
 	}
 	if err := r.syncer.Patch(ctx, pcs, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
 		return false, fmt.Errorf("sync Grove sidecar authorization: %w", err)
+	}
+
+	// Record the metadata update only after the authorization write succeeds.
+	if recorder := r.syncer.GetRecorder(); recorder != nil {
+		recorder.Eventf(pcs, nil, corev1.EventTypeNormal, "UpdatePodCliqueSet", "Update", "Updated runtime sidecar authorization")
 	}
 	return true, nil
 }
