@@ -436,6 +436,7 @@ class _ConcreteHandler(HandlerBase):
         raise NotImplementedError
 
 
+@pytest.mark.fault_tolerance
 class TestDeferredAbortGuard:
     """Cancellation before and after the first remote decode result."""
 
@@ -456,12 +457,12 @@ class TestDeferredAbortGuard:
         generation_result.abort.assert_not_called()
 
     def test_deferred_abort_after_first_token(self):
-        """abort() after signal_first_token should call real abort immediately."""
+        """After the first token, abort should reach the executor immediately."""
         generation_result = MagicMock()
         generation_result.finished = False
         guard = _DeferredAbort(generation_result)
 
-        guard.signal_first_token(finished=False)
+        assert not guard.should_stop_after_first_token(finished=False)
         guard.abort()
         guard.abort()
 
@@ -537,11 +538,11 @@ class TestDeferredAbortGuard:
         result = MagicMock(finished=False)
         guard = _DeferredAbort(result)
         guard.abort()
-        guard.signal_first_token(finished=False)
+        assert guard.should_stop_after_first_token(finished=False)
         result.aresult = mock.AsyncMock(side_effect=RuntimeError("read failed"))
 
         with pytest.raises(RuntimeError, match="read failed"):
-            await handler._drain_and_abort(guard)
+            await handler._drain_and_abort(guard, "test-request")
 
         result.abort.assert_called_once()
         assert handler._inflight_requests == 1
@@ -1194,15 +1195,7 @@ class TestGenerateLocally:
         res.cached_tokens = cached_tokens
         return res
 
-    @pytest.mark.asyncio
-    @pytest.mark.fault_tolerance
-    @pytest.mark.timeout(5)
-    @pytest.mark.parametrize("cancel", ["monitor", "handoff", "reader", "shutdown"])
-    @pytest.mark.parametrize(
-        "outcome", ["terminal", "abort", "abort_failure", "drain_failure"]
-    )
-    async def test_deferred_decode_abort(self, cancel, outcome, caplog):
-        """Keep one reader and the in-flight slot until the executor finishes."""
+    def _make_remote_decode_handler(self):
         handler = self._make_handler()
         handler.disaggregation_mode = DisaggregationMode.DECODE
         handler._setup_disaggregated_params_for_mode = MagicMock(
@@ -1212,6 +1205,22 @@ class TestGenerateLocally:
                 {},
             )
         )
+        handler._encode_and_pack_disaggregated_params = MagicMock(return_value=None)
+        return handler
+
+    @pytest.mark.asyncio
+    @pytest.mark.fault_tolerance
+    @pytest.mark.timeout(5)
+    @pytest.mark.parametrize("cancel", ["monitor", "handoff", "reader", "shutdown"])
+    @pytest.mark.parametrize(
+        "outcome", ["terminal", "abort", "abort_failure", "drain_failure"]
+    )
+    async def test_deferred_decode_abort(self, cancel, outcome, caplog):
+        """Keep one reader and the in-flight slot until the executor finishes."""
+        handler = self._make_remote_decode_handler()
+        metrics = MagicMock()
+        handler.additional_metrics = metrics
+        metrics.record_kv_transfer_perf.return_value = True
         handler.generate_endpoint = None
         handler._pause_controller.pause = mock.AsyncMock()
         context = self._make_context()
@@ -1223,8 +1232,17 @@ class TestGenerateLocally:
         attempted = asyncio.Event()
         completed = asyncio.Event()
         result = MagicMock(finished=False)
+        output = self._engine_output([42])
+        result.outputs = [output]
         reads = 0
         handle_cancellation = handler._handle_cancellation
+
+        def complete_transfer():
+            output.finish_reason = "stop"
+            output.request_perf_metrics = SimpleNamespace(
+                timing_metrics=mock.sentinel.timing
+            )
+            result.finished = True
 
         def abort():
             attempted.set()
@@ -1233,9 +1251,10 @@ class TestGenerateLocally:
 
         async def finish():
             await completed.wait()
-            result.finished = True
             if outcome == "drain_failure":
+                result.finished = True
                 raise RuntimeError("executor stopped")
+            complete_transfer()
             return result
 
         async def monitor(target, ctx):
@@ -1255,10 +1274,9 @@ class TestGenerateLocally:
                 else:
                     context.async_killed_or_stopped.return_value.set_result(None)
             await token.wait()
-            result.finished = finished
-            yield self._engine_response(
-                [self._engine_output([42])], cached_tokens=0, finished=finished
-            )
+            if finished:
+                complete_transfer()
+            yield result
 
         handler._handle_cancellation = monitor
         result.abort.side_effect = abort
@@ -1290,6 +1308,7 @@ class TestGenerateLocally:
             assert await reader is None
         if not finished:
             await attempted.wait()
+            metrics.record_kv_transfer_perf.assert_not_called()
             assert handler._inflight_requests == 1
             assert not handler._no_inflight_requests.is_set()
             handler._pause_controller.pause.assert_not_awaited()
@@ -1301,6 +1320,14 @@ class TestGenerateLocally:
         assert not handler._deferred_aborts
         assert reads == (2 if cancel in ("reader", "handoff") else 1)
         assert result.abort.call_count == (0 if finished else 1)
+        if outcome == "drain_failure":
+            metrics.record_kv_transfer_perf.assert_not_called()
+            metrics.record_kv_transfer_success.assert_not_called()
+        else:
+            metrics.record_kv_transfer_perf.assert_called_once_with(
+                mock.sentinel.timing
+            )
+            metrics.record_kv_transfer_success.assert_called_once_with()
         if outcome in ("abort_failure", "drain_failure"):
             assert any(
                 context.id() in record.getMessage()
@@ -1310,17 +1337,34 @@ class TestGenerateLocally:
             )
 
     @pytest.mark.asyncio
-    async def test_generation_only_early_cached_tokens_use_kv_reuse_metrics(self):
-        handler = self._make_handler()
-        handler.disaggregation_mode = DisaggregationMode.DECODE
-        handler._setup_disaggregated_params_for_mode = MagicMock(
-            return_value=(
-                SimpleNamespace(request_type="generation_only", disagg_request_id=None),
-                None,
-                {},
-            )
+    @pytest.mark.fault_tolerance
+    @pytest.mark.parametrize("recorded", [True, False])
+    async def test_deferred_decode_terminal_metrics_before_close(self, recorded):
+        handler = self._make_remote_decode_handler()
+        metrics = MagicMock()
+        handler.additional_metrics = metrics
+        metrics.record_kv_transfer_perf.return_value = recorded
+        output = self._engine_output([42], finish_reason="stop")
+        output.request_perf_metrics = SimpleNamespace(
+            timing_metrics=mock.sentinel.timing, kv_cache_metrics=None
         )
-        handler._encode_and_pack_disaggregated_params = MagicMock(return_value=None)
+        terminal = self._engine_response([output], cached_tokens=0, finished=True)
+        handler.engine.llm.generate_async.return_value = self._open_generation_result(
+            [terminal]
+        )
+        stream = handler.generate_locally(
+            {"token_ids": [1, 2], "max_tokens": 1}, self._make_context()
+        )
+        chunk = await anext(stream)
+        await stream.aclose()
+
+        assert chunk["token_ids"] == [42]
+        metrics.record_kv_transfer_perf.assert_called_once_with(mock.sentinel.timing)
+        assert metrics.record_kv_transfer_success.call_count == int(recorded)
+
+    @pytest.mark.asyncio
+    async def test_generation_only_early_cached_tokens_use_kv_reuse_metrics(self):
+        handler = self._make_remote_decode_handler()
         # 1 reused / 1 missed over 4 prompt tokens -> 2, not the transferred 4.
         metrics = {"num_reused_blocks": 1, "num_missed_blocks": 1}
         first = self._engine_response(

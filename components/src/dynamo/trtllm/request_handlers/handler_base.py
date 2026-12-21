@@ -265,7 +265,7 @@ class _DeferredAbort:
         if self.first_token_received:
             self.result.abort()
 
-    def signal_first_token(self, finished: bool) -> bool:
+    def should_stop_after_first_token(self, finished: bool) -> bool:
         """Return whether the consumer should stop after a deferred abort."""
         self.first_token_received = True
         if self._requested and not finished:
@@ -400,20 +400,45 @@ class HandlerBase(BaseGenerativeHandler):
             if self._inflight_requests == 0:
                 self._no_inflight_requests.set()
 
-    async def _drain_and_abort(self, guard: _DeferredAbort) -> None:
+    def _record_kv_transfer_metrics(
+        self, result: GenerationResult, request_id: str
+    ) -> None:
+        metrics = self.additional_metrics
+        if metrics is None:
+            return
+        for output in result.outputs:
+            if not output.finish_reason:
+                continue
+            try:
+                perf = output.request_perf_metrics
+                timing = perf.timing_metrics if perf is not None else None
+                # Keep the success count in sync with observed transfers.
+                if timing is not None and metrics.record_kv_transfer_perf(timing):
+                    metrics.record_kv_transfer_success()
+            except Exception as e:
+                # Optional telemetry must not interrupt delivery or mask abort errors.
+                logging.warning(
+                    "Additional metrics (request finish) for request %s: %s",
+                    request_id,
+                    e,
+                )
+            return
+
+    async def _drain_and_abort(self, guard: _DeferredAbort, request_id: str) -> None:
         result = guard.pending
         if result is None:
             return
         try:
             if not guard.first_token_received and not result.finished:
                 await anext(aiter(result))
-            if not result.finished:
-                try:
+            try:
+                if not result.finished:
                     result.abort()
-                finally:
-                    # Even a successful abort only queues cancellation.
-                    if not result.finished:
-                        await result.aresult()
+            finally:
+                # Even a successful abort only queues cancellation.
+                if not result.finished:
+                    await result.aresult()
+                self._record_kv_transfer_metrics(result, request_id)
         finally:
             # A failed or interrupted read does not imply executor completion.
             if result.finished:
@@ -1122,11 +1147,12 @@ class HandlerBase(BaseGenerativeHandler):
                 await self._mark_request_finished()
             else:
                 # Transfer the existing slot even if sleep has closed admission.
-                task = asyncio.create_task(self._drain_and_abort(abort_guard))
-                self._deferred_aborts.add(task)
-                task.add_done_callback(
-                    functools.partial(self._abort_done, context.id())
+                request_id = context.id()
+                task = asyncio.create_task(
+                    self._drain_and_abort(abort_guard, request_id)
                 )
+                self._deferred_aborts.add(task)
+                task.add_done_callback(functools.partial(self._abort_done, request_id))
 
     async def _generate_locally_impl(
         self,
@@ -1551,8 +1577,11 @@ class HandlerBase(BaseGenerativeHandler):
                 async for res in generation_result:
                     if nvtx_stages.first_output_pending:
                         nvtx_stages.first_output()
+                    # A deferred stop can discard the terminal result before delivery.
+                    if res.finished and metrics_collector:
+                        self._record_kv_transfer_metrics(res, context.id())
                     if abort_guard is not None:
-                        if abort_guard.signal_first_token(res.finished):
+                        if abort_guard.should_stop_after_first_token(res.finished):
                             break
                         abort_guard = None
 
@@ -1759,36 +1788,6 @@ class HandlerBase(BaseGenerativeHandler):
                         # the outermost hop into Rust pushes.
                         yield out
                         output_tokens_per_choice[output_idx] = next_total_toks
-
-                    # Record additional metrics on request finish once per iteration.
-                    if res.finished and metrics_collector:
-                        output = next(
-                            (
-                                output
-                                for output in res.outputs
-                                if getattr(output, "finish_reason", None)
-                            ),
-                            None,
-                        )
-                        if output is not None:
-                            try:
-                                if output.request_perf_metrics is not None:
-                                    tm = output.request_perf_metrics.timing_metrics
-                                    if tm is not None:
-                                        # record_kv_transfer_perf() only returns True on
-                                        # the decode worker (the receiver), which observes
-                                        # non-zero kv_cache_transfer_{start,end} in timing
-                                        # metrics. Count the success counter on the same
-                                        # signal so it stays in lock-step with the sibling
-                                        # histograms' _count for the same transfer event.
-                                        if metrics_collector.record_kv_transfer_perf(
-                                            tm
-                                        ):
-                                            metrics_collector.record_kv_transfer_success()
-                            except Exception as e:
-                                logging.warning(
-                                    "Additional metrics (request finish): %s", e
-                                )
 
                     if (
                         res.finished
