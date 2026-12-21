@@ -14,12 +14,13 @@
 
 #![targets("x86_64-linux")]
 
+use std::collections::HashSet;
 use std::sync::RwLock;
 
 /// Set in the id of an exact (cache) owner.
 pub const EXACT: u32 = 0x8000_0000;
 
-/// Marks an empty slot of a [`Many`]; no owner has this id.
+/// Marks an empty owner slot of an edge; no owner has this id.
 pub const NONE: u32 = 0xFFFF_FFFF;
 
 /// What a query sees of one edge.
@@ -71,158 +72,55 @@ struct Edge {
 
 const EMPTY: Edge = Edge { parent: 0, local: 0, child: 0, count: 0, a: 0, b: 0 };
 
-/// The owners of an edge that has more than two: an open-addressed set with linear probing and
-/// backward-shift deletion, at most half full, so a query's lookup of an owner that isn't there
-/// stops early.
+/// The owners of an edge that has more than two.
 #[derive(Drop)]
 struct Many {
-    /// Empty, or a power of two long; `NONE` marks an empty slot.
-    slots: Vec<u32>,
-    len: usize,
+    set: HashSet<u32>,
     exact: u32,
     fp: u64,
 }
 
 impl Many {
     fn new() -> Many {
-        Many { slots: Vec::new(), len: 0, exact: 0, fp: 0 }
+        Many { set: HashSet::new(), exact: 0, fp: 0 }
     }
 
-    fn mask(&self) -> usize {
-        self.slots.len().wrapping_sub(1)
-    }
-
-    fn home(&self, id: u32) -> usize {
-        ((mix(id) >> 32) as usize) & self.mask()
-    }
-
-    fn find(&self, id: u32) -> Option<usize> {
-        if self.slots.is_empty() {
-            return None;
-        }
-        let mask = self.mask();
-        let mut at = self.home(id);
-        loop {
-            match self.slots.get(at) {
-                Some(&slot) => {
-                    if slot == id {
-                        return Some(at);
-                    }
-                    if slot == NONE {
-                        return None;
-                    }
-                }
-                None => return None,
-            }
-            at = at.wrapping_add(1) & mask;
-        }
-    }
-
-    fn contains(&self, id: u32) -> bool {
-        match self.find(id) {
-            Some(_) => true,
-            None => false,
-        }
-    }
-
-    fn grow(&mut self) {
-        let size = if self.slots.is_empty() { 8 } else { self.slots.len().saturating_mul(2) };
-        let mut slots: Vec<u32> = Vec::new();
-        slots.resize(size, NONE);
-        let old = std::mem::replace(&mut self.slots, slots);
-        let mask = self.mask();
-        for &id in old.iter() {
-            if id == NONE {
-                continue;
-            }
-            let mut at = self.home(id);
-            loop {
-                match self.slots.get_mut(at) {
-                    Some(slot) => {
-                        if *slot == NONE {
-                            *slot = id;
-                            break;
-                        }
-                    }
-                    None => break,
-                }
-                at = at.wrapping_add(1) & mask;
-            }
-        }
+    fn contains(&self, id: u32) -> bool
+        ensures { result ≡ specs.has self.now.set id }
+    {
+        self.set.contains(&id)
     }
 
     /// Adds `id` unless it is there. True if it was not.
-    fn insert(&mut self, id: u32) -> bool {
-        if id == NONE {
+    fn insert(&mut self, id: u32) -> bool
+        ensures is_new { result ≡ not (specs.has self.old.set id) }
+        ensures members { specs.Adds self.old.set id self.new.set }
+    {
+        if !self.set.insert(id) {
             return false;
         }
-        if self.len.saturating_add(1).saturating_mul(2) > self.slots.len() {
-            self.grow();
-        }
-        let mask = self.mask();
-        let mut at = self.home(id);
-        loop {
-            match self.slots.get_mut(at) {
-                Some(slot) => {
-                    if *slot == id {
-                        return false;
-                    }
-                    if *slot == NONE {
-                        *slot = id;
-                        self.len = self.len.saturating_add(1);
-                        self.fp = self.fp ^ mix(id);
-                        self.exact = self.exact.saturating_add(exact_count(id));
-                        return true;
-                    }
-                }
-                None => return false,
-            }
-            at = at.wrapping_add(1) & mask;
-        }
+        self.fp = self.fp ^ mix(id);
+        self.exact = self.exact.saturating_add(exact_count(id));
+        true
     }
 
     /// Takes `id` out. True if it was there.
-    fn remove(&mut self, id: u32) -> bool {
-        let found = match self.find(id) {
-            Some(at) => at,
-            None => return false,
-        };
-        let mask = self.mask();
-        let mut hole = found;
-        let mut next = found;
-        loop {
-            next = next.wrapping_add(1) & mask;
-            let moved = match self.slots.get(next) {
-                Some(&slot) => slot,
-                None => break,
-            };
-            if moved == NONE {
-                break;
-            }
-            let home = self.home(moved);
-            if (next.wrapping_sub(home) & mask) >= (next.wrapping_sub(hole) & mask) {
-                if let Some(slot) = self.slots.get_mut(hole) {
-                    *slot = moved;
-                }
-                hole = next;
-            }
+    fn remove(&mut self, id: u32) -> bool
+        ensures was_there { result ≡ specs.has self.old.set id }
+        ensures members { specs.Takes self.old.set id self.new.set }
+    {
+        if !self.set.remove(&id) {
+            return false;
         }
-        if let Some(slot) = self.slots.get_mut(hole) {
-            *slot = NONE;
-        }
-        self.len = self.len.saturating_sub(1);
         self.fp = self.fp ^ mix(id);
         self.exact = self.exact.saturating_sub(exact_count(id));
         true
     }
 
-    /// The first two owners, in slot order.
+    /// Two of the owners.
     fn first_two(&self) -> (u32, u32) {
         let mut pair = (NONE, NONE);
-        for &id in self.slots.iter() {
-            if id == NONE {
-                continue;
-            }
+        for &id in self.set.iter() {
             if pair.0 == NONE {
                 pair.0 = id;
             } else {
@@ -597,8 +495,8 @@ impl Table {
             None => return 0,
         };
         let mut n: usize = 0;
-        for &id in many.slots.iter() {
-            if id == NONE || (exact_only && id & EXACT == 0) {
+        for &id in many.set.iter() {
+            if exact_only && id & EXACT == 0 {
                 continue;
             }
             if let Some(slot) = out.get_mut(n) {

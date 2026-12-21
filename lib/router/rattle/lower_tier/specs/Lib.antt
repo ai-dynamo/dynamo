@@ -1,0 +1,24 @@
+-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The owners of an edge, as a set of ids.
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp
+use Rattle.std.specs.Collections.Hashed as Hashed
+from Rattle.std.specs.Collections.Hashed use Set
+from std.Bool use Bool, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+
+abbrev pub eq : ℕ → ℕ → Bool
+eq x y = is_eq (nat_cmp x y)
+
+abbrev pub has : Set ℕ → ℕ → Bool
+has owners id = Hashed.has owners (eq id)
+
+-- `new` holds what `old` does, and `id`.
+abbrev pub Adds : Set ℕ → ℕ → Set ℕ → Type 0
+Adds old id new = (other : ℕ) → has new other ≡ (eq other id || has old other)
+
+-- `new` holds what `old` does, but not `id`.
+abbrev pub Takes : Set ℕ → ℕ → Set ℕ → Type 0
+Takes old id new = (other : ℕ) → has new other ≡ (not (eq other id) && has old other)
