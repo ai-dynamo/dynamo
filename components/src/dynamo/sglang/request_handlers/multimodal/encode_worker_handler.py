@@ -80,6 +80,7 @@ from dynamo.sglang.request_handlers.multimodal.nvdec_video_decoder import (
     NvdecVideoDecoder,
     install_load_video_passthrough,
     software_video_decoder_imports,
+    with_sglang_allowed_media_domains,
 )
 
 logger = logging.getLogger(__name__)
@@ -224,7 +225,9 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
         # this worker and the vLLM/TRT-LLM backends agree on
         # DYN_MM_VIDEO_NUM_FRAMES; VP8/VP9/AV1 stay on the frontend path.
         self.num_video_frames = max(1, VideoLoader.NUM_FRAMES_DEFAULT)
-        self._url_policy = UrlValidationPolicy.from_env()
+        self._url_policy = with_sglang_allowed_media_domains(
+            UrlValidationPolicy.from_env(), server_args=config.server_args
+        )
 
         try:
             mm_encoder_class = get_mm_encoder_class()

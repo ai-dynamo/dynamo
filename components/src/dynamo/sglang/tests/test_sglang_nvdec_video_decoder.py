@@ -12,15 +12,23 @@ against ``VideoDecoderWrapper``, then ``len()``, ``avg_fps`` and
 from __future__ import annotations
 
 import os
+import socket
 import sys
 import types
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
 import torch
 
+from dynamo.common.http import get_default_client
+from dynamo.common.http.base import collect_capped
+from dynamo.common.http.url_validator import (
+    MediaSizeError,
+    UrlValidationError,
+    UrlValidationPolicy,
+)
 from dynamo.common.multimodal.codec_errors import MissingMediaDecoderError
 from dynamo.sglang.request_handlers.multimodal import nvdec_video_decoder as mod
 from dynamo.sglang.request_handlers.multimodal.nvdec_video_decoder import (
@@ -585,3 +593,286 @@ def test_software_decoder_importable_returns_true(monkeypatch) -> None:
         mod.importlib, "import_module", lambda name: types.ModuleType(name)
     )
     assert mod.software_video_decoder_imports() is True
+
+
+# SGLang allowed_media_domains <-> UrlValidationPolicy.allowed_domains
+# ---------------------------------------------------------------------------
+
+
+def _module_stub(monkeypatch, name, **attrs):
+    m = types.ModuleType(name)
+    for key, value in attrs.items():
+        setattr(m, key, value)
+    monkeypatch.setitem(sys.modules, name, m)
+    return m
+
+
+def _clear_sglang_allowlist_sources(monkeypatch) -> None:
+    for name in ("sglang.srt.multimodal.media_io", "sglang.srt.runtime_context"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+
+
+@pytest.mark.parametrize(
+    ("media_io_attrs", "expected"),
+    [
+        # media_url_security_config() is SGLang 1.0.0's resolution point.
+        (
+            {"media_url_security_config": lambda: (["Example.COM"], True)},
+            {"example.com"},
+        ),
+        ({"_allowed_media_domains": ["a.example.com"]}, {"a.example.com"}),
+    ],
+    ids=["security-config", "module-attribute"],
+)
+def test_engine_allowed_media_domains_media_io(
+    monkeypatch, media_io_attrs, expected
+) -> None:
+    _clear_sglang_allowlist_sources(monkeypatch)
+    _module_stub(monkeypatch, "sglang.srt.multimodal.media_io", **media_io_attrs)
+    assert mod.engine_allowed_media_domains() == frozenset(expected)
+
+
+@pytest.mark.parametrize(
+    ("engine_kwargs", "expected"),
+    [
+        (
+            {"server_args": SimpleNamespace(allowed_media_domains=["sa.example.com"])},
+            {"sa.example.com"},
+        ),
+        (
+            {
+                "engine": SimpleNamespace(
+                    server_args=SimpleNamespace(allowed_media_domains=["e.example.com"])
+                )
+            },
+            {"e.example.com"},
+        ),
+        (
+            {
+                "engine": SimpleNamespace(
+                    tokenizer_manager=SimpleNamespace(
+                        server_args=SimpleNamespace(
+                            allowed_media_domains=["tm.example.com"]
+                        )
+                    )
+                )
+            },
+            {"tm.example.com"},
+        ),
+        (
+            {"engine": SimpleNamespace()},
+            "runtime_context",
+        ),
+    ],
+    ids=["server_args", "engine.server_args", "tokenizer_manager", "runtime_context"],
+)
+def test_engine_allowed_media_domains_from_args(
+    monkeypatch, engine_kwargs, expected
+) -> None:
+    _clear_sglang_allowlist_sources(monkeypatch)
+    if expected == "runtime_context":
+        _module_stub(
+            monkeypatch,
+            "sglang.srt.runtime_context",
+            get_mm=lambda: SimpleNamespace(allowed_media_domains=["mm.example.com"]),
+        )
+        expected = {"mm.example.com"}
+    assert mod.engine_allowed_media_domains(**engine_kwargs) == frozenset(expected)
+
+
+@pytest.mark.parametrize(
+    "engine",
+    [
+        None,
+        SimpleNamespace(),
+        MagicMock(),  # MagicMock attrs are not container allowlists
+        SimpleNamespace(server_args=SimpleNamespace(allowed_media_domains=[])),
+        SimpleNamespace(server_args=SimpleNamespace(allowed_media_domains="x.com")),
+    ],
+    ids=["absent", "no-args", "magicmock", "empty-list", "bare-string"],
+)
+def test_engine_allowed_media_domains_absent_returns_none(monkeypatch, engine) -> None:
+    _clear_sglang_allowlist_sources(monkeypatch)
+    assert mod.engine_allowed_media_domains(engine=engine) is None
+
+
+@pytest.mark.parametrize(
+    ("policy_domains", "call_kwargs", "expected"),
+    [
+        # No SGLang allowlist anywhere -> policy returned unchanged.
+        (None, {}, "unchanged"),
+        # SGLang allowlist populates policy.allowed_domains.
+        (None, {"allowed_media_domains": ["Example.COM"]}, {"example.com"}),
+        # Dynamo + SGLang allowlists intersect.
+        (
+            {"a.com", "b.com"},
+            {"allowed_media_domains": ["b.com", "c.com"]},
+            {"b.com"},
+        ),
+        # A disjoint intersection stays frozenset(): every host is rejected.
+        ({"a.com"}, {"allowed_media_domains": ["z.com"]}, frozenset()),
+        # Explicit empty falls back to the engine's own allowlist.
+        (
+            None,
+            {
+                "allowed_media_domains": [],
+                "engine": SimpleNamespace(
+                    server_args=SimpleNamespace(allowed_media_domains=["e.com"])
+                ),
+            },
+            {"e.com"},
+        ),
+    ],
+    ids=["none", "set", "intersect", "disjoint", "empty-fallback"],
+)
+def test_with_sglang_allowed_media_domains(
+    monkeypatch, policy_domains, call_kwargs, expected
+) -> None:
+    _clear_sglang_allowlist_sources(monkeypatch)
+    policy = mod.UrlValidationPolicy(
+        allowed_domains=frozenset(policy_domains) if policy_domains else None
+    )
+    out = mod.with_sglang_allowed_media_domains(policy, **call_kwargs)
+    if expected == "unchanged":
+        assert out is policy
+    else:
+        assert out.allowed_domains == frozenset(expected)
+
+
+def test_with_sglang_allowed_media_domains_rejects_bare_string() -> None:
+    with pytest.raises(TypeError, match="not str/bytes"):
+        mod.with_sglang_allowed_media_domains(
+            mod.UrlValidationPolicy(), allowed_media_domains="example.com"
+        )
+
+
+@pytest.fixture
+def resolve_e2e_env(monkeypatch):
+    """resolve_* over the REAL validate_media_url/fetch_bytes path.
+
+    Only the transport hop and DNS are faked: everything between
+    ``resolve_sglang_video_inputs`` and ``HttpClient._fetch_with_revalidation``
+    -- including the allowed_domains revalidation on every redirect -- runs
+    for real.
+    """
+    monkeypatch.delenv(mod.DISABLE_ENV, raising=False)
+    monkeypatch.setattr(mod, "nvdec_available", lambda: True)
+    monkeypatch.setattr(mod, "probe_video_codec", lambda content: "h264")
+    monkeypatch.setattr(mod, "should_use_nvdec", lambda codec: codec == "h264")
+
+    class _FakeNvdec:
+        def __init__(self, content):
+            self.content = content
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(mod, "NvdecVideoDecoder", _FakeNvdec)
+    monkeypatch.setattr(
+        "dynamo.common.http.url_validator.socket.getaddrinfo",
+        lambda host, *_args, **_kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))
+        ],
+    )
+    _clear_sglang_allowlist_sources(monkeypatch)
+    return SimpleNamespace(FakeNvdec=_FakeNvdec)
+
+
+def _engine_with_domains(domains):
+    return SimpleNamespace(server_args=SimpleNamespace(allowed_media_domains=domains))
+
+
+@pytest.mark.asyncio
+async def test_e2e_disallowed_host_fails_before_any_hop(resolve_e2e_env) -> None:
+    """Default UrlValidationPolicy() + SGLang allowlist -> zero hops."""
+    engine = _engine_with_domains(["cdn.example.com"])
+    hops: list[str] = []
+
+    async def _fake(url, timeout, *, max_bytes=None, policy=None, read_timeout=None):
+        hops.append(url)
+        return b"container:h264", None
+
+    with patch.object(get_default_client(), "_fetch_body_or_redirect", _fake):
+        with pytest.raises(UrlValidationError):
+            await mod.resolve_sglang_video_inputs(
+                ["https://evil.example.net/v.mp4"],
+                url_policy=UrlValidationPolicy(),
+                allowed_media_domains=mod.engine_allowed_media_domains(engine),
+            )
+    assert hops == []
+
+
+@pytest.mark.asyncio
+async def test_e2e_redirect_to_disallowed_host_blocked(
+    resolve_e2e_env, monkeypatch
+) -> None:
+    """SGLang allowlist resolved from stubbed media_io (no explicit arg)."""
+    _module_stub(
+        monkeypatch,
+        "sglang.srt.multimodal.media_io",
+        _allowed_media_domains=["cdn.example.com"],
+    )
+    hops: list[str] = []
+
+    async def _fake(url, timeout, *, max_bytes=None, policy=None, read_timeout=None):
+        hops.append(url)
+        return None, "https://evil.example.net/v.mp4"
+
+    with patch.object(get_default_client(), "_fetch_body_or_redirect", _fake):
+        with pytest.raises(UrlValidationError):
+            await mod.resolve_sglang_video_inputs(
+                ["https://cdn.example.com/v.mp4"],
+                url_policy=UrlValidationPolicy(),
+                allowed_media_domains=None,
+            )
+    assert hops == ["https://cdn.example.com/v.mp4"]
+
+
+@pytest.mark.asyncio
+async def test_e2e_allowed_redirect_succeeds_with_max_bytes(resolve_e2e_env) -> None:
+    engine = _engine_with_domains(["cdn.example.com", "media.example.com"])
+    hops: list[tuple[str, int | None]] = []
+
+    async def _fake(url, timeout, *, max_bytes=None, policy=None, read_timeout=None):
+        hops.append((url, max_bytes))
+        if len(hops) == 1:
+            return None, "https://media.example.com/v.mp4"
+        return b"container:h264", None
+
+    with patch.object(get_default_client(), "_fetch_body_or_redirect", _fake):
+        out = await mod.resolve_sglang_video_inputs(
+            ["https://cdn.example.com/v.mp4"],
+            url_policy=UrlValidationPolicy(),
+            allowed_media_domains=mod.engine_allowed_media_domains(engine),
+        )
+    assert out is not None
+    assert isinstance(out[0], resolve_e2e_env.FakeNvdec)
+    assert [url for url, _ in hops] == [
+        "https://cdn.example.com/v.mp4",
+        "https://media.example.com/v.mp4",
+    ]
+    assert all(max_bytes == mod.max_media_bytes() for _, max_bytes in hops)
+
+
+@pytest.mark.asyncio
+async def test_e2e_oversized_body_raises_url_validation_error(
+    resolve_e2e_env,
+) -> None:
+    """The max_bytes cap rides along with the allowlist policy on every hop."""
+    engine = _engine_with_domains(["cdn.example.com"])
+
+    async def _fake(url, timeout, *, max_bytes=None, policy=None, read_timeout=None):
+        async def _chunks():
+            yield b"x" * (max_bytes + 1)
+
+        # Real capping logic from http.base, so the size contract is genuine.
+        return await collect_capped(_chunks(), url, max_bytes), None
+
+    with patch.object(get_default_client(), "_fetch_body_or_redirect", _fake):
+        with pytest.raises(MediaSizeError):
+            await mod.resolve_sglang_video_inputs(
+                ["https://cdn.example.com/v.mp4"],
+                url_policy=UrlValidationPolicy(),
+                allowed_media_domains=mod.engine_allowed_media_domains(engine),
+            )

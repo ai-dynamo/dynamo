@@ -68,10 +68,12 @@ from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
 )
 from dynamo.sglang.request_handlers.multimodal.nvdec_video_decoder import (
     NvdecVideoDecoder,
+    engine_allowed_media_domains,
     engine_mm_processor_name,
     engine_model_type,
     install_load_video_passthrough,
     resolve_sglang_video_inputs,
+    with_sglang_allowed_media_domains,
 )
 from dynamo.sglang.request_utils import request_cache_salt
 from dynamo.sglang.thinking_budget import (
@@ -615,7 +617,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         # NVDEC hardware decode for H.264/H.265 video input on the engine path:
         # resolve fetched video bytes into an NvdecVideoDecoder so SGLang keeps
         # its own frame-selection policy (see nvdec_video_decoder).
-        self._url_policy = UrlValidationPolicy.from_env()
+        self._url_policy = with_sglang_allowed_media_domains(
+            UrlValidationPolicy.from_env(),
+            engine=self.engine,
+            server_args=config.server_args,
+        )
         install_load_video_passthrough()
         # Without these, requests that leave top_k/top_p unset sample the full
         # vocabulary, unlike sglang.launch_server, and decode more slowly.
@@ -993,6 +999,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         url_policy=self._url_policy,
                         model_type=engine_model_type(self.engine),
                         mm_processor_name=engine_mm_processor_name(self.engine),
+                        allowed_media_domains=engine_allowed_media_domains(self.engine),
                         request_id=context.id(),
                     )
 
@@ -1106,6 +1113,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                             url_policy=self._url_policy,
                             model_type=engine_model_type(self.engine),
                             mm_processor_name=engine_mm_processor_name(self.engine),
+                            allowed_media_domains=engine_allowed_media_domains(
+                                self.engine
+                            ),
                             request_id=context.id(),
                         )
 
