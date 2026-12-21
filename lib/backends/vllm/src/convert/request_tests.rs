@@ -1442,19 +1442,28 @@ fn video_decode_options_reach_the_engine() {
         "https://example.com/video.mp4",
         "data:video/mp4;base64,AA==",
     ] {
-        let mut request = epd_request(vec![(
-            "video_url",
-            vec![MultimodalData::RawUrl(url.into())],
-        )]);
-        let options = json!({"video": {"fps": 1, "num_frames": 4}, "image": {"rgba_background_color": [255, 0, 0]}});
-        request.media_io_kwargs = Some(options.clone());
-        let wire =
-            build_generate_request(request, "video-fps".into(), DisaggregationMode::Aggregated)
-                .unwrap();
-        assert_eq!(
-            struct_to_json_v14(wire.media_io_kwargs.unwrap(), PEER, "media_io_kwargs").unwrap(),
-            json!({"video": {"fps": 1}})
-        );
+        for mode in [
+            DisaggregationMode::Aggregated,
+            DisaggregationMode::Prefill,
+            DisaggregationMode::Decode,
+            DisaggregationMode::Encode,
+        ] {
+            let mut request = epd_request(vec![(
+                "video_url",
+                vec![MultimodalData::RawUrl(url.into())],
+            )]);
+            request.media_io_kwargs = Some(json!({
+                "video": {"fps": 1, "num_frames": 4},
+                "image": {"rgba_background_color": [255, 0, 0]}
+            }));
+            let wire = build_generate_request(request, "video-fps".into(), mode).unwrap();
+            let options = wire
+                .media_io_kwargs
+                .map(|kwargs| struct_to_json_v14(kwargs, PEER, "media_io_kwargs").unwrap());
+            let expected =
+                (mode == DisaggregationMode::Aggregated).then(|| json!({"video": {"fps": 1}}));
+            assert_eq!(options, expected, "{mode}");
+        }
         let mut no_fps = epd_request(vec![(
             "video_url",
             vec![MultimodalData::RawUrl(url.into())],

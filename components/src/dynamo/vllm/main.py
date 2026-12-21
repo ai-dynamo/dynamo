@@ -1113,6 +1113,15 @@ async def register_vllm_model(
     publish_vllm_structural_tag_backend(runtime_config, vllm_config)
     publish_vllm_qwen_video_processor_contract(runtime_config, vllm_config)
     publish_vllm_nemotron_video_processor_contract(runtime_config, vllm_config)
+    multimodal_config = vllm_config.model_config.multimodal_config
+    video_io_defaults = (
+        multimodal_config.media_io_kwargs.get("video", {})
+        if worker_type == WorkerType.Aggregated and multimodal_config is not None
+        else {}
+    )
+    runtime_config.set_engine_specific(
+        "vllm_video_io_defaults", json.dumps(video_io_defaults)
+    )
     dp_range = get_dp_range_for_worker(vllm_config)
     state_agent_enabled = state_agent_settings(config) is not None
     apply_data_parallel_runtime_config(runtime_config, dp_range)

@@ -257,6 +257,7 @@ pub(crate) fn build_generate_request(
     });
     let media_io_kwargs = request
         .media_io_kwargs
+        .filter(|_| mode == DisaggregationMode::Aggregated)
         .and_then(|kwargs| {
             if raw_video {
                 kwargs

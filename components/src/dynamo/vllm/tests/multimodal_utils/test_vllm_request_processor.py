@@ -3593,7 +3593,10 @@ def test_checkpoint_video_frame_limits_reach_loader(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_disaggregated_video_keeps_legacy_startup_policy(monkeypatch):
+@pytest.mark.parametrize("request_kwargs", [None, {"num_frames": 4}, {"fps": 1}])
+async def test_disaggregated_video_keeps_legacy_startup_policy(
+    monkeypatch, request_kwargs
+):
     def no_lookup(config):
         raise AssertionError("looked up the video sampler")
 
@@ -3614,9 +3617,9 @@ async def test_disaggregated_video_keeps_legacy_startup_policy(monkeypatch):
         engine_client=SimpleNamespace(vllm_config=SimpleNamespace(model_config=config)),
     )
     assert processor.video_loader._video_io_defaults == {}
-    media_io = processor.video_loader._create_vllm_video_io()
-    assert media_io.num_frames == 32
-    assert "fps" not in media_io.kwargs
+    media_io = processor.video_loader._create_vllm_video_io(request_kwargs)
+    assert media_io.num_frames == (request_kwargs or {}).get("num_frames", 32)
+    assert media_io.kwargs.get("fps", -1) == (request_kwargs or {}).get("fps", -1)
     assert type(media_io.video_loader).__name__ == "Qwen3VLVideoBackend"
     monkeypatch.setattr(video_loader_module, "probe_video_codec", lambda _: "h264")
     monkeypatch.setattr(video_loader_module, "should_use_nvdec", lambda _: True)
@@ -3627,7 +3630,7 @@ async def test_disaggregated_video_keeps_legacy_startup_policy(monkeypatch):
 
     monkeypatch.setattr(video_loader_module, "decode_video_nvdec", decode)
     frames, _ = await processor.video_loader._decode_video_bytes(b"video", media_io)
-    assert frames.shape[0] == 32
+    assert frames.shape[0] == (request_kwargs or {}).get("num_frames", 32)
 
 
 def test_legacy_vllm_processing_info_keeps_uniform_video_sampling(monkeypatch):

@@ -1523,6 +1523,11 @@ async def test_generator_cache_salt_survives_multimodal_metadata(
 @pytest.mark.asyncio
 @pytest.mark.multimodal
 @pytest.mark.parametrize(
+    "video_io_defaults",
+    [None, {}, {"fps": 1, "max_frames": 32, "video_backend": "opencv"}],
+    ids=["old-worker", "empty-defaults", "configured-defaults"],
+)
+@pytest.mark.parametrize(
     ("frontend_flags", "expected_options"),
     [
         pytest.param({}, {}, id="omitted"),
@@ -1564,15 +1569,21 @@ async def test_chat_factory_forwards_renderer_and_mm_cache_options(
     tmp_path,
     frontend_flags,
     expected_options,
+    video_io_defaults,
 ):
     # Stop at the configuration boundary: this test needs no model or renderer.
     config_error = ValueError("model configuration boundary")
     model_config = Mock(side_effect=config_error)
     monkeypatch.setattr(vllm_processor_module, "ModelConfig", model_config)
+    runtime_data = (
+        {"vllm_video_io_defaults": video_io_defaults}
+        if video_io_defaults is not None
+        else {}
+    )
     mdc = SimpleNamespace(
         model_type=lambda: SimpleNamespace(supports_chat=lambda: True),
         local_dir=lambda: str(tmp_path),
-        runtime_config=lambda: {},
+        runtime_config=lambda: {"runtime_data": runtime_data},
     )
     factory = vllm_processor_module.EngineFactory(
         SimpleNamespace(preprocess_workers=0, trust_remote_code=False),
@@ -1583,6 +1594,11 @@ async def test_chat_factory_forwards_renderer_and_mm_cache_options(
         await factory.chat_engine_factory(None, mdc, None)
 
     assert exc_info.value is config_error
+    expected_media_options = (
+        {"media_io_kwargs": {"video": video_io_defaults}}
+        if video_io_defaults is not None
+        else {}
+    )
     model_config.assert_called_once_with(
         model=str(tmp_path),
         tokenizer_mode="auto",
@@ -1590,6 +1606,7 @@ async def test_chat_factory_forwards_renderer_and_mm_cache_options(
         trust_remote_code=False,
         max_logprobs=-1,
         **expected_options,
+        **expected_media_options,
     )
 
 

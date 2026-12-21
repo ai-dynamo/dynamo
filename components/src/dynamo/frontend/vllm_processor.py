@@ -1726,6 +1726,11 @@ class EngineFactory:
             value = getattr(self.flags, name, None)
             if value is not None:
                 model_config_kwargs[name] = value
+        video_io_defaults = (
+            mdc.runtime_config().get("runtime_data", {}).get("vllm_video_io_defaults")
+        )
+        if video_io_defaults is not None:
+            model_config_kwargs["media_io_kwargs"] = {"video": video_io_defaults}
         model_config = ModelConfig(**model_config_kwargs)
         # Use processor_only cache so tensor data persists across requests.
         # The default "lru" sender cache drops tensor data on cache hits

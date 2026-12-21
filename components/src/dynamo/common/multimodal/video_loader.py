@@ -365,7 +365,7 @@ class VideoLoader:
         retained_backend = (
             requested_backend and kwargs.get("video_backend") == requested_backend
         )
-        if has_explicit_video_sampling(kwargs):
+        if self._model_video_sampler and has_explicit_video_sampling(kwargs):
             if not retained_backend:
                 kwargs["video_backend"] = uniform_video_backend(kwargs)
         elif (

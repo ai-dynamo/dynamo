@@ -3493,6 +3493,7 @@ def test_maybe_freeze_gc_after_init_runs_once(monkeypatch, enabled):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enable_lora", [True, False])
+@pytest.mark.parametrize("has_multimodal_config", [True, False])
 @pytest.mark.parametrize(
     "model_type,worker_type,lora_capable",
     [
@@ -3507,8 +3508,13 @@ def test_maybe_freeze_gc_after_init_runs_once(monkeypatch, enabled):
         ),
     ],
 )
-async def test_register_vllm_model_publishes_lora_registration_contract(
-    monkeypatch, enable_lora, model_type, worker_type, lora_capable
+async def test_register_vllm_model_publishes_registration_contracts(
+    monkeypatch,
+    enable_lora,
+    has_multimodal_config,
+    model_type,
+    worker_type,
+    lora_capable,
 ):
     vllm_main = _load_vllm_main()
     order: list[str] = []
@@ -3516,10 +3522,20 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
         vllm_main, "freeze_gc_heap", lambda: order.append("freeze_gc_heap")
     )
     monkeypatch.setattr(vllm_main, "_gc_frozen_after_init", False)
+    video_defaults = {"fps": 1, "max_frames": 32, "video_backend": "opencv"}
 
     async def fake_register_model(*_args, **kwargs):
         order.append("register_model")
         runtime_data = kwargs["runtime_config"].runtime_data
+        expected_video_defaults = (
+            video_defaults
+            if worker_type == dynamo_llm.WorkerType.Aggregated and has_multimodal_config
+            else {}
+        )
+        assert (
+            json.loads(runtime_data["vllm_video_io_defaults"])
+            == expected_video_defaults
+        )
         if enable_lora and lora_capable:
             assert json.loads(runtime_data["lora_requires_registration"]) is True
             assert kwargs["max_gpu_lora_count"] == 3
@@ -3587,7 +3603,22 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
             kv_transfer_config=None,
         ),
     )
-    vllm_config = Mock(lora_config=None, model_config=Mock(max_model_len=2048))
+    vllm_config = Mock(
+        lora_config=None,
+        model_config=Mock(
+            max_model_len=2048,
+            multimodal_config=(
+                SimpleNamespace(
+                    media_io_kwargs={
+                        "video": video_defaults,
+                        "image": {"image_mode": "RGB"},
+                    }
+                )
+                if has_multimodal_config
+                else None
+            ),
+        ),
+    )
     vllm_config.num_hash_lookahead_tokens = 0
 
     await vllm_main.register_vllm_model(

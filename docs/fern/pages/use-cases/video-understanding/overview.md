@@ -119,9 +119,13 @@ sampler when vLLM registers one, as `vllm serve` does, and 32 frames otherwise.
 For example, Qwen3-VL samples about 2 frames per second. Disaggregated prefill
 and decode workers keep uniform sampling on NVDEC. Their software decode path
 keeps the configured `VLLM_VIDEO_LOADER_BACKEND`, so both workers choose the same
-frames during an upgrade. A request that sets a positive
+frames during an upgrade. For aggregated workers, a request that sets a positive
 `media_io_kwargs.video.num_frames` or `fps` gets frames sampled uniformly
 under those limits.
+
+When `--dyn-chat-processor=vllm` renders video in the frontend, it uses the
+aggregated worker's configured video media defaults. The same defaults apply
+when tensor transfer is unavailable and the worker decodes the URL.
 
 Workers on vLLM 0.34 disable automatic model sampling because that version
 cannot check the model sample's decoded size before allocating frames. This
