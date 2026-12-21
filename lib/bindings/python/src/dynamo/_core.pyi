@@ -895,6 +895,7 @@ class SelectionService:
         session_affinity_ttl_secs: Optional[float] = None,
         session_affinity_mode: Literal["hard", "soft"] = "hard",
         session_replication_writer_id: Optional[int] = None,
+        kv_router_config: Optional[KvRouterConfig] = None,
     ) -> None:
         """Create a selection service. `indexer_threads` sizes the KV indexer pool.
 
@@ -904,6 +905,8 @@ class SelectionService:
         soft rebinds when the bound worker is excluded from the request's candidates.
         `session_replication_writer_id` exports affinity updates for a host transport;
         use an id unique to this replica incarnation.
+        `kv_router_config` sets the router configuration directly; when omitted it is
+        read from the `DYN_ROUTER_*` environment variables.
         """
         ...
 

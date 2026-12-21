@@ -258,6 +258,28 @@ def test_selection_service_accepts_valid_affinity_ttl(ttl):
     reason="SelectionService requires the select-service Cargo feature",
 )
 @pytest.mark.timeout(5)
+def test_selection_service_router_config_override_ignores_env(monkeypatch):
+    monkeypatch.setenv("DYN_ROUTER_TRACKING_HASH", "not-a-hash")
+    with pytest.raises(ValueError, match="router_tracking_hash must be"):
+        SelectionService(indexer_threads=1)
+
+    decode = SelectionService(
+        indexer_threads=1,
+        kv_router_config=llm.KvRouterConfig(overlap_score_credit=0.0),
+    )
+    prefill = SelectionService(
+        indexer_threads=1,
+        kv_router_config=llm.KvRouterConfig(overlap_score_credit=1.0),
+    )
+    decode.shutdown()
+    prefill.shutdown()
+
+
+@pytest.mark.skipif(
+    SelectionService is None,
+    reason="SelectionService requires the select-service Cargo feature",
+)
+@pytest.mark.timeout(5)
 @pytest.mark.asyncio
 async def test_selection_service_selects_registered_worker(monkeypatch):
     monkeypatch.setenv("DYN_ROUTER_USE_KV_EVENTS", "false")

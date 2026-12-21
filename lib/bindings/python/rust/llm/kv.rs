@@ -833,8 +833,10 @@ impl SessionBindingStream {
 #[pymethods]
 impl SelectionService {
     /// Create a selection service. `indexer_threads` sizes the KV indexer pool.
+    /// `kv_router_config` overrides the router configuration; when omitted, it is
+    /// read from the `DYN_ROUTER_*` environment variables.
     #[new]
-    #[pyo3(signature = (*, indexer_threads = 4, indexer_peers = None, replica_sync_port = None, replica_sync_peers = None, selection_cache = None, session_affinity_ttl_secs = None, session_affinity_mode = "hard", session_replication_writer_id = None))]
+    #[pyo3(signature = (*, indexer_threads = 4, indexer_peers = None, replica_sync_port = None, replica_sync_peers = None, selection_cache = None, session_affinity_ttl_secs = None, session_affinity_mode = "hard", session_replication_writer_id = None, kv_router_config = None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -846,6 +848,7 @@ impl SelectionService {
         session_affinity_ttl_secs: Option<f64>,
         session_affinity_mode: &str,
         session_replication_writer_id: Option<u64>,
+        kv_router_config: Option<super::entrypoint::KvRouterConfig>,
     ) -> PyResult<Self> {
         let session_affinity_mode = session_affinity_mode
             .parse::<RsSessionAffinityMode>()
@@ -856,8 +859,10 @@ impl SelectionService {
                 "replica_sync_peers requires replica_sync_port",
             ));
         }
-        let kv_router_config =
-            try_kv_router_config_from_dynamo_env().map_err(PyValueError::new_err)?;
+        let kv_router_config = match kv_router_config {
+            Some(config) => config.inner(),
+            None => try_kv_router_config_from_dynamo_env().map_err(PyValueError::new_err)?,
+        };
         warn_for_unserved_worker_selection_policies(&kv_router_config, &[WorkerType::Aggregated])
             .map_err(to_pyerr)?;
         let mut builder = SelectionServiceBuilder::new(
@@ -1244,7 +1249,7 @@ mod selection_service_lifecycle_tests {
     fn idempotent_shutdown() {
         pyo3::Python::initialize();
         let service = Python::attach(|py| {
-            SelectionService::new(py, 1, None, None, None, None, None, "hard", None)
+            SelectionService::new(py, 1, None, None, None, None, None, "hard", None, None)
         })
         .unwrap();
         Python::attach(|py| {
