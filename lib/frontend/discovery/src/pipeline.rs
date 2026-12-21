@@ -69,7 +69,6 @@ pub struct PreprocessedRouting {
         ServiceEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>>,
     prefill_router: Arc<PrefillRouter>,
     encoder_router: Arc<EncoderRouter>,
-    worker_runtime_configs: Option<dynamo_state_sync::runtime_configs::RuntimeConfigWatch>,
 }
 
 async fn wait_for_min_initial_workers(
@@ -268,19 +267,6 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
             )
         })
         .transpose()?;
-    let worker_runtime_configs = match model_manager
-        .get_or_create_runtime_config_watcher(&router_client.endpoint)
-        .await
-    {
-        Ok(configs) => Some(configs),
-        Err(error) => {
-            tracing::warn!(
-                error = %format!("{error:#}"),
-                "Per-worker runtime config watch unavailable; stop exemption falls back to static card config"
-            );
-            None
-        }
-    };
     let routing_host = Arc::new(
         RoutingHost::builder(router_client, router_mode)
             .kv_router(chooser)
@@ -301,7 +287,6 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
         backend_engine,
         prefill_router,
         encoder_router,
-        worker_runtime_configs,
     })
 }
 
@@ -315,6 +300,7 @@ impl PreprocessedRouting {
         migration_limit: u32,
         migration_max_seq_len: Option<u32>,
         metrics: Arc<Metrics>,
+        worker_runtime_configs: Option<dynamo_state_sync::runtime_configs::RuntimeConfigWatch>,
     ) -> anyhow::Result<ServiceEngine<SingleIn<Req>, ManyOut<Annotated<Resp>>>>
     where
         Req: Data,
@@ -331,7 +317,7 @@ impl PreprocessedRouting {
         let token_backend = Backend::from_tokenizer_with_worker_configs(
             tokenizer,
             card.runtime_config.clone(),
-            self.worker_runtime_configs.clone(),
+            worker_runtime_configs,
         )
         .into_operator();
         let migration = Migration::from_mdc(card, migration_limit, migration_max_seq_len, metrics)
