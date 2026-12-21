@@ -59,13 +59,15 @@ for the inlined Rust:
   workers about 3–8% slower.
 
 - **`rattle-lower-tier`** keeps the lower tier's edges and each owner's blocks in Rattle; the
-  walk over them stays in Rust. On `lower_tier_timing` (1,000 workers whose chains branch off 32
-  shared prefixes, one thread, 3 runs each) it applies events 10–20% faster, 119–129 against
-  143–148 ns per block, and queries take 47.2–47.8 against 45.5–47.2 µs. A walk keeps the owner
-  ids of its workers, hint sources and fetch sources, so an edge with many owners costs one call
-  into Rattle for all of them. On `mooncake_bench`'s lower-tier mode (256 or 65,536 host blocks,
-  huge pages on both, 2 runs each) both keep up and hit on the same lookups to within 1%, but its
-  query p50 is still about 20% higher, 411–418 against 343–354 µs, so it stays off under `rattle`.
+  walk over them stays in Rust. An edge with more than two owners keeps them in std's proved
+  `HashSet`, and the contracts of its insert, remove and contains say which owners it holds after
+  each. On `lower_tier_timing` (1,000 workers whose chains branch off 32 shared prefixes, one
+  thread, 3 runs each) it applies events 10–20% faster, 118–127 against 143–148 ns per block,
+  and queries take 44.4–44.7 against 45.5–47.2 µs. A walk keeps the owner ids of its workers,
+  hint sources and fetch sources, so an edge with many owners costs one call into Rattle for all
+  of them. On `mooncake_bench`'s lower-tier mode (256 or 65,536 host blocks, huge pages on both,
+  2 runs each) both keep up and its drain is shorter, 24–39 against 55–74 ms, but its query p50
+  is still higher, 386–423 against 343–409 µs, so it stays off under `rattle`.
 
 `dynamo-slot-tracker`'s `rattle-membership` feature also holds active prompts in a Rattle
 `kv_indexer` tree instead of the Rust prompt trie. `rattle` leaves it off because it is slower:
@@ -89,12 +91,20 @@ The extension's RPATH lists `$ORIGIN` first, so a wheel carries the shared objec
 
 ```bash
 cp lib/router/rattle/out/librattle_kv_indexer.so lib/bindings/python/src/dynamo/
+export DYNAMO_RATTLE_KV_INDEXER_DIR=$PWD/lib/bindings/python/src/dynamo   # RPATH is then $ORIGIN only
 (cd lib/bindings/python && maturin build --release --features kv-indexer,slot-tracker,select-service,mm-routing,ais-forward-pass,request-trace-s3,rattle --auditwheel skip --out target/wheels)
 auditwheel repair --exclude librattle_kv_indexer.so --plat "$MANYLINUX_POLICY" lib/bindings/python/target/wheels/ai_dynamo_runtime-*.whl
 ```
 
 The shared object must be linked in the wheel builder's image: one linked on glibc 2.35 needs
-`pthread_*@GLIBC_2.34`, above the CUDA wheels' `manylinux_2_28` floor.
+`pthread_*@GLIBC_2.34`, above the CUDA wheels' `manylinux_2_28` floor. `container/render.py
+--enable-rattle` (linux/amd64 only) does all of this in the wheel builder, given a built
+anthropics/rattle checkout as the `rattle` build context:
+
+```bash
+container/render.py --framework vllm --target runtime --enable-rattle --output-short-filename
+docker build --build-context rattle=/path/to/anthropics/rattle -f container/rendered.Dockerfile .
+```
 
 Each Rust counterpart stays in place, and with the feature on, its crate's tests check the Rattle
 result against it.
