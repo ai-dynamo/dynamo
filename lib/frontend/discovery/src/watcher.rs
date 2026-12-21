@@ -4832,7 +4832,6 @@ request_classifier:
                 video_contract: None,
                 encoder_policy: policy,
                 excludes_images: desired.excludes_images,
-                // Each generation also projects its own KV hash lookahead.
                 hash_lookahead_tokens: index as u32,
             };
             let (_tx, rx) = tokio::sync::watch::channel(vec![1]);
