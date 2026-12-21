@@ -221,7 +221,7 @@ Entry key: `(namespace, canonical_model_id)`.
 | `present_roles[]` / `missing_roles[]` | Live vs missing typed roles across the namespace. Cleared when `state = UNKNOWN`. |
 | `members[]` | One per participating endpoint: `{endpoint, declared roles, optional pool_id}`. `pool_id` is the **stable** pool link, present only while the pool is materialized; the current generation is resolved through the catalog. |
 | `duplicate_role_endpoints[]` | Typed roles declared by more than one endpoint under this key. Only `PREFILL`/`DECODE` are valid values. An observable fact; any "disaggregation degraded" interpretation is version-dependent consumer policy. |
-| `legacy_fallback_active` | True when any card without a `worker_type` disabled strict gating (readiness = any live worker). |
+| `legacy_fallback_active` | Always false. Kept for wire compatibility: a card without a `worker_type` no longer bypasses readiness gating; it makes the entry `UNAVAILABLE`. |
 | `adapters[]` | Per-LoRA readiness: `{canonical_model_id, state, missing_roles}`. Adapters never appear as top-level entries. |
 
 Validation: at least one member; member roles non-empty; entry/member
@@ -277,15 +277,16 @@ Each `LoadView.status` states coverage of its expected sources:
 
 | Status | Pools (router schedulers) | Models (frontends in the namespace) |
 | --- | --- | --- |
-| `COMPLETE` | Every expected router has a recent report of every declared rank. | The roster is known and every expected frontend published recently. |
+| `COMPLETE` | Every expected router has a recent report of every declared rank. | The roster is known and every expected frontend published recently, or the namespace contributes the shared-frontend zero described below. |
 | `DEGRADED` | Some reports are missing, or the router roster is unknown. | Some expected frontends are silent, or the frontend roster is unknown. |
-| `UNAVAILABLE` | No router reported recently. | No frontend published recently. |
+| `UNAVAILABLE` | No router reported recently. | No frontend published recently and the shared-frontend zero exception does not apply. |
 
 These states describe report coverage only. `UNAVAILABLE` here means no report was heard; it
 says nothing about whether the pool or model can serve, which is what
 `SubscribeServingReadiness` reports.
 
-`COMPLETE` means every source publishing this stream has reported; it does not mean every
+`COMPLETE` normally means every source publishing this stream has reported. The shared-frontend
+zero exception below has no local source. Neither case means every
 process that should publish is alive, or publishes at all. A frontend or router that does not
 publish (the gate is off, or it predates this RPC) is invisible to the Relay, so a fleet where only
 some of them publish reads `COMPLETE` with a partial sum. Enable the gate on every frontend and
@@ -321,6 +322,16 @@ the Relay's own namespace, where frontends without an exact namespace publish. T
 serve every namespace's models, so their load of a model that catalog pools register in exactly
 one other namespace counts under that namespace, and their coverage counts toward it. A model
 registered in several namespaces stays under the Relay's namespace.
+
+When a fresh shared frontend reports the model separately in the Relay namespace and coverage
+there is complete, a catalog namespace with a known empty frontend roster and no retained frontend
+reports `COMPLETE` with zero request gauges. Its catalog links remain available. The
+Relay-namespace entry counts the shared frontend load once. An aged registration still prevents
+an authoritative zero until discovery removes it. A stale report also prevents zero until the
+Relay prunes its source after ten minutes of silence with no registration. Unknown or incomplete
+shared frontend coverage leaves the revision entries incomplete. In the zero case,
+`expected_frontends`, `observed_frontends`, and `source_observed_ms` are all zero; the timestamp
+does not claim a local frontend observation.
 
 Totals stay monotonic within a frontend incarnation. Three cases still miscount; they are bounded
 and never make a counter go backwards:
