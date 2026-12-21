@@ -777,7 +777,7 @@ impl LocalModel {
             self.card
                 .runtime_config
                 .taints
-                .insert(format!("prefill-group={group}"));
+                .insert(format!("prefill-group={}", group.trim()));
         }
 
         let lora_name = self.card.lora.as_ref().map(|info| info.name.as_str());

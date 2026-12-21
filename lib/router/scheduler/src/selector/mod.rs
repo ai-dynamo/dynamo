@@ -602,7 +602,7 @@ impl<C: WorkerConfigLike> CandidateRowSource for SelectionRowSource<'_, C> {
                 rows.insert(
                     worker,
                     prefill_rank(
-                        self.workers[&worker.worker_id].taints(),
+                        config.taints(),
                         config.max_num_batched_tokens(),
                         self.load(worker),
                         device_matches

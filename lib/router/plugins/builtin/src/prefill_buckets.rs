@@ -134,12 +134,37 @@ fn fits_borrowed_prefill(rank: &PrefillRank<'_>, prompt_tokens: usize) -> bool {
         .is_some_and(|(active, budget)| active.saturating_add(uncached) as u64 <= budget.get())
 }
 
-struct PrefillBucketPicker(Arc<Parameters>);
+#[derive(Clone)]
+struct PrefillBucketPicker {
+    parameters: Arc<Parameters>,
+    inputs: WorkerInputs,
+}
+
+impl PrefillBucketPicker {
+    fn new(parameters: Parameters) -> Self {
+        let inputs =
+            parameters
+                .buckets
+                .iter()
+                .fold(WorkerInputs::PREFILL_RANKS, |inputs, bucket| {
+                    if bucket.borrow_by_default.enabled {
+                        inputs | WorkerInputs::CACHE | WorkerInputs::LOAD
+                    } else if bucket.criteria.cache_hit_ratio_below.is_some() {
+                        inputs | WorkerInputs::CACHE
+                    } else {
+                        inputs
+                    }
+                });
+        Self {
+            parameters: Arc::new(parameters),
+            inputs,
+        }
+    }
+}
 
 impl WorkerPicker for PrefillBucketPicker {
     fn required_worker_inputs(&self) -> WorkerInputs {
-        // CACHE enables the KV lookup even when the scorer has disabled all cache credits.
-        WorkerInputs::CACHE | WorkerInputs::PREFILL_RANKS
+        self.inputs
     }
 
     fn pick(
@@ -153,21 +178,26 @@ impl WorkerPicker for PrefillBucketPicker {
         }
         let ranks = prefill_ranks(input)
             .ok_or_else(|| WorkerSelectionPolicyError::failed("Prefill rank inputs unavailable"))?;
-        let parameters = &self.0;
+        let parameters = &self.parameters;
         let prompt_tokens = request.info().isl_tokens();
         let mut regular_ranks = ranks
             .values()
             .filter(|rank| worker_group(rank) == Some(parameters.default.group.as_str()));
-        let best_gpu_hit = regular_ranks
-            .clone()
-            .map(PrefillRank::gpu_cached_tokens)
-            .max();
+        let best_gpu_hit = if self.inputs.contains(WorkerInputs::CACHE) {
+            regular_ranks
+                .clone()
+                .map(PrefillRank::gpu_cached_tokens)
+                .max()
+        } else {
+            None
+        };
         let cache_hit_ratio = best_gpu_hit
             .map(|tokens| tokens.min(prompt_tokens) as f64 / prompt_tokens.max(1) as f64);
         let home = parameters.home_group(prompt_tokens, cache_hit_ratio);
 
         // A bucket can lend only when all compatible default ranks exceed its threshold.
-        let least_default_busy = if request.tracks_prefill_tokens()
+        let least_default_busy = if self.inputs.contains(WorkerInputs::LOAD)
+            && request.tracks_prefill_tokens()
             && home == parameters.default.group
             && best_gpu_hit.is_some()
         {
@@ -219,13 +249,13 @@ fn provider(
 ) -> Result<WorkerSelectionPolicyFactory, WorkerSelectionPolicyProviderError> {
     let parameters: Parameters = parameters.deserialize()?;
     parameters.validate()?;
-    let parameters = Arc::new(parameters);
+    let picker = PrefillBucketPicker::new(parameters);
     Ok(Arc::new(move |context| {
         if context.worker_type() == WorkerType::Prefill {
             super::default::with_picker(
                 context.selection_config(),
                 context.worker_type(),
-                Box::new(PrefillBucketPicker(Arc::clone(&parameters))),
+                Box::new(picker.clone()),
             )
         } else {
             super::default_factory()(context)
@@ -238,4 +268,37 @@ pub(super) fn register(
 ) -> Result<(), RouterPluginRegistryError> {
     registry.register_worker_selection(POLICY_TYPE, Arc::new(provider))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_cache_for_ratio_or_borrowing_and_load_for_borrowing() {
+        let ranks = WorkerInputs::PREFILL_RANKS;
+        let cache = WorkerInputs::CACHE;
+        let load = WorkerInputs::LOAD;
+        for (cache_ratio, borrow, expected) in [
+            (None, false, ranks),
+            (Some(0.25), false, ranks | cache),
+            (None, true, ranks | cache | load),
+        ] {
+            let parameters = serde_json::from_value(serde_json::json!({
+                "default": {"group": "normal"},
+                "buckets": [{
+                    "name": "long",
+                    "group": "long",
+                    "match": {"min_input_tokens": 512, "cache_hit_ratio_below": cache_ratio},
+                    "borrow_by_default": {"enabled": borrow, "default_busy_threshold": 0.8},
+                }],
+            }))
+            .unwrap();
+
+            assert_eq!(
+                PrefillBucketPicker::new(parameters).required_worker_inputs(),
+                expected
+            );
+        }
+    }
 }
