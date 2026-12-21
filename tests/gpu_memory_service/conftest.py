@@ -23,9 +23,8 @@ import pytest
 
 logger = logging.getLogger(__name__)
 
-# Per-GPU threshold on the growth over the module: absorbs small driver
-# residue, catches any real leak (the bug that motivated the subprocess
-# refactor was ~2.4 GiB).
+# Per-GPU threshold on growth over the module: absorbs small driver residue,
+# catches any real leak (the bug behind the subprocess refactor was ~2.4 GiB).
 _LEAK_THRESHOLD_MIB = 100
 
 
