@@ -70,9 +70,9 @@ def _rust_static_strings(source: str, name: str) -> set[str]:
     assert initializer >= 0, f"Rust {name} LazyLock initializer not found"
     array_start = source.find("[", initializer)
     array_end = source.find("]", array_start)
-    assert (
-        array_start >= 0 and array_end >= 0
-    ), f"Rust {name} initializer is no longer a string array"
+    assert array_start >= 0 and array_end >= 0, (
+        f"Rust {name} initializer is no longer a string array"
+    )
 
     values = set(_RUST_STRING_LITERAL.findall(source[array_start:array_end]))
     assert values, f"Rust {name} contains no string literals"
@@ -784,3 +784,44 @@ def test_presigned_url_with_brackets_stays_out_of_http_errors(url) -> None:
     ):
         assert "0123456789abcdef" not in text
         assert "X-Amz" not in text
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://localhost./secret",
+        "https://LOCALHOST./secret",
+        "https://metadata.google.internal./computeMetadata/v1/",
+        "https://kubernetes.default.svc./api",
+    ],
+)
+async def test_validate_url_blocks_trailing_dot_fqdn_before_dns(
+    url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Trailing-dot FQDNs must match _BLOCKED_HOSTS without reaching DNS."""
+    import asyncio
+
+    loop = asyncio.get_running_loop()
+
+    async def fail_if_called(host, port):
+        raise AssertionError(f"DNS lookup should not run for blocked host {host!r}")
+
+    monkeypatch.setattr(loop, "getaddrinfo", fail_if_called)
+
+    with pytest.raises(UrlValidationError, match="blocked"):
+        await validate_url(url, UrlValidationPolicy())
+
+
+async def test_validate_url_rejects_dot_only_host() -> None:
+    with pytest.raises(UrlValidationError, match="no host component"):
+        await validate_url("https://./img.png", UrlValidationPolicy())
+
+
+@pytest.mark.parametrize("malformed", ["https://[::1", "https://[invalid"])
+async def test_malformed_url_raises_url_validation_error_not_bare_value_error(
+    malformed: str,
+) -> None:
+    policy = UrlValidationPolicy()
+    for fn in (validate_url, validate_media_url, validate_media_reference):
+        with pytest.raises(UrlValidationError, match="Invalid URL"):
+            await fn(malformed, policy)
