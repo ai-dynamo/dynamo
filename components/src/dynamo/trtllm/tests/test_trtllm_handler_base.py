@@ -1218,6 +1218,8 @@ class TestGenerateLocally:
     async def test_deferred_decode_abort(self, cancel, outcome, caplog):
         """Keep one reader and the in-flight slot until the executor finishes."""
         handler = self._make_remote_decode_handler()
+        native = MagicMock(spec=["log_request_metrics_dict"])
+        handler.metrics_collector = native
         metrics = MagicMock()
         handler.additional_metrics = metrics
         metrics.record_kv_transfer_perf.return_value = True
@@ -1238,6 +1240,7 @@ class TestGenerateLocally:
         handle_cancellation = handler._handle_cancellation
 
         def complete_transfer():
+            result.metrics_dict = {"finished_reason": "stop"}
             output.finish_reason = "stop"
             output.request_perf_metrics = SimpleNamespace(
                 timing_metrics=mock.sentinel.timing
@@ -1308,6 +1311,7 @@ class TestGenerateLocally:
             assert await reader is None
         if not finished:
             await attempted.wait()
+            native.log_request_metrics_dict.assert_not_called()
             metrics.record_kv_transfer_perf.assert_not_called()
             assert handler._inflight_requests == 1
             assert not handler._no_inflight_requests.is_set()
@@ -1321,9 +1325,11 @@ class TestGenerateLocally:
         assert reads == (2 if cancel in ("reader", "handoff") else 1)
         assert result.abort.call_count == (0 if finished else 1)
         if outcome == "drain_failure":
+            native.log_request_metrics_dict.assert_not_called()
             metrics.record_kv_transfer_perf.assert_not_called()
             metrics.record_kv_transfer_success.assert_not_called()
         else:
+            native.log_request_metrics_dict.assert_called_once_with(result.metrics_dict)
             metrics.record_kv_transfer_perf.assert_called_once_with(
                 mock.sentinel.timing
             )
@@ -1337,10 +1343,37 @@ class TestGenerateLocally:
             )
 
     @pytest.mark.asyncio
+    @pytest.mark.core
+    @pytest.mark.parametrize("collector_error", [False, True])
+    async def test_deferred_decode_native_metrics_only(self, collector_error):
+        handler = self._make_remote_decode_handler()
+        native = MagicMock(spec=["log_metrics_dict"])
+        if collector_error:
+            native.log_metrics_dict.side_effect = RuntimeError("metrics unavailable")
+        handler.metrics_collector = native
+        first = self._engine_response([self._engine_output([42])], cached_tokens=0)
+        terminal = self._engine_response(
+            [self._engine_output([42, 43], finish_reason="stop")],
+            cached_tokens=0,
+            finished=True,
+        )
+        terminal.metrics_dict = {"finished_reason": "stop"}
+        handler.engine.llm.generate_async.return_value = self._open_generation_result(
+            [first, terminal]
+        )
+        stream = handler.generate_locally(
+            {"token_ids": [1, 2], "max_tokens": 2}, self._make_context()
+        )
+        calls_at_delivery = [native.log_metrics_dict.call_count async for _ in stream]
+        assert calls_at_delivery == [0, 1]
+        native.log_metrics_dict.assert_called_once_with(terminal.metrics_dict)
+
+    @pytest.mark.asyncio
     @pytest.mark.fault_tolerance
     @pytest.mark.parametrize("recorded", [True, False])
     async def test_deferred_decode_terminal_metrics_before_close(self, recorded):
         handler = self._make_remote_decode_handler()
+        handler.metrics_collector = None
         metrics = MagicMock()
         handler.additional_metrics = metrics
         metrics.record_kv_transfer_perf.return_value = recorded

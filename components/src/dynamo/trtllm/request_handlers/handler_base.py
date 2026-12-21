@@ -266,7 +266,6 @@ class _DeferredAbort:
             self.result.abort()
 
     def should_stop_after_first_token(self, finished: bool) -> bool:
-        """Return whether the consumer should stop after a deferred abort."""
         self.first_token_received = True
         if self._requested and not finished:
             self.pending = self.result
@@ -400,6 +399,25 @@ class HandlerBase(BaseGenerativeHandler):
             if self._inflight_requests == 0:
                 self._no_inflight_requests.set()
 
+    def _record_terminal_metrics(
+        self, result: GenerationResult, request_id: str
+    ) -> None:
+        self._record_kv_transfer_metrics(result, request_id)
+        collector = self.metrics_collector
+        if collector is None:
+            return
+        try:
+            # Older TRT-LLM versions may lack the per-request metrics API.
+            metrics = getattr(result, "metrics_dict", None)
+            if metrics is None:
+                return
+            if hasattr(collector, "log_request_metrics_dict"):
+                collector.log_request_metrics_dict(metrics)
+            else:
+                collector.log_metrics_dict(metrics)
+        except Exception as e:
+            logging.warning("TensorRT-LLM metrics for request %s: %s", request_id, e)
+
     def _record_kv_transfer_metrics(
         self, result: GenerationResult, request_id: str
     ) -> None:
@@ -438,7 +456,7 @@ class HandlerBase(BaseGenerativeHandler):
                 # Even a successful abort only queues cancellation.
                 if not result.finished:
                     await result.aresult()
-                self._record_kv_transfer_metrics(result, request_id)
+                self._record_terminal_metrics(result, request_id)
         finally:
             # A failed or interrupted read does not imply executor completion.
             if result.finished:
@@ -1578,8 +1596,8 @@ class HandlerBase(BaseGenerativeHandler):
                     if nvtx_stages.first_output_pending:
                         nvtx_stages.first_output()
                     # A deferred stop can discard the terminal result before delivery.
-                    if res.finished and metrics_collector:
-                        self._record_kv_transfer_metrics(res, context.id())
+                    if res.finished and (metrics_collector or self.metrics_collector):
+                        self._record_terminal_metrics(res, context.id())
                     if abort_guard is not None:
                         if abort_guard.should_stop_after_first_token(res.finished):
                             break
@@ -1788,26 +1806,6 @@ class HandlerBase(BaseGenerativeHandler):
                         # the outermost hop into Rust pushes.
                         yield out
                         output_tokens_per_choice[output_idx] = next_total_toks
-
-                    if (
-                        res.finished
-                        and self.metrics_collector
-                        and hasattr(res, "metrics_dict")
-                    ):
-                        try:
-                            if hasattr(
-                                self.metrics_collector,
-                                "log_request_metrics_dict",
-                            ):
-                                self.metrics_collector.log_request_metrics_dict(
-                                    res.metrics_dict
-                                )
-                            else:
-                                self.metrics_collector.log_metrics_dict(
-                                    res.metrics_dict
-                                )
-                        except Exception as e:
-                            logging.warning(f"Failed to log TensorRT-LLM metrics: {e}")
 
         # 1. Client cancellation - don't shutdown
         except asyncio.CancelledError:
