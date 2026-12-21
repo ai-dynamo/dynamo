@@ -62,7 +62,7 @@ use tracing_subscriber::Layer;
 use tracing_subscriber::Registry;
 use tracing_subscriber::field::Visit;
 use tracing_subscriber::fmt::format::FmtSpan;
-use tracing_subscriber::fmt::writer::BoxMakeWriter;
+use tracing_subscriber::fmt::writer::{EitherWriter, MakeWriter};
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::layer::Filter;
 use tracing_subscriber::registry::SpanData;
@@ -1523,14 +1523,11 @@ where
     let ansi = format == ConsoleLogFormat::Readable && !disable_ansi_logging();
     let queue_lines = console_writer::console_queue_lines();
     let writer = if queue_lines == 0 {
-        BoxMakeWriter::new(std::io::stderr)
+        ConsoleMakeWriter::Stderr
     } else {
-        BoxMakeWriter::new(
-            console_writer::console(queue_lines, move |dropped_lines| {
-                console_drop_notice(format, ansi, dropped_lines)
-            })
-            .clone(),
-        )
+        ConsoleMakeWriter::Queued(console_writer::console(queue_lines, move |dropped_lines| {
+            console_drop_notice(format, ansi, dropped_lines)
+        }))
     };
     fmt::layer()
         .with_ansi(ansi)
@@ -1576,9 +1573,24 @@ fn console_drop_notice(format: ConsoleLogFormat, ansi: bool, dropped_lines: u64)
     line.into_bytes()
 }
 
-/// Formats the console writer's drop notice with the console's event format.
-/// The writer thread writes it straight to stderr: sent through the full queue,
-/// it would be dropped too.
+/// Where console lines go. An enum rather than `BoxMakeWriter`, which allocates a
+/// box for every event.
+enum ConsoleMakeWriter {
+    Stderr,
+    Queued(&'static console_writer::NonBlockingWriter),
+}
+
+impl<'a> MakeWriter<'a> for ConsoleMakeWriter {
+    type Writer = EitherWriter<std::io::Stderr, &'a console_writer::NonBlockingWriter>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        match self {
+            Self::Stderr => EitherWriter::A(std::io::stderr()),
+            Self::Queued(writer) => EitherWriter::B(writer),
+        }
+    }
+}
+
 type ReadableEventFormatter = tracing_subscriber::fmt::format::Format<
     tracing_subscriber::fmt::format::Compact,
     TimeFormatter,

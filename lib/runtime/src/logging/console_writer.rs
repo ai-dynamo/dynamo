@@ -10,16 +10,16 @@
 //! speed and turn every reader pause into request latency.
 //!
 //! Instead, the calling thread formats the line and hands it to a bounded queue
-//! drained by a dedicated thread. When nothing is queued and stderr has room, the
-//! calling thread writes the line itself, so an idle process's lines do not wait for
-//! the writer thread to be scheduled. When the queue is full the line is dropped and
+//! drained by a dedicated thread. When nothing is queued and stderr is a pipe with
+//! room, the calling thread writes the line itself, so an idle process's lines do not
+//! wait for the writer thread. When the queue is full the line is dropped and
 //! counted. The writer thread reports the count by writing a notice straight to
 //! stderr, since a notice sent through the full queue would be dropped too.
 //! Lines still queued at process exit, or when a thread panics, are flushed
 //! with a timeout.
 
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{
     Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel,
 };
@@ -93,11 +93,22 @@ fn write_stderr_unlocked(mut buf: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Set while a logging thread is between `poll()` and `write(2)` on the direct path.
+static DIRECT_WRITE_BUSY: AtomicBool = AtomicBool::new(false);
+
 /// Writes `buf` to fd 2 only if that cannot block: `POLLOUT` on a pipe means a free
 /// page, which a write of up to `PIPE_BUF` bytes fits in whole. Returns false, having
 /// written nothing, otherwise.
+///
+/// One logging thread at a time takes this path. Two threads that both saw the same
+/// free page could otherwise both write, and the second would block once the page
+/// is full.
 fn write_stderr_if_ready(buf: &[u8]) -> bool {
-    if buf.len() > DIRECT_WRITE_MAX_BYTES {
+    if buf.len() > DIRECT_WRITE_MAX_BYTES
+        || DIRECT_WRITE_BUSY
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+    {
         return false;
     }
     let mut fd = libc::pollfd {
@@ -107,7 +118,24 @@ fn write_stderr_if_ready(buf: &[u8]) -> bool {
     };
     // SAFETY: one valid `pollfd` and a zero timeout.
     let ready = unsafe { libc::poll(&mut fd, 1, 0) };
-    ready == 1 && fd.revents & libc::POLLOUT != 0 && write_stderr_unlocked(buf).is_ok()
+    let written =
+        ready == 1 && fd.revents & libc::POLLOUT != 0 && write_stderr_unlocked(buf).is_ok();
+    DIRECT_WRITE_BUSY.store(false, Ordering::Release);
+    written
+}
+
+/// Whether `fd` is a pipe, the one kind of file for which `POLLOUT` means a write of
+/// up to `PIPE_BUF` bytes will not block. `poll()` reports a regular file writable at
+/// all times, even while a write to it waits on a slow or stalled filesystem, such as
+/// a network filesystem that another client is reading.
+fn is_pipe(fd: libc::c_int) -> bool {
+    // SAFETY: all zeroes is a valid `libc::stat`, and `fstat` only writes to it.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `stat` is a valid, writable `libc::stat`.
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+        return false;
+    }
+    stat.st_mode & libc::S_IFMT == libc::S_IFIFO
 }
 
 type DirectWrite = Box<dyn Fn(&[u8]) -> bool + Send + Sync>;
@@ -371,12 +399,15 @@ where
     N: Fn(u64) -> Vec<u8> + Send + 'static,
 {
     CONSOLE.get_or_init(|| {
+        // Checked once: what fd 2 refers to does not change after logging starts.
+        let direct =
+            is_pipe(libc::STDERR_FILENO).then(|| Box::new(write_stderr_if_ready) as DirectWrite);
         let writer = NonBlockingWriter::spawn_with_direct(
             io::stderr(),
             queue_lines.max(1),
             DROP_REPORT_INTERVAL,
             notice,
-            Some(Box::new(write_stderr_if_ready)),
+            direct,
         );
         // SAFETY: registers a plain `extern "C"` function with no captured state.
         unsafe {
@@ -682,6 +713,56 @@ mod tests {
         assert!(output.status.success(), "child failed: {stderr}");
         assert!(stderr.contains("direct marker\n"), "{stderr}");
         assert!(!stderr.contains("xxxx"), "{stderr}");
+    }
+
+    #[test]
+    fn pipes_are_told_apart_from_files_and_sockets() {
+        use std::os::fd::AsRawFd;
+        let (reader, writer) = io::pipe().unwrap();
+        assert!(is_pipe(reader.as_raw_fd()));
+        assert!(is_pipe(writer.as_raw_fd()));
+        let file = tempfile::tempfile().unwrap();
+        assert!(!is_pipe(file.as_raw_fd()));
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(!is_pipe(socket.as_raw_fd()));
+        assert!(!is_pipe(-1));
+    }
+
+    #[test]
+    fn a_regular_file_stderr_is_written_by_the_writer_thread() {
+        // poll() reports a regular file ready for writing even while a write to it
+        // waits on a slow or stalled filesystem, so a logging thread must not write
+        // one itself. The check needs the real stderr to be a regular file, so it
+        // runs in a child process whose stderr is one.
+        const CHILD_ENV: &str = "DYN_TEST_CONSOLE_REGULAR_FILE_CHILD";
+        const MARKER: &str = "regular file marker";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let writer = console(1024, |_| Vec::new());
+            write_line(writer, &format!("{MARKER}\n"));
+            assert!(writer.flush(Duration::from_secs(5)));
+            assert_eq!(
+                writer.inner.written.load(Ordering::Relaxed),
+                1,
+                "the logging thread wrote the line to the regular file itself"
+            );
+            return;
+        }
+        let stderr = tempfile::NamedTempFile::new().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "logging::console_writer::tests::a_regular_file_stderr_is_written_by_the_writer_thread",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(stderr.reopen().unwrap())
+            .status()
+            .unwrap();
+        let written = std::fs::read_to_string(stderr.path()).unwrap();
+        assert!(status.success(), "child failed: {written}");
+        assert!(written.contains(MARKER), "{written}");
     }
 
     #[test]
