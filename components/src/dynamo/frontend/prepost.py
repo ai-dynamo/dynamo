@@ -1820,6 +1820,16 @@ class StreamingPostProcessor:
             and self.request_for_sampling.tool_choice != "none"
         )
 
+    def _needs_streaming_token_ids(self) -> bool:
+        """Whether any streaming parser can still consume previous_token_ids."""
+        if self._tool_text_buffer is not None:
+            return False
+        if not self.reasoning_is_done and self.reasoning_parser is not None:
+            return True
+        return (
+            self._should_parse_tools() and not self._uses_dynamo_json_tool_call_fallback
+        )
+
     def _tool_parser_terminal_markers(self, names: tuple[str, ...]) -> tuple[str, ...]:
         parser_engine = getattr(self.tool_parser, "_parser_engine", None)
         parser_engine_config = getattr(parser_engine, "parser_engine_config", None)
@@ -2102,7 +2112,6 @@ class StreamingPostProcessor:
         delta_token_ids = list(output.token_ids or [])
         delta_text = output.text or ""
         current_text = self.previous_text + delta_text
-        current_token_ids = self.previous_token_ids.extend(delta_token_ids)
 
         # Split reasoning chunk by chunk, as the streaming path does. The
         # streaming parser ends reasoning on the end token's id; the text-only
@@ -2118,12 +2127,14 @@ class StreamingPostProcessor:
             and len(delta_token_ids) > 1
         ):
             self._buffered_text_split = True
+            self.previous_token_ids = TokenIdPrefix()
         split: DeltaMessage | None = DeltaMessage(content=delta_text)
         if (
             not self.reasoning_is_done
             and self.reasoning_parser
             and not self._buffered_text_split
         ):
+            current_token_ids = self.previous_token_ids.extend(delta_token_ids)
             split = self.reasoning_parser.extract_reasoning_streaming(
                 self.previous_text,
                 current_text,
@@ -2146,12 +2157,16 @@ class StreamingPostProcessor:
                 )
             if reasoning_ended:
                 self.reasoning_is_done = True
+            self.previous_token_ids = (
+                TokenIdPrefix()
+                if reasoning_ended or output.finish_reason
+                else current_token_ids
+            )
         if split is not None:
             self._buffered_reasoning += split.reasoning or ""
             self._buffered_content += split.content or ""
 
         self.previous_text = current_text
-        self.previous_token_ids = current_token_ids
         if not output.finish_reason:
             return None
 
@@ -2311,6 +2326,7 @@ class StreamingPostProcessor:
             markers = self._tool_start_markers()
             if any(delta_text.startswith(marker) for marker in markers):
                 self._tool_text_buffer = ""
+                self.previous_token_ids = TokenIdPrefix()
             elif any(marker.startswith(delta_text) for marker in markers):
                 if not output.finish_reason:
                     self._pending_tool_opener = delta_text
@@ -2320,7 +2336,11 @@ class StreamingPostProcessor:
                 )
 
         current_text = self.previous_text + delta_text
-        current_token_ids = self.previous_token_ids.extend(delta_token_ids)
+        current_token_ids = (
+            self.previous_token_ids.extend(delta_token_ids)
+            if self._needs_streaming_token_ids()
+            else self.previous_token_ids
+        )
 
         delta_message: DeltaMessage | None = DeltaMessage(content=delta_text)
 
@@ -2343,7 +2363,6 @@ class StreamingPostProcessor:
             else:
                 # Still accumulating; emit nothing for this chunk.
                 self.previous_text = current_text
-                self.previous_token_ids = current_token_ids
                 return None
 
         elif not self.reasoning_is_done and self.reasoning_parser:
@@ -2508,7 +2527,11 @@ class StreamingPostProcessor:
 
         if self._uses_dynamo_json_tool_call_fallback:
             self.previous_text = current_text
-            self.previous_token_ids = current_token_ids
+            self.previous_token_ids = (
+                TokenIdPrefix()
+                if output.finish_reason or not self._needs_streaming_token_ids()
+                else current_token_ids
+            )
             return self._process_dynamo_json_fallback_tool_calls(
                 output,
                 content=delta_message.content if delta_message else None,
@@ -2560,5 +2583,9 @@ class StreamingPostProcessor:
                 choice = self._build_choice(output, {})
 
         self.previous_text = current_text
-        self.previous_token_ids = current_token_ids
+        self.previous_token_ids = (
+            TokenIdPrefix()
+            if output.finish_reason or not self._needs_streaming_token_ids()
+            else current_token_ids
+        )
         return choice
