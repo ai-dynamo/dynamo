@@ -35,7 +35,11 @@ from dynamo.common.utils.prometheus import (
 )
 from dynamo.llm import KvEventPublisher, WorkerMetricsPublisher
 from dynamo.runtime import Endpoint
-from dynamo.sglang._compat import override_server_args, sglang_mm_routing_mode
+from dynamo.sglang._compat import (
+    override_server_args,
+    resolved_server_args,
+    sglang_mm_routing_mode,
+)
 from dynamo.sglang._disagg import SGLANG_WORKER_GROUP_ID_KEY, get_sglang_worker_group_id
 from dynamo.sglang.args import Config
 from dynamo.sglang.capacity import (
@@ -64,7 +68,9 @@ def set_forward_pass_metrics_worker_id(
     server_args, generate_endpoint: Endpoint
 ) -> None:
     """Inject the endpoint instance identity and IPC path into SGLang before engine init."""
-    if not getattr(server_args, "enable_forward_pass_metrics", False):
+    if not getattr(
+        resolved_server_args(server_args), "enable_forward_pass_metrics", False
+    ):
         return
 
     import tempfile
