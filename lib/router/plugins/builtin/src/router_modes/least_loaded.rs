@@ -3,7 +3,9 @@
 
 //! `least-loaded`: the worker with the fewest active requests.
 
-use super::{Samples, ThreadRandom, active_requests, no_candidates};
+#[cfg(not(feature = "rattle"))]
+use super::ThreadRandom;
+use super::{Samples, active_requests, no_candidates};
 use dynamo_kv_router::plugins::worker_selection::*;
 
 /// The worker with the fewest active requests, ties broken at random.
@@ -21,12 +23,16 @@ impl WorkerPicker for LeastLoadedPicker {
         _request: &WorkerSelectionRequest<'_>,
         input: WorkerInputView<'_>,
     ) -> Result<usize, WorkerSelectionPolicyError> {
-        least_loaded(input.len(), active_requests(input), &mut ThreadRandom)
-            .ok_or_else(no_candidates)
+        #[cfg(feature = "rattle")]
+        let row = super::rattle::least_loaded(input.len(), active_requests(input));
+        #[cfg(not(feature = "rattle"))]
+        let row = least_loaded(input.len(), active_requests(input), &mut ThreadRandom);
+        row.ok_or_else(no_candidates)
     }
 }
 
 /// The lowest load, with ties broken uniformly by reservoir sampling. Reads every load once.
+#[cfg_attr(feature = "rattle", allow(dead_code))]
 #[inline]
 pub(super) fn least_loaded(
     len: usize,

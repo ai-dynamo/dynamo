@@ -30,11 +30,16 @@ impl WorkerPicker for RoundRobinPicker {
         } else {
             self.cursor.fetch_add(1, Ordering::Relaxed)
         };
-        round_robin(cursor, input.len()).ok_or_else(no_candidates)
+        #[cfg(feature = "rattle")]
+        let row = super::rattle::row_of(cursor, input.len());
+        #[cfg(not(feature = "rattle"))]
+        let row = round_robin(cursor, input.len());
+        row.ok_or_else(no_candidates)
     }
 }
 
 /// The position `cursor` reaches in a rotation over `len` candidates.
+#[cfg_attr(feature = "rattle", allow(dead_code))]
 #[inline]
 pub(super) fn round_robin(cursor: u64, len: usize) -> Option<usize> {
     (len > 0).then(|| cursor as usize % len)

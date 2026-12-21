@@ -3,7 +3,9 @@
 
 //! `device-aware-weighted`: split work between CPU and accelerator workers by load.
 
-use super::{Samples, ThreadRandom, active_requests, no_candidates};
+#[cfg(not(feature = "rattle"))]
+use super::ThreadRandom;
+use super::{Samples, active_requests, no_candidates};
 use dynamo_kv_router::plugins::worker_selection::*;
 
 /// Sends work to the least-loaded CPU worker while the CPU workers' total load stays under
@@ -43,19 +45,29 @@ impl WorkerPicker for DeviceAwareWeightedPicker {
         _request: &WorkerSelectionRequest<'_>,
         input: WorkerInputView<'_>,
     ) -> Result<usize, WorkerSelectionPolicyError> {
-        device_aware_weighted(
+        // A worker that reports no device counts as an accelerator.
+        let is_cpu = |row| input.device(row) == Some(WorkerDevice::Cpu);
+        #[cfg(feature = "rattle")]
+        let row = super::rattle::device_aware_weighted(
             input.len(),
-            // A worker that reports no device counts as an accelerator.
-            |row| input.device(row) == Some(WorkerDevice::Cpu),
+            is_cpu,
+            active_requests(input),
+            self.non_cpu_to_cpu_ratio,
+        );
+        #[cfg(not(feature = "rattle"))]
+        let row = device_aware_weighted(
+            input.len(),
+            is_cpu,
             active_requests(input),
             self.non_cpu_to_cpu_ratio,
             &mut ThreadRandom,
-        )
-        .ok_or_else(no_candidates)
+        );
+        row.ok_or_else(no_candidates)
     }
 }
 
 /// One device group's size, total load, and least-loaded row.
+#[cfg_attr(feature = "rattle", allow(dead_code))]
 #[derive(Default)]
 struct DeviceGroup {
     count: u64,
@@ -86,6 +98,7 @@ impl DeviceGroup {
 /// The least-loaded row in each device group, ties broken uniformly. With both groups
 /// present, the CPU row wins while the CPU total load is under
 /// `accelerator_total * cpu_count / (ratio * accelerator_count)`. Reads every load once.
+#[cfg_attr(feature = "rattle", allow(dead_code))]
 #[inline]
 pub(super) fn device_aware_weighted(
     len: usize,

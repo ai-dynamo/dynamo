@@ -619,3 +619,35 @@ pub extern "C" fn rattle_lt_has(edges: &Edges, parent: u64, local: u64, ids: &[u
 pub extern "C" fn rattle_lt_owners(edges: &Edges, parent: u64, local: u64, exact_only: bool, out: &mut [u32]) -> usize {
     edges.owners(parent, local, exact_only, out)
 }
+
+/// The row a routing mode picks, or `usize::MAX` for none.
+fn picked(row: Option<usize>) -> usize {
+    match row {
+        Some(row) => row,
+        None => usize::MAX,
+    }
+}
+
+/// Round-robin's row from its cursor, or random's from a uniform draw: `value mod rows`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_mode_row(value: u64, rows: usize) -> usize {
+    picked(router_modes::row_of(value, rows))
+}
+
+/// Least-loaded's row, with ties drawn by `draw`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_least_loaded(loads: &[u64], draw: u64) -> usize {
+    picked(router_modes::least_loaded(loads, draw))
+}
+
+/// Device-aware weighted's row. `classes` holds 1 for a CPU row and 0 for any other.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_device_aware_weighted(
+    loads: &[u64],
+    classes: &[u8],
+    non_cpu_to_cpu_ratio: u64,
+    cpu_draw: u64,
+    accelerator_draw: u64,
+) -> usize {
+    picked(router_modes::device_aware_weighted(loads, classes, non_cpu_to_cpu_ratio, cpu_draw, accelerator_draw))
+}

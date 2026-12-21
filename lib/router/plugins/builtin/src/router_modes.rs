@@ -14,6 +14,8 @@
 mod device_aware_weighted;
 mod least_loaded;
 mod random;
+#[cfg(feature = "rattle")]
+mod rattle;
 mod round_robin;
 
 use std::sync::Arc;
@@ -26,12 +28,14 @@ pub use random::RANDOM;
 pub use round_robin::ROUND_ROBIN;
 
 /// Uniform random indexes, injectable so tests can script each choice.
+#[cfg_attr(feature = "rattle", allow(dead_code))]
 trait Samples {
     /// A uniform index in `0..upper`. Callers never pass zero.
     fn index(&mut self, upper: usize) -> usize;
 }
 
 /// The thread-local `fastrand` generator.
+#[cfg_attr(feature = "rattle", allow(dead_code))]
 struct ThreadRandom;
 
 impl Samples for ThreadRandom {

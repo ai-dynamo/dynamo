@@ -3,7 +3,9 @@
 
 //! `random`: a uniform random worker.
 
-use super::{Samples, ThreadRandom, no_candidates};
+#[cfg(not(feature = "rattle"))]
+use super::ThreadRandom;
+use super::{Samples, no_candidates};
 use dynamo_kv_router::plugins::worker_selection::*;
 
 /// A uniform random worker.
@@ -17,11 +19,16 @@ impl WorkerPicker for RandomPicker {
         _request: &WorkerSelectionRequest<'_>,
         input: WorkerInputView<'_>,
     ) -> Result<usize, WorkerSelectionPolicyError> {
-        random(input.len(), &mut ThreadRandom).ok_or_else(no_candidates)
+        #[cfg(feature = "rattle")]
+        let row = super::rattle::row_of(fastrand::u64(..), input.len());
+        #[cfg(not(feature = "rattle"))]
+        let row = random(input.len(), &mut ThreadRandom);
+        row.ok_or_else(no_candidates)
     }
 }
 
 /// One uniform draw.
+#[cfg_attr(feature = "rattle", allow(dead_code))]
 #[inline]
 pub(super) fn random(len: usize, samples: &mut impl Samples) -> Option<usize> {
     (len > 0).then(|| samples.index(len))
