@@ -1572,6 +1572,19 @@ class FpmEventRelay:
         """
         ...
 
+    @staticmethod
+    def progress_only(
+        endpoint: Endpoint,
+        zmq_endpoints: list[str],
+    ) -> FpmEventRelay:
+        """Subscribe only to report completed forward passes to this process's
+        canary health check, for an engine whose metrics another process publishes.
+
+        Publishes nothing to the event plane. A no-op when canary health checks are
+        off. For the SGLang gateway children other than child 0.
+        """
+        ...
+
     def shutdown(self) -> None:
         """Shut down the relay task."""
         ...

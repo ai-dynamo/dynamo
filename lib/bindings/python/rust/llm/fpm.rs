@@ -372,6 +372,23 @@ impl FpmEventRelay {
         Ok(Self { inner })
     }
 
+    /// Subscribe to the ZMQ PUB endpoints of an engine whose forward-pass metrics
+    /// another process publishes, only to report completed passes to this
+    /// process's canary health check. Publishes nothing; a no-op when canary
+    /// health checks are off. For the SGLang gateway children that do not relay.
+    #[staticmethod]
+    #[pyo3(signature = (endpoint, zmq_endpoints))]
+    fn progress_only(
+        py: Python<'_>,
+        endpoint: Endpoint,
+        zmq_endpoints: Vec<String>,
+    ) -> PyResult<Self> {
+        let inner = py
+            .detach(move || dynamo_fpm::FpmEventRelay::progress_only(endpoint.inner, zmq_endpoints))
+            .map_err(to_pyerr)?;
+        Ok(Self { inner })
+    }
+
     /// Shut down the relay task.
     fn shutdown(&self) {
         self.inner.shutdown();
