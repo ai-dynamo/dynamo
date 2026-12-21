@@ -2545,7 +2545,6 @@ mod tests {
                 BTreeSet::from([upgraded.key.clone()])
             );
 
-            // A late old worker joins without moving the converged group back.
             let late = instance_with_lookahead(4, "same", 0);
             assert!(controller.apply_added(late.clone()));
             controller.start_queued_builds();
