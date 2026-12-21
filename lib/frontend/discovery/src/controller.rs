@@ -816,30 +816,31 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             && committed_contract == cohort_video_contract(&members)
             && committed_policy == encoder_policy
             && committed_excludes_images == cohort_excludes_images(&members);
-        if lookahead_only && (contract_changed || group.retained.is_some()) {
-            if let Some(committed_members) = &mut retained_commit {
-                let compatible = members
-                    .iter()
-                    .filter(|member| EncoderPolicy::from_card(&member.card) <= committed_policy)
-                    .filter(|member| !committed_excludes_images || member.excludes_images)
-                    .filter(|member| {
-                        committed_contract.as_deref().is_none_or(|contract| {
-                            member.video_contract.as_deref() == Some(contract)
-                        })
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let compatible_keys = compatible.iter().map(|member| member.key.clone()).collect();
-                if compatible_keys != *committed_members {
-                    let adapters = self.adapters_for_members(&compatible_keys);
-                    match self.host.replace_group(key, &compatible, &adapters) {
-                        Ok(()) => *committed_members = compatible_keys,
-                        Err(error) => tracing::warn!(
-                            group = %key.id(),
-                            error = %error,
-                            "Could not admit new workers to the serving pipeline during a lookahead rebuild"
-                        ),
-                    }
+        if lookahead_only
+            && (contract_changed || group.retained.is_some())
+            && let Some(committed_members) = &mut retained_commit
+        {
+            let compatible = members
+                .iter()
+                .filter(|member| EncoderPolicy::from_card(&member.card) <= committed_policy)
+                .filter(|member| !committed_excludes_images || member.excludes_images)
+                .filter(|member| {
+                    committed_contract
+                        .as_deref()
+                        .is_none_or(|contract| member.video_contract.as_deref() == Some(contract))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let compatible_keys = compatible.iter().map(|member| member.key.clone()).collect();
+            if compatible_keys != *committed_members {
+                let adapters = self.adapters_for_members(&compatible_keys);
+                match self.host.replace_group(key, &compatible, &adapters) {
+                    Ok(()) => *committed_members = compatible_keys,
+                    Err(error) => tracing::warn!(
+                        group = %key.id(),
+                        error = %error,
+                        "Could not admit new workers to the serving pipeline during a lookahead rebuild"
+                    ),
                 }
             }
         }
