@@ -811,6 +811,25 @@ async def test_validate_url_blocks_trailing_dot_fqdn_before_dns(
         await validate_url(url, UrlValidationPolicy())
 
 
+async def test_validate_url_preserves_trailing_dot_for_dns_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Permitted trailing-dot FQDNs must reach getaddrinfo unchanged."""
+    loop = asyncio.get_running_loop()
+    seen_hosts: list[str] = []
+
+    async def fake_getaddrinfo(host, port):
+        seen_hosts.append(host)
+        ip = "93.184.216.34" if host.endswith(".") else "10.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))]
+
+    monkeypatch.setattr(loop, "getaddrinfo", fake_getaddrinfo)
+
+    url = "https://example.com./image.png"
+    assert await validate_url(url, UrlValidationPolicy()) == url
+    assert seen_hosts == ["example.com."]
+
+
 async def test_validate_url_rejects_dot_only_host() -> None:
     with pytest.raises(UrlValidationError, match="no host component"):
         await validate_url("https://./img.png", UrlValidationPolicy())

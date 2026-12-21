@@ -245,7 +245,6 @@ class UrlValidationPolicy:
 
 
 def _parse_url(url: str):
-    """Parse ``url`` and wrap ``ValueError`` as ``UrlValidationError``."""
     try:
         return urlparse(url)
     except ValueError as exc:
@@ -330,14 +329,14 @@ async def validate_url(url: str, policy: UrlValidationPolicy) -> str:
             "http:// URLs are not allowed; set DYN_MM_ALLOW_INTERNAL=1 to enable"
         )
 
-    raw_host = (_parse_url(url).hostname or "").lower()
-    host = raw_host.rstrip(".")
-    if not host:
+    host = (_parse_url(url).hostname or "").lower()
+    normalized_host = host.rstrip(".")
+    if not normalized_host:
         raise UrlValidationError(f"URL has no host component: {label!r}")
 
-    if not policy.allow_private_ips and host in _BLOCKED_HOSTS:
+    if not policy.allow_private_ips and normalized_host in _BLOCKED_HOSTS:
         raise UrlValidationError(
-            f"Host '{describe_media_source(raw_host)}' is blocked "
+            f"Host '{describe_media_source(host)}' is blocked "
             "(resolves to internal service)"
         )
 
