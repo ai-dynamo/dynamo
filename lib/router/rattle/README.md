@@ -52,9 +52,10 @@ for the inlined Rust:
 - **`rattle-queue`** decides queue limits and the policy score in one call per enqueue, and DRR
   credit per class visit and settle. On `policy_queue` that is 5–14% slower on drains and
   12–34% on a single pop.
-- **`rattle-slot-limits`** judges each rank's fullness and prefill decay, one call per rank on
-  every admission. On `admission_core` it is about 35% slower with 10,000 classes, and within
-  noise to 10% slower on the other cases.
+- **`rattle-slot-limits`** judges rank fullness and prefill decay. The projection pass judges
+  all its ranks in one call, but a lane's capacity check and prefill decay still make one call
+  per rank they read. On `admission_core` it is 20–55% slower, and on `selection_core` at 4,096
+  workers about 3–8% slower.
 
 `dynamo-slot-tracker`'s `rattle-membership` feature also holds active prompts in a Rattle
 `kv_indexer` tree instead of the Rust prompt trie. `rattle` leaves it off because it is slower:

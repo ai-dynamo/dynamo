@@ -538,6 +538,7 @@ mod tests {
             for &rank in ranks {
                 counts.record(rank, WorkerCapacity::default(), &past_limit);
             }
+            counts.finish();
             counts
         };
         let empty = count_full(&[]);

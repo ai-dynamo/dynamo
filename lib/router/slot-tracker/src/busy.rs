@@ -108,6 +108,7 @@ mod rattle {
 
     /// Mirrors `Load` in `lib/router/rattle/slot_limits`.
     #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
     pub(super) struct Load {
         pub active_prefill_tokens: u64,
         pub active_decode_blocks: u64,
@@ -117,11 +118,41 @@ mod rattle {
 
     unsafe extern "C" {
         fn rattle_has_room(limits: &Limits, load: &Load) -> bool;
+        fn rattle_has_room_each(
+            limits: &Limits,
+            loads: *const Load,
+            loads_len: usize,
+            room: *mut bool,
+            room_len: usize,
+        ) -> bool;
     }
 
     pub(super) fn has_room(limits: &Limits, load: &Load) -> bool {
         // SAFETY: the function reads its two arguments and nothing else.
         unsafe { rattle_has_room(limits, load) }
+    }
+
+    /// `has_room` for each of `loads`, in one call: `room[i]` is the answer for `loads[i]`.
+    pub(super) fn has_room_each(limits: &Limits, loads: &[Load], room: &mut [bool]) {
+        // SAFETY: the function reads `limits` and `loads` and writes only within `room`.
+        let judged = unsafe {
+            rattle_has_room_each(
+                limits,
+                loads.as_ptr(),
+                loads.len(),
+                room.as_mut_ptr(),
+                room.len(),
+            )
+        };
+        assert!(judged, "a room slot for each load");
+    }
+
+    /// Ranks a pass recorded and has not judged yet.
+    #[derive(Debug, Default)]
+    pub(super) struct Pending {
+        pub workers: Vec<super::WorkerWithDpRank>,
+        pub loads: Vec<Load>,
+        pub room: Vec<bool>,
     }
 }
 
@@ -130,21 +161,29 @@ impl BusyThresholds {
     /// `has_room`, judged by the Rattle slot limits.
     #[inline]
     fn rattle_has_room<L: RankLoad>(&self, load: &L, capacity: WorkerCapacity) -> bool {
-        let limits = rattle::Limits {
+        rattle::has_room(&self.rattle_limits(), &rattle_load(load, capacity))
+    }
+
+    fn rattle_limits(&self) -> rattle::Limits {
+        rattle::Limits {
             has_prefill_tokens: self.prefill_busy_threshold.is_some(),
             prefill_tokens: self.prefill_busy_threshold.unwrap_or(0) as u64,
             has_prefill_fraction: self.prefill_busy_threshold_frac.is_some(),
             prefill_fraction: self.prefill_busy_threshold_frac.unwrap_or(0.0),
             has_decode_fraction: self.decode_busy_threshold_frac.is_some(),
             decode_fraction: self.decode_busy_threshold_frac.unwrap_or(0.0),
-        };
-        let load = rattle::Load {
-            active_prefill_tokens: load.active_prefill_tokens() as u64,
-            active_decode_blocks: load.active_decode_blocks() as u64,
-            prefill_budget: capacity.prefill_budget(),
-            total_kv_blocks: capacity.total_kv_blocks().unwrap_or(0),
-        };
-        rattle::has_room(&limits, &load)
+        }
+    }
+}
+
+#[cfg(feature = "rattle")]
+#[inline]
+fn rattle_load<L: RankLoad>(load: &L, capacity: WorkerCapacity) -> rattle::Load {
+    rattle::Load {
+        active_prefill_tokens: load.active_prefill_tokens() as u64,
+        active_decode_blocks: load.active_decode_blocks() as u64,
+        prefill_budget: capacity.prefill_budget(),
+        total_kv_blocks: capacity.total_kv_blocks().unwrap_or(0),
     }
 }
 
@@ -240,23 +279,32 @@ pub struct FullRankCounts {
     /// The ranks counted in `full_ranks`, so a check can name one rank. A `Vec`, not a set: the
     /// projection pass adds every full rank, but only a soft target that names a rank reads it.
     full_rank_ids: Vec<WorkerWithDpRank>,
+    /// With the `rattle` feature, `record` queues each rank here and `finish` judges them all
+    /// in one call into Rattle, since a call per rank costs more than the rule.
+    #[cfg(feature = "rattle")]
+    pending: rattle::Pending,
 }
 
 impl FullRankCounts {
     /// Start a pass judged against `limits`, forgetting the previous pass.
     pub fn reset(&mut self, limits: BusyThresholds) {
         self.limits = limits;
-        self.full_ranks.clear();
-        self.full_rank_ids.clear();
+        self.clear();
     }
 
     /// Forget what the current pass recorded; it starts over from the first rank.
     pub fn clear(&mut self) {
         self.full_ranks.clear();
         self.full_rank_ids.clear();
+        #[cfg(feature = "rattle")]
+        {
+            self.pending.workers.clear();
+            self.pending.loads.clear();
+        }
     }
 
     /// Judge one rank's projected load against the limits and count it when it has no room.
+    /// The counts may not show it until [`Self::finish`].
     #[inline]
     pub fn record(
         &mut self,
@@ -264,10 +312,56 @@ impl FullRankCounts {
         capacity: WorkerCapacity,
         projection: &WorkerLoadProjection,
     ) {
-        if !self.limits.has_room(projection, capacity) {
-            *self.full_ranks.entry(worker.worker_id).or_insert(0) += 1;
-            self.full_rank_ids.push(worker);
+        #[cfg(feature = "rattle")]
+        if self.limits.is_configured() {
+            self.pending.workers.push(worker);
+            self.pending.loads.push(rattle_load(projection, capacity));
         }
+        #[cfg(not(feature = "rattle"))]
+        if !self.limits.has_room(projection, capacity) {
+            self.count_full(worker);
+        }
+    }
+
+    /// Finish judging the ranks recorded so far. Call it before reading the counts.
+    #[inline]
+    pub fn finish(&mut self) {
+        #[cfg(feature = "rattle")]
+        if !self.pending.workers.is_empty() {
+            self.judge_pending();
+        }
+    }
+
+    #[cfg(feature = "rattle")]
+    fn judge_pending(&mut self) {
+        let limits = self.limits.rattle_limits();
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.room.clear();
+        pending.room.resize(pending.loads.len(), true);
+        rattle::has_room_each(&limits, &pending.loads, &mut pending.room);
+        for (&worker, &room) in pending.workers.iter().zip(&pending.room) {
+            if !room {
+                self.count_full(worker);
+            }
+        }
+        pending.workers.clear();
+        pending.loads.clear();
+        self.pending = pending;
+    }
+
+    #[inline]
+    fn count_full(&mut self, worker: WorkerWithDpRank) {
+        *self.full_ranks.entry(worker.worker_id).or_insert(0) += 1;
+        self.full_rank_ids.push(worker);
+    }
+
+    #[inline]
+    fn debug_assert_judged(&self) {
+        #[cfg(feature = "rattle")]
+        debug_assert!(
+            self.pending.workers.is_empty(),
+            "FullRankCounts read before finish"
+        );
     }
 
     /// Replace one rank's judgement: the pass recorded it with the projection `before`, and
@@ -279,11 +373,11 @@ impl FullRankCounts {
         before: &WorkerLoadProjection,
         after: &WorkerLoadProjection,
     ) {
+        self.debug_assert_judged();
         let was_full = !self.limits.has_room(before, capacity);
         let is_full = !self.limits.has_room(after, capacity);
         if is_full && !was_full {
-            *self.full_ranks.entry(worker.worker_id).or_insert(0) += 1;
-            self.full_rank_ids.push(worker);
+            self.count_full(worker);
         } else if was_full && !is_full {
             if let Some(index) = self.full_rank_ids.iter().position(|&full| full == worker) {
                 self.full_rank_ids.swap_remove(index);
@@ -298,12 +392,14 @@ impl FullRankCounts {
     }
 
     pub fn is_empty(&self) -> bool {
+        self.debug_assert_judged();
         self.full_ranks.is_empty()
     }
 
     /// Whether every one of the worker's `dp_size` ranks was counted full.
     #[inline]
     pub fn worker_is_full(&self, worker_id: WorkerId, dp_size: u32) -> bool {
+        self.debug_assert_judged();
         self.full_ranks
             .get(&worker_id)
             .is_some_and(|&full| full >= dp_size)
@@ -312,6 +408,7 @@ impl FullRankCounts {
     /// Whether `worker`'s rank was counted full in this pass.
     #[inline]
     pub fn rank_counted_full(&self, worker: WorkerWithDpRank) -> bool {
+        self.debug_assert_judged();
         self.full_rank_ids.contains(&worker)
     }
 }
@@ -356,6 +453,45 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_pass_counts_the_ranks_the_rust_rule_counts() {
+        let limits = [
+            BusyThresholds::default(),
+            BusyThresholds::default().with_prefill_busy_threshold(Some(100)),
+            BusyThresholds::default()
+                .with_prefill_busy_threshold_frac(Some(0.5))
+                .with_decode_busy_threshold_frac(Some(0.75)),
+        ];
+        let capacity = WorkerCapacity::new(Some(4096), Some(64));
+        let mut counts = FullRankCounts::default();
+        for limit in limits {
+            counts.reset(limit);
+            let mut expected: Vec<WorkerWithDpRank> = Vec::new();
+            for (index, (tokens, blocks)) in [0, 100, 101, 2048, 2049]
+                .into_iter()
+                .flat_map(|tokens| [0, 48, 49].map(|blocks| (tokens, blocks)))
+                .enumerate()
+            {
+                let worker = WorkerWithDpRank::new(index as u64 / 2, index as u32 % 2);
+                let load = WorkerLoadProjection {
+                    active_prefill_tokens: tokens,
+                    active_decode_blocks: blocks,
+                    ..Default::default()
+                };
+                if !limit.rust_has_room(&load, capacity) {
+                    expected.push(worker);
+                }
+                counts.record(worker, capacity, &load);
+            }
+            counts.finish();
+            assert_eq!(counts.full_rank_ids, expected, "{limit:?}");
+            for worker in &expected {
+                assert!(counts.rank_counted_full(*worker));
+            }
+            assert_eq!(counts.is_empty(), expected.is_empty());
         }
     }
 

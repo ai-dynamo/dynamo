@@ -427,6 +427,21 @@ pub extern "C" fn rattle_has_room(limits: &Limits, load: &Load) -> bool {
     slot_limits::has_room(limits, load)
 }
 
+/// `rattle_has_room` for each of `loads`, written to the same place in `room`. False, with
+/// nothing written, if the two lengths differ.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_has_room_each(limits: &Limits, loads: &[Load], room: &mut [bool]) -> bool {
+    if loads.len() != room.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < loads.len() {
+        room[i] = slot_limits::has_room(limits, &loads[i]);
+        i += 1;
+    }
+    true
+}
+
 /// A rank's prefill tokens still to compute.
 #[unsafe(no_mangle)]
 pub extern "C" fn rattle_active_prefill_tokens(prefill: &Prefill) -> u64 {

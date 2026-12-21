@@ -468,6 +468,7 @@ impl PromptRegistry {
                     .is_some()
             });
             if refreshed {
+                full_ranks.finish();
                 return version;
             }
             // The in-place pass counted a prefix before the key sets diverged.
@@ -481,6 +482,7 @@ impl PromptRegistry {
             full_ranks.record(worker, loads.capacity_at(index), &projection);
             (worker, projection)
         }));
+        full_ranks.finish();
         version
     }
 
@@ -562,6 +564,7 @@ impl PromptRegistry {
                 &load.projection(decay_now, 0),
             );
         }
+        full_ranks.finish();
     }
 
     /// Read ranks' loads one at a time at `decay_now` under one read guard.
