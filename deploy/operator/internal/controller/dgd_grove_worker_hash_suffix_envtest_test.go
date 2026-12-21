@@ -10,6 +10,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	dynamotesting "github.com/ai-dynamo/dynamo/deploy/operator/internal/testing"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/operatorenv"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -354,4 +356,54 @@ func findMainContainer(containers []corev1.Container) *corev1.Container {
 		}
 	}
 	return nil
+}
+
+func TestGroveRuntimeRevisionController(t *testing.T) {
+	t.Log("Start the DGD reconciler and create a replicated native sidecar pool")
+	ctx := t.Context()
+	env := newGroveWorkerHashSuffixTestEnv(t)
+	startGroveWorkerHashSuffixTestController(t, env)
+	ref := "registry.example/runtime:1.8.0@sha256:"
+	digest := "sha256:" + strings.Repeat("b", 64)
+	worker := groveWorkerHashSuffixTestComponent("worker", nvidiacomv1beta1.ComponentTypeWorker, "registry.example/engine:1.8.0")
+	worker.Replicas = new(int32(2))
+	worker.PodTemplate.Spec.InitContainers = []corev1.Container{{Name: "runtime", Image: ref + strings.Repeat("a", 64), RestartPolicy: new(corev1.ContainerRestartPolicyAlways), Command: []string{"dynamo-vllm-sidecar"}}}
+	dgd := &nvidiacomv1beta1.DynamoGraphDeployment{
+		Name: "runtime-revision", Namespace: env.Namespace(), Annotations: map[string]string{consts.KubeAnnotationGroveUpdateStrategy: "OnDelete"},
+		Spec: nvidiacomv1beta1.DynamoGraphDeploymentSpec{BackendFramework: "vllm", Components: []nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{worker}},
+	}
+	require.NoError(t, env.Client().Create(ctx, dgd))
+	hash, err := dynamo.ComputeDGDWorkersSpecHash(dgd)
+	require.NoError(t, err)
+	waitForGroveWorkerHash(t, ctx, env, dgd, hash)
+
+	t.Log("Capture the admitted worker template and the original PCS identity")
+	key := types.NamespacedName{Name: dynamo.PCSNameForDGD(dgd, nil), Namespace: dgd.Namespace}
+	before := &grovev1alpha1.PodCliqueSet{}
+	require.NoError(t, env.Client().Get(ctx, key, before))
+	want := before.DeepCopy()
+	want.Spec.Template.Cliques[0].Spec.PodSpec.InitContainers[0].Image = ref + strings.Repeat("b", 64)
+
+	t.Log("Verify annotation-only DGD edits reach the same PCS and revoke cleanly")
+	for _, uid := range []string{"", "uid-a", "uid-b", ""} {
+		require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			current := &nvidiacomv1beta1.DynamoGraphDeployment{}
+			if err := env.Client().Get(ctx, client.ObjectKeyFromObject(dgd), current); err != nil {
+				return err
+			}
+			current.Annotations["nvidia.com/grove-runtime-update"] = fmt.Sprintf(`{"workerHash":%q,"digest":%q,"drainedPodUID":%q}`, hash, digest, uid)
+			return env.Client().Update(ctx, current)
+		}))
+		require.EventuallyWithT(t, func(check *assert.CollectT) {
+			got := &grovev1alpha1.PodCliqueSet{}
+			require.NoError(check, env.Client().Get(ctx, key, got))
+			require.Equal(check, before.UID, got.UID)
+			require.Equal(check, want.Spec, got.Spec)
+			if uid == "" {
+				require.NotContains(check, got.Annotations, dynamo.GroveSidecarRequestAnnotation)
+			} else {
+				require.Contains(check, got.Annotations[dynamo.GroveSidecarRequestAnnotation], uid)
+			}
+		}, groveSuffixTestTimeout, groveSuffixTestInterval)
+	}
 }

@@ -123,6 +123,35 @@ Set `maxUnavailable` through a component-level provider override; see [Grove rol
   Adding, removing, or migrating a minimum availability field does not select Coherent. Removing the Coherent annotation returns to RollingRecreate after any active Grove update finishes.
 </Note>
 
+### In-place runtime digest updates (experimental)
+
+This prototype requires a Grove controller that implements `grove.io/in-place-sidecar-update`.
+An unmodified Grove controller can apply the target template to new Pods while leaving existing
+Pods on the old image. Verify provider support before draining a worker.
+
+Use a Grove DGD already configured for `OnDelete`, with one standalone aggregated worker pool,
+at least two replicas, and a minimum availability below its replica count. Each Pod must have
+one `main` container and a native `runtime` sidecar with `restartPolicy: Always` and no restart
+rules. Pin the runtime image by version tag and digest. Only the digest can change.
+
+The following DGD metadata stages a compatible digest for new Pods. Replace the example hash
+with the worker's current `nvidia.com/dynamo-worker-hash` label and use a verified digest.
+
+```yaml
+metadata:
+  annotations:
+    nvidia.com/grove-update-strategy: OnDelete
+    nvidia.com/grove-runtime-update: >-
+      {"workerHash":"12345678","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+```
+
+After draining one worker, add its Pod UID as `drainedPodUID` in the JSON object.
+Grove checks container status and the engine container ID. Verify runtime registration,
+routing state, and inference manually before restoring traffic or authorizing another UID.
+Remove only `drainedPodUID` to revoke further writes and retain the target digest for new Pods.
+To roll back, set the previous digest and authorize each affected UID individually.
+Removing the entire annotation restores the base template without updating running Pods.
+
 ### GPU capacity during worker replacement
 
 With Grove and KAI, a worker pod can remain running during graceful termination while Grove

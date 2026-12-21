@@ -1,0 +1,126 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package dynamo
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+
+	config "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
+	grove "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	"github.com/stretchr/testify/require"
+	v1 "k8s.io/api/core/v1"
+)
+
+func TestGroveRuntimeRevision(t *testing.T) {
+	t.Log("Render a replicated native worker with a pinned runtime release")
+	base := "registry.example:5000/runtime:1.8.0@sha256:" + strings.Repeat("a", 64)
+	digest := "sha256:" + strings.Repeat("b", 64)
+	target := "registry.example:5000/runtime:1.8.0@" + digest
+	for _, backend := range []string{"sglang", "vllm", "trtllm"} {
+		t.Run(backend, func(t *testing.T) {
+			t.Log("Establish the base worker generation")
+			dgd := &v1beta1.DynamoGraphDeployment{Name: "graph", Namespace: "test",
+				Annotations: map[string]string{consts.KubeAnnotationGroveUpdateStrategy: "OnDelete", consts.KubeAnnotationDynamoOperatorOriginVersion: "1.8.0"},
+				Spec: v1beta1.DynamoGraphDeploymentSpec{BackendFramework: backend, Components: []v1beta1.DynamoComponentDeploymentSharedSpec{{
+					ComponentName: "Worker", ComponentType: consts.ComponentTypeWorker, Replicas: new(int32(2)),
+					PodTemplate: &v1.PodTemplateSpec{Spec: v1.PodSpec{
+						InitContainers: []v1.Container{{Name: "runtime", Image: base, RestartPolicy: new(v1.ContainerRestartPolicyAlways), Command: []string{"dynamo-" + backend + "-sidecar"}}},
+						Containers:     []v1.Container{{Name: "main", Image: "example.org/engine:1.0.0"}},
+					}},
+				}}},
+			}
+			cfg := &config.OperatorConfiguration{}
+			rc := &controller_common.RuntimeConfig{}
+			old, err := GenerateGrovePodCliqueSet(t.Context(), dgd, nil, cfg, rc, nil, &mockSecretsRetriever{}, nil, nil, true, nil)
+			require.NoError(t, err)
+			hash := mustComputeBetaDGDWorkersSpecHash(t, dgd)
+			require.Equal(t, hash, old.Spec.Template.Cliques[0].Labels[consts.KubeLabelDynamoWorkerHash])
+
+			t.Log("Stage the digest for replacement Pods without authorizing any running Pod")
+			dgd.Annotations[runtimeUpdateAnnotation] = fmt.Sprintf(`{"workerHash":%q,"digest":%q}`, hash, digest)
+			staged, err := GenerateGrovePodCliqueSet(t.Context(), dgd, nil, cfg, rc, nil, &mockSecretsRetriever{}, nil, old, true, nil)
+			require.NoError(t, err)
+			require.Equal(t, hash, mustComputeBetaDGDWorkersSpecHash(t, dgd))
+			require.NotContains(t, staged.Annotations, GroveSidecarRequestAnnotation)
+			want := old.DeepCopy()
+			want.Spec.Template.Cliques[0].Spec.PodSpec.InitContainers[0].Image = target
+			require.Equal(t, want.Spec, staged.Spec)
+
+			t.Log("Authorize one drained UID and re-render after a controller restart")
+			dgd.Annotations[runtimeUpdateAnnotation] = fmt.Sprintf(`{"workerHash":%q,"digest":%q,"drainedPodUID":"pod-1"}`, hash, digest)
+			before := dgd.DeepCopy()
+			updated, err := GenerateGrovePodCliqueSet(t.Context(), dgd, nil, cfg, rc, nil, &mockSecretsRetriever{}, nil, staged, true, nil)
+			require.NoError(t, err)
+			require.Equal(t, before, dgd)
+			require.Equal(t, staged.Spec, updated.Spec)
+			require.JSONEq(t, fmt.Sprintf(`{"clique":"worker","podUID":"pod-1","image":%q,"container":"runtime"}`, target), updated.Annotations[GroveSidecarRequestAnnotation])
+			require.Equal(t, base, dgd.Spec.Components[0].PodTemplate.Spec.InitContainers[0].Image)
+
+			t.Log("A fresh PCS still gets the target digest, and scale-out preserves the override")
+			dgd.Spec.Components[0].Replicas = new(int32(3))
+			scaled, err := GenerateGrovePodCliqueSet(t.Context(), dgd, nil, cfg, rc, nil, &mockSecretsRetriever{}, nil, nil, true, nil)
+			require.NoError(t, err)
+			require.Equal(t, int32(3), scaled.Spec.Template.Cliques[0].Spec.Replicas)
+			require.Equal(t, target, scaled.Spec.Template.Cliques[0].Spec.PodSpec.InitContainers[0].Image)
+
+			t.Log("Refuse a rollout without a second replica")
+			dgd.Spec.Components[0].Replicas = new(int32(1))
+			_, err = GenerateGrovePodCliqueSet(t.Context(), dgd, nil, cfg, rc, nil, &mockSecretsRetriever{}, nil, updated, true, nil)
+			require.ErrorContains(t, err, "at least two workers")
+
+			t.Log("A stale authorization must not follow an engine change")
+			dgd.Spec.Components[0].Replicas = new(int32(2))
+			dgd.Spec.Components[0].PodTemplate.Spec.Containers[0].Image = "example.org/engine:2.0.0"
+			_, err = GenerateGrovePodCliqueSet(t.Context(), dgd, nil, cfg, rc, nil, &mockSecretsRetriever{}, nil, updated, true, nil)
+			require.ErrorContains(t, err, "workerHash")
+		})
+	}
+}
+
+func TestRejectUnsafeGroveRuntimeRevision(t *testing.T) {
+	t.Log("Reject invalid or unsupported requests before emitting a provider object")
+	b := "example.org/runtime:1.8.0@sha256:" + strings.Repeat("a", 64)
+	raw, _ := json.Marshal(map[string]string{"workerHash": "1234", "digest": "sha256:" + strings.Repeat("b", 64)})
+	for _, tc := range []struct {
+		name, request, role, image string
+		strategy                   grove.UpdateStrategyType
+	}{
+		{"unknown digest", `{"workerHash":"1234","digest":"latest"}`, "worker", b, grove.OnDeleteStrategy},
+		{"invalid JSON", "{", "worker", b, grove.OnDeleteStrategy},
+		{"mutable base", string(raw), "worker", "runtime:1.8.0", grove.OnDeleteStrategy},
+		{"disaggregated", string(raw), "prefill", b, grove.OnDeleteStrategy},
+		{"automatic replacement", string(raw), "worker", b, grove.RollingRecreateStrategy},
+		{"coherent", string(raw), "worker", b, grove.CoherentStrategy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Verify no mutation on rejection")
+			dgd := &v1beta1.DynamoGraphDeployment{Annotations: map[string]string{runtimeUpdateAnnotation: tc.request}}
+			pcs := &grove.PodCliqueSet{}
+			pcs.Spec.UpdateStrategy = &grove.PodCliqueSetUpdateStrategy{Type: tc.strategy}
+			w := &grove.PodCliqueTemplateSpec{}
+			w.Spec.Replicas = 2
+			w.Spec.MinAvailable = new(int32(1))
+			w.Spec.PodSpec.Containers = []v1.Container{{Name: "main", Image: "engine"}}
+			w.Labels = map[string]string{consts.KubeLabelDynamoComponentType: tc.role, consts.KubeLabelDynamoWorkerHash: "1234"}
+			w.Spec.PodSpec.InitContainers = []v1.Container{{Name: "runtime", Image: tc.image, RestartPolicy: new(v1.ContainerRestartPolicyAlways)}}
+			pcs.Spec.Template.Cliques = []*grove.PodCliqueTemplateSpec{w}
+			before := pcs.DeepCopy()
+			require.Error(t, applyGroveRuntimeUpdate(dgd, pcs, nil))
+			require.Equal(t, before, pcs)
+		})
+	}
+}
+
+func TestGroveSidecarRequestReserved(t *testing.T) {
+	t.Log("Reject a raw provider request passed through spec.annotations without a runtime revision")
+	dgd := &v1beta1.DynamoGraphDeployment{}
+	pcs := &grove.PodCliqueSet{Annotations: map[string]string{GroveSidecarRequestAnnotation: "bypass"}}
+	require.ErrorContains(t, applyGroveRuntimeUpdate(dgd, pcs, nil), "reserved")
+}

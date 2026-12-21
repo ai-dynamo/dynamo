@@ -1648,3 +1648,39 @@ func TestDynamoGraphDeploymentReconcileRetriesGroveRestartAfterStatusConflict(t 
 	require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(dgd), stored))
 	require.Equal(t, &nvidiacomv1beta1.RestartStatus{ObservedID: "r1", Phase: nvidiacomv1beta1.RestartPhaseCompleted}, stored.Status.Restart)
 }
+
+func TestGroveRuntimeUpdateAuthorization(t *testing.T) {
+	t.Log("Create an owned PCS with unrelated metadata")
+	dgd := &nvidiacomv1beta1.DynamoGraphDeployment{Name: "graph", Namespace: "default", UID: "graph-uid"}
+	desired := &grovev1alpha1.PodCliqueSet{
+		APIVersion: provideroverride.GroveAPIVersion, Kind: provideroverride.TargetPodCliqueSet,
+		Name: "graph", Namespace: "default", Annotations: map[string]string{"other": "keep"},
+	}
+	kubeClient := fake.NewClientBuilder().WithScheme(newDynamoGraphDeploymentControllerTestScheme(t)).Build()
+	r := &groveWorkloadsReconciler{syncer: newDGDResourceSyncer(kubeClient, events.NewFakeRecorder(10))}
+	_, _, err := r.reconcilePodCliqueSet(t.Context(), dgd, &grovePodCliqueSetRender{desired: desired})
+	require.NoError(t, err)
+
+	t.Log("Move a one-Pod authorization independently from spec, then revoke it")
+	const key = dynamo.GroveSidecarRequestAnnotation
+	for _, step := range []struct {
+		uid   string
+		write bool
+	}{{"one", true}, {"one", false}, {"two", true}, {"", true}, {"", false}} {
+		observed := &grovev1alpha1.PodCliqueSet{}
+		require.NoError(t, kubeClient.Get(t.Context(), client.ObjectKeyFromObject(desired), observed))
+		goal := desired.DeepCopy()
+		if step.uid != "" {
+			goal.Annotations[key] = step.uid
+		}
+		before := observed.DeepCopy()
+		_, written, err := r.reconcilePodCliqueSet(t.Context(), dgd, &grovePodCliqueSetRender{desired: goal, existing: observed})
+		require.NoError(t, err)
+		require.Equal(t, step.write, written)
+		require.Equal(t, before, observed)
+		got := &grovev1alpha1.PodCliqueSet{}
+		require.NoError(t, kubeClient.Get(t.Context(), client.ObjectKeyFromObject(desired), got))
+		require.Equal(t, step.uid, got.Annotations[key])
+		require.Equal(t, "keep", got.Annotations["other"])
+	}
+}

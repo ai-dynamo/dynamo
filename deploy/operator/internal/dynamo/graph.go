@@ -3169,6 +3169,11 @@ func GenerateGrovePodCliqueSet(
 
 	gangSet.Spec.Template.PodCliqueScalingGroupConfigs = scalingGroups
 	gangSet.Spec.Template.ResourceClaimTemplates = resourceClaimTemplates
+
+	// Apply the release digest after rendering the unchanged worker generation.
+	if err := applyGroveRuntimeUpdate(dynamoDeployment, gangSet, existingPodCliqueSet); err != nil {
+		return nil, err
+	}
 	return gangSet, nil
 }
 

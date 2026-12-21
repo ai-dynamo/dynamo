@@ -207,6 +207,28 @@ func (r *groveWorkloadsReconciler) reconcilePodCliqueSet(
 		return nil, false, fmt.Errorf("sync Grove PodCliqueSet: %w", err)
 	}
 
+	// Spec sync deliberately ignores metadata. Move only the authorization key,
+	// including revocation, after ownership and template synchronization succeed.
+	key := dynamo.GroveSidecarRequestAnnotation
+	want := rendered.desired.Annotations[key]
+	annotations := synced.GetAnnotations()
+	if annotations[key] != want {
+		before := synced.DeepCopy()
+		if annotations == nil {
+			annotations = make(map[string]string)
+		}
+		if want == "" {
+			delete(annotations, key)
+		} else {
+			annotations[key] = want
+		}
+		synced.SetAnnotations(annotations)
+		if err := r.syncer.Patch(ctx, synced, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			return nil, false, fmt.Errorf("sync Grove sidecar authorization: %w", err)
+		}
+		wasWritten = true
+	}
+
 	// Adapt the synchronized wire object to the typed Grove readiness view.
 	podCliqueSet := &grovev1alpha1.PodCliqueSet{}
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(synced.Object, podCliqueSet); err != nil {
