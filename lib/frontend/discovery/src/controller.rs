@@ -121,13 +121,12 @@ fn cohort_excludes_images(members: &[DesiredInstance]) -> bool {
 
 /// KV hash lookahead for the WorkerSet's routers. A new value applies once every
 /// member agrees; until then `committed` stays, or the first member's value without one.
+/// `members` must be a nonempty selected cohort.
 fn cohort_hash_lookahead(members: &[DesiredInstance], committed: Option<u32>) -> u32 {
     let mut values = members
         .iter()
         .map(|member| member.card.runtime_config.hash_lookahead_tokens());
-    let Some(first) = values.next() else {
-        return committed.unwrap_or_default();
-    };
+    let first = values.next().expect("selected cohort has a member");
     if values.all(|value| value == first) {
         first
     } else {
@@ -195,10 +194,15 @@ fn committed_hash_lookahead(
         Some(retained) => {
             (retained.mdc_checksum == mdc_checksum).then_some(retained.hash_lookahead_tokens)
         }
-        None => {
+        None if matches!(
+            status,
+            GroupStatus::Ready { .. } | GroupStatus::BlockedReady { .. }
+        ) =>
+        {
             let (checksum, _, lookahead, _) = fingerprint_parts(status_checksum(status)?);
             (checksum == mdc_checksum).then_some(lookahead)
         }
+        None => None,
     }
 }
 
@@ -331,6 +335,7 @@ struct DesiredGroup {
     cohorts: HashMap<String, BTreeSet<String>>,
     cohort_order: VecDeque<String>,
     reported_rejections: HashSet<String>,
+    reported_lookaheads: Option<(String, BTreeSet<u32>)>,
     admission_tx: watch::Sender<Vec<u64>>,
     retained: Option<RetainedPipeline>,
     /// Encoder policy of the current status; a retained pipeline owns its prior policy.
@@ -346,6 +351,7 @@ impl DesiredGroup {
             cohorts: HashMap::new(),
             cohort_order: VecDeque::new(),
             reported_rejections: HashSet::new(),
+            reported_lookaheads: None,
             admission_tx,
             retained: None,
             encoder_policy: EncoderPolicy::default(),
@@ -746,6 +752,24 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
         let previous_lookahead =
             committed_hash_lookahead(group.retained.as_ref(), &old_status, &mdc_checksum);
         let hash_lookahead_tokens = cohort_hash_lookahead(&members, previous_lookahead);
+        let lookaheads = members
+            .iter()
+            .map(|member| member.card.runtime_config.hash_lookahead_tokens())
+            .collect::<BTreeSet<_>>();
+        let disagreement = (lookaheads.len() > 1).then(|| (mdc_checksum.clone(), lookaheads));
+        if disagreement != group.reported_lookaheads {
+            if let Some((_, lookaheads)) = &disagreement {
+                tracing::warn!(
+                    model = %key.model_name,
+                    group = %key.id(),
+                    hash_lookahead_tokens,
+                    ?lookaheads,
+                    "WorkerSet members publish different KV hash lookaheads; workers with a \
+                     different value receive no prefix-cache credit until they agree"
+                );
+            }
+            group.reported_lookaheads = disagreement;
+        }
         let fingerprint = cohort_fingerprint(
             &mdc_checksum,
             cohort_video_contract(&members).as_deref(),
@@ -788,6 +812,37 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
             Some(retained) => retained.hash_lookahead_tokens,
             None => fingerprint_parts(status_checksum(&old_status).unwrap_or_default()).2,
         };
+        let lookahead_only = previous_lookahead.is_some()
+            && committed_contract == cohort_video_contract(&members)
+            && committed_policy == encoder_policy
+            && committed_excludes_images == cohort_excludes_images(&members);
+        if lookahead_only && (contract_changed || group.retained.is_some()) {
+            if let Some(committed_members) = &mut retained_commit {
+                let compatible = members
+                    .iter()
+                    .filter(|member| EncoderPolicy::from_card(&member.card) <= committed_policy)
+                    .filter(|member| !committed_excludes_images || member.excludes_images)
+                    .filter(|member| {
+                        committed_contract.as_deref().is_none_or(|contract| {
+                            member.video_contract.as_deref() == Some(contract)
+                        })
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let compatible_keys = compatible.iter().map(|member| member.key.clone()).collect();
+                if compatible_keys != *committed_members {
+                    let adapters = self.adapters_for_members(&compatible_keys);
+                    match self.host.replace_group(key, &compatible, &adapters) {
+                        Ok(()) => *committed_members = compatible_keys,
+                        Err(error) => tracing::warn!(
+                            group = %key.id(),
+                            error = %error,
+                            "Could not admit new workers to the serving pipeline during a lookahead rebuild"
+                        ),
+                    }
+                }
+            }
+        }
         if contract_changed {
             retained_commit = retained_commit.and_then(|committed_members| {
                 let (previous_checksum, _, _, _) = fingerprint_parts(status_checksum(&old_status)?);
@@ -1100,22 +1155,6 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 &members,
                 committed_hash_lookahead(group.retained.as_ref(), &group.status, &mdc_checksum),
             );
-            let disagreeing_lookaheads = members
-                .iter()
-                .map(|member| member.card.runtime_config.hash_lookahead_tokens())
-                .filter(|value| *value != hash_lookahead_tokens)
-                .collect::<BTreeSet<_>>();
-            if !disagreeing_lookaheads.is_empty() {
-                tracing::warn!(
-                    model = %key.model_name,
-                    group = %key.id(),
-                    hash_lookahead_tokens,
-                    ?disagreeing_lookaheads,
-                    "WorkerSet members publish different KV hash lookaheads; routing with \
-                     hash_lookahead_tokens until they agree, without prefix-cache credit for \
-                     the others"
-                );
-            }
             let fingerprint = cohort_fingerprint(
                 &mdc_checksum,
                 video_contract.as_deref(),
@@ -2462,6 +2501,10 @@ mod tests {
             // An upgraded worker shares the checksum, so it joins the committed group at
             // once. The cohort disagrees, so the committed lookahead stays and nothing rebuilds.
             assert!(controller.apply_added(upgraded.clone()));
+            assert_eq!(
+                controller.groups[&group_key()].reported_lookaheads,
+                Some(("same".to_string(), BTreeSet::from([0, 1])))
+            );
             controller.start_queued_builds();
             assert!(starts.try_recv().is_err());
             assert_eq!(
@@ -2474,11 +2517,16 @@ mod tests {
 
             controller.apply_removed(&old_a.key);
             controller.start_queued_builds();
-            assert!(starts.try_recv().is_err());
+            assert_eq!(controller.active_builds, 0);
 
             // The last old worker leaves: the cohort agrees on the new lookahead. The
             // committed pipeline keeps serving the upgraded worker while its replacement builds.
             controller.apply_removed(&old_b.key);
+            assert!(
+                controller.groups[&group_key()]
+                    .reported_lookaheads
+                    .is_none()
+            );
             assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
             assert_eq!(*committed_admissions.borrow(), vec![3]);
             let observation = host.inventory.snapshot().pop().unwrap().1;
@@ -2520,6 +2568,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn initial_lookahead_follows_current_members_before_commit() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for start_initial in [false, true] {
+                let (host, mut starts) = FakeHost::new();
+                let mut controller = ModelDiscoveryController::new(host.clone());
+                let first = instance_with_lookahead(1, "same", 1);
+                controller.apply_added(first.clone());
+                if start_initial {
+                    controller.start_queued_builds();
+                    assert_eq!(starts.recv().await.unwrap().hash_lookahead_tokens, 1);
+                }
+                controller.apply_added(instance_with_lookahead(2, "same", 2));
+                controller.apply_added(instance_with_lookahead(3, "same", 3));
+                controller.apply_removed(&first.key);
+                if start_initial {
+                    finish_build(&mut controller).await;
+                }
+                let committed = commit_next_build(&mut controller, &host, &mut starts).await;
+                assert_eq!(committed.hash_lookahead_tokens, 2);
+                assert_eq!(
+                    host.members(&group_key()),
+                    BTreeSet::from([instance(2, "same").key, instance(3, "same").key])
+                );
+            }
+        })
+        .await
+        .expect("initial lookahead build timed out");
+    }
+
+    #[tokio::test]
+    async fn compatible_arrival_keeps_a_lookahead_rebuild_serving() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (host, mut starts) = FakeHost::new();
+            let mut controller = ModelDiscoveryController::new(host.clone());
+            let first = instance_with_lookahead(1, "same", 0);
+            controller.apply_added(first.clone());
+            commit_next_build(&mut controller, &host, &mut starts).await;
+            let admission = host.admissions.lock().unwrap()[0].clone();
+            controller.apply_added(instance_with_lookahead(1, "same", 1));
+            controller.start_queued_builds();
+            assert_eq!(starts.recv().await.unwrap().hash_lookahead_tokens, 1);
+            let arrival = instance_with_lookahead(2, "same", 1);
+            controller.apply_added(arrival.clone());
+            assert_eq!(*admission.borrow(), vec![1, 2]);
+            assert_eq!(
+                host.members(&group_key()),
+                BTreeSet::from([first.key.clone(), arrival.key.clone()])
+            );
+            controller.apply_removed(&first.key);
+            assert_eq!(*admission.borrow(), vec![2]);
+            assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                host.members(&group_key()),
+                BTreeSet::from([arrival.key.clone()])
+            );
+            host.release.add_permits(1);
+            finish_build(&mut controller).await;
+            assert_eq!(host.prepared_replacements.load(Ordering::SeqCst), 1);
+            assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+        })
+        .await
+        .expect("retained admission build timed out");
+    }
+
+    #[tokio::test]
     async fn disagreement_during_a_lookahead_rebuild_keeps_the_committed_value() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (host, mut starts) = FakeHost::new();
@@ -2528,7 +2641,6 @@ mod tests {
             let initial = commit_next_build(&mut controller, &host, &mut starts).await;
             assert_eq!(initial.hash_lookahead_tokens, 0);
 
-            // Every member agrees on lookahead 1, so a replacement starts building.
             assert!(controller.apply_added(instance_with_lookahead(1, "same", 1)));
             controller.start_queued_builds();
             let pending = starts.recv().await.unwrap();

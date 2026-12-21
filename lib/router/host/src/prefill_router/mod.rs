@@ -333,6 +333,8 @@ pub struct PrefillRouter {
 }
 
 struct PrefillBinding {
+    // Keep the client's admission channel live while a compatible target is replaced.
+    admission_source: Option<watch::Sender<crate::worker_set_target::CommittedWorkerSetTarget>>,
     target_id: WorkerSetTargetId,
     endpoint_id: EndpointId,
     router: Arc<RoutingHost>,

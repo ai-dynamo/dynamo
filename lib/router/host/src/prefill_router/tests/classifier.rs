@@ -512,6 +512,7 @@ impl DisaggFixture {
             );
         }
         prefill_router.binding.store(Some(Arc::new(PrefillBinding {
+            admission_source: None,
             target_id: WorkerSetTargetId::Legacy(prefill_ep.id()),
             endpoint_id: prefill_ep.id(),
             router: prefill_host,

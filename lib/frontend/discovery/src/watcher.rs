@@ -474,8 +474,6 @@ impl ModelWatcher {
         // Project only onto this generation's serving card after metadata resolution.
         // The reserved representative and canonical MDC/cache identity stay unchanged.
         spec.encoder_policy.project(card);
-        // The decode chooser, the prefill hop, and the preprocessor read the
-        // lookahead from this card, so all of them follow the cohort's value.
         card.runtime_config
             .set_hash_lookahead_tokens(spec.hash_lookahead_tokens);
 
