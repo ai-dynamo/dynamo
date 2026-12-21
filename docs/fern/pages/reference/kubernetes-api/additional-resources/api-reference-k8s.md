@@ -1754,12 +1754,8 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `pvcName` _string_ | pvcName references a user-created PVC by name. The PVC must exist in<br />the same namespace as the DynamoGraphDeployment. |  | MinLength: 1 <br />Required: \{\} <br /> |
-<<<<<<< HEAD
 | `mountPath` _string_ | mountPath overrides the backend-specific default mount path. Only vLLM<br />has a default; for other engines mountPath is required. |  | Optional: \{\} <br /> |
-=======
-| `mountPath` _string_ | mountPath overrides the backend-specific default mount path. When<br />empty, the operator selects a default appropriate for the backend<br />framework. |  | Optional: \{\} <br /> |
 | `subPath` _string_ | subPath override for the complication cache volume mount. |  | Optional: \{\} <br /> |
->>>>>>> 819adbc26d (Update API docs)
 
 
 #### ComponentCheckpointConfig
