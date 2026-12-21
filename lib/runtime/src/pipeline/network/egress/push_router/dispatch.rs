@@ -78,7 +78,7 @@ where
     {
         let selected = self.select_by(mode, Some(request.content()))?;
         tracing::info!(
-            router_mode = mode.telemetry_label(),
+            router_mode = selected.policy_name,
             worker_id = selected.instance_id,
             candidate_count = selected.candidate_count,
             load = selected.load,
@@ -547,7 +547,7 @@ where
         let selected = self.select_by(mode, None)?;
         // The route span that `bidirectional_dispatch` opens records the worker and the mode.
         tracing::debug!(
-            router_mode = mode.telemetry_label(),
+            router_mode = selected.policy_name,
             worker_id = selected.instance_id,
             candidate_count = selected.candidate_count,
             load = selected.load,

@@ -60,8 +60,8 @@ use dynamo_model_card::{
 use dynamo_preprocessor::backend::Backend;
 use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 use dynamo_router_host::{
-    EncoderRouter, PrefillRouter, plugins::RouterPluginBuilder, role_routing,
-    worker_set_target::CommittedWorkerSetTarget,
+    EncoderRouter, PrefillRouter, encoder_router::EncoderSelection, plugins::RouterPluginBuilder,
+    role_routing, worker_set_target::CommittedWorkerSetTarget,
 };
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_state_sync::{
@@ -564,6 +564,26 @@ impl ModelWatcher {
                     card.model_input.as_str()
                 );
             }
+            // A policy advertised by this generation must resolve against its
+            // own file. Otherwise use the frontend's already resolved bundle.
+            let frontend = &self.router_config.kv_router_config;
+            let advertised = &router_config.kv_router_config;
+            let mut advertised_config;
+            let (config, source) = if advertised.router_policy_config.is_some()
+                && advertised.router_policy_config != frontend.router_policy_config
+            {
+                advertised_config = advertised.clone();
+                advertised_config
+                    .apply_policy_config()
+                    .map_err(anyhow::Error::msg)?;
+                (
+                    &advertised_config,
+                    dynamo_router_host::SelectionPolicySource::Registry,
+                )
+            } else {
+                (frontend, self.plugins.selection_policy())
+            };
+            worker_set.encoder_selection = EncoderSelection::resolve(card.name(), config, source)?;
             return Ok(PreparedWorkerSet::new(worker_set, card.clone()));
         }
 
@@ -4860,6 +4880,58 @@ request_classifier:
             );
         }
         drop(prepared_generations);
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn dedicated_encoder_publishes_the_selected_generation_policy() {
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let manager = Arc::new(ModelManager::new());
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "worker_selection:\n  encode: least-loaded\n").unwrap();
+        let mut config = RouterConfig::default();
+        config.kv_router_config.router_policy_config = Some(file.path().display().to_string());
+        config.router_mode = RouterMode::KV;
+        let (events, task) = watch_test_cards(drt.clone(), manager.clone(), config);
+        let advertised = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(advertised.path(), "worker_selection:\n  encode: default\n").unwrap();
+        for (namespace, overrides) in [("inherits", false), ("advertises", true)] {
+            let endpoint = drt
+                .namespace(namespace)
+                .unwrap()
+                .component("workers")
+                .unwrap()
+                .endpoint("generate");
+            endpoint.register_endpoint_instance().await.unwrap();
+            let mut card = ModelDeploymentCard::with_name_only("encoder-model");
+            card.model_input = ModelInput::Tokens;
+            card.model_type = ModelType::empty();
+            card.worker_type = Some(WorkerType::Encode);
+            let mut routing = RouterConfig::default();
+            if overrides {
+                routing.kv_router_config.router_policy_config =
+                    Some(advertised.path().display().to_string());
+            }
+            card.router_config = Some(routing);
+            let key = worker_set_key(&endpoint.id(), card.model_type, WorkerType::Encode);
+            apply_discovery_event(
+                &events,
+                discovered_card(namespace, drt.discovery().instance_id(), &card),
+            )
+            .await;
+            let model =
+                wait_for_model(&manager, card.name(), |model| model.has_worker_set(&key)).await;
+            let set = model.get_worker_set(&key).unwrap();
+            assert_eq!(set.encoder_selection.is_some(), !overrides);
+        }
+        drop(events);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
         runtime.shutdown();
     }
 

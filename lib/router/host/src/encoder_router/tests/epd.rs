@@ -972,3 +972,168 @@ async fn stale_media_plan_releases_original_encoder_after_booking_abort() {
         fixture.shutdown().await;
     }
 }
+
+fn encoder_selection(
+    registry: &dynamo_kv_router::plugins::RouterPluginRegistry,
+    yaml: &str,
+) -> anyhow::Result<Option<EncoderSelection>> {
+    use crate::plugins::RouterPluginBuilder;
+    use dynamo_kv_router::{config::KvRouterConfig, plugins::host::RouterPluginRegistryHostExt};
+
+    let file = tempfile::NamedTempFile::new()?;
+    std::fs::write(file.path(), format!("worker_selection:\n  {yaml}\n"))?;
+    let config = KvRouterConfig {
+        router_policy_config: Some(file.path().display().to_string()),
+        ..Default::default()
+    };
+    let plugins = RouterPluginBuilder::new(registry.resolve_plugins(&config)?);
+    EncoderSelection::resolve("model", &config, plugins.selection_policy())
+}
+
+#[test]
+fn dedicated_encoder_keeps_defaults_and_rejects_kv_requirements() {
+    let mut registry = dynamo_router_policies::default_registry();
+    dynamo_router_policies::register(&mut registry).unwrap();
+    for yaml in ["encode: default", "prefill: least-loaded\n  decode: random"] {
+        assert!(encoder_selection(&registry, yaml).unwrap().is_none());
+    }
+    for yaml in [
+        "encode: round-robin",
+        "encode: random",
+        "encode: least-loaded",
+        "encode: device-aware-weighted",
+    ] {
+        assert!(
+            encoder_selection(&registry, yaml).unwrap().is_some(),
+            "{yaml}"
+        );
+    }
+    for yaml in [
+        "encode: dynamo-default-cost-fn",
+        "encode: {type: random, hints: [{type: kv_fetch}]}",
+    ] {
+        let error = encoder_selection(&registry, yaml)
+            .err()
+            .expect("KV-only policy");
+        assert!(
+            error.to_string().contains("worker_selection.encode"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn encoder_picker_routes_admitted_requests_and_releases_occupancy() {
+    use dynamo_kv_router::plugins::worker_selection::*;
+    if isolated(concat!(
+        module_path!(),
+        "::encoder_picker_routes_admitted_requests_and_releases_occupancy"
+    ))
+    .await
+    {
+        return;
+    }
+
+    #[derive(serde::Deserialize)]
+    struct PickRow {
+        row: usize,
+    }
+
+    impl WorkerPicker for PickRow {
+        fn pick(
+            &self,
+            _: &WorkerSelectionRequest<'_>,
+            _: WorkerInputView<'_>,
+        ) -> Result<usize, WorkerSelectionPolicyError> {
+            Ok(self.row)
+        }
+    }
+
+    let mut registry = dynamo_router_policies::default_registry();
+    registry
+        .register_worker_selection(
+            "pick-row",
+            Arc::new(|parameters| {
+                let PickRow { row } = parameters.deserialize()?;
+                Ok(Arc::new(move |context| {
+                    assert_eq!(context.worker_type(), WorkerType::Encode);
+                    assert_eq!(context.partition().model_name, "model");
+                    WorkerSelectionPolicy::new("encode", vec![], Box::new(PickRow { row }))
+                }))
+            }),
+        )
+        .unwrap();
+
+    let fixture = Fixture::new().await;
+    fixture.admit_all().await;
+    let router = &fixture.router;
+    let next = || super::encoded_worker(router);
+    assert_ne!(next().await.unwrap(), next().await.unwrap());
+
+    // A replacement on the same endpoint must install the new generation's policy.
+    let custom = encoder_selection(
+        &registry,
+        "encode: {type: pick-row, parameters: {row: 1}}\n  decode: least-loaded",
+    )
+    .unwrap();
+    router.set_target_with_selection(
+        Some(fixture.target(2, fixture.admissions.subscribe())),
+        custom,
+    );
+    fixture.wait_ready(2).await;
+    for _ in 0..2 {
+        assert_eq!(next().await.unwrap(), *fixture.ids.iter().max().unwrap());
+    }
+    let only = *fixture.ids.iter().min().unwrap();
+    fixture.admissions.send_replace(vec![only]);
+    fixture.wait_ready(2).await;
+    // Only one candidate remains. A bad picker row is a policy error,
+    // distinct from the overload error for an empty pool.
+    router.set_needs_encoder(true);
+    let error = router
+        .generate(
+            SingleIn::new(multimodal_request()),
+            Arc::new(CaptureEngine::default()),
+        )
+        .await
+        .expect_err("invalid picker row");
+    assert!(
+        matches!(
+            error.downcast_ref::<dynamo_worker_selection::SelectionFailure>(),
+            Some(dynamo_worker_selection::SelectionFailure::Policy(
+                WorkerSelectionPolicyError::InvalidPickerRow {
+                    row: 1,
+                    candidate_count: 1
+                }
+            ))
+        ),
+        "{error:#}"
+    );
+    router.set_needs_encoder(false);
+
+    let least = encoder_selection(&registry, "encode: least-loaded").unwrap();
+    fixture.admissions.send_replace(fixture.ids.clone());
+    router.set_target_with_selection(
+        Some(fixture.target(3, fixture.admissions.subscribe())),
+        least,
+    );
+    fixture.wait_ready(3).await;
+    let binding = router.binding.load_full().unwrap();
+    let load = binding.router.routing_occupancy_state().unwrap();
+    // Holding the response stream open keeps just the producing encoder busy.
+    let (route, stream) = binding
+        .router
+        .select_and_dispatch_with_pinned_route(SingleIn::new(multimodal_request()))
+        .await
+        .unwrap();
+    let busy = route.worker_id();
+    assert_eq!(load.load(busy), 1);
+    let free = next().await.unwrap();
+    assert_ne!(free, busy);
+    assert_eq!(next().await, Some(free));
+    assert_eq!(load.load(free), 0);
+    drop(stream);
+    assert_eq!(load.load(busy), 0);
+    drop(binding);
+    fixture.shutdown().await;
+}
