@@ -8,7 +8,7 @@ Component endpoints are measured automatically when using the DistributedRuntime
 
 - **Request Count**: Total number of requests processed
 - **Request Duration**: Time spent processing each request
-- **Request/Response Bytes**: Total bytes received and sent
+- **Request/Response Bytes**: Total bytes received in requests and response bytes handed to the transport
 - **Error Count**: Total number of errors encountered
 
 Additionally, the example demonstrates how to add custom metrics with data bytes tracking.
@@ -46,7 +46,7 @@ The following Prometheus metrics are automatically created for all component end
 ### Counters
 - `dynamo_component_requests_total` - Total requests processed
 - `dynamo_component_request_bytes_total` - Total bytes received in requests
-- `dynamo_component_response_bytes_total` - Total bytes sent in responses
+- `dynamo_component_response_bytes_total` - Total bytes of encoded response frames the work handler passed to the response publisher. Counted before each send, so a frame whose send fails (`publish_response` or `publish_final` error) is still included. Not a count of bytes delivered to the client
 - `dynamo_component_errors_total` - Total errors encountered (with error_type labels)
 
 ### Error Types
@@ -113,7 +113,7 @@ dynamo_component_request_duration_seconds_count{dynamo_component="example_compon
 # TYPE dynamo_component_requests_total counter
 dynamo_component_requests_total{dynamo_component="example_component",dynamo_endpoint="example_endpoint9881",dynamo_namespace="example_namespace"} 3
 
-# HELP dynamo_component_response_bytes_total Total number of bytes sent in responses by component endpoint
+# HELP dynamo_component_response_bytes_total Total number of response bytes the work handler passed to the response publisher, counted before each send, including sends that failed
 # TYPE dynamo_component_response_bytes_total counter
 dynamo_component_response_bytes_total{dynamo_component="example_component",dynamo_endpoint="example_endpoint9881",dynamo_namespace="example_namespace"} 1917
 

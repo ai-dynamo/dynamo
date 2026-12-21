@@ -500,7 +500,7 @@ pub mod work_handler {
     /// Total number of bytes received in requests by work handler
     pub const REQUEST_BYTES_TOTAL: &str = "request_bytes_total";
 
-    /// Total number of bytes sent in responses by work handler
+    /// Total number of response bytes the work handler passed to the response publisher, counted before each send, including sends that failed
     pub const RESPONSE_BYTES_TOTAL: &str = "response_bytes_total";
 
     /// Number of requests currently being processed by work handler

@@ -614,7 +614,7 @@ class work_handler:
     REQUESTS_TOTAL = "requests_total"
     # Total number of bytes received in requests by work handler
     REQUEST_BYTES_TOTAL = "request_bytes_total"
-    # Total number of bytes sent in responses by work handler
+    # Total number of response bytes the work handler passed to the response publisher, counted before each send, including sends that failed
     RESPONSE_BYTES_TOTAL = "response_bytes_total"
     # Number of requests currently being processed by work handler
     # Note: This is a gauge metric (current state) that can go up and down, so no _total suffix
