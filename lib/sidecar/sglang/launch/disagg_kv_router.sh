@@ -37,6 +37,7 @@ while [[ $# -gt 0 ]]; do
             echo "Usage: $0 [--model|--model-path <name>] [SGLang engine options...]"
             echo
             echo "Additional options are passed to all four SGLang engines."
+            echo "Keep all HTTP and gRPC port ranges separate. Each local DP rank adds its rank to both base ports."
             echo
             echo "Environment overrides:"
             echo "  DYNAMO_SIDECAR_BIN      Require this absolute native binary path (no fallback)"
@@ -93,10 +94,7 @@ dyn_worker_ports SGLANG_PREFILL2 2 HTTP=30020 GRPC=30030 KV_EVENT=5567
 dyn_worker_ports SGLANG_DECODE1 3 HTTP=30040 GRPC=30050 KV_EVENT=5577
 dyn_worker_ports SGLANG_DECODE2 4 HTTP=30060 GRPC=30070 KV_EVENT=5587
 SGLANG_LISTENERS=$(sglang_listener_count "${EXTRA_ARGS[@]}")
-sglang_check_listener_ports "$SGLANG_PREFILL1_HTTP_PORT" "$SGLANG_PREFILL1_GRPC_PORT" "$SGLANG_LISTENERS"
-sglang_check_listener_ports "$SGLANG_PREFILL2_HTTP_PORT" "$SGLANG_PREFILL2_GRPC_PORT" "$SGLANG_LISTENERS"
-sglang_check_listener_ports "$SGLANG_DECODE1_HTTP_PORT" "$SGLANG_DECODE1_GRPC_PORT" "$SGLANG_LISTENERS"
-sglang_check_listener_ports "$SGLANG_DECODE2_HTTP_PORT" "$SGLANG_DECODE2_GRPC_PORT" "$SGLANG_LISTENERS"
+sglang_check_worker_ports "$SGLANG_LISTENERS" SGLANG_PREFILL1 SGLANG_PREFILL2 SGLANG_DECODE1 SGLANG_DECODE2
 SGLANG_PAGE_SIZE="${SGLANG_PAGE_SIZE:-64}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-4096}"
 MAX_CONCURRENT_SEQS="${MAX_CONCURRENT_SEQS:-2}"

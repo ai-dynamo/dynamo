@@ -36,6 +36,7 @@ while [[ $# -gt 0 ]]; do
             echo "Usage: $0 [--model|--model-path <name>] [SGLang engine options...]"
             echo
             echo "Additional options are passed to both SGLang engines."
+            echo "Keep all HTTP and gRPC port ranges separate. Each local DP rank adds its rank to both base ports."
             echo
             echo "Environment overrides:"
             echo "  DYNAMO_SIDECAR_BIN      Require this absolute native binary path (no fallback)"
@@ -85,8 +86,7 @@ MAX_CONCURRENT_SEQS="${MAX_CONCURRENT_SEQS:-2}"
 SYSTEM_PORT1="${DYN_SYSTEM_PORT1:-${DYN_SYSTEM_PORT:-8081}}"
 SYSTEM_PORT2="${DYN_SYSTEM_PORT2:-8082}"
 SGLANG_LISTENERS=$(sglang_listener_count "${EXTRA_ARGS[@]}")
-sglang_check_listener_ports "$SGLANG_WORKER1_HTTP_PORT" "$SGLANG_WORKER1_GRPC_PORT" "$SGLANG_LISTENERS"
-sglang_check_listener_ports "$SGLANG_WORKER2_HTTP_PORT" "$SGLANG_WORKER2_GRPC_PORT" "$SGLANG_LISTENERS"
+sglang_check_worker_ports "$SGLANG_LISTENERS" SGLANG_WORKER1 SGLANG_WORKER2
 
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
 GPU_MEM_ARGS=$(build_sglang_gpu_mem_args)
