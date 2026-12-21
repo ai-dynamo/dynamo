@@ -3439,6 +3439,7 @@ version = "1.9.0"
 dependencies = [
  "blake3",
  "dashmap",
+ "dynamo-rattle-sys",
  "dynamo-router-protocol",
  "dynamo-state-sync-core",
  "serde",
@@ -3510,7 +3511,6 @@ dependencies = [
  "anyhow",
  "crossbeam-utils",
  "dashmap",
- "dynamo-rattle-sys",
  "dynamo-router-protocol",
  "dynamo-tokens",
  "fastrand",
