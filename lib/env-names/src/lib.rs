@@ -910,8 +910,10 @@ pub mod tcp_response_stream {
     /// Idle seconds before the first keepalive probe on a call-home connection
     /// (default: 30). The TCP response stream server applies it to the
     /// connections it accepts, and workers apply it to the request and
-    /// response streams they open. Set to `0` to disable keepalive on both
-    /// sides, and the derived `TCP_USER_TIMEOUT`.
+    /// response streams they open. Each process reads its own environment:
+    /// set to `0` on the frontend to disable keepalive and the derived
+    /// `TCP_USER_TIMEOUT` on accepted connections, and on the workers to
+    /// disable keepalive on the streams they open.
     pub const DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS: &str =
         "DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS";
 

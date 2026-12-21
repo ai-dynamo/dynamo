@@ -47,10 +47,11 @@ use anyhow::{Result, anyhow as error};
 
 pub use crate::utils::ip_resolver::{DefaultIpResolver, IpResolver};
 
-/// Kernel TCP keepalive for accepted call-home response-stream sockets.
+/// Kernel TCP keepalive for call-home sockets: the response streams the
+/// frontend accepts, and the request and response streams a worker opens.
 ///
-/// The frontend only reads these sockets, and a non-streaming worker sends
-/// nothing between the prologue and its single final frame, which can take
+/// The frontend only reads the sockets it accepts, and a non-streaming worker
+/// sends nothing between the prologue and its single final frame, which can take
 /// minutes to hours. A worker host that vanishes without FIN or RST would
 /// therefore leave the read pending forever. Keepalive probes are answered by
 /// a live peer's kernel regardless of application activity, so only an
