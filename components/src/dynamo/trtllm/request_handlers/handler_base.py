@@ -1587,14 +1587,15 @@ class HandlerBase(BaseGenerativeHandler):
                             out["top_logprobs"] = top_logprobs
 
                         if prompt_logprobs_payload is None:
-                            prompt_logprobs_payload = _shared_logprobs.extract_prompt_logprobs_from_completion_output(
+                            payload = _shared_logprobs.extract_prompt_logprobs_from_completion_output(
                                 output
                             )
-                            if prompt_logprobs_payload is not None:
+                            if payload:
                                 # TRT-LLM scores the next token at each prompt position.
                                 # Drop the generated token's score and mark the first prompt token.
-                                prompt_logprobs_payload.pop()
-                                prompt_logprobs_payload.insert(0, None)
+                                payload.pop()
+                                payload.insert(0, None)
+                                prompt_logprobs_payload = payload
 
                         if finish_reason:
                             out["finish_reason"] = finish_reason
