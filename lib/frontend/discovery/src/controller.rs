@@ -838,41 +838,41 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
         }
         // Follow the retained pipeline's membership until it is retired, so a worker
         // that leaves during a slow or failing rebuild stops receiving requests.
-        if let Some(retained_members) = &retained_commit {
-            if let Some(retained) = &group.retained {
-                let still_serving = members
-                    .iter()
-                    .filter(|member| retained_members.contains(&member.key))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let new_admitted = admitted_ids(&still_serving);
-                let new_admitted_set = new_admitted.iter().copied().collect::<HashSet<_>>();
-                let old_admitted = retained.admission_tx.borrow().clone();
-                retained.admission_tx.send_replace(
-                    old_admitted
-                        .into_iter()
-                        .filter(|id| new_admitted_set.contains(id))
-                        .collect(),
-                );
-                let adapters = self.adapters_for_members(retained_members);
-                match self.host.replace_group(key, &still_serving, &adapters) {
-                    Ok(()) => {
-                        retained.admission_tx.send_replace(new_admitted);
-                    }
-                    Err(error) => {
-                        retained.admission_tx.send_replace(Vec::new());
-                        self.host.remove_group(key);
-                        retained_commit = None;
-                        tracing::warn!(group = %key.id(), error = %error,
-                            "Retained discovery-group membership replacement failed; withdrawing stale commit");
-                    }
+        if let Some(retained_members) = &retained_commit
+            && let Some(retained) = &group.retained
+        {
+            let still_serving = members
+                .iter()
+                .filter(|member| retained_members.contains(&member.key))
+                .cloned()
+                .collect::<Vec<_>>();
+            let new_admitted = admitted_ids(&still_serving);
+            let new_admitted_set = new_admitted.iter().copied().collect::<HashSet<_>>();
+            let old_admitted = retained.admission_tx.borrow().clone();
+            retained.admission_tx.send_replace(
+                old_admitted
+                    .into_iter()
+                    .filter(|id| new_admitted_set.contains(id))
+                    .collect(),
+            );
+            let adapters = self.adapters_for_members(retained_members);
+            match self.host.replace_group(key, &still_serving, &adapters) {
+                Ok(()) => {
+                    retained.admission_tx.send_replace(new_admitted);
+                }
+                Err(error) => {
+                    retained.admission_tx.send_replace(Vec::new());
+                    self.host.remove_group(key);
+                    retained_commit = None;
+                    tracing::warn!(group = %key.id(), error = %error,
+                        "Retained discovery-group membership replacement failed; withdrawing stale commit");
                 }
             }
         }
-        if retained_commit.is_none() {
-            if let Some(retained) = group.retained.take() {
-                retained.admission_tx.send_replace(Vec::new());
-            }
+        if retained_commit.is_none()
+            && let Some(retained) = group.retained.take()
+        {
+            retained.admission_tx.send_replace(Vec::new());
         }
         group.report_rejections(key);
         let admitted = admitted_ids(&members);
