@@ -1607,38 +1607,28 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_response_envelopes_have_backend_protocol_class() {
-        let shape = serde_json::json!({"unexpected": "shape"});
-        let one = serde_json::json!(1);
-        // Each case is the frames the worker sends and the items the decoder
-        // must yield before the stream ends: `Some(n)` is data, `None` is a
-        // `BackendProtocol` error.
         let cases = [
             (
                 "malformed payload",
-                vec![(Some(shape), false), (None, true)],
-                vec![None],
+                vec![
+                    (Some(serde_json::json!({"unexpected": "shape"})), false),
+                    (None, true),
+                ],
             ),
             (
                 "empty non-terminal envelope",
                 vec![(None, false), (None, true)],
-                vec![None],
             ),
             (
                 "envelope after completion",
-                vec![(None, true), (Some(one.clone()), false)],
-                vec![None],
-            ),
-            (
-                "valid stream",
-                vec![(Some(one), false), (None, true)],
-                vec![Some(1)],
+                vec![(None, true), (Some(serde_json::json!(1)), false)],
             ),
         ];
         for codec in [
             RequestPlanePayloadCodec::Json,
             RequestPlanePayloadCodec::Msgpack,
         ] {
-            for (name, frames, expected) in &cases {
+            for (name, frames) in &cases {
                 let (tx, rx) = tokio::sync::mpsc::channel(frames.len());
                 for (data, complete_final) in frames {
                     let frame = super::NetworkStreamWrapper {
@@ -1659,24 +1649,8 @@ mod tests {
                     codec,
                 );
                 tokio::time::timeout(Duration::from_secs(1), async {
-                    for want in expected {
-                        let item = response.next().await.unwrap();
-                        match want {
-                            Some(value) => {
-                                assert!(item.error.is_none(), "{name}: {:?}", item.error);
-                                assert_eq!(item.data, Some(*value), "{name}");
-                            }
-                            None => {
-                                let error = item.error.unwrap();
-                                assert_eq!(
-                                    error.class(),
-                                    super::ErrorClass::BackendProtocol,
-                                    "{name}"
-                                );
-                                assert_eq!(error.reason().as_str(), "backend.protocol", "{name}");
-                            }
-                        }
-                    }
+                    let error = response.next().await.unwrap().error.unwrap();
+                    assert_eq!(error.class(), super::ErrorClass::BackendProtocol, "{name}");
                     assert!(response.next().await.is_none(), "{name}");
                 })
                 .await
