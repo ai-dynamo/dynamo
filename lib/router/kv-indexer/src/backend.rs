@@ -149,6 +149,8 @@ impl IndexerPolicy {
 pub enum SideIndexer {
     KvIndexer(KvIndexer),
     Concurrent(Arc<ThreadPoolIndexer<ConcurrentRadixTreeCompressed>>),
+    /// The Rattle KV indexer, when it is the primary too.
+    Rattle(Arc<ThreadPoolIndexer<crate::rattle::RattleIndexer>>),
 }
 
 impl SideIndexer {
@@ -161,6 +163,15 @@ impl SideIndexer {
         cancel: CancellationToken,
     ) -> Self {
         let prune_config = Some(PruneConfig { ttl });
+        if rattle_primary_selected() {
+            return Self::Rattle(Arc::new(ThreadPoolIndexer::new_with_metrics_and_pruning(
+                crate::rattle::RattleIndexer::new(),
+                num_threads.max(1),
+                block_size,
+                Some(metrics),
+                prune_config,
+            )));
+        }
         if num_threads > 1 {
             return Self::Concurrent(Arc::new(ThreadPoolIndexer::new_with_metrics_and_pruning(
                 ConcurrentRadixTreeCompressed::new(),
@@ -183,6 +194,7 @@ impl SideIndexer {
         match self {
             Self::KvIndexer(indexer) => indexer.approximate_ttl(),
             Self::Concurrent(indexer) => indexer.approximate_ttl(),
+            Self::Rattle(indexer) => indexer.approximate_ttl(),
         }
     }
 
@@ -199,6 +211,7 @@ impl SideIndexer {
             Self::Concurrent(indexer) => {
                 Ok(indexer.backend().find_matches(sequence.as_slice(), false))
             }
+            Self::Rattle(indexer) => Ok(indexer.backend().find_matches(sequence.as_slice(), false)),
         }
     }
 
@@ -226,6 +239,15 @@ impl SideIndexer {
                     )
                     .await
             }
+            Self::Rattle(indexer) => {
+                indexer
+                    .process_routing_decision_hash_slices(
+                        worker,
+                        &hashes.local_hashes,
+                        &hashes.sequence_hashes,
+                    )
+                    .await
+            }
         }
     }
 
@@ -245,6 +267,11 @@ impl SideIndexer {
                     .reset_worker_dp_rank_and_wait(worker_id, dp_rank)
                     .await
             }
+            Self::Rattle(indexer) => {
+                indexer
+                    .reset_worker_dp_rank_and_wait(worker_id, dp_rank)
+                    .await
+            }
         }
     }
 
@@ -254,6 +281,7 @@ impl SideIndexer {
         match self {
             Self::KvIndexer(indexer) => remove_queued_worker(indexer, worker_id, wait).await,
             Self::Concurrent(indexer) => indexer.remove_worker(worker_id).await,
+            Self::Rattle(indexer) => indexer.remove_worker(worker_id).await,
         }
     }
 
@@ -262,6 +290,11 @@ impl SideIndexer {
         match self {
             Self::KvIndexer(indexer) => remove_queued_rank(indexer, worker, wait).await,
             Self::Concurrent(indexer) => {
+                indexer
+                    .remove_worker_dp_rank(worker.worker_id, worker.dp_rank)
+                    .await
+            }
+            Self::Rattle(indexer) => {
                 indexer
                     .remove_worker_dp_rank(worker.worker_id, worker.dp_rank)
                     .await
@@ -1698,6 +1731,9 @@ pub mod test_util {
                 let _ = side.flush().await;
             }
             Some(SideIndexer::Concurrent(side)) => {
+                let _ = side.flush().await;
+            }
+            Some(SideIndexer::Rattle(side)) => {
                 let _ = side.flush().await;
             }
             None => {}

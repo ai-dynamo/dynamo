@@ -427,6 +427,9 @@ mod tests {
                 SideIndexer::Concurrent(side) => {
                     let _ = side.flush().await;
                 }
+                SideIndexer::Rattle(side) => {
+                    let _ = side.flush().await;
+                }
             }
 
             let scores = indexer.find_matches(routed.clone()).await.unwrap();
