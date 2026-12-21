@@ -791,7 +791,7 @@ fn prefer_zmq_sources(sources: &mut Vec<pb::KvEventSource>, dp_size: u32) {
         let Some(rank) = source.data_parallel_rank else {
             return true;
         };
-        if dynamo_openengine::is_grpc_kv_source(source) {
+        if source.transport == "grpc" {
             !zmq_ranks.contains(&rank)
         } else if source.transport == "zmq" && grpc_ranks.contains(&rank) {
             validate_kv_source(source, dp_size).is_ok()

@@ -203,6 +203,88 @@ async fn routing_prefers_zmq_only_with_a_valid_tcp_endpoint() {
 }
 
 #[tokio::test]
+async fn routing_selects_a_usable_transport_per_rank() {
+    let valid_zmq = Some(5557);
+    let invalid_zmq = Some(0);
+    let supported_grpc = Some(1);
+    let unsupported_grpc = Some(2);
+    let invalid_endpoint = "GetKvEventSources returned an invalid TCP endpoint";
+    let unsupported_source = "KV routing requires ZMQ sources with msgpack encoding";
+    for (zmq_port, grpc_version, expected) in [
+        (valid_zmq, supported_grpc, Ok("zmq")),
+        (valid_zmq, unsupported_grpc, Ok("zmq")),
+        (valid_zmq, None, Ok("zmq")),
+        (invalid_zmq, supported_grpc, Ok("grpc")),
+        (invalid_zmq, unsupported_grpc, Err(invalid_endpoint)),
+        (invalid_zmq, None, Err(invalid_endpoint)),
+        (None, supported_grpc, Ok("grpc")),
+        (None, unsupported_grpc, Err(unsupported_source)),
+        (
+            None,
+            None,
+            Err("GetKvEventSources returned 1 sources for 2 data-parallel ranks"),
+        ),
+    ] {
+        let mut sources = Vec::new();
+        if let Some(port) = zmq_port {
+            sources.push(pb::KvEventSource {
+                transport: "zmq".into(),
+                encoding: "msgpack".into(),
+                schema_version: Some(1),
+                data_parallel_rank: Some(0),
+                endpoint_addr: Some(pb::KvEndpoint {
+                    protocol: "tcp".into(),
+                    host: "127.0.0.1".into(),
+                    port,
+                }),
+                ..Default::default()
+            });
+        }
+        if let Some(schema_version) = grpc_version {
+            sources.push(pb::KvEventSource {
+                schema_version: Some(schema_version),
+                ..grpc_kv_source(0)
+            });
+        }
+        // An advertised rank makes a missing rank an error, not a global KV events opt-out.
+        sources.push(grpc_kv_source(1));
+        let fake = FakeTrtllm {
+            kv_sources_override: Some(sources),
+            ..Default::default()
+        };
+        fake.kv_routing.store(true, Ordering::SeqCst);
+        fake.dp_size.store(2, Ordering::SeqCst);
+        let server = FakeServer::start(fake).await;
+        let engine = engine_with_kv_routing(&server.endpoint);
+        let case = format!("ZMQ port {zmq_port:?}, gRPC version {grpc_version:?}");
+        let startup = engine.start(0).await;
+        match expected {
+            Ok(transport) => {
+                startup.unwrap_or_else(|err| panic!("{case}: {err}"));
+                let sources = engine.kv_event_sources().await.expect("sources");
+                let selected = match sources.as_slice() {
+                    [
+                        KvEventSource::Zmq { dp_rank: 0, .. },
+                        KvEventSource::Push { dp_rank: 1, .. },
+                    ] => "zmq",
+                    [
+                        KvEventSource::Push { dp_rank: 0, .. },
+                        KvEventSource::Push { dp_rank: 1, .. },
+                    ] => "grpc",
+                    _ => panic!("{case}: unexpected sources"),
+                };
+                assert_eq!(selected, transport, "{case}");
+            }
+            Err(message) => {
+                let error = startup.expect_err(&case);
+                assert!(error.to_string().contains(message), "{case}: {error}");
+            }
+        }
+        engine.cleanup().await.expect("cleanup");
+    }
+}
+
+#[tokio::test]
 async fn dual_transport_rank_delivers_plain_keyed_and_plain_zmq_stores() {
     let ctx = tmq::Context::new();
     let mut publisher = tmq::publish(&ctx)
