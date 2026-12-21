@@ -15,7 +15,6 @@ use tokio_util::sync::CancellationToken;
 
 use dynamo_router_protocol::columns::WorkerInputs;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
-use dynamo_tokens::SequenceHash;
 use dynamo_worker_selection::WorkerInputRows;
 
 use super::{
@@ -220,10 +219,6 @@ impl RequestClassifierRuntime {
         self.worker_inputs
     }
 
-    pub fn request_inputs(&self) -> RequestInputs {
-        self.request_inputs
-    }
-
     pub fn dispatch_gate(&self) -> Option<Arc<dyn crate::DispatchGate>> {
         self.dispatch_gate.clone()
     }
@@ -233,7 +228,6 @@ impl RequestClassifierRuntime {
     pub fn wake_queue_on_gate_recheck(&self, recheck: &DispatchRecheck) {
         self.gate_queues.add(recheck);
     }
-
     /// `workers` holds the rows for the classifier's declared inputs. They are lent to
     /// `classify` as the view a worker-selection scorer reads.
     pub async fn classify_with(
@@ -329,10 +323,8 @@ impl RequestClassifierRuntime {
                 ));
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let (progress, progress_updater) = RequestProgress::new_with_output_hashes(
-                    0,
-                    self.request_inputs.contains(RequestInputs::OUTPUT_HASHES),
-                );
+                let (progress, progress_updater) =
+                    RequestProgress::new_with_inputs(0, self.request_inputs);
                 entry.insert(LiveRequest {
                     generation: NEXT_LIFECYCLE_GENERATION.fetch_add(1, Ordering::Relaxed),
                     overrides: None,
@@ -343,7 +335,6 @@ impl RequestClassifierRuntime {
             }
         };
         Ok(RequestLifecycle {
-            prompt_hash_parent: None,
             runtime: Arc::clone(self),
             request_id: request_id.to_owned(),
             worker: None,
@@ -443,7 +434,6 @@ enum LifecyclePhase {
 }
 
 pub struct RequestLifecycle {
-    prompt_hash_parent: Option<SequenceHash>,
     runtime: Arc<RequestClassifierRuntime>,
     request_id: String,
     worker: Option<WorkerWithDpRank>,
@@ -526,46 +516,48 @@ impl RequestLifecycle {
         self.progress_updater.update_context_tokens(context_tokens);
     }
 
-    /// The optional per-request inputs declared by the active classifier.
-    pub fn required_request_inputs(&self) -> RequestInputs {
-        self.runtime.request_inputs()
-    }
-
-    /// Register the current attempt's logical prompt before classification. A replay
-    /// can include generated tokens that completed a block since the previous attempt.
-    pub fn observe_prompt_sequence_hashes(&mut self, hashes: Vec<SequenceHash>) {
-        if self.phase == LifecyclePhase::Terminal
-            || !self
-                .required_request_inputs()
-                .contains(RequestInputs::OUTPUT_HASHES)
-        {
+    /// Record prompt token IDs before classification when the installed classifier opted into
+    /// [`RequestInputs::PROMPT_TOKENS`] or [`RequestInputs::OUTPUT_TOKENS`].
+    pub fn observe_prompt_tokens(&mut self, token_ids: &Arc<Vec<u32>>) {
+        if self.phase == LifecyclePhase::Terminal || self.runtime.request_inputs.is_empty() {
             return;
         }
-        self.prompt_hash_parent = hashes.last().copied();
-        self.progress_updater.observe_prompt_sequence_hashes(hashes);
+        self.progress_updater.observe_prompt_tokens(token_ids);
     }
 
-    /// The last complete block in this attempt's prompt.
-    pub fn prompt_hash_parent(&self) -> Option<SequenceHash> {
-        self.prompt_hash_parent
-    }
-
-    /// Append canonical KV block hashes materialized from streamed output tokens.
-    /// No-op after the lifecycle ends or when the classifier did not declare
-    /// [`RequestInputs::OUTPUT_HASHES`].
-    pub fn observe_output_sequence_hashes(
+    /// Supply the original unpadded routing prompt and media hashes before classification.
+    /// The iterator is consumed only on the first observation by an opted-in classifier.
+    pub fn observe_mm_routing_info(
         &mut self,
-        hashes: impl IntoIterator<Item = SequenceHash>,
+        routing_tokens: &[u32],
+        block_hashes: impl Iterator<Item = Vec<u64>>,
     ) {
+        if self.phase != LifecyclePhase::Terminal {
+            self.progress_updater
+                .observe_mm_routing_info(routing_tokens, block_hashes);
+        }
+    }
+
+    /// Report the worker's cumulative counts for this attempt separately from the context floor.
+    pub fn observe_mm_usage(&self, prompt_tokens: usize, completion_tokens: usize) {
+        if self.phase != LifecyclePhase::Terminal {
+            self.progress_updater
+                .observe_mm_usage(prompt_tokens, completion_tokens);
+        }
+    }
+
+    /// Append streamed primary-choice output token IDs when the installed classifier opted into
+    /// [`RequestInputs::OUTPUT_TOKENS`].
+    pub fn observe_output_token_ids(&mut self, token_ids: &[u32]) {
         if self.phase == LifecyclePhase::Terminal
             || !self
                 .runtime
-                .request_inputs()
-                .contains(RequestInputs::OUTPUT_HASHES)
+                .request_inputs
+                .contains(RequestInputs::OUTPUT_TOKENS)
         {
             return;
         }
-        self.progress_updater.append_output_sequence_hashes(hashes);
+        self.progress_updater.observe_output_token_ids(token_ids);
     }
 
     /// Write capability for this request's [`RequestProgress`], for what the host observes
@@ -577,6 +569,7 @@ impl RequestLifecycle {
     pub fn prepare_retry(&mut self) {
         if self.phase != LifecyclePhase::Terminal {
             self.phase = LifecyclePhase::Registered;
+            self.context_tokens = None;
         }
     }
 
@@ -1120,7 +1113,6 @@ mod tests {
                     request_id,
                     worker,
                     context_tokens,
-                    ..
                 } => Some(RecordedEvent::Completed(request_id, worker, context_tokens)),
                 ClassifyEvent::Aborted {
                     request_id, worker, ..
@@ -1357,70 +1349,332 @@ mod tests {
                 .expect("shutdown did not release the classifier lock held by on_event");
     }
 
-    struct OutputHashesClassifier {
+    struct TokenInputClassifier {
         inputs: RequestInputs,
-        progress: Arc<Mutex<Option<RequestProgress>>>,
+        events: Option<mpsc::UnboundedSender<RecordedEvent>>,
     }
 
     #[async_trait]
-    impl RequestClassifier for OutputHashesClassifier {
+    impl RequestClassifier for TokenInputClassifier {
         fn required_request_inputs(&self) -> RequestInputs {
             self.inputs
         }
 
-        fn classify(
-            &mut self,
-            request: ClassifyRequest,
-            _workers: WorkerCandidates<'_>,
-        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
-            *self.progress.lock() = Some(request.progress().clone());
-            Ok(request)
+        async fn on_event(&mut self, event: ClassifyEvent) {
+            let Some(events) = self.events.as_ref() else {
+                return;
+            };
+            let recorded = match event {
+                ClassifyEvent::Sent { request_id, worker } => {
+                    RecordedEvent::Sent(request_id, worker)
+                }
+                ClassifyEvent::Responding { .. } => return,
+                ClassifyEvent::Completed {
+                    request_id,
+                    worker,
+                    context_tokens,
+                } => RecordedEvent::Completed(request_id, worker, context_tokens),
+                ClassifyEvent::Aborted {
+                    request_id, worker, ..
+                } => RecordedEvent::Aborted(request_id, worker),
+            };
+            let _ = events.send(recorded);
         }
     }
 
     #[tokio::test]
-    async fn output_sequence_hashes_require_opt_in() {
-        for (inputs, expected) in [
-            (RequestInputs::NONE, Vec::<SequenceHash>::new()),
-            (RequestInputs::OUTPUT_HASHES, vec![101, 202, 303]),
+    async fn token_inputs_are_opt_in_and_reconcile_migration_retries() {
+        let none_rt = RequestClassifierRuntime::new(
+            Box::new(TokenInputClassifier {
+                inputs: RequestInputs::NONE,
+                events: None,
+            }),
+            CancellationToken::new(),
+        );
+        let mut lc = none_rt.begin_request("none").unwrap();
+        lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3]));
+        lc.observe_output_token_ids(&[4, 5]);
+        let classified = none_rt
+            .classify_with(
+                request(3, 0).with_request_id("none"),
+                &WorkerInputRows::empty(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(classified.progress().prompt_tokens(), None);
+        assert!(classified.progress().output_tokens().is_empty());
+        assert_eq!(classified.progress().output_token_count(), 0);
+
+        let prompt_only_rt = RequestClassifierRuntime::new(
+            Box::new(TokenInputClassifier {
+                inputs: RequestInputs::PROMPT_TOKENS,
+                events: None,
+            }),
+            CancellationToken::new(),
+        );
+        let mut lc = prompt_only_rt.begin_request("prompt-only").unwrap();
+        lc.observe_prompt_tokens(&Arc::new(vec![10, 20, 30]));
+        lc.observe_output_token_ids(&[40]);
+        lc.observe_prompt_tokens(&Arc::new(vec![10, 20, 30, 40, 50]));
+        let classified = prompt_only_rt
+            .classify_with(
+                request(3, 0).with_request_id("prompt-only"),
+                &WorkerInputRows::empty(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            classified.progress().prompt_tokens(),
+            Some(&[10, 20, 30][..])
+        );
+        assert!(classified.progress().output_tokens().is_empty());
+
+        let output_only_rt = RequestClassifierRuntime::new(
+            Box::new(TokenInputClassifier {
+                inputs: RequestInputs::OUTPUT_TOKENS,
+                events: None,
+            }),
+            CancellationToken::new(),
+        );
+        let mut lc = output_only_rt.begin_request("output-only").unwrap();
+        lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3, 4]));
+        lc.observe_output_token_ids(&[5, 6]);
+        // Retry carries original prompt + already-streamed tokens + one missed token.
+        lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3, 4, 5, 6, 7]));
+        let classified = output_only_rt
+            .classify_with(
+                request(4, 0).with_request_id("output-only"),
+                &WorkerInputRows::empty(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(classified.progress().prompt_tokens(), None);
+        assert_eq!(classified.progress().output_tokens(), vec![5, 6, 7]);
+
+        let both_rt = RequestClassifierRuntime::new(
+            Box::new(TokenInputClassifier {
+                inputs: RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS,
+                events: None,
+            }),
+            CancellationToken::new(),
+        );
+        let mut lc = both_rt.begin_request("both").unwrap();
+        lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3]));
+        let classified = both_rt
+            .classify_with(
+                request(3, 0).with_request_id("both"),
+                &WorkerInputRows::empty(),
+            )
+            .await
+            .unwrap();
+        let progress = classified.progress().clone();
+        assert_eq!(progress.prompt_tokens(), Some(&[1, 2, 3][..]));
+
+        lc.sent(WorkerWithDpRank::new(1, 0));
+        lc.observe_output_token_ids(&[4, 5]);
+        // Retry with exact already-observed suffix does not duplicate tokens.
+        lc.prepare_retry();
+        lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3, 4, 5]));
+        assert_eq!(progress.prompt_tokens(), Some(&[1, 2, 3][..]));
+        assert_eq!(progress.output_tokens(), vec![4, 5]);
+
+        // Retry with one extra token reconciles only the missing suffix.
+        lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3, 4, 5, 6]));
+        assert_eq!(progress.output_tokens(), vec![4, 5, 6]);
+
+        lc.sent(WorkerWithDpRank::new(2, 0));
+        lc.observe_output_token_ids(&[7]);
+        lc.complete();
+        // Post-terminal updates are ignored.
+        lc.observe_output_token_ids(&[8]);
+        lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3, 4, 5, 6, 7, 8]));
+        assert_eq!(progress.output_tokens(), vec![4, 5, 6, 7]);
+    }
+
+    #[tokio::test]
+    async fn retry_with_fewer_replayed_tokens_discards_unforwarded_output() {
+        for (id, inputs, expect_prompt) in [
+            ("output-only-discard", RequestInputs::OUTPUT_TOKENS, false),
+            (
+                "combined-discard",
+                RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS,
+                true,
+            ),
         ] {
-            let progress = Arc::new(Mutex::new(None));
-            let runtime = RequestClassifierRuntime::new(
-                Box::new(OutputHashesClassifier {
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let rt = RequestClassifierRuntime::new(
+                Box::new(TokenInputClassifier {
                     inputs,
-                    progress: Arc::clone(&progress),
+                    events: Some(event_tx),
                 }),
                 CancellationToken::new(),
             );
-            assert_eq!(runtime.request_inputs(), inputs);
-
-            let mut lifecycle = runtime.begin_request("r1").unwrap();
-            lifecycle.observe_prompt_sequence_hashes(vec![42]);
-            let _ = runtime
+            let prompt = Arc::new(vec![10, 20, 30]);
+            let worker1 = WorkerWithDpRank::new(1, 0);
+            let worker2 = WorkerWithDpRank::new(2, 0);
+            let mut lc = rt.begin_request(id).unwrap();
+            lc.observe_prompt_tokens(&prompt);
+            let classified = rt
                 .classify_with(
-                    request(16, 0).with_request_id("r1"),
+                    request(prompt.len(), 0).with_request_id(id),
                     &WorkerInputRows::empty(),
                 )
                 .await
                 .unwrap();
-            lifecycle.sent(WorkerWithDpRank::new(1, 0));
-            lifecycle.observe_output_sequence_hashes([101, 202]);
-            lifecycle.prepare_retry();
-            lifecycle.observe_prompt_sequence_hashes(vec![42, 101, 202, 303]);
-            let parent = inputs.contains(RequestInputs::OUTPUT_HASHES).then_some(303);
-            assert_eq!(lifecycle.prompt_hash_parent(), parent);
-            lifecycle.complete();
-            lifecycle.observe_prompt_sequence_hashes(vec![404]);
-            assert_eq!(lifecycle.prompt_hash_parent(), parent);
+            let progress = classified.progress().clone();
 
-            let captured = progress.lock().clone().unwrap();
+            // First attempt sets initial context to 3, dispatches, and observes four
+            // tokens before a prefill failure discards them and parks the lifecycle.
+            lc.observe_context_tokens(prompt.len());
+            lc.sent(worker1);
+            lc.observe_output_tokens(4);
+            lc.observe_output_token_ids(&[101, 102, 103, 104]);
+            assert_eq!(progress.output_tokens(), vec![101, 102, 103, 104]);
+            assert_eq!(progress.output_token_count(), 4);
+            assert_eq!(progress.context_tokens(), 7);
+
+            lc.prepare_retry();
+
+            // Second attempt replays only the original 3-token prompt P, then generates B.
+            lc.observe_prompt_tokens(&prompt);
+            lc.observe_context_tokens(prompt.len());
+            assert!(progress.output_tokens().is_empty());
+            assert_eq!(progress.output_token_count(), 0);
+            lc.sent(worker2);
+            lc.observe_output_tokens(1);
+            lc.observe_output_token_ids(&[202]);
+            lc.complete();
+
+            assert_eq!(progress.output_tokens(), vec![202]);
+            assert_eq!(progress.output_token_count(), 1);
             assert_eq!(
-                captured.prompt_sequence_hashes(),
-                inputs
-                    .contains(RequestInputs::OUTPUT_HASHES)
-                    .then_some([42].as_slice())
+                progress.prompt_tokens(),
+                expect_prompt.then_some(prompt.as_slice())
             );
-            assert_eq!(captured.output_sequence_hashes(), expected);
+            // Shared high-water mark stays at 7 while Completed reports the winning
+            // attempt's 4 tokens.
+            assert_eq!(progress.context_tokens(), 7);
+
+            assert_eq!(
+                event_rx.recv().await,
+                Some(RecordedEvent::Sent(id.to_string(), worker1))
+            );
+            assert_eq!(
+                event_rx.recv().await,
+                Some(RecordedEvent::Sent(id.to_string(), worker2))
+            );
+            assert_eq!(
+                event_rx.recv().await,
+                Some(RecordedEvent::Completed(id.to_string(), worker2, Some(4)))
+            );
+            assert!(event_rx.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn mm_routing_is_opt_in_and_keeps_the_initial_prompt_on_retry() {
+        for enabled in [false, true] {
+            let inputs = if enabled {
+                RequestInputs::MM_ROUTING_INFO
+            } else {
+                RequestInputs::PROMPT_TOKENS
+            };
+            let rt = RequestClassifierRuntime::new(
+                Box::new(TokenInputClassifier {
+                    inputs,
+                    events: None,
+                }),
+                CancellationToken::new(),
+            );
+            let mut lc = rt.begin_request("mm").unwrap();
+            lc.observe_mm_routing_info(
+                &[999_001, 2],
+                std::iter::once_with(|| {
+                    assert!(enabled);
+                    vec![999_002]
+                }),
+            );
+            let classified = rt
+                .classify_with(
+                    request(4, 0).with_request_id("mm"),
+                    &WorkerInputRows::empty(),
+                )
+                .await
+                .unwrap();
+            let progress = classified.progress();
+            lc.prepare_retry();
+            lc.observe_mm_routing_info(
+                &[1, 2, 3],
+                std::iter::once_with(|| panic!("duplicated routing data")),
+            );
+            assert_eq!(
+                progress.mm_routing_tokens(),
+                enabled.then_some(&[999_001, 2][..])
+            );
+            assert_eq!(
+                progress.mm_block_hashes(0),
+                if enabled { &[999_002][..] } else { &[] }
+            );
+            assert!(progress.mm_block_hashes(1).is_empty());
+            assert_eq!(progress.context_tokens(), 4);
+            assert!(!format!("{progress:?}").contains("99900"));
+        }
+    }
+
+    #[tokio::test]
+    async fn mm_usage_counts_replayed_output_once() {
+        let rt = RequestClassifierRuntime::new(
+            Box::new(TokenInputClassifier {
+                inputs: RequestInputs::MM_ROUTING_INFO | RequestInputs::OUTPUT_TOKENS,
+                events: None,
+            }),
+            CancellationToken::new(),
+        );
+        let mut lc = rt.begin_request("mm").unwrap();
+        lc.observe_prompt_tokens(&Arc::new(vec![1, 2]));
+        lc.observe_mm_routing_info(&[], std::iter::empty());
+        let classified = rt
+            .classify_with(
+                request(2, 0).with_request_id("mm"),
+                &WorkerInputRows::empty(),
+            )
+            .await
+            .unwrap();
+        let progress = classified.progress();
+        lc.observe_output_token_ids(&[3, 4]);
+        assert_eq!(progress.mm_token_counts(), Some((None, 2)));
+        lc.observe_mm_usage(1000, 2);
+        lc.prepare_retry();
+        lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3]));
+        assert_eq!(progress.mm_token_counts(), Some((Some(1000), 1)));
+        lc.observe_mm_usage(1001, 2);
+        assert_eq!(progress.mm_token_counts(), Some((Some(1000), 3)));
+    }
+
+    #[tokio::test]
+    async fn request_progress_debug_redacts_token_buffers() {
+        let rt = RequestClassifierRuntime::new(
+            Box::new(TokenInputClassifier {
+                inputs: RequestInputs::PROMPT_TOKENS | RequestInputs::OUTPUT_TOKENS,
+                events: None,
+            }),
+            CancellationToken::new(),
+        );
+        let mut lc = rt.begin_request("redact-debug").unwrap();
+        lc.observe_prompt_tokens(&Arc::new(vec![999_001, 999_002]));
+        let classified = rt
+            .classify_with(
+                request(2, 0).with_request_id("redact-debug"),
+                &WorkerInputRows::empty(),
+            )
+            .await
+            .unwrap();
+        lc.observe_output_token_ids(&[999_003, 999_004]);
+
+        let debug = format!("{:?}", classified.progress());
+        assert!(!debug.contains("999001"), "prompt token leaked: {debug}");
+        assert!(!debug.contains("999002"), "prompt token leaked: {debug}");
+        assert!(!debug.contains("999003"), "output token leaked: {debug}");
+        assert!(!debug.contains("999004"), "output token leaked: {debug}");
     }
 }

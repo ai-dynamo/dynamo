@@ -202,7 +202,9 @@ pub struct ApplyRequest {
 /// when set, carries the address the survivors rebuild the coordination
 /// store at before they check in (vLLM 0.34.0 rebuilds it only in a
 /// scale_down that removes the store's host, and ignores it otherwise).
-/// `retry_abort` adds `{"abort": true}` to a retry; vLLM 0.34.0 ignores it.
+/// `retry_abort` adds `{"abort": true}` to a retry. vLLM 0.34.0 ignores it.
+/// From 0.35.0 each survivor then aborts every unfinished request, even
+/// under the `recompute` request_failure_policy.
 pub fn round_params(
     instruction: Instruction,
     removed: &[u32],

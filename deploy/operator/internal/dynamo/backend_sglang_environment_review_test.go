@@ -48,7 +48,7 @@ func TestFinalizePodEnvironment(t *testing.T) {
 
 			t.Log("Finalize once, with backend work consuming only the composed selected engine")
 			gpuCalls := 0
-			err := FinalizePodEnvironment(pod, layers, test.backend, test.engineNames, func() (int64, error) {
+			err := FinalizePodEnvironment(pod, layers, test.backend, nil, test.engineNames, func() (int64, error) {
 				gpuCalls++
 				return 2, nil
 			})

@@ -17,6 +17,8 @@ From a config file:
 import asyncio
 import logging
 import os
+import signal
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -34,6 +36,10 @@ from dynamo.runtime.logging import configure_dynamo_logging
 
 configure_dynamo_logging()
 logger = logging.getLogger(__name__)
+
+# How long the endpoints get to drain after a stop signal; well inside the
+# 60 s termination grace period of an operator-created pod.
+_SERVE_STOP_TIMEOUT_S = 10.0
 
 
 class HealthCheckRequest(BaseModel):
@@ -158,12 +164,75 @@ async def main(runtime: DistributedRuntime, config: GlobalPlannerConfig):
     # Cancel the remaining operations when any one fails, so a stopped
     # controller never leaves endpoints accepting demand it cannot serve.
     tasks = [asyncio.ensure_future(operation) for operation in operations]
+    # controller.run() is the last operation; the rest serve endpoints.
+    controller_task = tasks[-1] if controller is not None else None
+    serve_tasks = [task for task in tasks if task is not controller_task]
+
+    # Nothing else in the process handles SIGTERM, and as container PID 1 a
+    # signal without a handler is dropped, so the pod would run until SIGKILL.
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    installed: list[signal.Signals] = []
+
+    def on_signal(sig: signal.Signals) -> None:
+        if stop.is_set():
+            return  # a second signal must not interrupt the shutdown
+        logger.info("%s received; stopping GlobalPlanner", sig.name)
+        stop.set()
+        # Cancel here, not after main wakes: a controller wakeup that is
+        # already queued would otherwise start a new scaling operation.
+        if controller_task is not None:
+            controller_task.cancel()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, on_signal, sig)
+            installed.append(sig)
+        except (NotImplementedError, RuntimeError, ValueError) as exc:
+            # No signal handlers on this platform or off the main thread.
+            logger.warning(
+                "Cannot install a GlobalPlanner %s handler: %s", sig.name, exc
+            )
+
+    operations_done = asyncio.gather(*tasks)
+    stop_requested = asyncio.ensure_future(stop.wait())
+    waiters: set[asyncio.Future[Any]] = {operations_done, stop_requested}
     try:
-        await asyncio.gather(*tasks)
+        await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        # The signal cancels the controller, which also ends operations_done.
+        if not stop.is_set():
+            await operations_done
+            return
+        # Let the controller stop before the endpoints; an in-flight
+        # Kubernetes call is bounded by its HTTP timeout.
+        if controller_task is not None:
+            await asyncio.wait([controller_task])
+        runtime.shutdown()
+        _, pending = await asyncio.wait(serve_tasks, timeout=_SERVE_STOP_TIMEOUT_S)
+        if pending:
+            logger.warning(
+                "GlobalPlanner endpoints did not stop within %.0f s; cancelling",
+                _SERVE_STOP_TIMEOUT_S,
+            )
+        # A failure during the stop must still fail the process.
+        for task in tasks:
+            if task.done() and not task.cancelled():
+                error = task.exception()
+                if error is not None:
+                    raise error
+        logger.info("GlobalPlanner stopped")
     finally:
+        stop_requested.cancel()
+        operations_done.cancel()
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        # After a signal, cancelling the controller ends the gather with
+        # CancelledError; mark it retrieved so asyncio does not log it.
+        if operations_done.done() and not operations_done.cancelled():
+            operations_done.exception()
+        for sig in installed:
+            loop.remove_signal_handler(sig)
 
 
 if __name__ == "__main__":
