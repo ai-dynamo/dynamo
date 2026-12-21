@@ -45,4 +45,9 @@ impl Pool {
             relay: None,
         }
     }
+
+    /// Whether the pool has at least one frontend to forward requests to.
+    pub fn is_reachable(&self) -> bool {
+        !self.frontends.is_empty()
+    }
 }
