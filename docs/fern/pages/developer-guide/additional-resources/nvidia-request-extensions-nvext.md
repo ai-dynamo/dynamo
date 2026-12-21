@@ -98,7 +98,7 @@ rejects them.
 |---------|---------|----------|
 | vLLM | Supported | Router matching and backend KV-cache reuse are isolated by salt. |
 | TensorRT-LLM | Supported | Router matching and backend KV-cache reuse are isolated by salt. |
-| TensorRT-LLM sidecar | Not supported | The TensorRT-LLM OpenEngine sidecar rejects a request with a non-empty salt from `x-tenant-id`, `nvext.cache_salt`, or the top-level `cache_salt` field, with the error `cache namespace isolation is not supported by the TensorRT-LLM sidecar`. Requests with no salt or an empty salt are unaffected. |
+| TensorRT-LLM sidecar | Not supported | The TensorRT-LLM OpenEngine sidecar rejects a request with a non-empty salt from `x-tenant-id`, `nvext.cache_salt`, or the top-level `cache_salt` field. The client receives HTTP 400 with the message `Invalid request`, and the sidecar logs `cache namespace isolation is not supported by the TensorRT-LLM sidecar`. Requests with no salt or an empty salt are unaffected. |
 | SGLang | Supported for Python text workers | Workers started with `python -m dynamo.sglang` isolate router matching and backend KV-cache reuse in aggregated and disaggregated text generation, including native `/generate`, on supported Dynamo CUDA runtimes. See the [compatibility matrix](../../reference/general/compatibility.mdx) for backend versions. |
 
 SGLang cache salt routing is available in Dynamo development builds that include
