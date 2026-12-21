@@ -1,0 +1,24 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package dynamo.worker.v1;
+
+service Worker
+{
+  // The x-dynamo-worker-target request metadata names the exact Dynamo endpoint instance.
+  rpc Generate(GenerateRequest) returns (stream GenerateResponse);
+}
+
+message GenerateRequest
+{
+  string request_id = 1;
+  map<string, string> context_metadata = 2;
+  bytes payload = 3;  // JSON encoding of the prepared Dynamo worker request.
+}
+
+message GenerateResponse
+{
+  bytes payload = 1;  // JSON encoding of the annotated Dynamo worker output.
+}

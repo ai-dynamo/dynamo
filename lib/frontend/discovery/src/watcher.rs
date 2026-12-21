@@ -1137,7 +1137,7 @@ impl ModelWatcher {
                 let chat_router = PushRouter::<
                     NvCreateChatCompletionRequest,
                     Annotated<NvCreateChatCompletionStreamResponse>,
-                >::from_client_with_options(
+                >::from_client_with_worker_transport(
                     client.clone(),
                     router_config.router_mode,
                     dynamo_router_host::plugins::push_router_options(),
@@ -1150,7 +1150,7 @@ impl ModelWatcher {
                 let completions_router = PushRouter::<
                     NvCreateCompletionRequest,
                     Annotated<NvCreateCompletionResponse>,
-                >::from_client_with_options(
+                >::from_client_with_worker_transport(
                     client.clone(),
                     router_config.router_mode,
                     dynamo_router_host::plugins::push_router_options(),

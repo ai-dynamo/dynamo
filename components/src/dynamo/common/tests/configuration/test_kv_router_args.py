@@ -520,6 +520,38 @@ def test_load_aware_frontend_implies_kv_router_mode() -> None:
     assert config.router_assume_kv_reuse is False
 
 
+@pytest.mark.parametrize(
+    ("env_url", "cli_args", "expected_url"),
+    [
+        (None, [], None),
+        (
+            None,
+            ["--worker-gateway-url", "https://gateway:8443"],
+            "https://gateway:8443",
+        ),
+        ("https://gateway:8443", [], "https://gateway:8443"),
+        ("https://gateway:8443", ["--worker-gateway-url", ""], None),
+    ],
+)
+def test_frontend_worker_gateway_url(
+    monkeypatch: pytest.MonkeyPatch,
+    env_url: str | None,
+    cli_args: list[str],
+    expected_url: str | None,
+) -> None:
+    if env_url is None:
+        monkeypatch.delenv("DYN_WORKER_GATEWAY_URL", raising=False)
+    else:
+        monkeypatch.setenv("DYN_WORKER_GATEWAY_URL", env_url)
+
+    parser = argparse.ArgumentParser()
+    FrontendArgGroup().add_arguments(parser)
+    config = FrontendConfig.from_cli_args(parser.parse_args(cli_args))
+    config.validate()
+
+    assert config.worker_gateway_url == expected_url
+
+
 def test_frontend_reasoning_field_name_cli_and_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
