@@ -259,12 +259,16 @@ def test_lora_discovery_publishes_engine_generate_capability(
             model_type_arg,
             worker_arg,
             tower_lora_arg,
+            supports_bad_words_token_ids,
         ) = publish_generate.call_args.args
         assert runtime_arg is runtime_config
         assert input_arg == mod.ModelInput.Tokens
         assert model_type_arg.supports_chat()
         assert worker_arg == expected_worker_type
         assert tower_lora_arg is True
+        assert supports_bad_words_token_ids is hasattr(
+            mod.SamplingParams(), "_bad_words_token_ids"
+        )
     assert register_model.await_args.kwargs["runtime_config"] is runtime_config
 
 
