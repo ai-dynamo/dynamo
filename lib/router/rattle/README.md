@@ -25,7 +25,8 @@ language whose contracts are proved in AnTT. Each crate states what its Rust cou
 
 ## Build
 
-Build the Rattle compiler first, as its README says; it has `rattle/build/rattle` once done. Then:
+Build the Rattle compiler first, at the commit in `RATTLE_COMMIT`, as its README says; it has
+`rattle/build/rattle` once done. CI's `rust-rattle` job caches it under that commit. Then:
 
 ```bash
 RATTLE_DIR=/path/to/rattle/rattle lib/router/rattle/build.sh
