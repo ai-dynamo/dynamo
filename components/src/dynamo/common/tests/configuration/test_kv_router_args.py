@@ -17,7 +17,11 @@ from dynamo.common.configuration.groups.kv_router_args import (
     KvRouterConfigBase,
 )
 from dynamo.common.configuration.groups.router_args import build_router_config
-from dynamo.frontend.frontend_args import FrontendArgGroup, FrontendConfig
+from dynamo.frontend.frontend_args import (
+    FrontendArgGroup,
+    FrontendConfig,
+    build_frontend_parser,
+)
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
@@ -550,6 +554,20 @@ def test_frontend_worker_gateway_url(
     config.validate()
 
     assert config.worker_gateway_url == expected_url
+
+
+def test_frontend_worker_gateway_url_uses_pod_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DYN_WORKER_GATEWAY_URL", "http://host-gateway:8080")
+    parser, env_dests = build_frontend_parser({})
+    assert parser.parse_args([]).worker_gateway_url is None
+
+    parser, _ = build_frontend_parser(
+        {"DYN_WORKER_GATEWAY_URL": "http://pod-gateway:8080"}
+    )
+    assert parser.parse_args([]).worker_gateway_url == "http://pod-gateway:8080"
+    assert env_dests["DYN_WORKER_GATEWAY_URL"] == "worker_gateway_url"
 
 
 def test_frontend_reasoning_field_name_cli_and_environment(

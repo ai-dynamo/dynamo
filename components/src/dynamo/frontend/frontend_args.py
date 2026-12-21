@@ -912,6 +912,7 @@ class FrontendArgGroup(ArgGroup):
                 "Internal gateway URL for worker requests. Currently applies to "
                 "generation. Omit to use the native transport."
             ),
+            env=self.env,
         )
         add_argument(
             g,
