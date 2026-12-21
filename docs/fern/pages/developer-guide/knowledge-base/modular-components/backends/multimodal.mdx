@@ -142,11 +142,14 @@ Which media URLs are accepted depends on the component that loads the media:
 - The encode worker (`--disaggregation-mode encode`) validates video URLs itself.
   `https://` and `data:` sources pass. Plain `http://` and hostnames that resolve to
   private or loopback addresses need `DYN_MM_ALLOW_INTERNAL=1` on that worker.
-- Otherwise, including image URLs on the encode worker, the worker passes the URL to
-  SGLang, which downloads it. Dynamo checks only `DYN_MM_ALLOW_REMOTE_URLS` on this
-  path.
-- `DYN_MM_ALLOW_REMOTE_URLS=0`, on the frontend and the workers, refuses every remote
-  media URL and takes precedence over `DYN_MM_ALLOW_INTERNAL`. See
+- Without `--frontend-decoding`, the encode worker passes image URLs directly to
+  SGLang without a Dynamo remote-URL check. `DYN_MM_ALLOW_REMOTE_URLS=0` does not
+  block those image URLs.
+- In other SGLang paths without `--frontend-decoding`, the worker passes URLs to
+  SGLang to download after checking `DYN_MM_ALLOW_REMOTE_URLS`.
+- `DYN_MM_ALLOW_REMOTE_URLS=0` refuses remote media URLs on the frontend and on
+  worker paths that check this setting. It takes precedence over
+  `DYN_MM_ALLOW_INTERNAL` on those paths. See
   [Runtime Configuration](../../../../reference/components/runtime-configuration.mdx#multimodal-and-media-output).
 </Note>
 

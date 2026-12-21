@@ -130,9 +130,11 @@ Workers that fetch media themselves use a default-deny policy:
   default-deny policy above, so plain `http://` and internal hosts need
   `DYN_MM_ALLOW_INTERNAL=1` on that worker. See
   [SGLang Multimodal](../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx).
-- `DYN_MM_ALLOW_REMOTE_URLS=0`, on the frontend and the workers, refuses every
-  remote media URL, even when `DYN_MM_ALLOW_INTERNAL=1` is set. Send the media
-  inline as a `data:` URL instead.
+- `DYN_MM_ALLOW_REMOTE_URLS=0` refuses remote media URLs on the frontend and on
+  worker paths that check this setting, even when `DYN_MM_ALLOW_INTERNAL=1` is
+  set. Without `--frontend-decoding`, the SGLang encode worker passes image URLs
+  directly to SGLang without this check, so the setting does not block them.
+  Send the media inline as a `data:` URL instead.
 - A worker that reaches the internet through an HTTP proxy must set
   `DYN_MM_TRUST_EGRESS_PROXY=1`. Without it, a fetch that would go through the
   proxy is refused. Direct fetches, including hosts in `NO_PROXY`, are unaffected.
