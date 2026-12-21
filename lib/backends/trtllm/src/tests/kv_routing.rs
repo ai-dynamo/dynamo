@@ -3,6 +3,15 @@
 
 //! OpenEngine routing, affinity, and telemetry failure regressions.
 
+use dynamo_backend_common::KvEventSource;
+use dynamo_backend_common::kv_publisher::zmq_listener::decode_zmq_kv_batch;
+use dynamo_kv_events::event::KvCacheEventData;
+use dynamo_kv_events::zmq_wire::ZmqEventNormalizer;
+use dynamo_router_protocol::worker::WorkerWithDpRank;
+use dynamo_runtime::transports::zmq::sockets::{connect_sub_socket, multipart_message};
+use futures::SinkExt;
+use tmq::AsZmqSocket;
+
 use super::*;
 use crate::convert::build_generate_request;
 
@@ -135,6 +144,129 @@ async fn kv_routing_discovers_contract_and_forwards_selected_rank() {
             sent.request_id.clone()
         ))
     );
+}
+
+#[tokio::test]
+async fn dual_transport_rank_delivers_plain_keyed_and_plain_zmq_stores() {
+    let ctx = tmq::Context::new();
+    let mut publisher = tmq::publish(&ctx)
+        .set_linger(0)
+        .bind("tcp://127.0.0.1:*")
+        .unwrap();
+    let endpoint = publisher.get_socket().get_last_endpoint().unwrap().unwrap();
+    let port = endpoint.rsplit_once(':').unwrap().1.parse().unwrap();
+    let grpc = |rank| pb::KvEventSource {
+        transport: "grpc".into(),
+        encoding: "protobuf".into(),
+        schema_version: Some(1),
+        data_parallel_rank: Some(rank),
+        ..Default::default()
+    };
+    let fake = FakeTrtllm {
+        kv_sources_override: Some(vec![
+            grpc(0),
+            pb::KvEventSource {
+                transport: "zmq".into(),
+                encoding: "msgpack".into(),
+                schema_version: Some(1),
+                data_parallel_rank: Some(0),
+                topic: "kv-events".into(),
+                endpoint_addr: Some(pb::KvEndpoint {
+                    protocol: "tcp".into(),
+                    host: "127.0.0.1".into(),
+                    port,
+                }),
+                ..Default::default()
+            },
+            grpc(1),
+        ]),
+        ..Default::default()
+    };
+    fake.kv_routing.store(true, Ordering::SeqCst);
+    fake.dp_size.store(2, Ordering::SeqCst);
+    let server = FakeServer::start(fake).await;
+    let engine = engine_with_kv_routing(&server.endpoint);
+    engine.start(0).await.expect("start");
+    let sources = engine.kv_event_sources().await.expect("sources");
+    let [
+        KvEventSource::Zmq {
+            endpoint,
+            topic,
+            dp_rank: 0,
+            ..
+        },
+        KvEventSource::Push { dp_rank: 1, .. },
+    ] = sources.as_slice()
+    else {
+        panic!("expected ZMQ for the dual-transport rank and gRPC for the gRPC-only rank");
+    };
+
+    let mut subscriber = connect_sub_socket(endpoint, Some(topic)).await.unwrap();
+    let store_frames = |id: u64, keyed| {
+        let mut event = json!({
+            "type": "BlockStored",
+            "block_hashes": [id],
+            "token_ids": vec![id as u32; 32],
+            "block_size": 32,
+            "medium": "GPU",
+            "group_idx": 0,
+        });
+        if keyed {
+            event["extra_keys"] =
+                json!([["0123456789abcdef000000000000000000000000000000000000000000000000"]]);
+        }
+        let payload = rmp_serde::to_vec_named(&(0.0, [event], Some(0_i32))).unwrap();
+        tmq::Multipart::from(vec![
+            topic.as_bytes().to_vec(),
+            id.to_be_bytes().to_vec(),
+            payload,
+        ])
+    };
+    let mut normalizer = ZmqEventNormalizer::new(32);
+    let worker = WorkerWithDpRank::new(1, 0);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut ticks = tokio::time::interval(Duration::from_millis(50));
+        let first = loop {
+            tokio::select! {
+                biased;
+                message = subscriber.next() => break message.unwrap().unwrap(),
+                _ = ticks.tick() => publisher.send(store_frames(1, false)).await.unwrap(),
+            }
+        };
+        publisher.send(store_frames(2, true)).await.unwrap();
+        publisher.send(store_frames(3, false)).await.unwrap();
+        let mut first = Some(first);
+        for expected in 1..=3 {
+            let decoded = loop {
+                let message = match first.take() {
+                    Some(message) => message,
+                    None => subscriber.next().await.unwrap().unwrap(),
+                };
+                let decoded = decode_zmq_kv_batch(multipart_message(message)).unwrap();
+                if decoded.source_cursor >= expected {
+                    break decoded;
+                }
+            };
+            assert_eq!(decoded.source_cursor, expected);
+            let [raw] = decoded
+                .batch
+                .events
+                .try_into()
+                .expect("one store per batch");
+            let update = normalizer
+                .normalize(raw, expected, worker)
+                .expect("store reaches routing");
+            let KvCacheEventData::Stored(store) = update.event.data else {
+                panic!("expected a stored-block update");
+            };
+            assert_eq!(store.blocks.len(), 1);
+            assert_eq!(store.blocks[0].block_hash.0, expected);
+            assert_eq!(store.blocks[0].mm_extra_info.is_some(), expected == 2);
+        }
+    })
+    .await
+    .expect("all three stores received before the deadline");
+    engine.cleanup().await.expect("cleanup");
 }
 
 #[tokio::test]

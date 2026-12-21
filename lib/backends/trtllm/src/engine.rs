@@ -490,7 +490,7 @@ impl LLMEngine for TrtllmEngine {
                 }
                 if events_enabled {
                     if node.is_none() {
-                        prefer_grpc_sources(&mut sources);
+                        prefer_zmq_sources(&mut sources);
                     } else {
                         sources.retain(|source| !dynamo_openengine::is_grpc_kv_source(source));
                     }
@@ -775,17 +775,17 @@ pub(crate) fn validate_kv_sources(
     Ok(())
 }
 
-fn prefer_grpc_sources(sources: &mut Vec<pb::KvEventSource>) {
-    let grpc_ranks: HashSet<_> = sources
+fn prefer_zmq_sources(sources: &mut Vec<pb::KvEventSource>) {
+    let zmq_ranks: HashSet<_> = sources
         .iter()
-        .filter(|source| dynamo_openengine::is_grpc_kv_source(source))
+        .filter(|source| source.transport == "zmq")
         .filter_map(|source| source.data_parallel_rank)
         .collect();
     sources.retain(|source| {
-        source.transport != "zmq"
+        !dynamo_openengine::is_grpc_kv_source(source)
             || !source
                 .data_parallel_rank
-                .is_some_and(|rank| grpc_ranks.contains(&rank))
+                .is_some_and(|rank| zmq_ranks.contains(&rank))
     });
 }
 

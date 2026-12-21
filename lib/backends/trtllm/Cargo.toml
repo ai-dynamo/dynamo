@@ -53,4 +53,6 @@ dynamo-preprocessor = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
 dynamo-router-protocol = { workspace = true }
 prost-v14 = { workspace = true }
+rmp-serde = { workspace = true }
+tmq = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }

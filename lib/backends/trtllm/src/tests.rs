@@ -68,7 +68,7 @@ struct FakeTrtllm {
     kv_sources_served: Arc<AtomicUsize>,
     subagent_affinity: Arc<AtomicBool>,
     disable_events: Arc<AtomicBool>,
-    advertise_grpc_events: Arc<AtomicBool>,
+    kv_sources_override: Option<Vec<pb::KvEventSource>>,
     disable_load: Arc<AtomicBool>,
     dp_size: Arc<AtomicU32>,
     hang_load: Arc<AtomicBool>,
@@ -417,6 +417,11 @@ impl pb::control_server::Control for FakeTrtllm {
         if self.disable_events.load(Ordering::SeqCst) {
             return Ok(Response::new(pb::GetKvEventSourcesResponse::default()));
         }
+        if let Some(sources) = &self.kv_sources_override {
+            return Ok(Response::new(pb::GetKvEventSourcesResponse {
+                sources: sources.clone(),
+            }));
+        }
         let dp_size = self.dp_size.load(Ordering::SeqCst).max(1);
         Ok(Response::new(pb::GetKvEventSourcesResponse {
             sources: (0..dp_size)
@@ -433,15 +438,6 @@ impl pb::control_server::Control for FakeTrtllm {
                     schema_version: Some(1),
                     ..Default::default()
                 })
-                .chain(self.advertise_grpc_events.load(Ordering::SeqCst).then(|| {
-                    pb::KvEventSource {
-                        transport: "grpc".to_string(),
-                        data_parallel_rank: Some(0),
-                        encoding: "protobuf".to_string(),
-                        schema_version: Some(1),
-                        ..Default::default()
-                    }
-                }))
                 .collect(),
         }))
     }
@@ -569,26 +565,6 @@ async fn openengine_conformance() {
     dynamo_backend_common::testing::run_conformance(|| engine_with_kv_routing(&server.endpoint))
         .await
         .expect("TensorRT-LLM conformance");
-}
-
-#[tokio::test]
-async fn routing_prefers_grpc_for_a_rank_with_both_transports() {
-    let fake = FakeTrtllm::default();
-    fake.kv_routing.store(true, Ordering::SeqCst);
-    fake.dp_size.store(2, Ordering::SeqCst);
-    fake.advertise_grpc_events.store(true, Ordering::SeqCst);
-    let server = FakeServer::start(fake).await;
-    let engine = engine_with_kv_routing(&server.endpoint);
-    engine.start(0).await.expect("start");
-    let sources = engine.kv_event_sources().await.expect("sources");
-    assert!(matches!(
-        sources.as_slice(),
-        [
-            dynamo_backend_common::KvEventSource::Push { dp_rank: 0, .. },
-            dynamo_backend_common::KvEventSource::Zmq { dp_rank: 1, .. }
-        ]
-    ));
-    engine.cleanup().await.expect("cleanup");
 }
 
 async fn collect(
