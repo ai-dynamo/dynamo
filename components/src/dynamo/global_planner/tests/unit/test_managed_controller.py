@@ -392,12 +392,16 @@ async def test_extra_worker_that_outlives_a_replacement_stops_mutations(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("donor_settled", [False, True], ids=["ceiling", "expected"])
 async def test_worker_replacement_during_transfer_still_stops_mutations(
-    controller, capacity
+    controller, capacity, donor_settled
 ):
     controller.submit("interactive", 3, "i1")
     await controller.reconcile_once()
     assert controller.active is not None and capacity.writes == [("batch", 1)]
+    if donor_settled:
+        # Back under the ceiling, so only the per-pool check can catch it.
+        capacity.settle("batch")
     capacity.snapshots["interactive"] = replace(
         capacity.snapshots["interactive"],
         observed_replicas=3,
