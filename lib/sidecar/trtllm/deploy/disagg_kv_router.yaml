@@ -3,8 +3,9 @@
 #
 # Disaggregated KV routing: two prefill and two decode worker pods.
 # KV cache transfers directly between engines over NIXL.
-# Validated on one node; configure placement or validate the interconnect for multiple nodes.
-# For RDMA, request rdma/ib resources and configure memory-lock limits.
+# Validated on one node; configure placement or a cross-node fabric for multiple nodes.
+# For RDMA, request rdma/ib resources and configure memory-lock limits; for NVL72 MNNVL,
+# attach a ComputeDomain resource claim and set UCX_CUDA_IPC_ENABLE_MNNVL=y with cuda_ipc in UCX_TLS.
 # Use an operator that supports the engine-primary native-sidecar layout.
 # Keep unauthenticated OpenEngine gRPC on loopback.
 #

@@ -20,12 +20,14 @@
 # peer engine dials.
 #
 # PREREQUISITES / CAVEATS:
-#   - The prefill -> decode flow was validated with both engines on one node,
-#     using NIXL over TCP/CUDA-IPC without rdma/ib. This manifest does not
-#     enforce placement. Set placement rules for same-node serving, or validate
-#     the interconnect before running across nodes. On an RDMA fabric, add
-#     `rdma/ib: "1"` to each engine's resource limits and requests. Configure
-#     memory-lock limits and other capabilities as that deployment requires.
+#   - This manifest omits interconnect resources and was validated with both
+#     engines on one node using NIXL over TCP/CUDA-IPC. It does not enforce
+#     placement: pin same-node placement or configure a cross-node fabric
+#     before running across nodes. On an RDMA fabric, add `rdma/ib: "1"` to
+#     each engine's resource limits and requests and configure memory-lock
+#     limits and capabilities as required. On GB200/GB300 NVL72 with IMEX
+#     (MNNVL), attach a `ComputeDomain` resource claim to both worker pods
+#     and set `UCX_CUDA_IPC_ENABLE_MNNVL=y` with `cuda_ipc` in `UCX_TLS`.
 #   - The frontend, operator, and Dynamo sidecar images must use compatible
 #     versions.
 
