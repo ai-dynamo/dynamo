@@ -40,6 +40,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	resourcev1 "k8s.io/api/resource/v1"
@@ -67,6 +68,7 @@ func newDynamoGraphDeploymentControllerTestScheme(t testing.TB) *runtime.Scheme 
 	t.Helper()
 	s := runtime.NewScheme()
 	for _, addToScheme := range []func(*runtime.Scheme) error{
+		batchv1.AddToScheme,
 		corev1.AddToScheme,
 		autoscalingv1.AddToScheme,
 		networkingv1.AddToScheme,

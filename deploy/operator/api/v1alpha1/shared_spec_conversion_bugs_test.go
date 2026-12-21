@@ -129,6 +129,51 @@ func TestBugDGD_AlphaCheckpointEditPreservesPower(t *testing.T) {
 	}
 }
 
+func TestBugDGD_CUDAGraphArchiveSurvivesAlphaRoundTrips(t *testing.T) {
+	archive := &v1beta1.CUDAGraphArchiveSpec{ClaimName: "archives", SubPath: "graphs"}
+	for _, tc := range []struct {
+		name         string
+		experimental *v1beta1.ExperimentalSpec
+	}{
+		{name: "only hub-only fields", experimental: &v1beta1.ExperimentalSpec{CUDAGraphArchive: archive}},
+		{
+			name: "pod-local archive next to intra-pod failover",
+			experimental: &v1beta1.ExperimentalSpec{
+				GPUMemoryService: &v1beta1.GPUMemoryServiceSpec{Mode: v1beta1.GMSModeIntraPod},
+				Failover:         &v1beta1.FailoverSpec{Mode: v1beta1.GMSModeIntraPod, NumShadows: 1},
+				CUDAGraphArchive: &v1beta1.CUDAGraphArchiveSpec{SizeLimit: new(resource.MustParse("8Gi"))},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Convert a worker with a CUDA graph archive store to v1alpha1")
+			in := &v1beta1.DynamoGraphDeployment{
+				Name: "archive", Namespace: "ns",
+				Spec: v1beta1.DynamoGraphDeploymentSpec{
+					Components: []v1beta1.DynamoComponentDeploymentSharedSpec{{
+						ComponentName: "worker",
+						ComponentType: v1beta1.ComponentTypeWorker,
+						Experimental:  tc.experimental.DeepCopy(),
+					}},
+				},
+			}
+			var alpha DynamoGraphDeployment
+			if err := alpha.ConvertFrom(in); err != nil {
+				t.Fatal(err)
+			}
+
+			t.Log("Convert back and check that the store is preserved")
+			var out v1beta1.DynamoGraphDeployment
+			if err := alpha.ConvertTo(&out); err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tc.experimental, out.Spec.Components[0].Experimental); diff != "" {
+				t.Fatalf("experimental (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestBugDGD_SpokeServiceAndExtraVolumeMountsCompose(t *testing.T) {
 	in := &DynamoGraphDeployment{
 		Name: "volume-mounts", Namespace: "ns",

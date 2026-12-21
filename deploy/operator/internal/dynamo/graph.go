@@ -2005,6 +2005,16 @@ func generateBasePodSpecWithDefaultsAndOwnership(
 		podSpec.ImagePullSecrets = controller_common.AppendUniqueImagePullSecrets(podSpec.ImagePullSecrets, imagePullSecrets)
 	}
 
+	// Mount before cloning main so both failover engines inherit one store.
+	if archive := GetCUDAGraphArchive(component); archive != nil {
+		if errs := ValidateCUDAGraphArchive(archive, field.NewPath("spec", "experimental", "cudaGraphArchive"), component, backendFramework); len(errs) > 0 {
+			return nil, errs.ToAggregate()
+		}
+		if err := mountCUDAGraphArchive(&podSpec, &podSpec.Containers[0], archive, IsIntraPodFailoverEnabled(component), false, environment); err != nil {
+			return nil, err
+		}
+	}
+
 	// Intra-pod GMS: replace nvidia.com/gpu with a shared DRA claim and add the server
 	// sidecar directly into this pod.
 	//

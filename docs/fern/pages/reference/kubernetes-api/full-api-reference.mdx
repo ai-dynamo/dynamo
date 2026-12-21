@@ -10,11 +10,11 @@ subtitle: Full Kubernetes CRD + operator-config API reference, generated from th
 > [!WARNING]
 > **Auto-generated from source.** This page is regenerated from the Dynamo operator CRDs by `docs/fern/scripts/gen_kubernetes_api.py` and covers **every** type across all three API packages: the deprecated `nvidia.com/v1alpha1` surface, the supported `nvidia.com/v1beta1` surface, and the operator's own `operator.config.dynamo.nvidia.com/v1alpha1` configuration. The trimmed [DGD](dynamo-graph-deployment.mdx), [DGDR](dynamo-graph-deployment-request.mdx), and [DCD](dynamo-component-deployment.mdx) references cover only user-facing `v1beta1` fields. To edit the surface, change the Go types under `deploy/operator/api/` and let CI regenerate this page.
 
-Dynamo publishes 4 Kubernetes API packages with 233 typed CRD and config sections.
+Dynamo publishes 4 Kubernetes API packages with 234 typed CRD and config sections.
 
 <CardGroup cols={3}>
 <Card title="nvidia.com/v1alpha1" href="#nvidia-com-v1alpha1">75 types</Card>
-<Card title="nvidia.com/v1beta1" href="#nvidia-com-v1beta1">81 types</Card>
+<Card title="nvidia.com/v1beta1" href="#nvidia-com-v1beta1">82 types</Card>
 <Card title="nvidia.com/v1beta2" href="#nvidia-com-v1beta2">45 types</Card>
 <Card title="operator.config.dynamo.nvidia.com/v1alpha1" href="#operator-config-dynamo-nvidia-com-v1alpha1">32 types</Card>
 </CardGroup>
@@ -2539,6 +2539,34 @@ BackendType specifies the inference backend.
 - <Badge intent="note" minimal>vllm</Badge>
 </Accordion>
 
+<Accordion id="cudagrapharchivespec" title="CUDAGraphArchiveSpec">
+CUDAGraphArchiveSpec configures CUDA graph reuse for a single-node dynamo.vllm worker.
+A DynamoGraphDeployment runs a capture Job and mounts its archive read-only
+in ordinary workers. Standalone components consume existing archives.
+With intra-pod GMS failover, the first read-only shadow captures in place
+and replacement engines reuse the archive. No separate Job runs.
+
+
+**Kind:** `type`
+**Appears in:** [ExperimentalSpec](#experimentalspec)
+
+<ParamField path="claimName" type="string">
+claimName selects a trusted ReadWriteMany PersistentVolumeClaim in this namespace. Required for ordinary workers. Omit for a pod-local emptyDir with intra-pod failover. Failover engines need write access to the store.
+**Validation:** MaxLength: 253  MinLength: 1  Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="subPath" type="string">
+subPath selects a relative directory on the claim. Defaults to the volume root.
+**Validation:** MaxLength: 1024  Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="sizeLimit" type="Quantity">
+sizeLimit bounds the pod-local emptyDir. Must be positive when set.
+See [Quantity](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.28/#quantity-resource-api).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+</Accordion>
+
 <Accordion id="v1beta1-checkpointdeletionpolicy" title="CheckpointDeletionPolicy">
 CheckpointDeletionPolicy defines what happens to DGD-managed automatic
 checkpoint resources when the owning DGD is deleted.
@@ -3909,6 +3937,12 @@ See [ComponentCheckpointConfig](#componentcheckpointconfig).
 <ParamField path="power" type="PowerSpec">
 power configures the runtime GPU power limit for a worker in a DynamoGraphDeployment.
 See [PowerSpec](#powerspec).
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="cudaGraphArchive" type="CUDAGraphArchiveSpec">
+cudaGraphArchive starts this worker's engine from a CUDA graph archive instead of capturing its CUDA graphs. vLLM workers only.
+See [CUDAGraphArchiveSpec](#cudagrapharchivespec).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>

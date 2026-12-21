@@ -21549,6 +21549,31 @@ spec:
                       x-kubernetes-validations:
                         - message: checkpoint.job cannot be set when checkpointRef is specified
                           rule: '!has(self.job) || !has(self.checkpointRef) || size(self.checkpointRef) == 0'
+                    cudaGraphArchive:
+                      description: |-
+                        cudaGraphArchive starts this worker's engine from a CUDA graph archive
+                        instead of capturing its CUDA graphs. vLLM workers only.
+                      properties:
+                        claimName:
+                          description: |-
+                            claimName selects a trusted ReadWriteMany PersistentVolumeClaim in this
+                            namespace. Required for ordinary workers. Omit for a pod-local emptyDir
+                            with intra-pod failover. Failover engines need write access to the store.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        sizeLimit:
+                          anyOf:
+                            - type: integer
+                            - type: string
+                          description: sizeLimit bounds the pod-local emptyDir. Must be positive when set.
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        subPath:
+                          description: subPath selects a relative directory on the claim. Defaults to the volume root.
+                          maxLength: 1024
+                          type: string
+                      type: object
                     failover:
                       description: |-
                         failover configures active-passive GPU failover for this component.
