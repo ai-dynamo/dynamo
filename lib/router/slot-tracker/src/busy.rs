@@ -63,8 +63,9 @@ impl BusyThresholds {
     /// Whether `load` is under every configured limit for a rank of `capacity`.
     #[inline]
     pub fn has_room<L: RankLoad>(&self, load: &L, capacity: WorkerCapacity) -> bool {
+        // An unconfigured limit never marks a rank full, so no rank needs the Rattle call.
         #[cfg(feature = "rattle")]
-        let room = self.rattle_has_room(load, capacity);
+        let room = !self.is_configured() || self.rattle_has_room(load, capacity);
         #[cfg(not(feature = "rattle"))]
         let room = self.rust_has_room(load, capacity);
         room

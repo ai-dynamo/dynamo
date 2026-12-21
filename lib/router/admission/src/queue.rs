@@ -1486,9 +1486,17 @@ impl<T> PolicyQueue<T> {
         let deadline_origin = self.deadline_origin;
         let class = &mut self.classes[class_index];
         let stats = class.stats.0.load();
-        if let Some(rejection) = queue_rejection(&class.config, stats, worker_count) {
-            return Err((rejection, payload));
-        }
+        let policy_score = match enqueue_decision(
+            &class.config,
+            stats,
+            worker_count,
+            snapshot,
+            arrival_offset_secs,
+            priority_jump,
+        ) {
+            Ok(policy_score) => policy_score,
+            Err(rejection) => return Err((rejection, payload)),
+        };
 
         // An EDF class orders by due time alone, absent last, then enqueue sequence: it has no
         // strict priority and no score, and a request without an explicit deadline is due at its
@@ -1517,12 +1525,7 @@ impl<T> PolicyQueue<T> {
                 strict_priority,
                 due_low: due.low | if expires { EXPIRES } else { 0 },
                 due_high: due.high,
-                policy_score: OrderedFloat(queue_policy_score(
-                    queue_policy,
-                    snapshot,
-                    arrival_offset_secs,
-                    priority_jump,
-                )),
+                policy_score: OrderedFloat(policy_score),
             },
             enqueue_seq,
             snapshot,
@@ -1728,14 +1731,9 @@ impl<T> PolicyQueue<T> {
                 continue;
             };
             self.candidates[class_index] = Some(candidate);
-            if candidate.cost <= class.deficit {
-                // Quantum is granted per ring round, not per request. Spend
-                // carried credit before granting this class another quantum.
-                return Some((class_index, candidate));
-            }
-            class.deficit = class.deficit.saturating_add(class.config.quantum);
-            if candidate.cost <= class.deficit {
-                // The normal single-round visit made this head affordable.
+            // Spends carried credit before granting this class another quantum; the normal
+            // single-round visit may make the head affordable.
+            if drr_visit(&mut class.deficit, class.config.quantum, candidate.cost) {
                 return Some((class_index, candidate));
             }
         }
@@ -1751,8 +1749,11 @@ impl<T> PolicyQueue<T> {
             .filter_map(|(class_index, candidate)| {
                 let candidate = candidate.as_ref()?;
                 let class = &self.classes[class_index];
-                let missing = candidate.cost.saturating_sub(class.deficit);
-                Some(missing.div_ceil(class.config.quantum))
+                Some(drr_rounds(
+                    candidate.cost,
+                    class.deficit,
+                    class.config.quantum,
+                ))
             })
             .min()?;
 
@@ -1763,9 +1764,7 @@ impl<T> PolicyQueue<T> {
             let class = &mut self.classes[class_index];
             // Applying the same virtual round count preserves weighting
             // because each class scales the credit by its own quantum.
-            class.deficit = class
-                .deficit
-                .saturating_add(class.config.quantum.saturating_mul(rounds));
+            class.deficit = drr_grant(class.deficit, class.config.quantum, rounds);
         }
 
         for offset in 0..class_count {
@@ -1797,12 +1796,9 @@ impl<T> PolicyQueue<T> {
     pub fn settle(&mut self, charge: DispatchCharge, admitted: bool) {
         let DispatchCharge { class_index, cost } = charge;
         let class = &mut self.classes[class_index];
-        if admitted {
-            class.deficit = class.deficit.saturating_sub(cost);
-        }
-        if class.ready_is_empty() {
-            class.deficit = 0;
-        } else {
+        let empty = class.ready_is_empty();
+        class.deficit = drr_settle(class.deficit, cost, admitted, empty);
+        if !empty {
             self.carry_class = (class.deficit > 0).then_some(class_index);
         }
     }
@@ -1854,7 +1850,44 @@ fn remove_due_time<T>(due_entries: &mut BTreeSet<(DueKey, u64)>, entry: &PolicyQ
     }
 }
 
-fn queue_policy_score(
+fn enqueue_decision(
+    config: &PolicyClassConfig,
+    stats: PolicyQueueStats,
+    worker_count: usize,
+    snapshot: QueueSnapshot,
+    arrival_offset_secs: f64,
+    priority_jump: f64,
+) -> Result<f64, QueueRejection> {
+    #[cfg(feature = "rattle")]
+    return crate::rattle::enqueue(
+        config,
+        stats,
+        worker_count,
+        snapshot.scheduling_cost_tokens,
+        arrival_offset_secs,
+        priority_jump,
+    )
+    .map_err(|(limit_kind, current, limit)| QueueRejection {
+        policy_class: config.name.clone(),
+        limit_kind,
+        current,
+        limit,
+    });
+    #[cfg(not(feature = "rattle"))]
+    match rust_queue_rejection(config, stats, worker_count) {
+        Some(rejection) => Err(rejection),
+        None => Ok(rust_queue_policy_score(
+            config.queue_policy,
+            snapshot,
+            arrival_offset_secs,
+            priority_jump,
+        )),
+    }
+}
+
+/// A queued request's policy score. With the `rattle` feature, the tests check Rattle against it.
+#[cfg_attr(feature = "rattle", allow(dead_code))]
+fn rust_queue_policy_score(
     queue_policy: RouterQueuePolicy,
     snapshot: QueueSnapshot,
     arrival_offset_secs: f64,
@@ -1871,7 +1904,10 @@ fn queue_policy_score(
     }
 }
 
-fn queue_rejection(
+/// The first limit the class's queued usage has reached. With the `rattle` feature, the tests
+/// check Rattle against it.
+#[cfg_attr(feature = "rattle", allow(dead_code))]
+fn rust_queue_rejection(
     config: &PolicyClassConfig,
     stats: PolicyQueueStats,
     worker_count: usize,
@@ -1910,6 +1946,73 @@ fn queue_rejection(
     }
 
     None
+}
+
+/// One ordinary DRR visit to a class whose best head costs `cost`: a class with credit for it
+/// takes it, else it gains one quantum and takes it if that is enough. Quantum is granted per
+/// ring round, not per request.
+#[inline]
+fn drr_visit(deficit: &mut usize, quantum: usize, cost: usize) -> bool {
+    #[cfg(feature = "rattle")]
+    return crate::rattle::visit(deficit, quantum, cost);
+    #[cfg(not(feature = "rattle"))]
+    rust_drr_visit(deficit, quantum, cost)
+}
+
+#[cfg_attr(feature = "rattle", allow(dead_code))]
+#[inline]
+fn rust_drr_visit(deficit: &mut usize, quantum: usize, cost: usize) -> bool {
+    if cost <= *deficit {
+        return true;
+    }
+    *deficit = deficit.saturating_add(quantum);
+    cost <= *deficit
+}
+
+/// The whole rounds of `quantum` a class with `deficit` credit needs to afford `cost`.
+fn drr_rounds(cost: usize, deficit: usize, quantum: usize) -> usize {
+    #[cfg(feature = "rattle")]
+    return crate::rattle::rounds(cost, deficit, quantum);
+    #[cfg(not(feature = "rattle"))]
+    rust_drr_rounds(cost, deficit, quantum)
+}
+
+#[cfg_attr(feature = "rattle", allow(dead_code))]
+fn rust_drr_rounds(cost: usize, deficit: usize, quantum: usize) -> usize {
+    cost.saturating_sub(deficit).div_ceil(quantum)
+}
+
+/// A class's credit after `rounds` whole rounds of its quantum.
+fn drr_grant(deficit: usize, quantum: usize, rounds: usize) -> usize {
+    #[cfg(feature = "rattle")]
+    return crate::rattle::grant(deficit, quantum, rounds);
+    #[cfg(not(feature = "rattle"))]
+    rust_drr_grant(deficit, quantum, rounds)
+}
+
+#[cfg_attr(feature = "rattle", allow(dead_code))]
+fn rust_drr_grant(deficit: usize, quantum: usize, rounds: usize) -> usize {
+    deficit.saturating_add(quantum.saturating_mul(rounds))
+}
+
+/// A class's credit once a head it dispatched for `cost` is settled: an admitted head spends
+/// its cost, and a class left empty keeps none.
+fn drr_settle(deficit: usize, cost: usize, admitted: bool, empty: bool) -> usize {
+    #[cfg(feature = "rattle")]
+    return crate::rattle::settle(deficit, cost, admitted, empty);
+    #[cfg(not(feature = "rattle"))]
+    rust_drr_settle(deficit, cost, admitted, empty)
+}
+
+#[cfg_attr(feature = "rattle", allow(dead_code))]
+fn rust_drr_settle(deficit: usize, cost: usize, admitted: bool, empty: bool) -> usize {
+    if empty {
+        0
+    } else if admitted {
+        deficit.saturating_sub(cost)
+    } else {
+        deficit
+    }
 }
 
 fn add_stats(stats: &SharedQueueStats, snapshot: QueueSnapshot) {
@@ -2022,6 +2125,139 @@ impl<T> PolicyQueue<T> {
             assert!(self.expiry_queued || (roots.is_empty() && indexed.is_empty()));
         }
         assert_eq!(self.pending_count(), queued);
+    }
+}
+
+#[cfg(all(test, feature = "rattle"))]
+mod rattle_tests {
+    use super::*;
+
+    const EDGES: [usize; 7] = [0, 1, 2, 3, 1000, usize::MAX - 1, usize::MAX];
+
+    #[test]
+    fn drr_credit_matches_rust() {
+        for deficit in EDGES {
+            for quantum in EDGES {
+                for cost in EDGES {
+                    let (mut rattle, mut rust) = (deficit, deficit);
+                    assert_eq!(
+                        crate::rattle::visit(&mut rattle, quantum, cost),
+                        rust_drr_visit(&mut rust, quantum, cost)
+                    );
+                    assert_eq!(rattle, rust);
+                    if quantum != 0 {
+                        assert_eq!(
+                            crate::rattle::rounds(cost, deficit, quantum),
+                            rust_drr_rounds(cost, deficit, quantum)
+                        );
+                    }
+                    assert_eq!(
+                        crate::rattle::grant(deficit, quantum, cost),
+                        rust_drr_grant(deficit, quantum, cost)
+                    );
+                    for admitted in [false, true] {
+                        for empty in [false, true] {
+                            assert_eq!(
+                                crate::rattle::settle(deficit, cost, admitted, empty),
+                                rust_drr_settle(deficit, cost, admitted, empty)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn policy_score_matches_rust() {
+        let floats = [
+            0.0,
+            -0.0,
+            1.5,
+            -2.0,
+            1e300,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for queue_policy in [
+            RouterQueuePolicy::Edf,
+            RouterQueuePolicy::Fcfs,
+            RouterQueuePolicy::Lcfs,
+            RouterQueuePolicy::Wspt,
+        ] {
+            for cost in [1, 7, usize::MAX] {
+                let snapshot = QueueSnapshot {
+                    raw_isl_tokens: cost,
+                    cached_tokens: 0,
+                    scheduling_cost_tokens: cost,
+                };
+                for arrival in floats {
+                    for jump in floats {
+                        let rattle = crate::rattle::score(queue_policy, cost, arrival, jump);
+                        let rust = rust_queue_policy_score(queue_policy, snapshot, arrival, jump);
+                        assert!(
+                            rattle.to_bits() == rust.to_bits()
+                                || (rattle.is_nan() && rust.is_nan()),
+                            "{queue_policy:?} {cost} {arrival} {jump}: {rattle} vs {rust}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn queue_rejection_matches_rust() {
+        let limits = [None, Some(0), Some(1), Some(3), Some(usize::MAX)];
+        let usage = [0, 1, 2, 3, 6, usize::MAX];
+        let mut config = PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs)
+            .default_class()
+            .clone();
+        for requests in limits {
+            for raw in limits {
+                for cached in limits {
+                    config.request_queue_limit_per_worker = requests;
+                    config.raw_isl_token_queue_limit_per_worker = raw;
+                    config.cached_token_queue_limit_per_worker = cached;
+                    for workers in [0, 1, 2, usize::MAX] {
+                        for used in usage {
+                            for tokens in usage {
+                                let stats = PolicyQueueStats {
+                                    requests: used,
+                                    raw_isl_tokens: tokens,
+                                    cached_tokens: tokens / 2,
+                                };
+                                let rust = rust_queue_rejection(&config, stats, workers);
+                                assert_eq!(
+                                    crate::rattle::rejection(&config, stats, workers),
+                                    rust.as_ref().map(|r| (r.limit_kind, r.current, r.limit))
+                                );
+                                let snapshot = QueueSnapshot {
+                                    raw_isl_tokens: tokens,
+                                    cached_tokens: 0,
+                                    scheduling_cost_tokens: tokens,
+                                };
+                                let decision =
+                                    enqueue_decision(&config, stats, workers, snapshot, 2.5, 0.5);
+                                match rust {
+                                    Some(rejection) => assert_eq!(decision, Err(rejection)),
+                                    None => assert_eq!(
+                                        decision,
+                                        Ok(rust_queue_policy_score(
+                                            config.queue_policy,
+                                            snapshot,
+                                            2.5,
+                                            0.5
+                                        ))
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

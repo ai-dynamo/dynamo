@@ -22,8 +22,16 @@ replica-sync-zmq = ["dep:zmq"]
 peer-recovery = ["dep:reqwest"]
 metrics = ["dep:prometheus", "dynamo-kv-indexer/export"]
 bench = ["dynamo-scheduler/bench", "dynamo-router-protocol/bench", "dynamo-kv-indexer/bench", "dynamo-worker-selection/bench"]
-# Links the Rattle KV indexer, slot limits, session binding and worker picker (lib/router/rattle).
-rattle = ["dynamo-kv-hashing/rattle", "dynamo-kv-indexer/rattle", "dynamo-scheduler/rattle", "dynamo-session-affinity/rattle", "dynamo-slot-tracker/rattle", "dynamo-worker-selection/rattle"]
+# Links the Rattle KV indexer, scheduler cache hits, session binding and worker picker
+# (lib/router/rattle).
+rattle = ["dynamo-kv-hashing/rattle", "dynamo-kv-indexer/rattle", "dynamo-scheduler/rattle", "dynamo-session-affinity/rattle", "dynamo-worker-selection/rattle"]
+# Also decides queue limits, policy scores and DRR credit in Rattle. Each decision is one call
+# into Rattle, about 10 ns, which slows `policy_queue` 5% to 30% (lib/router/rattle/README.md),
+# so `rattle` leaves it off.
+rattle-queue = ["rattle", "dynamo-admission/rattle"]
+# Also judges rank fullness and prefill decay in Rattle, one call per rank on every admission,
+# which slows `admission_core` up to 35% (lib/router/rattle/README.md), so `rattle` leaves it off.
+rattle-slot-limits = ["rattle", "dynamo-slot-tracker/rattle"]
 # Test-only hooks consumed by dependent crates' tests; never enable in release.
 testing = ["dynamo-scheduler/testing", "dynamo-router-protocol/testing", "dynamo-kv-indexer/testing", "dynamo-slot-tracker/testing", "dynamo-session-affinity/testing", "dynamo-worker-selection/testing", "dynamo-admission/testing"]
 

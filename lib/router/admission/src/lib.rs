@@ -24,6 +24,11 @@ pub mod host;
 mod lane_key;
 mod profile;
 mod queue;
+#[cfg(feature = "rattle")]
+mod rattle;
+
+#[cfg(feature = "rattle")]
+extern crate dynamo_rattle_sys;
 
 pub use classifier::{
     AbortCause, ClassificationError, ClassificationOverrides, ClassifyEvent, ClassifyRequest,

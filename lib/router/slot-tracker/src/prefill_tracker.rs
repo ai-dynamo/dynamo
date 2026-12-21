@@ -57,8 +57,13 @@ impl Default for PrefillLoadSnapshot {
 impl PrefillLoadSnapshot {
     /// A `now` earlier than credit settlement can read above the booked total.
     pub(super) fn active_tokens_at(&self, now: Instant) -> usize {
+        // A rank with no anchored prefill has none active, so it needs no Rattle call.
         #[cfg(feature = "rattle")]
-        let tokens = self.rattle_active_tokens_at(now);
+        let tokens = if self.anchored_prefill.is_none() {
+            0
+        } else {
+            self.rattle_active_tokens_at(now)
+        };
         #[cfg(not(feature = "rattle"))]
         let tokens = self.rust_active_tokens_at(now);
         tokens

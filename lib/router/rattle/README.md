@@ -14,6 +14,7 @@ language whose contracts are proved in AnTT. Each crate states what its Rust cou
 | `block_hash` | XXH3-64 with a seed, which `dynamo-kv-hashing` hashes every KV block with |
 | `cache_hits` | `cache_hit_estimates_from_tiered_matches` in `dynamo-scheduler`: weighted lower-tier hits and the cached tokens they cover |
 | `kv_indexer` | the KV indexer's primary tree: stores, removes, clears, matches and dumps per worker rank |
+| `queue_admission` | `PolicyQueue`'s queue limits, policy score and DRR credit in `dynamo-admission` |
 | `session_binding` | `apply_replica_update`'s outcome, `rebound_target` and `validate_dispatch_target` in `dynamo-session-affinity` |
 | `slot_limits` | `BusyThresholds::has_room` and `PrefillLoadSnapshot::active_tokens_at` in `dynamo-slot-tracker` |
 | `worker_cost` | the default policy's per-candidate cost in `dynamo-router-policies` |
@@ -39,9 +40,21 @@ The `rattle` Cargo feature of `dynamo-kv-hashing`, `dynamo-kv-indexer`, `dynamo-
 links the shared object. `DYNAMO_RATTLE_KV_INDEXER_DIR` names its folder if it isn't `out/`, and
 tests in dependent crates need it on `LD_LIBRARY_PATH`.
 
-With the feature, block hashing, cache-hit estimates, the slot limits, prefill decay, worker cost and softmax draw run in Rattle.
+With `dynamo-kv-router`'s `rattle` feature, block hashing, cache-hit estimates, session binding,
+worker cost and softmax draw run in Rattle.
 The indexer runs in Rattle when `DYN_ROUTER_KV_INDEXER_BACKEND=rattle` is set; without the
 feature that setting logs a warning and keeps the default indexer.
+
+Two more parts are opt-in because each makes a small decision per call, and a call into
+Rattle costs about 10 ns (its foreign entry looks up the thread's record), against about 1 ns
+for the inlined Rust:
+
+- **`rattle-queue`** decides queue limits and the policy score in one call per enqueue, and DRR
+  credit per class visit and settle. On `policy_queue` that is 5–14% slower on drains and
+  12–34% on a single pop.
+- **`rattle-slot-limits`** judges each rank's fullness and prefill decay, one call per rank on
+  every admission. On `admission_core` it is about 35% slower with 10,000 classes, and within
+  noise to 10% slower on the other cases.
 
 `dynamo-slot-tracker`'s `rattle-membership` feature also holds active prompts in a Rattle
 `kv_indexer` tree instead of the Rust prompt trie. `rattle` leaves it off because it is slower:

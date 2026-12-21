@@ -7,6 +7,7 @@
 //! slices: each call returns how many items there are, and fills as many as fit.
 
 use kv_indexer::{Block, Dump, EventError, Matcher, Rank, Tree};
+use queue_admission::{Limits as QueueLimits, Usage};
 use session_binding::{Entry, Target, Version};
 use slot_limits::{Limits, Load, Prefill};
 use worker_cost::{Request, Weights, Worker};
@@ -430,6 +431,66 @@ pub extern "C" fn rattle_has_room(limits: &Limits, load: &Load) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn rattle_active_prefill_tokens(prefill: &Prefill) -> u64 {
     slot_limits::active_prefill_tokens(prefill)
+}
+
+/// The first queue limit a class's usage has reached, or 0; `limit` gets its scaled value.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_queue_rejection(limits: &QueueLimits, usage: &Usage, workers: u64, limit: &mut u64) -> u8 {
+    queue_admission::rejection(limits, usage, workers, limit)
+}
+
+/// An enqueue's two decisions in one call: the first queue limit reached, or 0 with the
+/// request's policy score written to `score`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_queue_enqueue(
+    limits: &QueueLimits,
+    usage: &Usage,
+    workers: u64,
+    limit: &mut u64,
+    policy: u8,
+    cost: u64,
+    arrival_offset_secs: f64,
+    priority_jump: f64,
+    score: &mut f64,
+) -> u8 {
+    let kind = queue_admission::rejection(limits, usage, workers, limit);
+    if kind == queue_admission::ADMITTED {
+        *score = queue_admission::score(policy, cost, arrival_offset_secs, priority_jump);
+    }
+    kind
+}
+
+/// A queued request's policy score. It may be NaN, with any bits.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_queue_score(policy: u8, cost: u64, arrival_offset_secs: f64, priority_jump: f64) -> f64 {
+    queue_admission::score(policy, cost, arrival_offset_secs, priority_jump)
+}
+
+/// One ordinary DRR visit to a class; whether it dispatches its head.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_drr_visit(deficit: &mut u64, quantum: u64, cost: u64) -> bool {
+    queue_admission::visit(deficit, quantum, cost)
+}
+
+/// The whole DRR rounds a class needs to afford its head. `quantum` must not be 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_drr_rounds(cost: u64, deficit: u64, quantum: u64) -> u64 {
+    if quantum == 0 {
+        return u64::MAX;
+    }
+    queue_admission::rounds(cost, deficit, quantum)
+}
+
+/// A class's credit after `rounds` whole DRR rounds.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_drr_grant(deficit: u64, quantum: u64, rounds: u64) -> u64 {
+    queue_admission::grant(deficit, quantum, rounds)
+}
+
+/// A class's credit once a dispatched head is settled.
+#[unsafe(no_mangle)]
+pub extern "C" fn rattle_drr_settle(deficit: u64, cost: u64, admitted: bool, empty: bool) -> u64 {
+    queue_admission::settle(deficit, cost, admitted, empty)
 }
 
 /// What a replica's binding update does to the local session entry.

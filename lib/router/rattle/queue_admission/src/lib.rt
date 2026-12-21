@@ -1,0 +1,179 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The decisions of `dynamo_admission::PolicyQueue` in Rattle: whether a class's queue limits
+//! reject a request (`queue_rejection`), its policy score (`queue_policy_score`), and the
+//! deficit-round-robin credit that picks which class dispatches next (`select_next`, `settle`).
+
+#![targets("x86_64-linux")]
+
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+
+/// A class's per-worker queue limits. A limit applies only when its flag is set.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub has_requests: bool,
+    pub requests: u64,
+    pub has_raw_isl_tokens: bool,
+    pub raw_isl_tokens: u64,
+    pub has_cached_tokens: bool,
+    pub cached_tokens: u64,
+}
+
+/// What a class already holds queued.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Usage {
+    pub requests: u64,
+    pub raw_isl_tokens: u64,
+    pub cached_tokens: u64,
+}
+
+/// No limit is reached.
+pub const ADMITTED: u8 = 0;
+/// The queued requests reached their limit.
+pub const REQUESTS: u8 = 1;
+/// The queued raw input tokens reached their limit.
+pub const RAW_ISL_TOKENS: u8 = 2;
+/// The queued cached tokens reached their limit.
+pub const CACHED_TOKENS: u8 = 3;
+
+/// `per_worker` limit scaled to `workers`, saturating.
+#[total]
+pub fn scaled(per_worker: u64, workers: u64) -> u64
+    ensures { result ≡ min (2 ^ 64 - 1) (per_worker * workers) }
+{
+    per_worker.saturating_mul(workers)
+}
+
+/// The first limit, in the order requests, raw input tokens, cached tokens, that the class's
+/// usage has already reached with `workers` workers: the request that crosses a limit is
+/// still admitted. `limit` is set to that limit's scaled value.
+#[total]
+pub fn rejection(limits: &Limits, usage: &Usage, workers: u64, limit: &mut u64) -> u8
+    ensures unlimited {
+        limits.now.has_requests ≡ false → limits.now.has_raw_isl_tokens ≡ false
+            → limits.now.has_cached_tokens ≡ false → result ≡ types.ADMITTED
+    }
+    ensures requests {
+        limits.now.has_requests ≡ true
+            → min (2 ^ 64 - 1) (limits.now.requests * workers) ≤ usage.now.requests
+            → result ≡ types.REQUESTS × limit.new ≡ min (2 ^ 64 - 1) (limits.now.requests * workers)
+    }
+    ensures under {
+        (limits.now.has_requests ≡ true → usage.now.requests < min (2 ^ 64 - 1) (limits.now.requests * workers))
+            → (limits.now.has_raw_isl_tokens ≡ true
+                → usage.now.raw_isl_tokens < min (2 ^ 64 - 1) (limits.now.raw_isl_tokens * workers))
+            → (limits.now.has_cached_tokens ≡ true
+                → usage.now.cached_tokens < min (2 ^ 64 - 1) (limits.now.cached_tokens * workers))
+            → result ≡ types.ADMITTED
+    }
+{
+    if limits.has_requests {
+        let cap = scaled(limits.requests, workers);
+        if usage.requests >= cap {
+            *limit = cap;
+            return REQUESTS;
+        }
+    }
+    if limits.has_raw_isl_tokens {
+        let cap = scaled(limits.raw_isl_tokens, workers);
+        if usage.raw_isl_tokens >= cap {
+            *limit = cap;
+            return RAW_ISL_TOKENS;
+        }
+    }
+    if limits.has_cached_tokens {
+        let cap = scaled(limits.cached_tokens, workers);
+        if usage.cached_tokens >= cap {
+            *limit = cap;
+            return CACHED_TOKENS;
+        }
+    }
+    ADMITTED
+}
+
+pub const EDF: u8 = 0;
+pub const FCFS: u8 = 1;
+pub const LCFS: u8 = 2;
+pub const WSPT: u8 = 3;
+
+/// `x.max(0.0)` in Rust: NaN and both zeros give `0.0`.
+#[total]
+fn at_least_zero(x: MaybeNan<f64>) -> MaybeNan<f64> {
+    if x > MaybeNan::new(0.0) { x } else { MaybeNan::new(0.0) }
+}
+
+/// The order score within a strict-priority tier and due time; higher dispatches first.
+/// EDF has none. FCFS favours earlier arrivals and LCFS later ones, each shifted by the
+/// request's priority jump; WSPT divides one plus the jump by the request's cost. A negative
+/// jump or arrival offset counts as zero. It may be NaN, with any bits.
+#[total]
+pub fn score(policy: u8, cost: u64, arrival_offset_secs: f64, priority_jump: f64) -> f64 {
+    let jump = at_least_zero(MaybeNan::new(priority_jump));
+    let arrival = at_least_zero(MaybeNan::new(arrival_offset_secs));
+    let value = if policy == FCFS {
+        jump - arrival
+    } else if policy == LCFS {
+        jump + arrival
+    } else if policy == WSPT {
+        (MaybeNan::new(1.0) + jump) / FloatCast::<MaybeNan<f64>>::cast(cost)
+    } else {
+        MaybeNan::new(0.0)
+    };
+    f64::from_bits(value.to_bits())
+}
+
+/// One ordinary visit of the DRR ring to a class whose best head costs `cost`. A class with
+/// credit for the head takes it without a new quantum; otherwise it gains one quantum,
+/// saturating, and takes the head if that is enough. Returns whether the class dispatches.
+#[total]
+pub fn visit(deficit: &mut u64, quantum: u64, cost: u64) -> bool
+    ensures spend { cost ≤ deficit.old → result ≡ true × deficit.new ≡ deficit.old }
+    ensures grant {
+        deficit.old < cost
+            → deficit.new ≡ min (2 ^ 64 - 1) (deficit.old + quantum)
+                × (result ≡ true ↔ cost ≤ min (2 ^ 64 - 1) (deficit.old + quantum))
+    }
+{
+    if cost <= *deficit {
+        return true;
+    }
+    *deficit = deficit.saturating_add(quantum);
+    cost <= *deficit
+}
+
+/// The whole rounds of `quantum` a class with `deficit` credit needs to afford `cost`.
+#[total]
+pub fn rounds(cost: u64, deficit: u64, quantum: u64) -> u64
+    requires { quantum ≢ 0 }
+    ensures { result * quantum + deficit ≥ cost }
+    ensures { (result ≡ 0 × cost ≤ deficit) ⊎ (result * quantum + deficit < cost + quantum) }
+{
+    let missing = if cost > deficit { cost - deficit } else { 0 };
+    missing.div_ceil(quantum)
+}
+
+/// The credit of a class after `rounds` whole rounds of its `quantum`, saturating.
+#[total]
+pub fn grant(deficit: u64, quantum: u64, rounds: u64) -> u64
+    ensures { result ≡ min (2 ^ 64 - 1) (deficit + min (2 ^ 64 - 1) (quantum * rounds)) }
+{
+    deficit.saturating_add(quantum.saturating_mul(rounds))
+}
+
+/// The credit a class keeps once a head it dispatched for `cost` is settled: an admitted
+/// head spends its cost, any other outcome spends nothing, and a class left empty keeps none.
+#[total]
+pub fn settle(deficit: u64, cost: u64, admitted: bool, empty: bool) -> u64
+    ensures { empty ≡ true → result ≡ 0 }
+    ensures { empty ≡ false → admitted ≡ false → result ≡ deficit }
+    ensures { empty ≡ false → admitted ≡ true → result ≡ deficit - cost }
+{
+    if empty {
+        return 0;
+    }
+    if admitted { deficit.saturating_sub(cost) } else { deficit }
+}
