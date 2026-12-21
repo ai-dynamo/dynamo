@@ -468,21 +468,6 @@ class TestDeferredAbortGuard:
         generation_result.abort.assert_called_once()
 
     @pytest.mark.asyncio
-    @pytest.mark.timeout(5)
-    async def test_failed_deferred_abort_keeps_live_request_in_flight(self):
-        handler = self._make_handler()
-        assert await handler._mark_request_started()
-        result = MagicMock(finished=False)
-        result.__aiter__.return_value = [result]
-        result.abort.side_effect = RuntimeError("executor unreachable")
-
-        with pytest.raises(RuntimeError, match="executor unreachable"):
-            await handler._drain_and_abort(result)
-
-        assert handler._inflight_requests == 1
-        assert not handler._no_inflight_requests.is_set()
-
-    @pytest.mark.asyncio
     async def test_no_guard_in_non_disagg_mode(self):
         """Without _DeferredAbort wrapper, abort fires immediately on cancel."""
         handler = self._make_handler()
@@ -546,29 +531,21 @@ class TestDeferredAbortGuard:
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(5)
-    async def test_shutdown_calls_abort_directly(self):
-        """Shutdown calls abort on whatever is passed (wrapper or real), immediately."""
+    async def test_unconfirmed_drain_failure_blocks_sleep(self):
         handler = self._make_handler()
-        handler.shutdown_event = asyncio.Event()
-
-        # Pass a _DeferredAbort wrapper — shutdown should still call .abort()
-        generation_result = MagicMock()
-        generation_result.finished = False
-        guard = _DeferredAbort(generation_result)
-
-        context = MagicMock()
-        killed_future = asyncio.get_event_loop().create_future()
-        context.async_killed_or_stopped.return_value = killed_future
-        context.id.return_value = "test-shutdown"
-
-        task = asyncio.create_task(handler._handle_cancellation(guard, context))
-        handler.shutdown_event.set()
-
-        with pytest.raises(EngineShutdown):
-            await task
-        generation_result.abort.assert_not_called()
+        assert await handler._mark_request_started()
+        result = MagicMock(finished=False)
+        guard = _DeferredAbort(result)
+        guard.abort()
         guard.signal_first_token(finished=False)
-        generation_result.abort.assert_called_once()
+        result.aresult = mock.AsyncMock(side_effect=RuntimeError("read failed"))
+
+        with pytest.raises(RuntimeError, match="read failed"):
+            await handler._drain_and_abort(guard)
+
+        result.abort.assert_called_once()
+        assert handler._inflight_requests == 1
+        assert not handler._no_inflight_requests.is_set()
 
 
 class TestMultimodalGuard:
@@ -1220,10 +1197,12 @@ class TestGenerateLocally:
     @pytest.mark.asyncio
     @pytest.mark.fault_tolerance
     @pytest.mark.timeout(5)
-    @pytest.mark.parametrize("cancel", ["monitor", "handoff", "reader"])
-    @pytest.mark.parametrize("finished", [False, True])
-    async def test_deferred_decode_abort(self, cancel, finished):
-        """A cancelled decode must keep its slot through the KV transfer."""
+    @pytest.mark.parametrize("cancel", ["monitor", "handoff", "reader", "shutdown"])
+    @pytest.mark.parametrize(
+        "outcome", ["terminal", "abort", "abort_failure", "drain_failure"]
+    )
+    async def test_deferred_decode_abort(self, cancel, outcome, caplog):
+        """Keep one reader and the in-flight slot until the executor finishes."""
         handler = self._make_handler()
         handler.disaggregation_mode = DisaggregationMode.DECODE
         handler._setup_disaggregated_params_for_mode = MagicMock(
@@ -1236,21 +1215,42 @@ class TestGenerateLocally:
         handler.generate_endpoint = None
         handler._pause_controller.pause = mock.AsyncMock()
         context = self._make_context()
+        if cancel == "shutdown":
+            handler.shutdown_event = asyncio.Event()
         cancelled = asyncio.Event()
         token = asyncio.Event()
+        finished = outcome == "terminal"
+        attempted = asyncio.Event()
+        completed = asyncio.Event()
         result = MagicMock(finished=False)
         reads = 0
         handle_cancellation = handler._handle_cancellation
 
+        def abort():
+            attempted.set()
+            if outcome == "abort_failure":
+                raise RuntimeError("executor unreachable")
+
+        async def finish():
+            await completed.wait()
+            result.finished = True
+            if outcome == "drain_failure":
+                raise RuntimeError("executor stopped")
+            return result
+
         async def monitor(target, ctx):
-            await handle_cancellation(target, ctx)
-            cancelled.set()
+            try:
+                await handle_cancellation(target, ctx)
+            finally:
+                cancelled.set()
 
         async def read(_):
             nonlocal reads
             reads += 1
             if reads == 1:
-                if cancel == "reader":
+                if cancel == "shutdown":
+                    handler.shutdown_event.set()
+                elif cancel == "reader":
                     cancelled.set()
                 else:
                     context.async_killed_or_stopped.return_value.set_result(None)
@@ -1261,6 +1261,8 @@ class TestGenerateLocally:
             )
 
         handler._handle_cancellation = monitor
+        result.abort.side_effect = abort
+        result.aresult = mock.AsyncMock(side_effect=finish)
         result.__aiter__ = read
         handler.engine.llm.generate_async.return_value = result
         request = {"token_ids": [1, 2], "max_tokens": 3}
@@ -1270,7 +1272,7 @@ class TestGenerateLocally:
         assert reads == 1
         result.abort.assert_not_called()
 
-        if cancel != "monitor":
+        if cancel in ("reader", "handoff"):
             reader.cancel()
             assert await reader is None
             assert handler._inflight_requests == 1
@@ -1281,13 +1283,31 @@ class TestGenerateLocally:
         await asyncio.sleep(0)
         handler._pause_controller.pause.assert_not_awaited()
         token.set()
-        assert await reader is None
+        if cancel == "shutdown":
+            with pytest.raises(EngineShutdown):
+                await reader
+        else:
+            assert await reader is None
+        if not finished:
+            await attempted.wait()
+            assert handler._inflight_requests == 1
+            assert not handler._no_inflight_requests.is_set()
+            handler._pause_controller.pause.assert_not_awaited()
+            completed.set()
         assert (await release)["status"] == "ok"
+        assert result.finished
         handler._pause_controller.pause.assert_awaited_once()
         assert handler._inflight_requests == 0
         assert not handler._deferred_aborts
-        assert reads == (1 if cancel == "monitor" else 2)
+        assert reads == (2 if cancel in ("reader", "handoff") else 1)
         assert result.abort.call_count == (0 if finished else 1)
+        if outcome in ("abort_failure", "drain_failure"):
+            assert any(
+                context.id() in record.getMessage()
+                and record.exc_info
+                and isinstance(record.exc_info[1], RuntimeError)
+                for record in caplog.records
+            )
 
     @pytest.mark.asyncio
     async def test_generation_only_early_cached_tokens_use_kv_reuse_metrics(self):

@@ -245,7 +245,7 @@ class _DeferredAbort:
 
     def __init__(self, generation_result: Optional[GenerationResult] = None) -> None:
         self.result = generation_result
-        self._first_token_received = False
+        self.first_token_received = False
         self._requested = False
         self.pending: Optional[GenerationResult] = None
 
@@ -255,27 +255,21 @@ class _DeferredAbort:
 
     def reader_cancelled(self) -> None:
         # The reader can be cancelled before the monitor observes the stop.
-        if not self._first_token_received:
+        if not self.first_token_received:
             self.pending = self.result
 
     def abort(self) -> None:
         if self._requested or self.result is None or self.result.finished:
             return
         self._requested = True
-        if self._first_token_received:
+        if self.first_token_received:
             self.result.abort()
 
     def signal_first_token(self, finished: bool) -> bool:
         """Return whether the consumer should stop after a deferred abort."""
-        self._first_token_received = True
-        result = self.result
-        if (
-            self._requested
-            and not finished
-            and result is not None
-            and not result.finished
-        ):
-            result.abort()
+        self.first_token_received = True
+        if self._requested and not finished:
+            self.pending = self.result
         return self._requested
 
 
@@ -406,23 +400,35 @@ class HandlerBase(BaseGenerativeHandler):
             if self._inflight_requests == 0:
                 self._no_inflight_requests.set()
 
-    async def _drain_and_abort(self, result: GenerationResult) -> None:
-        drained = False
+    async def _drain_and_abort(self, guard: _DeferredAbort) -> None:
+        result = guard.pending
+        if result is None:
+            return
         try:
-            async for first in result:
-                if not first.finished and not result.finished:
+            if not guard.first_token_received and not result.finished:
+                await anext(aiter(result))
+            if not result.finished:
+                try:
                     result.abort()
-                break
-            drained = True
+                finally:
+                    # Even a successful abort only queues cancellation.
+                    if not result.finished:
+                        await result.aresult()
         finally:
-            # If abort failed with a live executor, sleep must still time out.
-            if drained or result.finished:
+            # A failed or interrupted read does not imply executor completion.
+            if result.finished:
                 await self._mark_request_finished()
 
-    def _abort_done(self, task: asyncio.Task[None]) -> None:
+    def _abort_done(self, request_id: str, task: asyncio.Task[None]) -> None:
         self._deferred_aborts.discard(task)
-        if not task.cancelled() and (error := task.exception()) is not None:
-            logger.error("Deferred decode abort failed", exc_info=error)
+        if task.cancelled():
+            logger.warning("Deferred decode abort cancelled for request %s", request_id)
+        elif (error := task.exception()) is not None:
+            logger.error(
+                "Deferred decode abort failed for request %s",
+                request_id,
+                exc_info=error,
+            )
 
     async def _wait_for_inflight_requests(self, timeout_s: float) -> None:
         try:
@@ -1108,14 +1114,19 @@ class HandlerBase(BaseGenerativeHandler):
                 yield chunk
         finally:
             nvtx_stages.close()
-            pending = abort_guard.pending if abort_guard is not None else None
-            if pending is None or pending.finished:
+            if (
+                abort_guard is None
+                or abort_guard.pending is None
+                or abort_guard.finished
+            ):
                 await self._mark_request_finished()
             else:
                 # Transfer the existing slot even if sleep has closed admission.
-                task = asyncio.create_task(self._drain_and_abort(pending))
+                task = asyncio.create_task(self._drain_and_abort(abort_guard))
                 self._deferred_aborts.add(task)
-                task.add_done_callback(self._abort_done)
+                task.add_done_callback(
+                    functools.partial(self._abort_done, context.id())
+                )
 
     async def _generate_locally_impl(
         self,
