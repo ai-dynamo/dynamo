@@ -8,11 +8,15 @@ use std::fmt;
 
 use dynamo_router_protocol::worker::WorkerId;
 
+use crate::experimental::encoder_work::EncoderWork;
+use crate::inputs::HostedLookups;
 use crate::{
     ScoredWorkerCandidate, SelectionFailure, WorkerDevice, WorkerInputView, WorkerInputs,
     WorkerPicker, WorkerSelectionPolicyError, WorkerSelectionRequest,
     host::{CallerHints, WorkerSelectionRequestHostExt, request_info},
 };
+
+pub(crate) type EncoderWorkLookup<'a> = &'a dyn Fn(WorkerId) -> EncoderWork;
 
 /// Request metadata a routing host without the KV path supplies for one selection.
 ///
@@ -69,8 +73,7 @@ impl HostedWorkerPicker {
         Self { picker, inputs }
     }
 
-    /// The picker's declared inputs, frozen when the policy was built: [`WorkerInputs::NONE`]
-    /// or [`WorkerInputs::ACTIVE_REQUESTS`].
+    /// The picker's declared inputs, frozen when the policy was built.
     pub fn inputs(&self) -> WorkerInputs {
         self.inputs
     }
@@ -90,7 +93,7 @@ impl HostedWorkerPicker {
         active_requests: Option<&dyn Fn(WorkerId) -> u64>,
         request: &HostedSelectionRequest,
     ) -> Result<WorkerId, SelectionFailure> {
-        self.select_with_rows(ids, active_requests, None, request, &OnceCell::new())
+        self.select_with_rows(ids, active_requests, None, request, &OnceCell::new(), None)
     }
 
     /// [`Self::select`], with `devices` returning the device each worker registered with,
@@ -109,6 +112,26 @@ impl HostedWorkerPicker {
             Some(devices),
             request,
             &OnceCell::new(),
+            None,
+        )
+    }
+
+    /// Run a dedicated picker on borrowed media summaries before booking the request.
+    pub fn select_encoder(
+        &self,
+        ids: &[WorkerId],
+        active_requests: &dyn Fn(WorkerId) -> u64,
+        devices: &dyn Fn(WorkerId) -> Option<WorkerDevice>,
+        incoming: &EncoderWork,
+        outstanding: EncoderWorkLookup<'_>,
+    ) -> Result<WorkerId, SelectionFailure> {
+        self.select_with_rows(
+            ids,
+            Some(active_requests),
+            Some(devices),
+            &HostedSelectionRequest::new(0),
+            &OnceCell::new(),
+            Some((incoming, outstanding)),
         )
     }
 
@@ -120,6 +143,7 @@ impl HostedWorkerPicker {
         devices: Option<&dyn Fn(WorkerId) -> Option<WorkerDevice>>,
         request: &HostedSelectionRequest,
         rows: &OnceCell<Vec<ScoredWorkerCandidate>>,
+        work: Option<(&EncoderWork, EncoderWorkLookup<'_>)>,
     ) -> Result<WorkerId, SelectionFailure> {
         if ids.is_empty() {
             return Err(SelectionFailure::NoCandidates);
@@ -133,10 +157,26 @@ impl HostedWorkerPicker {
         } else {
             None
         };
-        let row = self.picker.pick(
-            &request.selection_request(),
-            WorkerInputView::hosted(ids, rows, active_requests, devices),
-        )?;
+        let mut request = request.selection_request();
+        let outstanding = if self.inputs.contains(WorkerInputs::ENCODER_WORK) {
+            let (incoming, outstanding) = work.ok_or_else(|| {
+                WorkerSelectionPolicyError::failed(
+                    "picker declared ENCODER_WORK, but the host supplied no media summary",
+                )
+            })?;
+            request.encoder_work = Some(incoming);
+            Some(outstanding)
+        } else {
+            None
+        };
+        let lookups = HostedLookups {
+            active_requests,
+            devices,
+            encoder_work: outstanding,
+        };
+        let row = self
+            .picker
+            .pick(&request, WorkerInputView::hosted(ids, rows, &lookups))?;
         let Some(&worker_id) = ids.get(row) else {
             return Err(WorkerSelectionPolicyError::InvalidPickerRow {
                 row,
@@ -377,7 +417,7 @@ mod tests {
 
         let rows = OnceCell::new();
         let selected = hosted(LastRowPicker)
-            .select_with_rows(&[3, 5, 9], None, None, &request(), &rows)
+            .select_with_rows(&[3, 5, 9], None, None, &request(), &rows, None)
             .unwrap();
         assert_eq!(selected, 9);
         assert!(rows.get().is_none());
@@ -403,7 +443,7 @@ mod tests {
 
         let rows = OnceCell::new();
         let selected = hosted(CandidatesPicker)
-            .select_with_rows(&[3, 5, 9], None, None, &request(), &rows)
+            .select_with_rows(&[3, 5, 9], None, None, &request(), &rows, None)
             .unwrap();
         assert_eq!(selected, 5);
         assert_eq!(rows.get().map(Vec::len), Some(3));
@@ -445,6 +485,60 @@ mod tests {
             .select(&[3, 5, 9], Some(&counts), &request())
             .unwrap();
         assert_eq!(reads.get(), 0);
+    }
+
+    #[test]
+    fn encoder_work_is_opt_in_and_looks_up_only_requested_rows() {
+        use crate::experimental::encoder_work::{
+            ENCODER_WORK, EncoderWorkByRow, EncoderWorkRequest,
+        };
+        use crate::host::encoder_work;
+
+        struct ReadWork(WorkerInputs);
+        impl WorkerPicker for ReadWork {
+            fn required_worker_inputs(&self) -> WorkerInputs {
+                self.0
+            }
+
+            fn pick(
+                &self,
+                request: &WorkerSelectionRequest<'_>,
+                input: WorkerInputView<'_>,
+            ) -> Result<usize, WorkerSelectionPolicyError> {
+                assert_eq!(input.active_requests(0), None);
+                if self.0 == ENCODER_WORK {
+                    assert_eq!(request.encoder_work().unwrap().images(), 2);
+                    assert_eq!(
+                        input.active_encoder_work(1).unwrap().video_frames(),
+                        Some(8)
+                    );
+                } else {
+                    assert_eq!(request.encoder_work(), None);
+                    assert_eq!(input.active_encoder_work(1), None);
+                }
+                Ok(1)
+            }
+        }
+        let incoming = encoder_work(2, 0, 0, 0, None, Some((0, 0)));
+        for group in [WorkerInputs::NONE, ENCODER_WORK] {
+            let Ok(picker) = policy(vec![], vec![], ReadWork(group)).into_encoder_picker() else {
+                panic!("dedicated picker")
+            };
+            let selected = picker
+                .select_encoder(
+                    &[10, 20],
+                    &|_| panic!("undeclared"),
+                    &|_| None,
+                    &incoming,
+                    &|worker| {
+                        assert_eq!(group, ENCODER_WORK);
+                        assert_eq!(worker, 20);
+                        encoder_work(0, 1, 0, 0, Some(0), Some((8, 4096)))
+                    },
+                )
+                .unwrap();
+            assert_eq!(selected, 20);
+        }
     }
 
     #[test]

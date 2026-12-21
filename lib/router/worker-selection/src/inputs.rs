@@ -28,7 +28,7 @@ pub struct CandidateData {
     /// The request's preference for this rank's taints, when asked for and not pinned.
     pub preferred_taint_multiplier: Option<f64>,
     /// The worker's data-parallel size, set only on prepared rows so the scheduler actor can
-    /// tell a fully full worker without a config lookup. Host-only. A `u16` fits the three
+    /// tell a fully full worker without a config lookup. Host-only. A `u16` fits the two
     /// bytes left in the 128-byte row; no worker has more ranks than that.
     pub dp_size: u16,
 }
@@ -442,6 +442,14 @@ pub struct WorkerInputView<'a> {
     decode_progress: Option<&'a dyn crate::host::DecodeProgressSource>,
 }
 
+// A single borrowed table keeps the by-value KV picker view independent of
+// the number of optional lookups on hosted routes.
+pub(crate) struct HostedLookups<'a> {
+    pub active_requests: Option<&'a dyn Fn(WorkerId) -> u64>,
+    pub devices: Option<WorkerDeviceLookup<'a>>,
+    pub encoder_work: Option<crate::hosted::EncoderWorkLookup<'a>>,
+}
+
 /// Where a picker's rows come from.
 #[derive(Clone, Copy)]
 enum PickerRows<'a> {
@@ -458,10 +466,7 @@ enum PickerRows<'a> {
     Hosted {
         worker_ids: &'a [WorkerId],
         rows: &'a OnceCell<Vec<ScoredWorkerCandidate>>,
-        // Keyed by worker ID; set only for a picker that declared ACTIVE_REQUESTS.
-        active_requests: Option<&'a dyn Fn(WorkerId) -> u64>,
-        // Keyed by worker ID; set when the host knows its workers' devices.
-        devices: Option<WorkerDeviceLookup<'a>>,
+        lookups: &'a HostedLookups<'a>,
     },
 }
 
@@ -674,21 +679,34 @@ impl<'a> WorkerInputView<'a> {
     pub(crate) fn hosted(
         worker_ids: &'a [WorkerId],
         rows: &'a OnceCell<Vec<ScoredWorkerCandidate>>,
-        active_requests: Option<&'a dyn Fn(WorkerId) -> u64>,
-        devices: Option<WorkerDeviceLookup<'a>>,
+        lookups: &'a HostedLookups<'a>,
     ) -> Self {
         Self {
             rows: PickerRows::Hosted {
                 worker_ids,
                 rows,
-                active_requests,
-                devices,
+                lookups,
             },
             cache: None,
             load: None,
             resident_blocks: None,
             decode_progress: None,
         }
+    }
+
+    pub(crate) fn encoder_work_for_row(
+        self,
+        row: usize,
+    ) -> Option<crate::experimental::encoder_work::EncoderWork> {
+        let PickerRows::Hosted {
+            worker_ids,
+            lookups,
+            ..
+        } = self.rows
+        else {
+            return None;
+        };
+        Some(lookups.encoder_work?(*worker_ids.get(row)?))
     }
 
     pub(crate) fn with_decode_progress(
@@ -807,10 +825,10 @@ impl<'a> WorkerInputView<'a> {
             }
             PickerRows::Hosted {
                 worker_ids,
-                active_requests,
+                lookups,
                 ..
             } => {
-                let active_requests = active_requests?;
+                let active_requests = lookups.active_requests?;
                 worker_ids
                     .get(row)
                     .map(|&worker_id| active_requests(worker_id))
@@ -827,10 +845,10 @@ impl<'a> WorkerInputView<'a> {
             PickerRows::Materialized { .. } => None,
             PickerRows::Hosted {
                 worker_ids,
-                devices,
+                lookups,
                 ..
             } => {
-                let devices = devices?;
+                let devices = lookups.devices?;
                 devices(*worker_ids.get(row)?)
             }
         }

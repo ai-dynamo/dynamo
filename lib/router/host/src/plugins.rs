@@ -68,7 +68,9 @@ pub(crate) struct HostedInstanceSelector {
 
 impl InstanceSelector for HostedInstanceSelector {
     fn reads_active_requests(&self) -> bool {
-        self.picker.inputs().contains(WorkerInputs::ACTIVE_REQUESTS)
+        let inputs = self.picker.inputs();
+        inputs.contains(WorkerInputs::ACTIVE_REQUESTS)
+            || inputs.contains(WorkerInputs::ENCODER_WORK)
     }
 
     fn policy_name(&self) -> Option<&str> {

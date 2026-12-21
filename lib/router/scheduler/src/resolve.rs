@@ -99,6 +99,10 @@ pub enum PluginConfigError {
         "the worker-selection policy for {role} reads worker devices, which the KV path does not supply; select it with its --router-mode, such as --router-mode device-aware-weighted, instead of naming it in worker_selection.{role}"
     )]
     DevicesUnavailable { role: &'static str },
+    #[error(
+        "the worker-selection policy for {role} reads encoder work, which only a dedicated encoder picker can access"
+    )]
+    EncoderWorkUnavailable { role: &'static str },
 }
 
 /// Work out the router's responsibilities for one role, or reject the config with a message that
@@ -111,7 +115,7 @@ pub enum PluginConfigError {
 /// - the selection, or a configured hint policy, reads [`WorkerInputs::KV_COPY`] but the KV index
 ///   can't keep the request's block chain (`kv_chain_retention` is false);
 /// - the selection reads worker devices ([`WorkerInputs::DEVICE`]), which only `PushRouter`'s
-///   hosted path supplies.
+///   hosted path supplies, or encoder work, which only a dedicated Encode picker receives.
 ///
 /// Default hint policies are passive: they add no inputs, and do without copy data where the
 /// index can't provide it.
@@ -128,6 +132,9 @@ pub(crate) fn resolve_role(
     let role_label = role.as_str();
     let (policies, defaults) = hint_policies.into_parts();
     let selection_inputs = selection.required_worker_inputs();
+    if selection_inputs.contains(WorkerInputs::ENCODER_WORK) {
+        return Err(PluginConfigError::EncoderWorkUnavailable { role: role_label });
+    }
     if selection_inputs.contains(WorkerInputs::DEVICE) {
         return Err(PluginConfigError::DevicesUnavailable { role: role_label });
     }
@@ -212,6 +219,7 @@ fn input_names(inputs: WorkerInputs) -> String {
         (WorkerInputs::PREFERRED_TAINT, "PREFERRED_TAINT"),
         (WorkerInputs::ACTIVE_REQUESTS, "ACTIVE_REQUESTS"),
         (WorkerInputs::DEVICE, "DEVICE"),
+        (WorkerInputs::ENCODER_WORK, "ENCODER_WORK"),
     ]
     .into_iter()
     .filter(|(input, _)| inputs.contains(*input))

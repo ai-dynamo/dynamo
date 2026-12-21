@@ -371,7 +371,7 @@ impl WorkerSelectionPolicy {
         }
     }
 
-    fn can_run_hosted(&self) -> bool {
+    fn can_run_hosted(&self, supported: WorkerInputs) -> bool {
         if self.runtime.is_some() {
             return false;
         }
@@ -382,8 +382,7 @@ impl WorkerSelectionPolicy {
                 let state = state.borrow();
                 state.filters.is_empty()
                     && state.scorers.is_empty()
-                    && (WorkerInputs::ACTIVE_REQUESTS | WorkerInputs::DEVICE)
-                        .contains(state.picker_declared_inputs)
+                    && supported.contains(state.picker_declared_inputs)
             }
         }
     }
@@ -482,7 +481,19 @@ impl crate::host::WorkerSelectionPolicyHostExt for WorkerSelectionPolicy {
     }
 
     fn into_hosted_picker(self) -> Result<HostedWorkerPicker, Self> {
-        if !self.can_run_hosted() {
+        if self
+            .required_worker_inputs()
+            .contains(WorkerInputs::ENCODER_WORK)
+        {
+            return Err(self);
+        }
+        self.into_encoder_picker()
+    }
+
+    fn into_encoder_picker(self) -> Result<HostedWorkerPicker, Self> {
+        let supported =
+            WorkerInputs::ACTIVE_REQUESTS | WorkerInputs::DEVICE | WorkerInputs::ENCODER_WORK;
+        if !self.can_run_hosted(supported) {
             return Err(self);
         }
         #[cfg_attr(

@@ -656,7 +656,7 @@ The frontend uses the policy file advertised by the dedicated encoder when prese
 
 Discovery checks compatibility when preparing each dedicated encoder worker set. It resolves the encoder entry at that point if a KV override masked it at startup or the worker advertised a different file. To switch files on the same endpoint, withdraw the old registration and register a new generation. Editing a file in place does not reload it. A policy that requires KV state, filters, scorers, runtime updates or nonempty `hints` prevents that set from activating. The error identifies the model and policy file.
 
-Use `round-robin`, `random`, `least-loaded`, `device-aware-weighted`, or a linked Rust picker that uses only eligible worker IDs, active request counts, and registered device types. This hop supplies no session ID, prompt tokens, or image dimensions to the picker. The setting leaves Python workers that call encoders directly unchanged.
+Use `round-robin`, `random`, `least-loaded`, `device-aware-weighted`, or a linked Rust picker. Pickers can use eligible worker IDs, active request counts, registered device types, and [experimental encoder work inputs](../../developer-guide/knowledge-base/modular-components/router/custom-worker-selection.mdx#encoder-work). The built-in policies ignore media counts and shapes. This hop supplies no session ID or prompt tokens to the picker. The setting leaves Python workers that call encoders directly unchanged.
 
 #### Built-in policies
 
