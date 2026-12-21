@@ -697,11 +697,11 @@ jobs:
     - name: Compile Tests with every Rattle feature
       run: |
         cargo test --locked --workspace --no-run \
-          --features dynamo-kv-router/rattle-queue,dynamo-kv-router/rattle-slot-limits,dynamo-kv-router/rattle-lower-tier,dynamo-slot-tracker/rattle-membership
+          --features dynamo-kv-router/rattle-all,dynamo-router-host/rattle,dynamo-router-policies/rattle
     - name: Run Unit Tests with every Rattle feature
       run: |
         cargo test --locked --workspace --lib --bins --tests --examples \
-          --features dynamo-kv-router/rattle-queue,dynamo-kv-router/rattle-slot-limits,dynamo-kv-router/rattle-lower-tier,dynamo-slot-tracker/rattle-membership
+          --features dynamo-kv-router/rattle-all,dynamo-router-host/rattle,dynamo-router-policies/rattle
 
   rust-clippy:
     needs: changed-files
