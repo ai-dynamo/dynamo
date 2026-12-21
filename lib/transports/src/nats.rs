@@ -1540,7 +1540,7 @@ mod tests {
         };
 
         // Set up client
-        let client_options = ClientOptions::builder()
+        let client_options = builder_without_tls_env()
             .server("nats://localhost:4222")
             .build()
             .expect("Failed to build client options");
@@ -1588,7 +1588,7 @@ mod tests {
         let timeout = time::Duration::from_secs(0);
 
         // Connect to NATS client first to delete stream if it exists
-        let client_options = Client::builder()
+        let client_options = builder_without_tls_env()
             .server(nats_server.clone())
             .build()
             .expect("Failed to build client options");
