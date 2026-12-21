@@ -184,13 +184,14 @@ dynamo_exit_trap() {
 
 wait_any_exit() {
     trap 'dynamo_reap_and_exit 0' TERM INT
+    # In wait-all mode, the last background PID remains set after its job exits.
+    if [[ "${DYN_LAUNCH_WAIT_ALL:-}" == "1" && -n "${!:-}" ]]; then
+        wait
+        dynamo_reap_and_exit 0
+    fi
     if ! jobs -p | grep -q .; then
         echo "wait_any_exit: no background processes found (script bug: did you forget '&'?)" >&2
         exit 1
-    fi
-    if [[ "${DYN_LAUNCH_WAIT_ALL:-}" == "1" ]]; then
-        wait
-        dynamo_reap_and_exit 0
     fi
     # `|| _rc=$?` keeps set -e from swallowing the child's exit code.
     local _rc=0

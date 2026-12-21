@@ -4,14 +4,34 @@
 #
 # Shared helpers for the SGLang sidecar launch scripts.
 
-# Usage: sglang_check_listener_ports <http-port> <grpc-port> <listeners>
+# Both ranges are inclusive.
+sglang_listener_ranges_overlap() {
+    (( $1 <= $4 && $3 <= $2 ))
+}
+
+# Usage: sglang_check_listener_ports <http-port> <grpc-port> <listeners> [http-name grpc-name]
 sglang_check_listener_ports() {
     if [[ ! $1 =~ ^[0-9]+$ || ! $2 =~ ^[0-9]+$ || ! $3 =~ ^[0-9]+$ ]]; then
         echo "sglang_check_listener_ports: expected decimal numbers, got '$1' '$2' '$3'" >&2
         return 1
     fi
-    if (( 10#$2 - 10#$1 < 10#$3 && 10#$1 - 10#$2 < 10#$3 )); then
-        echo "SGLang HTTP port $1 and gRPC port $2 must be at least $3 apart: listener k binds HTTP port + k and gRPC port + k" >&2
+    local http=$((10#$1)) grpc=$((10#$2)) listeners=$((10#$3))
+    local http_name=${4:-SGLANG_HTTP_PORT} grpc_name=${5:-SGLANG_GRPC_PORT}
+    local http_end=$((http + listeners - 1)) grpc_end=$((grpc + listeners - 1))
+    if (( listeners < 1 || listeners > 65535 )); then
+        echo "SGLang listener count $3 must be between 1 and 65535" >&2
+        return 1
+    fi
+    if (( http < 1 || http > 65535 || http_end > 65535 )); then
+        echo "SGLang listener range $http_name [$http-$http_end] is outside ports 1-65535" >&2
+        return 1
+    fi
+    if (( grpc < 1 || grpc > 65535 || grpc_end > 65535 )); then
+        echo "SGLang listener range $grpc_name [$grpc-$grpc_end] is outside ports 1-65535" >&2
+        return 1
+    fi
+    if sglang_listener_ranges_overlap "$http" "$http_end" "$grpc" "$grpc_end"; then
+        echo "SGLang listener conflict: $http_name [$http-$http_end] and $grpc_name [$grpc-$grpc_end] overlap. Their base ports must be at least $listeners apart" >&2
         return 1
     fi
 }
@@ -27,18 +47,14 @@ sglang_check_worker_ports() {
     for worker in "$@"; do
         http="${worker}_HTTP_PORT"
         grpc="${worker}_GRPC_PORT"
-        sglang_check_listener_ports "${!http}" "${!grpc}" "$listeners" || return 1
+        sglang_check_listener_ports "${!http}" "${!grpc}" "$listeners" "$http" "$grpc" || return 1
         for port in "$http" "$grpc"; do
             start=$((10#${!port}))
             end=$((start + 10#$listeners - 1))
-            if (( end > 65535 )); then
-                echo "SGLang listener range $port [$start-$end] exceeds port 65535" >&2
-                return 1
-            fi
             for other in "${checked[@]}"; do
                 other_start=$((10#${!other}))
                 other_end=$((other_start + 10#$listeners - 1))
-                if (( start <= other_end && other_start <= end )); then
+                if sglang_listener_ranges_overlap "$start" "$end" "$other_start" "$other_end"; then
                     echo "SGLang listener conflict: $other [$other_start-$other_end] overlaps $port [$start-$end]" >&2
                     return 1
                 fi
