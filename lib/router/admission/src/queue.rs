@@ -1850,6 +1850,18 @@ fn remove_due_time<T>(due_entries: &mut BTreeSet<(DueKey, u64)>, entry: &PolicyQ
     }
 }
 
+// Under test, a thread can route the queue's Rattle decisions to their Rust versions, so one
+// sequence of operations can be run through both.
+#[cfg(all(test, feature = "rattle"))]
+thread_local! {
+    static USE_RUST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, feature = "rattle"))]
+fn use_rust() -> bool {
+    USE_RUST.with(std::cell::Cell::get)
+}
+
 fn enqueue_decision(
     config: &PolicyClassConfig,
     stats: PolicyQueueStats,
@@ -1858,6 +1870,18 @@ fn enqueue_decision(
     arrival_offset_secs: f64,
     priority_jump: f64,
 ) -> Result<f64, QueueRejection> {
+    #[cfg(all(test, feature = "rattle"))]
+    if use_rust() {
+        return match rust_queue_rejection(config, stats, worker_count) {
+            Some(rejection) => Err(rejection),
+            None => Ok(rust_queue_policy_score(
+                config.queue_policy,
+                snapshot,
+                arrival_offset_secs,
+                priority_jump,
+            )),
+        };
+    }
     #[cfg(feature = "rattle")]
     return crate::rattle::enqueue(
         config,
@@ -1953,6 +1977,10 @@ fn rust_queue_rejection(
 /// ring round, not per request.
 #[inline]
 fn drr_visit(deficit: &mut usize, quantum: usize, cost: usize) -> bool {
+    #[cfg(all(test, feature = "rattle"))]
+    if use_rust() {
+        return rust_drr_visit(deficit, quantum, cost);
+    }
     #[cfg(feature = "rattle")]
     return crate::rattle::visit(deficit, quantum, cost);
     #[cfg(not(feature = "rattle"))]
@@ -1971,6 +1999,10 @@ fn rust_drr_visit(deficit: &mut usize, quantum: usize, cost: usize) -> bool {
 
 /// The whole rounds of `quantum` a class with `deficit` credit needs to afford `cost`.
 fn drr_rounds(cost: usize, deficit: usize, quantum: usize) -> usize {
+    #[cfg(all(test, feature = "rattle"))]
+    if use_rust() {
+        return rust_drr_rounds(cost, deficit, quantum);
+    }
     #[cfg(feature = "rattle")]
     return crate::rattle::rounds(cost, deficit, quantum);
     #[cfg(not(feature = "rattle"))]
@@ -1984,6 +2016,10 @@ fn rust_drr_rounds(cost: usize, deficit: usize, quantum: usize) -> usize {
 
 /// A class's credit after `rounds` whole rounds of its quantum.
 fn drr_grant(deficit: usize, quantum: usize, rounds: usize) -> usize {
+    #[cfg(all(test, feature = "rattle"))]
+    if use_rust() {
+        return rust_drr_grant(deficit, quantum, rounds);
+    }
     #[cfg(feature = "rattle")]
     return crate::rattle::grant(deficit, quantum, rounds);
     #[cfg(not(feature = "rattle"))]
@@ -1998,6 +2034,10 @@ fn rust_drr_grant(deficit: usize, quantum: usize, rounds: usize) -> usize {
 /// A class's credit once a head it dispatched for `cost` is settled: an admitted head spends
 /// its cost, and a class left empty keeps none.
 fn drr_settle(deficit: usize, cost: usize, admitted: bool, empty: bool) -> usize {
+    #[cfg(all(test, feature = "rattle"))]
+    if use_rust() {
+        return rust_drr_settle(deficit, cost, admitted, empty);
+    }
     #[cfg(feature = "rattle")]
     return crate::rattle::settle(deficit, cost, admitted, empty);
     #[cfg(not(feature = "rattle"))]
@@ -2133,6 +2173,133 @@ mod rattle_tests {
     use super::*;
 
     const EDGES: [usize; 7] = [0, 1, 2, 3, 1000, usize::MAX - 1, usize::MAX];
+
+    /// One seeded run of random enqueues, picks, declines, settles, rechecks and cancels over
+    /// three classes, with every outcome and the classes' credit and totals after each step.
+    fn random_run(seed: u64, rust: bool) -> Vec<String> {
+        use dynamo_slot_tracker::host::BusyThresholdsHostExt;
+
+        USE_RUST.with(|flag| flag.set(rust));
+        let mut state = seed;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let class =
+            |name: &str, queue_policy, quantum, requests, raw_isl_tokens| PolicyClassConfig {
+                name: name.to_string(),
+                queue_policy,
+                quantum,
+                slo_ttft_ms: None,
+                controlled_delay: false,
+                busy_thresholds: dynamo_slot_tracker::BusyThresholds::default()
+                    .with_prefill_busy_threshold_frac(Some(0.5)),
+                request_queue_limit_per_worker: requests,
+                raw_isl_token_queue_limit_per_worker: raw_isl_tokens,
+                cached_token_queue_limit_per_worker: None,
+            };
+        let profile = PolicyProfile::from_classes(
+            vec![
+                class("a", RouterQueuePolicy::Fcfs, 1, Some(6), None),
+                class("b", RouterQueuePolicy::Wspt, 300, None, Some(4000)),
+                class("c", RouterQueuePolicy::Lcfs, 50, Some(4), Some(1500)),
+            ],
+            Some("a"),
+        )
+        .expect("valid profile");
+        let mut queue = PolicyQueue::new(&profile);
+        let origin = queue.deadline_origin();
+        let workers = [WorkerWithDpRank::new(1, 0), WorkerWithDpRank::new(2, 1)];
+        let mut charges = Vec::new();
+        let mut trace = Vec::new();
+        for step in 0..400u64 {
+            let event = match next(10) {
+                0..=4 => {
+                    let lane = match next(4) {
+                        0 => QueueLane::Exact(workers[next(2) as usize]),
+                        1 => QueueLane::Affinity(workers[next(2) as usize].into()),
+                        _ => QueueLane::Shared,
+                    };
+                    let due_at = (next(4) == 0).then(|| origin + Duration::from_millis(next(1000)));
+                    let metadata = QueueMetadata {
+                        class_index: next(3) as usize,
+                        snapshot: QueueSnapshot::new(next(900) as usize, next(300) as usize),
+                        due_at,
+                        class_due_at: None,
+                        arrival_offset_secs: next(1000) as f64 / 7.0 - 3.0,
+                        lane_key: None,
+                    };
+                    let jump = [0.0, -0.0, 0.5, 2.0][next(4) as usize];
+                    let workers = 1 + next(2) as usize;
+                    let priority = next(2) as u32;
+                    format!(
+                        "{:?}",
+                        queue
+                            .enqueue_with_due_at(metadata, workers, jump, priority, lane, step)
+                            .map_err(|(rejection, id)| (rejection.to_string(), id))
+                    )
+                }
+                5..=7 => {
+                    let refuse = next(5);
+                    let decline = next(4) == 0;
+                    let picked = queue.extract_next_if(
+                        |_, _, id: &u64| match (id + refuse) % 5 {
+                            0 => LaneCheck::Blocked(BlockReason::Capacity),
+                            1 => LaneCheck::Blocked(BlockReason::Fallback),
+                            _ => LaneCheck::Dispatch,
+                        },
+                        |_| !decline,
+                    );
+                    match picked {
+                        Some((entry, charge)) => {
+                            let picked = (entry.class_index(), *entry.payload());
+                            charges.push(charge);
+                            format!("pick {picked:?}")
+                        }
+                        None => "none".to_string(),
+                    }
+                }
+                8 => match charges.pop() {
+                    Some(charge) => {
+                        let admitted = next(3) != 0;
+                        queue.settle(charge, admitted);
+                        format!("settle {admitted}")
+                    }
+                    None => {
+                        queue.recheck_blocked_lanes(RecheckScope::Capacity);
+                        "recheck".to_string()
+                    }
+                },
+                _ => {
+                    let drop = next(7);
+                    queue.retain(|id| id % 7 != drop);
+                    format!("retain {drop}")
+                }
+            };
+            let credit: Vec<_> = (0..3).map(|class| queue.class_deficit(class)).collect();
+            let totals: Vec<_> = (0..3).map(|class| queue.class_stats(class)).collect();
+            trace.push(format!(
+                "{event} credit={credit:?} totals={totals:?} pending={}",
+                queue.pending_count()
+            ));
+        }
+        queue.assert_indexes_match_entries();
+        USE_RUST.with(|flag| flag.set(false));
+        trace
+    }
+
+    #[test]
+    fn random_queue_runs_match_rust() {
+        for seed in 1..=64 {
+            let rattle = random_run(seed, false);
+            let rust = random_run(seed, true);
+            for (step, (rattle, rust)) in rattle.iter().zip(&rust).enumerate() {
+                assert_eq!(rattle, rust, "seed {seed}, step {step}");
+            }
+        }
+    }
 
     #[test]
     fn drr_credit_matches_rust() {
