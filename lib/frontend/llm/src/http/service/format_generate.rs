@@ -131,7 +131,7 @@ const CANCELLED: StatusCode = match StatusCode::from_u16(499) {
     Err(_) => StatusCode::BAD_REQUEST,
 };
 
-fn error_response(format: &SharedFormat, status: StatusCode, message: &str) -> Response {
+pub(super) fn error_response(format: &SharedFormat, status: StatusCode, message: &str) -> Response {
     (status, Json(format.error_body(status, message))).into_response()
 }
 
@@ -406,6 +406,7 @@ async fn handler(
         lora_name: selection.lora_name.as_deref(),
         tower_connector_lora_enabled: selection.tower_connector_lora_enabled,
         supports_content_parts: selection.supports_content_parts,
+        requires_encoder_result: selection.requires_encoder_result,
         image_routing: image_routing
             .as_ref()
             .map(|routing| routing as &dyn ImageRouting),

@@ -7,6 +7,10 @@
 # rank and the Pod that owns it.
 # For a DGD created before operator 1.6.0, see docs/fern/pages/kubernetes/installation/multinode-orchestration.md#use-the-variables-in-a-dgd-created-before-160.
 
+# Mounts: the sidecar reads model and tokenizer files from the paths passed to the
+# engine. Mount every local path the engine uses into both `main` and `runtime`
+# at the same mountPath.
+
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 metadata:
@@ -35,6 +39,8 @@ spec:
         spec:
           initContainers:
           - name: runtime
+            # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+            # (vllm-runtime), use command: [python3, -m, dynamo.vllm.sidecar].
             image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
             command:
             - dynamo-vllm-sidecar
@@ -104,6 +110,8 @@ spec:
         spec:
           initContainers:
           - name: runtime
+            # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+            # (vllm-runtime), use command: [python3, -m, dynamo.vllm.sidecar].
             image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
             command:
             - dynamo-vllm-sidecar

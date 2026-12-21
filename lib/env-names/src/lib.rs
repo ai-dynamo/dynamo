@@ -809,6 +809,13 @@ pub mod request_plane {
     /// whose readers accept the packed form.
     pub const DYN_TOKEN_IDS_AS_BYTES: &str = "DYN_TOKEN_IDS_AS_BYTES";
 
+    /// Default HTTP body, TCP frame, KServe gRPC and sidecar engine message limit in MiB.
+    pub const DYN_MAX_REQUEST_SIZE_MB: &str = "DYN_MAX_REQUEST_SIZE_MB";
+
+    /// Sidecar engine message limit in bytes, including Triton HTTP bodies.
+    pub const DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES: &str =
+        "DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES";
+
     /// Maximum TCP request-plane message size, in bytes.
     pub const DYN_TCP_MAX_MESSAGE_SIZE: &str = "DYN_TCP_MAX_MESSAGE_SIZE";
 
@@ -1248,6 +1255,8 @@ mod tests {
             response_plane::DYN_VELO_RESPONSE_BATCH_MS,
             response_plane::DYN_VELO_RESPONSE_HEARTBEAT_MS,
             response_plane::DYN_VELO_RESPONSE_PORT,
+            request_plane::DYN_MAX_REQUEST_SIZE_MB,
+            request_plane::DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES,
             request_plane::DYN_TCP_MAX_MESSAGE_SIZE,
             request_plane::DYN_TCP_SHRINK_MESSAGE_SIZE,
             request_plane::DYN_TCP_RPC_HOST,

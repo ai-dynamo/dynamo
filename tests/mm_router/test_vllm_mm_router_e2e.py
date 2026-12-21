@@ -31,6 +31,7 @@ from tests.mm_router.utils import (
     build_vllm_gpu_mem_args,
     make_png_bytes,
 )
+from tests.utils.device import get_default_vllm_block_size
 from tests.utils.managed_process import ManagedProcess, check_health_ready
 from tests.utils.payloads import check_models_api
 from tests.utils.port_utils import reserved_ports
@@ -40,15 +41,15 @@ from tests.utils.router_logs import (
 )
 
 VLLM_MM_MODEL = os.getenv("DYN_TEST_VLLM_MM_MODEL", "Qwen/Qwen3-VL-2B-Instruct")
-BLOCK_SIZE = 16
+BLOCK_SIZE = get_default_vllm_block_size()
 NAMESPACE = "dynamo"
 
 pytestmark = [
     pytest.mark.e2e,
     pytest.mark.vllm,
     pytest.mark.multimodal,
-    # Restore xpu_1 after the paged decode kernel is available; see #15417.
     pytest.mark.gpu_1,
+    pytest.mark.xpu_1,
     pytest.mark.model(VLLM_MM_MODEL),
 ]
 

@@ -64,11 +64,15 @@ from dynamo.sglang.args import (
     use_modelexpress_remote_instance,
 )
 from dynamo.sglang.backend_args import DynamoSGLangArgGroup, DynamoSGLangConfig
+from dynamo.sglang.gateway import validate_gateway_mode
 from dynamo.sglang.health_check import (
     SglangDisaggHealthCheckPayload,
     SglangPrefillHealthCheckPayload,
 )
-from dynamo.sglang.publisher import finish_worker_teardown
+from dynamo.sglang.publisher import (
+    finish_worker_teardown,
+    set_forward_pass_metrics_worker_id,
+)
 from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
 from dynamo.sglang.request_handlers.llm.decode_handler import DecodeWorkerHandler
 from dynamo.sglang.tests.conftest import make_cli_args_fixture
@@ -1307,13 +1311,27 @@ async def test_parse_args_applies_dynamo_defaults_before_resolution(
 async def test_parse_args_sets_raw_memory_saver_before_resolution(
     monkeypatch, mock_sglang_cli, tmp_path, snapshot_enabled, expected
 ):
-    monkeypatch.setattr(
-        "dynamo.sglang.args.configure_snapshot_capture_env", lambda: None
-    )
     monkeypatch.delenv("DYN_GMS_USE_V1", raising=False)
+    for name in (
+        "NCCL_CUMEM_ENABLE",
+        "NCCL_NVLS_ENABLE",
+        "NCCL_IB_DISABLE",
+        "NCCL_RAS_ENABLE",
+        "TORCH_NCCL_ENABLE_MONITORING",
+        "TORCH_NCCL_DUMP_ON_TIMEOUT",
+        "HF_HUB_OFFLINE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for name in (
+        "NCCL_CUMEM_ENABLE",
+        "NCCL_NVLS_ENABLE",
+        "NCCL_IB_DISABLE",
+        "NCCL_RAS_ENABLE",
+        "TORCH_NCCL_ENABLE_MONITORING",
+    ):
+        monkeypatch.setenv(name, "unexpected")
     if snapshot_enabled:
         monkeypatch.setenv(SNAPSHOT_CONTROL_DIR_ENV, str(tmp_path))
-        monkeypatch.setenv("NCCL_CUMEM_ENABLE", "0")
     else:
         monkeypatch.delenv(SNAPSHOT_CONTROL_DIR_ENV, raising=False)
     server_args = SimpleNamespace(
@@ -1324,6 +1342,14 @@ async def test_parse_args_sets_raw_memory_saver_before_resolution(
     )
 
     def resolve(parsed_args):
+        if snapshot_enabled:
+            assert os.environ["NCCL_CUMEM_ENABLE"] == "unexpected"
+            assert os.environ["NCCL_NVLS_ENABLE"] == "unexpected"
+            assert os.environ["NCCL_IB_DISABLE"] == "1"
+            assert os.environ["NCCL_RAS_ENABLE"] == "0"
+            assert os.environ["TORCH_NCCL_ENABLE_MONITORING"] == "0"
+            assert os.environ["TORCH_NCCL_DUMP_ON_TIMEOUT"] == "0"
+            assert os.environ["HF_HUB_OFFLINE"] == "1"
         # SGLang copies this raw field unchanged; configuration resolution does
         # not update it before the parent process launches the scheduler.
         server_args.enable_memory_saver = parsed_args.enable_memory_saver
@@ -2116,6 +2142,57 @@ async def test_forward_pass_metrics_enabled_from_env(monkeypatch, mock_sglang_cl
 
     config = await parse_args(sys.argv[1:])
     assert config.server_args.enable_forward_pass_metrics is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize(
+    ("cp_args", "effective_cp_size"),
+    [
+        (["--attn-cp-size", "4"], 4),
+        (["--enable-prefill-cp", "--cp-strategy", "zigzag", "--tp-size", "4"], 1),
+        (["--enable-prefill-cp", "--cp-strategy", "interleave", "--tp-size", "4"], 4),
+        ([], 1),
+    ],
+)
+async def test_forward_pass_metrics_with_attention_cp(
+    monkeypatch, caplog, tmp_path, cp_args, effective_cp_size, explicit
+):
+    """Use the resolved CP width, including changes from the prefill CP flag."""
+    monkeypatch.delenv(SNAPSHOT_CONTROL_DIR_ENV, raising=False)
+    main_mod = _import_sglang_main_without_reconfiguring_logging(monkeypatch)
+    monkeypatch.setattr(main_mod, "load_plugins", Mock())
+    if explicit:
+        monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
+        cp_args = [*cp_args, "--enable-forward-pass-metrics"]
+    else:
+        monkeypatch.setenv("DYN_FORWARDPASS_METRIC_PORT", "0")
+
+    def resolve_once(server_args):
+        if server_args.enable_prefill_cp:
+            override_server_args(
+                server_args, "test.prefill_cp", attn_cp_size=effective_cp_size
+            )
+
+    monkeypatch.setattr(sglang_args.ServerArgs, "resolve_once", resolve_once)
+    config = await parse_args(["--model", str(tmp_path), *cp_args])
+    raw_args = config.server_args
+
+    if explicit and effective_cp_size > 1:
+        with pytest.raises(ValueError, match="attention context-parallel rank"):
+            main_mod._resolve_server_args_for_fpm(config)
+        return
+    with caplog.at_level(logging.WARNING):
+        main_mod._resolve_server_args_for_fpm(config)
+    final_args = resolved_server_args(raw_args)
+    assert final_args.attn_cp_size == effective_cp_size
+    assert final_args.enable_forward_pass_metrics is (effective_cp_size == 1)
+    assert raw_args.enable_forward_pass_metrics is True
+    assert ("Disabled forward_pass_metrics" in caplog.text) is (effective_cp_size > 1)
+    if effective_cp_size > 1:
+        validate_gateway_mode(raw_args, config.dynamo_args, 2)
+        set_forward_pass_metrics_worker_id(raw_args, None)
+        assert resolved_server_args(raw_args).forward_pass_metrics_ipc_name is None
 
 
 @pytest.mark.asyncio
@@ -3240,6 +3317,7 @@ def _decode_warmup_engine(events, image=False):
 
     return SimpleNamespace(
         async_generate=async_generate,
+        shutdown=Mock(),
         tokenizer_manager=SimpleNamespace(
             model_config=SimpleNamespace(is_image_understandable_model=image),
             freeze_gc=freeze_gc,
@@ -3354,16 +3432,18 @@ def warmup_startup(monkeypatch):
         engine.server_args = server_args
         config = SimpleNamespace(
             server_args=server_args,
-            dynamo_args=SimpleNamespace(
-                namespace="test",
-                component="worker",
-                endpoint="generate",
-                freeze_gc_after_init=False,
-                frontend_decoding=False,
-                use_sglang_tokenizer=False,
-                endpoint_types="chat",
-                custom_jinja_template=None,
-                response_plane="tcp",
+            dynamo_args=sglang_args.DynamoConfig.from_cli_args(
+                argparse.Namespace(
+                    namespace="test",
+                    component="worker",
+                    endpoint="generate",
+                    freeze_gc_after_init=False,
+                    frontend_decoding=False,
+                    use_sglang_tokenizer=False,
+                    endpoint_types="chat",
+                    custom_jinja_template=None,
+                    response_plane="tcp",
+                )
             ),
             serving_mode=DisaggregationMode.AGGREGATED
             if mode == "null"
@@ -3771,6 +3851,81 @@ def _import_sglang_main_without_reconfiguring_logging(monkeypatch):
 
     sglang_main.configure_dynamo_logging = configure_dynamo_logging
     return sglang_main
+
+
+@pytest.mark.asyncio
+async def test_fpm_validates_dcp_after_quantization_resolution(monkeypatch, tmp_path):
+    monkeypatch.delenv(SNAPSHOT_CONTROL_DIR_ENV, raising=False)
+    main_mod = _import_sglang_main_without_reconfiguring_logging(monkeypatch)
+    monkeypatch.setattr(main_mod, "load_plugins", Mock())
+
+    def resolve_once(server_args):
+        assert server_args.quantization == "unquant"
+        override_server_args(server_args, "test.unquant", quantization=None)
+
+    def uses_mla(server_args):
+        assert resolved_server_args(server_args).quantization is None
+        return False
+
+    monkeypatch.setattr(sglang_args.ServerArgs, "resolve_once", resolve_once)
+    monkeypatch.setattr(sglang_args, "sglang_uses_mla_backend", uses_mla)
+    config = await parse_args(
+        [
+            "--model",
+            str(tmp_path),
+            "--tp-size=2",
+            "--dcp-size=2",
+            "--quantization=unquant",
+            "--attention-backend=fa3",
+            "--enable-forward-pass-metrics",
+        ]
+    )
+    with pytest.raises(ValueError, match="decode attention backend 'fa3'"):
+        main_mod._resolve_server_args_for_fpm(config)
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_fpm_resolution_runs_after_dump_plugins_and_gms(monkeypatch):
+    monkeypatch.delenv(SNAPSHOT_CONTROL_DIR_ENV, raising=False)
+    main_mod = _import_sglang_main_without_reconfiguring_logging(monkeypatch)
+    monkeypatch.delenv("DYN_GMS_USE_V1", raising=False)
+    monkeypatch.setenv("DYN_FORWARDPASS_METRIC_PORT", "0")
+    monkeypatch.setattr(main_mod, "dump_config", Mock())
+    monkeypatch.setattr(main_mod, "load_plugins", Mock())
+    monkeypatch.setattr(main_mod, "install_scheduler_process_wrapper", Mock())
+    monkeypatch.setattr(main_mod, "keep_dynamo_root_logging", Mock())
+
+    def setup_gms(server_args):
+        override_server_args(server_args, "dynamo.gms", enable_memory_saver=True)
+        return "test_loader"
+
+    monkeypatch.setitem(
+        sys.modules,
+        "gpu_memory_service.integrations.sglang",
+        SimpleNamespace(setup_gms=setup_gms),
+    )
+
+    def resolve_once(server_args):
+        main_mod.dump_config.assert_called_once()
+        main_mod.load_plugins.assert_called_once()
+        assert resolved_server_args(server_args).enable_memory_saver
+        # SGLang infers a loader from the object storage URI during resolution.
+        override_server_args(
+            server_args, "test.storage", load_format="runai_streamer", attn_cp_size=4
+        )
+
+    def check_gateway(server_args, dynamo_args, count):
+        assert resolved_server_args(server_args).load_format == "test_loader"
+        validate_gateway_mode(server_args, dynamo_args, count)
+        raise RuntimeError("stop after gateway validation")
+
+    monkeypatch.setattr(sglang_args.ServerArgs, "resolve_once", resolve_once)
+    monkeypatch.setattr(main_mod, "validate_gateway_mode", check_gateway)
+    with pytest.raises(RuntimeError, match="stop after gateway validation"):
+        await main_mod.worker(
+            ["--model", "s3://bucket/model", "--load-format=gms", "--gateway-workers=2"]
+        )
 
 
 @pytest.mark.timeout(5)

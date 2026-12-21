@@ -3,41 +3,28 @@
 
 //! Generic Event Plane for transport-agnostic pub/sub communication.
 
-mod codec;
+pub use dynamo_planes::event_plane::*;
 mod dynamic_subscriber;
-mod frame;
-mod nats_transport;
-mod traits;
-mod transport;
-pub mod zmq_transport;
 
-pub use codec::{Codec, MsgpackCodec};
 pub use dynamic_subscriber::DynamicSubscriber;
-pub use frame::{FRAME_HEADER_SIZE, FRAME_VERSION, Frame, FrameError, FrameHeader};
-pub use traits::{EventEnvelope, EventStream, TypedEventStream};
-pub use transport::{EventTransportRx, EventTransportTx, WireStream};
-pub use zmq_transport::{
-    DynamicZmqSubSocket, ValidatedEnvelope, ValidatedZmqSource, ValidatedZmqSourceError,
-    ZmqPubTransport, ZmqSubTransport, ZmqWireMessage,
-};
 
 // Re-export transport kind from discovery for convenience
 pub use crate::discovery::{EventScope, EventTransportKind};
 
 use std::net::{IpAddr, SocketAddr};
-use std::num::NonZeroUsize;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
-use bytes::Bytes;
-use futures::{Stream, StreamExt};
-use lru::LruCache;
+
+use futures::StreamExt;
+
 use rand::TryRngCore;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use std::pin::Pin;
+
 use std::task::{Context, Poll};
 
 use crate::DistributedRuntime;
@@ -244,65 +231,6 @@ fn parse_broker_url(url: &str) -> Result<(Vec<String>, Vec<String>)> {
     }
 
     Ok((xsub_endpoints, xpub_endpoints))
-}
-
-/// Deduplicates events based on (publisher_id, sequence) tuple
-/// Required when connecting to multiple brokers in HA mode
-struct DeduplicatingStream {
-    inner: WireStream,
-    codec: Arc<Codec>,
-    seen_events: LruCache<(u64, u64), ()>, // (publisher_id, sequence) -> ()
-}
-
-impl DeduplicatingStream {
-    fn new(inner: WireStream, codec: Arc<Codec>, cache_size: usize) -> Self {
-        Self {
-            inner,
-            codec,
-            seen_events: LruCache::new(
-                NonZeroUsize::new(cache_size).expect("cache_size must be non-zero"),
-            ),
-        }
-    }
-}
-
-impl Stream for DeduplicatingStream {
-    type Item = Result<Bytes>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        loop {
-            match Pin::new(&mut self.inner).poll_next(cx) {
-                Poll::Ready(Some(Ok(bytes))) => {
-                    // Decode envelope to extract publisher_id and sequence
-                    match self.codec.decode_envelope_identity(&bytes) {
-                        Ok(key) => {
-                            // Check if we've seen this event before
-                            if self.seen_events.contains(&key) {
-                                // Duplicate - skip and continue loop
-                                tracing::debug!(
-                                    publisher_id = key.0,
-                                    sequence = key.1,
-                                    "Filtered duplicate event from multi-broker setup"
-                                );
-                                continue;
-                            }
-
-                            // New event - record and return
-                            self.seen_events.put(key, ());
-                            return Poll::Ready(Some(Ok(bytes)));
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "Failed to decode envelope for deduplication");
-                            return Poll::Ready(Some(Err(e)));
-                        }
-                    }
-                }
-                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
-                Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-    }
 }
 
 /// Bind a direct-ZMQ PUB socket and return it with its advertised endpoint.
@@ -549,7 +477,7 @@ impl EventPublisher {
         let transport_setup = match transport_kind {
             EventTransportKind::Nats => {
                 let transport = Arc::new(nats_transport::NatsTransport::new_publisher(
-                    drt.clone(),
+                    drt.event_nats_client(),
                     subject.clone(),
                 ));
                 let codec = Arc::new(Codec::Msgpack(MsgpackCodec));
@@ -858,7 +786,7 @@ impl EventSubscriber {
         // Use Msgpack codec for all transports
         let (wire_stream, codec): (WireStream, Arc<Codec>) = match transport_kind {
             EventTransportKind::Nats => {
-                let transport = nats_transport::NatsTransport::new(drt.clone());
+                let transport = nats_transport::NatsTransport::new(drt.event_nats_client());
                 let stream = transport.subscribe(&routing_key).await?;
                 let codec = Arc::new(Codec::Msgpack(MsgpackCodec));
                 (stream, codec)
