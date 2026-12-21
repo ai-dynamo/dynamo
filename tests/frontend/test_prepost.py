@@ -2295,3 +2295,147 @@ class TestReasoningParserAdjustRequest:
 
         req, _, _, _, _ = _prep(tokenizer, reasoning_parser_class=_PassThrough)
         assert req.skip_special_tokens is True
+
+
+class TestStreamingTokenIdPrefix:
+    """Verify StreamingPostProcessor shares an append-only token-id prefix."""
+
+    def test_streaming_reasoning_prefix_membership_and_reset(
+        self, tokenizer, sampling_params
+    ):
+        from vllm.entrypoints.generate.base.protocol import DeltaMessage
+
+        from dynamo.frontend.token_id_prefix import TokenIdPrefix
+
+        think_start = 151667
+        think_end = 151668
+        seen_calls: list[tuple[TokenIdPrefix, TokenIdPrefix, list[int]]] = []
+
+        class _TrackingReasoningParser:
+            engine_based_streaming = False
+
+            def __init__(self, tok, **kwargs):
+                self.tokenizer = tok
+
+            def is_reasoning_end(self, input_ids):
+                return False
+
+            def adjust_initial_state_from_prompt(self, prompt_token_ids):
+                pass
+
+            def extract_reasoning_streaming(
+                self,
+                previous_text,
+                current_text,
+                delta_text,
+                previous_token_ids,
+                current_token_ids,
+                delta_token_ids,
+            ):
+                assert isinstance(previous_token_ids, TokenIdPrefix)
+                assert isinstance(current_token_ids, TokenIdPrefix)
+                seen_calls.append(
+                    (previous_token_ids, current_token_ids, list(delta_token_ids))
+                )
+                if think_end in delta_token_ids:
+                    return DeltaMessage(content="after")
+                if think_start in previous_token_ids:
+                    return DeltaMessage(reasoning=delta_text)
+                return DeltaMessage(reasoning=delta_text)
+
+            def is_reasoning_end_streaming(self, current_token_ids, delta_token_ids):
+                return think_end in delta_token_ids
+
+            def extract_content_ids(self, delta_token_ids):
+                return [tid for tid in delta_token_ids if tid != think_end]
+
+            def count_reasoning_tokens(self, token_ids):
+                return len(token_ids)
+
+        request = ChatCompletionRequest.model_construct(
+            messages=[{"role": "user", "content": "hi"}],
+            model="test",
+            tools=None,
+            tool_choice=None,
+            chat_template=None,
+            chat_template_kwargs=None,
+            add_generation_prompt=True,
+            continue_final_message=False,
+            documents=None,
+            reasoning_effort=None,
+            skip_special_tokens=False,
+            include_reasoning=True,
+        )
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_id="req-prefix",
+            request_for_sampling=request,
+            sampling_params=sampling_params,
+            prompt_token_ids=PROMPT_TOKEN_IDS,
+            tool_parser=None,
+            reasoning_parser_class=_TrackingReasoningParser,
+            chat_template_kwargs={"reasoning_effort": None},
+        )
+
+        chunks = [
+            CompletionOutput(
+                index=0,
+                text="<think>",
+                token_ids=[think_start],
+                cumulative_logprob=None,
+                logprobs=None,
+            ),
+            CompletionOutput(
+                index=0,
+                text="step1",
+                token_ids=[42],
+                cumulative_logprob=None,
+                logprobs=None,
+            ),
+            CompletionOutput(
+                index=0,
+                text="</think>after",
+                token_ids=[think_end, 99],
+                cumulative_logprob=None,
+                logprobs=None,
+                finish_reason="stop",
+            ),
+        ]
+        for chunk in chunks:
+            post.process_output(chunk)
+
+        assert len(seen_calls) == 3
+        prev0, curr0, _ = seen_calls[0]
+        prev1, curr1, _ = seen_calls[1]
+        prev2, curr2, _ = seen_calls[2]
+
+        # All pre-reset snapshots share the same backing buffer without mutating
+        # earlier views or leaking post-reset state.
+        assert (
+            prev0._tokens
+            is curr0._tokens
+            is prev1._tokens
+            is curr1._tokens
+            is prev2._tokens
+            is curr2._tokens
+        )
+        assert list(prev0) == []
+        assert think_start not in prev0
+        assert think_start in curr0
+        assert list(prev1) == [think_start]
+        assert 42 not in prev1
+        assert 42 in curr1
+        assert list(prev2) == [think_start, 42]
+        assert think_end not in prev2
+        assert list(curr2) == [think_start, 42, think_end, 99]
+
+        # Reasoning end resets previous_token_ids cleanly to post-reasoning content
+        # tokens (since tool_parser is None, post-reasoning token_ids stay empty
+        # or hold only the post-reset prefix).
+        assert isinstance(post.previous_token_ids, TokenIdPrefix)
+        assert post.previous_token_ids == []
+
+        # External list assignment remains supported.
+        post.previous_token_ids = [7, 8]
+        assert isinstance(post.previous_token_ids, TokenIdPrefix)
+        assert list(post.previous_token_ids) == [7, 8]

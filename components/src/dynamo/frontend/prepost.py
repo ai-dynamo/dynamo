@@ -71,6 +71,7 @@ from .thinking import (
     apply_default_thinking_mode_to_template_kwargs,
     glm_prompt_reasoning_open,
 )
+from .token_id_prefix import TokenIdPrefix
 from .utils import PreprocessError, legacy_guided_decoding
 
 if TYPE_CHECKING:
@@ -1609,7 +1610,7 @@ class StreamingPostProcessor:
         )
 
         self.previous_text = ""
-        self.previous_token_ids: list[int] = []
+        self._previous_token_ids: TokenIdPrefix = TokenIdPrefix()
         self.in_progress_tool_calls: dict[int, DeltaToolCall] = {}
         # The parser may not constrain the tool name, so enforce a named tool_choice
         # per parser index; only a call's first streaming delta carries its name.
@@ -1640,6 +1641,17 @@ class StreamingPostProcessor:
         self._buffered_content = ""
         # Set when that path falls back to the text split of the whole output.
         self._buffered_text_split = False
+
+    @property
+    def previous_token_ids(self) -> TokenIdPrefix:
+        return self._previous_token_ids
+
+    @previous_token_ids.setter
+    def previous_token_ids(self, value: Sequence[int]) -> None:
+        if isinstance(value, TokenIdPrefix):
+            self._previous_token_ids = value
+        else:
+            self._previous_token_ids = TokenIdPrefix(value)
 
     @property
     def reasoning_token_total(self) -> int:
@@ -1963,7 +1975,7 @@ class StreamingPostProcessor:
         current_text: str,
         delta_text: str,
         delta_token_ids: list[int],
-        current_token_ids: list[int],
+        current_token_ids: Sequence[int],
     ) -> DeltaMessage | None:
         if self.tool_parser is None:
             return None
@@ -2090,7 +2102,7 @@ class StreamingPostProcessor:
         delta_token_ids = list(output.token_ids or [])
         delta_text = output.text or ""
         current_text = self.previous_text + delta_text
-        current_token_ids = self.previous_token_ids + delta_token_ids
+        current_token_ids = self.previous_token_ids.extend(delta_token_ids)
 
         # Split reasoning chunk by chunk, as the streaming path does. The
         # streaming parser ends reasoning on the end token's id; the text-only
@@ -2308,7 +2320,7 @@ class StreamingPostProcessor:
                 )
 
         current_text = self.previous_text + delta_text
-        current_token_ids = self.previous_token_ids + delta_token_ids
+        current_token_ids = self.previous_token_ids.extend(delta_token_ids)
 
         delta_message: DeltaMessage | None = DeltaMessage(content=delta_text)
 
@@ -2371,9 +2383,9 @@ class StreamingPostProcessor:
                 post_content = (delta_message.content if delta_message else None) or ""
 
                 self.previous_text = ""
-                self.previous_token_ids = []
+                self.previous_token_ids = TokenIdPrefix()
                 current_text = ""
-                current_token_ids = []
+                current_token_ids = self.previous_token_ids
 
                 tool_start_markers = self._tool_start_markers()
                 if self._uses_dynamo_json_tool_call_fallback:
@@ -2391,8 +2403,11 @@ class StreamingPostProcessor:
                     # it with its token IDs. Emitting that text as content here
                     # leaked a partial opener and lost the tool call.
                     current_text = post_content
-                    current_token_ids = self.reasoning_parser.extract_content_ids(
-                        delta_token_ids
+                    post_content_token_ids = list(
+                        self.reasoning_parser.extract_content_ids(delta_token_ids)
+                    )
+                    current_token_ids = self.previous_token_ids.extend(
+                        post_content_token_ids
                     )
                     delta_message = self._merge_delta_messages(
                         self._compose_delta_message(saved_reasoning, None),
@@ -2400,7 +2415,7 @@ class StreamingPostProcessor:
                             current_text=current_text,
                             delta_text=current_text,
                             current_token_ids=current_token_ids,
-                            delta_token_ids=current_token_ids,
+                            delta_token_ids=post_content_token_ids,
                         ),
                     )
                 elif post_content and any(
