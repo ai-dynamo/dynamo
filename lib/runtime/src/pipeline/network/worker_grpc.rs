@@ -24,7 +24,7 @@ use crate::{
     component::Instance,
     discovery::EndpointInstanceId,
     engine::{AsyncEngineContext, AsyncEngineContextProvider, Data},
-    error::{BackendError, DynamoError, ErrorType},
+    error::{DynamoError, ErrorType},
     logging::{inject_trace_headers_into_map, make_handle_payload_span_from_tcp_headers},
     pipeline::{Context, ManyIn, ManyOut, ResponseStream, ServiceEngine, SingleIn},
     protocols::{annotated::Annotated, maybe_error::MaybeError},
@@ -481,16 +481,12 @@ fn worker_removed() -> DynamoError {
 }
 
 fn worker_status(error: &DynamoError) -> Status {
-    let code = match error.error_type() {
-        ErrorType::InvalidArgument | ErrorType::Backend(BackendError::InvalidArgument) => {
-            Code::InvalidArgument
-        }
-        ErrorType::WorkerOverloaded | ErrorType::ResourceExhausted => Code::ResourceExhausted,
-        ErrorType::Cancelled | ErrorType::Backend(BackendError::Cancelled) => Code::Cancelled,
-        ErrorType::ConnectionTimeout | ErrorType::ResponseTimeout => Code::DeadlineExceeded,
-        ErrorType::CannotConnect | ErrorType::Disconnected | ErrorType::Unavailable => {
-            Code::Unavailable
-        }
+    let code = match error.class() {
+        ErrorType::InvalidRequest => Code::InvalidArgument,
+        ErrorType::CapacityExhausted => Code::ResourceExhausted,
+        ErrorType::Cancelled => Code::Cancelled,
+        ErrorType::DeadlineExceeded => Code::DeadlineExceeded,
+        ErrorType::Unavailable => Code::Unavailable,
         _ => Code::Internal,
     };
     let mut metadata = MetadataMap::new();
@@ -520,7 +516,7 @@ fn dispatch_error(status: Status) -> DynamoError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{component::TransportType, engine::AsyncEngine};
+    use crate::{component::TransportType, engine::AsyncEngine, error::BackendError};
     use serde_json::{Value, json};
     use std::{
         collections::BTreeMap,
@@ -698,7 +694,8 @@ mod tests {
             .await
             .unwrap_err();
         let error = error.downcast_ref::<DynamoError>().unwrap();
-        assert_eq!(error.error_type(), ErrorType::WorkerOverloaded);
+        assert_eq!(error.class(), ErrorType::CapacityExhausted);
+        assert_eq!(error.reason().as_str(), "capacity.worker_overloaded");
         assert_eq!(error.message(), "engine busy");
 
         let mut output = worker
@@ -715,10 +712,8 @@ mod tests {
             .unwrap()
             .unwrap();
         let error = last.err().unwrap();
-        assert_eq!(
-            error.error_type(),
-            ErrorType::Backend(BackendError::Disconnected)
-        );
+        assert_eq!(error.class(), ErrorType::Unavailable);
+        assert_eq!(error.reason().as_str(), "backend.disconnected");
         assert_eq!(error.message(), "engine disconnected");
         assert!(
             timeout(Duration::from_secs(5), output.next())
