@@ -87,12 +87,8 @@ fn cohort_video_sampling_defaults(members: &[DesiredInstance]) -> Option<serde_j
         .as_object()?
         .clone();
     for member in members {
-        let options = member
-            .card
-            .runtime_config
-            .runtime_data
-            .get("vllm_video_io_defaults")
-            .and_then(serde_json::Value::as_object);
+        let options = crate::watcher::video_sampling_defaults(&member.card);
+        let options = options.as_ref().and_then(serde_json::Value::as_object);
         defaults.retain(|key, value| options.and_then(|options| options.get(key)) == Some(&*value));
     }
     (!defaults.is_empty()).then_some(serde_json::Value::Object(defaults))
@@ -2459,7 +2455,7 @@ mod tests {
             (
                 Some(serde_json::json!({"fps": 1})),
                 serde_json::json!({"fps": 1, "uniform_sampling": true}),
-                Some(serde_json::json!({"fps": 1})),
+                Some(serde_json::json!({"fps": 1.0})),
             ),
         ] {
             let (host, mut starts) = FakeHost::new();
@@ -2526,6 +2522,39 @@ mod tests {
             assert_eq!(host.members(&group_key()), BTreeSet::from([upgraded.key]));
             assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[test]
+    fn equal_numeric_rates_preserve_cohort_sampling_defaults() {
+        let mut integer = instance_with_contract(1, "same", "round_ties_even");
+        integer.card.runtime_config.runtime_data.insert(
+            "vllm_video_io_defaults".into(),
+            serde_json::json!({"fps": 1, "sampling_fps": 2, "max_fps": 3}),
+        );
+        let mut floating = instance_with_contract(2, "same", "round_ties_even");
+        floating.card.runtime_config.runtime_data.insert(
+            "vllm_video_io_defaults".into(),
+            serde_json::json!({"fps": 1.0, "sampling_fps": 2.0, "max_fps": 3.0}),
+        );
+        let expected = Some(serde_json::json!({"fps": 1.0, "sampling_fps": 2.0, "max_fps": 3.0}));
+        for members in [
+            [integer.clone(), floating.clone()],
+            [floating.clone(), integer.clone()],
+        ] {
+            assert_eq!(cohort_video_sampling_defaults(&members), expected);
+            assert_eq!(
+                cohort_video_sampling(&members),
+                crate::watcher::video_sampling_digest(&integer.card)
+            );
+        }
+        floating.card.runtime_config.runtime_data.insert(
+            "vllm_video_io_defaults".into(),
+            serde_json::json!({"fps": 1.5, "sampling_fps": 2.0, "max_fps": 3.0}),
+        );
+        assert_eq!(
+            cohort_video_sampling_defaults(&[integer, floating]),
+            Some(serde_json::json!({"sampling_fps": 2.0, "max_fps": 3.0}))
+        );
     }
 
     #[tokio::test]

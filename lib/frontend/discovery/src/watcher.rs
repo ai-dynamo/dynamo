@@ -1892,11 +1892,24 @@ pub(super) fn video_sampling_defaults(card: &ModelDeploymentCard) -> Option<serd
         .get("vllm_video_io_defaults")?
         .as_object()
         .filter(|defaults| !defaults.is_empty())?;
-    Some(serde_json::Value::Object(defaults.clone()))
+    let mut defaults = serde_json::Value::Object(defaults.clone());
+    normalize_video_sampling_rates(&mut defaults);
+    Some(defaults)
+}
+
+fn normalize_video_sampling_rates(defaults: &mut serde_json::Value) {
+    for key in ["fps", "sampling_fps", "max_fps"] {
+        if let Some(value) = defaults.get_mut(key)
+            && let Some(rate) = value.as_f64()
+        {
+            *value = serde_json::json!(rate);
+        }
+    }
 }
 
 pub(super) fn video_sampling_defaults_digest(defaults: &serde_json::Value) -> String {
     let mut defaults = defaults.clone();
+    normalize_video_sampling_rates(&mut defaults);
     canonicalize_json_object_keys(&mut defaults);
     blake3::hash(defaults.to_string().as_bytes()).to_string()
 }
@@ -3020,7 +3033,7 @@ mod tests {
         let mut reordered_defaults = vllm.clone();
         reordered_defaults.runtime_config.runtime_data.insert(
             "vllm_video_io_defaults".into(),
-            serde_json::json!({"num_frames": 8, "fps": 1}),
+            serde_json::json!({"num_frames": 8, "fps": 1.0}),
         );
         assert_eq!(
             qwen_video_contract_digest(&vllm),
@@ -3033,6 +3046,14 @@ mod tests {
         assert_eq!(
             video_sampling_digest(&with_defaults),
             video_sampling_digest(&reordered_defaults)
+        );
+        assert_eq!(
+            video_sampling_defaults_digest(&serde_json::json!({"fps": 1})),
+            video_sampling_defaults_digest(&serde_json::json!({"fps": 1.0}))
+        );
+        assert_ne!(
+            video_sampling_defaults_digest(&serde_json::json!({"fps": 1})),
+            video_sampling_defaults_digest(&serde_json::json!({"fps": 1.5}))
         );
         with_defaults
             .runtime_config
