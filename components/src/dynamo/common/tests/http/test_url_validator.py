@@ -19,6 +19,7 @@ from unittest.mock import patch
 from urllib.parse import urlparse
 
 import pytest
+import yarl
 
 from dynamo.common.http import HttpStatusError, url_validator
 from dynamo.common.http.base import HttpClient
@@ -999,3 +1000,48 @@ async def test_fetch_redirect_to_allowed_domain_succeeds() -> None:
         "https://example.com/start.mp4",
         "https://cdn.example.org/final.mp4",
     ]
+
+
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_allowed_domain_uts46_matches_yarl() -> None:
+    """Non-ASCII entries canonicalize the way aiohttp/yarl dial them."""
+    assert (
+        url_validator.normalize_allowed_domain("faß.de")
+        == "xn--fa-hia.de"
+        == yarl.URL("https://faß.de/v.mp4").raw_host
+    )
+    # Fullwidth dots count as separators under UTS #46.
+    assert url_validator.normalize_allowed_domain("faß.de。") == "xn--fa-hia.de"
+
+
+def test_normalize_allowed_domain_keeps_ascii_underscore_names() -> None:
+    assert (
+        url_validator.normalize_allowed_domain("my_svc.internal") == "my_svc.internal"
+    )
+
+
+async def test_validate_url_idn_host_matches_punycode_allowlist() -> None:
+    # The raw IDN form of fass.de is a different name: it stays rejected.
+    with pytest.raises(UrlValidationError):
+        await validate_url(
+            "https://faß.de/v.mp4",
+            UrlValidationPolicy(allowed_domains=frozenset({"fass.de"})),
+        )
+    with patch(
+        "dynamo.common.http.url_validator.socket.getaddrinfo",
+        side_effect=_fake_getaddrinfo(["93.184.216.34"]),
+    ) as resolver:
+        await validate_url(
+            "https://faß.de/v.mp4",
+            UrlValidationPolicy(allowed_domains=frozenset({"xn--fa-hia.de"})),
+        )
+    # DNS runs on the punycode name aiohttp actually dials.
+    assert resolver.call_args[0][0] == "xn--fa-hia.de"
+
+
+async def test_validate_url_fullwidth_localhost_stays_blocked() -> None:
+    """UTS #46 maps ｌｏｃａｌｈｏｓｔ to localhost, which _BLOCKED_HOSTS catches."""
+    with pytest.raises(UrlValidationError, match="blocked"):
+        await validate_url("https://ｌｏｃａｌｈｏｓｔ/v.mp4", UrlValidationPolicy())
