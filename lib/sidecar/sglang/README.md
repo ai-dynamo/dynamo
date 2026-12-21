@@ -9,10 +9,6 @@ you to.
 
 # SGLang sidecar
 
-> [!WARNING]
-> **Experimental.** The sidecars and their deployment examples are
-> experimental. Manifests, flags, and behavior may change without notice.
-
 `dynamo-sglang-sidecar` connects a Dynamo worker to SGLang's Rust native gRPC
 server. See the [sidecar overview](../README.md) for installation.
 
@@ -31,6 +27,8 @@ server. See the [sidecar overview](../README.md) for installation.
 | Attention DP (`--attn-dp-size N`) | Yes, one sidecar per node |
 | Replica DP (`--dp-size N`) | Aggregated and decode; SGLang's Rust server rejects it for prefill |
 | Image, video, and audio input | Yes, as URLs |
+| Standalone encoder selected by Dynamo (`--route-to-encoder`) | Aggregated language worker only, on an SGLang build with sgl-project/sglang#51754 (see [support notes](../SUPPORT_NOTES.md#sglang)) |
+| Native encoder disaggregation (E/PD, `--language-only` with `--encoder-urls`) | No; without `--route-to-encoder` the sidecar refuses to start when every listener's native HTTP port is ready and `/server_info` reports `language_only: true`. It starts anyway if `/server_info` is unreadable or an HTTP port is absent (see [support notes](../SUPPORT_NOTES.md#sglang)) |
 
 SGLang's Rust server runs one listener per DP rank: listener `k` on a node
 binds `--port + k` and `--grpc-port + k`, so keep the two ports at least the
@@ -68,9 +66,7 @@ curl -s localhost:8000/v1/chat/completions \
 
 ## Deploy on Kubernetes
 
-Before applying, replace `<your-registry>/dynamo-sidecar` in the manifest with a
-[sidecar image](../README.md#docker). The `hf-token-secret` references are
-optional; create the Secret only for gated or private models.
+Before applying, replace each `<tag>` in the manifest: on the Dynamo images (`dynamo-frontend`, [`dynamo-sidecar`](../README.md#docker)) with a Dynamo release, and on the SGLang image with a release that meets the [protocol version requirements](../../../docs/fern/pages/reference/general/compatibility.mdx#sidecar-protocol-versions). The `hf-token-secret` references are optional; create the Secret only for gated or private models.
 
 See [`deploy/`](deploy/) for all manifests. For example, aggregated serving:
 
@@ -84,7 +80,7 @@ kubectl port-forward -n <namespace> svc/sglang-sidecar-agg-frontend 8000:8000
 
 Multinode deployments use complete `leader` and `worker` role PodTemplates. See
 [`multinode_tp.yaml`](deploy/multinode_tp.yaml), [`multinode_dp.yaml`](deploy/multinode_dp.yaml),
-and the [SGLang sidecar guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/sglang/sidecar.md#deploy-on-kubernetes).
+and the [SGLang sidecar guide](https://docs.nvidia.com/dynamo/dev/knowledge-base/modular-components/backends/sg-lang/sidecar#deploy-on-kubernetes).
 
 ### Kubernetes manifest notes
 

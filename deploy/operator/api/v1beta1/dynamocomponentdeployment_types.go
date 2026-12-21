@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 
@@ -57,6 +58,18 @@ type DynamoComponentDeploymentSpec struct {
 	// +kubebuilder:validation:Enum=sglang;vllm;trtllm
 	// +optional
 	BackendFramework string `json:"backendFramework,omitempty"`
+
+	// env supplies general environment defaults for main and declared runtime
+	// containers. Container-specific env overrides entries with the same name.
+	// For origins using semantic environment composition, source-list order is
+	// preserved and cross-layer references are topologically ordered; cycles
+	// fail rendering. Graph-generated DCDs carry the DGD spec.env here so the
+	// original layers remain separate until operator defaults are available.
+	// Older origins retain legacy sorted composition. No default is applied.
+	// For origins >= 1.8.0, admission requires unique names within this list,
+	// even when the list is unchanged on update. Container overrides remain allowed.
+	// +optional
+	Env []corev1.EnvVar `json:"env,omitempty"`
 
 	// DynamoComponentDeploymentSharedSpec embeds common deployment and runtime
 	// settings that apply to the component.
@@ -123,6 +136,21 @@ type DynamoComponentDeploymentSharedSpec struct {
 	// lpx.enabled setting, and may change incompatibly.
 	// +optional
 	ComponentType ComponentType `json:"type,omitempty"`
+
+	// retune requests operator-owned live Retune wiring. It is valid only for a
+	// planner component; enabled Retune requires exactly one frontend component
+	// selected by type in the same graph, one enabled Planner owner, and traceStorage.
+	// The operator configures request-end trace recording, shared PVC mounts, and
+	// a reachable frontend admin listener, KV routing with replica synchronization,
+	// and typed router startup values. The Planner receives a semantic launch
+	// contract whose hash is acknowledged in status.components[name].retune.
+	// Generated environment bindings are operator-owned while enabled; explicit
+	// frontend CLI and router-policy settings retain their normal precedence.
+	// The current admin API has no authentication; restrict network access to it.
+	// This setting does not enable the Planner loop, alter search parameters, or
+	// enable replica scaling. Absent or disabled Retune leaves workloads unchanged.
+	// +optional
+	Retune *RetuneSpec `json:"retune,omitempty"`
 
 	// RuntimeVersionOverride overrides the Dynamo runtime compatibility version
 	// inferred from podTemplate.spec.containers[name=main].image.
@@ -284,10 +312,11 @@ type DynamoComponentDeploymentSharedSpec struct {
 	// +optional
 	FrontendSidecar *string `json:"frontendSidecar,omitempty"`
 
-	// compilationCache configures a PVC-backed compilation cache. The operator
-	// handles backend-specific mount paths and environment variables, so
-	// users do not need to hand-wire them into `podTemplate`. Extracted from
-	// v1alpha1's `volumeMount.useAsCompilationCache` flag.
+	// compilationCache configures a PVC-backed compilation cache. Only vLLM
+	// has a default mount path and operator-managed cache environment
+	// variables; other engines require an explicit mountPath and only get
+	// the PVC mounted. Extracted from v1alpha1's
+	// `volumeMount.useAsCompilationCache` flag.
 	// +optional
 	CompilationCache *CompilationCacheConfig `json:"compilationCache,omitempty"`
 
@@ -467,6 +496,20 @@ func (s *DynamoComponentDeployment) GetParentGraphDeploymentName() string {
 		}
 	}
 	return ""
+}
+
+// GetGraphDeploymentController returns the controlling nvidia.com DGD owner,
+// or nil for standalone components and references to other API groups or kinds.
+func (s *DynamoComponentDeployment) GetGraphDeploymentController() *metav1.OwnerReference {
+	owner := metav1.GetControllerOf(s)
+	if owner == nil || owner.Kind != DynamoGraphDeploymentGVK.Kind {
+		return nil
+	}
+	groupVersion, err := schema.ParseGroupVersion(owner.APIVersion)
+	if err != nil || groupVersion.Group != GroupVersion.Group {
+		return nil
+	}
+	return owner
 }
 
 // GetParentGraphDeploymentNamespace returns the namespace of the owning DGD,

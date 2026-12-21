@@ -9,13 +9,21 @@ import (
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 type TRTLLMBackend struct {
 	MpiRunSecretName    string
+	MPISSHSecretName    string
 	roleLaunchOwnership roleLaunchOwnership
+	environment         *podEnvironment
+}
+
+// MPISSHSecretName names the Secret holding one DGD's MPI SSH key pair.
+func MPISSHSecretName(dgdUID types.UID) string {
+	return "mpi-ssh-" + string(dgdUID)
 }
 
 // UpdateContainer configures the container for TRT-LLM multinode deployments.
@@ -62,7 +70,7 @@ func (b *TRTLLMBackend) UpdateContainer(container *corev1.Container, numberOfNod
 		Name:  "OMPI_MCA_orte_keep_fqdn_hostnames",
 		Value: "1",
 	}
-	container.Env = append(container.Env, envVar)
+	b.environment.appendDefaults(container, []corev1.EnvVar{envVar})
 	if b.roleLaunchOwnership == roleLaunchOwnedByPodTemplate {
 		// The worker readiness probe above still targets the MPI SSH port, so
 		// a role-authored worker command must start sshd on that port.
@@ -90,11 +98,16 @@ func (b *TRTLLMBackend) UpdateContainer(container *corev1.Container, numberOfNod
 func (b *TRTLLMBackend) UpdatePodSpec(podSpec *corev1.PodSpec, numberOfNodes int32, role Role, component *v1beta1.DynamoComponentDeploymentSharedSpec, serviceName string, multinodeDeployer MultinodeDeployer) {
 	// Add SSH keypair volume for TRTLLM multinode deployments
 	if numberOfNodes > 1 {
+		// Keep the volume name while selecting the graph's key for generated Pods.
+		secretName := b.MpiRunSecretName
+		if b.MPISSHSecretName != "" {
+			secretName = b.MPISSHSecretName
+		}
 		sshVolume := corev1.Volume{
 			Name: b.MpiRunSecretName,
 			Secret: &corev1.SecretVolumeSource{
-				SecretName:  b.MpiRunSecretName,
-				DefaultMode: func() *int32 { mode := int32(0644); return &mode }(),
+				SecretName:  secretName,
+				DefaultMode: new(int32(0644)),
 			},
 		}
 		podSpec.Volumes = append(podSpec.Volumes, sshVolume)

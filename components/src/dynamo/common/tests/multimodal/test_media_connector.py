@@ -4,6 +4,8 @@
 """Unit tests for DynamoMediaConnector and its ImageLoader integration."""
 
 import base64
+import sys
+import wave
 from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock
 
@@ -13,7 +15,17 @@ from PIL import Image
 import dynamo.common.multimodal.media_connector as media_connector_module
 from dynamo.common.http import HttpStatusError
 from dynamo.common.http.url_validator import MediaSizeError, UrlValidationError
+from dynamo.common.multimodal.audio_loader import AudioLoader
 from dynamo.common.multimodal.image_loader import ImageLoader
+
+try:
+    import vllm.multimodal.media.audio as vllm_audio_module
+    from vllm.multimodal.media.audio import AudioMediaIO
+    from vllm.multimodal.media.image import ImageMediaIO
+    from vllm.utils.import_utils import PlaceholderModule
+except ImportError:  # vLLM is optional here; the vllm-marked tests skip without it
+    AudioMediaIO = None  # type: ignore[assignment,misc]
+    ImageMediaIO = None  # type: ignore[assignment,misc]
 
 pytestmark = [
     pytest.mark.unit,
@@ -43,6 +55,7 @@ async def test_connector_does_not_fallback_on_client_error(client_error, monkeyp
     parent_fetch = AsyncMock()
     monkeypatch.setattr(connector_class.__mro__[1], "fetch_image_async", parent_fetch)
     connector = object.__new__(connector_class)
+    connector.media_io_kwargs = {}
     connector.allowed_media_domains = None
     connector._image_loader = AsyncMock()
     connector._image_loader.load_image.side_effect = client_error
@@ -64,6 +77,7 @@ async def test_connector_applies_allowed_media_domains_to_images():
         pytest.skip("vLLM is not installed")
 
     connector = object.__new__(connector_class)
+    connector.media_io_kwargs = {}
     connector.allowed_media_domains = ["example.com"]
     connector._image_loader = AsyncMock()
     connector._image_loader.load_image.return_value = _make_pil_image()
@@ -208,6 +222,184 @@ async def test_connector_downloads_remote_media_with_dynamo_fetcher(
 
 
 @pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheme", ["https", "data"])
+@pytest.mark.parametrize(
+    "content, is_audio_io, expected",
+    [
+        # The ticket's corrupt.wav: not audio, so a client error (400).
+        pytest.param(
+            b"NOT_A_VALID_WAV_HEADER_1234567890" * 16,
+            True,
+            ValueError,
+            id="not-audio",
+        ),
+        # Audio this image may lack a decoder for stays a server error.
+        pytest.param(
+            b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 32,
+            True,
+            ImportError,
+            id="wav",
+        ),
+        pytest.param(b"\x0b\x77" + b"\x00" * 32, True, ImportError, id="raw-ac3"),
+        # A missing image or video decoder is not an audio question.
+        pytest.param(
+            b"NOT_A_VALID_WAV_HEADER_1234567890" * 16,
+            False,
+            ImportError,
+            id="not-audio-image-io",
+        ),
+    ],
+)
+async def test_connector_missing_audio_decoder_splits_on_signature(
+    scheme, content, is_audio_io, expected, monkeypatch
+):
+    """Without PyAV, vLLM raises ImportError for anything soundfile cannot
+    read; only bytes that are not audio become a client error."""
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    missing = ImportError("Please install vllm[audio] for audio support")
+    monkeypatch.setattr(media_connector_module, "validate_media_url", AsyncMock())
+    monkeypatch.setattr(
+        media_connector_module, "fetch_bytes", AsyncMock(return_value=content)
+    )
+    monkeypatch.setattr(
+        connector_class.__mro__[1],
+        "load_from_url_async",
+        AsyncMock(side_effect=missing),
+    )
+    connector = object.__new__(connector_class)
+    connector.allowed_media_domains = None
+    media_io = MagicMock(spec=AudioMediaIO if is_audio_io else ImageMediaIO)
+    media_io.get_max_bytes.return_value = None
+    media_io.load_bytes.side_effect = missing
+    if scheme == "data":
+        url = "data:audio/wav;base64," + base64.b64encode(content).decode()
+    else:
+        url = "https://example.com/corrupt.wav"
+
+    with pytest.raises(expected) as exc_info:
+        await connector.load_from_url_async(url, media_io)
+
+    if expected is ValueError:
+        assert str(exc_info.value) == "Invalid or unsupported audio file."
+        assert exc_info.value.__cause__ is missing
+    else:
+        assert exc_info.value is missing
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheme", ["https", "data"])
+@pytest.mark.parametrize("loader_kind", ["frontend", "worker"])
+@pytest.mark.parametrize(
+    "content, audio_backend",
+    [
+        pytest.param(
+            b"NOT_A_VALID_WAV_HEADER_1234567890" * 16,
+            None,
+            id="ticket-bytes-without-pyav",
+        ),
+        pytest.param(
+            b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00" + b"\x00" * 16,
+            "soundfile",
+            id="corrupt-wav-chunk",
+        ),
+    ],
+)
+async def test_real_audio_decoder_rejects_invalid_content(
+    scheme, loader_kind, content, audio_backend, monkeypatch
+):
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    monkeypatch.setitem(sys.modules, "av", None)
+    monkeypatch.setattr(vllm_audio_module, "av", PlaceholderModule("av"))
+    monkeypatch.setattr(vllm_audio_module, "AudioDecoder", None)
+    media_io = AudioMediaIO(audio_backend=audio_backend)
+    if audio_backend == "soundfile":
+        with pytest.raises(vllm_audio_module.soundfile.LibsndfileError):
+            media_io.load_bytes(content)
+
+    with pytest.raises(
+        ValueError,
+        match="Invalid or unsupported audio file"
+        if loader_kind == "frontend"
+        else None,
+    ):
+        await _load_test_audio(
+            connector_class, scheme, loader_kind, content, media_io, monkeypatch
+        )
+
+
+async def _load_test_audio(
+    connector_class, scheme, loader_kind, content, media_io, monkeypatch
+):
+    monkeypatch.setattr(media_connector_module, "validate_media_url", AsyncMock())
+    monkeypatch.setattr(
+        media_connector_module, "fetch_bytes", AsyncMock(return_value=content)
+    )
+    if loader_kind == "frontend":
+        loader = connector_class()
+    else:
+        loader = AudioLoader()
+        monkeypatch.setattr(loader, "_create_vllm_audio_io", lambda: media_io)
+        monkeypatch.setattr(
+            "dynamo.common.multimodal.audio_loader.validate_media_url",
+            AsyncMock(side_effect=lambda url, policy: url),
+        )
+        monkeypatch.setattr(
+            "dynamo.common.multimodal.audio_loader.fetch_bytes",
+            AsyncMock(return_value=content),
+        )
+
+    url = (
+        "data:audio/wav;base64," + base64.b64encode(content).decode()
+        if scheme == "data"
+        else "https://example.com/corrupt.wav"
+    )
+    if loader_kind == "frontend":
+        return await loader.load_from_url_async(url, media_io)
+    return await loader.load_audio(url)
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheme", ["https", "data"])
+@pytest.mark.parametrize("loader_kind", ["frontend", "worker"])
+@pytest.mark.parametrize("code", [2, 17], ids=["system-error", "allocation-failure"])
+async def test_audio_loading_preserves_soundfile_host_error(
+    scheme, loader_kind, code, monkeypatch
+):
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    buffer = BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(b"\x00\x00" * 16)
+    content = buffer.getvalue()
+    error = vllm_audio_module.soundfile.LibsndfileError(code)
+    media_io = AudioMediaIO()
+    monkeypatch.setattr(media_io, "load_bytes", MagicMock(side_effect=error))
+
+    with pytest.raises(type(error)) as exc_info:
+        await _load_test_audio(
+            connector_class, scheme, loader_kind, content, media_io, monkeypatch
+        )
+    assert exc_info.value is error
+
+
+@pytest.mark.vllm
 @pytest.mark.asyncio
 async def test_connector_applies_allowed_media_domains_to_remote_media(monkeypatch):
     """Skipping vLLM's download keeps its --allowed-media-domains check."""
@@ -276,9 +468,15 @@ def test_connector_sync_load_rejects_remote_urls_when_disabled(monkeypatch):
 
 
 @pytest.mark.vllm
+@pytest.mark.multimodal
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "background", [None, (255, 0, 0)], ids=["default", "red_background"]
+)
 @pytest.mark.parametrize("exif_orientation", [None, 6])
-async def test_connector_image_matches_vllm_connector(exif_orientation, monkeypatch):
+async def test_connector_image_matches_vllm_connector(
+    exif_orientation, background, monkeypatch
+):
     connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
     if connector_class is None:
         pytest.skip("vLLM is not installed")
@@ -293,16 +491,105 @@ async def test_connector_image_matches_vllm_connector(exif_orientation, monkeypa
     buf = BytesIO()
     image.save(buf, format="PNG", exif=exif)
     url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    media_io_kwargs = None
+    if background is not None:
+        media_io_kwargs = {"image": {"rgba_background_color": list(background)}}
 
-    loaded = await connector_class().fetch_image_async(url)
+    loaded = await connector_class(media_io_kwargs=media_io_kwargs).fetch_image_async(
+        url
+    )
 
     vllm_connector_class = connector_class.__mro__[1]
-    expected = await vllm_connector_class().fetch_image_async(url)
+    expected = await vllm_connector_class(
+        media_io_kwargs=media_io_kwargs
+    ).fetch_image_async(url)
     assert (loaded.size, loaded.mode, loaded.tobytes()) == (
         expected.size,
         expected.mode,
         expected.tobytes(),
     )
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.asyncio
+async def test_connector_keeps_rgb_when_options_set_image_mode(monkeypatch):
+    """vLLM's Kimi K3 renderer sets image_mode None on every request; the image stays RGB."""
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+    monkeypatch.setattr(media_connector_module, "_shared_image_loader", None)
+    image = Image.new("RGBA", (4, 2))
+    image.putpixel((0, 0), (0, 0, 0, 255))
+    buf = BytesIO()
+    image.save(buf, format="PNG")
+    url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    connector = connector_class(media_io_kwargs={"image": {"image_mode": None}})
+
+    loaded = await connector.fetch_image_async(url)
+
+    expected = ImageMediaIO(image_mode="RGB").load_bytes(buf.getvalue()).media
+    assert (loaded.mode, loaded.tobytes()) == (expected.mode, expected.tobytes())
+
+
+@pytest.mark.vllm
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_type", ["inkling2", "inkling2_loop"])
+async def test_connector_uses_inkling2_checkerboard_without_exif_rotation(
+    model_type, monkeypatch
+):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    monkeypatch.setattr(media_connector_module, "_shared_image_loader", None)
+    monkeypatch.setattr(media_connector_module, "_shared_inkling2_image_loader", None)
+
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type=model_type),
+        multimodal_config=SimpleNamespace(media_io_kwargs=None),
+    )
+    media_connector_module.configure_vllm_media_connector(model_config)
+
+    image = Image.new("RGBA", (16, 8), color=(0, 0, 0, 0))
+    image.putpixel((1, 0), (10, 120, 230, 128))
+    image.putpixel((9, 0), (10, 120, 230, 128))
+    exif = Image.Exif()
+    exif[0x0112] = 6  # 90 CW rotation in EXIF-aware loaders
+    buf = BytesIO()
+    image.save(buf, format="PNG", exif=exif)
+    url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+    inkling_connector = connector_class(
+        media_io_kwargs=model_config.multimodal_config.media_io_kwargs
+    )
+    loaded = await inkling_connector.fetch_image_async(url)
+
+    assert loaded.mode == "RGB"
+    assert loaded.size == (16, 8)
+    pixels = np.asarray(loaded)
+    assert int(pixels[0, 0, 0]) == 204
+    assert int(pixels[0, 8, 0]) == 153
+    assert tuple(int(c) for c in pixels[0, 1]) == (
+        (10 * 128 + 204 * 127 + 127) // 255,
+        (120 * 128 + 204 * 127 + 127) // 255,
+        (230 * 128 + 204 * 127 + 127) // 255,
+    )
+    assert tuple(int(c) for c in pixels[0, 9]) == (
+        (10 * 128 + 153 * 127 + 127) // 255,
+        (120 * 128 + 153 * 127 + 127) // 255,
+        (230 * 128 + 153 * 127 + 127) // 255,
+    )
+
+    # A default connector in the same process must keep vLLM's EXIF rotation
+    # and white transparency fill without sharing the Inkling 2 cache.
+    default_loaded = await connector_class().fetch_image_async(url)
+    assert default_loaded.size == (8, 16)
+    assert int(np.asarray(default_loaded)[0, 0, 0]) == 255
 
 
 class TestImageLoaderCache:

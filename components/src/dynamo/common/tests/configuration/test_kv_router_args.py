@@ -551,7 +551,7 @@ def test_frontend_reasoning_field_name_rejects_invalid_choice() -> None:
         parser.parse_args(["--reasoning-field-name", "invalid"])
 
 
-def test_frontend_response_plane_defaults_to_tcp_and_accepts_quic(
+def test_frontend_response_plane_defaults_to_unset_and_accepts_quic(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("DYN_RESPONSE_PLANE", raising=False)
@@ -567,7 +567,7 @@ def test_frontend_response_plane_defaults_to_tcp_and_accepts_quic(
     FrontendArgGroup().add_arguments(env_parser)
     env_config = FrontendConfig.from_cli_args(env_parser.parse_args([]))
 
-    assert default_config.response_plane == "tcp"
+    assert default_config.response_plane is None
     assert quic_config.response_plane == "quic"
     assert parser.parse_args(["--response-plane", "velo"]).response_plane == "velo"
     assert env_config.response_plane == "quic"
@@ -1060,7 +1060,7 @@ def test_session_affinity_max_entries_cli_and_environment(
         return config
 
     monkeypatch.delenv("DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES", raising=False)
-    assert parse([]).session_affinity_max_entries == 65_536
+    assert parse([]).session_affinity_max_entries == 131_072
 
     monkeypatch.setenv("DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES", "1000000")
     assert parse([]).session_affinity_max_entries == 1_000_000

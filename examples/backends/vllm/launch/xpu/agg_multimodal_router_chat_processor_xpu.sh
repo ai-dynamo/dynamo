@@ -12,9 +12,9 @@
 # expansion and `mm_hash` computation, builds `mm_routing_info`, and feeds
 # `KvRouter` directly. This is the original MM-aware routing path.
 #
-# The default script (`agg_multimodal_router.sh`) uses the Rust frontend with
-# the `lightseek-mm` feature instead — pure-Rust per-image token-count via
-# the `llm-multimodal` crate, no PyO3/GIL on the routing hot path. Use this
+# The default script (`agg_multimodal_router.sh`) uses the Rust frontend
+# instead: pure-Rust per-image token counts from the `dynamo-multimodal` crate,
+# with no PyO3/GIL on the routing hot path. Use this
 # `_chat_processor` variant when you specifically want the vLLM Python path
 # (e.g., to take advantage of `DYNAMO_MM_TRANSFER` shm/NIXL pre-rendered
 # `mm_kwargs`).
@@ -37,7 +37,7 @@ NAMESPACE="${NAMESPACE:-dynamo}"
 # Honor DYN_HTTP_PORT (set by the tests/serve harness for dynamic
 # port allocation) when HTTP_PORT isn't explicitly given.
 HTTP_PORT="${HTTP_PORT:-${DYN_HTTP_PORT:-8000}}"
-BLOCK_SIZE="${BLOCK_SIZE:-16}"            # Must match vLLM backend KV block size
+BLOCK_SIZE="${BLOCK_SIZE:-64}"            # Must match vLLM backend KV block size; XPU FlashAttention needs a multiple of 64
 GPU_MEMORY_UTILIZATION="${GPU_MEMORY_UTILIZATION:-0.40}"  # Split GPU between 2 workers
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-4096}"   # Reduced for 2 workers on 1 GPU
 NUM_WORKERS="${NUM_WORKERS:-2}"          # Number of backend workers
