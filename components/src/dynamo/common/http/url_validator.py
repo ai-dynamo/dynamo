@@ -249,9 +249,7 @@ def _parse_url(url: str):
     try:
         return urlparse(url)
     except ValueError as exc:
-        raise UrlValidationError(
-            f"Invalid URL {describe_media_source(url)!r}"
-        ) from exc
+        raise UrlValidationError(f"Invalid URL {describe_media_source(url)!r}") from exc
 
 
 def fast_url_scheme(url: str) -> str:
